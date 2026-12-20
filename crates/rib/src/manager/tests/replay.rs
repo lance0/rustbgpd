@@ -34,7 +34,6 @@ fn register_peer(
         } else {
             vec![]
         },
-        add_path_send_max: if add_path { 2 } else { 0 },
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     });

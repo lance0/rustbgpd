@@ -1847,7 +1847,6 @@ fn run_rtc_restage_expiry_case(fresh: u16, vpn: u8) -> BTreeMap<&'static str, us
             route_reflector_client: false,
             orr_vantage: None,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: Vec::new(),
             negotiated_llgr_families: Vec::new(),
         });

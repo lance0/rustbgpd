@@ -953,6 +953,259 @@ fn blocked_policy() -> (Arc<DatasetHandle>, PolicyChain) {
     (handle, chain)
 }
 
+#[derive(Clone, Copy)]
+enum Waiter {
+    Founder,
+    Successor,
+    Cancelled,
+}
+
+fn finish_competing_build(manager: &mut RibManager) {
+    assert!(manager.first_group_pending_writer().is_some());
+    for _ in 0..256 {
+        if let Some(command) = manager.take_first_group_deferred_intent() {
+            manager.handle_update(command);
+            assert!(manager.pending_replay_rows(receiver(102)).1.is_some());
+            return;
+        }
+        manager.advance_first_group_build();
+    }
+    panic!("refresh never replayed");
+}
+
+// Publication can finish before the first member has a replay slot. A
+// dataset-only reload in that interval must affect even the first page.
+fn waiting_founder_dataset_change(block: bool, waiter: Waiter) {
+    use crate::manager::INITIAL_DUMP_DEFER_MIN_ROUTES;
+    use crate::manager::tests::cursor_presize::prefix_dataset;
+
+    let Published {
+        mut manager,
+        tx: _tx,
+        _founder,
+        ..
+    } = published_with(INITIAL_DUMP_DEFER_MIN_ROUTES);
+    manager.first_group_build_min_routes = INITIAL_DUMP_DEFER_MIN_ROUTES;
+    manager.initial_member_replays.min_routes = None;
+    manager.initial_dump_defer_min_routes = INITIAL_DUMP_DEFER_MIN_ROUTES;
+    let mut parked = fill_replay_slots(&mut manager);
+    let (handle, policy) = blocked_policy();
+    let key = prefixes(0)[0];
+    if !block {
+        handle.refresh(prefix_dataset([key])).unwrap();
+    }
+    let peer = receiver(100);
+    let founder = policy_client(&mut manager, 100, None, &policy);
+    settle(&mut manager);
+    assert!(manager.pending_initial_registrations.contains(&peer));
+    assert!(!manager.outbound_peers.contains_key(&peer));
+    assert!(founder.is_empty());
+    let gid = manager.pending_replay_rows(peer).1.expect("published");
+    let group = &manager.group_ribs[&gid];
+    assert!(group.members.is_empty());
+    assert_eq!(group.table.get(&key, 0).is_some(), block);
+    let old_rows = group.table.len();
+    let mut peers = vec![peer];
+    let successor = matches!(waiter, Waiter::Successor).then(|| {
+        peers.push(receiver(101));
+        policy_client(&mut manager, 101, None, &policy)
+    });
+    // Also exercise the shared build slot: the refresh must follow this
+    // unrelated cold build without discarding its policy-free table.
+    let other =
+        matches!(waiter, Waiter::Successor).then(|| client(&mut manager, 102, 64, None, &DUAL));
+    let slots = work("first_group_retired_slots");
+    let builds = work("synchronous_group_builds");
+    let frees = work("group_table_retired_rows");
+
+    // As in generation publication: pin the prior, publish the content,
+    // then settle the established dependent with the actual swap.
+    let prior = handle.pin();
+    handle
+        .refresh(prefix_dataset(block.then_some(key)))
+        .unwrap();
+    let (reply, mut response) = oneshot::channel();
+    manager.handle_update(RibUpdate::ReevaluatePeerExportPolicies {
+        peers,
+        swaps: (!matches!(waiter, Waiter::Cancelled))
+            .then(|| vec![crate::update::DatasetSwap { handle, prior }]),
+        reply,
+    });
+    if other.is_some() {
+        finish_competing_build(&mut manager);
+    }
+    assert_eq!(response.try_recv().unwrap(), Ok(()));
+    assert!(founder.is_empty());
+    assert!(!manager.group_ribs.contains_key(&gid));
+    assert_eq!(work("first_group_retired_slots"), slots);
+    assert_eq!(work("group_table_retired_rows"), frees);
+    crate::manager::tests::assert_paced_fallbacks(
+        &manager.metrics,
+        &[("first_group_build", "policy_evaluation", 1.0)],
+    );
+    if !matches!(waiter, Waiter::Founder) {
+        manager.handle_update(RibUpdate::PeerDown {
+            peer,
+            session_id: 1,
+        });
+    }
+    release(&mut manager, &mut parked);
+    while manager.optional_destination_retirement_active() {
+        let before = work("first_group_retired_slots");
+        let charged = manager.advance_optional_destination_retirement();
+        assert!((1..=REGISTRATION_PAGE_SIZE).contains(&charged));
+        assert!(work("first_group_retired_slots") - before <= charged);
+    }
+    assert!(work("first_group_retired_slots") - slots >= old_rows);
+    let mut rider = match waiter {
+        Waiter::Founder => Rider::new(100, founder),
+        Waiter::Successor => Rider::new(101, successor.unwrap()),
+        Waiter::Cancelled => {
+            settle(&mut manager);
+            assert!(!manager.group_ribs.contains_key(&gid));
+            assert!(!manager.pending_initial_registrations.contains(&peer));
+            assert!(manager.first_group_slot_available());
+            Rider::new(101, policy_client(&mut manager, 101, None, &policy))
+        }
+    };
+    run(
+        &mut manager,
+        std::slice::from_mut(&mut rider),
+        &[],
+        complete,
+    );
+    assert_eq!(work("synchronous_group_builds"), builds);
+    assert_refreshed_table(&rider, key, block);
+}
+
+fn assert_refreshed_table(rider: &Rider, key: Prefix, block: bool) {
+    assert_eq!(
+        rider
+            .rows
+            .iter()
+            .filter(|(prefix, _)| *prefix == key)
+            .count(),
+        usize::from(!block),
+        "announcements of {key} through End-of-RIB"
+    );
+    let mut expected = table_from(SOURCE, crate::manager::INITIAL_DUMP_DEFER_MIN_ROUTES);
+    if block {
+        expected.remove(&key);
+    }
+    assert_eq!(rider.table, expected);
+}
+
+#[test]
+fn waiting_founder_dataset_removes_prefix() {
+    waiting_founder_dataset_change(true, Waiter::Founder);
+}
+
+#[test]
+fn waiting_founder_dataset_adds_prefix() {
+    waiting_founder_dataset_change(false, Waiter::Founder);
+}
+
+#[test]
+fn waiting_founder_dataset_successor_uses_new_verdict_after_competing_build() {
+    waiting_founder_dataset_change(true, Waiter::Successor);
+    waiting_founder_dataset_change(false, Waiter::Successor);
+}
+
+#[test]
+fn waiting_founder_dataset_cancellation_leaves_no_table_for_a_later_join() {
+    waiting_founder_dataset_change(false, Waiter::Cancelled);
+    waiting_founder_dataset_change(true, Waiter::Cancelled);
+}
+
+// As in the queued-rejoin test, changing the other of two crowded prefixes
+// while one is ranked never invalidates the active rank or fills the repair
+// log. A dataset refresh waiting for this competing per-client-best build's
+// slot must still reach its bounded handoff.
+#[test]
+fn two_alternating_crowded_prefixes_cannot_starve_a_waiting_dataset_refresh() {
+    use crate::manager::INITIAL_DUMP_DEFER_MIN_ROUTES;
+    use crate::manager::tests::cursor_presize::prefix_dataset;
+
+    // Include discovery of all 10,000 winners and paged retirement.
+    const TURNS: usize = 4096;
+    let Published {
+        mut manager,
+        tx: _tx,
+        ..
+    } = published_with(INITIAL_DUMP_DEFER_MIN_ROUTES);
+    manager.first_group_build_min_routes = INITIAL_DUMP_DEFER_MIN_ROUTES;
+    manager.initial_member_replays.min_routes = None;
+    manager.initial_dump_defer_min_routes = INITIAL_DUMP_DEFER_MIN_ROUTES;
+    let _parked = fill_replay_slots(&mut manager);
+    let (handle, policy) = blocked_policy();
+    let key = prefixes(0)[0];
+    let peer = receiver(100);
+    let _founder = policy_client(&mut manager, 100, None, &policy);
+    settle(&mut manager);
+    assert!(manager.pending_initial_registrations.contains(&peer));
+    let gid = manager.pending_replay_rows(peer).1.expect("published");
+    assert!(manager.group_ribs[&gid].members.is_empty());
+
+    // Two crowded prefixes of the competing per-client-best build, with the
+    // losing path changing between preferences 101 and 102.
+    let pcb_peer = 102;
+    let client_asn = 64_600 + u32::from(pcb_peer);
+    super::super::pcb_work::seed_crowded_prefixes(&mut manager, 2, 128, client_asn);
+    let _pcb_rx = shaped_client(&mut manager, pcb_peer, 64, Some(RS_ASN), &V4, true);
+    assert!(manager.first_group_build.is_some());
+
+    // The refresh waits behind the competing build without changing the
+    // waiting founder until that build gives up the slot.
+    let prior = handle.pin();
+    handle.refresh(prefix_dataset([key])).unwrap();
+    let (reply, mut response) = oneshot::channel();
+    manager.handle_update(RibUpdate::ReevaluatePeerExportPolicies {
+        peers: vec![peer],
+        swaps: Some(vec![crate::update::DatasetSwap { handle, prior }]),
+        reply,
+    });
+    assert!(response.try_recv().is_err(), "refresh did not wait");
+    assert!(
+        manager.first_group_pending_writer().is_some(),
+        "the build did not hold the waiting refresh"
+    );
+
+    let mut next = 0;
+    let mut changes = 0;
+    let mut replayed = false;
+    for _ in 0..TURNS {
+        if let Some(command) = manager.take_first_group_deferred_intent() {
+            manager.handle_update(command);
+            replayed = true;
+            break;
+        }
+        let prefix = prefixes(next)[0];
+        if !manager.loc_rib.registration_candidate_queued(&prefix) {
+            let losing = route(prefix, OTHER, 101 + (changes / 2) % 2);
+            manager.handle_update(test_routes_received(peer_v4(OTHER), vec![losing]));
+            drain_route_chunks(&mut manager);
+            changes += 1;
+        }
+        let queued = manager.loc_rib.registration_candidate_queued(&prefix);
+        manager.advance_first_group_build();
+        if queued && !manager.loc_rib.registration_candidate_queued(&prefix) {
+            next ^= 1;
+        }
+    }
+    assert!(changes > 2);
+    assert!(
+        replayed,
+        "the dataset refresh still waits after {TURNS} turns"
+    );
+    assert_eq!(response.try_recv().unwrap(), Ok(()));
+    assert!(!manager.group_ribs.contains_key(&gid));
+    assert_paced_fallbacks_where(
+        &manager.metrics,
+        |job| job == "per_client_best_build",
+        &[("per_client_best_build", "lag", 1.0)],
+    );
+}
+
 // A reload of the export policy's dataset mid-cohort restages the group
 // with no Loc-RIB write: a row rider A already took in a shared page is now
 // rejected. A keeps its place on the scan and withdraws the row from the

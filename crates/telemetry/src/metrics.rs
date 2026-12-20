@@ -1169,6 +1169,7 @@ struct BgpMetricsInner {
     // ── BFD (RFC 5880, ADR-0067) ───────────────────────────────────
     bfd_session_up: PeerGaugeVec,
     bfd_session_flaps_total: PeerCounterVec,
+    bfd_transmit_drops_total: IntCounter,
 
     // ── gNMI dial-out (LAN-471) ────────────────────────────────────
     gnmi_dialout_connected: IntGaugeVec,
@@ -1714,6 +1715,12 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
+        let bfd_transmit_drops_total = IntCounter::new(
+            "bfd_transmit_drops_total",
+            "BFD control packets dropped because the UDP send failed or would block",
+        )
+        .expect("valid metric definition");
+
         let stale_timer_events = PeerCounterVec::new(
             Opts::new(
                 "bgp_fsm_stale_timer_events_total",
@@ -2071,7 +2078,7 @@ impl BgpMetrics {
         let event_stream_lagged = IntCounterVec::new(
             Opts::new(
                 "bgp_event_stream_lagged_total",
-                "Events missed by slow live event-stream subscribers by service and source.",
+                "Events missed by live stream subscribers or shared event bridges by service and source.",
             ),
             &["service", "source"],
         )
@@ -4007,6 +4014,9 @@ impl BgpMetrics {
             .register(Box::new(bfd_session_flaps_total.clone()))
             .expect("metric not already registered");
         registry
+            .register(Box::new(bfd_transmit_drops_total.clone()))
+            .expect("metric not already registered");
+        registry
             .register(Box::new(gnmi_dialout_connected.clone()))
             .expect("metric not already registered");
         registry
@@ -4804,6 +4814,7 @@ impl BgpMetrics {
             bmp_identity_excluded_neighbors,
             bfd_session_up,
             bfd_session_flaps_total,
+            bfd_transmit_drops_total,
             gnmi_dialout_connected,
             gnmi_dialout_resync_total,
             gnmi_dialout_queue_depth,
@@ -5860,6 +5871,11 @@ impl BgpMetrics {
         self.0.bfd_session_flaps_total.reap_peer(peer);
     }
 
+    /// Count a BFD control packet the UDP socket did not accept.
+    pub fn record_bfd_transmit_drop(&self) {
+        self.0.bfd_transmit_drops_total.inc();
+    }
+
     /// Record a BFD session state change: set the per-peer up gauge and count a
     /// flap on any transition out of Up.
     pub fn record_bfd_state(&self, peer: &str, is_up: bool, was_up: bool) {
@@ -6219,7 +6235,7 @@ impl BgpMetrics {
         }
     }
 
-    /// Record events missed by a slow live event-stream subscriber.
+    /// Record events missed by a live subscriber or a shared event bridge.
     pub fn record_event_stream_lagged(&self, service: &str, source: &str, missed: u64) {
         if missed == 0 {
             return;

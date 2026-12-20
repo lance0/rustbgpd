@@ -67,7 +67,6 @@ fn peer_up_with(
         per_client_best,
         interpret_rfc1997: true,
         add_path_send_families,
-        add_path_send_max,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     });
@@ -1946,7 +1945,6 @@ fn deferred_unicast_peer(
         } else {
             vec![]
         },
-        add_path_send_max: if add_path { 4 } else { 0 },
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     });
@@ -3494,7 +3492,6 @@ fn orf_peer_up(
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: if orf { ipv4_sendable() } else { vec![] },
         negotiated_llgr_families: vec![],
     });

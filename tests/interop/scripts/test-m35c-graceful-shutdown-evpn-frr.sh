@@ -55,7 +55,7 @@ frr_has_mac() {
     {
         frr_evpn_detail
         frr_evpn_macip_json
-    } | grep -qi "$TEST_MAC"
+    } | grep -i "$TEST_MAC" >/dev/null
 }
 
 install_bgp_capture() {

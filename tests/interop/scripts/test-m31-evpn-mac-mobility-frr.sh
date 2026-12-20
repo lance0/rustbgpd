@@ -57,7 +57,7 @@ wait_frr_evpn_mac_learned() {
     local attempts=$((timeout / 2))
     for _ in $(seq 1 "$attempts"); do
         if docker exec "$container" vtysh -c "show evpn mac vni $vni json" 2>/dev/null \
-            | grep -iq "\"$mac\""; then
+            | grep -i "\"$mac\"" >/dev/null; then
             return 0
         fi
         sleep 2
@@ -101,8 +101,7 @@ frr_mac_mobility_seq() {
     local mac=${2:?}
     local output
     output=$(docker exec "$container" vtysh -c "show bgp l2vpn evpn route detail" 2>/dev/null || true)
-    echo "$output" \
-        | awk -v mac="$mac" '
+    awk -v mac="$mac" '
             tolower($0) ~ tolower(mac) {found=1}
             found && /[Ss]equence [Nn]umber/ {
                 # last field is the bare sequence number
@@ -117,7 +116,7 @@ frr_mac_mobility_seq() {
                 print tok; exit
             }
             /^BGP routing table entry/ && found && !/[Ss]equence/ && !/MM:/ {found=0}
-        ' \
+        ' <<<"$output" \
         | tr -d '\r'
 }
 
@@ -165,7 +164,7 @@ log "[baseline] VTEP-B sees Type 3 IMET from both A and C"
 both_imets=0
 for _ in $(seq 1 20); do
     multicast=$(docker exec "$VTEP_B" vtysh -c "show bgp l2vpn evpn route type multicast" 2>/dev/null)
-    if echo "$multicast" | grep -q "$VTEP_A_IP" && echo "$multicast" | grep -q "$VTEP_C_IP"; then
+    if grep -q "$VTEP_A_IP" <<<"$multicast" && grep -q "$VTEP_C_IP" <<<"$multicast"; then
         both_imets=1
         break
     fi

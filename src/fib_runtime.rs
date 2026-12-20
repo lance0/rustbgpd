@@ -36,7 +36,7 @@ use crate::fib::{
     FibRouteTarget, FibTableKey, compute_fib_diff, fib_next_hop_installable, is_ipv6_link_local,
     ordered_lookup, record_fib_success, resolve_in_flight,
 };
-use crate::fib_common::{prefix_and_nexthop_same_family, table_allows_prefix};
+use crate::fib_common::{fib_prefix_family, prefix_and_nexthop_same_family, table_allows_prefix};
 #[cfg(target_os = "linux")]
 use crate::kernel_route_notify::RouteDumpCapability;
 use crate::kernel_route_notify::{
@@ -484,18 +484,14 @@ async fn run_loop<F>(
                         // restart, stranding the kernel row.
                         // (Per-route *install* failures within the new set are not
                         // orphans — they stay owned + best-effort-retried.)
-                        let allowed: BTreeSet<FibTableKey> = config
-                            .tables
-                            .iter()
-                            .map(|t| FibTableKey {
-                                table_id: t.table_id,
-                                metric: t.metric,
-                            })
-                            .collect();
-                        let orphaned = owned
-                            .routes
-                            .keys()
-                            .any(|key| !allowed.contains(&key.table_key()));
+                        let orphaned =
+                            owned.routes.keys().chain(owned.in_flight.keys()).any(|key| {
+                                !config.tables.iter().any(|table| {
+                                    table.table_id == key.table_id
+                                        && table.metric == key.metric
+                                        && table_allows_prefix(table, key.prefix)
+                                })
+                            });
                         let accepted = reached_apply && !orphaned;
                         if let Some(outcome) = pass {
                             record_planning_outcome(&metrics, outcome, accepted, &shutdown);
@@ -1195,17 +1191,7 @@ where
             }
         };
         route_churn |= exact_churn || exact_version != first_route_version;
-        let exact_intent = exact_builder.finish();
-        exact_restored_keys.extend(exact_intent.frozen_eligible_keys.iter().copied());
-        for (key, route) in exact_intent.routes {
-            exact_restored_keys.insert(key);
-            intent.routes.insert(key, route);
-        }
-        intent.drops.extend(exact_intent.drops);
-        intent.frozen_tables.extend(exact_intent.frozen_tables);
-        intent
-            .frozen_eligible_keys
-            .extend(exact_intent.frozen_eligible_keys);
+        exact_restored_keys.extend(intent.merge_exact(exact_builder.finish()));
     }
     let seal = match tokio::select! {
         biased;
@@ -1231,21 +1217,31 @@ where
         .any(|table| !table.allowed_peer_groups.is_empty())
         && seal.peer_groups != first_peer_group_version;
     if peer_group_churn {
-        let group_tables: BTreeSet<FibTableKey> = config
+        let group_tables: BTreeMap<FibTableKey, &FibTableConfig> = config
             .tables
             .iter()
             .filter(|table| !table.allowed_peer_groups.is_empty())
-            .map(|table| FibTableKey {
-                table_id: table.table_id,
-                metric: table.metric,
+            .map(|table| {
+                (
+                    FibTableKey {
+                        table_id: table.table_id,
+                        metric: table.metric,
+                    },
+                    table,
+                )
             })
             .collect();
         for (key, route) in &owned.routes {
-            if group_tables.contains(&key.table_key())
+            if let Some(table) = group_tables.get(&key.table_key())
+                && table_allows_prefix(table, key.prefix)
                 && exact_present.contains(&key.prefix)
                 && !intent.routes.contains_key(key)
             {
-                intent.routes.insert(*key, route.clone());
+                if intent.frozen_tables.contains(&key.table_key()) {
+                    intent.frozen_eligible_keys.insert(*key);
+                } else {
+                    intent.routes.insert(*key, route.clone());
+                }
             }
         }
     }
@@ -1835,18 +1831,50 @@ fn record_write_ahead(owned: &mut FibOwnedState, desired: &FibRoute) -> bool {
     slot.insert(desired.key, desired.clone()).as_ref() != Some(desired)
 }
 
+fn union_family(families: &mut Vec<String>, family: &str) {
+    if !families.iter().any(|existing| existing == family) {
+        families.push(family.to_string());
+    }
+}
+
 /// The tables a kernel dump must cover: the configured set plus any
-/// transition-generation table the config no longer declares, so owned rows
-/// an unpublished table change left there are checked against the kernel
-/// before they are withdrawn or released.
+/// transition-generation table (or narrowed family) and any still-owned or
+/// in-flight route's family, so rows left behind by a table or family edit
+/// are always checked against the kernel before withdrawal or release.
 fn tables_to_dump(config: &FibRuntimeConfig, owned: &FibOwnedState) -> Vec<FibTableConfig> {
     let mut tables = config.tables.clone();
     for table in &owned.transition_tables {
-        if !tables
-            .iter()
-            .any(|known| known.table_id == table.table_id && known.metric == table.metric)
+        if let Some(known) = tables
+            .iter_mut()
+            .find(|known| known.table_id == table.table_id && known.metric == table.metric)
         {
+            for family in &table.families {
+                union_family(&mut known.families, family);
+            }
+        } else {
             tables.push(table.clone());
+        }
+    }
+    for key in owned.routes.keys().chain(owned.in_flight.keys()) {
+        let family = fib_prefix_family(key.prefix);
+        if let Some(known) = tables
+            .iter_mut()
+            .find(|known| known.table_id == key.table_id && known.metric == key.metric)
+        {
+            union_family(&mut known.families, family);
+        } else {
+            tables.push(FibTableConfig {
+                name: String::new(),
+                table_id: key.table_id,
+                metric: key.metric,
+                families: vec![family.to_string()],
+                allowed_peer_groups: Vec::new(),
+                allowed_neighbors: Vec::new(),
+                max_routes: None,
+                maximum_paths: None,
+                maximum_paths_ebgp: None,
+                maximum_paths_ibgp: None,
+            });
         }
     }
     tables
@@ -3843,12 +3871,15 @@ mod tests {
                 if let Some(error) = &self.fail_dump {
                     return Err(error.clone());
                 }
-                // Like the Linux dump, report only the requested tables.
+                // Like the Linux dump (`ingest_route_message`), report only
+                // routes matching a requested table's id, metric, and family.
                 let mut snapshot = self.kernel.clone();
                 snapshot.routes.retain(|key, _| {
-                    tables
-                        .iter()
-                        .any(|table| table.table_id == key.table_id && table.metric == key.metric)
+                    tables.iter().any(|table| {
+                        table.table_id == key.table_id
+                            && table.metric == key.metric
+                            && table_allows_prefix(table, key.prefix)
+                    })
                 });
                 Ok(snapshot)
             })
@@ -5078,6 +5109,446 @@ mod tests {
         .await;
         assert_eq!(fib.kernel.routes.len(), 0, "N->0 withdraws all routes");
         assert!(owned.routes.is_empty(), "owned state cleared — no orphans");
+    }
+
+    #[tokio::test]
+    async fn exact_lookup_does_not_replace_route_in_frozen_table_or_duplicate_drops() {
+        let peer1 = ip("198.51.100.1");
+        let peer2 = ip("198.51.100.2");
+        let p1 = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24));
+        let p2 = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24));
+        let nh1 = ip("192.0.2.1");
+        let nh2 = ip("192.0.2.2");
+
+        let mut capped = table("a", 1000, 200, &["ipv4_unicast"]);
+        capped.max_routes = Some(1);
+        let mut peer_filtered = table("b", 1001, 200, &["ipv4_unicast"]);
+        peer_filtered.allowed_neighbors = vec![peer1.to_string()];
+        let cfg = config_with(vec![capped, peer_filtered]);
+
+        let capped_key = FibRouteKey {
+            table_id: 1000,
+            metric: 200,
+            prefix: p1,
+        };
+        let filtered_key = FibRouteKey {
+            table_id: 1001,
+            metric: 200,
+            prefix: p1,
+        };
+
+        let mut fib = FakeFib::default();
+        let mut owned = FibOwnedState::default();
+
+        // Pass 1 (stable): P1 from peer1 installs into both table A and table B.
+        reconcile_config_for_test(
+            cfg.clone(),
+            rib_with_routes(vec![route_from_peer(p1, nh1, RouteOrigin::Ebgp, 0, peer1)]),
+            &mut fib,
+            &mut owned,
+        )
+        .await;
+        assert_eq!(
+            fib.kernel.routes.get(&capped_key).map(|r| &r.target),
+            Some(&FibRouteTarget::single(nh1))
+        );
+        assert_eq!(
+            fib.kernel.routes.get(&filtered_key).map(|r| &r.target),
+            Some(&FibRouteTarget::single(nh1))
+        );
+        fib.applied.clear();
+
+        // Pass 2 (stable): P1 moves to peer2 with a new next hop, and P2 arrives
+        // from peer2. Table A freezes at max_routes = 1; table B rejects P1 and
+        // P2 (triggering an exact lookup for P1 because (B, P1) is absent).
+        let statuses = reconcile_config_for_test(
+            cfg,
+            rib_with_routes(vec![
+                route_from_peer(p1, nh2, RouteOrigin::Ebgp, 0, peer2),
+                route_from_peer(p2, nh2, RouteOrigin::Ebgp, 0, peer2),
+            ]),
+            &mut fib,
+            &mut owned,
+        )
+        .await;
+
+        assert!(
+            matches!(
+                fib.applied.as_slice(),
+                [FibOp::Remove(route)] if route.key == filtered_key
+            ),
+            "expected only Remove(B, P1); frozen table A must not be replaced: {:?}",
+            fib.applied
+        );
+        assert_eq!(
+            fib.kernel.routes.get(&capped_key).map(|r| &r.target),
+            Some(&FibRouteTarget::single(nh1)),
+            "frozen table A must keep its existing forwarding next hop"
+        );
+        assert_eq!(
+            owned.routes.get(&capped_key).map(|r| &r.target),
+            Some(&FibRouteTarget::single(nh1)),
+            "frozen table A owned state must remain unchanged"
+        );
+        assert!(!fib.kernel.routes.contains_key(&filtered_key));
+        assert_eq!(
+            statuses
+                .iter()
+                .filter(|status| {
+                    status.table_name == "b"
+                        && status.prefix == p1
+                        && status.reason == "peer_not_allowed"
+                })
+                .count(),
+            1,
+            "rejection for (B, P1) must be reported once, not duplicated by exact lookup"
+        );
+    }
+
+    #[tokio::test]
+    async fn exact_lookup_preserves_missed_owned_route_in_frozen_table_without_replacing() {
+        let p1 = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24));
+        let p2 = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24));
+        let p3 = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), 24));
+        let nh1 = ip("192.0.2.1");
+        let nh2 = ip("192.0.2.2");
+
+        let mut capped = table("a", 1000, 200, &["ipv4_unicast"]);
+        capped.max_routes = Some(1);
+        let cfg = config_with(vec![capped]);
+
+        let owned_p1 = fib_route_in("a", 1000, 200, p1, nh1);
+        let mut owned = FibOwnedState {
+            routes: BTreeMap::from([(owned_p1.key, owned_p1.clone())]),
+            ..Default::default()
+        };
+        let mut fib = FakeFib::default();
+        fib.kernel.routes.insert(
+            owned_p1.key,
+            FibKernelRoute {
+                target: owned_p1.target.clone(),
+                protocol: FibKernelProtocol::Bgp,
+            },
+        );
+
+        let page_routes = vec![route(p2, nh2), route(p3, nh2)];
+        let exact_p1 = route(p1, nh2);
+        let version_one = rustbgpd_rib::RoutePageVersion {
+            epoch: 0,
+            generation: 1,
+        };
+        let version_two = rustbgpd_rib::RoutePageVersion {
+            epoch: 0,
+            generation: 2,
+        };
+        let (rib_tx, mut rib_rx) = mpsc::channel(8);
+        tokio::spawn(async move {
+            while let Some(update) = rib_rx.recv().await {
+                match update {
+                    RibUpdate::QueryFibInstallCandidatesPage {
+                        max_paths, reply, ..
+                    } => {
+                        let _ = reply.send(Ok(rustbgpd_rib::FibInstallCandidatesPage {
+                            candidates: routes_to_candidates(&page_routes, max_paths),
+                            next_cursor: None,
+                            observed_version: version_one,
+                        }));
+                    }
+                    RibUpdate::QueryFibInstallCandidatesExact {
+                        prefixes,
+                        max_paths,
+                        reply,
+                        ..
+                    } => {
+                        let candidate =
+                            routes_to_candidates(std::slice::from_ref(&exact_p1), max_paths)
+                                .pop()
+                                .unwrap();
+                        let candidates = prefixes
+                            .iter()
+                            .map(|prefix| (*prefix == p1).then(|| candidate.clone()))
+                            .collect();
+                        let _ = reply.send(Ok(rustbgpd_rib::ExactFibInstallCandidates {
+                            candidates,
+                            observed_version: version_two,
+                        }));
+                    }
+                    RibUpdate::QueryDataplaneVersions { reply, .. } => {
+                        let _ = reply.send(Ok(rustbgpd_rib::DataplaneVersions {
+                            routes: version_two,
+                            peer_groups: rustbgpd_rib::RoutePageVersion::default(),
+                        }));
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        reconcile_config_for_test(cfg, rib_tx, &mut fib, &mut owned).await;
+
+        assert!(
+            fib.applied.is_empty(),
+            "missed owned route in frozen table must neither withdraw nor replace: {:?}",
+            fib.applied
+        );
+        assert_eq!(
+            fib.kernel.routes.get(&owned_p1.key).map(|r| &r.target),
+            Some(&FibRouteTarget::single(nh1))
+        );
+        assert_eq!(
+            owned.routes.get(&owned_p1.key).map(|r| &r.target),
+            Some(&FibRouteTarget::single(nh1))
+        );
+    }
+
+    fn rib_with_page_and_exact_routes(
+        page_routes: Vec<Route>,
+        exact_routes: Vec<Route>,
+        page_version: rustbgpd_rib::RoutePageVersion,
+        exact_version: rustbgpd_rib::RoutePageVersion,
+    ) -> mpsc::Sender<RibUpdate> {
+        let (rib_tx, mut rib_rx) = mpsc::channel(8);
+        tokio::spawn(async move {
+            while let Some(update) = rib_rx.recv().await {
+                match update {
+                    RibUpdate::QueryFibInstallCandidatesPage {
+                        max_paths, reply, ..
+                    } => {
+                        let _ = reply.send(Ok(rustbgpd_rib::FibInstallCandidatesPage {
+                            candidates: routes_to_candidates(&page_routes, max_paths),
+                            next_cursor: None,
+                            observed_version: page_version,
+                        }));
+                    }
+                    RibUpdate::QueryFibInstallCandidatesExact {
+                        prefixes,
+                        max_paths,
+                        reply,
+                        ..
+                    } => {
+                        let exact_candidates = routes_to_candidates(&exact_routes, max_paths);
+                        let candidates = prefixes
+                            .iter()
+                            .map(|queried| {
+                                exact_candidates
+                                    .iter()
+                                    .find(|candidate| candidate.best.prefix == *queried)
+                                    .cloned()
+                            })
+                            .collect();
+                        let _ = reply.send(Ok(rustbgpd_rib::ExactFibInstallCandidates {
+                            candidates,
+                            observed_version: exact_version,
+                        }));
+                    }
+                    RibUpdate::QueryDataplaneVersions { reply, .. } => {
+                        let _ = reply.send(Ok(rustbgpd_rib::DataplaneVersions {
+                            routes: exact_version,
+                            peer_groups: rustbgpd_rib::RoutePageVersion::default(),
+                        }));
+                    }
+                    _ => {}
+                }
+            }
+        });
+        rib_tx
+    }
+
+    #[tokio::test]
+    async fn non_frozen_table_uses_fresher_exact_next_hop_when_other_table_triggers_exact() {
+        let peer1 = ip("198.51.100.1");
+        let peer2 = ip("198.51.100.2");
+        let prefix = v4(24);
+        let nh1 = ip("192.0.2.1");
+        let nh2 = ip("192.0.2.2");
+
+        let uncapped = table("a", 1000, 200, &["ipv4_unicast"]);
+        let mut peer_filtered = table("b", 1001, 200, &["ipv4_unicast"]);
+        peer_filtered.allowed_neighbors = vec![peer1.to_string()];
+        let cfg = config_with(vec![uncapped, peer_filtered]);
+
+        let uncapped_owned = fib_route_in("a", 1000, 200, prefix, nh1);
+        let filtered_owned = fib_route_in("b", 1001, 200, prefix, nh1);
+        let mut owned = FibOwnedState {
+            routes: BTreeMap::from([
+                (uncapped_owned.key, uncapped_owned.clone()),
+                (filtered_owned.key, filtered_owned.clone()),
+            ]),
+            ..Default::default()
+        };
+        let mut fib = FakeFib::default();
+        for existing in [&uncapped_owned, &filtered_owned] {
+            fib.kernel.routes.insert(
+                existing.key,
+                FibKernelRoute {
+                    target: existing.target.clone(),
+                    protocol: FibKernelProtocol::Bgp,
+                },
+            );
+        }
+
+        // Page walk sees P from peer2 via nh1 (admitted by uncapped A, rejected by B).
+        // Exact lookup (triggered by B's absence) sees the fresher next hop nh2.
+        let rib_tx = rib_with_page_and_exact_routes(
+            vec![route_from_peer(prefix, nh1, RouteOrigin::Ebgp, 0, peer2)],
+            vec![route_from_peer(prefix, nh2, RouteOrigin::Ebgp, 0, peer2)],
+            rustbgpd_rib::RoutePageVersion {
+                epoch: 0,
+                generation: 1,
+            },
+            rustbgpd_rib::RoutePageVersion {
+                epoch: 0,
+                generation: 2,
+            },
+        );
+
+        reconcile_config_for_test(cfg, rib_tx, &mut fib, &mut owned).await;
+
+        assert_eq!(
+            fib.kernel
+                .routes
+                .get(&uncapped_owned.key)
+                .map(|r| &r.target),
+            Some(&FibRouteTarget::single(nh2)),
+            "uncapped non-frozen table A must converge to the fresher exact next hop nh2"
+        );
+        assert!(
+            fib.applied.iter().any(|op| {
+                matches!(
+                    op,
+                    FibOp::Replace { desired, .. }
+                        if desired.key == uncapped_owned.key
+                            && desired.target == FibRouteTarget::single(nh2)
+                )
+            }),
+            "expected Replace to nh2 for table A, got {:?}",
+            fib.applied
+        );
+    }
+
+    #[tokio::test]
+    async fn exact_confirmation_repairs_missing_owned_row_under_version_churn() {
+        let peer1 = ip("198.51.100.1");
+        let peer2 = ip("198.51.100.2");
+        let prefix = v4(24);
+        let nh1 = ip("192.0.2.1");
+
+        let mut capped = table("a", 1000, 200, &["ipv4_unicast"]);
+        capped.max_routes = Some(10);
+        let mut peer_filtered = table("b", 1001, 200, &["ipv4_unicast"]);
+        peer_filtered.allowed_neighbors = vec![peer1.to_string()];
+        let cfg = config_with(vec![capped, peer_filtered]);
+
+        // Both tables own P -> nh1, but table A's kernel row went missing.
+        let capped_owned = fib_route_in("a", 1000, 200, prefix, nh1);
+        let filtered_owned = fib_route_in("b", 1001, 200, prefix, nh1);
+        let mut owned = FibOwnedState {
+            routes: BTreeMap::from([
+                (capped_owned.key, capped_owned.clone()),
+                (filtered_owned.key, filtered_owned.clone()),
+            ]),
+            ..Default::default()
+        };
+        let mut fib = FakeFib::default();
+        fib.kernel.routes.insert(
+            filtered_owned.key,
+            FibKernelRoute {
+                target: filtered_owned.target.clone(),
+                protocol: FibKernelProtocol::Bgp,
+            },
+        );
+
+        // Both page walk and exact lookup agree on P -> nh1 (from peer2, so B
+        // rejects P and triggers exact), while an unrelated RIB update bumps
+        // the version so route_churn is true.
+        let active_route = route_from_peer(prefix, nh1, RouteOrigin::Ebgp, 0, peer2);
+        let rib_tx = rib_with_page_and_exact_routes(
+            vec![active_route.clone()],
+            vec![active_route],
+            rustbgpd_rib::RoutePageVersion {
+                epoch: 0,
+                generation: 1,
+            },
+            rustbgpd_rib::RoutePageVersion {
+                epoch: 0,
+                generation: 2,
+            },
+        );
+
+        reconcile_config_for_test(cfg, rib_tx, &mut fib, &mut owned).await;
+
+        assert!(
+            fib.applied.iter().any(|op| {
+                matches!(
+                    op,
+                    FibOp::Add(route)
+                        if route.key == capped_owned.key
+                            && route.target == FibRouteTarget::single(nh1)
+                )
+            }),
+            "exact-confirmed owned key with missing kernel row must be repaired under churn: {:?}",
+            fib.applied
+        );
+        assert_eq!(
+            fib.kernel.routes.get(&capped_owned.key).map(|r| &r.target),
+            Some(&FibRouteTarget::single(nh1))
+        );
+    }
+
+    #[tokio::test]
+    async fn exact_confirmation_repairs_missing_owned_row_in_frozen_table_under_churn() {
+        let p1 = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24));
+        let p2 = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24));
+        let p3 = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), 24));
+        let nh1 = ip("192.0.2.1");
+        let nh2 = ip("192.0.2.2");
+
+        let mut capped = table("a", 1000, 200, &["ipv4_unicast"]);
+        capped.max_routes = Some(1);
+        let cfg = config_with(vec![capped]);
+
+        // Table A owns P1 -> nh1, and its kernel row is missing.
+        let frozen_owned = fib_route_in("a", 1000, 200, p1, nh1);
+        let mut owned = FibOwnedState {
+            routes: BTreeMap::from([(frozen_owned.key, frozen_owned.clone())]),
+            ..Default::default()
+        };
+        let mut fib = FakeFib::default();
+
+        // Page walk misses P1 while seeing P2 and P3, freezing table A at
+        // max_routes = 1. Exact lookup restores P1 with a different next hop
+        // nh2 under version churn. On origin/main, exact inserts P1 into
+        // intent.routes, loop 1 skips removal, and loop 2 suppresses Add
+        // because the table is frozen, leaving the missing row unrepaired.
+        let rib_tx = rib_with_page_and_exact_routes(
+            vec![route(p2, nh2), route(p3, nh2)],
+            vec![route(p1, nh2)],
+            rustbgpd_rib::RoutePageVersion {
+                epoch: 0,
+                generation: 1,
+            },
+            rustbgpd_rib::RoutePageVersion {
+                epoch: 0,
+                generation: 2,
+            },
+        );
+
+        reconcile_config_for_test(cfg, rib_tx, &mut fib, &mut owned).await;
+
+        assert!(
+            matches!(
+                fib.applied.as_slice(),
+                [FibOp::Add(route)]
+                    if route.key == frozen_owned.key
+                        && route.target == FibRouteTarget::single(nh1)
+            ),
+            "exact-restored missing row in frozen table must repair with previously owned nh1: {:?}",
+            fib.applied
+        );
+        assert_eq!(
+            fib.kernel.routes.get(&frozen_owned.key).map(|r| &r.target),
+            Some(&FibRouteTarget::single(nh1))
+        );
     }
 
     #[tokio::test]
@@ -6979,6 +7450,338 @@ metric = 200
         handle.shutdown().await;
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn narrowing_table_families_preserves_drifted_foreign_route_in_removed_family() {
+        let previous = table("edge", 1000, 200, &["ipv4_unicast", "ipv6_unicast"]);
+        let narrowed = table("edge", 1000, 200, &["ipv4_unicast"]);
+        let owned_v6 = fib_route(v6(32), ip("2001:db8::1"));
+        let drifted_v6 = fib_route(v6(32), ip("2001:db8::99"));
+        let owned = FibOwnedState {
+            routes: BTreeMap::from([(owned_v6.key, owned_v6.clone())]),
+            transition_tables: vec![previous],
+            ..Default::default()
+        };
+        let config = config_with(vec![narrowed]);
+
+        let dump_tables = tables_to_dump(&config, &owned);
+        let msg = build_route_message(&drifted_v6, RouteMessageGateway::Include).unwrap();
+        let mut snapshot = FibKernelSnapshot::default();
+        ingest_route_message(&msg, &dump_tables, &mut snapshot);
+
+        assert!(
+            snapshot.routes.contains_key(&owned_v6.key),
+            "kernel dump must observe owned IPv6 route after narrowing families"
+        );
+        let plan = compute_fib_diff(&FibIntent::default(), &owned, &snapshot);
+        assert!(
+            matches!(plan.ops.as_slice(), [FibOp::Forget(key)] if *key == owned_v6.key),
+            "drifted foreign IPv6 route must be forgotten, not deleted: {:?}",
+            plan.ops
+        );
+    }
+
+    #[tokio::test]
+    async fn narrowing_table_families_rejects_failed_withdraw_and_drains_on_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let dual = table("edge", 1000, 200, &["ipv4_unicast", "ipv6_unicast"]);
+        let v4_only = table("edge", 1000, 200, &["ipv4_unicast"]);
+        let mut cfg = config_with(vec![dual.clone()]);
+        cfg.owned_state_path = Some(dir.path().join("fib-owned.json"));
+
+        let fail_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let removed_keys = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = removed_keys.clone();
+        let fib = FakeFib {
+            fail_apply_signal: Some(fail_flag.clone()),
+            on_apply: Some(Box::new(move |op: &FibOp| {
+                if let FibOp::Remove(route) = op {
+                    sink.lock().unwrap().push(route.key);
+                }
+            })),
+            ..FakeFib::default()
+        };
+
+        let (rib_tx, _count, _events, _candidates) = rib_with_events(vec![
+            route(v4(24), ip("198.51.100.1")),
+            route(v6(32), ip("2001:db8::1")),
+        ]);
+        let (status_tx, mut status_rx) = watch::channel(Arc::new(Vec::new()));
+        let (event_tx, _) = broadcast::channel(16);
+        let handle = spawn_with_fib(
+            cfg,
+            rib_tx.clone(),
+            rib_tx,
+            fib,
+            metrics(),
+            status_tx,
+            event_tx,
+            CancellationToken::new(),
+            None,
+        );
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while status_rx
+                .borrow()
+                .iter()
+                .filter(|status| status.state == FibRuntimeState::Installed)
+                .count()
+                < 2
+            {
+                status_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+
+        fail_flag.store(true, Ordering::SeqCst);
+        let (reply, outcome) = oneshot::channel();
+        handle
+            .command_sender()
+            .send(FibRuntimeCommand::OwnedReplaceTables {
+                tables: vec![v4_only],
+                reply,
+            })
+            .await
+            .unwrap();
+        let outcome = outcome.await.unwrap();
+        assert!(
+            matches!(outcome, OwnedFibReplaceOutcome::CompensationAmbiguous(_)),
+            "failed out-of-family withdraw must not return Applied: {outcome:?}"
+        );
+
+        let (tables_reply, active_tables) = oneshot::channel();
+        handle
+            .command_sender()
+            .send(FibRuntimeCommand::GetTables {
+                reply: tables_reply,
+            })
+            .await
+            .unwrap();
+        assert_eq!(active_tables.await.unwrap(), vec![dual]);
+
+        removed_keys.lock().unwrap().clear();
+        fail_flag.store(false, Ordering::SeqCst);
+        handle.shutdown().await;
+        let drained = removed_keys.lock().unwrap().clone();
+        assert!(
+            drained.contains(&key(v6(32))),
+            "shutdown drain must remove the still-owned IPv6 route: {drained:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_drain_removes_out_of_family_owned_route_without_transition_table() {
+        let owned_v6 = fib_route(v6(32), ip("2001:db8::1"));
+        let config = config_with(vec![table("edge", 1000, 200, &["ipv4_unicast"])]);
+        let mut owned = FibOwnedState {
+            routes: BTreeMap::from([(owned_v6.key, owned_v6.clone())]),
+            ..Default::default()
+        };
+        let mut fib = FakeFib::default();
+        fib.kernel.routes.insert(
+            owned_v6.key,
+            FibKernelRoute {
+                target: owned_v6.target.clone(),
+                protocol: FibKernelProtocol::Bgp,
+            },
+        );
+        let (status_tx, _) = watch::channel(Arc::new(Vec::new()));
+        let (event_tx, _) = broadcast::channel(16);
+        let remaining = AtomicUsize::new(1);
+
+        #[cfg(target_os = "linux")]
+        {
+            let dump_tables = tables_to_dump(&config, &owned);
+            let msg = build_route_message(&owned_v6, RouteMessageGateway::Include).unwrap();
+            let mut snapshot = FibKernelSnapshot::default();
+            ingest_route_message(&msg, &dump_tables, &mut snapshot);
+            assert!(
+                snapshot.routes.contains_key(&owned_v6.key),
+                "Linux dump ingestion must cover out-of-family owned routes even without transition_tables"
+            );
+        }
+
+        drain_owned_with_events(
+            &config,
+            &mut fib,
+            &metrics(),
+            &status_tx,
+            &event_tx,
+            &mut owned,
+            &remaining,
+        )
+        .await;
+
+        assert!(
+            matches!(fib.applied.as_slice(), [FibOp::Remove(route)] if route.key == owned_v6.key),
+            "shutdown drain must observe and withdraw owned out-of-family route: {:?}",
+            fib.applied
+        );
+        assert!(!fib.kernel.routes.contains_key(&owned_v6.key));
+        assert_eq!(owned.routes.len(), 0);
+    }
+
+    fn rib_with_peer_group_churn(
+        routes: Vec<Route>,
+        peer: PeerId,
+        group: &str,
+        churn_enabled: Arc<std::sync::atomic::AtomicBool>,
+    ) -> mpsc::Sender<RibUpdate> {
+        let group = group.to_string();
+        let (events_tx, _) = broadcast::channel::<Arc<RouteEvent>>(16);
+        let (candidates_tx, _) = watch::channel(0u64);
+        let (rib_tx, mut rib_rx) = mpsc::channel(16);
+        tokio::spawn(async move {
+            let v1 = rustbgpd_rib::RoutePageVersion {
+                epoch: 0,
+                generation: 1,
+            };
+            let v2 = rustbgpd_rib::RoutePageVersion {
+                epoch: 0,
+                generation: 2,
+            };
+            while let Some(update) = rib_rx.recv().await {
+                match update {
+                    RibUpdate::QueryPeerGroupsVersioned { reply, .. } => {
+                        let _ = reply.send(Ok(rustbgpd_rib::VersionedPeerGroups {
+                            groups: [(peer, group.clone())].into(),
+                            observed_version: v1,
+                        }));
+                    }
+                    RibUpdate::QueryFibInstallCandidatesPage {
+                        max_paths, reply, ..
+                    } => {
+                        let _ = reply.send(Ok(rustbgpd_rib::FibInstallCandidatesPage {
+                            candidates: routes_to_candidates(&routes, max_paths),
+                            next_cursor: None,
+                            observed_version: v1,
+                        }));
+                    }
+                    RibUpdate::QueryFibInstallCandidatesExact {
+                        prefixes,
+                        max_paths,
+                        reply,
+                        ..
+                    } => {
+                        let all = routes_to_candidates(&routes, max_paths);
+                        let candidates = prefixes
+                            .iter()
+                            .map(|prefix| all.iter().find(|c| c.best.prefix == *prefix).cloned())
+                            .collect();
+                        let _ = reply.send(Ok(rustbgpd_rib::ExactFibInstallCandidates {
+                            candidates,
+                            observed_version: v1,
+                        }));
+                    }
+                    RibUpdate::QueryDataplaneVersions { reply, .. } => {
+                        let peer_groups = if churn_enabled.load(Ordering::SeqCst) {
+                            v2
+                        } else {
+                            v1
+                        };
+                        let _ = reply.send(Ok(rustbgpd_rib::DataplaneVersions {
+                            routes: v1,
+                            peer_groups,
+                        }));
+                    }
+                    RibUpdate::SubscribeRouteEvents { reply } => {
+                        let _ = reply.send(events_tx.subscribe());
+                    }
+                    RibUpdate::SubscribeFibCandidateChanges { reply } => {
+                        let _ = reply.send(candidates_tx.subscribe());
+                    }
+                    _ => {}
+                }
+            }
+        });
+        rib_tx
+    }
+
+    #[tokio::test]
+    async fn narrowing_peer_group_table_families_under_peer_group_churn_withdraws_removed_family() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dual = table("edge", 1000, 200, &["ipv4_unicast", "ipv6_unicast"]);
+        dual.allowed_peer_groups = vec!["transit".to_string()];
+        let mut v4_only = table("edge", 1000, 200, &["ipv4_unicast"]);
+        v4_only.allowed_peer_groups = vec!["transit".to_string()];
+        let mut cfg = config_with(vec![dual]);
+        cfg.owned_state_path = Some(dir.path().join("fib-owned.json"));
+
+        let kept_v4 = route(v4(24), ip("198.51.100.1"));
+        let dropped_v6 = route(v6(32), ip("2001:db8::1"));
+        let peer = kept_v4.peer;
+        let churn_enabled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let rib_tx = rib_with_peer_group_churn(
+            vec![kept_v4, dropped_v6],
+            peer,
+            "transit",
+            churn_enabled.clone(),
+        );
+
+        let removed_keys = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = removed_keys.clone();
+        let fib = FakeFib {
+            on_apply: Some(Box::new(move |op: &FibOp| {
+                if let FibOp::Remove(route) = op {
+                    sink.lock().unwrap().push(route.key);
+                }
+            })),
+            ..FakeFib::default()
+        };
+        let (status_tx, mut status_rx) = watch::channel(Arc::new(Vec::new()));
+        let (event_tx, _) = broadcast::channel(16);
+        let handle = spawn_with_fib(
+            cfg,
+            rib_tx.clone(),
+            rib_tx,
+            fib,
+            metrics(),
+            status_tx,
+            event_tx,
+            CancellationToken::new(),
+            None,
+        );
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while status_rx
+                .borrow()
+                .iter()
+                .filter(|status| status.state == FibRuntimeState::Installed)
+                .count()
+                < 2
+            {
+                status_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+
+        // Trigger peer-group churn while narrowing families from dual-stack to
+        // IPv4-only. Peer-group churn must not restore out-of-family IPv6 rows.
+        churn_enabled.store(true, Ordering::SeqCst);
+        let (reply, outcome) = oneshot::channel();
+        handle
+            .command_sender()
+            .send(FibRuntimeCommand::OwnedReplaceTables {
+                tables: vec![v4_only],
+                reply,
+            })
+            .await
+            .unwrap();
+        let outcome = outcome.await.unwrap();
+        assert_eq!(
+            outcome,
+            OwnedFibReplaceOutcome::Applied,
+            "peer-group churn must not block out-of-family withdrawal: {outcome:?}"
+        );
+        assert!(
+            removed_keys.lock().unwrap().contains(&key(v6(32))),
+            "IPv6 route must be withdrawn despite concurrent peer-group churn"
+        );
+        handle.shutdown().await;
+    }
+
     #[tokio::test]
     async fn crash_before_config_publish_withdraws_rows_in_candidate_only_tables() {
         // A table change adds a table and installs into it; the daemon then
@@ -7839,7 +8642,6 @@ metric = 200
                     per_client_best: false,
                     interpret_rfc1997: true,
                     add_path_send_families: Vec::new(),
-                    add_path_send_max: 0,
                     negotiated_orf_recv: Vec::new(),
                     negotiated_llgr_families: Vec::new(),
                 })

@@ -1814,7 +1814,6 @@ async fn an_add_path_peer_up_is_passed_except_by_its_own_session_or_prefixes() {
         let RibUpdate::PeerUp {
             sendable_families,
             add_path_send_families,
-            add_path_send_max,
             ..
         } = &mut up
         else {
@@ -1825,7 +1824,6 @@ async fn an_add_path_peer_up_is_passed_except_by_its_own_session_or_prefixes() {
             ((Afi::Ipv4, Safi::Unicast), 4),
             ((Afi::Ipv6, Safi::Unicast), 2),
         ];
-        *add_path_send_max = 2;
         up
     };
     for (case, joiner, last, passes) in [

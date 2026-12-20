@@ -3347,6 +3347,7 @@ dependencies = [
  "bytes",
  "criterion",
  "futures",
+ "hyper",
  "hyper-util",
  "libc",
  "nix 0.32.0",

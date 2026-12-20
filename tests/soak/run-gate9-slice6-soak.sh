@@ -120,13 +120,13 @@ prom_scrape() {
 prom_extract() {
     local text="$1" metric="$2" label="${3:-}"
     if [ -n "$label" ]; then
-        printf '%s' "$text" | awk -v m="$metric" -v l="$label" '
+        awk -v m="$metric" -v l="$label" '
             $0 ~ "^"m"\\{" && index($0, l) { print $NF; exit }
-        '
+        ' <<<"$text"
     else
-        printf '%s' "$text" | awk -v m="$metric" '
+        awk -v m="$metric" '
             $0 ~ "^"m"( |\\{)" { print $NF; exit }
-        '
+        ' <<<"$text"
     fi
 }
 
@@ -168,7 +168,7 @@ container_rss_mb() {
 # binary "is the peer up from PE2's view" reads cleanly in the CSV.
 bgp_session_up() {
     if docker exec "$PE2_NAME" vtysh -c 'show bgp neighbors 10.0.0.1 json' 2>/dev/null \
-        | grep -q '"bgpState":"Established"'; then
+        | grep '"bgpState":"Established"' >/dev/null; then
         echo 1
     else
         echo 0

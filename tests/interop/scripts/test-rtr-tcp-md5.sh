@@ -85,7 +85,7 @@ stop_daemon() { kill "$DAEMON_PID" 2>/dev/null || true; wait "$DAEMON_PID" 2>/de
 # (gauges appear on first set).
 metric() {
     curl -sf "http://127.0.0.1:$METRICS_PORT/metrics" 2>/dev/null \
-        | awk -v m="$1" '$1 ~ "^"m"([{ ]|$)" {print $2; found=1; exit} END {if (!found) print 0}'
+        | awk -v m="$1" '!found && $1 ~ "^"m"([{ ]|$)" {print $2; found=1} END {if (!found) print 0}'
 }
 
 wait_for_sync() {

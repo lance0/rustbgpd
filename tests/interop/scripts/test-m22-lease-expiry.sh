@@ -180,7 +180,7 @@ main() {
     fi
     if state=$(wait_state none $((LEASE + 5 + 2))) \
         && docker exec "$FRR" vtysh -c "show bgp neighbors 10.0.0.1 json" 2>/dev/null \
-            | grep -q '"bgpState":"Established"'; then
+            | grep '"bgpState":"Established"' >/dev/null; then
         local gone
         gone=$(date +%s.%N)
         if python3 -c "import sys; sys.exit(not ($gone <= $killed + $LEASE + 5))"; then

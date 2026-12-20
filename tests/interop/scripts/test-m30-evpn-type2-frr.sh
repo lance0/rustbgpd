@@ -66,7 +66,7 @@ wait_frr_evpn_mac_learned() {
     local attempts=$((timeout / 2))
     for _ in $(seq 1 "$attempts"); do
         if docker exec "$container" vtysh -c "show evpn mac vni $vni json" 2>/dev/null \
-            | grep -iq "\"$mac\""; then
+            | grep -i "\"$mac\"" >/dev/null; then
             return 0
         fi
         sleep 2
@@ -84,7 +84,7 @@ wait_frr_evpn_mac_withdrawn() {
     local attempts=$((timeout / 2))
     for _ in $(seq 1 "$attempts"); do
         if ! docker exec "$container" vtysh -c "show evpn mac vni $vni json" 2>/dev/null \
-            | grep -iq "\"$mac\""; then
+            | grep -i "\"$mac\"" >/dev/null; then
             return 0
         fi
         sleep 2
@@ -158,18 +158,18 @@ fi
 # next-hop IP.
 log "[test] Reflected Type 2 has ORIGINATOR_ID + CLUSTER_LIST set"
 macip_detail=$(frr_evpn_mac_route_detail "$VTEP_B")
-if echo "$macip_detail" | grep -q "$TEST_MAC"; then
-    if echo "$macip_detail" | grep -qE "Originator: ?$VTEP_A_IP"; then
+if grep -q "$TEST_MAC" <<<"$macip_detail"; then
+    if grep -qE "Originator: ?$VTEP_A_IP" <<<"$macip_detail"; then
         ok "ORIGINATOR_ID == $VTEP_A_IP on reflected UPDATE"
     else
         fail "ORIGINATOR_ID not set to VTEP-A's router-id"
-        echo "$macip_detail" | head -40 >&2
+        head -40 <<<"$macip_detail" >&2
     fi
-    if echo "$macip_detail" | grep -qE "Cluster ?[Ll]ist: ?$RR_CLUSTER_ID"; then
+    if grep -qE "Cluster ?[Ll]ist: ?$RR_CLUSTER_ID" <<<"$macip_detail"; then
         ok "CLUSTER_LIST contains RR cluster-id $RR_CLUSTER_ID"
     else
         fail "CLUSTER_LIST missing the RR cluster-id"
-        echo "$macip_detail" | head -40 >&2
+        head -40 <<<"$macip_detail" >&2
     fi
 else
     fail "VTEP-B's MAC/IP route detail doesn't contain $TEST_MAC"
@@ -178,12 +178,12 @@ fi
 # Test 6: rustbgpd's gRPC ListBestEvpnRoutes surfaces the Type 2 route
 log "[test] rustbgpd ListBestEvpnRoutes shows the Type 2 route"
 evpn_json=$(grpc_list_evpn)
-if echo "$evpn_json" | grep -q "\"routeType\": 2"; then
-    if echo "$evpn_json" | grep -q "\"$TEST_MAC\""; then
+if grep -q "\"routeType\": 2" <<<"$evpn_json"; then
+    if grep -q "\"$TEST_MAC\"" <<<"$evpn_json"; then
         ok "ListBestEvpnRoutes includes the injected MAC as a Type 2 route"
     else
         fail "ListBestEvpnRoutes has a Type 2 route but wrong MAC"
-        echo "$evpn_json" | head -40 >&2
+        head -40 <<<"$evpn_json" >&2
     fi
     # Strict JSON match: scope to the entry containing the test MAC and
     # check the `nextHop` field on that entry only. A naked grep across
@@ -200,25 +200,25 @@ if echo "$evpn_json" | grep -q "\"routeType\": 2"; then
             ok "Type 2 next_hop preserved as $VTEP_A_IP (VTEP-A loopback)"
         else
             fail "Type 2 next_hop expected $VTEP_A_IP, got '${nh:-<empty>}'"
-            echo "$evpn_json" | head -40 >&2
+            head -40 <<<"$evpn_json" >&2
         fi
     fi
-    if echo "$evpn_json" | grep -q "\"label\": $VNI"; then
+    if grep -q "\"label\": $VNI" <<<"$evpn_json"; then
         ok "Type 2 label field carries VNI $VNI"
     else
         # FRR may emit VNI in label with shifted bits; tolerate the
         # shifted form as well. The BGP Encapsulation community is
         # more reliable — the CLI surfaces tunnel_type=8 for VXLAN.
-        if echo "$evpn_json" | grep -q "\"tunnelType\": 8"; then
+        if grep -q "\"tunnelType\": 8" <<<"$evpn_json"; then
             ok "VXLAN encap community present (tunnel_type=8)"
         else
             fail "Neither VNI label nor VXLAN encap community surfaced"
-            echo "$evpn_json" | head -40 >&2
+            head -40 <<<"$evpn_json" >&2
         fi
     fi
 else
     fail "ListBestEvpnRoutes has no Type 2 route"
-    echo "$evpn_json" | head -40 >&2
+    head -40 <<<"$evpn_json" >&2
 fi
 
 # Test 7: withdrawal — remove the FDB entry, expect VTEP-B to drop it

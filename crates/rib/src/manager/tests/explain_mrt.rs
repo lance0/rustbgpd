@@ -26,7 +26,6 @@ async fn warm_mrt_snapshot_rejects_session_generation_change_at_rib_fence() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -77,7 +76,6 @@ async fn warm_mrt_snapshot_excludes_routes_for_family_outside_exact_view() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -177,7 +175,6 @@ async fn warm_mrt_snapshot_rejects_materialization_before_route_clone() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -285,7 +282,6 @@ async fn mrt_peer_metadata_retained_during_gr() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -807,7 +803,6 @@ async fn explain_best_path_for_addpath_peer_marks_top_n_with_path_id() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: add_path_limits(ipv4_sendable(), 2),
-        add_path_send_max: 2,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -884,7 +879,6 @@ async fn explain_best_path_single_best_does_not_fall_back_when_winner_is_target(
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -987,7 +981,6 @@ async fn explain_best_path_for_single_best_peer_marks_only_winner_path_id_zero()
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -1069,7 +1062,6 @@ async fn explain_best_path_effective_send_max_zero_on_family_mismatch() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: add_path_limits([(Afi::Ipv6, Safi::Unicast)], 4),
-        add_path_send_max: 4,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })

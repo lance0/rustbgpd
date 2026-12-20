@@ -1524,7 +1524,6 @@ impl Oracle {
                 route_reflector_client,
                 orr_vantage: None,
                 add_path_send_families,
-                add_path_send_max: features.add_path_send_max,
                 negotiated_orf_recv: features.negotiated_orf_recv,
                 negotiated_llgr_families: Vec::new(),
             })

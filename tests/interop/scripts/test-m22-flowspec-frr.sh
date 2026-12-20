@@ -207,7 +207,7 @@ test_inject_rule1() {
     local fs_routes
     fs_routes=$(grpc_list_flowspec)
 
-    if echo "$fs_routes" | grep -q "192.168.1.0"; then
+    if grep -q "192.168.1.0" <<<"$fs_routes"; then
         ok "Rule 1 present in rustbgpd FlowSpec Loc-RIB"
     else
         fail "Rule 1 not found in rustbgpd FlowSpec Loc-RIB"
@@ -298,7 +298,7 @@ test_withdraw_rule1() {
     local fs_routes
     fs_routes=$(grpc_list_flowspec)
 
-    if echo "$fs_routes" | grep -q "192.168.1.0"; then
+    if grep -q "192.168.1.0" <<<"$fs_routes"; then
         fail "Rule 1 still present in rustbgpd after deletion"
     else
         ok "Rule 1 withdrawn from rustbgpd FlowSpec Loc-RIB"

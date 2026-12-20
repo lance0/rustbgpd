@@ -107,7 +107,6 @@ pub(super) struct PeerUpRegistration {
     pub(super) per_client_best: bool,
     pub(super) interpret_rfc1997: bool,
     pub(super) add_path_send_families: Vec<((Afi, Safi), u32)>,
-    pub(super) add_path_send_max: u32,
     pub(super) negotiated_orf_recv: Vec<(Afi, Safi)>,
     pub(super) negotiated_llgr_families: Vec<(Afi, Safi)>,
 }
@@ -2351,7 +2350,6 @@ impl RibManager {
             let changed = self.recompute_orr_owned();
             self.resync_orr_bound_peers(&changed);
         }
-        self.peer_add_path_send_max.remove(&peer);
         self.peer_add_path_send_limits.remove(&peer);
         self.peer_add_path_send_families.remove(&peer);
         self.peer_per_client_best.remove(&peer);
@@ -2487,7 +2485,6 @@ impl RibManager {
             per_client_best,
             interpret_rfc1997,
             add_path_send_families,
-            add_path_send_max,
             negotiated_orf_recv,
             negotiated_llgr_families,
         } = registration;
@@ -2814,7 +2811,6 @@ impl RibManager {
             interpret_rfc1997,
             rs_control_asn,
             add_path_send_families: add_path_send_families.iter().map(|(f, _)| *f).collect(),
-            add_path_send_max,
             add_path_send_limits: add_path_send_families.into_iter().collect(),
             negotiated_orf_recv,
             suspended_orf: None,
@@ -3343,7 +3339,6 @@ impl RibManager {
         let orr_vantage = record.orr_vantage;
         let rs_control_asn = record.rs_control_asn;
         let add_path_send_families = record.add_path_send_families.clone();
-        let add_path_send_max = record.add_path_send_max;
         let add_path_send_limits = record.add_path_send_limits.clone();
         let negotiated_llgr_families = record.negotiated_llgr_families.clone();
         let exact_export_encoder = record.exact_export_encoder.clone();
@@ -3418,7 +3413,6 @@ impl RibManager {
         }
         self.peer_add_path_send_families
             .insert(peer, add_path_send_families);
-        self.peer_add_path_send_max.insert(peer, add_path_send_max);
         // Before `recompute_update_group` and the initial table, so both use
         // this session's exact limits.
         self.peer_add_path_send_limits
@@ -3758,8 +3752,7 @@ impl RibManager {
                             && record.negotiated_llgr_families == profile.negotiated_llgr_families
                             && record.orr_vantage.is_none()
                             && !record.per_client_best
-                            && (record.add_path_send_max == 0
-                                || record.add_path_send_families.is_empty())
+                            && record.add_path_send_families.is_empty()
                             && record.negotiated_orf_recv.is_empty()
                             && rs_inert(record.rs_control_asn)
                     })
@@ -4054,7 +4047,6 @@ impl RibManager {
         // Owned so no `&self` borrow spans the join-counters call below.
         let target_peer_group = self.peer_group.get(&peer).cloned();
         let cluster_id = self.cluster_id;
-        let peer_add_path_send_max = self.peer_add_path_send_max.get(&peer).copied().unwrap_or(0);
         let peer_add_path_send_limits = self
             .peer_add_path_send_limits
             .get(&peer)
@@ -4303,10 +4295,7 @@ impl RibManager {
             }
             let orf_filter = orf_filters.and_then(|filters| filters.get(&family));
             let prefix_send_max = if peer_add_path_send_families.contains(&family) {
-                peer_add_path_send_limits
-                    .get(&family)
-                    .copied()
-                    .unwrap_or(peer_add_path_send_max)
+                peer_add_path_send_limits.get(&family).copied().unwrap_or(0)
             } else {
                 0
             };
@@ -4627,19 +4616,36 @@ impl RibManager {
             .inspect(|_| checkpoint_at("initial_inventory"))
             .map(|route| route.nlri.key())
             .collect();
-        if peer_add_path_send_max > 0
-            && peer_add_path_send_families
-                .iter()
-                .any(|(_, safi)| *safi == Safi::MplsVpn)
-        {
+        let vpn_v4_add_path =
+            self.add_path_send_max_for_family(peer, (Afi::Ipv4, Safi::MplsVpn)) > 0;
+        let vpn_v6_add_path =
+            self.add_path_send_max_for_family(peer, (Afi::Ipv6, Safi::MplsVpn)) > 0;
+        #[cfg(test)]
+        let mut vpn_inventory_keys = 0usize;
+        if vpn_v4_add_path || vpn_v6_add_path {
             for rib in self.ribs.values() {
                 all_l3vpn_keys.extend(
                     rib.iter_vpn_slots()
                         .inspect(|_| checkpoint_at("initial_inventory"))
                         .flatten()
-                        .map(|route| route.nlri.key()),
+                        .filter(|route| match route.afi_safi() {
+                            (Afi::Ipv4, Safi::MplsVpn) => vpn_v4_add_path,
+                            (Afi::Ipv6, Safi::MplsVpn) => vpn_v6_add_path,
+                            _ => false,
+                        })
+                        .map(|route| {
+                            #[cfg(test)]
+                            {
+                                vpn_inventory_keys += 1;
+                            }
+                            route.nlri.key()
+                        }),
                 );
             }
+        }
+        #[cfg(test)]
+        if vpn_inventory_keys > 0 {
+            super::slice_timing::record_work("initial_vpn_inventory_keys", vpn_inventory_keys);
         }
         // Skipped when the VPN dump was replayed from the group table
         // above (VPN-staging group member — design §4: join pays no
@@ -4656,7 +4662,6 @@ impl RibManager {
             sendable: sendable.as_ref(),
             llgr: llgr.as_ref(),
             orr_ctx,
-            add_path_send_max: peer_add_path_send_max,
             add_path_send_limits: self.peer_add_path_send_limits.get(&peer),
             add_path_send_families: &peer_add_path_send_families,
             export_pol: export_pol.as_ref(),
@@ -4693,19 +4698,39 @@ impl RibManager {
             .inspect(|_| checkpoint_at("initial_inventory"))
             .map(|route| route.nlri.key())
             .collect();
-        if peer_add_path_send_max > 0
-            && peer_add_path_send_families
-                .iter()
-                .any(|(_, safi)| *safi == Safi::LabeledUnicast)
-        {
+        let labeled_v4_add_path =
+            self.add_path_send_max_for_family(peer, (Afi::Ipv4, Safi::LabeledUnicast)) > 0;
+        let labeled_v6_add_path =
+            self.add_path_send_max_for_family(peer, (Afi::Ipv6, Safi::LabeledUnicast)) > 0;
+        #[cfg(test)]
+        let mut labeled_inventory_keys = 0usize;
+        if labeled_v4_add_path || labeled_v6_add_path {
             for rib in self.ribs.values() {
                 all_labeled_keys.extend(
                     rib.iter_labeled_slots()
                         .inspect(|_| checkpoint_at("initial_inventory"))
                         .flatten()
-                        .map(|route| route.nlri.key()),
+                        .filter(|route| match route.afi_safi() {
+                            (Afi::Ipv4, Safi::LabeledUnicast) => labeled_v4_add_path,
+                            (Afi::Ipv6, Safi::LabeledUnicast) => labeled_v6_add_path,
+                            _ => false,
+                        })
+                        .map(|route| {
+                            #[cfg(test)]
+                            {
+                                labeled_inventory_keys += 1;
+                            }
+                            route.nlri.key()
+                        }),
                 );
             }
+        }
+        #[cfg(test)]
+        if labeled_inventory_keys > 0 {
+            super::slice_timing::record_work(
+                "initial_labeled_inventory_keys",
+                labeled_inventory_keys,
+            );
         }
         if !all_labeled_keys.is_empty() {
             let mut target = super::distribution::ExportTarget::Peer {

@@ -879,7 +879,6 @@ async fn every_prepared_handback_release_path_cleans_up_once() {
             per_client_best: false,
             interpret_rfc1997: true,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         });
@@ -920,7 +919,6 @@ async fn every_prepared_handback_release_path_cleans_up_once() {
             per_client_best: false,
             interpret_rfc1997: true,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         });
@@ -1416,7 +1414,6 @@ async fn two_source_groups_in_one_reload_with_one_handed_over_table_retire_both_
             per_client_best: false,
             interpret_rfc1997: true,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         });
@@ -1703,6 +1700,208 @@ fn prepare_destination_staged(
     manager.prepared_destination.expect("prepared destination")
 }
 
+// A late exact-id discard can still be in the peer manager's deferred
+// queue when a dataset refresh arrives through the ordinary mailbox.
+#[test]
+fn dataset_refresh_before_delayed_discard_invalidates_the_prepared_table() {
+    use crate::manager::tests::cursor_presize::prefix_dataset;
+    use crate::manager::tests::local_route_export::allowed_dataset_chain;
+
+    let (new, handle) = allowed_dataset_chain(
+        "policy p { term block { if route.prefix in allowed { reject } accept } }",
+        false,
+    );
+    let old = one_row_tag_chain(0xFDE8_2101);
+    let MixedProfileFixture {
+        mut manager,
+        ebgp_peers,
+        ..
+    } = mixed_profile_fixture(4096, &old, &new, false);
+    let batch = NonZeroU64::new(711).unwrap();
+    let gid = prepare_destination_staged(
+        &mut manager,
+        batch,
+        ebgp_peers[0],
+        &new,
+        DestinationPreparation::Staged,
+    );
+    let key = Prefix::V4(row(0));
+    assert!(manager.group_ribs[&gid].table.get(&key, 0).is_some());
+    let prior = handle.pin();
+    handle.refresh(prefix_dataset([key])).unwrap();
+    let before = group_work();
+    let (reply, mut response) = oneshot::channel();
+    manager.handle_update(RibUpdate::ReevaluatePeerExportPolicies {
+        peers: vec![],
+        swaps: Some(vec![crate::update::DatasetSwap { handle, prior }]),
+        reply,
+    });
+    assert_eq!(response.try_recv().unwrap(), Ok(()));
+    assert!(
+        !manager.group_ribs.contains_key(&gid),
+        "stale table still adoptable"
+    );
+    assert_eq!(
+        work_delta(&before, &group_work(), "first_group_retired_slots"),
+        0
+    );
+    assert!(drain_optional_retirement_bounded(&mut manager).0 > 1);
+    manager.settle_prepared_clean_batch(batch);
+    assert!(manager.first_group_slot_available());
+    // The empty restore after a late discard has nothing left to scan.
+    let before = group_work();
+    let (reply, mut response) = oneshot::channel();
+    manager.handle_update(RibUpdate::ReevaluatePeerExportPolicies {
+        peers: vec![],
+        swaps: None,
+        reply,
+    });
+    assert_eq!(response.try_recv().unwrap(), Ok(()));
+    assert_eq!(group_work(), before);
+    assert!(manager.first_group_slot_available());
+    let (peer, _writer) = register_mixed_peer(
+        &mut manager,
+        Ipv4Addr::new(10, 43, 0, 5),
+        7,
+        true,
+        false,
+        &new,
+    );
+    settle_fixture_startup(&mut manager);
+    let table = &manager.group_ribs[&manager.grouped_member_of(peer).unwrap()].table;
+    assert!(table.get(&key, 0).is_none());
+    assert_eq!(table.len(), 4095);
+}
+
+fn park_replays(
+    manager: &mut RibManager,
+    policy: &PolicyChain,
+) -> Vec<(PeerId, mpsc::Receiver<OutboundRouteUpdate>)> {
+    use crate::manager::peer_lifecycle::MAX_JOIN_COHORT;
+
+    manager.initial_member_replays.min_routes = Some(1);
+    (1..=u8::try_from(MAX_JOIN_COHORT).unwrap())
+        .map(|n| join_for_replay(manager, n, policy))
+        .collect()
+}
+
+fn join_for_replay(
+    manager: &mut RibManager,
+    n: u8,
+    policy: &PolicyChain,
+) -> (PeerId, mpsc::Receiver<OutboundRouteUpdate>) {
+    register_mixed_peer(
+        manager,
+        Ipv4Addr::new(10, 44, 0, n),
+        u64::from(n) + 10,
+        true,
+        false,
+        policy,
+    )
+}
+
+#[test]
+fn adopting_a_prepared_table_preserves_an_unrelated_founders_retirement() {
+    use crate::manager::tests::cursor_presize::prefix_dataset;
+    use crate::manager::tests::local_route_export::allowed_dataset_chain;
+
+    const ROWS: u32 = 4096;
+    let (a, handle) = allowed_dataset_chain(
+        "policy p { term block { if route.prefix in allowed { reject } accept } }",
+        false,
+    );
+    let old = one_row_tag_chain(0xFDE8_2101);
+    let b = one_row_tag_chain(0xFDE8_2102);
+    let MixedProfileFixture {
+        mut manager,
+        ebgp_peers,
+        views,
+        ..
+    } = mixed_profile_fixture(ROWS, &old, &b, false);
+    let parked = park_replays(&mut manager, &old);
+    let (founder, _waiting) = join_for_replay(&mut manager, 100, &a);
+    for _ in 0..512 {
+        if manager.first_group_build.is_none() {
+            break;
+        }
+        manager.advance_first_group_build();
+    }
+    assert!(manager.registration_waits_for_replay_slot(founder));
+    let first = manager.pending_replay_rows(founder).1.expect("published A");
+    assert!(manager.group_ribs[&first].members.is_empty());
+    let batch = NonZeroU64::new(712).unwrap();
+    let prepared = prepare_destination_staged(
+        &mut manager,
+        batch,
+        ebgp_peers[0],
+        &b,
+        DestinationPreparation::Staged,
+    );
+    assert!(manager.prestaged_inventory.is_some());
+
+    // Refresh overtakes the discard of B. Only A reads this dataset.
+    let key = Prefix::V4(row(0));
+    let prior = handle.pin();
+    handle.refresh(prefix_dataset([key])).unwrap();
+    let (reply, mut response) = oneshot::channel();
+    manager.handle_update(RibUpdate::ReevaluatePeerExportPolicies {
+        peers: vec![],
+        swaps: Some(vec![crate::update::DatasetSwap { handle, prior }]),
+        reply,
+    });
+    assert_eq!(response.try_recv().unwrap(), Ok(()));
+    assert!(!manager.group_ribs.contains_key(&first));
+    assert_eq!(manager.prepared_destination, Some(prepared));
+    let slots = || {
+        group_work()
+            .get("first_group_retired_slots")
+            .copied()
+            .unwrap_or_default()
+    };
+    let before = slots();
+    let first_page = manager.advance_optional_destination_retirement();
+    assert!((1..=REGISTRATION_PAGE_SIZE).contains(&first_page));
+    let after_first = slots();
+    assert!((1..=first_page).contains(&(after_first - before)));
+    assert!(manager.optional_destination_retirement_active());
+
+    manager.handle_update(RibUpdate::PeerDown {
+        peer: parked[0].0,
+        session_id: 0,
+    });
+    let (client, mut writer) = join_for_replay(&mut manager, 101, &b);
+    assert_eq!(manager.grouped_member_of(client), Some(prepared));
+    assert_no_live_inventory_logs(&manager);
+    manager.settle_prepared_clean_batch(batch);
+    assert_eq!(slots(), after_first, "adoption must not retire A inline");
+    for _ in 0..512 {
+        if !manager.optional_destination_retirement_active() {
+            break;
+        }
+        let previous = slots();
+        let page = manager.advance_optional_destination_retirement();
+        assert!((1..=REGISTRATION_PAGE_SIZE).contains(&page));
+        assert!(slots() - previous <= page);
+    }
+    assert!(manager.first_group_slot_available());
+    assert_eq!(slots() - before, ROWS as usize);
+    let mut received = WireView::new();
+    for _ in 0..1024 {
+        manager.service_initial_member_replay();
+        apply_wire_updates(&mut writer, &mut received);
+        if !manager.is_initial_member_replay(client) {
+            break;
+        }
+    }
+    assert!(!manager.is_initial_member_replay(client));
+    let mut expected = views.into_iter().next().unwrap();
+    expected.get_mut(&(key, 0)).unwrap().3 = vec![0xFDE8_2102];
+    assert_eq!(received.len(), ROWS as usize);
+    for (route, attributes) in expected {
+        assert_eq!(received.get(&route), Some(&attributes), "{route:?}");
+    }
+}
+
 fn register_mixed_peer(
     manager: &mut RibManager,
     ip: Ipv4Addr,
@@ -1741,7 +1940,6 @@ fn register_mixed_peer(
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     });
@@ -1781,7 +1979,6 @@ fn mixed_profile_fixture(
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     });

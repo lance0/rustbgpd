@@ -935,7 +935,6 @@ impl Harness {
             export_policy,
             per_client_best,
             add_path_send_families,
-            add_path_send_max,
             sendable_families,
             negotiated_orf_recv,
             ..
@@ -947,7 +946,6 @@ impl Harness {
             if self.config.add_path {
                 *add_path_send_families =
                     add_path_limits([FAMILY], u32::try_from(ADD_PATH_MAX).unwrap());
-                *add_path_send_max = u32::try_from(ADD_PATH_MAX).unwrap();
             }
             if self.config.orf {
                 *negotiated_orf_recv = vec![FAMILY];
@@ -4120,7 +4118,6 @@ fn received_blackhole_moves_between_peers_in_one_window() {
     if let RibUpdate::PeerUp {
         export_policy,
         add_path_send_families,
-        add_path_send_max,
         sendable_families,
         ..
     } = &mut up
@@ -4128,7 +4125,6 @@ fn received_blackhole_moves_between_peers_in_one_window() {
         *sendable_families = vec![FAMILY];
         *export_policy = Some(private_policy(None));
         *add_path_send_families = add_path_limits([FAMILY], u32::try_from(ADD_PATH_MAX).unwrap());
-        *add_path_send_max = u32::try_from(ADD_PATH_MAX).unwrap();
     }
     manager.handle_update(up);
     let Prefix::V4(v4) = prefix(2) else {
@@ -4217,7 +4213,6 @@ fn otc_blocked_path_never_takes_the_departing_rtbh_key() {
     if let RibUpdate::PeerUp {
         export_policy,
         add_path_send_families,
-        add_path_send_max,
         sendable_families,
         ..
     } = &mut up
@@ -4225,7 +4220,6 @@ fn otc_blocked_path_never_takes_the_departing_rtbh_key() {
         *sendable_families = vec![FAMILY];
         *export_policy = Some(private_policy(None));
         *add_path_send_families = add_path_limits([FAMILY], u32::try_from(ADD_PATH_MAX).unwrap());
-        *add_path_send_max = u32::try_from(ADD_PATH_MAX).unwrap();
     }
     manager.handle_update(up);
     let Prefix::V4(v4) = prefix(2) else {
