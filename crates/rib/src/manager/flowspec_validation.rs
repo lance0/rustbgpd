@@ -229,18 +229,25 @@ impl ValidationState {
         }
     }
 
+    fn next_runnable_family(&self, held: [bool; 2]) -> Option<usize> {
+        (0..2)
+            .map(|offset| (self.next_queue + offset) % 2)
+            .find(|&family| !held[family] && !self.queues[family].is_empty())
+    }
+
+    fn has_runnable_job(&self, held: [bool; 2]) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|job| !held[usize::from(job.id.0.afi == Afi::Ipv6)])
+            || self.next_runnable_family(held).is_some()
+    }
+
     fn pop_runnable(&mut self, held: [bool; 2]) -> Option<CandidateId> {
-        for offset in 0..2 {
-            let family = (self.next_queue + offset) % 2;
-            if !held[family]
-                && let Some(id) = self.queues[family].pop_front()
-            {
-                self.next_queue = 1 - family;
-                self.queued.remove(&id);
-                return Some(id);
-            }
-        }
-        None
+        let family = self.next_runnable_family(held)?;
+        let id = self.queues[family].pop_front()?;
+        self.next_queue = 1 - family;
+        self.queued.remove(&id);
+        Some(id)
     }
 
     fn candidate(&self, id: &CandidateId) -> Option<&Candidate> {
@@ -791,17 +798,21 @@ impl RibManager {
         processed
     }
 
+    fn flowspec_held_families(&self) -> [bool; 2] {
+        [
+            self.selection_deferred((Afi::Ipv4, Safi::Unicast)),
+            self.selection_deferred((Afi::Ipv6, Safi::Unicast)),
+        ]
+    }
+
     pub(super) fn flowspec_validation_runnable(&self) -> bool {
         self.flowspec_validation.local_as.is_some()
             && self.pending_route_batches.is_empty()
-            && (self.flowspec_validation.active.is_some()
+            && (self.flowspec_validation.dependency.is_some()
+                || !self.flowspec_validation.changes.is_empty()
                 || self
                     .flowspec_validation
-                    .queues
-                    .iter()
-                    .any(|q| !q.is_empty())
-                || self.flowspec_validation.dependency.is_some()
-                || !self.flowspec_validation.changes.is_empty())
+                    .has_runnable_job(self.flowspec_held_families()))
     }
 
     /// Advance at most one bounded candidate walk. Peers with no applicable
@@ -846,16 +857,13 @@ impl RibManager {
         let readiness = self.replacement_readiness.clone();
         let checkpoint =
             || super::replacement_readiness_checkpoint_at(&readiness, "flowspec_validation", false);
-        let held = [
-            self.selection_deferred((Afi::Ipv4, Safi::Unicast)),
-            self.selection_deferred((Afi::Ipv6, Safi::Unicast)),
-        ];
+        let held = self.flowspec_held_families();
 
         if self
             .flowspec_validation
             .active
             .as_ref()
-            .is_some_and(|job| self.selection_deferred((job.id.0.afi, Safi::Unicast)))
+            .is_some_and(|job| held[usize::from(job.id.0.afi == Afi::Ipv6)])
         {
             let job = self
                 .flowspec_validation
@@ -1945,6 +1953,10 @@ mod tests {
             flow.peer,
             &[(Afi::Ipv4, Safi::Unicast)],
         );
+        assert!(
+            manager.flowspec_validation.active.is_some() && !manager.flowspec_validation_runnable(),
+            "held active job must not report runnable"
+        );
         let conflicting = child(&cover, 600, 65002);
         manager
             .ribs
@@ -2210,5 +2222,184 @@ mod tests {
             continue_walk(&mut manager, version),
             Err(RoutePageError::Invalidated)
         );
+    }
+
+    /// A queued `FlowSpec` job whose unicast family is under selection deferral
+    /// cannot advance; the owed-intake guard must not yield after every primary
+    /// message while that family stays held.
+    #[tokio::test(start_paused = true)]
+    async fn owed_resume_batches_updates_while_flowspec_family_is_held() {
+        use std::task::{Context, Waker};
+
+        let (mut manager, _old_tx, flow, _cover) = fixture();
+        let (tx, rx) = mpsc::channel(32);
+        manager.rx = rx;
+        manager.flush_poll_budget = Duration::MAX;
+        manager = manager.with_outbound_row_credit(8);
+        manager.test_force_ungrouped = true;
+        let receiver = PeerId::from_ipv4(Ipv4Addr::new(10, 0, 33, 1));
+        let (out_tx, mut out_rx) = mpsc::channel(16);
+        manager.handle_update(RibUpdate::PeerUp {
+            supersedes: None,
+            peer: receiver,
+            session_id: 1,
+            peer_asn: 65002,
+            peer_router_id: Ipv4Addr::new(10, 0, 33, 1),
+            outbound_tx: out_tx,
+            export_policy: None,
+            sendable_families: vec![(Afi::Ipv4, Safi::Unicast)],
+            is_ebgp: true,
+            route_reflector_client: false,
+            orr_vantage: None,
+            per_client_best: false,
+            interpret_rfc1997: true,
+            add_path_send_families: vec![],
+            add_path_send_max: 0,
+            negotiated_orf_recv: vec![],
+            negotiated_llgr_families: vec![],
+        });
+        while out_rx.try_recv().is_ok() {}
+        let spent = crate::OutboundCharge::new(&manager.outbound_credit_handle(receiver), 8);
+        let owed_route = make_route(
+            Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), 24),
+            Ipv4Addr::new(198, 51, 100, 1),
+        );
+        manager.handle_update(RibUpdate::RoutesReceived {
+            peer: flow.peer,
+            session_id: 0,
+            announced: vec![owed_route],
+            withdrawn: vec![],
+            flowspec_announced: vec![],
+            flowspec_withdrawn: vec![],
+            evpn_announced: vec![],
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        });
+        while manager.process_next_route_chunk() {}
+        assert!(manager.owing(receiver).is_some(), "receiver owes a key");
+        drop(spent);
+
+        manager = manager.with_selection_deferral(SelectionDeferralConfig {
+            timeout: Duration::from_secs(60),
+            waiters: vec![SelectionDeferralWaiterConfig {
+                peer: flow.peer.into(),
+                families: vec![(Afi::Ipv4, Safi::Unicast)],
+            }],
+        });
+        crate::manager::tests::arm_selection_waiter(
+            &mut manager,
+            flow.peer,
+            &[(Afi::Ipv4, Safi::Unicast)],
+        );
+        // Drain the setup unicast-dependency scan from `owed_route` so only the
+        // held FlowSpec queue remains when the owed-intake batch starts.
+        while manager.process_flowspec_validation_chunk() {}
+        assert!(
+            !manager.flowspec_validation.queues[0].is_empty(),
+            "held IPv4 FlowSpec job is queued"
+        );
+        assert!(
+            !manager.flowspec_validation_runnable(),
+            "held-only FlowSpec queue must not report runnable"
+        );
+        manager.after_owed_cut().await;
+
+        let mut replies = Vec::with_capacity(16);
+        for _ in 0..16 {
+            let (reply, rx) = tokio::sync::oneshot::channel();
+            tx.try_send(RibUpdate::QueryLocRibCount { reply }).unwrap();
+            replies.push(rx);
+        }
+
+        let mut actor = Box::pin(manager.run_actor());
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut polls = 0;
+        while replies.last().expect("sentinel").is_empty() {
+            polls += 1;
+            assert!(polls <= 32, "actor did not drain queued primary updates");
+            assert!(actor.as_mut().poll(&mut cx).is_pending());
+            assert!(out_rx.is_empty(), "owed work stacked with primary input");
+        }
+        assert_eq!(
+            polls, 1,
+            "held FlowSpec queue must not break owed-intake batching"
+        );
+        for mut rx in replies {
+            assert!(rx.try_recv().is_ok());
+        }
+
+        drop(tx);
+        let _ = actor.await;
+    }
+
+    /// When the `FlowSpec` job's unicast family is NOT held, an owed-intake
+    /// dispatch that enqueues validation work must hand off before
+    /// `process_flowspec_validation_chunk` runs in the same poll.
+    #[tokio::test]
+    async fn owed_resume_hands_off_before_runnable_flowspec_validation() {
+        use crate::manager::slice_timing::checkpoints;
+        use std::task::{Context, Waker};
+
+        let (tx, rx) = mpsc::channel(8);
+        let mut manager = RibManager::new(rx, mpsc::channel(1).1, None, None, BgpMetrics::new())
+            .with_flowspec_validation(65000);
+        manager.flush_poll_budget = Duration::MAX;
+        let peer = Ipv4Addr::new(198, 51, 100, 1);
+        let mut flow = make_flowspec_route(peer);
+        flow.attributes = AttrSet::new(vec![path(65001)]);
+        let mut cover = make_route(Ipv4Prefix::new(Ipv4Addr::new(192, 0, 0, 0), 16), peer);
+        cover.attributes = AttrSet::new(vec![path(65001)]);
+        crate::manager::tests::register_test_peer(&mut manager, flow.peer, 0);
+        let mut rib = AdjRibIn::new(flow.peer);
+        rib.insert(cover.clone());
+        manager.ribs.insert(flow.peer, rib);
+        manager
+            .loc_rib
+            .recompute(cover.prefix, std::iter::once(&cover));
+        manager.after_owed_cut().await;
+
+        tx.try_send(RibUpdate::RoutesReceived {
+            peer: flow.peer,
+            session_id: 0,
+            announced: vec![],
+            withdrawn: vec![],
+            flowspec_announced: vec![flow.clone()],
+            flowspec_withdrawn: vec![],
+            evpn_announced: vec![],
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        })
+        .unwrap();
+
+        let mut actor = Box::pin(manager.run_actor());
+        let mut cx = Context::from_waker(Waker::noop());
+        let before = checkpoints()
+            .get("flowspec_validation")
+            .copied()
+            .unwrap_or(0);
+        assert!(actor.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(tx.capacity(), 8, "FlowSpec update dispatched");
+        assert_eq!(
+            checkpoints()
+                .get("flowspec_validation")
+                .copied()
+                .unwrap_or(0),
+            before,
+            "FlowSpec validation must not share the owed-intake dispatch poll"
+        );
+
+        assert!(actor.as_mut().poll(&mut cx).is_pending());
+        assert!(
+            checkpoints()
+                .get("flowspec_validation")
+                .copied()
+                .unwrap_or(0)
+                > before,
+            "FlowSpec validation must advance on the following poll"
+        );
+
+        drop(tx);
+        let manager = actor.await;
+        assert!(selected(&manager, &flow));
     }
 }
