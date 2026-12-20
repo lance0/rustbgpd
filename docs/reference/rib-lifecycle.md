@@ -1022,17 +1022,19 @@ changed sessions to the RIB, which moves them by one of three paths.
   400,400 prefixes). Clean means grouped to grouped across one pair of
   groups, with no dirty member, Add-Path, per-client best, ORF,
   RT-Constrain, VPN or other private family, and no route blocked by a
-  role's OTC check in either group. Both groups must filter the same routes
-  for the same reasons (`stable_denials`). An outstanding encoding refusal
-  also prevents a clean move. Once a policy move or resync settles a denied
+  role's OTC check in either group. Both groups must deny the same
+  prefixes from the same source peers with the same path IDs. Renaming
+  the policy keeps the denial history and counts the new evaluations
+  under the new name. An outstanding encoding refusal also prevents a
+  clean move. Once a policy move or resync settles a denied
   prefix for a client with no remaining route to advertise, the earlier
   refusal no longer blocks that client's next reload.
   The check scans the smaller of
   the two filtered-route tables, up to 16,384 allocated hash buckets
   (14,336 routes) or 16,384 ordered entries. If both tables retain larger
   allocations, even a few remaining denials can cause a handoff. Two empty
-  tables need no scan. The path covers changes that alter attributes
-  only; a change in what is filtered, or a check refused by that bound,
+  tables need no scan. The path covers attribute and policy label
+  changes. A change in what is filtered, or a check refused by that bound,
   takes one of the paths below. A poll works in strides of
   1,024 routes or eight
   members and keeps taking strides until a nominal 25 ms budget is spent,
