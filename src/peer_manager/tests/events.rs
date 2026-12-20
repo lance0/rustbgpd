@@ -693,7 +693,7 @@ async fn policy_event_history_capacity_evicts_oldest() {
 /// Spawn a real primary session for `remote` on the manager's lifecycle lane.
 /// The manager loop is not running, so lifecycle notifications stay queued
 /// until the test drains them: that is the interleaving under test.
-fn spawn_real_primary(
+pub(super) fn spawn_real_primary(
     mgr: &mut PeerManager,
     remote: std::net::SocketAddr,
 ) -> mpsc::Receiver<RibUpdate> {
@@ -753,7 +753,7 @@ async fn establish_real_session_for(mgr: &PeerManager, peer: IpAddr, stream: &mu
 /// Poll the session task until `done` holds. Each answer comes from the
 /// session task between FSM batches, so it also proves every lifecycle
 /// notification of the batches before it has been queued.
-async fn session_state_where(
+pub(super) async fn session_state_where(
     mgr: &PeerManager,
     done: impl Fn(&PeerSessionState) -> bool,
 ) -> PeerSessionState {

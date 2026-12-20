@@ -191,7 +191,10 @@ impl PendingBfdChange {
         } else if latest.is_genuine_down(false) {
             latest.previous
         } else {
+            // An Init timeout matters only to strict peers. Keep it across
+            // retries, but never downgrade a loss that affects both modes.
             old.and_then(|old| old.loss_from)
+                .or_else(|| latest.previous.filter(|_| latest.is_genuine_down(true)))
         };
         if loss_from.is_some() {
             // Deliver the unresolved loss even when the retry has reached
@@ -4464,6 +4467,17 @@ bfd = {{ profile = "p" }}
                 assert_eq!(last.is_genuine_down(false), should_stop, "{states:?}");
                 assert!(last.is_genuine_down(true));
             }
+        }
+
+        #[test]
+        fn a_coalesced_retry_keeps_the_strict_handshake_timeout() {
+            use SessionState::{Down, Init};
+            let (tx, mut rx) = state_change_channel();
+            tx.send(change(Some(Init), Down));
+            tx.send(change(Some(Down), Init));
+            let retry = rx.try_recv().unwrap();
+            assert!(retry.is_genuine_down(true), "{retry:?}");
+            assert!(!retry.is_genuine_down(false), "{retry:?}");
         }
 
         #[test]
