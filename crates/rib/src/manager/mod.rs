@@ -9265,12 +9265,9 @@ impl RibManager {
                     }
                 }
             }
-            // Service can arm a stale sweep before the normal timer arms,
-            // and the last dispatch can have accepted a policy cohort.
-            // Both owners yield *after* their page, too late for entry.
-            if (self.stale_expiry.is_some() || self.pending_clean_policy_transition.is_some())
-                && primary_run.take_owed_run(&self)
-            {
+            // The last dispatch can have accepted a policy cohort, which yields
+            // *after* its page, too late for entry.
+            if self.pending_clean_policy_transition.is_some() && primary_run.take_owed_run(&self) {
                 tokio::task::yield_now().await;
                 continue;
             }

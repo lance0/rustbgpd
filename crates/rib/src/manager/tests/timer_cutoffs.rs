@@ -733,6 +733,12 @@ fn owed_resume_hands_off_before_a_service_gr_sweep() {
 #[test]
 fn owed_resume_hands_off_before_a_service_refresh_sweep() {
     use crate::manager::slice_timing::checkpoints;
+    struct ClearServiceHook;
+    impl Drop for ClearServiceHook {
+        fn drop(&mut self) {
+            super::super::service_opportunity::set_service_expiry_decision_hook(None);
+        }
+    }
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_time()
@@ -774,9 +780,26 @@ fn owed_resume_hands_off_before_a_service_refresh_sweep() {
     .unwrap();
     let mut actor = Box::pin(manager.run_actor());
     let mut cx = Context::from_waker(Waker::noop());
+    // Inject a post-decision refresh of the same prefix between the empty-backlog
+    // expiry decision and cutoff observation: re-sampling the queue there would
+    // let this arrival precede the sweep and suppress the withdrawal.
+    let clear_hook = ClearServiceHook;
+    let tx_race = tx.clone();
+    let mut late = Some(received(SOURCE, 1, vec![make_route(followed(), SOURCE)]));
+    super::super::service_opportunity::set_service_expiry_decision_hook(Some(Box::new(
+        move || {
+            if let Some(update) = late.take() {
+                tx_race.try_send(update).unwrap();
+            }
+        },
+    )));
     let sweep_before = checkpoints().get("eorr_sweep").copied().unwrap_or(0);
     assert!(actor.as_mut().poll(&mut cx).is_pending());
-    assert_eq!(tx.capacity(), 4, "unrelated PeerUp dispatched");
+    assert_eq!(
+        tx.capacity(),
+        3,
+        "unrelated PeerUp dispatched and late refresh queued in the decision window"
+    );
     assert_eq!(
         checkpoints().get("eorr_sweep").copied().unwrap_or(0),
         sweep_before,
@@ -786,11 +809,6 @@ fn owed_resume_hands_off_before_a_service_refresh_sweep() {
         receiver.try_recv().is_err(),
         "no refresh withdrawal may be emitted on the dispatch poll"
     );
-    // Queue a post-deadline refresh of the same prefix before poll 2: the
-    // preserved cutoff must keep the sweep ahead of this late arrival so the
-    // unreplaced route is still withdrawn first.
-    tx.try_send(received(SOURCE, 1, vec![make_route(followed(), SOURCE)]))
-        .unwrap();
     assert!(actor.as_mut().poll(&mut cx).is_pending());
     assert!(
         checkpoints().get("eorr_sweep").copied().unwrap_or(0) > sweep_before,
@@ -806,6 +824,7 @@ fn owed_resume_hands_off_before_a_service_refresh_sweep() {
         vec![(Prefix::V4(followed()), 0)],
         "captured cutoff must withdraw the unreplaced route before admitting the late update"
     );
+    drop(clear_hook);
     drop(tx);
     let _ = rt.block_on(actor);
 }

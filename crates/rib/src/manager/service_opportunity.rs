@@ -12,6 +12,17 @@ pub(super) enum PacedService {
     YieldForExpiry,
 }
 
+#[cfg(test)]
+thread_local! {
+    static SERVICE_EXPIRY_DECISION_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn set_service_expiry_decision_hook(hook: Option<Box<dyn FnMut()>>) {
+    SERVICE_EXPIRY_DECISION_HOOK.with_borrow_mut(|slot| *slot = hook);
+}
+
 impl RibManager {
     pub(super) fn service_due(&self) -> bool {
         self.service_deadline
@@ -48,6 +59,7 @@ impl RibManager {
         timer: ExpiryTimer,
         earliest: Instant,
         now: Instant,
+        backlog: usize,
     ) -> Option<Instant> {
         if !self.can_observe_page_cutoff() {
             return None;
@@ -57,7 +69,7 @@ impl RibManager {
         {
             return (self.expiry_cutoffs.remaining(timer) == 0).then_some(bound);
         }
-        (self.primary_backlog() == 0).then_some(now)
+        (backlog == 0).then_some(now)
     }
 
     pub(super) fn departure_read_allowed(&self, query: &RibUpdate) -> bool {
@@ -166,7 +178,8 @@ impl RibManager {
             let Some(earliest) = deadline.filter(|due| *due <= now) else {
                 continue;
             };
-            let Some(bound) = self.service_expiry_bound(timer, earliest, now) else {
+            let backlog = self.primary_backlog();
+            let Some(bound) = self.service_expiry_bound(timer, earliest, now, backlog) else {
                 blocked = true;
                 continue;
             };
@@ -174,13 +187,20 @@ impl RibManager {
                 blocked = true;
                 continue;
             }
+            #[cfg(test)]
+            SERVICE_EXPIRY_DECISION_HOOK.with_borrow_mut(|slot| {
+                if let Some(hook) = slot.as_mut() {
+                    hook();
+                }
+            });
             if primary_run
                 .as_deref_mut()
                 .is_some_and(|run| run.take_owed_run(self))
             {
-                // Preserve eligible FIFO cutoffs before yielding so arrivals
-                // during the handoff cannot enlarge them.
-                self.observe_page_cutoffs(deadlines, now);
+                // Preserve eligible FIFO cutoffs using the backlog sampled for
+                // this decision so arrivals before or during the handoff cannot
+                // enlarge them.
+                self.observe_page_cutoffs_with_backlog(deadlines, now, backlog);
                 return PacedService::YieldForExpiry;
             }
             if matches!(timer, ExpiryTimer::GrStale | ExpiryTimer::LlgrStale) {
@@ -188,7 +208,7 @@ impl RibManager {
                 // route chunks or older owner can shorten these cutoffs.
                 // Admission may resume between this peer's departure pages;
                 // a sibling timer already due must keep *this* FIFO boundary.
-                self.observe_page_cutoffs(deadlines, now);
+                self.observe_page_cutoffs_with_backlog(deadlines, now, backlog);
             }
             self.expiry_cutoffs.clear(timer);
             self.fire_protocol_expiry(timer, bound);
@@ -237,6 +257,15 @@ impl RibManager {
         now: Instant,
     ) {
         let backlog = self.primary_backlog();
+        self.observe_page_cutoffs_with_backlog(deadlines, now, backlog);
+    }
+
+    fn observe_page_cutoffs_with_backlog(
+        &mut self,
+        deadlines: [(ExpiryTimer, Option<Instant>); ExpiryTimer::COUNT],
+        now: Instant,
+        backlog: usize,
+    ) {
         for (timer, due) in deadlines {
             // This cutoff was already drained and owns all of its remaining peers.
             if self
