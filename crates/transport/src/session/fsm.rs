@@ -2160,7 +2160,11 @@ fn open_rejection_detail_for_batch(
             } else {
                 format!("AS {}", config.remote_asn)
             };
-            Some(if open.my_as == 0 || peer_asn == 0 {
+            Some(if open.my_as == 0 && peer_asn != 0 {
+                format!(
+                    "peer sent AS 0 in the OPEN header and AS {peer_asn} in the 4-octet AS capability, expected {expected}"
+                )
+            } else if peer_asn == 0 {
                 format!("peer sent AS {peer_asn} (AS 0 is invalid), expected {expected}")
             } else {
                 format!("peer sent AS {peer_asn}, expected {expected}")

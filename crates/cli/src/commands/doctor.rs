@@ -2202,7 +2202,7 @@ fn md5_connect_check(
         name: format!("peer.{identity}.md5_password"),
         status: CheckStatus::Warn,
         detail: format!(
-            "peer {identity} has TCP MD5 configured and is in Connect; confirm the MD5 password matches on both sides (the password is not printed). A mismatch is dropped by the kernel before BGP and appears as a rising TcpExtTCPMD5Failure in /proc/net/netstat instead of a NOTIFICATION."
+            "peer {identity} has TCP MD5 configured and is in Connect; confirm the MD5 password matches on both sides (the password is not printed). The kernel drops mismatched packets before BGP can send a NOTIFICATION. Run 'nstat -az TcpExtTCPMD5Failure' to check for a rising count."
         ),
     })
 }
@@ -6814,7 +6814,7 @@ remote_asn = 65003
         assert_eq!(check.status, CheckStatus::Warn);
         assert!(check.detail.contains("both sides"), "{}", check.detail);
         assert!(
-            check.detail.contains("TcpExtTCPMD5Failure"),
+            check.detail.contains("nstat -az TcpExtTCPMD5Failure"),
             "{}",
             check.detail
         );

@@ -254,6 +254,43 @@ fn bad_peer_as_log_and_last_error_name_sent_and_expected_as() {
     }
 }
 
+async fn assert_bad_peer_as_detail(my_as: u16, capability_as: u16, detail: &str) {
+    let mut session = make_test_session(65001, 65002);
+    let (client, _server) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    session.drive_fsm(Event::ManualStart).await;
+    let Event::OpenReceived(mut open) = peer_open(capability_as) else {
+        unreachable!()
+    };
+    open.my_as = my_as;
+    session.drive_fsm(Event::OpenReceived(open)).await;
+    assert!(
+        session.last_error.contains(detail),
+        "{}",
+        session.last_error
+    );
+}
+
+#[tokio::test]
+async fn zero_open_header_as_names_both_as_values() {
+    assert_bad_peer_as_detail(
+        0,
+        65002,
+        "peer sent AS 0 in the OPEN header and AS 65002 in the 4-octet AS capability, expected AS 65002",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn zero_four_octet_as_is_invalid_despite_matching_header() {
+    assert_bad_peer_as_detail(
+        65002,
+        0,
+        "peer sent AS 0 (AS 0 is invalid), expected AS 65002",
+    )
+    .await;
+}
+
 #[test]
 fn duplicate_router_id_log_and_last_error_name_the_identifier() {
     let runtime = tokio::runtime::Builder::new_current_thread()
