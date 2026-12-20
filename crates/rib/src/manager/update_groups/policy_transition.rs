@@ -1,4 +1,5 @@
 use super::super::initial_member_replay::{PacedFallbackCause, PacedJob};
+use super::payload::NewDenials;
 use super::{
     BatchedMemberSupplement, BatchedTransitionCounters, BatchedTransitionInventory,
     CleanPolicyTransitionInventory, CleanPolicyTransitionInventoryBuilder, FastMap, GroupKey,
@@ -7,7 +8,7 @@ use super::{
     classify_update_group, routes_equal, source_control_input,
 };
 use crate::PeerId;
-use crate::manager::POLICY_TRANSITION_PRODUCTION_ROUTE_SLICE;
+use crate::manager::{POLICY_TRANSITION_PRODUCTION_ROUTE_SLICE, PolicyFilteredRouteKey};
 use std::collections::HashSet;
 use tracing::info;
 
@@ -417,24 +418,16 @@ pub(in crate::manager) enum PrestagedInventoryOutcome {
     Unusable(PacedFallbackCause),
 }
 
-/// A change can only move an old denial to the advertised table. This
-/// size check alone cannot exclude a simultaneous withdrawal: the paged
-/// destination walk must also find exactly this many distinct additions.
+/// Only a necessary condition. Pre-policy suppression can leave a key in
+/// neither set, so the seal must also prove each change in both directions.
 fn matching_counts(old: &GroupRibOut, new: &GroupRibOut) -> bool {
-    old.policy_filtered
-        .len()
-        .checked_sub(new.policy_filtered.len())
-        .is_some_and(|released| {
-            released <= POLICY_TRANSITION_PRODUCTION_ROUTE_SLICE
-                && old.table.len() + released == new.table.len()
-        })
+    old.table.len() + old.policy_filtered.len() == new.table.len() + new.policy_filtered.len()
+        && old.table.len().abs_diff(new.table.len()) <= POLICY_TRANSITION_PRODUCTION_ROUTE_SLICE
 }
 
-fn clean_inventory_pair(old: &GroupRibOut, new: &GroupRibOut) -> bool {
-    clean_inventory(old)
-        && clean_inventory(new)
-        && matching_counts(old, new)
-        && retained_denials(old, new).is_ok()
+fn complete_delta(old: &GroupRibOut, new: &GroupRibOut, released: usize, denied: usize) -> bool {
+    released + denied <= POLICY_TRANSITION_PRODUCTION_ROUTE_SLICE
+        && old.table.len() + released == new.table.len() + denied
 }
 
 pub(super) fn clean_inventory(group: &GroupRibOut) -> bool {
@@ -453,16 +446,24 @@ pub(super) fn clean_inventory(group: &GroupRibOut) -> bool {
 /// Compare live identities before prestaging and again under the fence.
 /// Labels are not part of the member's denial history. Commit accounts for
 /// each denial under the destination's current label, less own-source rows.
-fn retained_denials(old: &GroupRibOut, new: &GroupRibOut) -> Result<(), &'static str> {
-    // One short proof per cohort. The other table is only probed by key.
+fn clean_inventory_pair(
+    old_group: &GroupRibOut,
+    new_group: &GroupRibOut,
+    loc: &crate::loc_rib::LocRib,
+    mut record: impl FnMut(u32, PolicyFilteredRouteKey),
+) -> Result<(), &'static str> {
     // Count ordered entries or physical hash buckets, including empty ones.
-    // Keep each singleton lookup cheap independently of the outer walk.
     const SCAN_LIMIT: usize = 16_384;
     const PATH_CAPACITY_LIMIT: usize = 64;
-    let old = &old.policy_filtered;
-    let new = &new.policy_filtered;
-    // Every NEW denial must already exist. With equal counts we may
-    // still walk either side. Bound the OLD member history check too.
+    if !clean_inventory(old_group)
+        || !clean_inventory(new_group)
+        || !matching_counts(old_group, new_group)
+    {
+        return Err("advertised inventory or group state differs");
+    }
+    let old = &old_group.policy_filtered;
+    let new = &new_group.policy_filtered;
+    // Bound the OLD member history check independently of the shared walk.
     if old.len() > SCAN_LIMIT {
         return Err("denial proof exceeds scan limit");
     }
@@ -477,14 +478,14 @@ fn retained_denials(old: &GroupRibOut, new: &GroupRibOut) -> Result<(), &'static
             .map(hashbrown::HashTable::num_buckets)
             .sum(),
     };
-    let (scan, lookup) = if old.len() == new.len() && slots(old) <= slots(new) {
-        (old, new)
-    } else {
-        (new, old)
-    };
+    // A sparse destination can still prove an unchanged set by walking
+    // the source. A changed set needs the actual NEW identities instead.
+    let reverse = slots(new) > SCAN_LIMIT && old.len() == new.len();
+    let (scan, lookup) = if reverse { (old, new) } else { (new, old) };
     if slots(scan) > SCAN_LIMIT {
         return Err("denial proof exceeds scan limit");
     }
+    let mut denied = 0;
     for (prefix, paths) in scan.iter() {
         // Single-best staging replaces each prefix's complete bucket with
         // one fresh identity. PCB, which retains multiple paths, is excluded.
@@ -497,17 +498,62 @@ fn retained_denials(old: &GroupRibOut, new: &GroupRibOut) -> Result<(), &'static
         let (key, _) = paths.iter().next().expect("one denial identity");
         #[cfg(test)]
         super::super::slice_timing::record_work("clean_denial_identity_probes", 1);
-        if !lookup
-            .get(prefix)
-            .is_some_and(|other| other.len() == 1 && other.get(key).is_some())
-        {
-            return Err("denial identity differs");
+        if let Some(other) = lookup.get(prefix) {
+            if other.len() != 1 || other.get(key).is_none() {
+                return Err("denial identity differs");
+            }
+            continue;
         }
+        if reverse || new_group.table.get(prefix, 0).is_some() {
+            return Err("unmatched denial");
+        }
+        let &(source_peer, path_id) = key;
+        let slot = old_group
+            .table
+            .handle(prefix, 0)
+            .ok_or("missing old advertisement")?;
+        if old_group
+            .table
+            .unicast_slot(slot as usize)
+            .is_none_or(|route| route.peer != source_peer)
+            || loc
+                .get(prefix)
+                .is_none_or(|best| (best.peer, best.path_id) != *key)
+        {
+            return Err("denied source or path changed");
+        }
+        denied += 1;
+        if denied > POLICY_TRANSITION_PRODUCTION_ROUTE_SLICE {
+            return Err("too many new denials");
+        }
+        record(
+            slot,
+            PolicyFilteredRouteKey {
+                prefix: *prefix,
+                source_peer,
+                path_id,
+                target_peer: super::GROUP_FILTERED_PLACEHOLDER,
+            },
+        );
+    }
+    // An empty destination has no slab page on which to finish the proof.
+    if new_group.table.is_empty() && !complete_delta(old_group, new_group, 0, denied) {
+        return Err("unmatched old advertisement");
     }
     Ok(())
 }
 
 impl RibManager {
+    /// Only the fenced walk and the seal retain the withdrawal identities.
+    fn sealed_denials(&self, old: &GroupRibOut, new: &GroupRibOut) -> Option<NewDenials> {
+        let mut denied = Vec::new();
+        clean_inventory_pair(old, new, &self.loc_rib, |slot, key| {
+            denied.push((slot, key));
+        })
+        .ok()?;
+        Some(denied)
+    }
+
     /// Validate a clean transition pair and capture the destination slab slot
     /// upper bound for bounded physical-slot inventory paging. Dirty state or
     /// private-family participation rejects the optimization before a member is
@@ -516,18 +562,16 @@ impl RibManager {
         &self,
         source: usize,
         destination: usize,
-    ) -> Option<usize> {
+    ) -> Option<(usize, NewDenials)> {
         let old = self.group_ribs.get(&source)?;
         let new = self.group_ribs.get(&destination)?;
-        if !clean_inventory_pair(old, new) {
-            return None;
-        }
+        let denied = self.sealed_denials(old, new)?;
         self.replacement_checkpoint(true);
-        Some(new.table.unicast_slot_count())
+        Some((new.table.unicast_slot_count(), denied))
     }
 
     /// Accumulate one bounded physical-slot slice of the destination slab,
-    /// returning the number of live routes visited in `slots`. A withdrawal,
+    /// returning the number of live routes visited in `slots`. An unexplained withdrawal,
     /// source flip, or table drift rejects the complete optimized plan before
     /// emission, and so does a key whose SOURCE control communities
     /// (RFC 7947 §2.3.2) decide different verdicts for the cohort's RS ASNs
@@ -606,13 +650,8 @@ impl RibManager {
                 Ok(InventoryEntry::Unchanged) => {}
                 Ok(InventoryEntry::Changed { next_hop, rule }) => {
                     if inventory.announce.capacity() == 0 {
-                        self.replacement_checkpoint(true);
-                        inventory.announce.reserve_exact(new.table.len());
-                        self.replacement_checkpoint(true);
-                        inventory.next_hop_override.reserve_exact(new.table.len());
-                        self.replacement_checkpoint(true);
-                        inventory.rules.reserve_exact(new.table.len());
-                        self.replacement_checkpoint(true);
+                        inventory
+                            .reserve_rows(new.table.len(), || self.replacement_checkpoint(true));
                     }
                     inventory.announce.push(route.clone());
                     inventory.next_hop_override.push(next_hop);
@@ -632,7 +671,9 @@ impl RibManager {
                 None => (route.peer, label, 1),
             });
         }
-        if last_page && old.table.len() + inventory.newly_permitted.len() != new.table.len() {
+        let released = inventory.newly_permitted.len();
+        let denied = inventory.newly_denied.len();
+        if last_page && !complete_delta(old, new, released, denied) {
             inventory_degraded(source, destination, None, "unmatched old advertisement");
             return Err(PacedFallbackCause::InventoryRejected);
         }
@@ -677,7 +718,9 @@ impl RibManager {
         ) else {
             return;
         };
-        if source == destination || !clean_inventory_pair(old, new) {
+        if source == destination
+            || clean_inventory_pair(old, new, &self.loc_rib, |_, _| {}).is_err()
+        {
             return;
         }
         let initial_slots = new.table.unicast_slot_count();
@@ -1065,9 +1108,9 @@ impl RibManager {
         ) else {
             return PrestagedInventoryOutcome::Degraded(PacedFallbackCause::InventoryRejected);
         };
-        if !clean_inventory_pair(old, new) {
+        let Some(newly_denied) = self.sealed_denials(old, new) else {
             return PrestagedInventoryOutcome::Degraded(PacedFallbackCause::InventoryRejected);
-        }
+        };
         if !prestaged.complete {
             // The walk stopped at its first failure. While that key still
             // fails, it refutes the pair without the rows behind it.
@@ -1101,24 +1144,29 @@ impl RibManager {
         self.reconcile_prestaged_transition_rows(prestaged, dirty, destination_writes, old, new);
         // A denied-only write need not touch either advertised slot. Recheck
         // the released identities (at most one production slice) at the seal.
-        // All other destination keys matched old slots, so equality also
-        // proves no old advertisement was lost without scanning that table.
-        if old.table.len() + prestaged.newly_permitted.len() != new.table.len()
-            || !prestaged.newly_permitted.iter().all(|prefix| {
-                checkpoint();
-                old.table.get(prefix, 0).is_none()
-                    && new
-                        .table
-                        .get(prefix, 0)
-                        .is_some_and(|route| released_denial(old, new, route, &self.loc_rib))
-            })
-        {
+        // Every other destination row matched an old slot. The new denials
+        // name distinct old slots absent there, so equality proves coverage
+        // without a reverse scan, even when a swap leaves the sizes equal.
+        if !complete_delta(
+            old,
+            new,
+            prestaged.newly_permitted.len(),
+            newly_denied.len(),
+        ) || !prestaged.newly_permitted.iter().all(|prefix| {
+            checkpoint();
+            old.table.get(prefix, 0).is_none()
+                && new
+                    .table
+                    .get(prefix, 0)
+                    .is_some_and(|route| released_denial(old, new, route, &self.loc_rib))
+        }) {
             return PrestagedInventoryOutcome::Degraded(PacedFallbackCause::InventoryRejected);
         }
         // Rules are relative to the walk's ASN superset, which covers the
         // cohort's own ASNs: every verdict the cohort needs reads them.
         let mut inventory = CleanPolicyTransitionInventoryBuilder {
             newly_permitted: std::mem::take(&mut prestaged.newly_permitted),
+            newly_denied,
             announce: std::mem::take(&mut prestaged.announce),
             next_hop_override: std::mem::take(&mut prestaged.next_hop_override),
             rules: std::mem::take(&mut prestaged.rules),
@@ -1266,7 +1314,7 @@ impl RibManager {
                     .get(&source)
                     .zip(self.group_ribs.get(&destination))
                     .map_or("group missing", |(old, new)| {
-                        retained_denials(old, new)
+                        clean_inventory_pair(old, new, &self.loc_rib, |_, _| {})
                             .err()
                             .unwrap_or("advertised inventory or group state differs")
                     })
@@ -1313,7 +1361,7 @@ impl RibManager {
             })
     }
 
-    /// Retain the verified history except for newly permitted prefixes.
+    /// Remove released denials and publish just the new identities.
     /// Replay destination totals, excluding the member's own sources.
     pub(in crate::manager) fn commit_clean_policy_transition_verdicts(
         &mut self,
@@ -1342,11 +1390,24 @@ impl RibManager {
             group
                 .single_best_denials
                 .extend_counter_rows(peer, &mut rows);
-            if !inventory.newly_permitted.is_empty() {
+            if !inventory.newly_permitted.is_empty() || !inventory.newly_denied.is_empty() {
+                // The verified OLD history contains no newly denied key.
+                // Remove only releases; insertions use the usual event publisher.
+                let current = inventory
+                    .newly_denied
+                    .iter()
+                    .filter_map(|&(_, key)| {
+                        self.replacement_checkpoint(false);
+                        (key.source_peer != peer).then_some(PolicyFilteredRouteKey {
+                            target_peer: peer,
+                            ..key
+                        })
+                    })
+                    .collect();
                 self.update_policy_filtered_routes_for_prefixes(
                     peer,
                     &inventory.newly_permitted,
-                    &HashSet::new(),
+                    &current,
                 );
             }
         }

@@ -1,4 +1,5 @@
 //! The clean policy transition preserves stable single-best export denials.
+mod new_denials;
 mod new_permits;
 
 use super::commit_source_retirement::{RS_ASN, drain_retirement, one_prefix_chain};
@@ -197,12 +198,12 @@ async fn peak_work(manager: RibManager) -> [usize; 5] {
 
 #[tokio::test]
 async fn stable_denial_work_is_flat_in_members_and_rows() {
-    check_denial_work(policy(OLD, 3, "export"), policy(NEW, 3, "export"), 0).await;
+    check_denial_work(policy(OLD, 3, "export"), policy(NEW, 3, "export"), 0, 0).await;
 }
 
 #[tokio::test]
 async fn renamed_denial_work_is_flat_in_members_and_rows() {
-    check_denial_work(policy(OLD, 3, "export"), policy(OLD, 3, "renamed"), 0).await;
+    check_denial_work(policy(OLD, 3, "export"), policy(OLD, 3, "renamed"), 0, 0).await;
 }
 
 async fn counted_replacement(
@@ -254,11 +255,52 @@ async fn counted_replacement(
     (committed, actor.await.unwrap())
 }
 
+fn check_filter_envelopes(sent: &[Envelope], rename: bool, additions: usize, withdrawals: usize) {
+    if rename {
+        assert!(sent.is_empty(), "rename changed the wire: {sent:?}");
+        return;
+    }
+    let announcements = additions > 0 || withdrawals == 0;
+    assert_eq!(
+        sent.len(),
+        usize::from(announcements) + usize::from(withdrawals > 0)
+    );
+    if announcements {
+        let (announced, withdrawn, _) = &sent[0];
+        if additions == 0 {
+            assert_eq!(announced.len(), 1, "only row 0 changes");
+            assert_eq!(announced[&(Prefix::V4(row(0)), 0)].3, [NEW]);
+        } else {
+            assert_eq!(
+                announced.keys().copied().collect::<Vec<_>>(),
+                new_permits::keys(additions)
+            );
+        }
+        assert!(withdrawn.is_empty());
+    }
+    if withdrawals > 0 {
+        let expected = (8..8 + u32::try_from(withdrawals).unwrap())
+            .map(|i| (Prefix::V4(row(i)), 0))
+            .collect::<BTreeSet<_>>();
+        let (announced, withdrawn, _) = sent.last().unwrap();
+        assert_eq!(withdrawn, &expected);
+        assert!(announced.is_empty());
+    }
+}
+
 /// Count the real commands, as the actor runs them, at two fleet and two table
 /// sizes. If the clean command hands off, continue with the peer manager's
 /// discard and authoritative command, so the fallback's work is counted too.
-async fn check_denial_work(old: PolicyChain, new: PolicyChain, additions: usize) {
+async fn check_denial_work(
+    old: PolicyChain,
+    new: PolicyChain,
+    additions: usize,
+    withdrawals: usize,
+) {
     let rename = new.policies[0].name.as_deref() == Some("renamed");
+    let retained = usize::from(withdrawals == 0);
+    let old_denials = retained + additions;
+    let new_denials = retained + withdrawals;
     let mut failed = Vec::new();
     for (members, rows) in [(8, 1024), (8, 4096), (32, 1024), (32, 4096)] {
         let (mut manager, peers, mut writers) =
@@ -281,7 +323,7 @@ async fn check_denial_work(old: PolicyChain, new: PolicyChain, additions: usize)
         let work = |stage: &str| {
             after.get(stage).copied().unwrap_or(0) - before.get(stage).copied().unwrap_or(0)
         };
-        let (loc, destination, _) = crate::manager::distinct_reload_visits();
+        let (loc, destination, reverse) = crate::manager::distinct_reload_visits();
         let handoffs = policy_transition_outcome_total(&metrics, "fallback_handoff");
         let shared = work("clean_denial_identity_probes");
         let targets = work("clean_target_denial_probes");
@@ -290,33 +332,16 @@ async fn check_denial_work(old: PolicyChain, new: PolicyChain, additions: usize)
         let staged = work("group_staged_key");
         println!(
             "members={members} rows={rows} staged={staged} peak={peak:?} committed={committed} handoffs={handoffs} \
-             denial_set_reads={loc}+{destination} identity_checks={shared} \
+             denial_set_reads={loc}+{destination} reverse={reverse} identity_checks={shared} \
              history_checks={targets} old_rows_retired_paged={paged} in_turn={in_turn}"
         );
         for writer in &mut writers {
-            let sent = envelopes(writer);
-            if rename {
-                assert!(sent.is_empty(), "rename changed the wire: {sent:?}");
-                continue;
-            }
-            assert_eq!(sent.len(), 1);
-            let (announced, withdrawn, _) = &sent[0];
-            if additions == 0 {
-                assert_eq!(announced.len(), 1, "only row 0 changes");
-                assert_eq!(announced[&(Prefix::V4(row(0)), 0)].3, [NEW]);
-            } else {
-                assert_eq!(
-                    announced.keys().copied().collect::<Vec<_>>(),
-                    new_permits::keys(additions)
-                );
-            }
-            assert!(withdrawn.is_empty());
+            check_filter_envelopes(&envelopes(writer), rename, additions, withdrawals);
         }
         // Two shared comparisons and one history lookup per old denial per member.
         let observed = (
             committed,
-            loc,
-            destination,
+            (loc, destination, reverse),
             shared,
             targets,
             paged,
@@ -326,14 +351,19 @@ async fn check_denial_work(old: PolicyChain, new: PolicyChain, additions: usize)
         );
         let expected = (
             true,
-            0,
-            0,
-            2,
-            members * (1 + additions),
-            rows as usize - 1 - additions,
+            (0, 0, 0),
+            2 * new_denials,
+            members * old_denials,
+            rows as usize - old_denials,
             0,
             rows as usize,
-            [1, 1, 1, 1 + additions, if additions == 0 { 8 } else { 1 }],
+            [
+                1,
+                1,
+                new_denials,
+                old_denials,
+                if additions + withdrawals == 0 { 8 } else { 1 },
+            ],
         );
         if observed == expected {
             assert_paced_fallbacks(&metrics, &[]);
@@ -717,11 +747,8 @@ fn assert_refused_before_emission(
 }
 
 #[test]
-fn stable_denial_refuses_a_different_key_or_target_history_even_after_a_rename() {
+fn stable_denial_refuses_a_different_target_history_even_after_a_rename() {
     let old = policy(OLD, 3, "old");
-    for label in ["old", "new"] {
-        assert_refused_before_emission((&old, &policy(NEW, 4, label)), label, |_, _| {});
-    }
     let new = policy(NEW, 3, "new");
     assert_refused_before_emission((&old, &new), "history", |manager, peers| {
         manager.policy_filtered_routes.remove(&peers[2]);
@@ -775,15 +802,24 @@ fn renamed_denial_uses_the_deciding_policy_after_preparation() {
 }
 
 #[test]
-fn stable_denial_refuses_a_verdict_that_changes_after_preparation() {
+fn new_denial_rechecks_a_verdict_that_changes_after_preparation() {
     // Only the new chain denies a row with the first tag.
     let old = policy(OLD, 3, "export");
     let mut terms = policy(NEW, 3, "export").policies;
     terms[0].policy.entries.insert(0, deny_tagged(TAGS[0]));
     let new = PolicyChain::from_named(terms);
-    assert_refused_before_emission((&old, &new), "new denial", |manager, _| {
-        tagged_row(manager, 5, vec![TAGS[0]]);
-    });
+    let (mut manager, peers, mut writers) =
+        direct_clean_transition_fixture(&old, 4, 12, None, Some(RS_ASN));
+    prepare_table(&mut manager, peers[0], &new);
+    tagged_row(&mut manager, 5, vec![TAGS[0]]);
+    discard(&mut writers);
+    assert_eq!(transition(&mut manager, &peers, &new), Ok(()));
+    for writer in &mut writers {
+        let sent = envelopes(writer);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].0[&(Prefix::V4(row(0)), 0)].3, [NEW]);
+        assert_eq!(sent[1].1, BTreeSet::from([(Prefix::V4(row(5)), 0)]));
+    }
 }
 
 /// Crossing the former limit must not force a handoff, even on the return
@@ -1016,6 +1052,8 @@ async fn stable_denial_refusal_pages_past_a_closed_writer() {
     for close_writer in [false, true] {
         let (mut manager, peers, mut writers) =
             direct_clean_transition_fixture(&old, 4, 12, None, Some(RS_ASN));
+        // Incomplete OLD history still forces an authoritative restamp.
+        manager.policy_filtered_routes.remove(&peers[1]);
         prepare_table(&mut manager, peers[0], &new);
         manager.first_group_build_min_routes = 1;
         let metrics = manager.metrics.clone();

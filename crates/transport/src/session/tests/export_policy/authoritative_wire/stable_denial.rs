@@ -205,39 +205,36 @@ async fn apply_policy(
             );
             return;
         }
-        // The return trip needs a withdrawal. No member may move before handoff.
-        let (reply, result) = oneshot::channel();
-        primary
-            .send(RibUpdate::RestorePeerExportPolicies {
-                replacements: replacements.to_vec(),
-                reply,
-            })
-            .await
-            .unwrap();
-        assert_eq!(
-            result.await.unwrap().unwrap(),
-            rustbgpd_rib::ExportPolicyRestoreOutcome::RequiresAuthoritativeRestore
-        );
-        primary
-            .send(RibUpdate::DiscardPreparedExportPolicyDestination {
-                prepared_batch: None,
-                peer: peers[0],
-                export_policy: Some(target),
-            })
-            .await
-            .unwrap();
     }
     if restore {
-        let (reply, result) = oneshot::channel();
-        primary
-            .send(RibUpdate::RestorePeerExportPoliciesAuthoritatively {
-                replacements: replacements.into(),
-                reply,
-            })
-            .await
-            .unwrap();
+        let receipts = if clean {
+            let (reply, result) = oneshot::channel();
+            primary
+                .send(RibUpdate::RestorePeerExportPolicies {
+                    replacements: replacements.into(),
+                    reply,
+                })
+                .await
+                .unwrap();
+            let rustbgpd_rib::ExportPolicyRestoreOutcome::Committed(receipts) =
+                result.await.unwrap().unwrap()
+            else {
+                panic!("withdrawal-only rollback handed off");
+            };
+            receipts
+        } else {
+            let (reply, result) = oneshot::channel();
+            primary
+                .send(RibUpdate::RestorePeerExportPoliciesAuthoritatively {
+                    replacements: replacements.into(),
+                    reply,
+                })
+                .await
+                .unwrap();
+            result.await.unwrap().unwrap()
+        };
         assert_eq!(
-            result.await.unwrap().unwrap(),
+            receipts,
             [peers[1], peers[0]].map(|peer| PeerExportPolicyRestoreReceipt::Restored {
                 original_matched: false,
                 peer

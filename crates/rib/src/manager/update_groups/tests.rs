@@ -6937,6 +6937,68 @@ fn new_permit_rechecks_unlogged_identity_at_seal() {
     }
 }
 
+/// An all-denied destination has no advertised slots to revisit. Change
+/// just its denial after preparation, leaving both counts intact.
+#[test]
+fn new_denial_rechecks_old_slot_and_live_input_at_seal() {
+    let p = prefix(1);
+    for (denied, peer, path_id, winner) in [
+        (p, OTHER1, 7, OTHER1),
+        (p, OTHER2, 7, OTHER2), // winner agrees, old advertisement does not
+        (p, OTHER1, 7, OTHER2), // slot agrees, winner does not
+        (p, OTHER1, 0, OTHER1), // only the outbound ID is zero
+        (prefix(2), OTHER1, 7, OTHER1),
+    ] {
+        let mut manager = staging_manager();
+        let mut best = route(p, OTHER1);
+        best.path_id = 7;
+        manager.loc_rib.recompute(p, std::iter::once(&best));
+        let write = |group: &mut GroupRibOut, prefix, source_peer, path_id| {
+            let key = PolicyFilteredRouteKey {
+                prefix,
+                source_peer,
+                path_id,
+                target_peer: GROUP_FILTERED_PLACEHOLDER,
+            };
+            group.record_policy_filtered(&HashSet::from([p, prefix]), &[(key, None)], &mut || {});
+        };
+        let mut old = empty_group();
+        old.apply_delta(&announce_delta(p, OTHER1, None));
+        let mut new = empty_group();
+        write(&mut new, p, OTHER1, 7);
+        manager.group_ribs.extend([(1, old), (2, new)]);
+        manager.begin_prestaged_transition_inventory(1, 2);
+        assert!(manager.extend_prestaged_transition_inventory());
+        best.peer = winner;
+        manager.loc_rib.recompute(p, std::iter::once(&best));
+        write(
+            manager.group_ribs.get_mut(&2).unwrap(),
+            denied,
+            peer,
+            path_id,
+        );
+        let outcome = manager.take_prestaged_transition_inventory(1, 2, &[]);
+        if (denied, peer, path_id, winner) == (p, OTHER1, 7, OTHER1) {
+            let PrestagedInventoryOutcome::Ready(builder, _) = outcome else {
+                panic!("valid withdrawal refused");
+            };
+            assert_eq!(builder.finish(&mut |_| {}).withdraw.as_slice(), &[(p, 0)]);
+        } else {
+            assert!(matches!(
+                outcome,
+                PrestagedInventoryOutcome::Degraded(
+                    rustbgpd_telemetry::reason_labels::PacedFallbackCause::InventoryRejected
+                )
+            ));
+            assert!(
+                manager
+                    .begin_clean_policy_transition_inventory(1, 2)
+                    .is_none()
+            );
+        }
+    }
+}
+
 /// Comparing both denial sets needs every term: the counts, one identity per
 /// prefix on both sides, and a bounded walk of each identity map. Live staging
 /// always writes one identity into a fresh map, so write the others directly.
@@ -6971,8 +7033,7 @@ fn stable_denial_proof_needs_equal_counts_and_single_bounded_identities() {
     let one = || build(&[(prefix(1), &[OTHER1])]);
     let mut roomy = [one(), one()];
     assert!(admitted(one(), one()));
-    // Equal sizes walk the old set, so try every pair in both directions. A
-    // two-identity map can yield either identity first, so try each.
+    // Try both directions and both possible first identities of a two-entry map.
     for other in [
         build(&[(prefix(1), &[OTHER1]), (prefix(2), &[OTHER1])]),
         build(&[(prefix(1), &[OTHER1, OTHER2])]),

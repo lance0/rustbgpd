@@ -1214,6 +1214,11 @@ struct ExactExportOverlayDecision {
     )>,
 }
 
+struct PreparedWithdrawal {
+    permit: tokio::sync::mpsc::OwnedPermit<OutboundRouteUpdate>,
+    keys: SharedWithdrawals,
+}
+
 struct PreparedCleanPolicyTransitionPeer {
     peer: PeerId,
     session_id: u64,
@@ -1221,6 +1226,7 @@ struct PreparedCleanPolicyTransitionPeer {
     snapshot: Option<Arc<dyn crate::update::ExactExportSnapshot>>,
     sender: tokio::sync::mpsc::Sender<OutboundRouteUpdate>,
     permit: Option<tokio::sync::mpsc::OwnedPermit<OutboundRouteUpdate>>,
+    withdrawal: Option<PreparedWithdrawal>,
     /// An rs-control member's rule envelopes when the inventory has rules.
     rules: Option<Box<PreparedRuleEnvelopes>>,
 }
@@ -1801,6 +1807,7 @@ struct CleanPolicyTransitionProbe {
     sender: tokio::sync::mpsc::Sender<OutboundRouteUpdate>,
     permit: Option<tokio::sync::mpsc::OwnedPermit<OutboundRouteUpdate>>,
     rules: Option<Box<PreparedRuleEnvelopes>>,
+    withdrawal: Option<PreparedWithdrawal>,
     /// An rs-control member's rules still being planned, a route slice per
     /// stride, with its ASN; its envelopes are reserved once planned.
     plan: Option<Box<(super::update_groups::MemberPlan, u32)>>,
@@ -1859,6 +1866,7 @@ impl CleanPolicyTransitionProbe {
             sender: self.sender,
             permit: self.permit,
             rules: self.rules,
+            withdrawal: self.withdrawal,
         }
     }
 }
@@ -2833,6 +2841,7 @@ mod shared_unicast_probe_cache_tests {
             snapshot: Arc::clone(&snapshot),
             sender: sender.clone(),
             permit: None,
+            withdrawal: None,
             rules: Some(Box::new(PreparedRuleEnvelopes {
                 member: super::super::update_groups::MemberRules {
                     variant: 0,
@@ -2872,6 +2881,7 @@ mod shared_unicast_probe_cache_tests {
             snapshot,
             sender,
             permit: None,
+            withdrawal: None,
             rules: None,
             plan: None,
             target: CleanProbeTarget::Raw,
@@ -3618,6 +3628,42 @@ impl RibManager {
         }
     }
 
+    /// The OLD group's projection is authoritative until the first install.
+    /// Admission excludes encoder refusals and partial baselines. Share the
+    /// common list unless split horizon or an old control rule removes a key.
+    fn prepare_clean_withdrawal(
+        &self,
+        source: usize,
+        peer: PeerId,
+        sender: &tokio::sync::mpsc::Sender<OutboundRouteUpdate>,
+        withdraw: &SharedWithdrawals,
+    ) -> Result<Option<PreparedWithdrawal>, PacedFallbackCause> {
+        if withdraw.is_empty() {
+            return Ok(None);
+        }
+        let group = &self.group_ribs[&source];
+        let control = self.rs_control_context(peer);
+        let retained = |&(prefix, path_id): &(Prefix, u32)| {
+            self.replacement_checkpoint(false);
+            group.member_retains(peer, &prefix, path_id, control)
+        };
+        let keys = if let Some(skip) = withdraw.iter().position(|key| !retained(key)) {
+            let mut keys = withdraw[..skip].to_vec();
+            keys.extend(withdraw[skip + 1..].iter().copied().filter(retained));
+            if keys.is_empty() {
+                return Ok(None);
+            }
+            SharedWithdrawals::from(Arc::new(keys))
+        } else {
+            withdraw.clone()
+        };
+        let permit = sender
+            .clone()
+            .try_reserve_owned()
+            .map_err(|_| PacedFallbackCause::WriterUnavailable)?;
+        Ok(Some(PreparedWithdrawal { permit, keys }))
+    }
+
     /// Advance one bounded production step of the actor-owned transition.
     /// Every return before `CommitMembers` is pre-emission and leaves
     /// committed membership and installed policy state untouched.
@@ -3967,7 +4013,7 @@ impl RibManager {
                                 });
                                 return CleanPolicyTransitionAdvance::Fallback(pending, cause);
                             }
-                            let Some(limit) = manager
+                            let Some((limit, denied)) = manager
                                 .begin_clean_policy_transition_inventory(source, destination)
                             else {
                                 manager.debug_refused_clean_inventory(source, destination, None);
@@ -3986,6 +4032,7 @@ impl RibManager {
                                 );
                             };
                             manager.note_paced_fallback(PacedJob::PolicyInventory, cause, None);
+                            inventory.newly_denied = denied;
                             slot_limit = Some(limit);
                             pending.phase = Some(CleanPolicyTransitionPhase::BuildInventory {
                                 source,
@@ -4347,14 +4394,17 @@ impl RibManager {
                     } else if cursor < pending.replacements.len() {
                         let replacement = &pending.replacements[cursor];
                         let peer = replacement.peer;
-                        // Complete OLD admission says nothing about room for
-                        // another prefix. Leave that decision to the limit writer.
-                        if !inventory.newly_permitted.is_empty()
+                        // A complete OLD admission only proves that key set.
+                        if (!inventory.newly_permitted.is_empty() || !inventory.withdraw.is_empty())
                             && manager.outbound_prefix_limits.contains_key(&peer)
                         {
                             fall_back!(PacedFallbackCause::IneligibleShape);
                         }
-                        if !manager.clean_denial_history_matches(peer, source) {
+                        if !manager.clean_denial_history_matches(peer, source)
+                            || (!inventory.withdraw.is_empty()
+                                && !manager.group_ribs[&source].has_policy_filtered_routes()
+                                && manager.policy_filtered_routes.contains_key(&peer))
+                        {
                             manager.debug_refused_clean_inventory(source, destination, Some(peer));
                             fall_back!(PacedFallbackCause::InventoryRejected);
                         }
@@ -4365,21 +4415,13 @@ impl RibManager {
                             fall_back!(PacedFallbackCause::WriterUnavailable);
                         };
                         let export_policy = replacement.export_policy.clone();
-                        if inventory.announce.is_empty() {
-                            prepared.push(PreparedCleanPolicyTransitionPeer {
-                                peer,
-                                session_id,
-                                export_policy,
-                                snapshot: None,
-                                sender,
-                                permit: None,
-                                rules: None,
-                            });
-                            cursor += 1;
-                        } else {
-                            let Ok(permit) = sender.clone().try_reserve_owned() else {
-                                fall_back!(PacedFallbackCause::WriterUnavailable);
-                            };
+                        let withdrawal = match manager.prepare_clean_withdrawal(source, peer, &sender, &inventory.withdraw) {
+                            Ok(withdrawal) => withdrawal,
+                            Err(cause) => fall_back!(cause),
+                        };
+                        // A withdrawal-only move still has a writer proof to
+                        // revalidate. A member receiving nothing needs none.
+                        let snapshot = if !inventory.announce.is_empty() || withdrawal.is_some() {
                             let Some(encoder) = manager.peer_export_encoders.get(&peer) else {
                                 fall_back!(PacedFallbackCause::ExactExport);
                             };
@@ -4387,6 +4429,27 @@ impl RibManager {
                             if snapshot.owner_id() != encoder.owner_id() {
                                 fall_back!(PacedFallbackCause::SourceChanged);
                             }
+                            Some(snapshot)
+                        } else {
+                            None
+                        };
+                        if inventory.announce.is_empty() {
+                            prepared.push(PreparedCleanPolicyTransitionPeer {
+                                peer,
+                                session_id,
+                                export_policy,
+                                snapshot,
+                                sender,
+                                permit: None,
+                                withdrawal,
+                                rules: None,
+                            });
+                            cursor += 1;
+                        } else {
+                            let Ok(permit) = sender.clone().try_reserve_owned() else {
+                                fall_back!(PacedFallbackCause::WriterUnavailable);
+                            };
+                            let snapshot = snapshot.expect("nonempty announcement payload");
                             if probe_cache.prestaged_origin.is_some_and(|(origin, owner, generation)| {
                                 peer == origin && (snapshot.owner_id() != owner || snapshot.generation() != generation)
                             }) {
@@ -4429,6 +4492,7 @@ impl RibManager {
                                 snapshot,
                                 sender,
                                 permit: Some(permit),
+                                withdrawal,
                                 rules: None,
                                 plan,
                                 target: CleanProbeTarget::Raw,
@@ -4571,7 +4635,7 @@ impl RibManager {
                 let page_source = prepared.len() == manager.group_ribs[&source].members.len();
                 while !prepared.as_slice().is_empty() {
                     checkpoint();
-                    // Whole members, charged for released denials and keys
+                    // Whole members, charged for changed denials and keys
                     // their rs-control install visits, until one route slice or
                     // COMMIT_MEMBERS_PER_POLL members, so one stride stays
                     // bounded when every member installs a large control
@@ -4581,7 +4645,7 @@ impl RibManager {
                     for member in prepared.as_slice().iter().take(super::COMMIT_MEMBERS_PER_POLL) {
                         checkpoint();
                         batch += 1;
-                        charged += inventory.newly_permitted.len();
+                        charged += inventory.newly_permitted.len() + inventory.withdraw.len();
                         charged += manager.rs_control_context(member.peer).map_or(0, |rs_control| {
                             manager.group_ribs[&destination].rs_member_visits(member.peer, rs_control)
                         });
@@ -4638,13 +4702,22 @@ impl RibManager {
                             }
                             if let Some(permit) = rules.private_permit {
                                 permit.send(OutboundRouteUpdate {
-                                    exact_export_snapshot: member.snapshot,
+                                    exact_export_snapshot: member.snapshot.clone(),
                                     announce_source_exclusion: Some(member.peer),
                                     announce: rules.private_announce,
                                     next_hop_override: rules.private_next_hop_override,
                                     ..OutboundRouteUpdate::default()
                                 });
                             }
+                        }
+                        // Match the authoritative order: all announcement
+                        // lanes, then the OLD-filtered withdrawal, then seam catch-up.
+                        if let Some(withdrawal) = member.withdrawal {
+                            withdrawal.permit.send(OutboundRouteUpdate {
+                                exact_export_snapshot: member.snapshot,
+                                shared_withdraw: withdrawal.keys,
+                                ..OutboundRouteUpdate::default()
+                            });
                         }
                         let advertised = manager
                             .grouped_advertised_unicast_lens(member.peer)

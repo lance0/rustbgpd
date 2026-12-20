@@ -28,12 +28,12 @@ pub(super) fn keys(additions: usize) -> Vec<(Prefix, u32)> {
 
 #[tokio::test]
 async fn one_new_permit_stages_once() {
-    check_denial_work(filter(1), filter(0), 1).await;
+    check_denial_work(filter(1), filter(0), 1, 0).await;
 }
 
 #[tokio::test]
 async fn several_new_permits_stage_once() {
-    check_denial_work(filter(4), filter(0), 4).await;
+    check_denial_work(filter(4), filter(0), 4, 0).await;
 }
 
 #[test]
@@ -124,15 +124,6 @@ fn encoder_rejects_a_newly_permitted_row_before_commit() {
 }
 
 #[test]
-fn an_addition_does_not_cover_a_new_denial() {
-    // Net growth by one, but row 7 needs a withdrawal.
-    let mut terms = filter(0).policies;
-    terms[0].policy.entries.insert(0, deny_statement(row(7)));
-    let new = PolicyChain::from_named(terms);
-    assert_refused_before_emission((&filter(2), &new), "gain and loss", |_, _| {});
-}
-
-#[test]
 fn history_must_match_old_even_when_the_last_denial_goes_away() {
     assert_refused_before_emission(
         (&filter(0), &community_chain(OLD)),
@@ -168,7 +159,7 @@ enum Churn {
     Seam,
 }
 
-fn change() -> RibUpdate {
+pub(super) fn change() -> RibUpdate {
     RibUpdate::RoutesReceived {
         session_id: 0,
         peer: peer_v4(OVERLAP_SOURCE),
@@ -182,7 +173,7 @@ fn change() -> RibUpdate {
     }
 }
 
-fn commit_with_seam(manager: &mut RibManager, peers: &[PeerId], new: &PolicyChain) {
+pub(super) fn commit_with_seam(manager: &mut RibManager, peers: &[PeerId], new: &PolicyChain) {
     let (tx, rx) = mpsc::channel(1);
     manager.rx = rx;
     let mut reply = start_clean_transition(manager, peers, new);

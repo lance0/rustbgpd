@@ -108,7 +108,12 @@ fn down(peer: PeerId, session_id: u64) -> RibUpdate {
     RibUpdate::PeerDown { peer, session_id }
 }
 fn replacements(range: std::ops::Range<usize>, tag: u32) -> Vec<PeerExportPolicyReplacement> {
-    let chain = community_chain(tag);
+    replacements_for(range, &community_chain(tag))
+}
+fn replacements_for(
+    range: std::ops::Range<usize>,
+    chain: &rustbgpd_policy::PolicyChain,
+) -> Vec<PeerExportPolicyReplacement> {
     range
         .map(|i| PeerExportPolicyReplacement {
             peer: member(i),
@@ -490,6 +495,109 @@ async fn only_the_initial_forward_cohort_can_yield() {
     }
     scenario(3, Event::Member(1)).await;
     scenario(2, Event::Last).await;
+}
+
+/// Lose an unsent member immediately after the first withdrawal. The
+/// suffix must release its reservations and take a new inventory before
+/// commit. Roll back, then deny the route again on the surviving sessions.
+#[tokio::test(start_paused = true)]
+async fn new_denial_across_departure_restore_and_second_reload() {
+    use crate::manager::tests::update_groups::deny_statement;
+    let (tx, mut m) = manager();
+    m.flush_poll_budget = Duration::ZERO;
+    let mut receivers = members(&mut m, 4, true, Some(&community_chain(OLD)));
+    m.handle_update(input(external(), 0, [0, 1]));
+    drain_route_chunks(&mut m);
+    let mut wires: [Wire; 4] = std::array::from_fn(|_| Wire::default());
+    record_all(&mut wires, &mut receivers, false);
+    let key = prefix(42, 0).to_string();
+    for w in &mut wires {
+        assert!(w.held.contains_key(&key));
+        w.sequence.clear();
+    }
+    ARRIVAL.with_borrow_mut(|slot| {
+        *slot = Some(Trigger {
+            at: installs() + 1,
+            tx: tx.clone(),
+            events: vec![down(member(3), 1)],
+        });
+    });
+    m.actor_turn_check = Some(inject);
+    let actor = tokio::spawn(m.run_actor());
+    let mut terms = community_chain(OLD).policies;
+    terms[0]
+        .policy
+        .entries
+        .insert(0, deny_statement(prefix(42, 0)));
+    let target = rustbgpd_policy::PolicyChain::from_named(terms);
+    for (round, range) in [(1, 0..4), (2, 1..3), (3, 0..3)] {
+        let id = NonZeroU64::new(round).unwrap();
+        let (reply, ready) = oneshot::channel();
+        tx.send(RibUpdate::PrepareExportPolicyDestination {
+            preparation: Some(id),
+            peer: member(range.start),
+            export_policy: Some(target.clone()),
+            reply,
+        })
+        .await
+        .unwrap();
+        assert_eq!(ready.await.unwrap(), Ok(DestinationPreparation::Staged));
+        let batch = replacements_for(range, &target);
+        let (reply, result) = oneshot::channel();
+        tx.send(RibUpdate::ReplacePeerExportPolicies {
+            preparation: Some(if round == 2 {
+                CohortPreparation::Resume(id)
+            } else {
+                CohortPreparation::Initial(id)
+            }),
+            replacements: batch,
+            reply,
+        })
+        .await
+        .unwrap();
+        let outcome = result.await.unwrap().unwrap();
+        record_all(&mut wires, &mut receivers, false);
+        if round == 1 {
+            assert_eq!(
+                outcome,
+                ExportPolicyCohortOutcome::Yielded {
+                    first: member(1),
+                    exemplar: member(1),
+                }
+            );
+            for rx in &receivers[1..] {
+                assert_eq!(rx.capacity(), rx.max_capacity());
+            }
+            assert!(wires[1..].iter().all(|w| w.sequence.is_empty()));
+            continue;
+        }
+        assert_eq!(outcome, ExportPolicyCohortOutcome::Committed);
+        for w in &mut wires[..3] {
+            assert_eq!(w.sequence, [format!("-{key}")]);
+            assert!(!w.held.contains_key(&key));
+            assert!(w.held.contains_key(&prefix(42, 1).to_string()));
+            w.sequence.clear();
+        }
+        if round == 2 {
+            restore(&tx, 3).await;
+            record_all(&mut wires, &mut receivers, false);
+            for w in &mut wires[..3] {
+                assert_eq!(w.sequence.len(), 1);
+                assert!(w.held[&key].contains("old"));
+                w.sequence.clear();
+            }
+        }
+    }
+    drop(tx);
+    let m = actor.await.unwrap();
+    assert_eq!(m.current_session_id(member(3)), None);
+    for i in 0..3 {
+        assert_eq!(
+            m.grouped_member_of(member(i)),
+            m.grouped_member_of(member(0))
+        );
+        assert_eq!(m.policy_filtered_routes[&member(i)].len(), 1);
+    }
 }
 
 #[tokio::test(start_paused = true)]
