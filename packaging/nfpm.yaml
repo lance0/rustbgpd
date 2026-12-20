@@ -96,6 +96,10 @@ contents:
   - src: ${PKGROOT}/usr/share/completions/rbgp.fish
     dst: /usr/share/fish/vendor_completions.d/rbgp.fish
 
+  # Optional offline converters. Only their users need Python 3.
+  - src: ${PKGROOT}/usr/share/rustbgpd/ribsnap/*.py
+    dst: /usr/share/rustbgpd/ribsnap/
+
   # Licenses, config JSON Schema and opt-in capability examples.
   # Never install the examples in an active systemd drop-in directory.
   - src: LICENSE-MIT

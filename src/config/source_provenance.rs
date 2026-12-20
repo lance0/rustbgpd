@@ -1621,7 +1621,9 @@ log_format = "json"
         );
         assert_eq!(reloaded.config.policy.dataset_events.swapped.len(), 0);
         // SIGHUP prepares the staged dataset generation and rejects any
-        // failed refresh without mutating the live handle's data or status.
+        // failed refresh without mutating the live handle's snapshot, while
+        // recording the failure reason for operator status.
+        assert_eq!(prior_handle.status().last_error, None);
         let plan = Arc::make_mut(&mut reloaded.config)
             .prepare_staged_datasets(&prior.config.policy.dataset_bindings);
         let err = plan
@@ -1633,7 +1635,17 @@ log_format = "json"
             "{err}"
         );
         assert_eq!(prior_handle.pin().data, prior_data);
-        assert_eq!(prior_handle.status().last_error, None);
+        assert!(
+            prior_handle
+                .status()
+                .last_error
+                .as_deref()
+                .is_some_and(|reason| {
+                    reason.contains("changed while reading; retry after the save finishes")
+                }),
+            "{:?}",
+            prior_handle.status()
+        );
 
         // Once the save has finished, the next reload starts from `prior`
         // (not the refused candidate) and publishes the complete file.

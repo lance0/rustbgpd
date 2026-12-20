@@ -37,6 +37,8 @@ on:
       - packaging/postremove.sh
       - scripts/check-package-lifecycle.sh
       - scripts/build-packages.sh
+      - scripts/ribsnap/*.py
+      - crates/cli/tests/fixtures/ribsnap/bird-m83*
       - scripts/check_release_install_contract.py
       - scripts/test_check_release_install_contract.py
       - .github/workflows/release-install-contract.yml
@@ -78,6 +80,8 @@ on:
       - packaging/postremove.sh
       - scripts/check-package-lifecycle.sh
       - scripts/build-packages.sh
+      - scripts/ribsnap/*.py
+      - crates/cli/tests/fixtures/ribsnap/bird-m83*
       - scripts/check_release_install_contract.py
       - scripts/test_check_release_install_contract.py
       - .github/workflows/release-install-contract.yml
@@ -113,6 +117,7 @@ jobs:
           cargo build --locked --profile ci \
             -p rustbgpd -p rustbgpctl -p rs-config-render -p birdwatcher-adapter
           mkdir -p staging/share/man/man1 staging/share/man/man8 staging/share/completions
+          install -Dm755 -t staging/share/ribsnap scripts/ribsnap/*.py
           cp target/ci/rustbgpd target/ci/rbgp target/ci/rs-config-render \
             target/ci/birdwatcher-adapter staging/
           target/ci/rbgp man > staging/share/man/man1/rbgp.1
@@ -172,6 +177,16 @@ jobs:
                         usr/share/doc/rustbgpd/monitoring/rustbgpd-alerts_test.yml; do
               test -s "$tree/$file" || { echo "missing or empty: $tree/$file" >&2; exit 1; }
             done
+            adapters="$tree/usr/share/rustbgpd/ribsnap"
+            for script in scripts/ribsnap/*.py; do
+              test -x "$adapters/${script##*/}"
+              cmp "$script" "$adapters/${script##*/}"
+            done
+            fixtures=crates/cli/tests/fixtures/ribsnap
+            "$adapters/bird2-export-to-ribsnap.py" --peer 10.83.1.1 --peer-asn 65500 \
+              --source m83-bird-member --generation 7 "$fixtures/bird-m83-export.txt" \
+              > "$tree/bird.ndjson"
+            cmp "$fixtures/bird-m83.expected.ndjson" "$tree/bird.ndjson"
             # The packaged daemon must accept the config its own package
             # installs. A textual check on the skeleton goes stale as the
             # config schema evolves; the daemon's own validator does not.

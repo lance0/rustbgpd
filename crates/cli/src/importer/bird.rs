@@ -7,7 +7,10 @@
 //! `import filter { ... }`, `export where ...`) is reported for `.rpol`
 //! hand-translation, never guessed at.
 
-use super::{GENERIC_GUIDANCE, Group, Model, Neighbor, RPOL_GUIDANCE, Skip};
+use super::{
+    FamilyLimit, GENERIC_GUIDANCE, Group, LimitNote, MaxPrefixAction, Model, Neighbor,
+    RPOL_GUIDANCE, Skip,
+};
 
 const INCLUDE_GUIDANCE: &str = "BIRD imports are deliberately single-file; flatten all referenced \
                                  files into one source before importing";
@@ -187,14 +190,14 @@ struct BgpAcc {
     hold_time: Option<u16>,
     keepalive: Option<u16>,
     families: Vec<String>,
-    max_prefixes_ipv4_unicast: Option<u32>,
-    max_prefixes_ipv6_unicast: Option<u32>,
+    ipv4_limit: Option<FamilyLimit>,
+    ipv6_limit: Option<FamilyLimit>,
     auth_present: bool,
     admin_down: Option<bool>,
 }
 
 enum Frame {
-    Bgp(BgpAcc),
+    Bgp(Box<BgpAcc>),
     /// `ipv4`/`ipv6` channel inside a bgp body; true = IPv6.
     Channel(bool),
     /// Body of an already-reported (or benign) block.
@@ -278,7 +281,7 @@ pub fn parse(input: &str) -> Model {
             }
             Event::Close => {
                 if let Some(Frame::Bgp(acc)) = stack.pop() {
-                    finalize_bgp(&mut model, acc);
+                    finalize_bgp(&mut model, *acc);
                 }
             }
         }
@@ -303,19 +306,23 @@ fn top_open(model: &mut Model, line: usize, header: &str) -> Frame {
     match words.as_slice() {
         ["protocol" | "template", "bgp", rest @ ..] => {
             let template = words[0] == "template";
-            let name = rest.first().copied().unwrap_or("").to_owned();
+            let name = rest
+                .first()
+                .copied()
+                .map(unquote_symbol)
+                .unwrap_or_default();
             let from = rest
                 .iter()
                 .position(|w| *w == "from")
                 .and_then(|i| rest.get(i + 1))
-                .map(|s| (*s).to_owned());
-            Frame::Bgp(BgpAcc {
+                .map(|s| unquote_symbol(s));
+            Frame::Bgp(Box::new(BgpAcc {
                 name,
                 line,
                 template,
                 from,
                 ..BgpAcc::default()
-            })
+            }))
         }
         // Pure interface-scanner boilerplate; nothing to translate.
         ["protocol", "device", ..] => Frame::Ignore,
@@ -366,18 +373,21 @@ fn top_stmt(model: &mut Model, line: usize, text: &str) {
 }
 
 fn bgp_open(model: &mut Model, acc: &mut BgpAcc, line: usize, header: &str) -> Frame {
-    match header.split_whitespace().next() {
-        Some("ipv4") => {
+    let words: Vec<&str> = header.split_whitespace().collect();
+    match words.as_slice() {
+        ["ipv4"] => {
             acc.families.push("ipv4_unicast".to_owned());
             Frame::Channel(false)
         }
-        Some("ipv6") => {
+        ["ipv6"] => {
             acc.families.push("ipv6_unicast".to_owned());
             Frame::Channel(true)
         }
         _ => {
             let guidance = if header.contains("filter") {
                 RPOL_GUIDANCE
+            } else if matches!(words.as_slice(), ["ipv4" | "ipv6", ..]) {
+                "address family outside the structural subset (ipv4/ipv6 unicast only)"
             } else {
                 GENERIC_GUIDANCE
             };
@@ -405,9 +415,22 @@ fn bgp_stmt(model: &mut Model, acc: &mut BgpAcc, line: usize, text: &str) {
     match words.as_slice() {
         ["ipv4"] => acc.families.push("ipv4_unicast".to_owned()),
         ["ipv6"] => acc.families.push("ipv6_unicast".to_owned()),
-        // `local as N;` and `local <ip> as N;`
+        // `local [ip] [port N] as N;`
         ["local", rest @ ..] if rest.len() >= 2 && rest[rest.len() - 2] == "as" => {
             if let Ok(asn) = rest[rest.len() - 1].parse::<u32>() {
+                let mut opts = &rest[..rest.len() - 2];
+                if let Some((first, tail)) = opts.split_first()
+                    && first.parse::<std::net::IpAddr>().is_ok()
+                {
+                    model.warnings.push(format!(
+                        "{}: line {line}: local source/bind address {first} is not translated \
+                         per neighbor (rustbgpd has only global `listen_addresses`); configure \
+                         `[global] listen_addresses` by hand if source binding is required",
+                        scope(acc)
+                    ));
+                    opts = tail;
+                }
+                warn_untranslated_port_opts(model, &scope(acc), line, "local", opts);
                 match model.local_asn {
                     Some(existing) if existing != asn => model.warnings.push(format!(
                         "{}: local AS {asn} differs from previously seen {existing}; \
@@ -428,6 +451,8 @@ fn bgp_stmt(model: &mut Model, acc: &mut BgpAcc, line: usize, text: &str) {
         ),
         ["neighbor", rest @ ..] if rest.len() >= 3 && rest[rest.len() - 2] == "as" => {
             if let Ok(asn) = rest[rest.len() - 1].parse::<u32>() {
+                let opts = &rest[1..rest.len() - 2];
+                warn_untranslated_port_opts(model, &scope(acc), line, "neighbor", opts);
                 acc.address = Some(rest[0].to_owned());
                 acc.remote_asn = Some(asn);
                 acc.line = line;
@@ -492,20 +517,48 @@ fn channel_stmt(model: &mut Model, stack: &mut [Frame], ipv6: bool, line: usize,
                 "BIRD retained {direction} table is operational state; no rustbgpd policy translation is needed"
             ),
         ),
-        ["import", "limit", value, ..] => {
+        ["import", "limit", value, rest @ ..] => {
             if let Ok(limit) = value.parse::<u32>() {
+                let (action, note) = match rest {
+                    // BIRD 2/3 default when no action is specified is `disable`,
+                    // which matches rustbgpd's default `shutdown`.
+                    [] | ["action", "disable"] => (MaxPrefixAction::Shutdown, None),
+                    ["action", "block"] => (MaxPrefixAction::Block, None),
+                    ["action", "warn"] => (MaxPrefixAction::Warning, None),
+                    ["action", "restart"] => (
+                        MaxPrefixAction::Shutdown,
+                        Some(LimitNote::BirdRestart { line, limit }),
+                    ),
+                    other => (
+                        MaxPrefixAction::Shutdown,
+                        Some(LimitNote::BirdUnknownTail {
+                            line,
+                            tail: other.join(" "),
+                        }),
+                    ),
+                };
                 if let Some(Frame::Bgp(acc)) =
                     stack.iter_mut().rev().find(|f| matches!(f, Frame::Bgp(_)))
                 {
+                    let pair = Some(FamilyLimit {
+                        limit,
+                        action: Some(action),
+                        note,
+                    });
                     if ipv6 {
-                        acc.max_prefixes_ipv6_unicast = Some(limit);
+                        acc.ipv6_limit = pair;
                     } else {
-                        acc.max_prefixes_ipv4_unicast = Some(limit);
+                        acc.ipv4_limit = pair;
                     }
                 }
                 return;
             }
-            skip(model, line, text, GENERIC_GUIDANCE);
+            skip(
+                model,
+                line,
+                &format!("{acc_scope}: {text}"),
+                GENERIC_GUIDANCE,
+            );
         }
         ["import" | "export", ..] => {
             skip(model, line, &format!("{acc_scope}: {text}"), RPOL_GUIDANCE);
@@ -532,11 +585,13 @@ fn finalize_bgp(model: &mut Model, acc: BgpAcc) {
     if acc.template {
         model.groups.push(Group {
             name: acc.name,
+            parent_group: acc.from,
             remote_asn: acc.remote_asn,
             hold_time: acc.hold_time,
             families: acc.families,
-            max_prefixes_ipv4_unicast: acc.max_prefixes_ipv4_unicast,
-            max_prefixes_ipv6_unicast: acc.max_prefixes_ipv6_unicast,
+            ipv4_limit: acc.ipv4_limit,
+            ipv6_limit: acc.ipv6_limit,
+            max_prefix_action: None,
             auth_present: acc.auth_present,
             admin_down: acc.admin_down,
             admin_down_reason: None,
@@ -560,14 +615,41 @@ fn finalize_bgp(model: &mut Model, acc: BgpAcc) {
         peer_group: acc.from,
         hold_time: acc.hold_time,
         families: acc.families,
-        max_prefixes_ipv4_unicast: acc.max_prefixes_ipv4_unicast,
-        max_prefixes_ipv6_unicast: acc.max_prefixes_ipv6_unicast,
+        ipv4_limit: acc.ipv4_limit,
+        ipv6_limit: acc.ipv6_limit,
+        max_prefix_action: None,
         auth_present: acc.auth_present,
         admin_down: acc.admin_down,
         admin_down_reason: None,
     });
 }
 
+fn warn_untranslated_port_opts(
+    model: &mut Model,
+    scope: &str,
+    line: usize,
+    keyword: &str,
+    opts: &[&str],
+) {
+    // Explicit standard BGP port 179 matches rustbgpd's default (`listen_port = 179`
+    // and outbound TCP/179).
+    if opts.is_empty() || opts == ["port", "179"] {
+        return;
+    }
+    let dropped = opts.join(" ");
+    model.warnings.push(format!(
+        "{scope}: line {line}: `{keyword}` option(s) `{dropped}` are outside the structural \
+         subset; dropped — carry over by hand if needed"
+    ));
+}
+
 fn unquote(s: &str) -> String {
     s.trim().trim_matches('"').to_owned()
+}
+
+fn unquote_symbol(s: &str) -> String {
+    s.strip_prefix('\'')
+        .and_then(|rest| rest.strip_suffix('\''))
+        .unwrap_or(s)
+        .to_owned()
 }
