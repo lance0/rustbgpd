@@ -65,7 +65,7 @@ smaller capture hosts. The [RR comparison prerequisites](../cookbook/route-serve
 explain cluster-ID alignment and complete capture boundaries. Comparisons against
 [vJunos-router 25.4R1.12](../artifacts/interop/rr-vjunos-bmp-20261205T210759Z/README.md)
 and [cJunos Evolved 25.2R1.8-EVO](../artifacts/interop/rr-evo-bmp-20261206T012938Z/README.md)
-are recorded, each scoped to its route set. The pinned FRR 10.7.1 and GoBGP 4.10.0
+are recorded, each scoped to its route set. The pinned FRR 10.7.1 and GoBGP 4.12.0
 exporters lack the required Adj-RIB-Out BMP view, so they cannot act as the
 incumbent; see the linked prerequisites for the source inspection and
 capture requirements.
