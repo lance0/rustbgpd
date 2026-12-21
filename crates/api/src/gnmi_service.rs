@@ -7609,6 +7609,89 @@ mod tests {
         assert_eq!(err.code(), tonic::Code::ResourceExhausted);
     }
 
+    /// An authenticated client can hold a Subscribe handler open without ever
+    /// sending a first frame. That silent request must still occupy one of the
+    /// stream slots or it bypasses the concurrency cap and its queue bounds.
+    #[tokio::test]
+    async fn silent_subscribe_request_holds_a_stream_slot_before_first_frame() {
+        let mut service = test_service(Vec::new());
+        service.subscribe_slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let slots = Arc::clone(&service.subscribe_slots);
+        let entered = Arc::new(AtomicUsize::new(0));
+        let entered_interceptor = Arc::clone(&entered);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            Server::builder()
+                .add_service(GNmiServer::with_interceptor(service, move |request| {
+                    entered_interceptor.fetch_add(1, Ordering::SeqCst);
+                    Ok(request)
+                }))
+                .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+                .unwrap();
+        });
+        let channel = Channel::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut silent_client = GNmiClient::new(channel.clone());
+        let (request_tx, request_rx) = tokio::sync::mpsc::channel::<gnmi::SubscribeRequest>(1);
+        let silent = tokio::spawn(async move {
+            silent_client
+                .subscribe(ReceiverStream::new(request_rx))
+                .await
+        });
+        tokio::time::timeout(HANG_GUARD, async {
+            while entered.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("silent Subscribe must reach the server");
+        let mut acquired = false;
+        for _ in 0..1_000 {
+            if slots.available_permits() == 0 {
+                acquired = true;
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            acquired,
+            "silent Subscribe awaiting its first frame must occupy a stream slot"
+        );
+
+        let list = subscription_list(
+            gnmi::subscription_list::Mode::Once,
+            gnmi::SubscriptionMode::TargetDefined,
+            mounted_path(&[pe("bgp"), pe("global"), pe("state")]),
+        );
+        let mut active_client = GNmiClient::new(channel.clone());
+        let result = active_client
+            .subscribe(tokio_stream::iter(vec![subscribe_msg(list)]))
+            .await;
+        let Err(status) = result else {
+            panic!("silent Subscribe awaiting its first frame must hold the single stream slot");
+        };
+        assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+
+        silent.abort();
+        let _ = silent.await;
+        drop(request_tx);
+        drop(active_client);
+        drop(channel);
+        let _ = shutdown_tx.send(());
+        tokio::time::timeout(HANG_GUARD, server)
+            .await
+            .expect("test server did not stop")
+            .unwrap();
+    }
+
     fn wide_peer_service(peer_count: usize) -> (GnmiService, Arc<std::sync::atomic::AtomicUsize>) {
         use std::sync::atomic::AtomicUsize;
 
