@@ -62,6 +62,10 @@ hooks:
 check-fsm:
     bash formal/fsm/check.sh
 
+# Check session control ordering and outbound progress in TLC.
+check-session-fifo:
+    bash formal/session-fifo/check.sh
+
 # Check the pinned developer tooling versions.
 check-devtools:
     python3 scripts/check_developer_tooling.py --self-test
