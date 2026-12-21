@@ -527,7 +527,10 @@ identity, interface, learned ASN and administrative state.
 If the group changes settings that require a new session, an accepted dynamic
 member keeps its running import and export policies and their dataset contents
 until reconnect. Later reloads still compare against the running session.
-Policy edits apply live when the effective session settings match again.
+The member keeps `local_ipv6_nexthop` and `remove_private_as` with those
+policies. Restoring just the original hold time does not release a policy
+if either export setting is still pending. Policy edits apply live when the
+settings match again or an all-hot edit brings the export settings up to date.
 RIB-owned outbound prefix maxima and manager-owned max-prefix restart scheduling
 still update separately. Per-peer tracing directives remain scoped to configured
 static neighbors.

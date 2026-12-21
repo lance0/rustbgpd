@@ -19,7 +19,11 @@ use super::{
 impl ManagedPeerState {
     /// A retained dynamic session takes group reshapes only on reconnect.
     /// Compare against the running transport, not the last adopted catalog.
-    pub(super) fn dynamic_policy_deferred(&self, candidate: &crate::config::Config) -> bool {
+    pub(super) fn dynamic_policy_deferred(
+        &self,
+        candidate: &crate::config::Config,
+        applies_export_knobs: bool,
+    ) -> bool {
         if !self.is_dynamic {
             return false;
         }
@@ -35,7 +39,7 @@ impl ManagedPeerState {
         fresh.peer_group.clone_from(&running.peer_group);
         fresh.cluster_id = running.cluster_id;
         fresh.bmp_rib_out = running.bmp_rib_out;
-        crate::config::transport_session_change(fresh, running)
+        crate::config::transport_session_change(fresh, running, applies_export_knobs)
             == Some(crate::config::ReloadPeerActionKind::Replace)
     }
 

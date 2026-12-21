@@ -863,15 +863,17 @@ impl PeerManager {
         // Group-only hot edits must reach accepted dynamic members too. Their
         // captured accepting group determines inheritance, not today's matcher.
         // Session-shaping group edits retain the reconnect boundary.
-        let mut groups: Vec<_> = candidate.peer_groups.iter().collect();
-        groups.sort_by_key(|(name, _)| *name);
-        for (name, group) in groups {
-            let Some(prior_group) = self.current_config.peer_groups.get(name) else {
-                continue;
-            };
-            if !crate::config::peer_group_change_hot_applicable(prior_group, group) {
-                continue;
-            }
+        let mut hot_groups: Vec<_> = candidate
+            .peer_groups
+            .iter()
+            .filter_map(|(name, group)| {
+                let prior = self.current_config.peer_groups.get(name)?;
+                crate::config::peer_group_change_hot_applicable(prior, group)
+                    .then_some(name.as_str())
+            })
+            .collect();
+        hot_groups.sort_unstable();
+        for &name in &hot_groups {
             resolved.hot.extend(
                 self.peer_group_hot_cohort(candidate, name, &[])
                     .map_err(|error| error.to_string())?,
@@ -995,7 +997,11 @@ impl PeerManager {
                         self.current_config.bind_time_settings(prior)
                             != candidate.bind_time_settings(&neighbor)
                     });
-            if rebind || managed.dynamic_policy_deferred(candidate) {
+            let hot = managed
+                .accepted_dynamic_range
+                .as_ref()
+                .is_some_and(|range| hot_groups.binary_search(&range.peer_group.as_str()).is_ok());
+            if rebind || managed.dynamic_policy_deferred(candidate, hot) {
                 resolved.policy_targets.extend(retirement());
             } else if !settled {
                 resolved.policy_targets.push(ResolvedPeerPolicy {

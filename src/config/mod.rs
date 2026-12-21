@@ -4923,12 +4923,14 @@ fn resolved_session_change(
     if old.peer_group != new.peer_group {
         return Some(ReloadPeerActionKind::Replace);
     }
-    transport_session_change(old.transport_config.clone(), &new.transport_config).or_else(|| {
-        (old.admin_down != new.admin_down
-            || old.label != new.label
-            || old.max_prefix_restart_seconds != new.max_prefix_restart_seconds)
-            .then_some(ReloadPeerActionKind::HotUpdate)
-    })
+    transport_session_change(old.transport_config.clone(), &new.transport_config, true).or_else(
+        || {
+            (old.admin_down != new.admin_down
+                || old.label != new.label
+                || old.max_prefix_restart_seconds != new.max_prefix_restart_seconds)
+                .then_some(ReloadPeerActionKind::HotUpdate)
+        },
+    )
 }
 
 /// Classify the transport separately so accepted dynamic members can compare
@@ -4936,6 +4938,7 @@ fn resolved_session_change(
 pub(crate) fn transport_session_change(
     mut probe: rustbgpd_transport::TransportConfig,
     next: &rustbgpd_transport::TransportConfig,
+    applies_export_knobs: bool,
 ) -> Option<ReloadPeerActionKind> {
     // Forwarding responsibility is read when the next OPEN is emitted. Its
     // snapshot/source identity is not a reason to reconfigure a session.
@@ -4958,8 +4961,12 @@ pub(crate) fn transport_session_change(
     probe.gr_stale_routes_time = next.gr_stale_routes_time;
     probe.gr_peer_restart_time_max = next.gr_peer_restart_time_max;
     probe.gr_eor_grace_time = next.gr_eor_grace_time;
-    probe.local_ipv6_nexthop = next.local_ipv6_nexthop;
-    probe.remove_private_as = next.remove_private_as;
+    // A mixed group edit skips the dynamic hot cohort. Even after a later
+    // reshape restores the original session, its export knobs can be behind.
+    if applies_export_knobs {
+        probe.local_ipv6_nexthop = next.local_ipv6_nexthop;
+        probe.remove_private_as = next.remove_private_as;
+    }
     probe.fast_external_failover = next.fast_external_failover;
     if probe != *next {
         return Some(ReloadPeerActionKind::Replace);
