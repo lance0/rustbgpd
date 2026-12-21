@@ -1260,12 +1260,13 @@ async fn replay_before_expiry(m: &mut RibManager, with_open: bool) {
 
 #[tokio::test(start_paused = true)]
 async fn second_reconnect_must_list_the_original_llgr_family() {
-    for listed in [true, false] {
+    for (listed, end_first) in [(true, true), (true, false), (false, true), (false, false)] {
         let mut m = test_manager();
         replay_before_expiry(&mut m, true).await;
-        m.handle_update(llgr_restart_end(2));
-        assert_eq!(held(&m, 1), Some((true, false, true)));
-        assert_eq!(held(&m, 2), Some((false, true, true)));
+        let deadline = m.llgr_stale_deadlines[&(peer(), Afi::Ipv4, Safi::Unicast)];
+        if end_first {
+            m.handle_update(llgr_restart_end(2));
+        }
 
         // The new OPEN always lists IPv4 in GR. Only the LLGR tuple changes.
         let mut llgr = llgr_both();
@@ -1280,6 +1281,15 @@ async fn second_reconnect_must_list_the_original_llgr_family() {
             "IPv4 LLGR listed={listed}"
         );
         assert_eq!(m.loc_rib.get(&v4(2)).is_some(), listed);
+        assert_eq!(
+            m.llgr_stale_deadlines
+                .get(&(peer(), Afi::Ipv4, Safi::Unicast)),
+            listed.then_some(&deadline)
+        );
+        // Session 2 refreshed route 1. Session 3's replay still owns it.
+        assert_eq!(held(&m, 1), Some((true, false, true)));
+        end_of_rib(&mut m, 3);
+        assert_eq!(held(&m, 1), None);
     }
 }
 
@@ -1516,8 +1526,8 @@ async fn llst_expiry_inside_the_selection_timers_paged_release_keeps_retention()
     assert_eq!(held(&m, 1), Some((true, false, true)));
 }
 
-/// Session 3 offers GR without LLGR, and its GR stale timer ends the wait
-/// before its End-of-RIB. That End-of-RIB still retires the original LLST,
+/// Session 3 still lists IPv4 for LLGR, but local promotion is disabled.
+/// Its GR timer ends the wait. End-of-RIB still retires the original LLST,
 /// which must not fire later and mark a synchronized session.
 #[tokio::test(start_paused = true)]
 async fn late_eor_retires_an_llst_that_outlived_its_waiters() {
@@ -1531,7 +1541,17 @@ async fn late_eor_retires_an_llst_that_outlived_its_waiters() {
     m.handle_update(reconnect_context(2, vec![DUAL_STACK[0]], llgr_both()));
     peer_up_superseding(&mut m, 2, Some(1));
     m.handle_update(llgr_restart_end(2));
-    m.handle_update(reconnect_context(3, vec![DUAL_STACK[0]], vec![]));
+    let mut open = reconnect_context(3, vec![DUAL_STACK[0]], llgr_both());
+    if let RibUpdate::SetPeerGracefulRestartContext {
+        peer_llgr_families,
+        local_llgr_stale_time,
+        ..
+    } = &mut open
+    {
+        peer_llgr_families.retain(|f| f.afi == Afi::Ipv4);
+        *local_llgr_stale_time = 0;
+    }
+    m.handle_update(open);
     peer_up_superseding(&mut m, 3, Some(2));
     announce(&mut m, 3, 1);
     m.sweep_gr_stale(peer());
