@@ -1971,7 +1971,7 @@ async fn fake_typed_transaction_manager_actor(
             } => {
                 control.stage_calls.fetch_add(1, Ordering::Relaxed);
                 if let Some(Err(error)) = control.stage_results.lock().await.pop_front() {
-                    let _ = reply.send(Err(error));
+                    let _ = reply.send(Err(ConfigTransactionApplyError::InvalidArgument(error)));
                     continue;
                 }
                 let mut current = current.lock().await;
@@ -10658,7 +10658,11 @@ async fn fib_stage_rejection_precedes_reconciler_and_persistence() {
         else {
             panic!("transaction must stage its full snapshot");
         };
-        reply.send(Err("stage rejected".to_string())).unwrap();
+        reply
+            .send(Err(ConfigTransactionApplyError::InvalidArgument(
+                "stage rejected".to_string(),
+            )))
+            .unwrap();
     });
     let observed = Arc::new(Mutex::new(None));
     let (config_tx, config_rx) = mpsc::channel(1);

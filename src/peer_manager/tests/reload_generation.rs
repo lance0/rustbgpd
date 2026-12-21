@@ -6068,6 +6068,277 @@ fn group_attachment(fixture: &RsFixture, list: &str) -> Config {
     fixture.load()
 }
 
+fn transaction_gate(fixture: &RsFixture, name: &str) -> Config {
+    group_attachment(
+        fixture,
+        &format!("conditional_advertisements = [\"{name}\"]\n"),
+    )
+}
+
+async fn commit_gate_stage(mgr: &mut PeerManager) {
+    let (reply, rx) = oneshot::channel();
+    let _ = Box::pin(mgr.dispatch_command(PeerManagerCommand::CommitConfigSnapshotStage { reply }))
+        .await;
+    rx.await.unwrap().unwrap();
+    mgr.run_due_reconciles().await;
+}
+
+#[tokio::test]
+async fn transaction_gate_commit_revert_and_superseding_abort_keep_the_original_capture() {
+    let fixture = RsFixture::new();
+    let original = transaction_gate(&fixture, "backup");
+    let candidate = transaction_gate(&fixture, "core");
+    let mut h = GenerationHarness::new(&original);
+    let (log, _, relay) = relay_conditional_sets_to_real_rib(&mut h);
+    let full = TransactionConfigScope::Full;
+    for scope in [full, TransactionConfigScope::FibTablesOnly] {
+        h.mgr
+            .stage_transaction_config(original.clone(), scope)
+            .await
+            .unwrap();
+        commit_gate_stage(&mut h.mgr).await;
+        assert!(conditional_log(&log).is_empty(), "unchanged gate");
+    }
+    let first = h
+        .mgr
+        .stage_transaction_config(candidate.clone(), full)
+        .await
+        .unwrap();
+    h.mgr.run_due_reconciles().await;
+    let paired = h.mgr.conditional_advertisements.clone();
+    assert!(paired.attachments.values().all(|names| names.len() == 2));
+    assert!(
+        paired
+            .definitions
+            .iter()
+            .any(|d| d.retiring && d.name.starts_with("backup"))
+    );
+    let second = h
+        .mgr
+        .stage_transaction_config(group_attachment(&fixture, ""), full)
+        .await
+        .unwrap();
+    drop(first);
+    h.mgr.run_due_reconciles().await;
+    assert_eq!(second.previous(), &original);
+    let held = &h.mgr.conditional_advertisements;
+    assert_eq!(held.attachments.len(), 2);
+    for names in held.attachments.values() {
+        assert_eq!(names.len(), 1);
+        assert!(
+            names[0].starts_with("backup"),
+            "original, not superseded: {names:?}"
+        );
+    }
+    h.mgr.restore_transaction_config(second).await.unwrap();
+    h.mgr.run_due_reconciles().await;
+    assert_eq!(
+        h.mgr.conditional_advertisements,
+        original.conditional_advertisement_set().unwrap()
+    );
+    assert_eq!(conditional_log(&log).last().unwrap(), "restore");
+
+    // A committed candidate is alone in the confirmation window. Revert
+    // stages in reverse, this time freezing core rather than backup.
+    for (next, frozen) in [(&candidate, "backup"), (&original, "core")] {
+        h.mgr
+            .stage_transaction_config(next.clone(), full)
+            .await
+            .unwrap();
+        h.mgr.run_due_reconciles().await;
+        assert!(
+            h.mgr
+                .conditional_advertisements
+                .definitions
+                .iter()
+                .any(|d| d.retiring && d.name.starts_with(frozen))
+        );
+        commit_gate_stage(&mut h.mgr).await;
+        assert_eq!(
+            h.mgr.conditional_advertisements,
+            next.conditional_advertisement_set().unwrap()
+        );
+    }
+    h.shutdown().await;
+    relay.abort();
+}
+
+#[tokio::test]
+async fn transaction_gate_failed_live_undo_keeps_the_pair_but_reload_can_supersede_a_stage() {
+    for undo_failed in [false, true] {
+        let fixture = RsFixture::new();
+        let original = transaction_gate(&fixture, "backup");
+        let candidate = transaction_gate(&fixture, "core");
+        let mut h = GenerationHarness::new(&original);
+        let (_log, relay) = relay_conditional_to_real_rib(&mut h);
+        let token = h
+            .mgr
+            .stage_transaction_config(candidate.clone(), TransactionConfigScope::Full)
+            .await
+            .unwrap();
+        let paired = h.mgr.conditional_advertisements.clone();
+        if undo_failed {
+            h.mgr
+                .restore_transaction_config(token.after_live_restore(false))
+                .await
+                .unwrap();
+            h.mgr.run_due_reconciles().await;
+            assert_eq!(h.mgr.conditional_advertisements, paired);
+            assert!(h.mgr.conditional_reconcile_fenced);
+        } else {
+            let outcome = h.apply(&candidate).await;
+            assert!(
+                matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+                "{outcome:?}"
+            );
+            h.mgr.run_due_reconciles().await;
+            assert_eq!(
+                h.mgr.conditional_advertisements,
+                candidate.conditional_advertisement_set().unwrap()
+            );
+        }
+        h.shutdown().await;
+        relay.abort();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn transaction_gate_admission_refusal_is_clean_and_only_ack_loss_fences() {
+    for admitted in [false, true] {
+        let fixture = RsFixture::new();
+        let original = transaction_gate(&fixture, "backup");
+        let mut h = GenerationHarness::new(&original);
+        let (tx, mut rx) = mpsc::channel(1);
+        h.mgr.rib_tx = tx;
+        if !admitted {
+            rx.close();
+        }
+        let install = h.mgr.stage_transaction_config(
+            transaction_gate(&fixture, "core"),
+            TransactionConfigScope::Full,
+        );
+        let (result, ()) = tokio::join!(install, async {
+            if admitted {
+                let command = rx.recv().await.unwrap();
+                tokio::time::advance(RIB_REPLY_TIMEOUT * 2).await;
+                drop(command);
+            }
+        });
+        if admitted {
+            assert!(matches!(
+                result,
+                Err(ConfigTransactionApplyError::RecoveryRequired { .. })
+            ));
+        } else {
+            assert!(matches!(
+                result,
+                Err(ConfigTransactionApplyError::Unavailable(_))
+            ));
+        }
+        assert_eq!(h.mgr.conditional_reconcile_fenced, admitted);
+        assert_eq!(h.mgr.current_config, original);
+        h.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn transaction_gate_undelivered_token_unwinds_before_another_stage() {
+    let fixture = RsFixture::new();
+    let original = transaction_gate(&fixture, "backup");
+    let mut h = GenerationHarness::new(&original);
+    let (log, relay) = relay_conditional_to_real_rib(&mut h);
+    let (tx, rx) = mpsc::channel(4);
+    let (internal, commands) = mpsc::channel(4);
+    h.mgr.rx = rx;
+    h.mgr.internal_rx = Some(commands);
+    let actor = tokio::spawn(h.mgr.run());
+    let (reply, abandoned) = oneshot::channel();
+    drop(abandoned);
+    internal
+        .send(InternalCommand::StageTransactionConfig {
+            candidate: Box::new(transaction_gate(&fixture, "core")),
+            scope: TransactionConfigScope::Full,
+            reply,
+        })
+        .await
+        .unwrap();
+    let (reply, staged) = oneshot::channel();
+    internal
+        .send(InternalCommand::StageTransactionConfig {
+            candidate: Box::new(original),
+            scope: TransactionConfigScope::Full,
+            reply,
+        })
+        .await
+        .unwrap();
+    staged.await.unwrap().unwrap();
+    assert_eq!(
+        conditional_log(&log),
+        ["install [10.0.0.2, 2001:db8::3]", "restore"]
+    );
+    tx.send(PeerManagerCommand::Shutdown).await.unwrap();
+    actor.await.unwrap();
+    relay.abort();
+}
+
+#[tokio::test]
+async fn transaction_gate_membership_installs_before_reshape_and_restores_on_refusal() {
+    for attach in [true, false] {
+        let fixture = RsFixture::new();
+        let prior = transaction_gate(&fixture, "backup");
+        let mut h = GenerationHarness::new(&prior);
+        let (log, sets, relay) = relay_conditional_sets_to_real_rib(&mut h);
+        let address = if attach { "10.0.0.9" } else { "10.0.0.2" }
+            .parse()
+            .unwrap();
+        let event = if attach {
+            ConfigEvent::SetNeighborPeerGroup {
+                address,
+                interface: None,
+                peer_group: "members".into(),
+                ack: None,
+            }
+        } else {
+            ConfigEvent::ClearNeighborPeerGroup {
+                address,
+                interface: None,
+                ack: None,
+            }
+        };
+        h.mgr.inject_reconfigure_failures.insert(key(address), 0);
+        let outcome = Box::pin(
+            h.mgr
+                .apply_peer_group_change_owned(event, vec![key(address)]),
+        )
+        .await;
+        assert!(
+            matches!(
+                outcome,
+                OwnedCatalogMutationOutcome::RejectedNoEffect(_)
+                    | OwnedCatalogMutationOutcome::FullyCompensated(_)
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            conditional_log(&log).last().map(String::as_str),
+            Some("restore"),
+            "{outcome:?}"
+        );
+        {
+            let sets = sets.lock().unwrap();
+            let names = &sets[0].attachments[&key(address).rib_endpoint()];
+            assert_eq!(names.len(), 1);
+            assert_eq!(names[0].as_ref() == "backup", attach);
+        }
+        assert_eq!(
+            h.mgr.conditional_advertisements,
+            prior.conditional_advertisement_set().unwrap()
+        );
+        h.shutdown().await;
+        relay.abort();
+    }
+}
+
 fn installed_attachments(harness: &GenerationHarness) -> Vec<(String, Vec<String>)> {
     harness
         .mgr

@@ -156,8 +156,8 @@ changes apply or both roll back.
 Already queued updates keep their original settings. Graceful Restart helpers
 can still withdraw stale routes during the pause.
 
-When a reload or catalog edit changes a conditional advertisement and an
-export chain, a route must pass both the prior and new gates until the new
+When a reload, catalog edit or config transaction changes a conditional
+advertisement and an export chain, a route must pass both gates until the new
 chain is in place. The prior gate keeps its last decision while the new one
 tracks condition changes and settle timers. A delayed reconcile can delay
 newly permitted announcements. A route already sent that only the new gate
@@ -165,6 +165,9 @@ suppresses can remain advertised until the closing install succeeds and the
 peer resyncs. On rollback the old gate stays in force until
 the prior chains are restored. An interface-only neighbor awaiting a rebind
 keeps its old gate until that session stops.
+Changing a neighbor's peer group installs the new gate before the replacement
+session starts. A commit awaiting confirmation uses the committed gate.
+Aborting it or letting it expire applies both gates again during the revert.
 
 In `rustbgpd --diff --json`, a field's `impact: "hot_applied"` describes
 this in-place application path; it is not a promise that BGP stays Established.

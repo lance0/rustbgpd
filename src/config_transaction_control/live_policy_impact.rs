@@ -322,7 +322,11 @@ async fn rollback_live_policy_and_snapshot(
     let live_rollback = send_restore_resolved_policy_snapshot(peer_mgr_tx, priors, Vec::new())
         .await
         .map(|restored| restored.reset_sessions);
-    let snapshot_rollback = restore_preloaded_config_snapshot(peer_mgr_internal_tx, rollback).await;
+    let snapshot_rollback = restore_preloaded_config_snapshot(
+        peer_mgr_internal_tx,
+        rollback.after_live_restore(live_rollback.is_ok()),
+    )
+    .await;
     match (live_rollback, snapshot_rollback) {
         (Ok(reset_sessions), Ok(())) if reset_sessions.is_empty() && !chains_changed => original,
         // The candidate chains were re-evaluated and then restored, which

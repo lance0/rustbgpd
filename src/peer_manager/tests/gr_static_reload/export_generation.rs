@@ -457,15 +457,9 @@ async fn detaching_gate_cannot_expose_the_old_export_chain() {
     );
 }
 
-// `SetPolicy` on one definition used both as the export chain and as a gate's
-// advertise policy. A route received between the two steps is exported at once.
-async fn catalog_policy_edit(denied: &str) -> Vec<AsPath> {
-    use rustbgpd_api::peer_types::{
-        OwnedCatalogMutation, OwnedCatalogMutationOutcome, PeerManagerCommand,
-    };
-    let config = |denied: &str| {
-        load_test_config(&format!(
-            r#"{BASE}
+fn shared_gate_config(denied: &str) -> crate::config::Config {
+    load_test_config(&format!(
+        r#"{BASE}
 [policy.definitions.shared]
 default_action = "permit"
 [[policy.definitions.shared.statements]]
@@ -478,9 +472,16 @@ condition_prefixes = ["10.0.0.0/8"]
 {CLIENT}
 export_policy_chain = ["shared"]
 conditional_advertisements = ["backup"]"#
-        ))
+    ))
+}
+
+// `SetPolicy` on one definition used both as the export chain and as a gate's
+// advertise policy. A route received between the two steps is exported at once.
+async fn catalog_policy_edit(denied: &str) -> Vec<AsPath> {
+    use rustbgpd_api::peer_types::{
+        OwnedCatalogMutation, OwnedCatalogMutationOutcome, PeerManagerCommand,
     };
-    let (mut f, mut socket) = Box::pin(client(&config("192.0.2.128/25"))).await;
+    let (mut f, mut socket) = Box::pin(client(&shared_gate_config("192.0.2.128/25"))).await;
     f.mgr.reconcile_conditional_advertisements().await;
     await_loc_rib_count(&f.rib_tx, 1).await;
     let (tx, mut rx) = mpsc::channel(64);
@@ -522,7 +523,7 @@ conditional_advertisements = ["backup"]"#
             }
         }
     });
-    let next = config(denied);
+    let next = shared_gate_config(denied);
     let (reply, response) = oneshot::channel();
     let _ = Box::pin(
         f.mgr
@@ -635,4 +636,116 @@ conditional_advertisements = ["backup"]
     let seen = before_refresh(&mut socket).await;
     f.rib_task.abort();
     assert_eq!(seen, Vec::<AsPath>::new());
+}
+
+// The same shared-definition edit as `catalog_policy_edit`, applied
+// as a config transaction through the owner loop: stage, then live impact.
+async fn transaction_policy_edit(denied: &str) -> Vec<AsPath> {
+    use crate::peer_manager::{InternalCommand, TransactionConfigScope};
+    use rustbgpd_api::peer_types::{PeerManagerCommand, ResolvedPeerPolicy};
+    let old = shared_gate_config("192.0.2.128/25");
+    let next = shared_gate_config(denied);
+    let class =
+        crate::config::classify_config_transaction_v1(&crate::config::diff_config(&old, &next));
+    assert_eq!(
+        class.supported_sections,
+        ["[policy] definitions", "[policy] live impact"]
+    );
+    assert!(class.unsupported_sections.is_empty(), "{class:?}");
+    assert!(class.restart_required_sections.is_empty(), "{class:?}");
+
+    let (mut f, mut socket) = Box::pin(client(&old)).await;
+    await_loc_rib_count(&f.rib_tx, 1).await;
+    f.mgr.run_due_reconciles().await;
+    let (tx, rx) = mpsc::channel(8);
+    let (internal_tx, internal_rx) = mpsc::channel(8);
+    f.mgr.rx = rx;
+    f.mgr.internal_rx = Some(internal_rx);
+    let run = tokio::spawn(f.mgr.run());
+    let (reply, staged) = oneshot::channel();
+    internal_tx
+        .send(InternalCommand::StageTransactionConfig {
+            candidate: Box::new(next.clone()),
+            scope: TransactionConfigScope::Full,
+            reply,
+        })
+        .await
+        .unwrap();
+    let _rollback = staged.await.unwrap().unwrap();
+    // The coordinator resolves the live targets here.
+    let chains = next
+        .effective_policy_for_neighbor(&next.neighbors[0], false)
+        .unwrap();
+    // The owner answers a read only after the loop turn that follows the stage.
+    let (reply, listed) = oneshot::channel();
+    tx.send(PeerManagerCommand::ListPeers { reply })
+        .await
+        .unwrap();
+    listed.await.unwrap();
+    // A route received between the two steps is exported at once.
+    let mut route = route_from_peer(
+        Prefix::V4(target()),
+        "10.0.0.3".parse().unwrap(),
+        rustbgpd_rib::RouteOrigin::Ebgp,
+        0,
+        OBSERVER,
+    );
+    route.attributes = rustbgpd_rib::AttrSet::new(vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(path(vec![OBSERVER_ASN])),
+    ]);
+    f.rib_tx
+        .send(RibUpdate::RoutesReceived {
+            peer: observer_peer(),
+            session_id: 1,
+            announced: vec![route],
+            withdrawn: vec![],
+            flowspec_announced: vec![],
+            flowspec_withdrawn: vec![],
+            evpn_announced: vec![],
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        })
+        .await
+        .unwrap();
+    await_loc_rib_count(&f.rib_tx, 2).await;
+    let (reply, applied) = oneshot::channel();
+    tx.send(PeerManagerCommand::ApplyPolicyImpactSnapshot {
+        static_targets: vec![ResolvedPeerPolicy {
+            address: SOURCE,
+            interface: None,
+            import_policy: chains.import,
+            export_policy: chains.export,
+        }],
+        dynamic_ranges: Vec::new(),
+        reply,
+    })
+    .await
+    .unwrap();
+    applied.await.unwrap().unwrap();
+    let (reply, committed) = oneshot::channel();
+    tx.send(PeerManagerCommand::CommitConfigSnapshotStage { reply })
+        .await
+        .unwrap();
+    committed.await.unwrap().unwrap();
+    let seen = before_refresh(&mut socket).await;
+    run.abort();
+    f.rib_task.abort();
+    seen
+}
+
+#[tokio::test]
+async fn review_transaction_policy_edit_control_keeps_the_gate() {
+    assert_eq!(
+        Box::pin(transaction_policy_edit("198.51.100.0/24")).await,
+        Vec::<AsPath>::new()
+    );
+}
+
+#[tokio::test]
+async fn review_transaction_policy_edit_cannot_pair_the_new_gate_with_the_old_chain() {
+    assert_eq!(
+        Box::pin(transaction_policy_edit("203.0.113.0/24")).await,
+        Vec::<AsPath>::new()
+    );
 }
