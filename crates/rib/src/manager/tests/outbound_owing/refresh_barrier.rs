@@ -244,3 +244,53 @@ fn one_request_among_eight_writers() {
 fn one_request_among_thirty_two_writers() {
     refresh(V4, Debt::Cursor, 32);
 }
+
+#[test]
+fn operator_replay_answers_readiness_while_absorbing_owed_rows() {
+    let (mut manager, tx) = readiness_manager(1 << 20);
+    let _source = up(&mut manager, peer_v4(SOURCE), vec![V4]);
+    let peer = peer_v4(Ipv4Addr::new(10, 0, 1, 1));
+    let mut rx = up_session(&mut manager, peer, 0, vec![V4], 3);
+    send_all(&mut rx);
+    let sender = manager.outbound_peers[&peer].clone();
+    let held = sender.try_reserve_many(3).unwrap();
+    let rows: Vec<_> = (1..=u16::try_from(2 * CHUNK_ROWS + 1).unwrap())
+        .map(|key| (key, 0))
+        .collect();
+    // Overflow into a cursor, then change the retained keys again.
+    let kept = 65;
+    typed_received(&mut manager, V4, &rows[..kept], &[], 10);
+    typed_received(&mut manager, V4, &rows, &[], 20);
+    assert!(manager.owes_whole(peer, OwedFamily::of(V4).unwrap()));
+    drop(held); // Exactly enough room for debt, table and terminal.
+
+    let counts = watch_copy(&mut manager, tx);
+    let (replay, _enrolled) = rustbgpd_bmp::BmpReplay::new(Duration::from_secs(5));
+    let (ack, mut response) = oneshot::channel();
+    manager.handle_update(RibUpdate::ReplayPeerOutbound {
+        peer,
+        session_id: 0,
+        families: vec![V4],
+        replay: Arc::clone(&replay),
+        reply: ack,
+    });
+    response.try_recv().unwrap().unwrap();
+    assert!(!manager.owes(peer, V4));
+    let sent = send_all(&mut rx);
+    let [debt, table, terminal] = sent.as_slice() else {
+        panic!("expected debt, table and terminal");
+    };
+    for update in [debt, table] {
+        assert_eq!(update.announce.len(), rows.len());
+        assert!(update.replay.is_none());
+        assert_eq!(update.end_of_rib.len(), 0);
+    }
+    assert_eq!(terminal.end_of_rib, [V4]);
+    assert!(Arc::ptr_eq(terminal.replay.as_ref().unwrap(), &replay));
+    assert_eq!(counts[0].load(Ordering::Relaxed), kept + rows.len());
+    assert_eq!(
+        counts[1].load(Ordering::Relaxed),
+        2,
+        "readiness answered before the next replay insert"
+    );
+}
