@@ -2886,6 +2886,59 @@ impl RibManager {
             .get_or_insert(now + super::REGISTRATION_WAIT_SAMPLE_INTERVAL);
     }
 
+    /// A retained iBGP source can change roles without changing a single
+    /// winner. Restage its keys before a join can reuse the old verdicts:
+    /// filtering the replay alone cannot recover a newly permitted route.
+    fn restage_reflected_source(&mut self, source: PeerId) {
+        let Some(rib) = self.ribs.get(&source) else {
+            return;
+        };
+        if rib.is_empty() && rib.vpn_len() == 0 {
+            return;
+        }
+
+        // Only non-client iBGP receivers depend on the source's role.
+        // Both target flags are group keys, so this includes whole groups.
+        let mut targets: HashSet<_> = self
+            .outbound_peers
+            .keys()
+            .inspect(|_| self.replacement_checkpoint(false))
+            .copied()
+            .filter(|peer| !self.peer_is_ebgp[peer] && !self.peer_is_rr_client[peer])
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+
+        // Unicast and VPN are the shared replay tables. Use the ordinary
+        // delta passes so existing members also receive the correction,
+        // including withdrawals owed to a backpressured member.
+        let mut prefixes: HashSet<_> = rib
+            .release_prefixes_from(None)
+            .inspect(|_| self.replacement_checkpoint(false))
+            .collect();
+        let mut vpn = HashSet::new();
+        if rib.vpn_len() != 0 {
+            vpn.extend(
+                rib.iter_vpn_slots()
+                    .inspect(|_| self.replacement_checkpoint(false))
+                    .flatten()
+                    .filter(|route| !self.selection_deferred(route.afi_safi()))
+                    .map(|route| route.key().nlri_key),
+            );
+        }
+        if !vpn.is_empty() {
+            self.advance_advertised_pages_except_flowspec();
+            self.distribute_vpn_changes(&vpn, &vpn, Some(&targets));
+            super::retire_hash_set(&mut vpn, &mut || self.replacement_checkpoint(false));
+        }
+        if !prefixes.is_empty() {
+            self.distribute_changes_to_targets(&prefixes, &targets);
+            super::retire_hash_set(&mut prefixes, &mut || self.replacement_checkpoint(false));
+        }
+        super::retire_hash_set(&mut targets, &mut || self.replacement_checkpoint(false));
+    }
+
     /// Register the most recent live session (the last `live_sessions`
     /// entry) as the peer's active outbound registration and send it the
     /// initial table dump. Shared by `handle_peer_up` and collision failback;
@@ -2943,7 +2996,7 @@ impl RibManager {
         // (LAN-475). Insert/remove for the optional knobs: a replacement
         // session that dropped one must not inherit it.
         self.peer_is_ebgp.insert(peer, is_ebgp);
-        self.peer_is_rr_client.insert(peer, route_reflector_client);
+        let previous_client = self.peer_is_rr_client.insert(peer, route_reflector_client);
         self.peer_local_roles.insert(peer, local_role);
         if per_client_best {
             self.peer_per_client_best.insert(peer);
@@ -3068,6 +3121,11 @@ impl RibManager {
         }
         if gr_context.is_some() {
             self.remove_unlisted_llgr_paths(peer, &negotiated_llgr_families);
+        }
+        if self.cluster_id.is_some()
+            && previous_client.is_some_and(|old| old != route_reflector_client)
+        {
+            self.with_ingest_readiness(|manager| manager.restage_reflected_source(peer));
         }
         // The dying session's LLGR parameters must not drive a promotion
         // after re-establishment: if End-of-RIB is late and the GR timer
