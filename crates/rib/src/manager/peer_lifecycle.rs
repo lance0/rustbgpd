@@ -2886,6 +2886,39 @@ impl RibManager {
             .get_or_insert(now + super::REGISTRATION_WAIT_SAMPLE_INTERVAL);
     }
 
+    /// A retained iBGP source can change roles without changing a single
+    /// winner. Restage its keys before a join can reuse the old verdicts:
+    /// filtering the replay alone cannot recover a newly permitted route.
+    fn restage_reflected_source(&mut self, source: PeerId) {
+        if self
+            .ribs
+            .get(&source)
+            .is_none_or(|rib| rib.family_table_lengths() == [0; 7])
+        {
+            return;
+        }
+
+        // Both flags are group keys: this covers whole groups. Select tables
+        // independently of live receivers so a prepared destination cannot
+        // later replay the old role, even if its last prospective member left.
+        let targets: HashSet<_> = self
+            .outbound_peers
+            .keys()
+            .inspect(|_| self.replacement_checkpoint(false))
+            .copied()
+            .filter(|peer| !self.peer_is_ebgp[peer] && !self.peer_is_rr_client[peer])
+            .collect();
+        let groups: HashSet<_> = self
+            .group_ribs
+            .iter()
+            .inspect(|_| self.replacement_checkpoint(false))
+            .filter_map(|(&gid, group)| (!group.is_ebgp && !group.is_rr_client).then_some(gid))
+            .collect();
+        if !targets.is_empty() || !groups.is_empty() {
+            self.restage_export_groups_and_resync(targets, groups);
+        }
+    }
+
     /// Register the most recent live session (the last `live_sessions`
     /// entry) as the peer's active outbound registration and send it the
     /// initial table dump. Shared by `handle_peer_up` and collision failback;
@@ -2943,7 +2976,7 @@ impl RibManager {
         // (LAN-475). Insert/remove for the optional knobs: a replacement
         // session that dropped one must not inherit it.
         self.peer_is_ebgp.insert(peer, is_ebgp);
-        self.peer_is_rr_client.insert(peer, route_reflector_client);
+        let previous_client = self.peer_is_rr_client.insert(peer, route_reflector_client);
         self.peer_local_roles.insert(peer, local_role);
         if per_client_best {
             self.peer_per_client_best.insert(peer);
@@ -3068,6 +3101,11 @@ impl RibManager {
         }
         if gr_context.is_some() {
             self.remove_unlisted_llgr_paths(peer, &negotiated_llgr_families);
+        }
+        if self.cluster_id.is_some()
+            && previous_client.is_some_and(|old| old != route_reflector_client)
+        {
+            self.with_ingest_readiness(|manager| manager.restage_reflected_source(peer));
         }
         // The dying session's LLGR parameters must not drive a promotion
         // after re-establishment: if End-of-RIB is late and the GR timer
