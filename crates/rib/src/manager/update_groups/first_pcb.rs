@@ -73,10 +73,6 @@ impl FirstPcbCommit {
         });
         if new.is_some() || !prepared.rows.withdraw.is_empty() {
             let local_source = prepared.rows.local_sources.remove(&key);
-            let received_source_path_id = new
-                .as_ref()
-                .map(|_| prepared.rows.received_source_path_ids.pop().unwrap_or(0))
-                .unwrap_or(0);
             if new.is_some() && group.table.get(&prefix, 0).is_none() {
                 group.table.prepare_first_group_insert();
             }
@@ -87,7 +83,6 @@ impl FirstPcbCommit {
                 prefix,
                 path_id: 0,
                 local_source,
-                received_source_path_id,
                 new,
                 lane: None,
                 old_source: None,
@@ -258,7 +253,6 @@ mod tests {
                 source_attrs: None,
                 policy_label: None,
                 winner_source: peer,
-                received_source_path_id: 0,
             };
             for _ in 0..count {
                 rows.push(runner.clone());

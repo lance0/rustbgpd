@@ -4305,7 +4305,6 @@ fn a_deferral_after_the_tombstones_retire_copies_the_withdrawals_again() {
     let mut stage = GroupStageOutput::default();
     stage.deltas.push(GroupDelta {
         local_source: None,
-        received_source_path_id: 0,
         prefix: key.0,
         path_id: 0,
         new: None,

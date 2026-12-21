@@ -2751,11 +2751,13 @@ fn aspa_cache_update_revalidates_ipv6_add_path_and_reruns_selection() {
     assert_eq!(manager.loc_rib.get(&prefix).unwrap().path_id, 1);
 }
 
-fn advertised_route_validation_state_case(grouped: bool) {
-    use crate::update::RouteQueryFilter;
-    use rustbgpd_rpki::{AspaRecord, AspaTable, VrpEntry, VrpTable};
-    use rustbgpd_wire::{AspaValidation, AspaValidationContext};
-
+fn advertised_validation_fixture(
+    grouped: bool,
+) -> (
+    RibManager,
+    PeerId,
+    mpsc::Receiver<crate::update::OutboundRouteUpdate>,
+) {
     let mut manager = if grouped {
         let (_tx, rx) = mpsc::channel(1);
         RibManager::new(
@@ -2768,9 +2770,8 @@ fn advertised_route_validation_state_case(grouped: bool) {
     } else {
         delta_manager()
     };
-    let source = Ipv4Addr::new(1, 0, 0, 1);
     let target = peer_v4(Ipv4Addr::new(1, 0, 0, 2));
-    let (outbound_tx, _outbound_rx) = mpsc::channel(64);
+    let (outbound_tx, outbound_rx) = mpsc::channel(64);
     manager.handle_update(RibUpdate::PeerUp {
         supersedes: None,
         per_client_best: false,
@@ -2794,7 +2795,16 @@ fn advertised_route_validation_state_case(grouped: bool) {
         negotiated_llgr_families: vec![],
     });
     assert_eq!(manager.grouped_member_of(target).is_some(), grouped);
+    (manager, target, outbound_rx)
+}
 
+fn advertised_route_validation_state_case(grouped: bool) {
+    use crate::update::RouteQueryFilter;
+    use rustbgpd_rpki::{AspaRecord, AspaTable, VrpEntry, VrpTable};
+    use rustbgpd_wire::{AspaValidation, AspaValidationContext};
+
+    let (mut manager, target, _outbound_rx) = advertised_validation_fixture(grouped);
+    let source = Ipv4Addr::new(1, 0, 0, 1);
     let prefix = Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), 24);
     let mut route = make_route_with_as_path(prefix, source, vec![65002, 65001]);
     route.aspa_context = crate::route::AspaContextId::intern(AspaValidationContext {
@@ -2863,44 +2873,8 @@ fn advertised_route_validation_state_two_candidates_case(grouped: bool) {
     use rustbgpd_rpki::{AspaRecord, AspaTable, VrpEntry, VrpTable};
     use rustbgpd_wire::{AspaValidation, AspaValidationContext};
 
-    let mut manager = if grouped {
-        let (_tx, rx) = mpsc::channel(1);
-        RibManager::new(
-            rx,
-            dummy_query_rx(),
-            None,
-            Some(Ipv4Addr::new(192, 0, 2, 254)),
-            BgpMetrics::new(),
-        )
-    } else {
-        delta_manager()
-    };
+    let (mut manager, target, mut outbound_rx) = advertised_validation_fixture(grouped);
     let source = Ipv4Addr::new(1, 0, 0, 1);
-    let target = peer_v4(Ipv4Addr::new(1, 0, 0, 2));
-    let (outbound_tx, _outbound_rx) = mpsc::channel(64);
-    manager.handle_update(RibUpdate::PeerUp {
-        supersedes: None,
-        per_client_best: false,
-        interpret_rfc1997: true,
-        session_id: 0,
-        peer: target,
-        peer_asn: 65001,
-        peer_router_id: Ipv4Addr::new(1, 0, 0, 2),
-        outbound_tx,
-        export_policy: None,
-        sendable_families: ipv4_sendable(),
-        is_ebgp: true,
-        route_reflector_client: false,
-        orr_vantage: None,
-        add_path_send_families: if grouped {
-            vec![]
-        } else {
-            vec![((Afi::Ipv4, Safi::Unicast), 8)]
-        },
-        negotiated_orf_recv: vec![],
-        negotiated_llgr_families: vec![],
-    });
-    assert_eq!(manager.grouped_member_of(target).is_some(), grouped);
 
     let prefix = Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), 24);
     let context = |neighbor_asn| {
@@ -2918,6 +2892,7 @@ fn advertised_route_validation_state_two_candidates_case(grouped: bool) {
     second.aspa_context = context(65002);
     receive_batch(&mut manager, peer_v4(source), vec![first, second], None);
     drain_route_chunks(&mut manager);
+    while outbound_rx.try_recv().is_ok() {}
 
     let advertised = |manager: &mut RibManager, filter: Option<&RouteQueryFilter>| {
         let (reply, mut response) = oneshot::channel();
@@ -2959,6 +2934,7 @@ fn advertised_route_validation_state_two_candidates_case(grouped: bool) {
     let (best_validation, best_aspa) = (best.validation_state, best.aspa_state);
     assert_eq!(best_validation, RpkiValidation::Valid);
     assert_eq!(best_aspa, AspaValidation::Valid);
+    assert!(outbound_rx.is_empty(), "verdict-only change sent an UPDATE");
     let rows = advertised(&mut manager, None);
     if grouped {
         assert_eq!(rows.len(), 1);

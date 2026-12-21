@@ -598,7 +598,6 @@ mod tests {
                     source_attrs: None,
                     policy_label: None,
                     winner_source: source,
-                    received_source_path_id: 0,
                 }),
             );
         }

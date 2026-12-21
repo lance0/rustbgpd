@@ -37,159 +37,59 @@ thread_local! {
     pub(super) static ROUTE_PAGE_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The advertised path ID is an outbound rank, not a received ID. Match a
-/// retained source's exact live fields through the outbound table's stored
-/// received-path identity, and use consensus only when that identity is not
-/// known. Never substitute a new winner, or change an entry in the committed
-/// table.
+/// Stale flags follow the source peer and NLRI across all received paths.
+/// An outbound Add-Path rank is not a received path ID.
 fn consensus<T: Copy + PartialEq>(mut values: impl Iterator<Item = T>) -> Option<T> {
     let first = values.next()?;
     values.all(|value| value == first).then_some(first)
 }
 
-type RouteRowFilter<'a> = dyn Fn(&crate::route::Route) -> bool + Send + Sync + 'a;
-
-#[derive(Clone, Copy)]
-struct SourceFields {
-    flags: Option<(bool, bool)>,
-    validation: Option<(RpkiValidation, AspaValidation)>,
-}
-
-fn fields_from_path(path: &crate::route::Route) -> SourceFields {
-    SourceFields {
-        flags: Some((
-            path.is_stale,
-            path.is_llgr_stale || path.attributes.summary().llgr_stale,
-        )),
-        validation: Some((path.validation_state, path.aspa_state)),
-    }
-}
-
-fn source_fields(rib: &AdjRibIn, prefix: &Prefix) -> SourceFields {
-    let mut paths = rib.iter_prefix(prefix);
-    let Some(first) = paths.next() else {
-        return SourceFields {
-            flags: None,
-            validation: None,
-        };
-    };
-    let flags = (
-        first.is_stale,
-        first.is_llgr_stale || first.attributes.summary().llgr_stale,
-    );
-    let validation = (first.validation_state, first.aspa_state);
-    let mut validation_agree = true;
-    for path in paths {
-        if (
-            path.is_stale,
-            path.is_llgr_stale || path.attributes.summary().llgr_stale,
-        ) != flags
-        {
-            return SourceFields {
-                flags: None,
-                validation: None,
+impl RibManager {
+    fn advertised_validation(
+        &self,
+        peer: PeerId,
+        row: &crate::Route,
+    ) -> Option<(RpkiValidation, AspaValidation)> {
+        let rib = self.ribs.get(&row.peer)?;
+        let source = if row.path_id == 0 {
+            // Single-best exports don't store the received ID. Prefer the
+            // same source's winner; otherwise require sibling agreement.
+            let Some(best) = self.loc_rib.get(&row.prefix).filter(|r| r.peer == row.peer) else {
+                return consensus(
+                    rib.iter_prefix(&row.prefix)
+                        .map(|r| (r.validation_state, r.aspa_state)),
+                );
             };
-        }
-        if (path.validation_state, path.aspa_state) != validation {
-            validation_agree = false;
-        }
-    }
-    SourceFields {
-        flags: Some(flags),
-        validation: validation_agree.then_some(validation),
-    }
-}
-
-fn apply_source_fields(row: &mut crate::route::Route, fields: SourceFields) {
-    if let Some((is_stale, is_llgr_stale)) = fields.flags {
-        row.is_stale = is_stale;
-        row.is_llgr_stale = is_llgr_stale;
-    }
-    if let Some((validation_state, aspa_state)) = fields.validation {
-        row.validation_state = validation_state;
-        row.aspa_state = aspa_state;
-    }
-}
-
-fn source_fields_change(row: &crate::route::Route, fields: SourceFields) -> bool {
-    fields.flags.is_some_and(|flags| {
-        flags
-            != (
-                row.is_stale,
-                row.is_llgr_stale || row.attributes.summary().llgr_stale,
-            )
-    }) || fields
-        .validation
-        .is_some_and(|validation| validation != (row.validation_state, row.aspa_state))
-}
-
-fn advertised_source_path_id(
-    grouped: Option<usize>,
-    rs_control: Option<(u32, u32)>,
-    group_ribs: &HashMap<usize, update_groups::GroupRibOut>,
-    adj_ribs_out: &HashMap<PeerId, AdjRibOut>,
-    peer: PeerId,
-    row: &crate::route::Route,
-) -> Option<u32> {
-    if let Some(gid) = grouped {
-        let group = group_ribs.get(&gid)?;
-        let entry =
-            group.adv_entry_post_backstop_for(peer, &row.prefix, row.path_id, rs_control)?;
-        return (entry.route.peer == row.peer).then_some(entry.received_source_path_id);
-    }
-    let out = adj_ribs_out.get(&peer)?;
-    out.get(&row.prefix, row.path_id)?;
-    Some(out.received_export_source(&row.prefix, row.path_id))
-}
-
-fn route_fields_with_tables(
-    ribs: &HashMap<PeerId, AdjRibIn>,
-    adj_ribs_out: &HashMap<PeerId, AdjRibOut>,
-    group_ribs: &HashMap<usize, update_groups::GroupRibOut>,
-    loc_rib: &crate::loc_rib::LocRib,
-    grouped: Option<usize>,
-    rs_control: Option<(u32, u32)>,
-    peer: PeerId,
-    row: &crate::route::Route,
-) -> SourceFields {
-    let Some(rib) = ribs.get(&row.peer) else {
-        return SourceFields {
-            flags: None,
-            validation: None,
+            best
+        } else {
+            let out = self.adj_ribs_out.get(&peer)?;
+            let id = if row.peer == LOCAL_PEER {
+                out.local_export_source(&row.prefix, row.path_id)?.path_id
+            } else {
+                out.received_export_source(&row.prefix, row.path_id)
+            };
+            rib.get(&row.prefix, id)?
         };
-    };
-    if let Some(source_path_id) =
-        advertised_source_path_id(grouped, rs_control, group_ribs, adj_ribs_out, peer, row)
-        && let Some(path) = rib.get(&row.prefix, source_path_id)
-    {
-        return fields_from_path(path);
+        Some((source.validation_state, source.aspa_state))
     }
-    // Single-best rows keep no received path-id vector. Their staged route
-    // comes from the current Loc-RIB best when the source peer still matches.
-    if row.path_id == 0
-        && let Some(best) = loc_rib.get(&row.prefix)
-        && best.peer == row.peer
-    {
-        return fields_from_path(best);
-    }
-    source_fields(rib, &row.prefix)
-}
 
-fn advertised_route_fields(
-    manager: &RibManager,
-    peer: PeerId,
-    row: &crate::route::Route,
-) -> SourceFields {
-    route_fields_with_tables(
-        &manager.ribs,
-        &manager.adj_ribs_out,
-        &manager.group_ribs,
-        &manager.loc_rib,
-        manager.grouped_member_of(peer),
-        manager.rs_control_context(peer),
-        peer,
-        row,
-    )
+    fn advertised_filter<'a>(
+        &'a self,
+        peer: PeerId,
+        filter: &'a RouteQueryFilter,
+    ) -> impl Fn(&crate::Route) -> bool + 'a {
+        move |route| {
+            if let Some(states) = self.advertised_validation(peer, route)
+                && states != (route.validation_state, route.aspa_state)
+            {
+                let mut row = route.clone();
+                (row.validation_state, row.aspa_state) = states;
+                filter(&row)
+            } else {
+                filter(route)
+            }
+        }
+    }
 }
 
 trait AdvertisedRow: Sized {
@@ -230,9 +130,25 @@ macro_rules! advertised_row {
 
 impl AdvertisedRow for crate::route::Route {
     fn refresh_live_fields(manager: &RibManager, peer: PeerId, rows: &mut [Self]) {
-        for row in rows {
-            let fields = advertised_route_fields(manager, peer, row);
-            apply_source_fields(row, fields);
+        for ranks in rows.chunk_by_mut(|a, b| a.peer == b.peer && a.prefix == b.prefix) {
+            let first = &ranks[0];
+            let Some(rib) = manager.ribs.get(&first.peer) else {
+                continue;
+            };
+            let flags = consensus(rib.iter_prefix(&first.prefix).map(|path| {
+                (
+                    path.is_stale,
+                    path.is_llgr_stale || path.attributes.summary().llgr_stale,
+                )
+            }));
+            for row in ranks {
+                if let Some(flags) = flags {
+                    (row.is_stale, row.is_llgr_stale) = flags;
+                }
+                if let Some(states) = manager.advertised_validation(peer, row) {
+                    (row.validation_state, row.aspa_state) = states;
+                }
+            }
         }
     }
 }
@@ -1794,36 +1710,13 @@ impl RibManager {
             if let Some(baseline) = self.grouped_dirty_unicast_baseline(peer) {
                 // The baseline is unordered, so each page scans it whole;
                 // it exists only until the member's next successful resync.
-                let advertised_filter = filter.map(|filter| {
-                    let grouped = self.grouped_member_of(peer);
-                    let rs_control = self.rs_control_context(peer);
-                    let ribs = &self.ribs;
-                    let adj_ribs_out = &self.adj_ribs_out;
-                    let group_ribs = &self.group_ribs;
-                    let loc_rib = &self.loc_rib;
-                    Box::new(move |route: &crate::route::Route| {
-                        let fields = route_fields_with_tables(
-                            ribs,
-                            adj_ribs_out,
-                            group_ribs,
-                            loc_rib,
-                            grouped,
-                            rs_control,
-                            peer,
-                            route,
-                        );
-                        if source_fields_change(route, fields) {
-                            let mut row = route.clone();
-                            apply_source_fields(&mut row, fields);
-                            filter(&row)
-                        } else {
-                            filter(route)
-                        }
-                    }) as Box<RouteRowFilter<'_>>
-                });
-                let original_filter = filter.map(|filter| &**filter);
-                let row_filter = advertised_filter.as_deref().or(original_filter);
-                let mut page = page_routes(baseline.unicast.values(), row_filter, after, page_size);
+                let advertised_filter = filter.map(|filter| self.advertised_filter(peer, filter));
+                let mut page = page_routes(
+                    baseline.unicast.values(),
+                    advertised_filter.as_ref(),
+                    after,
+                    page_size,
+                );
                 self.refresh_advertised_fields(scope, &mut page.routes);
                 self.advertised_next_hops(peer, &mut page.routes, Some(baseline));
                 // Advertised rows carry outbound path IDs, so they are not
@@ -1943,35 +1836,9 @@ impl RibManager {
                     page_size,
                 ),
                 RouteQueryScope::Advertised { peer } => {
-                    let advertised_filter = filter.map(|filter| {
-                        let grouped = self.grouped_member_of(peer);
-                        let rs_control = self.rs_control_context(peer);
-                        let ribs = &self.ribs;
-                        let adj_ribs_out = &self.adj_ribs_out;
-                        let group_ribs = &self.group_ribs;
-                        let loc_rib = &self.loc_rib;
-                        Box::new(move |route: &crate::route::Route| {
-                            let fields = route_fields_with_tables(
-                                ribs,
-                                adj_ribs_out,
-                                group_ribs,
-                                loc_rib,
-                                grouped,
-                                rs_control,
-                                peer,
-                                route,
-                            );
-                            if source_fields_change(route, fields) {
-                                let mut row = route.clone();
-                                apply_source_fields(&mut row, fields);
-                                filter(&row)
-                            } else {
-                                filter(route)
-                            }
-                        }) as Box<RouteRowFilter<'_>>
-                    });
-                    let original_filter = filter.map(|filter| &**filter);
-                    let row_filter = advertised_filter.as_deref().or(original_filter);
+                    let advertised_filter =
+                        filter.map(|filter| self.advertised_filter(peer, filter));
+                    let row_filter = advertised_filter.as_ref();
                     match self.grouped_advertised_routes_for_prefix(peer, prefix) {
                         // RFC 7947: an rs-control member's filter sees its
                         // wire form (prepend, control-community scrub), as

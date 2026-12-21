@@ -1097,12 +1097,11 @@ impl AdjRibOut {
         received_source_path_id: u32,
         checkpoint: &mut impl FnMut(),
     ) -> Option<PeerId> {
-        let received_source =
-            if route.peer != PeerId::LOCAL && route.path_id != 0 && received_source_path_id != 0 {
-                received_source_path_id
-            } else {
-                0
-            };
+        let received_source = if route.peer != PeerId::LOCAL && route.path_id != 0 {
+            received_source_path_id
+        } else {
+            0
+        };
         if let Some(scan) = &mut self.handoff {
             scan.record(route.prefix, None);
         }

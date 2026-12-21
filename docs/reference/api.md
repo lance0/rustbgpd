@@ -2333,6 +2333,14 @@ source has several paths, the view uses their flags only when all agree.
 If they disagree or no source path remains, the view keeps the flags from
 the last committed advertisement.
 
+For unicast Add-Path, RPKI and ASPA verdicts follow the received path ID
+stored for each advertised rank. Single-best exports do not store that ID.
+When the source peer also supplies the Loc-RIB winner, the listing uses
+that winner's verdicts. They can differ from the path sent if per-client
+selection chose another path from the same peer or a regroup is incomplete.
+Otherwise, the listing uses the source's verdicts only if all its paths
+agree. Without a match it keeps the last advertised verdicts.
+
 Unicast explain and `ListAdvertisedRoutes` return `FAILED_PRECONDITION` while
 the daemon does not know which routes a peer holds. The listing's message is
 `advertised routes are unavailable until outbound resynchronization

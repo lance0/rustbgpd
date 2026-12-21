@@ -451,13 +451,10 @@ impl RibManager {
                         .announce
                         .first()
                         .map(|route| route.peer);
-                    let source_path_ids =
-                        std::mem::take(&mut per_client_best_result.received_source_path_ids);
-                    for (index, (route, nh)) in per_client_best_result
+                    for (route, nh) in per_client_best_result
                         .announce
                         .drain(..)
                         .zip(per_client_best_result.next_hop_override.drain(..))
-                        .enumerate()
                     {
                         let (prior_route, prior_handle) = if route.path_id == 0 {
                             (prior_prefix.route, prior_prefix.handle)
@@ -489,10 +486,6 @@ impl RibManager {
                             local_source: per_client_best_result
                                 .local_sources
                                 .remove(&(route.prefix, route.path_id)),
-                            received_source_path_id: source_path_ids
-                                .get(index)
-                                .copied()
-                                .unwrap_or(0),
                             new: Some((route, nh)),
                             old_source,
                             prior_source_attrs,
@@ -513,7 +506,6 @@ impl RibManager {
                             path_id,
                             new: None,
                             local_source: None,
-                            received_source_path_id: 0,
                             old_source: prior_route.map(|r| r.peer),
                             prior_source_attrs:
                                 super::payload::capture_prior_source_attrs_with_route(
@@ -739,12 +731,10 @@ impl RibManager {
                 // its decision-attribution label tags the staged entry (or
                 // the denial residue) for join-time counter replay.
                 let label = out.evals.take_last().and_then(|(label, _, _)| label);
-                let source_path_ids = std::mem::take(&mut result.received_source_path_ids);
-                for (index, (route, nh)) in result
+                for (route, nh) in result
                     .announce
                     .drain(..)
                     .zip(result.next_hop_override.drain(..))
-                    .enumerate()
                 {
                     let (prior_route, prior_handle) = if route.path_id == 0 {
                         (prior_prefix.route, prior_prefix.handle)
@@ -785,7 +775,6 @@ impl RibManager {
                         prefix: *prefix,
                         path_id: route.path_id,
                         local_source: result.local_sources.remove(&(route.prefix, route.path_id)),
-                        received_source_path_id: source_path_ids.get(index).copied().unwrap_or(0),
                         new: Some((route, nh)),
                         old_source,
                         prior_source_attrs,
@@ -806,7 +795,6 @@ impl RibManager {
                         path_id,
                         new: None,
                         local_source: None,
-                        received_source_path_id: 0,
                         old_source: prior_route.map(|r| r.peer),
                         prior_source_attrs: super::payload::capture_prior_source_attrs_with_route(
                             group,

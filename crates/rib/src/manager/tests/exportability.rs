@@ -518,7 +518,6 @@ fn lazy_clean_group_prior_defers_only_for_a_resolved_eligible_stage() {
         7,
         vec![crate::manager::update_groups::GroupDelta {
             local_source: None,
-            received_source_path_id: 0,
             prefix: route.prefix,
             path_id: route.path_id,
             new: Some((route.clone(), None)),
@@ -1510,7 +1509,6 @@ fn clean_group_all_success_preserves_shared_payload_and_target_snapshot_fence() 
     );
     let deltas = [crate::manager::update_groups::GroupDelta {
         local_source: None,
-        received_source_path_id: 0,
         prefix: route.prefix,
         path_id: route.path_id,
         new: Some((route.clone(), None)),
@@ -1986,7 +1984,6 @@ fn clean_group_overlay_blocks_fast_path_and_retains_unrelated_family() {
     manager.set_exact_export_rejection(target, unrelated_key.clone(), true);
     let deltas = [crate::manager::update_groups::GroupDelta {
         local_source: None,
-        received_source_path_id: 0,
         prefix: route.prefix,
         path_id: route.path_id,
         new: Some((route.clone(), None)),
