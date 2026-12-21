@@ -615,7 +615,7 @@ fn an_equal_challenger_does_not_displace_the_stored_best() {
     clippy::too_many_lines,
     reason = "one fixture drives the three families through the same arrival and deletion order"
 )]
-fn tied_speaker_bests(successor_first: bool) -> [u32; 3] {
+fn tied_speaker_bests(successor_first: bool) -> ([u32; 3], u32) {
     const UNICAST: (Afi, Safi) = (Afi::Ipv4, Safi::Unicast);
     let endpoint = crate::peer_id::PeerEndpoint::new("192.0.2.7".parse().unwrap(), None);
     let old = PeerId::allocate(endpoint.clone());
@@ -760,34 +760,184 @@ fn tied_speaker_bests(successor_first: bool) -> [u32; 3] {
     let best = manager.loc_rib.get(&Prefix::V4(prefix)).unwrap();
     assert_eq!(asn(&best.attributes), 65002, "the deletion settles it");
     assert!(old.release() && new.release());
-    bests
+    (bests, expected)
 }
 
 /// One history, the only order production sends: the same route every time.
 #[test]
 fn tied_speakers_select_one_route_for_one_history() {
-    let runs: Vec<_> = (0..32).map(|_| tied_speaker_bests(false)).collect();
-    let distinct = |family: usize| {
-        let set: BTreeSet<u32> = runs.iter().map(|run| run[family]).collect();
-        set
-    };
-    println!(
-        "vpn {:?} labeled {:?} unicast {:?}",
-        distinct(0),
-        distinct(1),
-        distinct(2)
-    );
-    assert_eq!(distinct(2).len(), 1, "unicast");
-    assert_eq!(
-        (distinct(0).len(), distinct(1).len()),
-        (1, 1),
-        "VPN, labeled"
-    );
+    for _ in 0..32 {
+        let (bests, expected) = tied_speaker_bests(false);
+        assert_eq!(bests, [expected; 3], "each run picks its own lower handle");
+    }
 }
 
-/// The unicast choice between the two routes is their stable handle order,
+/// Each fresh pair chooses its own lower handle in either arrival order,
 /// not the first one seen.
 #[test]
 fn tied_speakers_select_the_same_unicast_route_in_either_order() {
-    assert_eq!(tied_speaker_bests(false)[2], tied_speaker_bests(true)[2]);
+    for successor_first in [false, true] {
+        let (bests, expected) = tied_speaker_bests(successor_first);
+        assert_eq!(bests[2], expected);
+    }
+}
+
+/// Both handles carry identical attributes, so deleting the winning lower
+/// handle must still replace the stored route with the surviving higher one.
+#[test]
+fn deleting_the_lower_handle_selects_the_surviving_higher_peer_with_identical_attributes() {
+    let endpoint = crate::peer_id::PeerEndpoint::new("192.0.2.7".parse().unwrap(), None);
+    let first = PeerId::allocate(endpoint.clone());
+    let second = PeerId::allocate(endpoint);
+    let (lower, higher) = if first < second {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    let mut manager = manager();
+    let attributes = Arc::new(AttrSet::new(vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath {
+            segments: vec![AsPathSegment::AsSequence(vec![65001])],
+        }),
+        PathAttribute::LocalPref(100),
+    ]));
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 24);
+    let send = |manager: &mut RibManager, peer: PeerId| {
+        register_test_peer(manager, peer, 0);
+        let (mut vpn, mut labeled) = (vpn_route(0, 0, 0, 0), labeled_route(0, 0, 0, 0));
+        let mut unicast = make_route(prefix, Ipv4Addr::new(192, 0, 2, 1));
+        (vpn.peer, labeled.peer, unicast.peer) = (peer, peer, peer);
+        vpn.origin_type = crate::route::RouteOrigin::Ebgp;
+        labeled.origin_type = crate::route::RouteOrigin::Ebgp;
+        vpn.peer_router_id = Ipv4Addr::new(192, 0, 2, 254);
+        labeled.peer_router_id = Ipv4Addr::new(192, 0, 2, 254);
+        unicast.peer_router_id = Ipv4Addr::new(192, 0, 2, 254);
+        vpn.attributes = Arc::clone(&attributes);
+        labeled.attributes = Arc::clone(&attributes);
+        unicast.attributes = Arc::clone(&attributes);
+        manager.handle_update(RibUpdate::VpnRoutesReceived {
+            peer,
+            session_id: 0,
+            announced: vec![vpn],
+            withdrawn: vec![],
+        });
+        manager.handle_update(RibUpdate::LabeledRoutesReceived {
+            peer,
+            session_id: 0,
+            announced: vec![labeled],
+            withdrawn: vec![],
+        });
+        manager.enqueue_routes_received(
+            peer,
+            vec![unicast],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            None,
+        );
+        drain_route_chunks(manager);
+    };
+    for peer in [lower, higher] {
+        send(&mut manager, peer);
+    }
+    let vpn_key = vpn_route(0, 0, 0, 0).nlri.key();
+    let labeled_key = labeled_route(0, 0, 0, 0).nlri.key();
+    let best_peers = |manager: &RibManager| {
+        [
+            manager.loc_rib.get_vpn(&vpn_key).unwrap().peer,
+            manager.loc_rib.get_labeled(&labeled_key).unwrap().peer,
+            manager.loc_rib.get(&Prefix::V4(prefix)).unwrap().peer,
+        ]
+    };
+    assert_eq!(best_peers(&manager), [lower; 3]);
+    manager.handle_update(RibUpdate::PeerDeleted {
+        peer: lower,
+        label: None,
+        keep_series: true,
+    });
+    assert_eq!(best_peers(&manager), [higher; 3]);
+    assert!(lower.release() && higher.release());
+}
+
+/// The predecessor's EVPN route and its successor's route share one key and
+/// endpoint, tied through every EVPN decision step until the final handle
+/// order. Returns the Loc-RIB EVPN best and that run's lower handle after a
+/// better third route withdraws.
+fn tied_evpn_speaker_best(successor_first: bool) -> (PeerId, PeerId) {
+    let endpoint = crate::peer_id::PeerEndpoint::new("192.0.2.7".parse().unwrap(), None);
+    let old = PeerId::allocate(endpoint.clone());
+    let new = PeerId::allocate(endpoint);
+    let route = || make_evpn_imet(Ipv4Addr::new(192, 0, 2, 7), 100);
+    let key = route().key();
+    let send = |manager: &mut RibManager, peer: PeerId, mut announced: EvpnRibRoute| {
+        register_test_peer(manager, peer, 0);
+        announced.peer = peer;
+        manager.handle_update(RibUpdate::RoutesReceived {
+            peer,
+            session_id: 0,
+            announced: vec![],
+            withdrawn: vec![],
+            flowspec_announced: vec![],
+            flowspec_withdrawn: vec![],
+            evpn_announced: vec![announced],
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        });
+        drain_route_chunks(manager);
+    };
+    let mut manager = manager();
+    if successor_first {
+        send(&mut manager, new, route());
+        send(&mut manager, old, route());
+    } else {
+        send(&mut manager, old, route());
+        send(&mut manager, new, route());
+    }
+    assert!(manager.ribs[&old].get_evpn(&key).is_some());
+    assert!(manager.ribs[&new].get_evpn(&key).is_some());
+    let other = peer_v4(source(1));
+    let mut better = route();
+    AttrSet::edit(&mut better.attributes, |attrs| {
+        attrs.push(PathAttribute::LocalPref(200));
+    });
+    send(&mut manager, other, better);
+    // Withdraw the better third route so the rescan runs with old and new
+    // both present.
+    manager.handle_update(RibUpdate::RoutesReceived {
+        peer: other,
+        session_id: 0,
+        announced: vec![],
+        withdrawn: vec![],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![key],
+        validated_with: None,
+    });
+    drain_route_chunks(&mut manager);
+    let best = manager.loc_rib.get_evpn(&key).unwrap().peer;
+    let lower = old.min(new);
+    assert!(old.release() && new.release());
+    (best, lower)
+}
+
+/// One EVPN history selects the lower handle every time.
+#[test]
+fn tied_evpn_speakers_select_one_route_for_one_history() {
+    for _ in 0..32 {
+        let (best, lower) = tied_evpn_speaker_best(false);
+        assert_eq!(best, lower, "EVPN selection must use the lower handle");
+    }
+}
+
+/// EVPN selection does not depend on which handle arrived first.
+#[test]
+fn tied_evpn_speakers_select_the_same_route_in_either_order() {
+    for successor_first in [false, true] {
+        let (best, lower) = tied_evpn_speaker_best(successor_first);
+        assert_eq!(best, lower);
+    }
 }

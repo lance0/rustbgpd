@@ -1737,7 +1737,7 @@ pub fn evpn_stale_rank(route: &EvpnRibRoute) -> u8 {
 /// `best_path_cmp` and the other family chains:
 /// stale → `LocalPref` → `AS_PATH` length → ORIGIN → MED →
 /// eBGP > iBGP → effective BGP Identifier → `CLUSTER_LIST` length →
-/// peer address.
+/// peer address → immutable peer handle for two live handles of one endpoint.
 ///
 /// The identifier step compares `ORIGINATOR_ID` when present, else the
 /// advertising peer's BGP Identifier (RFC 4456 §9), and ranks a locally
@@ -1839,8 +1839,11 @@ pub(crate) fn evpn_cmp_with_reason(
         Ordering::Equal => {}
         other => return (other, R::ShorterClusterList),
     }
-    // 8. Final tiebreak: lower peer address wins (deterministic).
-    (a.peer.cmp_selection(b.peer), R::LowerPeerAddress)
+    // 8. Final tiebreak: lower peer address, then the immutable handle for
+    //    two live handles of one endpoint. EVPN has no path identifier, so
+    //    reuse the shared peer tie-break with the common path ID zero.
+    let (cmp, _) = crate::best_path::peer_tiebreak((a.peer, 0), (b.peer, 0));
+    (cmp, R::LowerPeerAddress)
 }
 
 /// Values for the decisive EVPN comparator step, in winner / comparison order.
@@ -1896,6 +1899,13 @@ pub(crate) fn evpn_reason_detail(
         ),
         R::LowerPeerAddress => match crate::best_path::scope_tie(a.peer, b.peer) {
             Some((x, y)) => format!("peer {x} versus {y} (scope tie-break)"),
+            None if a.peer != b.peer && a.peer.endpoint() == b.peer.endpoint() => {
+                let (left, right) = (a.peer.handle_parts(), b.peer.handle_parts());
+                format!(
+                    "peer {} handle {}.{} versus {}.{} (handle tie-break)",
+                    a.peer, left.0, left.1, right.0, right.1
+                )
+            }
             None => format!("peer {} versus {}", a.peer, b.peer),
         },
         _ => reason.code().to_string(),
@@ -4637,6 +4647,57 @@ mod tests {
                 "missing compared values: {detail}"
             );
         }
+    }
+
+    /// Two live handles of one EVPN endpoint order by the immutable handle
+    /// after the endpoint; MAC Mobility sequence and sticky protection stay
+    /// ahead of that step.
+    #[test]
+    fn evpn_handles_order_by_handle_and_keep_mac_mobility_above_it() {
+        use crate::best_path::BestPathReason as R;
+        let endpoint = crate::PeerEndpoint::new("192.0.2.7".parse().unwrap(), None);
+        let old = PeerId::allocate(endpoint.clone());
+        let new = PeerId::allocate(endpoint);
+        let (lower, higher) = if old < new { (old, new) } else { (new, old) };
+        let mut base = make_evpn_type2(1, vec![]);
+        base.peer = lower;
+        let mut other = base.clone();
+        other.peer = higher;
+        assert_eq!(
+            evpn_cmp_with_reason(&base, &other),
+            (Ordering::Less, R::LowerPeerAddress)
+        );
+        let (lx, ly) = lower.handle_parts();
+        let (hx, hy) = higher.handle_parts();
+        assert_eq!(
+            evpn_reason_detail(R::LowerPeerAddress, &base, &other),
+            format!("peer 192.0.2.7 handle {lx}.{ly} versus {hx}.{hy} (handle tie-break)")
+        );
+
+        let sequence = |seq, sticky| {
+            PathAttribute::ExtendedCommunities(vec![ExtendedCommunity::mac_mobility(sticky, seq)])
+        };
+        let mut moving_higher = other.clone();
+        AttrSet::edit(&mut moving_higher.attributes, |attrs| {
+            attrs.push(sequence(10, false));
+        });
+        assert_eq!(
+            evpn_cmp_with_reason(&moving_higher, &base),
+            (Ordering::Less, R::EvpnMacMobility)
+        );
+        let mut sticky_lower = base.clone();
+        AttrSet::edit(&mut sticky_lower.attributes, |attrs| {
+            attrs.push(sequence(1, true));
+        });
+        let mut nonsticky_higher = other;
+        AttrSet::edit(&mut nonsticky_higher.attributes, |attrs| {
+            attrs.push(sequence(99, false));
+        });
+        assert_eq!(
+            evpn_cmp_with_reason(&sticky_lower, &nonsticky_higher),
+            (Ordering::Less, R::EvpnMacMobility)
+        );
+        assert!(old.release() && new.release());
     }
 
     /// Two EVPN neighbors on one link-local address: the detail names each
