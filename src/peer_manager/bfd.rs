@@ -722,13 +722,6 @@ impl PeerManager {
                 .map(|managed| managed.handle().commands_sender());
             let coupling = self.bfd_coupling.as_mut().expect("BFD retry owns coupling");
             coupling.retry_cursor = Some(peer);
-            // Inside a generation an untaken change stays queued until it
-            // ends; only one that permits BGP supersedes a `BfdDown`.
-            if events.is_some_and(|events| {
-                events.has_pending_where(peer, |change| !down_only || change.permits_bgp())
-            }) {
-                continue;
-            }
             if retry.revision != coupling.configured.get(&peer).map(|params| params.revision) {
                 coupling.retries.remove(&peer);
                 continue;
@@ -737,7 +730,17 @@ impl PeerManager {
                 coupling.retries.remove(&peer);
                 continue;
             };
-            match commands.try_send(retry.intent.command()) {
+            // Inside a generation an untaken change stays queued until it
+            // ends; only one that permits BGP supersedes a `BfdDown`.
+            let Some(result) = BfdStateChangeReceiver::with_pending(events, peer, |pending| {
+                if pending.is_some_and(|change| !down_only || change.permits_bgp()) {
+                    return None;
+                }
+                Some(commands.try_send(retry.intent.command()))
+            }) else {
+                continue;
+            };
+            match result {
                 Ok(()) => {
                     coupling.retries.remove(&peer);
                     if retry.intent == BfdIntent::Start {
@@ -848,6 +851,37 @@ impl PeerManager {
     }
 
     fn release_bgp_bfd_hold(&mut self, peer: IpAddr) -> Result<(), String> {
+        let Some(revision) = self
+            .bfd_coupling
+            .as_ref()
+            .and_then(|c| c.configured.get(&peer))
+            .filter(|p| p.strict && p.scope_id.is_some())
+            .map(|p| p.revision)
+        else {
+            return self.start_bgp_if_held(peer);
+        };
+        // The actor can retire a dequeued Up's revision before we observe
+        // the link, even if the name is already back at the same index.
+        if self.link_check.bfd_retired.get(&peer) == Some(&revision) {
+            return Ok(());
+        }
+        let events = self.take_bfd_state_change_rx();
+        let result = BfdStateChangeReceiver::with_pending(events.as_ref(), peer, |pending| {
+            if pending.is_some_and(|change| {
+                change.revision == revision && change.state == rustbgpd_bfd::SessionState::AdminDown
+            }) {
+                return Ok(());
+            }
+            self.start_bgp_if_held(peer)
+        });
+        self.bfd_coupling
+            .as_mut()
+            .expect("configured")
+            .state_change_rx = events;
+        result
+    }
+
+    fn start_bgp_if_held(&mut self, peer: IpAddr) -> Result<(), String> {
         self.publish_bfd_scope(peer, true);
         self.cancel_bfd_retry(peer, None);
         if !self.bfd_withholding(&peer) {
@@ -1344,10 +1378,15 @@ impl PeerManager {
                 let key = self.unique_peer_key_for_address(params.peer)?;
                 let interface = key.interface.as_deref()?;
                 let links = &self.peers.get(&key)?.transport_config.link_state;
-                let current = links.resolve_interface(interface).or_else(|| {
-                    (retired || links.scope_reassigned(interface, scope))
-                        .then_some(WAITING_INTERFACE_SCOPE)
-                })?;
+                // A kernel fallback can still name an index the monitor says
+                // belongs to another link. The actor would immediately retire it.
+                let current = links
+                    .resolve_interface(interface)
+                    .filter(|&index| !links.scope_reassigned(interface, index))
+                    .or_else(|| {
+                        (retired || links.scope_reassigned(interface, scope))
+                            .then_some(WAITING_INTERFACE_SCOPE)
+                    })?;
                 // A binding owns moves to a different index. We may only
                 // restart its retired session on the original endpoint.
                 if bound && current != scope {
@@ -1799,7 +1838,7 @@ impl PeerManager {
             }
             if let Err(error) = self.release_bgp_bfd_hold(peer) {
                 warn!(%peer, %error, "BFD permits BGP: failed to (re)start session");
-            } else if hold.is_some() {
+            } else if hold.is_some() && !self.bfd_withholding(&peer) {
                 if change.remote_admin_down {
                     info!(%peer, "BFD remote AdminDown — allowing BGP (RFC 5882 §4.1)");
                 } else {
