@@ -1114,9 +1114,9 @@ mod linux {
         /// Required receive/transmit interface for an IPv6 link-local peer.
         /// Global IPv4/IPv6 sessions remain unscoped.
         scope_id: Option<u32>,
-        /// Prevalidated concrete destination; link-local addresses include the
-        /// required interface scope.
-        destination: SocketAddr,
+        /// Cleared for the rest of this revision once the monitor identifies
+        /// another interface at our index, even if later snapshots are invalid.
+        destination: Option<SocketAddr>,
         strict: bool,
         /// RFC 5883 multihop encapsulation: selects the UDP/4784 socket pair
         /// and rejects packets that arrive through the other mode's socket.
@@ -1506,7 +1506,7 @@ mod linux {
                 peer_label: params.peer_label.clone(),
                 peer_interface: params.peer_interface.clone(),
                 scope_id: params.scope_id,
-                destination: params.destination,
+                destination: Some(params.destination),
                 strict: params.strict,
                 multihop: params.multihop,
                 local_discriminator: discr,
@@ -1666,8 +1666,6 @@ mod linux {
             } else {
                 None
             };
-            let destination = entry.destination;
-            let multihop = entry.multihop;
             let mut actions = entry.session.administratively_down();
             // Send the final packet separately: reassignment cancels the entire
             // linger window, whereas a dropped datagram still needs retries.
@@ -1681,9 +1679,11 @@ mod linux {
                 .expect("draining a live session");
             self.by_discriminator.remove(&entry.local_discriminator);
             self.discriminators.release(entry.local_discriminator);
-            let Some(Action::SendPacket(packet)) = packet else {
+            let (Some(Action::SendPacket(packet)), Some(destination)) = (packet, entry.destination)
+            else {
                 return;
             };
+            let multihop = entry.multihop;
             let interface = entry.peer_interface;
             if retired
                 || self.send_packet(peer, &interface, destination, multihop, &packet, metrics)
@@ -2002,22 +2002,31 @@ mod linux {
             let Some(entry) = self.sessions.get(&peer) else {
                 return;
             };
-            if self.send_packet(
+            let Some(destination) = entry.destination else {
+                return;
+            };
+            let outcome = self.send_packet(
                 peer,
                 &entry.peer_interface,
-                entry.destination,
+                destination,
                 entry.multihop,
                 pkt,
                 metrics,
-            ) != SendOutcome::Sent
-            {
+            );
+            if outcome == SendOutcome::Dropped {
                 return;
             }
-            if let Some(entry) = self.sessions.get_mut(&peer) {
-                let remote_min_rx_us = entry.session.remote_min_rx_interval_us();
-                entry.last_tx_desired_min_tx_us = Some(pkt.desired_min_tx_interval);
-                entry.last_tx_remote_min_rx_us = Some(remote_min_rx_us);
+            let entry = self
+                .sessions
+                .get_mut(&peer)
+                .expect("sending for a live session");
+            if outcome == SendOutcome::Reassigned {
+                entry.destination = None;
+                return;
             }
+            let remote_min_rx_us = entry.session.remote_min_rx_interval_us();
+            entry.last_tx_desired_min_tx_us = Some(pkt.desired_min_tx_interval);
+            entry.last_tx_remote_min_rx_us = Some(remote_min_rx_us);
         }
 
         fn send_packet(
@@ -2723,46 +2732,68 @@ mod linux {
             );
         }
 
+        fn scope_snapshot(name: &str) -> std::sync::Arc<rustbgpd_transport::LinkSnapshot> {
+            use rustbgpd_transport::{LinkSnapshot, LinkState};
+            use std::collections::BTreeMap;
+            std::sync::Arc::new(LinkSnapshot {
+                valid: true,
+                links: BTreeMap::from([(
+                    4,
+                    LinkState {
+                        name: name.into(),
+                        admin_up: true,
+                        lower_up: true,
+                    },
+                )]),
+                ..LinkSnapshot::default()
+            })
+        }
+
+        fn scoped_loopback_params(receiver: &std::net::UdpSocket) -> super::BfdSessionParams {
+            let mut params = reload_params("fe80::2", 3);
+            params.peer_interface = "eth1".into();
+            params.scope_id = Some(4);
+            // A scoped destination with real loopback delivery, so an
+            // attempted send is observable without changing host interfaces.
+            let SocketAddr::V6(mut addr) = receiver.local_addr().unwrap() else {
+                unreachable!()
+            };
+            addr.set_scope_id(4);
+            params.destination = SocketAddr::V6(addr);
+            params
+        }
+
         #[tokio::test(start_paused = true)]
         async fn reassigned_scope_silences_active_and_lingering_transmissions() {
             use super::*;
-            use rustbgpd_transport::{LinkSnapshot, LinkState};
             use std::sync::Arc;
-            let snapshot = |name: &str| {
-                Arc::new(LinkSnapshot {
-                    valid: true,
-                    links: BTreeMap::from([(
-                        4,
-                        LinkState {
-                            name: name.into(),
-                            admin_up: true,
-                            lower_up: true,
-                        },
-                    )]),
-                    ..LinkSnapshot::default()
-                })
-            };
-            for (already_lingering, remove_on_rename) in
-                [(false, false), (true, false), (false, true)]
-            {
+            #[derive(Debug)]
+            enum Case {
+                Active,
+                Lingering,
+                RemoveOnRename,
+                RemoveAfterInvalidation,
+                Waiting,
+                Replace,
+            }
+            use Case::*;
+            for case in [
+                Active,
+                Lingering,
+                RemoveOnRename,
+                RemoveAfterInvalidation,
+                Waiting,
+                Replace,
+            ] {
                 let metrics = BgpMetrics::new();
                 let (status_tx, _rx) = watch::channel(Vec::new());
-                let (links, rx) = watch::channel(snapshot("eth1"));
+                let (links, rx) = watch::channel(scope_snapshot("eth1"));
                 let receiver = std::net::UdpSocket::bind("[::1]:0").unwrap();
                 receiver.set_nonblocking(true).unwrap();
                 let sender = loopback_family_sockets(true).unwrap().tx;
                 sender.writable().await.unwrap();
-                let mut params = reload_params("fe80::2", 3);
+                let mut params = scoped_loopback_params(&receiver);
                 let peer = params.peer;
-                params.peer_interface = "eth1".into();
-                params.scope_id = Some(4);
-                // A scoped destination with real loopback delivery, so an
-                // attempted send is observable without changing host interfaces.
-                let SocketAddr::V6(mut addr) = receiver.local_addr().unwrap() else {
-                    unreachable!()
-                };
-                addr.set_scope_id(4);
-                params.destination = SocketAddr::V6(addr);
                 let mut actor = socketless_actor(vec![params.clone()], &metrics, &status_tx);
                 actor.links = LinkStateFeed::new(rx, true);
                 actor.tx_v6 = Some(sender);
@@ -2779,13 +2810,13 @@ mod linux {
                 tokio::time::advance(Duration::from_millis(300)).await;
                 actor.fire_due_timers(&metrics, &status_tx);
                 assert!(!recv_packets(&receiver).is_empty(), "live scope sends");
-                if already_lingering {
+                if matches!(case, Lingering) {
                     actor.reconcile(&BfdRuntimeConfig::default(), &metrics, &status_tx);
                     assert_eq!(recv_packets(&receiver)[0].state, SessionState::AdminDown);
                     assert!(actor.lingering.contains_key(&peer));
                 }
-                links.send_replace(snapshot("other"));
-                if remove_on_rename {
+                links.send_replace(scope_snapshot("other"));
+                if matches!(case, RemoveOnRename) {
                     actor.reconcile(&BfdRuntimeConfig::default(), &metrics, &status_tx);
                     links.send_replace(Arc::default());
                 }
@@ -2798,27 +2829,42 @@ mod linux {
                 // An overrun can invalidate the snapshot after the first suppressed
                 // retry. Neither another retry nor shutdown may reuse the index.
                 links.send_replace(Arc::default());
-                if already_lingering || remove_on_rename {
-                    tokio::time::advance(Duration::from_millis(300)).await;
-                    actor.fire_due_timers(&metrics, &status_tx);
-                } else {
-                    params.scope_id = Some(super::super::WAITING_INTERFACE_SCOPE);
-                    params.enabled = false;
-                    params.revision += 1;
-                    actor.reconcile(
-                        &BfdRuntimeConfig {
+                match case {
+                    Active | Lingering | RemoveOnRename => {
+                        tokio::time::advance(Duration::from_millis(300)).await;
+                        actor.fire_due_timers(&metrics, &status_tx);
+                    }
+                    RemoveAfterInvalidation => {
+                        actor.reconcile(&BfdRuntimeConfig::default(), &metrics, &status_tx);
+                        assert!(!actor.lingering.contains_key(&peer));
+                    }
+                    Waiting | Replace => {
+                        if matches!(case, Waiting) {
+                            params.scope_id = Some(super::super::WAITING_INTERFACE_SCOPE);
+                            params.enabled = false;
+                        } else {
+                            links.send_replace(scope_snapshot("eth1"));
+                        }
+                        params.revision += 1;
+                        let desired = BfdRuntimeConfig {
                             sessions: vec![params],
-                        },
-                        &metrics,
-                        &status_tx,
-                    );
-                    assert!(!actor.sessions.contains_key(&peer));
-                    assert!(!actor.lingering.contains_key(&peer));
+                        };
+                        actor.reconcile(&desired, &metrics, &status_tx);
+                        assert!(!actor.lingering.contains_key(&peer));
+                        if matches!(case, Replace) {
+                            assert!(recv_packets(&receiver).is_empty(), "old revision sent");
+                            tokio::time::advance(Duration::from_secs(1)).await;
+                            actor.fire_due_timers(&metrics, &status_tx);
+                            assert_eq!(recv_packets(&receiver)[0].state, SessionState::Down);
+                            continue;
+                        }
+                        assert!(!actor.sessions.contains_key(&peer));
+                    }
                 }
                 let retries = recv_packets(&receiver).len();
                 actor.drain(&metrics, &status_tx);
                 let final_sends = recv_packets(&receiver).len();
-                assert_eq!((retries, final_sends), (0, 0), "retired scope sent again");
+                assert_eq!((retries, final_sends), (0, 0), "{case:?} sent again");
             }
         }
 
