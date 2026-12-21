@@ -933,7 +933,8 @@ impl RibManager {
             || record.sendable_families.is_empty()
             || record.sendable_families.iter().any(|&family| {
                 !(matches!(family, (Afi::Ipv4 | Afi::Ipv6, Safi::Unicast))
-                    || (empty_flowspec && matches!(family, (Afi::Ipv4 | Afi::Ipv6, Safi::FlowSpec))))
+                    || (empty_flowspec
+                        && matches!(family, (Afi::Ipv4 | Afi::Ipv6, Safi::FlowSpec | Safi::FlowSpecVpn))))
                     || self.selection_deferral.as_ref().is_some_and(|state| state.may_hold_family(family))
             })
             // With a local RR, export to a non-client depends on each source's
@@ -985,7 +986,7 @@ impl RibManager {
                 if record
                     .sendable_families
                     .iter()
-                    .any(|f| f.1 == super::Safi::FlowSpec)
+                    .any(|f| matches!(f.1, super::Safi::FlowSpec | super::Safi::FlowSpecVpn))
                 {
                     self.pending_replay_rows(peer).1.is_some()
                 } else {

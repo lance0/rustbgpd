@@ -9,7 +9,7 @@ use crate::test_support::peer_v4;
 use crate::update::{InjectOutcome, RibCommandError};
 use rustbgpd_wire::{ExtendedCommunity, RouteDistinguisher};
 
-const RD_A: RouteDistinguisher = RouteDistinguisher([0, 0, 0xfb, 0xf4, 0, 0, 0, 40]);
+pub(super) const RD_A: RouteDistinguisher = RouteDistinguisher([0, 0, 0xfb, 0xf4, 0, 0, 0, 40]);
 const RD_B: RouteDistinguisher = RouteDistinguisher([0, 0, 0xfb, 0xf4, 0, 0, 0, 41]);
 const RD_C: RouteDistinguisher = RouteDistinguisher([0, 0, 0xfb, 0xf4, 0, 0, 0, 42]);
 const GLOBAL: (Afi, Safi) = (Afi::Ipv4, Safi::FlowSpec);
@@ -46,7 +46,11 @@ fn key(rd: Option<RouteDistinguisher>) -> FlowSpecKey {
 }
 
 /// The same components are valid across both AFIs, global scope and each RD.
-fn local_port_rule(afi: Afi, rd: Option<RouteDistinguisher>, rt_value: u32) -> FlowSpecRoute {
+pub(super) fn local_port_rule(
+    afi: Afi,
+    rd: Option<RouteDistinguisher>,
+    rt_value: u32,
+) -> FlowSpecRoute {
     let mut route = local_rule(rd, rt_value);
     route.afi = afi;
     route.rule = port_rule(Ipv4Addr::UNSPECIFIED, afi, rd).rule;

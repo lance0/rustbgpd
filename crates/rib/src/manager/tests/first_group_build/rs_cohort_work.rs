@@ -265,6 +265,8 @@ async fn rs_control_rejoin_cohort_pages_every_initial_table() {
 }
 
 const MIXED: [(Afi, Safi); 2] = [V4[0], (Afi::Ipv4, Safi::FlowSpec)];
+const VPN_V4: (Afi, Safi) = (Afi::Ipv4, Safi::FlowSpecVpn);
+const VPN_V6: (Afi, Safi) = (Afi::Ipv6, Safi::FlowSpecVpn);
 
 fn insert_first_rule(manager: &mut RibManager) {
     manager.handle_update(other_route_input(|update| {
@@ -282,28 +284,46 @@ fn insert_first_rule(manager: &mut RibManager) {
 
 #[tokio::test]
 async fn empty_flowspec_rejoin_keeps_one_page_per_poll() {
-    for k in [8, 32] {
-        let Published {
-            mut manager,
-            tx,
-            _founder,
-            ..
-        } = published();
-        let clients = (1..=k)
-            .map(|n| (client(&mut manager, n, 64, None, &MIXED), &MIXED[..]))
-            .collect();
-        let work = Box::pin(drive(manager, tx, clients)).await;
-        assert!(work.peak_rows <= REGISTRATION_PAGE_SIZE, "K={k}: {work:?}");
-        assert!(
-            work.peak_visits <= REGISTRATION_PAGE_SIZE,
-            "K={k}: {work:?}"
-        );
-        assert!(work.polls >= usize::from(k) * usize::from(PAGES));
+    const VPN: [(Afi, Safi); 2] = [V4[0], VPN_V4];
+    const DUAL_VPN: [(Afi, Safi); 3] = [DUAL[0], DUAL[1], VPN_V6];
+    for families in [&MIXED[..], &VPN[..], &DUAL_VPN[..]] {
+        let dual = families.contains(&DUAL[1]);
+        for k in [8, 32] {
+            let Published {
+                mut manager,
+                tx,
+                _founder,
+                _dual_founder,
+            } = published_shape(ROWS, dual);
+            let clients = (1..=k)
+                .map(|n| (client(&mut manager, n, 64, None, families), families))
+                .collect();
+            let work = Box::pin(drive(manager, tx, clients)).await;
+            assert!(
+                work.peak_rows <= REGISTRATION_PAGE_SIZE,
+                "{families:?} K={k}: {work:?}"
+            );
+            assert!(
+                work.peak_visits <= REGISTRATION_PAGE_SIZE,
+                "{families:?} K={k}: {work:?}"
+            );
+            let pages = usize::from(PAGES) * if dual { 2 } else { 1 };
+            assert!(work.polls >= usize::from(k) * pages);
+        }
     }
 }
 
 #[tokio::test(start_paused = true)]
 async fn first_flowspec_rule_at_registration_or_mid_replay_precedes_its_marker() {
+    for family in [MIXED[1], VPN_V4, VPN_V6] {
+        check_first_rule_order(family);
+    }
+}
+
+fn check_first_rule_order(family: (Afi, Safi)) {
+    use crate::manager::tests::vpn_flowspec::{RD_A, local_port_rule};
+
+    let families = [V4[0], family];
     for (before, capacity) in [(true, 64), (false, 64), (false, 1)] {
         let Published {
             mut manager,
@@ -311,15 +331,11 @@ async fn first_flowspec_rule_at_registration_or_mid_replay_precedes_its_marker()
             _founder,
             ..
         } = published();
-        let rule = crate::test_support::make_flowspec_route(OTHER);
-        let mut rx = client(&mut manager, 1, capacity, None, &MIXED);
-        if before {
-            insert_first_rule(&mut manager);
-        }
-        settle(&mut manager);
+        let mut rx = client(&mut manager, 1, capacity, None, &families);
         let peer = receiver(1);
-        assert_eq!(manager.is_initial_member_replay(peer), !before);
         if !before {
+            settle(&mut manager);
+            assert!(manager.is_initial_member_replay(peer));
             for _ in 0..32 {
                 if !rx.is_empty() {
                     break;
@@ -327,8 +343,24 @@ async fn first_flowspec_rule_at_registration_or_mid_replay_precedes_its_marker()
                 manager.advance_pending_initial_registration();
             }
             assert!(!rx.is_empty() && manager.is_initial_member_replay(peer));
+        }
+        let key = if family.1 == Safi::FlowSpecVpn {
+            // VPN rules originate locally; received SAFI 134 is discarded.
+            let rule = local_port_rule(family.0, Some(RD_A), 777);
+            let key = rule.selection_key();
+            let (reply, mut result) = oneshot::channel();
+            manager.handle_inject_flowspec(rule, reply);
+            result.try_recv().unwrap().unwrap();
+            key
+        } else {
             insert_first_rule(&mut manager);
-            assert_eq!(manager.owes(peer, MIXED[1]), capacity == 1);
+            make_flowspec_route(OTHER).selection_key()
+        };
+        if before {
+            settle(&mut manager);
+            assert!(!manager.is_initial_member_replay(peer));
+        } else {
+            assert_eq!(manager.owes(peer, family), capacity == 1);
         }
         let mut seen = HashSet::new();
         let mut rules = 0;
@@ -336,12 +368,12 @@ async fn first_flowspec_rule_at_registration_or_mid_replay_precedes_its_marker()
         for _ in 0..128 {
             while let Ok(update) = rx.try_recv() {
                 for route in update.announce.iter() {
-                    assert!(!ends.contains(&MIXED[0]));
+                    assert!(!ends.contains(&V4[0]));
                     assert!(seen.insert(route.prefix));
                 }
                 for announced in &update.flowspec_announce {
-                    assert!(!ends.contains(&MIXED[1]));
-                    assert_eq!(announced.rule, rule.rule);
+                    assert!(!ends.contains(&family));
+                    assert_eq!(announced.selection_key(), key);
                     rules += 1;
                 }
                 for family in update.end_of_rib {
@@ -356,14 +388,10 @@ async fn first_flowspec_rule_at_registration_or_mid_replay_precedes_its_marker()
             manager.resync_dirty_peers_bounded();
             manager.retry_eor_markers_bounded();
         }
-        assert_eq!(ends, HashSet::from(MIXED));
+        assert_eq!(ends, HashSet::from(families));
         assert_eq!((seen.len(), rules), (ROWS, 1));
-        assert!(
-            manager.adj_ribs_out[&peer]
-                .get_flowspec(&rule.selection_key())
-                .is_some()
-        );
-        assert!(!manager.owes(peer, MIXED[1]));
+        assert!(manager.adj_ribs_out[&peer].get_flowspec(&key).is_some());
+        assert!(!manager.owes(peer, family));
         assert!(!manager.dirty_peers.contains(&peer));
     }
 }
