@@ -73,25 +73,15 @@ impl AspaScan {
             .is_some_and(|path| path.asns().any(|asn| changed.contains(&asn)))
     }
 
-    /// Cheap discovery filter for sparse customer updates. An unchanged route
-    /// is still one filter visit, but never reaches exact-prefix refresh.
-    fn cheap_filter(&self, route: &Route) -> bool {
-        let affected = self.path_affected(route);
-        if self.customers.is_some() && !affected {
-            #[cfg(test)]
-            VALIDATION_WORK.set((VALIDATION_WORK.get().0, VALIDATION_WORK.get().1 + 1));
-        }
-        affected
-    }
-
     // Only the fixed slot sweep contributes to the diagnostic sample.
     // A busy prefix can be touched arbitrarily often between pages.
     fn verdict(&mut self, route: &Route, table: &AspaTable, sample: bool) -> AspaValidation {
+        #[cfg(test)]
+        VALIDATION_WORK.set((VALIDATION_WORK.get().0, VALIDATION_WORK.get().1 + 1));
+        self.scanned += u64::from(sample);
         if !self.path_affected(route) {
             return route.aspa_state;
         }
-        #[cfg(test)]
-        VALIDATION_WORK.set((VALIDATION_WORK.get().0, VALIDATION_WORK.get().1 + 1));
         let result = validate_route_aspa_detailed(route, table, &self.contexts);
         if sample {
             self.revalidated += 1;
@@ -149,7 +139,7 @@ impl Discovery {
         self.slot = 0;
     }
 
-    fn discover(&mut self, manager: &RibManager, mut aspa: Option<&mut AspaScan>) {
+    fn discover(&mut self, manager: &RibManager, mut aspa: Option<&mut AspaScan>, full_vrp: bool) {
         if self.ready.len() != 0 {
             return;
         }
@@ -232,16 +222,16 @@ impl Discovery {
                     continue;
                 };
                 if let Some(aspa) = &mut aspa {
-                    aspa.scanned = aspa.scanned.saturating_add(1);
-                    // The exact-key refresh validates every changed path once.
-                    // A sparse customer update only probes prefixes whose
-                    // path names a changed customer ASN.
-                    let sparse = aspa.customers.is_some();
-                    let affected = aspa.cheap_filter(route);
-                    if affected && (sparse || Self::represents_prefix(rib, route)) {
-                        collect(&mut keys, route.prefix);
+                    let table = manager.aspa_table.as_deref().expect("installed ASPA table");
+                    let changed = aspa.verdict(route, table, true) != route.aspa_state;
+                    if !full_vrp {
+                        // Any source can carry the changed customer. The owner
+                        // rule below is only valid for an unfiltered walk.
+                        if changed {
+                            keys.insert(route.prefix);
+                        }
+                        continue;
                     }
-                    continue;
                 }
                 if range.is_none_or(|p| {
                     prefix_covers(p, route.prefix) && Some(route.prefix) > self.after
@@ -384,14 +374,7 @@ impl RibManager {
 
     pub(super) fn refresh_validation_prefix(&mut self, prefix: &Prefix) {
         let mut job = self.validation_walk.take().expect("validation pending");
-        self.refresh_prefix(
-            &mut job,
-            prefix,
-            self.route_page_table_version,
-            true,
-            true,
-            false,
-        );
+        self.refresh_prefix(&mut job, prefix, self.route_page_table_version, true);
         self.validation_walk = Some(job);
     }
 
@@ -401,8 +384,6 @@ impl RibManager {
         prefix: &Prefix,
         stamp: Option<RoutePageVersion>,
         validate_vrp: bool,
-        validate_aspa: bool,
-        sample_aspa: bool,
     ) -> bool {
         let table = if validate_vrp {
             job.vrp.as_ref().and(self.vrp_table.as_deref())
@@ -410,7 +391,7 @@ impl RibManager {
             None
         };
         #[cfg(test)]
-        if validate_aspa && job.aspa.is_some() {
+        if job.aspa.is_some() {
             ASPA_PREFIX_REFRESHES.set(ASPA_PREFIX_REFRESHES.get() + 1);
         }
         let mut changed = 0;
@@ -429,13 +410,11 @@ impl RibManager {
                         VALIDATION_WORK.set((VALIDATION_WORK.get().0 + 1, VALIDATION_WORK.get().1));
                         validate_route_rpki(route, t, self.local_as)
                     });
-                    let aspa = if validate_aspa {
-                        job.aspa.as_mut().map_or(route.aspa_state, |a| {
-                            a.verdict(route, self.aspa_table.as_deref().unwrap(), sample_aspa)
-                        })
-                    } else {
-                        route.aspa_state
-                    };
+                    // A VRP delta may reach this prefix before the sweep.
+                    // Bring both verdicts current, but sample only in discovery.
+                    let aspa = job.aspa.as_mut().map_or(route.aspa_state, |a| {
+                        a.verdict(route, self.aspa_table.as_deref().unwrap(), false)
+                    });
                     aspa_changed += u64::from(route.aspa_state != aspa);
                     (state, aspa)
                 },
@@ -500,11 +479,12 @@ impl RibManager {
     fn publish_validation_page(&mut self) -> (u64, u64) {
         let mut job = self.validation_walk.take().expect("validation pending");
         let ranges = job.ranges.pending();
+        let full_vrp = job.vrp.is_some() && job.ranges.delta.is_none();
         let scan = if ranges {
-            job.ranges.discover(self, None);
+            job.ranges.discover(self, None, false);
             &mut job.ranges
         } else {
-            job.sweep.discover(self, job.aspa.as_mut());
+            job.sweep.discover(self, job.aspa.as_mut(), full_vrp);
             &mut job.sweep
         };
         // Discovery bounds slots and holes. Independently charge the live
@@ -513,18 +493,9 @@ impl RibManager {
         let mut stamp = self.route_page_table_version;
         Self::advance_route_page_version(&mut stamp);
         let mut affected = HashSet::new();
-        let validate_vrp = ranges || (job.vrp.is_some() && job.ranges.delta.is_none());
-        let validate_aspa = job.aspa.is_some();
         let before = job.routes;
         for key in keys.by_ref() {
-            if self.refresh_prefix(
-                &mut job,
-                &key,
-                stamp,
-                validate_vrp,
-                validate_aspa,
-                validate_aspa,
-            ) {
+            if self.refresh_prefix(&mut job, &key, stamp, ranges || full_vrp) {
                 affected.insert(key);
             }
             if job.routes - before >= REGISTRATION_PAGE_SIZE as u64 {
