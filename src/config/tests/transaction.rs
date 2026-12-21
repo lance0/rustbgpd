@@ -764,6 +764,68 @@ remote_asn = 65030
 }
 
 #[test]
+fn dynamic_rr_role_change_requires_reshape_even_when_range_base_is_our_router_id() {
+    for router_id in ["192.0.2.1", "192.0.2.16"] {
+        let config = |role: &str| {
+            parse(&format!(
+                r#"
+ [global]
+ asn = 65001
+ router_id = "{router_id}"
+ cluster_id = "192.0.2.254"
+ listen_port = 179
+ 
+ [global.telemetry]
+ log_format = "json"
+ 
+ [peer_groups.clients]
+ {role}
+ 
+ [[dynamic_neighbors]]
+ prefix = "192.0.2.16/28"
+ peer_group = "clients"
+ remote_asn = 65001
+ "#
+            ))
+            .unwrap()
+        };
+        let old = config("route_reflector_client = false");
+        let new = config("route_reflector_client = true\norr_vantage = \"peer_address\"");
+        let member = "192.0.2.17".parse().unwrap();
+        for (cfg, client) in [(&old, false), (&new, true)] {
+            let resolved = cfg
+                .resolve_dynamic_neighbor(
+                    member,
+                    65001,
+                    "",
+                    &cfg.peer_groups["clients"],
+                    "clients",
+                    false,
+                )
+                .unwrap();
+            assert_eq!(resolved.transport_config.route_reflector_client, client);
+            assert_eq!(
+                resolved.transport_config.orr_vantage,
+                client.then_some(member)
+            );
+        }
+        for (from, to) in [(&old, &new), (&new, &old)] {
+            let diff = diff_config(from, to);
+            let plan = classify_config_transaction_v1(&diff);
+            assert!(plan.is_committable(), "{plan:?}");
+            assert_eq!(
+                plan.supported_sections,
+                [
+                    "[peer_groups] catalog",
+                    "effective neighbor session reshape"
+                ],
+                "router ID {router_id}: the live member must reconnect under the new role"
+            );
+        }
+    }
+}
+
+#[test]
 fn transaction_v1_classifies_dynamic_range_peer_group_field_reshape_as_session_reshape() {
     // A dynamic range whose peer-group policy did not move but whose inherited
     // session settings did move is not a dynamic live-policy impact; it routes
