@@ -24,6 +24,8 @@ Each reconnect picks any OPEN: any set of GR families, a zero or positive Restar
 
 A waiter does not imply a stale path: a family waits for End-of-RIB even after all its paths are refreshed. An LLST can also run without a waiter, after an OPEN omits the family from GR alone or after the GR wait ends on a session with LLGR disabled. The code does both on purpose.
 
+When a session ends that gave a family a zero Restart Time (or left it out of GR) and a zero LLST, the family is withdrawn, including LLGR-stale paths from an earlier restart whose LLST still runs. RFC 9494 §4.2 applies only base BGP to that end.
+
 ## Seeded bugs
 
 The recipe edits temporary copies of the model and checks only the named invariant on each. Each edit must report that invariant and exit with TLC status 12.
