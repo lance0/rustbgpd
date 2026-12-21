@@ -524,7 +524,11 @@ impl BmpClient {
                     biased;
                     read = stream.read(&mut discard) => match read {
                         Ok(0) | Err(_) => Err(()),
-                        Ok(_) => continue,
+                        Ok(_) => match rx.try_recv() {
+                            Ok(message) => Ok(Some(message)),
+                            Err(mpsc::error::TryRecvError::Disconnected) => Ok(None),
+                            Err(mpsc::error::TryRecvError::Empty) => continue,
+                        },
                     },
                     message = rx.recv() => Ok(message),
                 };
@@ -810,6 +814,84 @@ mod tests {
             "receiver subscribed after shutdown attempted a connection"
         );
         assert!(already_signaled_task.await.unwrap().is_none());
+    }
+
+    /// A collector that keeps sending bytes must not starve queued BMP
+    /// exports, generation closure, or coordinated shutdown.
+    #[tokio::test]
+    async fn continuous_collector_bytes_do_not_starve_exports_and_shutdown() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (control_tx, mut control_rx) = mpsc::channel(8);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let payload = Bytes::from_static(b"queued-before-shutdown");
+
+        let client = BmpClient::new(
+            BmpClientConfig {
+                collector_id: 7,
+                collector_addr: addr,
+                reconnect_interval: 1,
+                version: BmpVersion::V3,
+            },
+            "rustbgpd".to_string(),
+            "test".to_string(),
+            control_tx,
+            BgpMetrics::new(),
+        )
+        .with_reconnect_shutdown(shutdown_rx);
+        let handle = tokio::spawn(client.run());
+
+        let (stream, _) = listener.accept().await.unwrap();
+        let initiation = codec::encode_initiation("rustbgpd", "test", BmpVersion::V3);
+        let (mut read_half, mut write_half) = stream.into_split();
+        let mut observed = vec![0; initiation.len()];
+        read_half.read_exact(&mut observed).await.unwrap();
+        assert_eq!(observed, initiation);
+        let BmpControlEvent::CollectorConnected {
+            sender, bootstrap, ..
+        } = control_rx.recv().await.unwrap()
+        else {
+            panic!("expected connected");
+        };
+        bootstrap
+            .send(crate::types::BmpCollectorBootstrap {
+                generation: 42,
+                messages: vec![],
+            })
+            .unwrap();
+        assert!(matches!(
+            control_rx.recv().await,
+            Some(BmpControlEvent::CollectorBootstrapComplete { generation: 42, .. })
+        ));
+
+        let (started_tx, started_rx) = oneshot::channel();
+        let writer = tokio::spawn(async move {
+            let bytes = [b'x'; 256];
+            write_half.write_all(&bytes).await.unwrap();
+            let _ = started_tx.send(());
+            loop {
+                if write_half.write_all(&bytes).await.is_err() {
+                    break;
+                }
+            }
+        });
+        started_rx.await.unwrap();
+
+        sender.send(payload.clone()).await.unwrap();
+        shutdown_tx.send(true).unwrap();
+        drop(sender);
+
+        let termination = codec::encode_termination(0, "daemon shutting down", BmpVersion::V3);
+        let mut tail = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), read_half.read_to_end(&mut tail))
+            .await
+            .expect("collector bytes starved queued exports and shutdown")
+            .unwrap();
+        writer.abort();
+        let mut expected = payload.to_vec();
+        expected.extend_from_slice(&termination);
+        assert_eq!(tail, expected);
+        handle.await.unwrap();
     }
 
     /// Load-bearing proof: adding an eager post-Initiation shutdown select
