@@ -196,7 +196,7 @@ mod linux {
     use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
     use rtnetlink::packet_core::{NetlinkMessage, NetlinkPayload};
     use rtnetlink::sys::AsyncSocket;
-    use rustbgpd_evpn_linux::{DataplaneError, extract_altnames, read_addresses, read_links};
+    use rustbgpd_evpn_linux::{DataplaneError, extract_altnames, read_addresses, read_every_link};
     use rustbgpd_telemetry::BgpMetrics;
     use rustbgpd_telemetry::metrics::NetlinkSubscriber;
     use rustbgpd_transport::{InterfaceAddress, LinkSnapshot, LinkState};
@@ -226,7 +226,7 @@ mod linux {
         ] {
             connection.socket_mut().socket_mut().add_membership(group)?;
         }
-        // `read_links` waits for the end of a dump.
+        // The dump waits for its `NLMSG_DONE`.
         connection.set_forward_done(true);
         let mut task = JoinSet::new();
         task.spawn(connection);
@@ -263,7 +263,7 @@ mod linux {
 
     async fn dump(handle: &rtnetlink::Handle) -> Result<Dump, DataplaneError> {
         let mut links = Vec::new();
-        for link in read_links(handle).await? {
+        for link in read_every_link(handle).await? {
             if let Observation::Link {
                 ifindex,
                 name,
@@ -400,6 +400,14 @@ mod linux {
 
     fn observation(message: &RouteNetlinkMessage) -> Option<Observation> {
         match message {
+            // `AF_BRIDGE` describes a bridge port: its `RTM_DELLINK` says the
+            // link left the bridge, not that it is gone. Changes to the link
+            // itself come as `AF_UNSPEC`.
+            RouteNetlinkMessage::NewLink(link) | RouteNetlinkMessage::DelLink(link)
+                if link.header.interface_family == AddressFamily::Bridge =>
+            {
+                None
+            }
             RouteNetlinkMessage::NewLink(link) => Some(link_observation(link)),
             RouteNetlinkMessage::DelLink(link) => Some(Observation::LinkRemoved {
                 ifindex: link.header.index,
@@ -548,6 +556,70 @@ mod linux {
             );
             let (links, addresses) = dump(&handle).await.unwrap();
             assert_eq!((links.len(), addresses.len()), (1, 1));
+        }
+
+        /// The kernel can leave the same live row out of every interrupted
+        /// list. No event follows for an unchanged link or address, so such a
+        /// dump must leave the snapshot invalid.
+        #[tokio::test]
+        async fn a_dump_the_kernel_keeps_interrupting_fails() {
+            let NetlinkPayload::InnerMessage(link) = link_message(true).payload else {
+                unreachable!()
+            };
+            for (links, addresses) in [(true, false), (false, true)] {
+                let (handle, _) = crate::scripted_socket::lists(
+                    vec![(vec![link.clone()], links)],
+                    vec![(vec![], addresses)],
+                );
+                assert!(dump(&handle).await.is_err(), "links interrupted: {links}");
+            }
+        }
+
+        /// What Linux 7.0 sends when `p0` leaves its bridge, or the bridge is
+        /// deleted. The `AF_BRIDGE` removal ends the port's membership, not the
+        /// link, and the kernel does not announce the kept address again.
+        #[test]
+        fn leaving_a_bridge_removes_neither_the_link_nor_its_addresses() {
+            let port = |family| {
+                let mut link = LinkMessage::default();
+                link.header.interface_family = family;
+                link.header.index = 3;
+                link.header.flags = LinkFlags::Up | LinkFlags::LowerUp;
+                link.attributes.push(LinkAttribute::IfName("p0".into()));
+                link
+            };
+            let mut address = AddressMessage::default();
+            address.header.index = 3;
+            address.header.prefix_len = 24;
+            address
+                .attributes
+                .push(AddressAttribute::Local("10.9.9.1".parse().unwrap()));
+
+            let mut table = LinkTable::default();
+            for message in [
+                RouteNetlinkMessage::NewLink(port(AddressFamily::Unspec)),
+                RouteNetlinkMessage::NewAddress(address),
+            ] {
+                table.apply(observation(&message).unwrap());
+            }
+            let before = table.snapshot().clone();
+            for message in [
+                RouteNetlinkMessage::NewLink(port(AddressFamily::Unspec)),
+                RouteNetlinkMessage::NewLink(port(AddressFamily::Bridge)),
+                RouteNetlinkMessage::DelLink(port(AddressFamily::Bridge)),
+                RouteNetlinkMessage::NewLink(port(AddressFamily::Unspec)),
+            ] {
+                if let Some(observation) = observation(&message) {
+                    table.apply(observation);
+                }
+            }
+            let member = RouteNetlinkMessage::NewLink(port(AddressFamily::Bridge));
+            assert!(observation(&member).is_none());
+            assert_eq!(*table.snapshot(), before);
+
+            let removed = RouteNetlinkMessage::DelLink(port(AddressFamily::Unspec));
+            assert!(table.apply(observation(&removed).unwrap()));
+            assert_eq!(table.snapshot().links.len(), 0);
         }
 
         /// The kernel reports an overrun ahead of the notifications already
