@@ -62,6 +62,8 @@ pub struct InterfaceAddress {
 pub struct LinkState {
     /// Interface name (operator output only).
     pub name: String,
+    /// Alternative names, which the kernel looks up like `name`.
+    pub altnames: Vec<String>,
     /// `IFF_UP`.
     pub admin_up: bool,
     /// `IFF_LOWER_UP` (carrier).
@@ -104,6 +106,15 @@ impl LinkDown {
             self.ifindex,
             self.cause.as_str()
         )
+    }
+}
+
+impl LinkState {
+    /// Whether a kernel lookup of `name` finds this interface: by its name or
+    /// an alternative name, ignoring an `eth0:1` alias suffix.
+    fn answers_to(&self, name: &str) -> bool {
+        let name = name.split_once(':').map_or(name, |(device, _)| device);
+        self.name == name || self.altnames.iter().any(|altname| altname == name)
     }
 }
 
@@ -332,7 +343,7 @@ impl LinkStateFeed {
                 && snapshot
                     .links
                     .get(&index)
-                    .is_some_and(|link| link.name != name)
+                    .is_some_and(|link| !link.answers_to(name))
         })
     }
 
@@ -424,6 +435,7 @@ mod tests {
                 4,
                 LinkState {
                     name: "eth0".into(),
+                    altnames: Vec::new(),
                     admin_up,
                     lower_up,
                 },
@@ -453,6 +465,25 @@ mod tests {
         snapshot
             .connection_down(sock(local), sock(peer), known)
             .map(|down| down.cause)
+    }
+
+    /// Configuration accepts every name the kernel can look up. Reading one
+    /// of them as another interface would hold strict BFD for good.
+    #[test]
+    fn a_link_answers_to_every_name_the_kernel_finds_it_by() {
+        let mut links = snapshot(true, true, &[]);
+        links.links.get_mut(&4).unwrap().altnames = vec!["enp1s0".into()];
+        let (tx, rx) = watch::channel(Arc::new(links.clone()));
+        let feed = LinkStateFeed::new(rx, true);
+        for name in ["eth0", "enp1s0", "eth0:1"] {
+            assert!(!feed.scope_reassigned(name, 4), "{name}");
+        }
+        assert!(feed.scope_reassigned("eth1", 4));
+        assert!(feed.scope_reassigned("eth1:1", 4));
+        // The alternative name moved to another interface.
+        links.links.get_mut(&4).unwrap().altnames.clear();
+        tx.send_replace(Arc::new(links));
+        assert!(feed.scope_reassigned("enp1s0", 4));
     }
 
     #[test]

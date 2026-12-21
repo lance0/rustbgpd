@@ -16,6 +16,7 @@ fn snapshot_with(name: &str, ifindex: u32) -> LinkSnapshot {
             ifindex,
             LinkState {
                 name: name.into(),
+                altnames: Vec::new(),
                 admin_up: true,
                 lower_up: true,
             },

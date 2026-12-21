@@ -30,6 +30,8 @@ pub(crate) enum Observation {
     Link {
         ifindex: u32,
         name: Option<String>,
+        /// `None` when the message does not carry the list.
+        altnames: Option<Vec<String>>,
         admin_up: bool,
         lower_up: bool,
     },
@@ -69,12 +71,14 @@ impl LinkTable {
             Observation::Link {
                 ifindex,
                 name,
+                altnames,
                 admin_up,
                 lower_up,
             } => match snapshot.links.entry(ifindex) {
                 Entry::Vacant(entry) => {
                     entry.insert(LinkState {
                         name: name.unwrap_or_else(|| format!("ifindex{ifindex}")),
+                        altnames: altnames.unwrap_or_default(),
                         admin_up,
                         lower_up,
                     });
@@ -85,6 +89,9 @@ impl LinkTable {
                     let before = link.clone();
                     if let Some(name) = name {
                         link.name = name;
+                    }
+                    if let Some(altnames) = altnames {
+                        link.altnames = altnames;
                     }
                     link.admin_up = admin_up;
                     link.lower_up = lower_up;
@@ -184,12 +191,12 @@ mod linux {
 
     use super::{Dump, LinkTable, Observation, ingest, publish};
     use futures::StreamExt;
-    use netlink_packet_route::RouteNetlinkMessage;
     use netlink_packet_route::address::{AddressAttribute, AddressMessage};
     use netlink_packet_route::link::{LinkAttribute, LinkFlags, LinkMessage};
+    use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
     use rtnetlink::packet_core::{NetlinkMessage, NetlinkPayload};
     use rtnetlink::sys::AsyncSocket;
-    use rustbgpd_evpn_linux::{DataplaneError, read_addresses, read_links};
+    use rustbgpd_evpn_linux::{DataplaneError, extract_altnames, read_addresses, read_links};
     use rustbgpd_telemetry::BgpMetrics;
     use rustbgpd_telemetry::metrics::NetlinkSubscriber;
     use rustbgpd_transport::{InterfaceAddress, LinkSnapshot, LinkState};
@@ -260,6 +267,7 @@ mod linux {
             if let Observation::Link {
                 ifindex,
                 name,
+                altnames,
                 admin_up,
                 lower_up,
             } = link_observation(&link)
@@ -268,6 +276,7 @@ mod linux {
                     ifindex,
                     LinkState {
                         name: name.unwrap_or_else(|| format!("ifindex{ifindex}")),
+                        altnames: altnames.unwrap_or_default(),
                         admin_up,
                         lower_up,
                     },
@@ -422,6 +431,10 @@ mod linux {
                     LinkAttribute::IfName(name) => Some(name.clone()),
                     _ => None,
                 }),
+            // The kernel leaves an empty list out, but a bridge port update
+            // (`AF_BRIDGE`) never has one.
+            altnames: (link.header.interface_family == AddressFamily::Unspec)
+                .then(|| extract_altnames(link)),
             admin_up: flags.contains(LinkFlags::Up),
             lower_up: flags.contains(LinkFlags::LowerUp),
         }
@@ -487,6 +500,7 @@ mod linux {
                 [Observation::Link {
                     ifindex: 4,
                     name: Some("eth0".into()),
+                    altnames: Some(Vec::new()),
                     admin_up: true,
                     lower_up: true,
                 }]
@@ -607,6 +621,7 @@ mod tests {
         Observation::Link {
             ifindex: 4,
             name: Some("eth0".into()),
+            altnames: Some(Vec::new()),
             admin_up,
             lower_up,
         }
@@ -619,6 +634,7 @@ mod tests {
                 4,
                 LinkState {
                     name: "eth0".into(),
+                    altnames: Vec::new(),
                     admin_up: true,
                     lower_up: true,
                 },
@@ -706,9 +722,22 @@ mod tests {
         table.apply(Observation::Link {
             ifindex: 4,
             name: None,
+            altnames: Some(vec!["enp1s0".into()]),
+            admin_up: true,
+            lower_up: true,
+        });
+        table.apply(Observation::Link {
+            ifindex: 4,
+            name: None,
+            altnames: None,
             admin_up: false,
             lower_up: false,
         });
-        assert_eq!(table.snapshot().links[&4].name, "eth0");
+        let link = &table.snapshot().links[&4];
+        assert_eq!(link.name, "eth0");
+        assert_eq!(link.altnames, ["enp1s0"]);
+        // A full link message without a list means the last one is gone.
+        table.apply(eth0(true, true));
+        assert_eq!(table.snapshot().links[&4].altnames, Vec::<String>::new());
     }
 }
