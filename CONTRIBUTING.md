@@ -113,6 +113,8 @@ The recipes intentionally expose their direct commands:
 - `just check-fsm` checks the [BGP session model](formal/fsm/README.md)
   with TLC and replays its transitions and actions through `rustbgpd-fsm`.
   This optional local check requires Java.
+- `just check-paced-work` checks the [paced RIB model](formal/paced-work/README.md)
+  with TLC, including completion under sustained input. It requires Java.
 - `just test-ignored` runs the `#[ignore]`d receipts that need no privileges,
   extra environment, or release build: the RIB sizing harnesses, the extended
   update-group fault corpus, the policy-set allocation receipts, the
