@@ -928,6 +928,17 @@ impl PeerManager {
             if managed.policy_settled(chains.import.as_ref(), chains.export.as_ref()) {
                 continue;
             }
+            // Port reconciliation replaces this session after commit. Until
+            // then, keep its chains paired with its old settings (including
+            // RS control). A local override can leave a group edit live.
+            if managed.transport_config.interface_only
+                && let Some(interface) = peer.interface.as_deref()
+                && let Some(prior) = self.current_config.neighbors.interface_only_on(interface)
+                && self.current_config.bind_time_settings(prior)
+                    != candidate.bind_time_settings(&neighbor)
+            {
+                continue;
+            }
             resolved.policy_targets.push(ResolvedPeerPolicy {
                 address: peer.address,
                 interface: peer.interface.clone(),

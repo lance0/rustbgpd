@@ -2104,6 +2104,35 @@ async fn reload_keeps_a_bound_interface_only_peer_and_updates_its_policy_in_plac
 }
 
 #[tokio::test]
+async fn mixed_group_reload_updates_only_the_binding_that_overrides_the_session_edit() {
+    let fixture = RsFixture::new();
+    let config = |hold| {
+        fixture.write_toml(&format!(
+            "{}\n[peer_groups.fabric]\nhold_time = {hold}\nexport_policy_chain = [\"members-out\"]\n\
+             [[neighbors]]\ninterface = \"swp1\"\nremote_asn = 65002\npeer_group = \"fabric\"\n\
+             [[neighbors]]\ninterface = \"swp2\"\nremote_asn = 65003\npeer_group = \"fabric\"\nhold_time = 90\n",
+            fixture.base_toml()
+        ));
+        fixture.load()
+    };
+    let mut harness = GenerationHarness::new(&config(90));
+    let inherited = harness.add_bound_interface_only("swp1", "fe80::2", 7);
+    let pinned = harness.add_bound_interface_only("swp2", "fe80::3", 8);
+
+    std::fs::write(fixture.dir.path().join("members.rpol"), RS_RPOL_MED_20).unwrap();
+    let outcome = harness.apply(&config(60)).await;
+    assert!(
+        matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(harness.export_med_of(&inherited), Some(10));
+    assert_eq!(harness.export_installs("fe80::2"), 0);
+    assert_eq!(harness.export_med_of(&pinned), Some(20));
+    assert_eq!(harness.export_installs("fe80::3"), 1);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
 async fn generation_dynamic_hot_group_updates_transport_and_preserves_identity() {
     let fixture = RsFixture::new();
     let mut prior = fixture.load();
