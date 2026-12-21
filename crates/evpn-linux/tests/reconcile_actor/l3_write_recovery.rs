@@ -315,6 +315,57 @@ fn group_op(install: bool) -> DataplaneOp {
 }
 
 #[tokio::test(start_paused = true)]
+async fn foreign_route_at_another_metric_does_not_release_dependencies() {
+    let mut h = spawn_l3_harness();
+    send(&mut h, 1, prefixes(HOP, l3_router_mac())).await;
+    h.handle.inject_lost_reply(removes()[0].clone(), false);
+    send(&mut h, 2, RemoteIpPrefixTable::new()).await;
+    assert!(h.progress.borrow().l3_held_since.is_some());
+    h.handle.pre_load_l3_route_with_metric(
+        L3_TABLE_ID,
+        l3_prefix(),
+        L3_IFINDEX,
+        OTHER,
+        false,
+        17,
+        0,
+    );
+    send(&mut h, 3, RemoteIpPrefixTable::new()).await;
+    assert!(h.progress.borrow().l3_held_since.is_some());
+    assert_eq!(l3_kernel_rows(&h.handle), (true, true, true));
+    take_over(&h.handle, 0);
+    send(&mut h, 4, RemoteIpPrefixTable::new()).await;
+    assert!(h.progress.borrow().l3_held_since.is_none());
+    assert_foreign(&h.handle, 0);
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn lost_restart_claim_keeps_adopted_group_through_withdrawal() {
+    let ecmp = || l3_all_active_prefixes(vec![HOP, OTHER]);
+    let mut first = spawn_l3_harness();
+    send(&mut first, 1, ecmp()).await;
+    let prior = first.crash();
+    let mut h = Harness::spawn(ReconcileActorConfig {
+        l3_adoption_reap_deferral: Duration::ZERO,
+        ..ReconcileActorConfig::for_tests()
+    });
+    h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_status());
+    h.handle.set_l3vxlan_ifindex(l3_vrf_id(), L3_IFINDEX);
+    copy_l3_kernel_state(&prior, &h.handle);
+    h.handle.inject_lost_reply(group_op(true), true);
+    send(&mut h, 1, ecmp()).await;
+    assert!(h.progress.borrow().l3_held_since.is_some());
+    assert_eq!(h.handle.nexthop_ops(), prior.nexthop_ops());
+    send(&mut h, 2, RemoteIpPrefixTable::new()).await;
+    assert!(h.progress.borrow().l3_held_since.is_none());
+    assert_eq!(h.handle.l3_vxlan_fdb().len(), 0, "untracked Router MAC");
+    assert!(empty(&h.handle));
+    assert!(h.handle.nexthop_ops().is_empty(), "unreaped group");
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn unknown_group_write_pins_group_and_members_through_read_failure() {
     for install in [true, false] {
         for landed in [true, false] {

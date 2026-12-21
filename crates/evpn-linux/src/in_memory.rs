@@ -36,7 +36,7 @@ use crate::dataplane::{
 use crate::error::DataplaneError;
 use crate::l3_adoption::{
     AdoptedL3Neighbor, AdoptedL3Route, AdoptedL3VxlanFdb, AdoptedL3VxlanFdbTarget, L3AdoptionDump,
-    L3RowKey, PriorTableRoute,
+    L3RowKey, PriorTableRoute, own_route_metric,
 };
 use crate::nh_id_alloc::NhIdAllocator;
 use crate::snapshot::{
@@ -1734,7 +1734,7 @@ impl InMemoryDataplane {
                 state.l3_routes.insert(
                     (*table_id, *prefix),
                     InMemoryL3Route {
-                        metric: l3_route_metric(*prefix),
+                        metric: own_route_metric(*prefix),
                         tos: 0,
                         l3vxlan_ifindex: *l3vxlan_ifindex,
                         next_hop: *next_hop,
@@ -1759,7 +1759,7 @@ impl InMemoryDataplane {
                 state.l3_routes.insert(
                     (*table_id, *prefix),
                     InMemoryL3Route {
-                        metric: l3_route_metric(*prefix),
+                        metric: own_route_metric(*prefix),
                         tos: 0,
                         l3vxlan_ifindex: *l3vxlan_ifindex,
                         next_hop: targets.representative_next_hop(),
@@ -2141,15 +2141,6 @@ fn destroy_netdev(state: &mut State, ifindex: u32) {
     state.l3_vxlan_fdb.retain(|&(dev, _), _| dev != ifindex);
 }
 
-/// Metric our IPv4/IPv6 first-install writes get from the kernel.
-fn l3_route_metric(prefix: EvpnIpPrefixValue) -> u32 {
-    if matches!(prefix, EvpnIpPrefixValue::V6(_)) {
-        1024
-    } else {
-        0
-    }
-}
-
 fn adopted_route(table_id: u32, row: &InMemoryL3Route) -> AdoptedL3Route {
     AdoptedL3Route {
         metric: row.metric,
@@ -2213,12 +2204,14 @@ fn collect_l3_routes(state: &State, ip_vrfs: &IpVrfTable, out: &mut L3AdoptionDu
             if row.marked {
                 out.routes.insert((vrf.id, prefix), observed());
             } else {
+                out.check_foreign_slot(table_id, prefix, row.metric, row.tos);
                 out.foreign_routes.insert((vrf.id, prefix));
             }
         } else if out.verified_prior_tables.contains_key(&table_id) {
             let prior = if row.marked {
                 PriorTableRoute::Exact(observed())
             } else {
+                out.check_foreign_slot(table_id, prefix, row.metric, row.tos);
                 PriorTableRoute::Foreign
             };
             out.prior_table_routes.insert((table_id, prefix), prior);
@@ -3231,7 +3224,7 @@ impl InMemoryHandle {
             l3vxlan_ifindex,
             next_hop,
             marked,
-            l3_route_metric(prefix),
+            own_route_metric(prefix),
             0,
         );
     }
@@ -3281,7 +3274,7 @@ impl InMemoryHandle {
         self.state.lock().expect("poisoned").l3_routes.insert(
             (table_id, prefix),
             InMemoryL3Route {
-                metric: l3_route_metric(prefix),
+                metric: own_route_metric(prefix),
                 tos: 0,
                 l3vxlan_ifindex,
                 next_hop: next_hops[0],

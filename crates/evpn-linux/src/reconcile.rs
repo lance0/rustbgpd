@@ -66,7 +66,7 @@ use crate::dataplane::{Dataplane, DataplaneOp, KernelEvent, RoutePresence, SelfT
 use crate::diff::{Plan, compute_diff, peer_sync_target};
 use crate::enforcement::build_bum_enforcement_status;
 use crate::error::{DataplaneError, FailureClass, ProbeError};
-use crate::l3_adoption::{AdoptedL3VxlanFdbTarget, L3RowKey};
+use crate::l3_adoption::{AdoptedL3VxlanFdbTarget, L3RowKey, own_route_metric};
 use crate::l3_diff::L3ResolutionReceipt;
 use crate::snapshot::{
     ForeignFdbEntries, InstanceProbe, InstanceProbes, KernelFdbEntry, KernelLinkInfo,
@@ -12054,13 +12054,6 @@ where
     }
 }
 
-fn own_route_metric(prefix: EvpnIpPrefixValue) -> u32 {
-    match prefix {
-        EvpnIpPrefixValue::V6(_) => 1024,
-        EvpnIpPrefixValue::V4(_) => 0,
-    }
-}
-
 /// Apply a first Type 5 route install without replace semantics. An
 /// existing route is looked up once and either claimed (ours), withheld
 /// (another writer's), or retried if it disappeared before the read.
@@ -16275,6 +16268,77 @@ mod l3_delete_bookkeeping_tests {
         .await
         .unwrap();
         f.actor.state.l3_groups.group(&key()).unwrap().id
+    }
+
+    fn hold_route(f: &mut Fixture, op: &DataplaneOp) {
+        assert!(f.actor.state.hold_l3_op(
+            op,
+            &L3FdbLookupCache::default(),
+            &DataplaneError::Unconfirmed(String::new())
+        ));
+    }
+
+    #[tokio::test]
+    async fn l3_held_route_needs_both_devices_gone() {
+        let mut f = fixture();
+        let mut op = first_route_op(route().1);
+        crate::l3_diff::record_l3_success(&mut f.actor.state.l3_owned, &op);
+        let DataplaneOp::AddRemoteIpRoute {
+            l3vxlan_ifindex, ..
+        } = &mut op
+        else {
+            unreachable!()
+        };
+        *l3vxlan_ifindex += 1;
+        hold_route(&mut f, &op);
+        let current = IpVrfTable::new();
+        let mut live = crate::L3AdoptionDump::default();
+        for links in [None, Some([IFINDEX].into()), Some([IFINDEX + 1].into())] {
+            live.complete_link_ifindexes = links;
+            assert!(!f.actor.settle_l3(&mut live, &current).await);
+            assert!(f.actor.state.l3_owned.installs.contains_key(&route()));
+        }
+        live.complete_link_ifindexes = Some(std::collections::BTreeSet::new());
+        assert!(f.actor.settle_l3(&mut live, &current).await);
+        assert!(!f.actor.state.l3_owned.installs.contains_key(&route()));
+    }
+
+    #[tokio::test]
+    async fn l3_held_route_ignores_other_slots_in_lookup() {
+        let mut f = fixture();
+        let current = IpVrfTable::new();
+        let prefix = EvpnIpPrefixValue::V6(rustbgpd_evpn::Ipv6Prefix::new(
+            "2001:db8::".parse().unwrap(),
+            64,
+        ));
+        let mut op = first_route_op(prefix);
+        let hop = "fd00::2".parse().unwrap();
+        let DataplaneOp::AddRemoteIpRoute { next_hop, .. } = &mut op else {
+            unreachable!()
+        };
+        *next_hop = hop;
+        hold_route(&mut f, &op);
+        for (metric, tos) in [(17, 0), (1024, 8), (1024, 0)] {
+            f.handle
+                .pre_load_l3_route_with_metric(TABLE_ID, prefix, IFINDEX, hop, true, metric, tos);
+            let mut live = crate::L3AdoptionDump::default();
+            live.verified_scopes.insert(vrf(), (TABLE_ID, IFINDEX));
+            live.vrf_ifindexes.insert(TABLE_ID, 41);
+            let exact = (metric, tos) == (1024, 0);
+            assert_eq!(
+                f.actor.settle_l3(&mut live, &current).await,
+                exact,
+                "{metric}/{tos}"
+            );
+            assert_eq!(
+                f.actor
+                    .state
+                    .l3_owned
+                    .installs
+                    .contains_key(&(TABLE_ID, prefix)),
+                exact
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]

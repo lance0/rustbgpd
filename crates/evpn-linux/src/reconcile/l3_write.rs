@@ -207,11 +207,18 @@ impl PendingWrite {
     ) -> Option<Value> {
         let ReceiptScope { owner, ifindex, .. } = self.scope;
         let row = self.row;
+        // Deleting a link removes its routes, but a replacement may have
+        // left the old route on another device. Require proof for both.
+        if live.ifindex_absent(ifindex) {
+            if let Some(Value::Route(old, _)) = &self.before
+                && !live.ifindex_absent(*old)
+            {
+                return None;
+            }
+            return Some(Value::Absent);
+        }
         if live.unconfirmed.contains(&row) || live.foreign_in_lookup.contains(&row) {
             return None;
-        }
-        if live.ifindex_absent(ifindex) && !matches!(row, L3RowKey::Route(_)) {
-            return Some(Value::Absent);
         }
         let vrf = if let L3RowKey::Route(key @ (table, _)) = row {
             if live.verified_prior_tables.get(&table) == Some(&owner) {
@@ -282,11 +289,8 @@ impl PendingWrite {
         let L3RowKey::Route((table, prefix)) = self.row else {
             unreachable!()
         };
-        if r.table_id != table {
+        if r.table_id != table || r.metric != own_route_metric(prefix) || r.tos != 0 {
             return None;
-        }
-        if r.metric != own_route_metric(prefix) || r.tos != 0 {
-            return Some(Value::Foreign);
         }
         Some(Value::Route(r.l3vxlan_ifindex, r.next_hops.clone()))
     }
@@ -355,11 +359,6 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 }
             }
             L3RowKey::Fdb(key) => {
-                if let Some(r) = self.state.adopted_l3_fdb.remove(&key)
-                    && let NexthopGroup { nh_id } = r.value
-                {
-                    self.release_adopted_l3_fdb_nhg(L3NhgKey::new(r.vrf_id, key.0, key.1), nh_id);
-                }
                 if !installed {
                     self.state.l3_owned.kernel_fdb.remove(&key);
                 }
@@ -381,6 +380,12 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     if let Some(delta) = delta {
                         cleanup_l3_ref_delta(&mut self.state, delta);
                     }
+                }
+                // Transfer the claim first: an adopted group starts without route refs.
+                if let Some(r) = self.state.adopted_l3_fdb.remove(&key)
+                    && let NexthopGroup { nh_id } = r.value
+                {
+                    self.release_adopted_l3_fdb_nhg(L3NhgKey::new(r.vrf_id, key.0, key.1), nh_id);
                 }
             }
         }
