@@ -197,7 +197,10 @@ async fn a_dataset_change_beside_a_shared_chain_edit_moves_the_group_once() {
 /// changed condition dataset does that a fixed number of times per client.
 #[tokio::test(start_paused = true)]
 async fn a_condition_dataset_change_beside_a_chain_edit_is_flat_per_client() {
-    async fn reload(clients: usize) -> (Vec<(&'static str, usize)>, u64, Vec<(usize, usize)>) {
+    async fn reload(
+        clients: usize,
+        [old, new]: [&str; 2],
+    ) -> (Vec<(&'static str, usize)>, u64, Vec<(usize, usize)>) {
         let fixture = RsFixture::new();
         let config = |condition: &str, rest: &str| {
             write(&fixture, clients, 1, rest);
@@ -225,7 +228,7 @@ conditional_advertisements = ["backup"]"#,
             );
             std::fs::write(&fixture.config_path, toml).unwrap();
         };
-        config("20.0.9.0/24", "accept");
+        config(old, "accept");
         let prior = fixture.load();
         let mut harness = GenerationHarness::new(&prior);
         let (mut receivers, exports) = register_inventory_with_roster(&mut harness).await;
@@ -234,7 +237,7 @@ conditional_advertisements = ["backup"]"#,
             while receiver.try_recv().is_ok() {}
         }
         let relay = relay_commands(&mut harness);
-        config("20.0.8.0/24", "set med 20; accept");
+        config(new, "set med 20; accept");
         let (candidate, datasets) = prepare_dataset_candidate(&fixture, &prior);
         let actions = plan_reload_peer_actions(&prior, &candidate).unwrap();
         let outcome = Box::pin(
@@ -248,36 +251,44 @@ conditional_advertisements = ["backup"]"#,
             "{outcome:?}"
         );
         harness.mgr.reconcile_conditional_advertisements().await;
-        // The closing gate install resyncs at the next retry interval.
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        // The closing gate install resyncs a client once its queue is empty.
+        let mut wire = vec![(0, 0); clients];
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            for (receiver, seen) in receivers.iter_mut().zip(&mut wire) {
+                while let Ok(update) = receiver.try_recv() {
+                    seen.0 += update.announce.len();
+                    seen.1 += update.withdraw.len() + update.shared_withdraw.iter().count();
+                }
+            }
+        }
         let counters: std::collections::BTreeMap<_, _> = (harness.mgr.peers.keys())
             .map(|key| harness.mgr.rib_peer_of(key))
             .map(|peer| Arc::clone(exports.load().for_peer(peer).unwrap()))
             .map(|counters| (counters.id(), counters.evals()))
             .collect();
         let evaluated = counters.values().sum();
-        let mut wire = Vec::new();
-        for receiver in &mut receivers {
-            let mut seen = (0, 0);
-            while let Ok(update) = receiver.try_recv() {
-                seen.0 += update.announce.len();
-                seen.1 += update.withdraw.len() + update.shared_withdraw.iter().count();
-            }
-            wire.push(seen);
-        }
         harness.shutdown().await;
         (relay.await.unwrap(), evaluated, wire)
     }
+    let [holds, advertises] = ["20.0.8.0/24", "20.0.9.0/24"];
+    let rows = usize::from(ROWS);
     for clients in [8, 32] {
-        let rows = usize::from(ROWS);
-        assert_eq!(
-            Box::pin(reload(clients)).await,
-            (
-                vec![("replace shared", clients), ("replace", clients)],
-                (clients * (rows - 1)) as u64,
-                vec![(rows - 2, 1); clients],
-            ),
-            "{clients} clients"
-        );
+        // The changed chain evaluates each client's table once and the closing
+        // gate install once more. That one sends only what differs.
+        for (lists, evaluated, wire) in [
+            ([advertises, holds], 2 * (rows - 1), (rows - 2, 1)),
+            ([holds, advertises], 2 * rows - 1, (rows - 1, 0)),
+        ] {
+            assert_eq!(
+                Box::pin(reload(clients, lists)).await,
+                (
+                    vec![("replace shared", clients), ("replace", clients)],
+                    (clients * evaluated) as u64,
+                    vec![wire; clients],
+                ),
+                "{clients} clients, {lists:?}"
+            );
+        }
     }
 }
