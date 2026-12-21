@@ -874,9 +874,9 @@ impl RibManager {
                     peer,
                 );
             }
-            // GR remains "active" for metrics until LLGR completes. The
-            // promotion purged non-LLGR families and NO_LLGR routes.
-            self.publish_gr_stale_routes(peer);
+            // A zero LLST can leave no family to promote. Only an actual
+            // deadline (including one from an earlier restart) keeps LLGR alive.
+            self.finish_llgr_expiry(peer, false);
             return;
         }
 
@@ -1426,12 +1426,18 @@ impl RibManager {
                 );
             }
         }
-        // Extend rather than replace: with partial GR, families absent from
-        // the GR capability entered LLGR at session down.
-        self.llgr_peers
-            .entry(peer)
-            .or_default()
-            .extend(llgr_families);
+        // Keep earlier LLSTs visible to replacement and collision failover.
+        // A new zero LLST prevents promotion, not retention of paths already
+        // LLGR-stale. finish_llgr_expiry drops the entry after the last timer.
+        let mut awaiting = llgr_families;
+        awaiting.extend(
+            non_llgr_families
+                .into_iter()
+                .filter(|&(afi, safi)| self.llgr_stale_deadlines.contains_key(&(peer, afi, safi))),
+        );
+        if !awaiting.is_empty() {
+            self.llgr_peers.entry(peer).or_default().extend(awaiting);
+        }
         super::retire_hash_set(&mut affected, &mut checkpoint);
         super::retire_hash_set(&mut fs_affected, &mut checkpoint);
         super::retire_hash_set(&mut evpn_affected, &mut checkpoint);
@@ -1807,11 +1813,9 @@ impl RibManager {
         super::retire_hash_set(&mut rtc_affected, &mut inventory);
     }
 
-    /// Publish the retention state left by an LLGR expiry, releasing the
-    /// peer once no retention phase remains.
+    /// Publish the retention state after promotion or expiry, releasing
+    /// the peer once no retention phase remains.
     fn finish_llgr_expiry(&mut self, peer: PeerId, detached: bool) {
-        let peer_label = Self::owned_label(peer);
-
         // Terminal only when no family retains an LLGR deadline: other
         // families with longer stale times keep their retention (and the
         // peer's config, needed for a later re-promotion) alive.
@@ -1830,9 +1834,9 @@ impl RibManager {
         // LLGR is the last retention phase — the per-peer LLGR config has
         // no further reader once the stale routes are swept.
         self.llgr_peer_config.remove(&peer);
-        if let Some(peer_label) = &peer_label {
-            self.metrics.set_gr_active(peer_label, false);
-            self.metrics.set_gr_stale_routes(peer_label, 0);
+        if let Some(peer_label) = Self::owned_label(peer) {
+            self.metrics.set_gr_active(&peer_label, false);
+            self.metrics.set_gr_stale_routes(&peer_label, 0);
         }
         if detached {
             self.detach_expired_peer(peer);

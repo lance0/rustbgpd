@@ -3549,6 +3549,65 @@ async fn reconnect_rederives_llgr_promotion_from_the_new_open() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn zero_llst_ends_retention_when_the_last_gr_family_expires() {
+    for families in [vec![V4_UNICAST], vec![V4_UNICAST, V6_UNICAST]] {
+        let (_tx, mut manager) = direct_manager(None);
+        let source = retention_source();
+        let _rx = reconnect_with_llgr_stale_time(&mut manager, source, &families, &families, 0);
+        announce_dual_stack(&mut manager, source);
+        let expected = if families.contains(&V6_UNICAST) {
+            2.0
+        } else {
+            1.0
+        };
+        let mut down = gr_with_llgr(source, 120, families.clone(), families, 3600);
+        // LLGR is enabled locally, but the peer offers no additional time.
+        if let RibUpdate::PeerGracefulRestart {
+            peer_llgr_families, ..
+        } = &mut down
+        {
+            for family in peer_llgr_families {
+                family.stale_time = 0;
+            }
+        }
+        manager.handle_update(down);
+        assert_eq!(gr_gauges(&manager, source), (1.0, expected));
+        tokio::time::advance(Duration::from_secs(120)).await;
+        manager.advance_stale_expiry(crate::manager::graceful_restart::StaleExpiry::Gr(
+            tokio::time::Instant::now(),
+        ));
+        assert!(adj_route(&manager, source, retention_v4_prefix()).is_none());
+        assert!(adj_route(&manager, source, retention_v6_prefix()).is_none());
+        assert!(!manager.llgr_peers.contains_key(&source));
+        assert_eq!(manager.peer_retention(source).next_deadline, None);
+        assert_eq!(gr_gauges(&manager, source), (0.0, 0.0));
+        assert!(!manager.in_graceful_restart(source));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn zero_llst_on_reconnect_preserves_the_running_deadline() {
+    let (_tx, mut manager) = direct_manager(None);
+    let source = retention_source();
+    let _out_rx = establish_peer(&mut manager, source);
+    announce_dual_stack(&mut manager, source);
+    let v4 = vec![V4_UNICAST];
+    manager.handle_update(gr_with_llgr(source, 10, v4.clone(), v4.clone(), 600));
+    manager.sweep_gr_stale(source);
+    let deadline = manager.next_llgr_deadline().unwrap();
+
+    let _rx = reconnect_with_llgr_stale_time(&mut manager, source, &v4, &v4, 0);
+    manager.sweep_gr_stale(source);
+    assert_eq!(manager.next_llgr_deadline(), Some(deadline));
+    assert_llgr_stale(adj_route(&manager, source, retention_v4_prefix()), "v4");
+    assert_eq!(gr_gauges(&manager, source), (1.0, 1.0));
+
+    manager.sweep_expired_llgr_stale(deadline);
+    assert!(adj_route(&manager, source, retention_v4_prefix()).is_none());
+    assert_eq!(gr_gauges(&manager, source), (0.0, 0.0));
+}
+
 /// A family in both capabilities whose Long-Lived Stale Time is zero ends
 /// with the GR phase: purged at GR expiry, not promoted.
 #[tokio::test(start_paused = true)]
