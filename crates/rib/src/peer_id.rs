@@ -465,7 +465,7 @@ impl PeerId {
 
     /// Run `f` on the handle's endpoint, `None` once a released handle's
     /// slot has been reused.
-    fn with_endpoint<T>(self, f: impl FnOnce(Option<&PeerEndpoint>) -> T) -> T {
+    pub(crate) fn with_endpoint<T>(self, f: impl FnOnce(Option<&PeerEndpoint>) -> T) -> T {
         match self.pinned_v4() {
             Some(addr) => f(Some(&PeerEndpoint {
                 addr: IpAddr::V4(addr),
