@@ -1,25 +1,14 @@
 #!/usr/bin/env bash
 # Run from the workspace root. Check all jobs even if one verdict changes.
 set -euo pipefail
-version=1.7.4
-sha=936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
-cache=${XDG_DATA_HOME:-$HOME/.local/share}/rustbgpd
-jar=${TLA2TOOLS_JAR:-$cache/tla2tools-$version.jar}
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
-if [[ ! -f $jar && -z ${TLA2TOOLS_JAR:-} ]]; then
-    mkdir -p "$cache"
-    curl -fsSL "https://github.com/tlaplus/tlaplus/releases/download/v$version/tla2tools.jar" -o "$work/tools.jar"
-    echo "$sha  $work/tools.jar" | sha256sum --check
-    mv "$work/tools.jar" "$jar"
-fi
-echo "$sha  $jar" | sha256sum --check
-jar=$(realpath "$jar")
+model=formal/paced-work/PacedWork
+# shellcheck source=formal/tlc.sh
+source formal/tlc.sh
 src=$PWD/formal/paced-work
-cp "$src"/{PacedWork,Progress}.{cfg,tla} "$work/"
+cp "$src"/Progress.{cfg,tla} "$work/"
 cd "$work"
 run_tlc() {
-    timeout 90s java -Xmx512m -XX:+UseParallelGC -cp "$jar" tlc2.TLC \
+    timeout 90s java -Djava.io.tmpdir="$work" -Xmx512m -XX:+UseParallelGC -cp "$jar" tlc2.TLC \
         -workers 1 -cleanup -config "$1.cfg" "$2" >"$1.log" 2>&1
 }
 check() {
