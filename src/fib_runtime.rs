@@ -4133,6 +4133,8 @@ mod tests {
         progress: WorkerProgress,
         kernel: FibKernelSnapshot,
         dump_calls: usize,
+        hold_dump: Option<oneshot::Sender<()>>,
+        dump_active: bool,
         fail_dump: Option<String>,
         fail_apply: Vec<FibApplyError>,
         fail_apply_signal: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -4157,6 +4159,16 @@ mod tests {
         ) -> Pin<Box<dyn Future<Output = Result<FibKernelSnapshot, String>> + Send + 'a>> {
             self.dump_calls += 1;
             Box::pin(async move {
+                // Linux accepts one multipart dump per socket. Dropping the
+                // reader alone does not release a dump still in progress.
+                if self.dump_active {
+                    return Err("EBUSY: a dump is already active".into());
+                }
+                if let Some(started) = self.hold_dump.take() {
+                    self.dump_active = true;
+                    started.send(()).unwrap();
+                    std::future::pending::<()>().await;
+                }
                 if let Some(error) = &self.fail_dump {
                     return Err(error.clone());
                 }
@@ -4246,6 +4258,10 @@ mod tests {
                 }
                 Ok(())
             })
+        }
+
+        fn reset_after_timeout(&mut self) {
+            self.dump_active = false;
         }
 
         fn take_kernel_route_events(&mut self) -> Option<mpsc::Receiver<KernelRouteEvent>> {
@@ -9542,6 +9558,48 @@ metric = 200
         pending.send(()).unwrap();
         ops.recv().await.unwrap().send(()).unwrap();
         assert!(ops.recv().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_drains_after_interrupting_a_multipart_dump() {
+        let owned = one_owned_route();
+        let installed = owned.routes.values().next().unwrap();
+        let (started, pending) = oneshot::channel();
+        let mut fib = FakeFib {
+            hold_dump: Some(started),
+            ..FakeFib::default()
+        };
+        fib.kernel.routes.insert(
+            installed.key,
+            FibKernelRoute {
+                target: installed.target.clone(),
+                protocol: FibKernelProtocol::Bgp,
+            },
+        );
+        let (rib, _count, _routes, _candidates) =
+            rib_with_events(vec![route(v4(24), ip("192.0.2.1"))]);
+        let (events, mut changes) = broadcast::channel(1);
+        let handle = spawn_with_fib_state(
+            config(),
+            rib.clone(),
+            rib,
+            fib,
+            metrics(),
+            watch::channel(Arc::default()).0,
+            events,
+            CancellationToken::new(),
+            None,
+            Some(owned),
+            false,
+        );
+        pending.await.unwrap();
+        handle.shutdown().await;
+        let withdrawn = changes
+            .try_recv()
+            .expect("the drain needs a clean socket while the old dump is active");
+        assert_eq!(withdrawn.kind, FibRuntimeEventKind::Withdrawn);
+        assert_eq!(withdrawn.prefix, v4(24));
+        assert_eq!(withdrawn.reason, "shutdown_drain");
     }
 
     #[tokio::test(start_paused = true)]
