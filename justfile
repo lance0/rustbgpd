@@ -78,6 +78,10 @@ check-session-fifo:
 check-gr:
     bash formal/gr/check.sh
 
+# Check paced RIB event ordering, recovery and progress under continuous input.
+check-paced-work:
+    bash formal/paced-work/check.sh
+
 # Check the pinned developer tooling versions.
 check-devtools:
     python3 scripts/check_developer_tooling.py --self-test
