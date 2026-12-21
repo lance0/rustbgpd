@@ -31,12 +31,14 @@ done
 
 # Shipped bugs. A shared encode inside a close drain answered reads queued
 # behind that close, and a held CloseForGracefulRestart did not end owned work.
-reject read-in-close-drain ReadsFollowBarriers 's/IF closing THEN Q ELSE Poll/Poll/'
-reject unlisted-close CloseEndsOwnedWork '/^MustStop(q)/s/Range(q.held).*\\\/ //'
+# The first fix for the second one stopped for a withdrawn close as well.
+reject read-in-close-drain ReadsFollowBarriers 's/IF closing THEN Q ELSE Judged(Poll)/Judged(Poll)/'
+reject unlisted-close CloseEndsOwnedWork '/^MustStop(q)/s/Closes/(Closes \\ {"restart"})/'
+reject withdrawn-close OnlyCloseEndsOwnedWork '/^MustStop(q)/s/(Closes \\ q.gone)/Closes/'
 
 # Made-up faults for the other rules.
 reject read-on-arrival ReadsFollowBarriers \
-    's/IF x \\in q.gone THEN Discard(taken, {x})/IF Servable(q, x) THEN Serve(taken, x)/'
+    's/IF Dropped(q, x) THEN Discard(taken, {x})/IF Servable(q, x) THEN Serve(taken, x)/'
 reject live-before-held BarriersInOrder '/^Quiet ==/s/ \/\\ held = <<>>//; /^INVARIANT ReadsFollow/d'
 reject send-after-close NothingAfterClose 's/^Emits == .*/Emits == TRUE/'
 reject refresh-after-close NothingAfterClose 's/x = "refresh" \/\\ up/x = "refresh"/'

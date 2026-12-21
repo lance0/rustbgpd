@@ -2,7 +2,7 @@
 
 Run `just check-session-fifo` from the repository root to check the [control queue model](Fifo.tla) of one transport session. This is a local check, not a CI gate.
 
-Use a JDK (tested with OpenJDK 21), Bash and GNU coreutils; curl is needed for the first run only. [`formal/tlc.sh`](../tlc.sh) downloads TLA+ tools 1.7.4 once and verifies the pinned SHA-256. For offline use set `TLA2TOOLS_JAR` to that jar. Each TLC run has a 512 MiB heap. The whole recipe takes about two minutes.
+Use a JDK (tested with OpenJDK 21), Bash and GNU coreutils; curl is needed for the first run only. [`formal/tlc.sh`](../tlc.sh) downloads TLA+ tools 1.7.4 once and verifies the pinned SHA-256. For offline use set `TLA2TOOLS_JAR` to that jar. Each TLC run has a 512 MiB heap. The whole recipe takes two to three minutes.
 
 ## What is checked by machine, and what is not
 
@@ -13,16 +13,17 @@ TLC checks the model. It does not run the Rust code. The recipe also checks that
 | `ReadsFollowBarriers` | No read is answered while a barrier that arrived before it has yet to take effect. |
 | `BarriersInOrder` | A barrier takes effect only after every live command that arrived before it. |
 | `NothingAfterClose` | The session admits no frame to a connection after that connection's close. |
-| `CloseEndsOwnedWork` | A shared encode or replay wait never suspends while it holds a close or a full queue. |
+| `CloseEndsOwnedWork` | A shared encode or replay wait never suspends while it holds a live close or a full queue. |
+| `OnlyCloseEndsOwnedWork` | Held commands stop that work for no other reason. A close its caller withdrew does not count. |
 | `OutboundProgress` | A waiting envelope is taken, every cursor moves, and every shared encode ends. |
 | `ControlProgress` | Every accepted command is answered, applied or dropped with its caller told. |
 | `WaitsEnd` | Every replay wait and close drain ends. |
 
-The first four are invariants. The last three are temporal properties. A replay takes effect for `ReadsFollowBarriers` when its admission wait starts, not when it is acknowledged: the session answers reads during that wait on purpose, because the wait changes nothing they report. A mutation or close takes effect when it completes.
+The first five are invariants. The last three are temporal properties. A replay takes effect for `ReadsFollowBarriers` when its admission wait starts, not when it is acknowledged: the session answers reads during that wait on purpose, because the wait changes nothing they report. A mutation or close takes effect when it completes.
 
 ## Bounds and fairness
 
-`Fifo.cfg` checks the invariants with three slots each for the command channel and the held queue, one writer slot and two slices per envelope. `Liveness.cfg` checks the temporal properties with two slots each. The real limits are eight commands in each queue. Six callers send one command kind each. A caller has at most one command outstanding and may send again as soon as it settles, so reads, mutations and envelopes can arrive forever. There is no state constraint and no limit on trace length.
+`Fifo.cfg` checks the invariants with three slots each for the command channel and the held queue, one writer slot and two slices per envelope. `Liveness.cfg` checks the temporal properties with two slots each and without `change`: a withdrawn `restart` leaves the queue exactly as a mutation does, and all seven callers need more heap. The real limits are eight commands in each queue. Seven callers send one command kind each. A caller has at most one command outstanding and may send again as soon as it settles, so reads, mutations and envelopes can arrive forever. There is no state constraint and no limit on trace length.
 
 `Fairness` is weak fairness on `Step`, `Precheck`, `Postcheck`, `Receive`, `EncodeSlice`, `AdmissionExpires`, `EndClose`, `RunHeld`, `TakeLive`, `AdmissionEnds` and `ReplayEnds`. Callers, the RIB, the peer's reading and reconnection have none. Neither do `DrainStep`, `DrainReceive`, `AdmissionPull` and `AdmissionWake`, because a deadline ends those waits. The guards stand in for `ENABLED`, which TLC evaluates slowly here; `Guards.cfg` checks that they agree with it on a smaller model.
 
@@ -35,7 +36,8 @@ Each edit must fail with the named property and TLC's exit status for it: 12 for
 | Mutation | Property | Exit |
 |---|---|---|
 | `read-in-close-drain` (shipped): a shared encode in a close drain polls commands | `ReadsFollowBarriers` | 12 |
-| `unlisted-close` (shipped): owned work does not recognize a held close | `CloseEndsOwnedWork` | 12 |
+| `unlisted-close` (shipped): owned work does not recognize a held `CloseForGracefulRestart` | `CloseEndsOwnedWork` | 12 |
+| `withdrawn-close`: owned work also stops for a close its caller withdrew | `OnlyCloseEndsOwnedWork` | 12 |
 | `read-on-arrival`: a read in owned work is answered without queuing | `ReadsFollowBarriers` | 12 |
 | `live-before-held`: the loop takes a live command before a held one | `BarriersInOrder` | 12 |
 | `send-after-close`: the cursor keeps sending after a close | `NothingAfterClose` | 12 |
@@ -45,11 +47,11 @@ Each edit must fail with the named property and TLC's exit status for it: 12 for
 | `no-replay-deadline`: a replay wait has no deadline | `ControlProgress` | 13 |
 | `no-close-deadline`: a close drain has no deadline | `WaitsEnd` | 13 |
 
-Two of them reproduce shipped bugs. A query behind a Stop could still report Established, and a held `CloseForGracefulRestart` did not end a replay wait. Unit tests in `control_checkpoint.rs` and `replay.rs` cover both.
+Two of them reproduce shipped bugs. A query behind a Stop could still report Established, and a held `CloseForGracefulRestart` did not end a replay wait. Unit tests in `control_checkpoint.rs` and `replay.rs` cover both, and the withdrawn close.
 
 ## Commands
 
-Eligible reads may run between outbound slices and inside owned work, once they reach the head of the queue. Everything else waits for the run loop. `Cancelable` commands are dropped when their caller leaves.
+Eligible reads may run between outbound slices and inside owned work, once they reach the head of the queue. Everything else waits for the run loop. Cancelable commands are dropped when their caller leaves. A withdrawn command keeps its place in the queue and does nothing when it runs.
 
 | Class | Model caller | Variants |
 |---|---|---|
@@ -58,7 +60,8 @@ Eligible reads may run between outbound slices and inside owned work, once they 
 | Barrier, cancelable | `snapshot` | `ConfirmDownImport`, `QueryWarmCheckpointState` |
 | Barrier with its own wait | `replay` | `ReplayOutbound` |
 | Barrier, close | `stop` | `Stop`, `StopForReconnect`, `BfdDown`, `Shutdown`, `ShutdownForReplacement`, `PurgeReset`, `AdministrativeReset`, `CollisionDump`, `ResetTcpAoAfterFailedMutation`, `ResetEvpnRecoverySession` |
-| Barrier, close when its check holds | `stop` or `change` | `CheckLinks` (this connection's link is down), `CloseForGracefulRestart` (Established with graceful restart) |
+| Barrier, close when its check holds | `stop` or `change` | `CheckLinks` (this connection's link is down) |
+| Barrier, close its caller can withdraw | `restart`, or `change` when its check fails | `CloseForGracefulRestart` (Established with graceful restart) |
 | Barrier, keeps an Established session | `change` | `BfdWithhold`, `ShutdownUnlessEstablished`, `ShutdownUnlessConnected`, `CollisionDumpUnlessEstablished` |
 | Barrier, mutation | `change` | `Start`, `StartInbound`, `RevalidateImport`, `UpdateImportPolicy`, `PurgeImportRetention`, `EndRetainedThrough`, `UpdateExportPolicy`, `UpdateRuntimeConfig`, `UpdateGracefulShutdown`, `ActivateMaxPrefixMetrics`, `ClaimCollisionPromotion`, `ApplyTcpAoAddOnly`, `ApplyTcpAoSelection`, `CommitTcpAoSelection`, `ApplyTcpAoDelete` |
 | Barrier, TCP-AO check | `change` | `PreflightTcpAoAddOnly`, `PreflightTcpAoSelection`, `ObserveTcpAoSelection`, `PreflightTcpAoDelete` |
@@ -69,7 +72,7 @@ Four mutations can end the session as a side effect: `UpdateRuntimeConfig` when 
 
 | Model action | Implementation |
 |---|---|
-| `Send`, `CallerLeaves` | `PeerHandle` in `handle.rs`; `PeerCommand::is_canceled_read` |
+| `Send`, `CallerLeaves` | `PeerHandle`, `CommandTicket` and `PeerCommand::is_canceled_read` in `handle.rs` |
 | `Serve`, `ServeHeld`, `Pull` | `serve_control_head`, `serve_deferred_reads`, `handle_read_during_wait` in `session/shared_group.rs` |
 | `MustStop` | `deferred_commands_stop` in `session/shared_group.rs`; `PeerCommand::closes_session` in `handle.rs` |
 | `RunHeld`, `TakeLive` | `run_loop`, `handle_ready_command`, `advance_ready_pending_outbound` in `session/mod.rs` |
@@ -94,6 +97,7 @@ Paths are relative to `crates/transport/src`.
 - What a read or mutation contains. Order stands in for state: an answer is stale if a barrier ahead of it has not taken effect.
 - Waiting for chunks from another member's shared encode. The model assumes they arrive or the stream fails.
 - The writer task. `NothingAfterClose` covers what the session hands to it, not the order of frames on the socket.
-- A second close queued behind one that is still draining. A unit test covers its time bound.
+- The time bound of a close drain with a second close queued behind it. A unit test covers it.
+- Other commands with a ticket. Withdrawing one changes neither its place nor when owned work stops.
 - Session closes that are not commands, except the outbound admission deadline. A Cease/8 raised during a close drain is folded into the end of that drain. Closes that skip the drain take the same path.
 - `CheckLinks` checks that are dropped on arrival, or merged with one already held.

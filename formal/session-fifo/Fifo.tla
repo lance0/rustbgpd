@@ -11,14 +11,17 @@ CONSTANTS Callers,          \* subset of Eligible \cup Barriers
           WriterCap         \* writer bulk queue, in slices
 
 Eligible == {"read", "refresh"}
-Barriers == {"change", "snapshot", "replay", "stop"}
-Closes == {"stop"}
+Barriers == {"change", "snapshot", "replay", "stop", "restart"}
+Closes == {"stop", "restart"}
+\* The session drops a queued snapshot once its caller leaves. The caller of
+\* a restart close can withdraw it, which leaves a command that does nothing.
 Cancelable == {"read", "snapshot"}
+Withdrawable == {"restart"}
 
 VARIABLES
     live,     \* command channel
     held,     \* deferred_commands
-    gone,     \* queued snapshots whose caller left
+    gone,     \* queued commands whose caller left or withdrew them
     spent,    \* Once callers that already sent
     pc,       \* where the session task is suspended
     closing,  \* a close is executing its drain
@@ -32,9 +35,10 @@ VARIABLES
     \* History only; no action reads these.
     order,    \* accepted, unsettled commands in arrival order
     passed,   \* <<x, y>>: x settled while y was still ahead of it
+    wasted,   \* owned work stopped with neither a live close nor a full queue
     wire      \* open, ceased, or late for a frame admitted after the close
 
-commands == <<live, held, gone, spent, order, passed>>
+commands == <<live, held, gone, spent, order, passed, wasted>>
 output == <<encode, pend, retiring, env, writer, replay, up, wire>>
 vars == <<commands, output, pc, closing>>
 
@@ -42,7 +46,7 @@ Range(s) == {s[i] : i \in DOMAIN s}
 Without(s, dropped) == SelectSeq(s, LAMBDA x : x \notin dropped)
 
 Init == /\ live = <<>> /\ held = <<>> /\ gone = {} /\ spent = {}
-        /\ order = <<>> /\ passed = {}
+        /\ order = <<>> /\ passed = {} /\ wasted = FALSE
         /\ pc = "loop" /\ closing = FALSE
         /\ encode = 0 /\ pend = 0 /\ retiring = FALSE /\ env = "none"
         /\ writer = 0 /\ replay = "none" /\ up = TRUE /\ wire = "open"
@@ -53,9 +57,9 @@ Init == /\ live = <<>> /\ held = <<>> /\ gone = {} /\ spent = {}
 \* Actions bind these records with \E over one element: TLC then evaluates
 \* them once, also under ENABLED.
 Q == [live |-> live, held |-> held, gone |-> gone, order |-> order,
-      passed |-> passed, wire |-> wire]
+      passed |-> passed, wasted |-> wasted, wire |-> wire]
 SetQ(q) == /\ live' = q.live /\ held' = q.held /\ gone' = q.gone
-           /\ order' = q.order /\ passed' = q.passed
+           /\ order' = q.order /\ passed' = q.passed /\ wasted' = q.wasted
 
 Put(w) == IF w = "open" THEN w ELSE "late"
 
@@ -65,14 +69,15 @@ Discard(q, xs) == [q EXCEPT !.order = Without(@, xs), !.gone = @ \ xs]
 \* x takes effect. Record every live command still ahead of it.
 Settle(q, x) ==
     LET at == CHOOSE i \in DOMAIN q.order : q.order[i] = x
-        ahead == {q.order[i] : i \in 1..(at - 1)} \ q.gone
+        ahead == {q.order[i] : i \in 1..(at - 1)} \ (q.gone \cap Cancelable)
     IN [Discard(q, {x}) EXCEPT
             !.passed = @ \cup {<<x, y>> : y \in ahead},
             !.wire = IF x = "refresh" /\ up THEN Put(@) ELSE @]
 
 \* serve_control_head: an abandoned snapshot is dropped, a read is answered.
-Servable(q, x) == x \in q.gone \/ x \in Eligible
-Serve(q, x) == IF x \in q.gone THEN Discard(q, {x}) ELSE Settle(q, x)
+Dropped(q, x) == x \in q.gone \cap Cancelable
+Servable(q, x) == Dropped(q, x) \/ x \in Eligible
+Serve(q, x) == IF Dropped(q, x) THEN Discard(q, {x}) ELSE Settle(q, x)
 
 RECURSIVE ServeLeading(_)
 ServeLeading(q) ==
@@ -82,14 +87,14 @@ ServeLeading(q) ==
 
 \* serve_deferred_reads
 ServeHeld(q) ==
-    LET left == q.gone \cap Range(q.held)
+    LET left == q.gone \cap Cancelable \cap Range(q.held)
     IN ServeLeading(Discard([q EXCEPT !.held = Without(@, left)], left))
 
 \* handle_read_during_wait
 Pull(q) ==
     LET x == Head(q.live)
         taken == [q EXCEPT !.live = Tail(@)]
-    IN ServeHeld(IF x \in q.gone THEN Discard(taken, {x})
+    IN ServeHeld(IF Dropped(q, x) THEN Discard(taken, {x})
                  ELSE [taken EXCEPT !.held = Append(@, x)])
 
 \* poll_shared_group_command
@@ -100,7 +105,10 @@ PullUpTo(q, n) ==
 Poll == PullUpTo(ServeHeld(Q), HeldCap)
 
 \* deferred_commands_stop
-MustStop(q) == Range(q.held) \cap Closes # {} \/ Len(q.held) >= HeldCap
+MustStop(q) == Range(q.held) \cap (Closes \ q.gone) # {} \/ Len(q.held) >= HeldCap
+\* The rule MustStop has to follow, kept apart so that an edit to one shows.
+StopDue(h, left) == (\E x \in Range(h) : x \in Closes /\ x \notin left) \/ Len(h) >= HeldCap
+Judged(q) == [q EXCEPT !.wasted = @ \/ (MustStop(q) /\ ~StopDue(q.held, q.gone))]
 
 \* try_serve_control_head: at most one command, never its successor.
 TryServe ==
@@ -122,12 +130,13 @@ Send(x) == /\ pc # "exited"
            /\ live' = Append(live, x)
            /\ order' = Append(order, x)
            /\ spent' = IF x \in Once THEN spent \cup {x} ELSE spent
-           /\ UNCHANGED <<held, gone, passed, output, pc, closing>>
+           /\ UNCHANGED <<held, gone, passed, wasted, output, pc, closing>>
 
-CallerLeaves(x) == /\ x \in Cancelable \cap Range(order)
+CallerLeaves(x) == /\ x \in (Cancelable \cup Withdrawable) \cap Range(order)
                    /\ x \notin gone
                    /\ gone' = gone \cup {x}
-                   /\ UNCHANGED <<live, held, spent, order, passed, output, pc, closing>>
+                   /\ UNCHANGED <<live, held, spent, order, passed, wasted, output,
+                                  pc, closing>>
 
 RibSends == /\ up /\ env = "none" /\ pc # "exited"
             /\ env' \in {"ordinary", "shared"}
@@ -199,7 +208,7 @@ Receive == Quiet /\ TakeEnvelope
 \* An encode inside a close drain reads no commands.
 EncodeSlice ==
     /\ pc = "encode"
-    /\ \E q \in {IF closing THEN Q ELSE Poll} :
+    /\ \E q \in {IF closing THEN Q ELSE Judged(Poll)} :
        \E stop \in {~closing /\ MustStop(q)} :
        LET finish == stop \/ encode = 1
        IN /\ SetQ(q)
@@ -223,6 +232,9 @@ Close(q, left) ==
             /\ replay' = "none" /\ writer' = writer
             /\ SetQ(q)
 
+\* A task that exits drops every command it still has.
+Emptied(q) == [q EXCEPT !.live = <<>>, !.held = <<>>, !.order = <<>>, !.gone = {}]
+
 \* expire_outbound_admission: the session's own Cease/8.
 CanExpire == Quiet /\ pend > 0 /\ Emits /\ writer = WriterCap
 AdmissionExpires == /\ CanExpire
@@ -240,9 +252,7 @@ EndClose == /\ closing
             /\ closing' = FALSE
             /\ \E q \in {Settle(Q, "stop")} :
                \/ Close(q, pend) /\ pc' = "loop"
-               \/ /\ Close([q EXCEPT !.live = <<>>, !.held = <<>>,
-                                     !.order = <<>>, !.gone = {}], 0)
-                  /\ pc' = "exited"
+               \/ Close(Emptied(q), 0) /\ pc' = "exited"
             /\ UNCHANGED spent
 
 ----------------------------------------------------------------------------
@@ -253,10 +263,14 @@ Dispatch(q, x) ==
     CASE x = "stop" /\ up ->
            /\ SetQ(q) /\ pc' = "drain" /\ closing' = TRUE
            /\ UNCHANGED output
+      [] x = "restart" /\ up /\ x \notin q.gone ->
+           \* CloseForGracefulRestart: no drain and no NOTIFICATION.
+           /\ Close(Emptied(Settle(q, x)), 0) /\ pc' = "exited"
+           /\ UNCHANGED closing
       [] x = "replay" /\ up /\ replay = "none" ->
            \* Reads may be answered from here on: the wait changes nothing
            \* they report. Its handover is where it settles in the order.
-           \E s \in {ServeHeld(Settle(q, x))} :
+           \E s \in {Judged(ServeHeld(Settle(q, x)))} :
            /\ SetQ(s) /\ wire' = s.wire
            /\ pc' = IF MustStop(s) THEN "loop" ELSE "admission"
            /\ UNCHANGED <<encode, pend, retiring, env, writer, replay, up, closing>>
@@ -294,12 +308,12 @@ TakeLive == /\ CanTakeLive
 \* await_replay_admission
 AdmissionPull ==
     /\ pc = "admission" /\ live # <<>>
-    /\ \E q \in {Pull(Q)} :
+    /\ \E q \in {Judged(Pull(Q))} :
        /\ SetQ(q) /\ wire' = q.wire
        /\ pc' = IF MustStop(q) THEN "loop" ELSE pc
     /\ UNCHANGED <<spent, encode, pend, retiring, env, writer, replay, up, closing>>
 AdmissionWake ==
-    /\ pc = "admission" /\ gone \cap Range(held) # {}
+    /\ pc = "admission" /\ gone \cap Cancelable \cap Range(held) # {}
     /\ \E q \in {ServeHeld(Q)} : SetQ(q) /\ wire' = q.wire
     /\ UNCHANGED <<spent, encode, pend, retiring, env, writer, replay, up, pc, closing>>
 \* Admitted, refused, canceled or past its deadline.
@@ -386,9 +400,12 @@ ReadsFollowBarriers == \A p \in passed : ~(p[1] \in Eligible /\ p[2] \in Barrier
 \* A barrier runs after every live command that arrived before it.
 BarriersInOrder == \A p \in passed : p[1] \notin Barriers
 NothingAfterClose == wire # "late"
-\* Owned work never suspends while a close, or a full queue, is held.
-CloseEndsOwnedWork == pc \in {"encode", "admission"} =>
-                          ~(Range(held) \cap Closes # {} \/ Len(held) >= HeldCap)
+\* Owned work never suspends while a live close, or a full queue, is held. An
+\* encode inside a close drain is already closing; that drain's budget ends it.
+CloseEndsOwnedWork == (pc = "admission" \/ (pc = "encode" /\ ~closing)) =>
+                          ~StopDue(held, gone)
+\* It stops for nothing else: a withdrawn close costs it nothing.
+OnlyCloseEndsOwnedWork == ~wasted
 
 \* pend and encode only grow when a new envelope or a fallback starts.
 OutboundProgress == /\ \A n \in 1..Slices : pend = n ~> pend # n
