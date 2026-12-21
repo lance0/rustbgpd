@@ -1,6 +1,6 @@
 ### Fixed
 
 - When a peer reconnects during graceful restart with a different reflector
-  client role, non-clients now receive retained unicast and VPN routes according
-  to the new role. Previously, a non-client joining an existing update group
-  could receive a route that should be suppressed or miss an eligible route.
+  client role, the reflector applies the new role to retained routes in every
+  family. Existing and newly joined non-clients could previously receive a
+  route that should be suppressed or miss an eligible route.

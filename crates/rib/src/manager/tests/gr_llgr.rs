@@ -1723,10 +1723,37 @@ async fn retained_rr_role_change_reaches_vpn_groups_before_source_eor() {
     check_retained_reflection(Safi::MplsVpn);
 }
 
+#[tokio::test(start_paused = true)]
+async fn retained_rr_role_change_reaches_private_families_before_source_eor() {
+    for safi in [
+        Safi::LabeledUnicast,
+        Safi::FlowSpec,
+        Safi::BgpLs,
+        Safi::RtConstrain,
+        Safi::Evpn,
+    ] {
+        check_retained_reflection(safi);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn retained_rr_role_change_reaches_prepared_table_without_a_receiver() {
+    for old in [true, false] {
+        check_nonclient_replay(Safi::Unicast, old, !old, Receiver::Prepared);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Receiver {
+    Cold,
+    Live,
+    Prepared,
+}
+
 fn check_retained_reflection(safi: Safi) {
     for (old, new) in [(true, true), (false, false), (true, false), (false, true)] {
-        for warm in [false, true] {
-            check_nonclient_replay(safi, old, new, warm);
+        for receiver in [Receiver::Cold, Receiver::Live] {
+            check_nonclient_replay(safi, old, new, receiver);
         }
     }
 }
@@ -1755,12 +1782,56 @@ fn reflection_counts(
             assert_eq!(key, vpn_key);
             counts.1 += 1;
         }
+        counts.0 += update.labeled_announce.len()
+            + update.flowspec_announce.len()
+            + update.bgpls_announce.len()
+            + update.evpn_announce.len()
+            // The reflector's own default is independent of the source role.
+            + update.rtc_announce.iter().filter(|route| !route.nlri.is_default()).count();
+        counts.1 += update.labeled_withdraw.len()
+            + update.flowspec_withdraw.len()
+            + update.bgpls_withdraw.len()
+            + update.evpn_withdraw.len()
+            + update.rtc_withdraw.len();
         counts.2 += usize::from(update.end_of_rib.contains(&family));
     }
     counts
 }
 
-fn check_nonclient_replay(safi: Safi, old: bool, new: bool, warm: bool) {
+fn prepare_nonclient_table(manager: &mut RibManager, peer: PeerId) -> usize {
+    let (reply, mut response) = oneshot::channel();
+    manager.handle_update(RibUpdate::PrepareExportPolicyDestination {
+        preparation: None,
+        peer,
+        export_policy: Some(deny_default_prefix_chain()),
+        reply,
+    });
+    while manager.pending_destination_prestage.is_some() {
+        manager.advance_destination_prestage();
+    }
+    response.try_recv().unwrap().unwrap();
+    let gid = manager.prepared_destination.unwrap();
+    manager.handle_update(RibUpdate::PeerDown {
+        peer,
+        session_id: 21,
+    });
+    assert!(manager.outbound_peers.is_empty());
+    assert!(manager.group_ribs[&gid].members.is_empty());
+    gid
+}
+
+fn check_source_dump(rx: &mut mpsc::Receiver<OutboundRouteUpdate>, family: (Afi, Safi)) {
+    if family.1 == Safi::RtConstrain {
+        let initial = rx.try_recv().unwrap();
+        assert_eq!(initial.rtc_announce.len(), 1);
+        assert!(initial.rtc_announce[0].nlri.is_default());
+    }
+    let marker = rx.try_recv().unwrap();
+    assert_eq!(marker.end_of_rib, [family]);
+    assert!(rx.is_empty());
+}
+
+fn check_nonclient_replay(safi: Safi, old: bool, new: bool, receiver: Receiver) {
     let (_tx, mut manager) = direct_manager(Some(Ipv4Addr::new(10, 0, 0, 254)));
     let addr = Ipv4Addr::new(10, 0, 0, 1);
     let source = peer_v4(addr);
@@ -1769,7 +1840,11 @@ fn check_nonclient_replay(safi: Safi, old: bool, new: bool, warm: bool) {
     let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
     let vpn = make_vpn_rib_route(addr, 1, 100, 100);
     let vpn_key = vpn.key();
-    let family = (Afi::Ipv4, safi);
+    let family = match safi {
+        Safi::Evpn => (Afi::L2Vpn, safi),
+        Safi::BgpLs => (Afi::BgpLs, safi),
+        _ => (Afi::Ipv4, safi),
+    };
     let up = |manager: &mut RibManager, peer, session_id, supersedes: Option<u64>, client| {
         manager.handle_update(RibUpdate::SetPeerGracefulRestartContext {
             peer,
@@ -1794,7 +1869,8 @@ fn check_nonclient_replay(safi: Safi, old: bool, new: bool, warm: bool) {
             },
             peer_asn: 65000,
             outbound_tx: tx,
-            export_policy: None,
+            export_policy: (peer == late && receiver == Receiver::Prepared)
+                .then(deny_default_prefix_chain),
             sendable_families: vec![family],
             is_ebgp: false,
             route_reflector_client: client,
@@ -1808,26 +1884,39 @@ fn check_nonclient_replay(safi: Safi, old: bool, new: bool, warm: bool) {
         rx
     };
     let mut first = up(&mut manager, source, 11, None, old);
-    assert!(first.try_recv().unwrap().end_of_rib.contains(&family));
+    check_source_dump(&mut first, family);
     retain_reflected_route(&mut manager, addr, family, prefix, vpn);
     let drain = |rx: &mut mpsc::Receiver<OutboundRouteUpdate>| {
         reflection_counts(rx, family, Prefix::V4(prefix), &vpn_key)
     };
-    let mut earlier_rx = warm.then(|| {
+    let mut earlier_rx = (receiver != Receiver::Cold).then(|| {
         let mut rx = up(&mut manager, earlier, 21, None, false);
-        assert_eq!(drain(&mut rx), (usize::from(old), 0, 1));
+        assert_eq!(
+            drain(&mut rx),
+            (usize::from(old), 0, 1),
+            "initial: {safi:?}"
+        );
         rx
+    });
+    let prepared = (receiver == Receiver::Prepared).then(|| {
+        let gid = prepare_nonclient_table(&mut manager, earlier);
+        drop(earlier_rx.take());
+        gid
     });
     let mut replacement = up(&mut manager, source, 12, Some(11), new);
     assert_eq!(drain(&mut replacement), (0, 0, 1));
     assert_eq!(manager.peer_is_rr_client[&source], new);
     assert_eq!(manager.peer_retention(source).stale_routes, 1);
     let mut rx = up(&mut manager, late, 31, None, false);
-    assert!(manager.grouped_member_of(late).is_some());
+    if let Some(gid) = prepared {
+        assert_eq!(manager.grouped_member_of(late), Some(gid));
+    } else if matches!(safi, Safi::Unicast | Safi::MplsVpn) {
+        assert!(manager.grouped_member_of(late).is_some());
+    }
     assert_eq!(
         drain(&mut rx),
         (usize::from(new), 0, 1),
-        "join: {old} -> {new}, warm={warm}"
+        "join: {safi:?} {old} -> {new}, {receiver:?}"
     );
     if let Some(rx) = &mut earlier_rx {
         assert_eq!(
@@ -1837,7 +1926,7 @@ fn check_nonclient_replay(safi: Safi, old: bool, new: bool, warm: bool) {
         assert_eq!(
             drain(rx),
             (usize::from(!old && new), usize::from(old && !new), 0),
-            "existing: {old} -> {new}"
+            "existing: {safi:?} {old} -> {new}"
         );
     }
 }
@@ -1850,28 +1939,61 @@ fn retain_reflected_route(
     vpn: crate::route::VpnRibRoute,
 ) {
     let source = peer_v4(addr);
-    if family.1 == Safi::Unicast {
-        let mut route = make_rr_ibgp_route(prefix, addr);
-        route.peer_router_id = addr;
-        manager.handle_update(RibUpdate::RoutesReceived {
+    manager.handle_update(match family.1 {
+        Safi::Unicast | Safi::FlowSpec | Safi::Evpn => RibUpdate::RoutesReceived {
             peer: source,
             session_id: 11,
-            announced: vec![route],
+            announced: if family.1 == Safi::Unicast {
+                let mut route = make_rr_ibgp_route(prefix, addr);
+                route.peer_router_id = addr;
+                vec![route]
+            } else {
+                vec![]
+            },
             withdrawn: vec![],
-            flowspec_announced: vec![],
+            flowspec_announced: if family.1 == Safi::FlowSpec {
+                let mut route = crate::test_support::make_flowspec_route(addr);
+                route.origin_type = crate::route::RouteOrigin::Ibgp;
+                route.peer_router_id = addr;
+                vec![route]
+            } else {
+                vec![]
+            },
             flowspec_withdrawn: vec![],
-            evpn_announced: vec![],
+            evpn_announced: if family.1 == Safi::Evpn {
+                vec![make_evpn_imet(addr, 100)]
+            } else {
+                vec![]
+            },
             evpn_withdrawn: vec![],
             validated_with: None,
-        });
-    } else {
-        manager.handle_update(RibUpdate::VpnRoutesReceived {
+        },
+        Safi::MplsVpn => RibUpdate::VpnRoutesReceived {
             peer: source,
             session_id: 11,
             announced: vec![vpn],
             withdrawn: vec![],
-        });
-    }
+        },
+        Safi::LabeledUnicast => RibUpdate::LabeledRoutesReceived {
+            peer: source,
+            session_id: 11,
+            announced: vec![make_labeled_rib_route(addr, 41, 100, 100)],
+            withdrawn: vec![],
+        },
+        Safi::BgpLs => RibUpdate::BgpLsRoutesReceived {
+            peer: source,
+            session_id: 11,
+            announced: vec![make_bgpls_route(addr, 1, 100)],
+            withdrawn: vec![],
+        },
+        Safi::RtConstrain => RibUpdate::RtcRoutesReceived {
+            peer: source,
+            session_id: 11,
+            announced: vec![make_rtc_rib_route(addr, 7, 100)],
+            withdrawn: vec![],
+        },
+        _ => unreachable!(),
+    });
     drain_route_chunks(manager);
     manager.handle_update(RibUpdate::PeerGracefulRestart {
         session_id: 11,

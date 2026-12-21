@@ -2890,53 +2890,33 @@ impl RibManager {
     /// winner. Restage its keys before a join can reuse the old verdicts:
     /// filtering the replay alone cannot recover a newly permitted route.
     fn restage_reflected_source(&mut self, source: PeerId) {
-        let Some(rib) = self.ribs.get(&source) else {
-            return;
-        };
-        if rib.is_empty() && rib.vpn_len() == 0 {
+        if self
+            .ribs
+            .get(&source)
+            .is_none_or(|rib| rib.family_table_lengths() == [0; 7])
+        {
             return;
         }
 
-        // Only non-client iBGP receivers depend on the source's role.
-        // Both target flags are group keys, so this includes whole groups.
-        let mut targets: HashSet<_> = self
+        // Both flags are group keys: this covers whole groups. Select tables
+        // independently of live receivers so a prepared destination cannot
+        // later replay the old role, even if its last prospective member left.
+        let targets: HashSet<_> = self
             .outbound_peers
             .keys()
             .inspect(|_| self.replacement_checkpoint(false))
             .copied()
             .filter(|peer| !self.peer_is_ebgp[peer] && !self.peer_is_rr_client[peer])
             .collect();
-        if targets.is_empty() {
-            return;
-        }
-
-        // Unicast and VPN are the shared replay tables. Use the ordinary
-        // delta passes so existing members also receive the correction,
-        // including withdrawals owed to a backpressured member.
-        let mut prefixes: HashSet<_> = rib
-            .release_prefixes_from(None)
+        let groups: HashSet<_> = self
+            .group_ribs
+            .iter()
             .inspect(|_| self.replacement_checkpoint(false))
+            .filter_map(|(&gid, group)| (!group.is_ebgp && !group.is_rr_client).then_some(gid))
             .collect();
-        let mut vpn = HashSet::new();
-        if rib.vpn_len() != 0 {
-            vpn.extend(
-                rib.iter_vpn_slots()
-                    .inspect(|_| self.replacement_checkpoint(false))
-                    .flatten()
-                    .filter(|route| !self.selection_deferred(route.afi_safi()))
-                    .map(|route| route.key().nlri_key),
-            );
+        if !targets.is_empty() || !groups.is_empty() {
+            self.restage_export_groups_and_resync(targets, groups);
         }
-        if !vpn.is_empty() {
-            self.advance_advertised_pages_except_flowspec();
-            self.distribute_vpn_changes(&vpn, &vpn, Some(&targets));
-            super::retire_hash_set(&mut vpn, &mut || self.replacement_checkpoint(false));
-        }
-        if !prefixes.is_empty() {
-            self.distribute_changes_to_targets(&prefixes, &targets);
-            super::retire_hash_set(&mut prefixes, &mut || self.replacement_checkpoint(false));
-        }
-        super::retire_hash_set(&mut targets, &mut || self.replacement_checkpoint(false));
     }
 
     /// Register the most recent live session (the last `live_sessions`
