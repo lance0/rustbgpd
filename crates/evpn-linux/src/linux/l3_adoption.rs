@@ -724,8 +724,8 @@ fn ingest_prior_route(
         PriorTableRoute::Foreign
     } else if let Some((next_hops, l3vxlan_ifindex)) = extract_route_targets(route_msg) {
         PriorTableRoute::Exact(AdoptedL3Route {
-            metric: 0,
-            tos: 0,
+            metric: route_metric(route_msg),
+            tos: route_msg.header.tos,
             table_id,
             l3vxlan_ifindex,
             next_hop: next_hops[0],
@@ -789,6 +789,10 @@ fn ingest_neighbor(
         out.neighbors.insert(key, row);
     } else if let Some(key) = classify_foreign_neighbor(msg, managed_l3vxlan) {
         out.foreign_neighbors.insert(key);
+        if extract_protocol(msg).is_none() && state_has_permanent(msg.header.state) {
+            out.unstamped_neighbors
+                .insert(key, super::notify::extract_mac(msg));
+        }
     }
 }
 
@@ -1476,11 +1480,19 @@ mod tests {
             NeighbourState::Permanent,
             NeighbourFlags::ExtLearned,
             Some(Ipv4Addr::new(10, 0, 0, 2)),
-            None,
+            Some([2; 6]),
         );
         assert_eq!(
             classify_adoption_neighbor(&msg, &managed(&[(42, 101)])),
             None
+        );
+        let mut live = L3AdoptionDump::default();
+        ingest_neighbor(&msg, AddressFamily::Inet, &managed(&[(42, 101)]), &mut live);
+        let key = (42, Ipv4Addr::new(10, 0, 0, 2).into());
+        assert!(live.foreign_neighbors.contains(&key));
+        assert_eq!(
+            live.unstamped_neighbors[&key],
+            Some(MacAddress::new([2; 6]))
         );
     }
 
@@ -1726,6 +1738,26 @@ mod tests {
             Some(Ipv4Addr::new(10, 0, 0, 2)),
             Some(42),
         )
+    }
+
+    #[test]
+    fn prior_ipv6_route_keeps_kernel_priority_and_tos() {
+        let mut msg = route_msg(201, RouteProtocol::Bgp, true, None, None, Some(42));
+        msg.header.address_family = AddressFamily::Inet6;
+        msg.header.tos = 8;
+        msg.attributes
+            .push(RouteAttribute::Gateway(RouteAddress::Inet6(
+                "fd00::2".parse().unwrap(),
+            )));
+        for metric in [1024, 17] {
+            let mut out = prior_dump(201);
+            ingest_route(&msg, &tables(&[(301, 101)]), &mut out);
+            let Some(PriorTableRoute::Exact(row)) = out.prior_table_routes.values().next() else {
+                panic!("{out:?}")
+            };
+            assert_eq!((row.metric, row.tos), (metric, 8));
+            msg.attributes.push(RouteAttribute::Priority(17));
+        }
     }
 
     #[test]

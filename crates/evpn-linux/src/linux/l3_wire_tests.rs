@@ -1,7 +1,7 @@
 //! Drive the same entry points as the actor. Only the request socket may
 //! receive writes; its replacement must accept the next request.
 use super::*;
-use crate::dataplane::NexthopOps;
+use DataplaneError::{InvalidArgument, UnconfirmedUnstamped};
 use netlink_packet_core::{
     ErrorMessage, NLM_F_ACK, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST,
 };
@@ -29,36 +29,25 @@ fn reply(errno: i32) -> Vec<scripted_socket::Reply> {
     vec![(NetlinkPayload::Error(error), 0)]
 }
 
-fn dataplane(first: Handle) -> LinuxDataplane {
-    LinuxDataplane {
-        _observer: scripted_socket::handle(|_| reply(0)),
-        fdb_request: request::FdbRequest::from_handles([
-            first,
-            scripted_socket::handle(|_| reply(0)),
-        ]),
-        unreachable_means_gone: [None; 2],
-        link_cache: Arc::new(Mutex::new(Arc::new(links::LinkCache::default()))),
-        local_mac_rx: None,
-        local_host_reader: None,
-        resync_needed: Arc::new(Notify::new()),
-        kernel_event_rx: mpsc::channel(1).1,
-        nexthop_socket: nexthop_raw::NexthopSocket::connect().unwrap(),
-        vlan_inventory_required: false,
-    }
+fn requests(first: Handle) -> request::FdbRequest {
+    request::FdbRequest::from_handles([first, scripted_socket::handle(|_| reply(0))])
 }
 
 async fn lost_write(first: Handle) {
-    let mut dp = dataplane(first);
-    let result = tokio::time::timeout(request::WRITE_TIMEOUT * 2, dp.apply(&route()))
+    let mut requests = requests(first);
+    let route = route();
+    let write = apply_l3_op(&mut requests, &route);
+    let first = tokio::time::timeout(request::WRITE_TIMEOUT * 2, write)
         .await
-        .expect("write exceeded its deadline");
-    assert!(
-        matches!(result, Err(DataplaneError::Unconfirmed(_))),
-        "lost ACK: {result:?}"
-    );
-    assert!(dp.fdb_request.is_retired());
-    dp.apply(&route()).await.expect("reconnected write");
-    assert!(!dp.fdb_request.is_retired());
+        .unwrap()
+        .unwrap();
+    assert!(matches!(first, Err(DataplaneError::Unconfirmed(_))));
+    assert!(requests.is_retired());
+    assert!(matches!(
+        apply_l3_op(&mut requests, &route).await,
+        Some(Ok(()))
+    ));
+    assert!(!requests.is_retired());
 }
 
 #[tokio::test(start_paused = true)]
@@ -73,59 +62,53 @@ async fn closed_l3_reply_stream_retires_request_socket() {
     lost_write(scripted_socket::close_after_send(|_| {})).await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn l3_writes_preserve_flags_and_errno_rules() {
-    let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let log = Arc::clone(&sent);
-    let mut dp = dataplane(scripted_socket::handle(move |msg| {
-        let mut log = log.lock().unwrap();
-        log.push(msg.header.flags);
-        match log.len() {
+    let base = NLM_F_REQUEST | NLM_F_ACK;
+    let replace = base | NLM_F_CREATE | NLM_F_REPLACE;
+    let add = base | NLM_F_CREATE | NLM_F_EXCL;
+    let mut flags = [
+        replace, add, replace, replace, replace, base, replace, replace,
+    ]
+    .into_iter();
+    let mut step = 0;
+    let mut dp = requests(scripted_socket::handle(move |msg| {
+        step += 1;
+        assert_eq!(Some(msg.header.flags), flags.next());
+        match step {
             2 => reply(libc::EEXIST),
-            3 | 4 => {
+            3 | 4 | 7 | 8 => {
                 let NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewNeighbour(n)) =
                     &msg.payload
                 else {
                     panic!("expected neighbor")
                 };
-                assert_eq!(
-                    n.attributes
-                        .iter()
-                        .any(|a| matches!(a, NeighbourAttribute::Protocol(_))),
-                    log.len() == 3
-                );
-                // Refuse both attempts so this test never changes the process-wide stamp setting.
-                reply(libc::EINVAL)
+                let stamped = n
+                    .attributes
+                    .iter()
+                    .any(|a| matches!(a, NeighbourAttribute::Protocol(_)));
+                assert_eq!(stamped, step == 3 || step == 7);
+                if step == 8 {
+                    vec![]
+                } else {
+                    reply(libc::EINVAL)
+                }
             }
             6 => reply(libc::ENOENT),
             _ => reply(0),
         }
     }));
-    dp.apply(&route()).await.unwrap();
-    assert!(!dp.add_missing_ip_route(&route()).await.unwrap());
-    let op = DataplaneOp::AddL3Neighbor {
-        vrf_id: IpVrfId::new(101).unwrap(),
-        l3vxlan_ifindex: 42,
-        next_hop: NH,
-        router_mac: MAC,
-    };
-    assert!(matches!(
-        dp.apply(&op).await,
-        Err(DataplaneError::InvalidArgument(_))
-    ));
-    dp.install_l3_fdb_nhg_row(42, MAC, 7).await.unwrap();
-    dp.remove_l3_fdb_nhg_row(42, MAC).await.unwrap();
-    let base = NLM_F_REQUEST | NLM_F_ACK;
-    let replace = base | NLM_F_CREATE | NLM_F_REPLACE;
-    assert_eq!(
-        *sent.lock().unwrap(),
-        [
-            replace,
-            base | NLM_F_CREATE | NLM_F_EXCL,
-            replace,
-            replace,
-            replace,
-            base
-        ]
-    );
+    let route = route();
+    apply_l3_op(&mut dp, &route).await.unwrap().unwrap();
+    assert!(!l3::add_missing_ip_route(&mut dp, &route).await.unwrap());
+    let first = l3::apply_add_l3_neighbor(&mut dp, 42, NH, MAC).await;
+    assert!(matches!(first, Err(InvalidArgument(_))));
+    l3::apply_add_l3vxlan_fdb_nhg(&mut dp, 42, MAC, 7)
+        .await
+        .unwrap();
+    l3::apply_remove_l3vxlan_fdb(&mut dp, 42, MAC)
+        .await
+        .unwrap();
+    let second = l3::apply_add_l3_neighbor(&mut dp, 42, NH, MAC).await;
+    assert!(matches!(second, Err(UnconfirmedUnstamped(_))));
 }

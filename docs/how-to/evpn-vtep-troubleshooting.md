@@ -773,13 +773,22 @@ or installs remote prefixes.
    `RouterMacConflict` (two prefixes mapping `(L3VXLAN ifindex,
    router_mac)` to different next-hops drop *both*) or `FamilyMismatch`
    (`L3Drop` in `crates/evpn-linux/src/l3_diff.rs`).
-6. If the log reports `L3 write unanswered`, the kernel did not confirm a
-   route, neighbor or Router MAC change. The daemon waits up to two seconds
-   for each reply. It pauses further L3 changes until it can verify the row
-   on the original device and table. Check `ip route show table TABLE`,
-   `ip neigh show dev L3VXLAN` and `bridge fdb show dev L3VXLAN` against the
-   intended next hops. If a lookup cannot prove that a missing row is gone,
-   the daemon keeps retrying. L2 reconciliation continues.
+6. `L3 write unanswered` means the kernel did not confirm an L3 route,
+   neighbor or Router MAC write within two seconds. This limit does not cover
+   creating or deleting nexthop objects. **All EVPN L3 programming stops**
+   across VRFs until the daemon can verify the result. L2 continues. After
+   two dump intervals `/dp-readyz` returns `503` with `evpn kernel held L3 write`.
+   The warning gives the slot, attempted value (`Absent` means delete), age
+   and reason. Retries have no expiry.
+
+   Check `ip -d link show`, `ip route show table TABLE`, `ip rule show`,
+   `ip -d neigh show dev L3VXLAN` and `bridge fdb show dev L3VXLAN` in the
+   daemon's namespace. Restore the original VRF binding and lookup path if
+   safe. An unbound old table, earlier rule or covering reject can prevent
+   proof of absence indefinitely. A matching unstamped neighbor after an
+   unstamped retry is ambiguous. Verify ownership independently before
+   removing a leftover; a confirmed absence or distinct owner releases the
+   hold. Never delete a foreign row or assume a restart proves absence.
 
 ## A repaired self leg survives and the MAC is treated as foreign
 

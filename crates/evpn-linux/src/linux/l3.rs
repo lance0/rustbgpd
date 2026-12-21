@@ -68,49 +68,21 @@ const L3_ADD_FLAGS: u16 = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL;
 const L3_REPLACE_FLAGS: u16 = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE;
 const L3_DELETE_FLAGS: u16 = NLM_F_REQUEST | NLM_F_ACK;
 
-fn classify_sent(
-    sent: Result<Result<(), rtnetlink::Error>, DataplaneError>,
-    remove: bool,
-) -> Result<(), DataplaneError> {
-    match sent {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(e)) if remove => classify_remove_apply_error(&e),
-        Ok(Err(e)) => Err(classify_apply_error(&e)),
-        Err(e) => Err(e),
-    }
-}
-
-async fn route_replace(request: &mut FdbRequest, msg: RouteMessage) -> Result<(), DataplaneError> {
-    let sent = request
-        .send_write(
-            RouteNetlinkMessage::NewRoute(msg),
-            L3_REPLACE_FLAGS,
-            "route",
-            false,
-        )
-        .await;
-    classify_sent(sent, false)
-}
-
-async fn route_del(request: &mut FdbRequest, msg: RouteMessage) -> Result<(), DataplaneError> {
-    let sent = request
-        .send_write(
-            RouteNetlinkMessage::DelRoute(msg),
-            L3_DELETE_FLAGS,
-            "route",
-            true,
-        )
-        .await;
-    classify_sent(sent, true)
-}
-
-async fn neighbour_write(
+async fn write_route(
     request: &mut FdbRequest,
-    mode: FdbWrite,
-    msg: NeighbourMessage,
+    msg: RouteNetlinkMessage,
 ) -> Result<(), DataplaneError> {
-    let sent = request.send_neighbour_write(mode, msg).await;
-    classify_sent(sent, mode == FdbWrite::Delete)
+    let delete = matches!(msg, RouteNetlinkMessage::DelRoute(_));
+    let flags = if delete {
+        L3_DELETE_FLAGS
+    } else {
+        L3_REPLACE_FLAGS
+    };
+    match request.send_write(msg, flags, "route", false).await? {
+        Ok(()) => Ok(()),
+        Err(e) if delete => classify_remove_apply_error(&e),
+        Err(e) => Err(classify_apply_error(&e)),
+    }
 }
 
 /// `RT_TABLE_COMPAT` — the kernel UAPI sentinel
@@ -154,7 +126,7 @@ pub(crate) async fn apply_add_ip_route(
     next_hop: IpAddr,
 ) -> Result<(), DataplaneError> {
     let msg = build_ip_route_message(prefix, table_id, l3vxlan_ifindex, next_hop)?;
-    route_replace(request, msg).await
+    write_route(request, RouteNetlinkMessage::NewRoute(msg)).await
 }
 
 /// Remove a previously-installed remote IP-prefix route.
@@ -162,7 +134,7 @@ pub(crate) async fn apply_add_ip_route(
 /// # Errors
 ///
 /// Returns [`DataplaneError::InvalidArgument`] on family mismatch.
-/// Other failures classify per [`classify_remove_apply_error`],
+/// Other failures classify per [`super::fdb::classify_remove_apply_error`],
 /// which treats `ENOENT` and `ESRCH` as idempotent success — if the kernel
 /// row is already absent the post-condition holds and the actor
 /// should advance `L3OwnedState` rather than retry forever.
@@ -183,7 +155,7 @@ pub(crate) async fn apply_remove_ip_route(
     // - IPv6 multipath with A: removes that one path.
     // - Anything else: ESRCH, the route stays.
     let msg = build_ip_route_message(prefix, table_id, l3vxlan_ifindex, next_hop)?;
-    route_del(request, msg).await
+    write_route(request, RouteNetlinkMessage::DelRoute(msg)).await
 }
 
 /// Install (or replace) an ECMP kernel route for an all-active ESI
@@ -202,7 +174,7 @@ pub(crate) async fn apply_add_ip_route_ecmp(
     next_hops: &[IpAddr],
 ) -> Result<(), DataplaneError> {
     let msg = build_ip_route_ecmp_message(prefix, table_id, l3vxlan_ifindex, next_hops)?;
-    route_replace(request, msg).await
+    write_route(request, RouteNetlinkMessage::NewRoute(msg)).await
 }
 
 /// Install the route of `op` unless a route already holds its key. Without
@@ -237,19 +209,14 @@ pub(crate) async fn add_missing_ip_route(
             ));
         }
     };
+    let route = RouteNetlinkMessage::NewRoute(msg);
     match request
-        .send_write(
-            RouteNetlinkMessage::NewRoute(msg),
-            L3_ADD_FLAGS,
-            "route-add",
-            false,
-        )
-        .await
+        .send_write(route, L3_ADD_FLAGS, "route-add", false)
+        .await?
     {
-        Ok(Ok(())) => Ok(true),
-        Ok(Err(e)) if is_errno(&e, libc::EEXIST) => Ok(false),
-        Ok(Err(e)) => Err(classify_apply_error(&e)),
-        Err(e) => Err(e),
+        Ok(()) => Ok(true),
+        Err(e) if is_errno(&e, libc::EEXIST) => Ok(false),
+        Err(e) => Err(classify_apply_error(&e)),
     }
 }
 
@@ -258,7 +225,7 @@ pub(crate) async fn add_missing_ip_route(
 /// # Errors
 ///
 /// Returns [`DataplaneError::InvalidArgument`] on invalid target set
-/// shape. Other failures classify per [`classify_remove_apply_error`],
+/// shape. Other failures classify per [`super::fdb::classify_remove_apply_error`],
 /// which treats `ENOENT` and `ESRCH` as idempotent success.
 pub(crate) async fn apply_remove_ip_route_ecmp(
     request: &mut FdbRequest,
@@ -268,7 +235,7 @@ pub(crate) async fn apply_remove_ip_route_ecmp(
     next_hops: &[IpAddr],
 ) -> Result<(), DataplaneError> {
     let msg = build_ip_route_ecmp_message(prefix, table_id, l3vxlan_ifindex, next_hops)?;
-    route_del(request, msg).await
+    write_route(request, RouteNetlinkMessage::DelRoute(msg)).await
 }
 
 fn build_ip_route_message(
@@ -504,19 +471,23 @@ async fn send_l3_neighbor(
     router_mac: MacAddress,
     stamp: bool,
 ) -> Result<Result<(), rtnetlink::Error>, DataplaneError> {
+    let msg = build_l3_neighbor_message(l3vxlan_ifindex, next_hop, router_mac, stamp);
     request
-        .send_neighbour_write(
-            FdbWrite::Replace,
-            build_l3_neighbor_message(l3vxlan_ifindex, next_hop, router_mac, stamp),
-        )
+        .send_neighbour_write(FdbWrite::Replace, msg)
         .await
+        .map_err(|e| match e {
+            DataplaneError::Unconfirmed(reason) if !stamp => {
+                DataplaneError::UnconfirmedUnstamped(reason)
+            }
+            other => other,
+        })
 }
 
 /// Remove a previously-installed L3 neighbor entry.
 ///
 /// # Errors
 ///
-/// Failures classify per [`classify_remove_apply_error`] —
+/// Failures classify per [`super::fdb::classify_remove_apply_error`] —
 /// `ENOENT` is idempotent success so a foreign delete or prior
 /// partial drain doesn't wedge `L3OwnedState` convergence.
 pub(crate) async fn apply_remove_l3_neighbor(
@@ -537,7 +508,7 @@ pub(crate) async fn apply_remove_l3_neighbor(
             IpAddr::V4(a) => NeighbourAddress::Inet(a),
             IpAddr::V6(a) => NeighbourAddress::Inet6(a),
         }));
-    neighbour_write(request, FdbWrite::Delete, msg).await
+    request.write_neighbour(FdbWrite::Delete, msg).await
 }
 
 /// Build the `RTM_NEWNEIGH` message for the L3VXLAN FDB row
@@ -595,19 +566,15 @@ pub(crate) async fn apply_add_l3vxlan_fdb(
     router_mac: MacAddress,
     next_hop: IpAddr,
 ) -> Result<(), DataplaneError> {
-    neighbour_write(
-        request,
-        FdbWrite::Replace,
-        build_l3vxlan_fdb_message(l3vxlan_ifindex, router_mac, next_hop),
-    )
-    .await
+    let msg = build_l3vxlan_fdb_message(l3vxlan_ifindex, router_mac, next_hop);
+    request.write_neighbour(FdbWrite::Replace, msg).await
 }
 
 /// Remove a previously-installed L3VXLAN FDB row.
 ///
 /// # Errors
 ///
-/// Failures classify per [`classify_remove_apply_error`] —
+/// Failures classify per [`super::fdb::classify_remove_apply_error`] —
 /// `ENOENT` is idempotent success so a foreign `bridge fdb del`
 /// or prior partial drain doesn't wedge `L3OwnedState`.
 pub(crate) async fn apply_remove_l3vxlan_fdb(
@@ -623,7 +590,7 @@ pub(crate) async fn apply_remove_l3vxlan_fdb(
     msg.attributes.push(NeighbourAttribute::LinkLayerAddress(
         router_mac.octets().to_vec(),
     ));
-    neighbour_write(request, FdbWrite::Delete, msg).await
+    request.write_neighbour(FdbWrite::Delete, msg).await
 }
 
 fn build_l3vxlan_fdb_nhg_message(
@@ -662,12 +629,8 @@ pub(crate) async fn apply_add_l3vxlan_fdb_nhg(
     router_mac: MacAddress,
     nh_id: u32,
 ) -> Result<(), DataplaneError> {
-    neighbour_write(
-        request,
-        FdbWrite::Replace,
-        build_l3vxlan_fdb_nhg_message(l3vxlan_ifindex, router_mac, nh_id),
-    )
-    .await
+    let msg = build_l3vxlan_fdb_nhg_message(l3vxlan_ifindex, router_mac, nh_id);
+    request.write_neighbour(FdbWrite::Replace, msg).await
 }
 
 #[cfg(test)]

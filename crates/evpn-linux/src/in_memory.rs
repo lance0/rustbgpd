@@ -1879,6 +1879,11 @@ impl InMemoryDataplane {
     ) -> Result<bool, DataplaneError> {
         let mut state = self.state.lock().expect("poisoned");
         state.l3_row_lookups.push(row);
+        if let L3RowKey::Route((table, _)) = row
+            && !live.vrf_ifindexes.contains_key(&table)
+        {
+            return Ok(false);
+        }
         if let Some(answer) = state.l3_row_lookup_answer {
             return answer
                 .map_err(|errno| DataplaneError::Io(std::io::Error::from_raw_os_error(errno)));
@@ -1934,10 +1939,12 @@ impl InMemoryDataplane {
 
         let mut out = L3AdoptionDump::default();
         for vrf in ip_vrfs.iter() {
-            if let Some(identity) = census_ip_vrf_snapshot(&state, vrf, &managed)
-                .and_then(|snapshot| crate::l3_adoption::cleanup_scope(vrf, &snapshot))
+            if let Some(snapshot) = census_ip_vrf_snapshot(&state, vrf, &managed)
+                && let Some(identity) = crate::l3_adoption::cleanup_scope(vrf, &snapshot)
             {
                 out.verified_scopes.insert(vrf.id, identity);
+                out.vrf_ifindexes
+                    .insert(identity.0, snapshot.vrf.expect("verified binding").ifindex);
             }
         }
         // An observed VRF binding wins over a status-only fixture's verdict.
@@ -2165,6 +2172,7 @@ fn collect_l3_neighbor(
 ) {
     if !row.marked {
         out.foreign_neighbors.insert(key);
+        out.unstamped_neighbors.insert(key, Some(row.router_mac));
         return;
     }
     out.neighbors.insert(

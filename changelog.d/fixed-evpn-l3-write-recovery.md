@@ -1,5 +1,5 @@
 ### Fixed
-- A missing kernel reply to an EVPN route, neighbor or Router MAC change
-  no longer stalls the reconciler. After two seconds the daemon checks the
-  actual row before continuing L3 changes. L2 reconciliation and kernel
-  notifications continue while L3 waits for evidence.
+- EVPN now waits at most two seconds for each L3 route, neighbor or Router
+  MAC write reply. This excludes nexthop object operations. An unknown result
+  pauses all EVPN L3 programming, not L2. After two dump intervals the
+  optional `/dp-readyz` probe reports the held write with HTTP 503.

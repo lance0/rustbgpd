@@ -177,6 +177,8 @@ pub struct L3AdoptionDump {
     /// classified foreign — our control-plane replace of a volatile
     /// cache entry is normal operation.
     pub foreign_neighbors: BTreeSet<(u32, IpAddr)>,
+    /// Still foreign for adoption. Only a lost unstamped write needs this evidence.
+    pub unstamped_neighbors: BTreeMap<(u32, IpAddr), Option<MacAddress>>,
     /// Foreign `(l3vxlan_ifindex, router_mac)` FDB keys on managed
     /// L3VXLAN devices — any row that is not marker-matching (managed
     /// L3VXLANs run `nolearning`, so every row was programmed by

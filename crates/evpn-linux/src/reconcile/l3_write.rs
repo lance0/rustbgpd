@@ -23,12 +23,14 @@ enum Value {
     Foreign,
     Route(u32, Vec<IpAddr>),
     Neighbor(MacAddress),
+    Unstamped(MacAddress),
     Fdb(AdoptedL3VxlanFdbTarget),
 }
 
 #[derive(Debug)]
 pub(super) struct PendingWrite {
     pub(super) scope: ReceiptScope,
+    since: tokio::time::Instant,
     row: L3RowKey,
     before: Option<Value>,
     intended: Value,
@@ -72,67 +74,84 @@ impl ActorState {
         }
     }
 
-    pub(super) fn hold_l3_op(&mut self, op: &DataplaneOp, cache: &L3FdbLookupCache) {
+    pub(super) fn warn_held_l3(&mut self) {
+        let Some(p) = &self.pending_l3 else { return };
+        let now = self.now_ms();
+        let read = InventoryRead::L3Write;
+        let due = self.inventory_retry.next_due_for(read).unwrap_or_default();
+        if now >= due {
+            let retry_ms = self.inventory_retry.record_failure(read, now) - now;
+            let reason = match p.intended {
+                Value::Unstamped(_) => "unstamped neighbor ownership unproven",
+                Value::Absent if matches!(p.row, L3RowKey::Route(_)) => {
+                    "route deletion unproven; lookup requires bound table"
+                }
+                _ => "no decisive ownership census or lookup",
+            };
+            tracing::warn!(slot = ?p.scope, operation = ?p.intended, age_ms = ?p.since.elapsed().as_millis(), reason, retry_ms, "L3 write unanswered; holding all L3 changes");
+        }
+    }
+
+    pub(super) fn hold_l3_op(
+        &mut self,
+        op: &DataplaneOp,
+        cache: &L3FdbLookupCache,
+        error: &crate::DataplaneError,
+    ) -> bool {
+        use crate::DataplaneError::{Unconfirmed, UnconfirmedUnstamped};
+        use DataplaneOp::{
+            AddRemoteIpRoute, AddRemoteIpRouteEcmp, RemoveRemoteIpRoute, RemoveRemoteIpRouteEcmp,
+        };
+        if !matches!(error, Unconfirmed(_) | UnconfirmedUnstamped(_)) {
+            return false;
+        }
         let owner = l3_op_vrf_id(op).expect("L3 operation");
         let row = L3RowKey::of_op(l3_op_key(op).expect("L3 operation"));
         let (ifindex, key) = match row {
             L3RowKey::Route(key) => {
-                let (DataplaneOp::AddRemoteIpRoute {
+                let (AddRemoteIpRoute {
                     l3vxlan_ifindex, ..
                 }
-                | DataplaneOp::AddRemoteIpRouteEcmp {
+                | AddRemoteIpRouteEcmp {
                     l3vxlan_ifindex, ..
                 }
-                | DataplaneOp::RemoveRemoteIpRoute {
+                | RemoveRemoteIpRoute {
                     l3vxlan_ifindex, ..
                 }
-                | DataplaneOp::RemoveRemoteIpRouteEcmp {
+                | RemoveRemoteIpRouteEcmp {
                     l3vxlan_ifindex, ..
-                }) = op
+                }) = *op
                 else {
                     unreachable!()
                 };
-                (*l3vxlan_ifindex, ReceiptKey::Route(key))
+                (l3vxlan_ifindex, ReceiptKey::Route(key))
             }
             L3RowKey::Neighbor(key) => (key.0, ReceiptKey::Neighbor(key)),
             L3RowKey::Fdb(key) => (key.0, ReceiptKey::Fdb(key)),
         };
         let intended = match op {
-            _ if cache.switch_delete.is_some() => Value::Absent,
-            DataplaneOp::AddRemoteIpRoute { next_hop, .. } => {
-                Value::Route(ifindex, vec![*next_hop])
-            }
-            DataplaneOp::AddRemoteIpRouteEcmp { next_hops, .. } => {
-                Value::Route(ifindex, next_hops.clone())
-            }
-            DataplaneOp::AddL3Neighbor { router_mac, .. } => Value::Neighbor(*router_mac),
+            AddRemoteIpRoute { next_hop, .. } => Value::Route(ifindex, vec![*next_hop]),
+            AddRemoteIpRouteEcmp { next_hops, .. } => Value::Route(ifindex, next_hops.clone()),
+            DataplaneOp::AddL3Neighbor { router_mac, .. } => match error {
+                UnconfirmedUnstamped(_) => Value::Unstamped(*router_mac),
+                _ => Value::Neighbor(*router_mac),
+            },
             DataplaneOp::AddL3VxlanFdb { next_hop, .. } => Value::Fdb(SingleDst {
                 dst: Some(*next_hop),
             }),
-            DataplaneOp::InstallL3FdbNhg { group_key, .. } => Value::Fdb(NexthopGroup {
-                nh_id: self
-                    .l3_groups
-                    .group(group_key)
-                    .expect("pending group retained")
-                    .id,
-            }),
+            DataplaneOp::InstallL3FdbNhg { group_key, .. } => {
+                let group = self.l3_groups.group(group_key).expect("pending group");
+                Value::Fdb(NexthopGroup { nh_id: group.id })
+            }
             _ => Value::Absent,
         };
-        self.pending_l3 = Some(Box::new(PendingWrite {
-            scope: ReceiptScope {
-                owner,
-                ifindex,
-                key,
-            },
-            row,
-            before: cache
-                .switch_delete
-                .map(Value::Fdb)
-                .or_else(|| self.prior_value(owner, row)),
-            intended,
-            plan: cache.switch_delete.is_none().then(|| op.clone()),
-            created: cache.created,
-        }));
+        let scope = ReceiptScope {
+            owner,
+            ifindex,
+            key,
+        };
+        self.hold(scope, row, intended, Some(op), cache);
+        true
     }
 
     pub(super) fn hold_l3_fdb(
@@ -142,23 +161,36 @@ impl ActorState {
         target: Option<AdoptedL3VxlanFdbTarget>,
         cache: &L3FdbLookupCache,
     ) {
-        let row = L3RowKey::Fdb(key);
+        let scope = ReceiptScope {
+            owner,
+            ifindex: key.0,
+            key: ReceiptKey::Fdb(key),
+        };
+        let intended = target.map_or(Value::Absent, Value::Fdb);
+        self.hold(scope, L3RowKey::Fdb(key), intended, None, cache);
+    }
+    fn hold(
+        &mut self,
+        scope: ReceiptScope,
+        row: L3RowKey,
+        intended: Value,
+        plan: Option<&DataplaneOp>,
+        cache: &L3FdbLookupCache,
+    ) {
+        let since = tokio::time::Instant::now();
+        self.progress.set_l3_hold(Some(since));
+        let (before, intended, plan) = match cache.switch_delete {
+            Some(old) => (Some(Value::Fdb(old)), Value::Absent, None),
+            None => (self.prior_value(scope.owner, row), intended, plan.cloned()),
+        };
         self.pending_l3 = Some(Box::new(PendingWrite {
-            scope: ReceiptScope {
-                owner,
-                ifindex: key.0,
-                key: ReceiptKey::Fdb(key),
-            },
+            scope,
             row,
-            before: cache
-                .switch_delete
-                .map(Value::Fdb)
-                .or_else(|| self.prior_value(owner, row)),
-            intended: target
-                .filter(|_| cache.switch_delete.is_none())
-                .map_or(Value::Absent, Value::Fdb),
-            plan: None,
-            created: None,
+            since,
+            before,
+            intended,
+            plan,
+            created: cache.created,
         }));
     }
 }
@@ -187,31 +219,9 @@ impl PendingWrite {
                 return match live.prior_table_routes.get(&key) {
                     Some(PriorTableRoute::Exact(r)) => self.route(r),
                     Some(PriorTableRoute::Foreign) => Some(Value::Foreign),
-                    Some(PriorTableRoute::Unusable) => None,
-                    None => {
-                        // Do not mix a lookup for the old table with the same
-                        // prefix under the VRF's new table. No bound lookup
-                        // device means the kernel cannot prove absence.
-                        let mut prior = L3AdoptionDump::default();
-                        if let Some(&index) = live.vrf_ifindexes.get(&table) {
-                            prior.vrf_ifindexes.insert(table, index);
-                        }
-                        dp.lookup_l3_row(owner, row, &mut prior)
-                            .await
-                            .ok()?
-                            .then_some(())?;
-                        if prior.unusable_routes.contains(&(owner, key.1)) {
-                            return None;
-                        }
-                        if let Some(route) = prior.routes.remove(&(owner, key.1)) {
-                            let value = self.route(&route);
-                            live.prior_table_routes
-                                .insert(key, PriorTableRoute::Exact(route));
-                            value
-                        } else {
-                            Some(Value::Absent)
-                        }
-                    }
+                    // Prior tables are unbound by definition. A missing row
+                    // has no table-qualified lookup path to prove absence.
+                    Some(PriorTableRoute::Unusable) | None => None,
                 };
             }
             if live.verified_scopes.get(&owner) == Some(&(table, ifindex)) {
@@ -242,6 +252,12 @@ impl PendingWrite {
                 live.neighbors.get(&key),
                 live.foreign_neighbors.contains(&key),
             ) {
+                (None, true)
+                    if let Value::Unstamped(mac) = self.intended
+                        && matches!(live.unstamped_neighbors.get(&key), Some(m) if m.is_none_or(|v| v == mac)) =>
+                {
+                    None
+                }
                 (Some(r), false) if r.vrf_id == vrf => r.router_mac.map(Value::Neighbor),
                 (Some(_), _) => None,
                 (None, true) => Some(Value::Foreign),
@@ -285,19 +301,15 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         let Some(pending) = &self.state.pending_l3 else {
             return true;
         };
+        let departed = &self.state.l3_census.departed;
         let Some(seen) = pending
-            .observe(
-                &mut self.dataplane,
-                live,
-                current,
-                &self.state.l3_census.departed,
-            )
+            .observe(&mut self.dataplane, live, current, departed)
             .await
         else {
-            tracing::warn!(row = ?pending.row, "unconfirmed L3 write: kernel ownership still unknown; holding L3 changes");
             return false;
         };
         let pending = self.state.pending_l3.take().expect("observed above");
+        self.state.progress.set_l3_hold(None);
         self.inventory_ready(InventoryRead::L3Write);
         let landed = seen == pending.intended;
         let installed = landed && seen != Value::Absent;
@@ -326,19 +338,6 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         }
         if installed && let Some(op) = &pending.plan {
             crate::l3_diff::record_l3_success(&mut self.state.l3_owned, op);
-            if let DataplaneOp::InstallL3FdbNhg {
-                group_key,
-                table_id,
-                prefix,
-                ..
-            } = op
-                && let Some(delta) = self
-                    .state
-                    .l3_groups
-                    .record_route_ref(*group_key, (*table_id, *prefix))
-            {
-                cleanup_l3_ref_delta(&mut self.state, delta);
-            }
         }
         // A missing or replaced row only retires that physical claim. The
         // ordinary diff decides which dependent rows still have consumers.
@@ -363,17 +362,23 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 }
                 if !installed {
                     self.state.l3_owned.kernel_fdb.remove(&key);
-                    if let Some(DataplaneOp::RemoveL3FdbNhg {
-                        table_id,
-                        prefix,
-                        group_key,
-                        ..
-                    }) = pending.plan
-                    {
-                        let delta = self
-                            .state
-                            .l3_groups
-                            .record_route_unref_from_group(group_key, (table_id, prefix));
+                }
+                if let Some(super::L3OpKey::Group {
+                    group_key,
+                    table_id,
+                    prefix,
+                }) = pending.plan.as_ref().and_then(l3_op_key)
+                {
+                    let groups = &mut self.state.l3_groups;
+                    let route = (table_id, prefix);
+                    let delta = if installed {
+                        groups.record_route_ref(group_key, route)
+                    } else if pending.intended == Value::Absent {
+                        Some(groups.record_route_unref_from_group(group_key, route))
+                    } else {
+                        None
+                    };
+                    if let Some(delta) = delta {
                         cleanup_l3_ref_delta(&mut self.state, delta);
                     }
                 }

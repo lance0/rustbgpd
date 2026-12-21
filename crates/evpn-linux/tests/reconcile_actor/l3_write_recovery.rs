@@ -27,53 +27,35 @@ fn two() -> RemoteIpPrefixTable {
     routes
 }
 
-fn adds(next_hop: IpAddr, router_mac: MacAddress) -> [DataplaneOp; 3] {
-    let (vrf_id, l3vxlan_ifindex) = (l3_vrf_id(), L3_IFINDEX);
-    [
-        DataplaneOp::AddRemoteIpRoute {
-            vrf_id,
-            prefix: l3_prefix(),
-            table_id: L3_TABLE_ID,
-            l3vxlan_ifindex,
-            next_hop,
-            router_mac,
-        },
-        DataplaneOp::AddL3Neighbor {
-            vrf_id,
-            l3vxlan_ifindex,
-            next_hop,
-            router_mac,
-        },
-        DataplaneOp::AddL3VxlanFdb {
-            vrf_id,
-            l3vxlan_ifindex,
-            next_hop,
-            router_mac,
-        },
-    ]
+// Select the physical operations by kind rather than relying on plan order.
+fn scalar_ops(routes: &RemoteIpPrefixTable, vrfs: &IpVrfTable, delete: bool) -> [DataplaneOp; 3] {
+    use DataplaneOp::{AddL3Neighbor, AddRemoteIpRoute, RemoveL3Neighbor, RemoveRemoteIpRoute};
+    use rustbgpd_evpn_linux::l3_diff::{L3OwnedState, compute_l3_diff, record_l3_success};
+    let ready = [(l3_vrf_id(), L3_IFINDEX)].into();
+    let groups = rustbgpd_evpn_linux::group_state::L3FdbNhgOwnedMap::new();
+    let plan = |routes: &RemoteIpPrefixTable, owned: &L3OwnedState| {
+        compute_l3_diff(routes, owned, &groups, &ready, vrfs).ops
+    };
+    let mut owned = L3OwnedState::default();
+    let mut ops = plan(routes, &owned);
+    if delete {
+        for op in &ops {
+            record_l3_success(&mut owned, op);
+        }
+        ops = plan(&RemoteIpPrefixTable::new(), &owned);
+    }
+    ops.sort_by_key(|op| match op {
+        AddRemoteIpRoute { .. } | RemoveRemoteIpRoute { .. } => 0,
+        AddL3Neighbor { .. } | RemoveL3Neighbor { .. } => 1,
+        _ => 2,
+    });
+    ops.try_into().unwrap()
 }
-
+fn adds(next_hop: IpAddr, router_mac: MacAddress) -> [DataplaneOp; 3] {
+    scalar_ops(&prefixes(next_hop, router_mac), &l3_ip_vrfs(), false)
+}
 fn removes() -> [DataplaneOp; 3] {
-    let (vrf_id, l3vxlan_ifindex) = (l3_vrf_id(), L3_IFINDEX);
-    [
-        DataplaneOp::RemoveRemoteIpRoute {
-            vrf_id,
-            prefix: l3_prefix(),
-            table_id: L3_TABLE_ID,
-            l3vxlan_ifindex,
-            next_hop: HOP,
-        },
-        DataplaneOp::RemoveL3Neighbor {
-            vrf_id,
-            l3vxlan_ifindex,
-            next_hop: HOP,
-        },
-        DataplaneOp::RemoveL3VxlanFdb {
-            vrf_id,
-            l3vxlan_ifindex,
-            router_mac: l3_router_mac(),
-        },
-    ]
+    scalar_ops(&prefixes(HOP, l3_router_mac()), &l3_ip_vrfs(), true)
 }
 
 async fn send(h: &mut Harness, generation: u64, routes: RemoteIpPrefixTable) {
@@ -115,16 +97,8 @@ async fn lost_add_or_delete_stops_at_that_row_and_preserves_foreign_takeover() {
                     send(&mut h, 1, two()).await;
                 }
                 h.handle.inject_lost_reply(op.clone(), landed);
-                send(
-                    &mut h,
-                    2,
-                    if delete {
-                        RemoteIpPrefixTable::new()
-                    } else {
-                        two()
-                    },
-                )
-                .await;
+                let routes = (!delete).then(two).unwrap_or_default();
+                send(&mut h, 2, routes).await;
                 let (r, n, f) = l3_kernel_rows(&h.handle);
                 assert_eq!([r, n, f][row], landed != delete, "{op:?}");
                 // The second prefix sorts after this one in every phase.
@@ -174,16 +148,12 @@ async fn lost_replacement_replans_from_the_actual_value() {
             if foreign {
                 assert_foreign(&h.handle, row);
             } else {
+                let route = &h.handle.l3_routes()[&(L3_TABLE_ID, l3_prefix())];
+                let neighbor = h.handle.l3_neighbors()[&(L3_IFINDEX, hop)];
+                let fdb = &h.handle.l3_vxlan_fdb()[&(L3_IFINDEX, router)];
+                assert_eq!((route.next_hop, neighbor.router_mac), (hop, router));
                 assert_eq!(
-                    h.handle.l3_routes()[&(L3_TABLE_ID, l3_prefix())].next_hop,
-                    hop
-                );
-                assert_eq!(
-                    h.handle.l3_neighbors()[&(L3_IFINDEX, hop)].router_mac,
-                    router
-                );
-                assert_eq!(
-                    h.handle.l3_vxlan_fdb()[&(L3_IFINDEX, router)].target,
+                    fdb.target,
                     InMemoryL3VxlanFdbTarget::SingleDst { next_hop: hop }
                 );
                 assert_eq!(h.handle.l3_op_log().iter().filter(|o| **o == op).count(), 1);
@@ -206,35 +176,26 @@ async fn omitted_route_needs_proof_even_after_repeated_misses() {
         .inject_lost_reply(adds(HOP, l3_router_mac())[0].clone(), true);
     send(&mut h, 1, prefixes(HOP, l3_router_mac())).await;
     let row = L3RowKey::Route((L3_TABLE_ID, l3_prefix()));
-    h.handle.set_probe(vni(100), InstanceProbe::Ready);
     let before = h.handle.l3_adoption_dump_calls();
-    for g in 2..=7 {
+    let since = h.progress.borrow().l3_held_since.unwrap();
+    for g in 2..=11 {
         h.handle
             .set_l3_row_lookup_answer(Some(if g == 2 { Err(5) } else { Ok(false) }));
         h.handle
             .omit_l3_route_from_next_census(L3_TABLE_ID, l3_prefix());
-        let mut next = l3_intent(g, l3_ip_vrfs(), RemoteIpPrefixTable::new());
-        let intent = Arc::get_mut(&mut next).unwrap();
-        intent.instances = Arc::new(one_instance_table(instance(100, Some("br100"), "10.0.0.1")));
-        if g == 2 {
-            let mut macs = RemoteMacTable::builder();
-            macs.insert(vni(100), mac(1), entry("10.0.0.2", None))
-                .unwrap();
-            intent.remote_macs = Arc::new(macs.build());
-        }
-        h.intent_tx.send(next).unwrap();
-        wait_for_generation(&mut h, g).await;
-        assert_eq!(h.handle.kernel_has_fdb(vni(100), mac(1)), g == 2);
+        send(&mut h, g, RemoteIpPrefixTable::new()).await;
         assert_eq!(l3_kernel_rows(&h.handle), (true, true, true));
+        assert_eq!(h.progress.borrow().l3_held_since, Some(since));
     }
-    assert_eq!(h.handle.l3_adoption_dump_calls() - before, 6);
-    assert_eq!(h.handle.l3_row_lookups(), vec![row; 6]);
+    assert_eq!(h.handle.l3_adoption_dump_calls() - before, 10);
+    assert_eq!(h.handle.l3_row_lookups(), vec![row; 10]);
     h.handle.set_l3_row_lookup_answer(None);
     h.handle
         .omit_l3_route_from_next_census(L3_TABLE_ID, l3_prefix());
-    send(&mut h, 8, RemoteIpPrefixTable::new()).await;
+    send(&mut h, 12, RemoteIpPrefixTable::new()).await;
     assert!(empty(&h.handle));
-    assert_eq!(h.handle.l3_row_lookups(), vec![row; 7]);
+    assert_eq!(h.handle.l3_row_lookups(), vec![row; 11]);
+    assert!(h.progress.borrow().l3_held_since.is_none());
     h.shutdown().await;
 }
 
@@ -292,25 +253,38 @@ async fn intent_changes_after_the_settlement_read_starts() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn same_prefix_table_move_settles_old_table_before_new_install() {
-    for applied in [false, true] {
-        let (mut h, _) = spawn_l3_ready(prefixes(HOP, l3_router_mac())).await;
-        let mut v = l3_ip_vrfs().get("vrf101").unwrap().clone();
+async fn same_prefix_table_move_needs_proof_of_old_delete() {
+    use super::lost_rows::{routes_to, v6_prefix};
+    for (prefix, local) in [(l3_prefix(), "10.0.0.1"), (v6_prefix(), "fd00::1")] {
+        let old = l3_ip_vrfs_with(l3_local_mac(), ipa(local));
+        let status = |table_id| IpVrfStatus::Ready {
+            vrf_ifindex: 41,
+            l3vxlan_ifindex: L3_IFINDEX,
+            table_id,
+            local_vtep_ip: ipa(local),
+            router_mac: l3_local_mac(),
+        };
+        let mut v = old.get("vrf101").unwrap().clone();
         v.table_id = 301;
         let mut vrfs = IpVrfTable::new();
         vrfs.insert(v).unwrap();
-        let mut status = l3_ready_status();
-        if let IpVrfStatus::Ready { table_id, .. } = &mut status {
-            *table_id = 301;
+        let routes = || routes_to(prefix, false);
+        for applied in [false, true] {
+            let mut h = spawn_l3_harness();
+            h.handle.set_ip_vrf_status(l3_vrf_id(), status(L3_TABLE_ID));
+            publish_l3(&mut h, 1, &old, routes()).await;
+            h.handle.set_ip_vrf_status(l3_vrf_id(), status(301));
+            let [remove, ..] = scalar_ops(&routes(), &old, true);
+            h.handle.inject_lost_reply(remove, applied);
+            publish_l3(&mut h, 2, &vrfs, routes()).await;
+            assert!(!h.handle.kernel_has_l3_route(301, prefix));
+            assert_eq!(h.handle.kernel_has_l3_route(L3_TABLE_ID, prefix), !applied);
+            publish_l3(&mut h, 3, &vrfs, routes()).await;
+            assert!(!h.handle.kernel_has_l3_route(L3_TABLE_ID, prefix));
+            assert_eq!(h.handle.kernel_has_l3_route(301, prefix), !applied);
+            assert_eq!(h.progress.borrow().l3_held_since.is_some(), applied);
+            h.shutdown().await;
         }
-        h.handle.set_ip_vrf_status(l3_vrf_id(), status);
-        h.handle.inject_lost_reply(removes()[0].clone(), applied);
-        publish_l3(&mut h, 2, &vrfs, prefixes(HOP, l3_router_mac())).await;
-        assert!(!h.handle.kernel_has_l3_route(301, l3_prefix()));
-        assert_eq!(l3_kernel_rows(&h.handle).0, !applied);
-        publish_l3(&mut h, 3, &vrfs, prefixes(HOP, l3_router_mac())).await;
-        assert!(h.handle.kernel_has_l3_route(301, l3_prefix()) && !l3_kernel_rows(&h.handle).0);
-        h.shutdown().await;
     }
 }
 
@@ -350,31 +324,37 @@ async fn unknown_group_write_pins_group_and_members_through_read_failure() {
                 send(&mut h, 1, ecmp()).await;
             }
             h.handle.inject_lost_reply(group_op(install), landed);
-            send(
-                &mut h,
-                2,
-                if install {
-                    ecmp()
-                } else {
-                    RemoteIpPrefixTable::new()
-                },
-            )
-            .await;
+            let routes = install.then(ecmp).unwrap_or_default();
+            send(&mut h, 2, routes).await;
             let pinned = h.handle.nexthop_ops();
             assert_eq!(pinned.len(), 3);
             assert_eq!(l3_kernel_rows(&h.handle), (false, true, landed == install));
             h.handle.inject_l3_adoption_dump_failure();
-            send(&mut h, 3, RemoteIpPrefixTable::new()).await;
+            // L2 and L3 share bitmap slots but use different high tag bits.
+            h.handle.set_probe(vni(100), InstanceProbe::Ready);
+            let mut macs = RemoteMacTable::builder();
+            let remote = entry_multi_homed("10.0.0.4", &["10.0.0.5"], 7);
+            macs.insert(vni(100), mac(1), remote).unwrap();
+            let inst = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+            h.intent_tx.send(intent(3, inst, macs.build())).unwrap();
+            wait_for_generation(&mut h, 3).await;
+            let nh = h.handle.nexthop_ops();
+            assert!(pinned.iter().all(|(id, row)| nh.get(id) == Some(row)));
+            let slots: std::collections::BTreeSet<_> =
+                nh.keys().map(|id| id & 0x0fff_ffff).collect();
+            assert_eq!(slots.len(), 6);
+            h.handle.inject_l3_adoption_dump_failure();
+            send(&mut h, 4, RemoteIpPrefixTable::new()).await;
             assert_eq!(h.handle.nexthop_ops(), pinned);
             if install {
-                send(&mut h, 4, ecmp()).await;
+                send(&mut h, 5, ecmp()).await;
                 assert_eq!(l3_kernel_rows(&h.handle), (true, true, true));
                 assert_eq!(
                     h.handle.install_l3_fdb_nhg_row_calls(),
                     if landed { 1 } else { 2 }
                 );
             }
-            send(&mut h, 5, RemoteIpPrefixTable::new()).await;
+            send(&mut h, 6, RemoteIpPrefixTable::new()).await;
             assert!(h.handle.nexthop_ops().is_empty() && empty(&h.handle));
             h.shutdown().await;
         }

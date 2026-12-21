@@ -898,7 +898,7 @@ impl Dataplane for LinuxDataplane {
 }
 
 async fn apply_l3_op(
-    fdb: &mut request::FdbRequest,
+    handle: &mut request::FdbRequest,
     op: &DataplaneOp,
 ) -> Option<Result<(), DataplaneError>> {
     match op {
@@ -908,9 +908,9 @@ async fn apply_l3_op(
             l3vxlan_ifindex,
             next_hop,
             ..
-        } => {
-            Some(l3::apply_add_ip_route(fdb, *prefix, *table_id, *l3vxlan_ifindex, *next_hop).await)
-        }
+        } => Some(
+            l3::apply_add_ip_route(handle, *prefix, *table_id, *l3vxlan_ifindex, *next_hop).await,
+        ),
         DataplaneOp::RemoveRemoteIpRoute {
             prefix,
             table_id,
@@ -918,7 +918,8 @@ async fn apply_l3_op(
             next_hop,
             ..
         } => Some(
-            l3::apply_remove_ip_route(fdb, *prefix, *table_id, *l3vxlan_ifindex, *next_hop).await,
+            l3::apply_remove_ip_route(handle, *prefix, *table_id, *l3vxlan_ifindex, *next_hop)
+                .await,
         ),
         DataplaneOp::AddRemoteIpRouteEcmp {
             prefix,
@@ -927,7 +928,8 @@ async fn apply_l3_op(
             next_hops,
             ..
         } => Some(
-            l3::apply_add_ip_route_ecmp(fdb, *prefix, *table_id, *l3vxlan_ifindex, next_hops).await,
+            l3::apply_add_ip_route_ecmp(handle, *prefix, *table_id, *l3vxlan_ifindex, next_hops)
+                .await,
         ),
         DataplaneOp::RemoveRemoteIpRouteEcmp {
             prefix,
@@ -936,7 +938,7 @@ async fn apply_l3_op(
             next_hops,
             ..
         } => Some(
-            l3::apply_remove_ip_route_ecmp(fdb, *prefix, *table_id, *l3vxlan_ifindex, next_hops)
+            l3::apply_remove_ip_route_ecmp(handle, *prefix, *table_id, *l3vxlan_ifindex, next_hops)
                 .await,
         ),
         DataplaneOp::AddL3Neighbor {
@@ -944,23 +946,27 @@ async fn apply_l3_op(
             next_hop,
             router_mac,
             ..
-        } => Some(l3::apply_add_l3_neighbor(fdb, *l3vxlan_ifindex, *next_hop, *router_mac).await),
+        } => {
+            Some(l3::apply_add_l3_neighbor(handle, *l3vxlan_ifindex, *next_hop, *router_mac).await)
+        }
         DataplaneOp::RemoveL3Neighbor {
             l3vxlan_ifindex,
             next_hop,
             ..
-        } => Some(l3::apply_remove_l3_neighbor(fdb, *l3vxlan_ifindex, *next_hop).await),
+        } => Some(l3::apply_remove_l3_neighbor(handle, *l3vxlan_ifindex, *next_hop).await),
         DataplaneOp::AddL3VxlanFdb {
             l3vxlan_ifindex,
             router_mac,
             next_hop,
             ..
-        } => Some(l3::apply_add_l3vxlan_fdb(fdb, *l3vxlan_ifindex, *router_mac, *next_hop).await),
+        } => {
+            Some(l3::apply_add_l3vxlan_fdb(handle, *l3vxlan_ifindex, *router_mac, *next_hop).await)
+        }
         DataplaneOp::RemoveL3VxlanFdb {
             l3vxlan_ifindex,
             router_mac,
             ..
-        } => Some(l3::apply_remove_l3vxlan_fdb(fdb, *l3vxlan_ifindex, *router_mac).await),
+        } => Some(l3::apply_remove_l3vxlan_fdb(handle, *l3vxlan_ifindex, *router_mac).await),
         _ => None,
     }
 }
@@ -1182,11 +1188,17 @@ mod tests {
             .expect("FDB dump on replacement socket");
 
         let bound = Duration::from_secs(2);
+        assert!(dp.kernel_event_rx.is_empty());
         run("ip route add 192.0.2.0/24 dev lo table 100 proto static");
         assert!(matches!(
             timeout(bound, dp.next_event()).await,
             Ok(Some(KernelEvent::KernelStateChanged))
         ));
+        run("ip route del 192.0.2.0/24 dev lo table 100 proto static");
+        timeout(bound, dp.next_event())
+            .await
+            .expect("route delete after retirement")
+            .unwrap();
         run("ip link set vx100 mtu 1400");
         assert!(matches!(
             timeout(bound, dp.next_event()).await,

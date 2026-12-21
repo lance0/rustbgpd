@@ -1895,9 +1895,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             confirm.followup = confirm.followup.filter(|due| *due > Instant::now());
         }
         self.reconcile_pass(from_periodic_tick).await;
-        if self.state.pending_l3.is_some() {
-            self.retry_inventory(InventoryRead::L3Write, &"awaiting L3 write confirmation");
-        }
+        self.state.warn_held_l3();
         // A blocked read can prevent later reads from running at all.
         // Advance every still-due key on every exit, including stale intent.
         self.state.inventory_retry.defer_due(self.state.now_ms());
@@ -3077,7 +3075,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 }
             }
             let l3_guard_failed = l3_live.is_none();
-            if l3_guard_failed {
+            if l3_guard_failed && self.state.pending_l3.is_none() {
                 tracing::warn!(
                     "L3 ownership/settlement census unavailable; skipping all L3 kernel \
                      mutations this pass (fail closed)"
@@ -3098,7 +3096,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         .l3_adoption_reap_after
                         .get_or_insert(Instant::now() + self.config.l3_adoption_reap_deferral);
                     self.adopt_l3_rows(dump, &intent.ip_vrfs);
-                } else if first {
+                } else if first && self.state.pending_l3.is_none() {
                     tracing::warn!(
                         "L3 adoption dump failed; sweep deferred to a later reconcile pass"
                     );
@@ -3749,9 +3747,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         }
                     }
                     Err(e) => {
-                        if matches!(e, DataplaneError::Unconfirmed(_)) {
-                            tracing::warn!(?op, error = %e, "L3 write unanswered; holding L3 changes until confirmed");
-                            self.state.hold_l3_op(op, &l3_fdb_lookup_cache);
+                        if self.state.hold_l3_op(op, &l3_fdb_lookup_cache, &e) {
                             l3_pass_had_failures = true;
                             break;
                         }
@@ -5668,12 +5664,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 Err(e) => {
                     *l3_pass_had_failures = true;
                     if matches!(e, DataplaneError::Unconfirmed(_)) {
-                        self.state.hold_l3_fdb(
-                            candidate.vrf_id,
-                            key,
-                            Some(candidate.expected),
-                            lookup_cache,
-                        );
+                        let target = Some(candidate.expected);
+                        self.state
+                            .hold_l3_fdb(candidate.vrf_id, key, target, lookup_cache);
                         break;
                     }
                     let next_due_ms = self.state.l3_retry.record_failure(op_key, l3_now_ms);
@@ -7365,12 +7358,13 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 continue;
             }
             let vrf_id = receipt.vrf_id;
+            let l3vxlan_ifindex = receipt.l3vxlan_ifindex;
             let op = if receipt.next_hops.len() >= 2 {
                 DataplaneOp::RemoveRemoteIpRouteEcmp {
                     vrf_id,
                     prefix,
                     table_id,
-                    l3vxlan_ifindex: receipt.l3vxlan_ifindex,
+                    l3vxlan_ifindex,
                     next_hops: receipt.next_hops.clone(),
                 }
             } else {
@@ -7378,7 +7372,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     vrf_id,
                     prefix,
                     table_id,
-                    l3vxlan_ifindex: receipt.l3vxlan_ifindex,
+                    l3vxlan_ifindex,
                     next_hop: receipt.next_hop,
                 }
             };
@@ -7392,12 +7386,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         "reaped adopted VRF route that no Type 5 re-claimed"
                     );
                 }
-                Err(DataplaneError::Unconfirmed(_)) => {
-                    self.state.hold_l3_op(&op, &L3FdbLookupCache::default());
+                Err(e) if self.state.hold_l3_op(&op, &L3FdbLookupCache::default(), &e) => {
                     return;
                 }
                 Err(e) => {
-                    failed_route_ifindexes.insert(receipt.l3vxlan_ifindex);
+                    failed_route_ifindexes.insert(l3vxlan_ifindex);
                     tracing::warn!(
                         error = %e,
                         vrf_id = vrf_id.as_u32(),
@@ -7459,8 +7452,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         "reaped adopted L3 neighbor that no Type 5 re-claimed"
                     );
                 }
-                Err(DataplaneError::Unconfirmed(_)) => {
-                    self.state.hold_l3_op(&op, &L3FdbLookupCache::default());
+                Err(e) if self.state.hold_l3_op(&op, &L3FdbLookupCache::default(), &e) => {
                     return;
                 }
                 Err(e) => {
@@ -9391,8 +9383,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 };
                 if let Err(e) = result {
                     tracing::debug!(error = %e, ?op, "L3 drain op failed");
-                    if matches!(e, DataplaneError::Unconfirmed(_)) {
-                        self.state.hold_l3_op(op, &drain_cache);
+                    if self.state.hold_l3_op(op, &drain_cache, &e) {
                         l3_drain_withheld = true;
                         break;
                     }
@@ -16284,6 +16275,38 @@ mod l3_delete_bookkeeping_tests {
         .await
         .unwrap();
         f.actor.state.l3_groups.group(&key()).unwrap().id
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn l3_unstamped_match_is_ambiguous_only_for_a_lost_unstamped_write() {
+        use DataplaneError::{Unconfirmed, UnconfirmedUnstamped};
+        let mut actor = fixture().actor;
+        let current = IpVrfTable::new();
+        let key = (IFINDEX, members()[0]);
+        let op = DataplaneOp::AddL3Neighbor {
+            vrf_id: vrf(),
+            l3vxlan_ifindex: key.0,
+            next_hop: key.1,
+            router_mac: router_mac(),
+        };
+        let mut live = crate::L3AdoptionDump::default();
+        live.verified_scopes.insert(vrf(), (TABLE_ID, IFINDEX));
+        live.foreign_neighbors.insert(key);
+        for (error, held) in [
+            (Unconfirmed(String::new()), false),
+            (UnconfirmedUnstamped(String::new()), true),
+        ] {
+            let state = &mut actor.state;
+            crate::l3_diff::record_l3_success(&mut state.l3_owned, &op);
+            assert!(state.hold_l3_op(&op, &L3FdbLookupCache::default(), &error));
+            live.unstamped_neighbors.insert(key, Some(router_mac()));
+            assert_eq!(actor.settle_l3(&mut live, &current).await, !held);
+            let owned = &actor.state.l3_owned.kernel_neighbors;
+            assert_eq!(owned.contains_key(&key), held);
+            live.unstamped_neighbors.clear(); // explicit foreign stamp
+            assert!(actor.settle_l3(&mut live, &current).await);
+            assert!(!actor.state.l3_owned.kernel_neighbors.contains_key(&key));
+        }
     }
 
     #[test]
