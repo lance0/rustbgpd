@@ -1710,6 +1710,118 @@ async fn ungrouped_llgr_promotion_keeps_rr_client_route_advertised() {
     );
 }
 
+/// A retained dynamic neighbor can reconnect under a changed peer-group
+/// role. A new non-client must get the same initial dump whether another
+/// non-client joined before the reconnect or not.
+#[tokio::test(start_paused = true)]
+async fn retained_rr_role_change_reaches_existing_groups_before_source_eor() {
+    let mut joins = Vec::new();
+    for (old, new) in [(true, true), (false, false), (true, false), (false, true)] {
+        let cold = late_nonclient_receives_retained(old, new, false).await;
+        let warm = late_nonclient_receives_retained(old, new, true).await;
+        assert_eq!(cold, new, "fresh group: client {old} -> {new}");
+        joins.push((cold, warm));
+    }
+    assert_eq!(
+        joins,
+        [(true, true), (false, false), (false, false), (true, true)],
+        "(cold, warm) for unchanged client, unchanged non-client, demotion and promotion"
+    );
+}
+
+async fn late_nonclient_receives_retained(old: bool, new: bool, warm: bool) -> bool {
+    let (_tx, mut manager) = direct_manager(Some(Ipv4Addr::new(10, 0, 0, 254)));
+    let addr = Ipv4Addr::new(10, 0, 0, 1);
+    let source = peer_v4(addr);
+    let earlier = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
+    let late = peer_v4(Ipv4Addr::new(10, 0, 0, 3));
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
+    let up = |manager: &mut RibManager, session_id, supersedes: Option<u64>, client| {
+        manager.handle_update(RibUpdate::SetPeerGracefulRestartContext {
+            peer: source,
+            session_id,
+            peer_restart_state: supersedes.is_some(),
+            peer_gr_helper: true,
+            peer_restart_time: 120,
+            peer_gr_families: ipv4_sendable(),
+            peer_enhanced_refresh: false,
+            peer_llgr_families: vec![],
+            local_llgr_stale_time: 0,
+        });
+        let (tx, rx) = mpsc::channel(16);
+        manager.handle_update(RibUpdate::PeerUp {
+            peer: source,
+            session_id,
+            supersedes: supersedes.and_then(std::num::NonZeroU64::new),
+            peer_router_id: addr,
+            peer_asn: 65000,
+            outbound_tx: tx,
+            export_policy: None,
+            sendable_families: ipv4_sendable(),
+            is_ebgp: false,
+            route_reflector_client: client,
+            orr_vantage: None,
+            per_client_best: false,
+            interpret_rfc1997: true,
+            add_path_send_families: vec![],
+            negotiated_orf_recv: vec![],
+            negotiated_llgr_families: vec![],
+        });
+        rx
+    };
+    let mut first = up(&mut manager, 11, None, old);
+    drain_eor(&mut first).await;
+    let mut route = make_rr_ibgp_route(prefix, addr);
+    route.peer_router_id = addr;
+    manager.handle_update(RibUpdate::RoutesReceived {
+        peer: source,
+        session_id: 11,
+        announced: vec![route],
+        withdrawn: vec![],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    });
+    drain_route_chunks(&mut manager);
+    manager.handle_update(RibUpdate::PeerGracefulRestart {
+        session_id: 11,
+        peer: source,
+        restart_time: 120,
+        stale_routes_time: 360,
+        gr_families: ipv4_sendable(),
+        peer_notification_gr: false,
+        peer_llgr_capable: false,
+        peer_llgr_families: vec![],
+        llgr_stale_time: 0,
+    });
+    let _earlier_rx = if warm {
+        let mut rx = establish_ibgp_peer(&mut manager, earlier, 21, false, vec![]);
+        let dump = drain_unicast_initial_dump(&mut rx).await;
+        assert_eq!(dump.iter().any(|r| r.prefix == Prefix::V4(prefix)), old);
+        Some(rx)
+    } else {
+        None
+    };
+    let mut replacement = up(&mut manager, 12, Some(11), new);
+    drain_eor(&mut replacement).await;
+    assert_eq!(manager.peer_is_rr_client[&source], new);
+    assert!(manager.loc_rib.get(&Prefix::V4(prefix)).unwrap().is_stale);
+    let mut rx = establish_ibgp_peer(&mut manager, late, 31, false, vec![]);
+    assert!(manager.grouped_member_of(late).is_some());
+    if warm {
+        assert_eq!(
+            manager.grouped_member_of(late),
+            manager.grouped_member_of(earlier)
+        );
+    }
+    drain_unicast_initial_dump(&mut rx)
+        .await
+        .iter()
+        .any(|r| r.prefix == Prefix::V4(prefix))
+}
+
 #[tokio::test]
 async fn rr_client_role_is_overwritten_when_source_reestablishes_as_nonclient() {
     let cluster_id = Some(Ipv4Addr::new(10, 0, 0, 254));
