@@ -1120,6 +1120,18 @@ impl RibManager {
         self.eor_retry_ready(peer, family)
     }
 
+    /// Leave the shared writer to the scheduled retry, without offering a
+    /// marker early from a data tick. The index is only a hint: a new hold
+    /// or more rows *before* the marker must let the data drain again.
+    /// A streaming pass yields only to other families, not its own marker.
+    pub(super) fn eor_retry_precedes_data(&self, peer: PeerId, streaming: &[(Afi, Safi)]) -> bool {
+        self.eor.retry.contains(&peer)
+            && !self.evpn_recovery_reset_pending(peer)
+            && self.eor.families(peer).any(|family| {
+                !streaming.contains(&family) && self.eor_refused_retry_ready(peer, family)
+            })
+    }
+
     /// Whether the resync tick has a refused marker of `peer` to retry.
     pub(super) fn eor_retry_pending(&self, peer: PeerId) -> bool {
         self.eor

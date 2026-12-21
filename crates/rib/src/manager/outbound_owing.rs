@@ -1826,7 +1826,10 @@ impl RibManager {
         }
         let limit = self.outbound_row_credit();
         let units = self.outbound_credit[&peer].credit.units();
-        if units >= limit || self.outbound_channel_full(peer) {
+        if units >= limit
+            || self.outbound_channel_full(peer)
+            || self.eor_retry_precedes_data(peer, family.afi_safis())
+        {
             OwingGate::Owe
         } else {
             OwingGate::Stream {
@@ -2317,13 +2320,21 @@ impl RibManager {
         })
     }
 
+    /// The drain ring visits even peers that did not wake the tick. Both
+    /// scheduling and execution must leave the writer to a ready retry.
+    fn owing_drain_blocked(&self, peer: PeerId) -> bool {
+        self.dirty_peers.contains(&peer)
+            || self.force_outbound_peers.contains(&peer)
+            || self.eor_retry_precedes_data(peer, &[])
+    }
+
     /// Whether `peer` has owed work the resync tick can run: a runnable
     /// family (a whole family needs its latch free). An End-of-RIB that
     /// waits only for its family's owed keys is covered: no ORF gate and no
     /// armed selection gate holds it, so that family drains whole. Credit
     /// is not part of it: the tick polls for returned credit.
     fn owing_peer_runnable(&self, peer: PeerId) -> bool {
-        if self.dirty_peers.contains(&peer) || self.force_outbound_peers.contains(&peer) {
+        if self.owing_drain_blocked(peer) {
             return false;
         }
         let Some(owing) = self.owing(peer) else {
@@ -2430,7 +2441,7 @@ impl RibManager {
             self.drop_peer_owing(peer);
             return false;
         }
-        if self.dirty_peers.contains(&peer) || self.force_outbound_peers.contains(&peer) {
+        if self.owing_drain_blocked(peer) {
             return false;
         }
         // Spent credit holds the marker's absorption too: the family it
