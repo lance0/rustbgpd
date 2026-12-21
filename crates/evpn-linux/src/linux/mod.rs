@@ -69,6 +69,8 @@ mod fdb_nhg;
 mod ip_vrf;
 mod l3;
 mod l3_adoption;
+#[cfg(test)]
+mod l3_wire_tests;
 pub mod link_carrier;
 mod links;
 mod local_hosts;
@@ -101,7 +103,8 @@ type ObservationDropHook = Arc<dyn Fn(&'static str) + Send + Sync + 'static>;
 /// inventory cache. The cache is refreshed on every `dump_snapshot` so
 /// `probe()` and the FDB dump pass see consistent state.
 pub struct LinuxDataplane {
-    handle: Handle,
+    // Keep the multicast driver alive after the initial link dump.
+    _observer: Handle,
     fdb_request: request::FdbRequest,
     /// Per address family: whether `ENETUNREACH` proves that a VRF has no
     /// route. Read from the policy rules at most once for each route read.
@@ -149,9 +152,8 @@ pub struct LinuxDataplane {
     /// milliseconds instead of waiting for the periodic dump cycle.
     kernel_event_rx: mpsc::Receiver<KernelEvent>,
     /// Dedicated `NETLINK_ROUTE` socket for ADR-0059 FDB nexthop
-    /// group programming. Distinct from `handle` so nexthop traffic
-    /// doesn't compete with FDB/link/route requests on the primary
-    /// socket. Slice 2 (`nexthop_raw::NexthopSocket`) supplies the
+    /// group programming. Separate from the multicast and request
+    /// sockets. Slice 2 (`nexthop_raw::NexthopSocket`) supplies the
     /// underlying primitive; slice 3b uses it via `NexthopOps`.
     nexthop_socket: nexthop_raw::NexthopSocket,
     /// `true` when the last [`Dataplane::probe`] saw a bound VLAN-aware
@@ -362,7 +364,7 @@ impl LinuxDataplane {
         })?;
 
         Ok(Self {
-            handle,
+            _observer: handle,
             fdb_request,
             unreachable_means_gone: [None; 2],
             link_cache,
@@ -716,7 +718,7 @@ impl Dataplane for LinuxDataplane {
     }
 
     async fn add_missing_ip_route(&mut self, op: &DataplaneOp) -> Result<bool, DataplaneError> {
-        l3::add_missing_ip_route(&self.handle, op).await
+        l3::add_missing_ip_route(&mut self.fdb_request, op).await
     }
 
     async fn lookup_l3_row(
@@ -787,7 +789,7 @@ impl Dataplane for LinuxDataplane {
     }
 
     async fn apply(&mut self, op: &DataplaneOp) -> Result<(), DataplaneError> {
-        if let Some(result) = apply_l3_op(&self.handle, op).await {
+        if let Some(result) = apply_l3_op(&mut self.fdb_request, op).await {
             return result;
         }
         if let Some(result) = managed_netdev::apply_managed_netdev_op(self, op).await {
@@ -895,7 +897,10 @@ impl Dataplane for LinuxDataplane {
     }
 }
 
-async fn apply_l3_op(handle: &Handle, op: &DataplaneOp) -> Option<Result<(), DataplaneError>> {
+async fn apply_l3_op(
+    handle: &mut request::FdbRequest,
+    op: &DataplaneOp,
+) -> Option<Result<(), DataplaneError>> {
     match op {
         DataplaneOp::AddRemoteIpRoute {
             prefix,
@@ -1035,7 +1040,8 @@ impl crate::dataplane::NexthopOps for LinuxDataplane {
         router_mac: rustbgpd_evpn::MacAddress,
         nh_id: u32,
     ) -> Result<(), DataplaneError> {
-        l3::apply_add_l3vxlan_fdb_nhg(&self.handle, l3vxlan_ifindex, router_mac, nh_id).await
+        l3::apply_add_l3vxlan_fdb_nhg(&mut self.fdb_request, l3vxlan_ifindex, router_mac, nh_id)
+            .await
     }
 
     async fn remove_l3_fdb_nhg_row(
@@ -1043,7 +1049,7 @@ impl crate::dataplane::NexthopOps for LinuxDataplane {
         l3vxlan_ifindex: u32,
         router_mac: rustbgpd_evpn::MacAddress,
     ) -> Result<(), DataplaneError> {
-        l3::apply_remove_l3vxlan_fdb(&self.handle, l3vxlan_ifindex, router_mac).await
+        l3::apply_remove_l3vxlan_fdb(&mut self.fdb_request, l3vxlan_ifindex, router_mac).await
     }
 
     async fn dump_owned_nexthops(
@@ -1168,17 +1174,31 @@ mod tests {
              ip link set ac100 up");
         let mut dp = LinuxDataplane::connect().await.unwrap();
         let mut observations = dp.take_local_mac_rx().unwrap();
-        dp.fdb_request.retire().await;
+        // Lose an admitted L3 reply. The replacement request socket must
+        // work without replacing any of the original multicast feeds.
+        dp.fdb_request =
+            request::FdbRequest::from_handle(scripted_socket::close_after_send(|_| {}));
+        assert!(matches!(
+            dp.apply(&l3_wire_tests::route()).await,
+            Err(DataplaneError::Unconfirmed(_))
+        ));
+        assert!(dp.fdb_request.is_retired());
         dp.dump_snapshot()
             .await
             .expect("FDB dump on replacement socket");
 
         let bound = Duration::from_secs(2);
+        assert!(dp.kernel_event_rx.is_empty());
         run("ip route add 192.0.2.0/24 dev lo table 100 proto static");
         assert!(matches!(
             timeout(bound, dp.next_event()).await,
             Ok(Some(KernelEvent::KernelStateChanged))
         ));
+        run("ip route del 192.0.2.0/24 dev lo table 100 proto static");
+        timeout(bound, dp.next_event())
+            .await
+            .expect("route delete after retirement")
+            .unwrap();
         run("ip link set vx100 mtu 1400");
         assert!(matches!(
             timeout(bound, dp.next_event()).await,

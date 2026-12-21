@@ -16,7 +16,7 @@ fn hop() -> IpAddr {
     ipa("10.0.0.2")
 }
 
-fn v6_prefix() -> EvpnIpPrefixValue {
+pub(super) fn v6_prefix() -> EvpnIpPrefixValue {
     EvpnIpPrefixValue::V6(rustbgpd_evpn::Ipv6Prefix::new(
         "2001:db8:100::".parse().unwrap(),
         64,
@@ -32,7 +32,7 @@ fn hop_of(prefix: EvpnIpPrefixValue) -> IpAddr {
 }
 
 /// `prefix` behind one or two next hops.
-fn routes_to(prefix: EvpnIpPrefixValue, all_active: bool) -> RemoteIpPrefixTable {
+pub(super) fn routes_to(prefix: EvpnIpPrefixValue, all_active: bool) -> RemoteIpPrefixTable {
     let entry = if all_active {
         let second = if prefix == v6_prefix() {
             "fd00::3"

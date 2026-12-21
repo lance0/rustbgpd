@@ -36,7 +36,7 @@ use crate::dataplane::{
 use crate::error::DataplaneError;
 use crate::l3_adoption::{
     AdoptedL3Neighbor, AdoptedL3Route, AdoptedL3VxlanFdb, AdoptedL3VxlanFdbTarget, L3AdoptionDump,
-    L3RowKey, PriorTableRoute,
+    L3RowKey, PriorTableRoute, own_route_metric,
 };
 use crate::nh_id_alloc::NhIdAllocator;
 use crate::snapshot::{
@@ -113,6 +113,7 @@ struct State {
     /// Prefixes looked up, in order.
     route_lookups: Vec<EvpnIpPrefixValue>,
     snapshot_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+    l3_dump_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     probes: InstanceProbes,
     /// Per-VNI override for whether the fake probe resolves a VXLAN
     /// target. Absent means the fake's bridge/VXLAN target is present.
@@ -381,6 +382,7 @@ impl InMemoryDataplane {
                 found_routes: BTreeSet::new(),
                 route_lookups: Vec::new(),
                 snapshot_gate: None,
+                l3_dump_gate: None,
                 probes: InstanceProbes::new(),
                 probe_target_resolved: BTreeMap::new(),
                 failures: VecDeque::new(),
@@ -710,8 +712,15 @@ impl Dataplane for InMemoryDataplane {
         ip_vrfs: &IpVrfTable,
         prior_tables: &BTreeMap<u32, IpVrfId>,
     ) -> impl Future<Output = Option<L3AdoptionDump>> + Send {
+        let gate = self.state.lock().expect("poisoned").l3_dump_gate.take();
         let result = self.dump_l3_adoption_candidates_inner(ip_vrfs, prior_tables);
-        async move { result }
+        async move {
+            if let Some((started, resume)) = gate {
+                let _ = started.send(());
+                let _ = resume.await;
+            }
+            result
+        }
     }
 
     fn lookup_remote_fdb(
@@ -1725,7 +1734,7 @@ impl InMemoryDataplane {
                 state.l3_routes.insert(
                     (*table_id, *prefix),
                     InMemoryL3Route {
-                        metric: l3_route_metric(*prefix),
+                        metric: own_route_metric(*prefix),
                         tos: 0,
                         l3vxlan_ifindex: *l3vxlan_ifindex,
                         next_hop: *next_hop,
@@ -1750,7 +1759,7 @@ impl InMemoryDataplane {
                 state.l3_routes.insert(
                     (*table_id, *prefix),
                     InMemoryL3Route {
-                        metric: l3_route_metric(*prefix),
+                        metric: own_route_metric(*prefix),
                         tos: 0,
                         l3vxlan_ifindex: *l3vxlan_ifindex,
                         next_hop: targets.representative_next_hop(),
@@ -1870,6 +1879,11 @@ impl InMemoryDataplane {
     ) -> Result<bool, DataplaneError> {
         let mut state = self.state.lock().expect("poisoned");
         state.l3_row_lookups.push(row);
+        if let L3RowKey::Route((table, _)) = row
+            && !live.vrf_ifindexes.contains_key(&table)
+        {
+            return Ok(false);
+        }
         if let Some(answer) = state.l3_row_lookup_answer {
             return answer
                 .map_err(|errno| DataplaneError::Io(std::io::Error::from_raw_os_error(errno)));
@@ -1925,10 +1939,12 @@ impl InMemoryDataplane {
 
         let mut out = L3AdoptionDump::default();
         for vrf in ip_vrfs.iter() {
-            if let Some(identity) = census_ip_vrf_snapshot(&state, vrf, &managed)
-                .and_then(|snapshot| crate::l3_adoption::cleanup_scope(vrf, &snapshot))
+            if let Some(snapshot) = census_ip_vrf_snapshot(&state, vrf, &managed)
+                && let Some(identity) = crate::l3_adoption::cleanup_scope(vrf, &snapshot)
             {
                 out.verified_scopes.insert(vrf.id, identity);
+                out.vrf_ifindexes
+                    .insert(identity.0, snapshot.vrf.expect("verified binding").ifindex);
             }
         }
         // An observed VRF binding wins over a status-only fixture's verdict.
@@ -2125,15 +2141,6 @@ fn destroy_netdev(state: &mut State, ifindex: u32) {
     state.l3_vxlan_fdb.retain(|&(dev, _), _| dev != ifindex);
 }
 
-/// Metric our IPv4/IPv6 first-install writes get from the kernel.
-fn l3_route_metric(prefix: EvpnIpPrefixValue) -> u32 {
-    if matches!(prefix, EvpnIpPrefixValue::V6(_)) {
-        1024
-    } else {
-        0
-    }
-}
-
 fn adopted_route(table_id: u32, row: &InMemoryL3Route) -> AdoptedL3Route {
     AdoptedL3Route {
         metric: row.metric,
@@ -2156,6 +2163,7 @@ fn collect_l3_neighbor(
 ) {
     if !row.marked {
         out.foreign_neighbors.insert(key);
+        out.unstamped_neighbors.insert(key, Some(row.router_mac));
         return;
     }
     out.neighbors.insert(
@@ -2196,12 +2204,14 @@ fn collect_l3_routes(state: &State, ip_vrfs: &IpVrfTable, out: &mut L3AdoptionDu
             if row.marked {
                 out.routes.insert((vrf.id, prefix), observed());
             } else {
+                out.check_foreign_slot(table_id, prefix, row.metric, row.tos);
                 out.foreign_routes.insert((vrf.id, prefix));
             }
         } else if out.verified_prior_tables.contains_key(&table_id) {
             let prior = if row.marked {
                 PriorTableRoute::Exact(observed())
             } else {
+                out.check_foreign_slot(table_id, prefix, row.metric, row.tos);
                 PriorTableRoute::Foreign
             };
             out.prior_table_routes.insert((table_id, prefix), prior);
@@ -2429,6 +2439,13 @@ impl NexthopOps for InMemoryDataplane {
                     .to_owned(),
             ));
         }
+        let (lands, reply) = take_row_reply(&mut state, |op| {
+            matches!(op, DataplaneOp::InstallL3FdbNhg { l3vxlan_ifindex: i, router_mac: m, .. }
+                if (*i, *m) == (l3vxlan_ifindex, router_mac))
+        });
+        if !lands {
+            return reply;
+        }
         state.l3_vxlan_fdb.insert(
             (l3vxlan_ifindex, router_mac),
             InMemoryL3VxlanFdb {
@@ -2436,7 +2453,7 @@ impl NexthopOps for InMemoryDataplane {
                 marked: true,
             },
         );
-        Ok(())
+        reply
     }
 
     async fn remove_l3_fdb_nhg_row(
@@ -2454,8 +2471,14 @@ impl NexthopOps for InMemoryDataplane {
         if let Some(e) = take_universal_failure(&mut state) {
             return Err(e);
         }
-        state.l3_vxlan_fdb.remove(&(l3vxlan_ifindex, router_mac));
-        Ok(())
+        let (lands, reply) = take_row_reply(&mut state, |op| {
+            matches!(op, DataplaneOp::RemoveL3FdbNhg { l3vxlan_ifindex: i, router_mac: m, .. }
+                if (*i, *m) == (l3vxlan_ifindex, router_mac))
+        });
+        if lands {
+            state.l3_vxlan_fdb.remove(&(l3vxlan_ifindex, router_mac));
+        }
+        reply
     }
 
     async fn dump_owned_nexthops(&mut self) -> Result<Vec<KernelNexthop>, DataplaneError> {
@@ -2692,6 +2715,15 @@ impl InMemoryHandle {
         let (entered, started) = oneshot::channel();
         let (release, resume) = oneshot::channel();
         self.state.lock().expect("poisoned").snapshot_gate = Some((entered, resume));
+        (started, release)
+    }
+
+    /// Pause one L3 adoption census after it captures the kernel view.
+    #[must_use]
+    pub fn gate_next_l3_dump(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, started) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        self.state.lock().expect("poisoned").l3_dump_gate = Some((entered, resume));
         (started, release)
     }
 
@@ -3192,7 +3224,7 @@ impl InMemoryHandle {
             l3vxlan_ifindex,
             next_hop,
             marked,
-            l3_route_metric(prefix),
+            own_route_metric(prefix),
             0,
         );
     }
@@ -3242,7 +3274,7 @@ impl InMemoryHandle {
         self.state.lock().expect("poisoned").l3_routes.insert(
             (table_id, prefix),
             InMemoryL3Route {
-                metric: l3_route_metric(prefix),
+                metric: own_route_metric(prefix),
                 tos: 0,
                 l3vxlan_ifindex,
                 next_hop: next_hops[0],

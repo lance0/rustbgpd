@@ -224,6 +224,17 @@ impl FdbRequest {
         message: NeighbourMessage,
         rejected: impl FnOnce(&rtnetlink::Error) -> DataplaneError,
     ) -> Result<(), DataplaneError> {
+        self.send_neighbour_write(mode, message)
+            .await?
+            .map_err(|error| rejected(&error))
+    }
+
+    /// Keep the kernel errno available for callers with a stamp fallback.
+    pub(super) async fn send_neighbour_write(
+        &mut self,
+        mode: FdbWrite,
+        message: NeighbourMessage,
+    ) -> Result<Result<(), rtnetlink::Error>, DataplaneError> {
         let (inner, flags, action, delete) = match mode {
             FdbWrite::Add => (
                 RouteNetlinkMessage::NewNeighbour(message),
@@ -250,32 +261,7 @@ impl FdbRequest {
                 true,
             ),
         };
-        let mut message = NetlinkMessage::from(inner);
-        message.header.flags = flags;
-
-        let handle = self.current()?;
-        let Ok(outcome) = timeout_at(
-            Instant::now() + WRITE_TIMEOUT,
-            netlink_request::request_route_ack(&handle, message, action, delete),
-        )
-        .await
-        else {
-            self.retire().await;
-            return Err(DataplaneError::Unconfirmed(
-                "no ACK before the write deadline".to_owned(),
-            ));
-        };
-        if outcome.retires_socket() {
-            self.retire().await;
-        }
-        match outcome {
-            RequestOutcome::Confirmed => Ok(()),
-            RequestOutcome::Rejected(error) => Err(rejected(&error)),
-            RequestOutcome::Build(detail) | RequestOutcome::NotSent(detail) => {
-                Err(DataplaneError::Io(std::io::Error::other(detail)))
-            }
-            RequestOutcome::Unconfirmed(detail) => Err(DataplaneError::Unconfirmed(detail)),
-        }
+        self.send_write(inner, flags, action, delete).await
     }
 
     /// Program one link mutation under [`WRITE_TIMEOUT`]. A timeout or closed
@@ -314,13 +300,23 @@ impl FdbRequest {
                 "link-del",
             ),
         };
+        self.send_write(inner, flags, action, false).await
+    }
+
+    /// Keep admission and lost-reply errors separate from a kernel NACK.
+    pub(super) async fn send_write(
+        &mut self,
+        inner: RouteNetlinkMessage,
+        flags: u16,
+        action: &str,
+        absent_is_success: bool,
+    ) -> Result<Result<(), rtnetlink::Error>, DataplaneError> {
         let mut message = NetlinkMessage::from(inner);
         message.header.flags = flags;
-
         let handle = self.current()?;
         let Ok(outcome) = timeout_at(
             Instant::now() + WRITE_TIMEOUT,
-            netlink_request::request_route_ack(&handle, message, action, false),
+            netlink_request::request_route_ack(&handle, message, action, absent_is_success),
         )
         .await
         else {
