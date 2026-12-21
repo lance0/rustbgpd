@@ -104,6 +104,7 @@ jobs:
           test "$(docker image inspect rustbgpd:verify --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$GITHUB_SHA"
           docker run --rm --entrypoint /bin/sh rustbgpd:verify -c 'test -f /LICENSE-MIT && test -f /LICENSE-APACHE'
           docker run --rm --entrypoint rustbgpd rustbgpd:verify --version
+          docker run --rm --entrypoint /usr/bin/setpriv rustbgpd:verify --version
           docker run --rm --entrypoint rbgp rustbgpd:verify --version
           docker run --rm --entrypoint birdwatcher-adapter rustbgpd:verify --help
           # docs/how-to/deployment.md tells operators to chown host bind

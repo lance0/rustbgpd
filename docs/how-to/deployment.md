@@ -950,75 +950,116 @@ Host networking is also required when `listen_addresses` names a host or
 peering LAN address, a multihop session pins its source address, or the
 daemon must program the host network namespace.
 
-Host networking uses the host's low-port setting.
+Host networking uses the host's low-port setting unless the daemon receives
+`NET_BIND_SERVICE` as an ambient capability.
 
-| Docker network mode | Effective `net.ipv4.ip_unprivileged_port_start` | Image uid 999 can bind `:179` |
+| Docker network mode | Effective `net.ipv4.ip_unprivileged_port_start` | Recipe below can bind `:179` |
 |---|---:|---|
 | default bridge | `0` in the container namespace | yes |
-| `--network=host` | the host value (commonly `1024`) | no when the host value is above `179` |
+| `--network=host` | the host value (commonly `1024`) | yes, through ambient `NET_BIND_SERVICE` |
 
-`--cap-add=NET_BIND_SERVICE` is **not sufficient** for the image's uid 999 in
-host mode. Docker does not provide that capability as an ambient capability to
-the non-root image process, so it is unavailable after the uid 999 exec. This
-differs from the bare-binary systemd unit above, whose
-`AmbientCapabilities=CAP_NET_BIND_SERVICE` is effective and remains correct.
+`--cap-add=NET_BIND_SERVICE` is **not sufficient** for a container started
+directly as uid 999 in host mode: Docker does not provide that capability as
+an ambient capability to the non-root process, so it is unavailable after the
+uid 999 exec. The recipe starts the container as root with all Docker
+capabilities dropped, then uses `setpriv` to switch to uid/gid 999 and keep
+only `NET_BIND_SERVICE` in the inheritable, permitted, effective, bounding,
+and ambient sets with `no_new_privs` enabled. This matches the bare-binary
+systemd unit's `AmbientCapabilities=CAP_NET_BIND_SERVICE`.
 
 Use exactly one of these deployment paths:
 
 1. If none of the cases above apply, keep the default bridge and published
    ports. The image runs as uid 999.
-2. Use `--network=host` with `--user=root` and bind a root-owned host state
-   directory at `/var/lib/rustbgpd`:
+2. Use `--network=host` with the root-to-uid-999 `setpriv` handover. The
+   config and state directories are owned by uid/gid 999, the same ownership
+   used by bridge networking:
 
    ```sh
-   sudo install -d -o root -g root -m 0755 /etc/rustbgpd
-   sudo install -d -o root -g root -m 0700 /var/lib/rustbgpd
-   sudo install -o root -g root -m 0600 config.toml /etc/rustbgpd/config.toml
+   sudo install -d -o 999 -g 999 -m 0755 /etc/rustbgpd
+   sudo install -d -o 999 -g 999 -m 0700 /var/lib/rustbgpd
+   sudo install -o 999 -g 999 -m 0600 config.toml /etc/rustbgpd/config.toml
 
    docker run --rm -d \
      --name rustbgpd \
      --network=host \
-     --user=root \
+     --user=0:0 \
      --cap-drop=ALL \
      --cap-add=NET_BIND_SERVICE \
+     --cap-add=SETUID \
+     --cap-add=SETGID \
+     --cap-add=SETPCAP \
+     --cap-add=DAC_OVERRIDE \
      --stop-timeout=1920 \
      --ulimit nofile=65536:524288 \
+     --entrypoint=/usr/bin/setpriv \
      --mount=type=bind,source=/etc/rustbgpd,target=/etc/rustbgpd,readonly \
      --mount=type=bind,source=/var/lib/rustbgpd,target=/var/lib/rustbgpd \
-     ghcr.io/lance0/rustbgpd:0.88.0
+     ghcr.io/lance0/rustbgpd:0.88.0 \
+     --reuid=999 --regid=999 --clear-groups \
+     --inh-caps=-all,+net_bind_service \
+     --ambient-caps=-all,+net_bind_service \
+     --bounding-set=-all,+net_bind_service \
+     --no-new-privs -- \
+     rustbgpd /etc/rustbgpd/config.toml
    ```
 
-Do not omit the host state bind when overriding the image user. The directory
-baked into the image is owned by uid 999; a root daemon expects uid 0. The
-runtime-state owner guard treats that mismatch as unsafe and refuses to start
-with `refusing to start: runtime_state_dir must be a directory owned by the
-daemon user and not group- or world-writable`. v0.69.0 and later images
-also reject the default gRPC UDS listener at startup. A root-owned,
-non-group/world-writable bind mount makes the authority match the running uid. The socket parent must allow the daemon
-read/write/search access, with no symlinks or untrusted writable ancestors;
-see [Unix socket path integrity](../reference/security.md#unix-socket-path-integrity).
+The config mount is read-only in this example. To persist runtime mutations
+from `rbgp`, mount `/etc/rustbgpd` read-write and keep the directory owned by
+uid 999; see the config-directory note below.
 
-Adding `NET_BIND_SERVICE` to uid 999 is not a third supported host-network
-recipe. If changing the host's low-port sysctl is part of a separately managed
-host policy, validate that policy outside this unit; the shipped container
-guidance does not mutate the host sysctl.
+The daemon process has exactly `NET_BIND_SERVICE` (`0x400`) in every
+capability set and `NoNewPrivs: 1` in `/proc/1/status`. `SETUID`, `SETGID`,
+and `SETPCAP` are needed only by the root `setpriv` handover. `DAC_OVERRIDE`
+is kept by the root container only so Docker's healthcheck and `docker exec`
+can open the uid-999 control socket; the daemon does not retain it.
 
-The root host-network path drops Docker's entire default capability set, then
-adds back only `NET_BIND_SERVICE` for port 179. Root makes that explicitly
-granted capability usable; applying the same add-cap flag to uid 999 remains
-ineffective because Docker supplies no ambient capability to that non-root
-exec.
+Do not omit the host state bind. A mounted state directory not owned by uid
+999 is unsafe: the runtime-state owner guard treats that mismatch as unsafe
+and refuses to start with `refusing to start: runtime_state_dir must be a
+directory owned by the daemon user and not group- or world-writable`. A
+root-owned `0700` state directory is not traversable by uid 999 and can
+instead report the retired commit-confirm authority error. The v0.69.0 and
+later images also reject the default gRPC UDS listener at startup. A
+uid-999-owned, non-group/world-writable bind mount makes the authority match
+the running uid. The socket parent must allow the daemon read/write/search
+access, with no symlinks or untrusted writable ancestors; see
+[Unix socket path integrity](../reference/security.md#unix-socket-path-integrity).
+
+**Upgrading from the root host-network recipe.** Earlier host-network
+guidance required a root-owned state directory. Stop the old container. If
+you used the systemd unit with `/etc/rustbgpd/rustbgpd-container.env`, move
+that file out of the daemon-owned tree first, then make both host directories
+and the config file owned by uid/gid 999 before starting the new recipe:
+
+```sh
+sudo install -d -m 0755 /etc/default
+sudo install -o root -g root -m 0644 /etc/rustbgpd/rustbgpd-container.env \
+  /etc/default/rustbgpd-container
+sudo rm /etc/rustbgpd/rustbgpd-container.env
+sudo chown -R 999:999 /etc/rustbgpd /var/lib/rustbgpd
+```
+
+The same ownership then works for bridge and host networking.
+
+The recipe does not change the host's low-port sysctl; if changing
+`net.ipv4.ip_unprivileged_port_start` is part of a separately managed host
+policy, validate that policy outside this unit.
 
 The command above and the systemd unit below are control-plane defaults. A
 configuration that programs the host FIB or interfaces also needs
-`--cap-add=NET_ADMIN` on the same root host-network path, as described in
-[kernel dataplane privileges](#kernel-dataplane-opt-in-privilege-drop-in); that
-opt-in does not replace the root-user and root-owned-state requirements.
+`--cap-add=NET_ADMIN` on the container and `+net_admin` in all three
+`setpriv` capability lists (`--inh-caps=-all,+net_bind_service,+net_admin`,
+`--ambient-caps=-all,+net_bind_service,+net_admin`,
+`--bounding-set=-all,+net_bind_service,+net_admin`). The daemon's capability
+sets then contain exactly `NET_BIND_SERVICE|NET_ADMIN` (`0x1400`); state
+ownership stays uid/gid 999.
 
-Interface-only neighbor discovery also needs `--cap-add=NET_RAW` on that root
-host-network path, even when `router_advertisements = false`. The flag does
-not supply an ambient capability to the image's default non-root process.
-Static link-local neighbors with an explicit address do not need `NET_RAW`.
+Interface-only neighbor discovery also needs `--cap-add=NET_RAW` on the
+container and `+net_raw` in all three `setpriv` capability lists, even when
+`router_advertisements = false`. Its daemon capability sets contain exactly
+`NET_BIND_SERVICE|NET_RAW` (`0x2400`). Add both when both apply. Static
+link-local neighbors with an explicit address do not need `NET_RAW`.
 
 ### systemd-supervised host-network container
 
@@ -1030,19 +1071,21 @@ to SIGHUP, gives Docker the full 32-minute settlement grace and systemd a
 explicitly selected cached image remains usable during a registry outage. A
 missing or empty `RUSTBGPD_IMAGE` fails closed before any Docker command runs.
 
-Install the unit and its required image environment file after creating the
-root-owned state directory:
+Install the unit and its root-owned image environment file after creating the
+uid-999-owned config and state directories:
 
 ```sh
-sudo install -d -o root -g root -m 0755 /etc/rustbgpd
-sudo install -d -o root -g root -m 0700 /var/lib/rustbgpd
-sudo install -o root -g root -m 0600 config.toml /etc/rustbgpd/config.toml
+sudo install -d -o 999 -g 999 -m 0755 /etc/rustbgpd
+sudo install -d -o 999 -g 999 -m 0700 /var/lib/rustbgpd
+sudo install -o 999 -g 999 -m 0600 config.toml /etc/rustbgpd/config.toml
 sudo install -m 0644 examples/systemd/rustbgpd-container.service \
   /etc/systemd/system/rustbgpd-container.service
-sudo tee /etc/rustbgpd/rustbgpd-container.env >/dev/null <<'EOF'
+sudo install -d -m 0755 /etc/default
+sudo tee /etc/default/rustbgpd-container >/dev/null <<'EOF'
 RUSTBGPD_IMAGE=ghcr.io/lance0/rustbgpd:0.88.0
 EOF
-sudo chmod 0644 /etc/rustbgpd/rustbgpd-container.env
+sudo chown root:root /etc/default/rustbgpd-container
+sudo chmod 0644 /etc/default/rustbgpd-container
 sudo systemctl daemon-reload
 ```
 
@@ -1050,16 +1093,19 @@ The overridable host defaults are `RUSTBGPD_CONFIG_DIR=/etc/rustbgpd` and
 `RUSTBGPD_STATE_DIR=/var/lib/rustbgpd`; both are bind-mounted at their standard
 container paths. `RUSTBGPD_CONFIG_FILE=/etc/rustbgpd/config.toml` selects the
 file inside the read-only config mount. Put any overrides beside
-`RUSTBGPD_IMAGE` in the environment file. An upgrade is one image-tag edit
-followed by `systemctl restart rustbgpd-container`; version tags still omit the
-leading `v`. `RUSTBGPD_IMAGE` is required and must be non-empty; the unit
-checks it before its best-effort pull.
+`RUSTBGPD_IMAGE` in the environment file. `/etc/default/rustbgpd-container`
+stays root-owned and outside the uid-999 config directory because it chooses
+the image and host bind mounts for the unit that starts as root. An upgrade is
+one image-tag edit followed by `systemctl restart rustbgpd-container`; version
+tags still omit the leading `v`. `RUSTBGPD_IMAGE` must be non-empty and is
+required; the unit checks it before its best-effort pull.
 
 The unit deliberately mounts the config directory read-only. Runtime mutation
 (`rbgp neighbor add`, policy edits, gNMI `Set`, and `rbgp config apply`) is
 therefore excluded: those calls cannot persist and are rejected. Supporting
-them requires an explicit change to the mount and root-owned config-directory
-write contract; the shipped unit is for externally managed config plus SIGHUP.
+them requires removing `readonly` from the config bind and keeping the host
+directory writable by uid 999; the shipped unit is for externally managed
+config plus SIGHUP.
 
 Before the first start, and before restarting after an image or config change,
 validate the exact externally managed config directory and selected image
@@ -1067,21 +1113,34 @@ without touching the running container:
 
 ```sh
 docker run --rm \
-  --user=root \
+  --user=0:0 \
   --cap-drop=ALL \
+  --cap-add=NET_BIND_SERVICE \
+  --cap-add=SETUID \
+  --cap-add=SETGID \
+  --cap-add=SETPCAP \
+  --cap-add=DAC_OVERRIDE \
   --cap-add=NET_RAW \
+  --entrypoint=/usr/bin/setpriv \
   --mount=type=bind,source=/etc/rustbgpd,target=/etc/rustbgpd,readonly \
   ghcr.io/lance0/rustbgpd:0.88.0 \
+  --reuid=999 --regid=999 --clear-groups \
+  --inh-caps=-all,+net_bind_service,+net_raw \
+  --ambient-caps=-all,+net_bind_service,+net_raw \
+  --bounding-set=-all,+net_bind_service,+net_raw \
+  --no-new-privs -- \
   rustbgpd --check --strict /etc/rustbgpd/config.toml
 ```
 
-`--cap-add=NET_RAW` matters when the config uses interface-only neighbor
-discovery: the preflight's `--check` probes a raw socket, and
+`--cap-add=NET_RAW` and `+net_raw` matter when the config uses interface-only
+neighbor discovery: the preflight's `--check` probes a raw socket, and
 `--cap-drop=ALL` alone makes it exit 1 there — the same requirement the
 daemon's own container run carries for those neighbors (see
 [kernel dataplane privileges](#kernel-dataplane-opt-in-privilege-drop-in)).
-Configs with only statically addressed neighbors can drop the flag from
-this preflight command.
+Configs with only statically addressed neighbors can drop `NET_RAW` from a
+preflight copy of the recipe. Configs that program the kernel also add
+`--cap-add=NET_ADMIN` and `+net_admin` to all three `setpriv` capability
+lists. Keep the config and state directories owned by uid 999.
 
 Only enable the service after that check succeeds:
 
@@ -1153,10 +1212,11 @@ systemd's `Restart=on-failure`. If the config moves the socket, set
   denied, error, sensitive-read, and mutation audit levels are unchanged.
 
 - **Networking**: Linux FIB integration and BFD require access to the network
-  namespace they operate on. For host addresses, use the [root host-network
-  path](#host-networking-and-privileged-bgp-ports) above; if the configuration
-  also programs the host FIB or interfaces, add its documented `NET_ADMIN`
-  opt-in. A bridge container affects only its own namespace. The interop suite
+  namespace they operate on. For host addresses, use the [host-network
+  container path](#host-networking-and-privileged-bgp-ports) above; if the
+  configuration also programs the host FIB or interfaces, add its documented
+  `NET_ADMIN` flags and capability-list entry. A bridge container affects only
+  its own namespace. The interop suite
   runs rustbgpd as a containerlab `kind: linux` node, which is the cleanest
   reference setup for an isolated lab namespace.
 
