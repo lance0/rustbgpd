@@ -419,31 +419,19 @@ impl RibManager {
         // identity maps survive — the peer is expected back under GR.
         self.clear_outbound_peer_state(peer);
 
-        if gr_families.is_empty() {
-            // Every retained family skips the GR phase (LLGR-only peer), so
-            // no GR timer runs. Drop GR state a previous cycle left behind.
-            self.gr_peers.remove(&peer);
-            self.gr_stale_deadlines.remove(&peer);
-            self.gr_stale_timers.remove(&peer);
-        } else {
-            self.arm_gr_timer(peer, stale_routes_time, u64::from(restart_time));
-            self.gr_peers
-                .insert(peer, gr_families.into_iter().collect());
-        }
-
-        if llgr_active {
-            let llgr_config = LlgrPeerConfig {
-                peer_llgr_capable,
-                peer_llgr_families,
-                local_llgr_stale_time: llgr_stale_time,
-                stale_routes_time,
-            };
-            if !llgr_only.is_empty() {
-                info!(%peer, families = ?llgr_only, "families with zero Restart Time enter the LLGR stale phase");
-                self.enter_llgr_phase(peer, &llgr_only, &llgr_config, None);
-            }
-            self.llgr_peer_config.insert(peer, llgr_config);
-        }
+        let llgr_config = LlgrPeerConfig {
+            peer_llgr_capable,
+            peer_llgr_families,
+            local_llgr_stale_time: llgr_stale_time,
+            stale_routes_time,
+        };
+        self.settle_ended_session_retention(
+            peer,
+            gr_families,
+            &llgr_only,
+            llgr_config,
+            u64::from(restart_time),
+        );
 
         self.prune_stale_suppliers(peer);
         self.note_gr_departure_if_rows_removed(peer, original_rows);
@@ -451,6 +439,50 @@ impl RibManager {
         self.publish_gr_stale_routes(peer);
         self.settle_selection_sessions();
         true
+    }
+
+    /// Record what an ended session retains, once its routes are marked:
+    /// `gr` families wait in the GR phase for `wait` seconds and `llgr_only`
+    /// families enter the LLGR phase. Used whether the end arrived before
+    /// its replacement's `PeerUp` or that `PeerUp` applies it, so both
+    /// orders leave the same waiters, timers and LLGR parameters. State from
+    /// an earlier cycle survives only as the original LLST of a family that
+    /// is still retained.
+    pub(super) fn settle_ended_session_retention(
+        &mut self,
+        peer: PeerId,
+        gr: Vec<(Afi, Safi)>,
+        llgr_only: &[(Afi, Safi)],
+        config: LlgrPeerConfig,
+        wait: u64,
+    ) {
+        // The mark withdrew every other family.
+        let ended: Vec<_> = self
+            .llgr_stale_deadlines
+            .for_peer(peer)
+            .iter()
+            .map(|&(key, _)| key)
+            .filter(|&(_, afi, safi)| {
+                !gr.contains(&(afi, safi)) && !llgr_only.contains(&(afi, safi))
+            })
+            .collect();
+        for key in ended {
+            self.llgr_stale_deadlines.remove(&key);
+        }
+        self.llgr_peers.remove(&peer);
+        if gr.is_empty() {
+            self.gr_peers.remove(&peer);
+            self.gr_stale_deadlines.remove(&peer);
+            self.gr_stale_timers.remove(&peer);
+        } else {
+            self.arm_gr_timer(peer, config.stale_routes_time, wait);
+            self.gr_peers.insert(peer, gr.into_iter().collect());
+        }
+        if !llgr_only.is_empty() {
+            info!(%peer, families = ?llgr_only, "families with zero Restart Time enter the LLGR stale phase");
+            self.enter_llgr_phase(peer, llgr_only, &config, None);
+        }
+        self.llgr_peer_config.insert(peer, config);
     }
 
     /// GR entry's retention work under the changing-count readiness owner
@@ -880,16 +912,16 @@ impl RibManager {
             return;
         }
 
-        // No LLGR — purge stale routes. Drop any LLGR config entry that
-        // failed the promotion gate above (insertion is gated identically,
-        // so this is defensive — but the map must not outlive GR).
-        self.llgr_peer_config.remove(&peer);
+        // No LLGR — purge stale routes.
         info!(%peer, "graceful restart timer expired — sweeping stale routes");
         // LLGR-stale routes from a PREVIOUS retention cycle (their original
         // per-family deadlines survive reconnects) are not touched by the
         // GR-stale sweeps below; they stay until those deadlines fire, so
         // retention accounting stays active while any remain.
         let llgr_retention_remains = !self.llgr_stale_deadlines.for_peer(peer).is_empty();
+        if !llgr_retention_remains {
+            self.llgr_peer_config.remove(&peer);
+        }
         if !llgr_retention_remains && let Some(peer_label) = &peer_label {
             self.metrics.set_gr_active(peer_label, false);
             self.metrics.set_gr_stale_routes(peer_label, 0);
@@ -1631,9 +1663,6 @@ impl RibManager {
                     config
                         .peer_llgr_families
                         .retain(|f| (f.afi, f.safi) != (afi, safi));
-                    if config.peer_llgr_families.is_empty() {
-                        self.llgr_peer_config.remove(&peer);
-                    }
                 }
             }
             self.llgr_stale_deadlines.remove(&(peer, afi, safi));
