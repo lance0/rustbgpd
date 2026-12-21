@@ -2574,6 +2574,45 @@ async fn strict_inbound_needs_permission_on_the_arrival_scope() {
     }
 }
 
+#[tokio::test]
+async fn renamed_interface_cannot_keep_its_old_bfd_registration() {
+    // A complete monitor snapshot positively identifies the old index as
+    // another interface. It is not just missing from an incomplete dump.
+    let peer: IpAddr = "fe80::2".parse().unwrap();
+    let interface = "rbgp-ll-retired";
+    let key = PeerKey::new(peer, Some(interface.into()));
+    let counters = Arc::new(BfdCouplingCounters::default());
+    let (mut mgr, desired, reload) =
+        link_local_bfd_mgr(interface, true, fake_bfd_peer_handle(counters));
+    let (links, rx) = watch::channel(super::link_failover::snapshot_with(interface, 4));
+    mgr = mgr.with_link_failover(rx);
+    let feed = mgr.link_state_feed(true);
+    mgr.peers.get_mut(&key).unwrap().transport_config.link_state = feed;
+    mgr.mark_bfd_withheld(peer);
+    mgr.republish_bfd_desired();
+    assert!(desired.borrow().sessions[0].enabled);
+    let actor = answer_reload(reload, rustbgpd_bfd::SessionState::Down);
+
+    links.send_replace(super::link_failover::snapshot_with("other", 4));
+    mgr.handle_links_changed();
+    mgr.run_due_bfd_scope_refresh().await;
+    actor.abort();
+    let mut late = up(peer);
+    late.revision = 3;
+    mgr.handle_bfd_state_change(late).await;
+    mgr.republish_bfd_desired();
+    let active = desired
+        .borrow()
+        .sessions
+        .iter()
+        .any(|session| session.enabled && session.peer == peer && session.scope_id == Some(4));
+    let held = mgr.bfd_withholding(&peer);
+    assert!(
+        !active && held,
+        "old scope 4 belongs to other: still sending={active}, strict BGP held={held}"
+    );
+}
+
 /// A recreated interface (same name, new index) moves the link-local BFD
 /// session to the new scope under a fresh revision, through the same
 /// acknowledged replacement a reload uses, on the link-state change and
