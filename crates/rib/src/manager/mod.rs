@@ -1035,6 +1035,9 @@ pub struct RibManager {
     orr_page_topology_builds: usize,
     /// Local cluster ID for route reflection (RFC 4456). `None` = not an RR.
     cluster_id: Option<Ipv4Addr>,
+    /// Owned by the peer manager's serialized reload, not a registration:
+    /// even a reconnect during the policy walk must wait for both settings.
+    export_reload_holds: BTreeSet<crate::PeerEndpoint>,
     /// Peers that failed a `try_send()` and need a full export resync.
     /// Ordered (`BTreeSet`) so the resync tick can round-robin fairly via
     /// [`Self::dirty_resync_cursor`] instead of re-drawing an arbitrary
@@ -3623,6 +3626,7 @@ impl RibManager {
             #[cfg(test)]
             orr_page_topology_builds: 0,
             cluster_id,
+            export_reload_holds: BTreeSet::new(),
             dirty_peers: BTreeSet::new(),
             dirty_since: HashMap::new(),
             dirty_resync_cursor: None,
@@ -7212,6 +7216,13 @@ impl RibManager {
                 replay,
                 reply,
             } => self.handle_replay_peer_outbound(peer, session_id, families, &replay, reply),
+            RibUpdate::SetExportReloadHolds { peers, reply } => {
+                self.export_reload_holds = peers;
+                if self.export_reload_holds.is_empty() {
+                    self.outbound_latch_released.notify_one();
+                }
+                let _ = reply.send(());
+            }
             RibUpdate::RefreshPeerOutbound { peer, reply } => {
                 self.handle_refresh_peer_outbound(peer, reply);
             }

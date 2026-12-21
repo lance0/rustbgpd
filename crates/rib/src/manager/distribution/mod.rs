@@ -5976,7 +5976,9 @@ impl RibManager {
         // its reserved slot; a complete EVPN feed sent outside one is its own
         // one-envelope operation; an envelope with private rows needs credit.
         // A sparse renewal seal (owned EVPN only) rides an ordinary delta.
-        let admission = if let Some(slot) = batch.slot.take() {
+        let admission = if self.export_reload_held(peer) {
+            Err(super::outbound_credit::CREDIT_REFUSAL)
+        } else if let Some(slot) = batch.slot.take() {
             Ok(LadderAdmission::Slot(slot))
         } else if batch
             .evpn_complete_feed

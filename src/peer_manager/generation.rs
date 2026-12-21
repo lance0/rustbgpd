@@ -355,10 +355,6 @@ impl PeerManager {
 
     /// Apply `candidate` as one owned generation. `actions` is the session
     /// plan the coordinator derived from the prior and candidate configs.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the generation keeps its six ordered phases and their failure classification in one auditable flow"
-    )]
     pub(super) async fn apply_reload_generation_inner(
         &mut self,
         candidate: Config,
@@ -386,6 +382,91 @@ impl PeerManager {
             Ok(dependents) => dependents,
             Err(error) => return ReloadGenerationOutcome::RejectedNoEffect(error),
         };
+        // A chain install, dataset publication or conditional gate can send
+        // immediately. Reversing the order just exposes old policy under the
+        // new encoder instead. Keep admission closed through compensation too.
+        let mut holds = BTreeSet::new();
+        let gates_changed =
+            self.conditional_install_uncertain || conditional != self.conditional_advertisements;
+        for (next, prior) in &resolved.hot {
+            if next.local_ipv6_nexthop == prior.local_ipv6_nexthop
+                && next.remove_private_as == prior.remove_private_as
+            {
+                continue;
+            }
+            let key = PeerKey::new(next.address, next.interface.clone());
+            if self.export_step_owed(&key, next.export_policy.as_ref())
+                || !changed_datasets.is_empty()
+                || gates_changed
+            {
+                holds.insert(key.rib_endpoint());
+            }
+        }
+        let held = !holds.is_empty();
+        if held {
+            if let Err(failure) = self.require_rib_room(OperatorReadAdmission::Served).await {
+                return ReloadGenerationOutcome::RejectedNoEffect(failure.message);
+            }
+            if let Err(error) = self.set_export_reload_holds(holds).await {
+                return error;
+            }
+        }
+        let outcome = Box::pin(self.apply_resolved_generation(
+            candidate,
+            resolved,
+            datasets,
+            changed_datasets,
+            conditional,
+            dependents,
+        ))
+        .await;
+        // On ambiguity the owner fences: never reopen a possibly mixed pair.
+        if held
+            && !matches!(outcome, ReloadGenerationOutcome::CompensationAmbiguous(_))
+            && let Err(error) = self.set_export_reload_holds(BTreeSet::new()).await
+        {
+            return ReloadGenerationOutcome::CompensationAmbiguous(format!(
+                "could not release export holds after {outcome:?}: {error:?}"
+            ));
+        }
+        outcome
+    }
+
+    async fn set_export_reload_holds(
+        &mut self,
+        peers: BTreeSet<rustbgpd_rib::PeerEndpoint>,
+    ) -> Result<(), ReloadGenerationOutcome> {
+        let (reply, response) = tokio::sync::oneshot::channel();
+        let update = rustbgpd_rib::RibUpdate::SetExportReloadHolds { peers, reply };
+        self.send_rib_update(update, OperatorReadAdmission::Served)
+            .await
+            .map_err(|()| {
+                ReloadGenerationOutcome::RejectedNoEffect(
+                    "RIB unavailable for export reload hold".into(),
+                )
+            })?;
+        self.await_with_readiness(response, OperatorReadAdmission::Served)
+            .await
+            .map_err(|_| {
+                ReloadGenerationOutcome::CompensationAmbiguous(
+                    "RIB dropped the export reload hold acknowledgement".into(),
+                )
+            })
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the generation keeps its ordered phases and their failure classification in one auditable flow"
+    )]
+    async fn apply_resolved_generation(
+        &mut self,
+        candidate: Config,
+        resolved: ResolvedGeneration,
+        datasets: PreparedDatasetGeneration,
+        changed_datasets: Vec<String>,
+        conditional: rustbgpd_rib::ConditionalAdvertisementSet,
+        dependents: Vec<DatasetDependent>,
+    ) -> ReloadGenerationOutcome {
         let receipt = ReloadGenerationReceipt {
             policy_updated: resolved.policy_targets.len(),
             hot_updated: resolved.hot.len(),
@@ -411,9 +492,7 @@ impl PeerManager {
             .map(|definition| Arc::clone(&definition.name))
             .collect();
 
-        // The conditional install below is the generation's first effect, so
-        // the room its policy chains need in the RIB's queue is checked ahead
-        // of it.
+        // Unless the hold already checked, preflight before changing any gate.
         if let Err(failure) = self
             .require_rib_room_for(&resolved.policy_targets, OperatorReadAdmission::Served)
             .await

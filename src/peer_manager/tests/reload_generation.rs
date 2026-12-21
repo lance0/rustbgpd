@@ -271,6 +271,9 @@ fn spawn_generation_rib(
         while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             scoped_honor_work::rib_message(&update);
             match update {
+                RibUpdate::SetExportReloadHolds { reply, .. } => {
+                    let _ = reply.send(());
+                }
                 RibUpdate::ReplacePeerExportPolicy { reply, .. } => {
                     let _ = reply.send(Ok(()));
                 }
