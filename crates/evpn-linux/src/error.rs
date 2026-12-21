@@ -84,6 +84,9 @@ pub enum DataplaneError {
     /// drain. Transient class: settlement decides retry vs. completion.
     #[error("kernel outcome unconfirmed: {0}")]
     Unconfirmed(String),
+    /// Raw nexthop write, not the FDB row that might eventually name it.
+    #[error("nexthop write unconfirmed: {0}")]
+    UnconfirmedNexthop(String),
 
     /// No reply to an L3 neighbor replace sent without `NDA_PROTOCOL`.
     #[error("unstamped neighbor write unconfirmed: {0}")]
@@ -113,6 +116,7 @@ impl DataplaneError {
     pub fn class(&self) -> FailureClass {
         match self {
             Self::Io(_)
+            | Self::UnconfirmedNexthop(_)
             | Self::UnconfirmedUnstamped(_)
             | Self::Unconfirmed(_)
             | Self::Unanswered(_)

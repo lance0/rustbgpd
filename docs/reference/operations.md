@@ -6065,6 +6065,8 @@ header reports `orphan-nexthops`, `pending-deletes`,
 `drift-recovery-disabled`, `l3-orphan-nexthops`, and `l3-pending-deletes`
 so the periodic drift-recovery latch and the L2 and L3 (all-active
 Type 5) allocator GC backlog are visible without log scraping.
+Pending deletes include new nexthop IDs whose creation the kernel did not
+confirm. An unanswered add or delete does not free an ID for reuse.
 
 #### Inject a route from a controller
 

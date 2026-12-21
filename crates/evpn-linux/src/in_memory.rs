@@ -55,6 +55,12 @@ use crate::snapshot::{
 /// independently.
 #[derive(Debug)]
 pub struct InMemoryDataplane {
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) member_peer: Option<netlink_sys::SocketAddr>,
+    #[cfg(test)]
+    pub(crate) reject_l3_inventory: bool,
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) lose_group_ack: bool,
     state: Arc<Mutex<State>>,
     events_rx: mpsc::Receiver<KernelEvent>,
     events_tx: mpsc::Sender<KernelEvent>,
@@ -195,6 +201,8 @@ struct State {
     l3_fdb_nhg_row_invalid_argument: Option<MacAddress>,
     remove_l3_fdb_nhg_row_failures: u32,
     add_nexthop_group_failures: u32,
+    #[cfg(all(test, target_os = "linux"))]
+    lose_next_nexthop_ack: bool,
     omit_l3_fdb_in_next_dump: BTreeSet<(u32, MacAddress)>,
     /// `(table_id, prefix)` routes hidden from the next adoption census
     /// while remaining in the simulated kernel.
@@ -368,6 +376,12 @@ impl InMemoryDataplane {
         // can fill it to exercise overflow handling.
         let (local_mac_tx, local_mac_rx) = mpsc::channel(1024);
         Self {
+            #[cfg(all(test, target_os = "linux"))]
+            member_peer: None,
+            #[cfg(test)]
+            reject_l3_inventory: false,
+            #[cfg(all(test, target_os = "linux"))]
+            lose_group_ack: false,
             state: Arc::new(Mutex::new(State {
                 nexthop_ops: BTreeMap::new(),
                 kernel: KernelSnapshot::new(),
@@ -411,6 +425,8 @@ impl InMemoryDataplane {
                 l3_fdb_nhg_row_invalid_argument: None,
                 remove_l3_fdb_nhg_row_failures: 0,
                 add_nexthop_group_failures: 0,
+                #[cfg(all(test, target_os = "linux"))]
+                lose_next_nexthop_ack: false,
                 omit_l3_fdb_in_next_dump: BTreeSet::new(),
                 omit_l3_routes_in_next_census: BTreeSet::new(),
                 omit_remote_self_in_next_dump: BTreeSet::new(),
@@ -2232,17 +2248,13 @@ fn take_universal_failure(state: &mut State) -> Option<DataplaneError> {
 
 /// Whether a nexthop-group FDB row write reaches the kernel, and the
 /// reply its caller sees. Those trait methods carry no op, so `is_target`
-/// compares the key with an injected lost reply or unanswered check.
+/// compares the key with the injected reply or rejection.
 fn take_row_reply(
     state: &mut State,
     is_target: impl Fn(&DataplaneOp) -> bool,
 ) -> (bool, Result<(), DataplaneError>) {
-    let lost = state.failures.iter().position(|f| {
-        matches!(
-            f.error,
-            ErrorTemplate::LostReply { .. } | ErrorTemplate::Unanswered(_)
-        ) && f.target.as_ref().is_some_and(&is_target)
-    });
+    let targeted = |f: &InjectedFailure| f.target.as_ref().is_some_and(&is_target);
+    let lost = state.failures.iter().position(targeted);
     let Some(failure) = lost.and_then(|idx| state.failures.remove(idx)) else {
         return (true, Ok(()));
     };
@@ -2261,6 +2273,13 @@ impl NexthopOps for InMemoryDataplane {
         id: u32,
         gateway: std::net::IpAddr,
     ) -> Result<(), DataplaneError> {
+        #[cfg(all(test, target_os = "linux"))]
+        if let Some(peer) = self.member_peer.take() {
+            return crate::NexthopSocket::test_peer(peer)
+                .add_fdb_member(id, gateway)
+                .await
+                .map_err(crate::linux::map_nexthop_add_error);
+        }
         let mut state = self.state.lock().expect("poisoned");
         if let Some(e) = take_universal_failure(&mut state) {
             return Err(e);
@@ -2272,6 +2291,12 @@ impl NexthopOps for InMemoryDataplane {
                 kind: KernelNexthopKind::Member { gateway },
             },
         );
+        #[cfg(all(test, target_os = "linux"))]
+        if std::mem::take(&mut state.lose_next_nexthop_ack) {
+            return Err(DataplaneError::Io(std::io::Error::from_raw_os_error(
+                libc::ENOBUFS,
+            )));
+        }
         Ok(())
     }
 
@@ -2300,6 +2325,18 @@ impl NexthopOps for InMemoryDataplane {
                 },
             },
         );
+        #[cfg(all(test, target_os = "linux"))]
+        if std::mem::take(&mut state.lose_next_nexthop_ack) {
+            return Err(DataplaneError::Io(std::io::Error::from_raw_os_error(
+                libc::ENOBUFS,
+            )));
+        }
+        #[cfg(all(test, target_os = "linux"))]
+        if std::mem::take(&mut self.lose_group_ack) {
+            return Err(DataplaneError::UnconfirmedNexthop(
+                "missing group ACK".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -2506,6 +2543,12 @@ impl NexthopOps for InMemoryDataplane {
     }
 
     async fn dump_owned_l3_nexthops(&mut self) -> Result<Vec<KernelNexthop>, DataplaneError> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.reject_l3_inventory) {
+            return Err(DataplaneError::InvalidArgument(
+                "L3 inventory rejected".into(),
+            ));
+        }
         let mut state = self.state.lock().expect("poisoned");
         if std::mem::take(&mut state.l3_nexthop_dump_failure) {
             return Err(DataplaneError::Io(std::io::Error::other(
@@ -3692,6 +3735,12 @@ impl InMemoryHandle {
             .lock()
             .expect("poisoned")
             .remove_l3_fdb_nhg_row_failures += 1;
+    }
+
+    /// The next member or group add lands, then receiving its ACK fails.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn lose_next_nexthop_ack(&self) {
+        self.state.lock().expect("poisoned").lose_next_nexthop_ack = true;
     }
 
     /// Queue one `add_nexthop_group` failure.

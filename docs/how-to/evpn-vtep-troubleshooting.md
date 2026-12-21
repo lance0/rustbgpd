@@ -540,6 +540,26 @@ orphan tagged nexthop and pending-delete counts (L2, plus separate L3
 counts for all-active Type 5 nexthops), and drift-recovery state. Use it before falling back to raw `ip nexthop show` / `bridge
 fdb show` output.
 
+Each L2 or L3 nexthop add, replace or delete has a two-second deadline.
+If the kernel does not confirm a new object, the daemon retries the install
+without publishing an FDB row for that attempt. The ID stays reserved until
+a complete reference check permits deletion and the kernel confirms the
+object is gone. A missing delete reply keeps the ID pending. Check
+`pending-deletes` and `l3-pending-deletes` if the backlog persists.
+
+At startup, look for `EVPN inventory read failed` with `L2Nexthops` or
+`L3Nexthops`. If the kernel rejects the dump, the daemon withholds new
+nexthop allocations in that layer. Single-destination forwarding and the
+other layer can still converge. Check kernel support and permissions in
+the daemon's network namespace. The daemon retries with backoff and logs
+`EVPN inventory read recovered` when the dump succeeds. Each ownership
+dump and the complete reference check have a five-second deadline.
+
+After a restart, the 500-second cleanup window for group-backed Router MACs
+starts only after both the L3 nexthop inventory and the L3 row dump succeed.
+Routes, neighbors and single-destination Router MACs keep their original
+window, starting with the first successful L3 row dump.
+
 ### Stale tagged FDB rows after `apply_aliasing_ecmp` restart-flip
 
 **Symptom**: after flipping `apply_aliasing_ecmp = true → false` in
@@ -774,8 +794,8 @@ or installs remote prefixes.
    router_mac)` to different next-hops drop *both*) or `FamilyMismatch`
    (`L3Drop` in `crates/evpn-linux/src/l3_diff.rs`).
 6. `L3 write unanswered` means the kernel did not confirm an L3 route,
-   neighbor or Router MAC write within two seconds. This limit does not cover
-   creating or deleting nexthop objects. **All EVPN L3 programming stops**
+   neighbor or Router MAC write within two seconds. Unlike a missing
+   nexthop object reply, **this stops all EVPN L3 programming**
    across VRFs until the daemon can verify the result. L2 and managed device
    changes continue. If a reload removes the L3VXLAN, the daemon checks
    that the device and any prior route device are gone before it treats

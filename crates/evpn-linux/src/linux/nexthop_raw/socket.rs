@@ -55,10 +55,7 @@ const NLMSG_OVERRUN: u16 = 4;
 /// `NLM_F_DUMP_INTR` — the kernel abandoned a consistent snapshot
 /// (the table changed mid-dump). Present on any multipart frame.
 const NLM_F_DUMP_INTR: u16 = 0x10;
-/// Bound for the GC reference census. The census only reads the
-/// shared nexthop socket and later requests use a fresh sequence, so
-/// a timed-out dump cannot corrupt a subsequent call; it just must
-/// not wedge the reconcile actor waiting for a lost terminator.
+/// Bound for one ownership dump or the whole two-dump GC reference census.
 /// Measured on an isolated Linux network namespace holding 100,000
 /// VXLAN FDB rows, 1,000 nexthop groups, and 100 member nexthops, a
 /// release-build reference check completes in 473–1,290 ms across 5
@@ -153,6 +150,9 @@ pub enum NexthopError {
     /// (we negate the on-wire `-errno`).
     #[error("kernel returned errno {0}")]
     Kernel(i32),
+    /// Sent, but no conclusive ACK arrived on the request socket.
+    #[error("nexthop write unconfirmed: {0}")]
+    Unconfirmed(String),
     /// Receive buffer was shorter than the declared `nlmsg_len`, or a
     /// terminator was short.
     #[error("netlink datagram truncated")]
@@ -183,6 +183,14 @@ pub struct NexthopSocket {
 }
 
 impl NexthopSocket {
+    #[cfg(test)]
+    pub(crate) fn test_peer(address: SocketAddr) -> Self {
+        let mut socket = TokioSocket::new(netlink_sys::protocols::NETLINK_USERSOCK).unwrap();
+        socket.socket_mut().bind_auto().unwrap();
+        socket.socket_mut().connect(&address).unwrap();
+        Self { socket, seq: 1 }
+    }
+
     /// Open a new `NETLINK_ROUTE` socket, bind to a kernel-assigned
     /// pid, and connect the peer endpoint to the kernel (pid 0).
     /// Doesn't subscribe to any multicast groups; slice 2 is
@@ -209,14 +217,15 @@ impl NexthopSocket {
     /// - [`NexthopError::Validation`] with `ZeroId` if `id == 0`.
     /// - [`NexthopError::Encode`] if the local netlink request would exceed
     ///   netlink length fields.
-    /// - [`NexthopError::Io`] on socket failure.
+    /// - [`NexthopError::Io`] if opening or sending on the socket failed.
+    /// - [`NexthopError::Unconfirmed`] if the deadline expired or the reply was lost.
     /// - [`NexthopError::Kernel`] on kernel-side errno ≠ 0
     ///   (`EEXIST` is treated as idempotent ACK).
     pub async fn add_fdb_member(&mut self, id: u32, gateway: IpAddr) -> Result<(), NexthopError> {
         if id == 0 {
             return Err(NexthopValidationError::ZeroId.into());
         }
-        let seq = self.next_seq();
+        let seq = self.next_seq()?;
         let bytes = encode_add_fdb_member(seq, id, gateway)?;
         self.exchange(seq, &bytes, /* idempotent_eexist */ true)
             .await
@@ -232,7 +241,8 @@ impl NexthopSocket {
     ///   or `DuplicateMemberId` on precondition violation.
     /// - [`NexthopError::Encode`] if the local netlink request would exceed
     ///   netlink length fields.
-    /// - [`NexthopError::Io`] on socket failure.
+    /// - [`NexthopError::Io`] if opening or sending on the socket failed.
+    /// - [`NexthopError::Unconfirmed`] if the deadline expired or the reply was lost.
     /// - [`NexthopError::Kernel`] on kernel-side errno ≠ 0
     ///   (`EEXIST` is treated as idempotent ACK).
     pub async fn add_fdb_group(
@@ -266,7 +276,7 @@ impl NexthopSocket {
             })
             .collect();
 
-        let seq = self.next_seq();
+        let seq = self.next_seq()?;
         let bytes = encode_add_fdb_group(seq, id, &wire)?;
         self.exchange(seq, &bytes, /* idempotent_eexist */ true)
             .await
@@ -294,6 +304,7 @@ impl NexthopSocket {
     ///   netlink length fields.
     /// - [`NexthopError::Io`] on socket failure.
     /// - [`NexthopError::Kernel`] on a kernel-side error frame.
+    /// - [`NexthopError::DumpIncomplete`] on interruption or timeout.
     /// - [`NexthopError::Truncated`] / [`NexthopError::UnexpectedMessage`]
     ///   if the multipart parser hits a malformed datagram.
     pub async fn dump_owned(&mut self) -> Result<Vec<KernelNexthop>, NexthopError> {
@@ -316,12 +327,14 @@ impl NexthopSocket {
         &mut self,
         class: NexthopDumpClass,
     ) -> Result<Vec<KernelNexthop>, NexthopError> {
-        self.dump_into(
+        let dump = self.dump_into(
             encode_dump,
             |buf, seq, out| drain_dump_datagram_for_class(buf, seq, class, out),
             Vec::new(),
-        )
-        .await
+        );
+        tokio::time::timeout(CENSUS_TIMEOUT, dump)
+            .await
+            .map_err(|_| NexthopError::DumpIncomplete("timed out"))?
     }
 
     /// Census every NHID that live bridge FDB rows still make
@@ -404,8 +417,10 @@ impl NexthopSocket {
         mut drain: impl FnMut(&[u8], u32, &mut T) -> Result<DumpProgress, NexthopError>,
         mut out: T,
     ) -> Result<T, NexthopError> {
-        let seq = self.next_seq();
+        let seq = self.next_seq()?;
         let bytes = encode(seq)?;
+        // A fresh sequence cannot clear an unfinished multipart dump.
+        let next = std::mem::take(&mut self.seq);
         self.socket.send(&bytes).await?;
 
         // Multipart dumps can span many datagrams; keep reading
@@ -414,7 +429,10 @@ impl NexthopSocket {
             let (buf, _addr) = self.socket.recv_from_full().await?;
             match drain(&buf, seq, &mut out)? {
                 DumpProgress::Continue => {}
-                DumpProgress::Done => return Ok(out),
+                DumpProgress::Done => {
+                    self.seq = next;
+                    return Ok(out);
+                }
             }
         }
     }
@@ -428,26 +446,32 @@ impl NexthopSocket {
     /// - [`NexthopError::Validation`] with `ZeroId` if `id == 0`.
     /// - [`NexthopError::Encode`] if the local netlink request would exceed
     ///   netlink length fields.
-    /// - [`NexthopError::Io`] on socket failure.
+    /// - [`NexthopError::Io`] if opening or sending on the socket failed.
+    /// - [`NexthopError::Unconfirmed`] if the deadline expired or the reply was lost.
     /// - [`NexthopError::Kernel`] on kernel-side errno ≠ 0 other
     ///   than `ENOENT` (which is treated as idempotent ACK).
     pub async fn del(&mut self, id: u32) -> Result<(), NexthopError> {
         if id == 0 {
             return Err(NexthopValidationError::ZeroId.into());
         }
-        let seq = self.next_seq();
+        let seq = self.next_seq()?;
         let bytes = encode_del(seq, id)?;
         self.exchange(seq, &bytes, /* idempotent_eexist */ false)
             .await
     }
 
-    fn next_seq(&mut self) -> u32 {
+    fn next_seq(&mut self) -> Result<u32, NexthopError> {
+        // Zero retires the socket. Never send again on it, even if opening
+        // its replacement fails. No other request shares this owner.
+        if self.seq == 0 {
+            *self = Self::connect()?;
+        }
         let s = self.seq;
         self.seq = self.seq.wrapping_add(1);
         if self.seq == 0 {
             self.seq = 1; // skip 0 to keep "our seq" cleanly non-zero
         }
-        s
+        Ok(s)
     }
 
     /// Send `bytes`, then loop reading datagrams until we see an
@@ -460,8 +484,28 @@ impl NexthopSocket {
         bytes: &[u8],
         idempotent_eexist: bool,
     ) -> Result<(), NexthopError> {
-        self.socket.send(bytes).await?;
+        // A cancelled or unanswered exchange taints this socket for both
+        // writes and dumps. Only a conclusive reply restores its sequence.
+        let next = std::mem::take(&mut self.seq);
+        let exchange = async {
+            self.socket.send(bytes).await?;
+            self.receive_ack(seq, idempotent_eexist)
+                .await
+                .map_err(|error| match error {
+                    NexthopError::Kernel(_) => error,
+                    other => NexthopError::Unconfirmed(other.to_string()),
+                })
+        };
+        let result = tokio::time::timeout(super::super::request::WRITE_TIMEOUT, exchange)
+            .await
+            .map_err(|_| NexthopError::Unconfirmed("no ACK before the write deadline".into()))?;
+        if !matches!(result, Err(NexthopError::Unconfirmed(_))) {
+            self.seq = next;
+        }
+        result
+    }
 
+    async fn receive_ack(&mut self, seq: u32, idempotent_eexist: bool) -> Result<(), NexthopError> {
         // Loop in case multiple netlink messages share one datagram
         // or another sender's traffic interleaves (rare on our
         // dedicated socket but cheap to handle correctly).
@@ -944,6 +988,111 @@ mod tests {
         buf.extend_from_slice(&errno.to_ne_bytes());
         buf.resize(36, 0);
         buf
+    }
+
+    // Exercise the actual write exchange against a silent local peer, not
+    // the routing subsystem. Only advance virtual time once the add arrived.
+    #[tokio::test]
+    async fn lost_nexthop_ack_cannot_wait_forever() {
+        use netlink_sys::protocols::NETLINK_USERSOCK;
+        use tokio::time::{Duration, timeout};
+
+        let mut peer = TokioSocket::new(NETLINK_USERSOCK).unwrap();
+        let address = peer.socket_mut().bind_auto().unwrap();
+        let mut socket = TokioSocket::new(NETLINK_USERSOCK).unwrap();
+        socket.socket_mut().bind_auto().unwrap();
+        socket.socket_mut().connect(&address).unwrap();
+        let mut writer = NexthopSocket { socket, seq: 1 };
+        let gateway = "192.0.2.1".parse().unwrap();
+        let write = writer.add_fdb_member(7, gateway);
+        tokio::pin!(write);
+        tokio::select! {
+            reply = &mut write => panic!("unexpected result before peer read: {reply:?}"),
+            request = timeout(Duration::from_secs(2), peer.recv_from_full()) => {
+                let (bytes, _) = request.expect("send did not reach peer").unwrap();
+                assert_eq!(bytes, encode_add_fdb_member(1, 7, gateway).unwrap());
+            }
+        }
+        tokio::time::pause();
+        let result = timeout(Duration::from_secs(60), write)
+            .await
+            .expect("still waiting for the missing nexthop ACK after 60 virtual seconds");
+        assert!(matches!(result, Err(NexthopError::Unconfirmed(_))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_nexthop_ownership_dumps_retire_the_socket() {
+        for l3 in [false, true] {
+            silent_read(false, l3).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_nexthop_reference_census_retires_the_socket() {
+        silent_read(true, false).await;
+    }
+
+    async fn silent_read(census: bool, l3: bool) {
+        use std::os::fd::AsRawFd;
+        use tokio::time::{Instant, timeout};
+        let mut peer = TokioSocket::new(netlink_sys::protocols::NETLINK_USERSOCK).unwrap();
+        let mut reader = NexthopSocket::test_peer(peer.socket_mut().bind_auto().unwrap());
+        let old = reader.socket.socket_ref().as_raw_fd();
+        let start = Instant::now();
+        let read = async {
+            if census {
+                reader.fdb_nexthop_references().await.map(drop)
+            } else if l3 {
+                reader.dump_owned_l3().await.map(drop)
+            } else {
+                reader.dump_owned().await.map(drop)
+            }
+        };
+        let result = timeout(CENSUS_TIMEOUT * 2, read)
+            .await
+            .expect("unbounded dump");
+        assert!(matches!(
+            result,
+            Err(NexthopError::DumpIncomplete("timed out"))
+        ));
+        assert_eq!(start.elapsed(), CENSUS_TIMEOUT);
+        let (sent, _) = peer.recv_from_full().await.unwrap();
+        assert_eq!(
+            sent,
+            if census {
+                encode_neigh_dump(1)
+            } else {
+                encode_dump(1)
+            }
+            .unwrap()
+        );
+        assert_eq!(reader.next_seq().unwrap(), 1);
+        assert_ne!(old, reader.socket.socket_ref().as_raw_fd());
+    }
+
+    #[tokio::test]
+    async fn nexthop_delete_rejection_is_final_but_silence_retires_the_socket() {
+        use std::os::fd::AsRawFd;
+        let mut peer = TokioSocket::new(netlink_sys::protocols::NETLINK_USERSOCK).unwrap();
+        let mut writer = NexthopSocket::test_peer(peer.socket_mut().bind_auto().unwrap());
+        let (reply, ()) = tokio::join!(writer.del(7), async {
+            let (_, sender) = peer.recv_from_full().await.unwrap();
+            peer.send_to(&ack_bytes(1, -libc::EINVAL), &sender)
+                .await
+                .unwrap();
+        });
+        assert!(matches!(reply, Err(NexthopError::Kernel(libc::EINVAL))));
+        tokio::time::pause();
+        let start = tokio::time::Instant::now();
+        let lost = writer.del(7).await;
+        assert!(matches!(lost, Err(NexthopError::Unconfirmed(_))));
+        assert!((2000..=2001).contains(&start.elapsed().as_millis()));
+        let (bytes, _) = peer.recv_from_full().await.unwrap();
+        assert_eq!(bytes, encode_del(2, 7).unwrap());
+
+        let retired = writer.socket.socket_ref().as_raw_fd();
+        assert_eq!(writer.next_seq().unwrap(), 1);
+        assert_ne!(writer.socket.socket_ref().as_raw_fd(), retired);
     }
 
     #[test]

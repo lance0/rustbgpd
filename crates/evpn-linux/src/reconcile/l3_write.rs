@@ -367,8 +367,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             return true;
         }
         let row = pending.row;
+        self.state.remember_l3_releases(&[row]);
         if self.state.l3_adoption_open() {
-            self.state.l3_released.insert(row);
             // As before, count a first install recovered from the startup
             // census as an adoption, not a second successful write.
             if installed
