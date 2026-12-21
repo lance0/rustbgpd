@@ -1,0 +1,10 @@
+name = "bestpath"
+defaultTargets = ["BestPath", "vectors"]
+
+[[lean_lib]]
+name = "BestPath"
+globs = ["BestPath.+"]
+
+[[lean_exe]]
+name = "vectors"
+root = "Vectors"

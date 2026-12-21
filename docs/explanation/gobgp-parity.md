@@ -201,7 +201,7 @@ releases rather than carried forward from older measurements.
 | LOCAL_PREF | Yes | Yes | |
 | AS_PATH length | Yes | Yes | |
 | ORIGIN | Yes | Yes | |
-| MED | Yes | Yes | Always-compare (deterministic) |
+| MED | Yes | Yes | Always compared, whatever the neighboring AS |
 | eBGP over iBGP | Yes | Yes | |
 | CLUSTER_LIST length | Yes | Yes | RFC 4456 §9 |
 | ORIGINATOR_ID | Yes | Yes | RFC 4456 §9 |

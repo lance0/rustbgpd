@@ -939,8 +939,9 @@ Interpretation decisions:
 ### §5.1.4 — MULTI_EXIT_DISC (MED) Attribute
 
 - 4 bytes decoded as u32.
-- Optional non-transitive. Used in best-path step 4 (deterministic
-  always-compare mode).
+- Optional non-transitive. Used in best-path step 4, always compared
+  between any two routes whatever their neighboring AS. There is no option
+  to change this.
 
 ### §5.1.5 — LOCAL_PREF Attribute
 
@@ -997,6 +998,10 @@ Interpretation decisions:
   below), so BMP collectors receive no reason code for this step.
 - RFC 5004 (retain the existing external best path across identifier
   changes) is not implemented.
+- The [Lean best-path model](../../formal/bestpath/README.md) states the
+  unicast, VPN and labeled-unicast order, proves that selection among
+  candidates with distinct endpoints or path identifiers does not depend on
+  arrival order, and replays its cases through the RIB. It is not a CI gate.
 
 ---
 
