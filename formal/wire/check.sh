@@ -15,7 +15,8 @@ run_lean -DwarningAsError=true -o Contracts.olean Contracts.lean >"$work/proofs.
 cat "$work/proofs.log"
 # A `sorry` or a new axiom would appear here.
 results=$(grep -c '^#print axioms' formal/wire/Contracts.lean)
-standard="^'Wire\.[A-Za-z_]*' depends on axioms: \[(propext|Classical\.choice|Quot\.sound|, )+\]$"
+axiom='(propext|Classical\.choice|Quot\.sound)'
+standard="^'Wire\.[A-Za-z_]*' depends on axioms: \[$axiom(, $axiom)*\]$"
 [[ $(grep -Ec "$standard" "$work/proofs.log") == "$results" && $(wc -l <"$work/proofs.log") == "$results" ]] ||
     { echo "unexpected axioms or output" >&2; exit 1; }
 
@@ -26,14 +27,14 @@ WIRE_VECTORS="$work/vectors" cargo test --locked -p rustbgpd-wire --test lean_co
     tee "$work/replay.log"
 grep -q '^test result: ok. 1 passed;' "$work/replay.log"
 
-# Each edit breaks the model in a fresh copy. The first Lean error must be in
-# the theorem that ties that part of the model to its contract.
+# Each edit breaks the model or a contract in a fresh copy. The first Lean error
+# must be in the theorem that covers the edited part.
 reject() {
     local line theorem
     sed "$3" formal/wire/Contracts.lean >"$work/Mutant.lean"
     ! cmp -s "$work/Mutant.lean" formal/wire/Contracts.lean || { echo "$1: edit matched nothing" >&2; exit 1; }
     if run_lean Mutant.lean >"$work/$1.log" 2>&1; then
-        echo "$1: broken model still proved" >&2
+        echo "$1: broken copy still proved" >&2
         exit 1
     fi
     line=$(sed -n 's/^Mutant\.lean:\([0-9]*\):[0-9]*: error.*/\1/p' "$work/$1.log" | sort -n | head -1)
@@ -49,6 +50,8 @@ reject() {
 reject multi-octet-dscp format_agrees 's/| 11 => some ⟨true, \[1\], 0x3f⟩/| 11 => some ⟨true, [1, 2, 4, 8], BitVec.allOnes 64⟩/'
 reject multi-octet-fragment format_agrees 's/| 12 => some ⟨false, \[1\], .*/| 12 => some ⟨false, [1, 2], 0xffff⟩/'
 reject dscp-high-bits format_agrees 's/| 11 => some ⟨true, \[1\], 0x3f⟩/| 11 => some ⟨true, [1], 0xff⟩/'
+# Without the length, `IsClean` can split the octets differently from `IsPairs`.
+reject unclean-split reserved_dscp_bits_unclean '/^structure IsCleanPair/,/^$/{/^  length :/d}'
 reject first-and-bit isPair_iff 's/⟨!first \&\& op \&\&\& 0x40/⟨op \&\&\& 0x40/'
 reject long-prefix decodePrefix_iff 's/if l.toNat > w ∨ rest.length < n/if rest.length < n/'
 reject host-bits netmask_getMsbD 's/(w - len)) - 1#w)$/(w - len - 1)) - 1#w)/'

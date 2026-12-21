@@ -14,7 +14,7 @@ Use Bash, GNU coreutils, the workspace Rust toolchain and Lean 4 through [elan](
 | FlowSpec operators | [RFC 8955 §4.2](https://www.rfc-editor.org/rfc/rfc8955#section-4.2), [RFC 8956 §3.6 and §3.7](https://www.rfc-editor.org/rfc/rfc8956#section-3.6) | The decoder accepts exactly the valid operator lists of each component type and returns their terms; encoding is valid and clears the bits that must be 0 | `decode_flowspec_nlri`, `try_encode_flowspec_nlri`: every operator octet in first and later position for each type and family, truncated operands, random lists |
 | AS4_PATH and AS4_AGGREGATOR | [RFC 6793 §4.2.3](https://www.rfc-editor.org/rfc/rfc6793#section-4.2.3) and [§6](https://www.rfc-editor.org/rfc/rfc6793#section-6) | The path keeps the leading AS_PATH hops and its length, or ignores AS4_PATH; the aggregator follows the AS_TRANS rule | `decode_path_attributes`, `decode_path_attributes_revised`: random paths and aggregators from two-octet and four-octet peers |
 
-The recipe also breaks copies of the model and requires each proof to fail in the expected theorem. It rejects `sorry` and any axiom beyond Lean's standard three (`propext`, `Classical.choice`, `Quot.sound`).
+The recipe also breaks copies of the models and one contract, and requires each proof to fail in the expected theorem. It rejects `sorry` and any axiom beyond Lean's standard three (`propext`, `Classical.choice`, `Quot.sound`).
 
 ## Limits
 

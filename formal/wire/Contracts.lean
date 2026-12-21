@@ -312,6 +312,8 @@ on NLRI encoding", the first AND bit "MUST be encoded as unset", and operand
 bits without a meaning are 0. -/
 structure IsCleanPair (c : Component) (first : Bool) (op : Octet) (operand : List Octet) :
     Prop where
+  /-- As in `IsPair`, so `IsClean` and `IsPairs` split the octets alike. -/
+  length : operand.length = 2 ^ (2 * (op.getMsbD 2).toNat + (op.getMsbD 3).toNat)
   numeric : c.numeric = true → op.getMsbD 4 = false
   bitmask : c.numeric = false → op.getMsbD 4 = false ∧ op.getMsbD 5 = false
   first : first = true → op.getMsbD 1 = false
@@ -322,6 +324,27 @@ inductive IsClean (c : Component) : Bool → List Octet → Prop
   | nil : IsClean c first []
   | cons : IsCleanPair c first op operand → IsClean c false wire →
       IsClean c first (op :: (operand ++ wire))
+
+/-- One DSCP pair with reserved operand bits set is a valid list, but not clean. -/
+theorem reserved_dscp_bits_unclean (hc : IsComponent a 11 c) :
+    IsPairs c true [⟨false, .numeric false false true, 0⟩] [0x81, 0xc0] ∧
+      ¬ IsClean c true [0x81, 0xc0] := by
+  cases hc with
+  | numeric _ h => simp at h
+  | dscp =>
+  constructor
+  · exact .last ⟨rfl, rfl, rfl, by simp, ⟨rfl, rfl, rfl, rfl⟩, by decide +kernel⟩
+  · generalize h : ([0x81, 0xc0] : List Octet) = wire
+    intro clean
+    cases clean with
+    | nil => cases h
+    | @cons _ op operand tail pair _ =>
+      obtain ⟨rfl, h⟩ := List.cons.inj h
+      have len : operand.length = 1 := pair.length
+      match operand, len, h, pair with
+      | [o], _, h, pair =>
+        cases h
+        exact absurd (pair.operand 7 (by simp) (by simp)) (by decide)
 
 /-- Model parameters: allowed widths and an operand mask. -/
 structure Format where
@@ -615,14 +638,14 @@ theorem encodePair_valid {t : Term} (ag : Agrees f c) (kind : t.compare.isNumeri
     obtain ⟨o0, o1, o4, ol, o5, o6, o7⟩ := o
     simp only [hk, Compare.isNumeric] at kind
     exact ⟨⟨o0, by simp [op, o1], by rw [hl, ol], allowed, ⟨kind.symm, o5, o6, o7⟩, value⟩,
-      ⟨fun _ => o4, by simp [← kind], fun h => o1.trans (by simp [h]), clean⟩⟩
+      ⟨by rw [hl, ol], fun _ => o4, by simp [← kind], fun h => o1.trans (by simp [h]), clean⟩⟩
   | bitmask not all =>
     have o := encodeOp_bitmask last (!first && t.and) not all _ hc
     simp only [← hk] at o
     obtain ⟨o0, o1, o4, o5, ol, o6, o7⟩ := o
     simp only [hk, Compare.isNumeric] at kind
     exact ⟨⟨o0, by simp [op, o1], by rw [hl, ol], allowed, ⟨kind.symm, o6, o7⟩, value⟩,
-      ⟨by simp [← kind], fun _ => ⟨o4, o5⟩, fun h => o1.trans (by simp [h]), clean⟩⟩
+      ⟨by rw [hl, ol], by simp [← kind], fun _ => ⟨o4, o5⟩, fun h => o1.trans (by simp [h]), clean⟩⟩
 
 /-- Encoding any nonempty term list of the right kind yields a valid, clean RFC
 pair list for the normalized terms. -/
@@ -833,6 +856,7 @@ theorem reconcile_valid (r : Received) :
 #print axioms format_iff
 #print axioms decodeComponent_iff
 #print axioms encodeComponent_valid
+#print axioms reserved_dscp_bits_unclean
 #print axioms decode_encodeTerms
 #print axioms reconcile_valid
 
