@@ -474,6 +474,148 @@ async fn failed_filtered_pair_settles_its_preparation_and_leaves_no_movers() {
     }
 }
 
+/// A bound peer is still on its original RS-control setting until the port
+/// reconcile replaces it. Neither complete configuration exports 198.51.100/24.
+#[tokio::test]
+async fn rebind_does_not_mix_a_new_named_set_with_old_rs_control_during_replay() {
+    for (prior, next, expected) in [
+        (false, false, true),
+        (true, true, false),
+        (false, true, false),
+    ] {
+        let delivered =
+            tokio::time::timeout(Duration::from_secs(20), Box::pin(bound_replay(prior, next)))
+                .await
+                .expect("initial marker");
+        assert_eq!(
+            delivered, expected,
+            "RS control {prior} -> {next}: admission of 0:65001 route on old binding"
+        );
+    }
+}
+
+fn bound_config(fixture: &RsFixture, control: bool, deny: &str) -> Config {
+    let path = fixture.dir.path().join("members.rpol");
+    let policy = format!(
+        "prefix-set blocked {{ {deny} }}\n\
+         policy members-out {{\n\
+           term selected {{ if route.prefix in blocked {{ reject }} }}\n\
+           term rest {{ accept }}\n\
+         }}"
+    );
+    std::fs::write(&path, policy).unwrap();
+    fixture.write_toml(&format!(
+        r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+[global.telemetry]
+log_format = "json"
+[policy]
+rpol_files = [{path:?}]
+[[neighbors]]
+interface = "swp1"
+remote_asn = 65002
+families = ["ipv4_unicast"]
+route_server_client = true
+rs_control_communities = {control}
+export_policy_chain = ["members-out"]
+"#
+    ));
+    fixture.load()
+}
+
+async fn bound_replay(prior: bool, next: bool) -> bool {
+    use rustbgpd_wire::{Origin, PathAttribute};
+    let fixture = RsFixture::new();
+    let old = bound_config(&fixture, prior, "198.51.100.0/24");
+    let candidate = bound_config(&fixture, next, "203.0.113.0/24");
+    assert_eq!(
+        crate::config::interface_only_rebinds(&old, &candidate).len(),
+        usize::from(prior != next)
+    );
+    let (mut harness, _writers) = registered_generation(&old).await;
+    let bound = harness.add_bound_interface_only("swp1", "fe80::2", 7);
+    let peer = harness.mgr.rib_peer_of(&bound);
+    let tx = harness.mgr.rib_tx.clone();
+    let _source = seed_inventory(&tx, 10_240).await;
+    let mut update = condition_route_update();
+    let RibUpdate::RoutesReceived {
+        session_id,
+        announced,
+        ..
+    } = &mut update
+    else {
+        unreachable!()
+    };
+    *session_id = 9001;
+    let target = announced[0].prefix;
+    announced[0].attributes = rustbgpd_rib::AttrSet::new(vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::Communities(vec![65001]),
+    ]);
+    tx.send(update).await.unwrap();
+
+    let managed = &harness.mgr.peers[&bound];
+    let session_id = managed.session_id();
+    tx.send(RibUpdate::SetPeerRsControl {
+        peer,
+        session_id,
+        rs_control_asn: managed
+            .transport_config
+            .rs_control_communities
+            .then_some(65001),
+    })
+    .await
+    .unwrap();
+    tx.send(RibUpdate::SetPeerExportEncoder {
+        peer,
+        session_id,
+        encoder: Arc::new(crate::test_support::AnyExport),
+    })
+    .await
+    .unwrap();
+    let (mut up, _) = generation_peer_up(peer, session_id, managed.export_policy.clone());
+    let (out, mut rx) = mpsc::channel(1);
+    let RibUpdate::PeerUp { outbound_tx, .. } = &mut up else {
+        unreachable!()
+    };
+    *outbound_tx = out;
+    managed
+        .handle()
+        .rib_registration_state()
+        .send_test_lifecycle(&tx, up)
+        .await
+        .unwrap();
+    // Hold the writer mid-table through the generation. Its session still
+    // owns any announcements admitted before the port reconcile.
+    let first = rx.recv().await.unwrap();
+    assert!(!first.announce.is_empty() && first.end_of_rib.is_empty());
+    assert!(first.announce.iter().all(|r| r.prefix != target));
+    let outcome = harness.apply(&candidate).await;
+    assert!(
+        matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(harness.mgr.peers[&bound].session_id(), session_id);
+    drop(first);
+    let mut delivered = false;
+    loop {
+        let page = rx.recv().await.unwrap();
+        delivered |= page
+            .announce
+            .iter()
+            .enumerate()
+            .any(|(i, r)| r.prefix == target && page.announces(i));
+        if !page.end_of_rib.is_empty() {
+            break;
+        }
+    }
+    harness.shutdown().await;
+    delivered
+}
+
 const INVENTORY_ROWS: u16 = 128;
 
 async fn seed_inventory(
