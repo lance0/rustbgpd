@@ -1710,7 +1710,8 @@ fn extract_link_mac(msg: &LinkMessage) -> Option<MacAddress> {
 
 /// Extract Linux alternative interface names from
 /// `IFLA_PROP_LIST/IFLA_ALT_IFNAME`.
-fn extract_altnames(msg: &LinkMessage) -> Vec<String> {
+#[must_use]
+pub fn extract_altnames(msg: &LinkMessage) -> Vec<String> {
     let mut altnames = Vec::new();
     for attr in &msg.attributes {
         if let LinkAttribute::PropList(props) = attr {

@@ -114,7 +114,7 @@ pub use linux::link_carrier::{
 };
 
 #[cfg(target_os = "linux")]
-pub use linux::{read_addresses, read_every_link, read_links};
+pub use linux::{extract_altnames, read_addresses, read_every_link, read_links};
 
 #[cfg(target_os = "linux")]
 pub use linux::nexthop_raw::{
