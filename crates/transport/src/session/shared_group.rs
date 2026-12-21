@@ -906,14 +906,21 @@ impl PeerSession {
     }
 
     /// Whether owned work must hand its held commands to the run loop now:
-    /// one closes the session (a link check whose link is down now
-    /// included), or the queue is full and the next unread command may be a
-    /// close. A held link check re-reads the current snapshot: no
+    /// one closes the session (a link check whose link is down now and a
+    /// graceful-restart close that applies now and that its caller has not
+    /// withdrawn included), or the queue is full and the next unread command
+    /// may be a close. A held link check re-reads the current snapshot: no
     /// allocation unless its link is down.
     pub(super) fn deferred_commands_stop(&self) -> Option<DeferredStop> {
         if self.deferred_commands.iter().any(|held| {
             held.closes_session()
-                || (matches!(held, crate::PeerCommand::CheckLinks) && self.check_links_closes())
+                || match held {
+                    crate::PeerCommand::CheckLinks => self.check_links_closes(),
+                    crate::PeerCommand::CloseForGracefulRestart { ticket, .. } => {
+                        !ticket.is_claimed() && self.graceful_restart_close_applies()
+                    }
+                    _ => false,
+                }
         }) {
             Some(DeferredStop::Close)
         } else if self.deferred_commands.len() >= DEFERRED_COMMAND_LIMIT {
@@ -927,7 +934,18 @@ impl PeerSession {
     /// `DEFERRED_COMMAND_LIMIT` (8) new commands. These can be operator reads:
     /// an all-path Explain scans the decision cache. Return why the encode
     /// must stop, if anything needs the ordinary dispatcher.
+    ///
+    /// Once a close has started, this encode belongs to its drain. The queued
+    /// commands arrived after that close and wait for it; the drain's own
+    /// deadline bounds the encode.
     fn poll_shared_group_command(&mut self) -> Option<DeferredStop> {
+        if self
+            .writer_close_started
+            .as_ref()
+            .is_some_and(super::writer::CloseStarted::started)
+        {
+            return None;
+        }
         self.serve_deferred_reads();
         for _ in 0..DEFERRED_COMMAND_LIMIT {
             if self.deferred_commands.len() >= DEFERRED_COMMAND_LIMIT {

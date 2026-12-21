@@ -14,8 +14,9 @@ command -v lake >/dev/null || {
 # A warning fails the build, which includes any use of `sorry`.
 (cd formal/bestpath && lake build --wfail && lake env lean Axioms.lean) | tee "$work/proofs.log"
 [[ $(grep -c 'axioms' "$work/proofs.log") == $(grep -c '^#print axioms' formal/bestpath/Axioms.lean) ]]
+axiom='(propext|Classical\.choice|Quot\.sound)'
 if grep 'depends on axioms' "$work/proofs.log" |
-    grep -vE 'axioms: \[(propext|Classical\.choice|Quot\.sound|, )+\]$'; then
+    grep -vE "axioms: \[$axiom(, $axiom)*\]\$"; then
     echo "unexpected axiom" >&2
     exit 1
 fi

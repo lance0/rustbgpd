@@ -66,6 +66,10 @@ check-fsm:
 check-bestpath:
     bash formal/bestpath/check.sh
 
+# Check the Lean contracts for scalar wire rules and compare rustbgpd-wire with their models.
+check-wire:
+    bash formal/wire/check.sh
+
 # Check the pinned developer tooling versions.
 check-devtools:
     python3 scripts/check_developer_tooling.py --self-test
