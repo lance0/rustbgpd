@@ -141,22 +141,34 @@ remote_asn = 65000
 
 ## Run
 
-Save the inline block or the fuller example as `rr.toml`. Run it as the
-deployment guide's `rustbgpd` service user with a writable state directory and
-permission for port 179 (see [deployment](../how-to/deployment.md#systemd)), or
-for a non-root local lab add a writable state directory and change the listener
-port before starting, using the same privilege note as
-[quickstart step 3](../tutorials/quickstart.md#3-validate-and-run):
+Save the inline block or the fuller example as `rr.toml`. Run the daemon in
+one terminal as the deployment guide's `rustbgpd` service user with a writable
+state directory and permission for port 179 (see
+[deployment](../how-to/deployment.md#systemd)), or for a non-root local lab
+add a writable state directory and change the listener port before starting,
+using the same privilege note as
+[quickstart step 3](../tutorials/quickstart.md#3-validate-and-run). The
+daemon stays in the foreground. Run `rbgp` in a second terminal with the
+socket exported there.
+
+Service-user path:
+
+```bash
+rustbgpd rr.toml
+```
+
+For the local non-root lab, apply the overrides and start the daemon in the
+first terminal:
 
 ```bash
 sed -i '/^\[global\]/a runtime_state_dir = "/tmp/rustbgpd"' rr.toml
 sed -i 's/^listen_port = 179/listen_port = 1179/' rr.toml
 sed -i 's#^path = "/var/lib/rustbgpd/grpc.sock"#path = "/tmp/rustbgpd/grpc.sock"#' rr.toml
 rustbgpd rr.toml
-export RUSTBGPD_ADDR=unix:///tmp/rustbgpd/grpc.sock
 ```
 
-For the service-user path, the address below is already the default.
+In the second terminal, export the socket for your path (both options are
+shown at the start of [Verify](#verify)).
 
 ## Verify
 
@@ -165,10 +177,27 @@ Established and, for the ORR commands, that an external BGP-LS topology feed is
 populating the graph; the starter config does not start clients or a topology
 exporter. For a runnable local exercise with two FRR clients, use the
 [route-reflector operator lab](../tutorials/operator-labs.md#route-reflector-an-unintended-origin-wins)
-(`just lab rr up`).
+(`just lab rr up`). With the fuller `examples/route-reflector/config.toml`
+starter, the clients are `192.0.2.11` and `192.0.2.12`; substitute those for
+`10.0.0.11` and `10.0.0.12` in the commands below.
+
+In the second terminal, export the socket matching your path:
+
+Service-user socket:
 
 ```console
 $ export RUSTBGPD_ADDR=unix:///var/lib/rustbgpd/grpc.sock
+```
+
+Local lab socket:
+
+```console
+$ export RUSTBGPD_ADDR=unix:///tmp/rustbgpd/grpc.sock
+```
+
+Then:
+
+```console
 $ rbgp neighbor
 ```
 

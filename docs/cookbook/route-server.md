@@ -55,28 +55,46 @@ rbgp policy check hygiene.rpol
 ```
 
 Edit `rs.toml` for your ASN, router ID, RTR cache, and member addresses. Run
-the daemon as the deployment guide's `rustbgpd` service user with a writable
-state directory and permission for port 179 (see
+the daemon in one terminal as the deployment guide's `rustbgpd` service user
+with a writable state directory and permission for port 179 (see
 [deployment](../how-to/deployment.md#systemd)), or for a non-root local lab
 add a writable state directory and change the listener port before starting,
 using the same privilege note as
-[quickstart step 3](../tutorials/quickstart.md#3-validate-and-run). Then point
-the CLI at the UDS:
+[quickstart step 3](../tutorials/quickstart.md#3-validate-and-run). The
+daemon stays in the foreground. Run the CLI in a second terminal with the
+socket exported there.
+
+Service-user path:
 
 ```bash
 rustbgpd rs.toml
-export RUSTBGPD_ADDR=unix:///var/lib/rustbgpd/grpc.sock
-rbgp health
-rbgp summary
 ```
 
-For the local non-root lab instead:
+For the local non-root lab, apply the overrides and start the daemon in the
+first terminal:
 
 ```bash
 sed -i '/^\[global\]/a runtime_state_dir = "/tmp/rustbgpd"' rs.toml
 sed -i 's/^listen_port = 179/listen_port = 1179/' rs.toml
 rustbgpd rs.toml
+```
+
+In the second terminal, export the socket for your path:
+
+Service-user socket:
+
+```bash
+export RUSTBGPD_ADDR=unix:///var/lib/rustbgpd/grpc.sock
+rbgp health
+rbgp summary
+```
+
+Local lab socket:
+
+```bash
 export RUSTBGPD_ADDR=unix:///tmp/rustbgpd/grpc.sock
+rbgp health
+rbgp summary
 ```
 
 For a live exchange, run the shadow trial below before carrying production
@@ -287,10 +305,31 @@ For a runnable local exercise with two FRR members and a StayRTR cache, use the
 [IXP operator lab](../tutorials/operator-labs.md#ixp-connected-members-with-rejected-routes)
 (`just lab ixp up`).
 
+Offline checks:
+
 ```console
 $ rustbgpd --check --strict rs.toml # config + rpol validate offline
 $ rbgp policy check hygiene.rpol         # rpol in-language tests
+```
+
+In the second terminal, use the matching socket export from Quickstart before
+running the `rbgp` commands below:
+
+Service-user socket:
+
+```console
 $ export RUSTBGPD_ADDR=unix:///var/lib/rustbgpd/grpc.sock
+```
+
+Local lab socket:
+
+```console
+$ export RUSTBGPD_ADDR=unix:///tmp/rustbgpd/grpc.sock
+```
+
+Then:
+
+```console
 $ rbgp summary                           # both members Established
 ```
 
