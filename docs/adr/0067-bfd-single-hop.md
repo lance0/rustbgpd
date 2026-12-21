@@ -135,19 +135,24 @@ Down promptly instead of waiting out its own detection timer.
 **Update (2026-12-21):** RFC 5880 §6.8.16 calls for AdminDown to repeat for at
 least one detection time. Per-session disable/delete now keeps sending the
 AdminDown packet for the remote peer's detection window: our DetectMult
-(§6.8.4) times the last negotiated outbound transmit interval captured while
-the session was Init or Up, before §6.8.3 raises the AdminDown packet's
-DesiredMinTx floor to 1 s. Retries use that interval with the normal §6.8.7
+(§6.8.4) times max(our DesiredMinTx and the remote's RequiredMinRx), both
+captured from the last packet this actor successfully transmitted, before
+§6.8.3 raises the AdminDown packet's DesiredMinTx floor to 1 s. Recording at
+successful send time matters: after Init->Up the newly armed Tx interval can
+be 300 ms while the remote last saw an Init packet advertising 1 s, and after
+a Poll sequence the remote keeps the old advertised value until it sees the
+new one. Retries use the negotiated transmit interval with the normal §6.8.7
 jitter and are capped at the window end, forming a short bounded burst of
 about DetectMult packets. This is deliberate: AdminDown advertises
 DesiredMinTx 1 s under §6.8.3, but the remote's detection timer still runs on
-our last Up advertisement, so a 1 s cadence could miss a short remote window.
-A remote RequiredMinRx of 0 stops our Tx timer (§6.8.7), so removal sends only
-the immediate AdminDown; a Down session after detection expiry likewise sends
-only the immediate packet. A new session for the same peer address cancels the
-lingering stream at once through lazy generation invalidation of its timer
-deadlines. Actor shutdown keeps the bounded behavior: one final AdminDown per
-active and lingering session, with no wait for a detection time.
+our last transmitted advertisement, so a 1 s cadence could miss a short remote
+window. A remote RequiredMinRx of 0 stops our Tx timer (§6.8.7), so removal
+sends only the immediate AdminDown; a Down session after detection expiry
+likewise sends only the immediate packet. A new session for the same peer
+address cancels the lingering stream at once through lazy generation
+invalidation of its timer deadlines. Actor shutdown keeps the bounded
+behavior: one final AdminDown per active and lingering session, with no wait
+for a detection time.
 
 ### RFC 5882 BGP coupling (slice 4)
 
