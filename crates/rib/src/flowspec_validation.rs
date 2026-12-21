@@ -151,6 +151,16 @@ fn prepare(
         .filter(|route| covers(route.prefix, destination))
         .ok_or(InfeasibleReason::NoCoveringUnicast)?;
     let flow_head = sequence_head(flow.validation_as_path())?;
+    // Section 4.2 requires a real leftmost AS_SEQUENCE AS. API injection
+    // always writes an AS_PATH, empty when the request has no ASNs, so a
+    // local cover can have no leftmost AS either way. Name that cover before
+    // originator matching, which would otherwise compare against LOCAL_PEER.
+    if flow.origin_type == RouteOrigin::Ebgp
+        && best.origin_type == RouteOrigin::Local
+        && best.as_path().is_none_or(|path| path.segments.is_empty())
+    {
+        return Err(InfeasibleReason::LocalCoveringUnicast);
+    }
     let local_domain = flow.origin_type == RouteOrigin::Ibgp && flow_head.is_none();
     if !local_domain
         && originator(flow.originator_id(), flow.peer)
@@ -162,12 +172,6 @@ fn prepare(
         neighboring_as_path(best.validation_as_path(), best.origin_type, local_as)?;
     if flow.origin_type == RouteOrigin::Ebgp {
         let flow_as = flow_head.ok_or(InfeasibleReason::UnknownNeighborAs)?;
-        // Section 4.2 requires a real leftmost AS_SEQUENCE AS, so a local
-        // covering route's synthetic local-AS identity cannot satisfy it.
-        // Name that cover: the missing AS_PATH is the cover's, not the rule's.
-        if best.origin_type == RouteOrigin::Local && best.as_path().is_none() {
-            return Err(InfeasibleReason::LocalCoveringUnicast);
-        }
         let best_as =
             sequence_head(best.validation_as_path())?.ok_or(InfeasibleReason::UnknownNeighborAs)?;
         if flow_as != best_as {
