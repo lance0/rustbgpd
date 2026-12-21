@@ -188,7 +188,7 @@ mod linux {
     use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
     use rtnetlink::packet_core::{NetlinkMessage, NetlinkPayload};
     use rtnetlink::sys::AsyncSocket;
-    use rustbgpd_evpn_linux::{DataplaneError, read_addresses, read_links};
+    use rustbgpd_evpn_linux::{DataplaneError, read_addresses, read_every_link};
     use rustbgpd_telemetry::BgpMetrics;
     use rustbgpd_telemetry::metrics::NetlinkSubscriber;
     use rustbgpd_transport::{InterfaceAddress, LinkSnapshot, LinkState};
@@ -220,7 +220,7 @@ mod linux {
                 return None;
             }
         }
-        // `read_links` waits for the end of a dump.
+        // The dump waits for its `NLMSG_DONE`.
         connection.set_forward_done(true);
         tokio::spawn(connection);
         let mut messages = messages;
@@ -240,7 +240,7 @@ mod linux {
 
     async fn dump(handle: &rtnetlink::Handle) -> Result<Dump, DataplaneError> {
         let mut links = Vec::new();
-        for link in read_links(handle).await? {
+        for link in read_every_link(handle).await? {
             if let Observation::Link {
                 ifindex,
                 name,
@@ -509,6 +509,23 @@ mod linux {
             );
             let (links, addresses) = dump(&handle).await.unwrap();
             assert_eq!((links.len(), addresses.len()), (1, 1));
+        }
+
+        /// The kernel can leave the same live row out of every interrupted
+        /// list. No event follows for an unchanged link or address, so such a
+        /// dump must leave the snapshot invalid.
+        #[tokio::test]
+        async fn a_dump_the_kernel_keeps_interrupting_fails() {
+            let NetlinkPayload::InnerMessage(link) = link_message(true).payload else {
+                unreachable!()
+            };
+            for (links, addresses) in [(true, false), (false, true)] {
+                let (handle, _) = crate::scripted_socket::lists(
+                    vec![(vec![link.clone()], links)],
+                    vec![(vec![], addresses)],
+                );
+                assert!(dump(&handle).await.is_err(), "links interrupted: {links}");
+            }
         }
 
         /// What Linux 7.0 sends when `p0` leaves its bridge, or the bridge is
