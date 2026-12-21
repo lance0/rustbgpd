@@ -1013,6 +1013,79 @@ async fn edit_group(
     .unwrap();
 }
 
+/// A role edit on a running reflector takes effect on the next connection,
+/// while the source's retained route still belongs to the same RIB peer.
+#[tokio::test]
+async fn dynamic_rr_role_edit_reaches_the_retained_reconnect_before_eor() {
+    for old in [false, true] {
+        let cluster = Ipv4Addr::new(10, 0, 0, 254);
+        let mut config = make_dynamic_manager_config();
+        config.global.cluster_id = Some(cluster.to_string());
+        config.dynamic_neighbors[0].remote_asn = config.global.asn;
+        config
+            .peer_groups
+            .get_mut("ix-members")
+            .unwrap()
+            .route_reflector_client = Some(old);
+        let asn = config.global.asn;
+        let (tx, rx) = mpsc::channel(64);
+        let (_queries, query_rx) = mpsc::channel(4);
+        let rib = RibManager::new(rx, query_rx, None, Some(cluster), BgpMetrics::new());
+        let task = tokio::spawn(rib.run());
+        let mut mgr = PeerManager::new_with_config(
+            mpsc::channel(16).1,
+            mpsc::channel(1).1,
+            asn,
+            config.global.router_id.parse().unwrap(),
+            Some(cluster),
+            None,
+            BgpMetrics::new(),
+            tx.clone(),
+            None,
+            None,
+            config,
+        );
+        let mut client = accept(&mut mgr).await;
+        let mut open = gr_open(asn, Ipv4Addr::new(10, 0, 0, 2), 90, 120);
+        establish_with(&mut mgr, &mut client, open.clone()).await;
+        let first = &mgr.peers[&key(MEMBER)];
+        let peer = first.transport_config.rib_peer.get().unwrap();
+        let id = first.session_id();
+        assert_eq!(first.transport_config.route_reflector_client, old);
+        announce_burst(&mut client, 1, 1).await;
+        until_retention(&tx, peer, |installed, _| installed == 1).await;
+
+        edit_group(&mut mgr, |group| group.route_reflector_client = Some(!old)).await;
+        assert_eq!(mgr.peers[&key(MEMBER)].session_id(), id);
+        drop_until_idle(&mut mgr, client).await;
+        assert_eq!(mgr.retained_dynamic[&key(MEMBER)].last_session, Some(id));
+        until_retention(&tx, peer, |_, state| state.stale_routes == 1).await;
+
+        for capability in &mut open.capabilities {
+            if let Capability::GracefulRestart { restart_state, .. } = capability {
+                *restart_state = true;
+            }
+        }
+        let mut resumed = accept(&mut mgr).await;
+        establish_with(&mut mgr, &mut resumed, open).await;
+        // Our outbound marker proves registration. Send no inbound marker.
+        let marker = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_bgp_message(&mut resumed, &mut BytesMut::new()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(marker, end_of_rib());
+        let second = &mgr.peers[&key(MEMBER)];
+        assert_ne!(second.session_id(), id);
+        assert_eq!(second.transport_config.rib_peer.get(), Some(peer));
+        assert_eq!(second.transport_config.route_reflector_client, !old);
+        assert_eq!(retention(&tx, peer).await.stale_routes, 1);
+        assert_eq!(loc_rib_count(&tx).await, 1);
+        task.abort();
+    }
+}
+
 /// The promoted session starts from the member's running settings. An edit
 /// already applied to the live member leaves the takeover available; one that
 /// applies on the next session refuses it, at the candidate's OPEN when it

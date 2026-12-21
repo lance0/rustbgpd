@@ -1715,49 +1715,87 @@ async fn ungrouped_llgr_promotion_keeps_rr_client_route_advertised() {
 /// non-client joined before the reconnect or not.
 #[tokio::test(start_paused = true)]
 async fn retained_rr_role_change_reaches_existing_groups_before_source_eor() {
-    let mut joins = Vec::new();
-    for (old, new) in [(true, true), (false, false), (true, false), (false, true)] {
-        let cold = late_nonclient_receives_retained(old, new, false).await;
-        let warm = late_nonclient_receives_retained(old, new, true).await;
-        assert_eq!(cold, new, "fresh group: client {old} -> {new}");
-        joins.push((cold, warm));
-    }
-    assert_eq!(
-        joins,
-        [(true, true), (false, false), (false, false), (true, true)],
-        "(cold, warm) for unchanged client, unchanged non-client, demotion and promotion"
-    );
+    check_retained_reflection(Safi::Unicast);
 }
 
-async fn late_nonclient_receives_retained(old: bool, new: bool, warm: bool) -> bool {
+#[tokio::test(start_paused = true)]
+async fn retained_rr_role_change_reaches_vpn_groups_before_source_eor() {
+    check_retained_reflection(Safi::MplsVpn);
+}
+
+fn check_retained_reflection(safi: Safi) {
+    for (old, new) in [(true, true), (false, false), (true, false), (false, true)] {
+        for warm in [false, true] {
+            check_nonclient_replay(safi, old, new, warm);
+        }
+    }
+}
+
+fn reflection_counts(
+    rx: &mut mpsc::Receiver<OutboundRouteUpdate>,
+    family: (Afi, Safi),
+    prefix: Prefix,
+    vpn_key: &crate::route::VpnRibRouteKey,
+) -> (usize, usize, usize) {
+    let mut counts = (0, 0, 0);
+    while let Ok(update) = rx.try_recv() {
+        for (i, route) in update.announce.iter().enumerate() {
+            assert_eq!(route.prefix, prefix);
+            counts.0 += usize::from(update.announces(i));
+        }
+        for route in update.vpn_announce.iter() {
+            assert_eq!(&route.key(), vpn_key);
+            counts.0 += 1;
+        }
+        for key in update.unicast_withdrawals() {
+            assert_eq!(*key, (prefix, 0));
+            counts.1 += 1;
+        }
+        for key in &update.vpn_withdraw {
+            assert_eq!(key, vpn_key);
+            counts.1 += 1;
+        }
+        counts.2 += usize::from(update.end_of_rib.contains(&family));
+    }
+    counts
+}
+
+fn check_nonclient_replay(safi: Safi, old: bool, new: bool, warm: bool) {
     let (_tx, mut manager) = direct_manager(Some(Ipv4Addr::new(10, 0, 0, 254)));
     let addr = Ipv4Addr::new(10, 0, 0, 1);
     let source = peer_v4(addr);
     let earlier = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
     let late = peer_v4(Ipv4Addr::new(10, 0, 0, 3));
     let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
-    let up = |manager: &mut RibManager, session_id, supersedes: Option<u64>, client| {
+    let vpn = make_vpn_rib_route(addr, 1, 100, 100);
+    let vpn_key = vpn.key();
+    let family = (Afi::Ipv4, safi);
+    let up = |manager: &mut RibManager, peer, session_id, supersedes: Option<u64>, client| {
         manager.handle_update(RibUpdate::SetPeerGracefulRestartContext {
-            peer: source,
+            peer,
             session_id,
             peer_restart_state: supersedes.is_some(),
             peer_gr_helper: true,
             peer_restart_time: 120,
-            peer_gr_families: ipv4_sendable(),
+            peer_gr_families: vec![family],
             peer_enhanced_refresh: false,
             peer_llgr_families: vec![],
             local_llgr_stale_time: 0,
         });
         let (tx, rx) = mpsc::channel(16);
         manager.handle_update(RibUpdate::PeerUp {
-            peer: source,
+            peer,
             session_id,
             supersedes: supersedes.and_then(std::num::NonZeroU64::new),
-            peer_router_id: addr,
+            peer_router_id: if peer == source {
+                addr
+            } else {
+                Ipv4Addr::UNSPECIFIED
+            },
             peer_asn: 65000,
             outbound_tx: tx,
             export_policy: None,
-            sendable_families: ipv4_sendable(),
+            sendable_families: vec![family],
             is_ebgp: false,
             route_reflector_client: client,
             orr_vantage: None,
@@ -1769,57 +1807,83 @@ async fn late_nonclient_receives_retained(old: bool, new: bool, warm: bool) -> b
         });
         rx
     };
-    let mut first = up(&mut manager, 11, None, old);
-    drain_eor(&mut first).await;
-    let mut route = make_rr_ibgp_route(prefix, addr);
-    route.peer_router_id = addr;
-    manager.handle_update(RibUpdate::RoutesReceived {
-        peer: source,
-        session_id: 11,
-        announced: vec![route],
-        withdrawn: vec![],
-        flowspec_announced: vec![],
-        flowspec_withdrawn: vec![],
-        evpn_announced: vec![],
-        evpn_withdrawn: vec![],
-        validated_with: None,
+    let mut first = up(&mut manager, source, 11, None, old);
+    assert!(first.try_recv().unwrap().end_of_rib.contains(&family));
+    retain_reflected_route(&mut manager, addr, family, prefix, vpn);
+    let drain = |rx: &mut mpsc::Receiver<OutboundRouteUpdate>| {
+        reflection_counts(rx, family, Prefix::V4(prefix), &vpn_key)
+    };
+    let mut earlier_rx = warm.then(|| {
+        let mut rx = up(&mut manager, earlier, 21, None, false);
+        assert_eq!(drain(&mut rx), (usize::from(old), 0, 1));
+        rx
     });
-    drain_route_chunks(&mut manager);
+    let mut replacement = up(&mut manager, source, 12, Some(11), new);
+    assert_eq!(drain(&mut replacement), (0, 0, 1));
+    assert_eq!(manager.peer_is_rr_client[&source], new);
+    assert_eq!(manager.peer_retention(source).stale_routes, 1);
+    let mut rx = up(&mut manager, late, 31, None, false);
+    assert!(manager.grouped_member_of(late).is_some());
+    assert_eq!(
+        drain(&mut rx),
+        (usize::from(new), 0, 1),
+        "join: {old} -> {new}, warm={warm}"
+    );
+    if let Some(rx) = &mut earlier_rx {
+        assert_eq!(
+            manager.grouped_member_of(late),
+            manager.grouped_member_of(earlier)
+        );
+        assert_eq!(
+            drain(rx),
+            (usize::from(!old && new), usize::from(old && !new), 0),
+            "existing: {old} -> {new}"
+        );
+    }
+}
+
+fn retain_reflected_route(
+    manager: &mut RibManager,
+    addr: Ipv4Addr,
+    family: (Afi, Safi),
+    prefix: Ipv4Prefix,
+    vpn: crate::route::VpnRibRoute,
+) {
+    let source = peer_v4(addr);
+    if family.1 == Safi::Unicast {
+        let mut route = make_rr_ibgp_route(prefix, addr);
+        route.peer_router_id = addr;
+        manager.handle_update(RibUpdate::RoutesReceived {
+            peer: source,
+            session_id: 11,
+            announced: vec![route],
+            withdrawn: vec![],
+            flowspec_announced: vec![],
+            flowspec_withdrawn: vec![],
+            evpn_announced: vec![],
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        });
+    } else {
+        manager.handle_update(RibUpdate::VpnRoutesReceived {
+            peer: source,
+            session_id: 11,
+            announced: vec![vpn],
+            withdrawn: vec![],
+        });
+    }
+    drain_route_chunks(manager);
     manager.handle_update(RibUpdate::PeerGracefulRestart {
         session_id: 11,
         peer: source,
         restart_time: 120,
         stale_routes_time: 360,
-        gr_families: ipv4_sendable(),
+        gr_families: vec![family],
         peer_notification_gr: false,
         peer_llgr_capable: false,
         peer_llgr_families: vec![],
         llgr_stale_time: 0,
     });
-    let _earlier_rx = if warm {
-        let mut rx = establish_ibgp_peer(&mut manager, earlier, 21, false, vec![]);
-        let dump = drain_unicast_initial_dump(&mut rx).await;
-        assert_eq!(dump.iter().any(|r| r.prefix == Prefix::V4(prefix)), old);
-        Some(rx)
-    } else {
-        None
-    };
-    let mut replacement = up(&mut manager, 12, Some(11), new);
-    drain_eor(&mut replacement).await;
-    assert_eq!(manager.peer_is_rr_client[&source], new);
-    assert!(manager.loc_rib.get(&Prefix::V4(prefix)).unwrap().is_stale);
-    let mut rx = establish_ibgp_peer(&mut manager, late, 31, false, vec![]);
-    assert!(manager.grouped_member_of(late).is_some());
-    if warm {
-        assert_eq!(
-            manager.grouped_member_of(late),
-            manager.grouped_member_of(earlier)
-        );
-    }
-    drain_unicast_initial_dump(&mut rx)
-        .await
-        .iter()
-        .any(|r| r.prefix == Prefix::V4(prefix))
 }
 
 #[tokio::test]
