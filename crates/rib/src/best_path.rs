@@ -1500,6 +1500,33 @@ mod tests {
         r
     }
 
+    /// ASPA does not apply to iBGP (draft-ietf-sidrops-aspa-verification-34
+    /// §6.2), so every iBGP-learned route carries `Unknown` by construction,
+    /// not for lack of attestation. That non-verdict must not outrank the
+    /// operator's LOCAL_PREF: a border router has to follow the iBGP exit the
+    /// operator preferred instead of its own ASPA-Valid eBGP path. The same
+    /// holds for a locally injected route.
+    #[test]
+    fn aspa_unknown_from_ibgp_or_local_origin_does_not_override_local_pref() {
+        let mut ebgp_valid = base_route(Ipv4Addr::new(1, 0, 0, 1));
+        ebgp_valid.aspa_state = AspaValidation::Valid;
+        let ibgp_preferred = with_local_pref(ibgp(base_route(Ipv4Addr::new(1, 0, 0, 2))), 200);
+        assert_eq!(ibgp_preferred.aspa_state, AspaValidation::Unknown);
+        assert_eq!(
+            best_path_cmp_with_reason(&ibgp_preferred, &ebgp_valid),
+            (Ordering::Less, BestPathReason::HigherLocalPref),
+            "an ASPA-Valid eBGP path beat a LOCAL_PREF 200 iBGP path"
+        );
+
+        let mut local = with_local_pref(base_route(Ipv4Addr::new(1, 0, 0, 3)), 200);
+        local.origin_type = RouteOrigin::Local;
+        assert_eq!(
+            best_path_cmp_with_reason(&local, &ebgp_valid),
+            (Ordering::Less, BestPathReason::HigherLocalPref),
+            "an ASPA-Valid eBGP path beat a LOCAL_PREF 200 local route"
+        );
+    }
+
     /// A route that arrived carrying `LLGR_STALE` (tagged by an upstream
     /// helper), with the local `is_llgr_stale` flag clear.
     fn received_llgr_stale(mut r: Route) -> Route {
