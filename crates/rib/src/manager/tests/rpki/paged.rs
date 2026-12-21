@@ -1,6 +1,6 @@
 use super::*;
 use crate::loc_rib::REGISTRATION_PAGE_SIZE as PAGE;
-use crate::manager::vrp_validation::VALIDATION_WORK;
+use crate::manager::vrp_validation::{ASPA_PREFIX_REFRESHES, VALIDATION_WORK};
 use rustbgpd_rpki::VrpTable;
 use rustbgpd_wire::AspaValidation;
 
@@ -963,5 +963,87 @@ fn vrp_delta_page_refreshes_overlapping_aspa_verdict() {
         row.aspa_state,
         AspaValidation::Invalid,
         "exported rows carried the stale ASPA verdict"
+    );
+}
+
+#[test]
+fn sparse_aspa_update_skips_unaffected_prefix_refresh() {
+    let mut m = delta_manager();
+    m.handle_aspa_cache_update(provenance_aspa(65002), None);
+    let rows: Vec<_> = (0..32).map(|i| path(A, i, 65002)).collect();
+    insert_routes(&mut m, A, rows);
+    let new_table = Arc::new(rustbgpd_rpki::AspaTable::new(vec![
+        rustbgpd_rpki::AspaRecord {
+            customer_asn: 65003,
+            provider_asns: vec![65002],
+        },
+        rustbgpd_rpki::AspaRecord {
+            customer_asn: 64999,
+            provider_asns: vec![1],
+        },
+    ]));
+    VALIDATION_WORK.set((0, 0));
+    ASPA_PREFIX_REFRESHES.set(0);
+    m.handle_aspa_cache_update(
+        new_table,
+        Some(crate::fast_hash::AspaAsnSet::from_iter([64999])),
+    );
+    assert_eq!(
+        ASPA_PREFIX_REFRESHES.get(),
+        0,
+        "an unaffected sparse update refreshed exact prefixes across announcing peers"
+    );
+    assert_eq!(
+        VALIDATION_WORK.get().1,
+        32,
+        "each route still gets one cheap customer-ASN filter visit"
+    );
+}
+
+#[test]
+fn mixed_vrp_delta_log_counts_only_vrp_revalidations() {
+    use crate::manager::tests::{CaptureSubscriber, CapturedFields};
+
+    let mut m = delta_manager();
+    m.handle_rpki_cache_update(delta_table(&[]), None);
+    m.handle_aspa_cache_update(provenance_aspa(65002), None);
+    let page = u32::try_from(PAGE).unwrap();
+    let target = path(A, 0, 65002);
+    let target_key = target.prefix;
+    let rows: Vec<_> = (0..=page).map(|i| path(A, i, 65002)).collect();
+    insert_routes(&mut m, A, rows);
+    m.start_aspa_walk(provenance_aspa(65005), None, None);
+    assert!(m.validation_walk.is_some(), "the ASPA sweep stays open");
+
+    let Prefix::V4(prefix) = target_key else {
+        unreachable!();
+    };
+    let vrp = delta_vrp(prefix.addr, prefix.len, prefix.len, 65003);
+    let table = delta_table(std::slice::from_ref(&vrp));
+
+    let events = Arc::new(std::sync::Mutex::new(Vec::<CapturedFields>::new()));
+    let _subscriber = CaptureSubscriber {
+        level: tracing::Level::INFO,
+        events: Arc::clone(&events),
+    }
+    .scoped();
+    tracing::callsite::rebuild_interest_cache();
+    m.start_vrp_walk(table, Some(vec![vrp]), None);
+    while m.advance_validation_walk() {}
+
+    let logs = events.lock().unwrap();
+    let rpki = logs
+        .iter()
+        .find(|row| {
+            row.0
+                .get("message")
+                .is_some_and(|message| message.contains("RPKI cache update re-validation complete"))
+        })
+        .expect("terminal RPKI validation log");
+    assert_eq!(
+        rpki.0.get("routes_revalidated").map(String::as_str),
+        Some("1"),
+        "ASPA-only sweep visits were counted as VRP revalidations: {:?}",
+        rpki.0
     );
 }

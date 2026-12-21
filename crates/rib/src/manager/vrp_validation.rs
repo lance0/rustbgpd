@@ -26,6 +26,8 @@ use crate::route::{AspaContextId, AspaContexts, Route};
 thread_local! {
     // Actual RPKI lookups and ASPA filter visits, including first touch.
     pub(super) static VALIDATION_WORK: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    // Exact prefixes whose paths the ASPA pass refreshes.
+    pub(super) static ASPA_PREFIX_REFRESHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 struct Publication {
@@ -33,6 +35,7 @@ struct Publication {
     started: Instant,
     changed: u64,
     affected: usize,
+    revalidated: u64,
 }
 
 impl Publication {
@@ -42,6 +45,7 @@ impl Publication {
             started: Instant::now(),
             changed: 0,
             affected: 0,
+            revalidated: 0,
         }
     }
 
@@ -60,18 +64,34 @@ struct AspaScan {
 }
 
 impl AspaScan {
+    fn path_affected(&self, route: &Route) -> bool {
+        let Some(changed) = self.customers.as_ref() else {
+            return true;
+        };
+        route
+            .validation_as_path()
+            .is_some_and(|path| path.asns().any(|asn| changed.contains(&asn)))
+    }
+
+    /// Cheap discovery filter for sparse customer updates. An unchanged route
+    /// is still one filter visit, but never reaches exact-prefix refresh.
+    fn cheap_filter(&self, route: &Route) -> bool {
+        let affected = self.path_affected(route);
+        if self.customers.is_some() && !affected {
+            #[cfg(test)]
+            VALIDATION_WORK.set((VALIDATION_WORK.get().0, VALIDATION_WORK.get().1 + 1));
+        }
+        affected
+    }
+
     // Only the fixed slot sweep contributes to the diagnostic sample.
     // A busy prefix can be touched arbitrarily often between pages.
     fn verdict(&mut self, route: &Route, table: &AspaTable, sample: bool) -> AspaValidation {
-        #[cfg(test)]
-        VALIDATION_WORK.set((VALIDATION_WORK.get().0, VALIDATION_WORK.get().1 + 1));
-        if self.customers.as_ref().is_some_and(|changed| {
-            route
-                .validation_as_path()
-                .is_none_or(|path| path.asns().all(|asn| !changed.contains(&asn)))
-        }) {
+        if !self.path_affected(route) {
             return route.aspa_state;
         }
+        #[cfg(test)]
+        VALIDATION_WORK.set((VALIDATION_WORK.get().0, VALIDATION_WORK.get().1 + 1));
         let result = validate_route_aspa_detailed(route, table, &self.contexts);
         if sample {
             self.revalidated += 1;
@@ -213,10 +233,12 @@ impl Discovery {
                 };
                 if let Some(aspa) = &mut aspa {
                     aspa.scanned = aspa.scanned.saturating_add(1);
-                    // The exact-key refresh validates every path once; discovery
-                    // only chooses one live owner per prefix without repeating
-                    // the verdict here.
-                    if Self::represents_prefix(rib, route) {
+                    // The exact-key refresh validates every changed path once.
+                    // A sparse customer update only probes prefixes whose
+                    // path names a changed customer ASN.
+                    let sparse = aspa.customers.is_some();
+                    let affected = aspa.cheap_filter(route);
+                    if affected && (sparse || Self::represents_prefix(rib, route)) {
                         collect(&mut keys, route.prefix);
                     }
                     continue;
@@ -387,14 +409,19 @@ impl RibManager {
         } else {
             None
         };
+        #[cfg(test)]
+        if validate_aspa && job.aspa.is_some() {
+            ASPA_PREFIX_REFRESHES.set(ASPA_PREFIX_REFRESHES.get() + 1);
+        }
         let mut changed = 0;
         let mut aspa_changed = 0;
+        let mut visited_routes = 0_u64;
         for peer in self.unicast_prefix_peers.peers(prefix) {
             let Some(rib) = self.ribs.get_mut(&peer) else {
                 continue;
             };
             let before = changed + aspa_changed;
-            job.routes += rib.revalidate_prefix(
+            let visited = rib.revalidate_prefix(
                 prefix,
                 |route| {
                     let state = table.map_or(route.validation_state, |t| {
@@ -414,6 +441,8 @@ impl RibManager {
                 },
                 |_| changed += 1,
             );
+            job.routes += visited;
+            visited_routes = visited_routes.saturating_add(visited);
             if changed + aspa_changed != before {
                 rib.last_unicast_write = stamp;
             }
@@ -421,6 +450,9 @@ impl RibManager {
         if let Some(vrp) = &mut job.vrp {
             vrp.changed += changed;
             vrp.affected += usize::from(changed != 0);
+            if validate_vrp {
+                vrp.revalidated = vrp.revalidated.saturating_add(visited_routes);
+            }
         }
         if let Some(aspa) = &mut job.aspa {
             aspa.publication.changed += aspa_changed;
@@ -533,9 +565,9 @@ impl RibManager {
                 } else {
                     "full"
                 },
-                // Every exact-key visit checks the pending VRP snapshot,
-                // including keys discovered by a joined ASPA sweep.
-                routes_revalidated = job.routes,
+                // Only paths actually checked against the pending VRP
+                // snapshot count; ASPA-only sweep visits do not.
+                routes_revalidated = vrp.revalidated,
                 changed_routes = vrp.changed,
                 affected_prefixes = vrp.affected,
                 elapsed_ms = vrp.elapsed_ms(),
