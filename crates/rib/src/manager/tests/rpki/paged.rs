@@ -1106,3 +1106,125 @@ fn mixed_vrp_delta_log_counts_only_vrp_revalidations() {
         rpki.0
     );
 }
+
+/// Every stored verdict and every winner must match a fresh validation.
+fn assert_fresh(m: &mut RibManager, seed: u32, round: u32) {
+    use crate::manager::helpers::{validate_route_aspa, validate_route_rpki};
+
+    let contexts = crate::route::AspaContextId::snapshot();
+    let mut all = HashSet::new();
+    for rib in m.ribs.values() {
+        for r in (0..rib.unicast_slot_count()).filter_map(|s| rib.unicast_slot(s)) {
+            let fresh = (
+                validate_route_rpki(r, m.vrp_table.as_deref().unwrap(), m.local_as),
+                validate_route_aspa(r, m.aspa_table.as_deref().unwrap(), &contexts),
+            );
+            assert_eq!(
+                (r.validation_state, r.aspa_state),
+                fresh,
+                "seed={seed} round={round} {} id={}",
+                r.prefix,
+                r.path_id
+            );
+            all.insert(r.prefix);
+        }
+    }
+    let stale = m.recompute_best(&all);
+    assert!(stale.is_empty(), "seed={seed} round={round}: {stale:?}");
+}
+
+/// Sources that differ in local role, Add-Path siblings, sparse and full
+/// updates of both kinds, and paths replaced or withdrawn between pages.
+#[test]
+fn random_multi_source_walks_match_fresh_validation() {
+    use rustbgpd_wire::BgpRole;
+
+    let n = 3 * u32::try_from(PAGE).unwrap() / 2;
+    let route = |source: Ipv4Addr, i: u32, id: u32, pick: u32| {
+        let provider = 65002 + pick % 3;
+        let mut r = make_route_with_as_path(
+            Ipv4Prefix::new(Ipv4Addr::from(0x0a00_0000 + i), 32),
+            source,
+            vec![provider, 65003 + pick % 5, 65003 + pick % 2],
+        );
+        r.path_id = id;
+        r.aspa_context =
+            crate::route::AspaContextId::intern(rustbgpd_wire::AspaValidationContext {
+                neighbor_asn: Some(provider),
+                local_role: (source == B).then_some(BgpRole::Customer),
+                first_as_check_exempt: false,
+            });
+        r
+    };
+    let table = |pick: u32| {
+        Arc::new(rustbgpd_rpki::AspaTable::new(
+            [65003, 65004]
+                .map(|customer_asn| rustbgpd_rpki::AspaRecord {
+                    customer_asn,
+                    provider_asns: vec![65002 + (pick + customer_asn) % 5],
+                })
+                .to_vec(),
+        ))
+    };
+    for seed in [0x2807_u32, 1, 42, 0xdead_beef, 0x5eed] {
+        let mut rng = seed;
+        let mut next = || {
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            rng >> 8
+        };
+        let mut m = delta_manager();
+        m.handle_rpki_cache_update(delta_table(&[]), None);
+        m.handle_aspa_cache_update(table(0), None);
+        for source in [A, B] {
+            let rows = (0..n)
+                .flat_map(|i| [(i, 0), (i, 7)])
+                .map(|(i, id)| route(source, i, id, next()))
+                .collect();
+            routes(&mut m, source, rows);
+        }
+        for round in 1..=4 {
+            let vrps = [delta_vrp(
+                Ipv4Addr::from(0x0a00_0000),
+                22,
+                32,
+                65003 + next() % 2,
+            )];
+            let mut updates = [
+                RibUpdate::RpkiCacheUpdate {
+                    table: delta_table(&vrps),
+                    // A changed range of the same shape covers the old entry.
+                    delta: (next() % 2 == 0).then(|| vrps.to_vec()),
+                    admission: None,
+                },
+                RibUpdate::AspaTableUpdate {
+                    table: table(round),
+                    changed_customer_asns: (next() % 2 == 0)
+                        .then(|| [65003, 65004].into_iter().collect()),
+                    admission: None,
+                },
+            ];
+            if next() % 2 == 0 {
+                updates.reverse();
+            }
+            for update in updates {
+                m.handle_update(update);
+            }
+            loop {
+                for _ in 0..16 {
+                    let i = next() % n;
+                    let source = if next() % 2 == 0 { A } else { B };
+                    if next() % 4 == 0 {
+                        withdraw(&mut m, source, host(i).prefix);
+                    } else {
+                        let id = if next() % 2 == 0 { 0 } else { 7 };
+                        routes(&mut m, source, vec![route(source, i, id, next())]);
+                    }
+                }
+                if !m.advance_validation_walk() {
+                    break;
+                }
+            }
+            assert_fresh(&mut m, seed, round);
+        }
+    }
+}
