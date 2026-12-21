@@ -6733,6 +6733,7 @@ mod tests {
             ("docs/tutorials/quickstart.md", 5),
             ("docs/cookbook/route-server.md", 4),
             ("docs/how-to/explain.md", 7),
+            ("docs/how-to/migrate-gobgp-grpc-clients.md", 9),
             ("docs/reference/operations.md", 4),
         ];
 
