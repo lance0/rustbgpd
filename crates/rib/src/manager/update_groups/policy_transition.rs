@@ -1720,6 +1720,10 @@ impl RibManager {
         &self,
         peer: PeerId,
     ) -> bool {
+        // Both shared paths reserve directly, outside the commit ladder.
+        if self.export_reload_held(peer) {
+            return false;
+        }
         let only_unicast = self
             .peer_sendable_families
             .get(&peer)

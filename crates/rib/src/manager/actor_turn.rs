@@ -132,6 +132,7 @@ impl ActorTurn {
                 (None, Some(replacements.len()))
             }
             RibUpdate::ReevaluatePeerExportPolicies { peers, .. } => (None, Some(peers.len())),
+            RibUpdate::SetExportReloadHolds { peers, .. } => (None, Some(peers.len())),
             _ => (None, None),
         };
         let peer = match update {

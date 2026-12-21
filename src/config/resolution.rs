@@ -1598,6 +1598,21 @@ impl Config {
         self.resolve_neighbor_pinned(&neighbor, external_pinned)
     }
 
+    /// Resolve only the accepting group's settings at this member's address.
+    /// The policy walk owns chain compilation and its shared set store.
+    pub(crate) fn dynamic_member_transport(
+        &self,
+        addr: IpAddr,
+        remote_asn: u32,
+        group_name: &str,
+    ) -> Option<TransportConfig> {
+        let group = self.peer_groups.get(group_name)?;
+        let member = Self::dynamic_member(addr, remote_asn, "", group, group_name);
+        self.resolve_neighbor_pinned_with_store(&member, false, None, LinkLocalScopeMode::Strict)
+            .ok()
+            .map(|resolved| resolved.transport_config)
+    }
+
     pub(super) fn resolve_dynamic_range_for_comparison(
         &self,
         addr: IpAddr,

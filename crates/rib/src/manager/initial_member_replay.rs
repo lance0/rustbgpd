@@ -1009,6 +1009,7 @@ impl RibManager {
                 super::DirtyEpisode {
                     since,
                     counted_reconcile_refusal: true,
+                    reload_released: false,
                 },
             );
         }

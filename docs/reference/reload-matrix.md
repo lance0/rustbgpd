@@ -49,6 +49,7 @@ prints the result as `SIGHUP reload route`:
 |---|---|---|
 | **generation** | Static or interface-only `[[neighbors]]`, `[peer_groups]`, BFD member attachments (including a `[[dynamic_neighbors]]` range's `bfd`), inline policy / neighbor sets / global chains, `[policy.conditional_advertisements]` definitions and neighbor or peer-group attachments, `.rpol` content, dataset contents, dataset bindings (added, removed, or re-mapped `[policy.datasets]` entries), or outbound prefix maxima changed without an incompatible family. This includes adding or removing a whole static neighbor that carries `md5_password` or `ttl_security` | One owned runtime generation: one action per static neighbor from one resolved candidate; a later failure restores retained state and rejects cleanly when compensation is confirmed. Uncertain settlement recovery-fences the daemon |
 | **sequential** | No generation-class or dataset change, or a generation-class change together with TCP-AO rotation or a listener MD5/GTSM edit while dataset contents, dataset bindings, and BFD attachments are unchanged | The existing per-subsystem steps. A listener MD5/GTSM edit applies before the remaining steps; a later failure reconciles the listener with the acknowledged partial runtime's inventory before halting with an authoritative known-partial receipt (a reconciliation that cannot settle fences as known divergence) |
+| **rejected** | A sequential reload (TCP-AO rotation or listener MD5/GTSM edit) changes both policy (catalog, datasets, inline rules or chain attachments) and export settings on any group or neighbor. `--diff` and SIGHUP reject even edits on different peers, a dynamic group's chain change with `route_server_client`, or moving `remove_private_as` between group and neighbor without changing its final value. | No effect. Split into two reloads: apply authentication separately, then reload policy and export settings together. |
 | **rejected** | Dataset content/binding or BFD attachment changes combined with TCP-AO rotation or a listener MD5/GTSM edit; a sequential candidate that adds, removes or edits an interface-only neighbor; a sequential candidate whose peer-group edit adds or changes a config-file-only group field (below), or that changes a conditional-advertisement definition or neighbor attachment; or a generation-class/dataset change combined with `[[dynamic_neighbors]]`, EVPN runtime tables, `[[fib_tables]]`, or `honor_graceful_shutdown` / `honor_blackhole` | No effect; apply independently reloadable families separately |
 
 The sequential route applies peer-group edits as `SetPeerGroup` definitions,
@@ -144,6 +145,16 @@ for example, with `max_prefix_action = "shutdown"`, lowering a per-family
 inbound cap below the current count tears down the session immediately. Mixing
 a hot-applied edit with a session-reset edit on the same neighbor applies both
 through one session rebuild.
+On the generation route, a static neighbor awaiting replacement or removal
+keeps its old import and export chains, including their dataset contents,
+until the old session stops. If conditional advertisements or datasets also
+change, neighbors being replaced pause new announcements until the generation
+applies or rolls back.
+When a generation or a live peer-group edit changes export policy and wire
+settings together, affected sessions pause new announcements until both
+changes apply or both roll back.
+Already queued updates keep their original settings. Graceful Restart helpers
+can still withdraw stale routes during the pause.
 
 In `rustbgpd --diff --json`, a field's `impact: "hot_applied"` describes
 this in-place application path; it is not a promise that BGP stays Established.
@@ -334,7 +345,7 @@ that rebuild sessions still require fresh scope resolution during planning.
 | `prefix_orf_receive` | live (effective next session) | RFC 5291/5292 Address-Prefix ORF receive capability — advertised in OPEN. Like `add_path`/`role`, a toggle is reconciled by the ReconcilePeers delete/re-add path and takes effect on the next session; an established session keeps whatever ORF it negotiated. Reported by `describe_neighbor_changes`; a transaction-model edit is a supported `[[neighbors]] modify`. |
 | `disable_ipv4_unicast` | live (effective next session) | IPv6-only peering: drops IPv4 unicast from the advertised MultiProtocol capability and suppresses the RFC 4760 §8 implicit-IPv4 fallback — both OPEN-time properties, so a toggle takes effect on the next session. Rejected at load when the effective `families` resolve to `ipv4_unicast` only. |
 | `link_local_next_hop` | live (effective next session) | Experimental Link-Local Next Hop capability 77, advertised in OPEN. A toggle is reconciled by the ReconcilePeers delete/re-add path and takes effect on the next session. Rejected at load unless the neighbor is interface-bound IPv6 link-local. |
-| `remove_private_as` | live | Applied to every outbound advertisement once the session accepts the new value. Routes already advertised are re-emitted in the background after the reload returns, one peer at a time. |
+| `remove_private_as` | live | When a generation also changes export policy, new advertisements wait for both the policy and the export settings (`remove_private_as`, `local_ipv6_nexthop`). Already queued updates use the prior settings. Routes already advertised are re-emitted in the background, one peer at a time. |
 | `discard_path_attributes` | live (purge session reset) | Effective-list changes purge-reset the primary and any inbound collision candidate before rebuilding the static peer. Ordinary GR retention is bypassed: Cease/4 is sent normally, or RFC 8538 Cease/9 wraps Administrative Reset when Notification GR is negotiated. Previously accepted routes disappear before the replacement session can relearn them. None and an explicit empty list are effective-equivalent. |
 | `add_path` | live (effective next session) | RFC 7911 Add-Path send/receive modes and experimental Paths-Limit `receive_max` are negotiated in OPEN. On SIGHUP the reconciler rebuilds the session immediately; a lowered receive cap starts with fresh path accounting on the replacement session. |
 | `log_level` | live | Per-peer tracing level, replaced on SIGHUP without a restart. Each event in a session's span is checked against the current levels, so an edit reaches sessions already running as well as new ones, and an unchanged reload keeps them. The global `RUST_LOG` filter, including any span directives written there, stays restart-required (read once at startup). |
@@ -524,10 +535,15 @@ a lost acknowledgement or uncertain restoration fences the reload. Inheritance
 uses the group that accepted the dynamic member, and preserves its session
 identity, interface, learned ASN and administrative state.
 
-A mixed session-shaping group edit retains the reconnect boundary for those
-dynamic transport knobs. Resolved policy chains, RIB-owned outbound prefix
-maxima and manager-owned max-prefix restart scheduling still update through
-their separate paths. Per-peer tracing directives remain scoped to configured
+If the group changes settings that require a new session, an accepted dynamic
+member keeps its running import and export policies and their dataset contents
+until reconnect. Later reloads still compare against the running session.
+The member keeps `local_ipv6_nexthop` and `remove_private_as` with those
+policies. Restoring just the original hold time does not release a policy
+if either export setting is still pending. Policy edits apply live when the
+settings match again or an all-hot edit brings the export settings up to date.
+RIB-owned outbound prefix maxima and manager-owned max-prefix restart scheduling
+still update separately. Per-peer tracing directives remain scoped to configured
 static neighbors.
 
 | Field | Class | Notes |
