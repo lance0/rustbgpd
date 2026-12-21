@@ -3551,28 +3551,39 @@ async fn reconnect_rederives_llgr_promotion_from_the_new_open() {
 
 #[tokio::test(start_paused = true)]
 async fn zero_llst_ends_retention_when_the_last_gr_family_expires() {
-    let (_tx, mut manager) = direct_manager(None);
-    let source = retention_source();
-    let _rx = reconnect_with_llgr_stale_time(&mut manager, source, &[V4_UNICAST], &[V4_UNICAST], 0);
-    announce_dual_stack(&mut manager, source);
-    let mut down = gr_with_llgr(source, 120, vec![V4_UNICAST], vec![V4_UNICAST], 3600);
-    // LLGR is enabled locally, but the peer offers no additional time.
-    if let RibUpdate::PeerGracefulRestart {
-        peer_llgr_families, ..
-    } = &mut down
-    {
-        peer_llgr_families[0].stale_time = 0;
+    for families in [vec![V4_UNICAST], vec![V4_UNICAST, V6_UNICAST]] {
+        let (_tx, mut manager) = direct_manager(None);
+        let source = retention_source();
+        let _rx = reconnect_with_llgr_stale_time(&mut manager, source, &families, &families, 0);
+        announce_dual_stack(&mut manager, source);
+        let expected = if families.contains(&V6_UNICAST) {
+            2.0
+        } else {
+            1.0
+        };
+        let mut down = gr_with_llgr(source, 120, families.clone(), families, 3600);
+        // LLGR is enabled locally, but the peer offers no additional time.
+        if let RibUpdate::PeerGracefulRestart {
+            peer_llgr_families, ..
+        } = &mut down
+        {
+            for family in peer_llgr_families {
+                family.stale_time = 0;
+            }
+        }
+        manager.handle_update(down);
+        assert_eq!(gr_gauges(&manager, source), (1.0, expected));
+        tokio::time::advance(Duration::from_secs(120)).await;
+        manager.advance_stale_expiry(crate::manager::graceful_restart::StaleExpiry::Gr(
+            tokio::time::Instant::now(),
+        ));
+        assert!(adj_route(&manager, source, retention_v4_prefix()).is_none());
+        assert!(adj_route(&manager, source, retention_v6_prefix()).is_none());
+        assert!(!manager.llgr_peers.contains_key(&source));
+        assert_eq!(manager.peer_retention(source).next_deadline, None);
+        assert_eq!(gr_gauges(&manager, source), (0.0, 0.0));
+        assert!(!manager.in_graceful_restart(source));
     }
-    manager.handle_update(down);
-    assert_eq!(gr_gauges(&manager, source), (1.0, 1.0));
-    tokio::time::advance(Duration::from_secs(120)).await;
-    manager.advance_stale_expiry(crate::manager::graceful_restart::StaleExpiry::Gr(
-        tokio::time::Instant::now(),
-    ));
-    assert!(adj_route(&manager, source, retention_v4_prefix()).is_none());
-    assert_eq!(manager.peer_retention(source).next_deadline, None);
-    assert_eq!(gr_gauges(&manager, source), (0.0, 0.0));
-    assert!(!manager.in_graceful_restart(source));
 }
 
 #[tokio::test(start_paused = true)]

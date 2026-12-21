@@ -1429,13 +1429,15 @@ impl RibManager {
         // Keep earlier LLSTs visible to replacement and collision failover.
         // A new zero LLST prevents promotion, not retention of paths already
         // LLGR-stale. finish_llgr_expiry drops the entry after the last timer.
-        let awaiting = self.llgr_peers.entry(peer).or_default();
-        awaiting.extend(llgr_families);
+        let mut awaiting = llgr_families;
         awaiting.extend(
             non_llgr_families
                 .into_iter()
                 .filter(|&(afi, safi)| self.llgr_stale_deadlines.contains_key(&(peer, afi, safi))),
         );
+        if !awaiting.is_empty() {
+            self.llgr_peers.entry(peer).or_default().extend(awaiting);
+        }
         super::retire_hash_set(&mut affected, &mut checkpoint);
         super::retire_hash_set(&mut fs_affected, &mut checkpoint);
         super::retire_hash_set(&mut evpn_affected, &mut checkpoint);
