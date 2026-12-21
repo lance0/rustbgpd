@@ -791,7 +791,7 @@ impl PeerManager {
     /// not undo the bound peer's installed policies. Defer it; the commit or
     /// rollback that clears the stage wakes the loop, which reconciles again.
     fn defer_unnumbered_while_staged(&mut self) -> bool {
-        if !self.config_snapshot_staged {
+        if !self.config_snapshot_staged && !self.conditional_reconcile_fenced {
             return false;
         }
         if let Some(unnumbered) = self.unnumbered.as_mut() {

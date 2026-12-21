@@ -342,6 +342,7 @@ impl PeerManager {
                 }
             }
             ReloadGenerationOutcome::CompensationAmbiguous(error) => {
+                self.conditional_reconcile_fenced = true;
                 self.fence_bfd_reload().await;
                 let _ = self.end_import_retention_scope(false).await;
                 ReloadGenerationOutcome::CompensationAmbiguous(error)

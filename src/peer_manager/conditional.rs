@@ -141,6 +141,7 @@ impl PeerManager {
             .await;
         if matches!(result, Err(Unacknowledged(_))) {
             self.conditional_install_uncertain = true;
+            self.conditional_reconcile_fenced |= wait != ConditionalReplyWait::Retrying;
         }
         result
     }
@@ -154,17 +155,20 @@ impl PeerManager {
         wait: ConditionalReplyWait,
     ) -> Result<Option<ConditionalAdvertisementPrior>, ConditionalRequestError> {
         let uncertain = self.conditional_install_uncertain;
-        if !uncertain && set == self.conditional_advertisements {
-            return Ok(None);
-        }
-        // Owned installs precede the chain snapshot. The normal post-commit
-        // reconcile installs just the candidate; a failed reconcile therefore
-        // leaves the more restrictive intersection in place until retry.
+        // A dataset swap can change the decision without changing the
+        // definition. Freeze it before comparing the two installs.
         let prior_gates = if wait == ConditionalReplyWait::Owned {
-            pair_gates(&mut set, &self.conditional_advertisements)
+            pair_gates(
+                &mut set,
+                &self.conditional_advertisements,
+                swapping_datasets,
+            )
         } else {
             BTreeMap::new()
         };
+        if !uncertain && set == self.conditional_advertisements {
+            return Ok(None);
+        }
         let capture = self
             .conditional_rib_request(wait, |reply| RibUpdate::InstallConditionalAdvertisements {
                 set: set.clone(),
@@ -308,6 +312,9 @@ impl PeerManager {
     /// loop's `select!` after an exponential backoff, so an unresponsive or
     /// closed RIB costs one bounded attempt per backoff interval instead of
     /// one before every command.
+    /// Until the closing install succeeds, the intersection can delay new
+    /// announcements. An outstanding route suppressed only by the new gate
+    /// can also remain advertised until that install resyncs the peer.
     pub(super) async fn reconcile_conditional_advertisements(&mut self) {
         self.conditional_reconcile_pending = false;
         let set = match self.conditional_set(&self.current_config) {
@@ -409,6 +416,7 @@ fn owner_configured(config: &Config, key: &PeerKey, interface_only: bool) -> boo
 fn pair_gates(
     set: &mut ConditionalAdvertisementSet,
     installed: &ConditionalAdvertisementSet,
+    swapping: &[String],
 ) -> BTreeMap<Arc<str>, Arc<str>> {
     let mut copies = BTreeMap::new();
     for (endpoint, names) in &installed.attachments {
@@ -422,7 +430,12 @@ fn pair_gates(
                 continue;
             }
             let next = set.attachments.entry(endpoint.clone()).or_default();
-            if next.contains(name) && set.definitions.contains(old) {
+            if next.contains(name)
+                && set.definitions.contains(old)
+                && !old.condition_policy.as_ref().is_some_and(|policy| {
+                    swapping.iter().any(|name| policy.references_dataset(name))
+                })
+            {
                 continue;
             }
             let copy = copies.entry(Arc::clone(name)).or_insert_with(|| {

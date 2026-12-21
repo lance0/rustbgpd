@@ -774,7 +774,9 @@ changing the chains. Keep the prior predicate at its last applied decision.
 The candidate tracks condition changes and settle timers as usual, including
 the dataset rule above. A route must pass both gates during this interval.
 The post-commit reconcile removes the prior gate and resyncs affected peers.
-If that reconcile needs a retry, the extra restriction stays in force.
+If that reconcile needs a retry, new announcements still face both gates.
+A route already advertised that only the new gate suppresses can remain
+advertised until the closing install succeeds and the peer resyncs.
 An interface-only neighbor waiting for a rebind keeps its original gate
 until the old session stops.
 

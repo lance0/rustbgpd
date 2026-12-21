@@ -6137,6 +6137,88 @@ async fn paired_gate_survives_chain_undo_at_each_late_refusal() {
     }
 }
 
+// An unwind that cannot put one chain back keeps both gates, but it
+// also restored `current_config`, which asks for a reconcile. The owner loop
+// runs that reconcile before the fail-stop.
+#[tokio::test]
+async fn review_failed_unwind_keeps_both_gates_through_the_next_loop_turn() {
+    let fixture = RsFixture::new();
+    let prior = group_attachment(&fixture, "conditional_advertisements = [\"backup\"]\n");
+    let mut harness = GenerationHarness::new(&prior);
+    let (log, relay) = relay_conditional_to_real_rib(&mut harness);
+    std::fs::write(fixture.dir.path().join("members.rpol"), RS_RPOL_MED_20).unwrap();
+    let mut next = fixture.base_toml();
+    next.push_str("\n[[neighbors]]\naddress = \"10.0.0.90\"\nremote_asn = 65090\n");
+    harness.mgr.fail_next_peer_start = true;
+    harness.counters[&"10.0.0.2".parse::<IpAddr>().unwrap()]
+        .drop_exports_after
+        .store(1, Ordering::SeqCst);
+    fixture.write_toml(&next);
+    let outcome = harness.apply(&fixture.load()).await;
+    assert!(
+        matches!(outcome, ReloadGenerationOutcome::CompensationAmbiguous(_)),
+        "{outcome:?}"
+    );
+    let paired = harness.mgr.conditional_advertisements.clone();
+    assert!(paired.definitions.iter().any(|d| d.retiring));
+    assert!(!conditional_log(&log).iter().any(|entry| entry == "restore"));
+    harness.mgr.run_due_reconciles().await;
+    assert_eq!(harness.mgr.conditional_advertisements, paired);
+    harness.shutdown().await;
+    relay.abort();
+}
+
+// One session installs the edit, answers late and loses its undo. The
+// snapshot cannot prove the old chain is back, regardless of walk order.
+#[tokio::test(start_paused = true)]
+async fn ambiguous_catalog_undo_does_not_restore_the_old_gate_alone() {
+    let fixture = RsFixture::new();
+    fixture.write_toml(&fixture.base_toml().replace(
+        "[peer_groups.members]",
+        "[policy.conditional_advertisements.backup]\nadvertise_policy = \"members-out\"\n\
+         advertise_if = \"absent\"\ncondition_prefixes = [\"0.0.0.0/0\"]\n\n\
+         [peer_groups.members]\nconditional_advertisements = [\"backup\"]",
+    ));
+    let prior = fixture.load();
+    let mut harness = GenerationHarness::new(&prior);
+    let (log, relay) = relay_conditional_to_real_rib(&mut harness);
+    std::fs::write(fixture.dir.path().join("members.rpol"), RS_RPOL_MED_20).unwrap();
+    let first = "10.0.0.2".parse::<IpAddr>().unwrap();
+    harness.counters[&first]
+        .drop_exports_after
+        .store(1, Ordering::SeqCst);
+    harness.counters[&first]
+        .late_export_acks
+        .store(1, Ordering::SeqCst);
+    let result = Box::pin(
+        harness
+            .mgr
+            .sync_rpol_policies_owned(fixture.load().policy.rpol_snapshot()),
+    )
+    .await;
+    assert!(
+        matches!(
+            result,
+            OwnedCatalogMutationOutcome::CompensationAmbiguous(_)
+        ),
+        "{result:?}"
+    );
+    assert_eq!(harness.export_installs("10.0.0.2"), 1);
+    harness.mgr.conditional_reconcile_pending = true;
+    harness.mgr.run_due_reconciles().await;
+    assert_eq!(conditional_log(&log), ["install [10.0.0.2, 2001:db8::3]"]);
+    assert!(
+        harness
+            .mgr
+            .conditional_advertisements
+            .definitions
+            .iter()
+            .any(|d| d.retiring)
+    );
+    harness.shutdown().await;
+    relay.abort();
+}
+
 /// ADR-0137 peer-group inheritance through reload: attaching, changing, and
 /// detaching at the group settle every inheriting static member without
 /// replacing a session.
@@ -6966,8 +7048,7 @@ async fn inject_condition_route(harness: &GenerationHarness) {
 
 /// ADR-0137: a forward re-observation the RIB never acknowledges fails the
 /// generation as ambiguous. The RIB may have re-observed against the
-/// candidate dataset, and the content-only swap left no install capture
-/// to undo it with.
+/// candidate dataset. Keep both gates until fail-stop.
 #[tokio::test]
 async fn unacknowledged_condition_reobservation_marks_the_generation_ambiguous() {
     let fixture = RsFixture::new();
@@ -7009,8 +7090,8 @@ async fn unacknowledged_condition_reobservation_marks_the_generation_ambiguous()
     );
     assert_eq!(
         conditional_log(&log),
-        Vec::<String>::new(),
-        "the content-only swap installs nothing"
+        ["install [10.0.0.2]"],
+        "the content-only swap must keep the prior gate"
     );
     harness.shutdown().await;
     drop_reobserve.abort();
@@ -7019,8 +7100,7 @@ async fn unacknowledged_condition_reobservation_marks_the_generation_ambiguous()
 
 /// ADR-0137: a step after a successful re-observation fails, and the unwind
 /// rolls the dataset back. Conditions then match the restored dataset: the
-/// unwind restores the re-observation's capture, since the content-only swap
-/// made the install a no-op with nothing of its own to restore.
+/// unwind restores the decision captured before the content-only swap.
 #[tokio::test]
 async fn late_failure_after_condition_reobservation_restores_condition_state() {
     let fixture = RsFixture::new();
@@ -7050,7 +7130,10 @@ async fn late_failure_after_condition_reobservation_restores_condition_state() {
     };
     assert!(error.contains("prior generation restored"), "{error}");
     assert_eq!(harness.mgr.current_config, prior);
-    assert_eq!(conditional_log(&log), ["reobserve", "restore"]);
+    assert_eq!(
+        conditional_log(&log),
+        ["install [10.0.0.2]", "reobserve", "restore"]
+    );
     // The restore was acknowledged, so the RIB has already applied it.
     assert_eq!(
         condition_state(&metrics).as_deref(),

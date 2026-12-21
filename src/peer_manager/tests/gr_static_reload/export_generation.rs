@@ -566,3 +566,73 @@ async fn catalog_policy_edit_cannot_pair_the_new_gate_with_the_old_chain() {
         Vec::<AsPath>::new()
     );
 }
+
+// The gate definition is unchanged. The published dataset lets it advertise
+// while the candidate chain denies; a later step then fails. The old chain
+// must not come back in front of the candidate dataset's applied decision.
+#[tokio::test]
+async fn review_dataset_gate_rollback_cannot_expose_the_restored_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.toml");
+    let policy = dir.path().join("members.rpol");
+    std::fs::write(
+        &policy,
+        r"dataset prefix-set primary
+policy primary-up {
+  term selected { if route.prefix in primary { accept } }
+  term rest { reject }
+}",
+    )
+    .unwrap();
+    let write = |chain: &str, primary: &str, tail: &str| {
+        std::fs::write(dir.path().join("primary.list"), primary).unwrap();
+        let toml = format!(
+            r#"{BASE}
+[policy]
+rpol_files = [{policy:?}]
+[policy.datasets.primary]
+path = "primary.list"
+[policy.conditional_advertisements.backup]
+advertise_policy = "pass"
+advertise_if = "present"
+condition_prefixes = ["192.0.2.0/24"]
+condition_policy = "primary-up"
+settle_time = 0
+{CLIENT}
+export_policy_chain = ["{chain}"]
+conditional_advertisements = ["backup"]
+{tail}"#
+        );
+        std::fs::write(&file, tier_authorized_uds_test_config(&toml)).unwrap();
+    };
+    write("pass", "198.51.100.0/24", "");
+    let initial = Config::load_with_diagnostics(file.to_str().unwrap()).unwrap();
+    let (mut f, mut socket) = Box::pin(client(&initial)).await;
+    announce(&f, target()).await;
+    announce(&f, barrier()).await;
+    await_loc_rib_count(&f.rib_tx, 3).await;
+    assert_eq!(advertised_count(&f.rib_tx, f.source_peer).await, 0);
+    write(
+        "block",
+        "192.0.2.0/24",
+        "[[neighbors]]\naddress = \"127.0.0.90\"\nremote_asn = 65090\n",
+    );
+    let bindings = &initial.policy.dataset_bindings;
+    let mut next =
+        Config::load_with_diagnostics_and_staged_datasets(file.to_str().unwrap(), bindings)
+            .unwrap();
+    let staged = next.prepare_staged_datasets(bindings);
+    let datasets = staged.prepare_generation(&initial, &next).unwrap();
+    assert_eq!(datasets.changed_names(), ["primary"]);
+    let actions = plan_reload_peer_actions(&f.mgr.current_config, &next).unwrap();
+    f.mgr.fail_next_peer_start = true;
+    let outcome = Box::pin(f.mgr.apply_reload_generation(next, actions, datasets)).await;
+    assert!(
+        matches!(outcome, ReloadGenerationOutcome::FullyCompensated(_)),
+        "{outcome:?}"
+    );
+    f.mgr.run_due_reconciles().await;
+    let seen = before_refresh(&mut socket).await;
+    f.rib_task.abort();
+    assert_eq!(seen, Vec::<AsPath>::new());
+}
