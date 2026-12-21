@@ -637,6 +637,48 @@ fn diff_rejects_sequential_candidate_with_file_only_group_change() {
     ));
 }
 
+#[test]
+fn sequential_export_pairing_follows_inheritance_not_the_whole_catalog() {
+    let prior = rs(RS_TOML);
+    let policy = RS_TOML
+        .replace("hold_time = 180", "hold_time = 180\nttl_security = true")
+        .replace(
+            "[policy.definitions.members-out]\ndefault_action = \"permit\"",
+            "[policy.definitions.members-out]\ndefault_action = \"deny\"",
+        );
+    let route = |toml: &str| diff_config(&prior, &rs(toml)).sighup_route;
+    for field in [
+        "remove_private_as = \"all\"",
+        "local_ipv6_nexthop = \"2001:db8::1\"",
+    ] {
+        let inherited = policy.replace("hold_time = 90", &format!("hold_time = 90\n{field}"));
+        assert!(matches!(
+            route(&inherited),
+            SighupReloadRoute::Rejected { .. }
+        ));
+        let direct = policy.replace(
+            "remote_asn = 65002",
+            &format!("remote_asn = 65002\n{field}"),
+        );
+        assert!(matches!(route(&direct), SighupReloadRoute::Rejected { .. }));
+        let unrelated = policy.replace(
+            "remote_asn = 65004",
+            &format!("remote_asn = 65004\n{field}"),
+        );
+        assert!(matches!(
+            route(&unrelated),
+            SighupReloadRoute::Sequential { .. }
+        ));
+    }
+    let live = policy.replace("max_prefixes = 1000", "max_prefixes = 900");
+    assert!(matches!(route(&live), SighupReloadRoute::Sequential { .. }));
+    let timer = policy.replace("hold_time = 90", "hold_time = 60");
+    assert!(matches!(
+        route(&timer),
+        SighupReloadRoute::Sequential { .. }
+    ));
+}
+
 /// A group added on the sequential route has no running group to keep its
 /// config-file-only fields in, and the outbound-limit step only updates
 /// groups that already exist. Either kind of field on an added group

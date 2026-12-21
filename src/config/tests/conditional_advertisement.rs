@@ -34,6 +34,28 @@ address = "10.0.0.3"
 remote_asn = 65003
 "#;
 
+#[test]
+fn sequential_pairing_checks_only_attached_export_predicates() {
+    let prior = parse(BASE).unwrap();
+    let edit = BASE
+        .replace("default_action = \"deny\"", "default_action = \"permit\"")
+        .replace(
+            "remote_asn = 65003",
+            "remote_asn = 65003\nttl_security = true",
+        );
+    for (asn, blocked) in [(65002, true), (65003, false)] {
+        let desired = edit.replace(
+            &format!("remote_asn = {asn}"),
+            &format!("remote_asn = {asn}\nremove_private_as = \"all\""),
+        );
+        let diff = diff_config(&prior, &parse(&desired).unwrap());
+        assert_eq!(
+            matches!(diff.sighup_route, SighupReloadRoute::Rejected { .. }),
+            blocked
+        );
+    }
+}
+
 fn with_definition_line(old: &str, new: &str) -> String {
     assert!(BASE.contains(old), "fixture lacks {old:?}");
     BASE.replacen(old, new, 1)

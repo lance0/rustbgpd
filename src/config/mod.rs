@@ -8256,10 +8256,100 @@ fn conditional_advertisement_changes(old: &Config, new: &Config) -> Vec<String> 
     changes
 }
 
-/// Reject a sequential-route candidate whose peer-group edits include
-/// config-file-only fields that route cannot apply. Each reason names the
-/// group, its fields, and the families that selected the sequential route,
-/// so the operator can reload the two halves separately.
+/// Only inputs to export selection, admission or wire encoding belong here.
+/// In particular, changing authentication, timers or a receive limit alongside
+/// a policy is not a reason to block a sequential reload.
+fn export_settings_changed(old: &ResolvedNeighbor, new: &ResolvedNeighbor) -> bool {
+    let a = &old.transport_config;
+    let b = &new.transport_config;
+    a.route_server_client != b.route_server_client
+        || a.rs_control_communities != b.rs_control_communities
+        || a.interpret_rfc1997 != b.interpret_rfc1997
+        || a.route_reflector_client != b.route_reflector_client
+        || a.orr_vantage != b.orr_vantage
+        || a.per_client_best != b.per_client_best
+        || a.local_ipv6_nexthop != b.local_ipv6_nexthop
+        || a.remove_private_as != b.remove_private_as
+        || a.send_non_transitive_extended_communities != b.send_non_transitive_extended_communities
+        || a.local_address != b.local_address
+        || a.peer.local_role != b.peer.local_role
+        || a.peer.remote_asn != b.peer.remote_asn
+        || a.peer.families != b.peer.families
+        || a.peer.disable_ipv4_unicast != b.peer.disable_ipv4_unicast
+        || a.peer.link_local_next_hop != b.peer.link_local_next_hop
+        || a.peer.prefix_orf_receive != b.peer.prefix_orf_receive
+        || a.peer.add_path_send != b.peer.add_path_send
+        || a.peer.add_path_send_max != b.peer.add_path_send_max
+        || a.peer.llgr_stale_time != b.peer.llgr_stale_time
+}
+
+/// The sequential executor publishes the catalog before group and neighbor
+/// changes, outside the generation's outbound hold. Check the effective pair,
+/// not whether any policy and any group happened to change in the same file.
+/// Dataset changes are already incompatible with this executor.
+fn sequential_export_conflict(old: &Config, new: &Config) -> Option<String> {
+    let by_key: HashMap<_, _> = new.neighbors.iter().map(|n| (neighbor_key(n), n)).collect();
+    let mut prior = ChunkedSetStore::default();
+    let mut next = ChunkedSetStore::default();
+    let mut gates = None;
+    for neighbor in &old.neighbors {
+        let Some(candidate) = by_key.get(&neighbor_key(neighbor)) else {
+            continue;
+        };
+        let (Ok(a), Ok(b)) = (
+            old.resolve_neighbor_for_comparison(neighbor, prior.next_store()),
+            new.resolve_neighbor_for_comparison(candidate, next.next_store()),
+        ) else {
+            // Invalid neighbors are reported by validation, not as a conflict.
+            continue;
+        };
+        if !export_settings_changed(&a, &b) {
+            continue;
+        }
+        let attached = old.effective_conditional_advertisements(neighbor);
+        if a.export_policy != b.export_policy
+            || (!attached.is_empty() && {
+                // An unchanged attachment can still name an edited predicate.
+                let (before, after) = gates.get_or_insert_with(|| {
+                    (
+                        old.conditional_advertisement_set(),
+                        new.conditional_advertisement_set(),
+                    )
+                });
+                matches!((before, after), (Ok(before), Ok(after)) if attached.iter().any(|name| {
+                    before.definitions.iter().find(|d| d.name.as_ref() == name)
+                        != after.definitions.iter().find(|d| d.name.as_ref() == name)
+                }))
+            })
+        {
+            return Some(format!("neighbor {}", neighbor.label()));
+        }
+    }
+    // The range roster cannot change on this route. Resolve before selecting
+    // an ORR address: the network address need not be a valid member vantage.
+    for range in &old.dynamic_neighbors {
+        let resolve = |config: &Config| {
+            let group = config.peer_groups.get(&range.peer_group)?;
+            let addr = dynamic_range_representative_addr(&range.prefix)?;
+            config
+                .resolve_dynamic_range_for_comparison(addr, range, group)
+                .ok()
+        };
+        if let (Some((a, av)), Some((b, bv))) = (resolve(old), resolve(new))
+            && (av != bv || export_settings_changed(&a, &b))
+            && a.export_policy != b.export_policy
+        {
+            return Some(format!(
+                "dynamic range {} (peer group {:?})",
+                range.prefix, range.peer_group
+            ));
+        }
+    }
+    None
+}
+
+/// Reject a sequential-route candidate whose changes cannot be applied
+/// safely by independent steps. Name the families to reload separately.
 #[must_use]
 pub fn reject_unappliable_sequential_reload(
     route: SighupReloadRoute,
@@ -8286,15 +8376,21 @@ pub fn reject_unappliable_sequential_reload(
     if old.policy.route_flap_dampening != pinned.policy.route_flap_dampening {
         blocked.push("policy.route_flap_dampening".to_string());
     }
-    if blocked.is_empty() {
-        return SighupReloadRoute::Sequential { reasons };
-    }
     let families = reasons.join(", ");
-    SighupReloadRoute::Rejected {
-        reasons: blocked
-            .into_iter()
-            .map(|group| format!("{group} changed together with {families}"))
-            .collect(),
+    for reason in &mut blocked {
+        reason.push_str(" changed together with ");
+        reason.push_str(&families);
+    }
+    if let Some(target) = sequential_export_conflict(old, &pinned) {
+        blocked.push(format!(
+            "{target} changes both export policy and export settings; reload {families} \
+             separately, then reload the policy and export settings together"
+        ));
+    }
+    if blocked.is_empty() {
+        SighupReloadRoute::Sequential { reasons }
+    } else {
+        SighupReloadRoute::Rejected { reasons: blocked }
     }
 }
 
