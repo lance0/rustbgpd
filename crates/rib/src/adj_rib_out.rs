@@ -1387,8 +1387,12 @@ impl AdjRibOut {
     fn set_received_source_path_id(&mut self, handle: u32, source: u32) {
         let slot = handle as usize;
         if source != 0 && self.received_source_path_ids.len() <= slot {
+            // Grow only through the segment holding this slot, not to the
+            // slab's high-water mark, so a late non-zero ID does not
+            // initialize every slot in the table.
+            let segment_end = (slot / SEGMENT + 1) * SEGMENT;
             self.received_source_path_ids
-                .resize(self.routes.slot_count(), 0);
+                .resize(segment_end.min(self.routes.slot_count()), 0);
         }
         if let Some(entry) = self.received_source_path_ids.get_mut(slot) {
             *entry = source;
@@ -3117,6 +3121,35 @@ mod tests {
         assert_eq!(
             rib.next_hop_override(&prefix, 1023),
             Some(&NextHopAction::Self_)
+        );
+    }
+
+    #[test]
+    fn first_nonzero_received_path_id_provisions_at_most_one_segment() {
+        let mut rib = AdjRibOut::new(PeerId::from_addr("192.0.2.1".parse().unwrap()));
+        let prefix = |n| Prefix::V4(Ipv4Prefix::new(Ipv4Addr::from(0x0a00_0000_u32 + n), 32));
+        // The receiver uses Add-Path, but all winners so far came from
+        // ordinary sources. Keep the table live while recycling slot zero.
+        for n in 0..u32::try_from(4 * SEGMENT).unwrap() {
+            rib.insert_with_next_hop_and_source(make_route(prefix(n), 1), None, 0, &mut || {});
+        }
+        assert_eq!(rib.handle(&prefix(0), 1), Some(0));
+        assert!(rib.withdraw(&prefix(0), 1));
+        let before = rib.received_source_path_ids.len();
+        rib.insert_with_next_hop_and_source(make_route(prefix_a(), 1), None, 7, &mut || {});
+        let provisioned = rib.received_source_path_ids.len() - before;
+        assert_eq!(rib.handle(&prefix_a(), 1), Some(0));
+        assert_eq!(rib.received_export_source(&prefix_a(), 1), 7);
+        assert_eq!(rib.received_export_source(&prefix(1), 1), 0);
+
+        assert!(rib.withdraw(&prefix_a(), 1));
+        assert_eq!(rib.received_export_source(&prefix_a(), 1), 0);
+        rib.insert_with_next_hop_and_source(make_route(prefix_b(), 1), None, 0, &mut || {});
+        assert_eq!(rib.handle(&prefix_b(), 1), Some(0));
+        assert_eq!(rib.received_export_source(&prefix_b(), 1), 0);
+        assert!(
+            provisioned <= SEGMENT,
+            "one received ID at slot zero initialized {provisioned} slots; limit {SEGMENT}"
         );
     }
 
