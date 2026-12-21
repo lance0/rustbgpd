@@ -1660,6 +1660,10 @@ enum ImportClaim {
     /// Commit ends this retention. Rollback can spare it only if the install
     /// found it already down. A redial saves the cutoff before clearing it.
     Bound { predates_change: bool },
+    /// The live restore cancelled the purge, but a delayed idle notice can
+    /// still retire this supplier before the snapshot rollback settles it.
+    /// Keep only the proof of continuous downtime, never a redial cutoff.
+    RestoredPreChange,
 }
 
 #[derive(Debug, Default)]
@@ -1762,8 +1766,8 @@ impl RetainedConnectionState {
         self.lock_ref().redial.clone()
     }
 
-    /// Release the transaction's cutoff. A superseded stage must not
-    /// recreate it on a subsequent redial. Keep any committed replay.
+    /// Release the transaction's cutoff and any pre-change proof left by
+    /// its live restore. Keep any committed replay.
     #[doc(hidden)]
     pub fn settle_redial(&self) {
         let mut current = self.lock_ref();
@@ -1903,7 +1907,9 @@ impl RetainedConnectionState {
         let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let committed = match &mut current.claim {
             ImportClaim::Replay(claim) => std::mem::take(&mut claim.committed),
-            ImportClaim::None | ImportClaim::Bound { .. } => Vec::new(),
+            ImportClaim::None | ImportClaim::RestoredPreChange | ImportClaim::Bound { .. } => {
+                Vec::new()
+            }
         };
         current.claim = ImportClaim::Replay(ReplayClaim {
             committed,
@@ -1978,7 +1984,7 @@ impl RetainedConnectionState {
                 predates_change: true
             }
         ) {
-            current.claim = ImportClaim::None;
+            current.claim = ImportClaim::RestoredPreChange;
             return false;
         }
         current.retained.is_some()
@@ -2023,7 +2029,7 @@ impl RetainedConnectionState {
                 roster.remove(index);
                 claim.committed.is_empty() && claim.provisional.as_ref().is_none_or(Vec::is_empty)
             }
-            ImportClaim::None | ImportClaim::Bound { .. } => false,
+            ImportClaim::None | ImportClaim::RestoredPreChange | ImportClaim::Bound { .. } => false,
         };
         if settled {
             current.claim = ImportClaim::None;
@@ -2047,9 +2053,10 @@ impl RetainedConnectionState {
     pub fn import_claim_predates_change(&self) -> bool {
         matches!(
             self.lock_ref().claim,
-            ImportClaim::Bound {
-                predates_change: true
-            }
+            ImportClaim::RestoredPreChange
+                | ImportClaim::Bound {
+                    predates_change: true
+                }
         )
     }
 
@@ -2057,7 +2064,11 @@ impl RetainedConnectionState {
     /// Established install still owing its replay.
     pub(crate) fn import_retention_claim(&self) -> bool {
         let current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        current.redial.is_some() || !matches!(&current.claim, ImportClaim::None)
+        current.redial.is_some()
+            || matches!(
+                current.claim,
+                ImportClaim::Bound { .. } | ImportClaim::Replay(_)
+            )
     }
 
     /// Test-support: whether the committed chain still owes a replay,
@@ -2068,7 +2079,7 @@ impl RetainedConnectionState {
         match &current.claim {
             ImportClaim::Replay(claim) => !claim.committed.is_empty(),
             ImportClaim::Bound { .. } => true,
-            ImportClaim::None => false,
+            ImportClaim::None | ImportClaim::RestoredPreChange => false,
         }
     }
 
@@ -2096,7 +2107,7 @@ impl RetainedConnectionState {
                 }
                 None
             }
-            ImportClaim::None => None,
+            ImportClaim::None | ImportClaim::RestoredPreChange => None,
         }
         .or_else(|| current.redial.as_ref().map(|(through, _)| *through))
     }
@@ -2109,7 +2120,7 @@ impl RetainedConnectionState {
                 let roster = claim.provisional.as_ref().unwrap_or(&claim.committed);
                 Some(roster.iter().map(|replay| replay.family).collect())
             }
-            ImportClaim::None | ImportClaim::Bound { .. } => None,
+            ImportClaim::None | ImportClaim::RestoredPreChange | ImportClaim::Bound { .. } => None,
         }
     }
 
@@ -2123,6 +2134,7 @@ impl RetainedConnectionState {
             let value = previous.0.lock().unwrap_or_else(PoisonError::into_inner);
             let claim = match value.claim {
                 ImportClaim::Bound { predates_change } => ImportClaim::Bound { predates_change },
+                ImportClaim::RestoredPreChange => ImportClaim::RestoredPreChange,
                 ImportClaim::None | ImportClaim::Replay(_) => ImportClaim::None,
             };
             (value.retained, claim, value.redial.clone())
@@ -3183,7 +3195,7 @@ impl PeerHandle {
             (ImportClaim::Bound { .. }, _) if current.retained?.session_id == predecessor => {
                 predecessor
             }
-            (ImportClaim::None, Some((through, None))) => *through,
+            (ImportClaim::None | ImportClaim::RestoredPreChange, Some((through, None))) => *through,
             _ => return None,
         };
         current.claim = ImportClaim::None;
