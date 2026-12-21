@@ -2166,9 +2166,12 @@ async fn drain_owned_with_events<F>(
                 }
                 continue;
             }
-            Some(kernel_route)
-                if kernel_route.protocol == FibKernelProtocol::Bgp
-                    && kernel_route.target == route.target => {}
+            Some(first) if snapshot.contains_owned(first, &route) => {
+                if snapshot.delete_conflict(first, &route) {
+                    warn!(table_id = route.key.table_id, metric = route.key.metric, prefix = %route.key.prefix, "preserving ambiguous general FIB aliases during shutdown drain");
+                    continue;
+                }
+            }
             Some(kernel_route) => {
                 warn!(
                     table = %route.table_name,
@@ -3553,36 +3556,25 @@ async fn request_route_op(handle: &rtnetlink::Handle, op: &FibOp) -> RequestOutc
         NLM_F_ACK, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST, NetlinkMessage,
     };
 
-    let (message, action, delete) = match op {
-        FibOp::Add(route) => {
-            let route = match build_route_message(route, RouteMessageGateway::Include) {
-                Ok(route) => route,
-                Err(error) => return RequestOutcome::Build(error),
-            };
-            let mut message = NetlinkMessage::from(RouteNetlinkMessage::NewRoute(route));
-            message.header.flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL;
-            (message, "add", false)
-        }
-        FibOp::Replace { desired: route, .. } => {
-            let route = match build_route_message(route, RouteMessageGateway::Include) {
-                Ok(route) => route,
-                Err(error) => return RequestOutcome::Build(error),
-            };
-            let mut message = NetlinkMessage::from(RouteNetlinkMessage::NewRoute(route));
-            message.header.flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE;
-            (message, "replace", false)
-        }
-        FibOp::Remove(route) => {
-            let route = match build_route_message(route, RouteMessageGateway::Omit) {
-                Ok(route) => route,
-                Err(error) => return RequestOutcome::Build(error),
-            };
-            let mut message = NetlinkMessage::from(RouteNetlinkMessage::DelRoute(route));
-            message.header.flags = NLM_F_REQUEST | NLM_F_ACK;
-            (message, "del", true)
-        }
+    // DELROUTE needs the same gateway selector as an install: the first
+    // BGP alias need not be the one identified by our receipt.
+    let (route, flags, action) = match op {
+        FibOp::Add(route) => (route, NLM_F_CREATE | NLM_F_EXCL, "add"),
+        FibOp::Replace { desired, .. } => (desired, NLM_F_CREATE | NLM_F_REPLACE, "replace"),
+        FibOp::Remove(route) => (route, 0, "del"),
         FibOp::Adopt(_) | FibOp::Forget(_) => return RequestOutcome::Confirmed,
     };
+    let route = match build_route_message(route) {
+        Ok(route) => route,
+        Err(error) => return RequestOutcome::Build(error),
+    };
+    let delete = matches!(op, FibOp::Remove(_));
+    let mut message = NetlinkMessage::from(if delete {
+        RouteNetlinkMessage::DelRoute(route)
+    } else {
+        RouteNetlinkMessage::NewRoute(route)
+    });
+    message.header.flags = NLM_F_REQUEST | NLM_F_ACK | flags;
 
     crate::netlink_request::request_route_ack(handle, message, action, delete).await
 }
@@ -3766,16 +3758,8 @@ fn route_dump_plan(tables: &[FibTableConfig], capability: RouteDumpCapability) -
 }
 
 #[cfg(target_os = "linux")]
-#[derive(Clone, Copy)]
-enum RouteMessageGateway {
-    Include,
-    Omit,
-}
-
-#[cfg(target_os = "linux")]
 fn build_route_message(
     route: &FibRoute,
-    gateway: RouteMessageGateway,
 ) -> Result<netlink_packet_route::route::RouteMessage, String> {
     use netlink_packet_route::AddressFamily;
     use netlink_packet_route::route::{
@@ -3828,49 +3812,46 @@ fn build_route_message(
                 route.key.prefix,
             )));
     }
-    if matches!(gateway, RouteMessageGateway::Include) {
-        match route.target.next_hops.as_slice() {
-            // A single next-hop stays a plain RTA_GATEWAY — byte-for-byte
-            // today's shape, so default (`maximum_paths` unset/1) is unchanged.
-            // A lone next-hop takes all traffic, so its weight is irrelevant and
-            // never emitted.
-            [next_hop] => {
-                msg.attributes
-                    .push(route_next_hop_attribute(route.key.prefix, next_hop));
-                if let Some(scope) = next_hop.scope.filter(|_| is_ipv6_link_local(next_hop.addr)) {
-                    msg.attributes.push(RouteAttribute::Oif(scope.ifindex));
-                }
+    match route.target.next_hops.as_slice() {
+        // A single next-hop stays a plain RTA_GATEWAY — byte-for-byte
+        // today's shape, so default (`maximum_paths` unset/1) is unchanged.
+        // A lone next-hop takes all traffic, so its weight is irrelevant and
+        // never emitted.
+        [next_hop] => {
+            msg.attributes
+                .push(route_next_hop_attribute(route.key.prefix, next_hop));
+            if let Some(scope) = next_hop.scope.filter(|_| is_ipv6_link_local(next_hop.addr)) {
+                msg.attributes.push(RouteAttribute::Oif(scope.ifindex));
             }
-            // Two or more program a kernel RTA_MULTIPATH (ECMP). Each hop carries
-            // a gateway and its weight as `rtnh_hops = weight - 1` (ADR-0068);
-            // weight 1 ⇒ `hops = 0`, i.e. ADR-0066's equal-weight shape. Per hop
-            // the gateway is RTA_GATEWAY for a same-family next-hop, or RTA_VIA
-            // plus `rtnh_ifindex` for a cross-family IPv6 link-local next-hop
-            // (ADR-0069). The two forms may coexist in one multipath set (e.g. an
-            // IPv4 prefix reachable both same-family and over an unnumbered link);
-            // the kernel resolves each output interface from the gateway's own
-            // route (same-family) or from the per-hop ifindex (link-local).
-            next_hops => {
-                let hops = next_hops
-                    .iter()
-                    .map(|next_hop| {
-                        let mut hop = RouteNextHop::default();
-                        // `FibRouteTarget` guarantees weight ∈ 1..=256, so
-                        // `weight - 1` always fits a u8; the saturating fallback
-                        // is unreachable defense.
-                        hop.hops =
-                            u8::try_from(next_hop.weight.saturating_sub(1)).unwrap_or(u8::MAX);
-                        hop.interface_index = next_hop
-                            .scope
-                            .filter(|_| is_ipv6_link_local(next_hop.addr))
-                            .map_or(0, |scope| scope.ifindex);
-                        hop.attributes
-                            .push(route_next_hop_attribute(route.key.prefix, next_hop));
-                        hop
-                    })
-                    .collect();
-                msg.attributes.push(RouteAttribute::MultiPath(hops));
-            }
+        }
+        // Two or more program a kernel RTA_MULTIPATH (ECMP). Each hop carries
+        // a gateway and its weight as `rtnh_hops = weight - 1` (ADR-0068);
+        // weight 1 ⇒ `hops = 0`, i.e. ADR-0066's equal-weight shape. Per hop
+        // the gateway is RTA_GATEWAY for a same-family next-hop, or RTA_VIA
+        // plus `rtnh_ifindex` for a cross-family IPv6 link-local next-hop
+        // (ADR-0069). The two forms may coexist in one multipath set (e.g. an
+        // IPv4 prefix reachable both same-family and over an unnumbered link);
+        // the kernel resolves each output interface from the gateway's own
+        // route (same-family) or from the per-hop ifindex (link-local).
+        next_hops => {
+            let hops = next_hops
+                .iter()
+                .map(|next_hop| {
+                    let mut hop = RouteNextHop::default();
+                    // `FibRouteTarget` guarantees weight ∈ 1..=256, so
+                    // `weight - 1` always fits a u8; the saturating fallback
+                    // is unreachable defense.
+                    hop.hops = u8::try_from(next_hop.weight.saturating_sub(1)).unwrap_or(u8::MAX);
+                    hop.interface_index = next_hop
+                        .scope
+                        .filter(|_| is_ipv6_link_local(next_hop.addr))
+                        .map_or(0, |scope| scope.ifindex);
+                    hop.attributes
+                        .push(route_next_hop_attribute(route.key.prefix, next_hop));
+                    hop
+                })
+                .collect();
+            msg.attributes.push(RouteAttribute::MultiPath(hops));
         }
     }
     Ok(msg)
@@ -3896,6 +3877,10 @@ fn ingest_route_message(
     tables: &[FibTableConfig],
     snapshot: &mut FibKernelSnapshot,
 ) {
+    // A TOS-specific IPv4 entry belongs to a different Linux alias chain.
+    if msg.header.tos != 0 {
+        return;
+    }
     let Some(prefix) = extract_prefix(msg) else {
         return;
     };
@@ -3919,9 +3904,15 @@ fn ingest_route_message(
     };
     let target = extract_gateway(msg)
         .unwrap_or_else(|| FibRouteTarget::single(unspecified_for_prefix(prefix)));
-    snapshot
-        .routes
-        .insert(key, FibKernelRoute { target, protocol });
+    let row = FibKernelRoute { target, protocol };
+    match snapshot.routes.entry(key) {
+        std::collections::btree_map::Entry::Vacant(slot) => {
+            slot.insert(row);
+        }
+        std::collections::btree_map::Entry::Occupied(_) => {
+            snapshot.aliases.entry(key).or_default().push(row);
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -3993,10 +3984,15 @@ fn extract_gateway(msg: &netlink_packet_route::route::RouteMessage) -> Option<Fi
     for attr in &msg.attributes {
         match attr {
             RouteAttribute::MultiPath(next_hops) => {
-                let gateways: Vec<FibNextHop> =
-                    next_hops.iter().filter_map(next_hop_gateway).collect();
+                // A direct leg or duplicate gateway cannot be projected away:
+                // the remaining hops could equal another alias's receipt.
+                let gateways = next_hops
+                    .iter()
+                    .map(next_hop_gateway)
+                    .collect::<Option<Vec<_>>>()?;
                 if !gateways.is_empty() {
-                    return Some(FibRouteTarget::from_next_hops(gateways));
+                    let target = FibRouteTarget::from_next_hops(gateways);
+                    return (target.next_hops.len() == next_hops.len()).then_some(target);
                 }
             }
             RouteAttribute::Gateway(addr) => {
@@ -4146,6 +4142,26 @@ mod tests {
         hang_next_apply: bool,
     }
 
+    impl FakeFib {
+        fn remove_route(&mut self, route: &FibRoute) {
+            let matches = |row: &FibKernelRoute| {
+                row.protocol == FibKernelProtocol::Bgp && row.target == route.target
+            };
+            let siblings = self.kernel.aliases.get_mut(&route.key);
+            if self.kernel.routes.get(&route.key).is_some_and(matches) {
+                if let Some(rows) = siblings.filter(|rows| !rows.is_empty()) {
+                    self.kernel.routes.insert(route.key, rows.remove(0));
+                } else {
+                    self.kernel.routes.remove(&route.key);
+                }
+            } else if let Some(rows) = siblings
+                && let Some(index) = rows.iter().position(matches)
+            {
+                rows.remove(index);
+            }
+        }
+    }
+
     impl UnicastFib for FakeFib {
         fn worker_progress(&self) -> &WorkerProgress {
             &self.progress
@@ -4197,7 +4213,7 @@ mod tests {
                         );
                     }
                     FibOp::Remove(route) => {
-                        self.kernel.routes.remove(&route.key);
+                        self.remove_route(route);
                     }
                     FibOp::Adopt(_) | FibOp::Forget(_) => return Box::pin(async { Ok(()) }),
                 }
@@ -4240,7 +4256,7 @@ mod tests {
                         );
                     }
                     FibOp::Remove(route) => {
-                        self.kernel.routes.remove(&route.key);
+                        self.remove_route(route);
                     }
                     FibOp::Forget(_) => {}
                 }
@@ -4956,7 +4972,7 @@ mod tests {
         let FibOp::Add(route) = &op else {
             unreachable!()
         };
-        let message = build_route_message(route, RouteMessageGateway::Include).unwrap();
+        let message = build_route_message(route).unwrap();
         let error = fib
             .test_request_handle()
             .route()
@@ -6141,6 +6157,7 @@ mod tests {
                     )
                 })
                 .collect(),
+            ..Default::default()
         };
         let plan = compute_fib_diff(&intent, &restored, &kernel);
         assert_eq!(plan.ops, Vec::new(), "no metadata refresh after restart");
@@ -6853,12 +6870,8 @@ metric = 200
         config.owned_state_path = Some(dir.path().join("fib-owned.json"));
         let owned = one_owned_route();
         let installed = owned.routes.values().next().unwrap();
-        let bgp = build_route_message(installed, RouteMessageGateway::Include).unwrap();
-        let mut other = build_route_message(
-            &fib_route(v4(24), ip("192.0.2.2")),
-            RouteMessageGateway::Include,
-        )
-        .unwrap();
+        let bgp = build_route_message(installed).unwrap();
+        let mut other = build_route_message(&fib_route(v4(24), ip("192.0.2.2"))).unwrap();
         other.header.protocol = RouteProtocol::Static;
 
         // No BGP row, then both possible dump orders for equal-priority IPv4 aliases.
@@ -6893,8 +6906,215 @@ metric = 200
             } else {
                 assert!(fib.applied.is_empty(), "a static route alone is foreign");
             }
+            let survivor = &fib.kernel.routes[&installed.key];
+            assert_eq!(survivor.protocol, FibKernelProtocol::Other);
+            assert_eq!(survivor.target.primary(), ip("192.0.2.2"));
+            assert!(fib.kernel.aliases.values().all(Vec::is_empty));
             assert!(load_owned_state(&config).routes.is_empty());
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn alias_order_controls_replace_but_not_ownership_or_drain() {
+        use netlink_packet_route::route::RouteProtocol;
+        let previous = fib_route(v4(24), ip("192.0.2.1"));
+        let desired = fib_route(v4(24), ip("192.0.2.3"));
+        let ours = build_route_message(&previous).unwrap();
+        let mut foreign = build_route_message(&fib_route(v4(24), ip("192.0.2.9"))).unwrap();
+        let mut intent = FibIntent::default();
+        intent.routes.insert(previous.key, desired.clone());
+        let config = config();
+        for protocol in [RouteProtocol::Static, RouteProtocol::Bgp] {
+            foreign.header.protocol = protocol;
+            for foreign_first in [true, false] {
+                let mut owned = one_owned_route();
+                let mut fib = FakeFib::default();
+                let rows = if foreign_first {
+                    [&foreign, &ours]
+                } else {
+                    [&ours, &foreign]
+                };
+                for msg in rows {
+                    ingest_route_message(msg, &config.tables, &mut fib.kernel);
+                }
+                let plan = compute_fib_diff(&intent, &owned, &fib.kernel);
+                if foreign_first {
+                    assert!(plan.ops.is_empty(), "{plan:?}");
+                    assert_eq!(
+                        plan.drops,
+                        [FibDrop::ForeignRouteExists { key: previous.key }]
+                    );
+                } else {
+                    assert_eq!(
+                        plan.ops,
+                        [FibOp::Replace {
+                            previous: previous.clone(),
+                            desired: desired.clone()
+                        }]
+                    );
+                }
+                let mut frozen = intent.clone();
+                frozen.frozen_tables.insert(previous.key.table_key());
+                let plan = compute_fib_diff(&frozen, &owned, &fib.kernel);
+                assert!(plan.ops.is_empty() && plan.drops.is_empty(), "{plan:?}");
+                drain_owned(
+                    &config,
+                    &mut fib,
+                    &metrics(),
+                    &watch::channel(Arc::default()).0,
+                    &mut owned,
+                )
+                .await;
+                assert_eq!(fib.applied, [FibOp::Remove(previous.clone())]);
+                assert!(owned.routes.is_empty());
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn losing_our_alias_does_not_transfer_ownership_to_the_survivor() {
+        let mut owned = one_owned_route();
+        let old = owned.routes[&key(v4(24))].clone();
+        let other = fib_route(v4(24), ip("192.0.2.9"));
+        let mut fib = FakeFib::default();
+        for row in [&other, &old] {
+            ingest_route_message(
+                &build_route_message(row).unwrap(),
+                &config().tables,
+                &mut fib.kernel,
+            );
+        }
+        let statuses = reconcile_for_test(
+            vec![route(v4(24), old.target.primary())],
+            &mut fib,
+            &mut owned,
+        )
+        .await;
+        assert_eq!(statuses[0].state, FibRuntimeState::Installed);
+        assert_eq!(owned.routes[&old.key].target, old.target);
+        // A fresh dump now has only another BGP writer's gateway, which
+        // happens to be the new best path. Neither adopt nor delete it.
+        fib.kernel = FibKernelSnapshot::default();
+        ingest_route_message(
+            &build_route_message(&other).unwrap(),
+            &config().tables,
+            &mut fib.kernel,
+        );
+        let mut draining = owned.clone();
+        let statuses = reconcile_for_test(
+            vec![route(v4(24), other.target.primary())],
+            &mut fib,
+            &mut owned,
+        )
+        .await;
+        assert_eq!(statuses[0].reason, "owned_route_drifted");
+        drain_owned(
+            &config(),
+            &mut fib,
+            &metrics(),
+            &watch::channel(Arc::default()).0,
+            &mut draining,
+        )
+        .await;
+        assert!(owned.routes.is_empty() && draining.routes.is_empty());
+        assert_eq!(fib.applied, []);
+        assert_eq!(fib.kernel.routes[&old.key].target, other.target);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn write_ahead_alternate_must_not_displace_a_live_owned_alias() {
+        let old = fib_route(v4(24), ip("192.0.2.1"));
+        let new = fib_route(v4(24), ip("192.0.2.3"));
+        let mut foreign = build_route_message(&old).unwrap();
+        foreign.header.protocol = netlink_packet_route::route::RouteProtocol::Static;
+        for previous in [false, true] {
+            let mut owned = one_owned_route();
+            owned.in_flight.insert(new.key, new.clone());
+            let mut snapshot = FibKernelSnapshot::default();
+            let tables = config().tables;
+            ingest_route_message(&foreign, &tables, &mut snapshot);
+            ingest_route_message(&build_route_message(&new).unwrap(), &tables, &mut snapshot);
+            if previous {
+                ingest_route_message(&build_route_message(&old).unwrap(), &tables, &mut snapshot);
+            }
+            assert!(resolve_in_flight(&mut owned, &snapshot));
+            let expected = if previous { &old } else { &new };
+            let plan = compute_fib_diff(&FibIntent::default(), &owned, &snapshot);
+            assert_eq!(plan.ops, [FibOp::Remove(expected.clone())]);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn partial_multipath_alias_is_not_a_single_gateway_receipt() {
+        use netlink_packet_route::route::RouteAttribute;
+        let owned = one_owned_route();
+        let ours = &owned.routes[&key(v4(24))];
+        let mut mixed = ours.clone();
+        mixed.target = FibRouteTarget::from_next_hops([
+            FibNextHop::equal(ip("192.0.2.1")),
+            FibNextHop::equal(ip("192.0.2.9")),
+        ]);
+        let mut msg = build_route_message(&mixed).unwrap();
+        for attr in &mut msg.attributes {
+            if let RouteAttribute::MultiPath(hops) = attr {
+                // A directly connected leg carries an interface but no gateway.
+                hops[1].attributes.clear();
+                hops[1].interface_index = 7;
+            }
+        }
+        let mut snapshot = FibKernelSnapshot::default();
+        ingest_route_message(&msg, &config().tables, &mut snapshot);
+        let intent = FibIntent::default();
+        assert_eq!(
+            compute_fib_diff(&intent, &owned, &snapshot).ops,
+            [FibOp::Forget(ours.key)]
+        );
+        ingest_route_message(
+            &build_route_message(ours).unwrap(),
+            &config().tables,
+            &mut snapshot,
+        );
+        let plan = compute_fib_diff(&intent, &owned, &snapshot);
+        assert_eq!(plan.ops, []);
+        assert_eq!(plan.drops, [FibDrop::ForeignRouteExists { key: ours.key }]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn overlapping_earlier_bgp_multipath_blocks_delete_until_clear() {
+        let mut owned = one_owned_route();
+        let ours = owned.routes[&key(v4(24))].clone();
+        let mut earlier = ours.clone();
+        earlier.target = FibRouteTarget::from_next_hops([
+            FibNextHop::equal(ip("192.0.2.1")),
+            FibNextHop::equal(ip("192.0.2.9")),
+        ]);
+        let mut fib = FakeFib::default();
+        for row in [&earlier, &ours] {
+            ingest_route_message(
+                &build_route_message(row).unwrap(),
+                &config().tables,
+                &mut fib.kernel,
+            );
+        }
+        let statuses = reconcile_for_test(Vec::new(), &mut fib, &mut owned).await;
+        assert_eq!(statuses[0].reason, "foreign_route_exists");
+        let (status, _) = watch::channel(Arc::default());
+        drain_owned(&config(), &mut fib, &metrics(), &status, &mut owned).await;
+        assert_eq!(fib.applied, []);
+        assert_eq!(owned.routes[&ours.key], ours);
+        fib.kernel = FibKernelSnapshot::default();
+        ingest_route_message(
+            &build_route_message(&ours).unwrap(),
+            &config().tables,
+            &mut fib.kernel,
+        );
+        drain_owned(&config(), &mut fib, &metrics(), &status, &mut owned).await;
+        assert_eq!(fib.applied, [FibOp::Remove(ours)]);
     }
 
     #[test]
@@ -6915,6 +7135,7 @@ metric = 200
                     protocol: FibKernelProtocol::Bgp,
                 },
             )]),
+            ..Default::default()
         };
 
         let plan = compute_fib_diff(&intent, &owned, &kernel);
@@ -6941,6 +7162,7 @@ metric = 200
                     protocol: FibKernelProtocol::Bgp,
                 },
             )]),
+            ..Default::default()
         };
 
         let plan = compute_fib_diff(&intent, &owned, &kernel);
@@ -7811,7 +8033,7 @@ metric = 200
         let config = config_with(vec![narrowed]);
 
         let dump_tables = tables_to_dump(&config, &owned);
-        let msg = build_route_message(&drifted_v6, RouteMessageGateway::Include).unwrap();
+        let msg = build_route_message(&drifted_v6).unwrap();
         let mut snapshot = FibKernelSnapshot::default();
         ingest_route_message(&msg, &dump_tables, &mut snapshot);
 
@@ -7939,7 +8161,7 @@ metric = 200
         #[cfg(target_os = "linux")]
         {
             let dump_tables = tables_to_dump(&config, &owned);
-            let msg = build_route_message(&owned_v6, RouteMessageGateway::Include).unwrap();
+            let msg = build_route_message(&owned_v6).unwrap();
             let mut snapshot = FibKernelSnapshot::default();
             ingest_route_message(&msg, &dump_tables, &mut snapshot);
             assert!(
@@ -12825,7 +13047,7 @@ metric = 200
             path_id: 0,
         };
 
-        let msg = build_route_message(&route, RouteMessageGateway::Include).unwrap();
+        let msg = build_route_message(&route).unwrap();
 
         assert_eq!(msg.header.table, 0);
         assert_eq!(msg.header.protocol, RouteProtocol::Bgp);
@@ -12847,44 +13069,6 @@ metric = 200
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn remove_route_message_is_key_only() {
-        use netlink_packet_route::route::{RouteAddress, RouteAttribute, RouteProtocol};
-        let route = FibRoute {
-            table_name: "edge".to_string(),
-            key: key(v4(32)),
-            target: FibRouteTarget::single(ip("192.0.2.1")),
-            peer: ip("198.51.100.1"),
-            peer_scope: AspaContextId::DEFAULT,
-            origin_type: RouteOrigin::Ebgp,
-            path_id: 0,
-        };
-
-        let msg = build_route_message(&route, RouteMessageGateway::Omit).unwrap();
-
-        assert_eq!(msg.header.protocol, RouteProtocol::Bgp);
-        assert!(
-            msg.attributes
-                .iter()
-                .any(|attr| matches!(attr, RouteAttribute::Table(1000)))
-        );
-        assert!(
-            msg.attributes
-                .iter()
-                .any(|attr| matches!(attr, RouteAttribute::Priority(200)))
-        );
-        assert!(msg.attributes.iter().any(|attr| {
-            matches!(attr, RouteAttribute::Destination(RouteAddress::Inet(addr)) if *addr == "203.0.113.0".parse::<Ipv4Addr>().unwrap())
-        }));
-        assert!(
-            !msg.attributes
-                .iter()
-                .any(|attr| matches!(attr, RouteAttribute::Gateway(_))),
-            "delete messages must not include stale next-hop value"
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
     fn build_route_message_single_next_hop_uses_gateway_not_multipath() {
         use netlink_packet_route::route::{RouteAddress, RouteAttribute};
         let route = FibRoute {
@@ -12897,7 +13081,7 @@ metric = 200
             path_id: 0,
         };
 
-        let msg = build_route_message(&route, RouteMessageGateway::Include).unwrap();
+        let msg = build_route_message(&route).unwrap();
 
         assert!(msg.attributes.iter().any(|attr| matches!(
             attr,
@@ -12926,7 +13110,7 @@ metric = 200
             path_id: 0,
         };
 
-        let msg = build_route_message(&route, RouteMessageGateway::Include).unwrap();
+        let msg = build_route_message(&route).unwrap();
 
         assert!(msg.attributes.iter().any(|attr| matches!(
             attr,
@@ -12964,7 +13148,7 @@ metric = 200
             path_id: 0,
         };
 
-        let msg = build_route_message(&route, RouteMessageGateway::Include).unwrap();
+        let msg = build_route_message(&route).unwrap();
 
         assert!(
             !msg.attributes
@@ -12990,7 +13174,7 @@ metric = 200
             path_id: 0,
         };
 
-        let msg = build_route_message(&route, RouteMessageGateway::Include).unwrap();
+        let msg = build_route_message(&route).unwrap();
 
         let hops = msg
             .attributes
@@ -13044,7 +13228,7 @@ metric = 200
             path_id: 0,
         };
 
-        let msg = build_route_message(&route, RouteMessageGateway::Include).unwrap();
+        let msg = build_route_message(&route).unwrap();
 
         let hops = msg
             .attributes
@@ -13090,7 +13274,7 @@ metric = 200
             path_id: 0,
         };
 
-        let msg = build_route_message(&route, RouteMessageGateway::Include).unwrap();
+        let msg = build_route_message(&route).unwrap();
 
         let hops = msg
             .attributes
@@ -13136,7 +13320,7 @@ metric = 200
             path_id: 0,
         };
 
-        let msg = build_route_message(&route, RouteMessageGateway::Include).unwrap();
+        let msg = build_route_message(&route).unwrap();
 
         assert_eq!(extract_gateway(&msg), Some(route.target));
     }
@@ -13154,7 +13338,7 @@ metric = 200
             path_id: 0,
         };
 
-        let msg = build_route_message(&route, RouteMessageGateway::Include).unwrap();
+        let msg = build_route_message(&route).unwrap();
 
         assert_eq!(extract_gateway(&msg), Some(route.target));
     }
@@ -13187,7 +13371,7 @@ metric = 200
             path_id: 0,
         };
 
-        let msg = build_route_message(&route, RouteMessageGateway::Include).unwrap();
+        let msg = build_route_message(&route).unwrap();
 
         // Canonical order is by address (.1 then .2); hops = weight - 1.
         let hops: Vec<u8> = msg
@@ -13223,8 +13407,7 @@ metric = 200
             origin_type: RouteOrigin::Ebgp,
             path_id: 0,
         };
-        let gateway_msg =
-            build_route_message(&gateway_route, RouteMessageGateway::Include).unwrap();
+        let gateway_msg = build_route_message(&gateway_route).unwrap();
 
         let mut multipath_msg = gateway_msg.clone();
         multipath_msg
@@ -13472,6 +13655,95 @@ metric = 200
             "ip",
             &["-6", "route", "del", "2001:db8:1::/64", "dev", "fib0"],
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn netns_general_unicast_fib_ipv4_aliases() {
+        if !netns_gate() {
+            eprintln!("skipping: set EVPN_LINUX_NETNS=1 to run privileged alias test");
+            return;
+        }
+        if !is_inner_netns() {
+            let ns = NetnsFixture::create("aliases");
+            setup_unicast_netns(&ns);
+            run_inner_netns(&ns, "netns_general_unicast_fib_ipv4_aliases");
+            return;
+        }
+        let prefix = "203.0.113.0/24";
+        let mut fib = LinuxUnicastFib::connect(BgpMetrics::new()).unwrap();
+        let config = config();
+        let (status, rx) = watch::channel(Arc::default());
+        for protocol in ["static", "bgp"] {
+            for placement in ["prepend", "append"] {
+                let mut owned = one_owned_route();
+                let installed = owned.routes[&key(v4(24))].clone();
+                fib.apply(&FibOp::Add(installed.clone())).await.unwrap();
+                run(
+                    "ip",
+                    &[
+                        "route",
+                        placement,
+                        "table",
+                        "1000",
+                        prefix,
+                        "via",
+                        "192.0.2.9",
+                        "metric",
+                        "200",
+                        "proto",
+                        protocol,
+                    ],
+                );
+                let before = route_show(1000, prefix);
+                assert_eq!(before.lines().count(), 2, "{before}");
+                let foreign = before
+                    .lines()
+                    .find(|line| line.contains("via 192.0.2.9 "))
+                    .unwrap();
+                let first = placement == "prepend";
+                assert_eq!(before.lines().next().unwrap() == foreign, first);
+                reconcile_once(
+                    &config,
+                    &rib_with_routes(vec![route(v4(24), ip("192.0.2.3"))]),
+                    &mut fib,
+                    &metrics(),
+                    &status,
+                    &mut owned,
+                    &CancellationToken::new(),
+                )
+                .await;
+                let after = route_show(1000, prefix);
+                assert!(after.lines().any(|line| line == foreign), "{after}");
+                if first {
+                    assert_eq!(before, after);
+                    assert_eq!(rx.borrow()[0].reason, "foreign_route_exists");
+                    assert_eq!(owned.routes[&installed.key], installed);
+                } else {
+                    assert!(after.contains("via 192.0.2.3 "), "{after}");
+                }
+                if protocol == "bgp" {
+                    drain_owned(&config, &mut fib, &metrics(), &status, &mut owned).await;
+                } else {
+                    reconcile_once(
+                        &config,
+                        &rib_with_routes(Vec::new()),
+                        &mut fib,
+                        &metrics(),
+                        &status,
+                        &mut owned,
+                        &CancellationToken::new(),
+                    )
+                    .await;
+                }
+                assert_eq!(
+                    route_show(1000, prefix).lines().collect::<Vec<_>>(),
+                    [foreign]
+                );
+                assert!(owned.routes.is_empty());
+                delete_route_any(1000, prefix);
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]
