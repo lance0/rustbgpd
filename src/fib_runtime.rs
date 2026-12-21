@@ -516,8 +516,8 @@ async fn run_loop<F>(
 
     let mut cmd_open = true;
 
-    let mut route_events = subscribe_route_events(&rib_tx).await;
-    let mut candidate_changes = subscribe_fib_candidate_changes(&rib_tx).await;
+    let mut route_events = subscribe_route_events(&rib_tx, &shutdown).await;
+    let mut candidate_changes = subscribe_fib_candidate_changes(&rib_tx, &shutdown).await;
     let mut kernel_route_events = fib.take_kernel_route_events();
     let started = tokio::time::Instant::now();
     reconcile_once_with_events(
@@ -727,8 +727,12 @@ async fn run_loop<F>(
                 }
             } => match notice {
                 Notice::Route(Some(())) | Notice::Candidate(Some(())) => window.changed(),
-                Notice::Route(None) => route_events = subscribe_route_events(&rib_tx).await,
-                Notice::Candidate(None) => candidate_changes = subscribe_fib_candidate_changes(&rib_tx).await,
+                Notice::Route(None) => {
+                    route_events = subscribe_route_events(&rib_tx, &shutdown).await;
+                }
+                Notice::Candidate(None) => {
+                    candidate_changes = subscribe_fib_candidate_changes(&rib_tx, &shutdown).await;
+                }
                 Notice::Kernel(None) => kernel_route_events = None,
                 Notice::Kernel(Some(event)) => {
                     let matching_holds = matching_unresolved_holds(&event, &unresolved);
@@ -906,21 +910,29 @@ fn prefix_contains_addr(prefix: Prefix, addr: IpAddr) -> bool {
 
 async fn subscribe_route_events(
     rib_tx: &mpsc::Sender<RibUpdate>,
+    shutdown: &CancellationToken,
 ) -> Option<broadcast::Receiver<Arc<rustbgpd_rib::RouteEvent>>> {
-    let (reply, rx) = oneshot::channel();
-    if rib_tx
-        .send(RibUpdate::SubscribeRouteEvents { reply })
-        .await
-        .is_err()
-    {
-        warn!("general FIB task could not subscribe to RIB events");
-        return None;
-    }
-    if let Ok(events) = rx.await {
-        Some(events)
-    } else {
-        warn!("general FIB task subscription reply dropped");
-        None
+    let subscribe = async {
+        let (reply, rx) = oneshot::channel();
+        if rib_tx
+            .send(RibUpdate::SubscribeRouteEvents { reply })
+            .await
+            .is_err()
+        {
+            warn!("general FIB task could not subscribe to RIB events");
+            return None;
+        }
+        if let Ok(events) = rx.await {
+            Some(events)
+        } else {
+            warn!("general FIB task subscription reply dropped");
+            None
+        }
+    };
+    tokio::select! {
+        biased;
+        () = shutdown.cancelled() => None,
+        events = subscribe => events,
     }
 }
 
@@ -946,21 +958,29 @@ async fn recv_route_event(
 
 async fn subscribe_fib_candidate_changes(
     rib_tx: &mpsc::Sender<RibUpdate>,
+    shutdown: &CancellationToken,
 ) -> Option<watch::Receiver<u64>> {
-    let (reply, rx) = oneshot::channel();
-    if rib_tx
-        .send(RibUpdate::SubscribeFibCandidateChanges { reply })
-        .await
-        .is_err()
-    {
-        warn!("general FIB task could not subscribe to RIB install-candidate changes");
-        return None;
-    }
-    if let Ok(changes) = rx.await {
-        Some(changes)
-    } else {
-        warn!("general FIB task install-candidate subscription reply dropped");
-        None
+    let subscribe = async {
+        let (reply, rx) = oneshot::channel();
+        if rib_tx
+            .send(RibUpdate::SubscribeFibCandidateChanges { reply })
+            .await
+            .is_err()
+        {
+            warn!("general FIB task could not subscribe to RIB install-candidate changes");
+            return None;
+        }
+        if let Ok(changes) = rx.await {
+            Some(changes)
+        } else {
+            warn!("general FIB task install-candidate subscription reply dropped");
+            None
+        }
+    };
+    tokio::select! {
+        biased;
+        () = shutdown.cancelled() => None,
+        changes = subscribe => changes,
     }
 }
 
@@ -1414,7 +1434,13 @@ where
     fib.worker_progress().checkpoint();
     let kernel = tokio::select! {
         biased;
-        () = shutdown.cancelled() => return ReconcilePassOutcome::Cancelled,
+        () = shutdown.cancelled() => {
+            // Cancelling the multipart dump leaves the request socket busy
+            // until it is retired; the drain needs a clean socket for its
+            // own dump.
+            fib.reset_after_timeout();
+            return ReconcilePassOutcome::Cancelled;
+        }
         result = fib.dump(&dump_tables) => match result {
             Ok(snapshot) => snapshot,
             Err(e) => {
@@ -4133,6 +4159,8 @@ mod tests {
         progress: WorkerProgress,
         kernel: FibKernelSnapshot,
         dump_calls: usize,
+        hold_dump: Option<oneshot::Sender<()>>,
+        dump_active: bool,
         fail_dump: Option<String>,
         fail_apply: Vec<FibApplyError>,
         fail_apply_signal: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -4157,6 +4185,16 @@ mod tests {
         ) -> Pin<Box<dyn Future<Output = Result<FibKernelSnapshot, String>> + Send + 'a>> {
             self.dump_calls += 1;
             Box::pin(async move {
+                // Linux accepts one multipart dump per socket. Dropping the
+                // reader alone does not release a dump still in progress.
+                if self.dump_active {
+                    return Err("EBUSY: a dump is already active".into());
+                }
+                if let Some(started) = self.hold_dump.take() {
+                    self.dump_active = true;
+                    started.send(()).unwrap();
+                    std::future::pending::<()>().await;
+                }
                 if let Some(error) = &self.fail_dump {
                     return Err(error.clone());
                 }
@@ -4246,6 +4284,10 @@ mod tests {
                 }
                 Ok(())
             })
+        }
+
+        fn reset_after_timeout(&mut self) {
+            self.dump_active = false;
         }
 
         fn take_kernel_route_events(&mut self) -> Option<mpsc::Receiver<KernelRouteEvent>> {
@@ -9406,6 +9448,72 @@ metric = 200
         assert!(!restarted.routes.contains_key(&second.key), "{restarted:?}");
     }
 
+    async fn shutdown_with_held_subscription(candidate: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config();
+        config.owned_state_path = Some(dir.path().join("fib-owned.json"));
+        let owned = one_owned_route();
+        let route = owned.routes.values().next().unwrap();
+        persist_owned_state(&config, &owned, &metrics()).unwrap();
+        let mut fib = FakeFib::default();
+        fib.kernel.routes.insert(
+            route.key,
+            FibKernelRoute {
+                target: route.target.clone(),
+                protocol: FibKernelProtocol::Bgp,
+            },
+        );
+        let (primary, mut requests) = mpsc::channel(1);
+        let (events, mut changes) = broadcast::channel(1);
+        let (routes, _) = broadcast::channel(1);
+        let handle = spawn_with_fib(
+            config.clone(),
+            primary,
+            rib_with_routes(Vec::new()),
+            fib,
+            metrics(),
+            watch::channel(Arc::default()).0,
+            events,
+            CancellationToken::new(),
+            None,
+        );
+        // Hold the admitted request, including its reply sender, until shutdown returns.
+        let mut held = requests.recv().await.unwrap();
+        if candidate {
+            let RibUpdate::SubscribeRouteEvents { reply } = held else {
+                panic!("expected route subscription")
+            };
+            reply.send(routes.subscribe()).unwrap();
+            held = requests.recv().await.unwrap();
+            assert!(matches!(
+                held,
+                RibUpdate::SubscribeFibCandidateChanges { .. }
+            ));
+        } else {
+            assert!(matches!(held, RibUpdate::SubscribeRouteEvents { .. }));
+        }
+        let start = tokio::time::Instant::now();
+        handle.shutdown().await;
+        let drained = changes
+            .try_recv()
+            .unwrap_or_else(|e| panic!("no confirmed withdrawal after {:?}: {e}", start.elapsed()));
+        assert_eq!(drained.kind, FibRuntimeEventKind::Withdrawn);
+        assert_eq!(drained.prefix, route.key.prefix);
+        assert_eq!(drained.reason, "shutdown_drain");
+        assert!(load_owned_state(&config).routes.is_empty());
+        drop(held);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_drains_while_route_subscription_waits() {
+        shutdown_with_held_subscription(false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_drains_while_candidate_subscription_waits() {
+        shutdown_with_held_subscription(true).await;
+    }
+
     #[tokio::test(start_paused = true)]
     async fn shutdown_timeout_reports_unconfirmed_and_unattempted_owned_rows() {
         use std::io::{Read, Seek};
@@ -9476,6 +9584,48 @@ metric = 200
         pending.send(()).unwrap();
         ops.recv().await.unwrap().send(()).unwrap();
         assert!(ops.recv().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_drains_after_interrupting_a_multipart_dump() {
+        let owned = one_owned_route();
+        let installed = owned.routes.values().next().unwrap();
+        let (started, pending) = oneshot::channel();
+        let mut fib = FakeFib {
+            hold_dump: Some(started),
+            ..FakeFib::default()
+        };
+        fib.kernel.routes.insert(
+            installed.key,
+            FibKernelRoute {
+                target: installed.target.clone(),
+                protocol: FibKernelProtocol::Bgp,
+            },
+        );
+        let (rib, _count, _routes, _candidates) =
+            rib_with_events(vec![route(v4(24), ip("192.0.2.1"))]);
+        let (events, mut changes) = broadcast::channel(1);
+        let handle = spawn_with_fib_state(
+            config(),
+            rib.clone(),
+            rib,
+            fib,
+            metrics(),
+            watch::channel(Arc::default()).0,
+            events,
+            CancellationToken::new(),
+            None,
+            Some(owned),
+            false,
+        );
+        pending.await.unwrap();
+        handle.shutdown().await;
+        let withdrawn = changes
+            .try_recv()
+            .expect("the drain needs a clean socket while the old dump is active");
+        assert_eq!(withdrawn.kind, FibRuntimeEventKind::Withdrawn);
+        assert_eq!(withdrawn.prefix, v4(24));
+        assert_eq!(withdrawn.reason, "shutdown_drain");
     }
 
     #[tokio::test(start_paused = true)]
