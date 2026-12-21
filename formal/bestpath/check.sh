@@ -5,6 +5,7 @@ seed=${BESTPATH_SEED:-1}
 cases=30000
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+PATH=$PATH:$HOME/.elan/bin
 command -v lake >/dev/null || {
     echo "lake is required: install elan, https://github.com/leanprover/elan" >&2
     exit 127

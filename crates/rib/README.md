@@ -119,7 +119,7 @@ deterministic growth checks.
 - **Loc-RIB** — best-path selection per RFC 4271 section 9.1.2 with
   extensions: RPKI validation (step 0.5), ASPA path verification (step 0.7),
   stale demotion (step 0),
-  deterministic MED (always-compare), route reflector tiebreakers, and a
+  always-compare MED, route reflector tiebreakers, and a
   deterministic same-peer unicast Add-Path identity tie after all BGP criteria
 - **SRv6 service eligibility** — RFC 9252 service SID structure and
   family-specific transposition checks exclude unusable candidates before

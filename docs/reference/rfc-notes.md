@@ -939,8 +939,9 @@ Interpretation decisions:
 ### §5.1.4 — MULTI_EXIT_DISC (MED) Attribute
 
 - 4 bytes decoded as u32.
-- Optional non-transitive. Used in best-path step 4 (deterministic
-  always-compare mode).
+- Optional non-transitive. Used in best-path step 4, always compared
+  between any two routes whatever their neighboring AS. There is no option
+  to change this.
 
 ### §5.1.5 — LOCAL_PREF Attribute
 

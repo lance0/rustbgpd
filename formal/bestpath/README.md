@@ -24,7 +24,7 @@ The model covers IPv4 and IPv6 unicast, VPN and labeled unicast. Each step maps 
 | Endpoint | IPv4 before IPv6, lower address, no interface first, then interface name by bytes |
 | Path identifier | Lower received Add-Path identifier |
 
-No configuration option changes this order. There is no `always-compare-med` or deterministic-MED option because MED is always compared. A unicast or VPN route without a usable SRv6 service SID is removed before the comparison.
+No configuration option changes this order. There is no `always-compare-med` or deterministic-MED option because MED is always compared. A unicast or VPN route that carries SRv6 service SIDs but no usable one is removed before the comparison.
 
 ## Proofs
 

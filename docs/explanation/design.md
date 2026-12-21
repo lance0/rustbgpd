@@ -443,7 +443,9 @@ Decode UPDATEs. Support IPv4 unicast NLRI. Support attributes: ORIGIN, AS_PATH (
 
 ### Milestone 2: "Decide" `[complete]`
 
-Unicast Loc-RIB best-path selection is minimal but deterministic. Its comparison function is a **total ordering**: it must never return equality for distinct paths (from distinct peers). Per-client ORR selection inserts the conditional step 5.3 into the same rule order.
+Unicast Loc-RIB best-path selection is minimal but deterministic. Its comparison function is a **total preorder**: any two paths compare, and the order is transitive. Two paths tie only when they share both a peer endpoint and an inbound Add-Path identifier. Two current neighbors never do. A replaced dynamic neighbor whose retained routes are still being deleted can tie with its successor at the same address. Per-client ORR selection inserts the conditional step 5.3 into the same rule order.
+
+A route that carries SRv6 service SIDs but none that is valid and applicable is excluded before the comparison (see [service eligibility](../reference/path-attribute-registry.md#srv6-service-eligibility)).
 
 Best-path rules (implemented), applied in order:
 
@@ -455,12 +457,12 @@ Best-path rules (implemented), applied in order:
 | 1 | Highest LOCAL_PREF (default 100 if absent) |
 | 2 | Shortest AS_PATH (AS_SET counts as 1, per RFC 4271 §9.1.2.2) |
 | 3 | Lowest ORIGIN (IGP < EGP < INCOMPLETE) |
-| 4 | Lowest MED (deterministic — always-compare across all peers, not just same-AS) |
-| 5 | eBGP over iBGP (only `RouteOrigin::Ebgp`; Local uses LOCAL_PREF/AS_PATH) |
+| 4 | Lowest MED (default 0 if absent), always compared across all peers, not just same-AS |
+| 5 | eBGP over iBGP (only `RouteOrigin::Ebgp`; Local ties with iBGP) |
 | 5.3 | ORR interior cost to NEXT_HOP: known over unknown, then lower cost; used only for an iBGP route-reflector client's best paths when its configured `orr_vantage` resolves in the BGP-LS topology |
 | 5.5 | Lowest effective BGP Identifier (RFC 4271 §9.1.2.2 step (f)): ORIGINATOR_ID substitutes for the advertising peer's BGP Identifier when present (RFC 4456 §9); a locally originated route has no BGP Identifier and ranks ahead of every session-learned route at this step. Explain reports `lower_originator_id` when both routes carried ORIGINATOR_ID and `lower_bgp_identifier` otherwise |
 | 5.6 | Shortest CLUSTER_LIST length (RFC 4456 §9) |
-| 6 | Lowest peer address (tiebreaker) |
+| 6 | Lowest peer address, IPv4 before IPv6; for neighbors on one link-local address, the interface name compared bytewise (reported as `lower_peer_address`) |
 | 7 | Lowest inbound Add-Path path identifier (same-peer route identity only; reported as `lower_path_id` in explain) |
 
 Without RPKI/ASPA cache data, routes have the neutral NotFound and Unknown states. Local LLGR retention requires negotiated LLGR and a nonzero `llgr_stale_time`; a received `LLGR_STALE` community still demotes a route without local LLGR retention. Step 5.3 is absent from global Loc-RIB selection. A client without a resolved ORR vantage uses the standard best path.
@@ -472,8 +474,8 @@ step 0.7. The same tie applies to otherwise equal ECMP candidates.
 
 **Implementation choices (ADR-0014):**
 - `best_path_cmp()` is a standalone function, not `Ord` on `Route`. Domain-specific ordering doesn't belong as a trait impl — multiple orderings may be needed.
-- Deterministic MED (always-compare): MED is compared between any two paths, regardless of neighboring AS. Simpler and avoids ordering sensitivity. This differs from GoBGP's default, which compares MED only when both paths come from the same neighboring AS or both AS_PATHs are empty, unless `always-compare-med` is set.
-- `Route` carries `origin_type: RouteOrigin` (Ebgp/Ibgp/Local) for eBGP-over-iBGP preference (step 5) and iBGP split-horizon. Note: `Local` sorts equal to iBGP at step 5 — local routes win via LOCAL_PREF or shorter AS_PATH, not an explicit origin preference.
+- Always-compare MED: MED is compared between any two paths, regardless of neighboring AS, and there is no option to change this. Simpler and avoids ordering sensitivity. It is not the per-neighboring-AS grouping other implementations call deterministic MED. This differs from GoBGP's default, which compares MED only when both paths come from the same neighboring AS or both AS_PATHs are empty, unless `always-compare-med` is set.
+- `Route` carries `origin_type: RouteOrigin` (Ebgp/Ibgp/Local) for eBGP-over-iBGP preference (step 5) and iBGP split-horizon. Note: `Local` sorts equal to iBGP at step 5 — a local route can win earlier via LOCAL_PREF or a shorter AS_PATH, and otherwise ranks ahead of every session-learned route at step 5.5.
 - `LocRib` lives inside `RibManager` — same single-task ownership pattern, no new locks.
 - Incremental recompute: only prefixes affected by each update are re-evaluated.
 
@@ -827,7 +829,7 @@ This is the original planning matrix: the milestone (M0–M4) or early release i
 | AS_PATH attribute | 4271 §5.1.2 | M1 | FRR, BIRD | 2-byte and 4-byte |
 | NEXT_HOP attribute | 4271 §5.1.3 | M1 | FRR, BIRD | Validation per RFC |
 | LOCAL_PREF attribute | 4271 §5.1.5 | M1 | FRR, BIRD | iBGP only |
-| MED attribute | 4271 §5.1.4 | M1 | FRR, BIRD | Optional; always-compare (deterministic MED) across all peers, not configurable |
+| MED attribute | 4271 §5.1.4 | M1 | FRR, BIRD | Optional; always compared across all peers, not configurable |
 | Unknown transitive attr pass-through | 4271 §5 | M1 | FRR | Partial bit set, raw bytes preserved |
 | Best-path selection | 4271 §9.1.2 | M2 | FRR, BIRD | Total ordering, see decision rules |
 | UPDATE encoding / Adj-RIB-Out | 4271 §9.2 | M3 | FRR, BIRD | — |

@@ -163,7 +163,7 @@ pub enum BestPathReason {
     ShorterAsPath,
     /// Step 3: lower ORIGIN type wins (IGP < EGP < Incomplete).
     LowerOrigin,
-    /// Step 4: lower MED wins (deterministic / always-compare).
+    /// Step 4: lower MED wins (always-compare).
     LowerMed,
     /// Step 5: eBGP preferred over iBGP.
     EbgpOverIbgp,
@@ -558,7 +558,7 @@ pub fn multipath_eligibility(best: &Route, other: &Route) -> MultipathEligibilit
 /// 1. Highest `LOCAL_PREF` (default 100)
 /// 2. Shortest `AS_PATH` length (default 0)
 /// 3. Lowest ORIGIN — IGP < EGP < INCOMPLETE
-/// 4. Lowest MED (default 0; always-compare / deterministic MED)
+/// 4. Lowest MED (default 0; always-compare)
 /// 5. eBGP over iBGP
 ///    5.3. ORR interior cost (RFC 9107) — [`best_path_cmp_orr`] only;
 ///    this comparator never runs it
@@ -590,7 +590,7 @@ pub(crate) fn best_path_cmp_ranked(a: &Route, rank_a: u8, b: &Route, rank_b: u8)
 /// configured vantage's interior (SPF) cost to each route's `NEXT_HOP`.
 /// Lower cost wins; a known cost beats an unknown one (RFC 9107 §3.1:
 /// an unknown metric-to-next-hop MUST be least preferred); equal or
-/// both-unknown falls through to `CLUSTER_LIST`.
+/// both-unknown falls through to the BGP Identifier step.
 #[must_use]
 pub fn best_path_cmp_orr(
     a: &Route,
@@ -651,7 +651,7 @@ fn cmp_chain(
         return cmp;
     }
 
-    // 4. Lowest MED (always-compare / deterministic)
+    // 4. Lowest MED (always-compare)
     let cmp = sa.med.cmp(&sb.med);
     if cmp != Ordering::Equal {
         return cmp;
@@ -2176,7 +2176,7 @@ mod tests {
 
     #[test]
     fn reason_detail_missing_med_renders_as_zero() {
-        // Deterministic / always-compare MED treats an absent MED as 0
+        // Always-compare MED treats an absent MED as 0
         // (matching `Route::med()`); the detail must show that, so an
         // operator sees why a MED-less path beat a MED-carrying one.
         let no_med = base_route(Ipv4Addr::new(1, 0, 0, 1));
