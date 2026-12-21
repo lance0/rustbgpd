@@ -52,6 +52,7 @@ fn membership_writers_claim_the_destination_before_install() {
 
     let install = |set| RibUpdate::InstallConditionalAdvertisements {
         set,
+        prior_gates: std::collections::BTreeMap::new(),
         swapping_datasets: vec![],
         reply: oneshot::channel().0,
     };

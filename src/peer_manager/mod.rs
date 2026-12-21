@@ -128,6 +128,9 @@ mod unnumbered {
         pub(super) fn unnumbered_binding_endpoints(&self) -> Vec<(IpAddr, String)> {
             Vec::new()
         }
+        pub(super) fn binding_needs_replacement(&self, _: &str, _: &crate::config::Config) -> bool {
+            false
+        }
         pub(super) fn unnumbered_stopped(&self, _: &PeerKey) -> bool {
             false
         }
@@ -1115,6 +1118,10 @@ pub struct PeerManager {
     /// conclusive acknowledgement: the RIB may hold it, the cached set may
     /// not, so the next install is sent even if it equals the cache.
     conditional_install_uncertain: bool,
+    /// An owned mutation could not establish which chains are live. Neither
+    /// a gate retry nor a port rebind may prune the pair before fail-stop.
+    /// Unlike a lost *retry* acknowledgement, this is not recoverable here.
+    conditional_reconcile_fenced: bool,
     local_forwarding_state: Arc<crate::forwarding_state::ForwardingState>,
     /// True between typed transaction staging and the controller's
     /// persist/rollback completion signal. Dynamic inbound accepts are refused
@@ -2503,6 +2510,7 @@ impl PeerManager {
             conditional_reconcile_pending: false,
             conditional_reconcile_retry: None,
             conditional_install_uncertain: false,
+            conditional_reconcile_fenced: false,
             diagnostics: watch::Sender::new(Self::diagnostic_settings(&current_config)),
             current_config,
             bfd_coupling: None,
@@ -3772,6 +3780,9 @@ impl PeerManager {
     /// reconcile, which then runs in the same step: the loop may otherwise
     /// wait with nothing due to wake it, leaving the retired gate installed.
     async fn run_due_reconciles(&mut self) {
+        if self.conditional_reconcile_fenced {
+            return;
+        }
         if self.unnumbered_reconcile_due() {
             self.reconcile_unnumbered().await;
         }
@@ -3841,7 +3852,10 @@ impl PeerManager {
             let link_check_retry_at = self.link_check.retry_at;
             let bfd_scope_retry_at = self.bfd_scope_deadline();
             let max_prefix_restart_deadline = self.max_prefix_restart_wake();
-            let conditional_retry_at = self.conditional_reconcile_retry.map(|(at, _)| at);
+            let conditional_retry_at = self
+                .conditional_reconcile_retry
+                .filter(|_| !self.conditional_reconcile_fenced)
+                .map(|(at, _)| at);
             let unnumbered_retry_at = self.unnumbered_retry_at();
             if self.retention.admission_dirty && !self.config_snapshot_staged {
                 self.release_unadmitted_idle_dynamic().await;

@@ -3294,6 +3294,7 @@ fn install_conditional(
     let (reply, mut rx) = oneshot::channel();
     manager.handle_update(RibUpdate::InstallConditionalAdvertisements {
         set,
+        prior_gates: std::collections::BTreeMap::new(),
         swapping_datasets: vec![],
         reply,
     });

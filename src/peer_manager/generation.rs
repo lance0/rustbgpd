@@ -346,6 +346,7 @@ impl PeerManager {
                 }
             }
             ReloadGenerationOutcome::CompensationAmbiguous(error) => {
+                self.conditional_reconcile_fenced = true;
                 self.fence_bfd_reload().await;
                 let _ = self.end_import_retention_scope(false).await;
                 ReloadGenerationOutcome::CompensationAmbiguous(error)
@@ -597,11 +598,9 @@ impl PeerManager {
             ));
         }
 
-        // 0. ADR-0137: conditional advertisements, before the candidate
-        //    chains can export and before any session this generation adds
-        //    or replaces can register, so no export runs under a mix of
-        //    candidate chains and prior gates. A changed definition that
-        //    reads a dataset this generation swaps keeps its prior applied
+        // 0. Attach both gates before changing any chain or registering
+        //    any new session. The commit's reconcile prunes the prior gate.
+        //    A changed definition reading a swapped dataset keeps its prior applied
         //    state until the re-observation, since the dataset handles still
         //    hold the prior contents. This is the first candidate step, so
         //    failure to dispatch leaves the prior generation in place.

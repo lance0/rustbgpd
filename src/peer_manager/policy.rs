@@ -8429,10 +8429,15 @@ impl PeerManager {
             .await
         {
             Ok(applied) => Ok(applied),
+            Err(failure) if failure.kind == PolicySnapshotFailureKind::CompensationAmbiguous => {
+                self.conditional_reconcile_fenced = true;
+                Err(failure)
+            }
             Err(failure) => {
                 if let Some(prior) = conditional_prior
                     && let Err(error) = self.restore_conditional_advertisements(prior).await
                 {
+                    self.conditional_reconcile_fenced = true;
                     return Err(PolicySnapshotFailure::ambiguous_code(
                         failure.code,
                         format!(

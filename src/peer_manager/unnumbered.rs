@@ -791,7 +791,7 @@ impl PeerManager {
     /// not undo the bound peer's installed policies. Defer it; the commit or
     /// rollback that clears the stage wakes the loop, which reconciles again.
     fn defer_unnumbered_while_staged(&mut self) -> bool {
-        if !self.config_snapshot_staged {
+        if !self.config_snapshot_staged && !self.conditional_reconcile_fenced {
             return false;
         }
         if let Some(unnumbered) = self.unnumbered.as_mut() {
@@ -958,6 +958,21 @@ impl PeerManager {
             .collect()
     }
 
+    /// Compare with the running binding even if a previous rebind is still pending.
+    pub(super) fn binding_needs_replacement(
+        &self,
+        name: &str,
+        config: &crate::config::Config,
+    ) -> bool {
+        let Some(port) = self.unnumbered.as_ref().and_then(|u| u.ports.get(name)) else {
+            return false;
+        };
+        let settings = config
+            .neighbors
+            .interface_only_on(name)
+            .and_then(|neighbor| config.bind_time_settings(neighbor));
+        port.bound.is_some() && port.settings != settings
+    }
     /// Whether `peer` is an interface-only neighbor's stopped peer, whose
     /// session task has exited while its address waits on retention.
     pub(super) fn unnumbered_stopped(&self, peer: &PeerKey) -> bool {

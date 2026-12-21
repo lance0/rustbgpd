@@ -6164,6 +6164,76 @@ async fn a_retirement_in_the_loops_reconcile_removes_its_gate_in_the_same_step()
     );
 }
 
+/// A SIGHUP that detaches the gate and changes a bind-time setting leaves the
+/// old session bound until the port reconcile: its gate must stay with it.
+#[tokio::test]
+async fn a_rebinding_gated_neighbor_keeps_its_gate_until_its_session_is_torn_down() {
+    let mut h = harness_with(&["swp1"], &[("swp1", 7, true)], "", CONDITIONAL, None);
+    h.mgr.current_config = config_with(&format!(
+        "{}{CONDITIONAL}",
+        port_stanza(
+            "swp1",
+            "conditional_advertisements = [\"backup\"]\nroute_server_client = true\nrs_control_communities = false\n"
+        ),
+    ));
+    let mut installed = conditional_rib(&mut h, Arc::default()).await;
+    h.bind("swp1", Some(endpoint(2, 7))).await;
+    assert_eq!(
+        attached(&installed.try_recv().unwrap()),
+        [IpAddr::V6(ll(2))]
+    );
+    let candidate = config_with(&format!(
+        "{}{CONDITIONAL}",
+        port_stanza(
+            "swp1",
+            "route_server_client = true\nrs_control_communities = true\n"
+        ),
+    ));
+    let session = h.mgr.peers[&swp1_key(2)].session_id();
+    let actions =
+        crate::config::plan_reload_peer_actions(&h.mgr.current_config, &candidate).unwrap();
+    let outcome = Box::pin(h.mgr.apply_reload_generation(
+        candidate,
+        actions,
+        crate::config::PreparedDatasetGeneration::default(),
+    ))
+    .await;
+    assert!(
+        matches!(
+            outcome,
+            crate::peer_manager::generation::ReloadGenerationOutcome::Applied(_)
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(h.mgr.peers[&swp1_key(2)].session_id(), session);
+    assert!(
+        !h.mgr.peers[&swp1_key(2)]
+            .transport_config
+            .rs_control_communities
+    );
+    // A delayed port reconcile must not let the closing install detach
+    // the old session's gate, even after the policy snapshot committed.
+    h.mgr.reconcile_conditional_advertisements().await;
+    assert_eq!(
+        attached(&h.mgr.conditional_advertisements),
+        [IpAddr::V6(ll(2))]
+    );
+    while let Ok(set) = installed.try_recv() {
+        assert_eq!(attached(&set), [IpAddr::V6(ll(2))], "gate kept");
+    }
+    h.mgr.run_due_reconciles().await;
+    assert_ne!(h.mgr.peers[&swp1_key(2)].session_id(), session);
+    assert!(
+        h.mgr.peers[&swp1_key(2)]
+            .transport_config
+            .rs_control_communities
+    );
+    assert_eq!(
+        attached(&h.mgr.conditional_advertisements),
+        Vec::<IpAddr>::new()
+    );
+}
+
 /// A SIGHUP that removes a bound, gated interface-only neighbor keeps its
 /// gate installed until the port reconcile tears the session down, then
 /// prunes it. Dropping the gate at the generation's config swap would let
