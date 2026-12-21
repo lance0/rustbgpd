@@ -476,34 +476,43 @@ kernel discard rows at every instant: each reconcile pass writes its install
 candidates into the receipt before installing them, checks a fresh kernel
 route dump for our marker (`RTPROT_BGP` + `RTN_BLACKHOLE`, at metric 1024 for
 IPv6) before withdrawing or reaping rows, and releases ownership without
-deleting when a row is already absent or replaced by a foreign route. The
-receipt is written at most once for the pass's installs, once for each batch
-of removals, and once to drop candidates that were not installed. A crash at
-any point therefore leaves every daemon row receipted. Only candidates that can
-be installed are written ahead: no more than the active cap still allows, and no
-more than the receipt's limit of 1,000,000 prefixes, in admission order. The
-rest report `rejected/active_limit_exceeded` and retry on the next pass. Before
-installing, the daemon reads the receipt back, so it never installs on the
-strength of a receipt that was deleted or changed outside it. Restart adopts
-only receipt∩marker and forgets receipted prefixes that have no marker row;
+deleting when a row is already absent or replaced by a foreign route. Before
+each destructive delete batch, it also verifies that the durable receipt still
+matches the last accepted or attempted set; a receipt that disappeared,
+changed, or is unreadable fail-stops the batch as `ownership_state_unavailable`
+without sending any delete. The receipt is written at most once for the pass's
+installs, once for each batch of removals, and once to drop candidates that
+were not installed. A crash at any point therefore leaves every daemon row
+receipted. Only candidates that can be installed are written ahead: no more
+than the active cap still allows, and no more than the receipt's limit of
+1,000,000 prefixes, in admission order. The rest report
+`rejected/active_limit_exceeded` and retry on the next pass. Before installing,
+the daemon reads the receipt back, so it never installs on the strength of a
+receipt that was deleted or changed outside it. Restart adopts only
+receipt∩marker and forgets receipted prefixes that have no marker row;
 unreceipted marker-identical rows remain foreign. Unclaimed receipt rows stay
 `adopted_pending_reap` until the 500 s deferral expires.
 
 If a kernel route dump fails, removals wait for the next event or 30-second
 periodic reconcile pass and remain visible in status as `failed/dump_failed`.
-Shutdown cleanup is bounded and best effort within the five-second shutdown
-window: an in-flight reconcile dump is cancelled and its socket retired,
-confirmed IPv4 discard rows are deleted directly (Linux IPv4 matches
-`RTN_BLACKHOLE`), and IPv6 cleanup runs one bounded dump before deleting
-confirmed metric-1024 discard rows (retaining receipts on timeout). A
+An install whose reply is lost stays visible as `failed/install_unknown` until
+a fresh dump settles it, including after a failed dump, while the active count
+continues to track only confirmed owned and adopted-pending rows.
+Shutdown cleanup is bounded and best effort within one five-second shutdown
+deadline covering an in-flight request, the drain's kernel read, and deletes.
+It cancels any in-flight reconcile dump and retires its socket, runs one
+kernel route dump for both families, and deletes only rows confirmed as our
+marker. If that read fails or times out, every owned row stays in the
+ownership receipt and no delete is sent; remaining deletes are capped by the
+same deadline, and anything not cleaned stays named in the receipt. A
 replacement between the dump and delete remains possible.
 
 A failed receipt write (for example a full disk) refuses that pass's new
 installs as `failed/receipt_write_failed` and retries on the next pass.
-Withdrawal and shutdown still attempt marker-verified cleanup of owned rows,
-and the receipt keeps naming them until a write succeeds. A receipt that is
-unreadable or changed outside the daemon fail-stops later mutations as
-`ownership_state_unavailable` until restart.
+Withdrawal and shutdown still attempt marker-verified cleanup of owned rows
+when the durable receipt is intact, and the receipt keeps naming them until a
+write succeeds. A receipt that is unreadable or changed outside the daemon
+fail-stops later mutations as `ownership_state_unavailable` until restart.
 
 Live daemons require distinct runtime-state directories. Stopped receipt
 deletion and pre-receipt upgrade preserve surviving markers as foreign. Do not
