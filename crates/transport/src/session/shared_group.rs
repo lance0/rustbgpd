@@ -933,7 +933,18 @@ impl PeerSession {
     /// `DEFERRED_COMMAND_LIMIT` (8) new commands. These can be operator reads:
     /// an all-path Explain scans the decision cache. Return why the encode
     /// must stop, if anything needs the ordinary dispatcher.
+    ///
+    /// Once a close has started, this encode belongs to its drain. The queued
+    /// commands arrived after that close and wait for it; the drain's own
+    /// deadline bounds the encode.
     fn poll_shared_group_command(&mut self) -> Option<DeferredStop> {
+        if self
+            .writer_close_started
+            .as_ref()
+            .is_some_and(super::writer::CloseStarted::started)
+        {
+            return None;
+        }
         self.serve_deferred_reads();
         for _ in 0..DEFERRED_COMMAND_LIMIT {
             if self.deferred_commands.len() >= DEFERRED_COMMAND_LIMIT {
