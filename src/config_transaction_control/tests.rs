@@ -1976,7 +1976,9 @@ async fn fake_typed_transaction_manager_actor(
                 }
                 let mut current = current.lock().await;
                 let staged = match scope {
-                    TransactionConfigScope::Full => *candidate,
+                    TransactionConfigScope::Full | TransactionConfigScope::FullRestore => {
+                        *candidate
+                    }
                     TransactionConfigScope::FibTablesOnly => {
                         let mut staged = current.clone();
                         staged.fib_tables.clone_from(&candidate.fib_tables);
@@ -4511,7 +4513,9 @@ families = ["ipv4_unicast"]
                 } => {
                     let mut current = current.lock().await;
                     let staged = match scope {
-                        TransactionConfigScope::Full => *candidate,
+                        TransactionConfigScope::Full | TransactionConfigScope::FullRestore => {
+                            *candidate
+                        }
                         TransactionConfigScope::FibTablesOnly => {
                             let mut staged = current.clone();
                             staged.fib_tables.clone_from(&candidate.fib_tables);
@@ -13945,6 +13949,7 @@ async fn config_transaction_delete_rollback_restores_max_prefix_latch_and_crash_
         candidate_toml,
         &candidate,
         &[TRANSACTION_NEIGHBOR_DELETE_SECTION.to_string()],
+        TransactionConfigScope::Full,
         &progress,
     )
     .await
@@ -14139,6 +14144,7 @@ async fn config_transaction_delete_rollback_restarts_once_when_deadline_passes_d
         candidate_toml,
         &candidate,
         &[TRANSACTION_NEIGHBOR_DELETE_SECTION.to_string()],
+        TransactionConfigScope::Full,
         &progress,
     )
     .await
@@ -14227,6 +14233,7 @@ async fn refused_protected_range_removal_keeps_the_dynamic_restart_countdown() {
         &config_tx,
         candidate_toml,
         &candidate,
+        TransactionConfigScope::Full,
         &RuntimeConfigMutationProgress::default(),
     )
     .await

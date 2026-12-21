@@ -44,9 +44,9 @@ pub(super) enum ConditionalReplyWait {
     /// bounds a RIB that never answers.
     Owned,
     /// Neither mailbox admission nor reply has a timer of its own, for a
-    /// request that cannot be refused cleanly: the undo in
-    /// [`PeerManager::restore_conditional_advertisements`], and the
-    /// re-observation after a dataset swap, whose failure is ambiguous. Both
+    /// request that cannot be refused cleanly: a commit-confirmed revert,
+    /// the undo in [`PeerManager::restore_conditional_advertisements`], or
+    /// the re-observation after a dataset swap. All
     /// must wait for a busy RIB queue to drain rather than fencing the daemon
     /// at 5 s. Readiness and operator reads stay served during the wait, a
     /// closed RIB channel still fails at once (`NotDispatched`), a dropped
@@ -154,22 +154,30 @@ impl PeerManager {
         swapping_datasets: &[String],
         wait: ConditionalReplyWait,
     ) -> Result<Option<ConditionalAdvertisementPrior>, ConditionalRequestError> {
+        if self.conditional_reconcile_fenced {
+            return Err(ConditionalRequestError::NotDispatched(
+                "conditional advertisements fenced after an uncertain mutation".into(),
+            ));
+        }
         let uncertain = self.conditional_install_uncertain;
         if !uncertain && set == self.conditional_advertisements {
             return Ok(None);
         }
-        // Owned installs precede the chain snapshot. The normal post-commit
-        // reconcile installs just the candidate; a failed reconcile therefore
-        // leaves the more restrictive intersection in place until retry.
-        let prior_gates = if wait == ConditionalReplyWait::Owned {
-            let staged_from = self.staged_conditional_prior.as_ref();
-            pair_gates(
-                &mut set,
-                &self.conditional_advertisements,
-                staged_from.map(|prior| &prior.set),
-            )
-        } else {
-            BTreeMap::new()
+        // Only a reconcile or binding installs the final set directly. Every
+        // other install precedes its chains, forward or restoring, and must
+        // freeze the displaced gates. The post-commit reconcile then installs
+        // just the candidate; if it fails, the more restrictive intersection
+        // stays in place until its retry.
+        let prior_gates = match wait {
+            ConditionalReplyWait::Retrying => BTreeMap::new(),
+            ConditionalReplyWait::Owned | ConditionalReplyWait::UntilAdmitted => {
+                let staged_from = self.staged_conditional_prior.as_ref();
+                pair_gates(
+                    &mut set,
+                    &self.conditional_advertisements,
+                    staged_from.map(|prior| &prior.set),
+                )
+            }
         };
         let capture = self
             .conditional_rib_request(wait, |reply| RibUpdate::InstallConditionalAdvertisements {
@@ -296,6 +304,7 @@ impl PeerManager {
     pub(super) async fn install_conditional_advertisements_for(
         &mut self,
         candidate: Option<&Config>,
+        wait: ConditionalReplyWait,
     ) -> Result<Option<ConditionalAdvertisementPrior>, ConditionalRequestError> {
         let set = self
             .conditional_set(candidate.unwrap_or(&self.current_config))
@@ -304,7 +313,7 @@ impl PeerManager {
                     "conditional advertisements: {error}"
                 ))
             })?;
-        self.install_conditional_advertisements(set, &[], ConditionalReplyWait::Owned)
+        self.install_conditional_advertisements(set, &[], wait)
             .await
     }
 

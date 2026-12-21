@@ -10639,3 +10639,200 @@ async fn sequential_definition_changes_refresh_a_referencing_peer_once() {
         }
     }
 }
+
+/// A commit-confirmed revert (abort or timer) stages the prior config. A RIB
+/// queue that stays full past the admission timer must delay it, not refuse
+/// it: the timer is one-shot, so a refusal leaves the candidate running.
+#[tokio::test(start_paused = true)]
+async fn transaction_gate_only_confirmed_revert_waits_for_a_busy_rib() {
+    let fixture = RsFixture::new();
+    let original = transaction_gate(&fixture, "backup");
+    let candidate = transaction_gate(&fixture, "core");
+    let mut h = GenerationHarness::new(&original);
+    let (_log, relay) = relay_conditional_to_real_rib(&mut h);
+    let full = TransactionConfigScope::Full;
+    h.mgr
+        .stage_transaction_config(candidate, full)
+        .await
+        .unwrap();
+    commit_gate_stage(&mut h.mgr).await;
+    let (tx, mut rx) = mpsc::channel::<RibUpdate>(1);
+    let (reply, _) = oneshot::channel();
+    tx.try_send(RibUpdate::QueryConditionalAdvertisements { reply })
+        .unwrap();
+    let relay_tx = std::mem::replace(&mut h.mgr.rib_tx, tx);
+    let drain = tokio::spawn(async move {
+        // Hold the queue past both the fresh and the revert admission windows.
+        tokio::time::sleep(RIB_REPLY_TIMEOUT * 2 + Duration::from_secs(1)).await;
+        while let Some(command) = rx.recv().await {
+            relay_tx.send(command).await.unwrap();
+        }
+    });
+    let fresh = h.mgr.stage_transaction_config(original.clone(), full).await;
+    assert!(
+        matches!(fresh, Err(ConfigTransactionApplyError::Unavailable(_))),
+        "{fresh:?}"
+    );
+    assert!(!h.mgr.config_snapshot_staged);
+    assert!(!h.mgr.conditional_reconcile_fenced);
+    h.mgr
+        .stage_transaction_config(original.clone(), TransactionConfigScope::FullRestore)
+        .await
+        .unwrap();
+    assert!(
+        h.mgr
+            .conditional_advertisements
+            .definitions
+            .iter()
+            .any(|d| d.retiring && d.name.starts_with("core"))
+    );
+    commit_gate_stage(&mut h.mgr).await;
+    assert_eq!(
+        h.mgr.conditional_advertisements,
+        original.conditional_advertisement_set().unwrap()
+    );
+    h.shutdown().await;
+    drain.abort();
+    relay.abort();
+}
+
+/// Stage A, stage B, then each way either token can settle.
+#[tokio::test]
+async fn transaction_gate_superseded_stage_settlement_matrix() {
+    for case in [
+        "commit B",
+        "restore B",
+        "late restore A",
+        "late commit A, restore B",
+        "A then B restore",
+    ] {
+        let fixture = RsFixture::new();
+        let original = transaction_gate(&fixture, "backup");
+        // Both candidates edit the same definition under the same name.
+        let edit = |prefix: &str| {
+            let toml = std::fs::read_to_string(&fixture.config_path).unwrap();
+            std::fs::write(&fixture.config_path, toml.replacen("0.0.0.0/0", prefix, 1)).unwrap();
+            let next = fixture.load();
+            std::fs::write(&fixture.config_path, toml).unwrap();
+            assert_ne!(next, original);
+            next
+        };
+        let (a, b) = (edit("192.0.2.0/24"), edit("198.51.100.0/24"));
+        let mut h = GenerationHarness::new(&original);
+        let (_log, relay) = relay_conditional_to_real_rib(&mut h);
+        let full = TransactionConfigScope::Full;
+        let first = h.mgr.stage_transaction_config(a, full).await.unwrap();
+        let second = h
+            .mgr
+            .stage_transaction_config(b.clone(), full)
+            .await
+            .unwrap();
+        let held = &h.mgr.conditional_advertisements;
+        let old = original.conditional_advertisement_set().unwrap();
+        assert_eq!(
+            held.definitions.iter().filter(|d| d.retiring).count(),
+            1,
+            "{case}"
+        );
+        let frozen = held.definitions.iter().find(|d| d.retiring).unwrap();
+        let was = old
+            .definitions
+            .iter()
+            .find(|d| &*d.name == "backup")
+            .unwrap();
+        assert_eq!(frozen.condition_prefixes, was.condition_prefixes, "{case}");
+        for names in held.attachments.values() {
+            assert_eq!(names.len(), 2, "{case}: {names:?}");
+        }
+        let expected = match case {
+            "commit B" => {
+                commit_gate_stage(&mut h.mgr).await;
+                &b
+            }
+            "restore B" => {
+                h.mgr.restore_transaction_config(second).await.unwrap();
+                &original
+            }
+            "late restore A" => {
+                h.mgr.restore_transaction_config(first).await.unwrap();
+                &original
+            }
+            "late commit A, restore B" => {
+                commit_gate_stage(&mut h.mgr).await;
+                h.mgr.restore_transaction_config(second).await.unwrap();
+                &original
+            }
+            _ => {
+                h.mgr.restore_transaction_config(first).await.unwrap();
+                h.mgr.restore_transaction_config(second).await.unwrap();
+                &original
+            }
+        };
+        h.mgr.run_due_reconciles().await;
+        assert_eq!(&h.mgr.current_config, expected, "{case}");
+        assert_eq!(
+            h.mgr.conditional_advertisements,
+            expected.conditional_advertisement_set().unwrap(),
+            "{case}"
+        );
+        assert!(!h.mgr.config_snapshot_staged, "{case}");
+        assert!(h.mgr.staged_snapshot_prior.is_none(), "{case}");
+        assert!(h.mgr.staged_conditional_prior.is_none(), "{case}");
+        h.shutdown().await;
+        relay.abort();
+    }
+}
+
+/// A successful membership change closes its pair; one that touches no gate
+/// sends the RIB no conditional request.
+#[tokio::test]
+async fn transaction_gate_membership_change_closes_its_pair_and_skips_ungated_installs() {
+    for gated in [true, false] {
+        let fixture = RsFixture::new();
+        let prior = if gated {
+            transaction_gate(&fixture, "backup")
+        } else {
+            group_attachment(&fixture, "")
+        };
+        let mut h = GenerationHarness::new(&prior);
+        let (log, relay) = relay_conditional_to_real_rib(&mut h);
+        let address: IpAddr = "10.0.0.2".parse().unwrap();
+        let event = ConfigEvent::ClearNeighborPeerGroup {
+            address,
+            interface: None,
+            ack: None,
+        };
+        let outcome = Box::pin(
+            h.mgr
+                .apply_peer_group_change_owned(event, vec![key(address)]),
+        )
+        .await;
+        assert!(
+            matches!(outcome, OwnedCatalogMutationOutcome::Success),
+            "{outcome:?}"
+        );
+        let paired = h
+            .mgr
+            .conditional_advertisements
+            .definitions
+            .iter()
+            .any(|d| d.retiring);
+        assert_eq!(paired, gated);
+        h.mgr.run_due_reconciles().await;
+        assert_eq!(
+            h.mgr.conditional_advertisements,
+            h.mgr
+                .current_config
+                .conditional_advertisement_set()
+                .unwrap()
+        );
+        assert_eq!(
+            conditional_log(&log).len(),
+            if gated { 2 } else { 0 },
+            "{:?}",
+            conditional_log(&log)
+        );
+        h.shutdown().await;
+        relay.abort();
+    }
+}

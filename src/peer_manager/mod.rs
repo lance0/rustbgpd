@@ -623,6 +623,8 @@ impl OperatorReadAdmission {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum TransactionConfigScope {
     Full,
+    /// Reinstall the pre-confirm snapshot on abort, cancellation or timeout.
+    FullRestore,
     FibTablesOnly,
 }
 
@@ -3819,9 +3821,16 @@ impl PeerManager {
         staged: Config,
         scope: TransactionConfigScope,
     ) -> Result<TransactionConfigRollbackToken, ConfigTransactionApplyError> {
-        use conditional::ConditionalRequestError;
-        if scope == TransactionConfigScope::Full {
-            let prior = self.install_conditional_advertisements_for(Some(&staged)).await
+        use conditional::{ConditionalReplyWait, ConditionalRequestError};
+        if scope != TransactionConfigScope::FibTablesOnly {
+            // A confirmed revert is already owed. Its one-shot timer won't
+            // retry a refused install; the settlement owner bounds this wait.
+            let wait = if scope == TransactionConfigScope::FullRestore {
+                ConditionalReplyWait::UntilAdmitted
+            } else {
+                ConditionalReplyWait::Owned
+            };
+            let prior = self.install_conditional_advertisements_for(Some(&staged), wait).await
                 .map_err(|error| match error {
                     ConditionalRequestError::NotDispatched(message) =>
                         ConfigTransactionApplyError::Unavailable(message),
@@ -4139,7 +4148,7 @@ impl PeerManager {
                                 // the plan. Recheck in this owner turn, before the
                                 // candidate is installed; once it is staged, binding
                                 // waits for the commit or rollback.
-                                TransactionConfigScope::Full => self
+                                TransactionConfigScope::Full | TransactionConfigScope::FullRestore => self
                                     .unnumbered_preflight(&candidate)
                                     .and_then(|()| {
                                         bfd::dynamic_range_bfd_unchanged(&self.current_config, &candidate)

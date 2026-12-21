@@ -9411,3 +9411,37 @@ async fn unbound_recreated_interface_clears_stale_gtsm_selector() {
     let _ = tokio::time::timeout(Duration::from_secs(2), mgr_task).await;
     listener_task.abort();
 }
+
+/// After a failed live undo the gates stay as installed until fail-stop. An
+/// inbound connection that binds another port must not reinstall the set.
+#[tokio::test]
+async fn a_fenced_manager_binds_no_inbound_neighbor() {
+    let mut h = harness_with(
+        &["swp1", "swp2"],
+        &[("swp1", 7, true), ("swp2", 8, true)],
+        "conditional_advertisements = [\"backup\"]\n",
+        CONDITIONAL,
+        None,
+    );
+    let _installed = conditional_rib(&mut h, Arc::default()).await;
+    h.bind("swp1", Some(endpoint(2, 7))).await;
+    let mut candidate = h.mgr.current_config.clone();
+    for gate in candidate.policy.conditional_advertisements.values_mut() {
+        gate.condition_prefixes[0].prefix = "198.18.0.0/15".into();
+    }
+    let token = h
+        .mgr
+        .stage_transaction_config(candidate, crate::peer_manager::TransactionConfigScope::Full)
+        .await
+        .unwrap();
+    let paired = h.mgr.conditional_advertisements.clone();
+    assert!(paired.definitions.iter().any(|d| d.retiring));
+    h.mgr
+        .restore_transaction_config(token.after_live_restore(false))
+        .await
+        .unwrap();
+    assert!(h.mgr.conditional_reconcile_fenced);
+    let _client = inbound(&mut h, 9, 8).await;
+    assert_eq!(h.peers_at(ll(9)), []);
+    assert_eq!(h.mgr.conditional_advertisements, paired);
+}
