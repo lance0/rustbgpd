@@ -1625,7 +1625,15 @@ impl RibManager {
                     // Count copies, not distinct keys: the barrier drain can
                     // already contain a rule. Keep the remainder in one operation.
                     if (index + 1).is_multiple_of(CHUNK_ROWS) {
+                        #[cfg(test)]
+                        if let Some(observe) = &self.replacement_readiness_test_hook {
+                            observe("before_cursor_page_checkpoint");
+                        }
                         self.replacement_checkpoint(false);
+                        #[cfg(test)]
+                        if let Some(observe) = &self.replacement_readiness_test_hook {
+                            observe("after_cursor_page_checkpoint");
+                        }
                     }
                 } else if units >= drain.budget || drain.flowspec.len() == CHUNK_ROWS {
                     return (drain.flowspec.len(), sequence);
@@ -3549,15 +3557,7 @@ impl RibManager {
             let keys = owing.copy_keys(family, DrainScope::All, usize::MAX);
             let mut drain = OwingDrain::keyed(peer, family, usize::MAX, keys);
             if let Some((list, cursor)) = cursor {
-                #[cfg(test)]
-                if let Some(observe) = &self.replacement_readiness_test_hook {
-                    observe("before_cursor_copy");
-                }
                 self.append_cursor(&mut drain, list, cursor, DrainScope::All);
-                #[cfg(test)]
-                if let Some(observe) = &self.replacement_readiness_test_hook {
-                    observe("after_cursor_copy");
-                }
             }
             drain
         };

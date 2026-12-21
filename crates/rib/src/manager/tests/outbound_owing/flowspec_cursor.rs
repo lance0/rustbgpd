@@ -863,19 +863,19 @@ fn flowspec_refresh_mid_walk_absorbs_the_rest_of_the_walk() {
     }
 }
 
-/// Queue the query after refresh admission and sample it before distribution:
-/// neither the readiness owner's entry nor the later table walk can answer it.
+/// Each full page must answer its own query before the next rule is copied.
+/// A checkpoint at either end of the refresh cannot serve these probes.
 #[test]
 fn flowspec_refresh_answers_readiness_before_distributing_the_remainder() {
-    let mut missed = Vec::new();
     for family in FAMILIES {
-        let rows = u32::try_from(2 * CHUNK_ROWS + 2).unwrap();
+        let rows = u32::try_from(3 * CHUNK_ROWS + 2).unwrap();
         let (mut manager, mut receiver) = start_owed(family, rows, CHUNK_ROWS);
         tick(&mut manager, &mut receiver);
         let delivered = receiver.wire.table.len();
+        let remaining = usize::try_from(rows).unwrap() - delivered;
         assert!(
-            delivered > 0 && usize::try_from(rows).unwrap() - delivered > CHUNK_ROWS,
-            "{family:?}: expected a multi-page remainder, delivered {delivered} of {rows}"
+            delivered > 0 && remaining > 2 * CHUNK_ROWS,
+            "{family:?}: expected more than two pages, delivered {delivered} of {rows}"
         );
         assert!(
             manager.owes(receiver.peer, family),
@@ -885,12 +885,12 @@ fn flowspec_refresh_answers_readiness_before_distributing_the_remainder() {
         let (readiness_tx, readiness_rx) = mpsc::channel(2);
         manager.readiness_rx = Some(readiness_rx);
 
-        let answered = Arc::new(Mutex::new(None));
+        let answered = Arc::new(Mutex::new(0));
         manager.replacement_readiness_test_hook = Some(Arc::new({
             let answered = Arc::clone(&answered);
             let pending = Mutex::new(None);
             move |stage| match stage {
-                "before_cursor_copy" => {
+                "before_cursor_page_checkpoint" => {
                     let (reply, response) = oneshot::channel();
                     readiness_tx
                         .try_send(crate::RibReadinessQuery::LocRibCount {
@@ -900,9 +900,15 @@ fn flowspec_refresh_answers_readiness_before_distributing_the_remainder() {
                         .unwrap();
                     *pending.lock().unwrap() = Some(response);
                 }
-                "after_cursor_copy" => {
+                "after_cursor_page_checkpoint" => {
                     let mut response = pending.lock().unwrap().take().unwrap();
-                    *answered.lock().unwrap() = Some(matches!(response.try_recv(), Ok(Ok(_))));
+                    let mut pages = answered.lock().unwrap();
+                    assert!(
+                        matches!(response.try_recv(), Ok(Ok(_))),
+                        "{family:?}: readiness unanswered at page {} inside cursor copy",
+                        *pages + 1
+                    );
+                    *pages += 1;
                 }
                 _ => {}
             }
@@ -918,18 +924,12 @@ fn flowspec_refresh_answers_readiness_before_distributing_the_remainder() {
             manager.owing(peer).is_none(),
             "{family:?}: refresh left debt"
         );
-        if !answered
-            .lock()
-            .unwrap()
-            .expect("refresh did not copy a cursor")
-        {
-            missed.push(family);
-        }
+        assert_eq!(
+            *answered.lock().unwrap(),
+            remaining / CHUNK_ROWS,
+            "{family:?}: expected a readiness reply at every full page"
+        );
     }
-    assert!(
-        missed.is_empty(),
-        "readiness unanswered before distribution: {missed:?}"
-    );
 }
 
 #[test]
