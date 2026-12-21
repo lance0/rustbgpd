@@ -3066,6 +3066,9 @@ impl RibManager {
             info!(%peer, ?afi, ?safi, "re-established session does not list a retained family in its GR/LLGR capability — removing its stale routes");
             self.remove_unrefreshed_stale_family(peer, afi, safi);
         }
+        if gr_context.is_some() {
+            self.remove_unlisted_llgr_paths(peer, &negotiated_llgr_families);
+        }
         // The dying session's LLGR parameters must not drive a promotion
         // after re-establishment: if End-of-RIB is late and the GR timer
         // expires, `sweep_gr_stale` promotes by what the NEW OPEN and the
