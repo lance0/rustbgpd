@@ -2062,19 +2062,21 @@ async fn grpc_listener_restart_ends_gnmi_subscriptions() {
         "bgp_management_server_crashes_total{server=\"grpc\"} 1\n",
     );
 
-    let outcome = tokio::time::timeout(Duration::from_secs(5), stream.message())
-        .await
-        .expect("gNMI subscription did not end after the gRPC listener restart");
-    match outcome {
-        Err(status) => {
-            assert_eq!(status.code(), Code::Unavailable);
-            assert_eq!(status.message(), "gRPC server shutting down");
+    // A 1 s sample already queued before the restart may still arrive; the
+    // stream must then end with the shutdown status well before the deadline.
+    let status = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match stream.message().await {
+                Err(status) => break status,
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("old gNMI subscription closed without the shutdown status"),
+            }
         }
-        Ok(Some(_)) => {
-            panic!("old gNMI subscription kept streaming after the gRPC listener restart")
-        }
-        Ok(None) => panic!("old gNMI subscription closed without the shutdown status"),
-    }
+    })
+    .await
+    .expect("old gNMI subscription kept streaming after the gRPC listener restart");
+    assert_eq!(status.code(), Code::Unavailable);
+    assert_eq!(status.message(), "gRPC server shutting down");
 }
 
 /// A gRPC listener whose socket becomes unusable ends the gRPC server, and
