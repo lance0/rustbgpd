@@ -3440,9 +3440,20 @@ fn aspa_verification_renders_rtr_and_refuses_json_and_per_client_enable() {
         "      rpki_aspa_verification:\n        enabled: true\n",
     );
     let source_rtr = ("    source: json\n", "    source: rtr\n");
+    let general_reject = (
+        "\n    reject_policy:\n      policy: tag_and_reject\n",
+        "\n    reject_policy:\n      policy: reject\n",
+    );
+    let client_reject = (
+        "\n      reject_policy:\n        policy: tag_and_reject\n",
+        "\n      reject_policy:\n        policy: reject\n",
+    );
 
     // ARouteServer's default file source is not something the daemon can read.
-    let items = refusals(render(&ars_127(&[general]), &rtr_options()));
+    let items = refusals(render(
+        &ars_127(&[general, general_reject, client_reject]),
+        &rtr_options(),
+    ));
     assert_eq!(items.len(), 1, "{items:?}");
     assert!(
         items[0].contains("cfg.rpki_aspas.source=json") && items[0].contains("RTR version 2"),
@@ -3451,8 +3462,11 @@ fn aspa_verification_renders_rtr_and_refuses_json_and_per_client_enable() {
 
     // Enabled with source rtr renders RTR caches, import rejection, and the
     // export-side deny/strip policy.
-    let rendered =
-        render(&ars_127(&[general, source_rtr]), &rtr_options()).expect("rtr ASPA renders");
+    let rendered = render(
+        &ars_127(&[general, source_rtr, general_reject, client_reject]),
+        &rtr_options(),
+    )
+    .expect("rtr ASPA renders");
     let config = &rendered.files["config.toml"];
     assert!(
         config.contains("\n[rpki]\n[[rpki.cache_servers]]\naddress = \"127.0.0.1:3323\"\n"),
@@ -3463,8 +3477,22 @@ fn aspa_verification_renders_rtr_and_refuses_json_and_per_client_enable() {
         "{config}"
     );
     let client_rpol = &rendered.files["policy/client-as64500-1.rpol"];
+    let term_position = |term: &str| {
+        client_rpol
+            .find(term)
+            .unwrap_or_else(|| panic!("missing {term} in client policy:\n{client_rpol}"))
+    };
     assert!(
         client_rpol.contains("term reject-aspa-invalid { if route.aspa == invalid { reject } }"),
+        "{client_rpol}"
+    );
+    // IRR rejection terms precede ASPA rejection, which precedes acceptance.
+    let origin_term = term_position("term reject-irrdb-origin-as-filtered");
+    let prefix_term = term_position("term reject-irrdb-prefix-filtered");
+    let aspa_term = term_position("term reject-aspa-invalid");
+    let accept_term = term_position("term accept-authorized");
+    assert!(
+        origin_term < aspa_term && prefix_term < aspa_term && aspa_term < accept_term,
         "{client_rpol}"
     );
     assert!(
@@ -3485,8 +3513,11 @@ fn aspa_verification_renders_rtr_and_refuses_json_and_per_client_enable() {
     }
 
     // A client copying the general enabled value renders without a second refusal.
-    render(&ars_127(&[general, source_rtr, client]), &rtr_options())
-        .expect("general + client enabled renders");
+    render(
+        &ars_127(&[general, source_rtr, client, general_reject, client_reject]),
+        &rtr_options(),
+    )
+    .expect("general + client enabled renders");
     // The BIRD template ignores a client's enabled flag; enabling only there is
     // refused instead of being silently dropped.
     let items = refusals(render(&ars_127(&[client, source_rtr]), &rtr_options()));
@@ -3498,14 +3529,17 @@ fn aspa_verification_renders_rtr_and_refuses_json_and_per_client_enable() {
     assert!(items[0].contains("set enabled to False"), "{items:?}");
     // RTR source requires a cache address.
     let items = refusals(render(
-        &ars_127(&[general, source_rtr]),
+        &ars_127(&[general, source_rtr, general_reject, client_reject]),
         &Options::default(),
     ));
     assert_eq!(items.len(), 1, "{items:?}");
     assert!(items[0].contains("--rtr-cache"), "{items:?}");
     // Unknown source is refused while verification is enabled.
     let source_unknown = ("    source: json\n", "    source: http\n");
-    let items = refusals(render(&ars_127(&[general, source_unknown]), &rtr_options()));
+    let items = refusals(render(
+        &ars_127(&[general, source_unknown, general_reject, client_reject]),
+        &rtr_options(),
+    ));
     assert_eq!(items.len(), 1, "{items:?}");
     assert!(
         items[0].contains("unknown cfg.rpki_aspas.source `http`"),
@@ -3534,6 +3568,14 @@ fn aspa_verification_tags_and_per_client_reject_follow_arouteserver() {
         "    rpki_aspa_verification:\n      enabled: true\n",
     );
     let source_rtr = ("    source: json\n", "    source: rtr\n");
+    let general_reject = (
+        "\n    reject_policy:\n      policy: tag_and_reject\n",
+        "\n    reject_policy:\n      policy: reject\n",
+    );
+    let client_reject = (
+        "\n      reject_policy:\n        policy: tag_and_reject\n",
+        "\n      reject_policy:\n        policy: reject\n",
+    );
     let client_reject_false = (
         "      rpki_aspa_verification:\n        enabled: false\n        reject_invalid: true\n",
         "      rpki_aspa_verification:\n        enabled: false\n        reject_invalid: false\n",
@@ -3578,7 +3620,7 @@ fn aspa_verification_tags_and_per_client_reject_follow_arouteserver() {
             "    {name}:\n      ext: null\n      lrg: {lrg}\n      peer_as: false\n      std: {std}\n"
         )
     };
-    let mut text = ars_127(&[general, source_rtr]);
+    let mut text = ars_127(&[general, source_rtr, general_reject, client_reject]);
     for (name, lrg, std) in [
         ("rpki_aspa_verification_valid", "64496:40:1", "64512:41"),
         ("rpki_aspa_verification_unknown", "64496:40:2", "64512:42"),
@@ -3623,6 +3665,57 @@ fn aspa_verification_tags_and_per_client_reject_follow_arouteserver() {
     assert!(report.all_passed(), "{:?}", report.failures);
     let report = run_rpol_tests(hygiene).unwrap();
     assert!(report.all_passed(), "{:?}", report.failures);
+}
+
+#[test]
+fn aspa_tag_and_reject_with_import_rejection_is_refused() {
+    let general = (
+        "    rpki_aspa_verification:\n      enabled: false\n",
+        "    rpki_aspa_verification:\n      enabled: true\n",
+    );
+    let source_rtr = ("    source: json\n", "    source: rtr\n");
+    let general_reject = (
+        "\n    reject_policy:\n      policy: tag_and_reject\n",
+        "\n    reject_policy:\n      policy: reject\n",
+    );
+    let client_reject_false = (
+        "      rpki_aspa_verification:\n        enabled: false\n        reject_invalid: true\n",
+        "      rpki_aspa_verification:\n        enabled: false\n        reject_invalid: false\n",
+    );
+
+    // Effective tag_and_reject + enabled ASPA import rejection is refused:
+    // reject cause 16 is not translated.
+    let items = refusals(render(&ars_127(&[general, source_rtr]), &rtr_options()));
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert!(
+        items[0].starts_with("client AS64500_1: effective reject_policy `tag_and_reject`"),
+        "{items:?}"
+    );
+    assert!(
+        items[0].contains("reject cause 16") && items[0].contains("not translated"),
+        "{items:?}"
+    );
+
+    // Effective tag_and_reject with reject_invalid false has no ASPA import
+    // rejection to lose cause 16 on, so it renders.
+    render(
+        &ars_127(&[general, source_rtr, client_reject_false]),
+        &rtr_options(),
+    )
+    .expect("tag_and_reject with reject_invalid false renders");
+
+    // A per-client tag_and_reject override is effective even when the general
+    // reject policy is plain reject.
+    let items = refusals(render(
+        &ars_127(&[general, source_rtr, general_reject]),
+        &rtr_options(),
+    ));
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert!(
+        items[0].starts_with("client AS64500_1: effective reject_policy `tag_and_reject`")
+            && items[0].contains("reject cause 16"),
+        "{items:?}"
+    );
 }
 
 #[test]

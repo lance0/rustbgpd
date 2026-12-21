@@ -373,6 +373,10 @@ struct Context {
     rtt_based_functions_are_used: bool,
     #[serde(default)]
     perform_graceful_shutdown: bool,
+    /// arouteserver 1.25+ single-document key; BIRD's templates require it
+    /// together with general ASPA enablement. Absent in sectioned reports.
+    #[serde(default)]
+    aspa_supported_by_target: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -1477,7 +1481,7 @@ fn validate_site_local(
     let mut flattened = BTreeSet::new();
     let mut emitted = Vec::new();
     let mut attestations = Vec::new();
-    let forbidden = forbidden_markers(ctx);
+    let forbidden = forbidden_additions(ctx);
     for (index, source) in input.policies.iter().enumerate() {
         let text = match std::str::from_utf8(&source.bytes) {
             Ok(text) => text,
@@ -1671,32 +1675,61 @@ fn validate_hooks(
     }
 }
 
-fn forbidden_markers(ctx: &Context) -> Vec<rustbgpd_policy::CommunityMatch> {
-    let mut markers = vec![rustbgpd_policy::parse_community_match("BLACKHOLE").unwrap()];
-    if let Some(values) = ctx.cfg.communities.get("blackholing") {
-        for value in [&values.std, &values.lrg, &values.ext]
-            .into_iter()
-            .flatten()
-        {
-            let value = if value.matches(':').count() == 2
+type ForbiddenAddition = (rustbgpd_policy::CommunityMatch, &'static str);
+
+fn community_match_from_tag(
+    kind: CommunityKind,
+    value: &str,
+) -> Option<rustbgpd_policy::CommunityMatch> {
+    let value = match kind {
+        CommunityKind::Large
+            if !value.starts_with("LC:")
                 && !value.starts_with("RT:")
                 && !value.starts_with("RO:")
+                && value.matches(':').count() == 2 =>
+        {
+            format!("LC:{value}")
+        }
+        _ => value.to_owned(),
+    };
+    rustbgpd_policy::parse_community_match(&value).ok()
+}
+
+fn forbidden_additions(ctx: &Context) -> Vec<ForbiddenAddition> {
+    let mut forbidden = vec![(
+        rustbgpd_policy::parse_community_match("BLACKHOLE").unwrap(),
+        "blackhole add/local marker add is refused",
+    )];
+    if let Some(values) = ctx.cfg.communities.get("blackholing") {
+        for (kind, value) in [
+            (CommunityKind::Standard, &values.std),
+            (CommunityKind::Large, &values.lrg),
+            (CommunityKind::Extended, &values.ext),
+        ] {
+            if let Some(value) = value.as_deref()
+                && let Some(marker) = community_match_from_tag(kind, value)
             {
-                format!("LC:{value}")
-            } else {
-                value.clone()
-            };
-            if let Ok(marker) = rustbgpd_policy::parse_community_match(&value) {
-                markers.push(marker);
+                forbidden.push((marker, "blackhole add/local marker add is refused"));
             }
         }
     }
-    markers
+    for name in [
+        "rpki_aspa_verification_valid",
+        "rpki_aspa_verification_unknown",
+        "rpki_aspa_verification_invalid",
+    ] {
+        for (kind, value) in configured_tag(ctx, name) {
+            if let Some(marker) = community_match_from_tag(kind, &value) {
+                forbidden.push((marker, "ASPA state community add is refused"));
+            }
+        }
+    }
+    forbidden
 }
 
 fn unsafe_chain(
     chain: &rustbgpd_policy::ir::CompiledChain,
-    forbidden: &[rustbgpd_policy::CommunityMatch],
+    forbidden: &[ForbiddenAddition],
 ) -> Option<&'static str> {
     chain.policies.iter().find_map(|policy| {
         match policy.default_action {
@@ -1711,7 +1744,7 @@ fn unsafe_chain(
 
 fn unsafe_term(
     term: &rustbgpd_policy::ir::Term,
-    forbidden: &[rustbgpd_policy::CommunityMatch],
+    forbidden: &[ForbiddenAddition],
 ) -> Option<&'static str> {
     use rustbgpd_policy::ir::TermAction;
     match &term.action {
@@ -1735,7 +1768,7 @@ fn unsafe_term(
 
 fn unsafe_mods(
     mods: &rustbgpd_policy::RouteModifications,
-    forbidden: &[rustbgpd_policy::CommunityMatch],
+    forbidden: &[ForbiddenAddition],
 ) -> Option<&'static str> {
     let rustbgpd_policy::RouteModifications {
         set_local_pref,
@@ -1769,8 +1802,8 @@ fn unsafe_mods(
         set_local_pref_computed,
         set_med_computed,
     );
-    let adds_marker = forbidden.iter().any(|marker| {
-        communities_add
+    forbidden.iter().find_map(|(marker, reason)| {
+        (communities_add
             .iter()
             .any(|value| marker.matches_standard(*value))
             || large_communities_add
@@ -1778,9 +1811,9 @@ fn unsafe_mods(
                 .any(|value| marker.matches_large(value))
             || extended_communities_add
                 .iter()
-                .any(|value| marker.matches_ec(value))
-    });
-    adds_marker.then_some("blackhole add/local marker add is refused")
+                .any(|value| marker.matches_ec(value)))
+        .then_some(*reason)
+    })
 }
 
 fn sha256(bytes: &[u8]) -> String {
@@ -1909,6 +1942,14 @@ fn check_refusals(ctx: &Context, opts: &Options) -> Result<(), RenderError> {
         );
     }
     if filtering.rpki_aspa_verification.enabled == Some(true) {
+        if ctx.aspa_supported_by_target == Some(false) {
+            refusals.push(
+                "filtering.rpki_aspa_verification is enabled, but \
+                 aspa_supported_by_target is false; ARouteServer's BIRD templates enable ASPA \
+                 verification only when both are true"
+                    .to_owned(),
+            );
+        }
         match cfg
             .rpki_aspas
             .as_ref()
@@ -2213,6 +2254,25 @@ fn check_client_overrides(ctx: &Context, client: &Client, scope: &str, refusals:
              enables ASPA verification only through the general \
              filtering.rpki_aspa_verification.enabled setting; enable it there or set \
              enabled to False"
+        ));
+    }
+    let aspa_reject_invalid = filtering
+        .rpki_aspa_verification
+        .reject_invalid
+        .unwrap_or(general.rpki_aspa_verification.reject_invalid());
+    let effective_reject_policy = filtering
+        .reject_policy
+        .as_ref()
+        .unwrap_or(&general.reject_policy);
+    if aspa_enabled(ctx)
+        && aspa_reject_invalid
+        && effective_reject_policy.policy == "tag_and_reject"
+    {
+        refusals.push(format!(
+            "{scope}: effective reject_policy `tag_and_reject` with enabled ASPA import \
+             rejection is not rendered; ARouteServer assigns reject cause 16 to ASPA-invalid \
+             routes, which is not translated; set rpki_aspa_verification.reject_invalid to \
+             false or use reject_policy `reject`"
         ));
     }
     let rpki = &general.rpki_bgp_origin_validation;
@@ -4177,7 +4237,14 @@ fn render_client_rpol(
         }
     }
 
-    let mut aspa_terms = String::new();
+    let aspa_reject_active = rc.aspa_enabled && rc.aspa_reject_invalid;
+    let aspa_guard = if aspa_reject_active {
+        " && route.aspa != invalid"
+    } else {
+        ""
+    };
+    let mut aspa_tag_terms = String::new();
+    let mut aspa_reject_term = String::new();
     if rc.aspa_enabled {
         let tag_terms = aspa_tags
             .entries()
@@ -4185,18 +4252,18 @@ fn render_client_rpol(
             .filter(|(_, tag)| !tag.is_empty())
             .collect::<Vec<_>>();
         if !tag_terms.is_empty() {
-            aspa_terms
+            aspa_tag_terms
                 .push_str("    # arouteserver ASPA validation-state tags, added on receipt.\n");
             for (state, tag) in tag_terms {
                 let _ = writeln!(
-                    aspa_terms,
+                    aspa_tag_terms,
                     "    term tag-aspa-{state} {{ if route.aspa == {state} {{ {} }} }}",
                     community_actions("add", tag)
                 );
             }
         }
         if rc.aspa_reject_invalid {
-            aspa_terms.push_str(
+            aspa_reject_term.push_str(
                 "    # ARouteServer rejects upstream ASPA INVALID on import when configured.\n\
                  \x20   term reject-aspa-invalid { if route.aspa == invalid { reject } }\n",
             );
@@ -4214,7 +4281,7 @@ fn render_client_rpol(
         let _ = writeln!(
             rpki_roa_term,
             "    # RPKI ROAs as route objects: an AS-SET origin with a valid ROA needs no IRR route object.\n\
-             \x20   term accept-rpki-roa-as-route-object {{ if route.origin-as in client-{slug}-origins && route.rpki == valid {{ {actions}accept }} }}"
+             \x20   term accept-rpki-roa-as-route-object {{ if route.origin-as in client-{slug}-origins && route.rpki == valid{aspa_guard} {{ {actions}accept }} }}"
         );
     }
 
@@ -4238,7 +4305,7 @@ fn render_client_rpol(
         }
         let _ = writeln!(
             white_list_terms,
-            "    term accept-white-list-route-{n} {{ if route.prefix in client-{slug}-white-list-route-{n}{origin} {{ {actions}accept }} }}"
+            "    term accept-white-list-route-{n} {{ if route.prefix in client-{slug}-white-list-route-{n}{origin}{aspa_guard} {{ {actions}accept }} }}"
         );
     }
     if !white_list_terms.is_empty() {
@@ -4248,32 +4315,38 @@ fn render_client_rpol(
         );
     }
 
-    if rc.tag_and_reject {
-        let _ = write!(
-            out,
-            "\npolicy client-{slug} {{\n{blackhole_terms}{aspa_terms}{rpki_roa_term}{white_list_terms}"
-        );
+    let mut irr_reject_terms = String::new();
+    if rc.tag_and_reject || aspa_reject_active {
         if rc.enforce_origin {
             let _ = writeln!(
-                out,
+                irr_reject_terms,
                 "    term reject-irrdb-origin-as-filtered {{ if !(route.origin-as in client-{slug}-origins) {{ reject }} }}"
             );
         }
         if rc.enforce_prefix {
             let _ = writeln!(
-                out,
+                irr_reject_terms,
                 "    term reject-irrdb-prefix-filtered {{ if !(route.prefix in client-{slug}-prefixes) {{ reject }} }}"
             );
         }
+    }
+
+    if rc.tag_and_reject {
+        let _ = write!(
+            out,
+            "\npolicy client-{slug} {{\n{blackhole_terms}{aspa_tag_terms}{rpki_roa_term}{white_list_terms}{irr_reject_terms}{aspa_reject_term}"
+        );
         out.push_str("    term accept-authorized { accept }\n}\n");
     } else {
         let _ = write!(
             out,
             "\npolicy client-{slug} {{\n\
              {blackhole_terms}\
-             {aspa_terms}\
+             {aspa_tag_terms}\
              {rpki_roa_term}\
              {white_list_terms}\
+             {irr_reject_terms}\
+             {aspa_reject_term}\
              \x20   term accept-authorized {{\n\
              \x20       if {} {{ accept }}\n\
              \x20   }}\n\

@@ -397,6 +397,8 @@ fn rendered_aspa_export_precedes_site_hooks_and_reserves_its_name() {
     value["cfg"]["rpki_aspas"] = serde_yaml::from_str("{source: rtr}").unwrap();
     value["cfg"]["filtering"]["rpki_aspa_verification"] =
         serde_yaml::from_str("{enabled: true, reject_invalid: true}").unwrap();
+    value["cfg"]["communities"]["rpki_aspa_verification_valid"] =
+        serde_yaml::from_str("{std: '65500:40', lrg: '65500:1:40'}").unwrap();
     let context = serde_yaml::to_string(&value).unwrap();
     let rendered = render_site_local(
         &context,
@@ -432,4 +434,22 @@ fn rendered_aspa_export_precedes_site_hooks_and_reserves_its_name() {
         other => panic!("expected generated-name refusal, got {other:?}"),
     };
     assert!(refused.contains("rs-aspa-export"), "{refused}");
+    let refused = match render_site_local(
+        &context,
+        &opts(),
+        &input(
+            "[policy]\nexport_chain = [\"site-add\"]",
+            &[(
+                "site.rpol",
+                "policy site-add { term t { add community 65500:40; add large-community 65500:1:40; accept } }",
+            )],
+        ),
+    ) {
+        Err(RenderError::Refused(items)) => items.join("\n"),
+        other => panic!("expected ASPA state community refusal, got {other:?}"),
+    };
+    assert!(
+        refused.contains("ASPA state community add is refused"),
+        "{refused}"
+    );
 }

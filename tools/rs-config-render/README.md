@@ -442,10 +442,10 @@ the renderer does with the options those releases added:
 | Option | Since | Rendered as |
 |---|---|---|
 | `filtering.allow_as_set` | 1.24 | `False` (the default) is what the daemon always does: a route with an AS_SET in its AS_PATH is treated as withdrawn. `True` is refused, general or per client |
-| `filtering.rpki_aspa_verification` | 1.25 | enabled with `cfg.rpki_aspas.source: rtr` and `--rtr-cache` renders import rejection/tagging and export filtering; JSON or unset source and a per-client `enabled: true` with the general switch off are refused; see [ASPA verification](#aspa-verification) |
+| `filtering.rpki_aspa_verification` | 1.25 | enabled with `cfg.rpki_aspas.source: rtr`, `aspa_supported_by_target` not false, and `--rtr-cache` renders import rejection/tagging and export filtering; JSON or unset source, explicit `aspa_supported_by_target: false`, and a per-client `enabled: true` with the general switch off are refused; see [ASPA verification](#aspa-verification) |
 | `communities.rpki_aspa_verification_valid`, `_unknown`, `_invalid` | 1.25 | scrubbed on entry always; added as state tags on import while ASPA verification is enabled and stripped on export |
 | `communities.rpki_aspa_verification_not_performed` | 1.25 | refused when configured |
-| `communities.reject_cause_map` entry `16` | 1.25 | refused when configured and a client uses `tag_and_reject` (the rendered import policy rejects ASPA-invalid without emitting a reject-cause community) |
+| `communities.reject_cause_map` entry `16` | 1.25 | refused when configured and a client uses `tag_and_reject`; an effective `tag_and_reject` with enabled ASPA import rejection is also refused because cause 16 is not translated |
 | `blackhole_filtering.client_community` | 1.27 | rendered in each client's blackhole export policy; see [Client RTBH community](#client-rtbh-community) |
 
 The renderer auto-detects and ingests both on-disk forms of
@@ -581,9 +581,12 @@ than `strict`
  `perform_graceful_shutdown`,
  `filtering.allow_as_set: True`,
  an enabled `filtering.rpki_aspa_verification` when
- `cfg.rpki_aspas.source` is JSON or unset (or when no `--rtr-cache` is given),
+ `cfg.rpki_aspas.source` is JSON or unset, when `aspa_supported_by_target` is
+ explicitly false, or when no `--rtr-cache` is given,
  a per-client `rpki_aspa_verification.enabled: true` while the general switch
- is off (the BIRD template ignores it), and
+ is off (the BIRD template ignores it),
+ an effective `reject_policy: tag_and_reject` while ASPA import rejection is
+ enabled for that client (reject cause 16 is not translated), and
  `rfc1997_wellknown_communities.policy: rfc1997` (the rendered sessions pass
  NO_EXPORT through to members, as the default `pass` does),
  a nonzero `graceful_shutdown.local_pref` while graceful shutdown is enabled
@@ -723,7 +726,10 @@ dump, so per-client values are read client-first:
   is resolved per client (default `true`): `true` rejects ASPA-invalid routes
   on import, `false` keeps them and adds any configured state tags. The
   per-client `rpki_aspa_verification.enabled` is ignored as in BIRD's template;
-  setting it true while the general switch is off is refused.
+  setting it true while the general switch is off is refused. Effective
+  `reject_policy: tag_and_reject` with ASPA import rejection enabled is refused
+  because arouteserver assigns reject cause 16, which the rendered policy does
+  not emit; set `reject_invalid` false or use `reject_policy: reject`.
 - `graceful_shutdown.enabled: false` on a client is refused while the general
   switch is on: the daemon honors GRACEFUL_SHUTDOWN for every session.
 - `prepend_rs_as: true`, `custom_options` (daemon-specific configuration
@@ -740,7 +746,8 @@ arouteserver-rendered BIRD.
 ### ASPA verification
 
 `filtering.rpki_aspa_verification.enabled: True` is rendered when
-`cfg.rpki_aspas.source` is `rtr` and at least one `--rtr-cache` is given. The
+`cfg.rpki_aspas.source` is `rtr`, `aspa_supported_by_target` is not explicitly
+false, and at least one `--rtr-cache` is given. The
 daemon verifies upstream ASPA from RTR version 2 (the rendered sessions are
 route-server-client sessions with `role = "route_server"`, so routes whose
 local role is not `customer` use the upstream check); the emitted `[rpki]`
@@ -749,8 +756,12 @@ objects, and are also written when only ASPA verification is enabled.
 
 On import, the per-client effective `rpki_aspa_verification.reject_invalid`
 defaults to `true`. When true, the client policy rejects ASPA-invalid routes
-with `term reject-aspa-invalid`; when false, it accepts them so the master
-table and looking glass can see them. Configured
+with `term reject-aspa-invalid` after the IRR rejection terms, matching
+arouteserver's cause precedence; when false, it accepts them so the master
+table and looking glass can see them. Effective `reject_policy:
+tag_and_reject` with this import rejection enabled is refused because
+arouteserver assigns reject cause 16, which the rendered policy does not emit.
+Configured
 `communities.rpki_aspa_verification_valid`, `_unknown`, and `_invalid` (standard
 or large form) are added on receipt by `term tag-aspa-<state>` regardless of
 `reject_invalid`; shared hygiene still scrubs member-sent copies.
@@ -770,7 +781,11 @@ way. `communities.rpki_aspa_verification_not_performed` stays refused: neither
 disabled-mode nor blackhole-request not-performed tagging is rendered. Local
 arouteserver hooks such as `announce_aspa_invalid_to_client` are outside the
 context and are not reproduced; the default non-announcement behavior is
-rendered. `communities.reject_cause_map` entry `16` stays refused.
+rendered. `communities.reject_cause_map` entry `16` stays refused. The
+top-level `aspa_supported_by_target` key is honored only when explicitly
+false: BIRD enables ASPA verification only when it and the general switch are
+both true; an absent key (as in sectioned reports) keeps the general switch
+in control.
 
 ### Client RTBH community
 
@@ -874,9 +889,10 @@ export_policy_chain = ["site-peer-out"]
 
 This is intentionally not arbitrary TOML. Only those hook keys are accepted,
 every hook must name a supplied policy, each final direction chain is unique,
-and every policy must be used. Imports, datasets, parameters, generated-name collisions,
-next-hop changes, AS prepends, community removals or variables, and configured
-BLACKHOLE-marker synthesis are refused. The renderer validates and compiles the
+and every policy must be used. Imports, datasets, parameters, generated-name
+collisions, next-hop changes, AS prepends, community removals or variables,
+configured BLACKHOLE-marker synthesis, and adding configured ASPA state
+communities are refused. The renderer validates and compiles the
 whole bundle in memory before touching the output directory, emits exact source
 bytes as `policy/site-local-NNN.rpol`, and attests source/emitted/config hashes
 and requested/final chains under `site_local` in the receipt. Import order is
