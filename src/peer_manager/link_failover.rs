@@ -48,6 +48,8 @@ pub(super) struct LinkCheckDelivery {
     pub(super) bfd_refresh_due: bool,
     /// BFD peers whose scope move the actor has not acknowledged yet.
     pub(super) bfd_unsettled: BTreeSet<IpAddr>,
+    /// The actor retired these revisions before we saw the link change.
+    pub(super) bfd_retired: BTreeMap<IpAddr, u64>,
     /// When to re-attempt an unacknowledged move.
     pub(super) bfd_retry_at: Option<tokio::time::Instant>,
     /// Link changes handled so far. A wait inside the run loop's own work
@@ -69,7 +71,7 @@ impl PeerManager {
 
     /// The read handle a session's transport config carries, with the
     /// neighbor's resolved `fast_external_failover` setting.
-    pub(super) fn link_state_feed(&self, enabled: bool) -> LinkStateFeed {
+    pub(crate) fn link_state_feed(&self, enabled: bool) -> LinkStateFeed {
         let feed = self
             .link_check
             .state

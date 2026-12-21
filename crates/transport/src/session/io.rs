@@ -504,7 +504,7 @@ impl PeerSession {
         self.writer_superseded = true;
         // A scoped link-local peer dials its interface's *current* index, so
         // an interface deleted and recreated under the same name is followed.
-        // No interface by that name now means "cannot dial yet": the attempt
+        // An absent or not yet BFD-permitted scope cannot be dialed: the attempt
         // fails like an unreachable connect and the retry timer tries again.
         match self.config.refresh_link_local_scope() {
             Ok(false) => {}
@@ -524,7 +524,7 @@ impl PeerSession {
                     Err(std::io::Error::new(
                         std::io::ErrorKind::NotFound,
                         format!(
-                            "interface {interface:?} for link-local peer {addr} is not present"
+                            "interface {interface:?} for link-local peer {addr} is absent or awaiting BFD"
                         ),
                     ))
                 }));
