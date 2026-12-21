@@ -1610,7 +1610,8 @@ impl RibManager {
         if let Some(i) = list.flow_index() {
             let rows = &self.owed_flowspec_rows[i];
             let mut units = 0;
-            for (&sequence, (rd, rule)) in rows.order.range(cursor.saturating_add(1)..) {
+            let remainder = rows.order.range(cursor.saturating_add(1)..);
+            for (index, (&sequence, (rd, rule))) in remainder.enumerate() {
                 let key = FlowSpecKey {
                     afi: drain.family.afi_safis()[0].0,
                     rd: *rd,
@@ -1620,7 +1621,21 @@ impl RibManager {
                     units += 1 + crate::outbound_credit::flowspec_extra(&key.rule);
                 }
                 drain.flowspec.insert(key);
-                if !barrier && (units >= drain.budget || drain.flowspec.len() == CHUNK_ROWS) {
+                if barrier {
+                    // Count copies, not distinct keys: the barrier drain can
+                    // already contain a rule. Keep the remainder in one operation.
+                    if (index + 1).is_multiple_of(CHUNK_ROWS) {
+                        #[cfg(test)]
+                        if let Some(observe) = &self.replacement_readiness_test_hook {
+                            observe("before_cursor_page_checkpoint");
+                        }
+                        self.replacement_checkpoint(false);
+                        #[cfg(test)]
+                        if let Some(observe) = &self.replacement_readiness_test_hook {
+                            observe("after_cursor_page_checkpoint");
+                        }
+                    }
+                } else if units >= drain.budget || drain.flowspec.len() == CHUNK_ROWS {
                     return (drain.flowspec.len(), sequence);
                 }
             }

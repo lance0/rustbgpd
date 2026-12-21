@@ -1310,8 +1310,13 @@ fn format_prefix(p: &FlowSpecPrefix) -> String {
 }
 
 fn format_numeric(ops: &[NumericMatch]) -> String {
-    let mut parts = Vec::new();
-    for op in ops {
+    use std::fmt::Write as _;
+
+    let mut rendered = String::new();
+    for (idx, op) in ops.iter().enumerate() {
+        if idx > 0 {
+            rendered.push_str(if op.and_bit { " & " } else { ", " });
+        }
         let cmp = match (op.lt, op.gt, op.eq) {
             (false, false, true) => "==",
             (true, false, false) => "<",
@@ -1319,21 +1324,29 @@ fn format_numeric(ops: &[NumericMatch]) -> String {
             (true, false, true) => "<=",
             (false, true, true) => ">=",
             (true, true, false) => "!=",
-            _ => "?",
+            (true, true, true) => "<>=",
+            (false, false, false) => "?",
         };
-        parts.push(format!("{cmp}{}", op.value));
+        let _ = write!(rendered, "{cmp}{}", op.value);
     }
-    parts.join(",")
+    rendered
 }
 
 fn format_bitmask(ops: &[BitmaskMatch]) -> String {
-    let mut parts = Vec::new();
-    for op in ops {
-        let prefix = if op.not_bit { "!" } else { "" };
-        let suffix = if op.match_bit { "/match" } else { "" };
-        parts.push(format!("{prefix}0x{:x}{suffix}", op.value));
+    use std::fmt::Write as _;
+
+    let mut rendered = String::new();
+    for (idx, op) in ops.iter().enumerate() {
+        if idx > 0 {
+            rendered.push_str(if op.and_bit { " & " } else { ", " });
+        }
+        if op.not_bit {
+            rendered.push('!');
+        }
+        let _ = write!(rendered, "0x{:04x}", op.value);
+        rendered.push_str(if op.match_bit { "/match" } else { "/any" });
     }
-    parts.join(",")
+    rendered
 }
 
 // ---------------------------------------------------------------------------
@@ -1794,6 +1807,122 @@ mod tests {
         let s = rule.display_string();
         assert!(s.contains("dst 192.168.1.0/24"));
         assert!(s.contains("proto ==6"));
+    }
+
+    #[test]
+    fn display_and_pairs_use_ampersand() {
+        let rule = FlowSpecRule {
+            components: vec![
+                FlowSpecComponent::DestinationPort(vec![
+                    NumericMatch {
+                        end_of_list: false,
+                        and_bit: false,
+                        lt: false,
+                        gt: true,
+                        eq: true,
+                        value: 1024,
+                    },
+                    NumericMatch {
+                        end_of_list: true,
+                        and_bit: true,
+                        lt: true,
+                        gt: false,
+                        eq: true,
+                        value: 65535,
+                    },
+                ]),
+                FlowSpecComponent::TcpFlags(vec![
+                    BitmaskMatch {
+                        end_of_list: false,
+                        and_bit: false,
+                        not_bit: false,
+                        match_bit: false,
+                        value: 0x0012,
+                    },
+                    BitmaskMatch {
+                        end_of_list: true,
+                        and_bit: true,
+                        not_bit: false,
+                        match_bit: true,
+                        value: 0x0004,
+                    },
+                ]),
+            ],
+        };
+        assert_eq!(
+            rule.display_string(),
+            "dport >=1024 & <=65535 && tcp-flags 0x0012/any & 0x0004/match"
+        );
+    }
+
+    #[test]
+    fn display_or_pairs_use_comma_space() {
+        let rule = FlowSpecRule {
+            components: vec![
+                FlowSpecComponent::DestinationPort(vec![
+                    numeric(false, false, 80),
+                    numeric(true, false, 443),
+                ]),
+                FlowSpecComponent::TcpFlags(vec![
+                    BitmaskMatch {
+                        end_of_list: false,
+                        and_bit: false,
+                        not_bit: false,
+                        match_bit: true,
+                        value: 0x0002,
+                    },
+                    BitmaskMatch {
+                        end_of_list: true,
+                        and_bit: false,
+                        not_bit: false,
+                        match_bit: false,
+                        value: 0x0004,
+                    },
+                ]),
+            ],
+        };
+        assert_eq!(
+            rule.display_string(),
+            "dport ==80, ==443 && tcp-flags 0x0002/match, 0x0004/any"
+        );
+    }
+
+    #[test]
+    fn display_any_bit_tcp_flags_match_has_suffix() {
+        let rule = FlowSpecRule {
+            components: vec![FlowSpecComponent::TcpFlags(vec![BitmaskMatch {
+                end_of_list: true,
+                and_bit: false,
+                not_bit: false,
+                match_bit: false,
+                value: 0x0012,
+            }])],
+        };
+        assert_eq!(rule.display_string(), "tcp-flags 0x0012/any");
+    }
+
+    #[test]
+    fn display_all_bit_tcp_flags_match_has_suffix() {
+        let rule = FlowSpecRule {
+            components: vec![FlowSpecComponent::TcpFlags(vec![bitmask(
+                true, false, 0x0002,
+            )])],
+        };
+        assert_eq!(rule.display_string(), "tcp-flags 0x0002/match");
+    }
+
+    #[test]
+    fn display_negated_bitmask_match_has_suffix() {
+        let rule = FlowSpecRule {
+            components: vec![FlowSpecComponent::TcpFlags(vec![BitmaskMatch {
+                end_of_list: true,
+                and_bit: false,
+                not_bit: true,
+                match_bit: false,
+                value: 0x0004,
+            }])],
+        };
+        assert_eq!(rule.display_string(), "tcp-flags !0x0004/any");
     }
 
     #[test]
