@@ -219,6 +219,11 @@ impl PrestagedTransitionInventory {
         let route = &self.announce[index];
         ((route.prefix, route.path_id) == key).then_some(index)
     }
+
+    #[cfg(test)]
+    pub(in crate::manager) fn repair_keys(&self) -> usize {
+        self.repair.as_ref().map_or(0, |repair| repair.dirty_keys)
+    }
 }
 
 /// Drain source-only keys first, then every destination write. This preserves
@@ -598,6 +603,10 @@ pub(super) fn clean_inventory(group: &GroupRibOut) -> bool {
         && group.otc_blocked.is_empty()
 }
 
+fn eligible_inventory_pair(old: &GroupRibOut, new: &GroupRibOut) -> bool {
+    clean_inventory(old) && clean_inventory(new) && matching_counts(old, new)
+}
+
 /// A single-best group's denial has no advertised slot or inventory-log row.
 /// Compare live identities before prestaging and again under the fence.
 /// Labels are not part of the member's denial history. Commit accounts for
@@ -611,10 +620,7 @@ fn clean_inventory_pair(
     // Count ordered entries or physical hash buckets, including empty ones.
     const SCAN_LIMIT: usize = 16_384;
     const PATH_CAPACITY_LIMIT: usize = 64;
-    if !clean_inventory(old_group)
-        || !clean_inventory(new_group)
-        || !matching_counts(old_group, new_group)
-    {
+    if !eligible_inventory_pair(old_group, new_group) {
         return Err("advertised inventory or group state differs");
     }
     let old = &old_group.policy_filtered;
@@ -1111,6 +1117,15 @@ impl RibManager {
                     "clean policy transition prestaged payload reconciled"
                 );
                 Some(self.recheck_prestaged_transition_inventory(&mut state))
+            } else if !eligible_inventory_pair(
+                &self.group_ribs[&source],
+                &self.group_ribs[&destination],
+            ) {
+                // Both logs came from live groups. Repair changes only the
+                // payload, not the frozen counts. Leave the denial walk to seal.
+                Some(PrestagedInventoryOutcome::Degraded(
+                    PacedFallbackCause::InventoryRejected,
+                ))
             } else {
                 // A replacement may precede the release it displaces by many
                 // pages. Invalidate all dirty releases before consuming either
