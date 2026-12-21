@@ -377,7 +377,9 @@ disables `rustbgpd` and every `rustbgpd@` instance before the binaries are
 deleted, so the unit's `ExecStopPost` still releases any EVPN core-isolation
 links. The stop is graceful and withdraws the daemon's routes from its peers.
 `/var/lib/rustbgpd` and the `rustbgpd` user are kept; `purge` also deletes
-`/etc/rustbgpd/config.toml` on Debian and Ubuntu.
+`/etc/rustbgpd/config.toml` on Debian and Ubuntu. On RPM systems, removal
+renames an edited config to `/etc/rustbgpd/config.toml.rpmsave`; rename it back
+if you install the package again and want to keep it.
 
 ### Switching from a tarball install to the package
 
@@ -1075,8 +1077,8 @@ For a systemd-supervised container, follow these steps in order:
    tag:
 
    ```sh
-   curl -fsSL https://raw.githubusercontent.com/lance0/rustbgpd/<release-tag>/examples/systemd/rustbgpd-container.service \
-     | sudo tee /etc/systemd/system/rustbgpd-container.service >/dev/null
+   sudo curl -fsSL -o /etc/systemd/system/rustbgpd-container.service \
+     https://raw.githubusercontent.com/lance0/rustbgpd/<release-tag>/examples/systemd/rustbgpd-container.service
    sudo chmod 0644 /etc/systemd/system/rustbgpd-container.service
    ```
 
@@ -1174,8 +1176,8 @@ a systemd-supervised host-network container:
    `/etc/rustbgpd/rustbgpd-container.env`):
 
    ```sh
-   curl -fsSL https://raw.githubusercontent.com/lance0/rustbgpd/v0.88.0/examples/systemd/rustbgpd-container.service \
-     | sudo tee /etc/systemd/system/rustbgpd-container.service >/dev/null
+   sudo curl -fsSL -o /etc/systemd/system/rustbgpd-container.service \
+     https://raw.githubusercontent.com/lance0/rustbgpd/v0.88.0/examples/systemd/rustbgpd-container.service
    sudo chmod 0644 /etc/systemd/system/rustbgpd-container.service
    ```
 
