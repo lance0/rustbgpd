@@ -6998,6 +6998,70 @@ metric = 200
 
     #[cfg(target_os = "linux")]
     #[tokio::test(start_paused = true)]
+    async fn restart_never_claims_a_nexthop_object_with_the_recorded_gateway() {
+        use netlink_packet_route::route::{RouteAttribute, RouteProtocol};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config();
+        cfg.owned_state_path = Some(dir.path().join("fib-owned.json"));
+        for (prefix, old, new) in [
+            (v4(24), ip("192.0.2.1"), ip("192.0.2.2")),
+            (v6(64), ip("2001:db8::1"), ip("2001:db8::2")),
+        ] {
+            let previous = fib_route(prefix, old);
+            let mut object = build_route_message(&previous).unwrap();
+            // Linux's compatibility dump includes both NH_ID and the gateway.
+            object.attributes.push(RouteAttribute::NhId(7));
+            let mut other = build_route_message(&fib_route(prefix, new)).unwrap();
+            other.header.protocol = RouteProtocol::Static;
+            let receipt = FibOwnedState {
+                routes: BTreeMap::from([(previous.key, previous.clone())]),
+                ..Default::default()
+            };
+
+            for rows in [&[&object][..], &[&object, &other], &[&other, &object]] {
+                let mut fib = FakeFib::default();
+                for &msg in rows {
+                    ingest_route_message(msg, &cfg.tables, &mut fib.kernel);
+                }
+                persist_owned_state(&cfg, &receipt, &metrics()).unwrap();
+                let mut owned = load_owned_state(&cfg);
+                let mut shutdown = owned.clone();
+                let desired = || rib_with_routes(vec![route(prefix, new)]);
+                for reason in ["owned_route_drifted", "foreign_route_exists"] {
+                    let statuses =
+                        reconcile_config_for_test(cfg.clone(), desired(), &mut fib, &mut owned)
+                            .await;
+                    assert_eq!(statuses.len(), 1);
+                    assert_eq!(statuses[0].reason, reason, "{prefix:?}: {rows:?}");
+                    assert!(load_owned_state(&cfg).routes.is_empty());
+                    assert!(fib.applied.is_empty(), "{:?}", fib.applied);
+                }
+
+                // A stop before the first reconcile must preserve the same row.
+                drain_owned(
+                    &cfg,
+                    &mut fib,
+                    &metrics(),
+                    &watch::channel(Arc::default()).0,
+                    &mut shutdown,
+                )
+                .await;
+                assert!(fib.applied.is_empty(), "{:?}", fib.applied);
+                assert!(shutdown.routes.is_empty());
+
+                let mut pending = FibOwnedState {
+                    in_flight: receipt.routes.clone(),
+                    ..Default::default()
+                };
+                assert!(resolve_in_flight(&mut pending, &fib.kernel));
+                assert!(pending.routes.is_empty(), "adopted foreign row: {rows:?}");
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
     async fn alias_order_controls_replace_but_not_ownership_or_drain() {
         use netlink_packet_route::route::RouteProtocol;
         let previous = fib_route(v4(24), ip("192.0.2.1"));

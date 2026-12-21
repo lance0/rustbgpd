@@ -5802,7 +5802,8 @@ routes in the kernel. This conservative rule avoids
 replacing or deleting FRR/BIRD routes in the same table and metric.
 If another writer changes a row while rustbgpd owns it, the next reconcile
 reports `owned_route_drifted`, releases ownership, and preserves the live
-kernel row.
+kernel row. The unicast FIB never claims a route that uses a nexthop
+object (`nhid`), even when Linux also lists the gateway rustbgpd recorded.
 
 Linux can keep multiple IPv4 routes with the same table, metric and prefix.
 Rustbgpd checks every such route against its recorded BGP next hops. When
