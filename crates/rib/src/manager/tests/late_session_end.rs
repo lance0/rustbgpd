@@ -1259,6 +1259,31 @@ async fn replay_before_expiry(m: &mut RibManager, with_open: bool) {
 }
 
 #[tokio::test(start_paused = true)]
+async fn second_reconnect_must_list_the_original_llgr_family() {
+    for listed in [true, false] {
+        let mut m = test_manager();
+        replay_before_expiry(&mut m, true).await;
+        m.handle_update(llgr_restart_end(2));
+        assert_eq!(held(&m, 1), Some((true, false, true)));
+        assert_eq!(held(&m, 2), Some((false, true, true)));
+
+        // The new OPEN always lists IPv4 in GR. Only the LLGR tuple changes.
+        let mut llgr = llgr_both();
+        if !listed {
+            llgr.retain(|f| f.afi != Afi::Ipv4);
+        }
+        m.handle_update(reconnect_context(3, vec![DUAL_STACK[0]], llgr));
+        peer_up_superseding(&mut m, 3, Some(2));
+        assert_eq!(
+            held(&m, 2),
+            listed.then_some((false, true, true)),
+            "IPv4 LLGR listed={listed}"
+        );
+        assert_eq!(m.loc_rib.get(&v4(2)).is_some(), listed);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn original_llst_while_down_expires_both_stale_kinds_without_renewal() {
     let mut m = test_manager();
     replay_before_expiry(&mut m, true).await;
