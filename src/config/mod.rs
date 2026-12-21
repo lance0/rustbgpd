@@ -4923,8 +4923,23 @@ fn resolved_session_change(
     if old.peer_group != new.peer_group {
         return Some(ReloadPeerActionKind::Replace);
     }
-    let next = &new.transport_config;
-    let mut probe = old.transport_config.clone();
+    transport_session_change(old.transport_config.clone(), &new.transport_config, true).or_else(
+        || {
+            (old.admin_down != new.admin_down
+                || old.label != new.label
+                || old.max_prefix_restart_seconds != new.max_prefix_restart_seconds)
+                .then_some(ReloadPeerActionKind::HotUpdate)
+        },
+    )
+}
+
+/// Classify the transport separately so accepted dynamic members can compare
+/// the candidate with the session they still run, even after several reloads.
+pub(crate) fn transport_session_change(
+    mut probe: rustbgpd_transport::TransportConfig,
+    next: &rustbgpd_transport::TransportConfig,
+    applies_export_knobs: bool,
+) -> Option<ReloadPeerActionKind> {
     // Forwarding responsibility is read when the next OPEN is emitted. Its
     // snapshot/source identity is not a reason to reconfigure a session.
     probe
@@ -4946,17 +4961,17 @@ fn resolved_session_change(
     probe.gr_stale_routes_time = next.gr_stale_routes_time;
     probe.gr_peer_restart_time_max = next.gr_peer_restart_time_max;
     probe.gr_eor_grace_time = next.gr_eor_grace_time;
-    probe.local_ipv6_nexthop = next.local_ipv6_nexthop;
-    probe.remove_private_as = next.remove_private_as;
+    // A mixed group edit skips the dynamic hot cohort. Even after a later
+    // reshape restores the original session, its export knobs can be behind.
+    if applies_export_knobs {
+        probe.local_ipv6_nexthop = next.local_ipv6_nexthop;
+        probe.remove_private_as = next.remove_private_as;
+    }
     probe.fast_external_failover = next.fast_external_failover;
     if probe != *next {
         return Some(ReloadPeerActionKind::Replace);
     }
-    let hot_moved = !knobs_unchanged
-        || old.admin_down != new.admin_down
-        || old.label != new.label
-        || old.max_prefix_restart_seconds != new.max_prefix_restart_seconds;
-    hot_moved.then_some(ReloadPeerActionKind::HotUpdate)
+    (!knobs_unchanged).then_some(ReloadPeerActionKind::HotUpdate)
 }
 
 /// Derive one session action per static neighbor from the complete prior and
@@ -8241,10 +8256,84 @@ fn conditional_advertisement_changes(old: &Config, new: &Config) -> Vec<String> 
     changes
 }
 
-/// Reject a sequential-route candidate whose peer-group edits include
-/// config-file-only fields that route cannot apply. Each reason names the
-/// group, its fields, and the families that selected the sequential route,
-/// so the operator can reload the two halves separately.
+/// Sequential reload publishes the catalog, groups and neighbors in separate
+/// steps. Equal final settings can hide an intermediate change (e.g. moving
+/// AS stripping from a group to a member). Compare raw edits across the
+/// entire candidate, without trying to prove two edits affect disjoint peers.
+fn sequential_export_conflict(old: &Config, new: &Config) -> bool {
+    let mut policy = diff_policy(&old.policy, &new.policy).has_changes();
+    let mut settings = false;
+    // Neighbor and PeerGroupConfig share these fields in the schema. An
+    // absent record has no explicit overrides or policy attachments.
+    macro_rules! compare {
+        ($a:expr, $b:expr) => {{
+            let (a, b) = ($a, $b);
+            policy |= a.import_policy != b.import_policy
+                || a.export_policy != b.export_policy
+                || a.import_policy_chain != b.import_policy_chain
+                || a.export_policy_chain != b.export_policy_chain
+                || a.conditional_advertisements != b.conditional_advertisements;
+            settings |= a.route_server_client != b.route_server_client
+                || a.rs_control_communities != b.rs_control_communities
+                || a.interpret_rfc1997 != b.interpret_rfc1997
+                || a.route_reflector_client != b.route_reflector_client
+                || a.orr_vantage != b.orr_vantage
+                || a.per_client_best != b.per_client_best
+                || a.local_ipv6_nexthop != b.local_ipv6_nexthop
+                || a.remove_private_as != b.remove_private_as
+                || a.send_non_transitive_extended_communities
+                    != b.send_non_transitive_extended_communities
+                || a.role != b.role
+                || a.families != b.families
+                || a.disable_ipv4_unicast != b.disable_ipv4_unicast
+                || a.link_local_next_hop != b.link_local_next_hop
+                || a.prefix_orf_receive != b.prefix_orf_receive
+                || a.add_path != b.add_path
+                || a.llgr_stale_time != b.llgr_stale_time;
+            if policy && settings {
+                return true;
+            }
+        }};
+    }
+    let empty = PeerGroupConfig::default();
+    for (name, prior) in &old.peer_groups {
+        compare!(prior, new.peer_groups.get(name).unwrap_or(&empty));
+    }
+    for (name, next) in &new.peer_groups {
+        if !old.peer_groups.contains_key(name) {
+            compare!(&empty, next);
+        }
+    }
+    let mut previous: HashMap<_, _> = old.neighbors.iter().map(|n| (neighbor_key(n), n)).collect();
+    for next in &new.neighbors {
+        if let Some(prior) = previous.remove(&neighbor_key(next)) {
+            settings |= prior.remote_asn != next.remote_asn;
+            if prior.peer_group != next.peer_group {
+                compare!(
+                    prior
+                        .peer_group
+                        .as_ref()
+                        .and_then(|g| old.peer_groups.get(g))
+                        .unwrap_or(&empty),
+                    next.peer_group
+                        .as_ref()
+                        .and_then(|g| new.peer_groups.get(g))
+                        .unwrap_or(&empty)
+                );
+            }
+            compare!(prior, next);
+        } else {
+            compare!(&empty, next);
+        }
+    }
+    for prior in previous.into_values() {
+        compare!(prior, &empty);
+    }
+    false
+}
+
+/// Reject a sequential-route candidate whose changes cannot be applied
+/// safely by independent steps. Name the families to reload separately.
 #[must_use]
 pub fn reject_unappliable_sequential_reload(
     route: SighupReloadRoute,
@@ -8271,15 +8360,21 @@ pub fn reject_unappliable_sequential_reload(
     if old.policy.route_flap_dampening != pinned.policy.route_flap_dampening {
         blocked.push("policy.route_flap_dampening".to_string());
     }
-    if blocked.is_empty() {
-        return SighupReloadRoute::Sequential { reasons };
-    }
     let families = reasons.join(", ");
-    SighupReloadRoute::Rejected {
-        reasons: blocked
-            .into_iter()
-            .map(|group| format!("{group} changed together with {families}"))
-            .collect(),
+    for reason in &mut blocked {
+        reason.push_str(" changed together with ");
+        reason.push_str(&families);
+    }
+    if sequential_export_conflict(old, &pinned) {
+        blocked.push(format!(
+            "sequential reload changes both policy and export settings; reload {families} \
+             separately, then reload the policy and export settings together"
+        ));
+    }
+    if blocked.is_empty() {
+        SighupReloadRoute::Sequential { reasons }
+    } else {
+        SighupReloadRoute::Rejected { reasons: blocked }
     }
 }
 

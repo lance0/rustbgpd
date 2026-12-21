@@ -154,6 +154,30 @@ fn open_writer_channel_commits_every_family_without_counting() {
 }
 
 #[test]
+fn reload_hold_defers_deltas_and_whole_tables_until_release() {
+    for (family, batch) in family_batches() {
+        let mut manager = manager();
+        let mut rx = registered(&mut manager);
+        manager.export_reload_holds.insert(PEER.endpoint().unwrap());
+        assert!(
+            manager.begin_outbound_operation(PEER, 1).is_err(),
+            "{family}"
+        );
+        assert_eq!(
+            manager.try_send_and_commit_outbound_update(PEER, batch),
+            Err(crate::manager::outbound_credit::CREDIT_REFUSAL),
+            "{family}"
+        );
+        assert!(rx.is_empty());
+        manager.export_reload_holds.clear();
+        manager
+            .try_send_and_commit_outbound_update(PEER, unicast_batch())
+            .unwrap();
+        assert_eq!(rx.try_recv().unwrap().announce.len(), 1);
+    }
+}
+
+#[test]
 fn closed_or_unregistered_writer_counts_a_drop() {
     let mut manager = manager();
     drop(registered(&mut manager));

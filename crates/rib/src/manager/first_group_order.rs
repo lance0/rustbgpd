@@ -179,6 +179,7 @@ fn applies_before_writer(next: &RibUpdate) -> bool {
         | RibUpdate::PrepareExportPolicyDestination { .. }
         | RibUpdate::DiscardPreparedExportPolicyDestination { .. }
         | RibUpdate::ReevaluatePeerExportPolicies { .. }
+        | RibUpdate::SetExportReloadHolds { .. }
         | RibUpdate::InstallConditionalAdvertisements { .. }
         | RibUpdate::RestoreConditionalAdvertisements { .. }
         | RibUpdate::ReobserveConditionalAdvertisements { .. }
