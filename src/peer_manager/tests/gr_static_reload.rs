@@ -8,6 +8,7 @@
 //! are about what the RIB advertised and withdrew, not about a test channel
 //! that merely stayed empty.
 
+mod api_pairing;
 mod candidate_rollback;
 mod dial_import;
 mod down_import_settle;
