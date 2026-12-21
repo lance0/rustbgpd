@@ -821,8 +821,14 @@ A step stops at 1,024 rules or when the next complete rule brings it to
 or above the free credit, whichever comes first. Large rules cost more
 on withdrawal as well as announcement. During selection deferral a
 separate position lets local changes and withdrawals through without
-skipping held changes at release. Route Refresh and operator replay
-still absorb outstanding changes before their own markers.
+skipping held changes at release. Route Refresh sends outstanding
+changes before its own markers.
+
+**Operator replay.** `rbgp neighbor PEER replay-out` sends outstanding
+unicast changes before the full tables and terminal End-of-RIBs. The
+RIB checks for readiness probes every 1,024 keys it copies from the
+owed set and the rest of the cursor. Other UPDATEs still wait for the
+replay to finish.
 
 **Whole-family drain.** BGP-LS and RT-Constrain owed whole still
 drain as one family-scoped resync per receiver under an operation latch,
@@ -954,13 +960,15 @@ the deferrals below applies (`handle_route_refresh_request` in
   limits and RFC 9117 validation keep arrival order across the daemon,
   as does a restart while selection can still be held.
 - The answer replays the family, from the group table for a member that
-  shares it and from the Loc-RIB for a private receiver. It first absorbs
-  the family's owed keys and the rest of its cursor into the same
-  operation, so nothing owed is left behind its markers, and it carries
-  the withdrawals the receiver is still owed for the family. With
-  enhanced refresh it sits between BoRR and EoRR, and the receiver purges
-  at EoRR what the answer did not repeat. It is one operation, not
-  charged against the credit.
+  shares it and from the Loc-RIB for a private receiver. Before the
+  refresh markers it sends the changes still owed, including withdrawals.
+  For unicast, labeled unicast, VPN and EVPN, the RIB checks for readiness
+  probes every 1,024 keys as it copies the receiver's owed keys and the
+  rest of its cursor. FlowSpec does the same every 1,024 rules. These
+  checks do not split the answer into pages or let another UPDATE run.
+  The catch-up and the answer share one operation, not charged against
+  the credit. With enhanced refresh, the replay sits between BoRR and
+  EoRR. At EoRR the receiver purges what the answer did not repeat.
 - Queued IPv4 or IPv6 unicast requests from members of one plain group,
   next to each other in the primary queue, share one replay: up to 64
   answers from one payload (`take_refresh_cohort`). A per-client-best

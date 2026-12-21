@@ -14,6 +14,7 @@
   "limitations.md": "docs/reference/limitations.md",
   "explain.md": "docs/how-to/explain.md",
   "ribdiff.md": "docs/how-to/ribdiff.md",
+  "migrate-gobgp-grpc-clients.md": "docs/how-to/migrate-gobgp-grpc-clients.md",
   "ixp-evaluation.md": "docs/explanation/ixp-evaluation.md",
   "cookbook/index.md": "docs/cookbook/README.md",
   "cookbook/route-reflector.md": "docs/cookbook/route-reflector.md",
