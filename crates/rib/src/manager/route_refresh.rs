@@ -357,6 +357,7 @@ impl RibManager {
             }
         }
 
+        let peer_label = peer.label();
         let mut rtc_swept = false;
         let mut unicast_changed: Vec<Prefix> = Vec::new();
         if let Some(rib) = self.ribs.get_mut(&peer) {
@@ -399,12 +400,6 @@ impl RibManager {
                     &mut sweep,
                 );
             }
-            crate::manager::helpers::set_rib_prefixes(
-                &self.metrics,
-                &peer.label(),
-                crate::manager::helpers::FLOWSPEC_FAMILIES,
-                rib.flowspec_lens(),
-            );
             for llgr in [false, true] {
                 // From the LLGR phase only the LLGR-stale sweep applies.
                 if llgr || gr {
@@ -434,6 +429,22 @@ impl RibManager {
             rib.clear_stale_labeled_with_checkpoint(family, llgr_only, &mut sweep);
             rib.clear_stale_bgpls_with_checkpoint(family, llgr_only, &mut sweep);
             rib.clear_stale_rtc_with_checkpoint(family, llgr_only, &mut sweep);
+
+            let received = match family {
+                (Afi::Ipv4, Safi::Unicast) => Some(rib.unicast_lens()[0]),
+                (Afi::Ipv6, Safi::Unicast) => Some(rib.unicast_lens()[1]),
+                (Afi::Ipv4, Safi::FlowSpec) => Some(rib.flowspec_lens()[0]),
+                (Afi::Ipv6, Safi::FlowSpec) => Some(rib.flowspec_lens()[1]),
+                (Afi::L2Vpn, Safi::Evpn) => Some(rib.evpn_len()),
+                _ => None,
+            };
+            if let Some(count) = received {
+                self.metrics.set_rib_prefixes(
+                    &peer_label,
+                    afi_safi_label(afi, safi),
+                    gauge_val(count),
+                );
+            }
         }
         // End-of-RIB resolves this family's LLGR retention (routes were
         // either re-advertised or swept just above), so its surviving
@@ -492,7 +503,6 @@ impl RibManager {
             self.rebuild_rtc_membership_and_restage_vpn(peer);
         }
 
-        let peer_label = peer.label();
         #[cfg(feature = "bench-internals")]
         let stale_count_started = Instant::now();
         self.publish_gr_stale_routes(peer);

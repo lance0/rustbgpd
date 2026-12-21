@@ -3572,6 +3572,29 @@ async fn zero_llst_ends_retention_when_the_last_gr_family_expires() {
     assert!(adj_route(&manager, source, retention_v4_prefix()).is_none());
     assert_eq!(manager.peer_retention(source).next_deadline, None);
     assert_eq!(gr_gauges(&manager, source), (0.0, 0.0));
+    assert!(!manager.in_graceful_restart(source));
+}
+
+#[tokio::test(start_paused = true)]
+async fn zero_llst_on_reconnect_preserves_the_running_deadline() {
+    let (_tx, mut manager) = direct_manager(None);
+    let source = retention_source();
+    let _out_rx = establish_peer(&mut manager, source);
+    announce_dual_stack(&mut manager, source);
+    let v4 = vec![V4_UNICAST];
+    manager.handle_update(gr_with_llgr(source, 10, v4.clone(), v4.clone(), 600));
+    manager.sweep_gr_stale(source);
+    let deadline = manager.next_llgr_deadline().unwrap();
+
+    let _rx = reconnect_with_llgr_stale_time(&mut manager, source, &v4, &v4, 0);
+    manager.sweep_gr_stale(source);
+    assert_eq!(manager.next_llgr_deadline(), Some(deadline));
+    assert_llgr_stale(adj_route(&manager, source, retention_v4_prefix()), "v4");
+    assert_eq!(gr_gauges(&manager, source), (1.0, 1.0));
+
+    manager.sweep_expired_llgr_stale(deadline);
+    assert!(adj_route(&manager, source, retention_v4_prefix()).is_none());
+    assert_eq!(gr_gauges(&manager, source), (0.0, 0.0));
 }
 
 /// A family in both capabilities whose Long-Lived Stale Time is zero ends
