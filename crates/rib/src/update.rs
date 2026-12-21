@@ -4666,6 +4666,15 @@ pub enum RibUpdate {
         /// Acknowledged once the observations are recomputed.
         reply: oneshot::Sender<crate::ConditionalAdvertisementCapture>,
     },
+    /// Replace the reload owner's outbound admission holds. A held writer
+    /// defers to ordinary backpressure recovery until its policy and wire
+    /// profile have both been applied or restored.
+    SetExportReloadHolds {
+        /// Endpoints also cover dynamic peers still waiting for a RIB ID.
+        peers: std::collections::BTreeSet<PeerEndpoint>,
+        /// Acknowledged after the admission change, not after replay.
+        reply: oneshot::Sender<()>,
+    },
     /// Explicit, bounded unicast wire replay for the named live session.
     ReplayPeerOutbound {
         /// Target peer address.
@@ -5450,6 +5459,7 @@ impl RibUpdate {
             | Self::PrepareExportPolicyDestination { .. }
             | Self::DiscardPreparedExportPolicyDestination { .. }
             | Self::ReevaluatePeerExportPolicies { .. }
+            | Self::SetExportReloadHolds { .. }
             | Self::InstallConditionalAdvertisements { .. }
             | Self::RestoreConditionalAdvertisements { .. }
             | Self::ReobserveConditionalAdvertisements { .. } => RibActorTurnKind::OutboundPolicy,

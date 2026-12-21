@@ -147,6 +147,8 @@ enum Drive {
     },
     MaxPrefixRestart,
     OutboundRefresh,
+    /// A hot edit changes both the export policy and its wire settings.
+    ExportHold,
     /// A group edit gives its second member a first IPv6 next hop.
     Ipv6UnlockPacing,
     GracefulShutdown,
@@ -912,6 +914,19 @@ const WAIT_SITES: &[WaitSite] = &[
         completion: Completion::Finished,
     },
     WaitSite {
+        site: "generation.rs::set_export_reload_holds",
+        // The hold changes only outbound admission. No session command is
+        // outstanding, so reads can report the current live configuration.
+        awaits: "RibUpdate::SetExportReloadHolds acknowledgement",
+        drive: Drive::ExportHold,
+        rib: RibHold::Reply(|update| matches!(update, RibUpdate::SetExportReloadHolds { .. })),
+        session: answer_all,
+        additional_entry: None,
+        window: HELD_FOREVER,
+        contract: Contract::Served,
+        completion: Completion::Finished,
+    },
+    WaitSite {
         site: "lifecycle.rs::pace_ipv6_unlock",
         awaits: "the RIB's turn with the IPv6 table of the edit's last unlocked neighbor",
         drive: Drive::Ipv6UnlockPacing,
@@ -1237,6 +1252,9 @@ fn answer_rib(
         }
         RibUpdate::PublishDampeningOwners { reply, .. } => {
             let _ = reply.send(Ok(()));
+        }
+        RibUpdate::SetExportReloadHolds { reply, .. } => {
+            let _ = reply.send(());
         }
         RibUpdate::InstallConditionalAdvertisements { reply, .. } => {
             let _ = reply.send(capture.expect("the row supplies a capture").clone());
@@ -1655,6 +1673,7 @@ async fn drive(manager: &mut PeerManager, drive: Drive, peers: [IpAddr; 2]) -> R
         | Drive::DatasetInvalidationCapacity
         | Drive::DatasetExportCapacity { .. }
         | Drive::OutboundRefresh
+        | Drive::ExportHold
         | Drive::Ipv6UnlockPacing
         | Drive::GracefulShutdown
         | Drive::OutboundReplay
@@ -1837,6 +1856,19 @@ async fn drive(manager: &mut PeerManager, drive: Drive, peers: [IpAddr; 2]) -> R
             .refresh_outbound(key(peers[0]))
             .await
             .map_err(|error| error.to_string()),
+        Drive::ExportHold => {
+            let peer = key(peers[0]);
+            let mut config = PeerManager::removed_peer_config(&peer, &manager.peers[&peer]);
+            config.local_ipv6_nexthop = Some("2001:db8::1".parse().unwrap());
+            config.export_policy = Some(deny_policy_chain());
+            manager.hot_update_peer_in_place(
+                config,
+                rustbgpd_transport::ImportPolicyInstall::Change,
+                false,
+                &mut super::super::policy::CleanStateQueryWindow::default(),
+                OperatorReadAdmission::Served,
+            ).await.map_err(|error| error.to_string())
+        }
         Drive::Ipv6UnlockPacing => {
             let peer = key(peers[0]);
             let mut config = PeerManager::removed_peer_config(&peer, &manager.peers[&peer]);
@@ -2234,6 +2266,7 @@ async fn run(row: &WaitSite) {
         | Drive::DatasetInvalidationCapacity
         | Drive::DatasetExportCapacity { .. }
         | Drive::OutboundRefresh
+        | Drive::ExportHold
         | Drive::Ipv6UnlockPacing
         | Drive::GracefulShutdown
         | Drive::OutboundReplay
@@ -2758,7 +2791,7 @@ const SESSION_SWEEP_SITES: &[(&str, usize, &str)] = &[
          shared encode while holding the collision dump or GR close behind it",
     ),
     (
-        "lifecycle.rs::hot_update_peer_in_place",
+        "lifecycle.rs::apply_hot_update",
         1,
         "runtime knobs after any policy step, 500 ms including reply",
     ),

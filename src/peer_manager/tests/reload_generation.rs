@@ -271,6 +271,9 @@ fn spawn_generation_rib(
         while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             scoped_honor_work::rib_message(&update);
             match update {
+                RibUpdate::SetExportReloadHolds { reply, .. } => {
+                    let _ = reply.send(());
+                }
                 RibUpdate::ReplacePeerExportPolicy { reply, .. } => {
                     let _ = reply.send(Ok(()));
                 }
@@ -1763,7 +1766,7 @@ async fn assert_generation_operator_read_boundaries(
                 .filter(|counter| counter.export_installs.load(Ordering::SeqCst) >= 1)
                 .count(),
             if dataset {
-                0
+                1 // The retiring member took an independent dataset pin.
             } else if compensate {
                 2
             } else {
@@ -1771,12 +1774,16 @@ async fn assert_generation_operator_read_boundaries(
             },
         );
         if compensate {
-            assert_eq!(
-                counters[&"10.0.0.2".parse::<IpAddr>().unwrap()]
-                    .export_installs
-                    .load(Ordering::SeqCst),
-                0
-            );
+            let retiring = &counters[&"10.0.0.2".parse::<IpAddr>().unwrap()];
+            if dataset {
+                let installed = retiring.installed_export.lock().unwrap();
+                assert!(Arc::ptr_eq(
+                    &installed.as_ref().unwrap().compiled().datasets[0].handle,
+                    prior.policy.dataset_bindings.get("members").unwrap()
+                ));
+            } else {
+                assert_eq!(retiring.export_installs.load(Ordering::SeqCst), 0);
+            }
         }
         let (reply, mut response) = oneshot::channel();
         operator_tx
@@ -2229,6 +2236,110 @@ async fn generation_dynamic_hot_group_updates_transport_and_preserves_identity()
     assert_eq!(harness.mgr.dynamic_peer_count, count);
     assert_eq!(harness.mgr.current_config, candidate);
     harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn dynamic_deferred_group_reshape_keeps_old_export_policy() {
+    let fixture = RsFixture::new();
+    let prior = fixture.load();
+    let mut harness = GenerationHarness::new(&prior);
+    let peer = harness.add_dynamic("10.9.0.2", "members", true);
+    std::fs::write(fixture.dir.path().join("members.rpol"), RS_RPOL_MED_20).unwrap();
+    let mut candidate = fixture.load();
+    let group = candidate.peer_groups.get_mut("members").unwrap();
+    group.hold_time = Some(60);
+    group.rs_control_communities = Some(true);
+    let outcome = harness.apply(&candidate).await;
+    assert!(
+        matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+        "{outcome:?}"
+    );
+    // The dynamic session keeps its old transport settings until reconnect.
+    // Its export chain must stay paired with those settings, not move live.
+    assert_eq!(harness.export_med_of(&peer), Some(10));
+    assert_eq!(harness.export_installs("10.9.0.2"), 0);
+
+    // The committed catalog already has the new settings. A subsequent
+    // policy-only reload must still compare against the original transport.
+    std::fs::write(
+        fixture.dir.path().join("members.rpol"),
+        RS_RPOL_MED_20.replace("med 20", "med 30"),
+    )
+    .unwrap();
+    candidate.policy = fixture.load().policy;
+    let outcome = harness.apply(&candidate).await;
+    assert!(
+        matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(harness.export_med_of(&peer), Some(10));
+    assert_eq!(harness.export_installs("10.9.0.2"), 0);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn dynamic_policy_waits_for_deferred_export_knobs_after_hold_reverts() {
+    use rustbgpd_transport::RemovePrivateAs;
+
+    for private_as in [true, false] {
+        let fixture = RsFixture::new();
+        let base = fixture.base_toml();
+        let (groups, _) = base.split_once("[[neighbors]]").unwrap();
+        let config = |hold, cap, knob: &str| {
+            fixture.write_toml(&format!(
+                r#"{}{knob}
+gr_peer_restart_time_max = {cap}
+[[dynamic_neighbors]]
+prefix = "10.9.0.0/24"
+peer_group = "members"
+remote_asn = 65030"#,
+                groups.replace("hold_time = 90", &format!("hold_time = {hold}"))
+            ));
+            fixture.load()
+        };
+        let mut harness = GenerationHarness::new(&config(90, 120, ""));
+        let peer = harness.add_dynamic("10.9.0.2", "members", true);
+        std::fs::write(fixture.dir.path().join("members.rpol"), RS_RPOL_MED_20).unwrap();
+        let knob = if private_as {
+            r#"remove_private_as = "all""#
+        } else {
+            r#"local_ipv6_nexthop = "2001:db8::1""#
+        };
+
+        // Both hold changes skip hot application. Only the final cap-only
+        // edit actually installs the pending export setting on the session.
+        for (hold, cap, med) in [(60, 120, 10), (90, 120, 10), (90, 180, 20)] {
+            let outcome = harness.apply(&config(hold, cap, knob)).await;
+            assert!(
+                matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+                "{outcome:?}"
+            );
+            assert_eq!(
+                harness.export_med_of(&peer),
+                Some(med),
+                "{knob}, hold={hold}"
+            );
+            let updates = harness.counters[&peer.address]
+                .runtime_knobs
+                .lock()
+                .unwrap();
+            if med == 10 {
+                assert!(updates.is_empty());
+                assert_eq!(harness.export_installs("10.9.0.2"), 0);
+            } else {
+                assert_eq!(updates.len(), 1);
+                if private_as {
+                    assert_eq!(updates[0].remove_private_as, RemovePrivateAs::All);
+                } else {
+                    assert_eq!(
+                        updates[0].local_ipv6_nexthop,
+                        Some("2001:db8::1".parse().unwrap())
+                    );
+                }
+            }
+        }
+        harness.shutdown().await;
+    }
 }
 
 #[tokio::test]
@@ -4425,6 +4536,19 @@ async fn generation_preserves_distinct_dataset_names_with_equal_contents() {
     relay.await.unwrap();
 }
 
+fn assert_dataset_binding_restored(
+    counters: &GenerationSessionCounters,
+    live: &Arc<rustbgpd_policy::datasets::DatasetHandle>,
+) {
+    for installed in [&counters.installed_import, &counters.installed_export] {
+        let chain = installed.lock().unwrap();
+        assert!(Arc::ptr_eq(
+            &chain.as_ref().unwrap().compiled().datasets[0].handle,
+            live
+        ));
+    }
+}
+
 #[tokio::test]
 async fn dataset_generation_with_unused_set_changes_still_refreshes_and_compensates() {
     for compensate in [false, true] {
@@ -4501,27 +4625,25 @@ async fn dataset_generation_with_unused_set_changes_still_refreshes_and_compensa
         assert_eq!(calls.len(), if compensate { 2 } else { 1 });
         assert!(calls.iter().all(|peers| peers.len() == 3));
         for (address, counters) in &harness.counters {
-            assert_eq!(counters.import_installs.load(Ordering::SeqCst), 0);
-            assert_eq!(counters.export_installs.load(Ordering::SeqCst), 0);
-            assert_eq!(
-                counters.route_refreshes.load(Ordering::SeqCst),
-                if *address == "10.0.0.9".parse::<IpAddr>().unwrap() {
-                    0
-                } else if compensate {
-                    4
-                } else {
-                    2
-                }
-            );
-            let expected = if *address == "10.0.0.9".parse::<IpAddr>().unwrap() {
-                Vec::new()
+            let retiring = compensate && *address == "2001:db8::3".parse::<IpAddr>().unwrap();
+            if retiring {
+                // Both pinning the retiring reader and restoring the live
+                // binding change policy identity, unlike an unused set edit.
+                assert_dataset_binding_restored(counters, &live);
             } else {
-                [(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)].repeat(if compensate {
-                    2
-                } else {
-                    1
-                })
+                assert_eq!(counters.import_installs.load(Ordering::SeqCst), 0);
+                assert_eq!(counters.export_installs.load(Ordering::SeqCst), 0);
+            }
+            let passes = if *address == "10.0.0.9".parse::<IpAddr>().unwrap() {
+                0
+            } else if retiring {
+                4
+            } else if compensate {
+                2
+            } else {
+                1
             };
+            let expected = [(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)].repeat(passes);
             assert_eq!(*counters.refresh_families.lock().unwrap(), expected);
         }
         harness.shutdown().await;
@@ -5757,7 +5879,7 @@ fn relay_conditional_sets_to_real_rib(
                     log.lock().unwrap().push("reobserve".to_string());
                     let _ = real_tx.send(command).await;
                 }
-                RibUpdate::RoutesReceived { .. } => {
+                RibUpdate::SetExportReloadHolds { .. } | RibUpdate::RoutesReceived { .. } => {
                     let _ = real_tx.send(command).await;
                 }
                 other => {

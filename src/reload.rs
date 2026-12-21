@@ -11124,6 +11124,86 @@ import_policy_chain = ["origin-guard"]
         assert!(calls.is_empty());
     }
 
+    #[tokio::test]
+    async fn sequential_rpol_change_cannot_precede_dynamic_rs_control() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = |auth: bool, rs: bool, action: &str| {
+            let policy = dir.path().join(format!("{action}.rpol"));
+            std::fs::write(
+                &policy,
+                format!("policy members-out {{ term all {{ {action} }} }}"),
+            )
+            .unwrap();
+            let base = if auth {
+                baseline_toml().replace("hold_time = 90", "hold_time = 90\nttl_security = true")
+            } else {
+                baseline_toml().to_owned()
+            };
+            format!(
+                r#"{base}
+[policy]
+rpol_files = [{policy:?}]
+[peer_groups.members]
+route_server_client = {rs}
+export_policy_chain = ["members-out"]
+[[dynamic_neighbors]]
+prefix = "10.9.0.0/24"
+peer_group = "members"
+remote_asn = 65030
+"#
+            )
+        };
+        let initial = config(false, false, "reject");
+        let desired = config(true, true, "accept");
+        let prior = load_config_from_toml("prior-rs", &initial);
+        let diff = config::diff_config(&prior, &load_config_from_toml("desired-rs", &desired));
+        let config::SighupReloadRoute::Rejected { reasons } = &diff.sighup_route else {
+            panic!("unexpected --diff route: {:?}", diff.sighup_route);
+        };
+        assert!(config::format_config_diff(&diff).contains(&reasons[0]));
+        let (outcome, tags, calls) =
+            drive_generation(&initial, &desired, GenerationReply::Applied).await;
+        let SighupReloadOutcome::CleanNoEffect(SighupReloadError::Failed(failure)) = outcome else {
+            panic!("expected refusal before catalog and listener changes: {outcome:?}");
+        };
+        assert_eq!(failure.bucket, "reload.preflight");
+        let message = failure.error.to_string();
+        assert!(message.contains(&reasons[0]), "{message}");
+        assert!(
+            message.contains("both policy and export settings"),
+            "{message}"
+        );
+        assert!(
+            message.contains("reload listener inbound MD5/GTSM inventory separately"),
+            "{message}"
+        );
+        assert!(
+            message.contains("reload the policy and export settings together"),
+            "{message}"
+        );
+        assert!(tags.is_empty() && calls.is_empty());
+        for (rs, action) in [(true, "reject"), (false, "accept")] {
+            let control = config(true, rs, action);
+            let (outcome, tags, calls) =
+                drive_generation(&initial, &control, GenerationReply::Applied).await;
+            outcome.expect("one half alone stays sequential");
+            assert!(calls.is_empty());
+            assert!(
+                tags.iter().any(|tag| if rs {
+                    tag.starts_with("SequentialSetPeerGroup")
+                } else {
+                    tag.starts_with("SyncRpolPolicies")
+                }),
+                "{tags:?}"
+            );
+        }
+        let together = config(false, true, "accept");
+        let (outcome, _, calls) =
+            drive_generation(&initial, &together, GenerationReply::Applied).await;
+        outcome.expect("paired edit without auth uses the generation");
+        assert_eq!(calls.len(), 1);
+    }
+
     /// The sequential route applies a group edit through the `SetPeerGroup`
     /// definition, so the group's config-file-only fields must survive it,
     /// and a candidate that changes one of them must be rejected before any
