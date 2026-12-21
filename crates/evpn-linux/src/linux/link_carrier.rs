@@ -26,6 +26,9 @@
 //! - **Events** (`RTM_NEWLINK` / `RTM_DELLINK`) update single names.
 //!   Resolution is by **name** on every event — ifindex reuse is
 //!   real, and names are the operator contract (ADR-0085 Decision 1).
+//!   `AF_BRIDGE` notifications describe bridge-port membership, not
+//!   link state, and are ignored; changes to the link itself arrive as
+//!   `AF_UNSPEC`.
 //! - **Poll backstop**: a fixed-cadence re-walk heals a missed or
 //!   never-delivered netlink message — the same event-driven +
 //!   backstop shape the dataplane supervisor (5 s) and the segment
@@ -56,8 +59,8 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use netlink_packet_core::{NetlinkMessage, NetlinkPayload};
-use netlink_packet_route::RouteNetlinkMessage;
 use netlink_packet_route::link::{LinkAttribute, LinkFlags, LinkMessage};
+use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
 use netlink_sys::AsyncSocket;
 use rtnetlink::Handle;
 use tokio::sync::{mpsc, watch};
@@ -322,6 +325,14 @@ fn apply_notification(
         _ => return false,
     };
     match payload {
+        // `AF_BRIDGE` describes a bridge port: its `RTM_DELLINK` says the
+        // link left the bridge, not that it is gone. Changes to the link
+        // itself come as `AF_UNSPEC`.
+        RouteNetlinkMessage::NewLink(link) | RouteNetlinkMessage::DelLink(link)
+            if link.header.interface_family == AddressFamily::Bridge =>
+        {
+            false
+        }
         RouteNetlinkMessage::NewLink(link) => link_name_and_carrier(&link)
             .is_some_and(|(name, carrier)| projection.apply_event(&name, Some(carrier))),
         // Link deleted → down (fail-closed). A *rename* emits only
@@ -436,6 +447,7 @@ impl CarrierProjection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use netlink_packet_route::AddressFamily;
     use netlink_packet_route::link::State;
 
     fn names(list: &[&str]) -> BTreeSet<String> {
@@ -456,6 +468,23 @@ mod tests {
             msg.attributes.push(LinkAttribute::IfName(name.to_string()));
         }
         msg
+    }
+
+    /// One recorded link notification, matching the port helper in
+    /// `src/link_failover.rs`: a bridge port is reported under `AF_BRIDGE`,
+    /// while changes to the link itself arrive under `AF_UNSPEC`.
+    fn port_link(name: &str, family: AddressFamily) -> LinkMessage {
+        let mut link = link_msg(Some(name), LinkFlags::Up | LinkFlags::LowerUp);
+        link.header.interface_family = family;
+        link.header.index = 3;
+        link
+    }
+
+    fn notification(message: RouteNetlinkMessage) -> NetlinkMessage<RouteNetlinkMessage> {
+        NetlinkMessage::new(
+            rtnetlink::packet_core::NetlinkHeader::default(),
+            NetlinkPayload::InnerMessage(message),
+        )
     }
 
     fn overrun_msg() -> NetlinkMessage<RouteNetlinkMessage> {
@@ -553,6 +582,60 @@ mod tests {
             *proj.snapshot(),
             kernel(&[("es0", true), ("ghost0", false)])
         );
+    }
+
+    /// What the drain coordinator reads when `es0` leaves its bridge: the
+    /// recorded `AF_BRIDGE` deletion followed by the ordinary `AF_UNSPEC`
+    /// link message. The bridge membership change is not a carrier edge, so
+    /// the monitor must not publish a down projection between them.
+    #[test]
+    fn leaving_a_bridge_publishes_no_carrier_edge() {
+        let mut projection = CarrierProjection::new(names(&["es0"]));
+        assert!(projection.apply_walk(&kernel(&[("es0", true)])));
+        let mut warned = false;
+        let on_overrun = || {};
+        let mut published = Vec::new();
+        for message in [
+            RouteNetlinkMessage::NewLink(port_link("es0", AddressFamily::Unspec)),
+            RouteNetlinkMessage::NewLink(port_link("es0", AddressFamily::Bridge)),
+            RouteNetlinkMessage::DelLink(port_link("es0", AddressFamily::Bridge)),
+            RouteNetlinkMessage::NewLink(port_link("es0", AddressFamily::Unspec)),
+        ] {
+            if apply_notification(
+                notification(message),
+                &mut projection,
+                &on_overrun,
+                &mut warned,
+            ) {
+                published.push(projection.snapshot().get("es0").copied());
+            }
+        }
+        assert_eq!(
+            published,
+            Vec::<Option<bool>>::new(),
+            "consumers must not see a down carrier for a bridge membership change"
+        );
+        assert_eq!(*projection.snapshot(), kernel(&[("es0", true)]));
+    }
+
+    /// A real link deletion still arrives without the bridge family and takes
+    /// the projection down immediately, with no timer or membership check.
+    #[test]
+    fn a_real_link_removal_is_immediately_down() {
+        let mut projection = CarrierProjection::new(names(&["es0"]));
+        assert!(projection.apply_walk(&kernel(&[("es0", true)])));
+        let mut warned = false;
+        let on_overrun = || {};
+        assert!(apply_notification(
+            notification(RouteNetlinkMessage::DelLink(port_link(
+                "es0",
+                AddressFamily::Unspec
+            ))),
+            &mut projection,
+            &on_overrun,
+            &mut warned,
+        ));
+        assert_eq!(*projection.snapshot(), kernel(&[("es0", false)]));
     }
 
     #[test]
