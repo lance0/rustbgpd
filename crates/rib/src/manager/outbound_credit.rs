@@ -171,6 +171,14 @@ impl RibManager {
         }
     }
 
+    /// No new envelope may sample the encoder between a reload's policy
+    /// and profile steps. Already admitted envelopes own immutable snapshots.
+    pub(super) fn export_reload_held(&self, peer: PeerId) -> bool {
+        !self.export_reload_holds.is_empty()
+            && peer
+                .with_endpoint(|key| key.is_some_and(|key| self.export_reload_holds.contains(key)))
+    }
+
     /// Admit a whole-table operation of up to `envelopes` envelopes, nested
     /// markers included: refused while another operation of `peer` is live,
     /// or when the channel has no room at all. With less room than
@@ -185,6 +193,9 @@ impl RibManager {
         let Some(sender) = self.outbound_peers.get(&peer) else {
             return Err(OutboundCommitFailure::WriterUnavailable);
         };
+        if self.export_reload_held(peer) {
+            return Err(CREDIT_REFUSAL);
+        }
         let entry = self.outbound_credit.entry(peer).or_default();
         if entry.latch.strong_count() != 0 {
             return Err(CREDIT_REFUSAL);

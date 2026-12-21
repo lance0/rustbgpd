@@ -8,10 +8,12 @@
 //! are about what the RIB advertised and withdrew, not about a test channel
 //! that merely stayed empty.
 
+mod api_pairing;
 mod candidate_rollback;
 mod dial_import;
 mod down_import_settle;
 mod established_import_claim;
+mod export_generation;
 mod import_probe;
 mod limit_rollback;
 mod refused_policy;
@@ -166,8 +168,9 @@ fn manager_with_rib_for(
 ) {
     let (rib_tx, rib_rx) = mpsc::channel(64);
     let (_query_tx, query_rx) = mpsc::channel(4);
-    let rib_task =
-        tokio::spawn(RibManager::new(rib_rx, query_rx, None, None, BgpMetrics::new()).run());
+    let rib = RibManager::new(rib_rx, query_rx, None, None, BgpMetrics::new())
+        .with_conditional_advertisements(config.conditional_advertisement_set().unwrap());
+    let rib_task = tokio::spawn(rib.run());
     let (_tx, rx) = mpsc::channel(16);
     let mgr = PeerManager::new_with_config(
         rx,

@@ -2205,6 +2205,27 @@ impl PeerManager {
             && self.export_step_owed(&peer, config.export_policy.as_ref())
     }
 
+    /// Hold only endpoints whose wire profile and export decisions can both
+    /// move. A generation can also change decisions without replacing a chain.
+    pub(super) fn hot_export_holds<'a>(
+        &self,
+        targets: impl Iterator<Item = &'a PeerManagerNeighborConfig>,
+        external_change: bool,
+    ) -> BTreeSet<rustbgpd_rib::PeerEndpoint> {
+        targets
+            .filter_map(|next| {
+                let key = PeerKey::new(next.address, next.interface.clone());
+                let running = &self.peers.get(&key)?.transport_config;
+                let changes_profile = running.local_ipv6_nexthop != next.local_ipv6_nexthop
+                    || running.remove_private_as != next.remove_private_as;
+                (changes_profile
+                    && (external_change
+                        || self.export_step_owed(&key, next.export_policy.as_ref())))
+                .then(|| key.rib_endpoint())
+            })
+            .collect()
+    }
+
     /// The applier half of `Self::hot_update_peer`, without the
     /// static-only guard.
     ///
@@ -2213,10 +2234,6 @@ impl PeerManager {
     /// path reaches dynamic inheritors through here. The guard above stays
     /// on the reload entry point, where a dynamic target means the static
     /// neighbor reconcile and the managed-peer set disagree.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one linear pass: change detection, policy seam, knob apply, export refresh, bookkeeping"
-    )]
     /// `install` states whether the import chain is a forward change, which a
     /// session without Route Refresh refuses, or the restore of a captured
     /// prior (compensation), which is never refused for missing Route Refresh.
@@ -2226,6 +2243,45 @@ impl PeerManager {
     /// peers. `operator_reads` governs whether operator reads may be answered
     /// while pacing an IPv6 next-hop unlock against the RIB.
     pub(super) async fn hot_update_peer_in_place(
+        &mut self,
+        config: PeerManagerNeighborConfig,
+        install: rustbgpd_transport::ImportPolicyInstall,
+        after_policy_step: bool,
+        window: &mut super::policy::CleanStateQueryWindow,
+        operator_reads: OperatorReadAdmission,
+    ) -> Result<(), PeerLifecycleError> {
+        // A generation or group holds its entire cohort through rollback.
+        // Never replace that set with a single member's hold.
+        let held = if window.cohort_manages_export_holds {
+            false
+        } else {
+            let holds = self.hot_export_holds(std::iter::once(&config), false);
+            let held = !holds.is_empty();
+            if held {
+                self.set_export_reload_holds(holds).await?;
+            }
+            held
+        };
+        let result = self
+            .apply_hot_update(config, install, after_policy_step, window, operator_reads)
+            .await;
+        if held && matches!(result, Ok(()) | Err(PeerLifecycleError::Precondition(_))) {
+            self.set_export_reload_holds(BTreeSet::new())
+                .await
+                .map_err(|error| {
+                    PeerLifecycleError::Internal(format!(
+                        "could not release hot update export hold: {error}"
+                    ))
+                })?;
+        }
+        result
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one linear pass: change detection, policy seam, knob apply, export refresh, bookkeeping"
+    )]
+    async fn apply_hot_update(
         &mut self,
         config: PeerManagerNeighborConfig,
         install: rustbgpd_transport::ImportPolicyInstall,
