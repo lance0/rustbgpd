@@ -40,3 +40,5 @@ reject() {
 reject Released '/\[\] OTHER -> Idle$/s@Idle@IF e = "loss" /\\ s.phase \\in Negotiated THEN Dialing("idle") ELSE Idle@'
 reject Handshake '/s.phase = "open_confirm" /s/e = "keepalive"/e \\in {"keepalive", "update"}/'
 reject OneWinner 's/IF i = keep THEN conn\[i\] ELSE Idle/conn[i]/'
+# Miss an OpenConfirm primary, without weakening the resource invariant.
+reject OneWinner '/^Collision ==/s/\\in Live$/\\in (Live \\ {"open_confirm"})/'

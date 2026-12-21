@@ -80,6 +80,53 @@ fn mask(armed: &HashSet<TimerType>) -> String {
     .collect()
 }
 
+fn check_effects(
+    actions: &[Action],
+    expected: &[&str],
+    previous: SessionState,
+    current: SessionState,
+    input: &str,
+    line: &str,
+) {
+    let mut actual: Vec<_> = actions
+        .iter()
+        .map(|action| match action {
+            Action::SendOpen(_) => "open",
+            Action::SendKeepalive => "keepalive",
+            Action::SendNotification(_) => "notify",
+            Action::InitiateTcpConnection => "dial",
+            Action::CloseTcpConnection => "close",
+            Action::StartTimer(TimerType::ConnectRetry, _) => "+R",
+            Action::StartTimer(TimerType::Hold, _) => "+H",
+            Action::StartTimer(TimerType::Keepalive, _) => "+K",
+            Action::StopTimer(TimerType::ConnectRetry) => "-R",
+            Action::StopTimer(TimerType::Hold) => "-H",
+            Action::StopTimer(TimerType::Keepalive) => "-K",
+            Action::SessionEstablished(_) => "up",
+            Action::SessionDown => "down",
+            Action::StateChanged { old, new } => {
+                assert_eq!((*old, *new), (previous, current), "{line}");
+                "change"
+            }
+            Action::StaleTimerIgnored { state, timer } => {
+                assert_eq!(*state, previous, "{line}");
+                let name = match timer {
+                    TimerType::ConnectRetry => "retry",
+                    TimerType::Hold => "hold",
+                    TimerType::Keepalive => "tick",
+                };
+                assert_eq!(name, input, "{line}");
+                "late"
+            }
+            Action::RoleMismatchObserved { .. } => panic!("unexpected role mismatch: {line}"),
+        })
+        .collect();
+    let mut expected = expected.to_vec();
+    actual.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(actual, expected, "{line}");
+}
+
 #[test]
 #[ignore = "requires fresh TLC vectors; run just check-fsm"]
 fn replay_tlc_edges() {
@@ -87,7 +134,7 @@ fn replay_tlc_edges() {
     let mut seen = HashSet::new();
     for line in vectors.lines() {
         let fields: Vec<_> = line.split_ascii_whitespace().collect();
-        let &[from, before, input, to, after] = fields.as_slice() else {
+        let &[from, before, input, to, after, ref expected @ ..] = fields.as_slice() else {
             panic!("malformed edge: {line}");
         };
         assert!(seen.insert((from, before, input)), "duplicate edge: {line}");
@@ -118,11 +165,8 @@ fn replay_tlc_edges() {
                     _ => {}
                 }
             }
-            if previous == SessionState::OpenSent && matches!(name, "open" | "zero") {
-                assert!(actions.contains(&Action::SendKeepalive), "{line}");
-            }
-            if previous == SessionState::Established && session.state() != previous {
-                assert!(actions.contains(&Action::SessionDown), "{line}");
+            if steps.peek().is_none() {
+                check_effects(&actions, expected, previous, session.state(), input, line);
             }
         }
         assert_eq!(session.state().as_str(), to, "{line}");

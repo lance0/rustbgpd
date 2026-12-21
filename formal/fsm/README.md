@@ -8,15 +8,19 @@ Use a JDK (tested with OpenJDK 21), Bash, GNU coreutils, curl and the workspace 
 
 TLC explores one peer pair with an outbound primary and an inbound candidate, both identifier orderings, six phases per connection and two negotiated hold classes (zero or positive). Timers expire nondeterministically. Late ticks outside their phases are ignored. Zero hold disables hold and keepalive delivery after negotiation. There is no trace-length cutoff. The model checks safety and deadlock freedom, not eventual progress under packet loss.
 
-A valid OPEN starts the KEEPALIVE exchange. Establishment requires both directions of both messages. An armed hold expiry or received NOTIFICATION must leave the session Idle without TCP, timers or negotiated state. When an inbound OPEN meets a live primary, the next step resolves the collision. An established primary stays; otherwise the higher identifier's connection wins. This models the decision atomically, not manager scheduling, query timeouts, equal identifiers, graceful-restart takeover or transport writes.
+A valid OPEN starts the KEEPALIVE exchange. Establishment requires both directions of both messages. An armed hold expiry or received NOTIFICATION must leave the session Idle without TCP, timers or negotiated state. Both slots can progress until a negotiated inbound session meets a live outbound connection. The next step resolves the collision. An established session stays; otherwise the higher identifier's connection wins. This models the decision atomically, not manager scheduling, query timeouts, equal identifiers, graceful-restart takeover or transport writes.
 
-TLC exports 148 distinct single-session edges: eight phase/timer combinations × 19 inputs, less four disabled timer inputs. The [Rust test](../../crates/fsm/src/model.rs) reaches each source via public events, then compares the resulting phase, timer mask, connection and negotiation state. It checks the initial KEEPALIVE and established-session cleanup. It does not compare timer durations, retry counters, capability details or notification payloads. Collision arbitration lives outside the crate and is checked only in TLC.
+TLC exports 148 distinct single-session edges: eight phase/timer combinations × 19 inputs, less four disabled timer inputs. The [Rust test](../../crates/fsm/src/model.rs) reaches each source via public events, then compares the resulting phase, timer mask, connection and negotiation state. It compares the actions on each edge, including multiplicity and timer restarts (`+R`, `+H`, `+K` for ConnectRetry, Hold and Keepalive; `-` for stops). It does not compare action order, timer durations, retry counters, capability details or notification payloads. Collision arbitration lives outside the crate and is checked only in TLC.
 
-The recipe also requires three counterexamples from temporary model copies: [the pre-0.15.0 retry timer left armed in Idle](../../crates/fsm/CHANGELOG.md), UPDATE establishing a session before KEEPALIVE, and retaining both connections. A timeout or syntax error fails the check.
+The recipe requires four counterexamples from temporary model copies: [the pre-0.15.0 retry timer left armed in Idle](../../crates/fsm/CHANGELOG.md), UPDATE establishing a session before KEEPALIVE, retaining both connections, and missing an OpenConfirm primary during collision detection. A timeout or syntax error fails the check.
+
+## Difference from RFC 4271
+
+The model follows the crate on TCP failure (Event 18). In Connect and Active, Rust restarts ConnectRetry and enters or stays in Active. [RFC 4271 §8.2.2](https://www.rfc-editor.org/rfc/rfc4271#section-8.2.2) specifies Idle in both cases when DelayOpen is inactive. It stops ConnectRetry in Connect but restarts it in Active. The model omits DelayOpen and passive-start events. It covers accepting TCP connections after a normal start.
 
 ## Action map
 
-[Session dispatch](../../crates/fsm/src/session.rs) implements [RFC 4271 §8.2.2](https://www.rfc-editor.org/rfc/rfc4271#section-8.2.2). `Deliver` applies one `Step` to one slot.
+`Deliver` applies one `Step` to one slot. The table maps those steps to [session dispatch](../../crates/fsm/src/session.rs).
 
 | Model input or action | Implementation |
 |---|---|

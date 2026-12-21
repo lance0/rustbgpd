@@ -110,6 +110,9 @@ The recipes intentionally expose their direct commands:
   (through `just gate-rib` and `just gate-contract`), both MRT snapshot
   allocation modes, and the root crate's `--all-features` and
   `--no-default-features` builds. The commands match `.github/workflows/ci.yml`.
+- `just check-fsm` checks the [BGP session model](formal/fsm/README.md)
+  with TLC and replays its transitions and actions through `rustbgpd-fsm`.
+  This optional local check requires Java.
 - `just test-ignored` runs the `#[ignore]`d receipts that need no privileges,
   extra environment, or release build: the RIB sizing harnesses, the extended
   update-group fault corpus, the policy-set allocation receipts, the
