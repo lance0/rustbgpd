@@ -753,8 +753,16 @@ fn ingest_prior_route(
         PriorTableRoute::Unusable
     };
     let key = (table_id, prefix);
-    // Multiple priorities can share the prefix; one value cannot
-    // identify which row a withdrawal would remove.
+    // A backup at a different priority or TOS cannot mask the marker.
+    if out.unconfirmed.contains(&L3RowKey::Route(key)) {
+        match (out.prior_table_routes.get(&key), &observation) {
+            (Some(PriorTableRoute::Exact(_)), PriorTableRoute::Foreign) => return,
+            (Some(PriorTableRoute::Foreign), PriorTableRoute::Exact(_)) => {
+                out.prior_table_routes.remove(&key);
+            }
+            _ => {}
+        }
+    }
     if out.prior_table_routes.insert(key, observation).is_some() {
         out.prior_table_routes
             .insert(key, PriorTableRoute::Unusable);
@@ -1756,6 +1764,24 @@ mod tests {
             Some(Ipv4Addr::new(10, 0, 0, 2)),
             Some(42),
         )
+    }
+
+    #[test]
+    fn l3_foreign_backup_does_not_hide_a_marked_prior_route() {
+        let own = marker_prior_msg(201);
+        let mut backup = own.clone();
+        backup.header.protocol = RouteProtocol::Static;
+        backup.attributes.push(RouteAttribute::Priority(17));
+        for rows in [[&own, &backup], [&backup, &own]] {
+            let mut out = prior_dump(201);
+            for row in rows {
+                ingest_route(row, &tables(&[(301, 101)]), &mut out);
+            }
+            assert!(matches!(
+                out.prior_table_routes[&(201, v4_prefix())],
+                PriorTableRoute::Exact(_)
+            ));
+        }
     }
 
     #[test]

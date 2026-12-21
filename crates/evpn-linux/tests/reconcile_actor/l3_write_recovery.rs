@@ -335,8 +335,13 @@ async fn foreign_route_at_another_metric_does_not_release_dependencies() {
     assert_eq!(l3_kernel_rows(&h.handle), (true, true, true));
     take_over(&h.handle, 0);
     send(&mut h, 4, RemoteIpPrefixTable::new()).await;
-    assert!(h.progress.borrow().l3_held_since.is_none());
+    assert!(h.progress.borrow().l3_held_since.is_some());
     assert_foreign(&h.handle, 0);
+    assert_eq!(l3_kernel_rows(&h.handle), (true, true, true));
+    h.handle.force_remove_l3_route(L3_TABLE_ID, l3_prefix());
+    send(&mut h, 5, RemoteIpPrefixTable::new()).await;
+    assert!(h.progress.borrow().l3_held_since.is_none());
+    assert!(empty(&h.handle));
     h.shutdown().await;
 }
 
@@ -458,4 +463,71 @@ async fn shutdown_requires_proof_for_pending_and_newly_unanswered_writes() {
     handle.inject_lost_reply(removes()[0].clone(), true);
     h.shutdown().await;
     assert_eq!(l3_kernel_rows(&handle), (false, true, true));
+}
+
+#[tokio::test(start_paused = true)]
+async fn managed_device_removal_settles_a_lost_write_after_the_link_disappears() {
+    let mut h = spawn_l3_harness();
+    h.handle
+        .inject_lost_reply(adds(HOP, l3_router_mac())[0].clone(), true);
+    send(&mut h, 1, prefixes(HOP, l3_router_mac())).await;
+    assert!(h.progress.borrow().l3_held_since.is_some());
+    let name = "l3vxlan101";
+    let link = managed_vxlan_link(
+        name,
+        L3_IFINDEX,
+        vec!["rustbgpd:l3vxlan:leaf-1:l3vxlan101"],
+        101,
+    );
+    h.handle.set_vxlans([(name.into(), link)].into());
+    let empty_plan = ManagedNetdevTable::from_bridge_map("leaf-1".into(), BTreeMap::new());
+    h.handle.inject_l3_adoption_dump_failure();
+    for generation in [2, 3] {
+        h.intent_tx
+            .send(intent_with_managed_netdevs(generation, empty_plan.clone()))
+            .unwrap();
+        wait_for_generation(&mut h, generation).await;
+        assert!(!h.handle.kernel_snapshot().vxlans.contains_key(name));
+        assert!(empty(&h.handle));
+        assert_eq!(h.progress.borrow().l3_held_since.is_some(), generation == 2);
+    }
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn edited_vxlan_does_not_hide_the_original_pending_neighbor() {
+    let mut h = spawn_l3_harness();
+    h.handle
+        .inject_lost_reply(adds(HOP, l3_router_mac())[1].clone(), true);
+    send(&mut h, 1, prefixes(HOP, l3_router_mac())).await;
+    assert!(h.progress.borrow().l3_held_since.is_some());
+    let mut vrf = l3_ip_vrfs().get_by_id(l3_vrf_id()).unwrap().clone();
+    vrf.l3vxlan_device = "new".into();
+    let mut changed = IpVrfTable::new();
+    changed.insert(vrf).unwrap();
+    let new = managed_vxlan_link("new", L3_IFINDEX + 1, vec![], 101);
+    h.handle.set_vxlans([("new".into(), new)].into());
+    publish_l3(&mut h, 2, &changed, RemoteIpPrefixTable::new()).await;
+    assert!(h.progress.borrow().l3_held_since.is_none());
+    send(&mut h, 3, RemoteIpPrefixTable::new()).await;
+    assert!(empty(&h.handle));
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn visible_own_route_settles_despite_foreign_backup() {
+    let (mut h, _) = spawn_l3_ready(prefixes(HOP, l3_router_mac())).await;
+    h.handle.inject_lost_reply(removes()[0].clone(), false);
+    send(&mut h, 2, RemoteIpPrefixTable::new()).await;
+    assert!(h.progress.borrow().l3_held_since.is_some());
+    h.handle.edit_next_l3_dump(|d| {
+        d.foreign_routes.insert((l3_vrf_id(), l3_prefix()));
+        d.unconfirmed
+            .insert(L3RowKey::Route((L3_TABLE_ID, l3_prefix())));
+    });
+    send(&mut h, 3, RemoteIpPrefixTable::new()).await;
+    assert!(h.progress.borrow().l3_held_since.is_none());
+    send(&mut h, 4, RemoteIpPrefixTable::new()).await;
+    assert!(empty(&h.handle));
+    h.shutdown().await;
 }

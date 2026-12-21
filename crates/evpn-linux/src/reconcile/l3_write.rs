@@ -32,6 +32,7 @@ pub(super) struct PendingWrite {
     pub(super) scope: ReceiptScope,
     since: tokio::time::Instant,
     row: L3RowKey,
+    original: Option<IpVrf>,
     before: Option<Value>,
     intended: Value,
     // Only a completed plan operation can establish a new logical claim.
@@ -186,6 +187,12 @@ impl ActorState {
         self.pending_l3 = Some(Box::new(PendingWrite {
             scope,
             row,
+            original: self
+                .last_ip_vrf_definitions
+                .as_ref()
+                .and_then(|t| t.get_by_id(scope.owner))
+                .or_else(|| self.l3_census.departed.get(&scope.owner))
+                .cloned(),
             since,
             before,
             intended,
@@ -207,6 +214,25 @@ impl PendingWrite {
     ) -> Option<Value> {
         let ReceiptScope { owner, ifindex, .. } = self.scope;
         let row = self.row;
+        // Same tenant and table, different device. Verify the old pair
+        // separately; never lend its identity to the new configuration.
+        let mut original;
+        let live = if let Some(old) = &self.original
+            && let Some(now) = current.get_by_id(owner)
+            && now.table_id == old.table_id
+            && now.l3vxlan_device != old.l3vxlan_device
+            && !live.ifindex_absent(ifindex)
+            && live.verified_scopes.get(&owner) != Some(&(old.table_id, ifindex))
+        {
+            let mut scope = IpVrfTable::new();
+            super::insert_l3_scope(&mut scope, old);
+            original = dp
+                .dump_l3_adoption_candidates(&scope, &BTreeMap::new())
+                .await?;
+            &mut original
+        } else {
+            live
+        };
         // Deleting a link removes its routes, but a replacement may have
         // left the old route on another device. Require proof for both.
         if live.ifindex_absent(ifindex) {
@@ -217,7 +243,10 @@ impl PendingWrite {
             }
             return Some(Value::Absent);
         }
-        if live.unconfirmed.contains(&row) || live.foreign_in_lookup.contains(&row) {
+        let unconfirmed = live.unconfirmed.contains(&row);
+        if (unconfirmed && !matches!(row, L3RowKey::Route(_)))
+            || live.foreign_in_lookup.contains(&row)
+        {
             return None;
         }
         let vrf = if let L3RowKey::Route(key @ (table, _)) = row {
@@ -225,7 +254,7 @@ impl PendingWrite {
                 l3_verified_identity(owner, Some(table), ifindex, live)?;
                 return match live.prior_table_routes.get(&key) {
                     Some(PriorTableRoute::Exact(r)) => self.route(r),
-                    Some(PriorTableRoute::Foreign) => Some(Value::Foreign),
+                    Some(PriorTableRoute::Foreign) => Self::foreign_route(key.1, unconfirmed),
                     // Prior tables are unbound by definition. A missing row
                     // has no table-qualified lookup path to prove absence.
                     Some(PriorTableRoute::Unusable) | None => None,
@@ -249,9 +278,10 @@ impl PendingWrite {
                     return None;
                 }
                 match (live.routes.get(&key), live.foreign_routes.contains(&key)) {
-                    (Some(r), false) => self.route(r),
-                    (Some(_), true) => None,
-                    (None, true) => Some(Value::Foreign),
+                    (Some(_), true) if !unconfirmed => None,
+                    (Some(r), _) => self.route(r),
+                    (None, true) => Self::foreign_route(prefix, unconfirmed),
+                    (None, false) if unconfirmed => None,
                     (None, false) => Some(Value::Absent),
                 }
             }
@@ -261,7 +291,10 @@ impl PendingWrite {
             ) {
                 (None, true)
                     if let Value::Unstamped(mac) = self.intended
-                        && matches!(live.unstamped_neighbors.get(&key), Some(m) if m.is_none_or(|v| v == mac)) =>
+                        && let Some(m) = live.unstamped_neighbors.get(&key)
+                        && m.is_none_or(|v| {
+                            v == mac || self.before == Some(Value::Neighbor(v))
+                        }) =>
                 {
                     None
                 }
@@ -285,6 +318,12 @@ impl PendingWrite {
         }
     }
 
+    // IPv4 aliases can share even the same priority and TOS.
+    fn foreign_route(prefix: rustbgpd_evpn::EvpnIpPrefixValue, unconfirmed: bool) -> Option<Value> {
+        (!unconfirmed && matches!(prefix, rustbgpd_evpn::EvpnIpPrefixValue::V6(_)))
+            .then_some(Value::Foreign)
+    }
+
     fn route(&self, r: &crate::l3_adoption::AdoptedL3Route) -> Option<Value> {
         let L3RowKey::Route((table, prefix)) = self.row else {
             unreachable!()
@@ -292,7 +331,11 @@ impl PendingWrite {
         if r.table_id != table || r.metric != own_route_metric(prefix) || r.tos != 0 {
             return None;
         }
-        Some(Value::Route(r.l3vxlan_ifindex, r.next_hops.clone()))
+        let value = Value::Route(r.l3vxlan_ifindex, r.next_hops.clone());
+        (value == self.intended
+            || self.before.as_ref() == Some(&value)
+            || matches!(prefix, rustbgpd_evpn::EvpnIpPrefixValue::V6(_)))
+        .then_some(value)
     }
 }
 

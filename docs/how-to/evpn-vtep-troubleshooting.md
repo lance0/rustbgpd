@@ -776,7 +776,10 @@ or installs remote prefixes.
 6. `L3 write unanswered` means the kernel did not confirm an L3 route,
    neighbor or Router MAC write within two seconds. This limit does not cover
    creating or deleting nexthop objects. **All EVPN L3 programming stops**
-   across VRFs until the daemon can verify the result. L2 continues. After
+   across VRFs until the daemon can verify the result. L2 and managed device
+   changes continue. If a reload removes the L3VXLAN, the daemon checks
+   that the device and any prior route device are gone before it treats
+   the row as absent. After
    two dump intervals `/dp-readyz` returns `503` with `evpn kernel held L3 write`.
    The warning gives the slot, attempted value (`Absent` means delete), age
    and reason. Retries have no expiry.
@@ -785,7 +788,9 @@ or installs remote prefixes.
    `ip -d neigh show dev L3VXLAN` and `bridge fdb show dev L3VXLAN` in the
    daemon's namespace. Restore the original VRF binding and lookup path if
    safe. An unbound old table, earlier rule or covering reject can prevent
-   proof of absence indefinitely. A matching unstamped neighbor after an
+   proof of absence indefinitely. A foreign IPv4 route can coexist with
+   the missing route even at the same priority. An unstamped neighbor
+   matching the old or attempted MAC after an
    unstamped retry is ambiguous. Verify ownership independently before
    removing a leftover; a confirmed absence or distinct owner releases the
    hold. Never delete a foreign row or assume a restart proves absence.

@@ -4477,11 +4477,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 census_failed: false,
             };
         }
-        let has_immediate = self
-            .state
-            .pending_deletes
-            .values()
-            .any(|state| *state != PendingDeleteState::HeldByReference);
+        let has_immediate = self.state.pending_deletes.iter().any(|(&id, state)| {
+            *state != PendingDeleteState::HeldByReference
+                && (self.state.pending_l3.is_none()
+                    || !crate::nh_id_alloc::NhIdAllocator::is_l3_ours(id))
+        });
         let held_due = self
             .state
             .last_held_delete_check
@@ -9455,11 +9455,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     }
                 }
             }
-            // A withheld delete, or one whose reply was lost, leaves a
-            // row that a later delete must not judge from this stale
-            // view. Never claim a clean drain: leave the GC and report
-            // the remaining rows for the next startup's adoption sweep.
-            if !fdb_drain_stopped && !l3_drain_withheld {
+            // A pending L3 write pins only L3 IDs in the collector.
+            if !fdb_drain_stopped && (!l3_drain_withheld || self.state.pending_l3.is_some()) {
                 self.state.last_held_delete_check = None;
                 let _ = self.drain_pending_deletes().await;
             }
@@ -16270,6 +16267,60 @@ mod l3_delete_bookkeeping_tests {
         f.actor.state.l3_groups.group(&key()).unwrap().id
     }
 
+    fn held_gc() -> (Fixture, u32, u32) {
+        let mut f = fixture();
+        hold_route(&mut f, &first_route_op(route().1));
+        let state = &mut f.actor.state;
+        let l2 = state.nh_id_alloc.alloc_vtep_nh().unwrap();
+        let l3 = state.nh_id_alloc.alloc_l3_vtep_nh().unwrap();
+        for id in [l2, l3] {
+            f.handle.pre_load_nexthop_op(KernelNexthop {
+                id,
+                kind: KernelNexthopKind::Member {
+                    gateway: members()[0],
+                },
+            });
+            queue_pending_delete(state, id);
+        }
+        (f, l2, l3)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn l3_hold_does_not_accelerate_held_l2_collection() {
+        let (mut f, l2, l3) = held_gc();
+        f.actor
+            .state
+            .pending_deletes
+            .insert(l2, PendingDeleteState::HeldByReference);
+        f.actor.state.last_held_delete_check = Some(Instant::now());
+        assert!(!f.actor.drain_pending_deletes().await.census_ran);
+        assert_eq!(f.handle.fdb_nexthop_references_calls(), 0);
+        tokio::time::advance(f.actor.config.periodic_dump).await;
+        assert!(f.actor.drain_pending_deletes().await.census_ran);
+        assert_eq!(f.handle.nexthop_ops().len(), 1);
+        assert!(f.handle.nexthop_ops().contains_key(&l3));
+    }
+
+    #[tokio::test]
+    async fn l3_hold_allows_shutdown_to_collect_l2_only() {
+        let (mut f, _, l3) = held_gc();
+        f.actor.drain().await;
+        assert_eq!(f.handle.nexthop_ops().len(), 1);
+        assert!(f.handle.nexthop_ops().contains_key(&l3));
+    }
+
+    #[tokio::test]
+    async fn l3_held_prior_ipv4_cannot_be_excluded_by_a_foreign_route() {
+        let mut f = fixture();
+        hold_route(&mut f, &first_route_op(route().1));
+        let mut live = crate::L3AdoptionDump::default();
+        live.verified_scopes.insert(vrf(), (301, IFINDEX));
+        live.verified_prior_tables.insert(TABLE_ID, vrf());
+        live.prior_table_routes
+            .insert(route(), crate::l3_adoption::PriorTableRoute::Foreign);
+        assert!(!f.actor.settle_l3(&mut live, &IpVrfTable::new()).await);
+    }
+
     fn hold_route(f: &mut Fixture, op: &DataplaneOp) {
         assert!(f.actor.state.hold_l3_op(
             op,
@@ -16361,12 +16412,19 @@ mod l3_delete_bookkeeping_tests {
             (UnconfirmedUnstamped(String::new()), true),
         ] {
             let state = &mut actor.state;
+            let prior = MacAddress::new([2, 0, 0, 0, 0, 7]);
             crate::l3_diff::record_l3_success(&mut state.l3_owned, &op);
+            state.l3_owned.kernel_neighbors.get_mut(&key).unwrap().value = prior;
             assert!(state.hold_l3_op(&op, &L3FdbLookupCache::default(), &error));
             live.unstamped_neighbors.insert(key, Some(router_mac()));
             assert_eq!(actor.settle_l3(&mut live, &current).await, !held);
             let owned = &actor.state.l3_owned.kernel_neighbors;
             assert_eq!(owned.contains_key(&key), held);
+            if held {
+                live.unstamped_neighbors.insert(key, Some(prior));
+                assert!(!actor.settle_l3(&mut live, &current).await);
+                assert_eq!(actor.state.l3_owned.kernel_neighbors[&key].value, prior);
+            }
             live.unstamped_neighbors.clear(); // explicit foreign stamp
             assert!(actor.settle_l3(&mut live, &current).await);
             assert!(!actor.state.l3_owned.kernel_neighbors.contains_key(&key));
