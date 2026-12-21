@@ -299,6 +299,33 @@ fn validation_page_charges_each_source_path_not_just_the_shared_key() {
 }
 
 #[test]
+fn aspa_revalidation_visits_a_changed_route_once() {
+    use rustbgpd_rpki::AspaTable;
+
+    let mut counts = Vec::new();
+    for delta in [false, true] {
+        let mut m = delta_manager();
+        if delta {
+            m.handle_aspa_cache_update(Arc::new(AspaTable::new(vec![])), None);
+        }
+        let route = path(A, 0, 65002);
+        let key = route.prefix;
+        insert_routes(&mut m, A, vec![route]);
+        VALIDATION_WORK.set((0, 0));
+        m.handle_aspa_cache_update(
+            provenance_aspa(65002),
+            delta.then(|| crate::fast_hash::AspaAsnSet::from_iter([65003])),
+        );
+        assert_eq!(
+            m.ribs[&peer_v4(A)].get(&key, 0).unwrap().aspa_state,
+            AspaValidation::Valid
+        );
+        counts.push(VALIDATION_WORK.get());
+    }
+    assert_eq!(counts, [(0, 1), (0, 1)]);
+}
+
+#[test]
 fn overlapping_sparse_updates_keep_their_own_work_in_either_order() {
     let n = 20_000;
     let mut counts = Vec::new();
