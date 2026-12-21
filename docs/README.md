@@ -35,6 +35,7 @@ Follow a procedure for a specific task.
 | [EVPN alpha-soak checklist](how-to/evpn-alpha-soak.md) | Historical: the VTEP confidence checklist from the gate-landing releases. |
 | [Grafana and alerting](how-to/grafana.md) | Import dashboards and load Prometheus alert rules. |
 | [Kernel dataplane runner](how-to/kernel-dataplane-runner.md) | Run the privileged Linux dataplane checks. |
+| [Rerun the route-server matrix](how-to/rerun-ixp-matrix.md) | Reproduce the cross-daemon benchmark and report a different result. |
 | [Fuzzing](how-to/fuzzing.md) | Build and run the parser fuzz targets. |
 | [Add a configuration field](how-to/config-knob-contributor-guide.md) | Cover validation, reload, persistence, and documentation. |
 | [Answer route questions from an AI agent](how-to/mcp-server.md) | Expose the explain surfaces to an MCP host, read-only. |
