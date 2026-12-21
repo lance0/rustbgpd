@@ -6843,6 +6843,60 @@ metric = 200
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn restart_with_static_alias_withdraws_only_the_receipted_bgp_route() {
+        use netlink_packet_route::route::RouteProtocol;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config();
+        config.owned_state_path = Some(dir.path().join("fib-owned.json"));
+        let owned = one_owned_route();
+        let installed = owned.routes.values().next().unwrap();
+        let bgp = build_route_message(installed, RouteMessageGateway::Include).unwrap();
+        let mut other = build_route_message(
+            &fib_route(v4(24), ip("192.0.2.2")),
+            RouteMessageGateway::Include,
+        )
+        .unwrap();
+        other.header.protocol = RouteProtocol::Static;
+
+        // No BGP row, then both possible dump orders for equal-priority IPv4 aliases.
+        for rows in [&[&other][..], &[&other, &bgp], &[&bgp, &other]] {
+            persist_owned_state(&config, &owned, &metrics()).unwrap();
+            let mut restarted = load_owned_state(&config);
+            assert_eq!(restarted.routes, owned.routes);
+            let mut fib = FakeFib::default();
+            for &msg in rows {
+                ingest_route_message(msg, &config.tables, &mut fib.kernel);
+            }
+            reconcile_once(
+                &config,
+                &rib_with_routes(Vec::new()),
+                &mut fib,
+                &metrics(),
+                &watch::channel(Arc::default()).0,
+                &mut restarted,
+                &CancellationToken::new(),
+            )
+            .await;
+            if rows
+                .iter()
+                .any(|msg| msg.header.protocol == RouteProtocol::Bgp)
+            {
+                assert!(
+                    matches!(fib.applied.as_slice(), [FibOp::Remove(route)] if route == installed),
+                    "lost ownership without deleting the BGP alias: ops={:?}, receipt={:?}",
+                    fib.applied,
+                    load_owned_state(&config).routes
+                );
+            } else {
+                assert!(fib.applied.is_empty(), "a static route alone is foreign");
+            }
+            assert!(load_owned_state(&config).routes.is_empty());
+        }
+    }
+
     #[test]
     fn loaded_owned_state_allows_crash_restart_replace_when_kernel_still_matches() {
         let previous = fib_route(v4(24), ip("192.0.2.1"));
