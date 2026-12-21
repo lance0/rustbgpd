@@ -10029,6 +10029,16 @@ impl RibManager {
                         };
                     self.note_paced_fallback(PacedJob::AuthoritativeCohort, cause, peer);
                     counted_refusal = true;
+                } else if self.export_reload_held(peer) {
+                    // A reload-held member cannot take the shared path; its
+                    // handback is a per-member cohort fallback even in a
+                    // mixed cohort where other members still share.
+                    self.note_paced_fallback(
+                        PacedJob::AuthoritativeCohort,
+                        PacedFallbackCause::IneligibleShape,
+                        peer,
+                    );
+                    counted_refusal = true;
                 }
                 residual.push(peer);
                 false
@@ -14794,16 +14804,20 @@ impl RibManager {
                     // A receiver the owed-row cap evicted is built by the
                     // resync tick alone, one receiver per unit: any other
                     // pass leaves it dirty, as when its channel has no room.
-                    // So is a dirty grouped member's whole table in a route
-                    // change event's pass, so that one event never pays for
-                    // every dirty member in one turn. Any other pass is a
-                    // resync request (a tick slice, a marker visit, a
-                    // complete EVPN feed, a caller's heal) and still builds it.
+                    // Route changes also leave dirty grouped, ORR and
+                    // reload-released receivers to the tick: one event must
+                    // not pay for a whole cohort's tables. Explicit resync
+                    // requests can still heal an individual receiver.
                     if (is_dirty && self.owed_row_evicted.contains(&peer))
                         || ((is_dirty || is_force) && self.held_rebuild_due(peer))
                         || (is_dirty
                             && change_event
-                            && (member_of.is_some() || self.peer_orr_vantage.contains_key(&peer)))
+                            && (member_of.is_some()
+                                || self.peer_orr_vantage.contains_key(&peer)
+                                || self
+                                    .dirty_since
+                                    .get(&peer)
+                                    .is_some_and(|episode| episode.reload_released)))
                         || ((is_dirty || is_force) && self.source_departure.is_some())
                     {
                         self.defer_unsent_outbound_pass(
