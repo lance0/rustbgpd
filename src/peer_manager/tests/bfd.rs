@@ -2574,6 +2574,40 @@ async fn strict_inbound_needs_permission_on_the_arrival_scope() {
     }
 }
 
+#[cfg(target_os = "linux")]
+impl PeerManager {
+    pub(crate) async fn test_recover_bfd_scope(
+        links: watch::Receiver<Arc<rustbgpd_transport::LinkSnapshot>>,
+        retired: crate::bfd_runtime::BfdStateChange,
+        reconcile: impl FnOnce(crate::bfd_runtime::BfdReloadCommand),
+    ) {
+        let peer = retired.peer;
+        let (mut mgr, _desired, mut reload) =
+            link_local_bfd_mgr("eth1", true, fake_bfd_peer_handle(Arc::default()));
+        let key = PeerKey::new(peer, Some("eth1".into()));
+        mgr = mgr.with_link_failover(links);
+        let feed = mgr.link_state_feed(true);
+        mgr.peers.get_mut(&key).unwrap().transport_config.link_state = feed;
+        mgr.mark_bfd_withheld(peer);
+        mgr.handle_links_changed();
+        mgr.run_due_bfd_scope_refresh().await;
+        let revision = retired.revision;
+        mgr.handle_bfd_state_change(retired).await;
+        let actor = async {
+            let command = tokio::time::timeout(Duration::from_secs(1), reload.recv())
+                .await
+                .expect("replacement requested")
+                .unwrap();
+            reconcile(command);
+        };
+        tokio::join!(mgr.run_due_bfd_scope_refresh(), actor);
+        let mut stale = up(peer);
+        stale.revision = revision;
+        mgr.handle_bfd_state_change(stale).await;
+        assert!(mgr.bfd_withholding(&peer));
+    }
+}
+
 #[tokio::test]
 async fn coalesced_rename_rechecks_the_held_session_when_the_same_scope_returns() {
     let peer: IpAddr = "fe80::2".parse().unwrap();

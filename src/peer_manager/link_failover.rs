@@ -48,6 +48,8 @@ pub(super) struct LinkCheckDelivery {
     pub(super) bfd_refresh_due: bool,
     /// BFD peers whose scope move the actor has not acknowledged yet.
     pub(super) bfd_unsettled: BTreeSet<IpAddr>,
+    /// The actor retired these revisions before we saw the link change.
+    pub(super) bfd_retired: BTreeMap<IpAddr, u64>,
     /// When to re-attempt an unacknowledged move.
     pub(super) bfd_retry_at: Option<tokio::time::Instant>,
     /// Link changes handled so far. A wait inside the run loop's own work
