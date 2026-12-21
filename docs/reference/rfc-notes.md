@@ -451,6 +451,13 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
 - All timers modeled as inputs (not spawned internally): ConnectRetry,
   Hold, Keepalive.
 - DelayOpen timer: not implemented in v1 (RFC 4271 §8 optional).
+- TCP failure (`TcpConnection_Fails`, Event 18) in Connect or Active:
+  [RFC 4271 §8.2.2](https://www.rfc-editor.org/rfc/rfc4271#section-8.2.2)
+  specifies Idle when DelayOpen is inactive. rustbgpd instead enters or
+  stays in Active and restarts ConnectRetry with bounded, jittered backoff.
+  A peer that starts its listener a little later can connect promptly
+  without waiting through an Idle restart. The [TLA+ session model](../../formal/fsm/README.md)
+  follows this state transition, not the timing of individual retries.
 - Exponential backoff on connect retry: `base * 2^counter`, capped at
   300s, reset on ManualStart. Unlike RFC 4271 §8.2.2, a ConnectRetryTimer
   expiry in Connect (a dial that got no answer) increments the
@@ -2071,8 +2078,9 @@ or finite.
   canonical network addresses (nonzero host bits draw code 0 with the
   offending frame, close the session, flush that cache's held data, and publish
   none of the incomplete transaction; v1 still accepts nonzero host bits, while
-  invalid prefix-length and max-length PDUs on either version share the fatal
-  code-0 flush disposition); End of
+  a wrong PDU Length (the fixed 20- or 32-octet Prefix sizes), or an invalid
+  prefix-length or max-length, draws code 0 and the same fatal flush on either
+  version); End of
   Data timers are bounded to the §6 legal
   ranges (zeros mean "not provided"; above-maximum values clamp down
   with a warning; an expire below the 600 s minimum is honored as-is,

@@ -11,6 +11,10 @@ Daemon and workspace changes remain in the repository-level `CHANGELOG.md`.
   during negotiation with a v1 Unsupported Protocol Version error (code 4).
   The client keeps previously accepted data until the v1 End of Data
   arrives or the data expires.
+- An IPv4 or IPv6 Prefix PDU whose Length field does not match its fixed
+  size is now fatal corrupt data: `RtrClient` flushes that cache's held data
+  and serial state and resynchronizes with a Reset Query, instead of keeping
+  the previous table.
 
 ## 0.12.0 - 2026-12-20
 

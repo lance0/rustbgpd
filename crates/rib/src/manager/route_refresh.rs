@@ -19,6 +19,18 @@ use crate::outbound_credit::OutboundOperation;
 use crate::route::{BgpLsFamily, FlowSpecKey, FlowSpecRoute};
 use crate::update::OutboundRouteUpdate;
 
+/// How one family's stale paths are resolved at End-of-RIB or capability omission.
+#[derive(Clone, Copy)]
+enum StaleResolution {
+    /// GR End-of-RIB: sweep GR- and LLGR-stale paths, then clear stale state.
+    Gr,
+    /// LLGR End-of-RIB: sweep LLGR-stale paths, then clear the LLGR state.
+    Llgr,
+    /// A GR-capability omission while the family remains LLGR-listed: sweep
+    /// only GR-stale paths; LLGR-stale paths and their original deadline stay.
+    GrOmissionKeepingLlgr,
+}
+
 /// Why one family is being re-derived through the shared replay body.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FamilyReplayKind {
@@ -234,6 +246,28 @@ impl RibManager {
     /// GR/LLGR once no waiter or original deadline remains. Also used at
     /// re-establishment for a family the new OPEN no longer lists.
     pub(super) fn remove_unrefreshed_stale_family(&mut self, peer: PeerId, afi: Afi, safi: Safi) {
+        self.remove_unrefreshed_stale_family_with(peer, afi, safi, false);
+    }
+
+    /// Resolve a family the re-established session dropped from its GR
+    /// capability while it still lists the family for LLGR. Its GR-stale
+    /// paths end now; LLGR-stale paths and their original LLST deadline stay.
+    pub(super) fn remove_unrefreshed_gr_family_keeping_llgr(
+        &mut self,
+        peer: PeerId,
+        afi: Afi,
+        safi: Safi,
+    ) {
+        self.remove_unrefreshed_stale_family_with(peer, afi, safi, true);
+    }
+
+    fn remove_unrefreshed_stale_family_with(
+        &mut self,
+        peer: PeerId,
+        afi: Afi,
+        safi: Safi,
+        keep_llgr_stale: bool,
+    ) {
         if let Some(expired) = self.llgr_expired_before_sync.get_mut(&peer) {
             expired.remove(&(afi, safi));
             if expired.is_empty() {
@@ -250,8 +284,15 @@ impl RibManager {
         if !is_gr_peer && !is_llgr_peer && !has_llst {
             debug!(%peer, ?afi, ?safi, "End-of-RIB received without active GR/LLGR state, ignoring");
         } else {
+            let resolution = if keep_llgr_stale && is_gr_peer {
+                StaleResolution::GrOmissionKeepingLlgr
+            } else if is_gr_peer {
+                StaleResolution::Gr
+            } else {
+                StaleResolution::Llgr
+            };
             self.with_selection_readiness(|manager| {
-                manager.resolve_end_of_rib_with_readiness(peer, (afi, safi), is_gr_peer);
+                manager.resolve_end_of_rib_with_readiness(peer, (afi, safi), resolution);
             });
             self.prune_stale_suppliers(peer);
         }
@@ -259,18 +300,29 @@ impl RibManager {
     }
 
     /// End-of-RIB stale resolution for one family under the changing-count
-    /// readiness owner the caller holds. With `gr`, the family is resolved
-    /// from the GR phase (GR- and LLGR-stale routes are swept, both flags
-    /// cleared); otherwise from the LLGR phase (LLGR-stale routes swept,
-    /// the LLGR flag cleared). Every walk checkpoints each visited route
-    /// (vacant unicast slots included), removal and transfer; the affected
-    /// sets are reserved from the table sizes they are drawn from.
+    /// readiness owner the caller holds. `StaleResolution::Gr` sweeps GR- and
+    /// LLGR-stale routes and clears both flags; `Llgr` sweeps LLGR-stale
+    /// routes and clears the LLGR flag. `GrOmissionKeepingLlgr` sweeps only
+    /// GR-stale routes and keeps LLGR-stale paths and their deadline. Every
+    /// walk checkpoints each visited route (vacant unicast slots included),
+    /// removal and transfer; the affected sets are reserved from the table
+    /// sizes they are drawn from.
     #[expect(
         clippy::too_many_lines,
         reason = "End-of-RIB handler covers GR and LLGR branches across the per-family stale lifecycles (unicast, FlowSpec, EVPN, VPN, BGP-LS, RTC)"
     )]
-    fn resolve_end_of_rib_with_readiness(&mut self, peer: PeerId, family: (Afi, Safi), gr: bool) {
+    fn resolve_end_of_rib_with_readiness(
+        &mut self,
+        peer: PeerId,
+        family: (Afi, Safi),
+        resolution: StaleResolution,
+    ) {
         let (afi, safi) = family;
+        let gr = matches!(
+            resolution,
+            StaleResolution::Gr | StaleResolution::GrOmissionKeepingLlgr
+        );
+        let keep_llgr_stale = matches!(resolution, StaleResolution::GrOmissionKeepingLlgr);
         let readiness = self.replacement_readiness.clone();
         let mut sweep =
             || super::replacement_readiness_checkpoint_at(&readiness, "eor_sweep", false);
@@ -373,21 +425,29 @@ impl RibManager {
             // clear is flag/LLGR-community hygiene for the retained routes.
             // Each helper is a family-scoped no-op for non-matching tuples.
             if gr {
-                #[cfg(feature = "bench-internals")]
-                let stale_resolution_started = Instant::now();
-                unicast_changed = rib.finish_gr_family_with_checkpoint(family, &mut sweep);
-                #[cfg(feature = "bench-internals")]
-                {
-                    self.adj_rib_out_commit_stats.eor_stale_resolution_ns =
-                        u64::try_from(stale_resolution_started.elapsed().as_nanos())
-                            .unwrap_or(u64::MAX);
-                }
-                for llgr in [false, true] {
+                if keep_llgr_stale {
+                    unicast_changed =
+                        rib.sweep_stale_family_with_checkpoint(family, false, &mut sweep);
                     let mut swept =
-                        rib.sweep_stale_flowspec_family_with_checkpoint(family, llgr, &mut sweep);
+                        rib.sweep_stale_flowspec_family_with_checkpoint(family, false, &mut sweep);
                     super::retire_vec(&mut swept, &mut sweep);
+                } else {
+                    #[cfg(feature = "bench-internals")]
+                    let stale_resolution_started = Instant::now();
+                    unicast_changed = rib.finish_gr_family_with_checkpoint(family, &mut sweep);
+                    #[cfg(feature = "bench-internals")]
+                    {
+                        self.adj_rib_out_commit_stats.eor_stale_resolution_ns =
+                            u64::try_from(stale_resolution_started.elapsed().as_nanos())
+                                .unwrap_or(u64::MAX);
+                    }
+                    for llgr in [false, true] {
+                        let mut swept = rib
+                            .sweep_stale_flowspec_family_with_checkpoint(family, llgr, &mut sweep);
+                        super::retire_vec(&mut swept, &mut sweep);
+                    }
+                    rib.clear_stale_flowspec_with_checkpoint(family, &mut sweep);
                 }
-                rib.clear_stale_flowspec_with_checkpoint(family, &mut sweep);
             } else {
                 unicast_changed = rib.sweep_stale_family_with_checkpoint(family, true, &mut sweep);
                 unicast_changed.extend(rib.clear_stale_with_checkpoint(family, true, &mut sweep));
@@ -401,7 +461,11 @@ impl RibManager {
                 );
             }
             for llgr in [false, true] {
-                // From the LLGR phase only the LLGR-stale sweep applies.
+                // From the LLGR phase only the LLGR-stale sweep applies; a GR
+                // omission that keeps LLGR-stale paths sweeps only GR-stale.
+                if keep_llgr_stale && llgr {
+                    continue;
+                }
                 if llgr || gr {
                     // The swept keys only feed the recomputes through the
                     // sets collected above; release them between checkpoints.
@@ -423,12 +487,14 @@ impl RibManager {
                     super::retire_vec(&mut rtc, &mut sweep);
                 }
             }
-            let llgr_only = !gr;
-            rib.clear_stale_evpn_with_checkpoint(family, llgr_only, &mut sweep);
-            rib.clear_stale_vpn_with_checkpoint(family, llgr_only, &mut sweep);
-            rib.clear_stale_labeled_with_checkpoint(family, llgr_only, &mut sweep);
-            rib.clear_stale_bgpls_with_checkpoint(family, llgr_only, &mut sweep);
-            rib.clear_stale_rtc_with_checkpoint(family, llgr_only, &mut sweep);
+            if !keep_llgr_stale {
+                let llgr_only = !gr;
+                rib.clear_stale_evpn_with_checkpoint(family, llgr_only, &mut sweep);
+                rib.clear_stale_vpn_with_checkpoint(family, llgr_only, &mut sweep);
+                rib.clear_stale_labeled_with_checkpoint(family, llgr_only, &mut sweep);
+                rib.clear_stale_bgpls_with_checkpoint(family, llgr_only, &mut sweep);
+                rib.clear_stale_rtc_with_checkpoint(family, llgr_only, &mut sweep);
+            }
 
             let received = match family {
                 (Afi::Ipv4, Safi::Unicast) => Some(rib.unicast_lens()[0]),
@@ -449,8 +515,11 @@ impl RibManager {
         // End-of-RIB resolves this family's LLGR retention (routes were
         // either re-advertised or swept just above), so its surviving
         // original-LLST deadline — kept across the re-establishment — is
-        // retired here.
-        self.llgr_stale_deadlines.remove(&(peer, afi, safi));
+        // retired here. A GR omission that keeps LLGR-stale paths also keeps
+        // the deadline for their later expiry or End-of-RIB.
+        if !keep_llgr_stale {
+            self.llgr_stale_deadlines.remove(&(peer, afi, safi));
+        }
 
         // FlowSpec/EVPN affected keys were collected BEFORE the sweep, so
         // removed keys are already in their sets. The unicast selection

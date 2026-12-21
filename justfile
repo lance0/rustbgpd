@@ -58,6 +58,10 @@ gate-ci:
 hooks:
     prek install --overwrite
 
+# Check BGP session safety in TLC and replay its transitions through rustbgpd-fsm.
+check-fsm:
+    bash formal/fsm/check.sh
+
 # Check the pinned developer tooling versions.
 check-devtools:
     python3 scripts/check_developer_tooling.py --self-test

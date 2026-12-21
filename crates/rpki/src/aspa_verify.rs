@@ -1327,3 +1327,132 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod draft34_reference {
+    use super::*;
+    use crate::aspa::AspaRecord;
+
+    // Draft-34 §§5.2–5.6, using the draft's one-based indices and four
+    // independent walks rather than the verifier's path and ramp helpers.
+    fn reference(path: &AsPath, table: &AspaTable, ctx: AspaValidationContext) -> AspaValidation {
+        let downstream = ctx.local_role == Some(BgpRole::Customer);
+        let mut flat: Vec<u32> = Vec::new();
+        for segment in &path.segments {
+            match segment {
+                AsPathSegment::AsSequence(asns) => flat.extend(asns),
+                AsPathSegment::AsSet(_) => return AspaValidation::Invalid,
+            }
+        }
+        if flat.is_empty() {
+            return AspaValidation::Invalid;
+        }
+        if ctx.local_role != Some(BgpRole::RouteServerClient)
+            && let Some(neighbor) = ctx.neighbor_asn
+            && flat[0] != neighbor
+        {
+            return AspaValidation::Invalid;
+        }
+        flat.dedup();
+        // AS(1) is the origin, AS(N) the most recently added (leftmost) AS.
+        let n = flat.len();
+        let hop = |i: usize| flat[n - i];
+        let mut max_up = n;
+        let mut min_up = n;
+        for i in 1..n {
+            if table.authorized(hop(i), hop(i + 1)) == ProviderAuth::NotProviderPlus {
+                max_up = i;
+                break;
+            }
+        }
+        for i in 1..n {
+            if table.authorized(hop(i), hop(i + 1)) != ProviderAuth::ProviderPlus {
+                min_up = i;
+                break;
+            }
+        }
+        let (mut max_down, mut min_down) = (0, 0);
+        if downstream {
+            max_down = n;
+            min_down = n;
+            for j in (2..=n).rev() {
+                if table.authorized(hop(j), hop(j - 1)) == ProviderAuth::NotProviderPlus {
+                    max_down = n - j + 1;
+                    break;
+                }
+            }
+            for j in (2..=n).rev() {
+                if table.authorized(hop(j), hop(j - 1)) != ProviderAuth::ProviderPlus {
+                    min_down = n - j + 1;
+                    break;
+                }
+            }
+        }
+        if max_up + max_down < n {
+            AspaValidation::Invalid
+        } else if min_up + min_down < n {
+            AspaValidation::Unknown
+        } else {
+            AspaValidation::Valid
+        }
+    }
+
+    #[test]
+    fn verify_matches_draft34_reference_on_random_inputs() {
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut rnd = |bound: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            u32::try_from(seed % u64::from(bound)).unwrap()
+        };
+        let roles = [
+            None,
+            Some(BgpRole::Provider),
+            Some(BgpRole::Customer),
+            Some(BgpRole::Peer),
+            Some(BgpRole::RouteServer),
+            Some(BgpRole::RouteServerClient),
+        ];
+        for case in 0..400_000 {
+            let pool = 1 + rnd(7);
+            let mut records = Vec::new();
+            for customer_asn in 1..=pool {
+                if rnd(4) != 0 {
+                    let mut provider_asns: Vec<u32> = (0..rnd(4)).map(|_| rnd(pool + 1)).collect();
+                    if rnd(10) == 0 {
+                        provider_asns.push(0);
+                    }
+                    provider_asns.sort_unstable();
+                    provider_asns.dedup();
+                    records.push(AspaRecord {
+                        customer_asn,
+                        provider_asns,
+                    });
+                }
+            }
+            let table = AspaTable::new(records);
+            let mut segments = Vec::new();
+            for _ in 0..rnd(3) {
+                let asns = (0..=rnd(5)).map(|_| 1 + rnd(pool)).collect();
+                segments.push(if rnd(12) == 0 {
+                    AsPathSegment::AsSet(asns)
+                } else {
+                    AsPathSegment::AsSequence(asns)
+                });
+            }
+            let path = AsPath { segments };
+            let role = roles[rnd(6) as usize];
+            let ctx = AspaValidationContext {
+                neighbor_asn: (rnd(8) != 0).then(|| 1 + rnd(pool)),
+                local_role: role,
+                first_as_check_exempt: role == Some(BgpRole::RouteServerClient),
+            };
+            assert_eq!(
+                verify(&path, &table, ctx),
+                reference(&path, &table, ctx),
+                "case {case}: {path:?} {table:?} {ctx:?}"
+            );
+        }
+    }
+}

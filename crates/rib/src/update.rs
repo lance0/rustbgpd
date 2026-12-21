@@ -2184,6 +2184,8 @@ pub struct ExplainBestPath {
     /// reflection-eligible per-vantage best; other explanations report
     /// the ordinary Loc-RIB best.
     pub best: Option<Route>,
+    /// First proven ASPA failure on the winner's received path, if any.
+    pub best_aspa_invalid_hop: Option<rustbgpd_rpki::AspaInvalidHop>,
     /// Candidates with their comparison against the best route. An ORR
     /// peer scope contains the same split-horizon / reflection-eligible
     /// candidate set as live ORR distribution; other scopes retain every
@@ -2222,6 +2224,8 @@ pub struct ExplainBestPath {
 pub struct BestPathCandidate {
     /// The candidate route.
     pub route: Route,
+    /// First proven ASPA failure on the candidate's received path, if any.
+    pub aspa_invalid_hop: Option<rustbgpd_rpki::AspaInvalidHop>,
     /// Which decision step determined the ordering vs. the best route.
     pub vs_best_reason: BestPathReason,
     /// How this candidate compares to the best route.
