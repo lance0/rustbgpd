@@ -1708,6 +1708,7 @@ impl Harness {
                 self.manager
                     .handle_update(RibUpdate::InstallConditionalAdvertisements {
                         set: unrelated_conditional(on.then_some(observer)),
+                        prior_gates: std::collections::BTreeMap::new(),
                         swapping_datasets: vec![],
                         reply,
                     });

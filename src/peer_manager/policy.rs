@@ -8429,6 +8429,9 @@ impl PeerManager {
             .await
         {
             Ok(applied) => Ok(applied),
+            Err(failure) if failure.kind == PolicySnapshotFailureKind::CompensationAmbiguous => {
+                Err(failure)
+            }
             Err(failure) => {
                 if let Some(prior) = conditional_prior
                     && let Err(error) = self.restore_conditional_advertisements(prior).await

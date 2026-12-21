@@ -958,6 +958,21 @@ impl PeerManager {
             .collect()
     }
 
+    /// Compare with the running binding even if a previous rebind is still pending.
+    pub(super) fn binding_needs_replacement(
+        &self,
+        name: &str,
+        config: &crate::config::Config,
+    ) -> bool {
+        let Some(port) = self.unnumbered.as_ref().and_then(|u| u.ports.get(name)) else {
+            return false;
+        };
+        let settings = config
+            .neighbors
+            .interface_only_on(name)
+            .and_then(|neighbor| config.bind_time_settings(neighbor));
+        port.bound.is_some() && port.settings != settings
+    }
     /// Whether `peer` is an interface-only neighbor's stopped peer, whose
     /// session task has exited while its address waits on retention.
     pub(super) fn unnumbered_stopped(&self, peer: &PeerKey) -> bool {

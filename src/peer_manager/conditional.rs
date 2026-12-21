@@ -5,6 +5,7 @@
 //! restores a captured install on compensation, and reconciles it after
 //! config mutations that do not install it explicitly.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -148,7 +149,7 @@ impl PeerManager {
     /// nothing changed; `Ok(Some(prior))` restores the previous install.
     pub(super) async fn install_conditional_advertisements(
         &mut self,
-        set: ConditionalAdvertisementSet,
+        mut set: ConditionalAdvertisementSet,
         swapping_datasets: &[String],
         wait: ConditionalReplyWait,
     ) -> Result<Option<ConditionalAdvertisementPrior>, ConditionalRequestError> {
@@ -156,9 +157,18 @@ impl PeerManager {
         if !uncertain && set == self.conditional_advertisements {
             return Ok(None);
         }
+        // Owned installs precede the chain snapshot. The normal post-commit
+        // reconcile installs just the candidate; a failed reconcile therefore
+        // leaves the more restrictive intersection in place until retry.
+        let prior_gates = if wait == ConditionalReplyWait::Owned {
+            pair_gates(&mut set, &self.conditional_advertisements)
+        } else {
+            BTreeMap::new()
+        };
         let capture = self
             .conditional_rib_request(wait, |reply| RibUpdate::InstallConditionalAdvertisements {
                 set: set.clone(),
+                prior_gates,
                 swapping_datasets: swapping_datasets.to_vec(),
                 reply,
             })
@@ -214,11 +224,10 @@ impl PeerManager {
     /// torn down after this install, and dropping or changing the gate first
     /// could let the RIB export to it what the gate suppresses. Each
     /// definition it names stays as installed, unless `config` edits it:
-    /// the edit applies at once to every neighbor `config` attaches, and the
-    /// retiring peer is attached instead to a never-evaluated copy of the
-    /// installed definition ([`retiring_copy`]), which suppresses everything
-    /// that definition controls. Deleting the peer asks for the reconcile
-    /// that prunes the gate.
+    /// the retiring peer then gets a private copy of the old predicate.
+    /// A bound interface awaiting replacement is also retiring: its policy
+    /// chains and gate must follow the same session boundary. Deleting the
+    /// peer asks for the reconcile that prunes the gate.
     pub(super) fn conditional_set_with_bindings(
         &self,
         config: &Config,
@@ -228,10 +237,19 @@ impl PeerManager {
         let installed = &self.conditional_advertisements;
         for (key, peer) in &self.peers {
             let endpoint = key.rib_endpoint();
+            let rebind = peer.transport_config.interface_only
+                && key
+                    .interface
+                    .as_deref()
+                    .is_some_and(|name| self.binding_needs_replacement(name, config));
+            if rebind {
+                // A newly attached gate belongs to the next session only.
+                set.attachments.remove(&endpoint);
+            }
             let Some(names) = installed.attachments.get(&endpoint) else {
                 continue;
             };
-            if owner_configured(config, key, peer.transport_config.interface_only) {
+            if !rebind && owner_configured(config, key, peer.transport_config.interface_only) {
                 continue;
             }
             let mut kept = Vec::with_capacity(names.len());
@@ -384,6 +402,43 @@ fn owner_configured(config: &Config, key: &PeerKey, interface_only: bool) -> boo
         .neighbors
         .iter()
         .any(|neighbor| neighbor.address == address && neighbor.interface == key.interface)
+}
+
+/// Attach a private copy of each displaced gate. All peers moving off
+/// the same definition share the copy and its captured applied decision.
+fn pair_gates(
+    set: &mut ConditionalAdvertisementSet,
+    installed: &ConditionalAdvertisementSet,
+) -> BTreeMap<Arc<str>, Arc<str>> {
+    let mut copies = BTreeMap::new();
+    for (endpoint, names) in &installed.attachments {
+        for name in names {
+            let Some(old) = installed.definitions.iter().find(|d| d.name == *name) else {
+                continue;
+            };
+            // A previous commit's private copies may still await a reconcile.
+            // Pair the running configuration, not its superseded predecessor.
+            if old.retiring {
+                continue;
+            }
+            let next = set.attachments.entry(endpoint.clone()).or_default();
+            if next.contains(name) && set.definitions.contains(old) {
+                continue;
+            }
+            let copy = copies.entry(Arc::clone(name)).or_insert_with(|| {
+                let copy = retiring_copy(old, &set.definitions);
+                let alias = Arc::clone(&copy.name);
+                if !set.definitions.contains(&copy) {
+                    set.definitions.push(copy);
+                }
+                alias
+            });
+            if !next.contains(copy) {
+                next.push(Arc::clone(copy));
+            }
+        }
+    }
+    copies
 }
 
 /// The retiring copy of an installed `definition` whose name the candidate

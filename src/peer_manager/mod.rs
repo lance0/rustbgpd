@@ -128,6 +128,9 @@ mod unnumbered {
         pub(super) fn unnumbered_binding_endpoints(&self) -> Vec<(IpAddr, String)> {
             Vec::new()
         }
+        pub(super) fn binding_needs_replacement(&self, _: &str, _: &crate::config::Config) -> bool {
+            false
+        }
         pub(super) fn unnumbered_stopped(&self, _: &PeerKey) -> bool {
             false
         }

@@ -519,11 +519,9 @@ impl PeerManager {
             ));
         }
 
-        // 0. ADR-0137: conditional advertisements, before the candidate
-        //    chains can export and before any session this generation adds
-        //    or replaces can register, so no export runs under a mix of
-        //    candidate chains and prior gates. A changed definition that
-        //    reads a dataset this generation swaps keeps its prior applied
+        // 0. Attach both gates before changing any chain or registering
+        //    any new session. The commit's reconcile prunes the prior gate.
+        //    A changed definition reading a swapped dataset keeps its prior applied
         //    state until the re-observation, since the dataset handles still
         //    hold the prior contents. This is the first candidate step, so
         //    failure to dispatch leaves the prior generation in place.
@@ -1145,8 +1143,8 @@ impl PeerManager {
         }
     }
 
-    /// Restore retained priors in reverse application order. Every step is
-    /// attempted; the aggregated error names each one that failed.
+    /// Restore retained priors in reverse order. Keep both gates if any
+    /// restoration failed: a session may still run a candidate chain.
     #[expect(
         clippy::too_many_lines,
         reason = "reload unwind restores each applied phase in reverse order and gates reads on prior errors"
@@ -1172,12 +1170,6 @@ impl PeerManager {
             );
         }
         let mut failures = Vec::new();
-        // Before any re-added peer registers, so it comes back gated.
-        if let Some(prior) = applied.conditional_prior
-            && let Err(error) = self.restore_conditional_advertisements(prior).await
-        {
-            failures.push(format!("restore conditional advertisements: {error}"));
-        }
         for peer in applied.added.into_iter().rev() {
             if let Err(error) = self.delete_peer(peer.clone(), false).await {
                 failures.push(format!("delete added {peer}: {error}"));
@@ -1262,6 +1254,14 @@ impl PeerManager {
             .await
         {
             failures.push(format!("restore dataset dependents: {error}"));
+        }
+        // Re-added peers were gated throughout. Never drop the candidate
+        // gate while a candidate chain may still be installed.
+        if failures.is_empty()
+            && let Some(prior) = applied.conditional_prior
+            && let Err(error) = self.restore_conditional_advertisements(prior).await
+        {
+            failures.push(format!("restore conditional advertisements: {error}"));
         }
         if failures.is_empty() {
             Ok(())

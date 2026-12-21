@@ -4692,10 +4692,17 @@ async fn dataset_generation_refreshes_without_reinstalling_equal_chains() {
 #[tokio::test]
 async fn dataset_generation_known_refresh_rejection_restores_contents_and_prior_error() {
     let fixture = dataset_generation_fixture();
+    let toml = std::fs::read_to_string(&fixture.config_path)
+        .unwrap()
+        .replace("remote_asn = 65002", "remote_asn = 65012");
+    // The file already contains the fixture's UDS authorization.
+    std::fs::write(&fixture.config_path, attach_backup_toml(&toml)).unwrap();
     let prior = fixture.load();
+    std::fs::write(&fixture.config_path, toml).unwrap();
     let live = Arc::clone(prior.policy.dataset_bindings.get("members").unwrap());
     live.record_error("prior loader failure".to_string());
     let mut harness = GenerationHarness::new(&prior);
+    let (log, relay) = relay_conditional_to_real_rib(&mut harness);
     harness.counters[&"10.0.0.2".parse::<IpAddr>().unwrap()]
         .refresh_failures
         .lock()
@@ -4725,6 +4732,11 @@ async fn dataset_generation_known_refresh_rejection_restores_contents_and_prior_
         live.status().last_error.as_deref(),
         Some("prior loader failure")
     );
+    assert_eq!(conditional_log(&log), ["install [10.0.0.2]", "restore"]);
+    assert_eq!(
+        harness.mgr.conditional_advertisements,
+        prior.conditional_advertisement_set().unwrap()
+    );
     // The forward pass stopped at the first import failure. Compensation
     // still refreshes the second peer from the complete captured union.
     assert!(
@@ -4738,6 +4750,7 @@ async fn dataset_generation_known_refresh_rejection_restores_contents_and_prior_
         assert!(!managed.pending_export_apply);
     }
     harness.shutdown().await;
+    relay.abort();
 }
 
 #[tokio::test]
@@ -5888,6 +5901,7 @@ fn relay_conditional_sets_to_real_rib(
                         RibUpdate::ReplacePeerExportPolicy { .. }
                             | RibUpdate::ReplacePeerExportPolicies { .. }
                             | RibUpdate::ReplacePeerExportPoliciesAuthoritatively { .. }
+                            | RibUpdate::RestorePeerExportPoliciesAuthoritatively { .. }
                     ) {
                         log.lock().unwrap().push("chains".to_string());
                     }
@@ -6069,9 +6083,63 @@ fn installed_attachments(harness: &GenerationHarness) -> Vec<(String, Vec<String
         .collect()
 }
 
+// Detach while changing the chain. A later refusal must leave the prior
+// gate in force until every surviving session has its old chain back.
+#[tokio::test]
+async fn paired_gate_survives_chain_undo_at_each_late_refusal() {
+    for failure in ["hot update", "session replace", "add"] {
+        let fixture = RsFixture::new();
+        let prior = group_attachment(&fixture, "conditional_advertisements = [\"backup\"]\n");
+        let mut harness = GenerationHarness::new(&prior);
+        let installed = harness.mgr.conditional_advertisements.clone();
+        let (log, sets, relay) = relay_conditional_sets_to_real_rib(&mut harness);
+        std::fs::write(fixture.dir.path().join("members.rpol"), RS_RPOL_MED_20).unwrap();
+        let mut next = fixture
+            .base_toml()
+            .replace("max_prefixes = 1000", "max_prefixes = 2000");
+        match failure {
+            "hot update" => {
+                harness
+                    .mgr
+                    .inject_hot_update_refusals
+                    .insert(key("2001:db8::3".parse().unwrap()));
+            }
+            "session replace" => {
+                next = next.replace("remote_asn = 65009", "remote_asn = 65019");
+                harness
+                    .mgr
+                    .inject_reconfigure_failures
+                    .insert(key("10.0.0.9".parse().unwrap()), 0);
+            }
+            _ => {
+                next.push_str("\n[[neighbors]]\naddress = \"10.0.0.90\"\nremote_asn = 65090\n");
+                harness.mgr.fail_next_peer_start = true;
+            }
+        }
+        fixture.write_toml(&next);
+        let outcome = harness.apply(&fixture.load()).await;
+        assert!(
+            matches!(&outcome, ReloadGenerationOutcome::FullyCompensated(error)
+            if error.contains(failure)),
+            "{failure}: {outcome:?}"
+        );
+        assert_eq!(
+            attachment_semantics(&sets.lock().unwrap()[0]),
+            ["10.0.0.2=absent retiring", "2001:db8::3=absent retiring"]
+        );
+        assert_eq!(harness.export_med("10.0.0.2"), Some(10));
+        assert_eq!(harness.export_installs("10.0.0.2"), 2);
+        assert_eq!(harness.mgr.conditional_advertisements, installed);
+        let order = log.lock().unwrap().clone();
+        assert_eq!(order.last().unwrap(), "restore", "{order:?}");
+        harness.shutdown().await;
+        relay.abort();
+    }
+}
+
 /// ADR-0137 peer-group inheritance through reload: attaching, changing, and
-/// detaching at the group each commit one install that carries every
-/// inheriting static member, with no session action.
+/// detaching at the group settle every inheriting static member without
+/// replacing a session.
 #[tokio::test]
 async fn generation_installs_peer_group_attachment_changes() {
     let fixture = RsFixture::new();
@@ -6109,16 +6177,10 @@ async fn generation_installs_peer_group_attachment_changes() {
             matches!(outcome, ReloadGenerationOutcome::Applied(_)),
             "{label}: {outcome:?}"
         );
+        harness.mgr.run_due_reconciles().await;
         assert_eq!(installed_attachments(&harness), expected, "{label}");
     }
-    assert_eq!(
-        conditional_log(&log),
-        [
-            "install [10.0.0.2, 2001:db8::3]",
-            "install [10.0.0.2, 2001:db8::3]",
-            "install []"
-        ]
-    );
+    assert_eq!(conditional_log(&log).last().unwrap(), "install []");
     harness.shutdown().await;
     relay.abort();
 }
@@ -6381,9 +6443,8 @@ fn edit_backup_to_present(toml: &str) -> String {
 /// ADR-0137: a generation that removes one of two neighbors sharing a
 /// definition and edits that definition gives the remaining neighbor the
 /// edit at the config swap, and the removed neighbor, until its session is
-/// torn down, a retiring copy of the installed definition that suppresses
-/// what it controls. No session is ever gated by a definition its own
-/// configuration does not give it.
+/// torn down, a copy of the installed definition. Only the continuing
+/// neighbor sees both definitions during the transition.
 #[tokio::test]
 async fn generation_shared_edit_gates_the_remaining_neighbor_by_its_candidate_definition() {
     let fixture = RsFixture::new();
@@ -6421,7 +6482,11 @@ async fn generation_shared_edit_gates_the_remaining_neighbor_by_its_candidate_de
     for semantics in &during {
         assert_eq!(
             semantics,
-            &["10.0.0.2=absent retiring", "10.0.0.9=present"],
+            &[
+                "10.0.0.2=absent retiring",
+                "10.0.0.9=present",
+                "10.0.0.9=absent retiring"
+            ],
             "{during:?}"
         );
     }

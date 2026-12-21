@@ -762,6 +762,27 @@ deferral hold (the family of each entry's base prefix), reload content
 identity, compensation, and dirty marking are unchanged. An edited range is
 new content and is evaluated immediately, as any other edit is.
 
+## Correction: gate and chain ordering (2026-12-21)
+
+The October amendment's **Writers** paragraph is wrong about the interval
+before the chain snapshot commits. A gate only filters, but removing a
+filter can let the old chain announce a route that the new chain will deny.
+Withdrawing it later cannot undo the announcement.
+
+For reload generations and policy catalog edits, apply both gates before
+changing the chains. Keep the prior predicate at its last applied decision.
+The candidate tracks condition changes and settle timers as usual, including
+the dataset rule above. A route must pass both gates during this interval.
+The post-commit reconcile removes the prior gate and resyncs affected peers.
+If that reconcile needs a retry, the extra restriction stays in force.
+An interface-only neighbor waiting for a rebind keeps its original gate
+until the old session stops.
+
+On rollback restore the captured gate **after** the sessions, chains and
+dataset dependents. If their restoration fails, keep the intersection.
+Only configured names appear in status and metrics. Export explain can
+identify a suppression by the prior policy without exposing a private name.
+
 ## Consequences
 
 - Operators get FRR-style advertise-if-present and advertise-if-absent behavior
