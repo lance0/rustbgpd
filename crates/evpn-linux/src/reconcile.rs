@@ -4647,6 +4647,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // is no collision to prevent; the object is still excluded
         // from adoption below.
         let _ = self.state.nh_id_alloc.reserve(nh.id);
+        self.state.pending_deletes.remove(&nh.id);
         self.state.adopted_unreferenced.remove(&nh.id);
         self.state.adopted_l3_unreferenced.remove(&nh.id);
         if self.state.foreign_nhids.insert(nh.id) {
@@ -4748,6 +4749,14 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         self.collect_unreferenced_nexthops(candidates, true)
             .await
             .all_deleted
+    }
+
+    fn retiring_l3_group(&self, id: u32) -> bool {
+        let pending = &self.state.pending_deletes;
+        pending.contains_key(&id)
+            || matches!(self.state.adopted_l3_unreferenced.get(&id).map(|nh| &nh.kind),
+            Some(crate::dataplane::KernelNexthopKind::Group { member_ids })
+                if member_ids.iter().any(|member| pending.contains_key(member)))
     }
 
     /// Rebuild the in-memory L3 FDB-NHG ownership map for an adopted
@@ -5941,6 +5950,14 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 && !self.state.l3_released.contains(&L3RowKey::Fdb(key))
                 && !self.state.adopted_l3_fdb.contains_key(&key)
             {
+                // The drift sweep can also see a retired object. Keep it for
+                // reference-checked collection, never adopt a live receipt
+                // for it or for a group that still names a retired member.
+                if let AdoptedL3VxlanFdbTarget::NexthopGroup { nh_id } = row.target
+                    && self.retiring_l3_group(nh_id)
+                {
+                    continue;
+                }
                 self.state.adopted_l3_fdb.insert(
                     key,
                     L3ResolutionReceipt {
@@ -12236,7 +12253,7 @@ where
                 }
             };
             if let Err(e) = dataplane.add_nexthop_member(id, *ip).await {
-                state.nh_id_alloc.release_l3(id);
+                failed_nexthop_add(state, id, &e);
                 rollback_l3_partial_install(state, &new_members, None);
                 return Err(retry_l3_nhg_kernel_error(e));
             }
@@ -12291,7 +12308,7 @@ where
             }
         };
         if let Err(e) = dataplane.add_nexthop_group(id, &member_ids).await {
-            state.nh_id_alloc.release_l3(id);
+            failed_nexthop_add(state, id, &e);
             rollback_l3_partial_install(state, &new_members, None);
             return Err(retry_l3_nhg_kernel_error(e));
         }
@@ -12489,7 +12506,7 @@ where
                 }
             };
             if let Err(e) = dataplane.add_nexthop_member(id, *ip).await {
-                state.nh_id_alloc.release(id);
+                failed_nexthop_add(state, id, &e);
                 rollback_partial_install(state, &new_members, new_group, "install_step1_add");
                 return Err(e);
             }
@@ -12578,7 +12595,7 @@ where
             }
         };
         if let Err(e) = dataplane.add_nexthop_group(id, &member_ids).await {
-            state.nh_id_alloc.release(id);
+            failed_nexthop_add(state, id, &e);
             rollback_partial_install(state, &new_members, new_group, "install_step2_add");
             return Err(e);
         }
@@ -12698,7 +12715,7 @@ where
                 }
             };
             if let Err(e) = dataplane.add_nexthop_member(id, *ip).await {
-                state.nh_id_alloc.release(id);
+                failed_nexthop_add(state, id, &e);
                 rollback_partial_install(state, &new_members, None, "update_step1_add");
                 return Err(e);
             }
@@ -13823,6 +13840,22 @@ fn rollback_partial_install(
                 "rollback: member now referenced by surviving group; retaining"
             );
         }
+    }
+}
+
+/// A fresh ID with no reliable add result never reached FDB publication.
+/// Retire it like a withdrawn object. GC checks references and releases the
+/// slot only on delete ACK or ENOENT, including for a standalone member that
+/// the reference dump cannot distinguish from an absent one. Replacements
+/// already have an owner and must never come through here.
+fn failed_nexthop_add(state: &mut ActorState, id: u32, error: &DataplaneError) {
+    if matches!(
+        error,
+        DataplaneError::UnconfirmedNexthop(_) | DataplaneError::Io(_)
+    ) {
+        queue_pending_delete(state, id);
+    } else {
+        forget_deleted_nhid(state, id);
     }
 }
 
@@ -16431,6 +16464,197 @@ mod l3_delete_bookkeeping_tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    mod lost_nexthop_ack {
+        use super::*;
+
+        // Separate VRFs can share the same per-VTEP objects. Use distinct
+        // table and device keys so these are new groups, never replacements.
+        async fn add(
+            f: &mut Fixture,
+            offset: u32,
+            hops: &[IpAddr],
+        ) -> Result<L3NhgApplyOutcome, DataplaneError> {
+            let ifindex = IFINDEX + offset;
+            let key = crate::group_state::L3NhgKey::new(
+                IpVrfId::new(101 + offset).unwrap(),
+                ifindex,
+                router_mac(),
+            );
+            apply_install_l3_fdb_nhg(
+                &mut f.actor.dataplane,
+                &mut f.actor.state,
+                &mut L3FdbLookupCache::default(),
+                (TABLE_ID + offset, route().1),
+                key,
+                router_mac(),
+                ifindex,
+                hops,
+            )
+            .await
+        }
+
+        async fn lose_ack(f: &mut Fixture, hops: &[IpAddr]) -> KernelNexthop {
+            let before = f.handle.nexthop_ops();
+            f.handle.lose_next_nexthop_ack();
+            assert!(
+                matches!(add(f, 1, hops).await, Err(DataplaneError::Io(e)) if e.raw_os_error() == Some(libc::ENOBUFS))
+            );
+            let mut landed = f
+                .handle
+                .nexthop_ops()
+                .into_values()
+                .filter(|nh| !before.contains_key(&nh.id));
+            let first = landed.next().expect("new nexthop landed before reply loss");
+            assert_eq!(landed.next(), None);
+            first
+        }
+
+        #[tokio::test]
+        async fn group_slot_stays_reserved_until_deletion() {
+            let mut f = fixture();
+            let [a, b] = members();
+            let c = "10.0.0.4".parse().unwrap();
+            // Warm all three members so the next two adds allocate only groups.
+            assert!(matches!(
+                add(&mut f, 2, &[a, b, c]).await,
+                Ok(L3NhgApplyOutcome::Applied)
+            ));
+            let first = lose_ack(&mut f, &[a, c]).await;
+            assert!(is_group(&f.handle, first.id));
+            let next = install(&mut f).await; // [a, b], before the pass drains GC
+            let live = f.handle.nexthop_ops();
+            assert_ne!(first.id, next, "reused {first:?} for {:?}", live[&next]);
+            assert_eq!(live.get(&first.id), Some(&first));
+        }
+
+        #[tokio::test]
+        async fn member_slot_stays_reserved_until_deletion() {
+            let mut f = fixture();
+            let other = "10.0.0.4".parse().unwrap();
+            let first = lose_ack(&mut f, &[other, members()[1]]).await;
+            assert_eq!(first.kind, KernelNexthopKind::Member { gateway: other });
+            let next = install(&mut f).await;
+            let live = f.handle.nexthop_ops();
+            let KernelNexthopKind::Group { member_ids } = &live[&next].kind else {
+                panic!("missing second group");
+            };
+            assert!(
+                !member_ids.contains(&first.id),
+                "reused {first:?} for {:?}",
+                live[&first.id]
+            );
+            assert_eq!(live.get(&first.id), Some(&first));
+        }
+
+        #[tokio::test]
+        async fn absent_adds_need_complete_gc_before_reuse() {
+            for group in [false, true] {
+                let mut f = fixture();
+                if group {
+                    f.handle.inject_add_nexthop_group_failure();
+                } else {
+                    f.handle.inject_failure_io(None);
+                }
+                assert!(add(&mut f, 0, &members()).await.is_err());
+                let pending = f.actor.state.pending_deletes.clone();
+                assert_eq!(pending.len(), if group { 3 } else { 1 });
+                let before = f.handle.nexthop_ops();
+                assert_eq!(before.len() + 1, pending.len());
+                let error = DataplaneError::Other("incomplete".into());
+                f.handle.inject_fdb_nexthop_references_failure(error);
+                assert!(f.actor.drain_pending_deletes().await.census_failed);
+                assert_eq!(f.handle.nexthop_ops(), before);
+                assert_eq!(f.actor.state.pending_deletes, pending);
+                assert!(f.actor.drain_pending_deletes().await.all_deleted);
+                install(&mut f).await;
+                f.actor.drain_pending_deletes().await;
+                let after = f.handle.nexthop_ops();
+                assert!(pending.keys().all(|id| after.contains_key(id)));
+            }
+        }
+
+        #[tokio::test]
+        async fn drift_collects_a_lost_group_without_adopting_it() {
+            let mut f = fixture();
+            f.actor.dataplane.lose_group_ack = true;
+            let result = add(&mut f, 0, &members()).await;
+            assert!(matches!(result, Err(DataplaneError::UnconfirmedNexthop(_))));
+            let before = f.handle.nexthop_ops();
+            let id = *before.keys().find(|id| is_group(&f.handle, **id)).unwrap();
+            assert_eq!(f.actor.state.pending_deletes.len(), 3);
+            f.actor.reconcile_l3_nhg_drift(before.clone(), false).await;
+            let mut dump = crate::L3AdoptionDump::default();
+            let target = AdoptedL3VxlanFdbTarget::NexthopGroup { nh_id: id };
+            let vrf_id = vrf();
+            let row = crate::l3_adoption::AdoptedL3VxlanFdb { vrf_id, target };
+            dump.l3vxlan_fdb.insert((IFINDEX, router_mac()), row);
+            f.actor
+                .adopt_l3_rows(&dump, &super::super::l3_identity_guard_tests::current());
+            assert!(f.actor.state.adopted_l3_fdb.is_empty());
+            assert!(f.actor.state.l3_groups.group(&key()).is_none());
+            f.handle.inject_del_nexthop_failure_io(id);
+            assert!(!f.actor.drain_pending_deletes().await.all_deleted);
+            assert_eq!(f.handle.nexthop_ops(), before);
+            f.actor.reconcile_l3_nhg_drift(before, true).await;
+            assert!(f.handle.nexthop_ops().is_empty());
+            assert!(f.actor.state.pending_deletes.is_empty());
+            assert_eq!(install(&mut f).await, id);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn silent_member_does_not_block_the_next_l2_group() {
+            use netlink_sys::{AsyncSocket, TokioSocket, protocols::NETLINK_USERSOCK};
+            use rustbgpd_evpn::{EthernetSegmentIdentifier, EthernetTagId};
+            let mut f = fixture();
+            let mut peer = TokioSocket::new(NETLINK_USERSOCK).unwrap();
+            f.actor.dataplane.member_peer = Some(peer.socket_mut().bind_auto().unwrap());
+            let vni = EvpnInstanceId::new(100).unwrap();
+            let esi = EthernetSegmentIdentifier::new([1; 10]);
+            let alias = |n| crate::group_state::AliasGroupKey::new(vni, esi, EthernetTagId(n));
+            let op = |n| DataplaneOp::InstallFdbNhg {
+                vni,
+                mac: MacAddress::new([n; 6]),
+                vlan: None,
+                group_key: alias(u32::from(n)),
+                members: members().to_vec(),
+                standby: None,
+                convert_from_dst: false,
+            };
+            let mut plan = Plan::default();
+            plan.ops.extend([op(2), op(4)]);
+            let (empty, snapshot) = (RemoteMacTable::default(), KernelSnapshot::new());
+            let (rows, keys) = (SelfOnlyRows::default(), FdbKeySet::default());
+            let actor = &mut f.actor;
+            let start = Instant::now();
+            let (applied, failed) = actor
+                .apply_plan(&plan, &empty, &snapshot, &rows, &keys)
+                .await;
+            assert!((2000..=2001).contains(&start.elapsed().as_millis()));
+            assert_eq!((applied.len(), failed.len()), (1, 1));
+            let state = &mut actor.state;
+            assert!(state.pending_fdb_attempt.is_none());
+            let id = *state.pending_deletes.keys().next().unwrap();
+            let live = f.handle.nexthop_ops();
+            assert!(!live.contains_key(&id));
+            assert!(state.groups.group(&alias(4)).is_some());
+            let update = DataplaneOp::UpdateFdbNhgMembers {
+                group_key: alias(4),
+                members: vec![members()[0], "10.0.0.4".parse().unwrap()],
+                standby: None,
+            };
+            for attempt in [op(2), update] {
+                f.handle.lose_next_nexthop_ack();
+                let result = apply_nhg_op(&mut actor.dataplane, state, &attempt, false).await;
+                assert!(result.is_err());
+            }
+            assert_eq!(state.pending_deletes.len(), 3);
+            assert!(f.actor.drain_pending_deletes().await.all_deleted);
+            assert_eq!(f.handle.nexthop_ops(), live);
+            assert_eq!(f.actor.state.nh_id_alloc.alloc_vtep_nh().unwrap(), id);
+        }
+    }
+
     #[test]
     fn fdb_nexthop_status_counts_each_layer_separately() {
         use crate::nh_id_alloc::{L3_NHG_TAG, L3_VTEP_NH_TAG, NHG_TAG, VTEP_NH_TAG};
@@ -16745,7 +16969,7 @@ mod l3_identity_guard_tests {
         table
     }
 
-    fn current() -> IpVrfTable {
+    pub(super) fn current() -> IpVrfTable {
         table_with(101, TABLE_ID)
     }
 
