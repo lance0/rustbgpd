@@ -5800,6 +5800,16 @@ If another writer changes a row while rustbgpd owns it, the next reconcile
 reports `owned_route_drifted`, releases ownership, and preserves the live
 kernel row.
 
+Linux can keep multiple IPv4 routes with the same table, metric and prefix.
+Rustbgpd checks every such route against its recorded BGP next hops. When
+the best path changes, rustbgpd reports `foreign_route_exists` instead of
+replacing a foreign first route or taking over another BGP route that already
+has the desired next hops. If multiple BGP routes match the recorded next
+hops, rustbgpd keeps the receipt and defers replacement, withdrawal and
+shutdown cleanup. It also defers a delete if an earlier BGP route could match
+the same request. These checks use the last kernel dump and do not serialize
+changes another writer makes to the same prefix between the dump and the write.
+
 **Shutdown and table retirement.** The daemon waits up to five seconds for
 the general FIB worker. A large table or a delayed kernel reply can leave
 routes forwarding after a clean stop. Once the drain starts, the warning

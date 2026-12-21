@@ -564,9 +564,15 @@ pub(crate) fn resolve_in_flight(owned: &mut FibOwnedState, kernel: &FibKernelSna
         return false;
     }
     for (key, alternate) in std::mem::take(&mut owned.in_flight) {
-        if kernel.routes.get(&key).is_some_and(|row| {
-            row.protocol == FibKernelProtocol::Bgp && row.target == alternate.target
-        }) {
+        // An atomic Replace cannot leave both values. A still-present
+        // previous receipt wins over a coincidentally matching alias.
+        if let Some(first) = kernel.routes.get(&key)
+            && kernel.contains_owned(first, &alternate)
+            && !owned
+                .routes
+                .get(&key)
+                .is_some_and(|old| kernel.contains_owned(first, old))
+        {
             owned.routes.insert(key, alternate);
         }
     }
@@ -576,8 +582,71 @@ pub(crate) fn resolve_in_flight(owned: &mut FibOwnedState, kernel: &FibKernelSna
 /// Observed kernel route snapshot for the Linux FIB actor.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct FibKernelSnapshot {
-    /// Kernel rows matching route identities relevant to this actor.
+    /// Linux replaces the first row for a key. Keep subsequent rows in dump
+    /// order, without allocating a list per uncontested prefix.
     pub routes: BTreeMap<FibRouteKey, FibKernelRoute>,
+    pub aliases: BTreeMap<FibRouteKey, Vec<FibKernelRoute>>,
+    /// `(key, row)` for kernel multipath rows whose dumped hop order differs
+    /// from the canonical order this daemon emits. `row` is 0 for the first
+    /// row and 1+ for its alias index. A positional DELROUTE cannot prove it
+    /// selects such a row, so deletion treats it as a conflict.
+    pub(crate) reordered_multipath: BTreeSet<(FibRouteKey, usize)>,
+    /// `(key, row)` for dumped BGP rows that used a nexthop object
+    /// (`RTA_NH_ID`). Linux `ip6_route_del` selects an earlier such row before
+    /// checking the inline gateway or interface, so it is a delete conflict.
+    pub(crate) nexthop_object_rows: BTreeSet<(FibRouteKey, usize)>,
+}
+
+impl FibKernelRoute {
+    fn matches(&self, route: &FibRoute) -> bool {
+        self.protocol == FibKernelProtocol::Bgp && self.target == route.target
+    }
+}
+
+impl FibKernelSnapshot {
+    pub(crate) fn contains_owned(&self, first: &FibKernelRoute, route: &FibRoute) -> bool {
+        first.matches(route)
+            || self
+                .aliases
+                .get(&route.key)
+                .is_some_and(|rows| rows.iter().any(|row| row.matches(route)))
+    }
+
+    /// A delete can select an earlier overlapping BGP group. Also check
+    /// later aliases: the dump projection omits details such as preferred
+    /// source, so two exact matches cannot identify which one we installed.
+    pub(crate) fn delete_conflict(&self, first: &FibKernelRoute, route: &FibRoute) -> bool {
+        let aliases = self.aliases.get(&route.key).into_iter().flatten();
+        let mut rows = std::iter::once(first).chain(aliases).enumerate();
+        for (row_index, row) in rows.by_ref() {
+            if row.protocol == FibKernelProtocol::Bgp
+                && matches!(route.key.prefix, Prefix::V6(_))
+                && self.nexthop_object_rows.contains(&(route.key, row_index))
+            {
+                return true;
+            }
+            if row.matches(route) {
+                if self.reordered_multipath.contains(&(route.key, row_index)) {
+                    return true;
+                }
+                break;
+            }
+            if row.protocol == FibKernelProtocol::Bgp
+                && row.target.next_hops.iter().any(|hop| {
+                    let route_hop = route.target.next_hops[0];
+                    hop.addr.is_unspecified()
+                        || (hop.addr == route_hop.addr
+                            && match (hop.scope, route_hop.scope) {
+                                (Some(row_scope), Some(route_scope)) => row_scope == route_scope,
+                                _ => true,
+                            })
+                })
+            {
+                return true;
+            }
+        }
+        rows.any(|(_, row)| row.matches(route))
+    }
 }
 
 /// Observed kernel route value.
@@ -642,7 +711,7 @@ pub(crate) enum FibDrop {
         /// Per-`(table, reason)` sampling summary.
         sampling: FibDropSampling,
     },
-    /// A desired route key already exists in the kernel but is not daemon-owned.
+    /// A foreign route at this key prevents the requested operation.
     ForeignRouteExists {
         /// Conflicting key.
         key: FibRouteKey,
@@ -1489,10 +1558,7 @@ pub(crate) fn compute_fib_diff(
             && (intent.frozen_eligible_keys.contains(key) || desired(key).is_some())
         {
             match kernel.routes.get(key) {
-                Some(route) if route.protocol == FibKernelProtocol::Other => {
-                    push_owned_route_drifted(&mut plan, owned_route);
-                }
-                Some(route) if route.target != owned_route.target => {
+                Some(first) if !kernel.contains_owned(first, owned_route) => {
                     push_owned_route_drifted(&mut plan, owned_route);
                 }
                 None => plan.ops.push(FibOp::Add(owned_route.clone())),
@@ -1504,11 +1570,11 @@ pub(crate) fn compute_fib_diff(
             continue;
         }
         match kernel.routes.get(key) {
-            Some(route) if route.protocol == FibKernelProtocol::Other => {
+            Some(first) if !kernel.contains_owned(first, owned_route) => {
                 push_owned_route_drifted(&mut plan, owned_route);
             }
-            Some(route) if route.target != owned_route.target => {
-                push_owned_route_drifted(&mut plan, owned_route);
+            Some(first) if kernel.delete_conflict(first, owned_route) => {
+                plan.drops.push(FibDrop::ForeignRouteExists { key: *key });
             }
             _ => plan.ops.push(FibOp::Remove(owned_route.clone())),
         }
@@ -1527,21 +1593,22 @@ pub(crate) fn compute_fib_diff(
             (None, Some(_)) => {
                 plan.drops.push(FibDrop::ForeignRouteExists { key: *key });
             }
-            (Some(previous), Some(kernel_route))
-                if kernel_route.protocol == FibKernelProtocol::Other =>
-            {
+            (Some(previous), Some(first)) if !kernel.contains_owned(first, previous) => {
                 push_owned_route_drifted(&mut plan, previous);
             }
-            (Some(previous), Some(kernel_route)) if kernel_route.target != previous.target => {
-                // Kernel row drifted away from owned state — an external
-                // writer changed it. Even when the drifted value happens to
-                // match the new desired route, do not adopt it as ours; that
-                // would let a later withdraw delete another owner's row.
-                push_owned_route_drifted(&mut plan, previous);
-            }
-            (Some(previous), Some(_)) if previous.target != desired.target => {
-                // Kernel still holds the value this daemon owns; the Loc-RIB
-                // best route changed, so converge it.
+            (Some(previous), Some(first)) if previous.target != desired.target => {
+                // REPLACE targets the first alias. It must be our only
+                // match, and the new target must not already belong to
+                // another writer when we stage the write-ahead record.
+                if !first.matches(previous)
+                    || kernel.aliases.get(key).is_some_and(|rows| {
+                        rows.iter()
+                            .any(|row| row.matches(previous) || row.matches(desired))
+                    })
+                {
+                    plan.drops.push(FibDrop::ForeignRouteExists { key: *key });
+                    continue;
+                }
                 plan.ops.push(FibOp::Replace {
                     previous: previous.clone(),
                     desired: desired.clone(),
@@ -2268,6 +2335,7 @@ mod tests {
         };
         let kernel = FibKernelSnapshot {
             routes: BTreeMap::from([(existing.key, kernel("203.0.113.1", FibKernelProtocol::Bgp))]),
+            ..Default::default()
         };
 
         let plan = compute_fib_diff(&intent, &owned, &kernel);
@@ -2300,6 +2368,7 @@ mod tests {
                 withdrawn.key,
                 kernel("203.0.113.1", FibKernelProtocol::Bgp),
             )]),
+            ..Default::default()
         };
 
         let plan = compute_fib_diff(&intent, &owned, &kernel);
@@ -2332,6 +2401,7 @@ mod tests {
         };
         let kernel = FibKernelSnapshot {
             routes: BTreeMap::from([(existing.key, kernel("203.0.113.8", FibKernelProtocol::Bgp))]),
+            ..Default::default()
         };
 
         let plan = compute_fib_diff(&intent, &owned, &kernel);
@@ -2413,6 +2483,7 @@ mod tests {
         };
         let kernel = FibKernelSnapshot {
             routes: BTreeMap::from([(route.key, kernel("203.0.113.1", FibKernelProtocol::Bgp))]),
+            ..Default::default()
         };
         let intent = FibIntent {
             routes: BTreeMap::from([(route.key, route)]),
@@ -2440,6 +2511,7 @@ mod tests {
         };
         let kernel = FibKernelSnapshot {
             routes: BTreeMap::from([(key, kernel("203.0.113.1", FibKernelProtocol::Bgp))]),
+            ..Default::default()
         };
         let intent = FibIntent {
             routes: BTreeMap::from([(key, desired.clone())]),
@@ -2463,6 +2535,7 @@ mod tests {
         };
         let kernel = FibKernelSnapshot {
             routes: BTreeMap::from([(previous.key, kernel("203.0.113.1", FibKernelProtocol::Bgp))]),
+            ..Default::default()
         };
         let intent = FibIntent {
             routes: BTreeMap::from([(desired.key, desired.clone())]),
@@ -2486,6 +2559,7 @@ mod tests {
         };
         let kernel = FibKernelSnapshot {
             routes: BTreeMap::from([(previous.key, kernel("203.0.113.1", FibKernelProtocol::Bgp))]),
+            ..Default::default()
         };
         let intent = FibIntent {
             routes: BTreeMap::from([(desired.key, desired)]),
@@ -3032,6 +3106,7 @@ mod tests {
         };
         let kernel = FibKernelSnapshot {
             routes: BTreeMap::from([(key, kernel("203.0.113.9", FibKernelProtocol::Bgp))]),
+            ..Default::default()
         };
         let intent = FibIntent {
             routes: BTreeMap::from([(key, desired)]),
@@ -3063,6 +3138,7 @@ mod tests {
         };
         let kernel = FibKernelSnapshot {
             routes: BTreeMap::from([(key, kernel("203.0.113.2", FibKernelProtocol::Bgp))]),
+            ..Default::default()
         };
         let intent = FibIntent {
             routes: BTreeMap::from([(key, desired)]),
@@ -3125,6 +3201,7 @@ mod tests {
         };
         let kernel = FibKernelSnapshot {
             routes: BTreeMap::from([(route.key, kernel("203.0.113.1", FibKernelProtocol::Bgp))]),
+            ..Default::default()
         };
 
         let plan = compute_fib_diff(&FibIntent::default(), &owned, &kernel);
@@ -3142,6 +3219,7 @@ mod tests {
         };
         let kernel = FibKernelSnapshot {
             routes: BTreeMap::from([(route.key, kernel("203.0.113.9", FibKernelProtocol::Bgp))]),
+            ..Default::default()
         };
 
         let plan = compute_fib_diff(&FibIntent::default(), &owned, &kernel);
@@ -3159,6 +3237,7 @@ mod tests {
         };
         let kernel = FibKernelSnapshot {
             routes: BTreeMap::from([(route.key, kernel("203.0.113.1", FibKernelProtocol::Other))]),
+            ..Default::default()
         };
         let intent = FibIntent {
             routes: BTreeMap::from([(route.key, route.clone())]),
@@ -3177,6 +3256,7 @@ mod tests {
         let route = one_route(key(v4_prefix(2, 24)), "203.0.113.1");
         let kernel = FibKernelSnapshot {
             routes: BTreeMap::from([(route.key, kernel("203.0.113.9", FibKernelProtocol::Other))]),
+            ..Default::default()
         };
         let intent = FibIntent {
             routes: BTreeMap::from([(route.key, route.clone())]),
@@ -3198,6 +3278,7 @@ mod tests {
         let route = one_route(key(v4_prefix(2, 24)), "203.0.113.1");
         let kernel = FibKernelSnapshot {
             routes: BTreeMap::from([(route.key, kernel("203.0.113.1", FibKernelProtocol::Bgp))]),
+            ..Default::default()
         };
         let intent = FibIntent {
             routes: BTreeMap::from([(route.key, route.clone())]),
@@ -3219,6 +3300,7 @@ mod tests {
         let desired = one_route(key(v4_prefix(2, 24)), "203.0.113.1");
         let kernel = FibKernelSnapshot {
             routes: BTreeMap::from([(desired.key, kernel("203.0.113.9", FibKernelProtocol::Bgp))]),
+            ..Default::default()
         };
         let intent = FibIntent {
             routes: BTreeMap::from([(desired.key, desired.clone())]),
@@ -3242,6 +3324,7 @@ mod tests {
                 key(v4_prefix(2, 24)),
                 kernel("203.0.113.9", FibKernelProtocol::Other),
             )]),
+            ..Default::default()
         };
 
         let plan = compute_fib_diff(&FibIntent::default(), &FibOwnedState::default(), &kernel);
@@ -3763,6 +3846,7 @@ mod tests {
                     protocol: FibKernelProtocol::Bgp,
                 },
             )]),
+            ..Default::default()
         };
         let intent = FibIntent {
             routes: BTreeMap::from([(key, desired)]),
@@ -3792,6 +3876,7 @@ mod tests {
         };
         let kernel = FibKernelSnapshot {
             routes: BTreeMap::from([(key, kernel("203.0.113.1", FibKernelProtocol::Bgp))]),
+            ..Default::default()
         };
         let intent = FibIntent {
             routes: BTreeMap::from([(key, desired.clone())]),
@@ -3865,6 +3950,7 @@ mod tests {
                     kernel("203.0.113.3", FibKernelProtocol::Bgp),
                 ),
             ]),
+            ..Default::default()
         };
         let plan = compute_fib_diff(&page, &owned, &kernel_snap);
         assert_eq!(
@@ -3915,6 +4001,7 @@ mod tests {
                     kernel("203.0.113.3", FibKernelProtocol::Bgp),
                 ),
             ]),
+            ..Default::default()
         };
 
         let mut frozen = table("edge", 1000, 200, &["ipv4_unicast"]);
