@@ -90,7 +90,7 @@ column names the receipt to re-check against the new text.
 | 4 | §5.4 | Up-ramp / down-ramp bounds computation | Implemented | Downstream validation computes `max_up_ramp` / `min_up_ramp` / `max_down_ramp` / `min_down_ramp` directly per §5.4. Upstream uses the equivalent pairwise walk; the equivalence to the §5.4 bounds form is exhaustively verified by a 69,210-case synthetic corpus with a bounds-checker reference implementation kept in-tree as a regression oracle. | `spike_bounds_equivalence_on_synthetic_corpus` in `crates/rpki/src/aspa_verify.rs` |
 | 5 | §5.5 | Upstream validation (routes from customers, lateral peers, RS, RS-clients); step 2 exempts the neighbor-AS match only on an eBGP session where the receiving router acts as an RS-client | Implemented | Full procedure. Step 2 exempts the neighbor-AS check only when this receiving speaker has the local `route_server_client` Role; eBGP sessions with any other role, with no configured role, or with `route_server_client = true` (remote member) remain checked. Outcomes pinned by unit tests including role/roleless cases and an offline subset of the NIST-BRIO ASPA demo corpus (b7.1.2), and end-to-end against FRR with an RTR v2 cache. | `validation_context` and `verify_upstream_with_context_detailed` in `crates/rpki/src/aspa_verify.rs` · `aspa_first_as_mismatch` in `crates/transport/src/session/inbound.rs` · `aspa_validation_context_exempts_only_local_route_server_client_role`, `aspa_first_as_mismatch_enforced_without_configured_role`, `aspa_first_as_mismatch_exempts_local_route_server_client_role` in `crates/transport/src/session/tests/rpki_aspa.rs` · M27 row in [interop.md](../interop.md) |
 | 6 | §5.6 | Downstream validation (routes from providers) | Implemented | Selected when the local BGP Role is `customer`; §5.4 bounds evaluation with the downstream Invalid/Unknown/Valid inequalities. Proven end-to-end: downstream-Valid and downstream-Invalid verdicts asserted over gRPC in a containerlab topology. | `verify_downstream_detailed` in `crates/rpki/src/aspa_verify.rs` · M59 row in [interop.md](../interop.md) |
-| 7 | §5.7 | Mitigation, RECOMMENDED unless overridden by local operational requirements: Invalid SHOULD be ineligible for selection and MUST be kept in Adj-RIB-In for re-evaluation; Unknown SHOULD get the same preference as Valid | **Partial** | Validation outcomes are computed, stored, revalidated on every cache update, and fully surfaced to policy and diagnostics — but selection keeps the shipped `Valid > Unknown > Invalid` ranking, Invalid stays eligible unless operator policy denies it, and there is no lossless Adj-RIB-In retention. Detailed below. | [ADR-0123](../adr/0123-aspa-v27-mitigation-and-retention.md) · `aspa_preference` in `crates/rib/src/best_path.rs` |
+| 7 | §5.7 | Mitigation, RECOMMENDED unless overridden by local operational requirements: Invalid SHOULD be ineligible for selection and MUST be kept in Adj-RIB-In for re-evaluation; Unknown SHOULD get the same preference as Valid | **Partial** | Valid and Unknown have equal preference. Invalid ranks below both but remains eligible unless policy denies it. Lossless Adj-RIB-In retention is not implemented. | [ADR-0148](../adr/0148-aspa-preference-parity.md) · `aspa_preference` in `crates/rib/src/best_path.rs` |
 | 8 | §5.8 | Route Re-evaluation: when the U-SPAS entry for a CAS is added, removed, or modified, MUST re-evaluate the AS_PATH of all affected routes (Valid, Invalid, or Unknown containing that CAS), apply the mitigation policy, and run the BGP decision process if needed | **Partial** | RTR v2 is the sole ASPA source (no local-file or static ASPA source; `[rpki]` config edits require restart). Full and incremental RTR updates, cache expiry (`Expired`), and fatal corrupt-data flush (`Disconnected { flush: true }`) publish `AspaTableUpdate`; transient disconnects (`flush: false`) retain data until replacement or expiry per RFC 8210. `RibManager::start_aspa_walk` re-evaluates every affected admitted IPv4 and IPv6 unicast route across all Add-Path `path_id`s, re-runs `recompute_best`, and re-evaluates export policy via `distribute_changes`. For ASPA-dependent import policies (including previously rejected routes), default mode requests inbound Route Refresh (`soft_reset_import_validation_dependents`), while opt-in `[rpki] local_revalidation` replays affected retained pre-policy IPv4, IPv6, and Add-Path routes locally up to 65,536 rejects per session (overflow or mid-session enable falls back to Route Refresh). Not implemented: lossless unbounded pre-policy retention; peers without Route Refresh do not re-send under default mode. | `VrpManager::stage` and `aspa_disconnect_retains_until_flush_or_expiry_and_emits_changed_customers` in `crates/rpki/src/vrp_manager.rs` · `start_aspa_walk` in `crates/rib/src/manager/vrp_validation.rs` · `aspa_delta_matches_full_rescan_on_deterministic_sequences` and `aspa_cache_update_revalidates_ipv6_add_path_and_reruns_selection` in `crates/rib/src/manager/tests/rpki.rs` · `soft_reset_import_validation_dependents` / `revalidate_import_validation_dependents` in `src/peer_manager/policy.rs` · `aspa_change_admits_and_withdraws_locally` and `aspa_change_revalidates_ipv6_and_add_path_locally` in `crates/transport/src/session/tests/local_revalidation.rs` · M84 row in [interop.md](../interop.md) |
 | 9 | §6.2 | Apply only to {IPv4, unicast} and {IPv6, unicast}; MUST NOT other families by default; edge-ingress; not applicable on iBGP | Implemented | The family gate returns Unknown for any non-unicast family; iBGP-learned unicast routes are assigned Unknown before import policy and keep that state across cache revalidation. | `ValidationSnapshot::validate_aspa` in `crates/rpki/src/lib.rs` · `validate_route_aspa` in `crates/rib/src/manager/helpers.rs` · `crates/rib/src/manager/tests/rpki.rs` |
 | 10 | §6.3 | RFC 9234 BGP Roles RECOMMENDED when ASPA validation is deployed; they help select upstream vs downstream procedures | Implemented | Roles with the OPEN cross-check are implemented; the configured local Role selects the validation direction (`customer` → downstream, all others and roleless → upstream), and the role-selected context is stored per route so revalidation replays the same direction. | `direction_for_role` in `crates/rpki/src/aspa_verify.rs` · [ADR-0071](../adr/0071-bgp-roles-otc.md) · M59 row in [interop.md](../interop.md) |
@@ -148,18 +148,16 @@ Implemented:
   it replays retained input locally for routes whose `AS_PATH`
   contains a changed customer ASN
   ([configuration](configuration.md#local-re-evaluation-rfc-9324)).
-- Best path deprioritizes Invalid: step 0.7 ranks
-  `Valid > Unknown > Invalid` between RPKI and LOCAL_PREF
-  (`crates/rib/src/best_path.rs`).
+- Best path and ECMP use `Valid = Unknown > Invalid` between RPKI
+  and LOCAL_PREF. For example, an Unknown iBGP path with LOCAL_PREF
+  200 beats an otherwise comparable Valid eBGP path with LOCAL_PREF
+  100. Policy can still match each verdict separately.
 
 Not implemented:
 
 - **Default ineligibility of Invalid.** Invalid routes remain
   selectable when no better candidate exists, unless operator policy
   denies them.
-- **Valid/Unknown preference parity.** rustbgpd ranks Valid above
-  Unknown; §5.7 says Unknown SHOULD be treated at the same preference
-  level as Valid.
 - **Lossless Adj-RIB-In retention.** §5.7 requires a route made
   ineligible to be kept for future re-evaluation (RFC 9324 records
   the same retention reasoning for drop policies). rustbgpd's
@@ -173,18 +171,12 @@ Not implemented:
   policy-rejected routes relies on inbound Route Refresh from the
   peer.
 
-This is a deliberate posture, not a gap awaiting a quick fix. As with
-RFC 8212 handling ([ADR-0112](../adr/0112-rfc-8212-ebgp-requires-policy.md),
-[ADR-0119](../adr/0119-rfc-8212-secure-default-config-epoch.md)), the
-daemon surfaces validation facts and leaves eligibility changes to
-explicit operator policy — the appropriate default for a route server,
-where rejection decisions belong to the operator and their members.
-[ADR-0123](../adr/0123-aspa-v27-mitigation-and-retention.md) accepts the
-§5.7 target and gates activation on a lossless pre-policy Adj-RIB-In
-view: Invalid ineligibility and Valid/Unknown parity will activate
-together behind that gate or not at all, because an intermediate
-ranking would create a behavior epoch without satisfying the draft's
-complete mitigation.
+[ADR-0148](../adr/0148-aspa-preference-parity.md) separates equal
+preference from default exclusion. The lossless retention requirements
+in [ADR-0123](../adr/0123-aspa-v27-mitigation-and-retention.md) still
+apply before the daemon can exclude Invalid routes by default. The
+current penalty is local: an Invalid path selected elsewhere and
+learned over iBGP arrives as Unknown.
 
 ## ASPA transport over RTR v2 (draft-ietf-sidrops-8210bis-31)
 

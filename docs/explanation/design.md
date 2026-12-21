@@ -451,7 +451,7 @@ Best-path rules (implemented), applied in order:
 |------|------|
 | 0 | Fresh over GR-stale over LLGR-stale; a received `LLGR_STALE` community also puts a route in the least-preferred tier |
 | 0.5 | RPKI validation: Valid > NotFound > Invalid |
-| 0.7 | ASPA path verification: Valid > Unknown > Invalid |
+| 0.7 | ASPA path verification: Valid = Unknown > Invalid ([ADR-0148](../adr/0148-aspa-preference-parity.md)) |
 | 1 | Highest LOCAL_PREF (default 100 if absent) |
 | 2 | Shortest AS_PATH (AS_SET counts as 1, per RFC 4271 §9.1.2.2) |
 | 3 | Lowest ORIGIN (IGP < EGP < INCOMPLETE) |
@@ -464,6 +464,11 @@ Best-path rules (implemented), applied in order:
 | 7 | Lowest inbound Add-Path path identifier (same-peer route identity only; reported as `lower_path_id` in explain) |
 
 Without RPKI/ASPA cache data, routes have the neutral NotFound and Unknown states. Local LLGR retention requires negotiated LLGR and a nonzero `llgr_stale_time`; a received `LLGR_STALE` community still demotes a route without local LLGR retention. Step 5.3 is absent from global Loc-RIB selection. A client without a resolved ORR vantage uses the standard best path.
+
+ASPA verification applies at eBGP ingress. An iBGP or local path is
+Unknown, so a Valid eBGP path cannot override its higher LOCAL_PREF at
+step 0.7. The same tie applies to otherwise equal ECMP candidates.
+`--explain` reports `aspa_preference` only when Invalid loses at this step.
 
 **Implementation choices (ADR-0014):**
 - `best_path_cmp()` is a standalone function, not `Ord` on `Route`. Domain-specific ordering doesn't belong as a trait impl — multiple orderings may be needed.

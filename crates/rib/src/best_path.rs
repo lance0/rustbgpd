@@ -21,16 +21,10 @@ fn rpki_preference(v: RpkiValidation) -> u8 {
     }
 }
 
-/// Numeric preference for ASPA path verification state: higher = more preferred.
-fn aspa_preference(v: AspaValidation) -> u8 {
-    match v {
-        AspaValidation::Valid => 2,
-        AspaValidation::Invalid => 0,
-        // `Unknown` — and, `AspaValidation` being non-exhaustive, any future
-        // state, which asserts neither validity nor invalidity — ranks in
-        // the middle.
-        _ => 1,
-    }
+/// Only a proven Invalid loses preference. Unknown includes iBGP and local
+/// routes, where edge verification does not apply (ADR-0148).
+fn aspa_preference(v: AspaValidation) -> bool {
+    v != AspaValidation::Invalid
 }
 
 /// Three-tier stale ranking shared by every family's ranker: fresh (0) >
@@ -161,7 +155,7 @@ pub enum BestPathReason {
     LlgrStaleCommunity,
     /// Step 0.5: RPKI validation preference (`Valid` > `NotFound` > `Invalid`).
     RpkiPreference,
-    /// Step 0.7: ASPA path verification preference (Valid > Unknown > Invalid).
+    /// Step 0.7: Valid and Unknown both outrank Invalid.
     AspaPreference,
     /// Step 1: higher `LOCAL_PREF` wins.
     HigherLocalPref,
@@ -560,7 +554,7 @@ pub fn multipath_eligibility(best: &Route, other: &Route) -> MultipathEligibilit
 /// 0. Non-stale preferred over stale (RFC 4724 / RFC 9494 three-tier); a
 ///    route carrying `LLGR_STALE` is least preferred (RFC 9494 §4.3/§4.4)
 /// 0.5. RPKI validation: Valid > `NotFound` > Invalid (RFC 6811)
-/// 0.7. ASPA path verification: Valid > Unknown > Invalid
+/// 0.7. ASPA path verification: Valid = Unknown > Invalid
 /// 1. Highest `LOCAL_PREF` (default 100)
 /// 2. Shortest `AS_PATH` length (default 0)
 /// 3. Lowest ORIGIN — IGP < EGP < INCOMPLETE
@@ -630,7 +624,7 @@ fn cmp_chain(
         return cmp;
     }
 
-    // 0.7. ASPA path verification: Valid > Unknown > Invalid
+    // 0.7. ASPA path verification: Valid = Unknown > Invalid
     let cmp = aspa_preference(b.aspa_state).cmp(&aspa_preference(a.aspa_state));
     if cmp != Ordering::Equal {
         return cmp;
@@ -1470,16 +1464,43 @@ mod tests {
 
     #[test]
     fn aspa_ordering_valid_unknown_invalid() {
-        // Direct ASPA ladder step: Valid > Unknown > Invalid. Same peer so
-        // only the ASPA state can decide.
-        let mut valid = base_route(Ipv4Addr::new(1, 0, 0, 1));
+        let unknown = base_route(Ipv4Addr::new(1, 0, 0, 1));
+        let mut valid = unknown.clone();
         valid.aspa_state = AspaValidation::Valid;
-        let unknown = base_route(Ipv4Addr::new(1, 0, 0, 1)); // Unknown (default)
-        let mut invalid = base_route(Ipv4Addr::new(1, 0, 0, 1));
+        assert_eq!(best_path_cmp(&valid, &unknown), Ordering::Equal);
+        assert_eq!(
+            best_path_cmp_with_reason(&valid, &unknown).0,
+            Ordering::Equal
+        );
+
+        // Invalid loses at step 0.7 even with a higher LOCAL_PREF.
+        let mut invalid = with_local_pref(unknown.clone(), 200);
         invalid.aspa_state = AspaValidation::Invalid;
-        assert_eq!(best_path_cmp(&valid, &unknown), Ordering::Less);
-        assert_eq!(best_path_cmp(&unknown, &invalid), Ordering::Less);
-        assert_eq!(best_path_cmp(&valid, &invalid), Ordering::Less);
+        for preferred in [&unknown, &valid] {
+            assert_eq!(best_path_cmp(preferred, &invalid), Ordering::Less);
+            assert_eq!(
+                best_path_cmp_with_reason(preferred, &invalid),
+                (Ordering::Less, BestPathReason::AspaPreference)
+            );
+        }
+    }
+
+    #[test]
+    fn aspa_parity_allows_ecmp_without_admitting_invalid_siblings() {
+        let mut best = base_route(Ipv4Addr::new(1, 0, 0, 1));
+        best.aspa_state = AspaValidation::Valid;
+        let mut sibling = base_route(Ipv4Addr::new(1, 0, 0, 2));
+        assert!(multipath_equal(&best, &sibling, false));
+        assert_eq!(
+            multipath_eligibility(&best, &sibling),
+            MultipathEligibility::Eligible
+        );
+        sibling.aspa_state = AspaValidation::Invalid;
+        assert!(!multipath_equal(&best, &sibling, true));
+        assert_eq!(
+            multipath_eligibility(&best, &sibling),
+            MultipathEligibility::None
+        );
     }
 
     #[test]
@@ -1503,7 +1524,7 @@ mod tests {
     /// ASPA does not apply to iBGP (draft-ietf-sidrops-aspa-verification-34
     /// §6.2), so every iBGP-learned route carries `Unknown` by construction,
     /// not for lack of attestation. That non-verdict must not outrank the
-    /// operator's LOCAL_PREF: a border router has to follow the iBGP exit the
+    /// operator's `LOCAL_PREF`: a border router has to follow the iBGP exit the
     /// operator preferred instead of its own ASPA-Valid eBGP path. The same
     /// holds for a locally injected route.
     #[test]
@@ -1512,14 +1533,21 @@ mod tests {
         ebgp_valid.aspa_state = AspaValidation::Valid;
         let ibgp_preferred = with_local_pref(ibgp(base_route(Ipv4Addr::new(1, 0, 0, 2))), 200);
         assert_eq!(ibgp_preferred.aspa_state, AspaValidation::Unknown);
+        assert_eq!(best_path_cmp(&ibgp_preferred, &ebgp_valid), Ordering::Less);
+        let (order, reason) = best_path_cmp_with_reason(&ibgp_preferred, &ebgp_valid);
         assert_eq!(
-            best_path_cmp_with_reason(&ibgp_preferred, &ebgp_valid),
+            best_path_reason_detail(reason, &ibgp_preferred, &ebgp_valid),
+            "local_pref 200 > 100"
+        );
+        assert_eq!(
+            (order, reason),
             (Ordering::Less, BestPathReason::HigherLocalPref),
             "an ASPA-Valid eBGP path beat a LOCAL_PREF 200 iBGP path"
         );
 
         let mut local = with_local_pref(base_route(Ipv4Addr::new(1, 0, 0, 3)), 200);
         local.origin_type = RouteOrigin::Local;
+        assert_eq!(best_path_cmp(&local, &ebgp_valid), Ordering::Less);
         assert_eq!(
             best_path_cmp_with_reason(&local, &ebgp_valid),
             (Ordering::Less, BestPathReason::HigherLocalPref),
