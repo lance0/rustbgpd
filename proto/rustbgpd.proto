@@ -1704,6 +1704,7 @@ enum ValidationPolicyDisposition {
   VALIDATION_POLICY_DISPOSITION_ENFORCED = 1;
   VALIDATION_POLICY_DISPOSITION_UNENFORCED = 2;
   VALIDATION_POLICY_DISPOSITION_UNKNOWN = 3;
+  VALIDATION_POLICY_DISPOSITION_NOT_APPLICABLE = 4;
 }
 
 message ValidationPolicyDimensionPosture {
@@ -3194,6 +3195,9 @@ message BestPathCandidate {
   // its export gates permit, which can be a non-best candidate.
   // Use ExplainAdvertisedRoute for what such a peer is sent.
   uint32 advertised_path_id = 4;
+  // First proven NotProviderPlus pair on this ASPA-invalid candidate's
+  // received path under the current table. Absent for structural failures.
+  optional AspaInvalidHop aspa_invalid_hop = 7;
 }
 
 message ExplainBestPathResponse {
@@ -3241,6 +3245,8 @@ message ExplainBestPathResponse {
   // Scope echoed with peer_address for a scoped (IPv6 link-local) peer;
   // empty for a numbered peer or a global view.
   string peer_interface = 10;
+  // Same evidence as BestPathCandidate.aspa_invalid_hop, for best_route.
+  optional AspaInvalidHop best_aspa_invalid_hop = 11;
 }
 
 message ListBlackholeDiscardsRequest {}

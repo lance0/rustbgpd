@@ -3469,7 +3469,7 @@ fn aspa_verification_renders_rtr_and_refuses_json_and_per_client_enable() {
     .expect("rtr ASPA renders");
     let config = &rendered.files["config.toml"];
     assert!(
-        config.contains("\n[rpki]\n[[rpki.cache_servers]]\naddress = \"127.0.0.1:3323\"\n"),
+        config.contains("\n[rpki]\nlocal_revalidation = true\n[[rpki.cache_servers]]\naddress = \"127.0.0.1:3323\"\n"),
         "{config}"
     );
     assert!(
@@ -3585,6 +3585,7 @@ fn aspa_verification_tags_and_per_client_reject_follow_arouteserver() {
         &rtr_options(),
     )
     .expect("per-client reject_invalid: false renders");
+    assert!(!rendered.files["config.toml"].contains("local_revalidation"));
     let client = &rendered.files["policy/client-as64500-1.rpol"];
     assert!(
         !client.contains("term reject-aspa-invalid"),

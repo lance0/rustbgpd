@@ -65,6 +65,85 @@ async fn advertised_explain_shows_deny_validation_in_text_and_json() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn accepted_aspa_invalid_explain_keeps_hops_with_their_paths() {
+    let server = test_support::spawn_mock_server(None).await;
+    let route = |peer: &str| proto::Route {
+        peer_address: peer.into(),
+        aspa_state: "invalid".into(),
+        ..Default::default()
+    };
+    *server.state.explain_best_path_response.lock().await = Some(proto::ExplainBestPathResponse {
+        prefix: "203.0.113.0".into(),
+        prefix_length: 24,
+        best_route: Some(route("192.0.2.1")),
+        best_aspa_invalid_hop: Some(proto::AspaInvalidHop {
+            customer_asn: 64496,
+            provider_asn: 64497,
+        }),
+        candidates: vec![
+            proto::BestPathCandidate {
+                route: Some(route("192.0.2.2")),
+                aspa_invalid_hop: Some(proto::AspaInvalidHop {
+                    customer_asn: 64498,
+                    provider_asn: 64499,
+                }),
+                ..Default::default()
+            },
+            proto::BestPathCandidate {
+                route: Some(route("192.0.2.3")),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+    for json in [false, true] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rbgp"));
+        command.args(["--addr", &server.addr]);
+        if json {
+            command.arg("--json");
+        }
+        let output = command
+            .args(["rib", "--prefix", "203.0.113.0/24", "--explain"])
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8(output.stdout).unwrap();
+        if json {
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(
+                value["best_aspa_invalid_hop"],
+                serde_json::json!({"customer_asn":64496,"provider_asn":64497})
+            );
+            assert_eq!(
+                value["candidates"][0]["aspa_invalid_hop"],
+                serde_json::json!({"customer_asn":64498,"provider_asn":64499})
+            );
+            assert!(value["candidates"][1].get("aspa_invalid_hop").is_none());
+        } else {
+            for (peer, evidence) in [
+                (
+                    "192.0.2.1",
+                    "NotProviderPlus: customer 64496 / provider 64497",
+                ),
+                (
+                    "192.0.2.2",
+                    "NotProviderPlus: customer 64498 / provider 64499",
+                ),
+                ("192.0.2.3", "no proven hop"),
+            ] {
+                let line = text.split_once(peer).unwrap().1.lines().nth(1).unwrap();
+                assert!(line.contains(evidence), "{text}");
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn srv6_invalid_only_explain_keeps_candidate_details_in_text_and_json() {
     let server = test_support::spawn_mock_server(None).await;
     *server.state.explain_best_path_response.lock().await = Some(proto::ExplainBestPathResponse {
@@ -78,6 +157,7 @@ async fn srv6_invalid_only_explain_keeps_candidate_details_in_text_and_json() {
                 next_hop: "2001:db8::11".to_string(),
                 ..Default::default()
             }),
+            aspa_invalid_hop: None,
             vs_best_reason: "srv6_sid_invalid".to_string(),
             vs_best_detail: "no semantically valid applicable SRv6 service SID".to_string(),
             vs_best_ordering: "worse".to_string(),

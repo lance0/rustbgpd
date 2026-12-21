@@ -509,7 +509,7 @@ fn emitted_rtr_aspa_policy_passes_rpol_and_daemon_checks() {
     let rendered = render(&serde_yaml::to_string(&value).unwrap(), &rtr_options()).unwrap();
     let config = &rendered.files["config.toml"];
     assert!(
-        config.contains("\n[rpki]\n[[rpki.cache_servers]]\naddress = \"127.0.0.1:3323\"\n"),
+        config.contains("\n[rpki]\nlocal_revalidation = true\n[[rpki.cache_servers]]\naddress = \"127.0.0.1:3323\"\n"),
         "{config}"
     );
     assert!(

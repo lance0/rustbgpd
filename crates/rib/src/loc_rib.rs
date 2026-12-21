@@ -385,6 +385,8 @@ impl LocRib {
             let previous = self.routes.get(&prefix);
             let changed = previous.is_none_or(|(old, _)| {
                 best_path_cmp(old, &new_best) != std::cmp::Ordering::Equal
+                    // Valid and Unknown tie, but export policy can distinguish them.
+                    || old.aspa_state != new_best.aspa_state
                     || old.next_hop != new_best.next_hop
                     || old.link_local_next_hop != new_best.link_local_next_hop
                     || old.next_hop_scope != new_best.next_hop_scope
@@ -4781,6 +4783,20 @@ mod tests {
                 // Identical replays must not generate another change.
                 assert!(!loc.recompute(baseline.prefix, [&replacement].into_iter()));
             }
+        }
+    }
+
+    #[test]
+    fn same_winner_publishes_aspa_changes_at_equal_preference() {
+        use rustbgpd_wire::AspaValidation::{Unknown, Valid};
+
+        let mut route = make_route(1, Ipv4Prefix::new(Ipv4Addr::LOCALHOST, 32), 100);
+        let mut loc = LocRib::new();
+        for verdict in [Unknown, Valid, Unknown] {
+            route.aspa_state = verdict;
+            assert!(loc.recompute(route.prefix, [&route].into_iter()));
+            assert_eq!(loc.get(&route.prefix).unwrap().aspa_state, verdict);
+            assert!(!loc.recompute(route.prefix, [&route].into_iter()));
         }
     }
 

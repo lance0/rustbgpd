@@ -415,45 +415,75 @@ fn validation_axis_check(response: &GetValidationPolicyPostureResponse, rpki: bo
             response.aspa_invalid.as_ref(),
         )
     };
-    let enforced = response.complete
-        && response.omitted == 0
-        && !response.scopes.is_empty()
-        && dimension_is_enforced(aggregate)
+    let complete = response.complete && response.omitted == 0 && !response.scopes.is_empty();
+    let aggregate_disposition = dimension_disposition(aggregate);
+    let mut any_scope_enforced = false;
+    let mut all_scope_enforced_or_not_applicable = true;
+    for scope in &response.scopes {
+        let dimension = if rpki {
+            scope.rpki_invalid.as_ref()
+        } else {
+            scope.aspa_invalid.as_ref()
+        };
+        match dimension_disposition(dimension) {
+            Some(ValidationPolicyDisposition::Enforced) => any_scope_enforced = true,
+            Some(ValidationPolicyDisposition::NotApplicable) => {}
+            _ => all_scope_enforced_or_not_applicable = false,
+        }
+    }
+    let enforced = complete
+        && aggregate_disposition == Some(ValidationPolicyDisposition::Enforced)
+        && any_scope_enforced
+        && all_scope_enforced_or_not_applicable;
+    let not_applicable = complete
+        && aggregate_disposition == Some(ValidationPolicyDisposition::NotApplicable)
         && response.scopes.iter().all(|scope| {
-            dimension_is_enforced(if rpki {
+            dimension_disposition(if rpki {
                 scope.rpki_invalid.as_ref()
             } else {
                 scope.aspa_invalid.as_ref()
-            })
+            }) == Some(ValidationPolicyDisposition::NotApplicable)
         });
+    let (status, detail) = if enforced {
+        (
+            CheckStatus::Ok,
+            format!(
+                "compiled import-policy disposition proves every applicable reported scope denies \
+                 {label} routes; this does not prove validation readiness/currentness, traffic, \
+                 intent, FIB state, or runtime enforcement"
+            ),
+        )
+    } else if not_applicable {
+        (
+            CheckStatus::Warn,
+            format!(
+                "{label} validation is not applicable to every reported scope; no applicable \
+                 scope was reported. This advisory does not report validation \
+                 readiness/currentness, traffic, intent, FIB state, or runtime enforcement"
+            ),
+        )
+    } else {
+        (
+            CheckStatus::Warn,
+            format!(
+                "compiled import-policy disposition does not prove every applicable reported \
+                 scope denies {label} routes; {advice}. This advisory does not report validation \
+                 readiness/currentness, traffic, intent, FIB state, or runtime enforcement"
+            ),
+        )
+    };
     Check {
         name: name.to_string(),
-        status: if enforced {
-            CheckStatus::Ok
-        } else {
-            CheckStatus::Warn
-        },
-        detail: if enforced {
-            format!(
-                "compiled import-policy disposition proves every reported scope denies {label} \
-                 routes; this does not prove validation readiness/currentness, traffic, intent, \
-                 FIB state, or runtime enforcement"
-            )
-        } else {
-            format!(
-                "compiled import-policy disposition does not prove every reported scope denies \
-                 {label} routes; {advice}. This advisory does not report validation \
-                 readiness/currentness, traffic, intent, FIB state, or runtime enforcement"
-            )
-        },
+        status,
+        detail,
     }
 }
 
-fn dimension_is_enforced(dimension: Option<&ValidationPolicyDimensionPosture>) -> bool {
-    dimension.is_some_and(|dimension| {
-        ValidationPolicyDisposition::try_from(dimension.disposition)
-            == Ok(ValidationPolicyDisposition::Enforced)
-    })
+fn dimension_disposition(
+    dimension: Option<&ValidationPolicyDimensionPosture>,
+) -> Option<ValidationPolicyDisposition> {
+    dimension
+        .and_then(|dimension| ValidationPolicyDisposition::try_from(dimension.disposition).ok())
 }
 
 fn validation_policy_posture_checks(
@@ -10895,6 +10925,32 @@ paths = ["x"]
                 .detail
                 .contains("`match_aspa_validation = \"invalid\"` and `action = \"deny\"`")
         );
+    }
+
+    #[test]
+    fn validation_posture_doctor_reports_not_applicable_distinctly() {
+        let enforced = ValidationPolicyDisposition::Enforced as i32;
+        let not_applicable = ValidationPolicyDisposition::NotApplicable as i32;
+        let checks =
+            validation_policy_posture_checks(Ok(posture_response(enforced, not_applicable)));
+        assert_eq!(checks[0].status, CheckStatus::Ok);
+        assert_eq!(checks[1].status, CheckStatus::Warn);
+        assert!(checks[1].detail.contains("not applicable"));
+        assert!(!checks[1].detail.contains("match_aspa_validation"));
+
+        let mut mixed = posture_response(enforced, enforced);
+        mixed
+            .scopes
+            .push(crate::proto::ValidationPolicyScopePosture {
+                scope: "192.0.2.20".to_string(),
+                kind: "static_peer".to_string(),
+                rpki_invalid: Some(posture_dimension(enforced)),
+                aspa_invalid: Some(posture_dimension(not_applicable)),
+            });
+        let checks = validation_policy_posture_checks(Ok(mixed));
+        assert_eq!(checks[0].status, CheckStatus::Ok);
+        assert_eq!(checks[1].status, CheckStatus::Ok);
+        assert!(checks[1].detail.contains("every applicable reported scope"));
     }
 
     #[test]

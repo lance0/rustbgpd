@@ -2218,6 +2218,83 @@ fn provenance_aspa(provider: u32) -> Arc<rustbgpd_rpki::AspaTable> {
     ]))
 }
 
+#[test]
+fn explain_best_path_proves_aspa_hops_from_received_paths_and_current_table() {
+    use rustbgpd_rpki::AspaInvalidHop;
+    use rustbgpd_wire::AspaValidation;
+
+    let mut manager = delta_manager();
+    manager.handle_aspa_cache_update(provenance_aspa(65099), None);
+    let mut winner = provenance_route(0, 65002);
+    let prefix = winner.prefix;
+    let peer = winner.peer;
+    // Import rewrote the path; the received hop, not the displayed path,
+    // must supply the evidence. The second path fails the first-AS check.
+    winner.received_as_path = Some(Arc::new(winner.as_path().cloned()));
+    winner.attributes = AttrSet::new(vec![PathAttribute::AsPath(AsPath {
+        segments: vec![AsPathSegment::AsSequence(vec![65002])],
+    })]);
+    let mut structural = provenance_route(0, 65098);
+    structural.path_id = 1;
+    receive_batch(&mut manager, peer, vec![winner, structural], None);
+    while manager.process_next_route_chunk() {}
+
+    let explain = |manager: &mut RibManager, lookup: bool| {
+        let (tx, mut rx) = oneshot::channel();
+        if lookup {
+            manager.handle_lookup_best_path(prefix, tx);
+        } else {
+            manager.handle_explain_best_path(prefix, None, tx);
+        }
+        rx.try_recv().unwrap().unwrap()
+    };
+    let hop = Some(AspaInvalidHop {
+        customer_asn: 65003,
+        provider_asn: 65002,
+    });
+    for lookup in [false, true] {
+        let reply = explain(&mut manager, lookup);
+        assert_eq!(reply.best.unwrap().aspa_state, AspaValidation::Invalid);
+        assert_eq!(reply.best_aspa_invalid_hop, hop);
+        assert_eq!(
+            reply.candidates[0].route.aspa_state,
+            AspaValidation::Invalid
+        );
+        assert_eq!(reply.candidates[0].aspa_invalid_hop, None);
+    }
+
+    // An authorized alternative makes the original winner a losing candidate.
+    let mut valid = provenance_route(0, 65002);
+    valid.path_id = 2;
+    valid.received_as_path = Some(Arc::new(Some(AsPath {
+        segments: vec![AsPathSegment::AsSequence(vec![65002])],
+    })));
+    receive_batch(&mut manager, peer, vec![valid], None);
+    while manager.process_next_route_chunk() {}
+    for lookup in [false, true] {
+        let reply = explain(&mut manager, lookup);
+        assert_eq!(reply.best.unwrap().path_id, 2);
+        assert_eq!(reply.best_aspa_invalid_hop, None);
+        let losing = reply
+            .candidates
+            .iter()
+            .find(|c| c.route.path_id == 0)
+            .unwrap();
+        assert_eq!(losing.aspa_invalid_hop, hop);
+    }
+
+    manager.handle_aspa_cache_update(provenance_aspa(65002), None);
+    let reply = explain(&mut manager, false);
+    assert_eq!(reply.best.unwrap().aspa_state, AspaValidation::Valid);
+    assert_eq!(reply.best_aspa_invalid_hop, None);
+    assert!(
+        reply
+            .candidates
+            .iter()
+            .all(|c| c.aspa_invalid_hop.is_none())
+    );
+}
+
 /// A batch whose weak provenance has expired must re-validate against the
 /// RIB's current table rather than keep its session verdicts.
 #[test]
@@ -2672,4 +2749,230 @@ fn aspa_cache_update_revalidates_ipv6_add_path_and_reruns_selection() {
         AspaValidation::Unknown
     );
     assert_eq!(manager.loc_rib.get(&prefix).unwrap().path_id, 1);
+}
+
+fn advertised_validation_fixture(
+    grouped: bool,
+) -> (
+    RibManager,
+    PeerId,
+    mpsc::Receiver<crate::update::OutboundRouteUpdate>,
+) {
+    let mut manager = if grouped {
+        let (_tx, rx) = mpsc::channel(1);
+        RibManager::new(
+            rx,
+            dummy_query_rx(),
+            None,
+            Some(Ipv4Addr::new(192, 0, 2, 254)),
+            BgpMetrics::new(),
+        )
+    } else {
+        delta_manager()
+    };
+    let target = peer_v4(Ipv4Addr::new(1, 0, 0, 2));
+    let (outbound_tx, outbound_rx) = mpsc::channel(64);
+    manager.handle_update(RibUpdate::PeerUp {
+        supersedes: None,
+        per_client_best: false,
+        interpret_rfc1997: true,
+        session_id: 0,
+        peer: target,
+        peer_asn: 65001,
+        peer_router_id: Ipv4Addr::new(1, 0, 0, 2),
+        outbound_tx,
+        export_policy: None,
+        sendable_families: ipv4_sendable(),
+        is_ebgp: true,
+        route_reflector_client: false,
+        orr_vantage: None,
+        add_path_send_families: if grouped {
+            vec![]
+        } else {
+            vec![((Afi::Ipv4, Safi::Unicast), 8)]
+        },
+        negotiated_orf_recv: vec![],
+        negotiated_llgr_families: vec![],
+    });
+    assert_eq!(manager.grouped_member_of(target).is_some(), grouped);
+    (manager, target, outbound_rx)
+}
+
+fn advertised_route_validation_state_case(grouped: bool) {
+    use crate::update::RouteQueryFilter;
+    use rustbgpd_rpki::{AspaRecord, AspaTable, VrpEntry, VrpTable};
+    use rustbgpd_wire::{AspaValidation, AspaValidationContext};
+
+    let (mut manager, target, _outbound_rx) = advertised_validation_fixture(grouped);
+    let source = Ipv4Addr::new(1, 0, 0, 1);
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), 24);
+    let mut route = make_route_with_as_path(prefix, source, vec![65002, 65001]);
+    route.aspa_context = crate::route::AspaContextId::intern(AspaValidationContext {
+        neighbor_asn: Some(65002),
+        local_role: None,
+        first_as_check_exempt: false,
+    });
+    receive_batch(&mut manager, peer_v4(source), vec![route], None);
+    drain_route_chunks(&mut manager);
+
+    let advertised = |manager: &mut RibManager, filter: Option<&RouteQueryFilter>| {
+        let (reply, mut response) = oneshot::channel();
+        manager.handle_query_routes_page_versioned(
+            RouteQueryScope::Advertised { peer: target },
+            filter,
+            None,
+            None,
+            10,
+            reply,
+        );
+        response.try_recv().unwrap().unwrap().routes
+    };
+    let rows = advertised(&mut manager, None);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].validation_state, RpkiValidation::NotFound);
+    assert_eq!(rows[0].aspa_state, AspaValidation::Unknown);
+    let valid_filter: RouteQueryFilter = Box::new(|route| {
+        route.validation_state == RpkiValidation::Valid && route.aspa_state == AspaValidation::Valid
+    });
+    assert!(advertised(&mut manager, Some(&valid_filter)).is_empty());
+
+    let vrps = Arc::new(VrpTable::new(vec![VrpEntry {
+        prefix: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 0)),
+        prefix_len: 24,
+        max_len: 24,
+        origin_asn: 65001,
+    }]));
+    manager.handle_rpki_cache_update(vrps, None);
+    let aspa = Arc::new(AspaTable::new(vec![AspaRecord {
+        customer_asn: 65001,
+        provider_asns: vec![65002],
+    }]));
+    manager.handle_aspa_cache_update(aspa, None);
+
+    let best = manager.loc_rib.get(&Prefix::V4(prefix)).unwrap();
+    assert_eq!(best.validation_state, RpkiValidation::Valid);
+    assert_eq!(best.aspa_state, AspaValidation::Valid);
+    let rows = advertised(&mut manager, None);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].validation_state, RpkiValidation::Valid);
+    assert_eq!(rows[0].aspa_state, AspaValidation::Valid);
+    let rows = advertised(&mut manager, Some(&valid_filter));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].validation_state, RpkiValidation::Valid);
+    assert_eq!(rows[0].aspa_state, AspaValidation::Valid);
+}
+
+#[test]
+fn advertised_route_validation_state_follows_cache_updates() {
+    advertised_route_validation_state_case(false);
+    advertised_route_validation_state_case(true);
+}
+
+fn advertised_route_validation_state_two_candidates_case(grouped: bool) {
+    use crate::update::RouteQueryFilter;
+    use rustbgpd_rpki::{AspaRecord, AspaTable, VrpEntry, VrpTable};
+    use rustbgpd_wire::{AspaValidation, AspaValidationContext};
+
+    let (mut manager, target, mut outbound_rx) = advertised_validation_fixture(grouped);
+    let source = Ipv4Addr::new(1, 0, 0, 1);
+
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), 24);
+    let context = |neighbor_asn| {
+        crate::route::AspaContextId::intern(AspaValidationContext {
+            neighbor_asn: Some(neighbor_asn),
+            local_role: None,
+            first_as_check_exempt: false,
+        })
+    };
+    let mut first = make_route_with_as_path(prefix, source, vec![65002, 65001]);
+    first.path_id = 1;
+    first.aspa_context = context(65002);
+    let mut second = make_route_with_as_path(prefix, source, vec![65002, 65004]);
+    second.path_id = 2;
+    second.aspa_context = context(65002);
+    receive_batch(&mut manager, peer_v4(source), vec![first, second], None);
+    drain_route_chunks(&mut manager);
+    while outbound_rx.try_recv().is_ok() {}
+
+    let advertised = |manager: &mut RibManager, filter: Option<&RouteQueryFilter>| {
+        let (reply, mut response) = oneshot::channel();
+        manager.handle_query_routes_page_versioned(
+            RouteQueryScope::Advertised { peer: target },
+            filter,
+            None,
+            None,
+            10,
+            reply,
+        );
+        response.try_recv().unwrap().unwrap().routes
+    };
+    assert!(advertised(&mut manager, None).iter().all(|route| {
+        route.validation_state == RpkiValidation::NotFound
+            && route.aspa_state == AspaValidation::Unknown
+    }));
+
+    let vrps = Arc::new(VrpTable::new(vec![VrpEntry {
+        prefix: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 0)),
+        prefix_len: 24,
+        max_len: 24,
+        origin_asn: 65001,
+    }]));
+    manager.handle_rpki_cache_update(vrps, None);
+    let aspa = Arc::new(AspaTable::new(vec![
+        AspaRecord {
+            customer_asn: 65001,
+            provider_asns: vec![65002],
+        },
+        AspaRecord {
+            customer_asn: 65004,
+            provider_asns: vec![65005],
+        },
+    ]));
+    manager.handle_aspa_cache_update(aspa, None);
+
+    let best = manager.loc_rib.get(&Prefix::V4(prefix)).unwrap();
+    let (best_validation, best_aspa) = (best.validation_state, best.aspa_state);
+    assert_eq!(best_validation, RpkiValidation::Valid);
+    assert_eq!(best_aspa, AspaValidation::Valid);
+    assert!(outbound_rx.is_empty(), "verdict-only change sent an UPDATE");
+    let rows = advertised(&mut manager, None);
+    if grouped {
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].validation_state, best_validation);
+        assert_eq!(rows[0].aspa_state, best_aspa);
+    } else {
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter().any(|route| {
+                route.validation_state == RpkiValidation::Valid
+                    && route.aspa_state == AspaValidation::Valid
+            }),
+            "the valid Add-Path candidate stayed stale: {rows:?}"
+        );
+        assert!(
+            rows.iter().any(|route| {
+                route.validation_state == RpkiValidation::Invalid
+                    && route.aspa_state == AspaValidation::Invalid
+            }),
+            "the invalid Add-Path candidate stayed stale: {rows:?}"
+        );
+    }
+    let valid_filter: RouteQueryFilter = Box::new(|route| {
+        route.validation_state == RpkiValidation::Valid && route.aspa_state == AspaValidation::Valid
+    });
+    let filtered = advertised(&mut manager, Some(&valid_filter));
+    assert_eq!(filtered.len(), 1);
+    if !grouped {
+        let invalid_filter: RouteQueryFilter = Box::new(|route| {
+            route.validation_state == RpkiValidation::Invalid
+                && route.aspa_state == AspaValidation::Invalid
+        });
+        assert_eq!(advertised(&mut manager, Some(&invalid_filter)).len(), 1);
+    }
+}
+
+#[test]
+fn advertised_route_validation_state_follows_cache_updates_for_two_candidates() {
+    advertised_route_validation_state_two_candidates_case(false);
+    advertised_route_validation_state_two_candidates_case(true);
 }

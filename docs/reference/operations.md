@@ -4425,9 +4425,13 @@ by interface:
 
 `rpki.invalid_route_policy` and `aspa.invalid_route_policy` are advisory compiled-policy
 disposition proofs. Green requires a complete, nonempty response whose aggregate and every
-scope are enforced; it does not claim readiness/currentness, traffic, intent, FIB state, or
-runtime enforcement. Missing or uncertain evidence is yellow, including `UNIMPLEMENTED`
-from an older daemon, and these warnings retain exit status 0.
+applicable scope are enforced; it does not claim readiness/currentness, traffic, intent,
+FIB state, or runtime enforcement. ASPA-invalid validation is not applicable to iBGP
+scopes, so those scopes report `NOT_APPLICABLE` and do not block green when an eBGP scope
+enforces the deny. A response with only not-applicable scopes is yellow and says so,
+rather than reporting that every scope denies ASPA-invalid routes. Missing or uncertain
+evidence is yellow, including `UNIMPLEMENTED` from an older daemon, and these warnings
+retain exit status 0.
 
 Doctor treats a present max-prefix restart countdown, including `0ms`, as an
 intentional yellow hold-down rather than a stuck-session failure; stale
@@ -5712,6 +5716,14 @@ identifies the decoded inner error. Valid RFC 9003 shutdown communication is an
 optional `reason`; it is escaped to printable ASCII and capped at 512 bytes.
 Malformed or absent communication is omitted, with malformed input retaining
 its separate warning.
+
+For an accepted ASPA-invalid route, `rbgp rib --prefix 203.0.113.0/24 --explain`
+prints the customer and excluded provider below the winner or candidate.
+The check uses the received path, which can differ from the path after import
+policy. `no proven hop` means the current table and session context do not
+identify a failing pair; a first-AS mismatch, for example, has no such pair.
+JSON omits `best_aspa_invalid_hop` or `candidates[].aspa_invalid_hop` when
+there is no pair.
 
 An RFC 9107 ORR peer's explain ranks the per-vantage candidate set the
 ORR export uses (with per-candidate cost output). When filtered or ignored

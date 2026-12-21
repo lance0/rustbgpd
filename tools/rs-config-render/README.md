@@ -766,6 +766,13 @@ Configured
 or large form) are added on receipt by `term tag-aspa-<state>` regardless of
 `reject_invalid`; shared hygiene still scrubs member-sent copies.
 
+If any client rejects ASPA-invalid routes on import, the renderer sets
+`local_revalidation = true` under `[rpki]`. This avoids requesting a full
+replay from each affected member on every ASPA change. The setting is global:
+it also covers origin validation and costs memory for pre-policy input.
+Changing it requires a restart. See the [retention limits and Route Refresh
+fallbacks](../../docs/reference/configuration.md#rpki).
+
 As in arouteserver, every client's export chain also filters ASPA-invalid
 routes, even when `reject_invalid` is false: `rs-aspa-export` follows
 `rs-rpki-invalid-export` (when present) and precedes site hooks and the
