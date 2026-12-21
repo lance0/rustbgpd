@@ -1133,7 +1133,7 @@ impl RibManager {
         if !self.pending_group_admitted.begin_paged_reconcile(peer) {
             return Err(Some(PacedFallbackCause::MissingProof));
         }
-        self.enroll_grouped_reconcile(peer, gid, 0);
+        self.enroll_grouped_reconcile(peer, gid, 0, None);
         Ok(())
     }
 
@@ -1180,24 +1180,36 @@ impl RibManager {
         if !self.pending_group_admitted.begin_paged_reconcile(peer) {
             return false;
         }
+        let replay_since = replay.and_then(|job| job.dirty_since);
         if live {
             self.abort_initial_member_replay(peer);
         }
         self.drop_peer_owing(peer);
         self.set_selection_partial_caught_up(peer, false);
         self.move_reconciling_member(peer, source, destination);
-        self.enroll_grouped_reconcile(peer, destination, rearms);
+        self.enroll_grouped_reconcile(peer, destination, rearms, replay_since);
         true
     }
 
-    fn enroll_grouped_reconcile(&mut self, peer: PeerId, gid: usize, rearms: u16) {
+    fn enroll_grouped_reconcile(
+        &mut self,
+        peer: PeerId,
+        gid: usize,
+        rearms: u16,
+        replay_since: Option<tokio::time::Instant>,
+    ) {
         let forced = self.force_outbound_peers.remove(&peer);
-        self.dirty_peers.remove(&peer);
         self.initial_member_replays.one_turn.remove(&peer);
-        let since = self
-            .dirty_since
-            .get(&peer)
-            .map_or_else(tokio::time::Instant::now, |episode| episode.since);
+        // The live replay predates any re-mark. The map outlives a dirty
+        // episode, so only a current mark can supply a missing start.
+        let marked_since = if self.dirty_peers.remove(&peer) {
+            self.dirty_since.get(&peer).map(|episode| episode.since)
+        } else {
+            None
+        };
+        let since = replay_since
+            .or(marked_since)
+            .unwrap_or_else(tokio::time::Instant::now);
         let previous = self.initial_member_replays.members.insert(
             peer,
             Replay {
