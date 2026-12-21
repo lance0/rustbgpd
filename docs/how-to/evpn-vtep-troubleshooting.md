@@ -555,6 +555,11 @@ the daemon's network namespace. The daemon retries with backoff and logs
 `EVPN inventory read recovered` when the dump succeeds. Each ownership
 dump and the complete reference check have a five-second deadline.
 
+After a restart, the 500-second cleanup window for group-backed Router MACs
+starts only after both the L3 nexthop inventory and the L3 row dump succeed.
+Routes, neighbors and single-destination Router MACs keep their original
+window, starting with the first successful L3 row dump.
+
 ### Stale tagged FDB rows after `apply_aliasing_ecmp` restart-flip
 
 **Symptom**: after flipping `apply_aliasing_ecmp = true → false` in
