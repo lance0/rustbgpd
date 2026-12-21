@@ -1669,14 +1669,23 @@ capability, which makes LLGR disregarded), has its stale routes removed at
 `PeerUp` (RFC 9494 §4.2: "a specific address family is not included in the
 newly received LLGR Capability, or the LLGR and accompanying GR Capability are
 not received in the re-established session at all"). A route the peer refreshed
-after that phase began is GR-stale once the session ends again, so the new GR
-capability decides (RFC 4724 §4.2): it stays if that capability lists the
-family. The F-bit clause is not implemented; see All GR Families Retained
-above. If End-of-RIB is still missing
-when the re-armed GR timer expires, promotion to LLGR follows the new OPEN's
-LLGR capability and Long-Lived Stale Times, not the previous session's. A
-family whose Long-Lived Stale Time is zero is purged at the end of its GR
-phase instead of being promoted.
+after that phase began is GR-stale after the next session end if that session
+gave the family a positive Restart Time. Until that time runs out, the new GR
+capability decides (RFC 4724 §4.2): the route stays if that capability lists
+the family. With a zero Restart Time and a positive Long-Lived Stale Time the
+route enters the LLGR phase at once, so the new LLGR capability decides. The
+F-bit clause is not implemented; see All GR Families Retained above.
+
+If End-of-RIB is still missing when the re-armed GR timer expires, promotion to
+LLGR follows the new OPEN's LLGR capability and Long-Lived Stale Times, not the
+previous session's. A family whose Long-Lived Stale Time is zero is purged at
+the end of its GR phase instead of being promoted.
+
+When a session that gave a family zero for both times ends, the family's
+LLGR-stale routes from an earlier restart are removed too, even if their
+original timer still runs. RFC 9494 §4.2 says of that case that "none of these
+procedures would apply (...), only those of the base BGP specification", which
+includes its rule for keeping stale routes across consecutive restarts.
 
 ### RFC 9494 §5 — Per-AFI/SAFI Configuration
 

@@ -2449,6 +2449,7 @@ async fn ending_llst_only_retention_forgets_the_llgr_parameters() {
         peer_up_superseding(&mut m, 4, Some(3));
         assert_eq!(held(&m, 1), None);
         assert!(!m.in_graceful_restart(peer()));
+        assert!(!m.llgr_peer_config.contains_key(&peer()));
         announce(&mut m, 4, 1);
         restart(&mut m, 4);
         m.sweep_gr_stale(peer());
