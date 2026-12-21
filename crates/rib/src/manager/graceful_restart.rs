@@ -1554,16 +1554,40 @@ impl RibManager {
         }
         self.with_selection_readiness(|manager| {
             manager.retire_page_topology(page_topology);
-            manager.sweep_llgr_stale_with_readiness(peer, families, &ended);
+            let session = manager.current_session_id(peer);
+            manager.sweep_llgr_stale_with_readiness(peer, families, &ended, session);
         });
 
         self.prune_exact_export_rejections();
         self.finish_llgr_expiry(peer, false);
     }
 
-    /// Purge, recompute, distribute and clean up after LLGR expiry under
-    /// the changing-count readiness owner the caller holds. Families in
-    /// `ended` lose their GR-stale paths too.
+    /// An earlier reconnect folded LLGR waiters into GR, but the original
+    /// LLST still identifies paths subject to RFC 9494 §4.2. After resolving
+    /// omitted waiter families, sweep only LLGR paths for any remaining
+    /// omissions. The new session has neither synchronized nor timed out.
+    pub(super) fn remove_unlisted_llgr_paths(&mut self, peer: PeerId, listed: &[(Afi, Safi)]) {
+        let omitted: Vec<_> = self
+            .llgr_stale_deadlines
+            .for_peer(peer)
+            .iter()
+            .map(|&((_, afi, safi), _)| (afi, safi))
+            .filter(|family| !listed.contains(family))
+            .collect();
+        if omitted.is_empty() {
+            return;
+        }
+        self.with_selection_readiness(|manager| {
+            manager.sweep_llgr_stale_with_readiness(peer, &omitted, &[], None);
+        });
+        self.prune_exact_export_rejections();
+        self.finish_llgr_expiry(peer, false);
+        self.prune_stale_suppliers(peer);
+    }
+
+    /// Purge, recompute, distribute and clean up under the changing-count
+    /// readiness owner. Families in `ended` lose their GR-stale paths too.
+    /// Only actual timer expiry can fence a replay before synchronization.
     #[expect(
         clippy::too_many_lines,
         reason = "family-scoped sweeps and recomputes across all seven route tables"
@@ -1573,6 +1597,7 @@ impl RibManager {
         peer: PeerId,
         families: &[(Afi, Safi)],
         ended: &[(Afi, Safi)],
+        expired_session: Option<u64>,
     ) {
         let peer_label = Self::owned_label(peer);
         let readiness = self.replacement_readiness.clone();
@@ -1585,10 +1610,9 @@ impl RibManager {
             || super::replacement_readiness_checkpoint_at(&readiness, "llgr_intern_cleanup", false);
         inventory();
 
-        let session = self.current_session_id(peer);
         for &(afi, safi) in families {
             inventory();
-            if let Some(id) = session
+            if let Some(id) = expired_session
                 && !self.selection_timer_synchronized(peer, id, (afi, safi))
             {
                 self.llgr_expired_before_sync
@@ -1719,7 +1743,7 @@ impl RibManager {
             || !labeled_affected.is_empty()
             || had_rtc_swept;
         if !affected.is_empty() {
-            info!(%peer, count = affected.len(), "swept stale routes at LLGR expiry");
+            info!(%peer, count = affected.len(), "swept stale routes at end of LLGR retention");
             self.stamp_received_write(peer);
             if let Some(peer_label) = &peer_label {
                 crate::manager::helpers::set_rib_prefixes(
