@@ -1539,6 +1539,15 @@ impl RtrClient {
                 RtrError::TransactionTimeout
             }
         };
+        let check_deadlines = || {
+            if expired() {
+                Err(RtrError::Expired)
+            } else if TokioInstant::now() >= deadline {
+                Err(RtrError::TransactionTimeout)
+            } else {
+                Ok(())
+            }
+        };
         let mut bytes: usize = 0;
         let mut restarts: u8 = 0;
 
@@ -1581,13 +1590,14 @@ impl RtrClient {
             let is_reset = tokio::time::timeout_at(io_deadline, self.send_query(stream, query))
                 .await
                 .map_err(|_| timed_out())??;
+            // A ready write can complete past the transaction deadline.
+            check_deadlines()?;
 
             loop {
                 while let Some(pdu) = self.next_pdu(parse_buf)? {
-                    // A ready read can carry PDUs past the captured data expiry.
-                    if expired() {
-                        return Err(RtrError::Expired);
-                    }
+                    // A ready read can carry PDUs past the captured expiry
+                    // or transaction deadline.
+                    check_deadlines()?;
                     match pdu {
                         RtrPdu::CacheResponse { session_id } => {
                             // One Cache Response opens one response. A second
@@ -1877,6 +1887,7 @@ impl RtrClient {
                                 );
                             }
 
+                            check_deadlines()?;
                             let expires_at = self.commit_end_of_data(
                                 (refresh, retry, expire),
                                 held_records,
@@ -1974,13 +1985,13 @@ impl RtrClient {
                     }
                 }
 
-                if expired() {
-                    return Err(RtrError::Expired);
-                }
+                check_deadlines()?;
                 let n = tokio::time::timeout_at(io_deadline, stream.read(read_buf))
                     .await
                     .map_err(|_| timed_out())?
                     .map_err(RtrError::Io)?;
+                // A ready read can complete past the transaction deadline.
+                check_deadlines()?;
                 if n == 0 {
                     return Err(RtrError::ConnectionClosed);
                 }

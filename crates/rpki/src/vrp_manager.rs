@@ -798,6 +798,12 @@ impl VrpManager {
                 accepted_at,
                 expires_at,
             } => {
+                if self
+                    .discard_if_expired(server, expires_at, "full table")
+                    .await
+                {
+                    return;
+                }
                 // The replaced table releases its charge when it is dropped;
                 // this one holds the new data's.
                 self.handle_accepted_update(
@@ -833,6 +839,12 @@ impl VrpManager {
                 accepted_at,
                 expires_at,
             } => {
+                if self
+                    .discard_if_expired(server, expires_at, "serial delta")
+                    .await
+                {
+                    return;
+                }
                 if self.cache_inventory.resync_pending.contains(&server) {
                     // An earlier update from this cache was lost, so this
                     // delta's base is not the set held here. Dropping it
@@ -864,6 +876,29 @@ impl VrpManager {
                 self.notify_end_of_data(server);
             }
         }
+    }
+
+    /// Drop an update whose absolute expiry already passed before the
+    /// manager could apply it, treating it as that cache expiring and
+    /// requiring a fresh full table for any later deltas.
+    async fn discard_if_expired(
+        &mut self,
+        server: SocketAddr,
+        expires_at: TokioInstant,
+        kind: &'static str,
+    ) -> bool {
+        if TokioInstant::now() < expires_at {
+            return false;
+        }
+        warn!(
+            %server,
+            update = kind,
+            "cache update expired before it was applied; removing its data and requiring resync"
+        );
+        self.remove_cache(server).await;
+        self.observe_removed(server);
+        self.request_resync(server);
+        true
     }
 
     /// Apply one data update in two steps: [`Self::stage`] builds everything
