@@ -4,8 +4,6 @@ Run `just check-gr` from the repository root to check the [retention model](Rete
 
 TLC checks the model only. Nothing replays it through Rust: the action map below is a hand mapping, so a change to those functions needs a matching change here.
 
-**The model is not identical to the current code.** It describes the intended rules. In five places the code differs and breaks an invariant; see [Open differences](#open-differences-from-the-code).
-
 ## Bounds
 
 One peer, two families, two paths per family. Each path is absent, fresh, GR-stale or LLGR-stale. The state also holds the GR and LLGR waiter sets, the GR timer, one Long-Lived Stale Time (LLST) timer per family, the captured LLGR parameters, the families whose LLST ran out during a replay, and the two gauges.
@@ -28,7 +26,7 @@ A waiter does not imply a stale path: a family waits for End-of-RIB even after a
 
 ## Seeded bugs
 
-The recipe edits temporary copies of the model. Each edit must report the named invariant and exit with TLC status 12.
+The recipe edits temporary copies of the model and checks only the named invariant on each. Each edit must report that invariant and exit with TLC status 12.
 
 | Seeded behavior | Invariant |
 |---|---|
@@ -38,20 +36,13 @@ The recipe edits temporary copies of the model. Each edit must report the named 
 | Shipped: the last End-of-RIB cleared the gauges while an earlier LLST still ran | `GaugesMatch` |
 | Shipped: an LLST that ran out while the peer was down left GR-stale paths | `StaleBounded` |
 | Shipped: an LLST that ran out during a replay could be started again | `Released` |
+| When a new session arrived before the old one's end, and only an LLST held retention, the new GR wait got no timer | `StaleBounded` |
+| In the same arrival order, LLGR waiters, not only the old session's OPEN, decided what was kept | `OmittedGone` |
+| Omission from LLGR alone also removed paths refreshed after LLGR began | `ListedRetained` |
+| A family withdrawn at a session end kept its LLST and LLGR waiter | `WaitersMatch` |
+| Ending retention held only by an LLST kept the captured LLGR parameters | `Released` |
 | Made up: End-of-RIB removes fresh paths | `RefreshedKept` |
 | Made up: End-of-RIB does not publish the stale-route gauge | `GaugesMatch` |
-
-## Open differences from the code
-
-`Gaps` in the model turns each of these on. The recipe checks that each one still breaks the named invariant. When one is fixed in Rust, delete its branch in the model, its line in `check.sh` and its row here. With all five on, `RefreshedKept` and `GaugesMatch` still hold; the recipe does not repeat that longer run.
-
-| Gap | Current code | Invariant |
-|---|---|---|
-| `timer` | `register_active_session` arms the GR timer only from an earlier timer or captured LLGR parameters. A replacement during retention held only by an LLST, with LLGR now disabled locally, marks the refreshed paths GR-stale with no timer | `WaitersMatch` |
-| `replaced-waiter` | `handle_peer_up` lets the LLGR waiters, not only the replaced session's OPEN, decide what to keep, and does not make those families GR waiters. Refreshed paths stay GR-stale although the new OPEN omits the family from GR | `OmittedGone` |
-| `llgr-omission` | `register_active_session` removes every stale path of an LLGR waiter omitted from LLGR, including refreshed paths whose family is still listed for GR | `ListedRetained` |
-| `llst` | `handle_peer_graceful_restart` withdraws a family the ending session does not retain but leaves its LLST and LLGR waiter, so the peer stays in retention without paths | `WaitersMatch` |
-| `config` | `abort_retention` keeps the captured LLGR parameters when only an LLST held retention. A later session without LLGR can then be promoted with them | `Released` |
 
 ## Left out
 
@@ -75,6 +66,7 @@ Functions are in `crates/rib/src/manager/`.
 | `PeerDown`, `Teardown`, `AbortRetention` | `peer_lifecycle.rs`: `handle_peer_down`, `peer_down_teardown_inner`, `abort_retention` |
 | `Phases` | `graceful_restart.rs`: `reset_retention_phases`; `../update.rs`: `retention_phases` |
 | `MarkStale` | `graceful_restart.rs`: `mark_gr_retention_with_readiness` |
+| `Settle` | `graceful_restart.rs`: `settle_ended_session_retention` |
 | `EnterLlgr` | `graceful_restart.rs`: `enter_llgr_phase_with_readiness` |
 | `GrTimer` | `graceful_restart.rs`: `sweep_gr_stale` |
 | `Llst`, `SweepLlgr` | `graceful_restart.rs`: `sweep_llgr_stale`, `sweep_llgr_stale_with_readiness` |

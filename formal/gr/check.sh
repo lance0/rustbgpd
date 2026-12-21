@@ -20,17 +20,22 @@ reject eor-gauge GaugesMatch 's/ELSE IF Retaining(d) THEN d/ELSE IF Retaining(d)
 # An LLST that ran out during an interrupted replay left its GR-stale paths,
 # or let the family start another one.
 reject llst-down StaleBounded 's/ended == IF s.up THEN {} ELSE due/ended == {}/'
-reject llst-renewed Released 's/left == Without(r.cfg, F)/left == r.cfg/'
+reject llst-renewed Released 's/!.cfg = Without(@, F)]/!.cfg = @]/'
 
 # Made-up faults for the checks that no bug above reaches first.
 reject sweep-fresh RefreshedKept 's/\[\] gr -> {"gr", "llgr"}/[] gr -> {"fresh", "gr", "llgr"}/'
 reject unpublished GaugesMatch 's/c == Publish(IF keep/c == (IF keep/'
 
-# Behavior of the current code that breaks an invariant; see README.md. When
-# one is fixed in Rust, delete its `Gaps` branch and its line here.
-gap() { reject "gap-$1" "$2" "s/^CONSTANT Gaps = {}/CONSTANT Gaps = {\"$1\"}/"; }
-gap timer WaitersMatch
-gap replaced-waiter OmittedGone
-gap llgr-omission ListedRetained
-gap llst WaitersMatch
-gap config Released
+# Fixed bugs in nested reconnects, three of them shipped. When a new session
+# arrived before the old one's end, a new GR wait got no timer,
+reject replaced-timer StaleBounded \
+    's/settled == Settle(marked.*/settled == [Settle(marked, gr, ph.only, cfg) EXCEPT !.grTimer = r.grTimer \\\/ r.cfg # NoLlgr]/'
+# and LLGR waiters, not only the old OPEN, decided what was kept.
+reject replaced-waiter OmittedGone \
+    's/gr == ph.gr$/gr == ph.gr \\ Set(r.llw)/; s/kept == .*/kept == gr \\cup ph.only \\cup Set(r.llw)/; s/settled == Settle(marked.*/settled == [Settle(marked, gr, ph.only, cfg) EXCEPT !.llw = Set(@) \\cup Set(r.llw), !.llst = @ \\cup r.llst]/'
+# A family still waiting for LLGR lost its refreshed paths with its LLGR ones.
+reject stale-llgr-waiter ListedRetained 's/settled == Settle(a, .*/settled == [Settle(a, ph.gr, ph.only, ph.llgr) EXCEPT !.llw = IF s.llw = Absent THEN @ ELSE Set(@) \\cup s.llw, !.llst = s.llst]/'
+# A withdrawn family kept its LLST.
+reject orphan-llst WaitersMatch 's/!.llst = @ \\cap (gr \\cup only), //'
+# Ending retention held only by an LLST kept the LLGR parameters.
+reject kept-config Released 's/!.llw = Absent, !.cfg = NoLlgr\]/!.llw = Absent, !.cfg = IF r.grw = Absent \/\\ r.llw = Absent THEN @ ELSE NoLlgr]/'

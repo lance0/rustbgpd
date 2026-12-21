@@ -4,12 +4,10 @@ EXTENDS Naturals, Sequences, FiniteSets, TLC
 \* Graceful Restart and LLGR stale-path retention for one peer. Operators
 \* follow the RIB manager functions named in README.md. `s` is the whole
 \* state, so an action composes the same steps the Rust handler calls.
-\* `Gaps` turns on current code behavior that breaks an invariant (README.md).
-CONSTANTS Paths, Gaps
+CONSTANTS Fam, Paths
 VARIABLE s
 
-Fam == {"v4", "v6"}
-Symmetry == Permutations(Paths)
+Symmetry == Permutations(Fam) \cup Permutations(Paths)
 
 \* A Rust map entry can be missing or hold an empty set. Keep both apart.
 Absent == {"absent"}
@@ -41,12 +39,9 @@ EndGrWait(r) == [r EXCEPT !.grw = Absent, !.grTimer = FALSE]
 \* Shared steps
 
 AbortRetention(r) ==
-    LET a == [r EXCEPT !.expired = {}, !.llst = {}, !.llw = Absent]
+    LET a == [r EXCEPT !.expired = {}, !.llst = {}, !.llw = Absent, !.cfg = NoLlgr]
         b == IF r.grw # Absent THEN EndGrWait(a) ELSE a
-        \* Gap: the config survives when only an LLST kept retention alive.
-        c == IF "config" \in Gaps /\ r.grw = Absent /\ r.llw = Absent THEN b
-             ELSE [b EXCEPT !.cfg = NoLlgr]
-    IN IF Retaining(r) THEN ClearGauges(c) ELSE c
+    IN IF Retaining(r) THEN ClearGauges(b) ELSE b
 
 Teardown(r) == [Drop(AbortRetention(r), Fam, {"fresh", "gr", "llgr"}) EXCEPT !.up = FALSE]
 ReleaseIfDeparted(r) == IF r.up THEN r ELSE Teardown(r)
@@ -60,11 +55,8 @@ Phases(r) ==
 
 MarkStale(r, retained, keepGr) ==
     LET a == IF keepGr THEN r ELSE Drop(r, retained, {"gr"})
-        b == Drop(Move(a, retained, {"fresh"}, "gr"), Fam \ retained, {"fresh", "gr", "llgr"})
-        llw == r.llw \cap retained
-    \* Gap: the withdrawn families keep their LLST and LLGR waiters.
-    IN IF "llst" \in Gaps THEN b
-       ELSE [b EXCEPT !.llst = @ \cap retained, !.llw = IF llw = {} THEN Absent ELSE llw]
+        b == Move(a, retained, {"fresh"}, "gr")
+    IN Drop(b, Fam \ retained, {"fresh", "gr", "llgr"})
 
 \* A running LLST is never restarted. A family with a new zero LLST stays a
 \* waiter while an earlier LLST runs.
@@ -74,6 +66,14 @@ EnterLlgr(r, F, cfg) ==
         b == [a EXCEPT !.llst = @ \cup promoted]
         waiting == promoted \cup (F \cap b.llst)
     IN IF waiting = {} THEN b ELSE [b EXCEPT !.llw = Set(@) \cup waiting]
+
+\* settle_ended_session_retention: what is left once the routes are marked.
+\* An earlier cycle survives only as the LLST of a family still retained.
+Settle(r, gr, only, cfg) ==
+    LET a == [r EXCEPT !.llst = @ \cap (gr \cup only), !.llw = Absent]
+        b == IF gr = {} THEN EndGrWait(a) ELSE [a EXCEPT !.grw = gr, !.grTimer = TRUE]
+        c == IF only = {} THEN b ELSE EnterLlgr(b, only, cfg)
+    IN [c EXCEPT !.cfg = cfg]
 
 FinishExpiry(r) ==
     IF r.llst # {} THEN Publish(r)
@@ -96,20 +96,24 @@ Resolve(r0, f, keepLlgr) ==
     IN IF ~gr /\ r.llw = Absent /\ f \notin r.llst THEN r
        ELSE IF Retaining(d) THEN d ELSE ClearGauges([d EXCEPT !.cfg = NoLlgr])
 
-RECURSIVE ResolveAll(_, _, _)
+\* The Rust loop order is arbitrary. Assert that it does not matter, which
+\* also makes the family symmetry sound.
 ResolveAll(r, F, keepLlgr) ==
     IF F = {} THEN r
     ELSE LET f == CHOOSE x \in F : TRUE
-         IN ResolveAll(Resolve(r, f, keepLlgr), F \ {f}, keepLlgr)
+             rest == F \ {f}
+             g == CHOOSE x \in rest : TRUE
+             t == Resolve(Resolve(r, f, keepLlgr), g, keepLlgr)
+         IN IF rest = {} THEN Resolve(r, f, keepLlgr)
+            ELSE CASE t = Resolve(Resolve(r, g, keepLlgr), f, keepLlgr)
+                      /\ Assert(Cardinality(F) = 2, "two families at most") -> t
+                   [] OTHER -> Assert(FALSE, "family order changes the result")
 
 \* sweep_llgr_stale_with_readiness. `ended` families also lose GR-stale
 \* paths. Only a real expiry on a live session bars a later retention.
 SweepLlgr(r, F, ended, expiredLive) ==
-    LET left == Without(r.cfg, F)
-        a == IF expiredLive
-             THEN [r EXCEPT !.expired = @ \cup F,
-                            !.cfg = IF \A f \in Fam : left[f] \in {"no", "off"}
-                                    THEN NoLlgr ELSE left]
+    LET a == IF expiredLive
+             THEN [r EXCEPT !.expired = @ \cup F, !.cfg = Without(@, F)]
              ELSE r
         b == [a EXCEPT !.llst = @ \ F, !.llw = @ \ F]
     IN Drop(Drop(b, F, {"llgr"}), ended, {"gr"})
@@ -134,16 +138,12 @@ Register(r, o) ==
         llgrOmitted == Set(r.llw) \ Listed(o)
         keep == (grOmitted \cap Listed(o)) \ llgrOmitted
         a == IF r.grw # Absent
-             \* Gap: no timer when the wait is new and no LLGR config remains.
-             THEN [r EXCEPT !.grTimer = @ \/ r.cfg # NoLlgr \/ "timer" \notin Gaps,
-                            !.grw = @ \cup Set(r.llw), !.llw = Absent]
+             THEN [r EXCEPT !.grw = @ \cup Set(r.llw), !.llw = Absent]
              ELSE IF r.llw # Absent
              THEN [r EXCEPT !.grTimer = TRUE, !.grw = r.llw, !.llw = Absent]
              ELSE r
-        \* Gap: omission from LLGR also ends the GR wait of a listed family.
-        waits == IF "llgr-omission" \in Gaps THEN {} ELSE Set(r.grw) \cap o.gr
         b == ResolveAll([a EXCEPT !.up = TRUE], keep, TRUE)
-        c == ResolveAll(b, (grOmitted \cup (llgrOmitted \ waits)) \ keep, FALSE)
+        c == ResolveAll(b, (grOmitted \cup llgrOmitted) \ keep, FALSE)
         unlisted == c.llst \ Listed(o)
         d == IF unlisted = {} THEN c ELSE FinishExpiry(SweepLlgr(c, unlisted, {}, FALSE))
         e == IF d.grw # Absent THEN [d EXCEPT !.cfg = LlgrConfig(o)] ELSE d
@@ -151,21 +151,17 @@ Register(r, o) ==
                            llgr |-> LlgrConfig(o)]]
 
 \* handle_peer_up when the retired session's end is still queued: the new
-\* PeerUp applies that session's reset itself.
+\* PeerUp applies that session's reset itself, by that session's OPEN.
 Retire(r) ==
     LET ph == Phases(r)
+        gr == ph.gr
+        kept == gr \cup ph.only
         a == [r EXCEPT !.expired = {}]
-        b == IF ph.gr \cup ph.only = {} THEN AbortRetention(a) ELSE a
-        \* Gap: LLGR waiters, not only the retired OPEN, decide what is kept,
-        \* and such a family does not become a GR waiter.
-        gap == "replaced-waiter" \in Gaps
-        grw == IF gap
-               THEN (Set(b.grw) \cap ph.gr) \cup (ph.gr \ Set(b.llw)) ELSE ph.gr
-        c == IF grw = {} THEN EndGrWait(b) ELSE [b EXCEPT !.grw = grw]
-        d == MarkStale(c, Set(c.grw) \cup ph.only \cup (IF gap THEN Set(c.llw) ELSE {}), FALSE)
-    IN IF ~Retaining(b) THEN Drop(b, Fam, {"fresh", "gr", "llgr"})
-       ELSE IF ph.only = {} THEN d
-       ELSE [EnterLlgr(d, ph.only, ph.llgr) EXCEPT !.cfg = ph.llgr]
+        b == IF kept = {} THEN AbortRetention(a) ELSE a
+        marked == MarkStale(b, kept, FALSE)
+        cfg == IF \A f \in Fam : ph.llgr[f] = "no" THEN NoLlgr ELSE ph.llgr
+        settled == Settle(marked, gr, ph.only, cfg)
+    IN IF Retaining(b) THEN settled ELSE Drop(b, Fam, {"fresh", "gr", "llgr"})
 
 ----------------------------------------------------------------------------
 \* `failed` names the postconditions the last step broke. It stays empty in
@@ -213,10 +209,8 @@ GracefulRestart(n) ==
     LET ph == Phases(s)
         families == ph.gr \cup ph.only
         a == MarkStale([s EXCEPT !.expired = {}, !.up = FALSE], families, n)
-        b == IF ph.gr = {} THEN EndGrWait(a) ELSE [a EXCEPT !.grw = ph.gr, !.grTimer = TRUE]
-        c == IF ph.only = {} THEN b ELSE EnterLlgr(b, ph.only, ph.llgr)
-        d == IF ph.llgr # NoLlgr THEN [c EXCEPT !.cfg = ph.llgr] ELSE c
-        t == [Publish(d) EXCEPT !.active = TRUE, !.open = NoOpen]
+        settled == Settle(a, ph.gr, ph.only, ph.llgr)
+        t == [Publish(settled) EXCEPT !.active = TRUE, !.open = NoOpen]
     IN /\ s.up
        /\ families # {}
        /\ Step("GracefulRestart", t, {<<"orphan", ~(t.llst \subseteq families)>>,
@@ -295,6 +289,7 @@ WaitersMatch ==
     /\ s.grTimer = (s.grw # Absent)
     /\ Set(s.llw) \subseteq s.llst
     /\ s.llw # Absent => s.llst # {}
+    /\ Set(s.grw) \cap Set(s.llw) = {}
     /\ \A f \in Fam : Kept(s, f, "gr") # {} => f \in s.grw
 GaugesMatch == s.gauge = Cardinality(Stale(s)) /\ s.active = Retaining(s)
 \* A peer with no session and no retention holds nothing. An LLST that
