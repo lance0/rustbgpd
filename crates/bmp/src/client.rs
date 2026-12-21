@@ -857,6 +857,63 @@ mod tests {
         handle.await.unwrap();
     }
 
+    /// A collector that closes an idle BMP connection must cause a reconnect
+    /// before the next BGP event: otherwise the next write lands on a dead TCP
+    /// connection (or reports one event lost) and the collector can stay
+    /// disconnected indefinitely while the session is quiet.
+    #[tokio::test(start_paused = true)]
+    async fn idle_collector_close_reconnects_without_an_outgoing_write() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (control_tx, mut control_rx) = mpsc::channel(8);
+        let client = BmpClient::new(
+            BmpClientConfig {
+                collector_id: 7,
+                collector_addr: addr,
+                reconnect_interval: 1,
+                version: BmpVersion::V3,
+            },
+            "rustbgpd".to_string(),
+            "test".to_string(),
+            control_tx,
+            BgpMetrics::new(),
+        );
+        let handle = tokio::spawn(client.run());
+
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let initiation = codec::encode_initiation("rustbgpd", "test", BmpVersion::V3);
+        let mut observed = vec![0; initiation.len()];
+        stream.read_exact(&mut observed).await.unwrap();
+        let BmpControlEvent::CollectorConnected {
+            sender: _generation_sender,
+            bootstrap,
+            ..
+        } = control_rx.recv().await.unwrap()
+        else {
+            panic!("expected connected");
+        };
+        bootstrap
+            .send(crate::types::BmpCollectorBootstrap {
+                generation: 1,
+                messages: Vec::new(),
+            })
+            .unwrap();
+        assert!(matches!(
+            control_rx.recv().await,
+            Some(BmpControlEvent::CollectorBootstrapComplete { generation: 1, .. })
+        ));
+
+        // The collector closes while the client has an empty live queue.
+        drop(stream);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let reconnected = tokio::time::timeout(Duration::from_secs(2), listener.accept()).await;
+        handle.abort();
+        assert!(
+            reconnected.is_ok(),
+            "client stayed on a collector-closed TCP connection without reconnecting"
+        );
+    }
+
     /// Load-bearing proof: treating every generation-channel close as daemon
     /// shutdown emits a Termination and exits instead of establishing the
     /// second TCP connection.
