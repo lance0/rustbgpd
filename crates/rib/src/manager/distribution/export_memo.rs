@@ -379,8 +379,12 @@ impl ExportMemo {
             usize::MAX,
         );
         modified.attributes = attrs;
-        if let Some(NextHopAction::Specific(addr)) = &nh {
+        if let Some(NextHopAction::Specific(addr)) = &nh
+            && modified.next_hop != *addr
+        {
             modified.next_hop = *addr;
+            modified.link_local_next_hop = None;
+            modified.next_hop_scope = None;
         }
         (modified, nh)
     }
@@ -599,8 +603,12 @@ mod tests {
             let nh = AttrSet::edit(&mut modified.attributes, |attrs| {
                 rustbgpd_policy::apply_modifications(attrs, mods)
             });
-            if let Some(NextHopAction::Specific(addr)) = &nh {
+            if let Some(NextHopAction::Specific(addr)) = &nh
+                && modified.next_hop != *addr
+            {
                 modified.next_hop = *addr;
+                modified.link_local_next_hop = None;
+                modified.next_hop_scope = None;
             }
             nh
         };
@@ -850,6 +858,43 @@ mod tests {
         assert!(next.export_policy_med());
         export.retire(&mut || {});
         assert_eq!(Arc::strong_count(&source), 1);
+    }
+
+    /// A specific rewrite changes the primary next hop, so the old link-local
+    /// companion and its scope cannot stay paired with the new address. Setting
+    /// the same primary keeps the companion that belongs to it.
+    #[test]
+    fn specific_next_hop_rewrite_clears_link_local_companion_and_scope() {
+        let mut route = route(AttrSet::new(attrs(100)));
+        route.prefix = Prefix::V6(rustbgpd_wire::Ipv6Prefix::new(
+            "2001:db8:100::".parse().unwrap(),
+            48,
+        ));
+        let received: IpAddr = "2001:db8::3".parse().unwrap();
+        let companion: std::net::Ipv6Addr = "fe80::3".parse().unwrap();
+        let scope = Box::new(crate::route::NextHopScope {
+            interface: Arc::from("eth0"),
+            ifindex: 7,
+        });
+        route.next_hop = received;
+        route.link_local_next_hop = Some(companion);
+        route.next_hop_scope = Some(scope.clone());
+        let edits = |next_hop| RouteModifications {
+            set_next_hop: Some(NextHopAction::Specific(next_hop)),
+            ..Default::default()
+        };
+        let mut memo = ExportMemo::default();
+
+        let (same, _) = memo.apply(&route, &edits(received));
+        assert_eq!(same.next_hop, received);
+        assert_eq!(same.link_local_next_hop, Some(companion));
+        assert_eq!(same.next_hop_scope.as_deref(), Some(scope.as_ref()));
+
+        let replacement: IpAddr = "2001:db8::4".parse().unwrap();
+        let (rewritten, _) = memo.apply(&route, &edits(replacement));
+        assert_eq!(rewritten.next_hop, replacement);
+        assert_eq!(rewritten.link_local_next_hop, None);
+        assert_eq!(rewritten.next_hop_scope, None);
     }
 
     #[test]
