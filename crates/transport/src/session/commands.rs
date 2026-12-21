@@ -1864,7 +1864,10 @@ impl PeerSession {
             }
         }
         match cmd {
-            PeerCommand::Start => {
+            PeerCommand::StartBfd(permit) if !self.config.link_state.accept_bfd_start(&permit) => {
+                ControlFlow::Continue(())
+            }
+            PeerCommand::Start | PeerCommand::StartBfd(_) => {
                 // RFC 4271 §8.2.2 ignores a start event outside Idle: a
                 // running session keeps its NOTIFICATION backoff streak.
                 if self.fsm.state() == SessionState::Idle {

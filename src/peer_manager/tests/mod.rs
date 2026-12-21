@@ -2076,6 +2076,7 @@ fn live_policy_test_manager() -> PeerManager {
 
 fn down(peer: IpAddr) -> crate::bfd_runtime::BfdStateChange {
     crate::bfd_runtime::BfdStateChange {
+        scope_permit: None,
         revision: 0,
         peer,
         state: rustbgpd_bfd::SessionState::Down,
@@ -2088,6 +2089,7 @@ fn down(peer: IpAddr) -> crate::bfd_runtime::BfdStateChange {
 /// A Down caused by the remote signaling `AdminDown` (RFC 5882 §4.1).
 fn remote_admin_down(peer: IpAddr) -> crate::bfd_runtime::BfdStateChange {
     crate::bfd_runtime::BfdStateChange {
+        scope_permit: None,
         revision: 0,
         peer,
         state: rustbgpd_bfd::SessionState::Down,
@@ -2099,6 +2101,7 @@ fn remote_admin_down(peer: IpAddr) -> crate::bfd_runtime::BfdStateChange {
 
 fn up(peer: IpAddr) -> crate::bfd_runtime::BfdStateChange {
     crate::bfd_runtime::BfdStateChange {
+        scope_permit: None,
         revision: 0,
         peer,
         state: rustbgpd_bfd::SessionState::Up,

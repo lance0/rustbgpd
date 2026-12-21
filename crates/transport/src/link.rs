@@ -11,8 +11,8 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 use tokio::sync::watch;
 
@@ -216,11 +216,45 @@ fn link_local_scope(local: SocketAddr, peer: SocketAddr) -> Option<u32> {
     }
 }
 
+/// A scoped BFD session is the sole strong owner. Never upgrade the weak
+/// reference: a reader must not extend another reader's permission.
+#[derive(Clone, Debug)]
+pub struct BfdPermit(Weak<()>);
+
+impl BfdPermit {
+    /// Borrow the lifetime of one actor registration.
+    #[must_use]
+    pub fn new(owner: &Arc<()>) -> Self {
+        Self(Arc::downgrade(owner))
+    }
+
+    /// False from retirement onward, even if the same index is reused.
+    #[must_use]
+    pub fn live(&self) -> bool {
+        self.0.strong_count() != 0
+    }
+}
+
+impl PartialEq for BfdPermit {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+
+impl Eq for BfdPermit {}
+
+#[derive(Debug, Default)]
+struct BfdScope {
+    index: Option<u32>,
+    permit: Option<BfdPermit>,
+    // If strict mode ends before delivery, an unguarded start is still owed.
+    start_pending: bool,
+}
+
 #[derive(Debug, Default)]
 struct LinkControls {
     enabled: AtomicBool,
-    // Zero means unconstrained. Strict peers pin dials to the permitted index.
-    bfd_scope: AtomicU32,
+    bfd_scope: Mutex<BfdScope>,
 }
 
 /// The monitor snapshot and live per-neighbor controls shared by the manager
@@ -293,19 +327,57 @@ impl LinkStateFeed {
         })
     }
 
-    /// Restrict new link-local connections to the strict BFD scope. `None`
-    /// removes the restriction when strict mode is disabled.
-    pub fn set_bfd_scope(&self, scope: Option<u32>) {
+    fn bfd_scope(&self) -> std::sync::MutexGuard<'_, BfdScope> {
         self.controls
             .bfd_scope
-            .store(scope.unwrap_or(0), Ordering::Relaxed);
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Publish the index and registration together. A replacement grant or
+    /// relaxation must reissue a start the old registration never delivered.
+    #[must_use]
+    pub fn set_bfd_scope(&self, index: Option<u32>, permit: Option<BfdPermit>) -> bool {
+        let mut scope = self.bfd_scope();
+        let replaced = scope.permit != permit;
+        let owed = replaced && scope.start_pending;
+        if replaced {
+            scope.start_pending = false;
+        }
+        scope.index = index;
+        scope.permit = permit;
+        owed
+    }
+
+    /// Capture the registration for a strict start, including a mailbox retry.
+    #[must_use]
+    pub fn bfd_start_command(&self) -> Option<crate::PeerCommand> {
+        let mut scope = self.bfd_scope();
+        let Some(permit) = scope.permit.clone() else {
+            return Some(crate::PeerCommand::Start);
+        };
+        if !permit.live() {
+            return None;
+        }
+        scope.start_pending = true;
+        Some(crate::PeerCommand::StartBfd(permit))
+    }
+
+    pub(crate) fn accept_bfd_start(&self, permit: &BfdPermit) -> bool {
+        let mut scope = self.bfd_scope();
+        if scope.permit.as_ref() != Some(permit) || !permit.live() {
+            return false;
+        }
+        scope.start_pending = false;
+        true
     }
 
     /// A new inbound connection or automatic dial must use the permitted scope.
     #[must_use]
     pub fn bfd_permits_scope(&self, index: u32) -> bool {
-        let scope = self.controls.bfd_scope.load(Ordering::Relaxed);
-        scope == 0 || scope == index
+        let scope = self.bfd_scope();
+        scope.index.is_none_or(|pin| pin == index)
+            && scope.permit.as_ref().is_none_or(BfdPermit::live)
     }
 
     /// Whether fast external failover is on for this neighbor now.

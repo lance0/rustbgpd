@@ -103,6 +103,8 @@ impl std::error::Error for BfdRuntimeConfigError {}
 /// stream, because a missed Down would leave BGP up.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BfdStateChange {
+    /// Scoped sessions alone can retire on a link reassignment.
+    pub(crate) scope_permit: Option<rustbgpd_transport::link::BfdPermit>,
     /// Configured session identity; stale notifications cannot affect replacements.
     pub revision: u64,
     /// Peer IP address.
@@ -302,26 +304,19 @@ pub struct BfdStateChangeReceiver {
 }
 
 impl BfdStateChangeReceiver {
-    /// Order a nonblocking command enqueue against publication of a newer
-    /// level. The callback must not wait or re-enter the change channel.
-    pub(crate) fn with_pending<T>(
-        events: Option<&Self>,
+    /// A pending level can supersede a retry. Never hold the channel lock
+    /// while sending to transport.
+    pub(crate) fn has_pending_where(
+        &self,
         peer: IpAddr,
-        enqueue: impl FnOnce(Option<&BfdStateChange>) -> T,
-    ) -> T {
-        let Some(events) = events else {
-            return enqueue(None);
-        };
-        let pending = events
-            .pending
+        predicate: impl FnOnce(&BfdStateChange) -> bool,
+    ) -> bool {
+        self.pending
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        enqueue(
-            pending
-                .get(&peer)
-                .and_then(Option::as_ref)
-                .map(|p| &p.latest),
-        )
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&peer)
+            .and_then(Option::as_ref)
+            .is_some_and(|p| predicate(&p.latest))
     }
 
     /// Receive the next (coalesced) state change, or `None` once every sender
@@ -1112,6 +1107,7 @@ mod linux {
     /// One running session plus its provenance.
     struct Entry {
         revision: u64,
+        scope_owner: Option<std::sync::Arc<()>>,
         session: Session,
         peer: IpAddr,
         /// See [`BfdSessionParams::peer_label`].
@@ -1152,6 +1148,27 @@ mod linux {
         /// Per-timer epoch; bumped on (re)arm/stop so stale heap entries are
         /// recognized and skipped when they pop.
         epochs: HashMap<TimerKind, u64>,
+    }
+
+    impl Entry {
+        fn scope_permit(&self) -> Option<rustbgpd_transport::link::BfdPermit> {
+            self.scope_owner
+                .as_ref()
+                .map(rustbgpd_transport::link::BfdPermit::new)
+        }
+
+        fn retire(&mut self) -> Vec<Action> {
+            // Revoke even dequeued Up reports and already queued starts
+            // before changing the FSM, not when publishing its actions.
+            self.scope_owner = None;
+            self.session.administratively_down()
+        }
+
+        fn retire_reassigned(&mut self) -> Vec<Action> {
+            let mut stop = self.retire();
+            stop.retain(|action| !matches!(action, Action::SendPacket(_)));
+            stop
+        }
     }
 
     #[derive(PartialEq, Eq)]
@@ -1380,6 +1397,7 @@ mod linux {
                     actor.reconcile(&command.desired, metrics, status_tx);
                     let states = actor.sessions.values().map(|entry| {
                         state_change_tx.pending_state(entry.peer).unwrap_or(BfdStateChange {
+                            scope_permit: entry.scope_permit(),
                             revision: entry.revision, peer: entry.peer,
                             state: entry.session.state(), diagnostic: entry.last_diagnostic,
                             remote_admin_down: entry.session.remote_admin_down(), previous: None,
@@ -1506,6 +1524,7 @@ mod linux {
             };
             let entry = Entry {
                 revision: params.revision,
+                scope_owner: params.scope_id.map(|_| std::sync::Arc::new(())),
                 session,
                 peer: params.peer,
                 peer_label: params.peer_label.clone(),
@@ -1615,6 +1634,7 @@ mod linux {
                 .sessions
                 .values()
                 .map(|e| BfdStateChange {
+                    scope_permit: e.scope_permit(),
                     revision: e.revision,
                     peer: e.peer,
                     state: e.session.state(),
@@ -1671,7 +1691,7 @@ mod linux {
             } else {
                 None
             };
-            let mut actions = entry.session.administratively_down();
+            let mut actions = entry.retire();
             // Send the final packet separately: reassignment cancels the entire
             // linger window, whereas a dropped datagram still needs retries.
             let packet = actions
@@ -1880,13 +1900,11 @@ mod linux {
             if retired {
                 // Stop both timers after this batch's re-arms. Report local
                 // AdminDown to the manager, but never send it on the lost link.
-                let mut stop = self
+                let stop = self
                     .sessions
                     .get_mut(&peer)
                     .expect("active sender")
-                    .session
-                    .administratively_down();
-                stop.retain(|action| !matches!(action, Action::SendPacket(_)));
+                    .retire_reassigned();
                 self.apply_actions(peer, stop, metrics);
             }
             retired
@@ -1981,6 +1999,7 @@ mod linux {
                         // (previous=Some(old)): the consumer may tear BGP down
                         // on a genuine Down, not just release.
                         self.state_change_tx.send(BfdStateChange {
+                            scope_permit: self.sessions[&peer].scope_permit(),
                             revision: self.sessions[&peer].revision,
                             peer,
                             state: new,
@@ -2098,7 +2117,7 @@ mod linux {
                 let actions = self
                     .sessions
                     .get_mut(&peer)
-                    .map(|e| e.session.administratively_down())
+                    .map(Entry::retire)
                     .unwrap_or_default();
                 self.apply(peer, actions, metrics);
             }
@@ -2828,10 +2847,21 @@ mod linux {
             actor.apply(peer, actions, &metrics);
             let up = changes.try_recv().unwrap();
             assert_eq!(up.state, SessionState::Up);
-            links.send_replace(scope_snapshot("other"));
-            assert!(actor.apply(peer, vec![reply], &metrics));
-            links.send_replace(scope_snapshot("eth1"));
-            crate::peer_manager::PeerManager::test_dequeued_bfd_up(params, rx, changes, up).await;
+            crate::peer_manager::PeerManager::test_dequeued_bfd_up(params, rx, changes, up, || {
+                links.send_replace(scope_snapshot("other"));
+                assert!(actor.apply_actions(peer, vec![reply], &metrics));
+                let stop = actor.sessions.get_mut(&peer).unwrap().retire_reassigned();
+                assert_eq!(
+                    actor.sessions[&peer].session.state(),
+                    SessionState::AdminDown
+                );
+                links.send_replace(scope_snapshot("eth1"));
+                // Pause after retirement, before publishing the resulting actions.
+                move || {
+                    actor.apply_actions(peer, stop, &metrics);
+                }
+            })
+            .await;
         }
 
         #[tokio::test(start_paused = true)]
@@ -5901,12 +5931,13 @@ bfd = {{ profile = "p" }}
     }
 
     mod state_change_channel {
-        use super::super::{BfdStateChange, BfdStateChangeReceiver, state_change_channel};
+        use super::super::{BfdStateChange, state_change_channel};
         use crate::test_support::ip;
         use rustbgpd_bfd::{Diagnostic, SessionState};
 
         fn change(previous: Option<SessionState>, state: SessionState) -> BfdStateChange {
             BfdStateChange {
+                scope_permit: None,
                 revision: 0,
                 peer: ip("10.0.0.2"),
                 state,
@@ -5961,9 +5992,7 @@ bfd = {{ profile = "p" }}
                     (taken.peer, taken.state, taken.previous),
                     (a, SessionState::Down, Some(SessionState::Up))
                 );
-                BfdStateChangeReceiver::with_pending(Some(&rx), a, |pending| {
-                    assert!(pending.is_none(), "a taken change is gone");
-                });
+                assert!(!rx.has_pending_where(a, |_| true), "a taken change is gone");
                 assert!(rx.try_take_if(|_| true).is_none());
             }
             assert_eq!(rx.wake.len(), 1, "takes do not accumulate tokens");

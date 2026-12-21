@@ -99,11 +99,51 @@ fn scoped_session(config: TransportConfig) -> PeerSession {
 }
 
 #[tokio::test]
+async fn queued_bfd_start_requires_the_same_live_registration_at_execution() {
+    use crate::link::BfdPermit;
+    let mut session = scoped_session(scoped_config("eth1", 4, snapshot_with("eth1", 4)));
+    session.stop_requested = true;
+    let feed = session.config.link_state.clone();
+    let old = Arc::new(());
+    assert!(!feed.set_bfd_scope(Some(4), Some(BfdPermit::new(&old))));
+    let queued = feed.bfd_start_command().unwrap();
+    drop(old);
+    assert!(!feed.bfd_permits_scope(4));
+    assert!(session.handle_command(queued).await.is_continue());
+    assert!(session.stop_requested);
+    assert_eq!(session.fsm.state(), SessionState::Idle);
+    assert!(session.connect_task.is_none());
+    assert!(
+        feed.set_bfd_scope(None, None),
+        "relaxation still owes a start"
+    );
+
+    let former = Arc::new(());
+    assert!(!feed.set_bfd_scope(Some(4), Some(BfdPermit::new(&former))));
+    let stale = feed.bfd_start_command().unwrap();
+    let replacement = Arc::new(());
+    assert!(feed.set_bfd_scope(Some(4), Some(BfdPermit::new(&replacement))));
+    assert!(session.handle_command(stale).await.is_continue());
+    assert!(session.stop_requested);
+    assert_eq!(session.fsm.state(), SessionState::Idle);
+    assert!(
+        session
+            .handle_command(feed.bfd_start_command().unwrap())
+            .await
+            .is_continue()
+    );
+    assert!(!session.stop_requested);
+    assert_ne!(session.fsm.state(), SessionState::Idle);
+    assert!(!feed.set_bfd_scope(None, None), "already started");
+    session.connect_task.take().unwrap().abort();
+}
+
+#[tokio::test]
 async fn reconnect_requires_a_permit_for_the_resolved_scope() {
     let config = scoped_config("eth1", 4, snapshot_with("eth1", 9));
     let manager = config.link_state.clone();
     let mut session = scoped_session(config);
-    manager.set_bfd_scope(Some(4));
+    assert!(!manager.set_bfd_scope(Some(4), None));
     session.start_connect_attempt();
     assert_eq!(scope_of(&session.config), Some(4));
     assert_eq!(
@@ -118,7 +158,7 @@ async fn reconnect_requires_a_permit_for_the_resolved_scope() {
         .unwrap()
         .expect_err("scope 9 has no permit");
     assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
-    manager.set_bfd_scope(Some(9));
+    assert!(!manager.set_bfd_scope(Some(9), None));
     session.start_connect_attempt();
     assert_eq!(scope_of(&session.config), Some(9));
     assert_eq!(
