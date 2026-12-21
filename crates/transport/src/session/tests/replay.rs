@@ -653,6 +653,79 @@ async fn exercise_live_replay_admission(wait: ReplayAdmissionWait) {
     assert!(replay_ended);
 }
 
+/// A graceful-restart close read during a replay admission wait ends the wait
+/// and is answered inside the peer manager's 500 ms bound, not withdrawn while
+/// the five-second replay window runs. Without graceful restart it would keep
+/// the session, so it does not end the replay.
+#[tokio::test(start_paused = true)]
+async fn replay_admission_yields_to_a_graceful_restart_close_that_applies() {
+    const CALLER_BOUND: Duration = Duration::from_millis(500);
+
+    for applies in [true, false] {
+        let (mut session, _old_rib_rx, mut old_bmp_rx) =
+            make_test_session_with_rib_and_bmp(65001, 65002);
+        session.config.bmp_rib_out = true;
+        let (client, _server) = connected_stream_pair().await;
+        session.test_install_stream(client);
+        establish_test_session(&mut session, 65002).await;
+        while old_bmp_rx.try_recv().is_ok() {}
+        if applies {
+            run_loop::negotiate_graceful_restart(&mut session, false);
+        }
+        let (commands, receiver) = mpsc::channel(8);
+        session.commands = receiver;
+        // Begin waits behind a held event on a one-slot BMP channel.
+        let (bmp_tx, _bmp_rx) = mpsc::channel(1);
+        session.bmp_tx = Some(bmp_tx.clone());
+        bmp_tx
+            .try_send(BmpEvent::RouteMonitoring {
+                peer_info: session.build_bmp_peer_info(),
+                update_pdu: Bytes::from_static(b"held admission"),
+            })
+            .unwrap();
+        let (reply, mut replay_response) = oneshot::channel();
+        commands
+            .try_send(PeerCommand::ReplayOutbound { reply })
+            .unwrap();
+        let started = tokio::time::Instant::now();
+        // Read the replay's answer before dropping the actor drops its sender.
+        let (closed, replayed) = {
+            let actor = session.run();
+            tokio::pin!(actor);
+            let close =
+                crate::PeerHandle::close_for_graceful_restart_with(commands.clone(), CALLER_BOUND);
+            tokio::pin!(close);
+            let closed = tokio::select! {
+                biased;
+                closed = &mut close => closed,
+                _ = &mut actor => close.await,
+            };
+            (closed, replay_response.try_recv())
+        };
+        let elapsed = tokio::time::Instant::now() - started;
+        if applies {
+            assert_eq!(closed, Ok(true), "the close is decided, not withdrawn");
+            assert_eq!(elapsed, Duration::ZERO);
+            assert!(matches!(
+                replayed,
+                Ok(Err(PeerCommandError::ReplayUnavailable(_)))
+            ));
+        } else {
+            assert!(
+                matches!(closed, Err(PeerCommandError::TimedOut { .. })),
+                "{closed:?}"
+            );
+            assert_eq!(elapsed, CALLER_BOUND);
+            assert_eq!(
+                replayed,
+                Err(oneshot::error::TryRecvError::Empty),
+                "a close that would keep the session does not end the replay"
+            );
+            assert_eq!(session.fsm.state(), SessionState::Established);
+        }
+    }
+}
+
 /// A link check read during a replay admission wait is judged on arrival.
 /// With its interface up it takes no slot, so a snapshot behind it is
 /// answered while the replay keeps waiting. With its interface down it ends

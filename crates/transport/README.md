@@ -46,6 +46,8 @@ interface down it counts as a session close. When it would only purge routes
 retained from an earlier connection, it waits in the queue like a routine
 command. One held check covers later ones, and it reads the current link
 state, so it becomes a close if the session's own interface goes down.
+A graceful-restart close, sent when the peer opens a new connection, counts as
+a session close when it would end the session.
 This does not impose a wall-clock bound on initial sorting, an individual
 encoding slice, or other session work.
 Abandoned read-only snapshots are discarded, including deferred diagnostics

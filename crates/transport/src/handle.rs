@@ -1102,7 +1102,10 @@ impl PeerCommand {
     }
 
     /// Commands that tear the session down or reset it. Owned output work
-    /// must not make them wait.
+    /// must not make them wait. `CheckLinks` and `CloseForGracefulRestart`
+    /// depend on session state, which `deferred_commands_stop` checks. The
+    /// other conditional retirements keep an Established session, the only
+    /// kind that owns output work.
     pub(crate) fn closes_session(&self) -> bool {
         matches!(
             self,
