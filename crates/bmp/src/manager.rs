@@ -946,8 +946,9 @@ impl BmpManager {
                     self.handle_event(&event).await;
                 }
                 self.fence_and_abort_dumps().await;
-                // RFC 9069 §5.3: emit Peer Down only on a generation whose
-                // bootstrap actually carried the matching Loc-RIB Peer Up.
+                // RFC 9069 §5.3: emit Peer Down only for a generation whose
+                // bootstrap carried the matching Loc-RIB Peer Up, including a
+                // pending bootstrap the client will finish before Termination.
                 if let Some(cfg) = self.loc_rib.clone() {
                     let now = std::time::SystemTime::now();
                     let mut memo: [Option<Bytes>; 2] = [None, None];
@@ -957,9 +958,13 @@ impl BmpManager {
                                 sender,
                                 loc_rib_peer_up,
                                 ..
+                            }
+                            | CollectorPhase::BootstrapPending {
+                                sender,
+                                loc_rib_peer_up,
+                                ..
                             } => (sender, *loc_rib_peer_up),
-                            CollectorPhase::Disconnected
-                            | CollectorPhase::BootstrapPending { .. } => continue,
+                            CollectorPhase::Disconnected => continue,
                         };
                         if !loc_rib_peer_up {
                             continue;

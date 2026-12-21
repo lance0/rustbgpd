@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use rustbgpd_telemetry::BgpMetrics;
-use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
@@ -49,7 +49,7 @@ impl BmpClient {
 
     async fn close_generation_and_retry(
         &self,
-        receiver: mpsc::Receiver<Bytes>,
+        mut receiver: mpsc::Receiver<Bytes>,
         mut stream: TcpStream,
         generation: u64,
         shutdown: &mut watch::Receiver<bool>,
@@ -61,11 +61,19 @@ impl BmpClient {
             self.config.collector_addr,
             generation,
         );
-        drop(receiver);
         if reconnect_shutdown_requested(shutdown) {
+            while let Ok(message) = receiver.try_recv() {
+                if Self::write_all_with_timeout(&mut stream, &message)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
             self.send_termination(&mut stream).await;
             return true;
         }
+        drop(receiver);
         drop(stream);
         wait_post_connect_retry(shutdown, backoff, max_backoff).await;
         reconnect_shutdown_requested(shutdown)
@@ -484,30 +492,59 @@ impl BmpClient {
                 }
             }
 
-            // Stream messages until error or channel close
+            // Stream messages until error or channel close. Also observe the
+            // collector's read side: a remote close while idle must reconnect
+            // before the next outgoing write.
+            let mut discard = [0u8; 64];
             loop {
-                let Some(msg) = rx.recv().await else {
-                    if reconnect_shutdown_requested(&reconnect_shutdown) {
-                        // Coordinated shutdown closes the generation sender
-                        // only after the manager's final messages are queued.
-                        self.send_termination(&mut stream).await;
-                        info!(collector = %addr, "BMP client shutting down");
-                        return;
+                let event = tokio::select! {
+                    read = stream.read(&mut discard) => match read {
+                        Ok(0) | Err(_) => Err(()),
+                        Ok(_) => continue,
+                    },
+                    message = rx.recv() => Ok(message),
+                };
+                let msg = match event {
+                    Ok(Some(msg)) => msg,
+                    Err(()) => {
+                        if self
+                            .close_generation_and_retry(
+                                rx,
+                                stream,
+                                bootstrap.generation,
+                                &mut reconnect_shutdown,
+                                &mut post_connect_backoff,
+                                max_backoff,
+                            )
+                            .await
+                        {
+                            return;
+                        }
+                        continue 'reconnect;
                     }
-                    if self
-                        .close_generation_and_retry(
-                            rx,
-                            stream,
-                            bootstrap.generation,
-                            &mut reconnect_shutdown,
-                            &mut post_connect_backoff,
-                            max_backoff,
-                        )
-                        .await
-                    {
-                        return;
+                    Ok(None) => {
+                        if reconnect_shutdown_requested(&reconnect_shutdown) {
+                            // Coordinated shutdown closes the generation sender
+                            // only after the manager's final messages are queued.
+                            self.send_termination(&mut stream).await;
+                            info!(collector = %addr, "BMP client shutting down");
+                            return;
+                        }
+                        if self
+                            .close_generation_and_retry(
+                                rx,
+                                stream,
+                                bootstrap.generation,
+                                &mut reconnect_shutdown,
+                                &mut post_connect_backoff,
+                                max_backoff,
+                            )
+                            .await
+                        {
+                            return;
+                        }
+                        continue 'reconnect;
                     }
-                    continue 'reconnect;
                 };
                 if Self::generation_closed(&rx, &reconnect_shutdown) {
                     if self
