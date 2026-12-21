@@ -47,10 +47,15 @@ impl BmpClient {
         rx.is_closed() && !reconnect_shutdown_requested(stop)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the teardown owns the receiver, stream, generation, shutdown watch and retry state together"
+    )]
     async fn close_generation_and_retry(
         &self,
         mut receiver: mpsc::Receiver<Bytes>,
         mut stream: TcpStream,
+        stream_clean: bool,
         generation: u64,
         shutdown: &mut watch::Receiver<bool>,
         backoff: &mut Duration,
@@ -62,15 +67,19 @@ impl BmpClient {
             generation,
         );
         if reconnect_shutdown_requested(shutdown) {
-            while let Ok(message) = receiver.try_recv() {
-                if Self::write_all_with_timeout(&mut stream, &message)
-                    .await
-                    .is_err()
-                {
-                    break;
+            if stream_clean {
+                while let Ok(message) = receiver.try_recv() {
+                    if Self::write_all_with_timeout(&mut stream, &message)
+                        .await
+                        .is_err()
+                    {
+                        // A failed write may have left a partial frame on the
+                        // wire; do not append Termination to it.
+                        return true;
+                    }
                 }
+                self.send_termination(&mut stream).await;
             }
-            self.send_termination(&mut stream).await;
             return true;
         }
         drop(receiver);
@@ -150,6 +159,7 @@ impl BmpClient {
     async fn wait_post_connect_retry_or_terminate<W>(
         &self,
         stream: &mut W,
+        stream_clean: bool,
         shutdown: &mut watch::Receiver<bool>,
         backoff: &mut Duration,
         max_backoff: Duration,
@@ -158,12 +168,16 @@ impl BmpClient {
         W: AsyncWrite + Unpin,
     {
         if reconnect_shutdown_requested(shutdown) {
-            self.send_termination(stream).await;
+            if stream_clean {
+                self.send_termination(stream).await;
+            }
             return true;
         }
         wait_post_connect_retry(shutdown, backoff, max_backoff).await;
         if reconnect_shutdown_requested(shutdown) {
-            self.send_termination(stream).await;
+            if stream_clean {
+                self.send_termination(stream).await;
+            }
             return true;
         }
         false
@@ -183,7 +197,7 @@ impl BmpClient {
         if let Err(error) = Self::write_all_with_timeout(stream, message).await {
             warn!(collector = %self.config.collector_addr, %error, "failed to send BMP Initiation");
             return if self
-                .wait_post_connect_retry_or_terminate(stream, shutdown, backoff, max_backoff)
+                .wait_post_connect_retry_or_terminate(stream, false, shutdown, backoff, max_backoff)
                 .await
             {
                 PostConnectWriteOutcome::Shutdown
@@ -312,6 +326,7 @@ impl BmpClient {
                         if self
                             .wait_post_connect_retry_or_terminate(
                                 &mut stream,
+                                true,
                                 &mut reconnect_shutdown,
                                 &mut post_connect_backoff,
                                 max_backoff,
@@ -332,6 +347,7 @@ impl BmpClient {
                         if self
                             .wait_post_connect_retry_or_terminate(
                                 &mut stream,
+                                true,
                                 &mut reconnect_shutdown,
                                 &mut post_connect_backoff,
                                 max_backoff,
@@ -352,6 +368,7 @@ impl BmpClient {
                     if self
                         .wait_post_connect_retry_or_terminate(
                             &mut stream,
+                            true,
                             &mut reconnect_shutdown,
                             &mut post_connect_backoff,
                             max_backoff,
@@ -372,6 +389,7 @@ impl BmpClient {
                     if self
                         .wait_post_connect_retry_or_terminate(
                             &mut stream,
+                            true,
                             &mut reconnect_shutdown,
                             &mut post_connect_backoff,
                             max_backoff,
@@ -389,6 +407,7 @@ impl BmpClient {
                         .close_generation_and_retry(
                             rx,
                             stream,
+                            true,
                             bootstrap.generation,
                             &mut reconnect_shutdown,
                             &mut post_connect_backoff,
@@ -406,6 +425,7 @@ impl BmpClient {
                         .close_generation_and_retry(
                             rx,
                             stream,
+                            false,
                             bootstrap.generation,
                             &mut reconnect_shutdown,
                             &mut post_connect_backoff,
@@ -423,6 +443,7 @@ impl BmpClient {
                     .close_generation_and_retry(
                         rx,
                         stream,
+                        true,
                         bootstrap.generation,
                         &mut reconnect_shutdown,
                         &mut post_connect_backoff,
@@ -458,6 +479,7 @@ impl BmpClient {
                         .close_generation_and_retry(
                             rx,
                             stream,
+                            true,
                             bootstrap.generation,
                             &mut reconnect_shutdown,
                             &mut post_connect_backoff,
@@ -479,6 +501,7 @@ impl BmpClient {
                         .close_generation_and_retry(
                             rx,
                             stream,
+                            true,
                             bootstrap.generation,
                             &mut reconnect_shutdown,
                             &mut post_connect_backoff,
@@ -498,6 +521,7 @@ impl BmpClient {
             let mut discard = [0u8; 64];
             loop {
                 let event = tokio::select! {
+                    biased;
                     read = stream.read(&mut discard) => match read {
                         Ok(0) | Err(_) => Err(()),
                         Ok(_) => continue,
@@ -511,6 +535,7 @@ impl BmpClient {
                             .close_generation_and_retry(
                                 rx,
                                 stream,
+                                false,
                                 bootstrap.generation,
                                 &mut reconnect_shutdown,
                                 &mut post_connect_backoff,
@@ -534,6 +559,7 @@ impl BmpClient {
                             .close_generation_and_retry(
                                 rx,
                                 stream,
+                                true,
                                 bootstrap.generation,
                                 &mut reconnect_shutdown,
                                 &mut post_connect_backoff,
@@ -551,6 +577,7 @@ impl BmpClient {
                         .close_generation_and_retry(
                             rx,
                             stream,
+                            true,
                             bootstrap.generation,
                             &mut reconnect_shutdown,
                             &mut post_connect_backoff,
@@ -570,6 +597,7 @@ impl BmpClient {
                             .close_generation_and_retry(
                                 rx,
                                 stream,
+                                false,
                                 bootstrap.generation,
                                 &mut reconnect_shutdown,
                                 &mut post_connect_backoff,
@@ -894,11 +922,139 @@ mod tests {
         handle.await.unwrap();
     }
 
+    /// Load-bearing proof: removing the stream-cleanliness guard writes the
+    /// queued frame and Termination to a connection left partial by a failed
+    /// write. Shutdown must simply drop that connection.
+    #[tokio::test]
+    async fn failed_stream_shutdown_drops_queued_message_and_termination() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client_stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        let (control_tx, mut control_rx) = mpsc::channel(8);
+        let (_shutdown_tx, mut shutdown) = watch::channel(true);
+        let client = BmpClient::new(
+            BmpClientConfig {
+                collector_id: 7,
+                collector_addr: addr,
+                reconnect_interval: 1,
+                version: BmpVersion::V3,
+            },
+            "rustbgpd".to_string(),
+            "test".to_string(),
+            control_tx,
+            BgpMetrics::new(),
+        );
+        let (sender, rx) = mpsc::channel(4);
+        sender
+            .send(Bytes::from_static(b"queued-after-failed-write"))
+            .await
+            .unwrap();
+        let mut backoff = Duration::from_secs(1);
+        assert!(
+            client
+                .close_generation_and_retry(
+                    rx,
+                    client_stream,
+                    false,
+                    21,
+                    &mut shutdown,
+                    &mut backoff,
+                    Duration::from_secs(1),
+                )
+                .await
+        );
+        assert!(matches!(
+            control_rx.try_recv(),
+            Ok(BmpControlEvent::CollectorDisconnected { generation: 21, .. })
+        ));
+        let mut tail = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), server.read_to_end(&mut tail))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            tail.is_empty(),
+            "failed stream received queued frame or Termination: {tail:?}"
+        );
+        drop(sender);
+    }
+
+    /// Load-bearing proof: without `biased;` here, a ready queued event can
+    /// win the randomized select over the collector's ready EOF and be written
+    /// to a half-closed connection before the client notices the close.
+    #[tokio::test]
+    async fn collector_eof_precedes_ready_queued_event() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (control_tx, mut control_rx) = mpsc::channel(8);
+        let client = BmpClient::new(
+            BmpClientConfig {
+                collector_id: 7,
+                collector_addr: addr,
+                reconnect_interval: 30,
+                version: BmpVersion::V3,
+            },
+            "rustbgpd".to_string(),
+            "test".to_string(),
+            control_tx,
+            BgpMetrics::new(),
+        );
+        let handle = tokio::spawn(client.run());
+
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let initiation = codec::encode_initiation("rustbgpd", "test", BmpVersion::V3);
+        let mut observed = vec![0; initiation.len()];
+        stream.read_exact(&mut observed).await.unwrap();
+        let BmpControlEvent::CollectorConnected {
+            sender, bootstrap, ..
+        } = control_rx.recv().await.unwrap()
+        else {
+            panic!("expected connected");
+        };
+        let (mut read_half, write_half) = stream.into_split();
+        sender
+            .try_send(Bytes::from_static(b"queued-event-must-not-reach-collector"))
+            .unwrap();
+        drop(write_half);
+        // Let the reactor observe the collector's FIN while the client still
+        // waits for its bootstrap acknowledgement, so both select branches
+        // are ready on its first live-loop poll.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        bootstrap
+            .send(crate::types::BmpCollectorBootstrap {
+                generation: 17,
+                messages: Vec::new(),
+            })
+            .unwrap();
+        assert!(matches!(
+            control_rx.recv().await,
+            Some(BmpControlEvent::CollectorBootstrapComplete { generation: 17, .. })
+        ));
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), control_rx.recv())
+                .await
+                .unwrap(),
+            Some(BmpControlEvent::CollectorDisconnected { generation: 17, .. })
+        ));
+        let mut tail = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), read_half.read_to_end(&mut tail))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            tail.is_empty(),
+            "queued event reached the half-closed collector: {tail:?}"
+        );
+        drop(sender);
+        handle.abort();
+    }
+
     /// A collector that closes an idle BMP connection must cause a reconnect
     /// before the next BGP event: otherwise the next write lands on a dead TCP
     /// connection (or reports one event lost) and the collector can stay
     /// disconnected indefinitely while the session is quiet.
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn idle_collector_close_reconnects_without_an_outgoing_write() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -942,7 +1098,6 @@ mod tests {
 
         // The collector closes while the client has an empty live queue.
         drop(stream);
-        tokio::time::advance(Duration::from_millis(1)).await;
         let reconnected = tokio::time::timeout(Duration::from_secs(2), listener.accept()).await;
         handle.abort();
         assert!(
