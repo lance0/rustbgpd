@@ -1451,6 +1451,238 @@ async fn second_reconnect_must_list_the_original_llgr_family() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn second_reconnect_omitting_only_gr_keeps_the_original_llgr_path() {
+    for end_first in [true, false] {
+        for expire in [false, true] {
+            let mut m = test_manager();
+            replay_before_expiry(&mut m, true).await;
+            let key = (peer(), Afi::Ipv4, Safi::Unicast);
+            let deadline = m.llgr_stale_deadlines[&key];
+            if end_first {
+                m.handle_update(llgr_restart_end(2));
+            }
+
+            // Session 2 refreshed only route 1. Session 3 drops IPv4 from
+            // GR, but preserves forwarding and still lists IPv4 for LLGR.
+            let mut llgr = llgr_both();
+            llgr[0].forwarding_preserved = true;
+            m.handle_update(reconnect_context(3, vec![DUAL_STACK[1]], llgr));
+            peer_up_superseding(&mut m, 3, Some(2));
+            assert_eq!(held(&m, 1), None, "GR-stale path must be removed");
+            assert!(m.loc_rib.get(&v4(1)).is_none());
+            assert_eq!(
+                held(&m, 2),
+                Some((false, true, true)),
+                "end_first={end_first}"
+            );
+            assert!(m.loc_rib.get(&v4(2)).unwrap().is_llgr_stale);
+            assert_eq!(m.llgr_stale_deadlines[&key], deadline);
+            assert_eq!(super::gr_llgr::gr_gauges(&m, peer()), (1.0, 1.0));
+
+            announce(&mut m, 3, 1);
+            if expire {
+                tokio::time::advance(deadline - tokio::time::Instant::now()).await;
+                m.sweep_expired_llgr_stale(deadline);
+            } else {
+                end_of_rib(&mut m, 3);
+            }
+            assert_eq!(held(&m, 1), Some((false, false, true)));
+            assert_eq!(held(&m, 2), None);
+            assert!(m.loc_rib.get(&v4(2)).is_none());
+            assert!(!m.llgr_stale_deadlines.contains_key(&key));
+        }
+    }
+}
+
+/// A replacement `PeerUp` before the previous session ends must not
+/// clear an LLGR-stale path that is retained only by its original
+/// deadline after a GR-capability omission removed the final GR waiter.
+/// Mutation-red: the reset guard checks only `gr_peers` and `llgr_peers`,
+/// so it clears route 2 at the replacement `PeerUp`.
+#[tokio::test(start_paused = true)]
+async fn replacement_after_gr_only_omission_preserves_llgr_stale_path() {
+    let mut m = test_manager();
+    replay_before_expiry(&mut m, true).await;
+    let key = (peer(), Afi::Ipv4, Safi::Unicast);
+    let deadline = m.llgr_stale_deadlines[&key];
+
+    // Session 3 omits IPv4 from GR but still lists it for LLGR (and drops
+    // IPv6 entirely); that removes every GR waiter, leaving only the
+    // original IPv4 LLST deadline.
+    let mut llgr = llgr_both();
+    llgr[0].forwarding_preserved = true;
+    llgr.truncate(1);
+    m.handle_update(reconnect_context(3, Vec::new(), llgr));
+    peer_up_superseding(&mut m, 3, Some(2));
+    assert_eq!(held(&m, 2), Some((false, true, true)));
+    assert!(!m.gr_peers.contains_key(&peer()));
+    assert!(!m.llgr_peers.contains_key(&peer()));
+    assert!(m.in_graceful_restart(peer()));
+
+    // Session 4 replaces session 3 before session 3 ends.
+    peer_up_superseding(&mut m, 4, Some(3));
+    assert_eq!(
+        held(&m, 2),
+        Some((false, true, true)),
+        "replacement must preserve the deadline-only LLGR-stale path"
+    );
+    assert!(m.loc_rib.get(&v4(2)).is_some_and(|r| r.is_llgr_stale));
+    assert_eq!(m.llgr_stale_deadlines[&key], deadline);
+}
+
+fn stage_reconnect_context(
+    manager: &mut RibManager,
+    peer: PeerId,
+    session_id: u64,
+    gr_families: Vec<(Afi, Safi)>,
+    llgr_families: Vec<(Afi, Safi)>,
+) {
+    manager.handle_update(RibUpdate::SetPeerGracefulRestartContext {
+        peer,
+        session_id,
+        peer_restart_state: true,
+        peer_gr_helper: true,
+        peer_restart_time: 120,
+        peer_gr_families: gr_families,
+        peer_enhanced_refresh: false,
+        peer_llgr_families: llgr_families
+            .into_iter()
+            .map(|(afi, safi)| rustbgpd_wire::LlgrFamily {
+                afi,
+                safi,
+                forwarding_preserved: true,
+                stale_time: 60,
+            })
+            .collect(),
+        local_llgr_stale_time: 3600,
+    });
+}
+
+fn peer_up_with_families(
+    manager: &mut RibManager,
+    peer: PeerId,
+    session_id: u64,
+    supersedes: Option<u64>,
+    sendable: Vec<(Afi, Safi)>,
+    llgr: Vec<(Afi, Safi)>,
+) -> mpsc::Receiver<OutboundRouteUpdate> {
+    let (outbound_tx, outbound_rx) = mpsc::channel(64);
+    manager.handle_update(RibUpdate::PeerUp {
+        peer,
+        session_id,
+        supersedes: supersedes.and_then(std::num::NonZeroU64::new),
+        peer_asn: 65001,
+        peer_router_id: Ipv4Addr::new(192, 0, 2, 254),
+        outbound_tx,
+        export_policy: None,
+        sendable_families: sendable,
+        is_ebgp: true,
+        route_reflector_client: false,
+        orr_vantage: None,
+        per_client_best: false,
+        interpret_rfc1997: true,
+        add_path_send_families: Vec::new(),
+        negotiated_orf_recv: Vec::new(),
+        negotiated_llgr_families: llgr,
+    });
+    outbound_rx
+}
+
+fn drain_outbound(out_rx: &mut mpsc::Receiver<OutboundRouteUpdate>) {
+    while out_rx.try_recv().is_ok() {}
+}
+
+/// A reconnect that omits the retained RTC family from GR (still listing
+/// LLGR) removes the final GR waiter while preserving the LLGR-stale RTC
+/// route and its deadline. Its initial dump must still derive RTC
+/// membership from that retained interest and carry the covered VPN route.
+/// Mutation-red: the membership guard checks only `gr_peers`, so it installs
+/// empty membership and withholds the VPN route.
+#[tokio::test(start_paused = true)]
+async fn rtc_gr_omission_with_deadline_only_retention_advertises_covered_vpn() {
+    let mut m = test_manager();
+    let target = peer();
+    let target_addr = Ipv4Addr::new(192, 0, 2, 1);
+    let source_addr = Ipv4Addr::new(10, 0, 0, 1);
+    let source = peer_v4(source_addr);
+    let rtc = (Afi::Ipv4, Safi::RtConstrain);
+
+    let mut source_rx =
+        peer_up_with_families(&mut m, source, 0, None, vpn_rtc_sendable(), Vec::new());
+    drain_outbound(&mut source_rx);
+    let vpn = make_vpn_rib_route_with_rts(source_addr, 100, vec![rt(100)]);
+    let vpn_key = vpn.key();
+    m.handle_update(RibUpdate::VpnRoutesReceived {
+        session_id: 0,
+        peer: source,
+        announced: vec![vpn],
+        withdrawn: vec![],
+    });
+    drain_route_chunks(&mut m);
+
+    let mut target_rx =
+        peer_up_with_families(&mut m, target, 1, None, vpn_rtc_sendable(), Vec::new());
+    drain_outbound(&mut target_rx);
+    m.handle_update(RibUpdate::RtcRoutesReceived {
+        session_id: 1,
+        peer: target,
+        announced: vec![make_rtc_rib_route(target_addr, 100, 100)],
+        withdrawn: vec![],
+    });
+    drain_route_chunks(&mut m);
+    drain_outbound(&mut target_rx);
+
+    // Session 1 enters GR with only RTC retained, then its GR timer
+    // promotes that family to LLGR while preserving the stale interest.
+    m.handle_update(RibUpdate::PeerGracefulRestart {
+        peer: target,
+        session_id: 1,
+        restart_time: 90,
+        stale_routes_time: 60,
+        gr_families: vec![rtc],
+        peer_notification_gr: false,
+        peer_llgr_capable: true,
+        peer_llgr_families: vec![rustbgpd_wire::LlgrFamily {
+            afi: rtc.0,
+            safi: rtc.1,
+            forwarding_preserved: true,
+            stale_time: 60,
+        }],
+        llgr_stale_time: 60,
+    });
+    tokio::time::advance(Duration::from_secs(90)).await;
+    m.sweep_gr_stale(target);
+    let key = (target, rtc.0, rtc.1);
+    assert!(m.llgr_peers.get(&target).is_some_and(|s| s.contains(&rtc)));
+    assert!(m.llgr_stale_deadlines.contains_key(&key));
+
+    // Session 2 reconnects during LLGR and restores RTC to the GR waiters.
+    stage_reconnect_context(&mut m, target, 2, vec![rtc], vec![rtc]);
+    let mut second_rx =
+        peer_up_with_families(&mut m, target, 2, Some(1), vpn_rtc_sendable(), vec![rtc]);
+    drain_outbound(&mut second_rx);
+    assert!(m.gr_peers.get(&target).is_some_and(|s| s.contains(&rtc)));
+
+    // Session 3 replaces session 2 before End-of-RIB, omitting RTC from GR
+    // but still listing it in LLGR, so the omission leaves deadline-only
+    // retention and the membership guard must still see graceful restart.
+    stage_reconnect_context(&mut m, target, 3, Vec::new(), vec![rtc]);
+    let mut third_rx =
+        peer_up_with_families(&mut m, target, 3, Some(2), vpn_rtc_sendable(), vec![rtc]);
+    assert!(!m.gr_peers.contains_key(&target));
+    assert!(!m.llgr_peers.contains_key(&target));
+    assert!(m.in_graceful_restart(target));
+    assert!(m.llgr_stale_deadlines.contains_key(&key));
+    let updates: Vec<_> = std::iter::from_fn(|| third_rx.try_recv().ok()).collect();
+    assert!(
+        updates
+            .iter()
+            .any(|update| update.vpn_announce.iter().any(|r| r.key() == vpn_key)),
+        "initial dump must carry the VPN route covered by retained RTC interest"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn original_llst_while_down_expires_both_stale_kinds_without_renewal() {
     let mut m = test_manager();
     replay_before_expiry(&mut m, true).await;
