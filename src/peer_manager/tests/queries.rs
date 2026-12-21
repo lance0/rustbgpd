@@ -1234,3 +1234,42 @@ async fn health_probes_are_not_held_behind_a_peer_snapshot_while_prestage_is_wit
         let _ = managed.into_parts().0.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn aspa_posture_reports_not_applicable_for_ibgp_only() {
+    use rustbgpd_api::peer_types::ValidationPolicyDisposition;
+
+    let mut manager = test_peer_manager();
+    let ibgp: IpAddr = "192.0.2.20".parse().unwrap();
+    insert_test_managed_peer_with_asn(
+        &mut manager,
+        ibgp,
+        65001,
+        stalled_policy_query_handle(),
+        false,
+    );
+
+    let snapshot = manager.validation_policy_posture();
+    assert_eq!(snapshot.scopes.len(), 1);
+    assert_eq!(
+        snapshot.scopes[0].aspa_invalid.reason,
+        "not_applicable_ibgp"
+    );
+    assert_eq!(
+        snapshot.scopes[0].aspa_invalid.disposition,
+        ValidationPolicyDisposition::NotApplicable
+    );
+    assert_eq!(
+        snapshot.aspa_invalid.disposition,
+        ValidationPolicyDisposition::NotApplicable
+    );
+    assert_eq!(
+        snapshot.aspa_invalid.reason, "all_scopes_not_applicable",
+        "iBGP-only ASPA posture claimed every scope was enforced"
+    );
+    assert_eq!(
+        snapshot.rpki_invalid.disposition,
+        ValidationPolicyDisposition::Unenforced,
+        "RPKI still applies to iBGP"
+    );
+}

@@ -128,7 +128,10 @@ fn scope_snapshot(
 }
 
 fn not_applicable() -> ValidationPolicyDimensionSnapshot {
-    dimension_snapshot(ValidationPolicyDisposition::Enforced, "not_applicable_ibgp")
+    dimension_snapshot(
+        ValidationPolicyDisposition::NotApplicable,
+        "not_applicable_ibgp",
+    )
 }
 
 fn analyze(
@@ -195,15 +198,33 @@ fn aggregate(
         ValidationDimension::Aspa => &scope.aspa_invalid,
     });
     let mut any = false;
+    let mut any_applicable = false;
     let mut all_enforced = true;
     for row in rows {
         any = true;
-        if row.disposition == ValidationPolicyDisposition::Unenforced {
-            return dimension_snapshot(ValidationPolicyDisposition::Unenforced, "scope_unenforced");
+        match row.disposition {
+            ValidationPolicyDisposition::Unenforced => {
+                return dimension_snapshot(
+                    ValidationPolicyDisposition::Unenforced,
+                    "scope_unenforced",
+                );
+            }
+            ValidationPolicyDisposition::NotApplicable => {}
+            ValidationPolicyDisposition::Enforced => {
+                any_applicable = true;
+            }
+            ValidationPolicyDisposition::Unknown => {
+                any_applicable = true;
+                all_enforced = false;
+            }
         }
-        all_enforced &= row.disposition == ValidationPolicyDisposition::Enforced;
     }
-    if complete && any && all_enforced {
+    if complete && any && !any_applicable {
+        dimension_snapshot(
+            ValidationPolicyDisposition::NotApplicable,
+            "all_scopes_not_applicable",
+        )
+    } else if complete && any && all_enforced {
         dimension_snapshot(ValidationPolicyDisposition::Enforced, "all_scopes_enforced")
     } else {
         dimension_snapshot(

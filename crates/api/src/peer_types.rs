@@ -1951,12 +1951,13 @@ pub struct DynamicNeighborInfo {
     pub description: String,
 }
 
-/// Internal tri-state used by the validation-policy posture RPC.
+/// Internal disposition used by the validation-policy posture RPC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValidationPolicyDisposition {
     Enforced,
     Unenforced,
     Unknown,
+    NotApplicable,
 }
 
 /// One dimension's result and stable explanatory token.

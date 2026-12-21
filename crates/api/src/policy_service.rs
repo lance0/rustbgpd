@@ -2540,6 +2540,9 @@ fn posture_dimension_to_proto(
         ValidationPolicyDisposition::Enforced => proto::ValidationPolicyDisposition::Enforced,
         ValidationPolicyDisposition::Unenforced => proto::ValidationPolicyDisposition::Unenforced,
         ValidationPolicyDisposition::Unknown => proto::ValidationPolicyDisposition::Unknown,
+        ValidationPolicyDisposition::NotApplicable => {
+            proto::ValidationPolicyDisposition::NotApplicable
+        }
     };
     proto::ValidationPolicyDimensionPosture {
         disposition: disposition.into(),
@@ -3484,6 +3487,7 @@ mod tests {
             ValidationPolicyDisposition::Enforced,
             ValidationPolicyDisposition::Unenforced,
             ValidationPolicyDisposition::Unknown,
+            ValidationPolicyDisposition::NotApplicable,
         ] {
             let proto = posture_dimension_to_proto(&ValidationPolicyDimensionSnapshot {
                 disposition,
