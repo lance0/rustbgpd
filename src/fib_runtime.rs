@@ -9406,6 +9406,72 @@ metric = 200
         assert!(!restarted.routes.contains_key(&second.key), "{restarted:?}");
     }
 
+    async fn shutdown_with_held_subscription(candidate: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config();
+        config.owned_state_path = Some(dir.path().join("fib-owned.json"));
+        let owned = one_owned_route();
+        let route = owned.routes.values().next().unwrap();
+        persist_owned_state(&config, &owned, &metrics()).unwrap();
+        let mut fib = FakeFib::default();
+        fib.kernel.routes.insert(
+            route.key,
+            FibKernelRoute {
+                target: route.target.clone(),
+                protocol: FibKernelProtocol::Bgp,
+            },
+        );
+        let (primary, mut requests) = mpsc::channel(1);
+        let (events, mut changes) = broadcast::channel(1);
+        let (routes, _) = broadcast::channel(1);
+        let handle = spawn_with_fib(
+            config.clone(),
+            primary,
+            rib_with_routes(Vec::new()),
+            fib,
+            metrics(),
+            watch::channel(Arc::default()).0,
+            events,
+            CancellationToken::new(),
+            None,
+        );
+        // Hold the admitted request, including its reply sender, until shutdown returns.
+        let mut held = requests.recv().await.unwrap();
+        if candidate {
+            let RibUpdate::SubscribeRouteEvents { reply } = held else {
+                panic!("expected route subscription")
+            };
+            reply.send(routes.subscribe()).unwrap();
+            held = requests.recv().await.unwrap();
+            assert!(matches!(
+                held,
+                RibUpdate::SubscribeFibCandidateChanges { .. }
+            ));
+        } else {
+            assert!(matches!(held, RibUpdate::SubscribeRouteEvents { .. }));
+        }
+        let start = tokio::time::Instant::now();
+        handle.shutdown().await;
+        let drained = changes
+            .try_recv()
+            .unwrap_or_else(|e| panic!("no confirmed withdrawal after {:?}: {e}", start.elapsed()));
+        assert_eq!(drained.kind, FibRuntimeEventKind::Withdrawn);
+        assert_eq!(drained.prefix, route.key.prefix);
+        assert_eq!(drained.reason, "shutdown_drain");
+        assert!(load_owned_state(&config).routes.is_empty());
+        drop(held);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_drains_while_route_subscription_waits() {
+        shutdown_with_held_subscription(false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_drains_while_candidate_subscription_waits() {
+        shutdown_with_held_subscription(true).await;
+    }
+
     #[tokio::test(start_paused = true)]
     async fn shutdown_timeout_reports_unconfirmed_and_unattempted_owned_rows() {
         use std::io::{Read, Seek};
