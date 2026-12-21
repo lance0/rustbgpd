@@ -7766,8 +7766,9 @@ fn transport_ignoring_cluster_id(
 /// expands a range to its live peers by the peer's *accepted* peer group, so a
 /// reassignment cannot be live-applied to already-established sessions.)
 ///
-/// The prefix's network address is a faithful stand-in for resolution (it only
-/// picks the address family, which does not affect policy chains).
+/// The prefix selects the address family, not an actual ORR vantage. Compare
+/// the selectors: `peer_address` can vary per member even when one member's
+/// address happens to match a literal vantage.
 fn dynamic_range_effective_impact(
     old: &Config,
     new: &Config,
@@ -7795,24 +7796,14 @@ fn dynamic_range_effective_impact(
         // Both sides pass the range's own configured `remote_asn`, so the
         // accept-any sentinel already classifies the range as external and
         // nothing needs pinning here.
-        let Ok(old_resolved) = old.resolve_dynamic_neighbor(
-            addr,
-            old_range.remote_asn,
-            old_range.description.as_deref().unwrap_or_default(),
-            old_group,
-            &old_range.peer_group,
-            false,
-        ) else {
+        let Ok((old_resolved, old_vantage)) =
+            old.resolve_dynamic_range_for_comparison(addr, old_range, old_group)
+        else {
             continue;
         };
-        let Ok(new_resolved) = new.resolve_dynamic_neighbor(
-            addr,
-            new_range.remote_asn,
-            new_range.description.as_deref().unwrap_or_default(),
-            new_group,
-            &new_range.peer_group,
-            false,
-        ) else {
+        let Ok((new_resolved, new_vantage)) =
+            new.resolve_dynamic_range_for_comparison(addr, new_range, new_group)
+        else {
             continue;
         };
 
@@ -7830,8 +7821,9 @@ fn dynamic_range_effective_impact(
             .clone_from(&new_resolved.transport_config.local_forwarding_state);
         // The cluster id is the startup-fixed reflection mode, not an
         // inheritable session setting this comparison reports.
-        let transport_changed = transport_ignoring_cluster_id(&prior_transport)
-            != transport_ignoring_cluster_id(&new_resolved.transport_config);
+        let transport_changed = old_vantage != new_vantage
+            || transport_ignoring_cluster_id(&prior_transport)
+                != transport_ignoring_cluster_id(&new_resolved.transport_config);
 
         let mut reasons: Vec<String> = Vec::new();
         if import_moved {

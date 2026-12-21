@@ -769,23 +769,23 @@ fn dynamic_rr_role_change_requires_reshape_even_when_range_base_is_our_router_id
         let config = |role: &str| {
             parse(&format!(
                 r#"
- [global]
- asn = 65001
- router_id = "{router_id}"
- cluster_id = "192.0.2.254"
- listen_port = 179
- 
- [global.telemetry]
- log_format = "json"
- 
- [peer_groups.clients]
- {role}
- 
- [[dynamic_neighbors]]
- prefix = "192.0.2.16/28"
- peer_group = "clients"
- remote_asn = 65001
- "#
+[global]
+asn = 65001
+router_id = "{router_id}"
+cluster_id = "192.0.2.254"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[peer_groups.clients]
+{role}
+
+[[dynamic_neighbors]]
+prefix = "192.0.2.16/28"
+peer_group = "clients"
+remote_asn = 65001
+"#
             ))
             .unwrap()
         };
@@ -807,6 +807,28 @@ fn dynamic_rr_role_change_requires_reshape_even_when_range_base_is_our_router_id
             assert_eq!(
                 resolved.transport_config.orr_vantage,
                 client.then_some(member)
+            );
+        }
+        let policy = |selector: &str, action: &str| {
+            config(&format!(
+                "route_reflector_client = true\norr_vantage = \"{selector}\"\n\
+                 import_policy_chain = [\"filter\"]\n[policy.definitions.filter]\n\
+                 default_action = \"{action}\""
+            ))
+        };
+        let prior = policy("peer_address", "permit");
+        let changed = policy("peer-address", "deny");
+        let diff = diff_config(&prior, &changed);
+        assert_eq!(
+            diff.effective_neighbor_impact[0].kind,
+            EffectiveNeighborImpactKind::PolicyChain
+        );
+        if router_id != "192.0.2.16" {
+            let literal = policy("192.0.2.16", "deny");
+            let diff = diff_config(&prior, &literal);
+            assert_eq!(
+                diff.effective_neighbor_impact[0].kind,
+                EffectiveNeighborImpactKind::SessionReshape
             );
         }
         for (from, to) in [(&old, &new), (&new, &old)] {
