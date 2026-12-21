@@ -29,7 +29,9 @@ use std::sync::Arc;
 
 use rustbgpd_fsm::SessionState;
 use rustbgpd_policy::{PolicyAction, PolicyChain, RouteContext};
-use rustbgpd_rib::{AttrInternTable, AttrSet};
+use rustbgpd_rib::AttrInternTable;
+use rustbgpd_rib::AttrSet;
+use rustbgpd_rib::route::ReceivedAt;
 use rustbgpd_wire::{
     Afi, Ipv4NlriEntry, Ipv4Prefix, Ipv6Prefix, MpReachNlri, NlriEntry, ParsedUpdate,
     PathAttribute, Prefix, Safi,
@@ -52,6 +54,12 @@ const REPLAY_CHUNK: usize = 4096;
 /// Add-Path receive.
 pub(super) type RetainedKey = (Prefix, u32);
 
+/// Receive timestamps for the identities of one local replay group.
+pub(super) type RetainedTimes = HashMap<RetainedKey, ReceivedAt>;
+
+type ReplayKeys = Vec<(RetainedKey, ReceivedAt)>;
+type ReplayGroup = (RetainedReach, Arc<AttrSet>, ReplayKeys);
+
 /// Where the NLRI was carried, so a replay rebuilds the same UPDATE shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum RetainedReach {
@@ -71,6 +79,8 @@ pub(super) struct RetainedRoute {
     attrs: Arc<AttrSet>,
     reach: RetainedReach,
     accepted: bool,
+    /// Peer receive time of the retained advertisement; local replay reuses it.
+    received_at: ReceivedAt,
 }
 
 /// The overflow that just emptied the store.
@@ -196,6 +206,7 @@ impl ValidationRetention {
         attrs: Arc<AttrSet>,
         reach: RetainedReach,
         accepted: bool,
+        received_at: ReceivedAt,
     ) -> Result<(), RetentionOverflow> {
         if !self.complete && !self.refill.contains_key(&prefix_afi(key.0)) {
             return Ok(());
@@ -215,6 +226,7 @@ impl ValidationRetention {
                 attrs,
                 reach,
                 accepted,
+                received_at,
             },
         );
         Ok(())
@@ -296,8 +308,8 @@ impl ValidationRetention {
     /// into one synthetic UPDATE per (attribute set, reach). An identity
     /// withdrawn or replaced since it was queued replays its current input or
     /// nothing; one still awaiting the peer's refresh replay is skipped.
-    fn take_chunk(&mut self, limit: usize) -> Vec<(RetainedReach, Arc<AttrSet>, Vec<RetainedKey>)> {
-        let mut groups: Vec<(RetainedReach, Arc<AttrSet>, Vec<RetainedKey>)> = Vec::new();
+    fn take_chunk(&mut self, limit: usize) -> Vec<ReplayGroup> {
+        let mut groups: Vec<ReplayGroup> = Vec::new();
         let mut index: HashMap<(*const AttrSet, RetainedReach), usize> = HashMap::new();
         let mut taken = 0;
         while taken < limit {
@@ -317,11 +329,15 @@ impl ValidationRetention {
             };
             match index.entry((Arc::as_ptr(&route.attrs), route.reach)) {
                 std::collections::hash_map::Entry::Occupied(slot) => {
-                    groups[*slot.get()].2.push(key);
+                    groups[*slot.get()].2.push((key, route.received_at));
                 }
                 std::collections::hash_map::Entry::Vacant(slot) => {
                     slot.insert(groups.len());
-                    groups.push((route.reach, Arc::clone(&route.attrs), vec![key]));
+                    groups.push((
+                        route.reach,
+                        Arc::clone(&route.attrs),
+                        vec![(key, route.received_at)],
+                    ));
                 }
             }
         }
@@ -483,11 +499,12 @@ impl PeerSession {
             return;
         };
         for (reach, attrs, keys) in store.take_chunk(REPLAY_CHUNK) {
+            let times: RetainedTimes = keys.iter().copied().collect();
             let mut attributes = attrs.to_vec();
             let announced = match reach {
                 RetainedReach::Body => keys
                     .iter()
-                    .filter_map(|&(prefix, path_id)| match prefix {
+                    .filter_map(|&((prefix, path_id), _)| match prefix {
                         Prefix::V4(prefix) => Some(Ipv4NlriEntry { path_id, prefix }),
                         Prefix::V6(_) => None,
                     })
@@ -515,7 +532,7 @@ impl PeerSession {
                         link_local_next_hop,
                         announced: keys
                             .iter()
-                            .map(|&(prefix, path_id)| NlriEntry { path_id, prefix })
+                            .map(|&((prefix, path_id), _)| NlriEntry { path_id, prefix })
                             .collect(),
                         flowspec_announced: Vec::new(),
                         evpn_announced: Vec::new(),
@@ -534,7 +551,7 @@ impl PeerSession {
                 announced,
                 bgpls_nlri_discarded: 0,
             };
-            self.process_local_replay(parsed).await;
+            self.process_local_replay(parsed, &times).await;
             if self.fsm.state() != SessionState::Established {
                 return;
             }
@@ -547,6 +564,7 @@ impl PeerSession {
         &mut self,
         forget: impl IntoIterator<Item = RetainedKey>,
         evaluated: Vec<(RetainedKey, Option<(RetainedReach, bool)>)>,
+        received_at: impl Fn(RetainedKey) -> ReceivedAt,
         attrs: impl FnOnce() -> Arc<AttrSet>,
     ) {
         let Some(store) = self.validation_retention.as_mut() else {
@@ -565,7 +583,7 @@ impl PeerSession {
             match (retain, attrs.as_ref()) {
                 (Some((reach, accepted)), Some(shared)) => {
                     if store
-                        .insert(key, Arc::clone(shared), reach, accepted)
+                        .insert(key, Arc::clone(shared), reach, accepted, received_at(key))
                         .is_err()
                     {
                         overflowed = true;
@@ -644,7 +662,13 @@ mod tests {
         let attrs = AttrSet::new(Vec::new());
         for &prefix in prefixes {
             store
-                .insert((prefix, 0), Arc::clone(&attrs), RetainedReach::Body, true)
+                .insert(
+                    (prefix, 0),
+                    Arc::clone(&attrs),
+                    RetainedReach::Body,
+                    true,
+                    ReceivedAt::now(),
+                )
                 .unwrap();
         }
         store
@@ -703,6 +727,7 @@ mod tests {
                 AttrSet::new(Vec::new()),
                 RetainedReach::Body,
                 false,
+                ReceivedAt::now(),
             )
         };
         reject(&mut store, 1).unwrap();
@@ -715,6 +740,7 @@ mod tests {
                 Arc::clone(&attrs),
                 RetainedReach::Body,
                 true,
+                ReceivedAt::now(),
             )
             .unwrap();
         store.enqueue(&ValidationDelta::Rpki(None));
@@ -727,7 +753,13 @@ mod tests {
         store.begin_refresh(Afi::Ipv4);
         assert!(!store.retains_input());
         store
-            .insert((v4([1, 1, 1, 1], 32), 0), attrs, RetainedReach::Body, true)
+            .insert(
+                (v4([1, 1, 1, 1], 32), 0),
+                attrs,
+                RetainedReach::Body,
+                true,
+                ReceivedAt::now(),
+            )
             .unwrap();
         assert_eq!(store.len(), (0, 0), "an incomplete store retains nothing");
         store.clear();
@@ -746,7 +778,7 @@ mod tests {
         // The peer re-sends `a`; `b` never comes back.
         let attrs = AttrSet::new(Vec::new());
         store
-            .insert((a, 0), attrs, RetainedReach::Body, true)
+            .insert((a, 0), attrs, RetainedReach::Body, true, ReceivedAt::now())
             .unwrap();
         assert!(!store.awaiting_refresh(&(a, 0)));
         store.end_refresh(Afi::Ipv4, &[Afi::Ipv4, Afi::Ipv6]);
@@ -761,7 +793,9 @@ mod tests {
         let key = (v4([192, 0, 2, 0], 24), 0);
         for med in 0..1_000 {
             let attrs = store.intern(AttrSet::new(vec![PathAttribute::Med(med)]));
-            store.insert(key, attrs, RetainedReach::Body, true).unwrap();
+            store
+                .insert(key, attrs, RetainedReach::Body, true, ReceivedAt::now())
+                .unwrap();
             assert!(
                 store.attrs.len() <= store.routes.len() + 1,
                 "dead attribute sets accumulate: {} interned for {} routes",

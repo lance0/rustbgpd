@@ -1684,18 +1684,21 @@ fn delivered_as_path(rib_rx: &mut mpsc::Receiver<RibUpdate>) -> Option<Vec<AsPat
 /// RFC 9324 local replay of one retained route with its effective path.
 async fn replay_route(session: &mut PeerSession, prefix: Ipv4Prefix, as_path: Vec<u32>) {
     session
-        .process_local_replay(rustbgpd_wire::ParsedUpdate {
-            announced: vec![Ipv4NlriEntry { path_id: 0, prefix }],
-            withdrawn: vec![],
-            attributes: vec![
-                PathAttribute::Origin(Origin::Igp),
-                PathAttribute::AsPath(AsPath {
-                    segments: vec![AsPathSegment::AsSequence(as_path)],
-                }),
-                PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 2)),
-            ],
-            bgpls_nlri_discarded: 0,
-        })
+        .process_local_replay(
+            rustbgpd_wire::ParsedUpdate {
+                announced: vec![Ipv4NlriEntry { path_id: 0, prefix }],
+                withdrawn: vec![],
+                attributes: vec![
+                    PathAttribute::Origin(Origin::Igp),
+                    PathAttribute::AsPath(AsPath {
+                        segments: vec![AsPathSegment::AsSequence(as_path)],
+                    }),
+                    PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 2)),
+                ],
+                bgpls_nlri_discarded: 0,
+            },
+            &std::collections::HashMap::new(),
+        )
         .await;
 }
 
