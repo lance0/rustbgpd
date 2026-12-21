@@ -177,6 +177,66 @@ fn exchange_all_releases_at_the_cap_before_counting_replacements() {
 }
 
 #[test]
+fn already_ineligible_addition_rejects_on_first_inventory_poll_without_repair() {
+    use crate::manager::distribution::CleanPolicyTransitionAdvance;
+
+    let limit = u32::try_from(crate::manager::POLICY_TRANSITION_PRODUCTION_ROUTE_SLICE).unwrap();
+    let old = policy(OLD, 3, "export");
+    let new = community_chain(NEW);
+    let (mut manager, peers, mut writers) =
+        direct_clean_transition_fixture(&old, 8, 0, None, Some(RS_ASN));
+    churn_fixture_source(&mut manager, vec![tagged_route(4, vec![TAGS[0]])], vec![]);
+    discard(&mut writers);
+    let (source, _) = complete_prestage(&mut manager, peers[0], &new);
+    let saved = manager.prestaged_inventory.as_ref().unwrap().announce.len();
+    assert!(saved > 0);
+    // One more than the production slice, denied by the old policy and
+    // permitted by the new one: the frozen table-size gap already rejects.
+    let rows = (5..=5 + limit)
+        .map(|i| tagged_route(i, vec![DENY]))
+        .collect();
+    churn_fixture_source(&mut manager, rows, vec![]);
+
+    let _reply = start_clean_transition(&mut manager, &peers, &new);
+    let mut pending = manager.pending_clean_policy_transition.take().unwrap();
+    let mut polls = 0;
+    let mut processed = 0;
+    let mut appended = 0;
+    loop {
+        polls += usize::from(pending.in_build_inventory());
+        let step = manager.advance_clean_policy_transition(pending);
+        if let Some(inventory) = &manager.prestaged_inventory {
+            processed = processed.max(inventory.repair_keys());
+            appended = appended.max(inventory.announce.len().saturating_sub(saved));
+        }
+        match step {
+            CleanPolicyTransitionAdvance::Continue(next) => pending = next,
+            CleanPolicyTransitionAdvance::Fallback(mut failed, cause) => {
+                assert_eq!(cause, PacedFallbackCause::InventoryRejected);
+                failed.discard_uncommitted_transition(&mut manager).unwrap();
+                break;
+            }
+            CleanPolicyTransitionAdvance::Committed(_) => panic!("over-limit reload committed"),
+        }
+    }
+    assert!(
+        writers.iter().all(mpsc::Receiver::is_empty),
+        "the rejected pair must not write to members"
+    );
+    assert!(
+        peers
+            .iter()
+            .all(|&p| manager.grouped_member_of(p) == Some(source)),
+        "the rejected pair must not move members"
+    );
+    drain_retirement(&mut manager);
+    assert!(
+        polls == 1 && processed == 0 && appended == 0,
+        "ineligible pair: {polls} inventory polls, {processed} dirty keys, {appended} appended rows"
+    );
+}
+
+#[test]
 fn rejected_repair_retires_over_limit_payload_in_pages() {
     check_rejected_repair(false);
 }
@@ -247,12 +307,8 @@ fn check_rejected_repair(drift: bool) {
         );
         assert!(!manager.group_ribs.contains_key(&dest));
         assert!(manager.group_ribs[&source].inventory_log.is_none());
-        // The over-limit repair appended one full page after the saved
-        // rows. Retirement truncates that suffix first.
-        if !drift {
-            assert_eq!(manager.advance_optional_destination_retirement(), PAGE);
-            assert_eq!(refs(), before);
-        }
+        // An over-limit pair never appended a suffix. In both cases the
+        // first retirement page releases saved payload references.
         let remaining = refs();
         assert_eq!(manager.advance_optional_destination_retirement(), PAGE);
         assert_eq!(remaining - refs(), PAGE);
