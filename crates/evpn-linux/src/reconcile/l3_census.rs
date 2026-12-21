@@ -28,7 +28,7 @@ pub(super) enum ReceiptSource {
 /// The dependency that must disappear before a permanent failure goes
 /// stale. A group reference is shared across tables for the same prefix;
 /// a route itself is not.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum ReceiptKey {
     Route(L3RouteKey),
     Neighbor((u32, IpAddr)),
@@ -55,7 +55,7 @@ impl From<L3OpKey> for ReceiptKey {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub(super) struct ReceiptScope {
     pub(super) owner: IpVrfId,
     pub(super) ifindex: u32,
@@ -463,6 +463,11 @@ impl ActorState {
         self.l3_owned
             .l3_receipt_scopes()
             .map(|scope| (ReceiptSource::Written, scope))
+            .chain(
+                self.pending_l3
+                    .as_ref()
+                    .map(|p| (ReceiptSource::Written, p.scope)),
+            )
             .chain(
                 row_scopes(
                     &self.adopted_l3_routes,

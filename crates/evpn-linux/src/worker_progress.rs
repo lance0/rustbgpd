@@ -10,6 +10,8 @@ pub struct WorkerProgressState {
     pub initialized: bool,
     /// Time of the last substantive work checkpoint, not report forwarding.
     pub observed_at: Instant,
+    /// Start of the unresolved physical write, independent of healthy L2 checkpoints.
+    pub l3_held_since: Option<Instant>,
 }
 
 /// Sole publisher, kept inside the worker so its exit closes all readers.
@@ -26,6 +28,7 @@ impl Default for WorkerProgress {
         let (tx, _) = watch::channel(WorkerProgressState {
             initialized: false,
             observed_at: Instant::now(),
+            l3_held_since: None,
         });
         Self { tx }
     }
@@ -36,6 +39,9 @@ impl WorkerProgress {
     #[must_use]
     pub fn subscribe(&self) -> watch::Receiver<WorkerProgressState> {
         self.tx.subscribe()
+    }
+    pub(crate) fn set_l3_hold(&self, since: Option<Instant>) {
+        self.tx.send_modify(|state| state.l3_held_since = since);
     }
 
     /// Record a concrete work boundary within a possibly long pass.

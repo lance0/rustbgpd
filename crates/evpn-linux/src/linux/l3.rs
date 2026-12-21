@@ -45,8 +45,11 @@
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use netlink_packet_core::DefaultNla;
+use netlink_packet_core::{
+    DefaultNla, NLM_F_ACK, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST,
+};
 use netlink_packet_route::AddressFamily;
+use netlink_packet_route::RouteNetlinkMessage;
 use netlink_packet_route::neighbour::{
     NeighbourAddress, NeighbourAttribute, NeighbourFlags, NeighbourMessage, NeighbourState,
 };
@@ -54,20 +57,31 @@ use netlink_packet_route::route::{
     RouteAddress, RouteAttribute, RouteFlags, RouteHeader, RouteMessage, RouteNextHop,
     RouteNextHopFlags, RouteProtocol, RouteScope, RouteType,
 };
-use rtnetlink::Handle;
 use rustbgpd_evpn::{EvpnIpPrefixValue, MacAddress};
 
-use super::fdb::{classify_remove_apply_error, is_errno};
+use super::fdb::{classify_apply_error, classify_remove_apply_error, is_errno};
+use super::request::{FdbRequest, FdbWrite};
 use crate::dataplane::DataplaneOp;
 use crate::error::DataplaneError;
 
-/// A kernel refusal is definitive. Without one the write may have
-/// landed, so adoption must check its forwarding value.
-fn classify_apply_error(error: &rtnetlink::Error) -> DataplaneError {
-    if matches!(error, rtnetlink::Error::NetlinkError(_)) {
-        super::fdb::classify_apply_error(error)
+const L3_ADD_FLAGS: u16 = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL;
+const L3_REPLACE_FLAGS: u16 = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE;
+const L3_DELETE_FLAGS: u16 = NLM_F_REQUEST | NLM_F_ACK;
+
+async fn write_route(
+    request: &mut FdbRequest,
+    msg: RouteNetlinkMessage,
+) -> Result<(), DataplaneError> {
+    let delete = matches!(msg, RouteNetlinkMessage::DelRoute(_));
+    let flags = if delete {
+        L3_DELETE_FLAGS
     } else {
-        DataplaneError::Unconfirmed(error.to_string())
+        L3_REPLACE_FLAGS
+    };
+    match request.send_write(msg, flags, "route", false).await? {
+        Ok(()) => Ok(()),
+        Err(e) if delete => classify_remove_apply_error(&e),
+        Err(e) => Err(classify_apply_error(&e)),
     }
 }
 
@@ -105,20 +119,14 @@ const NDA_NH_ID: u16 = 13;
 /// next-hop disagree on address family. Any other failure is
 /// classified by [`classify_apply_error`].
 pub(crate) async fn apply_add_ip_route(
-    handle: &Handle,
+    request: &mut FdbRequest,
     prefix: EvpnIpPrefixValue,
     table_id: u32,
     l3vxlan_ifindex: u32,
     next_hop: IpAddr,
 ) -> Result<(), DataplaneError> {
     let msg = build_ip_route_message(prefix, table_id, l3vxlan_ifindex, next_hop)?;
-    handle
-        .route()
-        .add(msg)
-        .replace()
-        .execute()
-        .await
-        .map_err(|e| classify_apply_error(&e))
+    write_route(request, RouteNetlinkMessage::NewRoute(msg)).await
 }
 
 /// Remove a previously-installed remote IP-prefix route.
@@ -126,12 +134,12 @@ pub(crate) async fn apply_add_ip_route(
 /// # Errors
 ///
 /// Returns [`DataplaneError::InvalidArgument`] on family mismatch.
-/// Other failures classify per [`classify_remove_apply_error`],
+/// Other failures classify per [`super::fdb::classify_remove_apply_error`],
 /// which treats `ENOENT` and `ESRCH` as idempotent success — if the kernel
 /// row is already absent the post-condition holds and the actor
 /// should advance `L3OwnedState` rather than retry forever.
 pub(crate) async fn apply_remove_ip_route(
-    handle: &Handle,
+    request: &mut FdbRequest,
     prefix: EvpnIpPrefixValue,
     table_id: u32,
     l3vxlan_ifindex: u32,
@@ -147,10 +155,7 @@ pub(crate) async fn apply_remove_ip_route(
     // - IPv6 multipath with A: removes that one path.
     // - Anything else: ESRCH, the route stays.
     let msg = build_ip_route_message(prefix, table_id, l3vxlan_ifindex, next_hop)?;
-    match handle.route().del(msg).execute().await {
-        Ok(()) => Ok(()),
-        Err(e) => classify_remove_apply_error(&e),
-    }
+    write_route(request, RouteNetlinkMessage::DelRoute(msg)).await
 }
 
 /// Install (or replace) an ECMP kernel route for an all-active ESI
@@ -162,20 +167,14 @@ pub(crate) async fn apply_remove_ip_route(
 /// empty or if any next-hop disagrees with the prefix family. Any
 /// other failure is classified by [`classify_apply_error`].
 pub(crate) async fn apply_add_ip_route_ecmp(
-    handle: &Handle,
+    request: &mut FdbRequest,
     prefix: EvpnIpPrefixValue,
     table_id: u32,
     l3vxlan_ifindex: u32,
     next_hops: &[IpAddr],
 ) -> Result<(), DataplaneError> {
     let msg = build_ip_route_ecmp_message(prefix, table_id, l3vxlan_ifindex, next_hops)?;
-    handle
-        .route()
-        .add(msg)
-        .replace()
-        .execute()
-        .await
-        .map_err(|e| classify_apply_error(&e))
+    write_route(request, RouteNetlinkMessage::NewRoute(msg)).await
 }
 
 /// Install the route of `op` unless a route already holds its key. Without
@@ -186,7 +185,7 @@ pub(crate) async fn apply_add_ip_route_ecmp(
 ///
 /// As [`apply_add_ip_route`] and [`apply_add_ip_route_ecmp`].
 pub(crate) async fn add_missing_ip_route(
-    handle: &Handle,
+    request: &mut FdbRequest,
     op: &DataplaneOp,
 ) -> Result<bool, DataplaneError> {
     let msg = match op {
@@ -210,7 +209,11 @@ pub(crate) async fn add_missing_ip_route(
             ));
         }
     };
-    match handle.route().add(msg).execute().await {
+    let route = RouteNetlinkMessage::NewRoute(msg);
+    match request
+        .send_write(route, L3_ADD_FLAGS, "route-add", false)
+        .await?
+    {
         Ok(()) => Ok(true),
         Err(e) if is_errno(&e, libc::EEXIST) => Ok(false),
         Err(e) => Err(classify_apply_error(&e)),
@@ -222,20 +225,17 @@ pub(crate) async fn add_missing_ip_route(
 /// # Errors
 ///
 /// Returns [`DataplaneError::InvalidArgument`] on invalid target set
-/// shape. Other failures classify per [`classify_remove_apply_error`],
+/// shape. Other failures classify per [`super::fdb::classify_remove_apply_error`],
 /// which treats `ENOENT` and `ESRCH` as idempotent success.
 pub(crate) async fn apply_remove_ip_route_ecmp(
-    handle: &Handle,
+    request: &mut FdbRequest,
     prefix: EvpnIpPrefixValue,
     table_id: u32,
     l3vxlan_ifindex: u32,
     next_hops: &[IpAddr],
 ) -> Result<(), DataplaneError> {
     let msg = build_ip_route_ecmp_message(prefix, table_id, l3vxlan_ifindex, next_hops)?;
-    match handle.route().del(msg).execute().await {
-        Ok(()) => Ok(()),
-        Err(e) => classify_remove_apply_error(&e),
-    }
+    write_route(request, RouteNetlinkMessage::DelRoute(msg)).await
 }
 
 fn build_ip_route_message(
@@ -437,17 +437,17 @@ fn build_l3_neighbor_message(
 /// idempotent and surfaces as transient (the actor's permanent-
 /// failure suppression handles the no-op convergence).
 pub(crate) async fn apply_add_l3_neighbor(
-    handle: &Handle,
+    request: &mut FdbRequest,
     l3vxlan_ifindex: u32,
     next_hop: IpAddr,
     router_mac: MacAddress,
 ) -> Result<(), DataplaneError> {
     let stamp = !L3_NEIGHBOR_STAMP_UNAVAILABLE.load(Ordering::Relaxed);
-    match send_l3_neighbor(handle, l3vxlan_ifindex, next_hop, router_mac, stamp).await {
+    match send_l3_neighbor(request, l3vxlan_ifindex, next_hop, router_mac, stamp).await? {
         Ok(()) => Ok(()),
         Err(e) if stamp && is_errno(&e, libc::EINVAL) => {
-            send_l3_neighbor(handle, l3vxlan_ifindex, next_hop, router_mac, false)
-                .await
+            send_l3_neighbor(request, l3vxlan_ifindex, next_hop, router_mac, false)
+                .await?
                 .map_err(|retry_err| classify_apply_error(&retry_err))?;
             if !L3_NEIGHBOR_STAMP_UNAVAILABLE.swap(true, Ordering::Relaxed) {
                 tracing::warn!(
@@ -465,26 +465,33 @@ pub(crate) async fn apply_add_l3_neighbor(
 }
 
 async fn send_l3_neighbor(
-    handle: &Handle,
+    request: &mut FdbRequest,
     l3vxlan_ifindex: u32,
     next_hop: IpAddr,
     router_mac: MacAddress,
     stamp: bool,
-) -> Result<(), rtnetlink::Error> {
-    let mut req = handle.neighbours().add(l3vxlan_ifindex, next_hop).replace();
-    *req.message_mut() = build_l3_neighbor_message(l3vxlan_ifindex, next_hop, router_mac, stamp);
-    req.execute().await
+) -> Result<Result<(), rtnetlink::Error>, DataplaneError> {
+    let msg = build_l3_neighbor_message(l3vxlan_ifindex, next_hop, router_mac, stamp);
+    request
+        .send_neighbour_write(FdbWrite::Replace, msg)
+        .await
+        .map_err(|e| match e {
+            DataplaneError::Unconfirmed(reason) if !stamp => {
+                DataplaneError::UnconfirmedUnstamped(reason)
+            }
+            other => other,
+        })
 }
 
 /// Remove a previously-installed L3 neighbor entry.
 ///
 /// # Errors
 ///
-/// Failures classify per [`classify_remove_apply_error`] —
+/// Failures classify per [`super::fdb::classify_remove_apply_error`] —
 /// `ENOENT` is idempotent success so a foreign delete or prior
 /// partial drain doesn't wedge `L3OwnedState` convergence.
 pub(crate) async fn apply_remove_l3_neighbor(
-    handle: &Handle,
+    request: &mut FdbRequest,
     l3vxlan_ifindex: u32,
     next_hop: IpAddr,
 ) -> Result<(), DataplaneError> {
@@ -501,10 +508,7 @@ pub(crate) async fn apply_remove_l3_neighbor(
             IpAddr::V4(a) => NeighbourAddress::Inet(a),
             IpAddr::V6(a) => NeighbourAddress::Inet6(a),
         }));
-    match handle.neighbours().del(msg).execute().await {
-        Ok(()) => Ok(()),
-        Err(e) => classify_remove_apply_error(&e),
-    }
+    request.write_neighbour(FdbWrite::Delete, msg).await
 }
 
 /// Build the `RTM_NEWNEIGH` message for the L3VXLAN FDB row
@@ -557,28 +561,24 @@ fn build_l3vxlan_fdb_message(
 /// Failures classify per [`classify_apply_error`]. `EEXIST` is
 /// idempotent.
 pub(crate) async fn apply_add_l3vxlan_fdb(
-    handle: &Handle,
+    request: &mut FdbRequest,
     l3vxlan_ifindex: u32,
     router_mac: MacAddress,
     next_hop: IpAddr,
 ) -> Result<(), DataplaneError> {
-    let mut req = handle
-        .neighbours()
-        .add_bridge(l3vxlan_ifindex, &router_mac.octets())
-        .replace();
-    *req.message_mut() = build_l3vxlan_fdb_message(l3vxlan_ifindex, router_mac, next_hop);
-    req.execute().await.map_err(|e| classify_apply_error(&e))
+    let msg = build_l3vxlan_fdb_message(l3vxlan_ifindex, router_mac, next_hop);
+    request.write_neighbour(FdbWrite::Replace, msg).await
 }
 
 /// Remove a previously-installed L3VXLAN FDB row.
 ///
 /// # Errors
 ///
-/// Failures classify per [`classify_remove_apply_error`] —
+/// Failures classify per [`super::fdb::classify_remove_apply_error`] —
 /// `ENOENT` is idempotent success so a foreign `bridge fdb del`
 /// or prior partial drain doesn't wedge `L3OwnedState`.
 pub(crate) async fn apply_remove_l3vxlan_fdb(
-    handle: &Handle,
+    request: &mut FdbRequest,
     l3vxlan_ifindex: u32,
     router_mac: MacAddress,
 ) -> Result<(), DataplaneError> {
@@ -590,10 +590,7 @@ pub(crate) async fn apply_remove_l3vxlan_fdb(
     msg.attributes.push(NeighbourAttribute::LinkLayerAddress(
         router_mac.octets().to_vec(),
     ));
-    match handle.neighbours().del(msg).execute().await {
-        Ok(()) => Ok(()),
-        Err(e) => classify_remove_apply_error(&e),
-    }
+    request.write_neighbour(FdbWrite::Delete, msg).await
 }
 
 fn build_l3vxlan_fdb_nhg_message(
@@ -627,17 +624,13 @@ fn build_l3vxlan_fdb_nhg_message(
 ///
 /// Failures classify per [`classify_apply_error`].
 pub(crate) async fn apply_add_l3vxlan_fdb_nhg(
-    handle: &Handle,
+    request: &mut FdbRequest,
     l3vxlan_ifindex: u32,
     router_mac: MacAddress,
     nh_id: u32,
 ) -> Result<(), DataplaneError> {
-    let mut req = handle
-        .neighbours()
-        .add_bridge(l3vxlan_ifindex, &router_mac.octets())
-        .replace();
-    *req.message_mut() = build_l3vxlan_fdb_nhg_message(l3vxlan_ifindex, router_mac, nh_id);
-    req.execute().await.map_err(|e| classify_apply_error(&e))
+    let msg = build_l3vxlan_fdb_nhg_message(l3vxlan_ifindex, router_mac, nh_id);
+    request.write_neighbour(FdbWrite::Replace, msg).await
 }
 
 #[cfg(test)]

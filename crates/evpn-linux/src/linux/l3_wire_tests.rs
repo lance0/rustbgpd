@@ -1,0 +1,114 @@
+//! Drive the same entry points as the actor. Only the request socket may
+//! receive writes; its replacement must accept the next request.
+use super::*;
+use DataplaneError::{InvalidArgument, UnconfirmedUnstamped};
+use netlink_packet_core::{
+    ErrorMessage, NLM_F_ACK, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST,
+};
+use netlink_packet_route::neighbour::NeighbourAttribute;
+use rustbgpd_evpn::{EvpnIpPrefixValue, Ipv4Prefix};
+use std::net::Ipv4Addr;
+
+const MAC: MacAddress = MacAddress::new([2, 0, 0, 0, 1, 1]);
+const NH: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+
+pub(super) fn route() -> DataplaneOp {
+    DataplaneOp::AddRemoteIpRoute {
+        vrf_id: IpVrfId::new(101).unwrap(),
+        prefix: EvpnIpPrefixValue::V4(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24)),
+        table_id: 100,
+        l3vxlan_ifindex: 42,
+        next_hop: NH,
+        router_mac: MAC,
+    }
+}
+
+fn reply(errno: i32) -> Vec<scripted_socket::Reply> {
+    let mut error = ErrorMessage::default();
+    error.code = std::num::NonZeroI32::new(-errno);
+    vec![(NetlinkPayload::Error(error), 0)]
+}
+
+fn requests(first: Handle) -> request::FdbRequest {
+    request::FdbRequest::from_handles([first, scripted_socket::handle(|_| reply(0))])
+}
+
+async fn lost_write(first: Handle) {
+    let mut requests = requests(first);
+    let route = route();
+    let write = apply_l3_op(&mut requests, &route);
+    let first = tokio::time::timeout(request::WRITE_TIMEOUT * 2, write)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(first, Err(DataplaneError::Unconfirmed(_))));
+    assert!(requests.is_retired());
+    assert!(matches!(
+        apply_l3_op(&mut requests, &route).await,
+        Some(Ok(()))
+    ));
+    assert!(!requests.is_retired());
+}
+
+#[tokio::test(start_paused = true)]
+async fn silent_l3_ack_retires_request_socket() {
+    let start = Instant::now();
+    lost_write(scripted_socket::handle(|_| vec![])).await;
+    assert!(start.elapsed() >= request::WRITE_TIMEOUT);
+}
+
+#[tokio::test(start_paused = true)]
+async fn closed_l3_reply_stream_retires_request_socket() {
+    lost_write(scripted_socket::close_after_send(|_| {})).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn l3_writes_preserve_flags_and_errno_rules() {
+    let base = NLM_F_REQUEST | NLM_F_ACK;
+    let replace = base | NLM_F_CREATE | NLM_F_REPLACE;
+    let add = base | NLM_F_CREATE | NLM_F_EXCL;
+    let mut flags = [
+        replace, add, replace, replace, replace, base, replace, replace,
+    ]
+    .into_iter();
+    let mut step = 0;
+    let mut dp = requests(scripted_socket::handle(move |msg| {
+        step += 1;
+        assert_eq!(Some(msg.header.flags), flags.next());
+        match step {
+            2 => reply(libc::EEXIST),
+            3 | 4 | 7 | 8 => {
+                let NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewNeighbour(n)) =
+                    &msg.payload
+                else {
+                    panic!("expected neighbor")
+                };
+                let stamped = n
+                    .attributes
+                    .iter()
+                    .any(|a| matches!(a, NeighbourAttribute::Protocol(_)));
+                assert_eq!(stamped, step == 3 || step == 7);
+                if step == 8 {
+                    vec![]
+                } else {
+                    reply(libc::EINVAL)
+                }
+            }
+            6 => reply(libc::ENOENT),
+            _ => reply(0),
+        }
+    }));
+    let route = route();
+    apply_l3_op(&mut dp, &route).await.unwrap().unwrap();
+    assert!(!l3::add_missing_ip_route(&mut dp, &route).await.unwrap());
+    let first = l3::apply_add_l3_neighbor(&mut dp, 42, NH, MAC).await;
+    assert!(matches!(first, Err(InvalidArgument(_))));
+    l3::apply_add_l3vxlan_fdb_nhg(&mut dp, 42, MAC, 7)
+        .await
+        .unwrap();
+    l3::apply_remove_l3vxlan_fdb(&mut dp, 42, MAC)
+        .await
+        .unwrap();
+    let second = l3::apply_add_l3_neighbor(&mut dp, 42, NH, MAC).await;
+    assert!(matches!(second, Err(UnconfirmedUnstamped(_))));
+}

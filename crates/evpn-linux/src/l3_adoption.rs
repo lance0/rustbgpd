@@ -177,6 +177,8 @@ pub struct L3AdoptionDump {
     /// classified foreign — our control-plane replace of a volatile
     /// cache entry is normal operation.
     pub foreign_neighbors: BTreeSet<(u32, IpAddr)>,
+    /// Still foreign for adoption. Only a lost unstamped write needs this evidence.
+    pub unstamped_neighbors: BTreeMap<(u32, IpAddr), Option<MacAddress>>,
     /// Foreign `(l3vxlan_ifindex, router_mac)` FDB keys on managed
     /// L3VXLAN devices — any row that is not marker-matching (managed
     /// L3VXLANs run `nolearning`, so every row was programmed by
@@ -184,8 +186,8 @@ pub struct L3AdoptionDump {
     pub foreign_fdb: BTreeSet<(u32, MacAddress)>,
     /// `table_id` → ifindex of the VRF device, for each verified scope.
     pub vrf_ifindexes: BTreeMap<u32, u32>,
-    /// Rows that this read left out and whose state the kernel has not
-    /// confirmed. Their absence proves nothing.
+    /// Rows this read could not confirm, including a foreign route that
+    /// can coexist with our metric and TOS. Their absence proves nothing.
     pub unconfirmed: BTreeSet<L3RowKey>,
     /// Routes of another program that this read left out and a lookup found.
     /// Like `foreign_routes`, they block a replace. But one of ours with a
@@ -194,7 +196,29 @@ pub struct L3AdoptionDump {
     pub foreign_in_lookup: BTreeSet<L3RowKey>,
 }
 
+/// Metric of a destination-only EVPN route written without an explicit priority.
+pub(crate) fn own_route_metric(prefix: EvpnIpPrefixValue) -> u32 {
+    match prefix {
+        EvpnIpPrefixValue::V6(_) => 1024,
+        EvpnIpPrefixValue::V4(_) => 0,
+    }
+}
+
 impl L3AdoptionDump {
+    // A foreign row still blocks replacement. If it can coexist with our
+    // write, it cannot settle that write, even in a verified prior table.
+    pub(crate) fn check_foreign_slot(
+        &mut self,
+        table: u32,
+        prefix: EvpnIpPrefixValue,
+        metric: u32,
+        tos: u8,
+    ) {
+        if metric != own_route_metric(prefix) || tos != 0 {
+            self.unconfirmed.insert(L3RowKey::Route((table, prefix)));
+        }
+    }
+
     /// True when no marker rows were observed in any of the three
     /// kernel surfaces (foreign rows do not count — they are never
     /// adoption candidates).

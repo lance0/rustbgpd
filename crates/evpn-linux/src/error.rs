@@ -85,6 +85,10 @@ pub enum DataplaneError {
     #[error("kernel outcome unconfirmed: {0}")]
     Unconfirmed(String),
 
+    /// No reply to an L3 neighbor replace sent without `NDA_PROTOCOL`.
+    #[error("unstamped neighbor write unconfirmed: {0}")]
+    UnconfirmedUnstamped(String),
+
     /// A pre-write kernel check or lookup received no answer before its
     /// deadline or its reply stream closed. No mutation was sent, so no
     /// write outcome is pending settlement, but the pass stops further FDB
@@ -108,9 +112,11 @@ impl DataplaneError {
     #[must_use]
     pub fn class(&self) -> FailureClass {
         match self {
-            Self::Io(_) | Self::Unconfirmed(_) | Self::Unanswered(_) | Self::Other(_) => {
-                FailureClass::Transient
-            }
+            Self::Io(_)
+            | Self::UnconfirmedUnstamped(_)
+            | Self::Unconfirmed(_)
+            | Self::Unanswered(_)
+            | Self::Other(_) => FailureClass::Transient,
             Self::InvalidArgument(_)
             | Self::LinkNotFound { .. }
             | Self::KernelTooOld { .. }
