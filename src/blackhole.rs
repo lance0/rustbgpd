@@ -1850,7 +1850,19 @@ async fn reap_or_report_adopted<F>(
 ) where
     F: BlackholeFib,
 {
-    if adoption.pending.is_empty() || !ownership.available {
+    if adoption.pending.is_empty() {
+        return;
+    }
+    if !ownership.available {
+        for &prefix in &adoption.pending {
+            if desired.contains(&prefix) || owned.contains_key(&prefix) {
+                continue;
+            }
+            upsert_blackhole_status(
+                statuses,
+                adopted_failure_status(prefix, "ownership_state_unavailable"),
+            );
+        }
         return;
     }
     let reapable = tokio::time::Instant::now() >= adoption.reap_after;
@@ -6519,31 +6531,35 @@ pub(super) mod tests {
     #[tokio::test]
     async fn receipt_loss_failstops_actor() {
         let peer = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1));
-        let metrics = BgpMetrics::with_registry(Registry::new());
         let old = v4(32);
+        let (dir, ownership) = ownership_with_receipt(&[old]);
+        let mut state = ReconcilerState::new(enabled(), deferred_adoption().reap_after, ownership);
+        state.owned.insert(old, owned_blackhole(peer));
         let mut fib = FakeFib {
             remove_receipt_after_dump: true,
+            receipt_path: Some(dir.path().join("blackhole-owned.json")),
             ..Default::default()
         };
         fib.installed.insert(old);
-        let mut owned = HashMap::from([(old, owned_blackhole(peer))]);
-        let mut rejected = HashSet::new();
-        let statuses =
-            reconcile_for_test(Vec::new(), &mut fib, &mut owned, &mut rejected, &metrics).await;
-        assert!(
-            owned.contains_key(&old),
-            "failed receipt authority must keep the row owned"
-        );
-        assert!(fib.install_calls.is_empty() && fib.remove_calls.is_empty());
-        assert_eq!(
-            statuses.len(),
-            1,
-            "installed A must stay visible: {statuses:?}"
-        );
-        assert_eq!(statuses[0].prefix, old);
-        assert_eq!(statuses[0].peer, peer);
-        assert_eq!(statuses[0].state, BlackholeState::Failed);
-        assert_eq!(statuses[0].reason, "ownership_state_unavailable");
+
+        for pass_number in 1..=2 {
+            let statuses = pass(&mut state, &mut fib, Vec::new()).await;
+            assert!(
+                state.owned.contains_key(&old),
+                "pass {pass_number}: failed receipt authority must keep the row owned"
+            );
+            assert!(fib.install_calls.is_empty() && fib.remove_calls.is_empty());
+            assert_eq!(
+                statuses.len(),
+                1,
+                "pass {pass_number}: installed A must stay visible: {statuses:?}"
+            );
+            assert_eq!(statuses[0].prefix, old);
+            assert_eq!(statuses[0].peer, peer);
+            assert_eq!(statuses[0].state, BlackholeState::Failed);
+            assert_eq!(statuses[0].reason, "ownership_state_unavailable");
+        }
+        let metrics = BgpMetrics::with_registry(Registry::new());
         let mut missing = OwnershipState::ephemeral([]);
         let _ = remove_then_release(&mut fib, &metrics, &mut missing, vec![old], None).await;
         let _ = remove_then_release(&mut fib, &metrics, &mut missing, vec![old], None).await;
@@ -6558,36 +6574,99 @@ pub(super) mod tests {
     #[tokio::test]
     async fn receipt_loss_during_adoption_reap_keeps_pending_status() {
         let prefix = v4_host(80);
-        let metrics = BgpMetrics::with_registry(Registry::new());
+        let (dir, ownership) = ownership_with_receipt(&[prefix]);
+        let mut state = ReconcilerState::new(enabled(), reapable_adoption().reap_after, ownership);
+        state.adoption.swept = true;
+        state.adoption.pending.insert(prefix);
         let mut fib = FakeFib {
             remove_receipt_after_dump: true,
+            receipt_path: Some(dir.path().join("blackhole-owned.json")),
             ..Default::default()
         };
         fib.installed.insert(prefix);
-        let mut owned = HashMap::new();
-        let mut rejected = HashSet::new();
-        let mut adoption = reapable_adoption();
-        adoption.swept = true;
-        adoption.pending.insert(prefix);
-        let statuses = reconcile_for_test_with_adoption(
-            Vec::new(),
-            &mut fib,
-            &mut owned,
-            &mut rejected,
-            &metrics,
-            &mut adoption,
-        )
-        .await;
+
+        for pass_number in 1..=2 {
+            let statuses = pass(&mut state, &mut fib, Vec::new()).await;
+            assert_eq!(
+                statuses.len(),
+                1,
+                "pass {pass_number}: adopted pending row must stay visible: {statuses:?}"
+            );
+            assert_eq!(statuses[0].prefix, prefix);
+            assert_eq!(statuses[0].state, BlackholeState::Failed);
+            assert_eq!(statuses[0].reason, "ownership_state_unavailable");
+            assert!(state.adoption.pending.contains(&prefix));
+            assert_eq!(fib.remove_calls, Vec::<Prefix>::new());
+        }
+    }
+
+    /// When ownership is unavailable, reporting retained pending rows must
+    /// not replace the status already produced for a desired or owned row.
+    #[tokio::test]
+    async fn ownership_unavailable_adoption_report_preserves_desired_and_owned_status() {
+        let (desired, owned_pending, unowned_pending) = (v4_host(81), v4_host(82), v4_host(83));
+        let owned_peer = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9));
+        let (dir, mut ownership) =
+            ownership_with_receipt(&[desired, owned_pending, unowned_pending]);
+        ownership.available = false;
+        let mut state = ReconcilerState::new(enabled(), deferred_adoption().reap_after, ownership);
+        state.adoption.swept = true;
+        state
+            .adoption
+            .pending
+            .extend([desired, owned_pending, unowned_pending]);
+        state
+            .owned
+            .insert(owned_pending, owned_blackhole(owned_peer));
+        let mut fib = FakeFib::default();
+        fib.installed
+            .extend([desired, owned_pending, unowned_pending]);
+
+        let statuses = pass(&mut state, &mut fib, blackholed(&[desired])).await;
+        let desired_status = statuses
+            .iter()
+            .find(|status| status.prefix == desired)
+            .expect("desired pending row status");
         assert_eq!(
-            statuses.len(),
-            1,
-            "adopted pending row must stay visible: {statuses:?}"
+            reason_of(&statuses, desired),
+            (BlackholeState::Failed, "ownership_state_unavailable")
         );
-        assert_eq!(statuses[0].prefix, prefix);
-        assert_eq!(statuses[0].state, BlackholeState::Failed);
-        assert_eq!(statuses[0].reason, "ownership_state_unavailable");
-        assert!(adoption.pending.contains(&prefix));
-        assert_eq!(fib.remove_calls, Vec::<Prefix>::new());
+        assert_eq!(
+            desired_status.peer,
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)),
+            "desired status must keep its candidate peer"
+        );
+        let owned_status = statuses
+            .iter()
+            .find(|status| status.prefix == owned_pending)
+            .expect("owned pending row status");
+        assert_eq!(
+            reason_of(&statuses, owned_pending),
+            (BlackholeState::Failed, "ownership_state_unavailable")
+        );
+        assert_eq!(
+            owned_status.peer, owned_peer,
+            "owned status must keep its installed peer"
+        );
+        let unowned_status = statuses
+            .iter()
+            .find(|status| status.prefix == unowned_pending)
+            .expect("unowned pending row status");
+        assert_eq!(
+            reason_of(&statuses, unowned_pending),
+            (BlackholeState::Failed, "ownership_state_unavailable")
+        );
+        assert_eq!(
+            unowned_status.peer,
+            unspecified_peer(unowned_pending),
+            "unowned pending row uses the adopted status shape"
+        );
+        assert!(fib.install_calls.is_empty() && fib.remove_calls.is_empty());
+        assert_eq!(
+            state.adoption.pending,
+            [desired, owned_pending, unowned_pending].into()
+        );
+        drop(dir);
     }
 
     /// A failed kernel dump degrades the pass: installs, claims, reaps, and
