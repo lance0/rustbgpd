@@ -3,7 +3,7 @@ use super::import_decision_cache::{
 };
 use super::rejected_routes::{RejectedRouteEntry, policy_reject_detail};
 use super::validation_retention::{
-    RetainedKey, RetainedReach, ValidationRetention, reject_depends_on_validation,
+    RetainedKey, RetainedReach, RetainedTimes, ValidationRetention, reject_depends_on_validation,
 };
 use super::{
     Afi, AsPath, BgpLsFamily, BgpLsRibRoute, BgpLsRouteKey, BgpRole, Event, EvpnRibRoute,
@@ -18,6 +18,7 @@ use rustbgpd_policy::{
     RouteType,
 };
 use rustbgpd_rib::AttrSet;
+use rustbgpd_rib::route::ReceivedAt;
 use rustbgpd_telemetry::reason_labels::{
     ImportRejectReason, MalformedUpdateDisposition, MalformedUpdateReason,
     NextHopOwnershipBlockReason, OtcBlockReason, RrLoopReason,
@@ -2524,7 +2525,12 @@ impl PeerSession {
             .chain(&rejected_unicast)
             .copied()
             .collect();
-        self.update_validation_retention(forget, Vec::new(), || unreachable!());
+        self.update_validation_retention(
+            forget,
+            Vec::new(),
+            |_| ReceivedAt::now(),
+            || unreachable!(),
+        );
         for &(prefix, path_id) in &loop_withdrawn {
             self.forget_known_path(prefix, path_id);
             self.forget_rejected_path(prefix, path_id);
@@ -2800,13 +2806,18 @@ impl PeerSession {
 
     /// RFC 9324: run retained input through the same path as a peer UPDATE,
     /// without wire-only effects (decode, history, hold-timer feed).
-    pub(super) async fn process_local_replay(&mut self, parsed: ParsedUpdate) {
+    pub(super) async fn process_local_replay(
+        &mut self,
+        parsed: ParsedUpdate,
+        received_at: &RetainedTimes,
+    ) {
         let revised = rustbgpd_wire::RevisedParsedUpdate {
             update: parsed,
             malformed: Vec::new(),
             coalesced_duplicates: 0,
         };
-        Box::pin(self.process_decoded_update(None, revised, Vec::new(), false)).await;
+        Box::pin(self.process_decoded_update(None, revised, Vec::new(), false, Some(received_at)))
+            .await;
     }
 
     async fn process_accepted_update(
@@ -2850,8 +2861,14 @@ impl PeerSession {
                 return;
             }
         };
-        self.process_decoded_update(Some(&update), revised, evpn_discarded, record_wire_history)
-            .await;
+        self.process_decoded_update(
+            Some(&update),
+            revised,
+            evpn_discarded,
+            record_wire_history,
+            None,
+        )
+        .await;
     }
 
     #[expect(
@@ -2864,6 +2881,7 @@ impl PeerSession {
         revised: rustbgpd_wire::RevisedParsedUpdate,
         evpn_discarded: rustbgpd_wire::EvpnNlriDiscardObservations,
         record_wire_history: bool,
+        replay_received_at: Option<&RetainedTimes>,
     ) {
         // `None` = RFC 9324 local replay: no hold-timer feed from this input.
         let from_wire = update.is_some();
@@ -3716,7 +3734,12 @@ impl PeerSession {
         // applies.
         let aspa_context = self.aspa_validation_context();
         let aspa_context_id = self.aspa_context_id();
-        let route_received_at = rustbgpd_rib::route::ReceivedAt::from_instant(now);
+        let now_received_at = ReceivedAt::from_instant(now);
+        let receive_stamp = |prefix: Prefix, path_id: u32| {
+            replay_received_at
+                .and_then(|times| times.get(&(prefix, path_id)).copied())
+                .unwrap_or(now_received_at)
+        };
         // ASPA is an edge-ingress signal. Draft -27 §6.2 says applying it to
         // iBGP is NOT RECOMMENDED, so rustbgpd deliberately presents Unknown
         // to import policy and stores Unknown for every iBGP unicast route.
@@ -3928,7 +3951,7 @@ impl PeerSession {
                             &result.modifications,
                         ),
                         attributes: attrs,
-                        received_at: route_received_at,
+                        received_at: receive_stamp(prefix, entry.path_id),
                         origin_type: route_origin,
                         peer_router_id: self
                             .negotiated
@@ -4564,7 +4587,7 @@ impl PeerSession {
                                     &result.modifications,
                                 ),
                                 attributes: attrs,
-                                received_at: route_received_at,
+                                received_at: receive_stamp(entry.prefix, entry.path_id),
                                 origin_type: route_origin,
                                 peer_router_id: self
                                     .negotiated
@@ -4864,18 +4887,23 @@ impl PeerSession {
                     *retain = None;
                 }
             }
-            self.update_validation_retention(retention_forget, retention_evaluated, || {
-                // The decoded vectors carry spare capacity, which would be held
-                // for as long as the route is. A clone allocates exactly.
-                let mut kept = retained_source;
-                kept.retain(|attr| {
-                    !matches!(
-                        attr,
-                        PathAttribute::MpReachNlri(_) | PathAttribute::MpUnreachNlri(_)
-                    )
-                });
-                AttrSet::new(kept.clone())
-            });
+            self.update_validation_retention(
+                retention_forget,
+                retention_evaluated,
+                |key| receive_stamp(key.0, key.1),
+                || {
+                    // The decoded vectors carry spare capacity, which would be held
+                    // for as long as the route is. A clone allocates exactly.
+                    let mut kept = retained_source;
+                    kept.retain(|attr| {
+                        !matches!(
+                            attr,
+                            PathAttribute::MpReachNlri(_) | PathAttribute::MpUnreachNlri(_)
+                        )
+                    });
+                    AttrSet::new(kept.clone())
+                },
+            );
         }
         // An accepted identity retires its rejected sibling so the
         // pre-policy received count stays one slot per prefix.

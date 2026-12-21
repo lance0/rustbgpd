@@ -1230,6 +1230,20 @@ async fn replay_keeps_unspecified_global_link_local_route_without_capability_77(
     }
 }
 
+fn next_announced_route(f: &mut Fixture) -> rustbgpd_rib::Route {
+    let update = f
+        .rib_rx
+        .try_recv()
+        .unwrap_or_else(|error| panic!("expected route update: {error}"));
+    let RibUpdate::RoutesReceived { announced, .. } = update else {
+        panic!("expected RoutesReceived");
+    };
+    announced
+        .into_iter()
+        .next()
+        .expect("route update carries an announcement")
+}
+
 /// Local validation replay is not a peer advertisement. The route's receive
 /// timestamp feeds MRT `originated_time` and the API's
 /// `received_at_epoch_seconds`; replay must preserve it instead of resetting
@@ -1238,33 +1252,32 @@ async fn replay_keeps_unspecified_global_link_local_route_without_capability_77(
 async fn local_revalidation_preserves_received_at_for_mrt_originated_time() {
     let mut f = fixture(vrps(vec![vrp(VALID, 65002)]), deny_invalid(true)).await;
     f.announce(VALID).await;
-    let first = loop {
-        match f.rib_rx.try_recv() {
-            Ok(RibUpdate::RoutesReceived { announced, .. }) if !announced.is_empty() => {
-                break announced.into_iter().next().unwrap();
-            }
-            Ok(_) => {}
-            Err(_) => panic!("expected initial route"),
-        }
-    };
+    let first = next_announced_route(&mut f);
     tokio::time::sleep(Duration::from_millis(1100)).await;
     f.revalidate(
         vrps(vec![vrp(VALID, 65002), vrp(VALID, 65099)]),
         ValidationDelta::Rpki(Some(Arc::from(vec![vrp(VALID, 65099)]))),
     )
     .await;
-    let second = loop {
-        match f.rib_rx.try_recv() {
-            Ok(RibUpdate::RoutesReceived { announced, .. }) if !announced.is_empty() => {
-                break announced.into_iter().next().unwrap();
-            }
-            Ok(_) => {}
-            Err(_) => panic!("expected replayed route"),
-        }
-    };
+    let second = next_announced_route(&mut f);
     assert_eq!(first.prefix, second.prefix);
     assert_eq!(
         first.received_at, second.received_at,
         "local validation replay must not change the peer receive timestamp"
+    );
+}
+
+#[tokio::test]
+async fn wire_update_updates_received_at() {
+    let mut f = fixture(vrps(vec![vrp(VALID, 65002)]), deny_invalid(true)).await;
+    f.announce(VALID).await;
+    let first = next_announced_route(&mut f);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    f.announce(VALID).await;
+    let second = next_announced_route(&mut f);
+    assert_eq!(first.prefix, second.prefix);
+    assert!(
+        second.received_at > first.received_at,
+        "a real peer UPDATE must stamp the new receive time"
     );
 }
