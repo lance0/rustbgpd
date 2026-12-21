@@ -103,6 +103,11 @@ async fn replacement_session_does_not_inherit_the_partial_join() {
     let peer = joiner(0);
     retry(&mut m, peer, &table.policies[1], false);
     assert!(m.is_member_reconcile(peer));
+    tokio::time::advance(std::time::Duration::from_secs(5)).await;
+    assert_eq!(
+        m.neighbor_rib_snapshot(peer).outbound_resync.dirty_secs,
+        Some(5)
+    );
     m.handle_update(RibUpdate::PeerDown {
         peer,
         session_id: 0,
@@ -113,6 +118,7 @@ async fn replacement_session_does_not_inherit_the_partial_join() {
     for msg in up {
         m.handle_update(msg);
     }
+    assert!(!m.neighbor_rib_snapshot(peer).outbound_resync.pending);
     settle(&mut m, &mut feeds);
     exact(&feeds, &Wire::new(), &[peer]);
     assert_eq!(at(&mut feeds, peer).sent, [0, 0, 1]);
@@ -255,6 +261,11 @@ async fn a_held_proof_can_lag_a_growing_or_same_sized_source() {
 
 #[tokio::test(start_paused = true)]
 async fn rollback_redirects_the_join_again_before_its_marker() {
+    rollback_redirect(false).await;
+    rollback_redirect(true).await;
+}
+
+async fn rollback_redirect(remark: bool) {
     let (mut m, mut feeds, table) = partial(12_288, false);
     let peer = joiner(0);
     retry(&mut m, peer, &table.policies[1], false);
@@ -275,6 +286,9 @@ async fn rollback_redirects_the_join_again_before_its_marker() {
     let old = &table.policies[0];
     let reply = submit(&mut m, &peers, old, true);
     assert_eq!(finish(&mut m, reply), [peer]);
+    if remark {
+        assert!(m.mark_outbound_dirty(peer));
+    }
     retry(&mut m, peer, old, true);
     assert!(m.is_member_reconcile(peer));
     let after_rollback = age(&m);
@@ -284,4 +298,6 @@ async fn rollback_redirects_the_join_again_before_its_marker() {
     assert_eq!(at(&mut feeds, peer).at_marker, want);
     assert_eq!(age(&m), (None, 0));
     assert_eq!(after_rollback, (Some(5), 5));
+    assert!(m.mark_outbound_dirty(peer));
+    assert_eq!(age(&m), (Some(0), 0));
 }
