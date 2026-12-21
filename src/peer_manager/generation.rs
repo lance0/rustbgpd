@@ -567,8 +567,16 @@ impl PeerManager {
             .flatten()
             .map(|prior| PeerKey::new(prior.address, prior.interface.clone()))
             .collect();
-        for (next, prior) in resolved.hot {
+        for (mut next, mut prior) in resolved.hot {
             let peer = PeerKey::new(next.address, next.interface.clone());
+            if let Some(managed) = self.peers.get(&peer).filter(|m| m.is_dynamic) {
+                // The policy step may have pinned a retiring member's datasets.
+                // Neither the knob update nor its undo may undo that pin.
+                for config in [&mut next, &mut prior] {
+                    config.import_policy = managed.import_policy.as_ref().map(PolicyChain::share);
+                    config.export_policy = managed.export_policy.as_ref().map(PolicyChain::share);
+                }
+            }
             let latch = self.max_prefix_latches.get(&peer).cloned();
             match self
                 .hot_update_peer_in_place_owned_inner(
@@ -864,18 +872,10 @@ impl PeerManager {
             if !crate::config::peer_group_change_hot_applicable(prior_group, group) {
                 continue;
             }
-            for (mut next, mut prior) in self
-                .peer_group_hot_cohort(candidate, name, &[])
-                .map_err(|error| error.to_string())?
-            {
-                retain_installed_policy(prior.import_policy.as_ref(), &mut next.import_policy);
-                retain_installed_policy(prior.export_policy.as_ref(), &mut next.export_policy);
-                // The generation policy snapshot owns chain restoration; the
-                // hot-update prior restores only the session's runtime knobs.
-                prior.import_policy.clone_from(&next.import_policy);
-                prior.export_policy.clone_from(&next.export_policy);
-                resolved.hot.push((next, prior));
-            }
+            resolved.hot.extend(
+                self.peer_group_hot_cohort(candidate, name, &[])
+                    .map_err(|error| error.to_string())?,
+            );
         }
 
         // Skipping a policy install alone would leave the old session reading
@@ -925,7 +925,7 @@ impl PeerManager {
                 continue;
             }
             let managed = &self.peers[peer];
-            let needs_pin = managed.transport_config.interface_only
+            let needs_pin = (managed.transport_config.interface_only || managed.is_dynamic)
                 && !changed_datasets.is_empty()
                 && [&managed.import_policy, &managed.export_policy]
                     .into_iter()
@@ -972,6 +972,7 @@ impl PeerManager {
                         %error,
                         "reload generation: dynamic peer chains unresolvable; session keeps its prior chains"
                     );
+                    resolved.policy_targets.extend(retirement());
                     continue;
                 }
                 Err(error) => return Err(error.to_string()),
@@ -982,15 +983,19 @@ impl PeerManager {
             if settled && !needs_pin {
                 continue;
             }
-            // Port reconciliation replaces this session after commit. Until
-            // then, keep its chains paired with its old settings (including
-            // RS control). A local override can leave a group edit live.
-            if managed.transport_config.interface_only
-                && let Some(interface) = peer.interface.as_deref()
-                && let Some(prior) = self.current_config.neighbors.interface_only_on(interface)
-                && self.current_config.bind_time_settings(prior)
-                    != candidate.bind_time_settings(&neighbor)
-            {
+            // Keep chains and RS control paired until rebind or reconnect.
+            let rebind = managed.transport_config.interface_only
+                && peer
+                    .interface
+                    .as_deref()
+                    .and_then(|interface| {
+                        self.current_config.neighbors.interface_only_on(interface)
+                    })
+                    .is_some_and(|prior| {
+                        self.current_config.bind_time_settings(prior)
+                            != candidate.bind_time_settings(&neighbor)
+                    });
+            if rebind || managed.dynamic_policy_deferred(candidate) {
                 resolved.policy_targets.extend(retirement());
             } else if !settled {
                 resolved.policy_targets.push(ResolvedPeerPolicy {

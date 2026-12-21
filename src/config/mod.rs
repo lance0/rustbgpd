@@ -4923,8 +4923,20 @@ fn resolved_session_change(
     if old.peer_group != new.peer_group {
         return Some(ReloadPeerActionKind::Replace);
     }
-    let next = &new.transport_config;
-    let mut probe = old.transport_config.clone();
+    transport_session_change(old.transport_config.clone(), &new.transport_config).or_else(|| {
+        (old.admin_down != new.admin_down
+            || old.label != new.label
+            || old.max_prefix_restart_seconds != new.max_prefix_restart_seconds)
+            .then_some(ReloadPeerActionKind::HotUpdate)
+    })
+}
+
+/// Classify the transport separately so accepted dynamic members can compare
+/// the candidate with the session they still run, even after several reloads.
+pub(crate) fn transport_session_change(
+    mut probe: rustbgpd_transport::TransportConfig,
+    next: &rustbgpd_transport::TransportConfig,
+) -> Option<ReloadPeerActionKind> {
     // Forwarding responsibility is read when the next OPEN is emitted. Its
     // snapshot/source identity is not a reason to reconfigure a session.
     probe
@@ -4952,11 +4964,7 @@ fn resolved_session_change(
     if probe != *next {
         return Some(ReloadPeerActionKind::Replace);
     }
-    let hot_moved = !knobs_unchanged
-        || old.admin_down != new.admin_down
-        || old.label != new.label
-        || old.max_prefix_restart_seconds != new.max_prefix_restart_seconds;
-    hot_moved.then_some(ReloadPeerActionKind::HotUpdate)
+    (!knobs_unchanged).then_some(ReloadPeerActionKind::HotUpdate)
 }
 
 /// Derive one session action per static neighbor from the complete prior and

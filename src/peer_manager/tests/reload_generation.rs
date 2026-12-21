@@ -2251,6 +2251,22 @@ async fn dynamic_deferred_group_reshape_keeps_old_export_policy() {
     // Its export chain must stay paired with those settings, not move live.
     assert_eq!(harness.export_med_of(&peer), Some(10));
     assert_eq!(harness.export_installs("10.9.0.2"), 0);
+
+    // The committed catalog already has the new settings. A subsequent
+    // policy-only reload must still compare against the original transport.
+    std::fs::write(
+        fixture.dir.path().join("members.rpol"),
+        RS_RPOL_MED_20.replace("med 20", "med 30"),
+    )
+    .unwrap();
+    candidate.policy = fixture.load().policy;
+    let outcome = harness.apply(&candidate).await;
+    assert!(
+        matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(harness.export_med_of(&peer), Some(10));
+    assert_eq!(harness.export_installs("10.9.0.2"), 0);
     harness.shutdown().await;
 }
 

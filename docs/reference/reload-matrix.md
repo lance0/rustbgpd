@@ -524,10 +524,12 @@ a lost acknowledgement or uncertain restoration fences the reload. Inheritance
 uses the group that accepted the dynamic member, and preserves its session
 identity, interface, learned ASN and administrative state.
 
-A mixed session-shaping group edit retains the reconnect boundary for those
-dynamic transport knobs. Resolved policy chains, RIB-owned outbound prefix
-maxima and manager-owned max-prefix restart scheduling still update through
-their separate paths. Per-peer tracing directives remain scoped to configured
+If the group changes settings that require a new session, an accepted dynamic
+member keeps its running import and export policies and their dataset contents
+until reconnect. Later reloads still compare against the running session.
+Policy edits apply live when the effective session settings match again.
+RIB-owned outbound prefix maxima and manager-owned max-prefix restart scheduling
+still update separately. Per-peer tracing directives remain scoped to configured
 static neighbors.
 
 | Field | Class | Notes |

@@ -16,6 +16,47 @@ use super::{
     PeerManager, PendingInbound, TcpAoDesiredInventory,
 };
 
+impl ManagedPeerState {
+    /// A retained dynamic session takes group reshapes only on reconnect.
+    /// Compare against the running transport, not the last adopted catalog.
+    pub(super) fn dynamic_policy_deferred(&self, candidate: &crate::config::Config) -> bool {
+        if !self.is_dynamic {
+            return false;
+        }
+        let running = &self.transport_config;
+        let Some(mut fresh) = self.peer_group.as_deref().and_then(|group| {
+            candidate.dynamic_member_transport(running.remote_addr.ip(), self.remote_asn, group)
+        }) else {
+            return true;
+        };
+        self.retain_dynamic_identity(&mut fresh);
+        // The manager supplies these independently of group resolution.
+        fresh.peer_interface.clone_from(&running.peer_interface);
+        fresh.peer_group.clone_from(&running.peer_group);
+        fresh.cluster_id = running.cluster_id;
+        fresh.bmp_rib_out = running.bmp_rib_out;
+        crate::config::transport_session_change(fresh, running)
+            == Some(crate::config::ReloadPeerActionKind::Replace)
+    }
+
+    fn retain_dynamic_identity(&self, fresh: &mut rustbgpd_transport::TransportConfig) {
+        let running = &self.transport_config;
+        // Learned from the OPEN, or installed beside the group's settings.
+        fresh.peer.remote_asn = running.peer.remote_asn;
+        fresh.peer.remote_asn_external = running.peer.remote_asn_external;
+        fresh
+            .accepted_dynamic_range
+            .clone_from(&running.accepted_dynamic_range);
+        fresh
+            .dampening_admission
+            .clone_from(&running.dampening_admission);
+        fresh.tcp_ao.clone_from(&running.tcp_ao);
+        fresh
+            .local_forwarding_state
+            .clone_from(&running.local_forwarding_state);
+    }
+}
+
 /// The first NOTIFICATION error still permits immediate inbound recovery.
 const INBOUND_HOLD_NOTIFICATION_STREAK: u32 = 2;
 
@@ -266,19 +307,7 @@ impl PeerManager {
         if fresh.peer.remote_asn_external && managed.remote_asn == self.local_asn {
             return false;
         }
-        // Learned from the OPEN, or installed beside the group's settings.
-        fresh.peer.remote_asn = running.peer.remote_asn;
-        fresh.peer.remote_asn_external = running.peer.remote_asn_external;
-        fresh
-            .accepted_dynamic_range
-            .clone_from(&running.accepted_dynamic_range);
-        fresh
-            .dampening_admission
-            .clone_from(&running.dampening_admission);
-        fresh.tcp_ao.clone_from(&running.tcp_ao);
-        fresh
-            .local_forwarding_state
-            .clone_from(&running.local_forwarding_state);
+        managed.retain_dynamic_identity(&mut fresh);
         fresh == *running
     }
 

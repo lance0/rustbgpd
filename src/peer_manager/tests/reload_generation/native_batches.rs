@@ -682,21 +682,8 @@ async fn bound_replay(prior: bool, next: bool, dataset: bool) -> bool {
     delivered
 }
 
-async fn dynamic_rs_reload_delivers(control_before: bool, control_after: bool) -> bool {
+async fn seed_controlled_route(tx: &mpsc::Sender<RibUpdate>) -> rustbgpd_wire::Prefix {
     use rustbgpd_wire::{Origin, PathAttribute};
-    let fixture = RsFixture::new();
-    let old = dynamic_rs_config(&fixture, control_before, 90, "198.51.100.0/24");
-    let (mut harness, _writers) = registered_generation(&old).await;
-    let dynamic = harness.add_dynamic("10.9.0.2", "members", true);
-    let peer = harness.mgr.rib_peer_of(&dynamic);
-    let managed = &harness.mgr.peers[&dynamic];
-    let session_id = managed.session_id();
-    assert_eq!(
-        managed.transport_config.rs_control_communities,
-        control_before
-    );
-    let rs_control_asn = control_before.then_some(65001);
-    let tx = harness.mgr.rib_tx.clone();
 
     let source = Ipv4Addr::new(10, 0, 0, 50);
     let source_peer = PeerId::from_addr(IpAddr::V4(source));
@@ -724,6 +711,24 @@ async fn dynamic_rs_reload_delivers(control_before: bool, control_after: bool) -
     ]);
     let target = announced[0].prefix;
     tx.send(update).await.unwrap();
+    target
+}
+
+async fn dynamic_rs_reload_delivers(control_before: bool, control_after: bool) -> bool {
+    let fixture = RsFixture::new();
+    let old = dynamic_rs_config(&fixture, control_before, 90, "198.51.100.0/24");
+    let (mut harness, _writers) = registered_generation(&old).await;
+    let dynamic = harness.add_dynamic("10.9.0.2", "members", true);
+    let peer = harness.mgr.rib_peer_of(&dynamic);
+    let managed = &harness.mgr.peers[&dynamic];
+    let session_id = managed.session_id();
+    assert_eq!(
+        managed.transport_config.rs_control_communities,
+        control_before
+    );
+    let rs_control_asn = control_before.then_some(65001);
+    let tx = harness.mgr.rib_tx.clone();
+    let target = seed_controlled_route(&tx).await;
 
     tx.send(RibUpdate::SetPeerExportEncoder {
         peer,
@@ -750,17 +755,16 @@ async fn dynamic_rs_reload_delivers(control_before: bool, control_after: bool) -
         .await
         .unwrap();
 
-    let mut initial = Vec::new();
+    let delivers = |page: &rustbgpd_rib::OutboundRouteUpdate| {
+        page.announce
+            .iter()
+            .enumerate()
+            .any(|(i, route)| route.prefix == target && page.announces(i))
+    };
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let page = rx.recv().await.unwrap();
-            initial.extend(
-                page.announce
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| page.announces(*i))
-                    .map(|(_, route)| route.prefix),
-            );
+            assert!(!delivers(&page), "old policy must deny the route");
             if !page.end_of_rib.is_empty() {
                 break;
             }
@@ -768,9 +772,14 @@ async fn dynamic_rs_reload_delivers(control_before: bool, control_after: bool) -
     })
     .await
     .expect("initial replay did not end");
-    assert!(!initial.contains(&target), "old policy must deny the route");
 
-    let candidate = dynamic_rs_config(&fixture, control_after, 60, "203.0.113.0/24");
+    // The controls exercise a live policy-only edit, not a deferred hold-time change.
+    let hold = if control_before == control_after {
+        90
+    } else {
+        60
+    };
+    let candidate = dynamic_rs_config(&fixture, control_after, hold, "203.0.113.0/24");
     let outcome = harness.apply(&candidate).await;
     assert!(
         matches!(outcome, ReloadGenerationOutcome::Applied(_)),
@@ -783,17 +792,22 @@ async fn dynamic_rs_reload_delivers(control_before: bool, control_after: bool) -
         control_before,
         "dynamic session keeps its prior transport settings"
     );
-    let mut delivered = false;
-    let _ = tokio::time::timeout(Duration::from_secs(2), async {
-        while let Some(page) = rx.recv().await {
-            delivered |= page
-                .announce
-                .iter()
-                .enumerate()
-                .any(|(i, route)| route.prefix == target && page.announces(i));
+    // Read behind the acknowledged policy update, not after a wall-clock delay.
+    let installed = rib_installed_export_chain(&tx, peer).await.unwrap();
+    let mut route = sample_route();
+    route.prefix = Some(target);
+    assert_eq!(
+        installed.evaluate(&route).action,
+        if control_before == control_after {
+            PolicyAction::Permit
+        } else {
+            PolicyAction::Deny
         }
-    })
-    .await;
+    );
+    let mut delivered = false;
+    while let Ok(page) = rx.try_recv() {
+        delivered |= delivers(&page);
+    }
     harness.shutdown().await;
     delivered
 }
@@ -801,7 +815,7 @@ async fn dynamic_rs_reload_delivers(control_before: bool, control_after: bool) -
 #[tokio::test]
 async fn dynamic_rs_reload_does_not_mix_new_chain_with_old_rs_control() {
     assert!(
-        !dynamic_rs_reload_delivers(false, true).await,
+        !Box::pin(dynamic_rs_reload_delivers(false, true)).await,
         "new policy allows the route, old RS control (knob off) delivers it, but the committed config suppresses 0:65030"
     );
 }
@@ -809,13 +823,76 @@ async fn dynamic_rs_reload_does_not_mix_new_chain_with_old_rs_control() {
 #[tokio::test]
 async fn dynamic_rs_reload_controls_policy_move_and_rs_suppression() {
     assert!(
-        dynamic_rs_reload_delivers(false, false).await,
+        Box::pin(dynamic_rs_reload_delivers(false, false)).await,
         "without RS control the moved allow policy must deliver the route"
     );
     assert!(
-        !dynamic_rs_reload_delivers(true, true).await,
+        !Box::pin(dynamic_rs_reload_delivers(true, true)).await,
         "with RS control on from the start, the 0:65030 tag suppresses the route"
     );
+}
+
+#[tokio::test]
+async fn dynamic_reshape_pins_both_chains_through_later_hot_and_dataset_reloads() {
+    let fixture = RsFixture::new();
+    let write = |hold: u16, cap: u16, deny: &str| {
+        let group = format!(
+            r#"[peer_groups.members]
+hold_time = {hold}
+gr_peer_restart_time_max = {cap}
+route_server_client = true
+rs_control_communities = false
+import_policy_chain = ["members-out"]
+export_policy_chain = ["members-out"]
+[[dynamic_neighbors]]
+prefix = "10.9.0.0/24"
+peer_group = "members"
+remote_asn = 65030"#
+        );
+        write_bound_config(&fixture, false, deny, true, &group);
+    };
+    write(90, 120, "198.51.100.0/24");
+    let mut harness = GenerationHarness::new(&fixture.load());
+    let peer = harness.add_dynamic("10.9.0.2", "members", true);
+    let _writers = register_inventory(&mut harness).await;
+    let mut route = sample_route();
+    route.prefix = Some(rustbgpd_wire::Prefix::V4(rustbgpd_wire::Ipv4Prefix::new(
+        Ipv4Addr::new(198, 51, 100, 0),
+        24,
+    )));
+    for (hold, cap, deny, expected) in [
+        (60, 120, "203.0.113.0/24", PolicyAction::Deny),
+        (60, 180, "192.0.2.0/24", PolicyAction::Deny),
+        (90, 180, "203.0.113.0/24", PolicyAction::Permit),
+    ] {
+        write(hold, cap, deny);
+        let (candidate, actions, datasets) =
+            prepare_condition_dataset_candidate(&fixture, &harness.mgr.current_config);
+        let outcome = Box::pin(
+            harness
+                .mgr
+                .apply_reload_generation(candidate, actions, datasets),
+        )
+        .await;
+        assert!(
+            matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+            "{outcome:?}"
+        );
+        let managed = &harness.mgr.peers[&peer];
+        assert_eq!(managed.transport_config.peer.hold_time, 90);
+        assert_eq!(managed.transport_config.gr_peer_restart_time_max, cap);
+        let export =
+            rib_installed_export_chain(&harness.mgr.rib_tx, harness.mgr.rib_peer_of(&peer))
+                .await
+                .unwrap();
+        for chain in [
+            managed.import_policy.as_ref().unwrap().compiled(),
+            export.as_ref(),
+        ] {
+            assert_eq!(chain.evaluate(&route).action, expected);
+        }
+    }
+    harness.shutdown().await;
 }
 
 #[tokio::test]

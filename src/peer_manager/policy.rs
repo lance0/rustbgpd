@@ -5496,6 +5496,9 @@ impl PeerManager {
                         peer_key, target_range.addr, target_range.prefix_len
                     )
                 })?;
+            if managed.dynamic_policy_deferred(&self.current_config) {
+                continue;
+            }
             targets.push(ResolvedPeerPolicy {
                 address: peer_key.address,
                 interface: peer_key.interface.clone(),
@@ -8509,6 +8512,9 @@ impl PeerManager {
             };
             let is_dynamic = managed.is_dynamic;
             let address = peer_key.address;
+            if managed.dynamic_policy_deferred(next_config) {
+                continue;
+            }
             // Static neighbors resolve from their `[[neighbors]]` record.
             // Dynamic peers have no record — resolve their chains through
             // the synthetic peer-group-backed neighbor (the honor-knob
@@ -8842,9 +8848,11 @@ impl PeerManager {
         let targets: Vec<PeerKey> = self
             .peers
             .iter()
-            .filter_map(|(peer, managed)| {
-                (managed.remote_asn != self.local_asn).then_some(peer.clone())
+            .filter(|(_, managed)| {
+                managed.remote_asn != self.local_asn
+                    && !managed.dynamic_policy_deferred(&next_config)
             })
+            .map(|(peer, _)| peer.clone())
             .collect();
         let targeted = targets.len();
 
@@ -9021,9 +9029,11 @@ impl PeerManager {
         let targets: Vec<PeerKey> = self
             .peers
             .iter()
-            .filter_map(|(peer, managed)| {
-                (managed.remote_asn != self.local_asn).then_some(peer.clone())
+            .filter(|(_, managed)| {
+                managed.remote_asn != self.local_asn
+                    && !managed.dynamic_policy_deferred(&next_config)
             })
+            .map(|(peer, _)| peer.clone())
             .collect();
         let targeted = targets.len();
 
@@ -9772,6 +9782,10 @@ impl PeerManager {
                 )
                 .map_err(catalog_config_error)?;
             let mut next = Self::peer_manager_config_from_resolved(resolved, false);
+            if managed.dynamic_policy_deferred(next_config) {
+                next.import_policy = managed.import_policy.as_ref().map(PolicyChain::share);
+                next.export_policy = managed.export_policy.as_ref().map(PolicyChain::share);
+            }
             // The synthetic dynamic neighbor carries no interface; key the
             // apply on the live peer.
             next.interface.clone_from(&peer_key.interface);
