@@ -177,6 +177,38 @@ fn reload_hold_defers_deltas_and_whole_tables_until_release() {
     }
 }
 
+/// A held writer offers no room, so the owed-row drain does not retry it.
+/// The release restores the room, wakes the resync tick at once, and marks
+/// only the writers it held as part of a released cohort.
+#[test]
+fn reload_hold_release_wakes_the_resync_tick_for_held_writers_only() {
+    const OTHER: PeerId = peer_v4(Ipv4Addr::new(192, 0, 2, 71));
+    let mut manager = manager();
+    let _held_rx = registered(&mut manager);
+    let (other_tx, _other_rx) = mpsc::channel(1);
+    manager.outbound_peers.insert(OTHER, other_tx);
+    let set_holds = |manager: &mut RibManager, peers: &[PeerId]| {
+        let (reply, mut done) = oneshot::channel();
+        manager.handle_update(RibUpdate::SetExportReloadHolds {
+            peers: peers.iter().map(|peer| peer.endpoint().unwrap()).collect(),
+            reply,
+        });
+        done.try_recv().unwrap();
+        std::pin::pin!(manager.outbound_latch_released.notified()).enable()
+    };
+
+    assert!(!set_holds(&mut manager, &[PEER]), "a hold is no wakeup");
+    assert!(manager.outbound_channel_full(PEER));
+    assert!(!manager.outbound_channel_full(OTHER));
+    manager.mark_outbound_dirty(PEER);
+    manager.mark_outbound_dirty(OTHER);
+
+    assert!(set_holds(&mut manager, &[]), "the release wakes the tick");
+    assert!(!manager.outbound_channel_full(PEER));
+    assert!(manager.dirty_since[&PEER].reload_released);
+    assert!(!manager.dirty_since[&OTHER].reload_released);
+}
+
 #[test]
 fn closed_or_unregistered_writer_counts_a_drop() {
     let mut manager = manager();
