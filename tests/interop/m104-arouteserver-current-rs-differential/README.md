@@ -11,7 +11,7 @@ replace its evidence. It reuses M90's site inputs, GoBGP member configs, and
 | BIRD | 2.19.3 source archive SHA-256 `853ea9e9adc36ea5277c3883c5ceddf06460fc496743dbdbff191975e1f55ebd`, staged by the shared producer before image build; ARouteServer target 2.16; exact runtime version plus `bird -p` before daemon start |
 | GoBGP | 4.11.0 release archive SHA-256 `b45eefb6f8cb662740efa99631f14bac23c9ea8cca158843293a3ecb5cbc72b6`; `gobgp` binary SHA-256 `f2a64916729cb019a6b1b8e1ff83cbf2653d93eae1c5ece498e586bf26afab93`; `gobgpd` binary SHA-256 `58127efa0ff1aaeadfbb802c771b18134c401c8c16229b6d3d2ab30935f288b2` |
 | rustbgpd | Source contains the post-M103 boundary `350eb813b7a2a71ccfae2084d033253e96419cea`; the driver requires the exact checked-out SHA and records the same-run local `rustbgpd:dev` image ID |
-| RTR v2 server (ASPA leg) | In-repo `scripts/rtr-v2-server.py` with `site-aspa/rtr-records.json`, run inside the pinned ARouteServer 1.27.0 image on the containerlab management network; serves RTR v2 ASPA PDU type 11 with 3 ASPA records |
+| RTR v2 server (ASPA leg) | In-repo `scripts/rtr-v2-server.py` with `site-aspa/rtr-records.json`, run inside the pinned ARouteServer 1.27.0 image on the containerlab management network; serves RTR v2 ASPA PDU type 11 with 3 ASPA records; no accept timeout, stopped by `containerlab destroy` (M27 labs are stopped the same way; M59 keeps its separate server) |
 
 The ARouteServer manifest is a single linux/amd64 image manifest, not an image
 index. The workflow therefore checks its schema, exact config digest, local

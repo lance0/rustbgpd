@@ -292,7 +292,19 @@ bird_filtered_route_all() {
 }
 
 bird_has_from() { bird_route_all "${1:?}" | grep -qF "[${2:?} "; }
-bird_lacks_from() { ! bird_has_from "$1" "$2"; }
+bird_lacks_from() {
+    local output status=0
+    output=$(bird_route_all "${1:?}") || status=$?
+    if [ "$status" -ne 0 ]; then
+        # birdc reports a prefix with no route as exit 1 plus this exact
+        # message; any other failure (bad container, daemon down, bad
+        # command) must not count as an absent route.
+        [[ "$status" -eq 1 && "$output" == *"Network not found"* ]] \
+            || return "$status"
+        return 0
+    fi
+    [[ "$output" != *"[${2:?} "* ]]
+}
 
 bird_filtered_has_tags() {
     local output cause=${3:?}
@@ -320,7 +332,13 @@ rs_rejected_has() {
             '[.rejected_routes[] | select(.prefix == $p and .reason == "policy_reject")] | length > 0' \
         >/dev/null 2>&1
 }
-rs_rejected_lacks() { ! rs_rejected_has "$1" "$2"; }
+rs_rejected_lacks() {
+    local output
+    output=$(rs_ctl rib received "${1:?}" --rejected -j) || return $?
+    jq -e --arg p "${2:?}" \
+        '[.rejected_routes[] | select(.prefix == $p and .reason == "policy_reject")] | length == 0' \
+        >/dev/null 2>&1 <<<"$output"
+}
 
 rs_established_count() {
     rs_ctl neighbor -j | jq '[.[] | select(.state == "Established")] | length' 2>/dev/null || echo 0

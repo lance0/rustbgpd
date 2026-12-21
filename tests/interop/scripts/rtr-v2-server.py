@@ -248,7 +248,12 @@ def main():
         print("RTR: TCP MD5 required from every peer", flush=True)
     srv.bind(("0.0.0.0", LISTEN_PORT))
     srv.listen(2)
-    srv.settimeout(300)
+    # No accept timeout: an established RTR client can stay connected for the
+    # whole test run, and exiting accept() would kill the daemon client
+    # threads. The server runs until its harness stops it: the M27/M104 lab
+    # containers are stopped by containerlab destroy (the CI action always
+    # destroys the topology), and test-rtr-tcp-md5 kills the local process.
+    # M59 uses its separate unchanged rtr-v2-server-m59.py.
 
     print(f"RTR v2 server listening on :{LISTEN_PORT}", flush=True)
     write_status(0)
@@ -259,8 +264,6 @@ def main():
             threading.Thread(
                 target=handle_client, args=(conn, addr), daemon=True
             ).start()
-    except socket.timeout:
-        print("RTR: no connections for 5 minutes, exiting", flush=True)
     except KeyboardInterrupt:
         print("RTR: shutting down", flush=True)
     finally:

@@ -325,6 +325,92 @@ done
     }
 }
 
+fn extract_shell_function(source: &str, name: &str) -> String {
+    let marker = format!("{name}() {{");
+    let rest = source
+        .split_once(&marker)
+        .unwrap_or_else(|| panic!("{name} missing from script"))
+        .1;
+    let end = rest
+        .find("\n}\n")
+        .unwrap_or_else(|| panic!("{name} has no closing brace"))
+        + 2;
+    format!("{name}() {{{}", &rest[..end])
+}
+
+#[test]
+fn m104_absence_predicates_require_successful_queries() {
+    let source = fs::read_to_string(interop_path(
+        "scripts/test-m104-arouteserver-current-rs-differential.sh",
+    ))
+    .unwrap();
+    let helpers = [
+        extract_shell_function(&source, "bird_lacks_from"),
+        extract_shell_function(&source, "rs_rejected_lacks"),
+    ]
+    .join("\n");
+    let output = Command::new("bash")
+        .args([
+            "-c",
+            r#"
+set -euo pipefail
+eval "$HELPERS"
+assert_status() {
+    local expected=$1
+    shift
+    local status=0
+    "$@" || status=$?
+    if [ "$status" -ne "$expected" ]; then
+        printf 'expected status %s, got %s for %s\n' \
+            "$expected" "$status" "$*" >&2
+        exit 1
+    fi
+}
+bird_route_all() { printf '%s\n' "$reply"; return "$producer_exit"; }
+producer_exit=0 reply=''
+assert_status 0 bird_lacks_from 198.51.100.0/28 64500
+reply='path [64500 64501]'
+assert_status 1 bird_lacks_from 198.51.100.0/28 64500
+reply='path [64501 ]'
+assert_status 0 bird_lacks_from 198.51.100.0/28 64500
+producer_exit=1 reply='BIRD 2.19.3 ready.'
+reply+=$'\nNetwork not found'
+assert_status 0 bird_lacks_from 198.51.100.0/28 64500
+producer_exit=1 reply=''
+assert_status 1 bird_lacks_from 198.51.100.0/28 64500
+producer_exit=1 reply='BIRD 2.19.3 ready.'
+reply+=$'\nUnable to connect to server control socket'
+assert_status 1 bird_lacks_from 198.51.100.0/28 64500
+producer_exit=7 reply=''
+assert_status 7 bird_lacks_from 198.51.100.0/28 64500
+
+rs_ctl() { printf '%s' "$reply"; return "$producer_exit"; }
+producer_exit=0
+reply='{"rejected_routes":[]}'
+assert_status 0 rs_rejected_lacks 192.0.2.1 198.51.100.0/28
+reply='{"rejected_routes":[{"prefix":"198.51.100.0/28","reason":"policy_reject"}]}'
+assert_status 1 rs_rejected_lacks 192.0.2.1 198.51.100.0/28
+reply='{"rejected_routes":[{"prefix":"198.51.100.0/28","reason":"other"}]}'
+assert_status 0 rs_rejected_lacks 192.0.2.1 198.51.100.0/28
+reply='not json'
+if rs_rejected_lacks 192.0.2.1 198.51.100.0/28; then
+    echo 'invalid JSON counted as an absence' >&2
+    exit 1
+fi
+producer_exit=7 reply='{"rejected_routes":[]}'
+assert_status 7 rs_rejected_lacks 192.0.2.1 198.51.100.0/28
+"#,
+        ])
+        .env("HELPERS", helpers)
+        .output()
+        .expect("run M104 absence predicate regression");
+    assert!(
+        output.status.success(),
+        "M104 absence predicates: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[test]
 fn route_server_cli_predicates_drain_output_and_preserve_errors() {
     for script in [
