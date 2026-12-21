@@ -27,8 +27,15 @@ Usage:
 threads: BIRD 3 `threads` knob (default 8).
 conf_dir: directory where the RUNNING bird sees these files (include paths
 are absolute; default /etc/bird — i.e. `docker run -v <out_dir>:/etc/bird`).
-competitor_generation: historical (BIRD 3.3.1, default) or current
-(BIRD 3.3.3). It changes only version-bearing generated comments.
+competitor_generation: historical (BIRD 3.3.1, default), current
+(BIRD 3.3.3) or rerun (BIRD 3.4.1). It changes only version-bearing
+generated comments.
+
+Tuning (env, both empty by default, which leaves the config unchanged):
+GEN_BIRD_TABLE_OPTIONS goes into a `master4` table block and
+GEN_BIRD_CHANNEL_OPTIONS into every member's ipv4 channel, for example
+GEN_BIRD_TABLE_OPTIONS='route refresh export settle time 1 ms 100 ms;' or
+GEN_BIRD_CHANNEL_OPTIONS='import table on;'.
 
 Emits into <out_dir>: bird.conf, gen.conf (live, starts as gen-a),
 gen-a.conf, gen-b.conf.
@@ -51,9 +58,10 @@ out.mkdir(parents=True, exist_ok=True)
 COMPETITOR_GENERATIONS = {
     "historical": ("BIRD 3.3.1", "bird:3.3.1"),
     "current": ("BIRD 3.3.3", "bird:v3.3.3-m101"),
+    "rerun": ("BIRD 3.4.1", "localhost/rustbgpd-rerun/bird:3.4.1"),
 }
 if competitor_generation not in COMPETITOR_GENERATIONS:
-    sys.exit("competitor_generation must be historical or current")
+    sys.exit("competitor_generation must be historical, current or rerun")
 competitor_name, competitor_image = COMPETITOR_GENERATIONS[competitor_generation]
 
 # RFC 6996 private four-octet ASN, disjoint from every generated stub ASN
@@ -80,6 +88,9 @@ GENERATIONS = [
     ("gen-a.conf", "192.0.2.0/24", "(65400, 1000)"),
     ("gen-b.conf", "198.51.100.0/24", "(65400, 2000)"),
 ]
+
+table_options = os.environ.get("GEN_BIRD_TABLE_OPTIONS", "").strip()
+channel_options = os.environ.get("GEN_BIRD_CHANNEL_OPTIONS", "").strip()
 
 denials = "".join(f"    if net = {p} then reject;\n"
                   for p in os.environ.get("GEN_IXP_DENIED", "").split())
@@ -115,6 +126,7 @@ config = [
     f"threads {threads};",
     "log stderr all;",
     "",
+    *([f"ipv4 table master4 {{ {table_options} }};", ""] if table_options else []),
     "protocol device { scan time 10; }",
     "",
     "# NEXT_HOP glue: device routes over lo so the stubs' synthetic",
@@ -139,6 +151,7 @@ config = [
     "        export filter member_out;",
     "        next hop keep;",
     "        gateway recursive;",
+    *([f"        {channel_options}"] if channel_options else []),
     "    };",
     "}",
     "",

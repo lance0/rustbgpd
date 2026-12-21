@@ -548,6 +548,11 @@ bench-ixp-matrix *cells:
     exec {RUSTBGPD_HOST_LOCK_FD}>&-
     exec bash bench/scale/matrix/run-matrix.sh "$@"
 
+# Rerun the whole IXP matrix on this host with pinned competitors, GoBGP included, into a new directory outside the checkout; --smoke is a small pipeline check (docs/how-to/rerun-ixp-matrix.md).
+[positional-arguments]
+bench-ixp-rerun *args:
+    exec bash bench/scale/matrix/rerun.sh "$@"
+
 # Measure the GetPolicyStats reload cell into RUN_DIR, a new directory, under the host lock; PEERS, PREFIXES, RELOADS and the CPU sets in its header pass through.
 [positional-arguments]
 bench-policy-stats run_dir:

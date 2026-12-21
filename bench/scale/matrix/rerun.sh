@@ -1,0 +1,367 @@
+#!/usr/bin/env bash
+# Rerun kit for the IXP route-server matrix: preflight, pinned builds, every
+# daemon in rotated order, and one results table. It wraps run-matrix.sh (one
+# cell) and headline/summarize.py (the table); see
+# docs/how-to/rerun-ixp-matrix.md for the hardware, the per-daemon tuning and
+# the limits.
+#
+# Usage: rerun.sh [--smoke] [--preflight-only] OUT_DIR
+#
+#   OUT_DIR           results directory, outside this checkout. Running the
+#                     same command again resumes: legs with a result are kept,
+#                     whether they finished or not. Interrupted and INVALID
+#                     legs run again; the first attempt moves to set-aside/.
+#   --smoke           50 clients x 20,000 routes on a laptop. It checks the
+#                     pipeline; its numbers must not be compared with anything.
+#   --preflight-only  check the host and exit
+#
+# Knobs (env): DAEMONS="rustbgpd bird openbgpd gobgp"  RUNS=2 (smoke: 1)
+#   HARNESS_TIMEOUT_SECS=7200 (smoke: 600)   time limit for one leg
+#   RSS_LIMIT_GIB=   daemon memory limit; default is 60% of available memory,
+#                    at most 100
+#   BIRD_THREADS=8   GEN_BIRD_TABLE_OPTIONS=   GEN_BIRD_CHANNEL_OPTIONS=
+#   RUSTUP_TOOLCHAIN=1.100.0   CARGO_BUILD_JOBS=
+set -euo pipefail
+
+REPO=$(cd "$(dirname "$0")/../../.." && pwd)
+MATRIX=$REPO/bench/scale/matrix
+BIRD_VERSION=3.4.1
+# From https://bird.nic.cz/download/bird-3.4.1.tar.gz
+BIRD_SHA256=7f56164eead51c2d16aea85cef784376e13fb58afd167587027e91e401b38209
+GOBGP_VERSION=4.11.0 # checksum: .github/pinned-archives.sha256
+OPENBGPD_IMAGE=openbgpd/openbgpd@sha256:8f4b44f25796beaecb72ab7f099a3914961ac444a9de094ffca6a4614e741412
+RUST_PIN=1.100.0
+PREFIX=rbgp-rerun
+PORT=1790
+
+# Print one leg's outcome as `RESULT<TAB>LAST_MILESTONE`. A leg that did not
+# finish names the limit it reached; it is never dropped from the table. The
+# harness exits 3 when its own sender fell behind, which says nothing about the
+# daemon, so that leg is INVALID and not a failure of the daemon.
+leg_outcome() {
+    local cell_dir=$1 status rc reached reason='' log=$1/reloadstall.log inputs
+    status=$(cat "$cell_dir/status" 2>/dev/null) || status=''
+    reached=$(grep -aE '^(established|converged|reload [0-9]+ completion_s:|flap [0-9]+ (withdraw|reannounce)_s:)' \
+        "$log" 2>/dev/null | tail -n1) || reached=''
+    if [ "$status" = pass ]; then
+        printf 'finished\t%s\n' "$reached"
+        return
+    fi
+    rc=$(sed -n 's/^fail rc=\([0-9]*\) .*/\1/p' <<<"$status")
+    if [ "$rc" = 3 ]; then
+        reason=$(grep -a '^INVALID: ' "$log" | tail -n1) || true
+        printf '%s\t%s\n' "${reason:-INVALID: see the leg log}" "${reached:-no session milestone}"
+        return
+    fi
+    inputs=$(jq -c .workload.inputs "$cell_dir/provenance.json" 2>/dev/null) || inputs='{}'
+    case $rc in
+        124 | 137) reason="time limit of $(jq -r .HARNESS_TIMEOUT_SECS <<<"$inputs") s for the leg" ;;
+        99) reason="daemon memory limit of $(jq -r .RSS_LIMIT_GIB <<<"$inputs") GiB RSS" ;;
+        '') reason='the leg was interrupted' ;;
+        *)
+            reason=$(grep -aE 'FAIL|STALLED|failed|timed out|panicked' "$log" 2>/dev/null | tail -n1 | cut -c1-200) || true
+            reason=${reason:-"runner error rc=$rc; see the leg log"}
+            ;;
+    esac
+    # `|` would split a Markdown table cell.
+    printf 'DID NOT FINISH: %s\t%s\n' "${reason//|//}" "${reached:-no session milestone}"
+}
+
+if [ "${1:-}" = --self-test-outcome ]; then
+    [ "$#" -eq 2 ] || exit 2
+    leg_outcome "$2"
+    exit
+fi
+
+usage() {
+    sed -n '/^# Usage/,/^set /{/^set /d;s/^# \{0,1\}//;p}' "$0" >&2
+    exit 2
+}
+SMOKE='' PREFLIGHT_ONLY='' OUT=''
+for arg in "$@"; do
+    case $arg in
+        --smoke) SMOKE=1 ;;
+        --preflight-only) PREFLIGHT_ONLY=1 ;;
+        -*) usage ;;
+        *)
+            [ -z "$OUT" ] || usage
+            OUT=$(realpath -m "$arg")
+            ;;
+    esac
+done
+[ -n "$OUT" ] || usage
+
+if [ -n "$SMOKE" ]; then
+    MODE=smoke PEERS=50 PREFIXES=20000 RELOADS=2 CONTROL=5 FLAP=5 ROUNDS=1
+    MIN_CPUS=4 MIN_MEM_GIB=8 RUNS=${RUNS:-1}
+    HARNESS_TIMEOUT_SECS=${HARNESS_TIMEOUT_SECS:-600}
+else
+    MODE=full PEERS=700 PREFIXES=400400 RELOADS=4 CONTROL=30 FLAP=50 ROUNDS=3
+    MIN_CPUS=32 MIN_MEM_GIB=64 RUNS=${RUNS:-2}
+    HARNESS_TIMEOUT_SECS=${HARNESS_TIMEOUT_SECS:-7200}
+fi
+MIN_DISK_GIB=20
+BIRD_THREADS=${BIRD_THREADS:-8}
+read -r -a DAEMON_LIST <<<"${DAEMONS:-rustbgpd bird openbgpd gobgp}"
+for daemon in "${DAEMON_LIST[@]}"; do
+    case $daemon in rustbgpd | bird | openbgpd | gobgp) ;; *) echo "unknown daemon: $daemon" >&2; exit 2 ;; esac
+done
+[[ $RUNS =~ ^[1-9][0-9]*$ && $HARNESS_TIMEOUT_SECS =~ ^[1-9][0-9]*$ ]] || {
+    echo 'RUNS and HARNESS_TIMEOUT_SECS must be positive integers' >&2
+    exit 2
+}
+mem_available_gib() { awk '/^MemAvailable:/ {print int($2 / 1048576)}' /proc/meminfo; }
+if [ -z "${RSS_LIMIT_GIB:-}" ]; then
+    RSS_LIMIT_GIB=$(($(mem_available_gib) * 6 / 10))
+    [ "$RSS_LIMIT_GIB" -le 100 ] || RSS_LIMIT_GIB=100
+    [ "$RSS_LIMIT_GIB" -ge 1 ] || RSS_LIMIT_GIB=1
+fi
+if command -v rustup >/dev/null; then export RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN:-$RUST_PIN}; fi
+
+FAILURES=0
+bad() {
+    echo "  REFUSED  $1" >&2
+    echo "           fix: $2" >&2
+    FAILURES=$((FAILURES + 1))
+}
+warn() { echo "  warning  $1" >&2; }
+
+# Read-only: the kit never changes a sysctl, a limit or the network. It says
+# what to set and stops.
+preflight() {
+    local cmd cpus mem dir docker_root='' free governors name port listeners rust hard
+    echo "preflight ($MODE shape: $PEERS clients x $PREFIXES routes)"
+    [ "$(uname -sm)" = 'Linux x86_64' ] ||
+        bad "this host is $(uname -sm)" 'use an x86_64 Linux host; the pinned GoBGP archive is linux/amd64'
+    for cmd in docker git jq python3 cargo rustc protoc cc make flock ss timeout sha256sum; do
+        command -v "$cmd" >/dev/null ||
+            bad "$cmd is not installed" 'see "What the host needs" in docs/how-to/rerun-ixp-matrix.md'
+    done
+    cpus=$(nproc)
+    [ "$cpus" -ge "$MIN_CPUS" ] ||
+        bad "$cpus usable CPUs, need $MIN_CPUS" 'use a larger host; the harness and the daemon share these CPUs'
+    mem=$(mem_available_gib)
+    [ "$mem" -ge "$MIN_MEM_GIB" ] ||
+        bad "$mem GiB of memory available, need $MIN_MEM_GIB" 'free memory or use a larger host'
+
+    if command -v docker >/dev/null; then
+        if ! docker_root=$(docker info --format '{{.DockerRootDir}}' 2>/dev/null); then
+            docker_root=''
+            bad 'the Docker daemon is not reachable' 'start Docker and add your user to the docker group'
+        else
+            docker buildx version >/dev/null 2>&1 ||
+                bad 'docker buildx is missing' 'install the Docker buildx plugin'
+            for name in bird obgpd gobgp; do
+                [ -z "$(docker ps -aq --filter "name=^/$PREFIX-$name\$")" ] ||
+                    bad "a container named $PREFIX-$name already exists" "docker rm -f $PREFIX-$name, if an interrupted run left it"
+            done
+        fi
+    fi
+    dir=$OUT
+    while [ ! -d "$dir" ]; do dir=$(dirname "$dir"); done
+    [ -w "$dir" ] || bad "cannot write to $dir" 'pass an OUT_DIR you own'
+    for dir in "$REPO" "$dir" "$docker_root"; do
+        [ -n "$dir" ] || continue
+        free=$(df -Pk "$dir" 2>/dev/null | awk 'NR == 2 {print int($4 / 1048576)}') || free=''
+        [ -z "$free" ] || [ "$free" -ge "$MIN_DISK_GIB" ] ||
+            bad "$free GiB free on the filesystem of $dir, need $MIN_DISK_GIB" 'free disk space'
+    done
+    case $OUT/ in
+        "$REPO"/*) bad 'OUT_DIR is inside the checkout' 'pass a directory outside it; untracked files change the recorded source identity' ;;
+    esac
+    [ -z "$(git -C "$REPO" status --porcelain 2>/dev/null)" ] ||
+        warn 'the checkout has local changes; every result records the tree as dirty'
+    if command -v rustc >/dev/null; then
+        rust=$(rustc -V 2>/dev/null | awk '{print $2}') || rust=''
+        if [ -z "$rust" ]; then
+            bad "Rust toolchain ${RUSTUP_TOOLCHAIN:-} is not installed" "rustup toolchain install ${RUSTUP_TOOLCHAIN:-$RUST_PIN} --profile minimal"
+        elif [ "$rust" != "$RUST_PIN" ]; then
+            warn "rustc $rust differs from the pinned $RUST_PIN"
+        fi
+    fi
+
+    [ "$(stat -fc %T /sys/fs/cgroup)" = cgroup2fs ] ||
+        bad 'cgroup v2 is not mounted at /sys/fs/cgroup' 'boot with the unified cgroup hierarchy'
+    [ -r /sys/fs/cgroup/system.slice/memory.swap.peak ] ||
+        bad "kernel $(uname -r) has no memory.swap.peak in its cgroups" 'use Linux 6.5 or later with the memory controller enabled'
+    systemd-run --user --scope --quiet true >/dev/null 2>&1 ||
+        warn 'no systemd user session: rustbgpd gets no cgroup memory peak (use a login shell, or loginctl enable-linger)'
+    hard=$(ulimit -Hn)
+    [ "$hard" = unlimited ] || [ "$hard" -ge 65536 ] ||
+        bad "the hard open-file limit is $hard, need 65536" 'raise nofile in /etc/security/limits.conf and log in again'
+    [ "$(cat /proc/sys/net/core/somaxconn)" -ge 1024 ] ||
+        bad "net.core.somaxconn is $(cat /proc/sys/net/core/somaxconn), need 1024" 'sysctl -w net.core.somaxconn=4096'
+    ip -4 route show default 2>/dev/null | grep -q . ||
+        bad 'there is no IPv4 default route' 'add one; the OpenBGPD cell qualifies the synthetic next hops through it'
+    listeners=$(ss -Hltn 2>/dev/null | awk '{print $4}') || listeners=''
+    for port in "$PORT" 9179; do
+        ! grep -qE "[:.]$port\$" <<<"$listeners" ||
+            bad "TCP port $port is in use" "stop what listens there (ss -ltnp 'sport = :$port')"
+    done
+    [ "$(awk '/^SwapTotal:/ {print $2}' /proc/meminfo)" = 0 ] ||
+        warn 'swap is on: a leg whose container swaps has no valid memory peak'
+
+    if [ -z "$SMOKE" ]; then
+        governors=$(cat /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_governor 2>/dev/null | sort -u | paste -sd,) || governors=''
+        [ "$governors" = performance ] ||
+            bad "the CPU frequency governor is '${governors:-not exposed}'" 'cpupower frequency-set -g performance; a virtual machine that exposes no governor cannot run the full shape'
+        awk '{exit !($1 < 2.0)}' /proc/loadavg ||
+            warn "the load average is $(cut -d' ' -f1 /proc/loadavg); each leg waits up to 30 minutes for it to drop below 2.0"
+    fi
+    if [ "$FAILURES" -gt 0 ]; then
+        echo "preflight: $FAILURES problem(s); nothing was started" >&2
+        return 1
+    fi
+    echo "preflight: ok ($cpus CPUs, $mem GiB available; limits per leg: ${HARNESS_TIMEOUT_SECS}s, $RSS_LIMIT_GIB GiB daemon RSS)"
+}
+preflight || exit 1
+[ -z "$PREFLIGHT_ONLY" ] || exit 0
+
+# One directory holds one shape of one commit.
+manifest() {
+    echo "mode=$MODE peers=$PEERS prefixes=$PREFIXES reloads=$RELOADS control=$CONTROL flapped=$FLAP flap_rounds=$ROUNDS"
+    echo "commit=$(git -C "$REPO" rev-parse HEAD) bird=$BIRD_VERSION gobgp=$GOBGP_VERSION openbgpd=$OPENBGPD_IMAGE"
+    echo "bird_threads=$BIRD_THREADS bird_table_options=${GEN_BIRD_TABLE_OPTIONS:-} bird_channel_options=${GEN_BIRD_CHANNEL_OPTIONS:-}"
+    echo "harness_timeout_secs=$HARNESS_TIMEOUT_SECS"
+}
+if [ -e "$OUT/manifest.txt" ]; then
+    diff "$OUT/manifest.txt" <(manifest) >&2 || {
+        echo "$OUT holds a run with other settings (< recorded, > requested); use a new OUT_DIR" >&2
+        exit 2
+    }
+elif [ -d "$OUT" ] && [ -n "$(find "$OUT" -mindepth 1 -print -quit)" ]; then
+    echo "$OUT is not empty and has no manifest.txt; use a new OUT_DIR" >&2
+    exit 2
+fi
+mkdir -p "$OUT/legs"
+manifest >"$OUT/manifest.txt"
+[ -z "$SMOKE" ] || echo 'pipeline check at a reduced shape; not a measurement' >"$OUT/SMOKE"
+
+ulimit -n 65536
+unset CARGO_TARGET_DIR RUSTFLAGS
+step() { # LABEL LOG CMD...
+    local label=$1 log=$2
+    shift 2
+    echo "$label (log: $log)"
+    "$@" >"$log" 2>&1 || {
+        echo "FAILED: $label" >&2
+        tail -n 20 "$log" >&2
+        exit 1
+    }
+}
+wants() { [[ " ${DAEMON_LIST[*]} " == *" $1 "* ]]; }
+cd "$REPO"
+step 'build rustbgpd' "$OUT/build-rustbgpd.log" \
+    cargo build --release --locked -p rustbgpd -p rustbgpctl -p rs-config-render
+step 'build the harness' "$OUT/build-harness.log" \
+    cargo build --profile scale --locked -p reloadstall
+rustc -Vv >"$OUT/toolchain.txt"
+if wants bird; then
+    step "build BIRD $BIRD_VERSION" "$OUT/build-bird.log" docker build \
+        -f tests/interop/Dockerfile.bird3 --build-arg "BIRD_VERSION=$BIRD_VERSION" \
+        --build-arg "BIRD_SHA256=$BIRD_SHA256" -t "localhost/rustbgpd-rerun/bird:$BIRD_VERSION" tests/interop
+fi
+if wants gobgp; then
+    step "build the GoBGP $GOBGP_VERSION image" "$OUT/build-gobgp.log" docker build \
+        -f tests/interop/Dockerfile.gobgp-v47 --build-arg "GOBGP_VERSION=$GOBGP_VERSION" \
+        --build-arg "GOBGP_SHA256=$(.github/scripts/archive-pin.sh "gobgp_${GOBGP_VERSION}_linux_amd64.tar.gz")" \
+        -t "localhost/rustbgpd-rerun/gobgp:$GOBGP_VERSION" tests/interop
+fi
+if wants openbgpd; then step 'pull OpenBGPD' "$OUT/pull-openbgpd.log" docker pull "$OPENBGPD_IMAGE"; fi
+
+# What a reader needs to judge the result; no host name or user name.
+{
+    uname -srm
+    lscpu | grep -E '^(Model name|CPU\(s\)|Thread|Core|Socket|NUMA node\(s\))' || true
+    grep -E '^(MemTotal|SwapTotal)' /proc/meminfo
+    docker version --format 'Docker {{.Server.Version}}'
+    head -n1 "$OUT/toolchain.txt"
+    for key in net/core/somaxconn net/ipv4/tcp_rmem net/ipv4/tcp_wmem net/ipv4/tcp_mem; do
+        echo "${key//\//.} = $(cat "/proc/sys/$key")"
+    done
+    sha256sum target/release/rustbgpd target/scale/reloadstall
+} >"$OUT/environment.txt"
+
+# The preflight proved these names were free, so they can only be this run's.
+trap 'docker rm -f "$PREFIX-bird" "$PREFIX-obgpd" "$PREFIX-gobgp" >/dev/null 2>&1 || true' EXIT
+trap 'exit 130' INT TERM
+
+export N_PEERS=$PEERS TOTAL_PREFIXES=$PREFIXES RELOADS CONTROL_SECS=$CONTROL PORT BIRD_THREADS
+export RSS_LIMIT_GIB HARNESS_TIMEOUT_SECS COMPETITOR_GENERATION=rerun MATRIX_NAME_PREFIX=$PREFIX
+export MATRIX_SMOKE=$SMOKE RUSTBGPD_TOOLCHAIN_MEMENTO=$OUT/toolchain.txt
+export RUSTBGPD_HOST_QUIET_TIMEOUT_SECS=${RUSTBGPD_HOST_QUIET_TIMEOUT_SECS:-1800}
+LEGS=()
+for ((run = 1; run <= RUNS; run++)); do
+    for ((i = 0; i < ${#DAEMON_LIST[@]}; i++)); do
+        daemon=${DAEMON_LIST[$(((i + run - 1) % ${#DAEMON_LIST[@]}))]}
+        for scenario in s2 s3; do
+            leg=matrix-$scenario-r$run-$daemon
+            LEGS+=("$leg")
+            dir=$OUT/legs/$leg
+            if [ -s "$dir/$daemon/status" ] && ! grep -q '^fail rc=3 ' "$dir/$daemon/status"; then
+                echo "$leg: already has a result, kept"
+                continue
+            fi
+            if [ -e "$dir" ]; then
+                mkdir -p "$OUT/set-aside"
+                mv "$dir" "$OUT/set-aside/$leg.$(date +%s)"
+            fi
+            flap='' rounds=''
+            [ "$scenario" = s2 ] || flap=$FLAP rounds=$ROUNDS
+            echo "$leg: running"
+            rc=0
+            FLAPSTORM=$flap FLAP_ROUNDS=$rounds ARTIFACTS_DIR=$dir \
+                bash "$MATRIX/run-matrix.sh" "$daemon" >"$OUT/$leg.log" 2>&1 || rc=$?
+            if [ ! -s "$dir/$daemon/status" ]; then
+                echo "$leg: the runner stopped before the leg started (rc=$rc); fix the cause and run the same command again" >&2
+                tail -n 5 "$OUT/$leg.log" >&2
+                exit "$((rc ? rc : 1))"
+            fi
+            echo "$leg: $(leg_outcome "$dir/$daemon" | cut -f1)"
+        done
+    done
+done
+
+{
+    if [ -n "$SMOKE" ]; then
+        echo '# SMOKE TEST: NOT A MEASUREMENT'
+        echo
+        echo "This run used $PEERS clients and $PREFIXES routes without a quiet host. It shows that"
+        echo 'the kit works here. Do not compare its numbers with each other or with a published result.'
+    else
+        echo '# IXP route-server matrix rerun'
+    fi
+    echo
+    echo "Shape: $PEERS clients x $PREFIXES IPv4 routes. Time limit per leg: ${HARNESS_TIMEOUT_SECS} s."
+    echo "Each leg's provenance.json records its memory limit."
+    echo
+    echo '| Leg | Result | Last milestone |'
+    echo '|---|---|---|'
+    for leg in "${LEGS[@]}"; do
+        IFS=$'\t' read -r result reached < <(leg_outcome "$OUT/legs/$leg/${leg##*-}")
+        echo "| $leg | $result | ${reached:--} |"
+    done
+    echo
+    echo 'An INVALID leg says nothing about its daemon: the harness fell behind its own schedule.'
+    echo 'Run the same command again on a quieter host to repeat only those legs.'
+    echo
+    echo 'The table below counts finished legs only.'
+    echo
+} >"$OUT/RESULTS.md"
+if python3 "$REPO/bench/scale/headline/summarize.py" "$OUT" --out "$OUT/summary" >"$OUT/summarize.log" 2>&1; then
+    # That line is about hand-picked exclusions, which the kit never makes.
+    sed '/^Excluded legs: none\.$/d' "$OUT/summary/report.md" >>"$OUT/RESULTS.md"
+else
+    {
+        echo 'No table: the extractor reported'
+        echo
+        tail -n 3 "$OUT/summarize.log"
+    } >>"$OUT/RESULTS.md"
+fi
+{
+    printf '\n## Host\n\n'
+    sed 's/^/    /' "$OUT/environment.txt"
+} >>"$OUT/RESULTS.md"
+echo
+cat "$OUT/RESULTS.md"
+echo "results: $OUT/RESULTS.md"

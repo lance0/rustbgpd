@@ -553,8 +553,8 @@ reloadstall <n_peers> <total_prefixes> <daemon_port> <daemon_pid> \
   own slice and any overlap extras); withdrawals clear coverage until a fresh
   announcement. `eor_before_full_table=true` identifies an EoR that preceded
   the last required route. Missing EoR or incomplete coverage fails the run
-  by default. The matrix's OpenBGPD cells use `--rejoin-coverage-only` because
-  OpenBGPD sends no EoR to these non-GR stubs: their rejoin time ends at exact
+  by default. The matrix's OpenBGPD and GoBGP cells use `--rejoin-coverage-only` because
+  those daemons send no EoR to these non-GR stubs: their rejoin time ends at exact
   coverage, and absent EoR prints `eor_before_full_table=absent eor=absent`. An observed EoR prints `eor=present`; no EoR time
   is fabricated. rustbgpd and BIRD cells retain the EoR requirement. Each round prints
   rejoin p50/max alongside the existing survivor percentiles and unchanged

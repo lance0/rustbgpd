@@ -18,6 +18,7 @@ GENERATORS = {
     "rustbgpd": "bench/scale/reloadstall/gen-scenario.py",
     "bird": "bench/scale/reloadstall/gen-bird-scenario.py",
     "openbgpd": "bench/scale/reloadstall/gen-obgpd-scenario.py",
+    "gobgp": "bench/scale/reloadstall/gen-gobgp-scenario.py",
 }
 COMPETITOR_GENERATIONS = {
     "historical": {
@@ -27,6 +28,11 @@ COMPETITOR_GENERATIONS = {
     "current": {
         "bird": "bird:v3.3.3-m101",
         "openbgpd": "openbgpd/openbgpd@sha256:8f4b44f25796beaecb72ab7f099a3914961ac444a9de094ffca6a4614e741412",
+    },
+    "rerun": {
+        "bird": "localhost/rustbgpd-rerun/bird:3.4.1",
+        "openbgpd": "openbgpd/openbgpd@sha256:8f4b44f25796beaecb72ab7f099a3914961ac444a9de094ffca6a4614e741412",
+        "gobgp": "localhost/rustbgpd-rerun/gobgp:4.11.0",
     },
 }
 # Offline only: published v0.74.0 and v0.75.0 receipts used BIRD 3.3.2
@@ -41,7 +47,7 @@ INPUT_KEYS = {
     "CHANGED_PEERS", "FLAPSTORM", "BIRD_THREADS", "PROBE_PREFIXES",
 }
 # Recorded only when set, so earlier receipts keep their exact inputs.
-OPTIONAL_INPUT_KEYS = {"FLAP_ROUNDS"}
+OPTIONAL_INPUT_KEYS = {"FLAP_ROUNDS", "RSS_LIMIT_GIB", "HARNESS_TIMEOUT_SECS", "MATRIX_SMOKE"}
 
 def fail(message):
     raise ValueError(message)
@@ -101,13 +107,13 @@ def verify(path, expected_cell, competitor_generation="historical", live=False):
     if cell == "rustbgpd":
         if set(workload) != {"binary", "sha256"} or workload["binary"] != "target/release/rustbgpd" or not HASH.fullmatch(workload["sha256"]):
             fail("malformed rustbgpd workload")
-    elif set(workload) != {"image_ref", "image_id"} or workload["image_ref"] not in {COMPETITOR_GENERATIONS[competitor_generation][cell], PRIOR_CURRENT.get(cell) if competitor_generation == "current" else None} or not IMAGE.fullmatch(workload["image_id"]):
+    elif set(workload) != {"image_ref", "image_id"} or not workload["image_ref"] or workload["image_ref"] not in {COMPETITOR_GENERATIONS[competitor_generation].get(cell), PRIOR_CURRENT.get(cell) if competitor_generation == "current" else None} or not IMAGE.fullmatch(workload["image_id"]):
         fail("malformed competitor workload")
 
 if __name__ == "__main__":
     try:
         if len(sys.argv) not in {3, 4, 5} or sys.argv[2] not in GENERATORS or (len(sys.argv) == 5 and sys.argv[4] != "--live"):
-            fail("usage: verify-provenance.py PROVENANCE_JSON EXPECTED_CELL [historical|current [--live]]")
+            fail("usage: verify-provenance.py PROVENANCE_JSON EXPECTED_CELL [historical|current|rerun [--live]]")
         verify(sys.argv[1], sys.argv[2], sys.argv[3] if len(sys.argv) >= 4 else "historical", live=len(sys.argv) == 5)
     except (OSError, ValueError, json.JSONDecodeError, KeyError, TypeError) as error:
         print(f"FAIL: {error}", file=sys.stderr)
