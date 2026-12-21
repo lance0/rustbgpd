@@ -57,6 +57,8 @@ mod action;
 mod config;
 pub mod error;
 mod event;
+#[cfg(test)]
+mod model;
 pub mod negotiation;
 mod session;
 mod state;
