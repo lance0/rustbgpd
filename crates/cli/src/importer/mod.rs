@@ -358,17 +358,38 @@ pub fn detect_format(path: &str, contents: &str) -> Result<SourceFormat, ImportE
     )))
 }
 
+// FRR's top-level AAA and SNMP directives keep their secret after `key` or
+// `community`, not after the words handled for every config format.
+fn starts_frr_credential_directive(line: &str) -> bool {
+    let line = line.trim_start();
+    ["tacacs-server", "radius-server", "snmp-server"]
+        .iter()
+        .any(|prefix| {
+            line.as_bytes()
+                .get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+                && line.get(prefix.len()..).is_none_or(|tail| {
+                    tail.chars()
+                        .next()
+                        .is_none_or(|c| !c.is_alphanumeric() && !matches!(c, '_' | '-'))
+                })
+        })
+}
+
 // Include punctuation boundaries for quoted values and backtick-wrapped diagnostics.
 // Keep identifiers such as md5_password and auth-password intact.
 fn redact_secret_line(line: &mut String) {
+    let frr_credential = starts_frr_credential_directive(line);
     let boundary = |c: char| !c.is_alphanumeric() && !matches!(c, '_' | '-');
     let mut start = 0;
     for part in line.split_inclusive(boundary) {
         let word = part.trim_end_matches(boundary);
-        if ["password", "secret", "key-string"]
+        let secret_word = ["password", "secret", "key-string"]
             .iter()
             .any(|key| word.eq_ignore_ascii_case(key))
-        {
+            || (frr_credential
+                && (word.eq_ignore_ascii_case("key") || word.eq_ignore_ascii_case("community")));
+        if secret_word {
             line.truncate(start + word.len());
             line.push_str(" <redacted>");
             return;
