@@ -1,0 +1,84 @@
+# Reload generation model
+
+Run `just check-reload-model` from the repository root to check the [reload model](Reload.tla). It asks one question: while a reload replaces export policy, dataset contents, conditional advertisements and session settings in separate steps, can a live session ever export under a mix of the old and new configuration? This is a local check, not a CI gate.
+
+Use Java (tested with OpenJDK 21), Bash and GNU coreutils. The recipe downloads TLA+ tools 1.7.4 once and verifies the pinned SHA-256, or uses `TLA2TOOLS_JAR` offline with the same check. Each TLC run has two workers, a 768 MiB heap and a 300-second timeout. The whole recipe takes about seven minutes.
+
+## What is checked
+
+Each session runs one tuple: export chain, the dataset contents its chain and its gate read, the gate itself, the export settings a live session can take, and the settings that need a new session. A session's chain, its gate, both or neither may read the dataset. Every part of a configuration may stay, change or return to an earlier version. Sessions are static, dynamic or interface-only. They may drop and reconnect at any step.
+
+| Invariant | Meaning |
+|---|---|
+| `Paired` | A session that can send runs entirely one configuration, old or new. A route change, a publication or a resync can run the exporter at any time, so this must hold in every state. An additional gate is allowed because it only suppresses routes. |
+| `NoFlap` | A session that may already have sent routes sees no gate beyond those of the two configurations. A route that both advertise is not withdrawn on the way. |
+| `RolledBack` | A failed generation leaves every session and gate on what it had before. |
+| `Applied` | An applied generation reaches every static and bound session, and only the new gate remains. Dynamic members may keep the old tuple until they reconnect. |
+| `HoldReleased` | No export hold outlives its generation. A fail-stop keeps it, because the daemon exits. |
+| `Progress` | An unfinished generation always has a next step. |
+
+TLC explores two sessions through one reload (5,071,765 distinct states, up to swapping the two) and one session through two reloads (5,478,250). The recipe fails if any action is never taken. These are the only bounds; there is no trace-length cutoff.
+
+The recipe then removes one rule at a time, through `Dropped` or by editing a temporary copy. It checks only the named invariant, and TLC must report it and exit with status 12, so a parse error, a timeout or another violation fails the run.
+
+| Rule removed | Violates |
+|---|---|
+| New contents get their own handle when a session that reads them also changes | `Paired`, `NoFlap` |
+| New contents get their own handle when a retiring session's gate reads them | `Paired` |
+| Retiring sessions keep a frozen dataset copy | `Paired` |
+| Both gates stay attached while chains change | `Paired` |
+| The old gate is removed last | `Paired` |
+| A port awaiting rebind keeps its gate | `Paired` |
+| Rollback restores the gate last | `Paired` |
+| Rollback restores contents after the sessions | `Paired` |
+| All of the above except the frozen copy and the closing order, which is how reloads used to run | `Paired` |
+| Hold covers sessions taking new settings in place | `Paired` |
+| A port awaiting rebind keeps its chains | `Paired` |
+| A dynamic member awaiting reconnect keeps its chains | `Paired` |
+| Hold survives a reconnect | `Paired` |
+| Hold covers the rollback | `Paired` |
+| Rollback restores live settings | `RolledBack` |
+| Additions are applied | `Applied` |
+| Hold is released at the end | `HoldReleased` |
+| Rollback continues past the added sessions | `Progress` |
+
+## Known counterexample
+
+[Datasets](Datasets.tla) models two datasets that change in place in one reload. The code publishes one handle after another, and an evaluation loads them one after another, so a policy that reads both can combine the old contents of one with the new contents of the other. A route that both configurations deny can then be announced until the refresh that follows withdraws it. TLC must report the `OneVersion` violation. It must also report one when only the publication or only the load covers both datasets, and none when both do. When the code changes, update the module and require it to pass.
+
+## Action map
+
+TLC checks the model, not the Rust code. This table is a mapping made by hand from reading the code, and nothing checks it. Review it when these functions change.
+
+| Model action | Implementation |
+|---|---|
+| `Begin`, `Plan` | `plan_reload_peer_actions` in `src/config/mod.rs`; `resolve_reload_generation` in `src/peer_manager/generation.rs`; `dynamic_policy_deferred` in `src/peer_manager/inbound.rs`; `peer_group_hot_cohort` in `src/peer_manager/policy.rs` |
+| `InPlace` | `dataset_change_needs_new_handles` in `src/peer_manager/generation.rs`; `PreparedDatasetGeneration::rebind` in `src/config/mod.rs` |
+| `Reject` | early returns of `apply_reload_generation_inner` and `apply_resolved_generation` in `src/peer_manager/generation.rs` |
+| `TakeHold`, `Release` | `hot_export_holds` in `src/peer_manager/lifecycle.rs`; `set_export_reload_holds` in `src/peer_manager/generation.rs`; `export_reload_held` in `crates/rib/src/manager/outbound_credit.rs` |
+| `OpenGate` | `conditional_set_with_bindings`, `pair_gates` and `install_conditional_advertisements` in `src/peer_manager/conditional.rs` |
+| `InstallChain` | `apply_resolved_policy_snapshot_nested` in `src/peer_manager/policy.rs` |
+| `Frozen` | `retirement_copy` in `crates/policy/src/datasets.rs` |
+| `Publish`, and `Publish` in `Datasets` | `PreparedDatasetGeneration::publish` and `StagedDatasetCommit::commit` in `src/config/mod.rs` |
+| `Pin` in `Datasets` | `pin_datasets` in `crates/policy/src/eval.rs` |
+| `HotUpdate` | `hot_update_peer_in_place_owned_inner` in `src/peer_manager/lifecycle.rs` |
+| `RemovePeer` | `detach_peer_for_delete` and `delete_detached_peers` in `src/peer_manager/lifecycle.rs` |
+| `ReplacePeer` | `apply_peer_reshape_snapshot_classified` in `src/peer_manager/lifecycle.rs` |
+| `AddPeer` | `add_peer` in `src/peer_manager/lifecycle.rs` |
+| `Advance`, `Commit` | step order in `apply_resolved_generation` |
+| `CloseGate` | `reconcile_conditional_advertisements` after a commit and `restore_conditional_advertisements` after a rollback, both in `src/peer_manager/conditional.rs` |
+| `Fail`, `UndoSession`, `UndoContents`, `UndoAdvance` | `fail_reload_generation` and `unwind_reload_generation` in `src/peer_manager/generation.rs`; `restore_resolved_policies` in `src/peer_manager/policy.rs`; `DatasetRollback::restore` in `src/config/mod.rs`; `restore_peer_reshape_priors` in `src/peer_manager/lifecycle.rs` |
+| `FailStop` | `ReloadGenerationOutcome::CompensationAmbiguous` |
+| `Down`, `Reconnect`, `Accept` | session events outside the generation |
+| `Rebind` | `run_due_reconciles` in `src/peer_manager/mod.rs`; `reconcile_unnumbered` and `install_binding_gate` in `src/peer_manager/unnumbered.rs` |
+
+## Left out
+
+- Routes, policy verdicts and wire bytes. A mixed tuple is reported even when it would export the same routes.
+- Import policy, and catalog edits, config transactions and peer group changes, which use the same gate-then-chain order.
+- Condition observation and settle time of conditional advertisements. The gate is one versioned value plus the contents that its `advertise_policy` or `condition_policy` reads. After contents change in place, the code keeps a condition's last decision until it observes the condition again and `settle_time` passes; the model applies the new contents at once.
+- Batching of the policy walk. Sessions take their chains one at a time in any order, which allows every batch order.
+- Several datasets changing in one reload. `Reload` gives contents one version that changes in a single step; see the known counterexample above.
+- A closing gate install that fails and is retried later. The code keeps both gates until the retry; the model closes them before the generation ends.
+- A second reload while a port rebind is still waiting for a retry. The owner loop runs a due reconcile before its next command, and the model assumes it finishes.
+- Time, and progress under a RIB that never replies.
