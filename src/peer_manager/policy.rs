@@ -213,6 +213,23 @@ const COHORT_SETUP_PROGRESS_INTERVAL: usize = 64;
 /// transition can take the whole pair because it commits in slices.
 const PAIR_BATCH_MEMBERS: usize = 100;
 
+/// Frozen readers no longer follow publications under the same name.
+pub(super) fn changing_dataset(
+    slot: &rustbgpd_policy::ir::DatasetSlot,
+    changed: &[String],
+) -> bool {
+    !slot.handle.is_retiring() && changed.iter().any(|name| name == slot.name.as_ref())
+}
+
+pub(super) fn reads_changing_dataset(
+    chain: &rustbgpd_policy::ir::CompiledChain,
+    changed: &[String],
+) -> bool {
+    chain
+        .referenced_datasets()
+        .any(|slot| changing_dataset(slot, changed))
+}
+
 /// The union is retained even if a candidate chain stops referencing a dataset.
 /// Compensation must refresh everyone who could have evaluated either view.
 pub(super) struct DatasetDependent {
@@ -6665,7 +6682,7 @@ impl PeerManager {
         let references = |chain: &Option<PolicyChain>| {
             chain
                 .as_ref()
-                .is_some_and(|chain| changed.iter().any(|name| chain.references_dataset(name)))
+                .is_some_and(|chain| reads_changing_dataset(chain.compiled(), changed))
         };
         // ADR-0137: an attached `advertise_policy`, installed or candidate,
         // is an export dependency.
@@ -6679,30 +6696,26 @@ impl PeerManager {
             let mut export = references(&managed.export_policy)
                 || self.conditional_advertise_policy_references(peer, changed)
                 || candidate_conditional.advertise_policy_references(&peer.rib_endpoint(), changed);
-            let neighbor = candidate
-                .neighbor_record(peer)
-                .map(std::borrow::Cow::into_owned)
-                .or_else(|| {
-                    managed
-                        .is_dynamic
-                        .then(|| Self::policy_resolution_neighbor(candidate, peer.address, managed))
-                });
-            if let Some(neighbor) = neighbor {
-                match candidate.effective_policy_for_neighbor_in(
-                    &neighbor,
-                    managed.rfc8212_external,
-                    stores.next_store(),
-                ) {
-                    Ok(chains) => {
-                        import |= references(&chains.import);
-                        export |= references(&chains.export);
-                    }
-                    // Generation resolution already rejected oversized chains.
-                    // Other unresolved dynamic chains stay at their prior
-                    // value, so the old references above are the full union.
-                    Err(_) if managed.is_dynamic => {}
-                    Err(error) => return Err(format!("dataset dependent {peer}: {error}")),
+            if managed.is_dynamic {
+                // Resolution already chose the actual install for this session:
+                // a new chain, a retirement pin, or no change. Re-resolving the
+                // group here would count a deferred chain as a live reader.
+                if let Ok(index) = targets.binary_search_by(|target| {
+                    (target.address, &target.interface).cmp(&(peer.address, &peer.interface))
+                }) {
+                    import |= references(&targets[index].import_policy);
+                    export |= references(&targets[index].export_policy);
                 }
+            } else if let Some(neighbor) = candidate.neighbor_record(peer) {
+                let chains = candidate
+                    .effective_policy_for_neighbor_in(
+                        &neighbor,
+                        managed.rfc8212_external,
+                        stores.next_store(),
+                    )
+                    .map_err(|error| format!("dataset dependent {peer}: {error}"))?;
+                import |= references(&chains.import);
+                export |= references(&chains.export);
             }
             if import || export {
                 dependents.push(DatasetDependent {

@@ -829,12 +829,9 @@ async fn dynamic_rs_reload_controls_policy_move_and_rs_suppression() {
     );
 }
 
-#[tokio::test]
-async fn dynamic_reshape_pins_both_chains_through_later_hot_and_dataset_reloads() {
-    let fixture = RsFixture::new();
-    let write = |hold: u16, cap: u16, deny: &str, nexthop: &str| {
-        let group = format!(
-            r#"[peer_groups.members]
+fn write_dynamic_reshape(fixture: &RsFixture, hold: u16, cap: u16, deny: &str, nexthop: &str) {
+    let group = format!(
+        r#"[peer_groups.members]
 hold_time = {hold}
 gr_peer_restart_time_max = {cap}
 local_ipv6_nexthop = "{nexthop}"
@@ -846,46 +843,50 @@ export_policy_chain = ["members-out"]
 prefix = "10.9.0.0/24"
 peer_group = "members"
 remote_asn = 65030"#
-        );
-        write_bound_config(&fixture, false, deny, true, &group);
-    };
-    write(90, 120, "198.51.100.0/24", "2001:db8::1");
-    let mut harness = GenerationHarness::new(&fixture.load());
+    );
+    write_bound_config(fixture, false, deny, true, &group);
+}
+
+#[tokio::test]
+async fn dynamic_reshape_pins_both_chains_through_later_hot_and_dataset_reloads() {
+    use PolicyAction::{Deny, Permit};
+    const RUNNING: &str = "2001:db8::1";
+    const PENDING: &str = "2001:db8::2";
+    let fixture = RsFixture::new();
+    write_dynamic_reshape(&fixture, 90, 120, "198.51.100.0/24", RUNNING);
+    let initial = fixture.load();
+    let live = initial.policy.dataset_bindings.get("primary").unwrap();
+    let mut harness = GenerationHarness::new(&initial);
     let peer = harness.add_dynamic("10.9.0.2", "members", true);
     let _writers = register_inventory(&mut harness).await;
+    let (commands, relay) = record_generation_policy_commands(&mut harness);
+    let session = Arc::clone(&harness.counters[&peer.address]);
+    let counters = || {
+        [
+            session.import_installs.load(Ordering::SeqCst),
+            session.export_installs.load(Ordering::SeqCst),
+            session.route_refreshes.load(Ordering::SeqCst),
+        ]
+    };
     let mut route = sample_route();
     route.prefix = Some(rustbgpd_wire::Prefix::V4(rustbgpd_wire::Ipv4Prefix::new(
         Ipv4Addr::new(198, 51, 100, 0),
         24,
     )));
+    let mut frozen = None;
     for (hold, cap, deny, nexthop, expected) in [
-        (60, 120, "203.0.113.0/24", "2001:db8::1", PolicyAction::Deny),
-        (60, 180, "192.0.2.0/24", "2001:db8::1", PolicyAction::Deny),
-        (
-            90,
-            180,
-            "203.0.113.0/24",
-            "2001:db8::1",
-            PolicyAction::Permit,
-        ),
-        // A cap-only update while hold is deferred must not pull the
-        // pending next hop into the old policy.
-        (
-            60,
-            180,
-            "198.51.100.0/24",
-            "2001:db8::2",
-            PolicyAction::Permit,
-        ),
-        (
-            60,
-            240,
-            "198.51.100.0/24\n192.0.2.0/24",
-            "2001:db8::2",
-            PolicyAction::Permit,
-        ),
+        (60, 120, "203.0.113.0/24", RUNNING, Deny),
+        (60, 180, "192.0.2.0/24", RUNNING, Deny),
+        (90, 180, "203.0.113.0/24", RUNNING, Permit),
+        // A cap-only update must not pull the deferred next hop into the old policy.
+        (60, 180, "198.51.100.0/24", PENDING, Permit),
+        (60, 240, "198.51.100.0/24\n192.0.2.0/24", PENDING, Permit),
+        (90, 240, "198.51.100.0/24", RUNNING, Deny),
     ] {
-        write(hold, cap, deny, nexthop);
+        let live_binding = hold == 90;
+        let before = counters();
+        commands.lock().unwrap().clear();
+        write_dynamic_reshape(&fixture, hold, cap, deny, nexthop);
         let (candidate, actions, datasets) =
             prepare_condition_dataset_candidate(&fixture, &harness.mgr.current_config);
         let outcome = Box::pin(
@@ -903,20 +904,45 @@ remote_asn = 65030"#
         assert_eq!(managed.transport_config.gr_peer_restart_time_max, cap);
         assert_eq!(
             managed.transport_config.local_ipv6_nexthop,
-            Some("2001:db8::1".parse().unwrap())
+            Some(RUNNING.parse().unwrap())
         );
-        let export =
+        let export_chain =
             rib_installed_export_chain(&harness.mgr.rib_tx, harness.mgr.rib_peer_of(&peer))
                 .await
                 .unwrap();
-        for chain in [
-            managed.import_policy.as_ref().unwrap().compiled(),
-            export.as_ref(),
-        ] {
+        let import = managed.import_policy.as_ref().unwrap();
+        for chain in [import.compiled(), export_chain.as_ref()] {
             assert_eq!(chain.evaluate(&route).action, expected);
+            assert_eq!(
+                Arc::ptr_eq(&chain.datasets[0].handle, live),
+                live_binding,
+                "only an installed candidate follows the live binding"
+            );
+        }
+        let handle = &import.compiled().datasets[0].handle;
+        assert!(Arc::ptr_eq(handle, &export_chain.datasets[0].handle));
+        let refreshed = commands
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(kind, peers)| *kind == "reevaluate" && peers.contains(&peer.address));
+        if !live_binding && let Some(prior) = &frozen {
+            assert!(Arc::ptr_eq(handle, prior), "reuse the frozen handle");
+            assert_eq!(counters(), before, "no reinstall or import refresh");
+            assert!(!refreshed, "no export replay for a frozen reader");
+        } else {
+            assert!(
+                counters()
+                    .into_iter()
+                    .zip(before)
+                    .all(|(now, old)| now > old)
+            );
+            assert!(refreshed, "the swap reached a live reader");
+            frozen = (!live_binding).then(|| Arc::clone(handle));
         }
     }
     harness.shutdown().await;
+    relay.await.unwrap();
 }
 
 #[tokio::test]

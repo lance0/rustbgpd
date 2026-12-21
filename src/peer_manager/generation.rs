@@ -32,7 +32,10 @@ use crate::policy_admin;
 
 use super::conditional::{ConditionalReplyWait, ConditionalRequestError};
 use super::lifecycle::PeerReshapeSnapshotOutcome;
-use super::policy::{DatasetDependent, DatasetRefreshFailure, PolicySnapshotFailureKind};
+use super::policy::{
+    DatasetDependent, DatasetRefreshFailure, PolicySnapshotFailureKind, changing_dataset,
+    reads_changing_dataset,
+};
 use super::{OperatorReadAdmission, PeerManager};
 
 /// Counts of the per-peer actions one generation applied.
@@ -977,9 +980,7 @@ impl PeerManager {
         // the live handles. Give all retiring readers of each changing handle
         // one independent pin through the ordinary rollback-capable snapshot.
         let changing = |chain: &rustbgpd_policy::ir::CompiledChain| {
-            changed_datasets
-                .iter()
-                .any(|name| chain.references_dataset(name))
+            reads_changing_dataset(chain, changed_datasets)
         };
         let mut pins = BTreeMap::new();
         let mut pin = |chain: &PolicyChain| {
@@ -992,10 +993,7 @@ impl PeerManager {
                     && changing(body)
                 {
                     for slot in &mut Arc::make_mut(body).datasets {
-                        if changed_datasets
-                            .iter()
-                            .any(|name| name == slot.name.as_ref())
-                        {
+                        if changing_dataset(slot, changed_datasets) {
                             let copy = pins
                                 .entry(Arc::as_ptr(&slot.handle))
                                 .or_insert_with(|| Arc::new(slot.handle.retirement_copy()));
