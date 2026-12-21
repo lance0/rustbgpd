@@ -8869,6 +8869,7 @@ async fn commit_keeps_the_crash_replacement_held_until_bfd_up() {
 }
 
 mod dataset_export_marker;
+mod export_holds;
 mod native_batches;
 mod scoped_honor_isolation;
 

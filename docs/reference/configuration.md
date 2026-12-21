@@ -2044,7 +2044,7 @@ bfd = { profile = "fast" }
 |-----------|--------|---------|-------------------------------------------------------------------|
 | `profile` | string | --      | Name of a `[[bfd_profiles]]` entry (must exist)                   |
 | `enabled` | bool   | true    | Set `false` to disable BFD (e.g. override an inherited group block) |
-| `strict`  | bool   | false   | RFC 5882 strict mode: withhold BGP establishment until BFD is Up   |
+| `strict`  | bool   | false   | RFC 5882 strict mode: withhold BGP until BFD is Up or the peer reports AdminDown |
 | `multihop` | bool  | false   | RFC 5883 over UDP/4784; requires a global peer address             |
 
 In **non-strict** mode (default) BGP establishes normally and a later BFD-down
@@ -2081,7 +2081,7 @@ A local operator disable or delete stops BGP through the normal neighbor
 lifecycle. Disabling a neighbor also drains BFD, even if the BGP stop
 command fails. The command still reports the failure. A disabled neighbor
 retains no BFD hold across reload. On re-enable, strict mode waits for a
-fresh BFD handshake.
+fresh BFD handshake, unless the peer reports AdminDown.
 
 A control packet selects its session by Your Discriminator (RFC 5880 §6.8.6),
 whatever its source address. Local discriminators are random, unique and
@@ -2111,11 +2111,12 @@ discards the old receive interval and resumes sending at the slow rate,
 even if the session was already `Down`.
 
 If a UDP socket cannot send immediately, BFD drops that control packet and
-continues processing timers and reloads. The next scheduled transmission
-still runs. Repeated drops can cause the remote peer to time out. If you
-remove BFD while the send buffer is full, the peer can miss the `AdminDown`
-packet and report a timeout instead. Check `bfd_transmit_drops_total` for
-local send failures.
+continues with the next scheduled transmission. Removing BFD repeats
+`AdminDown` for the remote peer's detection window (at the larger of the
+negotiated interval and the remote's current Required Min RX, with jitter).
+The peer can still time out if every send in that window fails, or if it
+advertised Required Min RX of zero and the single immediate `AdminDown` is
+lost. Check `bfd_transmit_drops_total` for local send failures.
 
 Detection time follows RFC 5880 §6.8.4: the peer's multiplier times the larger
 of our `min_rx_interval` and the peer's advertised Desired Min TX. The peer's

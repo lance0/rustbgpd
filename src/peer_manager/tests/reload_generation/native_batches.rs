@@ -537,7 +537,13 @@ remote_asn = 65030
     fixture.load()
 }
 
-fn write_bound_config(fixture: &RsFixture, control: bool, deny: &str, dataset: bool, extra: &str) {
+pub(super) fn write_bound_config(
+    fixture: &RsFixture,
+    control: bool,
+    deny: &str,
+    dataset: bool,
+    extra: &str,
+) {
     let path = fixture.dir.path().join("members.rpol");
     let (declaration, binding) = if dataset {
         std::fs::write(fixture.dir.path().join("primary.list"), deny).unwrap();
