@@ -11169,7 +11169,10 @@ remote_asn = 65030
         assert_eq!(failure.bucket, "reload.preflight");
         let message = failure.error.to_string();
         assert!(message.contains(&reasons[0]), "{message}");
-        assert!(message.contains("10.9.0.0/24"), "{message}");
+        assert!(
+            message.contains("both policy and export settings"),
+            "{message}"
+        );
         assert!(
             message.contains("reload listener inbound MD5/GTSM inventory separately"),
             "{message}"

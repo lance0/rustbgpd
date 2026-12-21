@@ -35,7 +35,7 @@ remote_asn = 65003
 "#;
 
 #[test]
-fn sequential_pairing_checks_only_attached_export_predicates() {
+fn sequential_pairing_checks_predicate_edits_even_on_other_peers() {
     let prior = parse(BASE).unwrap();
     let edit = BASE
         .replace("default_action = \"deny\"", "default_action = \"permit\"")
@@ -43,16 +43,16 @@ fn sequential_pairing_checks_only_attached_export_predicates() {
             "remote_asn = 65003",
             "remote_asn = 65003\nttl_security = true",
         );
-    for (asn, blocked) in [(65002, true), (65003, false)] {
+    for asn in [65002, 65003] {
         let desired = edit.replace(
             &format!("remote_asn = {asn}"),
             &format!("remote_asn = {asn}\nremove_private_as = \"all\""),
         );
         let diff = diff_config(&prior, &parse(&desired).unwrap());
-        assert_eq!(
-            matches!(diff.sighup_route, SighupReloadRoute::Rejected { .. }),
-            blocked
-        );
+        assert!(matches!(
+            diff.sighup_route,
+            SighupReloadRoute::Rejected { .. }
+        ));
     }
 }
 

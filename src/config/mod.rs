@@ -8256,96 +8256,80 @@ fn conditional_advertisement_changes(old: &Config, new: &Config) -> Vec<String> 
     changes
 }
 
-/// Only inputs to export selection, admission or wire encoding belong here.
-/// In particular, changing authentication, timers or a receive limit alongside
-/// a policy is not a reason to block a sequential reload.
-fn export_settings_changed(old: &ResolvedNeighbor, new: &ResolvedNeighbor) -> bool {
-    let a = &old.transport_config;
-    let b = &new.transport_config;
-    a.route_server_client != b.route_server_client
-        || a.rs_control_communities != b.rs_control_communities
-        || a.interpret_rfc1997 != b.interpret_rfc1997
-        || a.route_reflector_client != b.route_reflector_client
-        || a.orr_vantage != b.orr_vantage
-        || a.per_client_best != b.per_client_best
-        || a.local_ipv6_nexthop != b.local_ipv6_nexthop
-        || a.remove_private_as != b.remove_private_as
-        || a.send_non_transitive_extended_communities != b.send_non_transitive_extended_communities
-        || a.local_address != b.local_address
-        || a.peer.local_role != b.peer.local_role
-        || a.peer.remote_asn != b.peer.remote_asn
-        || a.peer.families != b.peer.families
-        || a.peer.disable_ipv4_unicast != b.peer.disable_ipv4_unicast
-        || a.peer.link_local_next_hop != b.peer.link_local_next_hop
-        || a.peer.prefix_orf_receive != b.peer.prefix_orf_receive
-        || a.peer.add_path_send != b.peer.add_path_send
-        || a.peer.add_path_send_max != b.peer.add_path_send_max
-        || a.peer.llgr_stale_time != b.peer.llgr_stale_time
-}
-
-/// The sequential executor publishes the catalog before group and neighbor
-/// changes, outside the generation's outbound hold. Check the effective pair,
-/// not whether any policy and any group happened to change in the same file.
-/// Dataset changes are already incompatible with this executor.
-fn sequential_export_conflict(old: &Config, new: &Config) -> Option<String> {
-    let by_key: HashMap<_, _> = new.neighbors.iter().map(|n| (neighbor_key(n), n)).collect();
-    let mut prior = ChunkedSetStore::default();
-    let mut next = ChunkedSetStore::default();
-    let mut gates = None;
-    for neighbor in &old.neighbors {
-        let Some(candidate) = by_key.get(&neighbor_key(neighbor)) else {
-            continue;
-        };
-        let (Ok(a), Ok(b)) = (
-            old.resolve_neighbor_for_comparison(neighbor, prior.next_store()),
-            new.resolve_neighbor_for_comparison(candidate, next.next_store()),
-        ) else {
-            // Invalid neighbors are reported by validation, not as a conflict.
-            continue;
-        };
-        if !export_settings_changed(&a, &b) {
-            continue;
-        }
-        let attached = old.effective_conditional_advertisements(neighbor);
-        if a.export_policy != b.export_policy
-            || (!attached.is_empty() && {
-                // An unchanged attachment can still name an edited predicate.
-                let (before, after) = gates.get_or_insert_with(|| {
-                    (
-                        old.conditional_advertisement_set(),
-                        new.conditional_advertisement_set(),
-                    )
-                });
-                matches!((before, after), (Ok(before), Ok(after)) if attached.iter().any(|name| {
-                    before.definitions.iter().find(|d| d.name.as_ref() == name)
-                        != after.definitions.iter().find(|d| d.name.as_ref() == name)
-                }))
-            })
-        {
-            return Some(format!("neighbor {}", neighbor.label()));
+/// Sequential reload publishes the catalog, groups and neighbors in separate
+/// steps. Equal final settings can hide an intermediate change (e.g. moving
+/// AS stripping from a group to a member). Compare raw edits across the
+/// entire candidate, without trying to prove two edits affect disjoint peers.
+fn sequential_export_conflict(old: &Config, new: &Config) -> bool {
+    let mut policy = diff_policy(&old.policy, &new.policy).has_changes();
+    let mut settings = false;
+    // Neighbor and PeerGroupConfig share these fields in the schema. An
+    // absent record has no explicit overrides or policy attachments.
+    macro_rules! compare {
+        ($a:expr, $b:expr) => {{
+            let (a, b) = ($a, $b);
+            policy |= a.import_policy != b.import_policy
+                || a.export_policy != b.export_policy
+                || a.import_policy_chain != b.import_policy_chain
+                || a.export_policy_chain != b.export_policy_chain
+                || a.conditional_advertisements != b.conditional_advertisements;
+            settings |= a.route_server_client != b.route_server_client
+                || a.rs_control_communities != b.rs_control_communities
+                || a.interpret_rfc1997 != b.interpret_rfc1997
+                || a.route_reflector_client != b.route_reflector_client
+                || a.orr_vantage != b.orr_vantage
+                || a.per_client_best != b.per_client_best
+                || a.local_ipv6_nexthop != b.local_ipv6_nexthop
+                || a.remove_private_as != b.remove_private_as
+                || a.send_non_transitive_extended_communities
+                    != b.send_non_transitive_extended_communities
+                || a.role != b.role
+                || a.families != b.families
+                || a.disable_ipv4_unicast != b.disable_ipv4_unicast
+                || a.link_local_next_hop != b.link_local_next_hop
+                || a.prefix_orf_receive != b.prefix_orf_receive
+                || a.add_path != b.add_path
+                || a.llgr_stale_time != b.llgr_stale_time;
+            if policy && settings {
+                return true;
+            }
+        }};
+    }
+    let empty = PeerGroupConfig::default();
+    for (name, prior) in &old.peer_groups {
+        compare!(prior, new.peer_groups.get(name).unwrap_or(&empty));
+    }
+    for (name, next) in &new.peer_groups {
+        if !old.peer_groups.contains_key(name) {
+            compare!(&empty, next);
         }
     }
-    // The range roster cannot change on this route. Resolve before selecting
-    // an ORR address: the network address need not be a valid member vantage.
-    for range in &old.dynamic_neighbors {
-        let resolve = |config: &Config| {
-            let group = config.peer_groups.get(&range.peer_group)?;
-            let addr = dynamic_range_representative_addr(&range.prefix)?;
-            config
-                .resolve_dynamic_range_for_comparison(addr, range, group)
-                .ok()
-        };
-        if let (Some((a, av)), Some((b, bv))) = (resolve(old), resolve(new))
-            && (av != bv || export_settings_changed(&a, &b))
-            && a.export_policy != b.export_policy
-        {
-            return Some(format!(
-                "dynamic range {} (peer group {:?})",
-                range.prefix, range.peer_group
-            ));
+    let mut previous: HashMap<_, _> = old.neighbors.iter().map(|n| (neighbor_key(n), n)).collect();
+    for next in &new.neighbors {
+        if let Some(prior) = previous.remove(&neighbor_key(next)) {
+            settings |= prior.remote_asn != next.remote_asn;
+            if prior.peer_group != next.peer_group {
+                compare!(
+                    prior
+                        .peer_group
+                        .as_ref()
+                        .and_then(|g| old.peer_groups.get(g))
+                        .unwrap_or(&empty),
+                    next.peer_group
+                        .as_ref()
+                        .and_then(|g| new.peer_groups.get(g))
+                        .unwrap_or(&empty)
+                );
+            }
+            compare!(prior, next);
+        } else {
+            compare!(&empty, next);
         }
     }
-    None
+    for prior in previous.into_values() {
+        compare!(prior, &empty);
+    }
+    false
 }
 
 /// Reject a sequential-route candidate whose changes cannot be applied
@@ -8381,9 +8365,9 @@ pub fn reject_unappliable_sequential_reload(
         reason.push_str(" changed together with ");
         reason.push_str(&families);
     }
-    if let Some(target) = sequential_export_conflict(old, &pinned) {
+    if sequential_export_conflict(old, &pinned) {
         blocked.push(format!(
-            "{target} changes both export policy and export settings; reload {families} \
+            "sequential reload changes both policy and export settings; reload {families} \
              separately, then reload the policy and export settings together"
         ));
     }

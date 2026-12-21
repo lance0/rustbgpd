@@ -638,7 +638,7 @@ fn diff_rejects_sequential_candidate_with_file_only_group_change() {
 }
 
 #[test]
-fn sequential_export_pairing_follows_inheritance_not_the_whole_catalog() {
+fn sequential_export_pairing_checks_raw_edits_even_on_different_peers() {
     let prior = rs(RS_TOML);
     let policy = RS_TOML
         .replace("hold_time = 180", "hold_time = 180\nttl_security = true")
@@ -667,7 +667,7 @@ fn sequential_export_pairing_follows_inheritance_not_the_whole_catalog() {
         );
         assert!(matches!(
             route(&unrelated),
-            SighupReloadRoute::Sequential { .. }
+            SighupReloadRoute::Rejected { .. }
         ));
     }
     let live = policy.replace("max_prefixes = 1000", "max_prefixes = 900");
@@ -676,6 +676,56 @@ fn sequential_export_pairing_follows_inheritance_not_the_whole_catalog() {
     assert!(matches!(
         route(&timer),
         SighupReloadRoute::Sequential { .. }
+    ));
+}
+
+#[test]
+fn sequential_export_pairing_rejects_moving_stripping_from_group_to_members() {
+    let deny = RS_TOML.replace(
+        "[policy.definitions.members-out]\ndefault_action = \"permit\"",
+        "[policy.definitions.members-out]\ndefault_action = \"deny\"",
+    );
+    let prior = rs(&deny.replace(
+        "hold_time = 90",
+        "hold_time = 90\nremove_private_as = \"all\"",
+    ));
+    let moved = RS_TOML.replace(
+        "peer_group = \"members\"",
+        "peer_group = \"members\"\nremove_private_as = \"all\"",
+    );
+    let sequential = moved.replace("hold_time = 180", "hold_time = 180\nttl_security = true");
+    assert!(matches!(
+        diff_config(&prior, &rs(&sequential)).sighup_route,
+        SighupReloadRoute::Rejected { .. }
+    ));
+    assert_eq!(
+        diff_config(&prior, &rs(&moved)).sighup_route,
+        SighupReloadRoute::Generation
+    );
+}
+
+#[test]
+fn sequential_export_pairing_rejects_dynamic_chain_attachment_with_rs_mode() {
+    let initial = format!(
+        "{RS_TOML}\n[[dynamic_neighbors]]\nprefix = \"10.9.0.0/24\"\npeer_group = \"members\"\nremote_asn = 65030\n"
+    );
+    let auth = initial.replace("hold_time = 180", "hold_time = 180\nttl_security = true");
+    let attached = auth.replace(
+        "export_policy_chain = [\"members-out\"]",
+        "export_policy_chain = [\"members-in\"]",
+    );
+    let combined = attached.replace(
+        "hold_time = 90",
+        "hold_time = 90\nroute_server_client = true",
+    );
+    let prior = rs(&initial);
+    assert!(matches!(
+        diff_config(&prior, &rs(&attached)).sighup_route,
+        SighupReloadRoute::Sequential { .. }
+    ));
+    assert!(matches!(
+        diff_config(&prior, &rs(&combined)).sighup_route,
+        SighupReloadRoute::Rejected { .. }
     ));
 }
 
