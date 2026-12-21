@@ -1,0 +1,326 @@
+//! A successful reload must not emit an UPDATE that neither complete
+//! configuration would send. Inspect the old socket, including announcements
+//! subsequently withdrawn or corrected by an outbound refresh.
+use super::*;
+use crate::config::{PreparedDatasetGeneration, plan_reload_peer_actions};
+use crate::peer_manager::generation::ReloadGenerationOutcome;
+use crate::test_support::route_from_peer;
+use rustbgpd_wire::{AsPath, AsPathSegment, Ipv6Prefix, Origin, PathAttribute};
+
+const BASE: &str = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+[global.telemetry]
+log_format = "json"
+[policy.definitions.pass]
+default_action = "permit"
+[policy.definitions.block]
+default_action = "deny"
+"#;
+const CLIENT: &str = r#"
+[[neighbors]]
+address = "127.0.0.7"
+remote_asn = 65002
+import_policy_chain = ["pass"]
+"#;
+
+fn target() -> Ipv4Prefix {
+    Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24)
+}
+
+fn barrier() -> Ipv4Prefix {
+    Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), 24)
+}
+
+async fn client(initial: &Config) -> (Retained, TcpStream) {
+    let (mgr, rib, task) = manager_with_rib_for(initial.clone());
+    let cfg = PeerManager::peer_manager_config_from_resolved(
+        initial.resolve_neighbor(&initial.neighbors[0]).unwrap(),
+        false,
+    );
+    let mut open = graceful_open(SOURCE_ASN);
+    open.capabilities.push(Capability::MultiProtocol {
+        afi: Afi::Ipv6,
+        safi: Safi::Unicast,
+    });
+    Box::pin(established_source_on(mgr, rib, task, cfg, open)).await
+}
+
+// Feed the real TCP client from the fixture's other registration. The AS path
+// and 0:65002 tag exercise independent export decisions.
+async fn announce(f: &Retained, prefix: Ipv4Prefix) {
+    let mut route = route_from_peer(
+        Prefix::V4(prefix),
+        "10.0.0.3".parse().unwrap(),
+        rustbgpd_rib::RouteOrigin::Ebgp,
+        0,
+        OBSERVER,
+    );
+    let mut attrs = vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath {
+            segments: vec![AsPathSegment::AsSequence(vec![OBSERVER_ASN])],
+        }),
+    ];
+    if prefix == target() {
+        attrs.push(PathAttribute::Communities(vec![SOURCE_ASN]));
+    }
+    route.attributes = rustbgpd_rib::AttrSet::new(attrs);
+    f.rib_tx
+        .send(RibUpdate::RoutesReceived {
+            peer: observer_peer(),
+            session_id: 1,
+            announced: vec![route],
+            withdrawn: vec![],
+            flowspec_announced: vec![],
+            flowspec_withdrawn: vec![],
+            evpn_announced: vec![],
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        })
+        .await
+        .unwrap();
+}
+
+#[derive(Default, Debug)]
+struct Seen {
+    paths: Vec<AsPath>,
+    next_hops: Vec<IpAddr>,
+}
+
+// A later prefix on the same session, or the replacing session's predecessor
+// sending Cease, bounds the read without sleeping or testing for silence.
+async fn read_exports(socket: &mut TcpStream, replaced: bool) -> Seen {
+    let mut buf = BytesMut::new();
+    let mut seen = Seen::default();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let msg = read_bgp_message(socket, &mut buf).await;
+            let Message::Update(update) = msg else {
+                if let Message::Notification(notification) = msg {
+                    assert!(replaced, "unexpected close: {notification:?}");
+                    assert_eq!(notification.code, rustbgpd_wire::NotificationCode::Cease);
+                    break;
+                }
+                continue;
+            };
+            let parsed = update.parse(true, false, &[]).unwrap();
+            for attr in parsed.attributes {
+                match attr {
+                    PathAttribute::AsPath(path)
+                        if parsed.announced.iter().any(|n| n.prefix == target()) =>
+                    {
+                        seen.paths.push(path);
+                    }
+                    PathAttribute::MpReachNlri(mp)
+                        if mp.afi == Afi::Ipv6 && !mp.announced.is_empty() =>
+                    {
+                        seen.next_hops.push(mp.next_hop);
+                    }
+                    _ => {}
+                }
+            }
+            if !replaced && parsed.announced.iter().any(|n| n.prefix == barrier()) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("old writer reaches the barrier");
+    seen
+}
+
+async fn reload(f: &mut Retained, candidate: Config, datasets: PreparedDatasetGeneration) -> bool {
+    let actions = plan_reload_peer_actions(&f.mgr.current_config, &candidate).unwrap();
+    let before = f.mgr.peers[&key(SOURCE)].session_id();
+    await_loc_rib_count(&f.rib_tx, 2).await;
+    assert_eq!(advertised_count(&f.rib_tx, f.source_peer).await, 0);
+    let outcome = Box::pin(f.mgr.apply_reload_generation(candidate, actions, datasets)).await;
+    let ReloadGenerationOutcome::Applied(receipt) = outcome else {
+        panic!("{outcome:?}");
+    };
+    let replaced = f.mgr.peers[&key(SOURCE)].session_id() != before;
+    assert_eq!(receipt.replaced, usize::from(replaced));
+    replaced
+}
+
+async fn hot_exports(old: Config, next: Config, ipv6: bool) -> Seen {
+    let (mut f, mut socket) = Box::pin(client(&old)).await;
+    if ipv6 {
+        let route = route_from_peer(
+            Prefix::V6(Ipv6Prefix::new("2001:db8:feed::".parse().unwrap(), 48)),
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            rustbgpd_rib::RouteOrigin::Local,
+            0,
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        );
+        let (reply, response) = oneshot::channel();
+        f.rib_tx
+            .send(RibUpdate::InjectRoute { route, reply })
+            .await
+            .unwrap();
+        response.await.unwrap().unwrap();
+    } else {
+        announce(&f, target()).await;
+    }
+    assert!(!Box::pin(reload(&mut f, next, PreparedDatasetGeneration::default())).await);
+    announce(&f, barrier()).await;
+    let seen = read_exports(&mut socket, false).await;
+    f.rib_task.abort();
+    seen
+}
+
+async fn v6_exports(before: bool, after: bool) -> Vec<IpAddr> {
+    let config = |policy: &str, configured: bool| {
+        let nh = if configured {
+            "local_ipv6_nexthop = \"2001:db8::1\""
+        } else {
+            ""
+        };
+        load_test_config(&format!(
+            r#"{BASE}{CLIENT}
+families = ["ipv4_unicast", "ipv6_unicast"]
+export_policy_chain = ["{policy}"]
+{nh}"#
+        ))
+    };
+    Box::pin(hot_exports(
+        config("block", before),
+        config("pass", after),
+        true,
+    ))
+    .await
+    .next_hops
+}
+
+#[tokio::test]
+async fn permit_respects_the_available_ipv6_next_hop() {
+    assert_eq!(
+        v6_exports(true, true).await,
+        ["2001:db8::1".parse::<IpAddr>().unwrap()]
+    );
+    assert_eq!(v6_exports(false, false).await, Vec::<IpAddr>::new());
+}
+
+#[tokio::test]
+async fn permit_cannot_use_the_removed_ipv6_next_hop() {
+    assert_eq!(v6_exports(true, false).await, Vec::<IpAddr>::new());
+}
+
+async fn group_exports(before: bool, after: bool) -> Vec<AsPath> {
+    let config = |policy: &str, strip: bool| {
+        let knob = if strip {
+            "remove_private_as = \"all\""
+        } else {
+            ""
+        };
+        load_test_config(&format!(
+            r#"{BASE}
+[peer_groups.edge]
+export_policy_chain = ["{policy}"]
+{knob}
+{CLIENT}
+peer_group = "edge""#
+        ))
+    };
+    let old = config("block", before);
+    let next = config("pass", after);
+    assert!(crate::config::peer_group_change_hot_applicable(
+        &old.peer_groups["edge"],
+        &next.peer_groups["edge"]
+    ));
+    Box::pin(hot_exports(old, next, false)).await.paths
+}
+
+fn path(sequence: Vec<u32>) -> AsPath {
+    AsPath {
+        segments: vec![AsPathSegment::AsSequence(sequence)],
+    }
+}
+
+#[tokio::test]
+async fn group_permit_respects_existing_private_as_handling() {
+    assert_eq!(
+        group_exports(false, false).await,
+        [path(vec![65001, OBSERVER_ASN])]
+    );
+    assert_eq!(group_exports(true, true).await, [path(vec![65001])]);
+}
+
+#[tokio::test]
+async fn group_permit_must_strip_private_as_from_the_first_update() {
+    let paths = group_exports(false, true).await;
+    let expected = path(vec![65001]);
+    assert_eq!(paths.first(), Some(&expected));
+    assert!(paths.iter().all(|p| p == &expected), "{paths:?}");
+}
+
+async fn rs_exports(before: bool, after: bool) -> Vec<AsPath> {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.toml");
+    let policy = dir.path().join("members.rpol");
+    std::fs::write(
+        &policy,
+        r"dataset prefix-set primary
+policy members-out {
+  term selected { if route.prefix in primary { reject } }
+  term rest { accept }
+}",
+    )
+    .unwrap();
+    let write = |control: bool, deny: &str| {
+        std::fs::write(dir.path().join("primary.list"), deny).unwrap();
+        let toml = format!(
+            r#"{BASE}
+[policy]
+rpol_files = [{policy:?}]
+[policy.datasets.primary]
+path = "primary.list"
+{CLIENT}
+hold_time = 90
+route_server_client = true
+rs_control_communities = {control}
+export_policy_chain = ["members-out"]"#
+        );
+        std::fs::write(&file, tier_authorized_uds_test_config(&toml)).unwrap();
+    };
+    write(before, "203.0.113.0/24");
+    let initial = Config::load_with_diagnostics(file.to_str().unwrap()).unwrap();
+    let (mut f, mut socket) = Box::pin(client(&initial)).await;
+    announce(&f, target()).await;
+    write(after, "198.51.100.0/24");
+    let bindings = &initial.policy.dataset_bindings;
+    let mut next =
+        Config::load_with_diagnostics_and_staged_datasets(file.to_str().unwrap(), bindings)
+            .unwrap();
+    let staged = next.prepare_staged_datasets(bindings);
+    let datasets = staged.prepare_generation(&initial, &next).unwrap();
+    assert_eq!(datasets.changed_names(), ["primary"]);
+    let replaced = Box::pin(reload(&mut f, next, datasets)).await;
+    assert_eq!(replaced, before != after);
+    if !replaced {
+        announce(&f, barrier()).await;
+    }
+    let seen = read_exports(&mut socket, replaced).await;
+    f.rib_task.abort();
+    seen.paths
+}
+
+#[tokio::test]
+async fn dataset_permit_respects_existing_rs_control() {
+    assert_eq!(
+        Box::pin(rs_exports(false, false)).await,
+        [path(vec![OBSERVER_ASN])]
+    );
+    assert_eq!(Box::pin(rs_exports(true, true)).await, Vec::<AsPath>::new());
+}
+
+#[tokio::test]
+async fn dataset_permit_cannot_bypass_rs_control_before_replacement() {
+    assert_eq!(
+        Box::pin(rs_exports(false, true)).await,
+        Vec::<AsPath>::new()
+    );
+}

@@ -12,6 +12,7 @@ mod candidate_rollback;
 mod dial_import;
 mod down_import_settle;
 mod established_import_claim;
+mod export_generation;
 mod import_probe;
 mod limit_rollback;
 mod refused_policy;
