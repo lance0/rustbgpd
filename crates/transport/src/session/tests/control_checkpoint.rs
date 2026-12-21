@@ -694,3 +694,112 @@ fn route_refresh_kind(mut frame: Bytes) -> String {
         other => panic!("unexpected priority frame: {other:?}"),
     }
 }
+
+/// Commands queued behind a close wait for it, even when its drain elects this
+/// member to encode for its group: a read reports the closed session and a
+/// refresh is refused, exactly as behind a drain without a shared encode. The
+/// group still gets its complete stream. Paused time keeps the drain's budget
+/// from expiring on a slow host.
+#[tokio::test(start_paused = true)]
+async fn a_close_drain_that_encodes_for_its_group_serves_no_later_command() {
+    for shared_encode in [false, true] {
+        let (mut member, commands, _rib_rx) = make_test_session_with_channels(65001, 65002, 64);
+        let (client, _wire) = connected_stream_pair().await;
+        member.test_install_stream(client);
+        establish_test_session(&mut member, 65002).await;
+        let shared = Arc::new(rustbgpd_rib::SharedGroupEncode::default());
+        let routes = Arc::new(shared_group_encode::shared_fairness_routes());
+        let mut update =
+            shared_group_envelope(&member, &shared, Ipv4Addr::new(10, 44, 0, 2), &routes);
+        if !shared_encode {
+            update.shared_group_encode = None;
+        }
+        member.outbound_tx.try_send(update).unwrap();
+        // Already deferred, so the Stop runs before the select can take the
+        // envelope and leaves it to the drain.
+        member
+            .deferred_commands
+            .push_back(PeerCommand::Stop { reason: None });
+        let state = query(&commands);
+        let (reply, refresh) = oneshot::channel();
+        commands
+            .try_send(PeerCommand::SendRouteRefresh {
+                afi: Afi::Ipv4,
+                safi: Safi::Unicast,
+                reply,
+            })
+            .unwrap();
+        commands.try_send(PeerCommand::Shutdown).unwrap();
+        member.run().await.unwrap();
+        assert_eq!(
+            state.await.unwrap().fsm_state,
+            SessionState::Idle,
+            "shared_encode={shared_encode}: the read passed the Stop ahead of it"
+        );
+        assert_eq!(
+            refresh.await.unwrap(),
+            Err(PeerCommandError::NotEstablished),
+            "shared_encode={shared_encode}: the refresh passed the Stop ahead of it"
+        );
+        if shared_encode {
+            let stream = shared
+                .cell
+                .get()
+                .expect("the drain elected this member")
+                .downcast_ref::<shared_group::ProgressiveGroupEncode>()
+                .unwrap();
+            assert_eq!(
+                stream.test_snapshot().1,
+                Some(shared_group::StreamTerminal::Complete)
+            );
+        }
+    }
+}
+
+/// A drain cut off in the middle of its group encode stops at the close flush
+/// budget and fails the stream, so the other members encode for themselves. A
+/// second close queued behind the first adds no budget of its own.
+#[tokio::test(start_paused = true)]
+async fn a_close_drain_cut_off_mid_encode_frees_its_group_within_the_budget() {
+    for second in [PeerCommand::Stop { reason: None }, PeerCommand::Shutdown] {
+        let (mut member, commands, _rib_rx) = make_test_session_with_channels(65001, 65002, 64);
+        let (client, _wire) = connected_stream_pair().await;
+        member.test_install_stream(client);
+        establish_test_session(&mut member, 65002).await;
+        let shared = Arc::new(rustbgpd_rib::SharedGroupEncode::default());
+        let routes = Arc::new(shared_group_encode::shared_fairness_routes());
+        let update = shared_group_envelope(&member, &shared, Ipv4Addr::new(10, 44, 0, 2), &routes);
+        member.outbound_tx.try_send(update).unwrap();
+        member
+            .deferred_commands
+            .push_back(PeerCommand::Stop { reason: None });
+        commands.try_send(second).unwrap();
+        // Ends the run after a second Stop, too.
+        commands.try_send(PeerCommand::Shutdown).unwrap();
+        let state = query(&commands);
+        let started = tokio::time::Instant::now();
+        let mut actor = actor(&mut member);
+        assert!(poll(&mut actor), "the elected encode yields mid-stream");
+        let stream = shared
+            .cell
+            .get()
+            .expect("the drain elected this member")
+            .downcast_ref::<shared_group::ProgressiveGroupEncode>()
+            .unwrap();
+        assert_eq!(stream.test_snapshot().1, None, "the encode is under way");
+        tokio::time::advance(super::writer::CLOSE_FLUSH_BUDGET).await;
+        actor.as_mut().await.unwrap();
+        drop(actor);
+        assert_eq!(
+            stream.test_snapshot().1,
+            Some(shared_group::StreamTerminal::Failed)
+        );
+        assert_eq!(
+            started.elapsed(),
+            super::writer::CLOSE_FLUSH_BUDGET,
+            "the second close waits for nothing more"
+        );
+        drop(member);
+        assert!(state.await.is_err(), "the actor ended before the read");
+    }
+}

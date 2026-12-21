@@ -2569,7 +2569,7 @@ impl PeerSession {
     /// The session is Established and the peer negotiated Graceful Restart
     /// for at least one family (RFC 4724 §5), so a transport failure now
     /// retains its routes. The `SessionDown` check stays the authority.
-    fn graceful_restart_close_applies(&self) -> bool {
+    pub(super) fn graceful_restart_close_applies(&self) -> bool {
         self.fsm.state() == SessionState::Established
             && self.config.peer.graceful_restart
             && !self.received_hard_reset

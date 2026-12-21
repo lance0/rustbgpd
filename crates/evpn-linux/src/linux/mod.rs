@@ -85,7 +85,7 @@ mod routes;
 mod scripted_socket;
 mod vlan_tunnel;
 
-pub use links::{read_addresses, read_links};
+pub use links::{extract_altnames, read_addresses, read_every_link, read_links};
 #[cfg(test)]
 pub(crate) use managed_netdev::settle_svd_tunnel_add;
 #[cfg(debug_assertions)]

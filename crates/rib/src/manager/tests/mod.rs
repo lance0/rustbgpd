@@ -1911,6 +1911,7 @@ async fn llgr_gate_peer_up(
 
 mod actor_turn;
 mod attr_intern;
+mod bestpath_model;
 mod bgpls;
 mod bmp;
 mod bounded_selection;

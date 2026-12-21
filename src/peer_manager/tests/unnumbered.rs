@@ -35,6 +35,7 @@ fn snapshot(valid: bool, links: &[(&str, u32, bool)]) -> Arc<LinkSnapshot> {
                     ifindex,
                     KernelLink {
                         name: name.into(),
+                        altnames: Vec::new(),
                         admin_up: true,
                         lower_up: up,
                     },

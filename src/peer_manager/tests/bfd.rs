@@ -3333,6 +3333,30 @@ async fn without_a_link_monitor_a_strict_link_local_peer_follows_its_interface()
     assert!(!mgr.bfd_withholding(&peer));
 }
 
+/// The kernel finds `lo` for `lo:1`, as it finds an interface by an
+/// alternative name. A monitor that is right about that index is no conflict:
+/// a strict session waiting for it to agree would be held for good.
+#[tokio::test]
+async fn a_strict_session_runs_on_an_interface_configured_by_another_name() {
+    let peer: IpAddr = "fe80::2".parse().unwrap();
+    let lo = nix::net::if_::if_nametoindex("lo:1").unwrap();
+    let (mgr, _desired, reload) =
+        link_local_bfd_mgr("lo:1", true, fake_bfd_peer_handle(Arc::default()));
+    let (_links, rx) = watch::channel(super::link_failover::snapshot_with("lo", lo));
+    let mut mgr = mgr.with_link_failover(rx);
+    let feed = mgr.link_state_feed(true);
+    let key = PeerKey::new(peer, Some("lo:1".into()));
+    mgr.peers.get_mut(&key).unwrap().transport_config.link_state = feed.clone();
+    mgr.mark_bfd_withheld(peer);
+
+    let actor = answer_reload(reload, rustbgpd_bfd::SessionState::Up);
+    mgr.handle_links_changed();
+    mgr.run_due_bfd_scope_refresh().await;
+    assert!(!mgr.bfd_withholding(&peer), "BFD is Up on the interface");
+    assert!(feed.bfd_permits_scope(lo));
+    actor.abort();
+}
+
 /// The link monitor reports changes itself: no timer runs while it does.
 #[tokio::test]
 async fn a_link_monitor_needs_no_bfd_scope_poll() {

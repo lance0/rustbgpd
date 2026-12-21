@@ -1955,7 +1955,7 @@ fn flowspec_tiebreak(a: &FlowSpecRoute, b: &FlowSpecRoute) -> Ordering {
         return cmp;
     }
 
-    // 4. Lowest MED (always-compare / deterministic)
+    // 4. Lowest MED (always-compare)
     let cmp = a.med().cmp(&b.med());
     if cmp != Ordering::Equal {
         return cmp;

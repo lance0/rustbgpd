@@ -15,6 +15,7 @@ pub(super) fn iface(ifindex: u32, admin_up: bool, lower_up: bool, locals: &[&str
             ifindex,
             LinkState {
                 name: format!("test{ifindex}"),
+                altnames: Vec::new(),
                 admin_up,
                 lower_up,
             },
