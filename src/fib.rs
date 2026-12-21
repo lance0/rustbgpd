@@ -591,6 +591,10 @@ pub(crate) struct FibKernelSnapshot {
     /// row and 1+ for its alias index. A positional DELROUTE cannot prove it
     /// selects such a row, so deletion treats it as a conflict.
     pub(crate) reordered_multipath: BTreeSet<(FibRouteKey, usize)>,
+    /// `(key, row)` for dumped BGP rows that used a nexthop object
+    /// (`RTA_NH_ID`). Linux `ip6_route_del` selects an earlier such row before
+    /// checking the inline gateway or interface, so it is a delete conflict.
+    pub(crate) nexthop_object_rows: BTreeSet<(FibRouteKey, usize)>,
 }
 
 impl FibKernelRoute {
@@ -615,6 +619,12 @@ impl FibKernelSnapshot {
         let aliases = self.aliases.get(&route.key).into_iter().flatten();
         let mut rows = std::iter::once(first).chain(aliases).enumerate();
         for (row_index, row) in rows.by_ref() {
+            if row.protocol == FibKernelProtocol::Bgp
+                && matches!(route.key.prefix, Prefix::V6(_))
+                && self.nexthop_object_rows.contains(&(route.key, row_index))
+            {
+                return true;
+            }
             if row.matches(route) {
                 if self.reordered_multipath.contains(&(route.key, row_index)) {
                     return true;

@@ -3908,6 +3908,10 @@ fn ingest_route_message(
     } else {
         FibKernelProtocol::Other
     };
+    let nexthop_object = msg
+        .attributes
+        .iter()
+        .any(|attr| matches!(attr, netlink_packet_route::route::RouteAttribute::NhId(_)));
     let (target, reordered) = extract_gateway_and_order(msg).unwrap_or_else(|| {
         (
             FibRouteTarget::single(unspecified_for_prefix(prefix)),
@@ -3928,6 +3932,9 @@ fn ingest_route_message(
     };
     if reordered {
         snapshot.reordered_multipath.insert((key, row_index));
+    }
+    if nexthop_object {
+        snapshot.nexthop_object_rows.insert((key, row_index));
     }
 }
 
@@ -7307,6 +7314,96 @@ metric = 200
         assert_eq!(statuses.len(), 1);
         assert_eq!(statuses[0].reason, "foreign_route_exists");
         assert_eq!(owned.routes[&route.key], route);
+
+        let mut fib = FakeFib::default();
+        ingest_route_message(
+            &build_route_message(&route).unwrap(),
+            &config().tables,
+            &mut fib.kernel,
+        );
+        let mut owned = FibOwnedState {
+            routes: BTreeMap::from([(route.key, route.clone())]),
+            ..Default::default()
+        };
+        let statuses = reconcile_for_test(Vec::new(), &mut fib, &mut owned).await;
+        assert!(statuses.is_empty(), "{statuses:?}");
+        assert_eq!(
+            fib.applied,
+            [FibOp::Remove(route.clone())],
+            "a second dump in canonical order must clear the conflict and delete"
+        );
+        assert!(owned.routes.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn reversed_order_ecmp_nonzero_alias_index_blocks_delete() {
+        let (route, reversed) = reversed_multipath_withdraw_route();
+        let earlier = fib_route(v4(24), ip("192.0.2.9"));
+        let mut fib = FakeFib::default();
+        ingest_route_message(
+            &build_route_message(&earlier).unwrap(),
+            &config().tables,
+            &mut fib.kernel,
+        );
+        ingest_route_message(&reversed, &config().tables, &mut fib.kernel);
+        assert_eq!(fib.kernel.aliases[&route.key].len(), 1);
+        let mut owned = FibOwnedState {
+            routes: BTreeMap::from([(route.key, route.clone())]),
+            ..Default::default()
+        };
+
+        let statuses = reconcile_for_test(Vec::new(), &mut fib, &mut owned).await;
+
+        assert!(fib.applied.is_empty(), "{:?}", fib.applied);
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].reason, "foreign_route_exists");
+        assert_eq!(owned.routes[&route.key], route);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn ipv6_nexthop_object_alias_ahead_of_inline_route_blocks_delete() {
+        use netlink_packet_route::route::RouteAttribute;
+
+        let key = key(v6(64));
+        let earlier = FibRoute {
+            table_name: "edge".to_string(),
+            key,
+            target: FibRouteTarget::from_next_hops([FibNextHop::scoped(ip("fe80::1"), 2)]),
+            peer: ip("198.51.100.1"),
+            peer_scope: AspaContextId::DEFAULT,
+            origin_type: RouteOrigin::Ebgp,
+            path_id: 0,
+        };
+        let route = FibRoute {
+            target: FibRouteTarget::from_next_hops([FibNextHop::scoped(ip("fe80::1"), 3)]),
+            ..earlier.clone()
+        };
+        let mut nexthop_object = build_route_message(&earlier).unwrap();
+        nexthop_object.attributes.push(RouteAttribute::NhId(7));
+        let mut fib = FakeFib::default();
+        ingest_route_message(&nexthop_object, &config().tables, &mut fib.kernel);
+        ingest_route_message(
+            &build_route_message(&route).unwrap(),
+            &config().tables,
+            &mut fib.kernel,
+        );
+        let mut owned = FibOwnedState {
+            routes: BTreeMap::from([(route.key, route.clone())]),
+            ..Default::default()
+        };
+
+        let statuses = reconcile_for_test(Vec::new(), &mut fib, &mut owned).await;
+
+        assert!(
+            fib.applied.is_empty(),
+            "nexthop-object alias must block delete: {:?}",
+            fib.applied
+        );
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].reason, "foreign_route_exists");
+        assert_eq!(owned.routes[&route.key], route);
     }
 
     #[cfg(target_os = "linux")]
@@ -7331,7 +7428,6 @@ metric = 200
         assert_eq!(owned.routes[&route.key], route);
     }
 
-    #[cfg(target_os = "linux")]
     fn scoped_route_and_snapshot(
         route_scope: Option<u32>,
         earlier_scope: Option<u32>,
