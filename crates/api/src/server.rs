@@ -2317,6 +2317,7 @@ async fn run_tcp_listener(
                 peer_mgr_tx.clone(),
                 Some(peer_mgr_operator_tx.clone()),
             )
+            .with_shutdown(shutdown_rx.clone())
             .with_initial_roster_gate(daemon_gate.clone())
             .with_set_handler(gnmi_set.clone()),
             interceptor.clone(),
@@ -2610,6 +2611,7 @@ async fn run_uds_listener(
             peer_mgr_tx.clone(),
             Some(peer_mgr_operator_tx),
         )
+        .with_shutdown(shutdown_rx.clone())
         .with_initial_roster_gate(daemon_gate.clone())
         .with_set_handler(gnmi_set),
         interceptor,

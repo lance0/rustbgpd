@@ -1651,10 +1651,10 @@ What clients see:
 - New connections are refused during the gap. Clients reconnect to the same
   configured addresses.
 - Connections that were open when the listener failed take no new requests;
-  new requests need a new connection. A request in flight on one runs to its
-  own answer. An open server-streaming RPC such as `WatchEvents` is such a
-  request: it keeps streaming after the restart, until its client
-  disconnects or its source ends.
+  new requests need a new connection. A finite request in flight on one runs
+  to its own answer. Open server-streaming RPCs such as `WatchEvents` and gNMI
+  `POLL`/`STREAM` subscriptions end with `UNAVAILABLE` when their listener
+  shuts down, releasing their watch slots or subscription permits.
 - A caller whose connection is lost gets a transport error. A runtime-config
   mutation that had begun still runs to settlement (see
   [the settlement watchdog](../how-to/settlement-watchdog.md)); read the

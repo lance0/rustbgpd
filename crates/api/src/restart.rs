@@ -78,12 +78,14 @@ pub struct ServerRun {
 /// finish its own bounded drain.
 ///
 /// A run that ends stops accepting, but the connections it already accepted
-/// are separate tasks: they are told to finish (HTTP/2 GOAWAY) and a request
-/// in flight on one runs to its own answer. A caller whose connection does
-/// die sees a transport error. Either way an owned runtime-config mutation
-/// is shielded from its caller and runs on to settlement under the
-/// settlement watchdog, so no caller is told of a success that did not
-/// settle.
+/// are separate tasks: they are told to finish (HTTP/2 GOAWAY) and a finite
+/// request in flight on one runs to its own answer. Open server-streaming RPCs
+/// (`WatchEvents` and gNMI `POLL`/`STREAM` subscriptions) end with
+/// `UNAVAILABLE` when their listener shuts down and release their slots or
+/// permits; a caller whose connection dies sees a transport error. Either way
+/// an owned runtime-config mutation is shielded from its caller and runs on to
+/// settlement under the settlement watchdog, so no caller is told of a
+/// success that did not settle.
 pub async fn supervise_grpc_server<F, Fut>(
     mut run_server: F,
     first_startup: oneshot::Sender<Result<(), String>>,
