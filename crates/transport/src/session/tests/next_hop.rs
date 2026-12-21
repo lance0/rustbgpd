@@ -1842,6 +1842,46 @@ async fn ebgp_extended_nexthop_over_ipv4_keeps_body_with_configured_ipv6() {
 }
 
 #[tokio::test]
+#[ignore = "known: 127/8 IPv4 transport chooses loopback NEXT_HOP over configured IPv6"]
+async fn ebgp_extended_nexthop_over_loopback_next_hop_passes_receiver_validation() {
+    let configured: IpAddr = "2001:db8::1".parse().unwrap();
+    for action in [None, Some(rustbgpd_policy::NextHopAction::Self_)] {
+        let msg = send_unicast_update(
+            true,
+            false,
+            false,
+            vec![make_route(100)],
+            vec![action],
+            vec![],
+        )
+        .await;
+        let parsed = msg.parse(true, false, &[]).unwrap();
+        let has_body_nlri = !parsed.announced.is_empty();
+        let has_nlri = has_body_nlri
+            || parsed
+                .attributes
+                .iter()
+                .any(|attr| matches!(attr, PathAttribute::MpReachNlri(_)));
+        let validation = rustbgpd_wire::validate::validate_update_attributes(
+            &parsed.attributes,
+            has_nlri,
+            has_body_nlri,
+            true,
+        );
+        assert!(
+            validation.is_ok(),
+            "Extended Next Hop with a configured IPv6 next hop must pass receiver validation: {validation:?}"
+        );
+        let sent_next_hop = parsed.attributes.iter().find_map(|attr| match attr {
+            PathAttribute::MpReachNlri(mp) => Some(mp.next_hop),
+            PathAttribute::NextHop(addr) => Some(IpAddr::V4(*addr)),
+            _ => None,
+        });
+        assert_eq!(sent_next_hop, Some(configured));
+    }
+}
+
+#[tokio::test]
 async fn scoped_extended_nexthop_ipv4_withdrawal_stays_mp_unreach() {
     // Unnumbered receivers ignore IPv4 body NLRI, so the MP form stays.
     let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 24));
