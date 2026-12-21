@@ -114,6 +114,16 @@ class AddNeighborTests(unittest.TestCase):
 
 
 class RepositoryTests(unittest.TestCase):
+    def test_migration_request_drift_fails(self) -> None:
+        guide = (checker.ROOT / checker.GOBGP_GUIDE).read_text(encoding="utf-8")
+        for old, new in [
+            ('"path_id":7', '"uuid":7'),
+            ("InjectionService/DeleteFlowSpec", "InjectionService/DeletePath"),
+            ("grpcurl -plaintext", "removed"),
+        ]:
+            with self.subTest(old=old):
+                self.assertTrue(checker.migration_errors(guide.replace(old, new, 1)))
+
     def test_repository_passes(self) -> None:
         self.assertEqual(checker.check(checker.ROOT), [])
 

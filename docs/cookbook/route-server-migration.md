@@ -4,6 +4,9 @@
 
 Map incumbent route-server concepts to rustbgpd.
 
+For controllers that call GoBGP directly, see
+[Migrate GoBGP gRPC clients](../how-to/migrate-gobgp-grpc-clients.md).
+
 This page maps common FRR, BIRD, OpenBGPD, and ARouteServer route-server
 concepts to rustbgpd's config and verification surfaces. Structure is
 mechanical for BIRD 2/3, FRR, and GoBGP: `rbgp config import` translates their

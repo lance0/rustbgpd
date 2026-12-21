@@ -10,6 +10,7 @@ compile and run its crate for every documentation change.
 - gRPC service counts: every documented total or native service count must
   match `proto/rustbgpd.proto` plus the vendored gNMI service, and the claim
   counts are pinned so a scanner that silently stops matching fails.
+- GoBGP migration: pin the six grpcurl calls and their request bodies.
 - AddNeighbor payloads: exactly the known Markdown and shell sources call
   `NeighborService/AddNeighbor`, and each sends an `intent` payload with its
   expected mask (empty paths unless it selects overrides), never the removed
@@ -270,10 +271,37 @@ def add_neighbor_errors(sources: dict[str, str]) -> list[str]:
     return errors
 
 
+GOBGP_GUIDE = "docs/how-to/migrate-gobgp-grpc-clients.md"
+
+
+def migration_errors(text: str) -> list[str]:
+    # Keep each proto-checked payload paired with its RPC.
+    rule = '"afi_safi":"ADDRESS_FAMILY_IPV4_FLOWSPEC","components":[{"type":1,"prefix":"203.0.113.7/32"}]'
+    requests = {
+        "InjectionService/AddPath": '{"prefix":"203.0.113.7","prefix_length":32,"next_hop":"192.0.2.1","path_id":7}',
+        "InjectionService/DeletePath": '{"prefix":"203.0.113.7","prefix_length":32,"path_id":7,"allow_missing":true}',
+        "RibService/ListReceivedRoutes": '{"neighbor_address":"0.0.0.0","afi_safi":"ADDRESS_FAMILY_IPV4_UNICAST","page_size":100}',
+        "EventService/WatchEvents": '{}',
+        "InjectionService/AddFlowSpec": '{' + rule + ',"actions":[{"traffic_rate":{"rate":0}}]}',
+        "InjectionService/DeleteFlowSpec": '{' + rule + ',"allow_missing":true}',
+    }
+    prefix = f"grpcurl -plaintext -import-path . -proto {NATIVE_PROTO}"
+    lines = re.sub(r"\\\n[ \t]*", "", text).splitlines()
+    calls = [line for line in lines if line.lstrip().startswith("grpcurl ")]
+    if len(calls) != len(requests):
+        return [f"{GOBGP_GUIDE}: expected {len(requests)} grpcurl calls, found {len(calls)}"]
+    return [
+        f"{GOBGP_GUIDE}: check the grpcurl request for {method} against {NATIVE_PROTO}"
+        for method, body in requests.items()
+        if f"""{prefix} -d '{body}' -unix "$SOCKET" rustbgpd.v1.{method}""" not in calls
+    ]
+
+
 def check(root: Path) -> list[str]:
     markdown = tracked(root, "*.md")
     return (
         evpn_bum_errors(markdown)
+        + migration_errors(markdown.get(GOBGP_GUIDE, ""))
         + grpc_count_errors(
             markdown,
             (root / NATIVE_PROTO).read_text(encoding="utf-8"),
