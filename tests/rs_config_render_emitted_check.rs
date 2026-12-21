@@ -453,6 +453,39 @@ fn roa_as_route_object_aspa_invalid_route_is_rejected_by_aspa_term() {
 }
 
 #[test]
+fn large_white_list_aspa_exemption_stays_within_depth_limit() {
+    let mut value = aspa_context(true, false);
+    value["cfg"]["filtering"]["irrdb"]["use_rpki_roas_as_route_objects"] =
+        serde_yaml::from_str("{enabled: true}").unwrap();
+    let mut white_list =
+        vec![serde_yaml::from_str("{prefix: \"198.51.102.0\", length: 24}").unwrap()];
+    for index in 1..300u32 {
+        let prefix = format!("10.{}.{}.1", index / 250, index % 250 + 1);
+        white_list
+            .push(serde_yaml::from_str(&format!("{{prefix: \"{prefix}\", length: 32}}")).unwrap());
+    }
+    value["clients"][0]["cfg"]["filtering"]["irrdb"]["white_list_route"] =
+        serde_yaml::Value::Sequence(white_list);
+    let rendered = render(&serde_yaml::to_string(&value).unwrap(), &rtr_options())
+        .expect("large white-list ASPA context renders");
+    assert_candidate_passes_checks(&rendered.files);
+
+    let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 102, 0), 24));
+    let as_path = AsPath {
+        segments: vec![AsPathSegment::AsSequence(vec![3333, 4444])],
+    };
+    let verdict = verified_aspa_invalid_verdict(&as_path);
+    let (result, terms) =
+        evaluate_import_chain_matched_terms(&rendered, prefix, &as_path, verdict, &[4444], &[]);
+    assert_eq!(result.action, PolicyAction::Deny, "{terms:?}");
+    assert_eq!(
+        terms.last().map(String::as_str),
+        Some("reject-aspa-invalid"),
+        "{terms:?}"
+    );
+}
+
+#[test]
 /// An enabled RTR-sourced ASPA context renders import rejection, the export
 /// deny/strip policy, and RTR caches, and the daemon's strict check accepts it
 /// (which also compiles the emitted `.rpol` policy).

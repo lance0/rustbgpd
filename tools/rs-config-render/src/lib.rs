@@ -4324,7 +4324,7 @@ fn render_client_rpol(
     // later ASPA reject term names the actual refusal reason. Non-authorized
     // routes keep IRR before ASPA.
     let authorized_exemption = if aspa_reject_active && !authorized_conditions.is_empty() {
-        format!(" && !({})", authorized_conditions.join(" || "))
+        authorized_exemption_expr(&authorized_conditions)
     } else {
         String::new()
     };
@@ -4449,6 +4449,34 @@ fn render_client_rpol(
         );
     }
     out
+}
+
+/// Split an OR list in halves recursively with each leaf parenthesized, so
+/// the rpol expression depth grows with `log2(N)` rather than `N`.
+fn balanced_disjunction(conditions: &[String]) -> String {
+    match conditions {
+        [] => String::new(),
+        [only] => format!("({only})"),
+        many => {
+            let mid = many.len() / 2;
+            format!(
+                "({} || {})",
+                balanced_disjunction(&many[..mid]),
+                balanced_disjunction(&many[mid..])
+            )
+        }
+    }
+}
+
+/// The `&& !(...)` exemption appended to IRR reject terms for authorized
+/// ASPA-invalid routes. One condition keeps the historical byte-identical
+/// rendering; multiple conditions use `balanced_disjunction`.
+fn authorized_exemption_expr(conditions: &[String]) -> String {
+    match conditions {
+        [] => String::new(),
+        [only] => format!(" && !({only})"),
+        many => format!(" && !{}", balanced_disjunction(many)),
+    }
 }
 
 /// `add`/`remove` actions for a tag's configured forms, `; `-joined.
@@ -4693,6 +4721,36 @@ mod tests {
         assert_eq!(
             unsafe_chain(&chain, &[]),
             Some("community removal is refused")
+        );
+    }
+
+    #[test]
+    fn authorized_aspa_exemption_tree_depth_is_logarithmic() {
+        let depth = |expr: &str| {
+            let mut current = 0usize;
+            let mut maximum = 0usize;
+            for ch in expr.chars() {
+                if ch == '(' {
+                    current += 1;
+                    maximum = maximum.max(current);
+                } else if ch == ')' {
+                    current = current.saturating_sub(1);
+                }
+            }
+            maximum
+        };
+        for (count, expected_depth) in [(1usize, 1usize), (2, 2), (3, 3), (300, 10)] {
+            let conditions: Vec<String> = (0..count)
+                .map(|index| format!("route.med == {index}"))
+                .collect();
+            let expr = authorized_exemption_expr(&conditions);
+            assert_eq!(depth(&expr), expected_depth, "n={count}: {expr}");
+        }
+        let single = "route.origin-as in client-x-origins && route.rpki == valid";
+        assert_eq!(
+            authorized_exemption_expr(&[single.to_owned()]),
+            format!(" && !({single})"),
+            "one condition must keep the old rendering"
         );
     }
 
