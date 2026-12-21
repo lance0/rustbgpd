@@ -116,6 +116,9 @@ The recipes intentionally expose their direct commands:
 - `just check-bestpath` checks the [best-path model](formal/bestpath/README.md)
   in Lean and replays its cases through `rustbgpd-rib`. This optional local
   check requires elan.
+- `just check-wire` checks the [Lean contracts for wire rules](formal/wire/README.md)
+  and compares `rustbgpd-wire` with their models. This optional local check
+  requires Lean 4.
 - `just test-ignored` runs the `#[ignore]`d receipts that need no privileges,
   extra environment, or release build: the RIB sizing harnesses, the extended
   update-group fault corpus, the policy-set allocation receipts, the
