@@ -39,6 +39,28 @@ MONITORING = (
         "/usr/share/doc/rustbgpd/monitoring/rustbgpd-alerts_test.yml",
     ),
 )
+PACKAGED_FILES = (
+    (
+        "proto/rustbgpd.proto",
+        "share/proto/rustbgpd.proto",
+        "/usr/share/rustbgpd/proto/rustbgpd.proto",
+    ),
+    (
+        "examples/route-server/config.toml",
+        "share/examples/route-server/config.toml",
+        "/usr/share/doc/rustbgpd/examples/route-server/config.toml",
+    ),
+    (
+        "examples/route-server/hygiene.rpol",
+        "share/examples/route-server/hygiene.rpol",
+        "/usr/share/doc/rustbgpd/examples/route-server/hygiene.rpol",
+    ),
+    (
+        "examples/route-reflector/config.toml",
+        "share/examples/route-reflector/config.toml",
+        "/usr/share/doc/rustbgpd/examples/route-reflector/config.toml",
+    ),
+)
 SYSTEMD_UNIT = "examples/systemd/rustbgpd.service"
 SYSTEMD_TEMPLATE = "examples/systemd/rustbgpd@.service"
 SYSTEMD_CONTAINER_UNIT = "examples/systemd/rustbgpd-container.service"
@@ -602,6 +624,9 @@ def check(root: Path) -> list[str]:
                 errors.append(f"license map: missing CDLA clause {clause!r}")
         release = read(".github/workflows/release.yml")
         read(INSTALLER)
+        for source, _, _ in PACKAGED_FILES:
+            if not read(source).strip():
+                errors.append(f"packaged source missing or empty: {source}")
         select_script(
             release,
             "installer release asset",
@@ -635,6 +660,9 @@ def check(root: Path) -> list[str]:
             exact("cp " + " ".join(path.replace("share/", "examples/") for path in SYSTEMD) + " staging/share/systemd/"),
             r"^cp docs/grafana/rustbgpd-overview\.json docs/grafana/rustbgpd-evpn\.json staging/share/monitoring/$",
             r"^cp examples/prometheus/rustbgpd-alerts\.yml examples/prometheus/rustbgpd-alerts_test\.yml staging/share/monitoring/$",
+            exact("install -Dm644 -t staging/share/proto proto/rustbgpd.proto"),
+            exact("install -Dm644 -t staging/share/examples/route-server examples/route-server/config.toml examples/route-server/hygiene.rpol"),
+            exact("install -Dm644 -t staging/share/examples/route-reflector examples/route-reflector/config.toml"),
             exact(package_tar),
         )
         require_patterns(errors, "tarball package commands", package, package_patterns)
@@ -644,7 +672,13 @@ def check(root: Path) -> list[str]:
             "tarball payload assertions",
             'entries="$(tar -tzf "dist/rustbgpd-${SUFFIX}.tar.gz")"',
         )
-        payloads = BINARIES + LICENSES + SYSTEMD + tuple(tar for _, tar, _ in MONITORING)
+        payloads = (
+            BINARIES
+            + LICENSES
+            + SYSTEMD
+            + tuple(tar for _, tar, _ in MONITORING)
+            + tuple(tar for _, tar, _ in PACKAGED_FILES)
+        )
         inventory = re.search(r"(?m)^for f in (.+); do$", assertion)
         asserted = set(inventory.group(1).split()) if inventory else set()
         missing_payloads = set(payloads) - asserted
@@ -703,6 +737,12 @@ def check(root: Path) -> list[str]:
         for source, _, _ in MONITORING:
             if not (root / source).is_file() or (root / source).stat().st_size == 0:
                 errors.append(f"monitoring source missing or empty: {source}")
+        expected_packaged = {(source, native) for source, _, native in PACKAGED_FILES}
+        missing_packaged = expected_packaged - mappings
+        if missing_packaged:
+            errors.append(
+                f"native packaged files mappings missing {sorted(missing_packaged)!r}"
+            )
         license_mapping = (LICENSE_MAP, "/usr/share/doc/rustbgpd/LICENSES.md")
         if license_mapping not in mappings:
             errors.append(f"native license mapping missing {license_mapping!r}")
@@ -743,6 +783,7 @@ def check(root: Path) -> list[str]:
             "usr/share/doc/rustbgpd/LICENSES.md",
             *(f"usr/share/doc/rustbgpd/examples/{name}" for name in DROP_INS),
             *(dst.lstrip("/") for _, _, dst in MONITORING),
+            *(dst.lstrip("/") for _, _, dst in PACKAGED_FILES),
         )
         require_patterns(
             errors,

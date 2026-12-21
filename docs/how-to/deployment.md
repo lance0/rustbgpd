@@ -105,6 +105,10 @@ share/man/man1/rbgp.1                   CLI man page
 share/man/man8/rustbgpd.8               daemon man page
 share/completions/rbgp.{bash,zsh,fish}  shell completions
 share/ribsnap/*.py                      BIRD, FRR and GoBGP snapshot adapters
+share/proto/rustbgpd.proto              gRPC protocol schema for grpcurl examples
+share/examples/route-server/config.toml route-server starter config
+share/examples/route-server/hygiene.rpol route-server import hygiene policy
+share/examples/route-reflector/config.toml route-reflector starter config
 share/systemd/rustbgpd.service          hardened systemd unit
 share/systemd/rustbgpd@.service         opt-in per-handle systemd unit
 share/systemd/rustbgpd-dataplane.conf   opt-in CAP_NET_ADMIN drop-in
@@ -339,7 +343,11 @@ declarative `sysusers.d` file). A starter config lands at
 `/etc/rustbgpd/config.toml` (mode `0640 root:rustbgpd`, never
 overwritten on upgrade) — the [minimal profile](../../examples/minimal/config.toml)
 with its state paths set to `/var/lib/rustbgpd`. Version-matched monitoring
-payloads land under `/usr/share/doc/rustbgpd/monitoring/`. Then:
+payloads land under `/usr/share/doc/rustbgpd/monitoring/`. The gRPC protocol
+schema lands at `/usr/share/rustbgpd/proto/rustbgpd.proto`; the route-server
+and route-reflector starter files land under
+`/usr/share/doc/rustbgpd/examples/route-server/` and
+`/usr/share/doc/rustbgpd/examples/route-reflector/`. Then:
 <!-- release-install-contract:native-package:end -->
 
 ```sh

@@ -100,6 +100,25 @@ contents:
   - src: ${PKGROOT}/usr/share/rustbgpd/ribsnap/*.py
     dst: /usr/share/rustbgpd/ribsnap/
 
+  # Protocol schema and cookbook starter configs. These are copied directly
+  # from the source tree, like the other examples and monitoring payloads.
+  - src: proto/rustbgpd.proto
+    dst: /usr/share/rustbgpd/proto/rustbgpd.proto
+    file_info:
+      mode: 0644
+  - src: examples/route-server/config.toml
+    dst: /usr/share/doc/rustbgpd/examples/route-server/config.toml
+    file_info:
+      mode: 0644
+  - src: examples/route-server/hygiene.rpol
+    dst: /usr/share/doc/rustbgpd/examples/route-server/hygiene.rpol
+    file_info:
+      mode: 0644
+  - src: examples/route-reflector/config.toml
+    dst: /usr/share/doc/rustbgpd/examples/route-reflector/config.toml
+    file_info:
+      mode: 0644
+
   # Licenses, config JSON Schema and opt-in capability examples.
   # Never install the examples in an active systemd drop-in directory.
   - src: LICENSE-MIT
