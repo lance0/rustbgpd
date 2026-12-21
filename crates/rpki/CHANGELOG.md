@@ -5,6 +5,8 @@ Daemon and workspace changes remain in the repository-level `CHANGELOG.md`.
 
 ## 0.12.1 - 2026-12-20
 
+- If an hourly v2 probe fails while v1 data is still valid, `RtrClient`
+  returns to v1 and waits another hour before trying v2 again.
 - `RtrClient` now retries with a v1 Reset Query when a cache rejects v2
   during negotiation with a v1 Unsupported Protocol Version error (code 4).
   The client keeps previously accepted data until the v1 End of Data
