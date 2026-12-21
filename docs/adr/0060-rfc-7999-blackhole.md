@@ -139,6 +139,13 @@ failed receipt publication keeps naming deleted rows until a later flush
 succeeds. A receipt that disappeared or changed outside the actor fail-stops
 before the first delete of the batch.
 
+During shutdown cleanup, receipt verification and publication are started only
+when at least one per-delete request bound remains before the shared shutdown
+deadline. Skipped verification leaves owned rows and the previous receipt
+untouched; skipped publication leaves the previous receipt naming
+already-deleted rows, which startup reconciles by marker. One publication
+already in progress is synchronous filesystem work and cannot be interrupted.
+
 Existing kernel routes for the same prefix are not overwritten. The
 Linux implementation preflights the main-table prefix before install
 and issues `RTM_NEWROUTE` without replace semantics. Existing kernel

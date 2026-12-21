@@ -1577,7 +1577,16 @@ where
                     reason: "kernel_unresponsive".to_string(),
                 });
             }
-            Removal::OwnershipUnavailable => {}
+            Removal::OwnershipUnavailable => {
+                let installed = &state.owned[&prefix];
+                statuses.push(BlackholeStatus {
+                    prefix,
+                    peer: installed.peer,
+                    peer_interface: installed.peer_interface.clone(),
+                    state: BlackholeState::Failed,
+                    reason: "ownership_state_unavailable".to_string(),
+                });
+            }
         }
     }
     kernel_unresponsive
@@ -1601,7 +1610,8 @@ enum Removal {
     /// dump to settle.
     Unknown,
     /// Not attempted because an earlier request in this pass retired the
-    /// request socket; ownership is unchanged.
+    /// request socket or the shutdown deadline left no time to verify the
+    /// receipt; ownership and the receipt are unchanged.
     Unresponsive,
     OwnershipUnavailable,
 }
@@ -1670,6 +1680,18 @@ where
             None,
         );
     }
+    if !receipt_io_fits_before(deadline) {
+        warn!(
+            "BLACKHOLE shutdown deadline left too little time to verify the ownership receipt; keeping the previous receipt"
+        );
+        return (
+            prefixes
+                .into_iter()
+                .map(|prefix| (prefix, Removal::Unresponsive))
+                .collect(),
+            None,
+        );
+    }
     if !ownership.verify_authority() {
         warn!("BLACKHOLE ownership authority lost; refusing destructive batch");
         return (
@@ -1719,8 +1741,28 @@ where
         };
         removals.push((prefix, removal));
     }
-    ownership.flush();
+    if receipt_io_fits_before(deadline) {
+        ownership.flush();
+    } else {
+        warn!(
+            "BLACKHOLE shutdown deadline left too little time to publish the ownership receipt; keeping the previous receipt"
+        );
+    }
     (removals, unconfirmed)
+}
+
+/// Receipt verification and publication are synchronous filesystem calls,
+/// including `sync_all`, and cannot be cancelled or interrupted once started.
+/// Start neither unless at least one per-delete request bound remains before
+/// the shutdown deadline. Skipping verification keeps the owned rows and the
+/// previous receipt untouched; skipping publication leaves the previous
+/// receipt naming already-deleted rows, which restart reconciles by marker.
+fn receipt_io_fits_before(deadline: Option<tokio::time::Instant>) -> bool {
+    deadline.is_none_or(|deadline| {
+        deadline
+            .checked_duration_since(tokio::time::Instant::now())
+            .is_some_and(|remaining| remaining >= BLACKHOLE_REQUEST_TIMEOUT)
+    })
 }
 
 fn ensure_receipts_present(ownership: &mut OwnershipState, prefixes: &[Prefix]) -> bool {
@@ -1866,43 +1908,34 @@ async fn reap_or_report_adopted<F>(
                 );
             }
             Removal::KernelFailed => {
-                upsert_blackhole_status(
-                    statuses,
-                    BlackholeStatus {
-                        prefix,
-                        peer: unspecified_peer(prefix),
-                        peer_interface: None,
-                        state: BlackholeState::Failed,
-                        reason: "reap_failed".to_string(),
-                    },
-                );
+                upsert_blackhole_status(statuses, adopted_failure_status(prefix, "reap_failed"));
             }
             Removal::Unknown => {
-                upsert_blackhole_status(
-                    statuses,
-                    BlackholeStatus {
-                        prefix,
-                        peer: unspecified_peer(prefix),
-                        peer_interface: None,
-                        state: BlackholeState::Failed,
-                        reason: "remove_unknown".to_string(),
-                    },
-                );
+                upsert_blackhole_status(statuses, adopted_failure_status(prefix, "remove_unknown"));
             }
             Removal::Unresponsive => {
                 upsert_blackhole_status(
                     statuses,
-                    BlackholeStatus {
-                        prefix,
-                        peer: unspecified_peer(prefix),
-                        peer_interface: None,
-                        state: BlackholeState::Failed,
-                        reason: "kernel_unresponsive".to_string(),
-                    },
+                    adopted_failure_status(prefix, "kernel_unresponsive"),
                 );
             }
-            Removal::OwnershipUnavailable => {}
+            Removal::OwnershipUnavailable => {
+                upsert_blackhole_status(
+                    statuses,
+                    adopted_failure_status(prefix, "ownership_state_unavailable"),
+                );
+            }
         }
+    }
+}
+
+fn adopted_failure_status(prefix: Prefix, reason: &str) -> BlackholeStatus {
+    BlackholeStatus {
+        prefix,
+        peer: unspecified_peer(prefix),
+        peer_interface: None,
+        state: BlackholeState::Failed,
+        reason: reason.to_string(),
     }
 }
 
@@ -2066,6 +2099,7 @@ async fn drain_owned_until<F>(
         }
         owned.push(prefix);
     }
+    owned.sort_unstable();
     if owned.is_empty() {
         metrics.set_blackhole_discard_active(state.active_count());
         return;
@@ -2106,7 +2140,13 @@ async fn drain_owned_until<F>(
         partition_by_marker_presence(state, owned, &presences, "shutdown_drain");
     if to_remove.is_empty() {
         if released_without_delete {
-            state.ownership.flush();
+            if receipt_io_fits_before(Some(deadline)) {
+                state.ownership.flush();
+            } else {
+                warn!(
+                    "BLACKHOLE shutdown deadline left too little time to publish the ownership receipt; keeping the previous receipt"
+                );
+            }
         }
         metrics.set_blackhole_discard_active(state.active_count());
         return;
@@ -2625,6 +2665,7 @@ pub(super) mod tests {
         install_log: Option<Arc<Mutex<Vec<Prefix>>>>,
         remove_calls: Vec<Prefix>,
         remove_log: Option<Arc<Mutex<Vec<Prefix>>>>,
+        op_log: Option<Arc<Mutex<Vec<String>>>>,
         dump_calls: usize,
         resets: usize,
         reset_counter: Option<Arc<AtomicUsize>>,
@@ -2654,6 +2695,9 @@ pub(super) mod tests {
             Box<dyn Future<Output = Result<Vec<KernelRouteEntry>, BlackholeFibError>> + Send + '_>,
         > {
             self.dump_calls += 1;
+            if let Some(log) = &self.op_log {
+                log.lock().unwrap().push("dump".to_string());
+            }
             let hang = self.hang_dump;
             let hang_on_this_call = self
                 .hang_dump_on_call
@@ -2744,6 +2788,9 @@ pub(super) mod tests {
             if let Some(log) = &self.remove_log {
                 log.lock().unwrap().push(prefix);
             }
+            if let Some(log) = &self.op_log {
+                log.lock().unwrap().push(format!("remove:{prefix}"));
+            }
             let hang = self.hang_remove.remove(&prefix);
             let slow_remove = self.slow_remove.clone();
             Box::pin(async move {
@@ -2759,6 +2806,9 @@ pub(super) mod tests {
                     std::future::pending::<()>().await;
                 }
                 self.installed.remove(&prefix);
+                if let Some(log) = &self.op_log {
+                    log.lock().unwrap().push(format!("removed:{prefix}"));
+                }
                 if let Some(path) = &self.crash_receipt {
                     self.crash_snapshot = std::fs::read(path).ok();
                 }
@@ -4444,6 +4494,23 @@ pub(super) mod tests {
         std::fs::read_to_string(dir.join("blackhole-owned.json")).unwrap_or_default()
     }
 
+    fn receipt_prefixes(dir: &Path) -> Vec<String> {
+        let raw = receipt_file(dir);
+        if raw.is_empty() {
+            return Vec::new();
+        }
+        let value: serde_json::Value =
+            serde_json::from_str(&raw).expect("ownership receipt must be valid JSON");
+        let mut prefixes: Vec<String> = value["prefixes"]
+            .as_array()
+            .expect("receipt prefixes array")
+            .iter()
+            .map(|prefix| prefix.as_str().expect("receipt prefix string").to_owned())
+            .collect();
+        prefixes.sort();
+        prefixes
+    }
+
     /// An install whose reply never arrives may have been applied. The
     /// receipt is the only evidence that the row can exist, so it must
     /// survive the pass; the next fresh dump confirms the marker row and
@@ -5912,7 +5979,11 @@ pub(super) mod tests {
         let prefix_v4 = v4(32);
         let prefix_v6 = v6(128);
         let (dir, _pinned, ownership) = durable_ownership(owned_state::FaultPoint::None);
-        let mut fib = FakeFib::default();
+        let ops = Arc::new(Mutex::new(Vec::new()));
+        let mut fib = FakeFib {
+            op_log: Some(ops.clone()),
+            ..FakeFib::default()
+        };
         let mut state = ReconcilerState::new(
             enabled(),
             tokio::time::Instant::now() + Duration::from_hours(1),
@@ -5922,10 +5993,33 @@ pub(super) mod tests {
         pass(&mut state, &mut fib, blackholed(&[prefix_v4, prefix_v6])).await;
         assert!(state.owned.contains_key(&prefix_v4));
         assert!(state.owned.contains_key(&prefix_v6));
+        ops.lock().unwrap().clear();
 
         let metrics = BgpMetrics::with_registry(Registry::new());
         drain_owned(&mut fib, &metrics, &mut state).await;
 
+        let ops = ops.lock().unwrap().clone();
+        assert_eq!(
+            ops.iter().filter(|op| op.as_str() == "dump").count(),
+            1,
+            "shutdown drain must use one shared dump for both families: {ops:?}"
+        );
+        assert_eq!(
+            ops.first().map(String::as_str),
+            Some("dump"),
+            "the shared dump must happen before every delete: {ops:?}"
+        );
+        let mut expected_prefixes = vec![prefix_v4, prefix_v6];
+        expected_prefixes.sort();
+        let expected_ops: Vec<String> = expected_prefixes
+            .into_iter()
+            .flat_map(|prefix| [format!("remove:{prefix}"), format!("removed:{prefix}")])
+            .collect();
+        assert_eq!(
+            ops[1..],
+            expected_ops[..],
+            "unexpected shutdown cleanup order"
+        );
         assert_eq!(fib.remove_calls.len(), 2);
         assert!(fib.remove_calls.contains(&prefix_v4));
         assert!(fib.remove_calls.contains(&prefix_v6));
@@ -6008,33 +6102,29 @@ pub(super) mod tests {
     }
 
     /// Shutdown cleanup shares one deadline across the in-flight request
-    /// already running when shutdown starts, the kernel read, and deletes.
-    /// The in-flight request consumes 2 s, the drain read hangs, and nothing
-    /// cleaned must stay named in the ownership receipt.
+    /// already running when shutdown starts, the kernel read, confirmed
+    /// deletes, and receipt publication. The hung install consumes 2 s, the
+    /// first slow delete confirms after another 2 s, and the next delete is
+    /// capped at the remaining deadline before it can overrun the 5 s wait.
+    /// The durable receipt stays at its previous superset because publication
+    /// has no remaining budget.
     #[tokio::test(start_paused = true)]
     async fn shutdown_uses_one_deadline_and_keeps_uncleaned_prefixes_receipted() {
-        let prefix_v4 = v4_host(1);
-        let prefix_v6 = Prefix::V6(Ipv6Prefix::new(
-            Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1),
-            128,
-        ));
-        let prefix_hung = Prefix::V6(Ipv6Prefix::new(
-            Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2),
-            128,
-        ));
+        let first = v4_host(1);
+        let second = v4_host(2);
+        let third = v4_host(3);
+        let hung = v4_host(4);
         let (dir, _pinned, ownership) = durable_ownership(owned_state::FaultPoint::None);
         let entered_install = Arc::new(tokio::sync::Notify::new());
-        let remove_log = Arc::new(Mutex::new(Vec::new()));
+        let ops = Arc::new(Mutex::new(Vec::new()));
         let fib = FakeFib {
-            hang_install: [prefix_hung].into(),
-            hang_install_entered: Some((prefix_hung, entered_install.clone())),
-            hang_dump_on_call: Some((2, Arc::new(tokio::sync::Notify::new()))),
+            hang_install: [hung].into(),
+            hang_install_entered: Some((hung, entered_install.clone())),
             slow_remove: Some((Duration::from_secs(2), Arc::new(tokio::sync::Notify::new()))),
-            remove_log: Some(remove_log.clone()),
+            op_log: Some(ops.clone()),
             ..FakeFib::default()
         };
-        let (rib_tx, _count, _events) =
-            rib_with_events(blackholed(&[prefix_v4, prefix_v6, prefix_hung]));
+        let (rib_tx, _count, _events) = rib_with_events(blackholed(&[first, second, third, hung]));
         let (status_tx, _status_rx) = watch::channel(Vec::new());
         let shutdown = CancellationToken::new();
         let handle = spawn_with_fib(
@@ -6050,7 +6140,8 @@ pub(super) mod tests {
 
         tokio::time::timeout(Duration::from_secs(1), entered_install.notified())
             .await
-            .expect("the third install should be in flight");
+            .expect("the fourth install should be in flight");
+        ops.lock().unwrap().clear();
         let started = tokio::time::Instant::now();
         handle.shutdown().await;
         let elapsed = started.elapsed();
@@ -6058,18 +6149,29 @@ pub(super) mod tests {
             elapsed < SHUTDOWN_TIMEOUT,
             "shutdown cleanup must finish inside one deadline: {elapsed:?}"
         );
-        assert!(
-            remove_log.lock().unwrap().is_empty(),
-            "the timed-out drain read must prevent every delete: {:?}",
-            remove_log.lock().unwrap()
+        let ops = ops.lock().unwrap().clone();
+        assert_eq!(
+            ops,
+            vec![
+                "dump".to_string(),
+                format!("remove:{first}"),
+                format!("removed:{first}"),
+                format!("remove:{second}"),
+            ],
+            "dump must complete, first delete confirm, second delete stop at the deadline, and no third delete start"
         );
-        let receipt = receipt_file(dir.path());
-        for prefix in [prefix_v4, prefix_v6, prefix_hung] {
-            assert!(
-                receipt.contains(&format!("\"{prefix}\"")),
-                "uncleaned {prefix} missing from ownership receipt: {receipt}"
-            );
-        }
+        let mut expected_receipt = vec![
+            first.to_string(),
+            second.to_string(),
+            third.to_string(),
+            hung.to_string(),
+        ];
+        expected_receipt.sort();
+        assert_eq!(
+            receipt_prefixes(dir.path()),
+            expected_receipt,
+            "deadline expiry must skip receipt publication and keep the previous receipt"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -6412,22 +6514,13 @@ pub(super) mod tests {
     }
 
     /// A receipt deleted under the running actor is checked before the first
-    /// delete of a batch, so the withdrawal sends no kernel mutation. Later
-    /// mutations stop: the next install is refused as
-    /// `ownership_state_unavailable`.
+    /// delete of a batch, so the withdrawal sends no kernel mutation and the
+    /// installed row stays visible as `ownership_state_unavailable`.
     #[tokio::test]
     async fn receipt_loss_failstops_actor() {
-        let announced = |prefix| {
-            route(
-                prefix,
-                RouteOrigin::Ebgp,
-                vec![rustbgpd_wire::COMMUNITY_BLACKHOLE],
-            )
-        };
         let peer = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1));
         let metrics = BgpMetrics::with_registry(Registry::new());
         let old = v4(32);
-        let later = v6(128);
         let mut fib = FakeFib {
             remove_receipt_after_dump: true,
             ..Default::default()
@@ -6435,19 +6528,21 @@ pub(super) mod tests {
         fib.installed.insert(old);
         let mut owned = HashMap::from([(old, owned_blackhole(peer))]);
         let mut rejected = HashSet::new();
-        let statuses = reconcile_for_test(
-            vec![announced(later)],
-            &mut fib,
-            &mut owned,
-            &mut rejected,
-            &metrics,
-        )
-        .await;
+        let statuses =
+            reconcile_for_test(Vec::new(), &mut fib, &mut owned, &mut rejected, &metrics).await;
         assert!(
             owned.contains_key(&old),
             "failed receipt authority must keep the row owned"
         );
         assert!(fib.install_calls.is_empty() && fib.remove_calls.is_empty());
+        assert_eq!(
+            statuses.len(),
+            1,
+            "installed A must stay visible: {statuses:?}"
+        );
+        assert_eq!(statuses[0].prefix, old);
+        assert_eq!(statuses[0].peer, peer);
+        assert_eq!(statuses[0].state, BlackholeState::Failed);
         assert_eq!(statuses[0].reason, "ownership_state_unavailable");
         let mut missing = OwnershipState::ephemeral([]);
         let _ = remove_then_release(&mut fib, &metrics, &mut missing, vec![old], None).await;
@@ -6456,6 +6551,43 @@ pub(super) mod tests {
         let boundary = src.find(concat!("if !ownership.", "available")).unwrap();
         let warning = src.find(concat!("receipt lacks owned ", "prefix")).unwrap();
         assert!(boundary < warning && !missing.available && fib.remove_calls.is_empty());
+    }
+
+    /// The adopted-row reap path keeps a receipt-blocked pending row visible
+    /// with the same `ownership_state_unavailable` reason.
+    #[tokio::test]
+    async fn receipt_loss_during_adoption_reap_keeps_pending_status() {
+        let prefix = v4_host(80);
+        let metrics = BgpMetrics::with_registry(Registry::new());
+        let mut fib = FakeFib {
+            remove_receipt_after_dump: true,
+            ..Default::default()
+        };
+        fib.installed.insert(prefix);
+        let mut owned = HashMap::new();
+        let mut rejected = HashSet::new();
+        let mut adoption = reapable_adoption();
+        adoption.swept = true;
+        adoption.pending.insert(prefix);
+        let statuses = reconcile_for_test_with_adoption(
+            Vec::new(),
+            &mut fib,
+            &mut owned,
+            &mut rejected,
+            &metrics,
+            &mut adoption,
+        )
+        .await;
+        assert_eq!(
+            statuses.len(),
+            1,
+            "adopted pending row must stay visible: {statuses:?}"
+        );
+        assert_eq!(statuses[0].prefix, prefix);
+        assert_eq!(statuses[0].state, BlackholeState::Failed);
+        assert_eq!(statuses[0].reason, "ownership_state_unavailable");
+        assert!(adoption.pending.contains(&prefix));
+        assert_eq!(fib.remove_calls, Vec::<Prefix>::new());
     }
 
     /// A failed kernel dump degrades the pass: installs, claims, reaps, and
