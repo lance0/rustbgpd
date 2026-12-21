@@ -798,6 +798,61 @@ fn replacement_before_the_end_of_a_restart_reconnect_sweeps_its_fresh_routes() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn end_of_rib_updates_received_prefix_gauges_by_family() {
+    let mut m = test_manager();
+    let evpn = (Afi::L2Vpn, Safi::Evpn);
+    let families = vec![DUAL_STACK[0], evpn];
+    peer_up(&mut m, 1);
+    announce(&mut m, 1, 1);
+    m.handle_update(RibUpdate::RoutesReceived {
+        session_id: 1,
+        peer: peer(),
+        announced: vec![],
+        withdrawn: vec![],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![make_evpn_imet(Ipv4Addr::new(192, 0, 2, 1), 100)],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    });
+    drain_route_chunks(&mut m);
+    m.handle_update(restart_end_for(1, families.clone(), false));
+    m.handle_update(reconnect_context(2, families, vec![]));
+    peer_up_superseding(&mut m, 2, Some(1));
+    let label = peer().label();
+    let gauges = |m: &RibManager| {
+        ["ipv4_unicast", "l2vpn_evpn"].map(|family| {
+            gauge_metric_value(
+                &m.metrics,
+                "bgp_rib_prefixes",
+                &[("peer", &label), ("family", family)],
+            )
+        })
+    };
+    assert_eq!(held(&m, 1), Some((true, false, true)));
+    let on_reconnect = gauges(&m);
+    // One new prefix republishes the true count before either stale sweep.
+    announce(&mut m, 2, 2);
+    assert_eq!(gauges(&m), [2.0, 1.0]);
+    end_of_rib(&mut m, 2);
+    assert_eq!(held(&m, 1), None);
+    assert_eq!(held(&m, 2), Some((false, false, true)));
+    assert_eq!(m.ribs[&peer()].evpn_len(), 1);
+    let after_v4 = gauges(&m);
+    m.handle_update(RibUpdate::EndOfRib {
+        peer: peer(),
+        session_id: 2,
+        afi: evpn.0,
+        safi: evpn.1,
+    });
+    assert_eq!(m.ribs[&peer()].evpn_len(), 0);
+    assert_eq!(
+        [on_reconnect, after_v4, gauges(&m)],
+        [[1.0, 1.0], [1.0, 1.0], [1.0, 0.0]]
+    );
+}
+
 const DUAL_STACK: [(Afi, Safi); 2] = [(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)];
 
 fn reconnect_context(
@@ -1232,6 +1287,108 @@ fn llgr_restart_end(session_id: u64) -> RibUpdate {
         peer_llgr_families: llgr_both(),
         llgr_stale_time: 3600,
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn zero_llst_reconnect_keeps_the_original_route_across_replacement_and_failover() {
+    for failover in [false, true] {
+        let mut m = test_manager();
+        peer_up(&mut m, 1);
+        announce(&mut m, 1, 1);
+        // Replacement has only IPv4. Failover also finishes IPv6 first.
+        let count = if failover { 2 } else { 1 };
+        let mut down = llgr_restart_end(1);
+        if let RibUpdate::PeerGracefulRestart {
+            peer_llgr_families, ..
+        } = &mut down
+        {
+            peer_llgr_families.truncate(count);
+        }
+        m.handle_update(down);
+        tokio::time::advance(Duration::from_secs(90)).await;
+        m.sweep_gr_stale(peer());
+        let v4_key = (peer(), Afi::Ipv4, Safi::Unicast);
+        let deadline = m.llgr_stale_deadlines[&v4_key];
+
+        let mut llgr = llgr_both();
+        llgr.truncate(count);
+        llgr[0].stale_time = 0;
+        let open = |id| reconnect_context(id, DUAL_STACK[..count].to_vec(), llgr.clone());
+        m.handle_update(open(2));
+        peer_up_superseding(&mut m, 2, Some(1));
+        if failover {
+            // Keep session 2 as the collision survivor while 3 waits for EoR.
+            m.handle_update(open(3));
+            peer_up(&mut m, 3);
+        }
+        tokio::time::advance(Duration::from_secs(120)).await;
+        m.sweep_gr_stale(peer());
+        assert_eq!(held(&m, 1), Some((false, true, true)));
+        assert_eq!(m.llgr_stale_deadlines[&v4_key], deadline);
+
+        if failover {
+            // An unrelated EoR must not clear the last retention entry.
+            m.handle_update(RibUpdate::EndOfRib {
+                peer: peer(),
+                session_id: 3,
+                afi: Afi::Ipv6,
+                safi: Safi::Unicast,
+            });
+            peer_down(&mut m, 3);
+            assert_eq!(m.current_session_id(peer()), Some(2));
+        } else {
+            m.handle_update(open(3));
+            peer_up_superseding(&mut m, 3, Some(2));
+            assert_eq!(m.current_session_id(peer()), Some(3));
+        }
+        assert_eq!(
+            held(&m, 1),
+            Some((false, true, true)),
+            "failover={failover}"
+        );
+        assert_eq!(m.next_llgr_deadline(), Some(deadline));
+        m.sweep_expired_llgr_stale(deadline);
+        assert_eq!(held(&m, 1), None);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn ipv6_eor_keeps_the_original_ipv4_llst_active_after_zero_on_reconnect() {
+    use super::gr_llgr::gr_gauges;
+
+    let mut m = test_manager();
+    peer_up(&mut m, 1);
+    announce(&mut m, 1, 1);
+    let v6 = ipv6_route_from_peer();
+    let prefix = v6.prefix;
+    announce_routes(&mut m, 1, vec![v6]);
+    m.handle_update(llgr_restart_end(1));
+    m.sweep_gr_stale(peer());
+    let deadline = m.next_llgr_deadline().unwrap();
+
+    // Only IPv6 can be promoted again. IPv4 still has its original LLST.
+    let mut llgr = llgr_both();
+    llgr[0].stale_time = 0;
+    m.handle_update(reconnect_context(2, DUAL_STACK.to_vec(), llgr));
+    peer_up_superseding(&mut m, 2, Some(1));
+    m.sweep_gr_stale(peer());
+    assert_eq!(gr_gauges(&m, peer()), (1.0, 2.0));
+
+    m.handle_update(RibUpdate::EndOfRib {
+        peer: peer(),
+        session_id: 2,
+        afi: Afi::Ipv6,
+        safi: Safi::Unicast,
+    });
+    assert!(m.loc_rib.get(&prefix).is_none());
+    assert_eq!(held(&m, 1), Some((false, true, true)));
+    assert_eq!(m.next_llgr_deadline(), Some(deadline));
+    assert_eq!(gr_gauges(&m, peer()), (1.0, 1.0));
+
+    end_of_rib(&mut m, 2);
+    assert_eq!(held(&m, 1), None);
+    assert_eq!(m.next_llgr_deadline(), None);
+    assert_eq!(gr_gauges(&m, peer()), (0.0, 0.0));
 }
 
 /// The original IPv4 LLST expires after session 2 has refreshed A but

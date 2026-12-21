@@ -474,6 +474,256 @@ async fn failed_filtered_pair_settles_its_preparation_and_leaves_no_movers() {
     }
 }
 
+/// A bound peer is still on its original RS-control setting until the port
+/// reconcile replaces it. Neither complete configuration exports 198.51.100/24.
+#[tokio::test]
+async fn rebind_does_not_mix_a_new_named_set_with_old_rs_control_during_replay() {
+    check_bound_replay(false).await;
+}
+
+#[tokio::test]
+async fn rebind_does_not_mix_a_new_dataset_with_old_rs_control_during_replay() {
+    check_bound_replay(true).await;
+}
+
+async fn check_bound_replay(dataset: bool) {
+    for (prior, next, expected) in [
+        (false, false, true),
+        (true, true, false),
+        (false, true, false),
+    ] {
+        let replay = Box::pin(bound_replay(prior, next, dataset));
+        let delivered = tokio::time::timeout(Duration::from_secs(20), replay)
+            .await
+            .expect("initial marker");
+        assert_eq!(
+            delivered, expected,
+            "RS control {prior} -> {next}: admission of 0:65001 route on old binding"
+        );
+    }
+}
+
+fn write_bound_config(fixture: &RsFixture, control: bool, deny: &str, dataset: bool, extra: &str) {
+    let path = fixture.dir.path().join("members.rpol");
+    let (declaration, binding) = if dataset {
+        std::fs::write(fixture.dir.path().join("primary.list"), deny).unwrap();
+        (
+            "dataset prefix-set primary".to_owned(),
+            "[policy.datasets.primary]\npath = \"primary.list\"",
+        )
+    } else {
+        (format!("prefix-set primary {{ {deny} }}"), "")
+    };
+    let policy = format!(
+        "{declaration}\n\
+         policy members-out {{\n\
+           term selected {{ if route.prefix in primary {{ reject }} }}\n\
+           term rest {{ accept }}\n\
+         }}"
+    );
+    std::fs::write(&path, policy).unwrap();
+    fixture.write_toml(&format!(
+        r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+[global.telemetry]
+log_format = "json"
+[policy]
+rpol_files = [{path:?}]
+{binding}
+[[neighbors]]
+interface = "swp1"
+remote_asn = 65002
+families = ["ipv4_unicast"]
+route_server_client = true
+rs_control_communities = {control}
+export_policy_chain = ["members-out"]
+{extra}
+"#
+    ));
+}
+
+async fn bound_replay(prior: bool, next: bool, dataset: bool) -> bool {
+    use rustbgpd_wire::{Origin, PathAttribute};
+    let fixture = RsFixture::new();
+    write_bound_config(&fixture, prior, "198.51.100.0/24", dataset, "");
+    let old = fixture.load();
+    write_bound_config(&fixture, next, "203.0.113.0/24", dataset, "");
+    let (candidate, actions, datasets) = if dataset {
+        prepare_condition_dataset_candidate(&fixture, &old)
+    } else {
+        let candidate = fixture.load();
+        let actions = plan_reload_peer_actions(&old, &candidate).unwrap();
+        (candidate, actions, PreparedDatasetGeneration::default())
+    };
+    assert_eq!(
+        crate::config::interface_only_rebinds(&old, &candidate).len(),
+        usize::from(prior != next)
+    );
+    let (mut harness, _writers) = registered_generation(&old).await;
+    let bound = harness.add_bound_interface_only("swp1", "fe80::2", 7);
+    let peer = harness.mgr.rib_peer_of(&bound);
+    let tx = harness.mgr.rib_tx.clone();
+    let _source = seed_inventory(&tx, 10_240).await;
+    let mut update = condition_route_update();
+    let RibUpdate::RoutesReceived {
+        session_id,
+        announced,
+        ..
+    } = &mut update
+    else {
+        unreachable!()
+    };
+    *session_id = 9001;
+    let target = announced[0].prefix;
+    announced[0].attributes = rustbgpd_rib::AttrSet::new(vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::Communities(vec![65001]),
+    ]);
+    tx.send(update).await.unwrap();
+
+    let managed = &harness.mgr.peers[&bound];
+    let session_id = managed.session_id();
+    tx.send(RibUpdate::SetPeerRsControl {
+        peer,
+        session_id,
+        rs_control_asn: managed
+            .transport_config
+            .rs_control_communities
+            .then_some(65001),
+    })
+    .await
+    .unwrap();
+    tx.send(RibUpdate::SetPeerExportEncoder {
+        peer,
+        session_id,
+        encoder: Arc::new(crate::test_support::AnyExport),
+    })
+    .await
+    .unwrap();
+    let (mut up, _) = generation_peer_up(peer, session_id, managed.export_policy.clone());
+    let (out, mut rx) = mpsc::channel(1);
+    let RibUpdate::PeerUp { outbound_tx, .. } = &mut up else {
+        unreachable!()
+    };
+    *outbound_tx = out;
+    managed
+        .handle()
+        .rib_registration_state()
+        .send_test_lifecycle(&tx, up)
+        .await
+        .unwrap();
+    // Hold the writer mid-table through the generation. Its session still
+    // owns any announcements admitted before the port reconcile.
+    let first = rx.recv().await.unwrap();
+    assert!(!first.announce.is_empty() && first.end_of_rib.is_empty());
+    assert!(first.announce.iter().all(|r| r.prefix != target));
+    let outcome = Box::pin(
+        harness
+            .mgr
+            .apply_reload_generation(candidate, actions, datasets),
+    )
+    .await;
+    assert!(
+        matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(harness.mgr.peers[&bound].session_id(), session_id);
+    drop(first);
+    let mut delivered = false;
+    loop {
+        let page = rx.recv().await.unwrap();
+        delivered |= page
+            .announce
+            .iter()
+            .enumerate()
+            .any(|(i, r)| r.prefix == target && page.announces(i));
+        if !page.end_of_rib.is_empty() {
+            break;
+        }
+    }
+    harness.shutdown().await;
+    delivered
+}
+
+#[tokio::test]
+async fn rebind_isolates_both_directions_and_rollback_restores_live_datasets() {
+    let fixture = RsFixture::new();
+    let shared = r#"
+import_policy_chain = ["members-out"]
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+route_server_client = true
+rs_control_communities = false
+import_policy_chain = ["members-out"]
+export_policy_chain = ["members-out"]"#;
+    write_bound_config(&fixture, false, "198.51.100.0/24", true, shared);
+    let old = fixture.load();
+    let mut harness = GenerationHarness::new(&old);
+    let bound = harness.add_bound_interface_only("swp1", "fe80::2", 7);
+    let other = key("10.0.0.2".parse().unwrap());
+    let _writers = register_inventory(&mut harness).await;
+    write_bound_config(&fixture, true, "203.0.113.0/24", true, shared);
+    // The continuing member refuses the first refresh after publication.
+    harness.counters[&other.address]
+        .refresh_failures
+        .lock()
+        .unwrap()
+        .push_back(rustbgpd_transport::PeerCommandError::SendFailed(
+            "refused after publication".to_owned(),
+        ));
+    let mut route = sample_route();
+    route.prefix = Some(rustbgpd_wire::Prefix::V4(rustbgpd_wire::Ipv4Prefix::new(
+        Ipv4Addr::new(198, 51, 100, 0),
+        24,
+    )));
+    for rollback in [true, false] {
+        let (candidate, actions, datasets) = prepare_condition_dataset_candidate(&fixture, &old);
+        let outcome = Box::pin(
+            harness
+                .mgr
+                .apply_reload_generation(candidate, actions, datasets),
+        )
+        .await;
+        if rollback {
+            assert!(
+                matches!(outcome, ReloadGenerationOutcome::FullyCompensated(_)),
+                "{outcome:?}"
+            );
+        } else {
+            assert!(
+                matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+                "{outcome:?}"
+            );
+        }
+        let live = old.policy.dataset_bindings.get("primary").unwrap();
+        for peer in [&bound, &other] {
+            let export =
+                rib_installed_export_chain(&harness.mgr.rib_tx, harness.mgr.rib_peer_of(peer))
+                    .await
+                    .unwrap();
+            let import = harness.mgr.peers[peer].import_policy.as_ref().unwrap();
+            let expected = if rollback || peer == &bound {
+                PolicyAction::Deny
+            } else {
+                PolicyAction::Permit
+            };
+            for chain in [import.compiled(), export.as_ref()] {
+                assert_eq!(chain.evaluate(&route).action, expected, "{peer}");
+                assert_eq!(
+                    Arc::ptr_eq(&chain.datasets[0].handle, live),
+                    rollback || peer == &other,
+                    "only the retiring session stops following later updates"
+                );
+            }
+        }
+    }
+    harness.shutdown().await;
+}
+
 const INVENTORY_ROWS: u16 = 128;
 
 async fn seed_inventory(

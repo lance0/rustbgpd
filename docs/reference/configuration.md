@@ -1424,9 +1424,13 @@ match resolves `interface` to its current index, from the link monitor's
 snapshot when it has a complete one and from the kernel otherwise. An
 interface that is deleted and recreated under the same name is therefore
 dialed and accepted at its new index without a reload, and a configured BFD
-session moves to the new index when the link monitor sees the change. Until
-the BFD runtime confirms that move, a strict-BFD neighbor is held, and the
-move is retried. While no interface has that name, connection attempts fail as
+session moves to the new index when the link monitor sees the change. A
+strict neighbor accepts a connection or redials only when BFD permits BGP
+on that index. If the monitor shows that the old index now belongs to a
+different interface, BFD stops sending there, including any `AdminDown`
+retries. If the configured name is absent, BFD waits for it to return.
+A missing index alone does not retire the BFD session. While no interface
+has the configured name, connection attempts fail as
 unreachable and are retried on the normal timer, and inbound connections for
 the neighbor are not matched. At startup, a static link-local neighbor whose
 interface is not present yet is deferred with a warning rather than failing
@@ -5799,6 +5803,16 @@ replacing or deleting FRR/BIRD routes in the same table and metric.
 If another writer changes a row while rustbgpd owns it, the next reconcile
 reports `owned_route_drifted`, releases ownership, and preserves the live
 kernel row.
+
+Linux can keep multiple IPv4 routes with the same table, metric and prefix.
+Rustbgpd checks every such route against its recorded BGP next hops. When
+the best path changes, rustbgpd reports `foreign_route_exists` instead of
+replacing a foreign first route or taking over another BGP route that already
+has the desired next hops. If multiple BGP routes match the recorded next
+hops, rustbgpd keeps the receipt and defers replacement, withdrawal and
+shutdown cleanup. It also defers a delete if an earlier BGP route could match
+the same request. These checks use the last kernel dump and do not serialize
+changes another writer makes to the same prefix between the dump and the write.
 
 **Shutdown and table retirement.** The daemon waits up to five seconds for
 the general FIB worker. A large table or a delayed kernel reply can leave

@@ -2922,8 +2922,9 @@ Infeasibility reasons are `missing_destination`, `nonzero_destination_offset`,
 `unsupported_as_path`, `originator_mismatch`, `leftmost_as_mismatch`,
 `unknown_neighbor_as`, and `conflicting_more_specific`. An empty reason means
 no completed failure. `local_covering_unicast` names an eBGP rule whose
-best-match cover is a locally injected unicast route without an AS_PATH, which
-cannot supply the leftmost AS that RFC 9117 section 4.2 requires.
+best-match cover is a locally injected unicast route with no leftmost
+`AS_SEQUENCE` ASN (no AS_PATH or an empty one), which cannot supply the
+leftmost AS that RFC 9117 section 4.2 requires.
 Received means retained after import policy, not a historical record of every
 UPDATE. See [the feasibility decision](../adr/0135-flowspec-feasibility.md)
 for opt-in validation and convergence semantics.
