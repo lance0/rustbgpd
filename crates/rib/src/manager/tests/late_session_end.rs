@@ -1289,6 +1289,45 @@ fn llgr_restart_end(session_id: u64) -> RibUpdate {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn ipv6_eor_keeps_the_original_ipv4_llst_active_after_zero_on_reconnect() {
+    use super::gr_llgr::gr_gauges;
+
+    let mut m = test_manager();
+    peer_up(&mut m, 1);
+    announce(&mut m, 1, 1);
+    let v6 = ipv6_route_from_peer();
+    let prefix = v6.prefix;
+    announce_routes(&mut m, 1, vec![v6]);
+    m.handle_update(llgr_restart_end(1));
+    m.sweep_gr_stale(peer());
+    let deadline = m.next_llgr_deadline().unwrap();
+
+    // Only IPv6 can be promoted again. IPv4 still has its original LLST.
+    let mut llgr = llgr_both();
+    llgr[0].stale_time = 0;
+    m.handle_update(reconnect_context(2, DUAL_STACK.to_vec(), llgr));
+    peer_up_superseding(&mut m, 2, Some(1));
+    m.sweep_gr_stale(peer());
+    assert_eq!(gr_gauges(&m, peer()), (1.0, 2.0));
+
+    m.handle_update(RibUpdate::EndOfRib {
+        peer: peer(),
+        session_id: 2,
+        afi: Afi::Ipv6,
+        safi: Safi::Unicast,
+    });
+    assert!(m.loc_rib.get(&prefix).is_none());
+    assert_eq!(held(&m, 1), Some((false, true, true)));
+    assert_eq!(m.next_llgr_deadline(), Some(deadline));
+    assert_eq!(gr_gauges(&m, peer()), (1.0, 1.0));
+
+    end_of_rib(&mut m, 2);
+    assert_eq!(held(&m, 1), None);
+    assert_eq!(m.next_llgr_deadline(), None);
+    assert_eq!(gr_gauges(&m, peer()), (0.0, 0.0));
+}
+
 /// The original IPv4 LLST expires after session 2 has refreshed A but
 /// not B. A stays fresh until that session resets (RFC 9494 §4.2).
 async fn replay_before_expiry(m: &mut RibManager, with_open: bool) {

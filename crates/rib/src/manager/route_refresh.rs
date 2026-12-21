@@ -231,8 +231,8 @@ impl RibManager {
 
     /// End-of-RIB stale resolution for one family: remove every route still
     /// GR- or LLGR-stale, clear the stale state of the rest, and complete
-    /// GR/LLGR once no family is awaited. Also used at re-establishment for
-    /// a family the new OPEN no longer lists.
+    /// GR/LLGR once no waiter or original deadline remains. Also used at
+    /// re-establishment for a family the new OPEN no longer lists.
     pub(super) fn remove_unrefreshed_stale_family(&mut self, peer: PeerId, afi: Afi, safi: Safi) {
         if let Some(expired) = self.llgr_expired_before_sync.get_mut(&peer) {
             expired.remove(&(afi, safi));
@@ -513,30 +513,25 @@ impl RibManager {
         }
 
         if gr {
-            let all_done = self.gr_peers.get(&peer).is_some_and(HashSet::is_empty);
-            if all_done {
-                info!(%peer, "graceful restart complete — all End-of-RIB received");
+            if self.gr_peers.get(&peer).is_some_and(HashSet::is_empty) {
                 self.gr_peers.remove(&peer);
                 self.gr_stale_deadlines.remove(&peer);
                 self.gr_stale_timers.remove(&peer);
-                self.llgr_peer_config.remove(&peer);
-                self.metrics.set_gr_active(&peer_label, false);
-                self.metrics.set_gr_stale_routes(&peer_label, 0);
             }
-        } else {
-            let all_done = self.llgr_peers.get(&peer).map_or_else(
-                || self.llgr_stale_deadlines.for_peer(peer).is_empty(),
-                HashSet::is_empty,
-            );
-            if all_done {
+        } else if self.llgr_peers.get(&peer).is_some_and(HashSet::is_empty) {
+            self.llgr_peers.remove(&peer);
+        }
+        // A family that returned with zero LLST can still have its original
+        // deadline without joining the new LLGR waiter set.
+        if !self.in_graceful_restart(peer) {
+            if gr {
+                info!(%peer, "graceful restart complete — all End-of-RIB received");
+            } else {
                 info!(%peer, "LLGR complete — all End-of-RIB received");
-                self.llgr_peers.remove(&peer);
-                // The LLGR config outlives GR→LLGR promotion; LLGR
-                // completion is a terminal point, mirror the GR arm above.
-                self.llgr_peer_config.remove(&peer);
-                self.metrics.set_gr_active(&peer_label, false);
-                self.metrics.set_gr_stale_routes(&peer_label, 0);
             }
+            self.llgr_peer_config.remove(&peer);
+            self.metrics.set_gr_active(&peer_label, false);
+            self.metrics.set_gr_stale_routes(&peer_label, 0);
         }
         super::retire_hash_set(&mut affected, &mut inventory);
         super::retire_hash_set(&mut fs_affected, &mut inventory);
