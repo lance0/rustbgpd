@@ -482,7 +482,7 @@ impl RibManager {
         Self::advance_route_page_version(&mut stamp);
         let mut affected = HashSet::new();
         let validate_vrp = ranges || (job.vrp.is_some() && job.ranges.delta.is_none());
-        let validate_aspa = !ranges && job.aspa.is_some();
+        let validate_aspa = job.aspa.is_some();
         let before = job.routes;
         for key in keys.by_ref() {
             if self.refresh_prefix(
