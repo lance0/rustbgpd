@@ -7025,6 +7025,66 @@ metric = 200
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn existing_desired_bgp_alias_blocks_replace_of_first_owned_route() {
+        let previous = fib_route(v4(24), ip("192.0.2.1"));
+        let desired = fib_route(v4(24), ip("192.0.2.3"));
+        let mut snapshot = FibKernelSnapshot::default();
+        let tables = config().tables;
+        for row in [&previous, &desired] {
+            ingest_route_message(&build_route_message(row).unwrap(), &tables, &mut snapshot);
+        }
+        let mut intent = FibIntent::default();
+        intent.routes.insert(desired.key, desired);
+        let plan = compute_fib_diff(&intent, &one_owned_route(), &snapshot);
+        assert!(plan.ops.is_empty(), "{plan:?}");
+        assert_eq!(
+            plan.drops,
+            [FibDrop::ForeignRouteExists { key: previous.key }]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn ambiguous_bgp_aliases_block_replace_withdraw_and_drain() {
+        let mut owned = one_owned_route();
+        let ours = owned.routes[&key(v4(24))].clone();
+        let mut intent = FibIntent::default();
+        intent
+            .routes
+            .insert(ours.key, fib_route(v4(24), ip("192.0.2.3")));
+        let config = config();
+        let row = build_route_message(&ours).unwrap();
+        let mut other = row.clone();
+        other.header.protocol = netlink_packet_route::route::RouteProtocol::Static;
+        // A leading static alias must not hide two later ownership matches.
+        for static_first in [false, true] {
+            let mut fib = FakeFib::default();
+            if static_first {
+                ingest_route_message(&other, &config.tables, &mut fib.kernel);
+            }
+            for _ in 0..2 {
+                ingest_route_message(&row, &config.tables, &mut fib.kernel);
+            }
+            for wanted in [&intent, &FibIntent::default()] {
+                let plan = compute_fib_diff(wanted, &owned, &fib.kernel);
+                assert!(plan.ops.is_empty(), "{plan:?}");
+                assert_eq!(plan.drops, [FibDrop::ForeignRouteExists { key: ours.key }]);
+            }
+            drain_owned(
+                &config,
+                &mut fib,
+                &metrics(),
+                &watch::channel(Arc::default()).0,
+                &mut owned,
+            )
+            .await;
+            assert_eq!(fib.applied, []);
+            assert_eq!(owned.routes[&ours.key], ours);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn write_ahead_alternate_must_not_displace_a_live_owned_alias() {
         let old = fib_route(v4(24), ip("192.0.2.1"));
         let new = fib_route(v4(24), ip("192.0.2.3"));
@@ -13655,6 +13715,82 @@ metric = 200
             "ip",
             &["-6", "route", "del", "2001:db8:1::/64", "dev", "fib0"],
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn netns_general_unicast_fib_prefsrc_alias() {
+        if !netns_gate() {
+            eprintln!("skipping: set EVPN_LINUX_NETNS=1 to run privileged alias test");
+            return;
+        }
+        if !is_inner_netns() {
+            let ns = NetnsFixture::create("prefsrc");
+            setup_unicast_netns(&ns);
+            run_inner_netns(&ns, "netns_general_unicast_fib_prefsrc_alias");
+            return;
+        }
+        let prefix = "203.0.113.0/24";
+        let mut fib = LinuxUnicastFib::connect(BgpMetrics::new()).unwrap();
+        let config = config();
+        let (status, rx) = watch::channel(Arc::default());
+        let mut owned = one_owned_route();
+        let installed = owned.routes[&key(v4(24))].clone();
+        fib.apply(&FibOp::Add(installed.clone())).await.unwrap();
+        run(
+            "ip",
+            &[
+                "route",
+                "prepend",
+                "table",
+                "1000",
+                prefix,
+                "via",
+                "192.0.2.1",
+                "src",
+                "192.0.2.2",
+                "metric",
+                "200",
+                "proto",
+                "bgp",
+            ],
+        );
+        let before = route_show(1000, prefix);
+        assert_eq!(before.lines().count(), 2, "{before}");
+        assert!(
+            before.lines().next().unwrap().contains("src 192.0.2.2"),
+            "{before}"
+        );
+        reconcile_once(
+            &config,
+            &rib_with_routes(Vec::new()),
+            &mut fib,
+            &metrics(),
+            &status,
+            &mut owned,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(
+            route_show(1000, prefix),
+            before,
+            "withdrawal changed a route"
+        );
+        assert_eq!(owned.routes[&installed.key], installed);
+        assert_eq!(rx.borrow()[0].reason, "foreign_route_exists");
+        drain_owned(&config, &mut fib, &metrics(), &status, &mut owned).await;
+        assert_eq!(route_show(1000, prefix), before, "drain changed a route");
+        assert_eq!(owned.routes[&installed.key], installed);
+
+        // Once the operator removes the prepended alias, the receipt still
+        // authorizes cleanup of the original route.
+        delete_route_any(1000, prefix);
+        let remaining = route_show(1000, prefix);
+        assert_eq!(remaining.lines().count(), 1);
+        assert!(!remaining.contains("src 192.0.2.2"));
+        drain_owned(&config, &mut fib, &metrics(), &status, &mut owned).await;
+        assert!(owned.routes.is_empty());
+        assert_eq!(route_show(1000, prefix), "");
     }
 
     #[cfg(target_os = "linux")]

@@ -603,22 +603,27 @@ impl FibKernelSnapshot {
                 .is_some_and(|rows| rows.iter().any(|row| row.matches(route)))
     }
 
-    /// Even a gateway-qualified IPv4 delete can match an earlier BGP
-    /// multipath row by its first gateway, or a shorter group by a prefix
-    /// of the requested hops. Keep the receipt if the selector can overlap.
+    /// A delete can select an earlier overlapping BGP group. Also check
+    /// later aliases: the dump projection omits details such as preferred
+    /// source, so two exact matches cannot identify which one we installed.
     pub(crate) fn delete_conflict(&self, first: &FibKernelRoute, route: &FibRoute) -> bool {
-        if first.matches(route) {
+        let Some(aliases) = self.aliases.get(&route.key) else {
             return false;
+        };
+        let mut rows = std::iter::once(first).chain(aliases);
+        for row in rows.by_ref() {
+            if row.matches(route) {
+                break;
+            }
+            if row.protocol == FibKernelProtocol::Bgp
+                && row.target.next_hops.iter().any(|hop| {
+                    hop.addr.is_unspecified() || hop.addr == route.target.next_hops[0].addr
+                })
+            {
+                return true;
+            }
         }
-        std::iter::once(first)
-            .chain(self.aliases.get(&route.key).into_iter().flatten())
-            .take_while(|row| !row.matches(route))
-            .any(|row| {
-                row.protocol == FibKernelProtocol::Bgp
-                    && row.target.next_hops.iter().any(|hop| {
-                        hop.addr.is_unspecified() || hop.addr == route.target.next_hops[0].addr
-                    })
-            })
+        rows.any(|row| row.matches(route))
     }
 }
 
@@ -1570,10 +1575,15 @@ pub(crate) fn compute_fib_diff(
                 push_owned_route_drifted(&mut plan, previous);
             }
             (Some(previous), Some(first)) if previous.target != desired.target => {
-                // REPLACE targets the first alias, not the one matching our
-                // receipt. Never replace another writer's route or claim its
-                // existing target through the write-ahead record.
-                if !first.matches(previous) || kernel.contains_owned(first, desired) {
+                // REPLACE targets the first alias. It must be our only
+                // match, and the new target must not already belong to
+                // another writer when we stage the write-ahead record.
+                if !first.matches(previous)
+                    || kernel.aliases.get(key).is_some_and(|rows| {
+                        rows.iter()
+                            .any(|row| row.matches(previous) || row.matches(desired))
+                    })
+                {
                     plan.drops.push(FibDrop::ForeignRouteExists { key: *key });
                     continue;
                 }
