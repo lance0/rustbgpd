@@ -8,7 +8,7 @@ mod live_policy_impact;
 
 use live_policy_impact::commit_live_policy_impact_locked;
 #[cfg(test)]
-use live_policy_impact::resolve_live_policy_targets;
+use live_policy_impact::{resolve_live_policy_targets, rollback_live_policy_and_snapshot};
 
 use std::fmt::Write as _;
 use std::sync::Arc;

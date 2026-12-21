@@ -1723,6 +1723,8 @@ struct TypedTransactionFakeControl {
     stage_results: Arc<Mutex<VecDeque<Result<(), String>>>>,
     /// `StageTransactionConfig` commands received, answered or not.
     stage_calls: Arc<AtomicUsize>,
+    /// The scope of every one of them.
+    stage_scopes: Arc<Mutex<Vec<TransactionConfigScope>>>,
     /// The `restore` flag of every `PlanAcceptedTransactionConfig` received.
     accepted_plan_restores: Arc<Mutex<Vec<bool>>>,
     faults: Arc<TransactionFaultSchedule>,
@@ -1970,6 +1972,7 @@ async fn fake_typed_transaction_manager_actor(
                 reply,
             } => {
                 control.stage_calls.fetch_add(1, Ordering::Relaxed);
+                control.stage_scopes.lock().await.push(scope);
                 if let Some(Err(error)) = control.stage_results.lock().await.pop_front() {
                     let _ = reply.send(Err(ConfigTransactionApplyError::InvalidArgument(error)));
                     continue;
@@ -5631,6 +5634,7 @@ remote_asn = 65010
     });
     let control = TypedTransactionFakeControl::default();
     let restores = Arc::clone(&control.accepted_plan_restores);
+    let scopes = Arc::clone(&control.stage_scopes);
     let controller = with_test_preloaded_plan_controlled(
         ConfigTransactionController::new(
             deps_value(None, peer_tx, Some(config_tx), Vec::new()),
@@ -5671,6 +5675,14 @@ remote_asn = 65010
         *restores.lock().await,
         vec![true],
         "the abort rollback must plan the prior snapshot as a restore"
+    );
+    assert_eq!(
+        *scopes.lock().await,
+        [
+            TransactionConfigScope::Full,
+            TransactionConfigScope::FullRestore
+        ],
+        "the apply is refused by a busy RIB, but the abort waits for it"
     );
     assert_snapshot_matches_config(&snapshot_toml.lock().await, &previous_toml);
 }
@@ -6080,6 +6092,7 @@ remote_asn = 65010
     let ack_task = tokio::spawn(ack_config_transaction_commits(config_rx));
     let control = TypedTransactionFakeControl::default();
     let restores = Arc::clone(&control.accepted_plan_restores);
+    let scopes = Arc::clone(&control.stage_scopes);
     let controller = with_test_preloaded_plan_controlled(
         ConfigTransactionController::new(
             deps_value(None, peer_tx, Some(config_tx), Vec::new()),
@@ -6114,6 +6127,14 @@ remote_asn = 65010
         *restores.lock().await,
         vec![true],
         "the timeout rollback must plan the prior snapshot as a restore"
+    );
+    assert_eq!(
+        *scopes.lock().await,
+        [
+            TransactionConfigScope::Full,
+            TransactionConfigScope::FullRestore
+        ],
+        "the apply is refused by a busy RIB, but the one-shot timer waits for it"
     );
     assert_snapshot_matches_config(&snapshot_toml.lock().await, &previous_toml);
     ack_task.abort();
@@ -14271,4 +14292,64 @@ async fn refused_protected_range_removal_keeps_the_dynamic_restart_countdown() {
     peer_task.await.unwrap();
     drop(rib_tx);
     rib_task.await.unwrap();
+}
+
+/// What the snapshot restore reports about a live rollback whose reply is lost.
+async fn restore_after_lost_live_rollback<F>(
+    rollback: impl FnOnce(
+        mpsc::Sender<PeerManagerCommand>,
+        mpsc::Sender<InternalCommand>,
+        TransactionConfigRollbackToken,
+        ApplyFailure,
+    ) -> F,
+) -> bool
+where
+    F: Future<Output = ApplyFailure>,
+{
+    let (live, mut live_rx) = mpsc::channel(1);
+    let (internal, mut internal_rx) = mpsc::channel(1);
+    let config = Config::load_toml_with_diagnostics(&base_toml(""), "rollback fixture").unwrap();
+    let failure = rollback(
+        live,
+        internal,
+        TransactionConfigRollbackToken::capture(Box::new(config)),
+        ConfigTransactionApplyError::Internal("publication failed".into()).into(),
+    );
+    let (failure, failed) = tokio::join!(failure, async {
+        drop(live_rx.recv().await.expect("a live rollback command"));
+        let Some(InternalCommand::RestoreTransactionConfig { rollback, reply }) =
+            internal_rx.recv().await
+        else {
+            panic!("expected the snapshot restore");
+        };
+        reply.send(Ok(())).unwrap();
+        rollback.live_restore_failed()
+    });
+    assert!(failure.fence_reason.is_some(), "{failure:?}");
+    failed
+}
+
+#[tokio::test]
+async fn a_lost_reshape_rollback_reaches_the_snapshot_restore() {
+    let failed = restore_after_lost_live_rollback(async |live, internal, token, error| {
+        rollback_peer_reshape_and_snapshot(&live, &internal, Vec::new(), token, error).await
+    });
+    assert!(failed.await);
+}
+
+#[tokio::test]
+async fn a_lost_static_rollback_reaches_the_snapshot_restore() {
+    let added = AppliedStaticOp::Added(PeerKey::new("192.0.2.1".parse().unwrap(), None));
+    let failed = restore_after_lost_live_rollback(async |live, internal, token, error| {
+        rollback_static_and_snapshot(&live, &internal, vec![added], token, error).await
+    });
+    assert!(failed.await);
+}
+
+#[tokio::test]
+async fn a_lost_policy_rollback_reaches_the_snapshot_restore() {
+    let failed = restore_after_lost_live_rollback(async |live, internal, token, error| {
+        rollback_live_policy_and_snapshot(&live, &internal, Vec::new(), token, error).await
+    });
+    assert!(failed.await);
 }

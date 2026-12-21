@@ -302,7 +302,7 @@ fn snapshot_apply_error(error: PolicySnapshotApplyError) -> ConfigTransactionApp
     }
 }
 
-async fn rollback_live_policy_and_snapshot(
+pub(super) async fn rollback_live_policy_and_snapshot(
     peer_mgr_tx: &mpsc::Sender<PeerManagerCommand>,
     peer_mgr_internal_tx: &mpsc::Sender<InternalCommand>,
     priors: Vec<ResolvedPeerPolicy>,

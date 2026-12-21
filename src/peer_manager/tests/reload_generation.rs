@@ -7626,12 +7626,12 @@ async fn changed_definition_is_not_applied_against_the_prior_condition_dataset()
     let samples = Arc::new(Mutex::new(Vec::new()));
     let (tx, mut rx) = mpsc::channel::<RibUpdate>(64);
     let relay_tx = std::mem::replace(&mut harness.mgr.rib_tx, tx);
-    let sampled = Arc::clone(&samples);
+    let sink = Arc::clone(&samples);
     let sample_metrics = metrics.clone();
     let interposer = tokio::spawn(async move {
         while let Some(command) = rx.recv().await {
             let permitted = condition_permitted(&sample_metrics);
-            sampled.lock().unwrap().push(permitted);
+            sink.lock().unwrap().push(permitted);
             if relay_tx.send(command).await.is_err() {
                 break;
             }
@@ -7658,7 +7658,7 @@ async fn changed_definition_is_not_applied_against_the_prior_condition_dataset()
     );
     assert_eq!(conditional_log(&log), ["install [10.0.0.2]"]);
     let samples = samples.lock().unwrap().clone();
-    assert!(!samples.is_empty());
+    assert_ne!(samples, []);
     assert!(
         samples.iter().all(|permitted| *permitted == Some(false)),
         "the gate must not advertise on the prior dataset's contents: {samples:?}"

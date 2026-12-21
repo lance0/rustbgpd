@@ -649,6 +649,11 @@ impl TransactionConfigRollbackToken {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn live_restore_failed(&self) -> bool {
+        self.live_restore_failed
+    }
+
     pub(crate) fn previous(&self) -> &Config {
         &self.previous
     }

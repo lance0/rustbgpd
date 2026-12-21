@@ -117,6 +117,10 @@ async fn reload(clients: usize, added: usize, rest: &str) -> Reload {
     };
     assert_eq!(drain(), vec![(usize::from(ROWS) - 1, 0); clients]);
 
+    // A client added by the reload never registers with this RIB.
+    let peer = harness
+        .mgr
+        .rib_peer_of(harness.mgr.peers.keys().next().unwrap());
     let relay = relay_commands(&mut harness);
     write(&fixture, clients + added, 2, rest);
     let (candidate, datasets) = prepare_dataset_candidate(&fixture, &prior);
@@ -132,9 +136,6 @@ async fn reload(clients: usize, added: usize, rest: &str) -> Reload {
     };
     assert_eq!(receipt.added, added);
     // The RIB answers in order, so everything the reload queued has run.
-    let peer = harness
-        .mgr
-        .rib_peer_of(harness.mgr.peers.keys().next().unwrap());
     rib_installed_export_chain(&harness.mgr.rib_tx, peer).await;
     let mut reload = Reload {
         wire: drain(),
