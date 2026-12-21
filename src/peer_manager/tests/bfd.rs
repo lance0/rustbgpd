@@ -2519,6 +2519,61 @@ fn answer_reload(
     })
 }
 
+#[tokio::test]
+async fn strict_inbound_needs_permission_on_the_arrival_scope() {
+    // The transport can see a new snapshot before the manager selects its
+    // link-change arm. BFD has permitted only the old scope at that point.
+    let peer: IpAddr = "fe80::2".parse().unwrap();
+    for (strict, current) in [(true, 4), (false, 9), (true, 9)] {
+        let (mut mgr, _desired, reload) = link_local_bfd_mgr(
+            "eth1",
+            strict,
+            acking_policy_handle(peer, SessionState::Idle),
+        );
+        mgr.next_session_id = 2;
+        let key = PeerKey::new(peer, Some("eth1".into()));
+        let (links, rx) = watch::channel(super::link_failover::snapshot_with("eth1", 4));
+        mgr = mgr.with_link_failover(rx);
+        let feed = mgr.link_state_feed(true);
+        mgr.peers.get_mut(&key).unwrap().transport_config.link_state = feed;
+        if strict {
+            mgr.mark_bfd_withheld(peer);
+        }
+        let mut permit = up(peer);
+        permit.revision = 3;
+        mgr.handle_bfd_state_change(permit).await;
+        assert!(!mgr.bfd_withholding(&peer));
+
+        links.send_replace(super::link_failover::snapshot_with("eth1", current));
+        let arrival = format!("[fe80::2%{current}]:40000").parse().unwrap();
+        let actor = answer_reload(reload, rustbgpd_bfd::SessionState::Down);
+        let (server, mut client) = super::inbound_admission::localhost_inbound_stream().await;
+        mgr.handle_inbound(server, arrival, None, None).await;
+        actor.abort();
+        let mut buf = BytesMut::new();
+        let n = tokio::time::timeout(Duration::from_secs(2), client.read_buf(&mut buf))
+            .await
+            .expect("the arrival must receive OPEN or EOF")
+            .unwrap();
+        let opened = if n == 0 {
+            false
+        } else {
+            let msg = tokio::time::timeout(
+                Duration::from_secs(2),
+                super::collision::read_bgp_message(&mut client, &mut buf),
+            )
+            .await
+            .unwrap();
+            matches!(msg, Message::Open(_))
+        };
+        assert_eq!(
+            opened,
+            !strict || current == 4,
+            "strict={strict}, BFD Up on 4, arrival on {current}"
+        );
+    }
+}
+
 /// A recreated interface (same name, new index) moves the link-local BFD
 /// session to the new scope under a fresh revision, through the same
 /// acknowledged replacement a reload uses, on the link-state change and
