@@ -279,9 +279,16 @@ path-hiding settings. Most of this does not need hand-migration:
 rustbgpd config and `.rpol` filters directly from `arouteserver
 template-context` output, keeping the existing `general.yml`/`clients.yml`
 workflow — the end-to-end walkthrough is
-[ixp-filter-pipeline.md](ixp-filter-pipeline.md). The renderer refuses knobs
-it cannot map faithfully (see its README); a site relying on those, or
-hand-tuned ARouteServer output, follows the manual path:
+[ixp-filter-pipeline.md](ixp-filter-pipeline.md). Enabled ASPA verification is
+translated when `cfg.rpki_aspas.source` is `rtr` (the daemon reads ASPAs over
+RTR version 2); JSON-sourced ASPA, not-performed tagging, and a per-client
+`enabled` flag with the general switch off stay refused. With several
+candidates for one prefix, rustbgpd's ASPA best-path preference ranks Valid
+over Unknown over Invalid; ARouteServer's BIRD templates add no equivalent
+preference, so the advertised best path can differ even when the filters
+agree. The renderer refuses other knobs it cannot map faithfully (see its
+README); a site relying on those, or hand-tuned ARouteServer output, follows
+the manual path:
 
 1. Export member inventory to `[[neighbors]]` rows.
 2. Convert shared prefix/community lists to `.rpol` `prefix-set` /
