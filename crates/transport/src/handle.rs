@@ -708,8 +708,6 @@ pub enum PeerCommand {
     /// clears the NOTIFICATION reconnect-backoff streak. In Established it
     /// only lifts a BFD admission hold on the next dial.
     Start,
-    /// A strict link-local start must still own its BFD registration when run.
-    StartBfd(crate::link::BfdPermit),
     /// Start a session that replaces this peer's previous one with an accepted
     /// inbound connection. The previous session's NOTIFICATION streak carries
     /// over, so a neighbor that keeps reconnecting inbound still escalates.

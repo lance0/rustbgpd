@@ -1172,6 +1172,19 @@ impl PeerSession {
                         None
                     };
                     let open_len = u64::try_from(encoded.len()).unwrap_or(u64::MAX);
+                    // Both passive opens (including collision candidates) and
+                    // completed dials may have waited since scope admission.
+                    if self.config.link_local_interface().is_some()
+                        && !self
+                            .config
+                            .link_state
+                            .bfd_permits_open(self.config.peer_scope_id)
+                    {
+                        debug!(peer = %self.peer_label, "BFD no longer permits OPEN");
+                        self.handle_tcp_disconnect();
+                        follow_up.push(Event::TcpConnectionFails);
+                        return follow_up;
+                    }
                     if let Err(e) = self.enqueue_priority_encoded(&msg, encoded) {
                         warn!(peer = %self.peer_label, error = %e, "failed to send OPEN");
                         self.handle_tcp_disconnect();

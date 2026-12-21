@@ -247,8 +247,12 @@ impl Eq for BfdPermit {}
 struct BfdScope {
     index: Option<u32>,
     permit: Option<BfdPermit>,
-    // If strict mode ends before delivery, an unguarded start is still owed.
-    start_pending: bool,
+}
+
+impl BfdScope {
+    fn permitted(&self) -> bool {
+        self.index.is_none() || self.permit.as_ref().is_some_and(BfdPermit::live)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -264,12 +268,16 @@ struct LinkControls {
 pub struct LinkStateFeed {
     receiver: Option<watch::Receiver<Arc<LinkSnapshot>>>,
     controls: Arc<LinkControls>,
+    // Per connection, not shared: a new registration at the same index
+    // cannot authorize an earlier accepted socket or in-flight dial.
+    opening_permit: Option<BfdPermit>,
 }
 
 impl Default for LinkStateFeed {
     fn default() -> Self {
         Self {
             receiver: None,
+            opening_permit: None,
             controls: Arc::new(LinkControls {
                 enabled: AtomicBool::new(true),
                 ..LinkControls::default()
@@ -284,6 +292,7 @@ impl LinkStateFeed {
     pub fn new(receiver: watch::Receiver<Arc<LinkSnapshot>>, enabled: bool) -> Self {
         Self {
             receiver: Some(receiver),
+            opening_permit: None,
             controls: Arc::new(LinkControls {
                 enabled: AtomicBool::new(enabled),
                 ..LinkControls::default()
@@ -334,50 +343,35 @@ impl LinkStateFeed {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Publish the index and registration together. A replacement grant or
-    /// relaxation must reissue a start the old registration never delivered.
+    /// No index means unrestricted. A pinned index without a live
+    /// registration keeps the peer held.
+    pub fn set_bfd_scope(&self, index: Option<u32>, permit: Option<BfdPermit>) {
+        *self.bfd_scope() = BfdScope { index, permit };
+    }
+
+    /// A retry may release the manager's hold only while still permitted.
     #[must_use]
-    pub fn set_bfd_scope(&self, index: Option<u32>, permit: Option<BfdPermit>) -> bool {
-        let mut scope = self.bfd_scope();
-        let replaced = scope.permit != permit;
-        let owed = replaced && scope.start_pending;
-        if replaced {
-            scope.start_pending = false;
-        }
-        scope.index = index;
-        scope.permit = permit;
-        owed
+    pub fn bfd_permits_start(&self) -> bool {
+        self.bfd_scope().permitted()
     }
 
-    /// Capture the registration for a strict start, including a mailbox retry.
-    #[must_use]
-    pub fn bfd_start_command(&self) -> Option<crate::PeerCommand> {
-        let mut scope = self.bfd_scope();
-        let Some(permit) = scope.permit.clone() else {
-            return Some(crate::PeerCommand::Start);
-        };
-        if !permit.live() {
-            return None;
-        }
-        scope.start_pending = true;
-        Some(crate::PeerCommand::StartBfd(permit))
-    }
-
-    pub(crate) fn accept_bfd_start(&self, permit: &BfdPermit) -> bool {
-        let mut scope = self.bfd_scope();
-        if scope.permit.as_ref() != Some(permit) || !permit.live() {
-            return false;
-        }
-        scope.start_pending = false;
-        true
-    }
-
-    /// A new inbound connection or automatic dial must use the permitted scope.
+    /// Reject an unapproved inbound scope before replacing the primary,
+    /// and an unapproved outbound scope before dialing it.
     #[must_use]
     pub fn bfd_permits_scope(&self, index: u32) -> bool {
         let scope = self.bfd_scope();
-        scope.index.is_none_or(|pin| pin == index)
-            && scope.permit.as_ref().is_none_or(BfdPermit::live)
+        scope.index.is_none_or(|pin| pin == index) && scope.permitted()
+    }
+
+    pub(crate) fn capture_bfd_permit(&mut self) {
+        let permit = self.bfd_scope().permit.clone();
+        self.opening_permit = permit;
+    }
+
+    pub(crate) fn bfd_permits_open(&self, index: Option<u32>) -> bool {
+        let scope = self.bfd_scope();
+        scope.index.is_none()
+            || (scope.index == index && self.opening_permit == scope.permit && scope.permitted())
     }
 
     /// Whether fast external failover is on for this neighbor now.

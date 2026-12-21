@@ -44,7 +44,7 @@ pub(super) enum BfdIntent {
 impl BfdIntent {
     fn command(self, links: &LinkStateFeed) -> Option<PeerCommand> {
         match self {
-            Self::Start => links.bfd_start_command(),
+            Self::Start => links.bfd_permits_start().then_some(PeerCommand::Start),
             Self::Withhold => Some(PeerCommand::BfdWithhold),
             Self::Down => Some(PeerCommand::BfdDown),
         }
@@ -786,12 +786,12 @@ impl PeerManager {
 
     // Existing transport clones can redial without asking the manager. Publish
     // the same restriction before issuing Start or queuing a stop.
-    fn publish_bfd_scope(&self, peer: IpAddr, permitted: bool, permit: Option<BfdPermit>) -> bool {
+    fn publish_bfd_scope(&self, peer: IpAddr, permit: Option<BfdPermit>) {
         if !matches!(peer, IpAddr::V6(ip) if ip.is_unicast_link_local()) {
-            return false;
+            return;
         }
         let Some(key) = self.unique_peer_key_for_address(peer) else {
-            return false;
+            return;
         };
         let pin = self
             .bfd_coupling
@@ -799,21 +799,16 @@ impl PeerManager {
             .and_then(|c| c.configured.get(&peer))
             .filter(|params| params.strict && params.matches_interface(&key))
             .and_then(|params| params.scope_id);
-        let pin = if permitted {
-            pin
-        } else {
-            pin.map(|_| WAITING_INTERFACE_SCOPE)
-        };
         self.peers[&key]
             .transport_config
             .link_state
-            .set_bfd_scope(pin, pin.and(permit))
+            .set_bfd_scope(pin, pin.and(permit));
     }
 
     /// Gate inbound admission before retiring the candidate. Only the primary
     /// session owner can decide whether an admission hold spares its connection.
     async fn hold_bgp_for_bfd(&mut self, peer: IpAddr, intent: BfdIntent) -> Result<(), String> {
-        self.publish_bfd_scope(peer, false, None);
+        self.publish_bfd_scope(peer, None);
         self.cancel_bfd_retry(peer, None);
         if let Some(coupling) = self.bfd_coupling.as_mut() {
             let hold = match intent {
@@ -865,13 +860,13 @@ impl PeerManager {
             && params.strict
             && params.scope_id.is_some()
             && (self.link_check.bfd_retired.get(&peer) == Some(&params.revision)
-                || permit.as_ref().is_some_and(|p| !p.live()))
+                || permit.as_ref().is_none_or(|p| !p.live()))
         {
             return Ok(());
         }
-        let owed = self.publish_bfd_scope(peer, true, permit);
+        self.publish_bfd_scope(peer, permit);
         self.cancel_bfd_retry(peer, None);
-        if !owed && !self.bfd_withholding(&peer) {
+        if !self.bfd_withholding(&peer) {
             return Ok(());
         }
         self.enqueue_bfd_command(peer, BfdIntent::Start)?;
@@ -1162,14 +1157,7 @@ impl PeerManager {
         coupling.desired_tx.send_replace(desired);
         coupling.prior_held.clear();
         for peer in unpin {
-            if self.publish_bfd_scope(peer, true, None) && !self.bfd_withholding(&peer) {
-                self.bfd_coupling
-                    .as_mut()
-                    .expect("acknowledged")
-                    .held_down
-                    .insert(peer, BfdHold::Initial);
-                released.push(peer);
-            }
+            self.publish_bfd_scope(peer, None);
         }
         // A real Down may have arrived while this generation owned the manager.
         // Preserve that failure hold before relaxing an initial strict gate.
@@ -1324,7 +1312,8 @@ impl PeerManager {
     }
 
     pub(super) fn recheck_bfd_permission(&mut self, peer: IpAddr) {
-        self.publish_bfd_scope(peer, false, None);
+        self.cancel_bfd_retry(peer, Some(BfdIntent::Start));
+        self.publish_bfd_scope(peer, None);
         if let Some(c) = self.bfd_coupling.as_mut() {
             c.held_down.entry(peer).or_insert(BfdHold::Recheck);
         }
@@ -1334,7 +1323,7 @@ impl PeerManager {
     /// the first BFD Up releases it through the normal `handle_bfd_state_change`
     /// up→start path. No-op when coupling is off.
     pub(super) fn mark_bfd_withheld(&mut self, peer: IpAddr) {
-        self.publish_bfd_scope(peer, false, None);
+        self.publish_bfd_scope(peer, None);
         self.cancel_bfd_retry(peer, Some(BfdIntent::Start));
         if let Some(c) = self.bfd_coupling.as_mut() {
             // Replacement must not downgrade a failure.

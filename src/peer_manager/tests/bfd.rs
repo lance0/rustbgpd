@@ -106,13 +106,8 @@ fn local_admin_down(peer: IpAddr) -> crate::bfd_runtime::BfdStateChange {
 /// A reconcile "ack" (resync) re-reporting a session that is currently Up.
 fn up_ack(peer: IpAddr) -> crate::bfd_runtime::BfdStateChange {
     crate::bfd_runtime::BfdStateChange {
-        scope_permit: None,
-        revision: 0,
-        peer,
-        state: rustbgpd_bfd::SessionState::Up,
-        diagnostic: rustbgpd_bfd::Diagnostic::None,
-        remote_admin_down: false,
         previous: None,
+        ..up(peer)
     }
 }
 
@@ -2524,7 +2519,7 @@ fn answer_reload(
 }
 
 #[tokio::test]
-async fn removing_strict_bfd_reissues_an_unconsumed_guarded_start() {
+async fn removing_strict_bfd_keeps_the_already_queued_start() {
     let peer = "fe80::2".parse().unwrap();
     let (tx, mut commands) = mpsc::channel(2);
     let handle = PeerHandle::from_parts(tx, tokio::spawn(std::future::pending()));
@@ -2544,9 +2539,47 @@ async fn removing_strict_bfd_reissues_an_unconsumed_guarded_start() {
     let actor = answer_reload(reload, rustbgpd_bfd::SessionState::Down);
     mgr.commit_bfd_reload(None).await.unwrap();
     actor.await.unwrap().unwrap();
-    assert!(matches!(commands.try_recv(), Ok(PeerCommand::StartBfd(p)) if !p.live()));
     assert!(matches!(commands.try_recv(), Ok(PeerCommand::Start)));
+    assert!(
+        commands.try_recv().is_err(),
+        "no duplicate start on relaxation"
+    );
     assert!(!mgr.bfd_withholding(&peer));
+}
+
+#[tokio::test]
+async fn unchanged_enable_keeps_a_full_mailbox_start_held_until_fresh_ack() {
+    let peer = "fe80::2".parse().unwrap();
+    let (tx, mut commands) = mpsc::channel(1);
+    tx.try_send(PeerCommand::Start).unwrap();
+    let handle = PeerHandle::from_parts(tx, tokio::spawn(std::future::pending()));
+    let (mut mgr, _desired, _reload) = link_local_bfd_mgr("eth1", true, handle);
+    mgr.mark_bfd_withheld(peer);
+    let owner = Arc::new(());
+    let mut permit = up(peer);
+    permit.revision = 3;
+    permit.scope_permit = Some(rustbgpd_transport::link::BfdPermit::new(&owner));
+    mgr.handle_bfd_state_change(permit.clone()).await;
+    assert!(mgr.bfd_retry_deadline().is_some());
+
+    mgr.enable_peer(PeerKey::new(peer, Some("eth1".into())))
+        .await
+        .unwrap();
+    assert!(matches!(commands.try_recv(), Ok(PeerCommand::Start)));
+    mgr.retry_bfd_commands(None);
+    assert!(commands.try_recv().is_err(), "retry bypassed the recheck");
+    assert!(mgr.bfd_withholding(&peer));
+    mgr.handle_bfd_state_change(crate::bfd_runtime::BfdStateChange {
+        scope_permit: None,
+        previous: None,
+        ..permit.clone()
+    })
+    .await;
+    assert!(mgr.bfd_withholding(&peer), "a scoped ack needs a permit");
+    permit.previous = None;
+    mgr.handle_bfd_state_change(permit).await;
+    assert!(!mgr.bfd_withholding(&peer));
+    assert!(matches!(commands.try_recv(), Ok(PeerCommand::Start)));
 }
 
 #[tokio::test]
@@ -2554,7 +2587,12 @@ async fn strict_inbound_needs_permission_on_the_arrival_scope() {
     // The transport can see a new snapshot before the manager selects its
     // link-change arm. BFD has permitted only the old scope at that point.
     let peer: IpAddr = "fe80::2".parse().unwrap();
-    for (strict, current) in [(true, 4), (false, 9), (true, 9)] {
+    for (strict, current, retire) in [
+        (true, 4, false),
+        (false, 9, false),
+        (true, 9, false),
+        (true, 4, true),
+    ] {
         let (mut mgr, _desired, reload) = link_local_bfd_mgr(
             "eth1",
             strict,
@@ -2569,8 +2607,10 @@ async fn strict_inbound_needs_permission_on_the_arrival_scope() {
         if strict {
             mgr.mark_bfd_withheld(peer);
         }
+        let mut owner = Some(Arc::new(()));
         let mut permit = up(peer);
         permit.revision = 3;
+        permit.scope_permit = owner.as_ref().map(rustbgpd_transport::link::BfdPermit::new);
         mgr.handle_bfd_state_change(permit).await;
         assert!(!mgr.bfd_withholding(&peer));
 
@@ -2578,7 +2618,23 @@ async fn strict_inbound_needs_permission_on_the_arrival_scope() {
         let arrival = format!("[fe80::2%{current}]:40000").parse().unwrap();
         let actor = answer_reload(reload, rustbgpd_bfd::SessionState::Down);
         let (server, mut client) = super::inbound_admission::localhost_inbound_stream().await;
-        mgr.handle_inbound(server, arrival, None, None).await;
+        if retire {
+            let (entered, waiting) = oneshot::channel();
+            let (release, resume) = oneshot::channel();
+            mgr.test_retirement_hold = Some((entered, resume));
+            let revoke = async {
+                waiting.await.unwrap();
+                drop(owner.take());
+                release.send(()).unwrap();
+            };
+            tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(mgr.handle_inbound(server, arrival, None, None), revoke);
+            })
+            .await
+            .unwrap();
+        } else {
+            mgr.handle_inbound(server, arrival, None, None).await;
+        }
         actor.abort();
         let mut buf = BytesMut::new();
         let n = tokio::time::timeout(Duration::from_secs(2), client.read_buf(&mut buf))
@@ -2598,8 +2654,8 @@ async fn strict_inbound_needs_permission_on_the_arrival_scope() {
         };
         assert_eq!(
             opened,
-            !strict || current == 4,
-            "strict={strict}, BFD Up on 4, arrival on {current}"
+            !strict || (current == 4 && !retire),
+            "strict={strict}, BFD Up on 4, arrival on {current}, retired={retire}"
         );
     }
 }
@@ -2640,17 +2696,15 @@ impl PeerManager {
         let handle = PeerHandle::from_parts(tx, tokio::spawn(std::future::pending()));
         let peer = params.peer;
         let mut mgr = Self::test_scoped_bfd_manager(params, links, changes, handle);
-        // Leave a real guarded Start queued, then force the retry path too.
+        // Leave a Start queued, then force the retry path too.
         mgr.handle_bfd_state_change(up.clone()).await;
         assert!(!mgr.bfd_withholding(&peer));
         mgr.mark_bfd_withheld(peer);
         mgr.handle_bfd_state_change(up.clone()).await;
         assert!(mgr.bfd_withholding(&peer));
         let publish = retire();
-        let PeerCommand::StartBfd(permit) = commands.try_recv().unwrap() else {
-            panic!("expected a guarded start");
-        };
-        assert!(!permit.live());
+        assert!(matches!(commands.try_recv(), Ok(PeerCommand::Start)));
+        assert!(!up.scope_permit.as_ref().unwrap().live());
         assert_eq!(mgr.serve_bfd_events(1).await, 0);
         mgr.retry_bfd_commands(None);
         assert!(commands.try_recv().is_err(), "retired retry issued Start");

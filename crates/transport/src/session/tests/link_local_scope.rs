@@ -99,43 +99,68 @@ fn scoped_session(config: TransportConfig) -> PeerSession {
 }
 
 #[tokio::test]
-async fn queued_bfd_start_requires_the_same_live_registration_at_execution() {
+async fn collision_start_cannot_borrow_a_replacement_permit_on_the_same_index() {
     use crate::link::BfdPermit;
-    let mut session = scoped_session(scoped_config("eth1", 4, snapshot_with("eth1", 4)));
-    session.stop_requested = true;
-    let feed = session.config.link_state.clone();
+    let mut config = scoped_config("eth1", 4, snapshot_with("eth1", 4));
+    let feed = config.link_state.clone();
     let old = Arc::new(());
-    assert!(!feed.set_bfd_scope(Some(4), Some(BfdPermit::new(&old))));
-    let queued = feed.bfd_start_command().unwrap();
+    feed.set_bfd_scope(Some(4), Some(BfdPermit::new(&old)));
+    config.set_link_local_scope(4);
+    let mut session = scoped_session(config);
+    let (stream, mut remote) = connected_stream_pair().await;
+    session.test_install_stream(stream);
     drop(old);
-    assert!(!feed.bfd_permits_scope(4));
-    assert!(session.handle_command(queued).await.is_continue());
-    assert!(session.stop_requested);
-    assert_eq!(session.fsm.state(), SessionState::Idle);
-    assert!(session.connect_task.is_none());
-    assert!(
-        feed.set_bfd_scope(None, None),
-        "relaxation still owes a start"
-    );
-
-    let former = Arc::new(());
-    assert!(!feed.set_bfd_scope(Some(4), Some(BfdPermit::new(&former))));
-    let stale = feed.bfd_start_command().unwrap();
     let replacement = Arc::new(());
-    assert!(feed.set_bfd_scope(Some(4), Some(BfdPermit::new(&replacement))));
-    assert!(session.handle_command(stale).await.is_continue());
-    assert!(session.stop_requested);
-    assert_eq!(session.fsm.state(), SessionState::Idle);
+    feed.set_bfd_scope(Some(4), Some(BfdPermit::new(&replacement)));
+    assert!(feed.bfd_permits_scope(4));
     assert!(
         session
-            .handle_command(feed.bfd_start_command().unwrap())
+            .handle_command(PeerCommand::Start)
             .await
             .is_continue()
     );
-    assert!(!session.stop_requested);
-    assert_ne!(session.fsm.state(), SessionState::Idle);
-    assert!(!feed.set_bfd_scope(None, None), "already started");
-    session.connect_task.take().unwrap().abort();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), remote.read(&mut [0; 19]))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn outbound_dial_completing_after_retirement_sends_no_open() {
+    for retire in [false, true] {
+        let mut session = scoped_session(scoped_config("eth1", 4, snapshot_with("eth1", 4)));
+        let mut owner = Some(Arc::new(()));
+        let permit = owner.as_ref().map(crate::link::BfdPermit::new);
+        session.config.link_state.set_bfd_scope(Some(4), permit);
+        session.drive_fsm(Event::ManualStart).await;
+        assert_eq!(session.fsm.state(), SessionState::Connect);
+        // Supply a real connected stream at the dial completion boundary.
+        session.connect_task.take().unwrap().abort();
+        let (stream, mut remote) = connected_stream_pair().await;
+        if retire {
+            drop(owner.take());
+        }
+        session.handle_connect_success(stream, None).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            if retire {
+                assert_eq!(remote.read(&mut [0; 19]).await.unwrap(), 0, "sent OPEN");
+                assert!(matches!(
+                    session.fsm.state(),
+                    SessionState::Idle | SessionState::Active
+                ));
+            } else {
+                assert!(matches!(
+                    read_single_bgp_message(&mut remote).await,
+                    Message::Open(_)
+                ));
+            }
+        })
+        .await
+        .unwrap();
+    }
 }
 
 #[tokio::test]
@@ -143,7 +168,9 @@ async fn reconnect_requires_a_permit_for_the_resolved_scope() {
     let config = scoped_config("eth1", 4, snapshot_with("eth1", 9));
     let manager = config.link_state.clone();
     let mut session = scoped_session(config);
-    assert!(!manager.set_bfd_scope(Some(4), None));
+    let owner = Arc::new(());
+    let permit = crate::link::BfdPermit::new(&owner);
+    manager.set_bfd_scope(Some(4), Some(permit.clone()));
     session.start_connect_attempt();
     assert_eq!(scope_of(&session.config), Some(4));
     assert_eq!(
@@ -158,7 +185,9 @@ async fn reconnect_requires_a_permit_for_the_resolved_scope() {
         .unwrap()
         .expect_err("scope 9 has no permit");
     assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
-    assert!(!manager.set_bfd_scope(Some(9), None));
+    manager.set_bfd_scope(Some(9), None);
+    assert!(!manager.bfd_permits_scope(9));
+    manager.set_bfd_scope(Some(9), Some(permit));
     session.start_connect_attempt();
     assert_eq!(scope_of(&session.config), Some(9));
     assert_eq!(

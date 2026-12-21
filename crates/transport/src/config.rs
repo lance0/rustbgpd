@@ -1141,6 +1141,7 @@ impl TransportConfig {
             addr.set_scope_id(ifindex);
         }
         self.peer_scope_id = Some(ifindex);
+        self.link_state.capture_bfd_permit();
     }
 
     /// Re-resolve a scoped link-local peer's interface by name, so a deleted
