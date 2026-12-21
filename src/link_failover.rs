@@ -183,9 +183,9 @@ mod linux {
 
     use super::{Dump, LinkTable, Observation, ingest, publish};
     use futures::StreamExt;
-    use netlink_packet_route::RouteNetlinkMessage;
     use netlink_packet_route::address::{AddressAttribute, AddressMessage};
     use netlink_packet_route::link::{LinkAttribute, LinkFlags, LinkMessage};
+    use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
     use rtnetlink::packet_core::{NetlinkMessage, NetlinkPayload};
     use rtnetlink::sys::AsyncSocket;
     use rustbgpd_evpn_linux::{DataplaneError, read_addresses, read_links};
@@ -358,6 +358,14 @@ mod linux {
 
     fn observation(message: &RouteNetlinkMessage) -> Option<Observation> {
         match message {
+            // `AF_BRIDGE` describes a bridge port: its `RTM_DELLINK` says the
+            // link left the bridge, not that it is gone. Changes to the link
+            // itself come as `AF_UNSPEC`.
+            RouteNetlinkMessage::NewLink(link) | RouteNetlinkMessage::DelLink(link)
+                if link.header.interface_family == AddressFamily::Bridge =>
+            {
+                None
+            }
             RouteNetlinkMessage::NewLink(link) => Some(link_observation(link)),
             RouteNetlinkMessage::DelLink(link) => Some(Observation::LinkRemoved {
                 ifindex: link.header.index,
@@ -501,6 +509,51 @@ mod linux {
             );
             let (links, addresses) = dump(&handle).await.unwrap();
             assert_eq!((links.len(), addresses.len()), (1, 1));
+        }
+
+        /// What Linux 7.0 sends when `p0` leaves its bridge, or the bridge is
+        /// deleted. The `AF_BRIDGE` removal ends the port's membership, not the
+        /// link, and the kernel does not announce the kept address again.
+        #[test]
+        fn leaving_a_bridge_removes_neither_the_link_nor_its_addresses() {
+            let port = |family| {
+                let mut link = LinkMessage::default();
+                link.header.interface_family = family;
+                link.header.index = 3;
+                link.header.flags = LinkFlags::Up | LinkFlags::LowerUp;
+                link.attributes.push(LinkAttribute::IfName("p0".into()));
+                link
+            };
+            let mut address = AddressMessage::default();
+            address.header.index = 3;
+            address.header.prefix_len = 24;
+            address
+                .attributes
+                .push(AddressAttribute::Local("10.9.9.1".parse().unwrap()));
+
+            let mut table = LinkTable::default();
+            for message in [
+                RouteNetlinkMessage::NewLink(port(AddressFamily::Unspec)),
+                RouteNetlinkMessage::NewAddress(address),
+            ] {
+                table.apply(observation(&message).unwrap());
+            }
+            let before = table.snapshot().clone();
+            for message in [
+                RouteNetlinkMessage::NewLink(port(AddressFamily::Unspec)),
+                RouteNetlinkMessage::NewLink(port(AddressFamily::Bridge)),
+                RouteNetlinkMessage::DelLink(port(AddressFamily::Bridge)),
+                RouteNetlinkMessage::NewLink(port(AddressFamily::Unspec)),
+            ] {
+                if let Some(observation) = observation(&message) {
+                    table.apply(observation);
+                }
+            }
+            assert_eq!(*table.snapshot(), before);
+
+            let removed = RouteNetlinkMessage::DelLink(port(AddressFamily::Unspec));
+            assert!(table.apply(observation(&removed).unwrap()));
+            assert_eq!(table.snapshot().links.len(), 0);
         }
 
         /// The connection of the monitor reports the end of a dump.
