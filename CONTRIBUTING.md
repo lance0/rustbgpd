@@ -119,6 +119,10 @@ The recipes intentionally expose their direct commands:
 - `just check-wire` checks the [Lean contracts for wire rules](formal/wire/README.md)
   and compares `rustbgpd-wire` with their models. This optional local check
   requires Lean 4.
+- `just check-session-fifo` checks the
+  [session control queue model](formal/session-fifo/README.md) with TLC. It
+  covers read ordering behind mutations and closes, and outbound progress.
+  This optional local check requires Java.
 - `just test-ignored` runs the `#[ignore]`d receipts that need no privileges,
   extra environment, or release build: the RIB sizing harnesses, the extended
   update-group fault corpus, the policy-set allocation receipts, the
