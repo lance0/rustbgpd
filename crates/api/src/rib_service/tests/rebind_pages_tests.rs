@@ -211,10 +211,12 @@ fn an_explanation_held_across_a_rebind_keeps_its_endpoints() {
         ..test_route(prefix, vec![])
     };
     let explanation = rustbgpd_rib::ExplainBestPath {
+        best_aspa_invalid_hop: None,
         peer_scope: PeerScope::capture(),
         prefix,
         best: Some(route.clone()),
         candidates: vec![rustbgpd_rib::BestPathCandidate {
+            aspa_invalid_hop: None,
             route: Route {
                 path_id: 2,
                 ..route

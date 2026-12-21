@@ -258,9 +258,13 @@ pub(super) const DATAPLANE_PAGE_MAX_PREFIXES: usize = 1_000;
 pub(super) const DATAPLANE_PAGE_MAX_NEXT_HOPS: usize = 8_192;
 const DATAPLANE_PAGE_MAX_PATHS: u32 = 256;
 
-fn srv6_ineligible_candidate(route: crate::route::Route) -> BestPathCandidate {
+fn srv6_ineligible_candidate(
+    route: crate::route::Route,
+    aspa_invalid_hop: Option<rustbgpd_rpki::AspaInvalidHop>,
+) -> BestPathCandidate {
     BestPathCandidate {
         route,
+        aspa_invalid_hop,
         vs_best_reason: crate::best_path::BestPathReason::Srv6SidInvalid,
         vs_best_ordering: std::cmp::Ordering::Greater,
         advertised_path_id: 0,
@@ -4412,6 +4416,26 @@ impl RibManager {
             explanation,
         )
     }
+
+    // One context snapshot per explanation, only if a path needs it. Never
+    // attach evidence to a different stored verdict during revalidation.
+    fn aspa_hop_explainer(
+        &self,
+    ) -> impl FnMut(&crate::route::Route) -> Option<rustbgpd_rpki::AspaInvalidHop> {
+        let mut contexts = None;
+        move |route| {
+            if route.aspa_state != rustbgpd_wire::AspaValidation::Invalid {
+                return None;
+            }
+            super::helpers::validate_route_aspa_detailed(
+                route,
+                self.aspa_table.as_deref()?,
+                contexts.get_or_insert_with(crate::route::AspaContextId::snapshot),
+            )
+            .invalid_hop
+        }
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "best-path explain assembles route, policy, and attribution in one snapshot"
@@ -4805,13 +4829,15 @@ impl RibManager {
             .map(|(peer, inbound_path_id, outbound_rank)| ((peer, inbound_path_id), outbound_rank))
             .collect();
 
+        let mut invalid_hop = self.aspa_hop_explainer();
         let candidates: Vec<BestPathCandidate> = if let Some(ref best_route) = best {
             all_candidates
                 .drain(..)
                 .filter(|c| !(c.peer == best_route.peer && c.path_id == best_route.path_id))
                 .map(|candidate| {
+                    let aspa_invalid_hop = invalid_hop(&candidate);
                     if !crate::srv6::unicast_eligible(&candidate) {
-                        return srv6_ineligible_candidate(candidate);
+                        return srv6_ineligible_candidate(candidate, aspa_invalid_hop);
                     }
                     let (ordering, reason) = compare_with_reason(&candidate, best_route);
                     let vs_best_detail = reason_detail(reason, &candidate, best_route);
@@ -4822,6 +4848,7 @@ impl RibManager {
                         .unwrap_or(0);
                     BestPathCandidate {
                         route: candidate,
+                        aspa_invalid_hop,
                         vs_best_reason: reason,
                         vs_best_ordering: ordering,
                         advertised_path_id,
@@ -4833,7 +4860,10 @@ impl RibManager {
         } else {
             all_candidates
                 .into_iter()
-                .map(srv6_ineligible_candidate)
+                .map(|route| {
+                    let hop = invalid_hop(&route);
+                    srv6_ineligible_candidate(route, hop)
+                })
                 .collect()
         };
 
@@ -4860,6 +4890,7 @@ impl RibManager {
         let explanation = ExplainBestPath {
             peer_scope: crate::PeerScope::capture(),
             prefix,
+            best_aspa_invalid_hop: best.as_ref().and_then(invalid_hop),
             best,
             candidates,
             peer,
@@ -4892,6 +4923,7 @@ impl RibManager {
         };
         let best = best.clone();
         let local_only = self.selection_deferred(prefix_family(&prefix));
+        let mut invalid_hop = self.aspa_hop_explainer();
         let candidates: Vec<BestPathCandidate> = local_only
             .then(|| self.ribs.get(&LOCAL_PEER))
             .flatten()
@@ -4907,12 +4939,14 @@ impl RibManager {
             .filter(|route| !(route.peer == best.peer && route.path_id == best.path_id))
             .cloned()
             .map(|route| {
+                let aspa_invalid_hop = invalid_hop(&route);
                 if !crate::srv6::unicast_eligible(&route) {
-                    return srv6_ineligible_candidate(route);
+                    return srv6_ineligible_candidate(route, aspa_invalid_hop);
                 }
                 let (vs_best_ordering, vs_best_reason) = best_path_cmp_with_reason(&route, &best);
                 BestPathCandidate {
                     vs_best_detail: best_path_reason_detail(vs_best_reason, &route, &best),
+                    aspa_invalid_hop,
                     multipath: multipath_eligibility(&best, &route),
                     route,
                     vs_best_reason,
@@ -4941,6 +4975,7 @@ impl RibManager {
         let explanation = ExplainBestPath {
             peer_scope: crate::PeerScope::capture(),
             prefix,
+            best_aspa_invalid_hop: invalid_hop(&best),
             best: Some(best),
             candidates,
             peer: None,

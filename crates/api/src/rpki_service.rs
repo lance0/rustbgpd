@@ -31,6 +31,15 @@ pub struct RpkiService {
     cache_queries: Option<CacheQueryHandle>,
 }
 
+impl From<rustbgpd_rpki::AspaInvalidHop> for AspaInvalidHop {
+    fn from(hop: rustbgpd_rpki::AspaInvalidHop) -> Self {
+        Self {
+            customer_asn: hop.customer_asn,
+            provider_asn: hop.provider_asn,
+        }
+    }
+}
+
 impl RpkiService {
     /// Construct a service from the daemon's narrow synchronous snapshot read.
     #[must_use]
@@ -181,10 +190,7 @@ impl RpkiServiceTrait for RpkiService {
         };
         Ok(Response::new(VerifyAsPathResponse {
             validation: validation as i32,
-            invalid_hop: result.invalid_hop.map(|hop| AspaInvalidHop {
-                customer_asn: hop.customer_asn,
-                provider_asn: hop.provider_asn,
-            }),
+            invalid_hop: result.invalid_hop.map(Into::into),
         }))
     }
 

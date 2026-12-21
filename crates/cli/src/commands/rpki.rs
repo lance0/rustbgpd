@@ -432,12 +432,30 @@ fn aspa_validation_label(value: i32) -> &'static str {
     }
 }
 
+impl Serialize for crate::proto::AspaInvalidHop {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut hop = serializer.serialize_struct("AspaInvalidHop", 2)?;
+        hop.serialize_field("customer_asn", &self.customer_asn)?;
+        hop.serialize_field("provider_asn", &self.provider_asn)?;
+        hop.end()
+    }
+}
+
+impl std::fmt::Display for crate::proto::AspaInvalidHop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "NotProviderPlus: customer {} / provider {}",
+            self.customer_asn, self.provider_asn
+        )
+    }
+}
+
 fn path_json(response: &VerifyAsPathResponse) -> serde_json::Value {
     serde_json::json!({
         "validation": aspa_validation_label(response.validation),
-        "invalid_hop": response.invalid_hop.as_ref().map(|hop| serde_json::json!({
-            "customer_asn": hop.customer_asn, "provider_asn": hop.provider_asn,
-        })),
+        "invalid_hop": response.invalid_hop,
     })
 }
 
@@ -447,12 +465,7 @@ fn path_human(response: &VerifyAsPathResponse) -> String {
         aspa_validation_label(response.validation)
     );
     if let Some(hop) = &response.invalid_hop {
-        writeln!(
-            rendered,
-            "NotProviderPlus: customer {} / provider {}",
-            hop.customer_asn, hop.provider_asn
-        )
-        .unwrap();
+        writeln!(rendered, "{hop}").unwrap();
     }
     rendered
 }

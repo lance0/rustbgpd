@@ -3087,6 +3087,7 @@ fn explain_best_path_to_proto(explain: ExplainBestPath) -> proto::ExplainBestPat
             |reason| reason.to_string(),
         ),
         best_reason_detail: explain.best_reason_detail,
+        best_aspa_invalid_hop: explain.best_aspa_invalid_hop.map(Into::into),
         candidates: explain
             .candidates
             .into_iter()
@@ -3094,6 +3095,7 @@ fn explain_best_path_to_proto(explain: ExplainBestPath) -> proto::ExplainBestPat
                 // Candidates never include the winner (filtered in RIB manager).
                 proto::BestPathCandidate {
                     route: Some(scoped_route_to_proto(&c.route, false, peers)),
+                    aspa_invalid_hop: c.aspa_invalid_hop.map(Into::into),
                     vs_best_reason: c.vs_best_reason.to_string(),
                     vs_best_ordering: match c.vs_best_ordering {
                         std::cmp::Ordering::Less => "better".to_string(),
@@ -8416,6 +8418,7 @@ mod tests {
     async fn lookup_best_path_uses_distinct_command_and_returns_matched_prefix() {
         let matched = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 24));
         let explanation = rustbgpd_rib::ExplainBestPath {
+            best_aspa_invalid_hop: None,
             peer_scope: rustbgpd_rib::PeerScope::default(),
             prefix: matched,
             best: Some(test_route(matched, vec![PathAttribute::LocalPref(100)])),
@@ -8449,14 +8452,24 @@ mod tests {
     #[tokio::test]
     async fn explain_best_path_returns_tiebreaker_trace() {
         let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 24));
-        let best = test_route(prefix, vec![PathAttribute::LocalPref(200)]);
+        let mut best = test_route(prefix, vec![PathAttribute::LocalPref(200)]);
         let mut loser = test_route(prefix, vec![PathAttribute::LocalPref(100)]);
+        best.aspa_state = rustbgpd_wire::AspaValidation::Invalid;
+        loser.aspa_state = rustbgpd_wire::AspaValidation::Invalid;
         loser.peer = PeerId::from_addr("10.0.0.2".parse().unwrap());
         let explanation = rustbgpd_rib::ExplainBestPath {
+            best_aspa_invalid_hop: Some(rustbgpd_rpki::AspaInvalidHop {
+                customer_asn: 64496,
+                provider_asn: 64497,
+            }),
             peer_scope: rustbgpd_rib::PeerScope::default(),
             prefix,
             best: Some(best),
             candidates: vec![rustbgpd_rib::BestPathCandidate {
+                aspa_invalid_hop: Some(rustbgpd_rpki::AspaInvalidHop {
+                    customer_asn: 64498,
+                    provider_asn: 64499,
+                }),
                 route: loser,
                 vs_best_reason: rustbgpd_rib::BestPathReason::HigherLocalPref,
                 vs_best_ordering: std::cmp::Ordering::Greater,
@@ -8483,6 +8496,20 @@ mod tests {
         let cand = &resp.candidates[0];
         assert_eq!(cand.vs_best_reason, "higher_local_pref");
         assert_eq!(cand.vs_best_detail, "local_pref 100 < 200");
+        assert_eq!(
+            resp.best_aspa_invalid_hop,
+            Some(proto::AspaInvalidHop {
+                customer_asn: 64496,
+                provider_asn: 64497,
+            })
+        );
+        assert_eq!(
+            cand.aspa_invalid_hop,
+            Some(proto::AspaInvalidHop {
+                customer_asn: 64498,
+                provider_asn: 64499,
+            })
+        );
         assert_eq!(cand.vs_best_ordering, "worse");
         assert_eq!(cand.multipath, "none");
     }
@@ -8492,6 +8519,7 @@ mod tests {
         let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 24));
         let vantage: IpAddr = "10.0.1.9".parse().unwrap();
         let explanation = rustbgpd_rib::ExplainBestPath {
+            best_aspa_invalid_hop: None,
             peer_scope: rustbgpd_rib::PeerScope::default(),
             prefix,
             best: Some(test_route(prefix, vec![PathAttribute::LocalPref(100)])),
@@ -8521,6 +8549,7 @@ mod tests {
     async fn explain_best_path_single_path_reports_only_path() {
         let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 24));
         let explanation = rustbgpd_rib::ExplainBestPath {
+            best_aspa_invalid_hop: None,
             peer_scope: rustbgpd_rib::PeerScope::default(),
             prefix,
             best: Some(test_route(prefix, vec![PathAttribute::LocalPref(100)])),
@@ -8547,10 +8576,12 @@ mod tests {
     async fn explain_best_path_preserves_srv6_ineligible_only_candidates() {
         let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 24));
         let explanation = rustbgpd_rib::ExplainBestPath {
+            best_aspa_invalid_hop: None,
             peer_scope: rustbgpd_rib::PeerScope::default(),
             prefix,
             best: None,
             candidates: vec![rustbgpd_rib::BestPathCandidate {
+                aspa_invalid_hop: None,
                 route: test_route(prefix, vec![PathAttribute::LocalPref(200)]),
                 vs_best_reason: rustbgpd_rib::BestPathReason::Srv6SidInvalid,
                 vs_best_ordering: std::cmp::Ordering::Greater,
@@ -8583,6 +8614,7 @@ mod tests {
         // No paths in any Adj-RIB-In: the manager reports an empty
         // explanation; the RPC maps it to NOT_FOUND.
         let explanation = rustbgpd_rib::ExplainBestPath {
+            best_aspa_invalid_hop: None,
             peer_scope: rustbgpd_rib::PeerScope::default(),
             prefix,
             best: None,

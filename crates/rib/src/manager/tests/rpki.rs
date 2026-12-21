@@ -2218,6 +2218,83 @@ fn provenance_aspa(provider: u32) -> Arc<rustbgpd_rpki::AspaTable> {
     ]))
 }
 
+#[test]
+fn explain_best_path_proves_aspa_hops_from_received_paths_and_current_table() {
+    use rustbgpd_rpki::AspaInvalidHop;
+    use rustbgpd_wire::AspaValidation;
+
+    let mut manager = delta_manager();
+    manager.handle_aspa_cache_update(provenance_aspa(65099), None);
+    let mut winner = provenance_route(0, 65002);
+    let prefix = winner.prefix;
+    let peer = winner.peer;
+    // Import rewrote the path; the received hop, not the displayed path,
+    // must supply the evidence. The second path fails the first-AS check.
+    winner.received_as_path = Some(Arc::new(winner.as_path().cloned()));
+    winner.attributes = AttrSet::new(vec![PathAttribute::AsPath(AsPath {
+        segments: vec![AsPathSegment::AsSequence(vec![65002])],
+    })]);
+    let mut structural = provenance_route(0, 65098);
+    structural.path_id = 1;
+    receive_batch(&mut manager, peer, vec![winner, structural], None);
+    while manager.process_next_route_chunk() {}
+
+    let explain = |manager: &mut RibManager, lookup: bool| {
+        let (tx, mut rx) = oneshot::channel();
+        if lookup {
+            manager.handle_lookup_best_path(prefix, tx);
+        } else {
+            manager.handle_explain_best_path(prefix, None, tx);
+        }
+        rx.try_recv().unwrap().unwrap()
+    };
+    let hop = Some(AspaInvalidHop {
+        customer_asn: 65003,
+        provider_asn: 65002,
+    });
+    for lookup in [false, true] {
+        let reply = explain(&mut manager, lookup);
+        assert_eq!(reply.best.unwrap().aspa_state, AspaValidation::Invalid);
+        assert_eq!(reply.best_aspa_invalid_hop, hop);
+        assert_eq!(
+            reply.candidates[0].route.aspa_state,
+            AspaValidation::Invalid
+        );
+        assert_eq!(reply.candidates[0].aspa_invalid_hop, None);
+    }
+
+    // An authorized alternative makes the original winner a losing candidate.
+    let mut valid = provenance_route(0, 65002);
+    valid.path_id = 2;
+    valid.received_as_path = Some(Arc::new(Some(AsPath {
+        segments: vec![AsPathSegment::AsSequence(vec![65002])],
+    })));
+    receive_batch(&mut manager, peer, vec![valid], None);
+    while manager.process_next_route_chunk() {}
+    for lookup in [false, true] {
+        let reply = explain(&mut manager, lookup);
+        assert_eq!(reply.best.unwrap().path_id, 2);
+        assert_eq!(reply.best_aspa_invalid_hop, None);
+        let losing = reply
+            .candidates
+            .iter()
+            .find(|c| c.route.path_id == 0)
+            .unwrap();
+        assert_eq!(losing.aspa_invalid_hop, hop);
+    }
+
+    manager.handle_aspa_cache_update(provenance_aspa(65002), None);
+    let reply = explain(&mut manager, false);
+    assert_eq!(reply.best.unwrap().aspa_state, AspaValidation::Valid);
+    assert_eq!(reply.best_aspa_invalid_hop, None);
+    assert!(
+        reply
+            .candidates
+            .iter()
+            .all(|c| c.aspa_invalid_hop.is_none())
+    );
+}
+
 /// A batch whose weak provenance has expired must re-validate against the
 /// RIB's current table rather than keep its session verdicts.
 #[test]

@@ -2381,6 +2381,16 @@ unchanged. Unknown `peer_address` → `NOT_FOUND`. Import explain is available v
 `PolicyService.ExplainImportPolicy` (ADR-0073), including structured
 statement/term traces for matched policies.
 
+For an ASPA-invalid route accepted on import, `ExplainBestPath` and
+`LookupBestPath` report the first proven `NotProviderPlus` pair in
+`best_aspa_invalid_hop` (winner) or `candidates[].aspa_invalid_hop`.
+`customer_asn` identifies the attesting AS; `provider_asn` is the provider
+its attestation excludes. The check uses the received AS path before import
+edits, the original session context and the current ASPA table. It does not
+change `aspa_state`. The field is absent if the route is not Invalid or the
+check cannot prove a pair, including a first-AS mismatch, missing context or
+a table that no longer confirms the failure.
+
 SRv6 semantic ineligibility is distinct from an import-policy rejection.
 `ExplainBestPath` retains these candidates with `vs_best_reason =
 "srv6_sid_invalid"`, `multipath = "none"`, and `advertised_path_id = 0`.
