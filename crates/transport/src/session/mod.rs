@@ -839,6 +839,10 @@ pub(crate) struct PeerSession {
     /// retained (RFC 8538 §3.1, §4, §5.1). Without the N bit the plain Cease
     /// already purges them.
     hard_reset_teardown: bool,
+    /// A BFD admission hold is stopping this pre-Established handshake:
+    /// keep a predecessor's GR/LLGR retention instead of ending it with this
+    /// unestablished session's `PeerDown`.
+    preserve_retained_on_bfd_withhold: bool,
     /// The current TCP connection, if any (fast external failover).
     connection: Option<ConnectionStamp>,
     /// The previous connection while its routes are retained under GR/LLGR,
@@ -2917,6 +2921,7 @@ impl PeerSession {
             sent_hard_reset: false,
             suppress_gr_retention: false,
             hard_reset_teardown: false,
+            preserve_retained_on_bfd_withhold: false,
             connection,
             gr_retained_connection: crate::handle::RetainedConnectionState::default(),
             established,
