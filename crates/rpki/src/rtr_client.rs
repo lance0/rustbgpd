@@ -388,8 +388,8 @@ pub struct RtrClient {
     /// Until then, Serial Notify PDUs are ignored regardless of their
     /// version field (§5.2/§7).
     negotiation_complete: bool,
-    /// When a v1 session, entered by falling back from v2, next reconnects
-    /// to probe v2 again. See [`V2_REPROBE_INTERVAL`].
+    /// The v1 fallback's next upgrade attempt. Stays armed during the
+    /// probe until v2 End of Data, even if a reset invalidates the serial.
     v2_reprobe_at: Option<TokioInstant>,
     /// Per-transaction budgets (consts in production; shrunk in tests).
     transaction_deadline: Duration,
@@ -807,22 +807,8 @@ impl RtrClient {
                 "RTR resynchronization requested by the VRP manager; next query is a Reset Query"
             );
         }
-        // Reconnect at the version the held data was validated under.
-        // Re-probing v2 while holding a v1 epoch wedges against v1-only
-        // caches (StayRTR, GoRTR): they answer the v2 query with a
-        // version-0 Error Report, which fails the version check as a
-        // decode-level mismatch, and with data held no fallback signal
-        // fires — the client would loop until the data expired and
-        // validation flapped. A downgraded cache that merely restarted
-        // must instead re-land its v1 session within one retry, with
-        // full retention.
-        //
-        // v2 upgrade policy: the preferred version is deliberately
-        // re-probed only at the epoch-less points — initial start and
-        // after data expiry (see `handle_disconnected_session`) — so a
-        // cache that later gains v2 support is still discovered without
-        // risking held data. With no epoch, keep the current (possibly
-        // downgraded) version so the v1 fallback sticks across retries.
+        // Resume at the held version except for the hourly v2 probe.
+        // Without a serial, keep the fallback version across retries.
         if let Some(epoch) = self.epoch {
             self.negotiated_version = epoch.version;
         }
@@ -939,13 +925,17 @@ impl RtrClient {
             )
     }
 
+    fn select_v1_until_reprobe(&mut self) {
+        self.negotiated_version = crate::rtr_codec::RTR_VERSION;
+        self.v2_reprobe_at = Some(TokioInstant::now() + V2_REPROBE_INTERVAL);
+    }
+
     async fn run_v1_fallback_session(&mut self) {
         info!(
             server = %self.config.server_addr,
             "RTR server does not support v2, falling back to v1 (no ASPA)"
         );
-        self.negotiated_version = crate::rtr_codec::RTR_VERSION;
-        self.v2_reprobe_at = Some(TokioInstant::now() + V2_REPROBE_INTERVAL);
+        self.select_v1_until_reprobe();
         // A v2 epoch is not valid at v1, so the next query is a full Reset
         // Query; held data and its expiry are retained until the v1 full
         // table replaces them or the expire interval passes. A v1 epoch
@@ -1046,6 +1036,7 @@ impl RtrClient {
             // support. A still-v1-only cache answers the probe with a
             // rejection, and the epoch-less fallback path re-lands v1.
             self.negotiated_version = crate::rtr_codec::RTR_VERSION_2;
+            self.v2_reprobe_at = None;
         }
         // Wake at expiry if it lands inside the retry window, so retained
         // data cannot outlive its expire interval across failed retries.
@@ -1053,6 +1044,16 @@ impl RtrClient {
             self.retry_interval.min(at.saturating_duration_since(now))
         });
         tokio::time::sleep(sleep_for).await;
+        // An upgrade can fail before connect or after Cache Response.
+        // Rearm after the retry delay: the delay itself can be an hour.
+        if self.negotiated_version == crate::rtr_codec::RTR_VERSION_2
+            && self.v2_reprobe_at.is_some()
+            && self
+                .data_expires_at
+                .is_some_and(|at| TokioInstant::now() < at)
+        {
+            self.select_v1_until_reprobe();
+        }
     }
 
     fn current_query_kind(&self) -> QueryKind {
@@ -1264,6 +1265,9 @@ impl RtrClient {
         let expires_at = now + self.expire_interval;
         self.last_end_of_data_at = Some(now);
         self.data_expires_at = Some(expires_at);
+        if self.negotiated_version == crate::rtr_codec::RTR_VERSION_2 {
+            self.v2_reprobe_at = None;
+        }
         self.epoch = Some(CacheEpoch {
             version: self.negotiated_version,
             session_id,
@@ -4251,6 +4255,150 @@ mod tests {
 
         client_handle.abort();
         let _ = client_handle.await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_v2_reprobe_does_not_starve_a_working_v1_cache() {
+        use crate::rtr_codec::{RTR_VERSION, RTR_VERSION_2};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut updates) = updates(32);
+        let client = tokio::spawn(RtrClient::new(test_config(addr, 3600, 1, 4500), tx).run());
+        let (mut first, _) = listener.accept().await.unwrap();
+        assert_eq!(
+            read_pdu_with_version(&mut first).await,
+            (RTR_VERSION_2, RtrPdu::ResetQuery)
+        );
+        drop(first);
+        let (mut v1, _) = listener.accept().await.unwrap();
+        assert_eq!(
+            read_pdu_with_version(&mut v1).await,
+            (RTR_VERSION, RtrPdu::ResetQuery)
+        );
+        write_pdus_version(&mut v1, &timed_table(1, &[1], 1, 4500), RTR_VERSION).await;
+        assert!(matches!(
+            updates.recv().await,
+            Some(VrpUpdate::FullTable { .. })
+        ));
+
+        // At the hourly probe, answer v1 normally but let each v2 negotiation
+        // time out. There is room for multiple retries before the held data expires.
+        let mut probes = 0;
+        let refresh = timeout(Duration::from_secs(4600), async {
+            loop {
+                tokio::select! {
+                    update = updates.recv() => break update.unwrap(),
+                    accepted = listener.accept() => {
+                        let (mut stream, _) = accepted.unwrap();
+                        let (version, query) = read_pdu_with_version(&mut stream).await;
+                        if version == RTR_VERSION_2 {
+                            assert_eq!(query, RtrPdu::ResetQuery);
+                            probes += 1;
+                            // Keep the socket open until the client times out and closes it.
+                            stream.read_to_end(&mut Vec::new()).await.unwrap();
+                        } else {
+                            assert_eq!(version, RTR_VERSION);
+                            assert_eq!(query, RtrPdu::SerialQuery { session_id: 7, serial: 1 });
+                            write_pdus_version(&mut stream, &timed_table(2, &[2], 1, 4500), RTR_VERSION).await;
+                            break updates.recv().await.unwrap();
+                        }
+                    }
+                }
+            }
+        }).await.expect("neither a refresh nor an expiry");
+        client.abort();
+        let _ = client.await;
+        assert!(probes > 0);
+        assert!(
+            matches!(refresh, VrpUpdate::IncrementalUpdate { .. }),
+            "{probes} silent v2 probes, then {refresh:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_upgrade_rearms_v1_only_until_a_v2_table_arrives() {
+        use crate::rtr_codec::{RTR_VERSION, RTR_VERSION_2};
+        async fn next(listener: &TcpListener, version: u8, expected: RtrPdu) -> TcpStream {
+            let (mut stream, _) = timeout(Duration::from_secs(8_000), listener.accept())
+                .await
+                .expect("no reconnect")
+                .unwrap();
+            assert_eq!(
+                read_pdu_with_version(&mut stream).await,
+                (version, expected)
+            );
+            stream
+        }
+        let restart = RtrPdu::ErrorReport {
+            code: 0,
+            pdu: vec![],
+            text: "restart".into(),
+        };
+        let serial = |serial| RtrPdu::SerialQuery {
+            session_id: 7,
+            serial,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut updates) = updates(16);
+        let dials = AtomicUsize::new(0);
+        let client =
+            RtrClient::new(test_config(addr, 60, 5, 14_400), tx).with_dialer(move |addr| {
+                // Fail the first upgrade before any stream reaches the RTR client.
+                let probe = dials.fetch_add(1, Ordering::SeqCst) == 2;
+                async move {
+                    if probe {
+                        Err(std::io::ErrorKind::ConnectionRefused.into())
+                    } else {
+                        TcpStream::connect(addr).await
+                    }
+                }
+            });
+        let task = tokio::spawn(client.run());
+        let _initial = establish_v1_epoch(&listener, &mut updates, 14_400).await;
+        advance(V2_REPROBE_INTERVAL).await;
+        let mut resumed = next(&listener, RTR_VERSION, serial(100)).await;
+        write_pdus_version(
+            &mut resumed,
+            &timed_table(101, &[2], 3600, 14_400),
+            RTR_VERSION,
+        )
+        .await;
+        assert!(matches!(
+            updates.recv().await,
+            Some(VrpUpdate::IncrementalUpdate { .. })
+        ));
+
+        // The next probe gets past negotiation, then loses the serial. Even
+        // an hour-long retry must not consume the next v1 opportunity.
+        let mut probe = next(&listener, RTR_VERSION_2, RtrPdu::ResetQuery).await;
+        write_pdus(
+            &mut probe,
+            &[RtrPdu::CacheResponse { session_id: 9 }, restart.clone()],
+        )
+        .await;
+        let mut reset = next(&listener, RTR_VERSION, RtrPdu::ResetQuery).await;
+        write_pdus_version(&mut reset, &timed_table(102, &[3], 5, 14_400), RTR_VERSION).await;
+        assert!(matches!(
+            updates.recv().await,
+            Some(VrpUpdate::FullTable { .. })
+        ));
+
+        // After v2 End of Data, the upgrade is complete. A subsequent silent refresh
+        // must retry with the v2 epoch rather than return to v1.
+        let mut upgraded = next(&listener, RTR_VERSION_2, RtrPdu::ResetQuery).await;
+        write_pdus(&mut upgraded, &timed_table(103, &[4], 5, 14_400)).await;
+        assert!(matches!(
+            updates.recv().await,
+            Some(VrpUpdate::FullTable { .. })
+        ));
+        let mut retry = next(&listener, RTR_VERSION_2, serial(103)).await;
+        // Even if the v2 serial becomes unusable, resync at v2.
+        write_pdu(&mut retry, restart).await;
+        let _reset = next(&listener, RTR_VERSION_2, RtrPdu::ResetQuery).await;
+        assert!(updates.try_recv().is_err());
+        task.abort();
+        let _ = task.await;
     }
 
     /// A v2 re-probe that the cache accepts has completed negotiation, so a
