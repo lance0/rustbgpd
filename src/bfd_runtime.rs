@@ -1608,34 +1608,46 @@ mod linux {
         /// Drain one session to `AdminDown` (RFC 5880 §6.8.16) and remove it
         /// from the active set. For a session in `Init` or `Up` with a live
         /// negotiated Tx timer, the remote's detection window is our
-        /// `DetectMult` times max(our last transmitted `DesiredMinTx`, the
-        /// remote's `RequiredMinRx`), captured from the last packet actually
-        /// transmitted; if no packet has been transmitted yet, fall back to
+        /// `DetectMult` times max of our last transmitted `DesiredMinTx`, the
+        /// `RequiredMinRx` cached from that packet, and the remote's current
+        /// `RequiredMinRx` (a packet that raised it may not have been answered
+        /// successfully yet); if no packet has been transmitted, fall back to
         /// the negotiated interval. The `AdminDown` packet repeats at the
-        /// negotiated interval with normal jitter until the window ends.
+        /// greater of the negotiated interval and the current remote
+        /// `RequiredMinRx`, with normal jitter, until the window ends. If that
+        /// window is no longer than one retry interval (for example
+        /// `DetectMult` 1), extend it to two retry intervals so at least one
+        /// retry can fit before the end.
         fn admin_down_and_remove(&mut self, peer: IpAddr, metrics: &BgpMetrics) {
             let Some(entry) = self.sessions.get_mut(&peer) else {
                 return;
             };
-            let linger_duration =
-                if matches!(entry.session.state(), SessionState::Init | SessionState::Up) {
-                    entry.tx_interval_us.map(|tx_interval_us| {
-                        let detect_mult = u64::from(entry.detect_mult.max(1));
-                        let window_us = match (
-                            entry.last_tx_desired_min_tx_us,
-                            entry.last_tx_remote_min_rx_us,
-                        ) {
-                            (Some(desired_min_tx_us), Some(remote_min_rx_us)) => {
-                                u64::from(desired_min_tx_us.max(remote_min_rx_us))
-                            }
-                            _ => u64::from(tx_interval_us),
-                        };
-                        Duration::from_micros(detect_mult.saturating_mul(window_us))
-                    })
-                } else {
-                    None
-                };
-            let tx_interval_us = entry.tx_interval_us;
+            let linger = if matches!(entry.session.state(), SessionState::Init | SessionState::Up) {
+                entry.tx_interval_us.map(|tx_interval_us| {
+                    let detect_mult = u64::from(entry.detect_mult.max(1));
+                    let current_remote_min_rx_us = entry.session.remote_min_rx_interval_us();
+                    let retry_interval_us = tx_interval_us.max(current_remote_min_rx_us).max(1);
+                    let window_us = match (
+                        entry.last_tx_desired_min_tx_us,
+                        entry.last_tx_remote_min_rx_us,
+                    ) {
+                        (Some(desired_min_tx_us), Some(remote_min_rx_us)) => u64::from(
+                            desired_min_tx_us
+                                .max(remote_min_rx_us)
+                                .max(current_remote_min_rx_us),
+                        ),
+                        _ => u64::from(retry_interval_us),
+                    };
+                    let mut linger_us = detect_mult.saturating_mul(window_us);
+                    let retry_us = u64::from(retry_interval_us);
+                    if linger_us <= retry_us {
+                        linger_us = retry_us.saturating_mul(2);
+                    }
+                    (Duration::from_micros(linger_us), retry_interval_us)
+                })
+            } else {
+                None
+            };
             let destination = entry.destination;
             let multihop = entry.multihop;
             let actions = entry.session.administratively_down();
@@ -1649,9 +1661,7 @@ mod linux {
                 self.by_discriminator.remove(&entry.local_discriminator);
                 self.discriminators.release(entry.local_discriminator);
             }
-            if let (Some(packet), Some(tx_interval_us), Some(duration)) =
-                (packet, tx_interval_us, linger_duration)
-            {
+            if let (Some(packet), Some((duration, tx_interval_us))) = (packet, linger) {
                 let now = Instant::now();
                 self.next_linger_generation = self.next_linger_generation.wrapping_add(1);
                 let generation = self.next_linger_generation;
@@ -3051,6 +3061,287 @@ mod linux {
             assert!(
                 seen < remote_detect,
                 "remote observed AdminDown at {seen:?}, after its {remote_detect:?} window"
+            );
+        }
+
+        /// A Down packet sent before the peer is heard caches a 1 us remote
+        /// `RequiredMinRx`. If the peer's Init then raises it to 5 s and the
+        /// session is removed before our next transmit, the linger window and
+        /// retry cadence must use the newly learned value, not the stale
+        /// cached one.
+        #[tokio::test(start_paused = true)]
+        async fn admin_down_linger_uses_remote_min_rx_learned_after_bootstrap_down() {
+            use super::*;
+            let metrics = rustbgpd_telemetry::BgpMetrics::new();
+            let (status_tx, _status_rx) = tokio::sync::watch::channel(Vec::new());
+            let peer: IpAddr = "127.0.0.2".parse().unwrap();
+            let mut params = reload_params("127.0.0.2", 1);
+            params.desired_min_tx_us = 300_000;
+            params.required_min_rx_us = 300_000;
+            params.detect_mult = 3;
+            let (mut actor, receiver) =
+                actor_with_receiver_params(params, &metrics, &status_tx).await;
+            let ours = actor.sessions[&peer].local_discriminator;
+
+            tokio::time::advance(std::time::Duration::from_millis(1_000)).await;
+            actor.fire_due_timers(&metrics, &status_tx);
+            let bootstrap = recv_packets(&receiver);
+            assert_eq!(bootstrap.len(), 1, "initial bootstrap Down packet");
+            assert_eq!(bootstrap[0].state, SessionState::Down);
+            assert_eq!(
+                actor.sessions[&peer].last_tx_remote_min_rx_us,
+                Some(1),
+                "bootstrap packet cached the initial 1 us remote RequiredMinRx"
+            );
+
+            let (mut remote, _) = Session::new(SessionConfig {
+                local_discriminator: 0xdead,
+                desired_min_tx_interval_us: 300_000,
+                required_min_rx_interval_us: 5_000_000,
+                detect_mult: 3,
+            })
+            .expect("remote session config");
+            let _ = remote.handle(Event::PacketReceived(bootstrap[0].clone()));
+            assert_eq!(remote.state(), SessionState::Init);
+
+            let mut init = peer_packet(peer, ours, SessionState::Init, 300_000, 3);
+            init.packet.required_min_rx_interval = 5_000_000;
+            actor.on_packet(init, &metrics, &status_tx);
+            assert_eq!(actor.sessions[&peer].session.state(), SessionState::Up);
+            assert_eq!(
+                actor.sessions[&peer].tx_interval_us,
+                Some(5_000_000),
+                "Init raises the negotiated Tx interval to the peer's 5 s RequiredMinRx"
+            );
+
+            actor.reconcile(
+                &BfdRuntimeConfig {
+                    sessions: Vec::new(),
+                },
+                &metrics,
+                &status_tx,
+            );
+            let dropped = recv_packets(&receiver);
+            assert_eq!(dropped.len(), 1, "first AdminDown is dropped");
+            assert_eq!(dropped[0].state, SessionState::AdminDown);
+
+            let remote_detect = std::time::Duration::from_secs(15);
+            let linger_window = std::time::Duration::from_secs(15);
+            let mut retries_before_end = 0;
+            let mut at_or_after_end = 0;
+            let mut admin_down_at = None;
+            for tick in 1..=1_600u64 {
+                tokio::time::advance(std::time::Duration::from_millis(10)).await;
+                actor.fire_due_timers(&metrics, &status_tx);
+                let elapsed = std::time::Duration::from_millis(tick * 10);
+                for packet in recv_packets(&receiver) {
+                    assert_eq!(packet.state, SessionState::AdminDown);
+                    if elapsed < linger_window {
+                        retries_before_end += 1;
+                    } else {
+                        at_or_after_end += 1;
+                    }
+                    let _ = remote.handle(Event::PacketReceived(packet));
+                    if remote.state() == SessionState::Down && remote.remote_admin_down() {
+                        admin_down_at = Some((admin_down_at.unwrap_or(elapsed)).min(elapsed));
+                    }
+                }
+            }
+            assert!(
+                retries_before_end > 0,
+                "AdminDown retry must fit inside the remote's 15 s detection window"
+            );
+            assert_eq!(
+                at_or_after_end, 0,
+                "AdminDown linger must stop at the 15 s remote detection window"
+            );
+            let seen = admin_down_at.expect("remote never received a surviving AdminDown retry");
+            assert!(
+                seen < remote_detect,
+                "remote observed AdminDown at {seen:?}, after its {remote_detect:?} window"
+            );
+        }
+
+        /// A peer Poll raises `RequiredMinRx` to 5 s while our Final reply cannot
+        /// be sent, so the last successfully transmitted packet cached only
+        /// 300 ms. Removing the session before another successful send must
+        /// still use the current 5 s `RequiredMinRx` for both the linger window
+        /// and retry cadence.
+        #[tokio::test(start_paused = true)]
+        async fn admin_down_linger_covers_poll_interval_after_failed_final() {
+            use super::*;
+            let metrics = rustbgpd_telemetry::BgpMetrics::new();
+            let (status_tx, _status_rx) = tokio::sync::watch::channel(Vec::new());
+            let peer: IpAddr = "127.0.0.2".parse().unwrap();
+            let mut params = reload_params("127.0.0.2", 1);
+            params.desired_min_tx_us = 300_000;
+            params.required_min_rx_us = 300_000;
+            params.detect_mult = 3;
+            let (mut actor, receiver) =
+                actor_with_receiver_params(params, &metrics, &status_tx).await;
+            let ours = actor.sessions[&peer].local_discriminator;
+
+            tokio::time::advance(std::time::Duration::from_millis(1_000)).await;
+            actor.fire_due_timers(&metrics, &status_tx);
+            let bootstrap = recv_packets(&receiver);
+            assert_eq!(bootstrap.len(), 1, "initial bootstrap Down packet");
+
+            let (mut remote, _) = Session::new(SessionConfig {
+                local_discriminator: 0xdead,
+                desired_min_tx_interval_us: 300_000,
+                required_min_rx_interval_us: 5_000_000,
+                detect_mult: 3,
+            })
+            .expect("remote session config");
+            let _ = remote.handle(Event::PacketReceived(bootstrap[0].clone()));
+
+            let init = peer_packet(peer, ours, SessionState::Init, 300_000, 3);
+            actor.on_packet(init, &metrics, &status_tx);
+            assert_eq!(actor.sessions[&peer].session.state(), SessionState::Up);
+            tokio::time::advance(std::time::Duration::from_millis(300)).await;
+            actor.fire_due_timers(&metrics, &status_tx);
+            let up = recv_packets(&receiver);
+            assert_eq!(up.len(), 1, "first Up packet");
+            assert_eq!(up[0].state, SessionState::Up);
+            let _ = remote.handle(Event::PacketReceived(up[0].clone()));
+            assert_eq!(remote.state(), SessionState::Up);
+            assert_eq!(
+                actor.sessions[&peer].last_tx_remote_min_rx_us,
+                Some(300_000),
+                "last successful Up packet cached 300 ms RequiredMinRx"
+            );
+
+            let mut poll = peer_packet(peer, ours, SessionState::Up, 300_000, 3);
+            poll.packet.poll = true;
+            poll.packet.required_min_rx_interval = 5_000_000;
+            let tx = actor.tx_v4.take();
+            actor.on_packet(poll, &metrics, &status_tx);
+            actor.tx_v4 = tx;
+            assert_eq!(
+                actor.sessions[&peer].tx_interval_us,
+                Some(5_000_000),
+                "Poll raises the negotiated Tx interval to 5 s"
+            );
+            assert_eq!(
+                actor.sessions[&peer].last_tx_remote_min_rx_us,
+                Some(300_000),
+                "failed Final must leave the cached RequiredMinRx at 300 ms"
+            );
+
+            actor.reconcile(
+                &BfdRuntimeConfig {
+                    sessions: Vec::new(),
+                },
+                &metrics,
+                &status_tx,
+            );
+            let dropped = recv_packets(&receiver);
+            assert_eq!(dropped.len(), 1, "first AdminDown is dropped");
+            assert_eq!(dropped[0].state, SessionState::AdminDown);
+
+            let remote_detect = std::time::Duration::from_secs(15);
+            let linger_window = std::time::Duration::from_secs(15);
+            let mut retries_before_end = 0;
+            let mut at_or_after_end = 0;
+            let mut admin_down_at = None;
+            for tick in 1..=1_600u64 {
+                tokio::time::advance(std::time::Duration::from_millis(10)).await;
+                actor.fire_due_timers(&metrics, &status_tx);
+                let elapsed = std::time::Duration::from_millis(tick * 10);
+                for packet in recv_packets(&receiver) {
+                    assert_eq!(packet.state, SessionState::AdminDown);
+                    if elapsed < linger_window {
+                        retries_before_end += 1;
+                    } else {
+                        at_or_after_end += 1;
+                    }
+                    let _ = remote.handle(Event::PacketReceived(packet));
+                    if remote.state() == SessionState::Down && remote.remote_admin_down() {
+                        admin_down_at = Some((admin_down_at.unwrap_or(elapsed)).min(elapsed));
+                    }
+                }
+            }
+            assert!(
+                retries_before_end > 0,
+                "AdminDown retry must fit inside the remote's 15 s detection window"
+            );
+            assert_eq!(
+                at_or_after_end, 0,
+                "AdminDown linger must stop at the 15 s remote detection window"
+            );
+            let seen = admin_down_at.expect("remote never received a surviving AdminDown retry");
+            assert!(
+                seen < remote_detect,
+                "remote observed AdminDown at {seen:?}, after its {remote_detect:?} window"
+            );
+        }
+
+        /// With `DetectMult` 1, the remote detection window equals one retry
+        /// interval. The linger must extend itself to cover at least one
+        /// retry rather than expiring on the first scheduled retransmission.
+        #[tokio::test(start_paused = true)]
+        async fn admin_down_linger_extends_window_when_one_retry_cannot_fit() {
+            use super::*;
+            let metrics = rustbgpd_telemetry::BgpMetrics::new();
+            let (status_tx, _status_rx) = tokio::sync::watch::channel(Vec::new());
+            let peer: IpAddr = "127.0.0.2".parse().unwrap();
+            let mut params = reload_params("127.0.0.2", 1);
+            params.desired_min_tx_us = 5_000_000;
+            params.required_min_rx_us = 300_000;
+            params.detect_mult = 1;
+            let (mut actor, receiver) =
+                actor_with_receiver_params(params, &metrics, &status_tx).await;
+            let ours = actor.sessions[&peer].local_discriminator;
+
+            let mut init = peer_packet(peer, ours, SessionState::Init, 5_000_000, 1);
+            init.packet.required_min_rx_interval = 5_000_000;
+            actor.on_packet(init, &metrics, &status_tx);
+            assert_eq!(actor.sessions[&peer].session.state(), SessionState::Up);
+            assert_eq!(actor.sessions[&peer].tx_interval_us, Some(5_000_000));
+
+            actor.reconcile(
+                &BfdRuntimeConfig {
+                    sessions: Vec::new(),
+                },
+                &metrics,
+                &status_tx,
+            );
+            let now = Instant::now();
+            let linger = actor
+                .lingering
+                .get(&peer)
+                .expect("linger starts on removal");
+            assert_eq!(
+                linger.end_at.duration_since(now),
+                std::time::Duration::from_secs(10),
+                "one-retry window is extended to two retry intervals"
+            );
+            assert_eq!(linger.tx_interval_us, 5_000_000);
+            assert_eq!(recv_packets(&receiver).len(), 1, "initial AdminDown");
+
+            let linger_window = std::time::Duration::from_secs(10);
+            let mut retries_before_end = 0;
+            let mut at_or_after_end = 0;
+            for tick in 1..=1_100u64 {
+                tokio::time::advance(std::time::Duration::from_millis(10)).await;
+                actor.fire_due_timers(&metrics, &status_tx);
+                let elapsed = std::time::Duration::from_millis(tick * 10);
+                for packet in recv_packets(&receiver) {
+                    assert_eq!(packet.state, SessionState::AdminDown);
+                    if elapsed < linger_window {
+                        retries_before_end += 1;
+                    } else {
+                        at_or_after_end += 1;
+                    }
+                }
+            }
+            assert!(
+                retries_before_end > 0,
+                "DetectMult 1 must still fit one AdminDown retry before expiry"
+            );
+            assert_eq!(
+                at_or_after_end, 0,
+                "extended linger must respect its new bound"
             );
         }
 
