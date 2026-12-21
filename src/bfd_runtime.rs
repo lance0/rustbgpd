@@ -1149,6 +1149,13 @@ mod linux {
         epochs: HashMap<TimerKind, u64>,
     }
 
+    #[derive(PartialEq, Eq)]
+    enum SendOutcome {
+        Sent,
+        Dropped,
+        Reassigned,
+    }
+
     /// A removed session's repeated `AdminDown` transmission (RFC 5880
     /// §6.8.16). It reuses the actor timer heap and sends the captured packet
     /// until `end_at`, then is dropped.
@@ -1662,14 +1669,11 @@ mod linux {
             let destination = entry.destination;
             let multihop = entry.multihop;
             let mut actions = entry.session.administratively_down();
-            // Preserve the transition but never address the new owner of the index.
-            if retired {
-                actions.retain(|action| !matches!(action, Action::SendPacket(_)));
-            }
-            let packet = actions.iter().find_map(|action| match action {
-                Action::SendPacket(packet) => Some(packet.clone()),
-                _ => None,
-            });
+            // Send the final packet separately: reassignment cancels the entire
+            // linger window, whereas a dropped datagram still needs retries.
+            let packet = actions
+                .extract_if(.., |a| matches!(a, Action::SendPacket(_)))
+                .next();
             self.apply(peer, actions, metrics);
             let entry = self
                 .sessions
@@ -1677,14 +1681,24 @@ mod linux {
                 .expect("draining a live session");
             self.by_discriminator.remove(&entry.local_discriminator);
             self.discriminators.release(entry.local_discriminator);
-            if let (Some(packet), Some((duration, tx_interval_us))) = (packet, linger) {
+            let Some(Action::SendPacket(packet)) = packet else {
+                return;
+            };
+            let interface = entry.peer_interface;
+            if retired
+                || self.send_packet(peer, &interface, destination, multihop, &packet, metrics)
+                    == SendOutcome::Reassigned
+            {
+                return;
+            }
+            if let Some((duration, tx_interval_us)) = linger {
                 let now = Instant::now();
                 self.next_linger_generation = self.next_linger_generation.wrapping_add(1);
                 let generation = self.next_linger_generation;
                 self.lingering.insert(
                     peer,
                     AdminDownLinger {
-                        peer_interface: entry.peer_interface,
+                        peer_interface: interface,
                         packet,
                         destination,
                         multihop,
@@ -1813,14 +1827,18 @@ mod linux {
                             self.lingering.remove(&d.peer);
                             continue;
                         }
-                        self.send_packet(
+                        if self.send_packet(
                             d.peer,
                             &linger.peer_interface,
                             linger.destination,
                             linger.multihop,
                             &linger.packet,
                             metrics,
-                        );
+                        ) == SendOutcome::Reassigned
+                        {
+                            self.lingering.remove(&d.peer);
+                            continue;
+                        }
                         self.schedule_linger(d.peer, now);
                     }
                 }
@@ -1984,14 +2002,15 @@ mod linux {
             let Some(entry) = self.sessions.get(&peer) else {
                 return;
             };
-            if !self.send_packet(
+            if self.send_packet(
                 peer,
                 &entry.peer_interface,
                 entry.destination,
                 entry.multihop,
                 pkt,
                 metrics,
-            ) {
+            ) != SendOutcome::Sent
+            {
                 return;
             }
             if let Some(entry) = self.sessions.get_mut(&peer) {
@@ -2009,14 +2028,14 @@ mod linux {
             multihop: bool,
             pkt: &ControlPacket,
             metrics: &BgpMetrics,
-        ) -> bool {
+        ) -> SendOutcome {
             // The monitor may already know about a rename before the manager
             // processes it. This also covers retries and the final shutdown send.
             if let SocketAddr::V6(addr) = destination
                 && addr.scope_id() != 0
                 && self.links.scope_reassigned(interface, addr.scope_id())
             {
-                return false;
+                return SendOutcome::Reassigned;
             }
             let socket = match (multihop, destination.is_ipv4()) {
                 (false, true) => &self.tx_v4,
@@ -2026,16 +2045,16 @@ mod linux {
             };
             let Some(socket) = socket else {
                 warn!(%peer, multihop, "BFD transmit skipped: no socket for the peer's address family");
-                return false;
+                return SendOutcome::Dropped;
             };
             // The same actor owns both families, both modes and all timers.
             // Never wait for one socket to become writable.
             if let Err(error) = socket.try_send_to(&pkt.encode(), destination) {
                 metrics.record_bfd_transmit_drop();
                 debug!(%peer, %error, "BFD transmit failed");
-                return false;
+                return SendOutcome::Dropped;
             }
-            true
+            SendOutcome::Sent
         }
 
         fn drain(&mut self, metrics: &BgpMetrics, status_tx: &watch::Sender<Vec<BfdStatus>>) {
@@ -2723,7 +2742,9 @@ mod linux {
                     ..LinkSnapshot::default()
                 })
             };
-            for already_lingering in [false, true] {
+            for (already_lingering, remove_on_rename) in
+                [(false, false), (true, false), (false, true)]
+            {
                 let metrics = BgpMetrics::new();
                 let (status_tx, _rx) = watch::channel(Vec::new());
                 let (links, rx) = watch::channel(snapshot("eth1"));
@@ -2764,16 +2785,23 @@ mod linux {
                     assert!(actor.lingering.contains_key(&peer));
                 }
                 links.send_replace(snapshot("other"));
+                if remove_on_rename {
+                    actor.reconcile(&BfdRuntimeConfig::default(), &metrics, &status_tx);
+                    links.send_replace(Arc::default());
+                }
                 tokio::time::advance(Duration::from_millis(300)).await;
                 actor.fire_due_timers(&metrics, &status_tx);
                 assert!(
                     recv_packets(&receiver).is_empty(),
                     "timer sent after reassignment"
                 );
-                if !already_lingering {
-                    // Retirement must also silence AdminDown if the snapshot
-                    // has become incomplete by the time the command arrives.
-                    links.send_replace(Arc::default());
+                // An overrun can invalidate the snapshot after the first suppressed
+                // retry. Neither another retry nor shutdown may reuse the index.
+                links.send_replace(Arc::default());
+                if already_lingering || remove_on_rename {
+                    tokio::time::advance(Duration::from_millis(300)).await;
+                    actor.fire_due_timers(&metrics, &status_tx);
+                } else {
                     params.scope_id = Some(super::super::WAITING_INTERFACE_SCOPE);
                     params.enabled = false;
                     params.revision += 1;
@@ -2787,11 +2815,10 @@ mod linux {
                     assert!(!actor.sessions.contains_key(&peer));
                     assert!(!actor.lingering.contains_key(&peer));
                 }
+                let retries = recv_packets(&receiver).len();
                 actor.drain(&metrics, &status_tx);
-                assert!(
-                    recv_packets(&receiver).is_empty(),
-                    "drain sent to the retired scope"
-                );
+                let final_sends = recv_packets(&receiver).len();
+                assert_eq!((retries, final_sends), (0, 0), "retired scope sent again");
             }
         }
 

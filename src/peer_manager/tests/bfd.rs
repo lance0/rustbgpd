@@ -2575,6 +2575,36 @@ async fn strict_inbound_needs_permission_on_the_arrival_scope() {
 }
 
 #[tokio::test]
+async fn coalesced_rename_rechecks_the_held_session_when_the_same_scope_returns() {
+    let peer: IpAddr = "fe80::2".parse().unwrap();
+    let interface = "rbgp-ll-retired";
+    let key = PeerKey::new(peer, Some(interface.into()));
+    let (mut mgr, _desired, reload) =
+        link_local_bfd_mgr(interface, true, fake_bfd_peer_handle(Arc::default()));
+    let (links, rx) = watch::channel(super::link_failover::snapshot_with(interface, 4));
+    mgr = mgr.with_link_failover(rx);
+    let feed = mgr.link_state_feed(true);
+    mgr.peers.get_mut(&key).unwrap().transport_config.link_state = feed.clone();
+    mgr.mark_bfd_withheld(peer);
+    links.send_replace(super::link_failover::snapshot_with("other", 4));
+    let mut late = up(peer);
+    late.revision = 3;
+    mgr.handle_bfd_state_change(late).await;
+    assert!(mgr.bfd_withholding(&peer));
+
+    // No new edge if the actor stayed Up. Only its new acknowledgement
+    // with the original name back at index 4 can release this hold.
+    links.send_replace(super::link_failover::snapshot_with(interface, 4));
+    let actor = answer_reload(reload, rustbgpd_bfd::SessionState::Up);
+    mgr.handle_links_changed();
+    mgr.run_due_bfd_scope_refresh().await;
+    assert!(!mgr.bfd_withholding(&peer));
+    assert!(feed.bfd_permits_scope(4));
+    assert!(!feed.bfd_permits_scope(9));
+    assert_eq!(actor.await.unwrap().unwrap().sessions[0].scope_id, Some(4));
+}
+
+#[tokio::test]
 async fn renamed_interface_cannot_keep_its_old_bfd_registration() {
     // A complete monitor snapshot positively identifies the old index as
     // another interface. It is not just missing from an incomplete dump.
@@ -2594,10 +2624,18 @@ async fn renamed_interface_cannot_keep_its_old_bfd_registration() {
     let actor = answer_reload(reload, rustbgpd_bfd::SessionState::Down);
 
     links.send_replace(super::link_failover::snapshot_with("other", 4));
-    mgr.handle_links_changed();
-    mgr.run_due_bfd_scope_refresh().await;
+    // The state-change arm can run before the manager consumes the link event.
     let mut late = up(peer);
     late.revision = 3;
+    mgr.handle_bfd_state_change(late.clone()).await;
+    assert!(
+        mgr.bfd_withholding(&peer),
+        "old Up released the strict hold"
+    );
+    assert!(!feed.bfd_permits_scope(4));
+
+    mgr.handle_links_changed();
+    mgr.run_due_bfd_scope_refresh().await;
     mgr.handle_bfd_state_change(late).await;
     mgr.republish_bfd_desired();
     let active = desired

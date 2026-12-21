@@ -1677,25 +1677,21 @@ impl PeerManager {
     /// timer and marks it held. Strict peers also require a permit for each
     /// new connection, including after the remote ends an administrative hold.
     pub(super) async fn handle_bfd_state_change(&mut self, change: BfdStateChange) {
-        if self
-            .bfd_coupling
-            .as_ref()
-            .is_some_and(|coupling| coupling.reloading)
-        {
-            return;
-        }
         let peer = change.peer;
-        let Some((hold, strict)) = self.bfd_coupling.as_ref().and_then(|coupling| {
+        let Some((hold, params)) = self.bfd_coupling.as_ref().and_then(|coupling| {
             coupling
                 .configured
                 .get(&peer)
                 .filter(|params| {
-                    params.revision == change.revision && !params.waits_for_interface()
+                    !coupling.reloading
+                        && params.revision == change.revision
+                        && !params.waits_for_interface()
                 })
-                .map(|params| (coupling.held_down.get(&peer).copied(), params.strict))
+                .map(|params| (coupling.held_down.get(&peer).copied(), params))
         }) else {
             return; // not a configured BFD peer (or coupling off)
         };
+        let strict = params.strict;
 
         // Only act for a peer that is currently managed and admin-enabled. A
         // disabled/deleted peer's session is being drained on purpose (a local
@@ -1750,6 +1746,21 @@ impl PeerManager {
         // session-task crash replacement); a real disable→re-enable advances
         // the revision and restarts BFD for a fresh handshake.
         if change.permits_bgp() {
+            // The monitor can report reassignment before we take its link event.
+            if strict
+                && hold.is_some()
+                && let Some(scope) = params.scope_id
+                && let Some(key) = peer_key.as_ref()
+                && self.peers[key]
+                    .transport_config
+                    .link_state
+                    .scope_reassigned(&params.peer_interface, scope)
+            {
+                // Request a fresh level even if a later snapshot coalesces the move away.
+                self.link_check.bfd_unsettled.insert(peer);
+                self.cancel_bfd_retry(peer, Some(BfdIntent::Start));
+                return;
+            }
             if let Err(error) = self.release_bgp_bfd_hold(peer) {
                 warn!(%peer, %error, "BFD permits BGP: failed to (re)start session");
             } else if hold.is_some() {
