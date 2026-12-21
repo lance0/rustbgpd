@@ -798,6 +798,61 @@ fn replacement_before_the_end_of_a_restart_reconnect_sweeps_its_fresh_routes() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn end_of_rib_updates_received_prefix_gauges_by_family() {
+    let mut m = test_manager();
+    let evpn = (Afi::L2Vpn, Safi::Evpn);
+    let families = vec![DUAL_STACK[0], evpn];
+    peer_up(&mut m, 1);
+    announce(&mut m, 1, 1);
+    m.handle_update(RibUpdate::RoutesReceived {
+        session_id: 1,
+        peer: peer(),
+        announced: vec![],
+        withdrawn: vec![],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![make_evpn_imet(Ipv4Addr::new(192, 0, 2, 1), 100)],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    });
+    drain_route_chunks(&mut m);
+    m.handle_update(restart_end_for(1, families.clone(), false));
+    m.handle_update(reconnect_context(2, families, vec![]));
+    peer_up_superseding(&mut m, 2, Some(1));
+    let label = peer().label();
+    let gauges = |m: &RibManager| {
+        ["ipv4_unicast", "l2vpn_evpn"].map(|family| {
+            gauge_metric_value(
+                &m.metrics,
+                "bgp_rib_prefixes",
+                &[("peer", &label), ("family", family)],
+            )
+        })
+    };
+    assert_eq!(held(&m, 1), Some((true, false, true)));
+    let on_reconnect = gauges(&m);
+    // One new prefix republishes the true count before either stale sweep.
+    announce(&mut m, 2, 2);
+    assert_eq!(gauges(&m), [2.0, 1.0]);
+    end_of_rib(&mut m, 2);
+    assert_eq!(held(&m, 1), None);
+    assert_eq!(held(&m, 2), Some((false, false, true)));
+    assert_eq!(m.ribs[&peer()].evpn_len(), 1);
+    let after_v4 = gauges(&m);
+    m.handle_update(RibUpdate::EndOfRib {
+        peer: peer(),
+        session_id: 2,
+        afi: evpn.0,
+        safi: evpn.1,
+    });
+    assert_eq!(m.ribs[&peer()].evpn_len(), 0);
+    assert_eq!(
+        [on_reconnect, after_v4, gauges(&m)],
+        [[1.0, 1.0], [1.0, 1.0], [1.0, 0.0]]
+    );
+}
+
 const DUAL_STACK: [(Afi, Safi); 2] = [(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)];
 
 fn reconnect_context(
