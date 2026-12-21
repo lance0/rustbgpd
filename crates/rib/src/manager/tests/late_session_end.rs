@@ -2202,3 +2202,257 @@ async fn zero_restart_time_without_llgr_retains_nothing_in_both_orders() {
 }
 
 mod retained_through;
+
+/// Both arrival orders of a session's end and its replacement's `PeerUp`.
+fn replace_session(
+    m: &mut RibManager,
+    end: RibUpdate,
+    open: RibUpdate,
+    retired: u64,
+    end_first: bool,
+) {
+    m.handle_update(open);
+    if end_first {
+        m.handle_update(end);
+        peer_up_superseding(m, retired + 1, Some(retired));
+    } else {
+        peer_up_superseding(m, retired + 1, Some(retired));
+        m.handle_update(RibUpdate::LateSessionEnd(Box::new(end)));
+    }
+}
+
+/// [`llgr_restart_end`] with other GR families and IPv4 / IPv6 stale times.
+fn restart_end_with(session_id: u64, gr: Vec<(Afi, Safi)>, stale_times: [u32; 2]) -> RibUpdate {
+    let mut end = llgr_restart_end(session_id);
+    if let RibUpdate::PeerGracefulRestart {
+        gr_families,
+        peer_llgr_families,
+        ..
+    } = &mut end
+    {
+        *gr_families = gr;
+        for (family, stale_time) in peer_llgr_families.iter_mut().zip(stale_times) {
+            family.stale_time = stale_time;
+        }
+    }
+    end
+}
+
+/// [`reconnect_context`] listing IPv4 for LLGR, with LLGR turned off locally.
+fn open_without_local_llgr(session_id: u64, gr: Vec<(Afi, Safi)>) -> RibUpdate {
+    let mut open = reconnect_context(session_id, gr, vec![llgr_both()[0]]);
+    if let RibUpdate::SetPeerGracefulRestartContext {
+        local_llgr_stale_time,
+        ..
+    } = &mut open
+    {
+        *local_llgr_stale_time = 0;
+    }
+    open
+}
+
+/// Route 1 is LLGR-stale under its original LLST and nothing else is
+/// retained when session 3, with LLGR off locally, announces route 2 and is
+/// replaced. Route 2 must get the GR stale timer.
+/// Mutation-red: arming the timer only from an earlier timer leaves route 2
+/// GR-stale with no deadline.
+#[tokio::test(start_paused = true)]
+async fn replacement_during_llst_only_retention_times_out_refreshed_routes() {
+    for end_first in [true, false] {
+        let mut m = test_manager();
+        peer_up(&mut m, 1);
+        announce(&mut m, 1, 1);
+        m.handle_update(llgr_restart_end(1));
+        m.sweep_gr_stale(peer());
+        m.handle_update(reconnect_context(2, vec![DUAL_STACK[0]], llgr_both()));
+        peer_up_superseding(&mut m, 2, Some(1));
+        m.handle_update(llgr_restart_end(2));
+        m.handle_update(open_without_local_llgr(3, vec![DUAL_STACK[0]]));
+        peer_up_superseding(&mut m, 3, Some(2));
+        m.sweep_gr_stale(peer());
+        assert_eq!(m.next_gr_deadline(), None);
+        assert!(m.next_llgr_deadline().is_some());
+        announce(&mut m, 3, 2);
+
+        replace_session(
+            &mut m,
+            restart_end(3),
+            open_without_local_llgr(4, vec![DUAL_STACK[0]]),
+            3,
+            end_first,
+        );
+        assert_eq!(held(&m, 1), Some((false, true, true)));
+        assert_eq!(held(&m, 2), Some((true, false, true)));
+        assert_eq!(
+            m.next_gr_deadline(),
+            Some(tokio::time::Instant::now() + Duration::from_secs(120)),
+            "end_first={end_first}"
+        );
+        m.sweep_gr_stale(peer());
+        assert_eq!(held(&m, 2), None);
+        assert_eq!(held(&m, 1), Some((false, true, true)));
+    }
+}
+
+/// Session 2 is late with End-of-RIB, so its GR stale timer promotes what is
+/// left; it then refreshes route 1 and is replaced by session 3. Returns
+/// routes 1 (refreshed) and 2 (LLGR-stale) after session 3 registers.
+fn replaced_after_llgr_promotion(
+    gr: Vec<(Afi, Safi)>,
+    llgr: Vec<rustbgpd_wire::LlgrFamily>,
+    end_first: bool,
+) -> [Option<(bool, bool, bool)>; 2] {
+    let mut m = test_manager();
+    peer_up(&mut m, 1);
+    announce(&mut m, 1, 1);
+    announce(&mut m, 1, 2);
+    m.handle_update(llgr_restart_end(1));
+    m.sweep_gr_stale(peer());
+    m.handle_update(reconnect_context(2, vec![DUAL_STACK[0]], llgr_both()));
+    peer_up_superseding(&mut m, 2, Some(1));
+    m.sweep_gr_stale(peer());
+    announce(&mut m, 2, 1);
+    let open = reconnect_context(3, gr, llgr);
+    replace_session(&mut m, llgr_restart_end(2), open, 2, end_first);
+    [held(&m, 1), held(&m, 2)]
+}
+
+/// An OPEN that lists the family for GR but not LLGR ends its LLGR-stale
+/// route. The route session 2 refreshed is GR-stale and waits for
+/// End-of-RIB (RFC 4724 §4.2).
+/// Mutation-red: keeping the family an LLGR waiter removes route 1 too.
+#[tokio::test(start_paused = true)]
+async fn llgr_only_omission_keeps_the_refreshed_route_after_promotion() {
+    for end_first in [true, false] {
+        assert_eq!(
+            replaced_after_llgr_promotion(vec![DUAL_STACK[0]], vec![llgr_both()[1]], end_first),
+            [Some((true, false, true)), None],
+            "end_first={end_first}"
+        );
+    }
+}
+
+/// The reverse: listed for LLGR but not GR.
+/// Mutation-red: leaving the family out of the GR waiters keeps route 1.
+#[tokio::test(start_paused = true)]
+async fn gr_only_omission_removes_the_gr_stale_route_after_promotion() {
+    for end_first in [true, false] {
+        assert_eq!(
+            replaced_after_llgr_promotion(vec![DUAL_STACK[1]], llgr_both(), end_first),
+            [None, Some((false, true, true))],
+            "end_first={end_first}"
+        );
+    }
+}
+
+/// Session 2 lists IPv4 only for LLGR, with a zero stale time, so its end
+/// retains no IPv4 route although the family is still an LLGR waiter.
+/// Mutation-red: retaining every LLGR waiter keeps route 1.
+#[tokio::test(start_paused = true)]
+async fn replaced_session_with_zero_llst_retains_nothing_for_an_llgr_waiter() {
+    for end_first in [true, false] {
+        let mut m = test_manager();
+        peer_up(&mut m, 1);
+        announce(&mut m, 1, 2);
+        m.handle_update(restart_end_with(1, vec![], [3600, 3600]));
+        let open = |id| {
+            let mut llgr = llgr_both();
+            llgr[0].stale_time = 0;
+            reconnect_context(id, vec![], llgr)
+        };
+        m.handle_update(open(2));
+        peer_up_superseding(&mut m, 2, Some(1));
+        announce(&mut m, 2, 1);
+        m.sweep_gr_stale(peer());
+        let end = restart_end_with(2, vec![], [0, 3600]);
+        replace_session(&mut m, end, open(3), 2, end_first);
+        assert_eq!(held(&m, 1), None, "end_first={end_first}");
+        assert_eq!(held(&m, 2), None, "end_first={end_first}");
+    }
+}
+
+/// Session 2 no longer retains IPv4, so its end withdraws IPv4 and must
+/// also end the LLST session 1 started; IPv6 keeps its own.
+/// Mutation-red: leaving that LLST keeps the peer in retention, with no
+/// routes, after IPv6 finishes.
+#[tokio::test(start_paused = true)]
+async fn an_end_that_withdraws_a_family_ends_its_original_llst() {
+    use super::gr_llgr::gr_gauges;
+    let v4_key = (peer(), Afi::Ipv4, Safi::Unicast);
+    let retained = || {
+        let mut m = test_manager();
+        peer_up(&mut m, 1);
+        announce(&mut m, 1, 1);
+        m.handle_update(restart_end_with(1, vec![], [3600, 20]));
+        let open = |id| {
+            let mut llgr = llgr_both();
+            llgr[0].stale_time = 0;
+            llgr[1].stale_time = 20;
+            reconnect_context(id, vec![], llgr)
+        };
+        m.handle_update(open(2));
+        peer_up_superseding(&mut m, 2, Some(1));
+        announce_routes(&mut m, 2, vec![ipv6_route_from_peer()]);
+        assert!(m.llgr_stale_deadlines.contains_key(&v4_key));
+        (m, restart_end_with(2, vec![], [0, 20]), open(3))
+    };
+
+    for end_first in [true, false] {
+        let (mut m, end, open) = retained();
+        replace_session(&mut m, end, open, 2, end_first);
+        assert_eq!(held(&m, 1), None);
+        assert!(!m.llgr_stale_deadlines.contains_key(&v4_key));
+        assert_eq!(gr_gauges(&m, peer()), (1.0, 1.0), "end_first={end_first}");
+        m.handle_update(RibUpdate::EndOfRib {
+            peer: peer(),
+            session_id: 3,
+            afi: Afi::Ipv6,
+            safi: Safi::Unicast,
+        });
+        assert_eq!(gr_gauges(&m, peer()), (0.0, 0.0), "end_first={end_first}");
+    }
+
+    // The peer never returns: the IPv6 LLST ends its retention.
+    let (mut m, end, _) = retained();
+    m.handle_update(end);
+    tokio::time::advance(Duration::from_secs(20)).await;
+    m.sweep_expired_llgr_stale(tokio::time::Instant::now());
+    assert_eq!(m.next_llgr_deadline(), None);
+    assert_eq!(gr_gauges(&m, peer()), (0.0, 0.0));
+}
+
+/// Only an original LLST is left when session 3 ends without retention. Its
+/// LLGR parameters end with it, so a later session without LLGR loses its
+/// routes at GR expiry.
+/// Mutation-red: keeping the parameters promotes route 1 for another LLST.
+#[tokio::test(start_paused = true)]
+async fn ending_llst_only_retention_forgets_the_llgr_parameters() {
+    for end_first in [true, false] {
+        let mut m = test_manager();
+        peer_up(&mut m, 1);
+        announce(&mut m, 1, 1);
+        m.handle_update(llgr_restart_end(1));
+        m.sweep_gr_stale(peer());
+        m.handle_update(reconnect_context(2, vec![DUAL_STACK[0]], llgr_both()));
+        peer_up_superseding(&mut m, 2, Some(1));
+        m.handle_update(llgr_restart_end(2));
+        // Dropping IPv4 from GR alone leaves only its original LLST.
+        m.handle_update(open_without_local_llgr(3, vec![]));
+        peer_up_superseding(&mut m, 3, Some(2));
+        assert!(m.next_llgr_deadline().is_some());
+        assert!(!m.gr_peers.contains_key(&peer()));
+
+        m.handle_update(reconnect_context(4, vec![DUAL_STACK[0]], vec![]));
+        if end_first {
+            peer_down(&mut m, 3);
+        }
+        peer_up_superseding(&mut m, 4, Some(3));
+        assert_eq!(held(&m, 1), None);
+        assert!(!m.in_graceful_restart(peer()));
+        announce(&mut m, 4, 1);
+        restart(&mut m, 4);
+        m.sweep_gr_stale(peer());
+        assert_eq!(held(&m, 1), None, "end_first={end_first}");
+        assert_eq!(m.next_llgr_deadline(), None);
+    }
+}
