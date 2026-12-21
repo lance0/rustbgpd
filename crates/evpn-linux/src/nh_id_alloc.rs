@@ -68,9 +68,9 @@ const ID_MASK: u32 = 0x0FFF_FFFF;
 /// (kernel rejects nexthop id 0).
 #[derive(Debug, Clone)]
 pub struct NhIdAllocator {
-    /// `bitmap[i] == true` means `bitmap_id` `i` is in use. Index 0
-    /// is reserved (kernel forbids `nh_id` 0); we leave it always `true`.
-    bitmap: Vec<bool>,
+    /// One bit per tag: a late inventory can find a leftover sharing a
+    /// low slot with another layer. Free only the departing ID's bit.
+    bitmap: Vec<u8>,
 }
 
 impl Default for NhIdAllocator {
@@ -84,8 +84,8 @@ impl NhIdAllocator {
     /// and slot 0 permanently reserved.
     #[must_use]
     pub fn new() -> Self {
-        let mut bitmap = vec![false; (NH_ID_MAX + 1) as usize];
-        bitmap[0] = true; // 0 is permanently reserved
+        let mut bitmap = vec![0; (NH_ID_MAX + 1) as usize];
+        bitmap[0] = u8::MAX;
         Self { bitmap }
     }
 
@@ -96,8 +96,7 @@ impl NhIdAllocator {
     ///
     /// Returns [`NhIdError::Exhausted`] when no bitmap slot is free.
     pub fn alloc_vtep_nh(&mut self) -> Result<u32, NhIdError> {
-        let bitmap_id = self.alloc_bitmap_slot()?;
-        Ok(VTEP_NH_TAG | bitmap_id)
+        self.alloc_tagged(VTEP_NH_TAG)
     }
 
     /// Allocate an FDB nexthop group ID. Tag bits `NHG_TAG` are OR'd
@@ -107,8 +106,7 @@ impl NhIdAllocator {
     ///
     /// Returns [`NhIdError::Exhausted`] when no bitmap slot is free.
     pub fn alloc_nhg(&mut self) -> Result<u32, NhIdError> {
-        let bitmap_id = self.alloc_bitmap_slot()?;
-        Ok(NHG_TAG | bitmap_id)
+        self.alloc_tagged(NHG_TAG)
     }
 
     /// Allocate an L3VXLAN per-VTEP nexthop ID. Tag bits
@@ -118,8 +116,7 @@ impl NhIdAllocator {
     ///
     /// Returns [`NhIdError::Exhausted`] when no bitmap slot is free.
     pub fn alloc_l3_vtep_nh(&mut self) -> Result<u32, NhIdError> {
-        let bitmap_id = self.alloc_bitmap_slot()?;
-        Ok(L3_VTEP_NH_TAG | bitmap_id)
+        self.alloc_tagged(L3_VTEP_NH_TAG)
     }
 
     /// Allocate an L3VXLAN FDB nexthop group ID. Tag bits
@@ -129,12 +126,11 @@ impl NhIdAllocator {
     ///
     /// Returns [`NhIdError::Exhausted`] when no bitmap slot is free.
     pub fn alloc_l3_nhg(&mut self) -> Result<u32, NhIdError> {
-        let bitmap_id = self.alloc_bitmap_slot()?;
-        Ok(L3_NHG_TAG | bitmap_id)
+        self.alloc_tagged(L3_NHG_TAG)
     }
 
     /// Free a previously-allocated L2 tagged ID. Strips the tag bits
-    /// and clears the bitmap slot. No-ops on slot 0 (which stays
+    /// and clears its reservation. No-ops on slot 0 (which stays
     /// reserved) and on IDs whose tag is not one of the L2 FDB-NHG
     /// ranges.
     ///
@@ -148,11 +144,11 @@ impl NhIdAllocator {
         if bitmap_id == 0 || bitmap_id > NH_ID_MAX as usize {
             return;
         }
-        self.bitmap[bitmap_id] = false;
+        self.bitmap[bitmap_id] &= !Self::tag_bit(id);
     }
 
     /// Free a previously-allocated L3 tagged ID. Strips the tag bits
-    /// and clears the bitmap slot. No-ops on slot 0 (which stays
+    /// and clears its reservation. No-ops on slot 0 (which stays
     /// reserved) and on IDs whose tag is not one of the L3VXLAN
     /// FDB-NHG ranges.
     pub fn release_l3(&mut self, id: u32) {
@@ -163,7 +159,7 @@ impl NhIdAllocator {
         if bitmap_id == 0 || bitmap_id > NH_ID_MAX as usize {
             return;
         }
-        self.bitmap[bitmap_id] = false;
+        self.bitmap[bitmap_id] &= !Self::tag_bit(id);
     }
 
     /// Reserve an ID seen during startup adoption (kernel already has
@@ -176,6 +172,11 @@ impl NhIdAllocator {
     ///   match any rustbgpd nexthop-owner reservation.
     /// - [`NhIdError::OutOfRange`] if `bitmap_id` is 0 or > [`NH_ID_MAX`].
     pub fn reserve(&mut self, id: u32) -> Result<(), NhIdError> {
+        self.reserve_new(id).map(drop)
+    }
+
+    /// False for IDs already held, including standby members invisible to kernel GC.
+    pub(crate) fn reserve_new(&mut self, id: u32) -> Result<bool, NhIdError> {
         if !Self::is_any_rustbgpd(id) {
             return Err(NhIdError::NotOurs(id));
         }
@@ -183,8 +184,10 @@ impl NhIdAllocator {
         if bitmap_id == 0 || bitmap_id > NH_ID_MAX as usize {
             return Err(NhIdError::OutOfRange(id));
         }
-        self.bitmap[bitmap_id] = true;
-        Ok(())
+        let bit = Self::tag_bit(id);
+        let fresh = self.bitmap[bitmap_id] & bit == 0;
+        self.bitmap[bitmap_id] |= bit;
+        Ok(fresh)
     }
 
     /// `true` when `id`'s high-nibble matches one of the existing L2
@@ -248,13 +251,17 @@ impl NhIdAllocator {
         (id & TAG_MASK) == L3_NHG_TAG
     }
 
-    fn alloc_bitmap_slot(&mut self) -> Result<u32, NhIdError> {
+    fn tag_bit(id: u32) -> u8 {
+        1 << (id >> 28)
+    }
+
+    fn alloc_tagged(&mut self, tag: u32) -> Result<u32, NhIdError> {
         // Skip slot 0 (always reserved); first-fit linear scan.
         for (i, used) in self.bitmap.iter_mut().enumerate().skip(1) {
-            if !*used {
-                *used = true;
+            if *used == 0 {
+                *used = Self::tag_bit(tag);
                 let slot: u32 = i.try_into().expect("bitmap size fits in u32");
-                return Ok(slot);
+                return Ok(tag | slot);
             }
         }
         Err(NhIdError::Exhausted)
@@ -456,12 +463,27 @@ mod tests {
     }
 
     #[test]
+    fn late_nexthop_inventory_cannot_free_a_live_slot_in_another_layer() {
+        let mut a = NhIdAllocator::new();
+        let live = a.alloc_vtep_nh().unwrap();
+        let leftover = L3_VTEP_NH_TAG | 1;
+        a.reserve(leftover).unwrap();
+        a.reserve(leftover).unwrap();
+        a.release_l3(leftover);
+        assert_ne!(a.alloc_vtep_nh().unwrap(), live);
+        a.release(live);
+        assert_eq!(a.alloc_l3_vtep_nh().unwrap(), leftover);
+    }
+    #[test]
     fn reserve_is_idempotent_on_same_id() {
         let mut a = NhIdAllocator::new();
         a.reserve(VTEP_NH_TAG | 5).unwrap();
         a.reserve(VTEP_NH_TAG | 5).unwrap(); // idempotent — no error
-        // Slot 5 still used.
-        assert!(a.bitmap[5]);
+        // One release clears both observations of the same ID.
+        a.release(VTEP_NH_TAG | 5);
+        for expected in 1..=5 {
+            assert_eq!(a.alloc_vtep_nh().unwrap(), VTEP_NH_TAG | expected);
+        }
     }
 
     #[test]
