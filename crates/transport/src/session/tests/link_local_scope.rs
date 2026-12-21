@@ -98,6 +98,36 @@ fn scoped_session(config: TransportConfig) -> PeerSession {
     )
 }
 
+#[tokio::test]
+async fn reconnect_requires_a_permit_for_the_resolved_scope() {
+    let config = scoped_config("eth1", 4, snapshot_with("eth1", 9));
+    let manager = config.link_state.clone();
+    let mut session = scoped_session(config);
+    manager.set_bfd_scope(Some(4));
+    session.start_connect_attempt();
+    assert_eq!(scope_of(&session.config), Some(4));
+    assert_eq!(
+        session.link_local_next_hop_scope.as_ref().unwrap().ifindex,
+        4
+    );
+    let error = session
+        .connect_task
+        .take()
+        .unwrap()
+        .await
+        .unwrap()
+        .expect_err("scope 9 has no permit");
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    manager.set_bfd_scope(Some(9));
+    session.start_connect_attempt();
+    assert_eq!(scope_of(&session.config), Some(9));
+    assert_eq!(
+        session.link_local_next_hop_scope.as_ref().unwrap().ifindex,
+        9
+    );
+    session.connect_task.take().unwrap().abort();
+}
+
 /// The connect attempt dials the recreated interface's index and carries it
 /// into the next-hop scope of routes learned on the new session.
 #[tokio::test]

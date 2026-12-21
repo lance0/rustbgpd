@@ -867,6 +867,7 @@ mod linux {
         SessionState, TimerKind,
     };
     use rustbgpd_telemetry::BgpMetrics;
+    use rustbgpd_transport::LinkStateFeed;
     use socket2::{Domain, Protocol, Socket, Type};
     use tokio::io::Interest;
     use tokio::net::UdpSocket;
@@ -1062,6 +1063,7 @@ mod linux {
             state_change_tx,
             shutdown,
             reload_rx,
+            LinkStateFeed::default(),
         ))
     }
 
@@ -1079,6 +1081,7 @@ mod linux {
         state_change_tx: BfdStateChangeSender,
         shutdown: CancellationToken,
         reload_rx: mpsc::Receiver<BfdReloadCommand>,
+        links: LinkStateFeed,
     ) -> BfdRuntimeHandle {
         let prepared = prepared.unwrap_or_default();
         let task_shutdown = shutdown.clone();
@@ -1092,6 +1095,7 @@ mod linux {
                 &event_tx,
                 &state_change_tx,
                 &task_shutdown,
+                links,
             )
             .await;
         });
@@ -1150,6 +1154,7 @@ mod linux {
     /// until `end_at`, then is dropped.
     struct AdminDownLinger {
         packet: ControlPacket,
+        peer_interface: String,
         destination: SocketAddr,
         multihop: bool,
         tx_interval_us: u32,
@@ -1203,6 +1208,7 @@ mod linux {
     }
 
     struct Actor {
+        links: LinkStateFeed,
         /// `peer` metric values of every configured session, enabled or not.
         configured_peers: HashSet<String>,
         sessions: BTreeMap<IpAddr, Entry>,
@@ -1286,6 +1292,7 @@ mod linux {
         event_tx: &broadcast::Sender<BfdRuntimeEvent>,
         state_change_tx: &BfdStateChangeSender,
         shutdown: &CancellationToken,
+        links: LinkStateFeed,
     ) {
         let PreparedRuntime {
             single_hop,
@@ -1294,6 +1301,7 @@ mod linux {
         let ((mut rx_v4, tx_v4), (mut rx_v6, tx_v6)) = split_sockets(single_hop);
         let ((mut rx_mh_v4, tx_mh_v4), (mut rx_mh_v6, tx_mh_v6)) = split_sockets(multihop);
         let mut actor = Actor {
+            links,
             configured_peers: HashSet::new(),
             sessions: BTreeMap::new(),
             lingering: BTreeMap::new(),
@@ -1522,12 +1530,8 @@ mod linux {
             metrics: &BgpMetrics,
             status_tx: &watch::Sender<Vec<BfdStatus>>,
         ) {
-            let wanted: BTreeMap<IpAddr, &BfdSessionParams> = desired
-                .sessions
-                .iter()
-                .filter(|s| s.enabled)
-                .map(|s| (s.peer, s))
-                .collect();
+            let wanted: BTreeMap<IpAddr, &BfdSessionParams> =
+                desired.sessions.iter().map(|s| (s.peer, s)).collect();
 
             // Drain sessions no longer desired (absent or disabled).
             let stale: Vec<IpAddr> = self
@@ -1535,14 +1539,15 @@ mod linux {
                 .keys()
                 .copied()
                 .filter(|peer| {
-                    wanted
-                        .get(peer)
-                        .is_none_or(|params| self.sessions[peer].revision != params.revision)
+                    wanted.get(peer).is_none_or(|params| {
+                        !params.enabled || self.sessions[peer].revision != params.revision
+                    })
                 })
                 .collect();
             if !stale.is_empty() {
                 for peer in stale {
-                    self.admin_down_and_remove(peer, metrics);
+                    let retired = wanted.get(&peer).is_some_and(|p| p.waits_for_interface());
+                    self.admin_down_and_remove(peer, metrics, retired);
                 }
                 // Purge once before same-address replacements start: their timer
                 // epochs begin at zero and must never match a retired deadline.
@@ -1568,6 +1573,12 @@ mod linux {
 
             // Start missing sessions; refresh metadata on existing ones.
             for (peer, params) in wanted {
+                if !params.enabled {
+                    if params.waits_for_interface() {
+                        self.lingering.remove(&peer);
+                    }
+                    continue;
+                }
                 if let Some(entry) = self.sessions.get_mut(&peer) {
                     entry.strict = params.strict;
                 } else {
@@ -1618,7 +1629,7 @@ mod linux {
         /// window is no longer than one retry interval (for example
         /// `DetectMult` 1), extend it to two retry intervals so at least one
         /// retry can fit before the end.
-        fn admin_down_and_remove(&mut self, peer: IpAddr, metrics: &BgpMetrics) {
+        fn admin_down_and_remove(&mut self, peer: IpAddr, metrics: &BgpMetrics, retired: bool) {
             let Some(entry) = self.sessions.get_mut(&peer) else {
                 return;
             };
@@ -1650,17 +1661,22 @@ mod linux {
             };
             let destination = entry.destination;
             let multihop = entry.multihop;
-            let actions = entry.session.administratively_down();
+            let mut actions = entry.session.administratively_down();
+            // Preserve the transition but never address the new owner of the index.
+            if retired {
+                actions.retain(|action| !matches!(action, Action::SendPacket(_)));
+            }
             let packet = actions.iter().find_map(|action| match action {
                 Action::SendPacket(packet) => Some(packet.clone()),
                 _ => None,
             });
             self.apply(peer, actions, metrics);
-            if let Some(entry) = self.sessions.remove(&peer) {
-                // Free the discriminator and drop the demux index entry.
-                self.by_discriminator.remove(&entry.local_discriminator);
-                self.discriminators.release(entry.local_discriminator);
-            }
+            let entry = self
+                .sessions
+                .remove(&peer)
+                .expect("draining a live session");
+            self.by_discriminator.remove(&entry.local_discriminator);
+            self.discriminators.release(entry.local_discriminator);
             if let (Some(packet), Some((duration, tx_interval_us))) = (packet, linger) {
                 let now = Instant::now();
                 self.next_linger_generation = self.next_linger_generation.wrapping_add(1);
@@ -1668,6 +1684,7 @@ mod linux {
                 self.lingering.insert(
                     peer,
                     AdminDownLinger {
+                        peer_interface: entry.peer_interface,
                         packet,
                         destination,
                         multihop,
@@ -1792,15 +1809,18 @@ mod linux {
                         if linger.generation != d.epoch {
                             continue;
                         }
-                        let expired = now >= linger.end_at;
-                        let packet = linger.packet.clone();
-                        let destination = linger.destination;
-                        let multihop = linger.multihop;
-                        if expired {
+                        if now >= linger.end_at {
                             self.lingering.remove(&d.peer);
                             continue;
                         }
-                        self.send_packet(d.peer, destination, multihop, &packet, metrics);
+                        self.send_packet(
+                            d.peer,
+                            &linger.peer_interface,
+                            linger.destination,
+                            linger.multihop,
+                            &linger.packet,
+                            metrics,
+                        );
                         self.schedule_linger(d.peer, now);
                     }
                 }
@@ -1964,9 +1984,14 @@ mod linux {
             let Some(entry) = self.sessions.get(&peer) else {
                 return;
             };
-            let destination = entry.destination;
-            let multihop = entry.multihop;
-            if !self.send_packet(peer, destination, multihop, pkt, metrics) {
+            if !self.send_packet(
+                peer,
+                &entry.peer_interface,
+                entry.destination,
+                entry.multihop,
+                pkt,
+                metrics,
+            ) {
                 return;
             }
             if let Some(entry) = self.sessions.get_mut(&peer) {
@@ -1979,11 +2004,20 @@ mod linux {
         fn send_packet(
             &self,
             peer: IpAddr,
+            interface: &str,
             destination: SocketAddr,
             multihop: bool,
             pkt: &ControlPacket,
             metrics: &BgpMetrics,
         ) -> bool {
+            // The monitor may already know about a rename before the manager
+            // processes it. This also covers retries and the final shutdown send.
+            if let SocketAddr::V6(addr) = destination
+                && addr.scope_id() != 0
+                && self.links.scope_reassigned(interface, addr.scope_id())
+            {
+                return false;
+            }
             let socket = match (multihop, destination.is_ipv4()) {
                 (false, true) => &self.tx_v4,
                 (false, false) => &self.tx_v6,
@@ -2020,6 +2054,7 @@ mod linux {
             for (peer, linger) in std::mem::take(&mut self.lingering) {
                 self.send_packet(
                     peer,
+                    &linger.peer_interface,
                     linger.destination,
                     linger.multihop,
                     &linger.packet,
@@ -2432,6 +2467,7 @@ mod linux {
             let (event_tx, _) = broadcast::channel(8);
             let (state_change_tx, mut state_rx) = super::super::state_change_channel();
             let mut actor = Actor {
+                links: LinkStateFeed::default(),
                 configured_peers: HashSet::new(),
                 sessions: BTreeMap::new(),
                 lingering: BTreeMap::new(),
@@ -2555,6 +2591,7 @@ mod linux {
             let (event_tx, _) = broadcast::channel(8);
             let (state_change_tx, _state_rx) = super::super::state_change_channel();
             let mut actor = Actor {
+                links: LinkStateFeed::default(),
                 configured_peers: HashSet::new(),
                 sessions: BTreeMap::new(),
                 lingering: BTreeMap::new(),
@@ -2665,6 +2702,97 @@ mod linux {
                 SessionState::Up,
                 "peer packet must bring the session Up"
             );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn reassigned_scope_silences_active_and_lingering_transmissions() {
+            use super::*;
+            use rustbgpd_transport::{LinkSnapshot, LinkState};
+            use std::sync::Arc;
+            let snapshot = |name: &str| {
+                Arc::new(LinkSnapshot {
+                    valid: true,
+                    links: BTreeMap::from([(
+                        4,
+                        LinkState {
+                            name: name.into(),
+                            admin_up: true,
+                            lower_up: true,
+                        },
+                    )]),
+                    ..LinkSnapshot::default()
+                })
+            };
+            for already_lingering in [false, true] {
+                let metrics = BgpMetrics::new();
+                let (status_tx, _rx) = watch::channel(Vec::new());
+                let (links, rx) = watch::channel(snapshot("eth1"));
+                let receiver = std::net::UdpSocket::bind("[::1]:0").unwrap();
+                receiver.set_nonblocking(true).unwrap();
+                let sender = loopback_family_sockets(true).unwrap().tx;
+                sender.writable().await.unwrap();
+                let mut params = reload_params("fe80::2", 3);
+                let peer = params.peer;
+                params.peer_interface = "eth1".into();
+                params.scope_id = Some(4);
+                // A scoped destination with real loopback delivery, so an
+                // attempted send is observable without changing host interfaces.
+                let SocketAddr::V6(mut addr) = receiver.local_addr().unwrap() else {
+                    unreachable!()
+                };
+                addr.set_scope_id(4);
+                params.destination = SocketAddr::V6(addr);
+                let mut actor = socketless_actor(vec![params.clone()], &metrics, &status_tx);
+                actor.links = LinkStateFeed::new(rx, true);
+                actor.tx_v6 = Some(sender);
+                let mut packet = peer_packet(
+                    peer,
+                    actor.sessions[&peer].local_discriminator,
+                    SessionState::Init,
+                    300_000,
+                    3,
+                );
+                packet.ifindex = Some(4);
+                actor.on_packet(packet, &metrics, &status_tx);
+                assert_eq!(actor.sessions[&peer].session.state(), SessionState::Up);
+                tokio::time::advance(Duration::from_millis(300)).await;
+                actor.fire_due_timers(&metrics, &status_tx);
+                assert!(!recv_packets(&receiver).is_empty(), "live scope sends");
+                if already_lingering {
+                    actor.reconcile(&BfdRuntimeConfig::default(), &metrics, &status_tx);
+                    assert_eq!(recv_packets(&receiver)[0].state, SessionState::AdminDown);
+                    assert!(actor.lingering.contains_key(&peer));
+                }
+                links.send_replace(snapshot("other"));
+                tokio::time::advance(Duration::from_millis(300)).await;
+                actor.fire_due_timers(&metrics, &status_tx);
+                assert!(
+                    recv_packets(&receiver).is_empty(),
+                    "timer sent after reassignment"
+                );
+                if !already_lingering {
+                    // Retirement must also silence AdminDown if the snapshot
+                    // has become incomplete by the time the command arrives.
+                    links.send_replace(Arc::default());
+                    params.scope_id = Some(super::super::WAITING_INTERFACE_SCOPE);
+                    params.enabled = false;
+                    params.revision += 1;
+                    actor.reconcile(
+                        &BfdRuntimeConfig {
+                            sessions: vec![params],
+                        },
+                        &metrics,
+                        &status_tx,
+                    );
+                    assert!(!actor.sessions.contains_key(&peer));
+                    assert!(!actor.lingering.contains_key(&peer));
+                }
+                actor.drain(&metrics, &status_tx);
+                assert!(
+                    recv_packets(&receiver).is_empty(),
+                    "drain sent to the retired scope"
+                );
+            }
         }
 
         #[tokio::test(start_paused = true)]
@@ -3678,6 +3806,7 @@ mod linux {
             let (event_tx, mut event_rx) = broadcast::channel(8);
             let (state_change_tx, mut state_rx) = super::super::state_change_channel();
             let mut actor = Actor {
+                links: LinkStateFeed::default(),
                 configured_peers: HashSet::new(),
                 sessions: BTreeMap::new(),
                 lingering: BTreeMap::new(),
@@ -3771,6 +3900,7 @@ mod linux {
             let (event_tx, mut event_rx) = broadcast::channel(8);
             let (state_change_tx, _state_rx) = super::super::state_change_channel();
             let mut actor = Actor {
+                links: LinkStateFeed::default(),
                 configured_peers: HashSet::new(),
                 sessions: BTreeMap::new(),
                 lingering: BTreeMap::new(),
@@ -3904,6 +4034,7 @@ mod linux {
             let (event_tx, _event_rx) = broadcast::channel(8);
             let (state_change_tx, _state_rx) = super::super::state_change_channel();
             let mut actor = Actor {
+                links: LinkStateFeed::default(),
                 configured_peers: HashSet::new(),
                 sessions: BTreeMap::new(),
                 lingering: BTreeMap::new(),
@@ -4089,6 +4220,7 @@ mod linux {
                 state_tx,
                 CancellationToken::new(),
                 reload_rx,
+                LinkStateFeed::default(),
             );
             let timers =
                 timeout(Duration::from_secs(4), expect_poll_answer(&receiver, actor)).await;
@@ -4162,6 +4294,7 @@ mod linux {
                 states,
                 CancellationToken::new(),
                 reload_rx,
+                LinkStateFeed::default(),
             );
             status_rx.changed().await.unwrap();
             assert_eq!(status_rx.borrow().len(), 1);
@@ -4210,6 +4343,7 @@ mod linux {
                 state_tx,
                 CancellationToken::new(),
                 reload_rx,
+                LinkStateFeed::default(),
             );
             let prepared = PreparedRuntime {
                 single_hop: Some(RuntimeSockets {
@@ -4457,6 +4591,7 @@ mod linux {
             let (event_tx, _) = broadcast::channel(8);
             let (state_change_tx, _state_rx) = super::super::state_change_channel();
             let mut actor = Actor {
+                links: LinkStateFeed::default(),
                 configured_peers: HashSet::new(),
                 sessions: BTreeMap::new(),
                 lingering: BTreeMap::new(),

@@ -69,7 +69,7 @@ impl PeerManager {
 
     /// The read handle a session's transport config carries, with the
     /// neighbor's resolved `fast_external_failover` setting.
-    pub(super) fn link_state_feed(&self, enabled: bool) -> LinkStateFeed {
+    pub(crate) fn link_state_feed(&self, enabled: bool) -> LinkStateFeed {
         let feed = self
             .link_check
             .state

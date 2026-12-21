@@ -1146,16 +1146,19 @@ impl TransportConfig {
     /// Re-resolve a scoped link-local peer's interface by name, so a deleted
     /// and recreated interface (new index, same name) is followed. `Ok(true)`
     /// when the index changed, `Ok(false)` when it did not or the peer is not
-    /// scoped, `Err(name)` when no interface has that name now: the peer
-    /// cannot be dialed yet.
+    /// scoped, `Err(name)` when no usable interface has that name now.
     ///
     /// # Errors
-    /// Returns the interface name when it does not resolve.
+    /// Returns the name when unresolved or not yet permitted by strict BFD.
     pub fn refresh_link_local_scope(&mut self) -> Result<bool, String> {
         let Some(name) = self.link_local_interface() else {
             return Ok(false);
         };
-        let Some(ifindex) = self.link_state.resolve_interface(name) else {
+        let Some(ifindex) = self
+            .link_state
+            .resolve_interface(name)
+            .filter(|&index| self.link_state.bfd_permits_scope(index))
+        else {
             return Err(name.to_owned());
         };
         let changed = self.peer_scope_id != Some(ifindex);

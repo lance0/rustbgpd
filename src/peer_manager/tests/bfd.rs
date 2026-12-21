@@ -2587,7 +2587,7 @@ async fn renamed_interface_cannot_keep_its_old_bfd_registration() {
     let (links, rx) = watch::channel(super::link_failover::snapshot_with(interface, 4));
     mgr = mgr.with_link_failover(rx);
     let feed = mgr.link_state_feed(true);
-    mgr.peers.get_mut(&key).unwrap().transport_config.link_state = feed;
+    mgr.peers.get_mut(&key).unwrap().transport_config.link_state = feed.clone();
     mgr.mark_bfd_withheld(peer);
     mgr.republish_bfd_desired();
     assert!(desired.borrow().sessions[0].enabled);
@@ -2596,7 +2596,6 @@ async fn renamed_interface_cannot_keep_its_old_bfd_registration() {
     links.send_replace(super::link_failover::snapshot_with("other", 4));
     mgr.handle_links_changed();
     mgr.run_due_bfd_scope_refresh().await;
-    actor.abort();
     let mut late = up(peer);
     late.revision = 3;
     mgr.handle_bfd_state_change(late).await;
@@ -2611,6 +2610,67 @@ async fn renamed_interface_cannot_keep_its_old_bfd_registration() {
         !active && held,
         "old scope 4 belongs to other: still sending={active}, strict BGP held={held}"
     );
+    let retired = actor.await.unwrap().expect("retirement was acknowledged");
+    assert!(retired.sessions[0].waits_for_interface());
+    assert!(!retired.sessions[0].enabled);
+    let waiting = retired.sessions[0].revision;
+    assert_ne!(waiting, 3);
+    assert!(!feed.bfd_permits_scope(4));
+
+    // Reappearance is another acknowledged replacement, not permission to dial.
+    let (reload_tx, reload_rx) = mpsc::channel(1);
+    mgr = mgr.with_bfd_reload(reload_tx);
+    let actor = answer_reload(reload_rx, rustbgpd_bfd::SessionState::Down);
+    links.send_replace(super::link_failover::snapshot_with(interface, 9));
+    mgr.handle_links_changed();
+    mgr.run_due_bfd_scope_refresh().await;
+    let replacement = actor.await.unwrap().expect("replacement acknowledged");
+    let params = &replacement.sessions[0];
+    assert!(params.enabled);
+    assert_eq!(params.scope_id, Some(9));
+    assert_ne!(params.revision, waiting);
+    let mut stale = up(peer);
+    stale.revision = 3;
+    mgr.handle_bfd_state_change(stale).await;
+    assert!(mgr.bfd_withholding(&peer));
+    assert!(!feed.bfd_permits_scope(9));
+    let mut fresh = up(peer);
+    fresh.revision = params.revision;
+    mgr.handle_bfd_state_change(fresh).await;
+    assert!(!mgr.bfd_withholding(&peer));
+    assert!(feed.bfd_permits_scope(9));
+    assert!(!feed.bfd_permits_scope(4));
+}
+
+#[tokio::test]
+async fn relaxing_or_removing_strict_bfd_unpins_an_already_running_transport() {
+    let peer: IpAddr = "fe80::2".parse().unwrap();
+    for remove in [false, true] {
+        let (mut mgr, _desired, reload) =
+            link_local_bfd_mgr("eth1", true, fake_bfd_peer_handle(Arc::default()));
+        let key = PeerKey::new(peer, Some("eth1".into()));
+        let mut config = mgr.peers[&key].transport_config.clone();
+        mgr.mark_bfd_withheld(peer);
+        let mut permit = up(peer);
+        permit.revision = 3;
+        mgr.handle_bfd_state_change(permit).await;
+        assert!(!mgr.bfd_withholding(&peer));
+        assert!(config.refresh_link_local_scope().is_err());
+        let coupling = mgr.bfd_coupling.as_mut().unwrap();
+        let mut next = coupling.configured.clone();
+        if remove {
+            next.clear();
+        } else {
+            next.get_mut(&peer).unwrap().strict = false;
+        }
+        coupling.pending = Some(next);
+        coupling.reloading = true;
+        let actor = answer_reload(reload, rustbgpd_bfd::SessionState::Down);
+        mgr.commit_bfd_reload(None).await.unwrap();
+        actor.await.unwrap().unwrap();
+        assert_eq!(config.refresh_link_local_scope(), Ok(true));
+        assert_eq!(config.peer_scope_id, Some(9));
+    }
 }
 
 /// A recreated interface (same name, new index) moves the link-local BFD

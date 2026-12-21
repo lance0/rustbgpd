@@ -6383,6 +6383,7 @@ async fn run<T>(
             }
         }
     };
+    let bfd_links = peer_mgr.link_state_feed(false);
     // Retained: supervised by the shutdown `select!` below and joined by the
     // coordinated teardown after it.
     let mut peer_mgr_handle = tokio::spawn(async move {
@@ -6992,6 +6993,7 @@ async fn run<T>(
         bfd_state_change_tx,
         bfd_runtime_shutdown.clone(),
         bfd_reload_rx,
+        bfd_links,
     );
 
     // Spawn gRPC API server (keep JoinHandle for supervision)

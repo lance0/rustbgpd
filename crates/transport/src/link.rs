@@ -12,7 +12,7 @@
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use tokio::sync::watch;
 
@@ -216,22 +216,30 @@ fn link_local_scope(local: SocketAddr, peer: SocketAddr) -> Option<u32> {
     }
 }
 
-/// Read handle on the monitor's snapshot plus the neighbor's live
-/// `fast_external_failover` setting, carried in the transport config. The
-/// setting is shared with the peer manager, so a hot-applied opt-out reaches
-/// a running session without a rebuild. Runtime state, not configuration:
-/// two configs compare equal on it.
+#[derive(Debug, Default)]
+struct LinkControls {
+    enabled: AtomicBool,
+    // Zero means unconstrained. Strict peers pin dials to the permitted index.
+    bfd_scope: AtomicU32,
+}
+
+/// The monitor snapshot and live per-neighbor controls shared by the manager
+/// and all transport clones. Runtime state, not configuration: two configs
+/// compare equal on it.
 #[derive(Clone, Debug)]
 pub struct LinkStateFeed {
     receiver: Option<watch::Receiver<Arc<LinkSnapshot>>>,
-    enabled: Arc<AtomicBool>,
+    controls: Arc<LinkControls>,
 }
 
 impl Default for LinkStateFeed {
     fn default() -> Self {
         Self {
             receiver: None,
-            enabled: Arc::new(AtomicBool::new(true)),
+            controls: Arc::new(LinkControls {
+                enabled: AtomicBool::new(true),
+                ..LinkControls::default()
+            }),
         }
     }
 }
@@ -242,7 +250,10 @@ impl LinkStateFeed {
     pub fn new(receiver: watch::Receiver<Arc<LinkSnapshot>>, enabled: bool) -> Self {
         Self {
             receiver: Some(receiver),
-            enabled: Arc::new(AtomicBool::new(enabled)),
+            controls: Arc::new(LinkControls {
+                enabled: AtomicBool::new(enabled),
+                ..LinkControls::default()
+            }),
         }
     }
 
@@ -268,15 +279,44 @@ impl LinkStateFeed {
             .or_else(|| crate::socket_opts::interface_index(name))
     }
 
+    /// A complete snapshot identifies a different interface at this index.
+    /// An absent index or an invalid snapshot proves no reassignment.
+    #[must_use]
+    pub fn scope_reassigned(&self, name: &str, index: u32) -> bool {
+        self.receiver.as_ref().is_some_and(|rx| {
+            let snapshot = rx.borrow();
+            snapshot.valid
+                && snapshot
+                    .links
+                    .get(&index)
+                    .is_some_and(|link| link.name != name)
+        })
+    }
+
+    /// Restrict new link-local connections to the strict BFD scope. `None`
+    /// removes the restriction when strict mode is disabled.
+    pub fn set_bfd_scope(&self, scope: Option<u32>) {
+        self.controls
+            .bfd_scope
+            .store(scope.unwrap_or(0), Ordering::Relaxed);
+    }
+
+    /// A new inbound connection or automatic dial must use the permitted scope.
+    #[must_use]
+    pub fn bfd_permits_scope(&self, index: u32) -> bool {
+        let scope = self.controls.bfd_scope.load(Ordering::Relaxed);
+        scope == 0 || scope == index
+    }
+
     /// Whether fast external failover is on for this neighbor now.
     #[must_use]
     pub fn enabled(&self) -> bool {
-        self.enabled.load(Ordering::Relaxed)
+        self.controls.enabled.load(Ordering::Relaxed)
     }
 
     /// Hot-apply the neighbor's setting to every session sharing this feed.
     pub fn set_enabled(&self, enabled: bool) {
-        self.enabled.store(enabled, Ordering::Relaxed);
+        self.controls.enabled.store(enabled, Ordering::Relaxed);
     }
 }
 
