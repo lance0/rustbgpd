@@ -195,6 +195,7 @@ pub(super) fn snapshot_with(name: &str, ifindex: u32) -> Arc<rustbgpd_transport:
             ifindex,
             rustbgpd_transport::LinkState {
                 name: name.into(),
+                altnames: Vec::new(),
                 admin_up: true,
                 lower_up: true,
             },
@@ -290,6 +291,7 @@ fn loopback_links(primary_up: bool, other_up: bool) -> rustbgpd_transport::LinkS
                 1,
                 LinkState {
                     name: "test1".into(),
+                    altnames: Vec::new(),
                     admin_up: true,
                     lower_up: primary_up,
                 },
@@ -298,6 +300,7 @@ fn loopback_links(primary_up: bool, other_up: bool) -> rustbgpd_transport::LinkS
                 2,
                 LinkState {
                     name: "test2".into(),
+                    altnames: Vec::new(),
                     admin_up: true,
                     lower_up: other_up,
                 },
