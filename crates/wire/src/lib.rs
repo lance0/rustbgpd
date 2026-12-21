@@ -282,8 +282,8 @@ pub use orf::{
 pub use pmsi::{PmsiTunnel, PmsiTunnelIdentifier, PmsiTunnelType};
 pub use update::{ParsedUpdate, RevisedParsedUpdate};
 pub use validate::{
-    ErrorDisposition, UpdateError, UpdateValidationOptions, is_valid_ipv6_nexthop,
-    malformed_attr_disposition,
+    ErrorDisposition, UpdateError, UpdateValidationOptions, is_valid_ipv4_nexthop,
+    is_valid_ipv6_nexthop, malformed_attr_disposition,
 };
 
 // Re-export FlowSpec types

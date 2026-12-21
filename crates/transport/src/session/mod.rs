@@ -785,6 +785,10 @@ pub(crate) struct PeerSession {
     teardown_cause: Option<String>,
     /// Root cause of an in-flight local Cease/8 teardown.
     pending_outbound_teardown_cause: Option<crate::handle::SessionFailureCause>,
+    /// Test-only export socket-address override; production captures it from
+    /// the installed stream.
+    #[cfg(test)]
+    export_local_addr_override: Option<IpAddr>,
     #[cfg(test)]
     tcp_ao_apply_selection_override: Option<
         Box<
@@ -2792,6 +2796,8 @@ impl PeerSession {
             deferred_commands: VecDeque::new(),
             shared_encode_stops: shared_group::SharedEncodeStops::default(),
             #[cfg(test)]
+            export_local_addr_override: None,
+            #[cfg(test)]
             checkpoint_gate: None,
             #[cfg(test)]
             postcheck_gate: None,
@@ -4169,6 +4175,12 @@ impl PeerSession {
 
 #[cfg(test)]
 impl PeerSession {
+    /// Test-only: override the socket-local address captured into the export
+    /// profile, so ordinary IPv4 fixtures can use a routable address.
+    pub(super) fn test_set_export_local_addr(&mut self, addr: Option<IpAddr>) {
+        self.export_local_addr_override = addr;
+    }
+
     /// Test-only: install an already-connected `TcpStream` by splitting
     /// it into halves and spawning the writer task. Replaces direct
     /// `session.stream = Some(client)` assignments from the
