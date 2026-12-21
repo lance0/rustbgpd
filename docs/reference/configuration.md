@@ -2413,6 +2413,8 @@ routes may be exchanged via `MP_REACH_NLRI` / `MP_UNREACH_NLRI` using an
 IPv6 next hop. When rustbgpd advertises its own address (ordinary eBGP,
 next-hop self or injected self routes), IPv4 transport uses the local IPv4
 socket address in classic `NEXT_HOP`, even if `local_ipv6_nexthop` is set.
+If that socket address is not a valid BGP next hop (for example loopback),
+the configured IPv6 next hop is used instead.
 IPv6 transport, including unnumbered sessions, uses `local_ipv6_nexthop`
 when configured, otherwise the local IPv6 socket address. To advertise a
 specific IPv6 next hop for IPv4 routes over IPv4 transport, set it explicitly

@@ -394,6 +394,14 @@ fn check_mp_reach_next_hop(
 fn is_ipv6_link_local(addr: &std::net::Ipv6Addr) -> bool {
     (addr.segments()[0] & 0xffc0) == 0xfe80
 }
+/// Returns `true` if `addr` is a valid IPv4 next-hop for BGP advertisements.
+///
+/// Reuses the receiver's `NEXT_HOP` validation, rejecting unspecified,
+/// loopback, multicast, and broadcast addresses.
+#[must_use]
+pub fn is_valid_ipv4_nexthop(addr: &std::net::Ipv4Addr) -> bool {
+    check_next_hop(*addr).is_ok()
+}
 /// Returns `true` if `addr` is a valid IPv6 next-hop for BGP advertisements.
 ///
 /// Rejects unspecified (`::`), loopback (`::1`), multicast (`ff00::/8`),
