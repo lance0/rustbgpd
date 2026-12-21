@@ -2111,8 +2111,7 @@ impl RibManager {
         siblings.sort_by(|a, b| {
             a.next_hop
                 .cmp(&b.next_hop)
-                .then(a.peer.cmp_selection(b.peer))
-                .then(a.path_id.cmp(&b.path_id))
+                .then(crate::best_path::peer_tiebreak((a.peer, a.path_id), (b.peer, b.path_id)).0)
         });
         let mut next_hops = Vec::new();
         let mut seen: std::collections::BTreeSet<(IpAddr, Option<u32>)> =

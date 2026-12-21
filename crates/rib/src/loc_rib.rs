@@ -1421,7 +1421,8 @@ impl LocRib {
     /// stale rank, `LOCAL_PREF`, `AS_PATH` length, ORIGIN, MED, eBGP over iBGP,
     /// effective BGP Identifier (`ORIGINATOR_ID` when present; a locally
     /// originated route ranks first), `CLUSTER_LIST` length, peer address, then
-    /// inbound Add-Path path identifier. The MPLS label stack is route data, not
+    /// inbound Add-Path path identifier, then the stable handle for two live
+    /// handles of one endpoint. The MPLS label stack is route data, not
     /// a selection input; a same-peer relabel is caught by the `nlri` change
     /// check so the reflected label stays current.
     pub fn recompute_vpn<'a>(
@@ -1459,11 +1460,11 @@ impl LocRib {
     /// Selection for a key whose stored best an UPDATE left in place: only
     /// `challengers`, the paths the UPDATE changed, can displace it, since
     /// the stored best was the minimum of the other paths. A challenger
-    /// replaces it only when strictly better. A tie keeps the stored best:
-    /// `PeerId::cmp_resolved` gives two live handles on one endpoint (a
-    /// superseded and a new session) the same rank, so identical paths from
-    /// both compare equal, where a full rescan would take `HashMap`
-    /// iteration order. Returns whether the selection changed.
+    /// replaces it only when strictly better. Equal paths from the same
+    /// peer/path identity keep the stored best; two live handles on one
+    /// endpoint order by the immutable `PeerId` after the endpoint and path
+    /// identifier, matching a full rescan. Returns whether the selection
+    /// changed.
     ///
     /// The stored copy stands in for the Adj-RIB-In copy: every writer that
     /// changes a stored path in place or removes it recomputes its key in
@@ -1560,8 +1561,9 @@ impl LocRib {
     /// costs): stale rank, `LOCAL_PREF`, `AS_PATH` length, ORIGIN, MED, eBGP
     /// over iBGP, effective BGP Identifier (`ORIGINATOR_ID` when present; a
     /// locally originated route ranks first), `CLUSTER_LIST` length, peer
-    /// address, then inbound Add-Path path identifier. The MPLS label stack is
-    /// route data, not a selection input; a same-peer relabel is caught by the
+    /// address, then inbound Add-Path path identifier, then the stable handle
+    /// for two live handles of one endpoint. The MPLS label stack is route
+    /// data, not a selection input; a same-peer relabel is caught by the
     /// `nlri` change check so the reflected label stays current.
     pub fn recompute_labeled<'a>(
         &mut self,
@@ -2133,10 +2135,11 @@ fn vpn_cmp_chain(
         return cmp;
     }
 
-    // Lowest peer address, then inbound Add-Path identifier: the family
-    // negotiates Add-Path, so one peer can hold several otherwise-tied
-    // routes. The identifier has no preference semantics (RFC 7911 §2);
-    // it only makes the order total, independent of candidate order.
+    // Lowest peer address, then inbound Add-Path identifier, then the
+    // immutable peer handle: the family negotiates Add-Path, so one peer
+    // can hold several otherwise-tied routes. The identifier has no
+    // preference semantics (RFC 7911 §2); it only makes the order total,
+    // independent of candidate order.
     crate::best_path::peer_tiebreak((a.peer, a.path_id), (b.peer, b.path_id)).0
 }
 
@@ -2211,10 +2214,11 @@ fn vpn_cmp_chain_legacy(
         return cmp;
     }
 
-    // Lowest peer address, then inbound Add-Path identifier: the family
-    // negotiates Add-Path, so one peer can hold several otherwise-tied
-    // routes. The identifier has no preference semantics (RFC 7911 §2);
-    // it only makes the order total, independent of candidate order.
+    // Lowest peer address, then inbound Add-Path identifier, then the
+    // immutable peer handle: the family negotiates Add-Path, so one peer
+    // can hold several otherwise-tied routes. The identifier has no
+    // preference semantics (RFC 7911 §2); it only makes the order total,
+    // independent of candidate order.
     crate::best_path::peer_tiebreak((a.peer, a.path_id), (b.peer, b.path_id)).0
 }
 
@@ -2348,10 +2352,11 @@ fn labeled_cmp_chain(
         return cmp;
     }
 
-    // Lowest peer address, then inbound Add-Path identifier: the family
-    // negotiates Add-Path, so one peer can hold several otherwise-tied
-    // routes. The identifier has no preference semantics (RFC 7911 §2);
-    // it only makes the order total, independent of candidate order.
+    // Lowest peer address, then inbound Add-Path identifier, then the
+    // immutable peer handle: the family negotiates Add-Path, so one peer
+    // can hold several otherwise-tied routes. The identifier has no
+    // preference semantics (RFC 7911 §2); it only makes the order total,
+    // independent of candidate order.
     crate::best_path::peer_tiebreak((a.peer, a.path_id), (b.peer, b.path_id)).0
 }
 
@@ -2426,10 +2431,11 @@ fn labeled_cmp_chain_legacy(
         return cmp;
     }
 
-    // Lowest peer address, then inbound Add-Path identifier: the family
-    // negotiates Add-Path, so one peer can hold several otherwise-tied
-    // routes. The identifier has no preference semantics (RFC 7911 §2);
-    // it only makes the order total, independent of candidate order.
+    // Lowest peer address, then inbound Add-Path identifier, then the
+    // immutable peer handle: the family negotiates Add-Path, so one peer
+    // can hold several otherwise-tied routes. The identifier has no
+    // preference semantics (RFC 7911 §2); it only makes the order total,
+    // independent of candidate order.
     crate::best_path::peer_tiebreak((a.peer, a.path_id), (b.peer, b.path_id)).0
 }
 

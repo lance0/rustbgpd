@@ -31,7 +31,7 @@ fn source(peer: u8) -> Ipv4Addr {
 }
 
 /// Attribute variants with few distinct ranks, so most pairs tie down to the
-/// peer address and path identifier steps.
+/// peer address, path identifier and stable handle steps.
 fn variant_attrs(variant: u8) -> Arc<AttrSet> {
     let mut attrs = vec![
         PathAttribute::Origin(Origin::Igp),
@@ -555,8 +555,9 @@ fn an_ineligible_vpn_challenger_does_not_displace_the_stored_best() {
     check_bests(&manager, 0);
 }
 
-/// Two live handles on one endpoint share a selection rank, so identical
-/// paths from both compare equal. The stored best stays selected.
+/// Two live handles on one endpoint share an endpoint rank, but route
+/// selection orders them by the immutable handle. The stored lower handle
+/// stays selected against the newer challenger.
 #[test]
 fn an_equal_challenger_does_not_displace_the_stored_best() {
     let endpoint = crate::peer_id::PeerEndpoint::new("fe80::1".parse().unwrap(), Some("eth0"));
@@ -565,6 +566,7 @@ fn an_equal_challenger_does_not_displace_the_stored_best() {
     let new = PeerId::allocate(endpoint);
     assert_ne!(old, new);
     assert_eq!(old.cmp_selection(new), std::cmp::Ordering::Equal);
+    let (stored, challenger) = if old < new { (old, new) } else { (new, old) };
 
     let mut manager = manager();
     let from = |peer: PeerId| {
@@ -572,7 +574,7 @@ fn an_equal_challenger_does_not_displace_the_stored_best() {
         (vpn.peer, labeled.peer) = (peer, peer);
         (vpn, labeled)
     };
-    for (session, peer) in [(1, old), (2, new)] {
+    for (session, peer) in [(1, stored), (2, challenger)] {
         manager.handle_update(registering_peer_up(peer, session));
         let (vpn, labeled) = from(peer);
         manager.handle_update(RibUpdate::VpnRoutesReceived {
@@ -588,16 +590,204 @@ fn an_equal_challenger_does_not_displace_the_stored_best() {
             withdrawn: vec![],
         });
     }
-    let (vpn, labeled) = from(new);
-    assert_eq!(manager.ribs[&new].vpn_len(), 1);
-    assert_eq!(manager.ribs[&new].labeled_len(), 1);
-    assert_eq!(manager.loc_rib.get_vpn(&vpn.nlri.key()).unwrap().peer, old);
+    let (vpn, labeled) = from(challenger);
+    assert_eq!(manager.ribs[&challenger].vpn_len(), 1);
+    assert_eq!(manager.ribs[&challenger].labeled_len(), 1);
+    assert_eq!(
+        manager.loc_rib.get_vpn(&vpn.nlri.key()).unwrap().peer,
+        stored
+    );
     assert_eq!(
         manager
             .loc_rib
             .get_labeled(&labeled.nlri.key())
             .unwrap()
             .peer,
-        old
+        stored
     );
+}
+
+/// The predecessor's LLGR-retained path and its successor's received
+/// `LLGR_STALE` path, from different ASes, tie on every selection step until
+/// the final handle order. Returns the AS of the VPN, labeled and unicast
+/// bests after a better third path is withdrawn.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one fixture drives the three families through the same arrival and deletion order"
+)]
+fn tied_speaker_bests(successor_first: bool) -> [u32; 3] {
+    const UNICAST: (Afi, Safi) = (Afi::Ipv4, Safi::Unicast);
+    let endpoint = crate::peer_id::PeerEndpoint::new("192.0.2.7".parse().unwrap(), None);
+    let old = PeerId::allocate(endpoint.clone());
+    let new = PeerId::allocate(endpoint);
+    let other = peer_v4(source(1));
+    let mut manager = manager();
+    let attributes = |asn: u32, local_pref: u32, stale: bool| {
+        let mut attrs = vec![
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath {
+                segments: vec![AsPathSegment::AsSequence(vec![asn])],
+            }),
+            PathAttribute::LocalPref(local_pref),
+        ];
+        if stale {
+            attrs.push(PathAttribute::Communities(vec![
+                rustbgpd_wire::COMMUNITY_LLGR_STALE,
+            ]));
+        }
+        AttrSet::new(attrs)
+    };
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 24);
+    let send = |manager: &mut RibManager, peer: PeerId, attributes: Arc<AttrSet>, up: bool| {
+        register_test_peer(manager, peer, 0);
+        let (mut vpn, mut labeled) = (vpn_route(0, 0, 0, 0), labeled_route(0, 0, 0, 0));
+        let mut unicast = make_route(prefix, Ipv4Addr::new(192, 0, 2, 1));
+        (vpn.peer, labeled.peer, unicast.peer) = (peer, peer, peer);
+        vpn.origin_type = crate::route::RouteOrigin::Ebgp;
+        labeled.origin_type = crate::route::RouteOrigin::Ebgp;
+        vpn.attributes = Arc::clone(&attributes);
+        labeled.attributes = Arc::clone(&attributes);
+        unicast.attributes = attributes;
+        let (vpn_key, labeled_key) = (vpn.key(), labeled.key());
+        manager.handle_update(RibUpdate::VpnRoutesReceived {
+            peer,
+            session_id: 0,
+            announced: if up { vec![vpn] } else { vec![] },
+            withdrawn: if up { vec![] } else { vec![vpn_key] },
+        });
+        manager.handle_update(RibUpdate::LabeledRoutesReceived {
+            peer,
+            session_id: 0,
+            announced: if up { vec![labeled] } else { vec![] },
+            withdrawn: if up { vec![] } else { vec![labeled_key] },
+        });
+        manager.enqueue_routes_received(
+            peer,
+            if up { vec![unicast] } else { vec![] },
+            if up {
+                vec![]
+            } else {
+                vec![(Prefix::V4(prefix), 0)]
+            },
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            None,
+        );
+        drain_route_chunks(manager);
+    };
+    let retain_old = |manager: &mut RibManager| {
+        send(manager, old, attributes(65001, 100, false), true);
+        let RibUpdate::PeerGracefulRestart {
+            peer,
+            session_id,
+            restart_time,
+            stale_routes_time,
+            mut gr_families,
+            peer_notification_gr,
+            peer_llgr_capable,
+            mut peer_llgr_families,
+            llgr_stale_time,
+        } = graceful_restart(old, true)
+        else {
+            unreachable!()
+        };
+        gr_families.push(UNICAST);
+        let mut unicast = peer_llgr_families[0];
+        (unicast.afi, unicast.safi) = UNICAST;
+        peer_llgr_families.push(unicast);
+        manager.handle_update(RibUpdate::PeerGracefulRestart {
+            peer,
+            session_id,
+            restart_time,
+            stale_routes_time,
+            gr_families,
+            peer_notification_gr,
+            peer_llgr_capable,
+            peer_llgr_families,
+            llgr_stale_time,
+        });
+        manager.sweep_gr_stale(old);
+        old.supersede();
+    };
+    if successor_first {
+        send(&mut manager, new, attributes(65002, 100, true), true);
+        retain_old(&mut manager);
+    } else {
+        retain_old(&mut manager);
+        send(&mut manager, new, attributes(65002, 100, true), true);
+    }
+    send(&mut manager, other, attributes(65003, 200, false), true);
+    send(&mut manager, other, attributes(65003, 200, false), false);
+
+    let vpn = vpn_route(0, 0, 0, 0).nlri.key();
+    let labeled = labeled_route(0, 0, 0, 0).nlri.key();
+    let asn = |attributes: &AttrSet| {
+        attributes
+            .iter()
+            .find_map(|attr| match attr {
+                PathAttribute::AsPath(path) => path.asns().next(),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert_eq!(manager.ribs[&old].vpn_len(), 1);
+    assert_eq!(manager.ribs[&new].vpn_len(), 1);
+    let (old_path, new_path) = (
+        manager.ribs[&old].get(&Prefix::V4(prefix), 0).unwrap(),
+        manager.ribs[&new].get(&Prefix::V4(prefix), 0).unwrap(),
+    );
+    assert_ne!(
+        crate::best_path::best_path_cmp(old_path, new_path),
+        std::cmp::Ordering::Equal
+    );
+    let expected = if old < new { 65001 } else { 65002 };
+    let bests = [
+        asn(&manager.loc_rib.get_vpn(&vpn).unwrap().attributes),
+        asn(&manager.loc_rib.get_labeled(&labeled).unwrap().attributes),
+        asn(&manager.loc_rib.get(&Prefix::V4(prefix)).unwrap().attributes),
+    ];
+    assert_eq!(
+        bests, [expected; 3],
+        "every family selects the lower handle in either arrival order"
+    );
+    manager.handle_update(RibUpdate::PeerDeleted {
+        peer: old,
+        label: None,
+        keep_series: true,
+    });
+    let best = manager.loc_rib.get(&Prefix::V4(prefix)).unwrap();
+    assert_eq!(asn(&best.attributes), 65002, "the deletion settles it");
+    assert!(old.release() && new.release());
+    bests
+}
+
+/// One history, the only order production sends: the same route every time.
+#[test]
+fn tied_speakers_select_one_route_for_one_history() {
+    let runs: Vec<_> = (0..32).map(|_| tied_speaker_bests(false)).collect();
+    let distinct = |family: usize| {
+        let set: BTreeSet<u32> = runs.iter().map(|run| run[family]).collect();
+        set
+    };
+    println!(
+        "vpn {:?} labeled {:?} unicast {:?}",
+        distinct(0),
+        distinct(1),
+        distinct(2)
+    );
+    assert_eq!(distinct(2).len(), 1, "unicast");
+    assert_eq!(
+        (distinct(0).len(), distinct(1).len()),
+        (1, 1),
+        "VPN, labeled"
+    );
+}
+
+/// The unicast choice between the two routes is their stable handle order,
+/// not the first one seen.
+#[test]
+fn tied_speakers_select_the_same_unicast_route_in_either_order() {
+    assert_eq!(tied_speaker_bests(false)[2], tied_speaker_bests(true)[2]);
 }

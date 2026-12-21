@@ -806,11 +806,11 @@ impl RibManager {
     /// the affected path IDs changed. A key whose stored best is not among
     /// them is then selected from those entries and the stored best alone;
     /// no untouched path can win, since the stored best was the minimum of
-    /// them. A challenger that ties the stored best leaves it selected:
-    /// `PeerId::cmp_resolved` ranks two live handles on one endpoint (a
-    /// superseded and a new session) equally, where a full rescan would take
-    /// `HashMap` iteration order. Every other caller passes `None` and each
-    /// key is selected from all of its stored paths.
+    /// them. A challenger that ties the stored best leaves it selected; two
+    /// live handles on one endpoint are ordered by the immutable peer handle
+    /// after the endpoint and path identifier, matching a full rescan. Every
+    /// other caller passes `None` and each key is selected from all of its
+    /// stored paths.
     #[expect(
         clippy::too_many_lines,
         reason = "VPN recompute keeps the candidate choice, loc-rib selection and the Loc-RIB tap together"

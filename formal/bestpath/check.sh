@@ -56,9 +56,9 @@ reject() {
     done
     echo "Rejected: $mutation ($(sed -n 's/^\(.*\): checked .*differed \([1-9][0-9]*\).*/\1 \2/p' "$work/replay.log" | paste -sd, | sed 's/,/, /g'))"
 }
-# Each exchange of two neighboring decision steps, stale/RPKI to peer/path ID.
-for step in {0..11}; do
+# Each exchange of two neighboring decision steps, stale/RPKI to path ID/handle.
+for step in {0..12}; do
     reject "swap:$step" "unicast pair"
 done
-# Arrival order in place of the endpoint and path identifier.
+# Arrival order in place of the endpoint, path identifier and handle.
 reject arrival {unicast,vpn,labeled}\ {pair,select,update}
