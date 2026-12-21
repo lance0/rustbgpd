@@ -509,6 +509,36 @@ fn restore_and_handoff_preserve_only_the_obligation_they_own() {
 }
 
 #[test]
+fn restored_downtime_proof_follows_only_the_retained_supplier_until_settlement() {
+    let cell = crate::handle::RetainedConnectionState::default();
+    cell.set(Some(retained()));
+    cell.bind_import_purge();
+    assert!(!cell.restore_requires_purge());
+    assert!(cell.import_claim_predates_change());
+    assert!(!cell.import_retention_claim());
+
+    let successor = crate::handle::RetainedConnectionState::default();
+    successor.inherit(&cell);
+    assert!(successor.import_claim_predates_change());
+    assert!(
+        successor.establish(7).is_none(),
+        "no purge cutoff on redial"
+    );
+    assert!(!successor.import_claim_predates_change());
+    assert!(successor.finish_connection(Some(retained()), "test", |_, _| true));
+    assert!(
+        successor.restore_requires_purge(),
+        "a new supplier has no proof"
+    );
+
+    cell.settle_redial();
+    assert!(!cell.import_claim_predates_change());
+    assert_eq!(cell.get().unwrap().session_id, 7);
+    cell.bind_import_purge();
+    assert_eq!(cell.commit_import_claim(), Some(7));
+}
+
+#[test]
 fn discarding_a_stage_either_side_of_redial_leaves_no_end_for_the_next_commit() {
     for before in [true, false] {
         let cell = crate::handle::RetainedConnectionState::default();

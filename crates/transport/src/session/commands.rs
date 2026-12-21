@@ -1898,7 +1898,9 @@ impl PeerSession {
                 self.reconnect_timer = None;
                 if matches!(cmd, PeerCommand::BfdWithhold) {
                     if self.fsm.state() != SessionState::Established {
+                        self.preserve_retained_on_bfd_withhold = true;
                         self.drive_fsm(Event::BfdDown).await;
+                        self.preserve_retained_on_bfd_withhold = false;
                     }
                     return ControlFlow::Continue(());
                 }

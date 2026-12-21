@@ -704,6 +704,17 @@ async fn failed_publish_rollback_withdraws_the_later_suppliers_candidate_route()
 
 #[tokio::test]
 async fn failed_publish_rollback_keeps_routes_when_a_member_went_down_before_apply() {
+    check_pre_apply_disconnect(false).await;
+}
+
+#[tokio::test]
+async fn failed_publish_rollback_keeps_routes_when_idle_arrives_between_restores() {
+    check_pre_apply_disconnect(true).await;
+}
+
+async fn check_pre_apply_disconnect(retire_between_restores: bool) {
+    use crate::config_transaction_control::apply_live_policy_test_transaction_failing_publish;
+
     let (mut mgr, _, rib) = manager_with_rib();
     mgr.replace_current_config(load_test_config(CONFIG));
     mgr.dynamic_ranges = PeerManager::parse_dynamic_ranges(&mgr.current_config);
@@ -741,19 +752,38 @@ async fn failed_publish_rollback_keeps_routes_when_a_member_went_down_before_app
     mgr.rx = rx;
     mgr.internal_rx = Some(internal_rx);
     let task = tokio::spawn(mgr.run());
-    let callback_tx = tx.clone();
-    let callback_rib = rib_tx.clone();
-    let failure =
-        crate::config_transaction_control::apply_live_policy_test_transaction_failing_publish(
+    let retire = async {
+        inject_tx.send(notice).unwrap();
+        wait_for_retired_member_with_stale(&tx, &rib_tx, peer).await;
+    };
+    let candidate = tier_authorized_uds_test_config(&tightened());
+    let failure = if retire_between_restores {
+        let (relay, mut commands) = mpsc::channel(2);
+        let apply = apply_live_policy_test_transaction_failing_publish(
             tx.clone(),
-            internal,
-            tier_authorized_uds_test_config(&tightened()),
-            async move {
-                inject_tx.send(notice).unwrap();
-                wait_for_retired_member_with_stale(&callback_tx, &callback_rib, peer).await;
-            },
-        )
-        .await;
+            relay,
+            candidate,
+            async {},
+        );
+        // The transaction sends the snapshot restore only after the live
+        // policy restore replies. Hold just that command at the mailbox
+        // until the manager has processed the real idle notification.
+        let forward = async {
+            while let Some(command) = commands.recv().await {
+                if matches!(command, InternalCommand::RestoreTransactionConfig { .. }) {
+                    retire.await;
+                    internal.send(command).await.unwrap();
+                    return;
+                }
+                internal.send(command).await.unwrap();
+            }
+            panic!("publication failure did not restore the config snapshot");
+        };
+        tokio::join!(apply, forward).0
+    } else {
+        apply_live_policy_test_transaction_failing_publish(tx.clone(), internal, candidate, retire)
+            .await
+    };
     assert!(
         matches!(
             failure,
@@ -763,10 +793,11 @@ async fn failed_publish_rollback_keeps_routes_when_a_member_went_down_before_app
     );
     let after = retention(&rib_tx, peer).await;
     assert_eq!(
-        after.stale_routes, 1,
-        "the member was down before the change and keeps its retained routes"
+        (after.stale_routes, after.next_deadline),
+        (1, before.next_deadline),
+        "the member went down before the change; its route and GR deadline must survive"
     );
-    assert_eq!(after.next_deadline, before.next_deadline);
+    assert_eq!(loc_rib_count(&rib_tx).await, 1);
     task.abort();
     rib.abort();
 }

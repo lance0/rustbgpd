@@ -1316,8 +1316,10 @@ a writer that refuses it all delay it further. A marker that a full
 writer refuses is offered again one second after the first outstanding
 refusal, in a pass that offers each session once and takes its visits
 from the same eight a tick (half of them while released markers also
-wait). Unicast
-markers follow the paced unicast release above. Tests, in which every
+wait). While a refused marker is ready for retry, other private families
+on that session queue their changes instead of taking the next writer
+slot. They resume after the retry succeeds or a new hold blocks the marker.
+Unicast markers follow the paced unicast release above. Tests, in which every
 receiver gets one marker per family and none before its rows: `vpn_release_448`,
 `rebuilt_rtc_memberships_448` and
 `refused_release_markers_448_drain_at_the_backlog_cadence_once_due` in

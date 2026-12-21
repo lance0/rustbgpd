@@ -545,10 +545,10 @@ releases or platforms, Add-Path, non-client peers, VPN families, churn or
 scale. The [Junos trial guide](../../tests/interop/scripts/rr-vjunos-bmp-trial.md)
 repeats either with an operator-supplied image.
 
-The pinned FRR 10.7.1 and GoBGP 4.10.0 BMP exporters cannot act as the
+The pinned FRR 10.7.1 and GoBGP 4.12.0 BMP exporters cannot act as the
 incumbent: they provide received-route pre/post-policy views and a local-RIB
 view, without the required RFC 8671 Adj-RIB-Out flag.
-[GoBGP 4.10.0 source inspection](https://github.com/osrg/gobgp/blob/v4.10.0/pkg/server/bmp.go#L181-L199)
+[GoBGP 4.12.0 source inspection](https://github.com/osrg/gobgp/blob/v4.12.0/pkg/server/bmp.go#L197-L217)
 confirms that the newer pin still selects received-route and best-path
 events.
 

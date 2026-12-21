@@ -118,9 +118,11 @@ pub struct BfdStateChange {
     pub remote_admin_down: bool,
     /// The local state this change moved from, or `None` for a **level
     /// re-report** (an "ack") emitted on reconcile rather than a real state
-    /// *transition*. The coupling treats an ack as release-only — it may
-    /// release a withheld session when BFD now permits BGP but never tears BGP
-    /// down. This re-confirms an unchanged session's current state to
+    /// *transition*. The coupling treats an ack as non-failing: it may release
+    /// a withheld session when BFD now permits BGP, and for a strict peer a
+    /// non-permitting ack may revoke admission and stop an unfinished
+    /// handshake, but it never tears an Established session down. This
+    /// re-confirms an unchanged session's current state to
     /// `PeerManager` when no new transition will arrive (startup registration,
     /// repeated enable, or session-task crash replacement), so a strict
     /// withhold can be released without trusting cached state or deadlocking.
@@ -1527,9 +1529,10 @@ mod linux {
             // session-task crash replacement) without trusting cached state or
             // deadlocking. An actual disable→re-enable advances the revision
             // and restarts the session in Down, so strict waits for a fresh
-            // handshake. The consumer treats an ack as release-only, so
-            // re-confirming a Down (e.g. a freshly (re)started session) never
-            // tears BGP down.
+            // handshake. The consumer treats an ack as non-failing:
+            // re-confirming Up releases a withhold, while re-confirming strict
+            // Down may withhold admission and stop a handshake in progress,
+            // but it never tears an Established BGP session down.
             let acks: Vec<BfdStateChange> = self
                 .sessions
                 .values()

@@ -1717,16 +1717,18 @@ impl PeerManager {
         }
 
         if !change.is_genuine_down(strict) {
-            // Init after remote AdminDown revokes permission to open a
-            // connection, but is not a failure of an established adjacency.
-            if strict && change.state == rustbgpd_bfd::SessionState::Init {
+            // Init after remote AdminDown and a fresh Down level report both
+            // revoke strict admission without failing an established
+            // adjacency. Send the withhold to the transport on every such
+            // report, so a surviving session cannot redial after TCP loss.
+            if strict {
                 let superseded = self.cancel_bfd_retry(peer, Some(BfdIntent::Start));
                 if (matches!(hold, None | Some(BfdHold::Recheck)) || superseded)
                     && let Err(error) = self.hold_bgp_for_bfd(peer, BfdIntent::Withhold).await
                 {
-                    warn!(%peer, %error, "BFD Init: failed to withhold new BGP sessions");
+                    warn!(%peer, %error, "BFD: failed to withhold new BGP sessions");
                 }
-            } else if strict || (change.previous.is_none() && hold == Some(BfdHold::Failure)) {
+            } else if change.previous.is_none() && hold == Some(BfdHold::Failure) {
                 self.cancel_bfd_retry(peer, Some(BfdIntent::Start));
             }
             return;

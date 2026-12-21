@@ -1454,6 +1454,29 @@ async fn send_unicast_update(
     next_hop_override: Vec<Option<rustbgpd_policy::NextHopAction>>,
     withdraw: Vec<(Prefix, u32)>,
 ) -> UpdateMessage {
+    send_unicast_update_with_local_addr(
+        None,
+        extended_nexthop,
+        route_server_client,
+        scoped,
+        announce,
+        next_hop_override,
+        withdraw,
+    )
+    .await
+}
+
+/// Send one outbound unicast update with an optional socket-local address
+/// override for fixtures that need a routable IPv4 transport.
+async fn send_unicast_update_with_local_addr(
+    local_addr: Option<IpAddr>,
+    extended_nexthop: bool,
+    route_server_client: bool,
+    scoped: bool,
+    announce: Vec<Route>,
+    next_hop_override: Vec<Option<rustbgpd_policy::NextHopAction>>,
+    withdraw: Vec<(Prefix, u32)>,
+) -> UpdateMessage {
     let (mut session, _rib_rx) = make_test_session_with_rib(65001, 65002);
     if scoped {
         configure_scoped_link_local_peer(&mut session);
@@ -1462,6 +1485,9 @@ async fn send_unicast_update(
     session.config.local_ipv6_nexthop = Some("2001:db8::1".parse().unwrap());
     let (client, mut server) = connected_stream_pair().await;
     session.test_install_stream(client);
+    if let Some(local_addr) = local_addr {
+        session.test_set_export_local_addr(Some(local_addr));
+    }
     session.negotiated = Some(Arc::new(negotiated_session(65002, extended_nexthop)));
     let mut update = empty_outbound_update();
     update.exact_export_snapshot = Some(session.publish_export_profile());
@@ -1820,8 +1846,10 @@ async fn ebgp_extended_nexthop_without_ipv6_next_hop_sends_ipv4_body() {
 
 #[tokio::test]
 async fn ebgp_extended_nexthop_over_ipv4_keeps_body_with_configured_ipv6() {
+    let local = Ipv4Addr::new(192, 0, 2, 10);
     for action in [None, Some(rustbgpd_policy::NextHopAction::Self_)] {
-        let msg = send_unicast_update(
+        let msg = send_unicast_update_with_local_addr(
+            Some(IpAddr::V4(local)),
             true,
             false,
             false,
@@ -1832,12 +1860,47 @@ async fn ebgp_extended_nexthop_over_ipv4_keeps_body_with_configured_ipv6() {
         .await;
         assert_eq!(&msg.nlri[..], &[24, 10, 0, 0]);
         let parsed = msg.parse(true, false, &[]).unwrap();
-        assert!(
-            parsed
-                .attributes
-                .contains(&PathAttribute::NextHop(Ipv4Addr::LOCALHOST))
-        );
+        assert!(parsed.attributes.contains(&PathAttribute::NextHop(local)));
         assert!(!attribute_type_codes(&msg.path_attributes).contains(&14));
+    }
+}
+
+#[tokio::test]
+async fn ebgp_extended_nexthop_over_loopback_next_hop_passes_receiver_validation() {
+    let configured: IpAddr = "2001:db8::1".parse().unwrap();
+    for action in [None, Some(rustbgpd_policy::NextHopAction::Self_)] {
+        let msg = send_unicast_update(
+            true,
+            false,
+            false,
+            vec![make_route(100)],
+            vec![action],
+            vec![],
+        )
+        .await;
+        let parsed = msg.parse(true, false, &[]).unwrap();
+        let has_body_nlri = !parsed.announced.is_empty();
+        let has_nlri = has_body_nlri
+            || parsed
+                .attributes
+                .iter()
+                .any(|attr| matches!(attr, PathAttribute::MpReachNlri(_)));
+        let validation = rustbgpd_wire::validate::validate_update_attributes(
+            &parsed.attributes,
+            has_nlri,
+            has_body_nlri,
+            true,
+        );
+        assert!(
+            validation.is_ok(),
+            "Extended Next Hop with a configured IPv6 next hop must pass receiver validation: {validation:?}"
+        );
+        let sent_next_hop = parsed.attributes.iter().find_map(|attr| match attr {
+            PathAttribute::MpReachNlri(mp) => Some(mp.next_hop),
+            PathAttribute::NextHop(addr) => Some(IpAddr::V4(*addr)),
+            _ => None,
+        });
+        assert_eq!(sent_next_hop, Some(configured));
     }
 }
 
@@ -2814,6 +2877,7 @@ async fn ipv6_unlock_needs_no_ipv4_refresh_on_ipv4_transport() {
     let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
     let (client, _server) = connected_stream_pair().await;
     session.test_install_stream(client);
+    session.test_set_export_local_addr(Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))));
     let mut neg = negotiated_session(65002, true);
     neg.negotiated_families = vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)];
     let families = establish_with(&mut session, &mut rib_rx, neg).await;
@@ -4530,6 +4594,7 @@ async fn action_only_profile_equivalence_matches_final_wire_bytes() {
                 session.config.local_ipv6_nexthop = Some("2001:db8::1".parse().unwrap());
                 let (client, mut server) = connected_stream_pair().await;
                 session.test_install_stream(client);
+                session.test_set_export_local_addr(Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))));
                 let mut negotiated = negotiated_session(remote_asn, enhe);
                 negotiated.negotiated_families = vec![(afi, Safi::Unicast)];
                 session.negotiated = Some(Arc::new(negotiated));
