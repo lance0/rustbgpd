@@ -29,16 +29,26 @@ grep -q '^test result: ok. 1 passed;' "$work/replay.log"
 # Each edit targets a fresh copy. A parse error, timeout or unrelated
 # violation is not a counterexample to the named invariant.
 reject() {
-    sed "$2" formal/fsm/Session.tla >"$work/Session.tla"
-    if run_tlc "$1" || ! grep -Fq "Invariant $1 is violated" "$work/$1.log"; then
+    local status=0
+    sed "$3" formal/fsm/Session.tla >"$work/Session.tla"
+    run_tlc "$1" || status=$?
+    # TLC 1.7.4 returns 12 for a safety violation. A timeout can happen
+    # after the diagnostic, while TLC is still writing the trace.
+    if [[ $status != 12 ]] || ! grep -Fxq "Error: Invariant $2 is violated." "$work/$1.log"; then
         cat "$work/$1.log"
+        echo "$1: expected $2 counterexample (exit 12), got exit $status" >&2
         exit 1
     fi
-    echo "Counterexample: $1"
+    echo "Counterexample: $1 ($2)"
 }
 # Before FSM 0.15.0 a TCP loss could leave ConnectRetry armed in Idle.
-reject Released '/\[\] OTHER -> Idle$/s@Idle@IF e = "loss" /\\ s.phase \\in Negotiated THEN Dialing("idle") ELSE Idle@'
-reject Handshake '/s.phase = "open_confirm" /s/e = "keepalive"/e \\in {"keepalive", "update"}/'
-reject OneWinner 's/IF i = keep THEN conn\[i\] ELSE Idle/conn[i]/'
-# Miss an OpenConfirm primary, without weakening the resource invariant.
-reject OneWinner '/^Collision ==/s/\\in Live$/\\in (Live \\ {"open_confirm"})/'
+reject leaked-retry Released '/p = "idle" -> Teardown/s/$/ \\o (IF e = "loss" THEN <<"+R">> ELSE <<>>)/'
+reject early-update Handshake '/s.phase = "open_confirm" /s/e = "keepalive"/e \\in {"keepalive", "update"}/'
+reject missing-open Handshake 's/<<"-R", "open", "+H"/<<"-R", "+H"/'
+reject missing-keepalive Handshake 's/<<"keepalive">> \\o (IF e = "zero"/(IF e = "zero"/'
+reject missing-close Released 's/<<"close", "change">>/<<"change">>/'
+reject no-promotion CandidateHeld '/^Promote ==/s/{"idle", "connect", "active"}/{"idle"}/'
+reject early-send CandidateHeld 's/IF candidate \//IF FALSE \//'
+reject keep-both OneWinner 's/IF i # keep THEN Idle/IF i # keep THEN conn[i]/'
+reject miss-open-sent OneWinner '/^Collision ==/s/\\in Live$/\\in (Live \\ {"open_sent"})/'
+reject miss-open-confirm OneWinner '/^Collision ==/s/\\in Live$/\\in (Live \\ {"open_confirm"})/'
