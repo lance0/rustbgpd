@@ -4189,13 +4189,6 @@ impl PeerManager {
                             let result = boxed(|| self.restore_transaction_config(rollback)).await;
                             let _ = reply.send(result);
                         }
-                        None if self.config_snapshot_staged => {
-                            // The coordinator disappeared with a delivered token.
-                            // Live commands may have landed; only supervision can
-                            // recover from the durable configuration safely.
-                            error!("transaction owner lost during config stage");
-                            return;
-                        }
                         None => {}
                     }
                     self.finish_operator_seam();

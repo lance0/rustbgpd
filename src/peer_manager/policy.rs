@@ -9443,9 +9443,11 @@ impl PeerManager {
         {
             Ok(prior) => prior,
             Err(ConditionalRequestError::NotDispatched(message)) => {
-                return OwnedCatalogMutationOutcome::RejectedNoEffect(
-                    CatalogMutationError::internal(message),
-                );
+                return PolicySnapshotFailure::rejected_code(
+                    RuntimeConfigPolicyFailureCode::RibApplyRejected,
+                    message,
+                )
+                .into_owned_outcome();
             }
             Err(ConditionalRequestError::Unacknowledged(message)) => {
                 return OwnedCatalogMutationOutcome::CompensationAmbiguous(

@@ -1864,6 +1864,13 @@ impl PolicyChain {
     /// (ADR-0103 Decision 5.3: a content change resets no counters). Any
     /// other difference leaves this chain's counters alone.
     pub fn continue_counters(&mut self, installed: &Self) {
+        let rpol_pairs = installed.policies.iter().zip(&self.policies);
+        if !rpol_pairs
+            .filter_map(|(old, new)| old.rpol.as_ref().zip(new.rpol.as_ref()))
+            .any(|(old, new)| old.datasets != new.datasets)
+        {
+            return;
+        }
         let mut rebound = false;
         let mut policies = installed.policies.clone();
         for (old, new) in policies.iter_mut().zip(&self.policies) {
