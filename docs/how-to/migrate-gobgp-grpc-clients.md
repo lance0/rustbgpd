@@ -5,10 +5,11 @@ that key to withdraw it. For reconciliation, read the locally injected
 entries, including those that lost best-path selection.
 
 This guide maps [GoBGP v3.37.0](https://github.com/osrg/gobgp/blob/v3.37.0/api/gobgp.proto)
-(`apipb.GobgpApi`) and [v4.11.0](https://github.com/osrg/gobgp/blob/v4.11.0/proto/api/gobgp.proto)
+(`apipb.GobgpApi`) and [v4.12.0](https://github.com/osrg/gobgp/blob/v4.12.0/proto/api/gobgp.proto)
 (`api.GoBgpService`) to [rustbgpd.v1](../../proto/rustbgpd.proto).
 The examples use global IPv4 routes. Run them from the repository root
-with `SOCKET` set to your lab daemon's [Unix socket](../reference/api.md).
+with `SOCKET` set to the absolute path of your lab daemon's
+[Unix socket](../reference/api.md).
 The writes can advertise a route or drop traffic.
 
 ## Add and withdraw unicast paths
@@ -46,7 +47,10 @@ grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
 
 For both [unicast](../reference/api.md#unicast-injection-contract) and
 [FlowSpec](../reference/api.md#flowspec-injection-contract), inspect
-`outcome`. An add creates, replaces or keeps the local entry
+`outcome`. This guide shortens outcome enum names by dropping their
+prefixes; for example, `PATH_INJECT_OUTCOME_CREATED` is written
+`CREATED`, and `FLOW_SPEC_DELETE_OUTCOME_NOT_PRESENT` appears as
+`NOT_PRESENT`. An add creates, replaces or keeps the local entry
 (`CREATED`, `REPLACED` or `UNCHANGED`). It returns no UUID. A delete
 reports `DELETED`. A missing key returns `NOT_FOUND` by default.
 Set [`allow_missing`](../reference/api.md#unicast-injection-contract) for retries
@@ -72,14 +76,18 @@ For unicast, set `afi_safi` to `ADDRESS_FAMILY_IPV4_UNICAST` or
 `prefix_filter_length` for one prefix per query. Set `longer_prefixes`
 to include more specifics.
 
+To reconcile locally injected unicast paths, including non-best paths,
+run:
+
 ```bash
 grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
   -d '{"neighbor_address":"0.0.0.0","afi_safi":"ADDRESS_FAMILY_IPV4_UNICAST","page_size":100}' \
   -unix "$SOCKET" rustbgpd.v1.RibService/ListReceivedRoutes
 ```
 
-Read `routes`. Keep `peer_address` and `path_id` with each received
-prefix to distinguish candidates. For received FlowSpec, require
+Read `routes`. Keep `peer_address`, `peer_interface` (for scoped IPv6
+link-local peers) and `path_id` with each received prefix to distinguish
+candidates. For received FlowSpec, require
 `received_view` and read
 `received_routes`. Copy each `next_page_token` into `page_token` with
 the same method, scope and filters. Stop at an empty token. On `ABORTED`,
@@ -92,8 +100,10 @@ GoBGP v3 and v4 take `peer` or `table` settings, including table
 carry a peer event or a table event with paths. In rustbgpd,
 `EventService.WatchEvents` streams one typed `BgpEvent` at a time.
 The default includes route and session events. Use session events for
-peer changes and route events for unicast adds, withdrawals and best-path
-changes. Re-read the affected view if you need full paths or receive a
+peer changes. Unicast route events report best-route installation,
+withdrawal and replacement; a controller tracking every received
+candidate must reconcile those candidates with a listing. Re-read the
+affected view if you need full paths or receive a
 `BGP_EVENT_TYPE_STREAM_LAGGED` warning.
 
 ```bash
@@ -113,7 +123,7 @@ events. There is no `init` snapshot or durable cursor.
 For GoBGP `AddPath` and `DeletePath`, unpack the
 [v3 FlowSpecNLRI](https://github.com/osrg/gobgp/blob/v3.37.0/api/attribute.proto)
 `rules` from `Any` or read the
-[v4 NLRI](https://github.com/osrg/gobgp/blob/v4.11.0/proto/api/nlri.proto)
+[v4 NLRI](https://github.com/osrg/gobgp/blob/v4.12.0/proto/api/nlri.proto)
 `flow_spec.rules` entries. Translate matches into `components` in strictly
 increasing type order. Translate action communities into `actions` once.
 Here type 1 matches the destination and a zero traffic rate drops traffic.
@@ -138,6 +148,13 @@ or `ADDRESS_FAMILY_L3VPN_IPV6_FLOWSPEC`. Include the route distinguisher
 on both calls and at least one supported route target on add.
 
 ## Check the same operations with rbgp
+
+The `rbgp` CLI reads `RUSTBGPD_ADDR`, so point it at the same absolute
+socket path before running the examples:
+
+```bash
+export RUSTBGPD_ADDR="unix://$SOCKET"
+```
 
 Use these commands in a lab. The three unicast reads show local
 injections, best routes and exports to a peer, in that order.
@@ -175,8 +192,9 @@ rbgp events watch
   [InjectionService.MarkReplayComplete](../reference/api.md#replay-complete-signal)
   with the owner and the incarnation read before replay. On
   `INCARNATION_MISMATCH`, read it again and repeat the replay.
-  `RECORDED` lists outstanding owners in `awaiting`. `RELEASED` lifts
-  only the replay hold on End-of-RIB.
+  `RECORDED` (`REPLAY_COMPLETE_OUTCOME_RECORDED`) lists outstanding
+  owners in `awaiting`. `RELEASED` (`REPLAY_COMPLETE_OUTCOME_RELEASED`)
+  lifts only the replay hold on End-of-RIB.
 - **Guarded FlowSpec.** To limit when a delayed write can commit,
   [issue a mutation window](../reference/api.md#guarded-flowspec-mutations)
   with `IssueMutationWindow`. Use it for `AddGuardedFlowSpec` and
