@@ -551,10 +551,13 @@ impl PeerManager {
         // interface-only learning, and both build it from `current_config`,
         // which is provisional while a transaction snapshot is staged: a
         // rollback would not undo the peer's installed policies.
-        if peer_key.is_none() && self.config_snapshot_staged {
+        // After a failed undo, learning must not replace the frozen gates
+        // with a set derived from a snapshot the live chains may not match.
+        if peer_key.is_none() && (self.config_snapshot_staged || self.conditional_reconcile_fenced)
+        {
             warn!(
                 peer = %peer_ip,
-                "dropping dynamic inbound connection while a config transaction snapshot is staged"
+                "dropping unmatched inbound connection while config is staged or fenced"
             );
             return;
         }

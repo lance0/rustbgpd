@@ -44,9 +44,9 @@ pub(super) enum ConditionalReplyWait {
     /// bounds a RIB that never answers.
     Owned,
     /// Neither mailbox admission nor reply has a timer of its own, for a
-    /// request that cannot be refused cleanly: the undo in
-    /// [`PeerManager::restore_conditional_advertisements`], and the
-    /// re-observation after a dataset swap, whose failure is ambiguous. Both
+    /// request that cannot be refused cleanly: a commit-confirmed revert,
+    /// the undo in [`PeerManager::restore_conditional_advertisements`], or
+    /// the re-observation after a dataset swap. All
     /// must wait for a busy RIB queue to drain rather than fencing the daemon
     /// at 5 s. Readiness and operator reads stay served during the wait, a
     /// closed RIB channel still fails at once (`NotDispatched`), a dropped
@@ -154,20 +154,24 @@ impl PeerManager {
         swapping_datasets: &[String],
         wait: ConditionalReplyWait,
     ) -> Result<Option<ConditionalAdvertisementPrior>, ConditionalRequestError> {
+        if self.conditional_reconcile_fenced {
+            return Err(ConditionalRequestError::NotDispatched(
+                "conditional advertisements fenced after an uncertain mutation".into(),
+            ));
+        }
         let uncertain = self.conditional_install_uncertain;
-        // A dataset swap can change the decision without changing the
-        // definition. Freeze it before comparing the two installs.
-        let prior_gates = if wait == ConditionalReplyWait::Owned {
-            pair_gates(
+        // Only a reconcile or binding installs the final set directly.
+        // Both forward and restoring stages must freeze displaced gates.
+        let prior_gates = match wait {
+            ConditionalReplyWait::Retrying => BTreeMap::new(),
+            ConditionalReplyWait::Owned | ConditionalReplyWait::UntilAdmitted => pair_gates(
                 &mut set,
                 &self.conditional_advertisements,
                 swapping_datasets,
                 self.staged_conditional_prior
                     .as_ref()
                     .map(|prior| &prior.set),
-            )
-        } else {
-            BTreeMap::new()
+            ),
         };
         if !uncertain && set == self.conditional_advertisements {
             return Ok(None);
@@ -297,6 +301,7 @@ impl PeerManager {
     pub(super) async fn install_conditional_advertisements_for(
         &mut self,
         candidate: Option<&Config>,
+        wait: ConditionalReplyWait,
     ) -> Result<Option<ConditionalAdvertisementPrior>, ConditionalRequestError> {
         let set = self
             .conditional_set(candidate.unwrap_or(&self.current_config))
@@ -305,7 +310,7 @@ impl PeerManager {
                     "conditional advertisements: {error}"
                 ))
             })?;
-        self.install_conditional_advertisements(set, &[], ConditionalReplyWait::Owned)
+        self.install_conditional_advertisements(set, &[], wait)
             .await
     }
 
