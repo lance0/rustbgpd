@@ -3266,6 +3266,14 @@ fn render_toml(
         || aspa_enabled(ctx)
     {
         out.push_str("\n[rpki]\n");
+        // Retain validation-dependent input instead of requesting a full
+        // replay from every affected member on each ASPA change.
+        if clients
+            .iter()
+            .any(|rc| rc.aspa_enabled && rc.aspa_reject_invalid)
+        {
+            out.push_str("local_revalidation = true\n");
+        }
         for cache in &opts.rtr_caches {
             let _ = write!(
                 out,
