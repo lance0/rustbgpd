@@ -894,7 +894,14 @@ impl RibManager {
                 if answer.send(Ok(())).is_err() {
                     replay.cancel();
                 }
-                if !self.publish_peer_replay(peer, families, replay, operation) {
+                // Owed rows are published before the first table. Keep both
+                // phases under one readiness owner through the terminal.
+                let published = super::with_executor_handoff(|| {
+                    self.with_replacement_readiness(|manager| {
+                        manager.publish_peer_replay(peer, families, replay, operation)
+                    })
+                });
+                if !published {
                     replay.cancel();
                 }
             }
@@ -997,11 +1004,12 @@ impl RibManager {
             }
         }
         for &(afi, safi) in &families {
-            if self.send_route_refresh_response_in(
+            if self.send_route_refresh_response_with_readiness(
                 peer,
                 afi,
                 safi,
                 FamilyReplayKind::OperatorReplay,
+                None,
                 Some(&mut operation),
             ) != FamilyReplayOutcome::Committed
             {

@@ -821,8 +821,14 @@ A step stops at 1,024 rules or when the next complete rule brings it to
 or above the free credit, whichever comes first. Large rules cost more
 on withdrawal as well as announcement. During selection deferral a
 separate position lets local changes and withdrawals through without
-skipping held changes at release. Route Refresh and operator replay
-still absorb outstanding changes before their own markers.
+skipping held changes at release. Route Refresh sends outstanding
+changes before its own markers.
+
+**Operator replay.** `rbgp neighbor PEER replay-out` sends outstanding
+unicast changes before the full tables and terminal End-of-RIBs. The
+RIB checks for readiness probes every 1,024 keys it copies from the
+owed set and the rest of the cursor. Other UPDATEs still wait for the
+replay to finish.
 
 **Whole-family drain.** BGP-LS and RT-Constrain owed whole still
 drain as one family-scoped resync per receiver under an operation latch,
