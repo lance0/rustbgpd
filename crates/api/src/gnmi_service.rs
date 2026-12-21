@@ -7780,6 +7780,100 @@ mod tests {
             .unwrap();
     }
 
+    /// A silent Subscribe left open past the first-frame idle deadline fails
+    /// with `DEADLINE_EXCEEDED` and releases its single stream slot for the next
+    /// Subscribe. Time is paused once the handler owns the slot, so the test
+    /// advances past `IDLE_TIMEOUT` without sleeping.
+    #[tokio::test]
+    async fn silent_subscribe_first_frame_timeout_releases_stream_slot() {
+        let mut service = test_service(Vec::new());
+        service.subscribe_slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let slots = Arc::clone(&service.subscribe_slots);
+        let entered = Arc::new(AtomicUsize::new(0));
+        let entered_interceptor = Arc::clone(&entered);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            Server::builder()
+                .add_service(GNmiServer::with_interceptor(service, move |request| {
+                    entered_interceptor.fetch_add(1, Ordering::SeqCst);
+                    Ok(request)
+                }))
+                .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+                .unwrap();
+        });
+        let channel = Channel::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut silent_client = GNmiClient::new(channel.clone());
+        let (request_tx, request_rx) = tokio::sync::mpsc::channel::<gnmi::SubscribeRequest>(1);
+        let mut silent = tokio::spawn(async move {
+            silent_client
+                .subscribe(ReceiverStream::new(request_rx))
+                .await
+        });
+        tokio::time::timeout(HANG_GUARD, async {
+            while entered.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+            while slots.available_permits() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("silent Subscribe must reach the handler and acquire the slot");
+
+        tokio::time::pause();
+        tokio::time::advance(IDLE_TIMEOUT + Duration::from_secs(1)).await;
+        let result = tokio::time::timeout(IDLE_TIMEOUT + HANG_GUARD, &mut silent)
+            .await
+            .expect("silent Subscribe did not finish after the idle deadline")
+            .expect("silent Subscribe task panicked");
+        let Err(status) = result else {
+            panic!("silent Subscribe must fail with DEADLINE_EXCEEDED");
+        };
+        assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
+        tokio::time::resume();
+
+        let list = subscription_list(
+            gnmi::subscription_list::Mode::Once,
+            gnmi::SubscriptionMode::TargetDefined,
+            mounted_path(&[pe("bgp"), pe("global"), pe("state")]),
+        );
+        let mut active_client = GNmiClient::new(channel.clone());
+        let active = tokio::time::timeout(
+            HANG_GUARD,
+            active_client.subscribe(tokio_stream::iter(vec![subscribe_msg(list)])),
+        )
+        .await
+        .expect("successor Subscribe hung after the timed-out slot release")
+        .expect("successor Subscribe must acquire the released stream slot");
+
+        tokio::time::timeout(HANG_GUARD, async {
+            while slots.available_permits() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("timed-out and completed streams must release the single slot");
+
+        drop(active);
+        drop(active_client);
+        drop(request_tx);
+        drop(channel);
+        let _ = shutdown_tx.send(());
+        tokio::time::timeout(HANG_GUARD, server)
+            .await
+            .expect("test server did not stop")
+            .unwrap();
+    }
+
     fn wide_peer_service(peer_count: usize) -> (GnmiService, Arc<std::sync::atomic::AtomicUsize>) {
         use std::sync::atomic::AtomicUsize;
 
