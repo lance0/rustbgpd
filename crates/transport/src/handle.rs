@@ -307,6 +307,12 @@ impl CommandTicket {
     pub fn claim(&self) -> bool {
         !self.0.swap(true, Ordering::AcqRel)
     }
+
+    /// Whether either side has claimed the ticket. This only looks: a session
+    /// decides a command by claiming its ticket when it dispatches it.
+    pub(crate) fn is_claimed(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
 }
 
 /// Lossless notifications sent from a peer session to the `PeerManager` for

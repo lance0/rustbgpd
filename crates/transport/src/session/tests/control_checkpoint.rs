@@ -698,8 +698,9 @@ fn route_refresh_kind(mut frame: Bytes) -> String {
 /// Commands queued behind a close wait for it, even when its drain elects this
 /// member to encode for its group: a read reports the closed session and a
 /// refresh is refused, exactly as behind a drain without a shared encode. The
-/// group still gets its complete stream.
-#[tokio::test]
+/// group still gets its complete stream. Paused time keeps the drain's budget
+/// from expiring on a slow host.
+#[tokio::test(start_paused = true)]
 async fn a_close_drain_that_encodes_for_its_group_serves_no_later_command() {
     for shared_encode in [false, true] {
         let (mut member, commands, _rib_rx) = make_test_session_with_channels(65001, 65002, 64);

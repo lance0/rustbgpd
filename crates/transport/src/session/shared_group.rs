@@ -907,16 +907,17 @@ impl PeerSession {
 
     /// Whether owned work must hand its held commands to the run loop now:
     /// one closes the session (a link check whose link is down now and a
-    /// graceful-restart close that applies now included), or the queue is
-    /// full and the next unread command may be a close. A held link check
-    /// re-reads the current snapshot: no allocation unless its link is down.
+    /// graceful-restart close that applies now and that its caller has not
+    /// withdrawn included), or the queue is full and the next unread command
+    /// may be a close. A held link check re-reads the current snapshot: no
+    /// allocation unless its link is down.
     pub(super) fn deferred_commands_stop(&self) -> Option<DeferredStop> {
         if self.deferred_commands.iter().any(|held| {
             held.closes_session()
                 || match held {
                     crate::PeerCommand::CheckLinks => self.check_links_closes(),
-                    crate::PeerCommand::CloseForGracefulRestart { .. } => {
-                        self.graceful_restart_close_applies()
+                    crate::PeerCommand::CloseForGracefulRestart { ticket, .. } => {
+                        !ticket.is_claimed() && self.graceful_restart_close_applies()
                     }
                     _ => false,
                 }

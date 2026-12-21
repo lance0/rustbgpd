@@ -47,7 +47,8 @@ retained from an earlier connection, it waits in the queue like a routine
 command. One held check covers later ones, and it reads the current link
 state, so it becomes a close if the session's own interface goes down.
 A graceful-restart close, sent when the peer opens a new connection, counts as
-a session close when it would end the session.
+a session close when it would end the session, unless its caller has already
+stopped waiting for it.
 An encode inside a close's own drain reads no commands: those queued behind the
 close wait for it, and the drain's 250 ms budget bounds the encode.
 This does not impose a wall-clock bound on initial sorting, an individual
