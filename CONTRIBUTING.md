@@ -123,6 +123,9 @@ The recipes intentionally expose their direct commands:
   [session control queue model](formal/session-fifo/README.md) with TLC. It
   covers read ordering behind mutations and closes, and outbound progress.
   This optional local check requires Java.
+- `just check-gr` checks the [stale-route retention model](formal/gr/README.md)
+  for Graceful Restart and LLGR with TLC. It is also optional, requires Java
+  and takes two to three minutes.
 - `just test-ignored` runs the `#[ignore]`d receipts that need no privileges,
   extra environment, or release build: the RIB sizing harnesses, the extended
   update-group fault corpus, the policy-set allocation receipts, the

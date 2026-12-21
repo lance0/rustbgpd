@@ -74,6 +74,10 @@ check-wire:
 check-session-fifo:
     bash formal/session-fifo/check.sh
 
+# Check stale-route retention across reconnects (GR and LLGR) in TLC.
+check-gr:
+    bash formal/gr/check.sh
+
 # Check the pinned developer tooling versions.
 check-devtools:
     python3 scripts/check_developer_tooling.py --self-test

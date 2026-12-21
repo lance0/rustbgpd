@@ -34,10 +34,12 @@ check_model() {
 }
 # reject NAME INVARIANT SED: each edit targets a fresh copy of the module and
 # its configuration. A parse error, timeout or unrelated violation is not a
-# counterexample to the named invariant.
+# counterexample to the named invariant. Only that invariant is checked, so
+# another one cannot hide it by failing first.
 reject() {
     local status=0
     for ext in cfg tla; do sed "$3" "$model.$ext" >"$work/$module.$ext"; done
+    sed -i "/^INVARIANT /{/ $2\$/!d}" "$work/$module.cfg"
     run_tlc "$1" || status=$?
     # TLC 1.7.4 returns 12 for a safety violation. A timeout can happen
     # after the diagnostic, while TLC is still writing the trace.

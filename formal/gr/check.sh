@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Run from the workspace root.
+set -euo pipefail
+model=formal/gr/Retention
+source formal/tlc.sh
+check_model 600s 2
+for action in PeerUp ReplacingPeerUp GracefulRestart PeerDown Announce Withdraw EndOfRib GrTimer Llst; do
+    grep -Fq "\"REACHED $action\"" "$work/model.log" || { echo "$action is never reached" >&2; exit 1; }
+done
+
+# Shipped bugs. A later reconnect left omitted LLGR-stale paths in place.
+reject late-omission OmittedGone 's/unlisted == c.llst .*/unlisted == {}/'
+# A family dropped from GR alone lost its LLGR-stale paths too.
+reject gr-omission ListedRetained 's/keep == (grOmitted .*/keep == {}/'
+# After a zero stale time the peer stayed in LLGR with nothing to wait for.
+reject zero-llst WaitersMatch \
+    's/THEN FinishExpiry(EnterLlgr/THEN Publish(EnterLlgr/; s/IF waiting = {} THEN b ELSE/IF FALSE THEN b ELSE/'
+# The last End-of-RIB cleared the gauges while an earlier LLST still ran.
+reject eor-gauge GaugesMatch 's/ELSE IF Retaining(d) THEN d/ELSE IF Retaining(d) \/\\ ~(gr \/\\ d.grw = Absent) THEN d/'
+# An LLST that ran out during an interrupted replay left its GR-stale paths,
+# or let the family start another one.
+reject llst-down StaleBounded 's/ended == IF s.up THEN {} ELSE due/ended == {}/'
+reject llst-renewed Released 's/!.cfg = Without(@, F)]/!.cfg = @]/'
+
+# Made-up faults for the checks that no bug above reaches first.
+reject sweep-fresh RefreshedKept 's/\[\] gr -> {"gr", "llgr"}/[] gr -> {"fresh", "gr", "llgr"}/'
+reject unpublished GaugesMatch 's/c == Publish(IF keep/c == (IF keep/'
+
+# Fixed bugs in nested reconnects, three of them shipped. When a new session
+# arrived before the old one's end, a new GR wait got no timer,
+reject replaced-timer StaleBounded \
+    's/settled == Settle(marked.*/settled == [Settle(marked, gr, ph.only, cfg) EXCEPT !.grTimer = r.grTimer \\\/ r.cfg # NoLlgr]/'
+# and LLGR waiters, not only the old OPEN, decided what was kept.
+reject replaced-waiter OmittedGone \
+    's/gr == ph.gr$/gr == ph.gr \\ Set(r.llw)/; s/kept == .*/kept == gr \\cup ph.only \\cup Set(r.llw)/; s/settled == Settle(marked.*/settled == [Settle(marked, gr, ph.only, cfg) EXCEPT !.llw = Set(@) \\cup Set(r.llw), !.llst = @ \\cup r.llst]/'
+# A family still waiting for LLGR lost its refreshed paths with its LLGR ones.
+reject stale-llgr-waiter ListedRetained 's/settled == Settle(a, .*/settled == [Settle(a, ph.gr, ph.only, ph.llgr) EXCEPT !.llw = IF s.llw = Absent THEN @ ELSE Set(@) \\cup s.llw, !.llst = s.llst]/'
+# A withdrawn family kept its LLST.
+reject orphan-llst WaitersMatch 's/!.llst = @ \\cap (gr \\cup only), //'
+# Ending retention held only by an LLST kept the LLGR parameters.
+reject kept-config Released 's/!.llw = Absent, !.cfg = NoLlgr\]/!.llw = Absent, !.cfg = IF r.grw = Absent \/\\ r.llw = Absent THEN @ ELSE NoLlgr]/'
