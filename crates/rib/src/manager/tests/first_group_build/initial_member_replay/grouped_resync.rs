@@ -5,7 +5,7 @@
 //! changes while it is dirty, then drives the resync a turn at a time.
 use super::*;
 use crate::loc_rib::REGISTRATION_PAGE_SIZE;
-use crate::manager::tests::update_groups::deny_statement;
+use crate::manager::tests::update_groups::{community_chain, deny_statement};
 use crate::update::{RoutePageError, RouteQueryScope};
 
 mod queue_ownership;
@@ -1025,6 +1025,47 @@ fn a_tick_leaves_a_dirty_mark_to_the_live_initial_replay() {
     crate::manager::tests::assert_paced_fallbacks(
         &manager.metrics,
         &[("initial_replay", "already_dirty", 1.0)],
+    );
+}
+
+// A live reconcile whose membership changes falls back to a one-turn dirty
+// resync. The follow-up episode keeps the original dirty start, so the
+// neighbor snapshot's outbound dirty age does not restart at the fallback.
+#[tokio::test(start_paused = true)]
+async fn a_fallback_resync_keeps_the_dirty_episode_start_in_neighbor_state() {
+    let mut lagged = Lagged::new(V4_ROWS, 2, 30);
+    let peer = lagged.peer;
+    lagged.tick();
+    assert!(lagged.reconciling());
+    let writer = lagged.manager.outbound_peers[&peer].clone();
+    while writer.try_send(OutboundRouteUpdate::default()).is_ok() {}
+    tokio::time::advance(Duration::from_secs(7)).await;
+    let (reply, mut replaced) = oneshot::channel();
+    lagged
+        .manager
+        .handle_update(RibUpdate::ReplacePeerExportPolicy {
+            expected_registration: None,
+            peer,
+            export_policy: Some(community_chain(TAG)),
+            reply,
+        });
+    assert!(matches!(replaced.try_recv(), Ok(Ok(()))));
+    let (reply, mut response) = oneshot::channel();
+    lagged
+        .manager
+        .handle_update(RibUpdate::QueryNeighborRibSnapshots {
+            peers: vec![peer],
+            comparison: None,
+            include_retained: false,
+            reply,
+        });
+    let response = response.try_recv().expect("query replies");
+    let snapshot = &response.snapshots[0];
+    assert!(snapshot.outbound_resync.pending);
+    assert_eq!(
+        snapshot.outbound_resync.dirty_secs,
+        Some(7),
+        "the fallback restarted the dirty episode clock"
     );
 }
 

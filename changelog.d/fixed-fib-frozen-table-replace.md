@@ -1,12 +1,11 @@
 ### Fixed
 
-- Linux unicast FIB tables frozen at `max_routes` no longer receive kernel
-  route replacements or duplicate rejection rows when another table triggers
-  an exact-prefix fallback lookup during reconciliation: `FibIntent::merge_exact`
-  now preserves frozen-table state and deduplicates projection drops, and
-  `compute_fib_diff` enforces the freeze across all intent-driven operations.
-  **Operator-visible:** a table that exceeds `max_routes` now keeps its
-  existing forwarding rows unchanged even when a co-configured table with a
-  different peer filter rejects the same prefix on the same reconcile pass,
-  and `ListFibRoutes` / `bgp_fib_routes_rejected_total` no longer double-count
-  that rejection.
+- A Linux unicast FIB table that exceeded `max_routes` could still receive
+  route replacements or duplicate rejection rows when another configured
+  table triggered an exact-prefix lookup during reconciliation. While a table
+  is over its limit, routes already installed in it are no longer replaced
+  and new ones are not added. Routes that stop being eligible are still
+  withdrawn, and an installed route missing from the kernel is still restored.
+  **Operator-visible:** a table over `max_routes` keeps its still-eligible
+  routes unchanged, and `ListFibRoutes` / `bgp_fib_routes_rejected_total` no
+  longer double-count a rejection.

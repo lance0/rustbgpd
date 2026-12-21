@@ -220,6 +220,95 @@ async fn pending_session_writer_orders_its_eor_but_later_config_allows_other_ing
     );
 }
 
+// A retained-route end is a global mutation, not an input from the writer's
+// own peer. While the first-group writer is pending, the end waits at the
+// FIFO head: the receiver gets no withdrawal and the reply stays pending
+// until the writer commits.
+#[tokio::test]
+async fn retained_end_waits_for_the_pending_first_group_writer() {
+    let (mut manager, primary, _) = fixture(0);
+    let incumbent = receiver(1);
+    let mut incumbent_rx = join(&mut manager, incumbent, 1, &DUAL);
+    let (witness_out, _witness) = mpsc::channel(32);
+    manager.handle_update(test_peer_up(receiver(3), 1, witness_out));
+    let slow = |slow| RibUpdate::PeerSlowState {
+        peer: incumbent,
+        session_id: 1,
+        slow,
+    };
+    manager.handle_update(slow(true));
+    let seed = prefixes(1)[0];
+    manager.handle_update(test_routes_received(
+        peer_v4(SOURCE),
+        vec![route(seed, SOURCE, 100)],
+    ));
+    drain_route_chunks(&mut manager);
+    let _founder_rx = join(&mut manager, receiver(2), 1, &DUAL);
+    manager.handle_update(slow(false));
+    assert!(manager.first_group_pending_writer().is_some());
+
+    let retained = receiver(9);
+    let (retained_out, _retained_rx) = mpsc::channel(32);
+    manager.handle_update(test_peer_up(retained, 1, retained_out));
+    let prefix = prefixes(100)[0];
+    manager.handle_update(super::lifecycle::test_session_routes_received(
+        retained,
+        1,
+        vec![route(prefix, MEMBER(9), 100)],
+    ));
+    drain_route_chunks(&mut manager);
+    manager.handle_update(RibUpdate::PeerGracefulRestart {
+        peer: retained,
+        session_id: 1,
+        restart_time: 90,
+        stale_routes_time: 120,
+        gr_families: vec![DUAL[0]],
+        peer_notification_gr: true,
+        peer_llgr_capable: false,
+        peer_llgr_families: vec![],
+        llgr_stale_time: 0,
+    });
+    assert!(manager.loc_rib.get(&prefix).unwrap().is_stale);
+    while incumbent_rx.try_recv().is_ok() {}
+
+    let (reply, mut answer) = oneshot::channel();
+    primary
+        .try_send(RibUpdate::EndRetainedThrough {
+            peer: retained,
+            through: 1,
+            before_redial: None,
+            reply,
+        })
+        .unwrap();
+    while manager.drain_ready_updates().await {}
+    assert!(
+        std::iter::from_fn(|| incumbent_rx.try_recv().ok())
+            .all(|update| update.unicast_withdrawals().all(|&(p, _)| p != prefix)),
+        "a client saw the withdrawal before the writer committed"
+    );
+    assert!(
+        matches!(answer.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
+        "the retained end replied before the writer committed"
+    );
+    assert!(
+        manager.loc_rib.get(&prefix).is_some(),
+        "the retained route ended before the writer committed"
+    );
+
+    commit_claimed_writer(&mut manager);
+    while manager.drain_ready_updates().await {}
+    assert!(matches!(
+        answer.try_recv(),
+        Ok(crate::RetainedEnd::Ended { routes: 1 })
+    ));
+    assert!(manager.loc_rib.get(&prefix).is_none());
+    assert!(
+        std::iter::from_fn(|| incumbent_rx.try_recv().ok())
+            .any(|update| update.unicast_withdrawals().any(|&(p, _)| p == prefix)),
+        "the client never saw the withdrawal after commit"
+    );
+}
+
 // One writer and its held peer's EoR, with two routes from a different
 // peer awaiting reannouncement after a real GR restart and reconnect.
 fn gr_writer_fixture(
