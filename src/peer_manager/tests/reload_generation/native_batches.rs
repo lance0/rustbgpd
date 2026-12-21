@@ -478,15 +478,24 @@ async fn failed_filtered_pair_settles_its_preparation_and_leaves_no_movers() {
 /// reconcile replaces it. Neither complete configuration exports 198.51.100/24.
 #[tokio::test]
 async fn rebind_does_not_mix_a_new_named_set_with_old_rs_control_during_replay() {
+    check_bound_replay(false).await;
+}
+
+#[tokio::test]
+async fn rebind_does_not_mix_a_new_dataset_with_old_rs_control_during_replay() {
+    check_bound_replay(true).await;
+}
+
+async fn check_bound_replay(dataset: bool) {
     for (prior, next, expected) in [
         (false, false, true),
         (true, true, false),
         (false, true, false),
     ] {
-        let delivered =
-            tokio::time::timeout(Duration::from_secs(20), Box::pin(bound_replay(prior, next)))
-                .await
-                .expect("initial marker");
+        let replay = Box::pin(bound_replay(prior, next, dataset));
+        let delivered = tokio::time::timeout(Duration::from_secs(20), replay)
+            .await
+            .expect("initial marker");
         assert_eq!(
             delivered, expected,
             "RS control {prior} -> {next}: admission of 0:65001 route on old binding"
@@ -494,12 +503,21 @@ async fn rebind_does_not_mix_a_new_named_set_with_old_rs_control_during_replay()
     }
 }
 
-fn bound_config(fixture: &RsFixture, control: bool, deny: &str) -> Config {
+fn write_bound_config(fixture: &RsFixture, control: bool, deny: &str, dataset: bool) {
     let path = fixture.dir.path().join("members.rpol");
+    let (declaration, binding) = if dataset {
+        std::fs::write(fixture.dir.path().join("primary.list"), deny).unwrap();
+        (
+            "dataset prefix-set primary".to_owned(),
+            "[policy.datasets.primary]\npath = \"primary.list\"",
+        )
+    } else {
+        (format!("prefix-set primary {{ {deny} }}"), "")
+    };
     let policy = format!(
-        "prefix-set blocked {{ {deny} }}\n\
+        "{declaration}\n\
          policy members-out {{\n\
-           term selected {{ if route.prefix in blocked {{ reject }} }}\n\
+           term selected {{ if route.prefix in primary {{ reject }} }}\n\
            term rest {{ accept }}\n\
          }}"
     );
@@ -514,6 +532,7 @@ listen_port = 179
 log_format = "json"
 [policy]
 rpol_files = [{path:?}]
+{binding}
 [[neighbors]]
 interface = "swp1"
 remote_asn = 65002
@@ -523,14 +542,21 @@ rs_control_communities = {control}
 export_policy_chain = ["members-out"]
 "#
     ));
-    fixture.load()
 }
 
-async fn bound_replay(prior: bool, next: bool) -> bool {
+async fn bound_replay(prior: bool, next: bool, dataset: bool) -> bool {
     use rustbgpd_wire::{Origin, PathAttribute};
     let fixture = RsFixture::new();
-    let old = bound_config(&fixture, prior, "198.51.100.0/24");
-    let candidate = bound_config(&fixture, next, "203.0.113.0/24");
+    write_bound_config(&fixture, prior, "198.51.100.0/24", dataset);
+    let old = fixture.load();
+    write_bound_config(&fixture, next, "203.0.113.0/24", dataset);
+    let (candidate, actions, datasets) = if dataset {
+        prepare_condition_dataset_candidate(&fixture, &old)
+    } else {
+        let candidate = fixture.load();
+        let actions = plan_reload_peer_actions(&old, &candidate).unwrap();
+        (candidate, actions, PreparedDatasetGeneration::default())
+    };
     assert_eq!(
         crate::config::interface_only_rebinds(&old, &candidate).len(),
         usize::from(prior != next)
@@ -593,7 +619,12 @@ async fn bound_replay(prior: bool, next: bool) -> bool {
     let first = rx.recv().await.unwrap();
     assert!(!first.announce.is_empty() && first.end_of_rib.is_empty());
     assert!(first.announce.iter().all(|r| r.prefix != target));
-    let outcome = harness.apply(&candidate).await;
+    let outcome = Box::pin(
+        harness
+            .mgr
+            .apply_reload_generation(candidate, actions, datasets),
+    )
+    .await;
     assert!(
         matches!(outcome, ReloadGenerationOutcome::Applied(_)),
         "{outcome:?}"
