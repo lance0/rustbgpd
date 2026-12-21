@@ -7,18 +7,18 @@ For release-by-release feature history, see [CHANGELOG.md](../../CHANGELOG.md).
 This document is the canonical source for GoBGP capability claims in the
 project docs (the [comparison matrix](comparison.md) defers to it). The
 capability, ASPA, TCP-AO and conditional-advertisement cells are verified
-against the exact GoBGP `v4.10.0` tag (2026-10-04), its
-[release notes](https://github.com/osrg/gobgp/releases/tag/v4.10.0), and the
-tagged [capability definitions](https://github.com/osrg/gobgp/blob/v4.10.0/pkg/packet/bgp/bgp.go#L410-L424):
+against the exact GoBGP `v4.12.0` tag (2026-12-01), its
+[release notes](https://github.com/osrg/gobgp/releases/tag/v4.12.0), and the
+tagged [capability definitions](https://github.com/osrg/gobgp/blob/v4.12.0/pkg/packet/bgp/bgp.go#L409-L424):
 Extended Messages (code 6, added in v4.7.0) and Enhanced Route Refresh (code
 70) are present; ORF (code 3), BGP Role (code 9), and Add-Path Paths-Limit
 (code 76) are absent. The latter two remain open upstream as
 [osrg/gobgp#3244](https://github.com/osrg/gobgp/issues/3244) and
 [osrg/gobgp#2786](https://github.com/osrg/gobgp/issues/2786), respectively,
-and the tag contains no ASPA implementation; v4.10.0 applies TCP-AO
-keychains to peer sockets (see the TCP-AO row below). Rows that cite `v4.9.0`
-were verified at that tag on 2026-09-01; the v4.10.0 cells were checked on
-2026-10-08. These are upstream capability claims, not rustbgpd
+and the tag contains no ASPA implementation; v4.12.0 applies TCP-AO
+keychains to peer sockets (see the TCP-AO row below). Feature-introduction
+versions are named where relevant; the current cells were checked on
+2026-12-20. These are upstream capability claims, not rustbgpd
 interoperability receipts; receipts are identified explicitly where they
 exist.
 
@@ -57,7 +57,7 @@ releases rather than carried forward from older measurements.
 | 4-byte ASN (RFC 6793) | Yes | Yes | AS_TRANS mapping |
 | Capability negotiation (RFC 5492) | Yes | Yes | |
 | TCP collision detection (RFC 4271 §6.8) | Yes | Yes | |
-| Graceful Restart (RFC 4724) | Yes | Yes | Helper mode + restarting-speaker `R=1`; per-family F=1 for control-plane-only roles, F=0 for configured kernel installers |
+| Graceful Restart (RFC 4724) | Yes | Yes | GoBGP v4.11.0 added restarting-speaker route-advertisement deferral per peer and family with `deferral-time` (360 s default; [release](https://github.com/osrg/gobgp/releases/tag/v4.11.0), [docs](https://github.com/osrg/gobgp/blob/v4.12.0/docs/sources/graceful-restart.md#L152-L174)); API ordering still prevents pre-establishment deferral setup ([osrg/gobgp#3433](https://github.com/osrg/gobgp/issues/3433), [osrg/gobgp#3797](https://github.com/osrg/gobgp/issues/3797)). rustbgpd: helper mode + restarting-speaker `R=1`; per-family F=1 for control-plane-only roles, F=0 for configured kernel installers |
 | Long-Lived GR (RFC 9494) | Yes | Yes | Two-phase timer, three-tier best-path demotion, `LLGR_STALE`/`NO_LLGR` communities, per-AFI family scoping. For receivers without LLGR, rustbgpd withdraws stale routes over eBGP. Over iBGP it retains `LLGR_STALE`, adds `NO_EXPORT` and sets `LOCAL_PREF` to zero ([RFC 9494 §§4.3, 4.6](https://www.rfc-editor.org/rfc/rfc9494.html#section-4.3)) |
 | Notification GR (RFC 8538) | Yes | Yes | N-bit (RFC 8538 §2), Cease/Hard Reset bypass |
 | Route Refresh (RFC 2918) | Yes | Yes | |
@@ -80,7 +80,7 @@ releases rather than carried forward from older measurements.
 | ORIGIN / AS_PATH / NEXT_HOP | Yes | Yes | |
 | MED / LOCAL_PREF | Yes | Yes | |
 | ATOMIC_AGGREGATE / AGGREGATOR | Yes | Yes | |
-| Standard Communities (RFC 1997) | Yes | Yes | rustbgpd additionally enforces `NO_EXPORT`/`NO_EXPORT_SUBCONFED` and `NO_ADVERTISE` at egress by default (per-peer `interpret_rfc1997` knob; route-server clients default transparent); GoBGP never enforces them |
+| Standard Communities (RFC 1997) | Yes | Yes | rustbgpd enforces `NO_EXPORT`/`NO_EXPORT_SUBCONFED` and `NO_ADVERTISE` at egress by default (per-peer `interpret_rfc1997` knob; route-server clients default transparent). GoBGP v4.11.0 added egress filtering for the three well-known communities, skipping route-server clients and locally originated paths ([release](https://github.com/osrg/gobgp/releases/tag/v4.11.0), [server.go](https://github.com/osrg/gobgp/blob/v4.12.0/pkg/server/server.go#L642-L663), [filterpath](https://github.com/osrg/gobgp/blob/v4.12.0/pkg/server/server.go#L736-L748)) |
 | Extended Communities (RFC 4360) | Yes | Yes | RT, RO, 4-byte AS |
 | Large Communities (RFC 8092) | Yes | Yes | Wire, RIB, API, policy |
 | ORIGINATOR_ID / CLUSTER_LIST | Yes | Yes | RR support |
@@ -114,21 +114,21 @@ releases rather than carried forward from older measurements.
 | Next-hop set/self | Yes | Yes | set_next_hop = "self" or IP |
 | Named policy definitions | Yes | Yes | TOML definitions with configurable default_action |
 | Policy chaining | Yes | Yes | GoBGP-style: permit=continue, deny=stop, implicit permit |
-| Default eBGP policy (RFC 8212) | No | Opt-in | GoBGP [v4.9.0 policy documentation](https://github.com/osrg/gobgp/blob/v4.9.0/docs/sources/policy.md#L886-L899) defaults unmatched import/export policy to `accept-route`; rustbgpd enforces RFC 8212 when opted in, by either `[global] ebgp_requires_policy = true` or the ADR-0119 activated secure default — root `config_epoch = 2` with the boolean omitted resolves to effective `true`. Epoch-less and `config_epoch = 1` omission stay effective `false` |
+| Default eBGP policy (RFC 8212) | No | Opt-in | GoBGP [v4.12.0 policy documentation](https://github.com/osrg/gobgp/blob/v4.12.0/docs/sources/policy.md#L927-L936) defaults unmatched import/export policy to `accept-route`; rustbgpd enforces RFC 8212 when opted in, by either `[global] ebgp_requires_policy = true` or the ADR-0119 activated secure default — root `config_epoch = 2` with the boolean omitted resolves to effective `true`. Epoch-less and `config_epoch = 1` omission stay effective `false` |
 | Scriptable policy language | No | Yes | `.rpol` (ADR-0096): typed + compiled, named prefix/community sets as indexed matchers, parameterized policies, `apply()` composition, in-language unit tests via `rbgp policy check`; route-for-route parity vs FRR route-maps proven in M80 |
 | Policy dry-run against the live RIB | No | Yes | `rbgp policy test` / `TestPolicy` RPC — a candidate `.rpol` policy evaluated read-only over a retained post-policy Adj-RIB-In / Loc-RIB snapshot: counts, per-term hits, before/after diffs |
 | Live per-term policy hit counters | No | Yes | `rbgp policy stats --direction import\|export\|both` / `GetPolicyStats` — since-chain-install counters on installed import and export chains; import rows carry the session-local policy generation and export rows the counter-instance id |
-| Conditional advertisement (if present / if absent) | No | Yes (alpha) | rustbgpd: opt-in for IPv4/IPv6 unicast static neighbors, outside the v1 inventory ([ADR-0137](../adr/0137-conditional-advertisement.md), [cookbook](../cookbook/conditional-advertisement-backup.md)). Every [GoBGP v4.10.0 policy condition](https://github.com/osrg/gobgp/blob/v4.10.0/internal/pkg/table/policy.go#L160-L177) evaluates the path being filtered; none tests whether another route is in the RIB |
+| Conditional advertisement (if present / if absent) | No | Yes (alpha) | rustbgpd: opt-in for IPv4/IPv6 unicast static neighbors, outside the v1 inventory ([ADR-0137](../adr/0137-conditional-advertisement.md), [cookbook](../cookbook/conditional-advertisement-backup.md)). Every [GoBGP v4.12.0 policy condition](https://github.com/osrg/gobgp/blob/v4.12.0/internal/pkg/table/policy.go#L161-L179) evaluates the path being filtered; none tests whether another route is in the RIB |
 
 ## gRPC API
 
 | Feature | GoBGP | rustbgpd | Notes |
 |---------|:-----:|:--------:|-------|
-| Native gRPC management API | Yes | Yes | Compare GoBGP v4.9.0 [API definitions](https://github.com/osrg/gobgp/tree/v4.9.0/proto/api) with rustbgpd's [native API](../../proto/rustbgpd.proto) and [vendored gNMI](../../proto/github.com/openconfig/gnmi/proto/gnmi/gnmi.proto) definitions; the rows below state supported operator scope rather than volatile RPC totals |
+| Native gRPC management API | Yes | Yes | Compare GoBGP v4.12.0 [API definitions](https://github.com/osrg/gobgp/tree/v4.12.0/proto/api) with rustbgpd's [native API](../../proto/rustbgpd.proto) and [vendored gNMI](../../proto/github.com/openconfig/gnmi/proto/gnmi/gnmi.proto) definitions; the rows below state supported operator scope rather than volatile RPC totals |
 | Peer CRUD | Yes | Yes | Add/Delete/List/Enable/Disable |
 | Peer groups | Yes | Yes | `PeerGroupService` + neighbor membership RPCs |
 | Dynamic neighbors (prefix-based) | Yes | Yes | `[[dynamic_neighbors]]` config plus runtime `AddDynamicNeighbor` / `DeleteDynamicNeighbor` / `ListDynamicNeighbors` (add/delete tier `mutating`, persisted to TOML); overlapping ranges resolve by longest-prefix-match |
-| Path add/delete | Yes | Yes | IPv4 + IPv6 |
+| Path add/delete | Yes | Yes | IPv4 + IPv6. The client-owned path retry, owner, and owner-close primitives proposed in [osrg/gobgp#3947](https://github.com/osrg/gobgp/issues/3947) are not in v4.12.0; linked indexing PRs [#3923](https://github.com/osrg/gobgp/pull/3923) and [#3924](https://github.com/osrg/gobgp/pull/3924) remain open, while the API-context fix [#3912](https://github.com/osrg/gobgp/pull/3912) merged for v4.12.0; the v4.12.0 [proto](https://github.com/osrg/gobgp/blob/v4.12.0/proto/api/gobgp.proto#L306-L358) carries no request-ID or owner fields |
 | Streaming path injection | Yes | No | AddPathStream |
 | List paths (Adj-In/Loc/Adj-Out) | Yes | Yes | |
 | Watch events (streaming) | Yes | Yes | WatchEvents |
@@ -151,19 +151,19 @@ releases rather than carried forward from older measurements.
 | Feature | GoBGP | rustbgpd | Notes |
 |---------|:-----:|:--------:|-------|
 | Prometheus metrics | Yes | Yes | rustbgpd has more granular RIB metrics |
-| Structured logging | Yes | Yes | GoBGP v4.9.0 `gobgpd` logs JSON by default and `--log-plain` opts out (`cmd/gobgpd/main.go`); rustbgpd emits JSON via tracing-subscriber |
+| Structured logging | Yes | Yes | GoBGP v4.12.0 `gobgpd` logs JSON by default and `--log-plain` opts out ([`cmd/gobgpd/main.go`](https://github.com/osrg/gobgp/blob/v4.12.0/cmd/gobgpd/main.go#L64), [handler](https://github.com/osrg/gobgp/blob/v4.12.0/cmd/gobgpd/main.go#L172-L176)); rustbgpd emits JSON via tracing-subscriber |
 | BMP exporter (RFC 7854) | Yes | Yes | Per-collector TCP client, Initiation/PeerUp/PeerDown/RouteMonitoring/StatsReport/Termination; per-collector view selection (`rib_in_pre` / `rib_out_post` / `loc_rib`) |
-| BMP Adj-RIB-Out (RFC 8671) | No | **Yes** | rustbgpd exports post-policy, byte-exact wire PDUs ([ADR-0097](../adr/0097-bmp-monitoring.md)). GoBGP 4.9.0 already exports Loc-RIB; RFC 8671 Adj-RIB-Out is the differentiator in this comparison[^bmp-views] |
+| BMP Adj-RIB-Out (RFC 8671) | No | **Yes** | rustbgpd exports post-policy, byte-exact wire PDUs ([ADR-0097](../adr/0097-bmp-monitoring.md)). GoBGP v4.12.0 already exports Loc-RIB; RFC 8671 Adj-RIB-Out is the differentiator in this comparison[^bmp-views] |
 | BMPv4 framing (draft, pre-IANA) | No | **Yes** | Per-collector `version = 4` opt-in follows draft-ietf-grow-bmp-tlv-21; Path Marking is temporarily unavailable because its draft type 5 collides with Sequence Number (ADR-0097) |
 | MRT dump (RFC 6396) | Yes | Yes | `TABLE_DUMP_V2` periodic + on-demand; gzip optional (ADR-0044) |
 | WatchEvent streaming | Yes | Yes | `WatchEvents` (live broadcast with in-band `stream_lagged` warnings) plus bounded in-memory `List*Events` history. No durable cursor: the ADR-0072 outbox was removed, so consumers reopen the watch and then re-read state after a reconnect. |
 | gNMI / OpenConfig telemetry | No | Partial | Native `gnmi.gNMI` target for a strict OpenConfig BGP state subset (`Capabilities`, `Get`, `Subscribe` ONCE / POLL / STREAM SAMPLE, plus STREAM ON_CHANGE v1 for neighbor `session-state`). `Set` commits a transaction-backed OpenConfig subset (static numbered-neighbor create/update/delete + commit-confirmed via ADR-0076; unsupported paths `Unimplemented`). Served on mTLS TCP or local UDS; M54 + M56 validate with `gnmic` |
 | Sentry integration | Yes | No | |
 
-[^bmp-views]: Checked 2026-09-09: GoBGP 4.9.0's
-    [best-path event handler](https://github.com/osrg/gobgp/blob/01c5c4c27f9a1ac3b5927f433b5115f9b0eee791/pkg/server/bmp.go#L248-L265)
+[^bmp-views]: Checked 2026-12-20: GoBGP v4.12.0's
+    [best-path event handler](https://github.com/osrg/gobgp/blob/v4.12.0/pkg/server/bmp.go#L116-L137)
     emits peer-type-3 Loc-RIB Route Monitoring, while its
-    [route header builder](https://github.com/osrg/gobgp/blob/01c5c4c27f9a1ac3b5927f433b5115f9b0eee791/pkg/server/bmp.go#L441-L453)
+    [route header builder](https://github.com/osrg/gobgp/blob/v4.12.0/pkg/server/bmp.go#L490-L499)
     does not set the RFC 8671 O flag for Adj-RIB-Out.
 
 ## Security
@@ -171,9 +171,9 @@ releases rather than carried forward from older measurements.
 | Feature | GoBGP | rustbgpd | Notes |
 |---------|:-----:|:--------:|-------|
 | TCP MD5 (RFC 2385) | Yes | Yes | |
-| TCP-AO (RFC 5925) | Yes (v4.10.0) | Partial live rotation | GoBGP [v4.9.0](https://github.com/osrg/gobgp/releases/tag/v4.9.0) added a TCP-AO keychain configuration API, config-file keychains and HMAC-SHA256 profiles, but bound no keychain to a session. [v4.10.0](https://github.com/osrg/gobgp/releases/tag/v4.10.0) adds per-peer and peer-group TCP-AO configuration and state to the API, `gobgp` CLI commands, and commit [`15e9be9`](https://github.com/osrg/gobgp/commit/15e9be9198ae51abad50b3d9b42aa63c3b462834), which installs a peer's keychain on matching listening sockets and outbound connections ([`server.go`](https://github.com/osrg/gobgp/blob/v4.10.0/pkg/server/server.go#L3720-L3741)). Keychain key additions and deletions propagate to listeners and established connections on a best-effort basis ([`server.go`](https://github.com/osrg/gobgp/blob/v4.10.0/pkg/server/server.go#L5790-L5867)); attaching, removing or changing a peer's keychain restarts the session (upstream source reading, not an interoperability receipt). rustbgpd applies ordered static-neighbor and direct dynamic-prefix TCP-AO keyrings on Linux, appends non-preferred successor MKTs on SIGHUP, can later select an installed successor with cohort-observed deprecation, and can then delete deprecated unselected MKTs; key edits/reordering and protected-owner CRUD remain restart-required |
+| TCP-AO (RFC 5925) | Yes (v4.10.0) | Partial live rotation | GoBGP [v4.9.0](https://github.com/osrg/gobgp/releases/tag/v4.9.0) added a TCP-AO keychain configuration API, config-file keychains and HMAC-SHA256 profiles, but bound no keychain to a session. [v4.10.0](https://github.com/osrg/gobgp/releases/tag/v4.10.0) adds per-peer and peer-group TCP-AO configuration and state to the API, `gobgp` CLI commands, and commit [`15e9be9`](https://github.com/osrg/gobgp/commit/15e9be9198ae51abad50b3d9b42aa63c3b462834), which installs a peer's keychain on matching listening sockets and outbound connections ([`server.go`](https://github.com/osrg/gobgp/blob/v4.12.0/pkg/server/server.go#L4270-L4278)). v4.11.0 allows a TCP-AO key change after the neighbor connection closes, applied on reconnect ([release](https://github.com/osrg/gobgp/releases/tag/v4.11.0), [`server.go`](https://github.com/osrg/gobgp/blob/v4.12.0/pkg/server/server.go#L4805-L4826)). Keychain key additions and deletions propagate to listeners and established connections on a best-effort basis ([`server.go`](https://github.com/osrg/gobgp/blob/v4.12.0/pkg/server/server.go#L6494-L6571)); attaching, removing or changing a peer's keychain restarts the session, and a preferred send-ID change within the same keychain updates RNext on the current connection ([`fsm.go`](https://github.com/osrg/gobgp/blob/v4.12.0/pkg/server/fsm.go#L581-L588)) (upstream source reading, not an interoperability receipt). rustbgpd applies ordered static-neighbor and direct dynamic-prefix TCP-AO keyrings on Linux, appends non-preferred successor MKTs on SIGHUP, can later select an installed successor with cohort-observed deprecation, and can then delete deprecated unselected MKTs; key edits/reordering and protected-owner CRUD remain restart-required |
 | GTSM / TTL Security (RFC 5082) | Yes | Yes | |
-| BFD (RFC 5880/5881/5882/5883) | Yes | Yes | GoBGP documents native single-hop async BFD for BGP neighbors. rustbgpd ships single-hop and multihop async BFD for static neighbors, plus single-hop BFD on an interface-only neighbor's learned binding and non-strict single-hop BFD for sessions accepted through a `[[dynamic_neighbors]]` range, with inspection, metrics/events, and strict + non-strict RFC 5882 coupling. M51 and M108 validate static single-hop and multihop against FRR `bfdd`. Deferred: echo/demand, authentication, and strict or multihop dynamic-range BFD |
+| BFD (RFC 5880/5881/5882/5883) | Yes | Yes | GoBGP v4.12.0 documents native asynchronous BFD for single-hop and multihop BGP neighbors, with multihop added in v4.11.0 and authentication, echo, and demand mode out of scope ([v4.11.0 release](https://github.com/osrg/gobgp/releases/tag/v4.11.0), [BFD docs](https://github.com/osrg/gobgp/blob/v4.12.0/docs/sources/bfd.md#L19-L75)). rustbgpd ships single-hop and multihop async BFD for static neighbors, plus single-hop BFD on an interface-only neighbor's learned binding and non-strict single-hop BFD for sessions accepted through a `[[dynamic_neighbors]]` range, with inspection, metrics/events, and strict + non-strict RFC 5882 coupling. M51 and M108 validate static single-hop and multihop against FRR `bfdd`. Deferred: echo/demand, authentication, and strict or multihop dynamic-range BFD |
 | RPKI/RTR (RFC 6811/8210) | Yes | Yes | Persistent RTR session with `SerialNotify`, fallback serial polling, and enforced expiry |
 | Private AS removal | Yes | Yes | Three modes: `remove`, `all`, `replace` (ADR-0045) |
 
@@ -191,8 +191,8 @@ releases rather than carried forward from older measurements.
 | Rustc-style config errors | No | Yes | Source-line spans with column markers on validation errors |
 | Docker image | Yes | Yes | |
 | Route server client mode | Yes | Yes | Transparent eBGP export for unicast plus FlowSpec AS_PATH transparency |
-| Fuzz testing | Yes | Yes | Both ship in-tree targets. GoBGP v4.9.0 has Go-native fuzz targets covering the BGP, BMP, MRT, RTR, and ZAPI decoders plus policy community matchers (`pkg/packet/*`, `pkg/zebra/`, `internal/pkg/table/`), with run instructions in `CONTRIBUTING.md`; Go fuzz targets replay their seed corpus under the ordinary `go test` CI run and extend only under an explicit `-fuzz` invocation. rustbgpd has libFuzzer targets in `crates/*/fuzz/fuzz_targets` covering the `wire`, `rpki`, `mrt`, `bfd`, `evpn`, and `policy` crates plus the CLI's `rbgp diff snapshot` MRT/BMP converters, run nightly by `fuzz.yml` |
-| Interop test suite | Yes | Yes | Both ship one. GoBGP v4.9.0 has `test/scenario_test/` — docker-driven scenario modules with foreign-daemon drivers in `test/lib/` (ExaBGP, Quagga, YABGP, BIRD, bagpipe) — and `ci.yml` runs each module as its own job on every push and pull request. rustbgpd has containerlab topologies in `tests/interop/` against FRR, GoBGP, BIRD, ExaBGP, and OpenBGPD, gated per pull request by `interop.yml` |
+| Fuzz testing | Yes | Yes | Both ship in-tree targets. GoBGP [v4.12.0](https://github.com/osrg/gobgp/releases/tag/v4.12.0) has Go-native fuzz targets covering the BGP, BMP, MRT, RTR, and ZAPI decoders plus policy community matchers ([`pkg/packet`](https://github.com/osrg/gobgp/tree/v4.12.0/pkg/packet), [`pkg/zebra`](https://github.com/osrg/gobgp/tree/v4.12.0/pkg/zebra), [`internal/pkg/table`](https://github.com/osrg/gobgp/tree/v4.12.0/internal/pkg/table)), with run instructions in `CONTRIBUTING.md`; Go fuzz targets replay their seed corpus under the ordinary `go test` CI run and extend only under an explicit `-fuzz` invocation. rustbgpd has libFuzzer targets in `crates/*/fuzz/fuzz_targets` covering the `wire`, `rpki`, `mrt`, `bfd`, `evpn`, and `policy` crates plus the CLI's `rbgp diff snapshot` MRT/BMP converters, run nightly by `fuzz.yml` |
+| Interop test suite | Yes | Yes | Both ship one. GoBGP [v4.12.0](https://github.com/osrg/gobgp/releases/tag/v4.12.0) has [`test/scenario_test/`](https://github.com/osrg/gobgp/tree/v4.12.0/test/scenario_test) — docker-driven scenario modules with foreign-daemon drivers in [`test/lib/`](https://github.com/osrg/gobgp/tree/v4.12.0/test/lib) (ExaBGP, Quagga, YABGP, BIRD, bagpipe) — and its [`ci.yml`](https://github.com/osrg/gobgp/blob/v4.12.0/.github/workflows/ci.yml) runs each module as its own job on every push and pull request. rustbgpd has containerlab topologies in `tests/interop/` against FRR, GoBGP, BIRD, ExaBGP, and OpenBGPD, gated per pull request by `interop.yml` |
 
 ## Best-Path Selection
 
