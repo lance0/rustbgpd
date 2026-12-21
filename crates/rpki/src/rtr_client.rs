@@ -1097,6 +1097,19 @@ impl RtrClient {
             if pdu_len > MAX_PDU_LEN {
                 return Err(RtrError::Decode(RtrDecodeError::InvalidLength));
             }
+            // IPv4 and IPv6 Prefix PDUs have fixed sizes (20 and 32
+            // octets). A wrong Length field is corrupt Prefix data even
+            // before its body arrives, so reuse the fatal Prefix
+            // disposition instead of retaining the held table as for a
+            // corrupt non-Prefix PDU.
+            let expected_prefix_len = match parse_buf[1] {
+                crate::rtr_codec::PDU_IPV4_PREFIX => Some(20),
+                crate::rtr_codec::PDU_IPV6_PREFIX => Some(32),
+                _ => None,
+            };
+            if expected_prefix_len.is_some_and(|expected| pdu_len != expected) {
+                return Err(RtrError::Decode(RtrDecodeError::InvalidPrefix));
+            }
             if parse_buf.len() < pdu_len {
                 return Ok(None);
             }
@@ -7618,5 +7631,121 @@ mod tests {
             ),
             Some((10, Vec::new(), "transaction stalled"))
         );
+    }
+
+    /// 8210bis §12: a Prefix PDU whose Length field does not match the
+    /// fixed 20-octet IPv4 or 32-octet IPv6 Prefix size is corrupt data
+    /// (Error Code 0), which is fatal in both RTR versions: the router
+    /// sends code 0, closes, flushes the cache's held data, and
+    /// resynchronizes with a Reset Query.
+    #[tokio::test(start_paused = true)]
+    async fn malformed_prefix_length_is_fatal_corrupt_data_and_flushes_held_table() {
+        use crate::rtr_codec::{PDU_IPV4_PREFIX, PDU_IPV6_PREFIX, RTR_VERSION, RTR_VERSION_2};
+
+        for (version, pdu_type, bad_len) in [
+            (RTR_VERSION, PDU_IPV4_PREFIX, 19usize),
+            (RTR_VERSION, PDU_IPV6_PREFIX, 31usize),
+            (RTR_VERSION_2, PDU_IPV4_PREFIX, 19usize),
+            (RTR_VERSION_2, PDU_IPV6_PREFIX, 31usize),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (vrp_tx, mut vrp_rx) = updates(8);
+            let mut client = zero_retry_client(addr, vrp_tx);
+            client.negotiated_version = version;
+            let client_handle = tokio::spawn(client.run());
+
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert_eq!(
+                read_pdu_with_version(&mut stream).await,
+                (version, RtrPdu::ResetQuery)
+            );
+            write_pdus_version(
+                &mut stream,
+                &[
+                    RtrPdu::CacheResponse { session_id: 7 },
+                    RtrPdu::Ipv4Prefix {
+                        flags: 1,
+                        prefix_len: 24,
+                        max_len: 24,
+                        prefix: Ipv4Addr::new(203, 0, 113, 0),
+                        asn: 65001,
+                    },
+                    RtrPdu::EndOfData {
+                        session_id: 7,
+                        serial: 100,
+                        refresh: 60,
+                        retry: 0,
+                        expire: 3600,
+                    },
+                ],
+                version,
+            )
+            .await;
+            let update = vrp_rx.recv().await.unwrap();
+            assert!(matches!(update, VrpUpdate::FullTable { .. }));
+
+            write_pdu_version(
+                &mut stream,
+                RtrPdu::SerialNotify {
+                    session_id: 7,
+                    serial: 101,
+                },
+                version,
+            )
+            .await;
+            assert_eq!(
+                read_pdu_with_version(&mut stream).await,
+                (
+                    version,
+                    RtrPdu::SerialQuery {
+                        session_id: 7,
+                        serial: 100,
+                    }
+                )
+            );
+
+            let mut frame = vec![version, pdu_type, 0, 0];
+            frame.extend_from_slice(&u32::try_from(bad_len).unwrap().to_be_bytes());
+            frame.resize(bad_len, 0xaa);
+            // One write so the paused clock cannot advance to the
+            // transaction deadline between Cache Response and the frame.
+            let mut response = Vec::new();
+            RtrPdu::CacheResponse { session_id: 7 }
+                .encode_with_version(&mut response, version)
+                .unwrap();
+            response.extend_from_slice(&frame);
+            stream.write_all(&response).await.unwrap();
+
+            assert_eq!(
+                read_pdu_with_version(&mut stream).await,
+                (
+                    version,
+                    RtrPdu::ErrorReport {
+                        code: 0,
+                        pdu: frame,
+                        text: "corrupt PDU".to_string(),
+                    }
+                )
+            );
+
+            let update = timeout(Duration::from_secs(2), vrp_rx.recv())
+                .await
+                .expect("malformed Prefix PDU did not flush the held table")
+                .unwrap();
+            assert_eq!(update, VrpUpdate::ServerDown { server: addr });
+
+            let (mut reconnect, _) = timeout(Duration::from_secs(2), listener.accept())
+                .await
+                .expect("client did not reconnect after the fatal Prefix PDU")
+                .unwrap();
+            assert_eq!(
+                read_pdu_with_version(&mut reconnect).await,
+                (RTR_VERSION_2, RtrPdu::ResetQuery)
+            );
+
+            client_handle.abort();
+            let _ = client_handle.await;
+        }
     }
 }
