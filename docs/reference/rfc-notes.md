@@ -2569,7 +2569,8 @@ or finite.
   ordering as the unicast decision process after the MAC Mobility head —
   stale flag → LOCAL_PREF → AS_PATH length → ORIGIN → MED → eBGP over
   iBGP → lowest effective BGP Identifier → shortest CLUSTER_LIST →
-  lowest peer address — so a reflector with multiple equal-AS paths
+  lowest peer address, then the stable peer handle for two live handles of
+  one endpoint — so a reflector with multiple equal-AS paths
   converges deterministically. The identifier step compares
   ORIGINATOR_ID when present and otherwise the advertising peer's BGP
   Identifier (RFC 4456 §9), the same substitution the unicast, VPN,

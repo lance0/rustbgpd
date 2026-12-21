@@ -181,7 +181,9 @@ pub enum BestPathReason {
     LowerBgpIdentifier,
     /// Step 5.6: shorter `CLUSTER_LIST` wins (RFC 4456 §9).
     ShorterClusterList,
-    /// Step 6: lower peer address.
+    /// Step 6: lower peer address. An exact endpoint tie between two live
+    /// handles of one neighbor is ordered by the immutable handle and
+    /// reported under this step, with the handle named in the detail.
     LowerPeerAddress,
     /// Step 6.1: lower inbound Add-Path identifier as a deterministic
     /// same-peer route-identity tiebreaker. RFC 7911 gives the identifier
@@ -290,19 +292,33 @@ pub fn best_path_cmp_with_reason(a: &Route, b: &Route) -> (Ordering, BestPathRea
     peer_tiebreak((a.peer, a.path_id), (b.peer, b.path_id))
 }
 
-/// The final selection step every family shares: the lower peer endpoint
+/// The final selection steps every family shares: the lower peer endpoint
 /// (numeric address, then interface name compared bytewise, so two
 /// neighbors on one link-local address order by interface), then, for two
 /// paths from the same peer, the lower inbound Add-Path identifier. The
 /// identifier has no preference semantics (RFC 7911 §2); it only makes
-/// distinct same-peer routes a total order. Never the `PeerId` order, so
-/// configuration and connection order cannot move the winner.
+/// distinct same-peer routes a total order. When two live handles of one
+/// neighbor still share the endpoint and path identifier (a replaced dynamic
+/// neighbor whose retained routes await deletion), their immutable `PeerId`
+/// order settles the tie without reading the slot's superseded flag or
+/// letting map iteration choose the winner.
 pub(crate) fn peer_tiebreak(a: (PeerId, u32), b: (PeerId, u32)) -> (Ordering, BestPathReason) {
     let cmp = a.0.cmp_selection(b.0);
     if cmp != Ordering::Equal {
         return (cmp, BestPathReason::LowerPeerAddress);
     }
-    (a.1.cmp(&b.1), BestPathReason::LowerPathId)
+    let cmp = a.1.cmp(&b.1);
+    if cmp != Ordering::Equal {
+        return (cmp, BestPathReason::LowerPathId);
+    }
+    let cmp = a.0.cmp(&b.0);
+    if cmp == Ordering::Equal {
+        // Preserve the historical reason for two identical route identities;
+        // `lower_path_id` is the tail step's equal-route label.
+        (cmp, BestPathReason::LowerPathId)
+    } else {
+        (cmp, BestPathReason::LowerPeerAddress)
+    }
 }
 
 /// The two endpoints when the peer tie-break was decided by interface: two
@@ -481,6 +497,18 @@ pub fn best_path_reason_detail(reason: BestPathReason, a: &Route, b: &Route) -> 
                 "peer {x} {} {y} (scope tie-break)",
                 cmp_symbol(&x.interface, &y.interface)
             ),
+            None if a.peer != b.peer && a.peer.endpoint() == b.peer.endpoint() => {
+                let (left, right) = (a.peer.handle_parts(), b.peer.handle_parts());
+                format!(
+                    "peer {} handle {}.{} {} {}.{} (handle tie-break)",
+                    a.peer,
+                    left.0,
+                    left.1,
+                    cmp_symbol(&left, &right),
+                    right.0,
+                    right.1
+                )
+            }
             None => format!(
                 "peer {} {} {}",
                 a.peer,
@@ -568,7 +596,8 @@ pub fn multipath_eligibility(best: &Route, other: &Route) -> MultipathEligibilit
 ///    of every session-learned route
 ///    5.6. Shortest `CLUSTER_LIST` length (RFC 4456 §9)
 /// 6. Lowest peer address (tiebreaker)
-///    Final identity tie: lowest inbound Add-Path identifier
+///    Final identity ties: lowest inbound Add-Path identifier, then the
+///    immutable `PeerId` order for two live handles of one endpoint
 ///    (deterministic same-peer route identity only; RFC 7911 assigns no
 ///    preference semantics).
 #[must_use]
@@ -697,7 +726,8 @@ fn cmp_chain(
         return cmp;
     }
 
-    // 6. Lowest peer endpoint, then inbound Add-Path identifier.
+    // 6. Lowest peer endpoint, then inbound Add-Path identifier, then the
+    // immutable peer handle for two live handles of one endpoint.
     route_peer_tiebreak(a, b)
 }
 
@@ -718,9 +748,9 @@ fn route_peer_tiebreak(a: &Route, b: &Route) -> Ordering {
 /// never mixed; forwarding across an eBGP and an iBGP path at once is not a
 /// thing operators expect). The tiebreakers `best_path_cmp` applies below this
 /// point (BGP Identifier, `CLUSTER_LIST` length, peer address, inbound Add-Path
-/// identifier) are deliberately *not* compared: those exist precisely to pick
-/// one winner among otherwise co-equal paths, which are exactly the paths we
-/// want to bundle.
+/// identifier, and the stable handle for two live handles of one endpoint) are
+/// deliberately *not* compared: those exist precisely to pick one winner among
+/// otherwise co-equal paths, which are exactly the paths we want to bundle.
 ///
 /// `AS_PATH` is compared for **full equality** (not just length) — the
 /// conservative `maximum-paths` default (matches FRR without
@@ -1206,6 +1236,48 @@ mod tests {
                 assert!(handle.release());
             }
         }
+    }
+
+    /// Two live handles on one endpoint compare equal at the endpoint step,
+    /// then order by the immutable handle after the path identifier. ECMP
+    /// grouping deliberately stays independent of that final tie-break.
+    #[test]
+    fn two_handles_on_one_endpoint_order_by_handle_and_stay_ecmp() {
+        let endpoint = crate::PeerEndpoint::new("192.0.2.7".parse().unwrap(), None);
+        let old = PeerId::allocate(endpoint.clone());
+        let new = PeerId::allocate(endpoint);
+        let (lower, higher) = if old < new { (old, new) } else { (new, old) };
+        let mut a = base_route(Ipv4Addr::new(1, 0, 0, 1));
+        a.peer = lower;
+        let mut b = a.clone();
+        b.peer = higher;
+        assert_eq!(best_path_cmp(&a, &b), Ordering::Less);
+        assert_eq!(
+            best_path_cmp_with_reason(&a, &b),
+            (Ordering::Less, BestPathReason::LowerPeerAddress)
+        );
+        assert_eq!(
+            best_path_cmp_orr_with_reason(&b, &a, Some(10), Some(10)),
+            (Ordering::Greater, BestPathReason::LowerPeerAddress)
+        );
+        let (lx, ly) = lower.handle_parts();
+        let (hx, hy) = higher.handle_parts();
+        assert_eq!(
+            best_path_reason_detail(BestPathReason::LowerPeerAddress, &a, &b),
+            format!("peer 192.0.2.7 handle {lx}.{ly} < {hx}.{hy} (handle tie-break)")
+        );
+        assert!(multipath_equal(&a, &b, false));
+        assert!(multipath_equal(&b, &a, true));
+
+        let mut path_9 = a.clone();
+        path_9.path_id = 9;
+        let mut path_7 = b.clone();
+        path_7.path_id = 7;
+        assert_eq!(
+            best_path_cmp_with_reason(&path_9, &path_7),
+            (Ordering::Greater, BestPathReason::LowerPathId)
+        );
+        assert!(old.release() && new.release());
     }
 
     /// RFC 4456 §9 orders the identifier comparison before `CLUSTER_LIST`

@@ -3157,6 +3157,8 @@ message BestPathCandidate {
   Route route = 1;
   // Decisive best-path step in stable snake_case vocabulary, including
   // lower_path_id when otherwise-equal routes came from one Add-Path peer.
+  // An exact endpoint and path-id tie between two live handles of one
+  // neighbor reports lower_peer_address, with the handle in the detail.
   // llgr_stale_community names a stale-tier decision where the less
   // preferred route carries a received LLGR_STALE community (RFC 9494
   // §4.3/§4.4); stale_preference covers local GR/LLGR stale state.

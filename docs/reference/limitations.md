@@ -71,8 +71,9 @@ out of alpha.
 - RFC 5004 (prefer the existing external best path) is not implemented. Path
   selection is deterministic: below the eBGP-over-iBGP step, ties are broken
   by the lowest effective BGP Identifier, then the shorter CLUSTER_LIST, then
-  the lowest peer address, so a newly learned external path that ties the
-  current best down to the identifier and carries the lower identifier
+  the lowest peer address, path identifier and immutable peer handle, so a
+  newly learned external path that ties the current best down to the
+  identifier and carries the lower identifier
   replaces it. BIRD and OpenBGPD default to the same behavior. If an operator
   asks, the change would take the shape of an opt-in preference for the
   existing external path; see the RFC 4271 §9.1.2.2 notes in

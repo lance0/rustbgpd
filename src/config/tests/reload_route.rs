@@ -729,6 +729,114 @@ fn sequential_export_pairing_rejects_dynamic_chain_attachment_with_rs_mode() {
     ));
 }
 
+/// Every compared field counts on its own side of the pair, on a group and on
+/// a neighbor, and so does each way a record can appear, move or go away.
+#[test]
+fn sequential_export_conflict_covers_every_field_and_record_change() {
+    type Edit = fn(&mut Config);
+    // Neighbor and PeerGroupConfig share these fields but no type.
+    macro_rules! edits {
+        ($($field:ident = $value:expr),* $(,)?) => {
+            [$((
+                stringify!($field),
+                (|config| config.peer_groups.get_mut("members").unwrap().$field = $value) as Edit,
+                (|config| config.neighbors[2].$field = $value) as Edit,
+            )),*]
+        };
+    }
+    let settings = edits! {
+        route_server_client = Some(true),
+        rs_control_communities = Some(true),
+        interpret_rfc1997 = Some(false),
+        route_reflector_client = Some(true),
+        orr_vantage = Some("pop".into()),
+        per_client_best = Some(true),
+        local_ipv6_nexthop = Some("2001:db8::1".into()),
+        remove_private_as = Some("all".into()),
+        send_non_transitive_extended_communities = Some(true),
+        role = Some(BgpRoleConfig::Provider),
+        families = vec!["ipv6_unicast".into()],
+        disable_ipv4_unicast = Some(true),
+        link_local_next_hop = Some(true),
+        prefix_orf_receive = Some(true),
+        add_path = Some(toml::from_str("receive = true").unwrap()),
+        llgr_stale_time = Some(60),
+    };
+    let policies = edits! {
+        import_policy = vec![toml::from_str("action = \"deny\"").unwrap()],
+        export_policy = vec![toml::from_str("action = \"deny\"").unwrap()],
+        import_policy_chain = vec!["other".into()],
+        export_policy_chain = vec!["other".into()],
+        conditional_advertisements = vec!["backup".into()],
+    };
+    let set_policy: Edit = |config| {
+        let definitions = &mut config.policy.definitions;
+        definitions.get_mut("members-out").unwrap().default_action = "deny".into();
+    };
+    let set_setting: Edit = |config| {
+        config.neighbors[1].remove_private_as = Some("all".into());
+    };
+    let check = |prior: &Config, name: &str, edit: Edit, other: Edit| {
+        let mut next = prior.clone();
+        edit(&mut next);
+        assert!(!sequential_export_conflict(prior, &next), "{name} alone");
+        other(&mut next);
+        assert!(sequential_export_conflict(prior, &next), "{name} paired");
+        assert!(sequential_export_conflict(&next, prior), "{name} undone");
+    };
+    let prior = rs(RS_TOML);
+    for (name, group, neighbor) in settings {
+        check(&prior, name, group, set_policy);
+        check(&prior, name, neighbor, set_policy);
+    }
+    for (name, group, neighbor) in policies {
+        check(&prior, name, group, set_setting);
+        check(&prior, name, neighbor, set_setting);
+    }
+    check(
+        &prior,
+        "remote ASN",
+        |config| config.neighbors[2].remote_asn = config.neighbors[1].remote_asn,
+        set_policy,
+    );
+    // An added or, undone, a removed record brings its own settings.
+    check(
+        &prior,
+        "group record",
+        |config| {
+            let group = PeerGroupConfig {
+                route_server_client: Some(true),
+                ..Default::default()
+            };
+            config.peer_groups.insert("edge".into(), group);
+        },
+        set_policy,
+    );
+    check(
+        &prior,
+        "neighbor record",
+        |config| {
+            let mut added = config.neighbors[2].clone();
+            added.address = "10.0.0.7".into();
+            added.route_server_client = Some(true);
+            config.neighbors.push(added);
+        },
+        set_policy,
+    );
+    // Moving to another group changes what the neighbor inherits although
+    // neither its own record nor either group does.
+    let mut prior = prior;
+    let mut edge = prior.peer_groups["members"].clone();
+    edge.route_server_client = Some(true);
+    prior.peer_groups.insert("edge".into(), edge);
+    check(
+        &prior,
+        "group move",
+        |config| config.neighbors[0].peer_group = Some("edge".into()),
+        set_policy,
+    );
+}
+
 /// A group added on the sequential route has no running group to keep its
 /// config-file-only fields in, and the outbound-limit step only updates
 /// groups that already exist. Either kind of field on an added group

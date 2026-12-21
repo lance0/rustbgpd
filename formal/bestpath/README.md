@@ -23,6 +23,7 @@ The model covers IPv4 and IPv6 unicast, VPN and labeled unicast. Each step maps 
 | `CLUSTER_LIST` | Shorter; absent is 0 |
 | Endpoint | IPv4 before IPv6, lower address, no interface first, then interface name by bytes |
 | Path identifier | Lower received Add-Path identifier |
+| Handle | For two live handles of one endpoint after the path identifier, lower immutable handle order |
 
 No configuration option changes this order. There is no `always-compare-med` or deterministic-MED option because MED is always compared. A unicast or VPN route that carries SRv6 service SIDs but no usable one is removed before the comparison.
 
@@ -31,16 +32,19 @@ No configuration option changes this order. There is no `always-compare-med` or 
 [Proofs.lean](BestPath/Proofs.lean) uses no `sorry` and only Lean's standard axioms (`propext`, `Classical.choice`, `Quot.sound`), which the recipe checks:
 
 - `cmp_total_preorder`, `order_total_preorder`: the comparison is reflexive, total and transitive.
-- `tie_same_identity`: two routes tie only when they share an endpoint and a path identifier.
-- `final_tie_break`, `lower_address_wins`, `lower_path_id_wins`: when every earlier step ties, the endpoint decides, then the path identifier.
+- `tie_same_identity`: two routes tie only when they share an endpoint, a path identifier and a handle.
+- `final_tie_break`, `lower_address_wins`, `lower_path_id_wins`, `lower_handle_wins`: when every earlier step ties, the endpoint decides, then the path identifier, then the stable handle of two live handles on one endpoint.
 - `best_isBest`, `isBest_tie`, `best_order_independent`: selection returns a minimum, all minima tie, and permuting distinct candidates selects the same route.
 - `challenge_isBest`, `challenge_eq_full_scan`: after an UPDATE that leaves the stored best alone, comparing it with the changed paths selects what a full scan selects.
-- `run_distinct`: a history of UPDATEs leaves distinct candidates if no two live neighbor handles share an endpoint.
+- `run_distinct`: a history of UPDATEs leaves distinct candidates if no UPDATE announces a path twice.
 
-Two theorems record what does not hold:
+One theorem records what does not hold:
 
-- `superseded_handles_tie`: a superseded session and its successor on one endpoint can hold different routes that tie. The first one seen then wins, so the order-independence theorems require distinct candidates. The rank of the winner is order-independent even then.
 - `same_as_med_is_cyclic`: comparing MED only between routes from one neighboring AS, which RFC 4271 section 9.1.2.2 describes and rustbgpd does not do, lets three routes beat each other in a cycle. Comparing MED between all routes avoids that.
+
+`superseded_handles_order` records the replacement behavior: a superseded session
+and its successor on one endpoint order by the immutable handle after the path
+identifier, so the lower handle wins in either arrival order.
 
 ## Replay
 
@@ -48,8 +52,8 @@ Two theorems record what does not hold:
 
 - each pair of routes in both directions, with and without interior costs, and for unicast the reported reason;
 - a one-shot `LocRib` recompute over the candidates in two orders;
-- the Loc-RIB best after each of two to eight UPDATEs per case, received through `RibManager`. An UPDATE withdraws, replaces and announces paths of one neighbor, so the shortcuts that keep or challenge the stored best run too. When superseded handles tie, any of the tied routes is accepted.
+- the Loc-RIB best after each of two to eight UPDATEs per case, received through `RibManager`. An UPDATE withdraws, replaces and announces paths of one neighbor, so the shortcuts that keep or challenge the stored best run too.
 
-The recipe then changes the spec and requires a difference from Rust: each of the twelve exchanges of neighboring steps, and arrival order in place of the final tie-break.
+The recipe then changes the spec and requires a difference from Rust: each of the thirteen exchanges of neighboring steps, and arrival order in place of the final tie-break.
 
 The proofs are about the model. The replay is what connects it to Rust, and it samples. It does not cover FlowSpec, EVPN, BGP-LS and RT-Constrain selection, ECMP grouping, per-client and Add-Path ranking, the paged selection after a restart, in-place stale marking, or a session whose handle no longer resolves. Existing Rust tests cover those separately.

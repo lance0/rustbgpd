@@ -63,7 +63,9 @@ Why did this path win? Every losing candidate is annotated with the
 decisive comparison step (`only_path`, `higher_local_pref`,
 `shorter_as_path`, `lower_origin`, `lower_med`, ... down to
 `lower_peer_address` and the same-peer Add-Path identity tie
-`lower_path_id`) and the compared values behind it, plus its
+`lower_path_id`; when two live handles of one neighbor share an endpoint
+and path ID, the detail names the handle tie while the machine reason stays
+`lower_peer_address`) and the compared values behind it, plus its
 equal-cost multipath classification. The RFC 4271 §9.1.2.2 step (f)
 identifier comparison reports as `lower_originator_id` when both routes
 carried ORIGINATOR_ID and as `lower_bgp_identifier` when at least one
