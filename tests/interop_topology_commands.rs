@@ -2783,6 +2783,28 @@ fn m104_current_arouteserver_differential_is_exact_and_reuses_m90_inputs() {
     let nodes = topology["topology"]["nodes"].as_mapping().unwrap();
     assert_eq!(nodes["rustbgpd"]["image"], "rustbgpd:dev");
     assert_eq!(nodes["bird"]["image"], "bird:v2.19.3-m104");
+    assert_eq!(
+        nodes["rtr"]["image"],
+        "pierky/arouteserver@sha256:1e65330ac82821004912d0fce2e2fcbe93ffd4ebbe100028c139c24e8c9142d8"
+    );
+    let rtr_binds: Vec<_> = nodes["rtr"]["binds"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(serde_yaml::Value::as_str)
+        .collect();
+    assert!(
+        rtr_binds
+            .iter()
+            .any(|bind| bind.ends_with(":/opt/rtr-v2-server.py:ro")),
+        "M104 rtr node must mount rtr-v2-server.py"
+    );
+    assert!(
+        rtr_binds
+            .iter()
+            .any(|bind| bind.ends_with(":/opt/rtr-records.json:ro")),
+        "M104 rtr node must mount the ASPA records"
+    );
     for member in ["member1", "member2", "member3"] {
         assert_eq!(
             nodes[member]["image"], "gobgp:v4.11.0-m104",
@@ -2963,6 +2985,9 @@ fn m104_current_arouteserver_differential_is_exact_and_reuses_m90_inputs() {
         "ARS_127_VERSION=\"1.27.0\"",
         "--preflight-arouteserver-1-27-image",
         "--leg-1-27",
+        "--leg-aspa",
+        "--red-proof-aspa-reject",
+        "RTR_RECORDS_JSON=/opt/rtr-records.json",
         "--red-proof-drop-client-community",
         "require_equal \"$pass\" 46",
     ] {
@@ -2978,10 +3003,13 @@ fn m104_current_arouteserver_differential_is_exact_and_reuses_m90_inputs() {
         "Run M104 1.27.0 leg (single-attempt client_community differential)",
         "M104_LEG: \"1.27\"",
         "label: M104-1.27",
+        "Run M104 ASPA leg (single-attempt upstream ASPA differential)",
+        "M104_LEG: \"aspa\"",
+        "label: M104-ASPA",
     ] {
         assert!(
             m104.contains(required),
-            "M104 workflow 1.27.0 leg lost `{required}`"
+            "M104 workflow leg lost `{required}`"
         );
     }
     for file in ["general.yml", "clients.yml", "bgpq4-stub.sh"] {
@@ -2991,6 +3019,23 @@ fn m104_current_arouteserver_differential_is_exact_and_reuses_m90_inputs() {
         assert!(
             path.is_file(),
             "missing M104 1.27.0 site file {}",
+            path.display()
+        );
+    }
+    for file in [
+        "general.yml",
+        "clients.yml",
+        "bgpq4-stub.sh",
+        "rpki_rtr_config.local",
+        "rtr-records.json",
+        "announcements.json",
+    ] {
+        let path = interop_path(&format!(
+            "m104-arouteserver-current-rs-differential/site-aspa/{file}"
+        ));
+        assert!(
+            path.is_file(),
+            "missing M104 ASPA site file {}",
             path.display()
         );
     }

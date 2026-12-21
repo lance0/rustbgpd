@@ -6,9 +6,11 @@
 #   - rustbgpd: the exact workflow SHA built as rustbgpd:dev
 #   - BIRD 2.19.3, built from the staged checksum-verified source archive
 #   - GoBGP 4.11.0, built from the checksum-pinned release archive
+#   - RTR v2 server (ARouteServer 1.27.0 image for Python) for the ASPA leg
 #
 # The driver renders both route-server configurations after deploy, validates
-# them before daemon start, then drives the unchanged 11-route M90 corpus.
+# them before daemon start, then drives the unchanged 11-route M90 corpus
+# (base/1.27 legs) or the small ASPA corpus (--leg-aspa).
 
 name: m104-arouteserver-current-rs-differential
 
@@ -81,6 +83,14 @@ topology:
       exec:
         - ip addr add 192.0.2.13/24 dev eth1
         - ip link set eth1 up
+
+    rtr:
+      kind: linux
+      image: pierky/arouteserver@sha256:1e65330ac82821004912d0fce2e2fcbe93ffd4ebbe100028c139c24e8c9142d8
+      cmd: sleep infinity
+      binds:
+        - ./scripts/rtr-v2-server.py:/opt/rtr-v2-server.py:ro
+        - ./m104-arouteserver-current-rs-differential/site-aspa/rtr-records.json:/opt/rtr-records.json:ro
 
   links:
     - endpoints: ["switch:eth1", "rustbgpd:eth1"]

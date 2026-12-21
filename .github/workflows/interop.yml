@@ -2152,6 +2152,17 @@ jobs:
           script: tests/interop/scripts/test-m104-arouteserver-current-rs-differential.sh
           max_attempts: "1"
 
+      - name: Run M104 ASPA leg (single-attempt upstream ASPA differential)
+        env:
+          M104_EXPECTED_GIT_SHA: ${{ github.sha }}
+          M104_LEG: "aspa"
+        uses: ./.github/actions/run-interop-test
+        with:
+          label: M104-ASPA
+          topology: tests/interop/m104-arouteserver-current-rs-differential.clab.yml
+          script: tests/interop/scripts/test-m104-arouteserver-current-rs-differential.sh
+          max_attempts: "1"
+
   # M104's M90 context proof needs only Docker, jq and Cargo, not the lab
   # image, so it runs beside the primer instead of after it inside M104.
   ars_context_proof:
