@@ -4002,8 +4002,9 @@ fn extract_gateway(msg: &netlink_packet_route::route::RouteMessage) -> Option<Fi
     extract_gateway_and_order(msg).map(|(target, _)| target)
 }
 
-/// Like [`extract_gateway`], also reporting whether a multipath row's dumped
-/// hop order differs from the canonical order this daemon emits.
+/// Reads the canonical next-hop set like `extract_gateway`, also reporting
+/// whether a multipath row's dumped hop order differs from the canonical order
+/// this daemon emits.
 #[cfg(target_os = "linux")]
 fn extract_gateway_and_order(
     msg: &netlink_packet_route::route::RouteMessage,
