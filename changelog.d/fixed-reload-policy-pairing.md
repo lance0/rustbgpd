@@ -5,7 +5,8 @@
   changed the neighbor's export policy together with its conditional
   advertisements or with a dataset that either of them reads, and the same
   dataset case could also accept a denied route from the neighbor. Policy
-  catalog edits had the conditional advertisement problem too. The old
+  catalog edits, config transactions and peer group changes had the
+  conditional advertisement problem too. The old
   conditional advertisement now stays in force until the new policy is in
   place, and new dataset contents arrive together with the policies that read
   them.
