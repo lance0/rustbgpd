@@ -556,7 +556,7 @@ impl RibManager {
         // received routes go, GR/LLGR-retained routes stay (deadline-
         // bounded, swept on End-of-RIB or expiry).
         let mut private = None;
-        if !self.gr_peers.contains_key(&peer) && !self.llgr_peers.contains_key(&peer) {
+        if !self.in_graceful_restart(peer) {
             private = self.clear_replaced_input(peer);
         }
         self.start_registration_wait(peer);
@@ -2612,7 +2612,7 @@ impl RibManager {
             {
                 self.abort_retention(peer, self.label_successor(peer));
             }
-            if !self.gr_peers.contains_key(&peer) && !self.llgr_peers.contains_key(&peer) {
+            if !self.in_graceful_restart(peer) {
                 private = self.clear_replaced_input(peer);
             } else if retires_registered {
                 // RFC 4724 §4.2 consecutive restart; the mark keeps
@@ -3138,7 +3138,7 @@ impl RibManager {
             // NOT re-advertise is swept at End-of-RIB (or timer expiry),
             // which shrinks the membership and withdraws the uncovered
             // VPN routes.
-            let membership = if self.gr_peers.contains_key(&peer) {
+            let membership = if self.in_graceful_restart(peer) {
                 self.rtc_membership_from_rib(peer)
             } else {
                 super::RtcMembership::default()
