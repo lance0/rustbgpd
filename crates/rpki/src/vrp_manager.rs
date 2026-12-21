@@ -2938,6 +2938,46 @@ mod tests {
         assert!(f.rib_rx.try_recv().is_err() && f.aspa_rx.try_recv().is_err());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn queued_table_cannot_publish_expired_vrps_or_aspas() {
+        let f = recovering().await;
+        let (attachment, updates, _queries) = CacheInventoryAttachment::new([server1(), server2()]);
+        let (rib_tx, mut rib_rx) = mpsc::channel(4);
+        let (aspa_tx, mut aspa_rx) = mpsc::channel(4);
+        let manager = VrpManager::new(attachment, rib_tx).with_aspa_tx(aspa_tx);
+
+        // Both clients finished in time. The manager can be behind on output
+        // admission while the first client's expiry queues behind its table.
+        updates.0.send(f.full(server1(), &[1], 600)).await.unwrap();
+        updates.0.send(f.full(server2(), &[2], 3600)).await.unwrap();
+        tokio::time::advance(Duration::from_secs(601)).await;
+        updates
+            .0
+            .send(EnhancedVrpUpdate::Expired { server: server1() })
+            .await
+            .unwrap();
+        drop(updates);
+        manager.run().await;
+
+        let mut vrps = Vec::new();
+        while let Some(update) = rib_rx.recv().await {
+            vrps.push((covers(&update.table, 1), covers(&update.table, 2)));
+        }
+        let mut aspas = Vec::new();
+        while let Some(update) = aspa_rx.recv().await {
+            aspas.push((
+                update.table.providers(1).is_some(),
+                update.table.providers(2).is_some(),
+            ));
+        }
+        assert_eq!(vrps.last(), Some(&(false, true)));
+        assert_eq!(aspas.last(), Some(&(false, true)));
+        assert!(
+            !vrps.iter().chain(&aspas).any(|&(stale, _)| stale),
+            "expired contribution published: VRPs {vrps:?}, ASPAs {aspas:?}"
+        );
+    }
+
     /// The manager drops a pending cache's held data at the expiry instant
     /// that came with it. The client cannot: it renewed its own clock for
     /// the update that was lost.
