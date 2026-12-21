@@ -132,6 +132,14 @@ On actor shutdown — and, in the coupling slice, on per-session disable / delet
 State = AdminDown (RFC 5880 §6.8.16) before the socket closes, so the peer goes
 Down promptly instead of waiting out its own detection timer.
 
+**Update (2026-12-21):** RFC 5880 §6.8.16 calls for AdminDown to repeat for at
+least one detection time. Per-session disable/delete now keeps sending the
+AdminDown packet at the session's transmit interval for one negotiated
+detection time before the linger state is dropped. A new session for the same
+peer address cancels the lingering stream at once. Actor shutdown keeps the
+bounded behavior: one final AdminDown per active and lingering session, with no
+wait for a detection time.
+
 ### RFC 5882 BGP coupling (slice 4)
 
 `PeerManager` expresses the **desired BFD session set** (a declarative input the
