@@ -4242,6 +4242,64 @@ mod tests {
         let _ = client_handle.await;
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn silent_v2_reprobe_does_not_starve_a_working_v1_cache() {
+        use crate::rtr_codec::{RTR_VERSION, RTR_VERSION_2};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut updates) = updates(32);
+        let client = tokio::spawn(RtrClient::new(test_config(addr, 3600, 1, 4500), tx).run());
+        let (mut first, _) = listener.accept().await.unwrap();
+        assert_eq!(
+            read_pdu_with_version(&mut first).await,
+            (RTR_VERSION_2, RtrPdu::ResetQuery)
+        );
+        drop(first);
+        let (mut v1, _) = listener.accept().await.unwrap();
+        assert_eq!(
+            read_pdu_with_version(&mut v1).await,
+            (RTR_VERSION, RtrPdu::ResetQuery)
+        );
+        write_pdus_version(&mut v1, &timed_table(1, &[1], 1, 4500), RTR_VERSION).await;
+        assert!(matches!(
+            updates.recv().await,
+            Some(VrpUpdate::FullTable { .. })
+        ));
+
+        // At the hourly probe, answer v1 normally but let each v2 negotiation
+        // time out. There is room for multiple retries before the held data expires.
+        let mut probes = 0;
+        let refresh = timeout(Duration::from_secs(4600), async {
+        loop {
+            tokio::select! {
+                update = updates.recv() => break update.unwrap(),
+                accepted = listener.accept() => {
+                    let (mut stream, _) = accepted.unwrap();
+                    let (version, query) = read_pdu_with_version(&mut stream).await;
+                    if version == RTR_VERSION_2 {
+                        assert_eq!(query, RtrPdu::ResetQuery);
+                        probes += 1;
+                        // Keep the socket open until the client times out and closes it.
+                        stream.read_to_end(&mut Vec::new()).await.unwrap();
+                    } else {
+                        assert_eq!(version, RTR_VERSION);
+                        assert_eq!(query, RtrPdu::SerialQuery { session_id: 7, serial: 1 });
+                        write_pdus_version(&mut stream, &timed_table(2, &[2], 1, 4500), RTR_VERSION).await;
+                        break updates.recv().await.unwrap();
+                    }
+                }
+            }
+        }
+    }).await.expect("neither a refresh nor an expiry");
+        client.abort();
+        let _ = client.await;
+        assert!(probes > 0);
+        assert!(
+            matches!(refresh, VrpUpdate::IncrementalUpdate { .. }),
+            "{probes} silent v2 probes, then {refresh:?}"
+        );
+    }
+
     /// A v2 re-probe that the cache accepts has completed negotiation, so a
     /// corrupt Prefix PDU in its first transaction is the §12 fatal error it
     /// is anywhere else: the held v1 data is flushed. Before End of Data the
