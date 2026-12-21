@@ -19,6 +19,7 @@ compile and run its crate for every documentation change.
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 import sys
@@ -272,9 +273,135 @@ def add_neighbor_errors(sources: dict[str, str]) -> list[str]:
 
 
 GOBGP_GUIDE = "docs/how-to/migrate-gobgp-grpc-clients.md"
+SCALAR_PROTO_TYPES = set(
+    "string bytes bool float double int32 int64 uint32 uint64 "
+    "sint32 sint64 fixed32 fixed64 sfixed32 sfixed64".split()
+)
 
 
-def migration_errors(text: str) -> list[str]:
+def strip_proto_literals(proto: str) -> str:
+    literals = re.compile(
+        r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
+        re.DOTALL,
+    )
+    return literals.sub(lambda match: " " if match.group(0)[0] in "\"'" else "", proto)
+
+
+def proto_blocks(proto: str, keyword: str) -> dict[str, str]:
+    blocks = {}
+    for match in re.finditer(rf"\b{keyword}\s+(\w+)\s*\{{", proto):
+        depth = 0
+        for end in range(match.end() - 1, len(proto)):
+            depth += (proto[end] == "{") - (proto[end] == "}")
+            if depth == 0:
+                blocks[match.group(1)] = proto[match.end() : end]
+                break
+    return blocks
+
+
+def base_proto_type(name: str) -> str:
+    return name.rsplit(".", 1)[-1]
+
+
+def proto_schema(
+    proto: str,
+) -> tuple[dict[str, dict[str, tuple[str, bool, bool]]], dict[str, set[str]], dict[str, dict[str, str]]]:
+    clean = strip_proto_literals(proto)
+    field_re = re.compile(
+        r"^\s*(?:(repeated|optional|required)\s+)?(map\s*<[^>]+>|[.\w]+)\s+(\w+)\s*=\s*\d+\s*;",
+        re.MULTILINE,
+    )
+    value_re = re.compile(r"^\s*([A-Za-z_]\w*)\s*=\s*-?\d+\s*;", re.MULTILINE)
+    rpc_re = re.compile(r"\brpc\s+(\w+)\s*\(\s*(?:stream\s+)?([.\w]+)\s*\)")
+    messages = {}
+    for name, block in proto_blocks(clean, "message").items():
+        messages[name] = {
+            match.group(3): (
+                match.group(2),
+                match.group(1) == "repeated",
+                match.group(2).startswith("map"),
+            )
+            for match in field_re.finditer(block)
+        }
+    enums = {
+        name: {match.group(1) for match in value_re.finditer(block)}
+        for name, block in proto_blocks(clean, "enum").items()
+    }
+    services = {
+        name: {
+            match.group(1): base_proto_type(match.group(2))
+            for match in rpc_re.finditer(block)
+        }
+        for name, block in proto_blocks(clean, "service").items()
+    }
+    return messages, enums, services
+
+
+def proto_value_errors(
+    message: str,
+    value: object,
+    path: str,
+    messages: dict[str, dict[str, tuple[str, bool, bool]]],
+    enums: dict[str, set[str]],
+) -> list[str]:
+    if message not in messages:
+        return [f"unknown message type {message}"]
+    if not isinstance(value, dict):
+        return [f"{path or message}: expected an object for {message}"]
+    errors = []
+    for key, item in value.items():
+        key_path = f"{path}.{key}" if path else key
+        field = messages[message].get(key)
+        if field is None:
+            errors.append(f"{key_path}: not a field of {message}")
+            continue
+        field_type, repeated, is_map = field
+        if is_map:
+            continue
+        if repeated and not isinstance(item, list):
+            errors.append(f"{key_path}: expected an array for repeated field")
+            continue
+        target = base_proto_type(field_type)
+        values = item if repeated else [item]
+        child_path = f"{key_path}[]" if repeated else key_path
+        if target in messages:
+            for child in values:
+                errors.extend(proto_value_errors(target, child, child_path, messages, enums))
+        elif target in enums:
+            for child in values:
+                if not isinstance(child, str) or child not in enums[target]:
+                    errors.append(f"{child_path}: {child!r} is not a value of enum {target}")
+        elif target not in SCALAR_PROTO_TYPES:
+            errors.append(f"{key_path}: unknown proto field type {field_type}")
+    return errors
+
+
+def migration_proto_errors(requests: dict[str, str], proto: str) -> list[str]:
+    messages, enums, services = proto_schema(proto)
+    errors = []
+    for method, body in requests.items():
+        service_name, rpc_name = method.split("/", 1)
+        service_rpcs = services.get(service_name)
+        if service_rpcs is None:
+            errors.append(f"{GOBGP_GUIDE}: {NATIVE_PROTO} has no service {service_name}")
+            continue
+        request_type = service_rpcs.get(rpc_name)
+        if request_type is None:
+            errors.append(f"{GOBGP_GUIDE}: {NATIVE_PROTO} has no rpc {method}")
+            continue
+        try:
+            payload = json.loads(body)
+        except json.JSONDecodeError as error:
+            errors.append(f"{GOBGP_GUIDE}: cannot parse pinned request for {method}: {error}")
+            continue
+        errors.extend(
+            f"{GOBGP_GUIDE}: request for {method} does not match {NATIVE_PROTO}: {detail}"
+            for detail in proto_value_errors(request_type, payload, "", messages, enums)
+        )
+    return errors
+
+
+def migration_errors(text: str, proto: str | None = None) -> list[str]:
     # Keep each proto-checked payload paired with its RPC.
     rule = '"afi_safi":"ADDRESS_FAMILY_IPV4_FLOWSPEC","components":[{"type":1,"prefix":"203.0.113.7/32"}]'
     requests = {
@@ -289,22 +416,27 @@ def migration_errors(text: str) -> list[str]:
     lines = re.sub(r"\\\n[ \t]*", "", text).splitlines()
     calls = [line for line in lines if line.lstrip().startswith("grpcurl ")]
     if len(calls) != len(requests):
-        return [f"{GOBGP_GUIDE}: expected {len(requests)} grpcurl calls, found {len(calls)}"]
-    return [
-        f"{GOBGP_GUIDE}: check the grpcurl request for {method} against {NATIVE_PROTO}"
-        for method, body in requests.items()
-        if f"""{prefix} -d '{body}' -unix "$SOCKET" rustbgpd.v1.{method}""" not in calls
-    ]
+        errors = [f"{GOBGP_GUIDE}: expected {len(requests)} grpcurl calls, found {len(calls)}"]
+    else:
+        errors = [
+            f"{GOBGP_GUIDE}: check the grpcurl request for {method} against {NATIVE_PROTO}"
+            for method, body in requests.items()
+            if f"""{prefix} -d '{body}' -unix "$SOCKET" rustbgpd.v1.{method}""" not in calls
+        ]
+    if proto is not None:
+        errors.extend(migration_proto_errors(requests, proto))
+    return errors
 
 
 def check(root: Path) -> list[str]:
     markdown = tracked(root, "*.md")
+    native_proto = (root / NATIVE_PROTO).read_text(encoding="utf-8")
     return (
         evpn_bum_errors(markdown)
-        + migration_errors(markdown.get(GOBGP_GUIDE, ""))
+        + migration_errors(markdown.get(GOBGP_GUIDE, ""), native_proto)
         + grpc_count_errors(
             markdown,
-            (root / NATIVE_PROTO).read_text(encoding="utf-8"),
+            native_proto,
             (root / GNMI_PROTO).read_text(encoding="utf-8"),
         )
         + add_neighbor_errors(tracked(root, "*.md", "*.sh"))
