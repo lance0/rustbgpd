@@ -9435,6 +9435,62 @@ impl PeerManager {
                 .await;
         }
 
+        // Install before the first live policy edit or delete/re-add. A
+        // replacement can register before the reshape returns.
+        let prior = match self
+            .install_conditional_advertisements_for(Some(&next_config))
+            .await
+        {
+            Ok(prior) => prior,
+            Err(ConditionalRequestError::NotDispatched(message)) => {
+                return OwnedCatalogMutationOutcome::RejectedNoEffect(
+                    CatalogMutationError::internal(message),
+                );
+            }
+            Err(ConditionalRequestError::Unacknowledged(message)) => {
+                return OwnedCatalogMutationOutcome::CompensationAmbiguous(
+                    CatalogMutationError::internal(message),
+                );
+            }
+        };
+        let outcome = Box::pin(self.reshape_group_members(
+            event,
+            next_config,
+            affected_peers,
+            listener_converged,
+            purge_dynamic_group,
+        ))
+        .await;
+        match outcome {
+            OwnedCatalogMutationOutcome::Success => {}
+            OwnedCatalogMutationOutcome::CompensationAmbiguous(_) => {
+                self.conditional_reconcile_fenced = true;
+            }
+            OwnedCatalogMutationOutcome::RejectedNoEffect(_)
+            | OwnedCatalogMutationOutcome::FullyCompensated(_) => {
+                if let Some(prior) = prior
+                    && let Err(error) = self.restore_conditional_advertisements(prior).await
+                {
+                    self.conditional_reconcile_fenced = true;
+                    return OwnedCatalogMutationOutcome::CompensationAmbiguous(
+                        CatalogMutationError::internal(format!(
+                            "{outcome:?}; restoring conditional advertisements: {error}"
+                        )),
+                    );
+                }
+            }
+        }
+        outcome
+    }
+
+    async fn reshape_group_members(
+        &mut self,
+        event: ConfigEvent,
+        next_config: Config,
+        affected_peers: Vec<PeerKey>,
+        listener_converged: bool,
+        purge_dynamic_group: Option<String>,
+    ) -> OwnedCatalogMutationOutcome {
         // Interface-only bindings adopt membership through the port owner,
         // preserving their safety state across its rebind.
         let mut seen = BTreeSet::new();

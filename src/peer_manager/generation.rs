@@ -291,6 +291,8 @@ impl PeerManager {
         let outcome =
             Box::pin(self.apply_held_reload_generation(candidate, actions, datasets)).await;
         if matches!(outcome, ReloadGenerationOutcome::Applied(_)) {
+            self.finish_snapshot_stage();
+            self.staged_policy_routes_prior = None;
             self.publish_diagnostics();
         }
         // Applied static neighbors are now in the peer table; a refused

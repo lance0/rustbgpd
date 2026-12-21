@@ -162,7 +162,12 @@ impl PeerManager {
         // reconcile installs just the candidate; a failed reconcile therefore
         // leaves the more restrictive intersection in place until retry.
         let prior_gates = if wait == ConditionalReplyWait::Owned {
-            pair_gates(&mut set, &self.conditional_advertisements)
+            let staged_from = self.staged_conditional_prior.as_ref();
+            pair_gates(
+                &mut set,
+                &self.conditional_advertisements,
+                staged_from.map(|prior| &prior.set),
+            )
         } else {
             BTreeMap::new()
         };
@@ -413,6 +418,7 @@ fn owner_configured(config: &Config, key: &PeerKey, interface_only: bool) -> boo
 fn pair_gates(
     set: &mut ConditionalAdvertisementSet,
     installed: &ConditionalAdvertisementSet,
+    staged_from: Option<&ConditionalAdvertisementSet>,
 ) -> BTreeMap<Arc<str>, Arc<str>> {
     let mut copies = BTreeMap::new();
     for (endpoint, names) in &installed.attachments {
@@ -420,9 +426,37 @@ fn pair_gates(
             let Some(old) = installed.definitions.iter().find(|d| d.name == *name) else {
                 continue;
             };
-            // A previous commit's private copies may still await a reconcile.
-            // Pair the running configuration, not its superseded predecessor.
+            // In a superseding stage the sessions still run the original
+            // chains. Carry their frozen gates, not the abandoned candidate.
+            // After commit, by contrast, a leftover copy can be pruned.
             if old.retiring {
+                if staged_from.is_some() {
+                    let alias = copies.entry(Arc::clone(name)).or_insert_with(|| {
+                        let copy = if set.definitions.iter().any(|d| d.name == *name && d != old) {
+                            retiring_copy(old, &set.definitions)
+                        } else {
+                            old.clone()
+                        };
+                        let alias = Arc::clone(&copy.name);
+                        if !set.definitions.contains(&copy) {
+                            set.definitions.push(copy);
+                        }
+                        alias
+                    });
+                    let next = set.attachments.entry(endpoint.clone()).or_default();
+                    if !next.contains(alias) {
+                        next.push(Arc::clone(alias));
+                    }
+                }
+                continue;
+            }
+            if let Some(original) = staged_from
+                && (!original.definitions.contains(old)
+                    || !original
+                        .attachments
+                        .get(endpoint)
+                        .is_some_and(|names| names.contains(name)))
+            {
                 continue;
             }
             let next = set.attachments.entry(endpoint.clone()).or_default();

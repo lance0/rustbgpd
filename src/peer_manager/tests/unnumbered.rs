@@ -4440,7 +4440,7 @@ async fn a_binding_between_plan_and_stage_refuses_the_static_add() {
         .await
         .unwrap();
     // Mutation-red: without the recheck the stage installs the candidate.
-    let Err(error) = stage_rx.await.unwrap() else {
+    let Err(ConfigTransactionApplyError::InvalidArgument(error)) = stage_rx.await.unwrap() else {
         panic!("the stage installed a duplicate address");
     };
     assert!(error.contains("bmp_identity_conflict"), "{error}");

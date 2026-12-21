@@ -769,8 +769,12 @@ before the chain snapshot commits. A gate only filters, but removing a
 filter can let the old chain announce a route that the new chain will deny.
 Withdrawing it later cannot undo the announcement.
 
-For reload generations and policy catalog edits, apply both gates before
-changing the chains. Keep the prior predicate at its last applied decision.
+For reload generations, catalog edits and config transactions, apply both
+gates before changing the chains or replacing a session. A transaction
+installs the pair at staging, before a new neighbor can register. A second
+stage keeps the original rollback state. Commit closes the pair, including
+a commit awaiting confirmation. Reverting that commit stages a new pair.
+Keep the prior predicate at its last applied decision.
 The candidate tracks condition changes and settle timers as usual, including
 the dataset rule above. A route must pass both gates during this interval.
 The post-commit reconcile removes the prior gate and resyncs affected peers.

@@ -3271,7 +3271,7 @@ async fn stage_preloaded_config_snapshot(
                 RuntimeConfigFenceReason::AcknowledgementLost,
             )
         })?
-        .map_err(|error| ConfigTransactionApplyError::InvalidArgument(error).into())
+        .map_err(ApplyFailure::from)
 }
 
 async fn restore_preloaded_config_snapshot(
@@ -3294,9 +3294,7 @@ async fn restore_preloaded_config_snapshot(
         Ok(Ok(())) => Ok(()),
         Ok(Err(message)) => Err(ConfigTransactionApplyError::RecoveryRequired {
             reason: RuntimeConfigFenceReason::KnownDivergence,
-            message: format!(
-                "retained routes accepted under the discarded policy could not be withdrawn: {message}"
-            ),
+            message: format!("config snapshot rollback failed: {message}"),
         }),
         Err(_) => Err(ConfigTransactionApplyError::RecoveryRequired {
             reason: RuntimeConfigFenceReason::AcknowledgementLost,
@@ -4058,7 +4056,11 @@ async fn rollback_peer_reshape_and_snapshot(
     let live_rollback = send_apply_peer_reshape_snapshot(peer_mgr_tx, priors)
         .await
         .map(|_| ());
-    let snapshot_rollback = restore_preloaded_config_snapshot(peer_mgr_internal_tx, rollback).await;
+    let snapshot_rollback = restore_preloaded_config_snapshot(
+        peer_mgr_internal_tx,
+        rollback.after_live_restore(live_rollback.is_ok()),
+    )
+    .await;
     match (live_rollback, snapshot_rollback) {
         // Each replaced session was reset twice; its peer saw both.
         (Ok(()), Ok(())) if sessions_replaced => original.fully_compensated(),
@@ -4495,7 +4497,11 @@ async fn rollback_static_and_snapshot(
     // replaced a session, which its peer saw even though it was undone.
     let peers_touched = !applied.is_empty();
     let static_rollback = rollback_static_ops(peer_mgr_tx, applied).await;
-    let snapshot_rollback = restore_preloaded_config_snapshot(peer_mgr_internal_tx, rollback).await;
+    let snapshot_rollback = restore_preloaded_config_snapshot(
+        peer_mgr_internal_tx,
+        rollback.after_live_restore(static_rollback.is_ok()),
+    )
+    .await;
     match (static_rollback, snapshot_rollback) {
         (Ok(()), Ok(())) if peers_touched => original.fully_compensated(),
         (Ok(()), Ok(())) => original,
