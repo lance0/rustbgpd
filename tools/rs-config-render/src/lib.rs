@@ -4272,8 +4272,10 @@ fn render_client_rpol(
 
     // arouteserver checks ROAs before the white list, so a route matching
     // both carries the ROA tag. Refusals guarantee the origin dataset.
+    let mut authorized_conditions = Vec::new();
     let mut rpki_roa_term = String::new();
     if let Some(tag) = rpki_roa_tag {
+        let condition = format!("route.origin-as in client-{slug}-origins && route.rpki == valid");
         let mut actions = community_actions("add", tag);
         if !actions.is_empty() {
             actions.push_str("; ");
@@ -4281,8 +4283,9 @@ fn render_client_rpol(
         let _ = writeln!(
             rpki_roa_term,
             "    # RPKI ROAs as route objects: an AS-SET origin with a valid ROA needs no IRR route object.\n\
-             \x20   term accept-rpki-roa-as-route-object {{ if route.origin-as in client-{slug}-origins && route.rpki == valid{aspa_guard} {{ {actions}accept }} }}"
+             \x20   term accept-rpki-roa-as-route-object {{ if {condition}{aspa_guard} {{ {actions}accept }} }}"
         );
+        authorized_conditions.push(condition);
     }
 
     // White-listed routes are accepted ahead of IRR enforcement; shared
@@ -4299,14 +4302,16 @@ fn render_client_rpol(
             .asn
             .map(|asn| format!(" && route.origin-as == {asn}"))
             .unwrap_or_default();
+        let condition = format!("route.prefix in client-{slug}-white-list-route-{n}{origin}");
         let mut actions = community_actions("add", white_list_tag);
         if !actions.is_empty() {
             actions.push_str("; ");
         }
         let _ = writeln!(
             white_list_terms,
-            "    term accept-white-list-route-{n} {{ if route.prefix in client-{slug}-white-list-route-{n}{origin}{aspa_guard} {{ {actions}accept }} }}"
+            "    term accept-white-list-route-{n} {{ if {condition}{aspa_guard} {{ {actions}accept }} }}"
         );
+        authorized_conditions.push(condition);
     }
     if !white_list_terms.is_empty() {
         white_list_terms.insert_str(
@@ -4315,18 +4320,26 @@ fn render_client_rpol(
         );
     }
 
+    // An authorized route that is ASPA-invalid skips the IRR rejects so the
+    // later ASPA reject term names the actual refusal reason. Non-authorized
+    // routes keep IRR before ASPA.
+    let authorized_exemption = if aspa_reject_active && !authorized_conditions.is_empty() {
+        format!(" && !({})", authorized_conditions.join(" || "))
+    } else {
+        String::new()
+    };
     let mut irr_reject_terms = String::new();
     if rc.tag_and_reject || aspa_reject_active {
         if rc.enforce_origin {
             let _ = writeln!(
                 irr_reject_terms,
-                "    term reject-irrdb-origin-as-filtered {{ if !(route.origin-as in client-{slug}-origins) {{ reject }} }}"
+                "    term reject-irrdb-origin-as-filtered {{ if !(route.origin-as in client-{slug}-origins){authorized_exemption} {{ reject }} }}"
             );
         }
         if rc.enforce_prefix {
             let _ = writeln!(
                 irr_reject_terms,
-                "    term reject-irrdb-prefix-filtered {{ if !(route.prefix in client-{slug}-prefixes) {{ reject }} }}"
+                "    term reject-irrdb-prefix-filtered {{ if !(route.prefix in client-{slug}-prefixes){authorized_exemption} {{ reject }} }}"
             );
         }
     }

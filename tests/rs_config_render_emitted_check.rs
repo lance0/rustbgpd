@@ -21,6 +21,7 @@ use rustbgpd_policy::rpol::RpolFile;
 use rustbgpd_policy::sets::{AsnSet, PrefixSet, PrefixSetEntry, SetStore};
 use rustbgpd_policy::{
     NamedPolicy, PolicyAction, PolicyChain, PolicyResult, RouteContext, RouteFamily,
+    explain_chain_statements,
 };
 use rustbgpd_rpki::{AspaRecord, AspaTable, ValidationSnapshot};
 use rustbgpd_wire::{
@@ -94,6 +95,48 @@ fn aspa_route<'a>(
     }
 }
 
+fn import_chain(
+    rendered: &rs_config_render::Rendered,
+    origins: &[u32],
+    prefixes: &[Prefix],
+    blackhole_prefix: Option<Prefix>,
+) -> PolicyChain {
+    let hygiene_file = RpolFile::parse(&rendered.files["policy/rs-hygiene.rpol"]).unwrap();
+    let client_file = RpolFile::parse(&rendered.files["policy/client-as4242-1.rpol"]).unwrap();
+    let mut store = SetStore::new();
+    let hygiene = hygiene_file
+        .compile_policy("rs-hygiene", &[], &mut store)
+        .unwrap();
+    let mut bindings = DatasetBindings::new();
+    bindings.insert(Arc::new(DatasetHandle::new(
+        "client-as4242-1-origins",
+        DatasetKind::Asn,
+        DatasetData::Asn(AsnSet::new(origins.iter().copied())),
+    )));
+    bindings.insert(Arc::new(DatasetHandle::new(
+        "client-as4242-1-prefixes",
+        DatasetKind::Prefix,
+        DatasetData::Prefix(PrefixSet::new(
+            prefixes.iter().copied().map(PrefixSetEntry::exact),
+        )),
+    )));
+    if let Some(prefix) = blackhole_prefix {
+        bindings.insert(Arc::new(DatasetHandle::new(
+            "client-as4242-1-blackhole-cover",
+            DatasetKind::Prefix,
+            DatasetData::Prefix(PrefixSet::new([PrefixSetEntry::exact(prefix)])),
+        )));
+    }
+    let client = client_file
+        .compile_policy_bound("client-as4242-1", &[], &mut store, &bindings)
+        .unwrap()
+        .unwrap();
+    PolicyChain::from_named(vec![
+        NamedPolicy::from_rpol("rs-hygiene".to_owned(), Arc::new(hygiene)),
+        NamedPolicy::from_rpol("client-as4242-1".to_owned(), Arc::new(client)),
+    ])
+}
+
 fn evaluate_import_chain(
     rendered: &rs_config_render::Rendered,
     prefix: Prefix,
@@ -103,39 +146,7 @@ fn evaluate_import_chain(
     aspa_state: AspaValidation,
     blackhole: bool,
 ) -> PolicyResult {
-    let hygiene_file = RpolFile::parse(&rendered.files["policy/rs-hygiene.rpol"]).unwrap();
-    let client_file = RpolFile::parse(&rendered.files["policy/client-as4242-1.rpol"]).unwrap();
-    let mut store = SetStore::new();
-    let hygiene = hygiene_file
-        .compile_policy("rs-hygiene", &[], &mut store)
-        .unwrap();
-    let prefix_entry = PrefixSetEntry::exact(prefix);
-    let mut bindings = DatasetBindings::new();
-    bindings.insert(Arc::new(DatasetHandle::new(
-        "client-as4242-1-origins",
-        DatasetKind::Asn,
-        DatasetData::Asn(AsnSet::new([4444])),
-    )));
-    bindings.insert(Arc::new(DatasetHandle::new(
-        "client-as4242-1-prefixes",
-        DatasetKind::Prefix,
-        DatasetData::Prefix(PrefixSet::new([prefix_entry])),
-    )));
-    if blackhole {
-        bindings.insert(Arc::new(DatasetHandle::new(
-            "client-as4242-1-blackhole-cover",
-            DatasetKind::Prefix,
-            DatasetData::Prefix(PrefixSet::new([prefix_entry])),
-        )));
-    }
-    let client = client_file
-        .compile_policy_bound("client-as4242-1", &[], &mut store, &bindings)
-        .unwrap()
-        .unwrap();
-    let chain = PolicyChain::from_named(vec![
-        NamedPolicy::from_rpol("rs-hygiene".to_owned(), Arc::new(hygiene)),
-        NamedPolicy::from_rpol("client-as4242-1".to_owned(), Arc::new(client)),
-    ]);
+    let chain = import_chain(rendered, &[4444], &[prefix], blackhole.then_some(prefix));
     chain.evaluate(&aspa_route(
         prefix,
         as_path,
@@ -143,6 +154,26 @@ fn evaluate_import_chain(
         large_communities,
         aspa_state,
     ))
+}
+
+fn evaluate_import_chain_matched_terms(
+    rendered: &rs_config_render::Rendered,
+    prefix: Prefix,
+    as_path: &AsPath,
+    aspa_state: AspaValidation,
+    origins: &[u32],
+    prefixes: &[Prefix],
+) -> (PolicyResult, Vec<String>) {
+    let chain = import_chain(rendered, origins, prefixes, None);
+    let route = aspa_route(prefix, as_path, &[], &[], aspa_state);
+    let result = chain.evaluate(&route);
+    let trace = explain_chain_statements(Some(&chain), &route);
+    let terms = trace
+        .steps
+        .into_iter()
+        .filter_map(|step| step.term_name)
+        .collect();
+    (result, terms)
 }
 
 fn evaluate_aspa_export(
@@ -267,12 +298,7 @@ fn emitted_rtr_aspa_requires_target_capability() {
     );
 }
 
-#[test]
-fn rendered_aspa_chains_follow_the_verifier() {
-    let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24));
-    let as_path = AsPath {
-        segments: vec![AsPathSegment::AsSequence(vec![3333, 4444])],
-    };
+fn verified_aspa_invalid_verdict(as_path: &AsPath) -> AspaValidation {
     let table = AspaTable::new(vec![AspaRecord {
         customer_asn: 4444,
         provider_asns: vec![5555],
@@ -282,11 +308,21 @@ fn rendered_aspa_chains_follow_the_verifier() {
         ..ValidationSnapshot::default()
     };
     let verdict = snapshot.validate_aspa(
-        Some(&as_path),
+        Some(as_path),
         (Afi::Ipv4, Safi::Unicast),
         rustbgpd_rpki::aspa_verify::validation_context(3333, Some(BgpRole::RouteServer)),
     );
     assert_eq!(verdict, AspaValidation::Invalid);
+    verdict
+}
+
+#[test]
+fn rendered_aspa_chains_follow_the_verifier() {
+    let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24));
+    let as_path = AsPath {
+        segments: vec![AsPathSegment::AsSequence(vec![3333, 4444])],
+    };
+    let verdict = verified_aspa_invalid_verdict(&as_path);
     let invalid_std = (65500u32 << 16) | 16;
     let invalid_lrg = LargeCommunity::new(65500, 1, 16);
 
@@ -369,6 +405,50 @@ fn rendered_aspa_chains_follow_the_verifier() {
             .contains(&invalid_lrg),
         "{:?}",
         export.modifications
+    );
+}
+
+#[test]
+fn white_listed_aspa_invalid_route_is_rejected_by_aspa_term() {
+    let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 102, 0), 24));
+    let as_path = AsPath {
+        segments: vec![AsPathSegment::AsSequence(vec![3333, 4444])],
+    };
+    let verdict = verified_aspa_invalid_verdict(&as_path);
+    let mut value = aspa_context(true, false);
+    value["clients"][0]["cfg"]["filtering"]["irrdb"]["white_list_route"] =
+        serde_yaml::from_str("[{prefix: \"198.51.102.0\", length: 24}]").unwrap();
+    let rendered = render(&serde_yaml::to_string(&value).unwrap(), &rtr_options())
+        .expect("ASPA white-list context renders");
+    let (result, terms) =
+        evaluate_import_chain_matched_terms(&rendered, prefix, &as_path, verdict, &[4444], &[]);
+    assert_eq!(result.action, PolicyAction::Deny, "{terms:?}");
+    assert_eq!(
+        terms.last().map(String::as_str),
+        Some("reject-aspa-invalid"),
+        "{terms:?}"
+    );
+}
+
+#[test]
+fn roa_as_route_object_aspa_invalid_route_is_rejected_by_aspa_term() {
+    let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 102, 0), 24));
+    let as_path = AsPath {
+        segments: vec![AsPathSegment::AsSequence(vec![3333, 4444])],
+    };
+    let verdict = verified_aspa_invalid_verdict(&as_path);
+    let mut value = aspa_context(true, false);
+    value["cfg"]["filtering"]["irrdb"]["use_rpki_roas_as_route_objects"] =
+        serde_yaml::from_str("{enabled: true}").unwrap();
+    let rendered = render(&serde_yaml::to_string(&value).unwrap(), &rtr_options())
+        .expect("ASPA ROA-as-route-object context renders");
+    let (result, terms) =
+        evaluate_import_chain_matched_terms(&rendered, prefix, &as_path, verdict, &[4444], &[]);
+    assert_eq!(result.action, PolicyAction::Deny, "{terms:?}");
+    assert_eq!(
+        terms.last().map(String::as_str),
+        Some("reject-aspa-invalid"),
+        "{terms:?}"
     );
 }
 
