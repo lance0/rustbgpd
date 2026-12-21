@@ -710,6 +710,10 @@ impl CloseStarted {
     pub(super) fn start(&self, instant: tokio::time::Instant) -> tokio::time::Instant {
         self.set(instant).err().unwrap_or(instant)
     }
+
+    pub(super) fn started(&self) -> bool {
+        self.0.borrow().is_some()
+    }
 }
 
 struct WriterTask {
