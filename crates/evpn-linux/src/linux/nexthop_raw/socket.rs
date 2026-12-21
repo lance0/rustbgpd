@@ -55,10 +55,7 @@ const NLMSG_OVERRUN: u16 = 4;
 /// `NLM_F_DUMP_INTR` — the kernel abandoned a consistent snapshot
 /// (the table changed mid-dump). Present on any multipart frame.
 const NLM_F_DUMP_INTR: u16 = 0x10;
-/// Bound for the GC reference census. The census only reads the
-/// shared nexthop socket and later requests use a fresh sequence, so
-/// a timed-out dump cannot corrupt a subsequent call; it just must
-/// not wedge the reconcile actor waiting for a lost terminator.
+/// Bound for one ownership dump or the whole two-dump GC reference census.
 /// Measured on an isolated Linux network namespace holding 100,000
 /// VXLAN FDB rows, 1,000 nexthop groups, and 100 member nexthops, a
 /// release-build reference check completes in 473–1,290 ms across 5
@@ -307,6 +304,7 @@ impl NexthopSocket {
     ///   netlink length fields.
     /// - [`NexthopError::Io`] on socket failure.
     /// - [`NexthopError::Kernel`] on a kernel-side error frame.
+    /// - [`NexthopError::DumpIncomplete`] on interruption or timeout.
     /// - [`NexthopError::Truncated`] / [`NexthopError::UnexpectedMessage`]
     ///   if the multipart parser hits a malformed datagram.
     pub async fn dump_owned(&mut self) -> Result<Vec<KernelNexthop>, NexthopError> {
@@ -329,12 +327,14 @@ impl NexthopSocket {
         &mut self,
         class: NexthopDumpClass,
     ) -> Result<Vec<KernelNexthop>, NexthopError> {
-        self.dump_into(
+        let dump = self.dump_into(
             encode_dump,
             |buf, seq, out| drain_dump_datagram_for_class(buf, seq, class, out),
             Vec::new(),
-        )
-        .await
+        );
+        tokio::time::timeout(CENSUS_TIMEOUT, dump)
+            .await
+            .map_err(|_| NexthopError::DumpIncomplete("timed out"))?
     }
 
     /// Census every NHID that live bridge FDB rows still make
@@ -419,6 +419,8 @@ impl NexthopSocket {
     ) -> Result<T, NexthopError> {
         let seq = self.next_seq()?;
         let bytes = encode(seq)?;
+        // A fresh sequence cannot clear an unfinished multipart dump.
+        let next = std::mem::take(&mut self.seq);
         self.socket.send(&bytes).await?;
 
         // Multipart dumps can span many datagrams; keep reading
@@ -427,7 +429,10 @@ impl NexthopSocket {
             let (buf, _addr) = self.socket.recv_from_full().await?;
             match drain(&buf, seq, &mut out)? {
                 DumpProgress::Continue => {}
-                DumpProgress::Done => return Ok(out),
+                DumpProgress::Done => {
+                    self.seq = next;
+                    return Ok(out);
+                }
             }
         }
     }
@@ -1012,7 +1017,57 @@ mod tests {
         let result = timeout(Duration::from_secs(60), write)
             .await
             .expect("still waiting for the missing nexthop ACK after 60 virtual seconds");
-        assert!(result.is_err(), "silence must not confirm a write");
+        assert!(matches!(result, Err(NexthopError::Unconfirmed(_))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_nexthop_ownership_dumps_retire_the_socket() {
+        for l3 in [false, true] {
+            silent_read(false, l3).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_nexthop_reference_census_retires_the_socket() {
+        silent_read(true, false).await;
+    }
+
+    async fn silent_read(census: bool, l3: bool) {
+        use std::os::fd::AsRawFd;
+        use tokio::time::{Instant, timeout};
+        let mut peer = TokioSocket::new(netlink_sys::protocols::NETLINK_USERSOCK).unwrap();
+        let mut reader = NexthopSocket::test_peer(peer.socket_mut().bind_auto().unwrap());
+        let old = reader.socket.socket_ref().as_raw_fd();
+        let start = Instant::now();
+        let read = async {
+            if census {
+                reader.fdb_nexthop_references().await.map(drop)
+            } else if l3 {
+                reader.dump_owned_l3().await.map(drop)
+            } else {
+                reader.dump_owned().await.map(drop)
+            }
+        };
+        let result = timeout(CENSUS_TIMEOUT * 2, read)
+            .await
+            .expect("unbounded dump");
+        assert!(matches!(
+            result,
+            Err(NexthopError::DumpIncomplete("timed out"))
+        ));
+        assert_eq!(start.elapsed(), CENSUS_TIMEOUT);
+        let (sent, _) = peer.recv_from_full().await.unwrap();
+        assert_eq!(
+            sent,
+            if census {
+                encode_neigh_dump(1)
+            } else {
+                encode_dump(1)
+            }
+            .unwrap()
+        );
+        assert_eq!(reader.next_seq().unwrap(), 1);
+        assert_ne!(old, reader.socket.socket_ref().as_raw_fd());
     }
 
     #[tokio::test]

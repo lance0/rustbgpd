@@ -547,6 +547,14 @@ a complete reference check permits deletion and the kernel confirms the
 object is gone. A missing delete reply keeps the ID pending. Check
 `pending-deletes` and `l3-pending-deletes` if the backlog persists.
 
+At startup, look for `EVPN inventory read failed` with `L2Nexthops` or
+`L3Nexthops`. If the kernel rejects the dump, the daemon withholds new
+nexthop allocations in that layer. Single-destination forwarding and the
+other layer can still converge. Check kernel support and permissions in
+the daemon's network namespace. The daemon retries with backoff and logs
+`EVPN inventory read recovered` when the dump succeeds. Each ownership
+dump and the complete reference check have a five-second deadline.
+
 ### Stale tagged FDB rows after `apply_aliasing_ecmp` restart-flip
 
 **Symptom**: after flipping `apply_aliasing_ecmp = true → false` in
