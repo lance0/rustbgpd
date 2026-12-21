@@ -946,8 +946,9 @@ impl BmpManager {
                     self.handle_event(&event).await;
                 }
                 self.fence_and_abort_dumps().await;
-                // RFC 9069 §5.3: emit Peer Down only on a generation whose
-                // bootstrap actually carried the matching Loc-RIB Peer Up.
+                // RFC 9069 §5.3: emit Peer Down only for a generation whose
+                // bootstrap carried the matching Loc-RIB Peer Up, including a
+                // pending bootstrap the client will finish before Termination.
                 if let Some(cfg) = self.loc_rib.clone() {
                     let now = std::time::SystemTime::now();
                     let mut memo: [Option<Bytes>; 2] = [None, None];
@@ -957,9 +958,13 @@ impl BmpManager {
                                 sender,
                                 loc_rib_peer_up,
                                 ..
+                            }
+                            | CollectorPhase::BootstrapPending {
+                                sender,
+                                loc_rib_peer_up,
+                                ..
                             } => (sender, *loc_rib_peer_up),
-                            CollectorPhase::Disconnected
-                            | CollectorPhase::BootstrapPending { .. } => continue,
+                            CollectorPhase::Disconnected => continue,
                         };
                         if !loc_rib_peer_up {
                             continue;
@@ -3991,6 +3996,49 @@ mod tests {
         assert!(c_rx.recv().await.is_none(), "sender closes after Peer Down");
 
         drop(event_tx);
+    }
+
+    /// The client writes the finite bootstrap and then Termination after
+    /// shutdown closes its generation. A bootstrap that already carries the
+    /// Loc-RIB Peer Up therefore also needs the reason-6 Peer Down before the
+    /// session ends.
+    #[tokio::test]
+    async fn shutdown_queues_loc_rib_peer_down_for_bootstrap_carrying_peer_up() {
+        let (_event_tx, event_rx) = mpsc::channel(4);
+        let (control_tx, control_rx) = mpsc::channel(16);
+        let (dump_tx, _dump_rx) = mpsc::channel(4);
+        let mgr = BmpManager::new(
+            event_rx,
+            control_rx,
+            vec![(collector_addr(0), loc_rib_filter(), BmpVersion::V3)],
+            BgpMetrics::new(),
+        )
+        .with_loc_rib(loc_rib_config(), dump_tx);
+        let handle = tokio::spawn(mgr.run());
+
+        let (bootstrap, mut collector_rx) =
+            connect_collector(&control_tx, 0, collector_addr(0), 16).await;
+        assert_eq!(bootstrap.messages.len(), 1);
+        assert_eq!(
+            bootstrap.messages[0][5], 3,
+            "bootstrap carries Loc-RIB Peer Up"
+        );
+        assert_eq!(bootstrap.messages[0][6], 3, "Loc-RIB peer type");
+
+        control_tx.send(BmpControlEvent::Shutdown).await.unwrap();
+        handle.await.unwrap();
+
+        let messages: Vec<Bytes> = std::iter::from_fn(|| collector_rx.try_recv().ok()).collect();
+        assert!(
+            messages
+                .iter()
+                .any(|message| message[5] == 2 && message[6] == 3 && message[48] == 6),
+            "shutdown must queue Loc-RIB Peer Down reason 6 for a bootstrap that carried Peer Up; got {:?}",
+            messages
+                .iter()
+                .map(|message| (message.get(5), message.get(6), message.get(48)))
+                .collect::<Vec<_>>()
+        );
     }
 
     /// Load-bearing proof: removing the await from dump cancellation queues

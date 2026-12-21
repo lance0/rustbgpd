@@ -3837,6 +3837,7 @@ fn attach_bfd(h: Harness, statics: &[IpAddr]) -> (Harness, BfdSide) {
                 .iter()
                 .filter(|params| params.enabled)
                 .map(|params| crate::bfd_runtime::BfdStateChange {
+                    scope_permit: super::live_scope_permit(params.peer),
                     revision: params.revision,
                     peer: params.peer,
                     state,
@@ -3931,6 +3932,7 @@ async fn a_strict_binding_waits_for_bfd_up_on_its_own_session() {
     let new_peer = IpAddr::V6(ll(3));
     assert!(h.mgr.bfd_withholding(&new_peer));
     let up = |peer, revision| crate::bfd_runtime::BfdStateChange {
+        scope_permit: super::live_scope_permit(peer),
         revision,
         peer,
         state: rustbgpd_bfd::SessionState::Up,
@@ -3965,6 +3967,7 @@ async fn bfd_down_tears_down_a_bound_session() {
     let peer = IpAddr::V6(ll(2));
     h.mgr
         .handle_bfd_state_change(crate::bfd_runtime::BfdStateChange {
+            scope_permit: None,
             revision: bfd_revision(&h, ll(2)),
             peer,
             state: rustbgpd_bfd::SessionState::Down,
@@ -7523,6 +7526,7 @@ async fn a_timed_out_bfd_registration_is_removed_by_retry_and_its_event_cannot_h
     );
     h.mgr
         .handle_bfd_state_change(crate::bfd_runtime::BfdStateChange {
+            scope_permit: None,
             revision: orphan_revision,
             peer,
             state: rustbgpd_bfd::SessionState::Down,
