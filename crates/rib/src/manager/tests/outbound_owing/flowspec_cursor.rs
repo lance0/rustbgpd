@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::sync::{Arc, Mutex};
 
 use rustbgpd_wire::{
     Afi, AsPath, FlowSpecComponent, FlowSpecPrefix, Ipv4Prefix, Ipv6Prefix, Ipv6PrefixOffset,
@@ -858,6 +859,75 @@ fn flowspec_refresh_mid_walk_absorbs_the_rest_of_the_walk() {
         assert!(
             receiver.rx.is_empty(),
             "{family:?}: nothing follows the answer"
+        );
+    }
+}
+
+/// Each full page must answer its own query before the next rule is copied.
+/// A checkpoint at either end of the refresh cannot serve these probes.
+#[test]
+fn flowspec_refresh_answers_readiness_before_distributing_the_remainder() {
+    for family in FAMILIES {
+        let rows = u32::try_from(3 * CHUNK_ROWS + 2).unwrap();
+        let (mut manager, mut receiver) = start_owed(family, rows, CHUNK_ROWS);
+        tick(&mut manager, &mut receiver);
+        let delivered = receiver.wire.table.len();
+        let remaining = usize::try_from(rows).unwrap() - delivered;
+        assert!(
+            delivered > 0 && remaining > 2 * CHUNK_ROWS,
+            "{family:?}: expected more than two pages, delivered {delivered} of {rows}"
+        );
+        assert!(
+            manager.owes(receiver.peer, family),
+            "{family:?}: the remainder is still owed"
+        );
+        let peer = receiver.peer;
+        let (readiness_tx, readiness_rx) = mpsc::channel(2);
+        manager.readiness_rx = Some(readiness_rx);
+
+        let answered = Arc::new(Mutex::new(0));
+        manager.replacement_readiness_test_hook = Some(Arc::new({
+            let answered = Arc::clone(&answered);
+            let pending = Mutex::new(None);
+            move |stage| match stage {
+                "before_cursor_page_checkpoint" => {
+                    let (reply, response) = oneshot::channel();
+                    readiness_tx
+                        .try_send(crate::RibReadinessQuery::LocRibCount {
+                            reply,
+                            enqueued: Instant::now(),
+                        })
+                        .unwrap();
+                    *pending.lock().unwrap() = Some(response);
+                }
+                "after_cursor_page_checkpoint" => {
+                    let mut response = pending.lock().unwrap().take().unwrap();
+                    let mut pages = answered.lock().unwrap();
+                    assert!(
+                        matches!(response.try_recv(), Ok(Ok(_))),
+                        "{family:?}: readiness unanswered at page {} inside cursor copy",
+                        *pages + 1
+                    );
+                    *pages += 1;
+                }
+                _ => {}
+            }
+        }));
+        manager.handle_update(RibUpdate::RouteRefreshRequest {
+            peer,
+            session_id: 0,
+            afi: family.0,
+            safi: family.1,
+            queued: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        });
+        assert!(
+            manager.owing(peer).is_none(),
+            "{family:?}: refresh left debt"
+        );
+        assert_eq!(
+            *answered.lock().unwrap(),
+            remaining / CHUNK_ROWS,
+            "{family:?}: expected a readiness reply at every full page"
         );
     }
 }
