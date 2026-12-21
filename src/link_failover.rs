@@ -10,9 +10,10 @@
 //! they then read.
 //!
 //! Unknown is never down. The snapshot is `valid` only after a complete dump.
-//! A netlink overrun invalidates it until a re-dump succeeds, and a failed
-//! dump leaves it invalid rather than empty: an empty table read as "every
-//! address is gone" would stop every session. Unlike the EVPN carrier
+//! A netlink overrun invalidates it until a re-dump succeeds on a new socket
+//! (the overrun one still holds notifications older than the dump), and a
+//! failed dump leaves it invalid rather than empty: an empty table read as
+//! "every address is gone" would stop every session. Unlike the EVPN carrier
 //! projection (`evpn-linux` `link_carrier.rs`, which fails closed), nothing
 //! here infers down from absence of observation. There is no debounce (FRR
 //! has none): dampening belongs in the bond's `downdelay` or the link's
@@ -193,21 +194,22 @@ mod linux {
     use rustbgpd_telemetry::metrics::NetlinkSubscriber;
     use rustbgpd_transport::{InterfaceAddress, LinkSnapshot, LinkState};
     use tokio::sync::watch;
-    use tracing::{info, warn};
+    use tokio::task::JoinSet;
+    use tracing::{debug, info, warn};
 
     /// How often an invalid snapshot retries its full dump.
     const RESYNC_RETRY: Duration = Duration::from_secs(1);
 
-    /// Open the monitor's netlink socket and start it. `None` when the socket
-    /// cannot be opened; sessions then rely on the hold timer and BFD.
-    pub(crate) async fn spawn(metrics: BgpMetrics) -> Option<watch::Receiver<Arc<LinkSnapshot>>> {
-        let (mut connection, handle, messages) = match rtnetlink::new_connection() {
-            Ok(parts) => parts,
-            Err(error) => {
-                warn!(%error, "fast external failover disabled: cannot open NETLINK_ROUTE");
-                return None;
-            }
-        };
+    /// One subscribed netlink socket. Dropping it stops its connection task
+    /// first, so nothing is left forwarding to the closed channel.
+    struct Subscription {
+        _connection: JoinSet<()>,
+        messages: Messages,
+        handle: rtnetlink::Handle,
+    }
+
+    fn subscribe() -> std::io::Result<Subscription> {
+        let (mut connection, handle, messages) = rtnetlink::new_connection()?;
         // Subscribe before the connection runs and before the dump, so no
         // change between the dump and the first message is missed.
         for group in [
@@ -215,25 +217,39 @@ mod linux {
             libc::RTNLGRP_IPV4_IFADDR,
             libc::RTNLGRP_IPV6_IFADDR,
         ] {
-            if let Err(error) = connection.socket_mut().socket_mut().add_membership(group) {
-                warn!(%error, group, "fast external failover disabled: netlink subscription failed");
-                return None;
-            }
+            connection.socket_mut().socket_mut().add_membership(group)?;
         }
         // `read_links` waits for the end of a dump.
         connection.set_forward_done(true);
-        tokio::spawn(connection);
-        let mut messages = messages;
+        let mut task = JoinSet::new();
+        task.spawn(connection);
+        Ok(Subscription {
+            _connection: task,
+            messages,
+            handle,
+        })
+    }
+
+    /// Open the monitor's netlink socket and start it. `None` when the socket
+    /// cannot be opened; sessions then rely on the hold timer and BFD.
+    pub(crate) async fn spawn(metrics: BgpMetrics) -> Option<watch::Receiver<Arc<LinkSnapshot>>> {
+        let mut subscription = match subscribe() {
+            Ok(subscription) => subscription,
+            Err(error) => {
+                warn!(%error, "fast external failover disabled: netlink subscription failed");
+                return None;
+            }
+        };
         let mut table = LinkTable::default();
         let (tx, rx) = watch::channel(Arc::new(table.snapshot().clone()));
-        resync(&handle, &mut messages, &mut table, &tx).await;
+        load(&mut subscription, &mut table, &tx).await;
         if !table.snapshot().valid {
             warn!(
                 "fast external failover: initial interface dump failed; no session is stopped \
                  until a dump succeeds"
             );
         }
-        tokio::spawn(run(handle, messages, table, tx, metrics));
+        tokio::spawn(run(subscription, table, tx, metrics));
         info!("fast external failover link monitor started");
         Some(rx)
     }
@@ -294,24 +310,43 @@ mod linux {
     }
 
     /// Full dump, then whatever was queued meanwhile, then one publish.
-    async fn resync(
-        handle: &rtnetlink::Handle,
-        messages: &mut Messages,
+    async fn load(
+        subscription: &mut Subscription,
         table: &mut LinkTable,
         tx: &watch::Sender<Arc<LinkSnapshot>>,
     ) {
-        table.resync(dump(handle).await);
-        let (batch, overrun) = drain(None, messages);
+        table.resync(dump(&subscription.handle).await);
+        let (batch, overrun) = drain(None, &mut subscription.messages);
         if overrun {
-            // Lost again while dumping: stay invalid; the retry re-dumps.
+            // Lost again while dumping: stay invalid; the retry resyncs.
             table.invalidate();
         }
         ingest(table, batch, tx);
     }
 
+    /// Start over on a new socket. The kernel reports an overrun ahead of the
+    /// notifications still queued on that socket, and drops further ones
+    /// without a second report until the queue is empty. Dumping on the same
+    /// socket could therefore replay a queued old name or state over the
+    /// newer dump, or miss a change behind it, and publish that as valid with
+    /// nothing left to correct it.
+    async fn resync(
+        subscription: &mut Subscription,
+        table: &mut LinkTable,
+        tx: &watch::Sender<Arc<LinkSnapshot>>,
+    ) {
+        match subscribe() {
+            Ok(fresh) => {
+                *subscription = fresh;
+                load(subscription, table, tx).await;
+            }
+            // Still invalid: the retry tries again.
+            Err(error) => debug!(%error, "fast external failover: netlink subscription failed"),
+        }
+    }
+
     async fn run(
-        handle: rtnetlink::Handle,
-        mut messages: Messages,
+        mut subscription: Subscription,
         mut table: LinkTable,
         tx: watch::Sender<Arc<LinkSnapshot>>,
         metrics: BgpMetrics,
@@ -320,11 +355,11 @@ mod linux {
         retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
-                message = messages.next() => {
+                message = subscription.messages.next() => {
                     let Some((message, _)) = message else {
                         break;
                     };
-                    let (batch, overrun) = drain(Some(message), &mut messages);
+                    let (batch, overrun) = drain(Some(message), &mut subscription.messages);
                     if overrun {
                         metrics.record_netlink_subscription_overrun(
                             NetlinkSubscriber::FastExternalFailover,
@@ -333,17 +368,15 @@ mod linux {
                             "fast external failover: netlink overrun; link state is unknown \
                              and no session is stopped until a re-dump succeeds"
                         );
-                        // Everything drained so far is older than the
-                        // re-dump that supersedes it.
                         table.invalidate();
                         publish(&table, &tx);
-                        resync(&handle, &mut messages, &mut table, &tx).await;
+                        resync(&mut subscription, &mut table, &tx).await;
                     } else {
                         ingest(&mut table, batch, &tx);
                     }
                 }
                 _ = retry.tick(), if !table.snapshot().valid => {
-                    resync(&handle, &mut messages, &mut table, &tx).await;
+                    resync(&mut subscription, &mut table, &tx).await;
                 }
             }
             if tx.is_closed() {
@@ -501,6 +534,50 @@ mod linux {
             );
             let (links, addresses) = dump(&handle).await.unwrap();
             assert_eq!((links.len(), addresses.len()), (1, 1));
+        }
+
+        /// The kernel reports an overrun ahead of the notifications already
+        /// queued, so an old one can arrive once the re-dump is under way.
+        /// Replayed over the dump, it left a valid snapshot with a wrong name
+        /// that nothing corrected, and a strict BFD peer on that interface
+        /// held for good.
+        #[tokio::test]
+        async fn a_notification_from_before_an_overrun_never_overwrites_the_resync() {
+            let Ok(mut subscription) = subscribe() else {
+                return;
+            };
+            let (sender, messages) = futures::channel::mpsc::unbounded();
+            subscription.messages = messages;
+            let address = rtnetlink::sys::SocketAddr::new(0, 0);
+            let mut table = LinkTable::default();
+            let (tx, mut rx) = watch::channel(Arc::new(LinkSnapshot::default()));
+            load(&mut subscription, &mut table, &tx).await;
+            let snapshot = Arc::clone(&rx.borrow_and_update());
+            let (&ifindex, link) = snapshot.links.first_key_value().unwrap();
+
+            let metrics = BgpMetrics::with_registry(prometheus::Registry::new());
+            let monitor = tokio::spawn(run(subscription, table, tx, metrics));
+            let overrun = NetlinkMessage::new(
+                NetlinkHeader::default(),
+                NetlinkPayload::Overrun(Vec::new()),
+            );
+            sender.unbounded_send((overrun, address)).unwrap();
+            // The invalid snapshot is published right before the re-dump.
+            rx.wait_for(|snapshot| !snapshot.valid).await.unwrap();
+            let mut old = LinkMessage::default();
+            old.header.index = ifindex;
+            old.attributes
+                .push(LinkAttribute::IfName("old-name".into()));
+            // Fails once the monitor has left that socket behind.
+            let _ = sender.unbounded_send((RouteNetlinkMessage::NewLink(old).into(), address));
+
+            let resynced = rx
+                .wait_for(|snapshot| snapshot.valid)
+                .await
+                .unwrap()
+                .clone();
+            assert_eq!(resynced.links[&ifindex], *link);
+            monitor.abort();
         }
 
         /// The connection of the monitor reports the end of a dump.
