@@ -1,9 +1,13 @@
 # Paced RIB work
 
 `just check-paced-work` runs TLC on the RIB's event ordering and completion
-rules. **The completion check currently fails** for first-group build, initial
-replay and per-client best. The command runs every job and prints the cycles
-before returning nonzero. This is a local diagnostic, not a CI gate.
+rules. **First-group build, initial replay and per-client best have no
+completion guarantee under endless input.** A green run requires safety,
+the three seeded invariant failures, completion for reload and departure,
+and a `Completes` counterexample for each of the other three jobs (TLC exit
+13 and a cycle). An unexpected proof fails the command: when a fix removes
+a cycle, update the model and switch that job to require completion. This
+is an optional local check.
 
 Run from the repository root with Bash, GNU coreutils and Java (tested with
 OpenJDK 21). The script downloads TLA+ tools 1.7.4 and verifies the pinned
@@ -74,6 +78,42 @@ not perpetual replacement, closed writers or starvation by other actor lanes.
   turns cause counted retirement and fallback. Both paths finish.
 * **Departure:** four detached pages. Independent input cannot grow that
   inventory and conflicting input waits. All pages finish.
+
+## What the actor did under finite input
+
+These are observations, not rate limits. An optimized Rust test on
+`a0645da979` polled `run_actor`, draining each writer after every poll. A
+separate producer respected session and fleet credit but never read the
+jobs. It sent decoded route batches, not TCP traffic. Rates depend on the
+machine and test instrumentation. Every run finished after input stopped
+if it hadn't already, with one End-of-RIB per negotiated family.
+
+* **Shared turns.** A dual-stack founder and an IPv4 replay in recovery
+  shared a 24,576-prefix table. A peer changed existing IPv4 /16s in
+  rotating blocks. At 1,024 changes per UPDATE (3,072 bytes of NLRI),
+  768 back-to-back messages delivered about 265,000 changes/s. The replay
+  sent 783,373 rows without End-of-RIB; the founder sent none. Input drained
+  at poll 3,071. Replay ended at 3,160, the founder first sent at 3,174 and
+  ended at 3,205. At 1,023 changes per UPDATE the replay ended at poll 210
+  and the founder sent at 474, but its own End-of-RIB still followed input.
+  Spacing 1,024-row messages 8 ms apart (128,000 changes/s) let both finish
+  during a 384-message feed.
+* **Per-client best.** On a 12,000-prefix table the producer alternated one
+  losing-path change between two keys. Each cell ran three times with fixed
+  gaps and three with random gaps from zero to twice the nominal gap. The
+  table counts runs with **no first page before input drained** in feeds
+  targeting 240 ms. Individual forced ranks completed even in stalled runs;
+  the actor need not follow the model's exact alternating cycle.
+
+| Paths per key | Nominal gap | Target changes/s | Fixed | Random |
+|---:|---:|---:|---:|---:|
+| 128 | 320 µs | 3,125 | 0/3 | 0/3 |
+| 128 | 192 µs | 5,208 | 3/3 | 0/3 |
+| 128 | 128 µs | 7,813 | 3/3 | 1/3 |
+| 1,024 | 4,096 µs | 244 | 0/3 | 0/3 |
+| 1,024 | 3,000 µs | 333 | 3/3 | 0/3 |
+| 1,024 | 2,048 µs | 488 | 3/3 | 2/3 |
+| 1,024 | 1,024 µs | 977 | 3/3 | 3/3 |
 
 ## Source crosswalk
 
