@@ -259,6 +259,15 @@ async fn rollback_redirects_the_join_again_before_its_marker() {
     let peer = joiner(0);
     retry(&mut m, peer, &table.policies[1], false);
     assert!(m.is_member_reconcile(peer));
+    // No writer progress: rolling back must not restart the dirty episode.
+    tokio::time::advance(std::time::Duration::from_secs(5)).await;
+    let age = |m: &RibManager| {
+        (
+            m.neighbor_rib_snapshot(peer).outbound_resync.dirty_secs,
+            m.outbound_convergence().oldest_pending_secs,
+        )
+    };
+    assert_eq!(age(&m), (Some(5), 5));
     while m.optional_destination_retirement_active() {
         m.advance_optional_destination_retirement();
     }
@@ -268,8 +277,11 @@ async fn rollback_redirects_the_join_again_before_its_marker() {
     assert_eq!(finish(&mut m, reply), [peer]);
     retry(&mut m, peer, old, true);
     assert!(m.is_member_reconcile(peer));
+    let after_rollback = age(&m);
     settle(&mut m, &mut feeds);
     let want = table.wire(OLD, None);
     exact(&feeds, &want, &[peer]);
     assert_eq!(at(&mut feeds, peer).at_marker, want);
+    assert_eq!(age(&m), (None, 0));
+    assert_eq!(after_rollback, (Some(5), 5));
 }
