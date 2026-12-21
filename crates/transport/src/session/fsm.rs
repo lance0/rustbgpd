@@ -1908,6 +1908,13 @@ impl PeerSession {
                 Action::SessionDown => {
                     info!(peer = %self.peer_label, "session down");
                     self.session_telemetry_metric_lease.record_down();
+                    // A BFD admission hold stopping an unestablished redial is
+                    // not the predecessor's failure: leave its retained routes
+                    // (and end-retention publication) for BFD Down or the GR
+                    // timer to end.
+                    let preserve_retention = self.preserve_retained_on_bfd_withhold
+                        && self.negotiated.is_none()
+                        && self.gr_retained_connection.get().is_some();
 
                     // Close only an epoch the collectors could have seen.
                     if self.bmp_tx.is_some() && self.established_at.is_some() {
@@ -2020,22 +2027,29 @@ impl PeerSession {
                     // install that has not committed keeps the retention and
                     // binds it for the enclosing commit. Deciding and writing
                     // together keeps a racing commit from claiming this end.
-                    let retain = self.gr_retained_connection.finish_connection(
-                        retained,
-                        &self.peer_label,
-                        |afi, safi| self.has_routes_in_family(afi, safi),
-                    );
+                    let gr_update = if preserve_retention {
+                        None
+                    } else {
+                        let retain = self.gr_retained_connection.finish_connection(
+                            retained,
+                            &self.peer_label,
+                            |afi, safi| self.has_routes_in_family(afi, safi),
+                        );
+                        gr_update.filter(|_| retain)
+                    };
                     self.observing_basic_refresh = false;
-                    let gr_update = gr_update.filter(|_| retain);
-                    self.established
-                        .publish_end_retention(crate::handle::SessionEndRetention {
-                            // A session goes down before Established too, by a
-                            // reset or BFD in OpenSent or OpenConfirm; only an
-                            // Established one has negotiated state here.
-                            established: self.negotiated.is_some(),
-                            theirs: gr_update.is_some(),
-                            ours_for,
-                        });
+                    if !preserve_retention {
+                        self.established.publish_end_retention(
+                            crate::handle::SessionEndRetention {
+                                // A session goes down before Established too, by a
+                                // reset or BFD in OpenSent or OpenConfirm; only an
+                                // Established one has negotiated state here.
+                                established: self.negotiated.is_some(),
+                                theirs: gr_update.is_some(),
+                                ours_for,
+                            },
+                        );
+                    }
 
                     self.negotiated = None;
                     self.ipv6_unicast_withheld = false;
@@ -2097,25 +2111,31 @@ impl PeerSession {
                     // unsent, and their inventory is released off this turn.
                     self.retire_off_turn(None);
 
-                    let rib_msg = gr_update.unwrap_or_else(|| {
-                        let peer_down = RibUpdate::PeerDown {
-                            peer: self.rib_peer(),
-                            session_id: self.session_identity.id,
-                        };
-                        if would_retain {
-                            // The replay debt converted a would-be-retaining
-                            // end into a purge. Keep the late-end ownership
-                            // check: once this actor is gone, the RIB must
-                            // not withdraw another session's retention or a
-                            // deleted neighbor's rows on this end's word.
-                            super::inbound::late_session_end(peer_down)
-                        } else {
-                            // An ordinary non-retaining end is authoritative
-                            // for this registration, as before.
-                            peer_down
-                        }
-                    });
-                    let _ = self.send_to_rib(rib_msg);
+                    let rib_msg = if preserve_retention {
+                        None
+                    } else {
+                        Some(gr_update.unwrap_or_else(|| {
+                            let peer_down = RibUpdate::PeerDown {
+                                peer: self.rib_peer(),
+                                session_id: self.session_identity.id,
+                            };
+                            if would_retain {
+                                // The replay debt converted a would-be-retaining
+                                // end into a purge. Keep the late-end ownership
+                                // check: once this actor is gone, the RIB must
+                                // not withdraw another session's retention or a
+                                // deleted neighbor's rows on this end's word.
+                                super::inbound::late_session_end(peer_down)
+                            } else {
+                                // An ordinary non-retaining end is authoritative
+                                // for this registration, as before.
+                                peer_down
+                            }
+                        }))
+                    };
+                    if let Some(rib_msg) = rib_msg {
+                        let _ = self.send_to_rib(rib_msg);
+                    }
                 }
                 // `fsm::Action` is `#[non_exhaustive]`. A future action variant
                 // this executor doesn't yet understand is treated as a no-op

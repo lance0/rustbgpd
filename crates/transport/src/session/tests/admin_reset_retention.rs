@@ -309,6 +309,39 @@ async fn bfd_admission_hold_preserves_retention_until_a_real_failure() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn bfd_admission_hold_during_redial_keeps_the_predecessors_gr_route() {
+    let (mut rib, mut session, _peer) = session_with_one_route(Retention::Gr, false).await;
+    let peer = session.rib_peer();
+    tcp_fails(&mut session).await;
+    rib.release().await;
+    assert_eq!(rib.retained_stale(peer).await, 1);
+
+    // A permitted redial has sent OPEN but owns no routes yet. Losing
+    // admission stops this handshake; it isn't a BFD failure.
+    session.reconnect_timer.take().expect("redial armed").await;
+    let mut next = enter(&mut session, SessionState::OpenSent).await.unwrap();
+    assert_eq!(session.fsm.state(), SessionState::OpenSent);
+    assert_eq!(rib.retained_stale(peer).await, 1);
+    let _ = session.handle_command(PeerCommand::BfdWithhold).await;
+    let cease = read_until_notification(&mut next).await;
+    assert_eq!(cease.code, NotificationCode::Cease);
+    assert_eq!(cease.subcode, cease_subcode::BFD_DOWN);
+    assert_eq!(session.fsm.state(), SessionState::Idle);
+    assert!(session.reconnect_timer.is_none());
+    rib.release().await;
+    assert_eq!(
+        rib.retained_stale(peer).await,
+        1,
+        "OpenSent admission hold ended GR retention: {:?}",
+        rib.ends
+    );
+
+    let _ = session.handle_command(PeerCommand::BfdDown).await;
+    rib.release().await;
+    assert_eq!(rib.loc_rib_count().await, 0);
+}
+
+#[tokio::test(start_paused = true)]
 async fn bfd_withhold_cancels_dials_and_idle_resets_until_permission() {
     for state in [
         SessionState::Idle,

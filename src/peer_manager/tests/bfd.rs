@@ -782,6 +782,53 @@ async fn strict_reenable_after_disable_timeout_stops_only_a_surviving_session() 
 }
 
 #[tokio::test]
+async fn strict_reenable_after_stop_timeout_blocks_redial_on_fresh_down_ack() {
+    use super::events::{establish_real_session, session_state_where};
+
+    let (mut mgr, listener, mut stream, _rib) = permitted_primary().await;
+    let peer = listener.local_addr().unwrap().ip();
+    establish_real_session(&mgr, &mut stream).await;
+    // Disable drains BFD, but the full command queue keeps Stop out of
+    // the transport. Let that same established actor survive re-enable.
+    let queue = mgr.peers[&key(peer)].handle().commands_sender();
+    let slots = queue.reserve_many(queue.max_capacity()).await.unwrap();
+    let error = mgr.disable_peer(key(peer), None).await.unwrap_err();
+    assert!(error.to_string().contains("failed to stop peer"), "{error}");
+    drop(slots);
+    mgr.drain_ready_session_lifecycle_notifications();
+    mgr.enable_peer(key(peer)).await.unwrap();
+    let revision = mgr.bfd_coupling.as_ref().unwrap().configured[&peer].revision;
+    let mut down = down_ack(peer);
+    down.revision = revision;
+    mgr.handle_bfd_state_change(down).await;
+    assert!(mgr.bfd_withholding(&peer));
+    let live = session_state_where(&mgr, |_| true).await;
+    assert_eq!(live.fsm_state, SessionState::Established);
+
+    // No Init packet arrives. The real primary's first TCP retry is one
+    // second before jitter. Observe the listener as well as the timer.
+    stream.shutdown().await.unwrap();
+    let idle = session_state_where(&mgr, |s| s.fsm_state == SessionState::Idle).await;
+    if let Ok(early) = tokio::time::timeout(Duration::from_secs(3), listener.accept()).await {
+        let (mut next, _) = early.unwrap();
+        establish_real_session(&mgr, &mut next).await;
+        panic!(
+            "redial reached Established before BFD Up: revision {revision}, reconnect_in_secs={}",
+            idle.reconnect_in_secs
+        );
+    }
+    assert_eq!(idle.reconnect_in_secs, 0);
+    let mut fresh = up(peer);
+    fresh.revision = revision;
+    mgr.handle_bfd_state_change(fresh).await;
+    let (mut next, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    establish_real_session(&mgr, &mut next).await;
+}
+
+#[tokio::test]
 async fn strict_init_retries_only_the_last_intent() {
     let peer = "10.0.0.2".parse().unwrap();
     for latest in ["init", "up", "timeout", "up-init", "non-strict", "admin"] {
