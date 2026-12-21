@@ -1024,6 +1024,43 @@ async fn validation_policy_posture_uses_installed_static_and_dynamic_truth() {
     assert_eq!(snapshot.omitted, 0);
 }
 
+/// ASPA validation does not apply to iBGP (draft-ietf-sidrops-aspa-verification-34
+/// §6.2): every iBGP-learned route is `Unknown`, so an ASPA-invalid deny on an
+/// iBGP session can never match. An iBGP session must not keep the ASPA posture
+/// (and `rbgp doctor`'s `aspa.invalid_route_policy`) at Unenforced when every
+/// eBGP session denies ASPA-invalid routes. RPKI still applies to iBGP, so its
+/// posture stays Unenforced for the same peer.
+#[tokio::test]
+async fn aspa_posture_does_not_require_an_aspa_deny_on_ibgp_sessions() {
+    use rustbgpd_api::peer_types::ValidationPolicyDisposition;
+
+    let mut manager = test_peer_manager();
+    let ebgp: IpAddr = "192.0.2.10".parse().unwrap();
+    insert_test_managed_peer(&mut manager, ebgp, stalled_policy_query_handle(), false);
+    manager.peers.get_mut(&key(ebgp)).unwrap().import_policy =
+        Some(validation_policy_chain(ImportValidationDependency::Aspa));
+    let ibgp: IpAddr = "192.0.2.20".parse().unwrap();
+    insert_test_managed_peer_with_asn(
+        &mut manager,
+        ibgp,
+        65001,
+        stalled_policy_query_handle(),
+        false,
+    );
+
+    let snapshot = manager.validation_policy_posture();
+    assert_eq!(
+        snapshot.rpki_invalid.disposition,
+        ValidationPolicyDisposition::Unenforced
+    );
+    assert_eq!(
+        snapshot.aspa_invalid.disposition,
+        ValidationPolicyDisposition::Enforced,
+        "an iBGP session without an ASPA deny held the ASPA posture at {:?}",
+        snapshot.aspa_invalid.disposition
+    );
+}
+
 #[test]
 fn validation_policy_posture_resolves_prospective_ranges_and_caps_before_resolution() {
     use rustbgpd_api::peer_types::ValidationPolicyDisposition;
