@@ -130,6 +130,37 @@ impl OwnershipState {
         self.publish(true)
     }
 
+    /// Verify the durable receipt still holds the last accepted or attempted
+    /// set before a destructive kernel batch. A missing, unreadable, or
+    /// externally changed receipt disables ownership without attempting a
+    /// publication; a recoverable write failure leaves the intact receipt
+    /// usable for cleanup.
+    pub(super) fn verify_authority(&mut self) -> bool {
+        if !self.available {
+            return false;
+        }
+        let Some(store) = &self.store else {
+            return true;
+        };
+        let on_disk = match store.read() {
+            Ok(on_disk) => on_disk.unwrap_or_default(),
+            Err(error) => {
+                warn!(%error, "BLACKHOLE ownership receipt unreadable; kernel mutations disabled");
+                self.available = false;
+                return false;
+            }
+        };
+        if on_disk != self.persisted && self.attempted.as_ref() != Some(&on_disk) {
+            warn!(
+                "BLACKHOLE ownership receipt changed outside the actor; kernel mutations disabled"
+            );
+            self.available = false;
+            return false;
+        }
+        self.persisted = on_disk;
+        true
+    }
+
     fn publish(&mut self, verify: bool) -> bool {
         if !self.available {
             return false;

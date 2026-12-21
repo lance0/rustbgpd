@@ -130,6 +130,15 @@ The first FIB slice is deliberately conservative:
   receipt before deleting a kernel row. A failed delete attempts durable
   restoration; restoration failure makes ownership unavailable.
 
+**Update (2026-12-21):** Production ordering for deletes is the reverse of the
+sentence above: it verifies the durable receipt and marker presence, deletes
+the confirmed kernel row, and flushes the release afterward. The receipt
+remains a superset of owned kernel rows at every instant; a crash after delete
+and before the flush leaves a receipted absent prefix that restart forgets. A
+failed receipt publication keeps naming deleted rows until a later flush
+succeeds. A receipt that disappeared or changed outside the actor fail-stops
+before the first delete of the batch.
+
 Existing kernel routes for the same prefix are not overwritten. The
 Linux implementation preflights the main-table prefix before install
 and issues `RTM_NEWROUTE` without replace semantics. Existing kernel

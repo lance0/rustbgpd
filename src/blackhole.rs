@@ -19,7 +19,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use rustbgpd_rib::{RibUpdate, Route, RouteOrigin};
@@ -51,9 +51,11 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 /// remove needs its own bound or a lost reply stalls the actor.
 const BLACKHOLE_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const BLACKHOLE_DUMP_TIMEOUT: Duration = PLANNING_TIMEOUT;
-/// Bounded kernel-dump deadline during shutdown drain for IPv6 marker
-/// verification, leaving headroom inside `SHUTDOWN_TIMEOUT` for deletes.
-const SHUTDOWN_IPV6_DUMP_TIMEOUT: Duration = Duration::from_secs(2);
+/// One deadline covers an in-flight request already running at shutdown,
+/// the drain's kernel read, and every delete. The remaining grace lets the
+/// actor publish empty status and return before `SHUTDOWN_TIMEOUT`.
+const SHUTDOWN_CLEANUP_TIMEOUT: Duration =
+    SHUTDOWN_TIMEOUT.saturating_sub(Duration::from_millis(250));
 // How long adopted-but-unclaimed rows keep discarding before the reap
 // (ADR-0079 rule 3: reap only after reconvergence). There is no explicit
 // converged-intent signal in this actor, so the bound matches FRR
@@ -301,12 +303,15 @@ fn presence_by_prefix(entries: &[KernelRouteEntry]) -> HashMap<Prefix, KernelRou
 /// Join handle wrapper used by main shutdown.
 pub struct BlackholeHandle {
     shutdown: CancellationToken,
+    deadline: Arc<OnceLock<tokio::time::Instant>>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl BlackholeHandle {
     /// Request shutdown and wait for bounded cleanup of owned routes.
     pub async fn shutdown(self) {
+        let deadline = tokio::time::Instant::now() + SHUTDOWN_CLEANUP_TIMEOUT;
+        let _ = self.deadline.set(deadline);
         self.shutdown.cancel();
         match tokio::time::timeout(SHUTDOWN_TIMEOUT, self.task).await {
             Ok(Ok(())) => {}
@@ -379,6 +384,8 @@ where
     F: BlackholeFib + Send + 'static,
 {
     let task_shutdown = shutdown.clone();
+    let deadline = Arc::new(OnceLock::new());
+    let task_deadline = Arc::clone(&deadline);
     let task = tokio::spawn(async move {
         run_loop(
             config,
@@ -388,11 +395,16 @@ where
             metrics,
             status_tx,
             task_shutdown,
+            task_deadline,
             ownership,
         )
         .await;
     });
-    BlackholeHandle { shutdown, task }
+    BlackholeHandle {
+        shutdown,
+        deadline,
+        task,
+    }
 }
 
 #[expect(
@@ -407,6 +419,7 @@ async fn run_loop<F>(
     metrics: BgpMetrics,
     status_tx: watch::Sender<Vec<BlackholeStatus>>,
     shutdown: CancellationToken,
+    shutdown_deadline: Arc<OnceLock<tokio::time::Instant>>,
     ownership: OwnershipState,
 ) where
     F: BlackholeFib,
@@ -453,7 +466,10 @@ async fn run_loop<F>(
                 // place: a clean shutdown inside the deferral window must
                 // not reap rows BGP never got the chance to re-claim. The
                 // next start re-adopts them (ADR-0079 rule 4).
-                drain_owned(&mut fib, &metrics, &mut state).await;
+                let deadline = shutdown_deadline.get().copied().unwrap_or_else(|| {
+                    tokio::time::Instant::now() + SHUTDOWN_CLEANUP_TIMEOUT
+                });
+                drain_owned_until(&mut fib, &metrics, &mut state, deadline).await;
                 status_tx.send_replace(Vec::new());
                 return;
             }
@@ -1283,17 +1299,24 @@ where
     }
 }
 
-/// [`install_with_deadline`] for one kernel delete.
-async fn remove_with_deadline<F>(fib: &mut F, prefix: Prefix) -> Result<(), BlackholeFibError>
+/// [`install_with_deadline`] for one kernel delete, additionally capped by
+/// the shared shutdown deadline when present.
+async fn remove_with_deadline<F>(
+    fib: &mut F,
+    prefix: Prefix,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<(), BlackholeFibError>
 where
     F: BlackholeFib,
 {
-    match tokio::time::timeout(BLACKHOLE_REQUEST_TIMEOUT, fib.remove(prefix)).await {
+    let request_deadline = tokio::time::Instant::now() + BLACKHOLE_REQUEST_TIMEOUT;
+    let request_deadline = deadline.map_or(request_deadline, |limit| request_deadline.min(limit));
+    match tokio::time::timeout_at(request_deadline, fib.remove(prefix)).await {
         Ok(result) => result,
-        Err(_) => Err(BlackholeFibError::Unconfirmed(format!(
-            "kernel route del timeout: reply did not arrive within {}s",
-            BLACKHOLE_REQUEST_TIMEOUT.as_secs()
-        ))),
+        Err(_) => Err(BlackholeFibError::Unconfirmed(
+            "kernel route del timeout: reply did not arrive within the request deadline"
+                .to_string(),
+        )),
     }
 }
 
@@ -1597,6 +1620,35 @@ async fn remove_then_release<F>(
 where
     F: BlackholeFib,
 {
+    remove_then_release_until(fib, metrics, ownership, prefixes, shutdown, None).await
+}
+
+/// [`remove_then_release`] for shutdown cleanup, capped by one absolute
+/// deadline shared across the whole drain.
+async fn remove_then_release_with_deadline<F>(
+    fib: &mut F,
+    metrics: &BgpMetrics,
+    ownership: &mut OwnershipState,
+    prefixes: Vec<Prefix>,
+    deadline: tokio::time::Instant,
+) -> (Vec<(Prefix, Removal)>, Option<Prefix>)
+where
+    F: BlackholeFib,
+{
+    remove_then_release_until(fib, metrics, ownership, prefixes, None, Some(deadline)).await
+}
+
+async fn remove_then_release_until<F>(
+    fib: &mut F,
+    metrics: &BgpMetrics,
+    ownership: &mut OwnershipState,
+    prefixes: Vec<Prefix>,
+    shutdown: Option<&CancellationToken>,
+    deadline: Option<tokio::time::Instant>,
+) -> (Vec<(Prefix, Removal)>, Option<Prefix>)
+where
+    F: BlackholeFib,
+{
     if prefixes.is_empty() {
         return (Vec::new(), None);
     }
@@ -1618,14 +1670,26 @@ where
             None,
         );
     }
+    if !ownership.verify_authority() {
+        warn!("BLACKHOLE ownership authority lost; refusing destructive batch");
+        return (
+            prefixes
+                .into_iter()
+                .map(|prefix| (prefix, Removal::OwnershipUnavailable))
+                .collect(),
+            None,
+        );
+    }
     let mut removals = Vec::with_capacity(prefixes.len());
     let mut unconfirmed = None;
     let mut pending = prefixes.into_iter();
     while let Some(prefix) = pending.next() {
-        if shutdown.is_some_and(CancellationToken::is_cancelled) {
+        if shutdown.is_some_and(CancellationToken::is_cancelled)
+            || deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+        {
             break;
         }
-        let removal = match remove_with_deadline(fib, prefix).await {
+        let removal = match remove_with_deadline(fib, prefix, deadline).await {
             Ok(()) => {
                 ownership.remove(prefix);
                 Removal::Removed
@@ -1947,6 +2011,18 @@ fn degraded_pass_without_dump(
             );
         }
     }
+    if let Some(UnconfirmedRequest::Install(prefix, source)) = &state.unconfirmed {
+        statuses.insert(
+            *prefix,
+            BlackholeStatus {
+                prefix: *prefix,
+                peer: source.peer,
+                peer_interface: source.peer_interface.clone(),
+                state: BlackholeState::Failed,
+                reason: "install_unknown".to_string(),
+            },
+        );
+    }
 
     state.rejected = current_rejected;
     metrics.set_blackhole_discard_active(state.active_count());
@@ -1955,15 +2031,31 @@ fn degraded_pass_without_dump(
     status_tx.send_replace(statuses);
 }
 
+#[cfg(test)]
 async fn drain_owned<F>(fib: &mut F, metrics: &BgpMetrics, state: &mut ReconcilerState)
 where
+    F: BlackholeFib,
+{
+    let deadline = tokio::time::Instant::now() + SHUTDOWN_CLEANUP_TIMEOUT;
+    drain_owned_until(fib, metrics, state, deadline).await;
+}
+
+/// Shutdown cleanup under one absolute deadline. A single kernel dump gates
+/// marker verification for both families; if it fails or the deadline
+/// expires, every owned row stays receipted and no delete is sent. Remaining
+/// deletes are capped by the same deadline.
+async fn drain_owned_until<F>(
+    fib: &mut F,
+    metrics: &BgpMetrics,
+    state: &mut ReconcilerState,
+    deadline: tokio::time::Instant,
+) where
     F: BlackholeFib,
 {
     // A delete whose outcome is unknown must be settled by a fresh snapshot,
     // not retried at shutdown: a retry could clear the receipt for a row the
     // first request already removed.
-    let mut v4_owned = Vec::new();
-    let mut v6_owned = Vec::new();
+    let mut owned = Vec::new();
     for &prefix in state.owned.keys() {
         if state
             .unconfirmed
@@ -1972,85 +2064,64 @@ where
         {
             continue;
         }
-        match prefix {
-            Prefix::V4(_) => v4_owned.push(prefix),
-            Prefix::V6(_) => v6_owned.push(prefix),
-        }
+        owned.push(prefix);
     }
-    if v4_owned.is_empty() && v6_owned.is_empty() {
+    if owned.is_empty() {
+        metrics.set_blackhole_discard_active(state.active_count());
+        return;
+    }
+    if tokio::time::Instant::now() >= deadline {
+        warn!(
+            remaining_routes = owned.len(),
+            "no BLACKHOLE shutdown drain budget left; keeping owned receipts"
+        );
         metrics.set_blackhole_discard_active(state.active_count());
         return;
     }
 
-    // Linux IPv4 RTM_DELROUTE matches RTN_BLACKHOLE, so confirmed owned IPv4
-    // discard routes can be removed directly without waiting on a dump.
-    let mut kernel_unresponsive = false;
-    if !v4_owned.is_empty() {
-        let (removals, unknown) =
-            remove_then_release(fib, metrics, &mut state.ownership, v4_owned, None).await;
-        if let Some(prefix) = unknown {
-            state.unconfirmed = Some(UnconfirmedRequest::Remove(prefix));
-            kernel_unresponsive = true;
-        }
-        for (prefix, removal) in removals {
-            if matches!(removal, Removal::Removed) {
-                state.owned.remove(&prefix);
-                metrics.record_blackhole_discard_withdrawn();
+    let dump = match tokio::time::timeout_at(deadline, fib.dump()).await {
+        Ok(result) => result,
+        Err(_) => Err(BlackholeFibError::Unconfirmed(
+            "kernel route dump timeout: reply did not arrive within the shutdown deadline"
+                .to_string(),
+        )),
+    };
+    let presences = match dump {
+        Ok(entries) => presence_by_prefix(&entries),
+        Err(error) => {
+            metrics.record_blackhole_discard_kernel_failure("dump");
+            if matches!(error, BlackholeFibError::Unconfirmed(_)) {
+                fib.reset_after_timeout();
             }
+            warn!(
+                %error,
+                remaining_routes = owned.len(),
+                "failed to dump kernel routes before BLACKHOLE shutdown drain; keeping owned receipts"
+            );
+            metrics.set_blackhole_discard_active(state.active_count());
+            return;
         }
+    };
+    let (to_remove, released_without_delete) =
+        partition_by_marker_presence(state, owned, &presences, "shutdown_drain");
+    if to_remove.is_empty() {
+        if released_without_delete {
+            state.ownership.flush();
+        }
+        metrics.set_blackhole_discard_active(state.active_count());
+        return;
     }
-
-    // Linux IPv6 RTM_DELROUTE ignores RTN_BLACKHOLE and matches by prefix +
-    // metric, so verify marker presence with one bounded dump that leaves
-    // headroom inside SHUTDOWN_TIMEOUT for deletes.
-    if !v6_owned.is_empty() && !kernel_unresponsive {
-        let dump = match tokio::time::timeout(SHUTDOWN_IPV6_DUMP_TIMEOUT, fib.dump()).await {
-            Ok(result) => result,
-            Err(_) => Err(BlackholeFibError::Unconfirmed(format!(
-                "kernel route dump timeout: reply did not arrive within {}s",
-                SHUTDOWN_IPV6_DUMP_TIMEOUT.as_secs()
-            ))),
-        };
-        let presences = match dump {
-            Ok(entries) => presence_by_prefix(&entries),
-            Err(error) => {
-                metrics.record_blackhole_discard_kernel_failure("dump");
-                if matches!(error, BlackholeFibError::Unconfirmed(_)) {
-                    fib.reset_after_timeout();
-                }
-                warn!(
-                    %error,
-                    remaining_routes = v6_owned.len(),
-                    "failed to dump kernel routes before IPv6 BLACKHOLE shutdown drain; keeping owned receipts"
-                );
-                metrics.set_blackhole_discard_active(state.active_count());
-                return;
-            }
-        };
-        let (to_remove, released_without_delete) =
-            partition_by_marker_presence(state, v6_owned, &presences, "shutdown_drain");
-        if to_remove.is_empty() {
-            if released_without_delete {
-                state.ownership.flush();
-            }
-        } else {
-            let (removals, unknown) =
-                remove_then_release(fib, metrics, &mut state.ownership, to_remove, None).await;
-            if let Some(prefix) = unknown {
-                state.unconfirmed = Some(UnconfirmedRequest::Remove(prefix));
-            }
-            for (prefix, removal) in removals {
-                if matches!(removal, Removal::Removed) {
-                    state.owned.remove(&prefix);
-                    metrics.record_blackhole_discard_withdrawn();
-                }
-            }
+    let (removals, unknown) =
+        remove_then_release_with_deadline(fib, metrics, &mut state.ownership, to_remove, deadline)
+            .await;
+    if let Some(prefix) = unknown {
+        state.unconfirmed = Some(UnconfirmedRequest::Remove(prefix));
+    }
+    for (prefix, removal) in removals {
+        if matches!(removal, Removal::Removed) {
+            state.owned.remove(&prefix);
+            metrics.record_blackhole_discard_withdrawn();
         }
-    } else if !v6_owned.is_empty() {
-        warn!(
-            remaining_routes = v6_owned.len(),
-            "skipping IPv6 BLACKHOLE shutdown drain after unresponsive kernel delete; keeping owned receipts"
-        );
     }
     metrics.set_blackhole_discard_active(state.active_count());
 }
@@ -2539,6 +2610,8 @@ pub(super) mod tests {
         hang_dump: bool,
         hang_dump_on_call: Option<(usize, Arc<tokio::sync::Notify>)>,
         slow_install: Option<(Duration, Arc<tokio::sync::Notify>)>,
+        slow_remove: Option<(Duration, Arc<tokio::sync::Notify>)>,
+        hang_install_entered: Option<(Prefix, Arc<tokio::sync::Notify>)>,
         receipt: Option<BTreeSet<Prefix>>,
         receipt_disk: Option<BTreeSet<Prefix>>,
         receipt_path: Option<PathBuf>,
@@ -2632,6 +2705,11 @@ pub(super) mod tests {
             let hang = self.hang_install.remove(&prefix);
             let hang_after_apply = self.hang_after_apply.remove(&prefix);
             let slow_install = self.slow_install.clone();
+            let hang_install_entered = self
+                .hang_install_entered
+                .as_ref()
+                .filter(|(entered, _)| *entered == prefix)
+                .map(|(_, notify)| notify.clone());
             Box::pin(async move {
                 assert!(receipt_names(self.receipt_path.as_deref(), prefix));
                 if let Some(error) = self.fail_install.get(&prefix) {
@@ -2642,6 +2720,9 @@ pub(super) mod tests {
                     tokio::time::sleep(delay).await;
                 }
                 if hang {
+                    if let Some(notify) = hang_install_entered {
+                        notify.notify_one();
+                    }
                     std::future::pending::<()>().await;
                 }
                 self.installed.insert(prefix);
@@ -2664,10 +2745,15 @@ pub(super) mod tests {
                 log.lock().unwrap().push(prefix);
             }
             let hang = self.hang_remove.remove(&prefix);
+            let slow_remove = self.slow_remove.clone();
             Box::pin(async move {
                 assert!(receipt_names(self.receipt_path.as_deref(), prefix));
                 if let Some(error) = self.fail_remove.get(&prefix) {
                     return Err(BlackholeFibError::Known(error.clone()));
+                }
+                if let Some((delay, notify)) = slow_remove {
+                    notify.notify_one();
+                    tokio::time::sleep(delay).await;
                 }
                 if hang {
                     std::future::pending::<()>().await;
@@ -3922,6 +4008,7 @@ pub(super) mod tests {
                 metrics,
                 status_tx,
                 task_shutdown,
+                Arc::new(std::sync::OnceLock::new()),
                 OwnershipState::ephemeral([]),
             )
             .await;
@@ -3963,6 +4050,7 @@ pub(super) mod tests {
                 metrics,
                 status_tx,
                 task_shutdown,
+                Arc::new(std::sync::OnceLock::new()),
                 OwnershipState::ephemeral([]),
             )
             .await;
@@ -4159,6 +4247,7 @@ pub(super) mod tests {
                 metrics,
                 status_tx,
                 task_shutdown,
+                Arc::new(std::sync::OnceLock::new()),
                 OwnershipState::ephemeral([]),
             )
             .await;
@@ -4484,10 +4573,13 @@ pub(super) mod tests {
 
     /// A failed dump cannot confirm or deny an uncertain install, so the
     /// receipt and the kernel row must be left alone; a later withdrawal
-    /// must not delete a row it cannot first verify.
+    /// must not delete a row it cannot first verify. The uncertain install
+    /// stays visible as `install_unknown` while the active gauge excludes it.
     #[tokio::test(start_paused = true)]
     async fn failed_dump_keeps_withdrawn_unanswered_install_receipt() {
         let prefix = v4_host(73);
+        let metrics = BgpMetrics::with_registry(Registry::new());
+        let (status_tx, status_rx) = watch::channel(Vec::new());
         let mut fib = FakeFib::default();
         fib.hang_after_apply.insert(prefix);
         let mut state = actor([]);
@@ -4496,18 +4588,74 @@ pub(super) mod tests {
             RouteOrigin::Ebgp,
             vec![rustbgpd_wire::COMMUNITY_BLACKHOLE],
         )];
-        bounded_pass(&mut state, &mut fib, advertised)
-            .await
-            .expect("an unanswered install must not stall the pass");
-
-        fib.fail_dump = Some("netlink dump down".to_string());
-        bounded_pass(&mut state, &mut fib, Vec::new())
-            .await
-            .expect("a degraded pass must still complete");
+        tokio::time::timeout(
+            Duration::from_secs(120),
+            reconcile_once(
+                enabled(),
+                &rib_with_routes(advertised),
+                &mut fib,
+                &metrics,
+                &status_tx,
+                &mut state,
+            ),
+        )
+        .await
+        .expect("an unanswered install must not stall the pass");
+        assert_eq!(
+            reason_of(&status_rx.borrow(), prefix),
+            (BlackholeState::Failed, "install_unknown")
+        );
+        assert!((gauge_value(&metrics, "bgp_blackhole_discard_active")).abs() < f64::EPSILON);
         assert!(state.ownership.prefixes.contains(&prefix));
         assert!(!state.owned.contains_key(&prefix));
-        assert_eq!(fib.remove_calls.as_slice(), &[] as &[Prefix]);
+
+        fib.fail_dump = Some("netlink dump down".to_string());
+        tokio::time::timeout(
+            Duration::from_secs(120),
+            reconcile_once(
+                enabled(),
+                &rib_with_routes(Vec::new()),
+                &mut fib,
+                &metrics,
+                &status_tx,
+                &mut state,
+            ),
+        )
+        .await
+        .expect("a degraded pass must still complete");
+        let degraded = status_rx.borrow().clone();
+        assert_eq!(
+            reason_of(&degraded, prefix),
+            (BlackholeState::Failed, "install_unknown"),
+            "unknown install must stay visible after a failed dump: {degraded:?}"
+        );
+        assert_eq!(degraded.len(), 1);
+        assert!(gauge_value(&metrics, "bgp_blackhole_discard_active").abs() < f64::EPSILON);
+        assert!(state.ownership.prefixes.contains(&prefix));
+        assert!(!state.owned.contains_key(&prefix));
+        assert_eq!(fib.remove_calls, Vec::<Prefix>::new());
         assert!(fib.installed.contains(&prefix));
+
+        fib.fail_dump = None;
+        tokio::time::timeout(
+            Duration::from_secs(120),
+            reconcile_once(
+                enabled(),
+                &rib_with_routes(Vec::new()),
+                &mut fib,
+                &metrics,
+                &status_tx,
+                &mut state,
+            ),
+        )
+        .await
+        .expect("the recovery dump must complete");
+        assert_eq!(fib.remove_calls, vec![prefix]);
+        assert!(!fib.installed.contains(&prefix));
+        assert!(state.owned.is_empty());
+        assert!(state.ownership.prefixes.is_empty());
+        assert!(status_rx.borrow().is_empty());
+        assert!(gauge_value(&metrics, "bgp_blackhole_discard_active").abs() < f64::EPSILON);
     }
 
     /// An unanswered dump retires the kernel connection for the pass: no
@@ -5760,7 +5908,7 @@ pub(super) mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn shutdown_deletes_confirmed_ipv4_without_dump_and_bounds_ipv6_dump_within_budget() {
+    async fn shutdown_deletes_confirmed_ipv4_and_ipv6_after_marker_dump() {
         let prefix_v4 = v4(32);
         let prefix_v6 = v6(128);
         let (dir, _pinned, ownership) = durable_ownership(owned_state::FaultPoint::None);
@@ -5775,7 +5923,35 @@ pub(super) mod tests {
         assert!(state.owned.contains_key(&prefix_v4));
         assert!(state.owned.contains_key(&prefix_v6));
 
-        // Simulate a slow/hanging kernel dump during shutdown.
+        let metrics = BgpMetrics::with_registry(Registry::new());
+        drain_owned(&mut fib, &metrics, &mut state).await;
+
+        assert_eq!(fib.remove_calls.len(), 2);
+        assert!(fib.remove_calls.contains(&prefix_v4));
+        assert!(fib.remove_calls.contains(&prefix_v6));
+        assert!(fib.installed.is_empty());
+        assert!(state.owned.is_empty());
+        assert!(state.ownership.prefixes.is_empty());
+        assert_eq!(receipt_file(dir.path()), "");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_dump_failure_keeps_ipv4_and_ipv6_receipts() {
+        let prefix_v4 = v4(32);
+        let prefix_v6 = v6(128);
+        let (dir, _pinned, ownership) = durable_ownership(owned_state::FaultPoint::None);
+        let mut fib = FakeFib::default();
+        let mut state = ReconcilerState::new(
+            enabled(),
+            tokio::time::Instant::now() + Duration::from_hours(1),
+            ownership,
+        );
+
+        pass(&mut state, &mut fib, blackholed(&[prefix_v4, prefix_v6])).await;
+        assert!(state.owned.contains_key(&prefix_v4));
+        assert!(state.owned.contains_key(&prefix_v6));
+
+        // A failed kernel read leaves both family rows uncleaned and receipted.
         fib.hang_dump = true;
         let metrics = BgpMetrics::with_registry(Registry::new());
         tokio::time::timeout(
@@ -5785,24 +5961,115 @@ pub(super) mod tests {
         .await
         .expect("shutdown drain must complete within SHUTDOWN_TIMEOUT even if dump hangs");
 
-        assert_eq!(
-            fib.remove_calls,
-            vec![prefix_v4],
-            "confirmed IPv4 route must be deleted without waiting for a dump, and IPv6 must not be blindly deleted"
-        );
-        assert!(!state.owned.contains_key(&prefix_v4));
-        assert!(state.owned.contains_key(&prefix_v6));
-        assert!(state.ownership.prefixes.contains(&prefix_v6));
         assert!(
-            !state.ownership.prefixes.contains(&prefix_v4),
-            "IPv4 receipt must be released after confirmed delete"
+            fib.remove_calls.is_empty(),
+            "a failed marker dump must skip every family delete: {:?}",
+            fib.remove_calls
         );
+        assert!(state.owned.contains_key(&prefix_v4));
+        assert!(state.owned.contains_key(&prefix_v6));
+        assert!(state.ownership.prefixes.contains(&prefix_v4));
+        assert!(state.ownership.prefixes.contains(&prefix_v6));
+        assert!(receipt_file(dir.path()).contains(&format!("\"{prefix_v4}\"")));
         assert!(receipt_file(dir.path()).contains(&format!("\"{prefix_v6}\"")));
-        assert!(!receipt_file(dir.path()).contains(&format!("\"{prefix_v4}\"")));
         assert!(
             fib.resets >= 1,
             "timed-out shutdown dump must retire the request socket"
         );
+    }
+
+    #[tokio::test]
+    async fn drain_owned_does_not_delete_foreign_ipv4_replacement_route() {
+        let prefix = v4(32);
+        let (dir, _pinned, ownership) = durable_ownership(owned_state::FaultPoint::None);
+        let mut fib = FakeFib::default();
+        let mut state = ReconcilerState::new(
+            enabled(),
+            tokio::time::Instant::now() + Duration::from_hours(1),
+            ownership,
+        );
+
+        pass(&mut state, &mut fib, blackholed(&[prefix])).await;
+        fib.installed.remove(&prefix);
+        fib.foreign.insert(prefix);
+
+        let metrics = BgpMetrics::with_registry(Registry::new());
+        drain_owned(&mut fib, &metrics, &mut state).await;
+
+        assert!(
+            fib.remove_calls.is_empty(),
+            "shutdown drain must read marker presence before deleting IPv4: {:?}",
+            fib.remove_calls
+        );
+        assert!(fib.foreign.contains(&prefix));
+        assert_eq!(state.owned.len(), 0);
+        assert_eq!(state.ownership.prefixes.len(), 0);
+        assert_eq!(receipt_file(dir.path()), "");
+    }
+
+    /// Shutdown cleanup shares one deadline across the in-flight request
+    /// already running when shutdown starts, the kernel read, and deletes.
+    /// The in-flight request consumes 2 s, the drain read hangs, and nothing
+    /// cleaned must stay named in the ownership receipt.
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_uses_one_deadline_and_keeps_uncleaned_prefixes_receipted() {
+        let prefix_v4 = v4_host(1);
+        let prefix_v6 = Prefix::V6(Ipv6Prefix::new(
+            Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1),
+            128,
+        ));
+        let prefix_hung = Prefix::V6(Ipv6Prefix::new(
+            Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2),
+            128,
+        ));
+        let (dir, _pinned, ownership) = durable_ownership(owned_state::FaultPoint::None);
+        let entered_install = Arc::new(tokio::sync::Notify::new());
+        let remove_log = Arc::new(Mutex::new(Vec::new()));
+        let fib = FakeFib {
+            hang_install: [prefix_hung].into(),
+            hang_install_entered: Some((prefix_hung, entered_install.clone())),
+            hang_dump_on_call: Some((2, Arc::new(tokio::sync::Notify::new()))),
+            slow_remove: Some((Duration::from_secs(2), Arc::new(tokio::sync::Notify::new()))),
+            remove_log: Some(remove_log.clone()),
+            ..FakeFib::default()
+        };
+        let (rib_tx, _count, _events) =
+            rib_with_events(blackholed(&[prefix_v4, prefix_v6, prefix_hung]));
+        let (status_tx, _status_rx) = watch::channel(Vec::new());
+        let shutdown = CancellationToken::new();
+        let handle = spawn_with_fib(
+            enabled(),
+            rib_tx.clone(),
+            rib_tx,
+            fib,
+            BgpMetrics::with_registry(Registry::new()),
+            status_tx,
+            shutdown,
+            ownership,
+        );
+
+        tokio::time::timeout(Duration::from_secs(1), entered_install.notified())
+            .await
+            .expect("the third install should be in flight");
+        let started = tokio::time::Instant::now();
+        handle.shutdown().await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < SHUTDOWN_TIMEOUT,
+            "shutdown cleanup must finish inside one deadline: {elapsed:?}"
+        );
+        assert!(
+            remove_log.lock().unwrap().is_empty(),
+            "the timed-out drain read must prevent every delete: {:?}",
+            remove_log.lock().unwrap()
+        );
+        let receipt = receipt_file(dir.path());
+        for prefix in [prefix_v4, prefix_v6, prefix_hung] {
+            assert!(
+                receipt.contains(&format!("\"{prefix}\"")),
+                "uncleaned {prefix} missing from ownership receipt: {receipt}"
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -6144,9 +6411,10 @@ pub(super) mod tests {
         assert_eq!(owned.len(), 3);
     }
 
-    /// A receipt deleted under the running actor is found by the write
-    /// that follows the withdrawal's kernel delete. Later mutations then
-    /// stop: the next install is refused as `ownership_state_unavailable`.
+    /// A receipt deleted under the running actor is checked before the first
+    /// delete of a batch, so the withdrawal sends no kernel mutation. Later
+    /// mutations stop: the next install is refused as
+    /// `ownership_state_unavailable`.
     #[tokio::test]
     async fn receipt_loss_failstops_actor() {
         let announced = |prefix| {
@@ -6175,8 +6443,11 @@ pub(super) mod tests {
             &metrics,
         )
         .await;
-        assert!(!owned.contains_key(&old));
-        assert!(fib.install_calls.is_empty() && fib.remove_calls == vec![old]);
+        assert!(
+            owned.contains_key(&old),
+            "failed receipt authority must keep the row owned"
+        );
+        assert!(fib.install_calls.is_empty() && fib.remove_calls.is_empty());
         assert_eq!(statuses[0].reason, "ownership_state_unavailable");
         let mut missing = OwnershipState::ephemeral([]);
         let _ = remove_then_release(&mut fib, &metrics, &mut missing, vec![old], None).await;
@@ -6184,7 +6455,7 @@ pub(super) mod tests {
         let src = include_str!("blackhole.rs");
         let boundary = src.find(concat!("if !ownership.", "available")).unwrap();
         let warning = src.find(concat!("receipt lacks owned ", "prefix")).unwrap();
-        assert!(boundary < warning && !missing.available && fib.remove_calls == vec![old]);
+        assert!(boundary < warning && !missing.available && fib.remove_calls.is_empty());
     }
 
     /// A failed kernel dump degrades the pass: installs, claims, reaps, and
@@ -7225,6 +7496,66 @@ pub(super) mod tests {
         ip_cmd(&["link", "set", "dummy0", "up"]);
         ip_cmd(&["addr", "add", "198.51.100.2/24", "dev", "dummy0"]);
         ip_cmd(&["-6", "addr", "add", "2001:db8:1::2/64", "dev", "dummy0"]);
+    }
+
+    /// Privileged netns proof: shutdown drain deletes an owned IPv4 discard
+    /// only when the kernel read confirms it, preserves a foreign `proto bgp`
+    /// blackhole at metric 200 for the same prefix, and still removes our own
+    /// row.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn netns_blackhole_discard_shutdown_preserves_foreign_ipv4_blackhole_metric_200() {
+        if !enter_blackhole_netns(
+            "netns_blackhole_discard_shutdown_preserves_foreign_ipv4_blackhole_metric_200",
+        ) {
+            return;
+        }
+        setup_blackhole_dummy_iface();
+
+        let foreign = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 66), 32));
+        let owned = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 67), 32));
+        let (foreign_text, owned_text) = ("203.0.113.66/32", "203.0.113.67/32");
+        let metrics = BgpMetrics::with_registry(Registry::new());
+        let mut fib = LinuxBlackholeFib::connect(metrics.clone()).expect("netlink connect");
+        let mut state = ReconcilerState::new(
+            enabled(),
+            tokio::time::Instant::now() + Duration::from_hours(1),
+            OwnershipState::ephemeral([]),
+        );
+
+        pass(&mut state, &mut fib, blackholed(&[foreign, owned])).await;
+        assert!(state.owned.contains_key(&foreign) && state.owned.contains_key(&owned));
+
+        // Replace the first discard with another writer's same-type proto bgp
+        // blackhole at metric 200. A metric-less IPv4 delete would match it.
+        ip_cmd(&["route", "del", "blackhole", foreign_text]);
+        ip_cmd(&[
+            "route",
+            "add",
+            "blackhole",
+            foreign_text,
+            "proto",
+            "bgp",
+            "metric",
+            "200",
+        ]);
+
+        drain_owned(&mut fib, &metrics, &mut state).await;
+
+        let foreign_rows = ip_cmd(&["-4", "route", "show", "table", "main", foreign_text]);
+        assert!(
+            foreign_rows
+                .lines()
+                .any(|row| row.contains("blackhole") && row.contains("metric 200")),
+            "foreign IPv4 blackhole metric 200 deleted at shutdown: {foreign_rows}"
+        );
+        let owned_rows = ip_cmd(&["-4", "route", "show", "table", "main", owned_text]);
+        assert!(
+            !owned_rows.contains("blackhole"),
+            "owned IPv4 discard stranded at shutdown: {owned_rows}"
+        );
+        assert!(state.owned.is_empty());
+        assert!(state.ownership.prefixes.is_empty());
     }
 
     #[cfg(target_os = "linux")]
