@@ -155,20 +155,17 @@ impl PeerManager {
         wait: ConditionalReplyWait,
     ) -> Result<Option<ConditionalAdvertisementPrior>, ConditionalRequestError> {
         let uncertain = self.conditional_install_uncertain;
-        // A dataset swap can change the decision without changing the
-        // definition. Freeze it before comparing the two installs.
-        let prior_gates = if wait == ConditionalReplyWait::Owned {
-            pair_gates(
-                &mut set,
-                &self.conditional_advertisements,
-                swapping_datasets,
-            )
-        } else {
-            BTreeMap::new()
-        };
         if !uncertain && set == self.conditional_advertisements {
             return Ok(None);
         }
+        // Owned installs precede the chain snapshot. The normal post-commit
+        // reconcile installs just the candidate; a failed reconcile therefore
+        // leaves the more restrictive intersection in place until retry.
+        let prior_gates = if wait == ConditionalReplyWait::Owned {
+            pair_gates(&mut set, &self.conditional_advertisements)
+        } else {
+            BTreeMap::new()
+        };
         let capture = self
             .conditional_rib_request(wait, |reply| RibUpdate::InstallConditionalAdvertisements {
                 set: set.clone(),
@@ -416,7 +413,6 @@ fn owner_configured(config: &Config, key: &PeerKey, interface_only: bool) -> boo
 fn pair_gates(
     set: &mut ConditionalAdvertisementSet,
     installed: &ConditionalAdvertisementSet,
-    swapping: &[String],
 ) -> BTreeMap<Arc<str>, Arc<str>> {
     let mut copies = BTreeMap::new();
     for (endpoint, names) in &installed.attachments {
@@ -430,12 +426,7 @@ fn pair_gates(
                 continue;
             }
             let next = set.attachments.entry(endpoint.clone()).or_default();
-            if next.contains(name)
-                && set.definitions.contains(old)
-                && !old.condition_policy.as_ref().is_some_and(|policy| {
-                    swapping.iter().any(|name| policy.references_dataset(name))
-                })
-            {
+            if next.contains(name) && set.definitions.contains(old) {
                 continue;
             }
             let copy = copies.entry(Arc::clone(name)).or_insert_with(|| {

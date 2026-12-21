@@ -785,6 +785,14 @@ dataset dependents. If their restoration fails, keep the intersection.
 Only configured names appear in status and metrics. Export explain can
 identify a suppression by the prior policy without exposing a private name.
 
+A dataset can change a gate's decision while its definition stays the same.
+When an attached neighbor's policy or settings change in the same reload, or
+its session ends, both sides of the pair must read their own contents. The
+new contents then go into a new dataset handle, so the candidate definition
+differs and pairs like an edited one. It is evaluated at once: `settle_time`
+damps a flapping condition, not an operator's edit. A dataset swap without
+such a change keeps the debounced re-observation.
+
 ## Consequences
 
 - Operators get FRR-style advertise-if-present and advertise-if-absent behavior

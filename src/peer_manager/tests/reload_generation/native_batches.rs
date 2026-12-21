@@ -59,19 +59,28 @@ async fn relay_policy_batches(
 async fn register_inventory(
     harness: &mut GenerationHarness,
 ) -> Vec<mpsc::Receiver<rustbgpd_rib::OutboundRouteUpdate>> {
+    register_inventory_with_roster(harness).await.0
+}
+
+async fn register_inventory_with_roster(
+    harness: &mut GenerationHarness,
+) -> (
+    Vec<mpsc::Receiver<rustbgpd_rib::OutboundRouteUpdate>>,
+    rustbgpd_rib::export_roster::ExportRosterReader,
+) {
     harness.rib.abort();
     let (tx, rx) = mpsc::channel(64);
     harness.mgr.rib_tx = tx.clone();
-    harness.rib = tokio::spawn(
-        rustbgpd_rib::RibManager::new(
-            rx,
-            mpsc::channel(1).1,
-            None,
-            None,
-            harness.mgr.metrics.clone(),
-        )
-        .run(),
-    );
+    let rib = rustbgpd_rib::RibManager::new(
+        rx,
+        mpsc::channel(1).1,
+        None,
+        None,
+        harness.mgr.metrics.clone(),
+    )
+    .with_conditional_advertisements(harness.mgr.conditional_advertisements.clone());
+    let exports = rib.export_roster();
+    harness.rib = tokio::spawn(rib.run());
     let mut receivers = Vec::new();
     for (key, managed) in &harness.mgr.peers {
         let peer = harness.mgr.rib_peer_of(key);
@@ -93,7 +102,7 @@ async fn register_inventory(
             .unwrap();
         receivers.push(receiver);
     }
-    receivers
+    (receivers, exports)
 }
 
 /// Both edits retag every route. Thus inventory announces count actual rows

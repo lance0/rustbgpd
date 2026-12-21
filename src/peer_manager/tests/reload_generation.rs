@@ -4705,66 +4705,79 @@ async fn dataset_generation_refreshes_without_reinstalling_equal_chains() {
 
 #[tokio::test]
 async fn dataset_generation_known_refresh_rejection_restores_contents_and_prior_error() {
-    let fixture = dataset_generation_fixture();
-    let toml = std::fs::read_to_string(&fixture.config_path)
-        .unwrap()
-        .replace("remote_asn = 65002", "remote_asn = 65012");
-    // The file already contains the fixture's UDS authorization.
-    std::fs::write(&fixture.config_path, attach_backup_toml(&toml)).unwrap();
-    let prior = fixture.load();
-    std::fs::write(&fixture.config_path, toml).unwrap();
-    let live = Arc::clone(prior.policy.dataset_bindings.get("members").unwrap());
-    live.record_error("prior loader failure".to_string());
-    let mut harness = GenerationHarness::new(&prior);
-    let (log, relay) = relay_conditional_to_real_rib(&mut harness);
-    harness.counters[&"10.0.0.2".parse::<IpAddr>().unwrap()]
-        .refresh_failures
-        .lock()
-        .unwrap()
-        .push_back(rustbgpd_transport::PeerCommandError::SendFailed(
-            "injected writer rejection".to_string(),
-        ));
-    let (candidate, prepared) = prepare_dataset_candidate(&fixture, &prior);
-    std::fs::write(
-        fixture.dir.path().join("members.list"),
-        "invalid file after preparation",
-    )
-    .unwrap();
-    let outcome = Box::pin(
-        harness
-            .mgr
-            .apply_reload_generation(candidate, Vec::new(), prepared),
-    )
-    .await;
-    assert!(
-        matches!(outcome, ReloadGenerationOutcome::FullyCompensated(_)),
-        "{outcome:?}"
-    );
-    assert_eq!(live.pin().generation, 3);
-    assert_eq!(live.pin().data.records(), 1);
-    assert_eq!(
-        live.status().last_error.as_deref(),
-        Some("prior loader failure")
-    );
-    assert_eq!(conditional_log(&log), ["install [10.0.0.2]", "restore"]);
-    assert_eq!(
-        harness.mgr.conditional_advertisements,
-        prior.conditional_advertisement_set().unwrap()
-    );
-    // The forward pass stopped at the first import failure. Compensation
-    // still refreshes the second peer from the complete captured union.
-    assert!(
-        harness.counters[&"2001:db8::3".parse::<IpAddr>().unwrap()]
-            .route_refreshes
-            .load(Ordering::SeqCst)
-            > 0
-    );
-    for managed in harness.mgr.peers.values() {
-        assert!(!managed.pending_refresh);
-        assert!(!managed.pending_export_apply);
+    for detach in [false, true] {
+        let fixture = dataset_generation_fixture();
+        let toml = std::fs::read_to_string(&fixture.config_path)
+            .unwrap()
+            .replace("remote_asn = 65002", "remote_asn = 65012");
+        if detach {
+            // The file already contains the fixture's UDS authorization.
+            std::fs::write(&fixture.config_path, attach_backup_toml(&toml)).unwrap();
+        } else {
+            std::fs::write(&fixture.config_path, &toml).unwrap();
+        }
+        let prior = fixture.load();
+        std::fs::write(&fixture.config_path, toml).unwrap();
+        let live = Arc::clone(prior.policy.dataset_bindings.get("members").unwrap());
+        live.record_error("prior loader failure".to_string());
+        let mut harness = GenerationHarness::new(&prior);
+        let (log, relay) = relay_conditional_to_real_rib(&mut harness);
+        harness.counters[&"10.0.0.2".parse::<IpAddr>().unwrap()]
+            .refresh_failures
+            .lock()
+            .unwrap()
+            .push_back(rustbgpd_transport::PeerCommandError::SendFailed(
+                "injected writer rejection".to_string(),
+            ));
+        let (candidate, prepared) = prepare_dataset_candidate(&fixture, &prior);
+        std::fs::write(
+            fixture.dir.path().join("members.list"),
+            "invalid file after preparation",
+        )
+        .unwrap();
+        let outcome = Box::pin(harness.mgr.apply_reload_generation(
+            candidate,
+            Vec::new(),
+            prepared,
+        ))
+        .await;
+        assert!(
+            matches!(outcome, ReloadGenerationOutcome::FullyCompensated(_)),
+            "{outcome:?}"
+        );
+        // In place the contents are published and restored. Beside a gate change
+        // the live handle is never touched.
+        assert_eq!(live.pin().generation, if detach { 1 } else { 3 });
+        assert_eq!(live.pin().data.records(), 1);
+        assert_eq!(
+            live.status().last_error.as_deref(),
+            Some("prior loader failure")
+        );
+        let installs: &[&str] = if detach {
+            &["install [10.0.0.2]", "restore"]
+        } else {
+            &[]
+        };
+        assert_eq!(conditional_log(&log), installs);
+        assert_eq!(
+            harness.mgr.conditional_advertisements,
+            prior.conditional_advertisement_set().unwrap()
+        );
+        // The forward pass stopped at the first import failure. Compensation
+        // still refreshes the second peer from the complete captured union.
+        assert!(
+            harness.counters[&"2001:db8::3".parse::<IpAddr>().unwrap()]
+                .route_refreshes
+                .load(Ordering::SeqCst)
+                > 0
+        );
+        for managed in harness.mgr.peers.values() {
+            assert!(!managed.pending_refresh);
+            assert!(!managed.pending_export_apply);
+        }
+        harness.shutdown().await;
+        relay.abort();
     }
-    harness.shutdown().await;
-    relay.abort();
 }
 
 #[tokio::test]
@@ -6234,7 +6247,7 @@ async fn paired_gate_survives_chain_undo_at_each_late_refusal() {
 // also restored `current_config`, which asks for a reconcile. The owner loop
 // runs that reconcile before the fail-stop.
 #[tokio::test]
-async fn review_failed_unwind_keeps_both_gates_through_the_next_loop_turn() {
+async fn failed_unwind_keeps_both_gates_through_the_next_loop_turn() {
     let fixture = RsFixture::new();
     let prior = group_attachment(&fixture, "conditional_advertisements = [\"backup\"]\n");
     let mut harness = GenerationHarness::new(&prior);
@@ -7141,7 +7154,8 @@ async fn inject_condition_route(harness: &GenerationHarness) {
 
 /// ADR-0137: a forward re-observation the RIB never acknowledges fails the
 /// generation as ambiguous. The RIB may have re-observed against the
-/// candidate dataset. Keep both gates until fail-stop.
+/// candidate dataset, and the content-only swap left no install capture
+/// to undo it with.
 #[tokio::test]
 async fn unacknowledged_condition_reobservation_marks_the_generation_ambiguous() {
     let fixture = RsFixture::new();
@@ -7183,8 +7197,8 @@ async fn unacknowledged_condition_reobservation_marks_the_generation_ambiguous()
     );
     assert_eq!(
         conditional_log(&log),
-        ["install [10.0.0.2]"],
-        "the content-only swap must keep the prior gate"
+        Vec::<String>::new(),
+        "the content-only swap installs nothing"
     );
     harness.shutdown().await;
     drop_reobserve.abort();
@@ -7193,7 +7207,8 @@ async fn unacknowledged_condition_reobservation_marks_the_generation_ambiguous()
 
 /// ADR-0137: a step after a successful re-observation fails, and the unwind
 /// rolls the dataset back. Conditions then match the restored dataset: the
-/// unwind restores the decision captured before the content-only swap.
+/// unwind restores the re-observation's capture, since the content-only swap
+/// made the install a no-op with nothing of its own to restore.
 #[tokio::test]
 async fn late_failure_after_condition_reobservation_restores_condition_state() {
     let fixture = RsFixture::new();
@@ -7223,10 +7238,7 @@ async fn late_failure_after_condition_reobservation_restores_condition_state() {
     };
     assert!(error.contains("prior generation restored"), "{error}");
     assert_eq!(harness.mgr.current_config, prior);
-    assert_eq!(
-        conditional_log(&log),
-        ["install [10.0.0.2]", "reobserve", "restore"]
-    );
+    assert_eq!(conditional_log(&log), ["reobserve", "restore"]);
     // The restore was acknowledged, so the RIB has already applied it.
     assert_eq!(
         condition_state(&metrics).as_deref(),

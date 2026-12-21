@@ -569,11 +569,10 @@ async fn catalog_policy_edit_cannot_pair_the_new_gate_with_the_old_chain() {
     );
 }
 
-// The gate definition is unchanged. The published dataset lets it advertise
-// while the candidate chain denies; a later step then fails. The old chain
-// must not come back in front of the candidate dataset's applied decision.
-#[tokio::test]
-async fn review_dataset_gate_rollback_cannot_expose_the_restored_chain() {
+/// An unchanged gate whose condition reads the changed dataset. Returns the
+/// paths sent to the client by a reload that applies, or by one that fails
+/// late and rolls back.
+async fn condition_dataset_reload(old: [&str; 2], next: [&str; 2], fails: bool) -> Vec<AsPath> {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("config.toml");
     let policy = dir.path().join("members.rpol");
@@ -586,7 +585,7 @@ policy primary-up {
 }",
     )
     .unwrap();
-    let write = |chain: &str, primary: &str, tail: &str| {
+    let write = |[chain, primary]: [&str; 2], tail: &str| {
         std::fs::write(dir.path().join("primary.list"), primary).unwrap();
         let toml = format!(
             r#"{BASE}
@@ -607,18 +606,17 @@ conditional_advertisements = ["backup"]
         );
         std::fs::write(&file, tier_authorized_uds_test_config(&toml)).unwrap();
     };
-    write("pass", "198.51.100.0/24", "");
+    write(old, "");
     let initial = Config::load_with_diagnostics(file.to_str().unwrap()).unwrap();
     let (mut f, mut socket) = Box::pin(client(&initial)).await;
+    let sent = |[chain, listed]: [&str; 2]| 2 * usize::from([chain, listed] == RELEASED);
     announce(&f, target()).await;
     announce(&f, barrier()).await;
     await_loc_rib_count(&f.rib_tx, 3).await;
-    assert_eq!(advertised_count(&f.rib_tx, f.source_peer).await, 0);
-    write(
-        "block",
-        "192.0.2.0/24",
-        "[[neighbors]]\naddress = \"127.0.0.90\"\nremote_asn = 65090\n",
-    );
+    assert_eq!(advertised_count(&f.rib_tx, f.source_peer).await, sent(old));
+    let last = sent(if fails { old } else { next });
+    let addition = "[[neighbors]]\naddress = \"127.0.0.90\"\nremote_asn = 65090\n";
+    write(next, if fails { addition } else { "" });
     let bindings = &initial.policy.dataset_bindings;
     let mut next =
         Config::load_with_diagnostics_and_staged_datasets(file.to_str().unwrap(), bindings)
@@ -627,14 +625,53 @@ conditional_advertisements = ["backup"]
     let datasets = staged.prepare_generation(&initial, &next).unwrap();
     assert_eq!(datasets.changed_names(), ["primary"]);
     let actions = plan_reload_peer_actions(&f.mgr.current_config, &next).unwrap();
-    f.mgr.fail_next_peer_start = true;
+    f.mgr.fail_next_peer_start = fails;
     let outcome = Box::pin(f.mgr.apply_reload_generation(next, actions, datasets)).await;
-    assert!(
-        matches!(outcome, ReloadGenerationOutcome::FullyCompensated(_)),
-        "{outcome:?}"
-    );
+    if fails {
+        assert!(
+            matches!(outcome, ReloadGenerationOutcome::FullyCompensated(_)),
+            "{outcome:?}"
+        );
+    } else {
+        assert!(
+            matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+            "{outcome:?}"
+        );
+    }
     f.mgr.run_due_reconciles().await;
+    // The closing install releases held routes at the next resync.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while advertised_count(&f.rib_tx, f.source_peer).await != last {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
     let seen = before_refresh(&mut socket).await;
     f.rib_task.abort();
-    assert_eq!(seen, Vec::<AsPath>::new());
+    seen
+}
+
+// The leak tests release the gate only where the export chain denies, so
+// neither configuration sends the route.
+const GATE_HOLDS: &str = "198.51.100.0/24";
+const GATE_ADVERTISES: &str = "192.0.2.0/24";
+const RELEASED: [&str; 2] = ["pass", GATE_ADVERTISES];
+
+#[tokio::test]
+async fn a_condition_dataset_can_release_the_gate() {
+    let released = condition_dataset_reload(["block", GATE_HOLDS], RELEASED, false);
+    assert_eq!(Box::pin(released).await, [path(vec![65001, OBSERVER_ASN])]);
+}
+
+#[tokio::test]
+async fn a_new_chain_cannot_run_under_the_old_condition_dataset() {
+    let sent = condition_dataset_reload(["block", GATE_ADVERTISES], ["pass", GATE_HOLDS], false);
+    assert_eq!(Box::pin(sent).await, Vec::<AsPath>::new());
+}
+
+#[tokio::test]
+async fn a_restored_chain_cannot_run_under_the_new_condition_dataset() {
+    let sent = condition_dataset_reload(["pass", GATE_HOLDS], ["block", GATE_ADVERTISES], true);
+    assert_eq!(Box::pin(sent).await, Vec::<AsPath>::new());
 }

@@ -191,3 +191,93 @@ async fn a_dataset_change_beside_a_shared_chain_edit_moves_the_group_once() {
         );
     }
 }
+
+/// Conditional advertisements keep their clients out of the shared table, so
+/// each client's own routes are evaluated again. A changed chain beside a
+/// changed condition dataset does that a fixed number of times per client.
+#[tokio::test(start_paused = true)]
+async fn a_condition_dataset_change_beside_a_chain_edit_is_flat_per_client() {
+    async fn reload(clients: usize) -> (Vec<(&'static str, usize)>, u64, Vec<(usize, usize)>) {
+        let fixture = RsFixture::new();
+        let config = |condition: &str, rest: &str| {
+            write(&fixture, clients, 1, rest);
+            let dir = fixture.dir.path();
+            std::fs::write(dir.join("condition.list"), condition).unwrap();
+            let rpol = std::fs::read_to_string(dir.join("members.rpol")).unwrap();
+            let gate = "
+dataset prefix-set condition
+policy condition-up { term up { if route.prefix in condition { accept } } term rest { reject } }
+policy backup { term held { if route.prefix == 20.0.7.0/24 { accept } } term rest { reject } }";
+            std::fs::write(dir.join("members.rpol"), rpol + gate).unwrap();
+            let toml = std::fs::read_to_string(&fixture.config_path).unwrap();
+            let toml = toml.replace(
+                "[peer_groups.members]",
+                r#"[policy.datasets.condition]
+path = "condition.list"
+[policy.conditional_advertisements.backup]
+advertise_policy = "backup"
+advertise_if = "present"
+condition_prefixes = ["20.0.9.0/24"]
+condition_policy = "condition-up"
+settle_time = 0
+[peer_groups.members]
+conditional_advertisements = ["backup"]"#,
+            );
+            std::fs::write(&fixture.config_path, toml).unwrap();
+        };
+        config("20.0.9.0/24", "accept");
+        let prior = fixture.load();
+        let mut harness = GenerationHarness::new(&prior);
+        let (mut receivers, exports) = register_inventory_with_roster(&mut harness).await;
+        let _source = seed_inventory(&harness.mgr.rib_tx, ROWS).await;
+        for receiver in &mut receivers {
+            while receiver.try_recv().is_ok() {}
+        }
+        let relay = relay_commands(&mut harness);
+        config("20.0.8.0/24", "set med 20; accept");
+        let (candidate, datasets) = prepare_dataset_candidate(&fixture, &prior);
+        let actions = plan_reload_peer_actions(&prior, &candidate).unwrap();
+        let outcome = Box::pin(
+            harness
+                .mgr
+                .apply_reload_generation(candidate, actions, datasets),
+        )
+        .await;
+        assert!(
+            matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+            "{outcome:?}"
+        );
+        harness.mgr.reconcile_conditional_advertisements().await;
+        // The closing gate install resyncs at the next retry interval.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let counters: std::collections::BTreeMap<_, _> = (harness.mgr.peers.keys())
+            .map(|key| harness.mgr.rib_peer_of(key))
+            .map(|peer| Arc::clone(exports.load().for_peer(peer).unwrap()))
+            .map(|counters| (counters.id(), counters.evals()))
+            .collect();
+        let evaluated = counters.values().sum();
+        let mut wire = Vec::new();
+        for receiver in &mut receivers {
+            let mut seen = (0, 0);
+            while let Ok(update) = receiver.try_recv() {
+                seen.0 += update.announce.len();
+                seen.1 += update.withdraw.len() + update.shared_withdraw.iter().count();
+            }
+            wire.push(seen);
+        }
+        harness.shutdown().await;
+        (relay.await.unwrap(), evaluated, wire)
+    }
+    for clients in [8, 32] {
+        let rows = usize::from(ROWS);
+        assert_eq!(
+            Box::pin(reload(clients)).await,
+            (
+                vec![("replace shared", clients), ("replace", clients)],
+                (clients * (rows - 1)) as u64,
+                vec![(rows - 2, 1); clients],
+            ),
+            "{clients} clients"
+        );
+    }
+}
