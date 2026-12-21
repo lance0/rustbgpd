@@ -440,7 +440,7 @@ async fn run_loop<F>(
     let mut window = RouteEventWindow::new();
     let mut limit_wake = Box::pin(tokio::time::sleep(Duration::from_hours(8760)));
 
-    let mut route_events = subscribe_route_events(&rib_tx).await;
+    let mut route_events = subscribe_route_events(&rib_tx, &shutdown).await;
     let mut kernel_route_events = fib.take_kernel_route_events();
     let started = tokio::time::Instant::now();
     reconcile_once_with_shutdown(
@@ -484,7 +484,9 @@ async fn run_loop<F>(
             } => {
                 match notice {
                     Notice::Route(Some(())) => window.changed(),
-                    Notice::Route(None) => route_events = subscribe_route_events(&rib_tx).await,
+                    Notice::Route(None) => {
+                        route_events = subscribe_route_events(&rib_tx, &shutdown).await;
+                    }
                     Notice::Kernel(None) => kernel_route_events = None,
                     Notice::Kernel(Some(event)) => {
                         if kernel_route_drift_wakes(&event, &state.owned) {
@@ -563,21 +565,29 @@ fn kernel_route_drift_wakes(
 
 async fn subscribe_route_events(
     rib_tx: &mpsc::Sender<RibUpdate>,
+    shutdown: &CancellationToken,
 ) -> Option<broadcast::Receiver<Arc<rustbgpd_rib::RouteEvent>>> {
-    let (reply, rx) = oneshot::channel();
-    if rib_tx
-        .send(RibUpdate::SubscribeRouteEvents { reply })
-        .await
-        .is_err()
-    {
-        warn!("BLACKHOLE discard task could not subscribe to RIB events");
-        return None;
-    }
-    if let Ok(events) = rx.await {
-        Some(events)
-    } else {
-        warn!("BLACKHOLE discard task subscription reply dropped");
-        None
+    let subscribe = async {
+        let (reply, rx) = oneshot::channel();
+        if rib_tx
+            .send(RibUpdate::SubscribeRouteEvents { reply })
+            .await
+            .is_err()
+        {
+            warn!("BLACKHOLE discard task could not subscribe to RIB events");
+            return None;
+        }
+        if let Ok(events) = rx.await {
+            Some(events)
+        } else {
+            warn!("BLACKHOLE discard task subscription reply dropped");
+            None
+        }
+    };
+    tokio::select! {
+        biased;
+        () = shutdown.cancelled() => None,
+        events = subscribe => events,
     }
 }
 
@@ -6183,6 +6193,149 @@ pub(super) mod tests {
             receipt_prefixes(dir.path()),
             expected_receipt,
             "deadline expiry must skip receipt publication and keep the previous receipt"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_reaches_drain_while_startup_route_subscription_is_unanswered() {
+        let prefix = v4(32);
+        let (rib_tx, mut rib_rx) = mpsc::channel(8);
+        let (status_tx, status_rx) = watch::channel(vec![BlackholeStatus {
+            prefix,
+            peer: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)),
+            peer_interface: None,
+            state: BlackholeState::Failed,
+            reason: "seeded".to_string(),
+        }]);
+        let handle = spawn_with_fib(
+            enabled(),
+            rib_tx.clone(),
+            rib_tx,
+            FakeFib::default(),
+            BgpMetrics::with_registry(Registry::new()),
+            status_tx,
+            CancellationToken::new(),
+            OwnershipState::ephemeral([]),
+        );
+
+        let first = rib_rx.recv().await.expect("startup subscription request");
+        let RibUpdate::SubscribeRouteEvents {
+            reply: _unanswered_startup_subscription,
+        } = first
+        else {
+            panic!("expected startup route-event subscription");
+        };
+
+        let started = tokio::time::Instant::now();
+        handle.shutdown().await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < SHUTDOWN_TIMEOUT && status_rx.borrow().is_empty(),
+            "startup shutdown must reach the bounded drain inside SHUTDOWN_TIMEOUT (elapsed={elapsed:?}, statuses={:?})",
+            *status_rx.borrow()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_drains_owned_discards_while_route_subscription_is_unanswered() {
+        let prefix = v4(32);
+        let route = route(
+            prefix,
+            RouteOrigin::Ebgp,
+            vec![rustbgpd_wire::COMMUNITY_BLACKHOLE],
+        );
+        let (rib_tx, mut rib_rx) = mpsc::channel(8);
+        let (events_tx, _) = broadcast::channel(16);
+        let remove_log = Arc::new(Mutex::new(Vec::new()));
+        let fib = FakeFib {
+            remove_log: Some(remove_log.clone()),
+            ..FakeFib::default()
+        };
+        let (status_tx, mut status_rx) = watch::channel(Vec::new());
+        let handle = spawn_with_fib(
+            enabled(),
+            rib_tx.clone(),
+            rib_tx,
+            fib,
+            BgpMetrics::with_registry(Registry::new()),
+            status_tx,
+            CancellationToken::new(),
+            OwnershipState::ephemeral([]),
+        );
+
+        let first = rib_rx.recv().await.expect("initial subscription request");
+        let RibUpdate::SubscribeRouteEvents { reply } = first else {
+            panic!("expected initial route-event subscription");
+        };
+        reply
+            .send(events_tx.subscribe())
+            .expect("subscription receiver accepted");
+
+        loop {
+            let update = rib_rx.recv().await.expect("initial reconcile query");
+            match update {
+                RibUpdate::QueryBestRoutesPage { after, reply, .. } => {
+                    let routes = if after.is_none() {
+                        vec![route.clone()]
+                    } else {
+                        Vec::new()
+                    };
+                    let _ = reply.send(Ok(rustbgpd_rib::BestRoutesPage {
+                        routes,
+                        next_cursor: None,
+                        observed_version: rustbgpd_rib::RoutePageVersion::default(),
+                    }));
+                }
+                RibUpdate::QueryBestRoutesExact {
+                    prefixes, reply, ..
+                } => {
+                    let routes = prefixes
+                        .iter()
+                        .map(|candidate| (*candidate == prefix).then(|| route.clone()))
+                        .collect();
+                    let _ = reply.send(Ok(rustbgpd_rib::ExactBestRoutes {
+                        routes,
+                        observed_version: rustbgpd_rib::RoutePageVersion::default(),
+                    }));
+                }
+                RibUpdate::QueryDataplaneVersions { reply, .. } => {
+                    let _ = reply.send(Ok(rustbgpd_rib::DataplaneVersions {
+                        routes: rustbgpd_rib::RoutePageVersion::default(),
+                        peer_groups: rustbgpd_rib::RoutePageVersion::default(),
+                    }));
+                    break;
+                }
+                _ => panic!("unexpected blackhole query"),
+            }
+        }
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while status_rx.borrow().is_empty() {
+                status_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("initial reconcile must own and install the discard route");
+
+        drop(events_tx);
+        let second = tokio::time::timeout(Duration::from_secs(1), rib_rx.recv())
+            .await
+            .expect("resubscribe request")
+            .expect("resubscribe channel");
+        let RibUpdate::SubscribeRouteEvents {
+            reply: _unanswered_subscription,
+        } = second
+        else {
+            panic!("expected resubscribe request");
+        };
+
+        let started = tokio::time::Instant::now();
+        handle.shutdown().await;
+        let elapsed = started.elapsed();
+        let removed = remove_log.lock().unwrap().clone();
+        assert!(
+            removed.as_slice() == [prefix] && elapsed < SHUTDOWN_TIMEOUT,
+            "shutdown must drain the owned discard and finish inside SHUTDOWN_TIMEOUT despite the unanswered subscription (removed={removed:?}, elapsed={elapsed:?})"
         );
     }
 
