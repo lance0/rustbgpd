@@ -982,6 +982,9 @@ pub(super) struct CleanStateQueryWindow {
     /// The neighbor this operation last gave its first IPv6 next hop, whose
     /// whole IPv6 table the RIB then sends in one turn.
     pub(super) ipv6_unlocked: Option<PeerId>,
+    /// A generation or group owns one export hold set across all members
+    /// and their restores. An individual hot update must not replace it.
+    pub(super) cohort_manages_export_holds: bool,
     /// When [`PeerManager::pace_ipv6_unlock`] stops waiting, set by the first
     /// wait of the operation.
     pub(super) unlock_pacing_ends: Option<tokio::time::Instant>,
@@ -9609,10 +9612,53 @@ impl PeerManager {
         group: &str,
         cohort: Vec<(PeerManagerNeighborConfig, PeerManagerNeighborConfig)>,
     ) -> OwnedCatalogMutationOutcome {
+        // One admission round trip for the cohort, not one per member.
+        // The same endpoints stay held during reverse-order compensation.
+        let holds = self.hot_export_holds(cohort.iter().map(|(next, _)| next), false);
+        let held = !holds.is_empty();
+        if held && let Err(error) = self.set_export_reload_holds(holds).await {
+            return match error {
+                PeerLifecycleError::Precondition(message) => {
+                    OwnedCatalogMutationOutcome::RejectedNoEffect(
+                        CatalogMutationError::failed_precondition(message),
+                    )
+                }
+                error => OwnedCatalogMutationOutcome::CompensationAmbiguous(
+                    CatalogMutationError::internal(error.to_string()),
+                ),
+            };
+        }
+        let outcome = Box::pin(self.apply_hot_cohort(event, next_config, group, cohort)).await;
+        if held
+            && !matches!(
+                outcome,
+                OwnedCatalogMutationOutcome::CompensationAmbiguous(_)
+            )
+            && let Err(error) = self.set_export_reload_holds(BTreeSet::new()).await
+        {
+            return OwnedCatalogMutationOutcome::CompensationAmbiguous(
+                CatalogMutationError::internal(format!(
+                    "could not release group export holds after {outcome:?}: {error}"
+                )),
+            );
+        }
+        outcome
+    }
+
+    async fn apply_hot_cohort(
+        &mut self,
+        event: ConfigEvent,
+        next_config: Config,
+        group: &str,
+        cohort: Vec<(PeerManagerNeighborConfig, PeerManagerNeighborConfig)>,
+    ) -> OwnedCatalogMutationOutcome {
         let members = cohort.len();
         let mut applied = Vec::new();
         // One retry allowance for the whole edit, its compensation included.
-        let mut window = CleanStateQueryWindow::default();
+        let mut window = CleanStateQueryWindow {
+            cohort_manages_export_holds: true,
+            ..Default::default()
+        };
         for (next, prior) in cohort {
             let peer = PeerKey::new(next.address, next.interface.clone());
             let latch = self.max_prefix_latches.get(&peer).cloned();

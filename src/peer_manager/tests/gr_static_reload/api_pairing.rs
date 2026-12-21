@@ -205,7 +205,7 @@ fn assert_hot(old: &Config, new_definition: &PeerGroupDefinition) {
     );
 }
 
-/// API SetPeerGroup with a policy permit and the sole IPv6 next-hop removed
+/// API `SetPeerGroup` with a policy permit and the sole IPv6 next-hop removed
 /// must not emit the IPv6 route through the old next hop. The fixture is a
 /// real loopback eBGP session on the running RIB.
 #[tokio::test]
@@ -299,9 +299,9 @@ async fn set_peer_group_compensation_must_not_pair_old_policy_with_candidate_nex
     f.rib_task.abort();
 }
 
-/// API SetPeerGroup tightens export from deny to permit and enables
-/// remove_private_as in one hot edit. The first UPDATE for the newly permitted
-/// prefix must already carry the stripped AS_PATH.
+/// `SetPeerGroup` permits a previously denied prefix and enables
+/// `remove_private_as` in one hot edit. The first UPDATE for the newly
+/// permitted prefix must already carry the stripped `AS_PATH`.
 #[tokio::test]
 async fn set_peer_group_permit_must_strip_private_as_from_the_first_update() {
     let old = group_config("deny-target", None, None);
@@ -335,9 +335,9 @@ async fn set_peer_group_permit_must_strip_private_as_from_the_first_update() {
     f.rib_task.abort();
 }
 
-/// Control: when remove_private_as is already in force, a policy-only
+/// Control: when `remove_private_as` is already in force, a policy-only
 /// `SetPeerGroup` (no hot knob change) delivers the newly permitted prefix
-/// with the stripped AS_PATH. This separates the fixture's path parsing and
+/// with the stripped `AS_PATH`. This separates the fixture's path parsing and
 /// export encoding from the hot-edit ordering above.
 #[tokio::test]
 async fn set_peer_group_policy_only_permit_uses_existing_remove_private_as() {

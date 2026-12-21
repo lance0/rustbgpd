@@ -401,30 +401,24 @@ impl PeerManager {
         // A chain install, dataset publication or conditional gate can send
         // immediately. Reversing the order just exposes old policy under the
         // new encoder instead. Keep admission closed through compensation too.
-        let mut holds = BTreeSet::new();
         let gates_changed =
             self.conditional_install_uncertain || conditional != self.conditional_advertisements;
-        for (next, prior) in &resolved.hot {
-            if next.local_ipv6_nexthop == prior.local_ipv6_nexthop
-                && next.remove_private_as == prior.remove_private_as
-            {
-                continue;
-            }
-            let key = PeerKey::new(next.address, next.interface.clone());
-            if self.export_step_owed(&key, next.export_policy.as_ref())
-                || !changed_datasets.is_empty()
-                || gates_changed
-            {
-                holds.insert(key.rib_endpoint());
-            }
-        }
+        let holds = self.hot_export_holds(
+            resolved.hot.iter().map(|(next, _)| next),
+            !changed_datasets.is_empty() || gates_changed,
+        );
         let held = !holds.is_empty();
         if held {
             if let Err(failure) = self.require_rib_room(OperatorReadAdmission::Served).await {
                 return ReloadGenerationOutcome::RejectedNoEffect(failure.message);
             }
             if let Err(error) = self.set_export_reload_holds(holds).await {
-                return error;
+                return match error {
+                    rustbgpd_api::peer_types::PeerLifecycleError::Precondition(message) => {
+                        ReloadGenerationOutcome::RejectedNoEffect(message)
+                    }
+                    error => ReloadGenerationOutcome::CompensationAmbiguous(error.to_string()),
+                };
             }
         }
         let outcome = Box::pin(self.apply_resolved_generation(
@@ -448,23 +442,22 @@ impl PeerManager {
         outcome
     }
 
-    async fn set_export_reload_holds(
+    pub(super) async fn set_export_reload_holds(
         &mut self,
         peers: BTreeSet<rustbgpd_rib::PeerEndpoint>,
-    ) -> Result<(), ReloadGenerationOutcome> {
+    ) -> Result<(), rustbgpd_api::peer_types::PeerLifecycleError> {
+        use rustbgpd_api::peer_types::PeerLifecycleError;
         let (reply, response) = tokio::sync::oneshot::channel();
         let update = rustbgpd_rib::RibUpdate::SetExportReloadHolds { peers, reply };
         self.send_rib_update(update, OperatorReadAdmission::Served)
             .await
             .map_err(|()| {
-                ReloadGenerationOutcome::RejectedNoEffect(
-                    "RIB unavailable for export reload hold".into(),
-                )
+                PeerLifecycleError::Precondition("RIB unavailable for export reload hold".into())
             })?;
         self.await_with_readiness(response, OperatorReadAdmission::Served)
             .await
             .map_err(|_| {
-                ReloadGenerationOutcome::CompensationAmbiguous(
+                PeerLifecycleError::Internal(
                     "RIB dropped the export reload hold acknowledgement".into(),
                 )
             })
@@ -492,6 +485,7 @@ impl PeerManager {
         };
         info!(%receipt, "reload generation resolved; applying");
         let mut applied = AppliedEffects::default();
+        applied.hot_window.cohort_manages_export_holds = true;
 
         // The install holds these when their `condition_policy` reads a
         // dataset this generation swaps; the re-observation after the

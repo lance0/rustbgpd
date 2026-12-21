@@ -148,8 +148,9 @@ through one session rebuild.
 On the generation route, a static neighbor awaiting replacement or removal
 keeps its old import and export chains, including their dataset contents,
 until the old session stops.
-When a generation changes export policy and wire settings together, affected
-sessions pause new announcements until both changes apply or both roll back.
+When a generation or a live peer-group edit changes export policy and wire
+settings together, affected sessions pause new announcements until both
+changes apply or both roll back.
 Already queued updates keep their original settings. Graceful Restart helpers
 can still withdraw stale routes during the pause.
 
