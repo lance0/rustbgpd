@@ -23,6 +23,12 @@ only that check. After an interruption, run the same command again; it keeps the
 have a result, including the ones that did not finish. An interrupted or `INVALID` leg runs again,
 and its first attempt moves to `set-aside`.
 
+One output directory holds one campaign. `manifest.txt` records the source tree, including local
+edits, the settings, the number of runs, the daemons, and every `GEN_*` and `RELOADSTALL_*` input;
+`builds.txt` records the binaries and images. If either no longer matches, the command stops before
+the next leg and shows the difference. Restore what changed, or use a new output directory. That
+includes a run with more or fewer daemons or runs.
+
 Check the pipeline first with the smoke mode, which fits a laptop:
 
 ```bash
@@ -53,8 +59,12 @@ Both modes also need Docker with buildx, `git`, `jq`, `python3`, `protoc`, a C c
 run: each leg waits for a one-minute load average below 2.0.
 
 The containers use host networking so that every daemon serves the same loopback path. They listen
-on 127.0.0.1 only and are removed at the end. The images (`localhost/rustbgpd-rerun/*` and the
-OpenBGPD one) and the run directories (`/tmp/rbgp-rerun-*`) stay until you remove them.
+on 127.0.0.1 only. The containers and run directories have names of their own for each run
+(`rbgp-rerun-PID-*`) and are removed at the end. The images (`localhost/rustbgpd-rerun/*` and the
+OpenBGPD one) stay until you remove them, and a resumed run needs them.
+
+The builds and every leg take the host lock that this repository's benchmarks and soak tests share,
+so a second one on the same host is refused with exit code 75.
 
 ## What it runs
 
@@ -183,7 +193,7 @@ Results that disagree with the published ones are welcome, and so are results wh
 worse. [Open an issue](https://github.com/lance0/rustbgpd/issues/new) with:
 
 1. `RESULTS.md`, which includes the CPU, memory, kernel, and version details;
-2. `manifest.txt` and any setting you changed;
+2. `manifest.txt`, `builds.txt`, and any setting you changed;
 3. an archive of the `legs` directory, if you can share it. Read it first: the logs and
    configurations contain no addresses beyond loopback and test ranges, but the provenance files
    record local paths.
