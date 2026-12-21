@@ -3881,6 +3881,12 @@ fn ingest_route_message(
     if msg.header.tos != 0 {
         return;
     }
+    // An IPv6 source-specific entry is selected separately by Linux and is
+    // never our source_prefix_length = 0 slot, so it cannot alias an owned
+    // route.
+    if msg.header.source_prefix_length != 0 {
+        return;
+    }
     let Some(prefix) = extract_prefix(msg) else {
         return;
     };
@@ -7081,6 +7087,91 @@ metric = 200
             assert_eq!(fib.applied, []);
             assert_eq!(owned.routes[&ours.key], ours);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn ipv6_source_specific_route_does_not_alias_owned_route() {
+        let previous = fib_route(v6(64), ip("2001:db8::1"));
+        let desired = fib_route(v6(64), ip("2001:db8::3"));
+        let ours = build_route_message(&previous).unwrap();
+        let mut source_specific = ours.clone();
+        source_specific.header.source_prefix_length = 64;
+        let untouched = source_specific.clone();
+        let config = config();
+        for source_first in [false, true] {
+            let ingest_both = |fib: &mut FakeFib| {
+                if source_first {
+                    ingest_route_message(&source_specific, &config.tables, &mut fib.kernel);
+                }
+                ingest_route_message(&ours, &config.tables, &mut fib.kernel);
+                if !source_first {
+                    ingest_route_message(&source_specific, &config.tables, &mut fib.kernel);
+                }
+                assert_eq!(fib.kernel.routes[&previous.key].target, previous.target);
+                assert!(
+                    fib.kernel
+                        .aliases
+                        .get(&previous.key)
+                        .is_none_or(Vec::is_empty),
+                    "source-specific route must not become an owned alias: {:?}",
+                    fib.kernel.aliases
+                );
+            };
+
+            let mut fib = FakeFib::default();
+            ingest_both(&mut fib);
+            let mut owned = FibOwnedState::default();
+            owned.routes.insert(previous.key, previous.clone());
+            let (status_tx, _status_rx) = watch::channel(Arc::default());
+            reconcile_once(
+                &config,
+                &rib_with_routes(vec![route(v6(64), ip("2001:db8::3"))]),
+                &mut fib,
+                &metrics(),
+                &status_tx,
+                &mut owned,
+                &CancellationToken::new(),
+            )
+            .await;
+            assert_eq!(
+                fib.applied,
+                [FibOp::Replace {
+                    previous: previous.clone(),
+                    desired: desired.clone(),
+                }]
+            );
+            assert_eq!(owned.routes[&previous.key], desired);
+
+            let mut fib = FakeFib::default();
+            ingest_both(&mut fib);
+            let mut owned = FibOwnedState::default();
+            owned.routes.insert(previous.key, previous.clone());
+            let (status_tx, _status_rx) = watch::channel(Arc::default());
+            reconcile_once(
+                &config,
+                &rib_with_routes(Vec::new()),
+                &mut fib,
+                &metrics(),
+                &status_tx,
+                &mut owned,
+                &CancellationToken::new(),
+            )
+            .await;
+            assert_eq!(fib.applied, [FibOp::Remove(previous.clone())]);
+            assert!(owned.routes.is_empty());
+
+            let mut fib = FakeFib::default();
+            ingest_both(&mut fib);
+            let mut owned = FibOwnedState::default();
+            owned.routes.insert(previous.key, previous.clone());
+            let (status_tx, _status_rx) = watch::channel(Arc::default());
+            drain_owned(&config, &mut fib, &metrics(), &status_tx, &mut owned).await;
+            assert_eq!(fib.applied, [FibOp::Remove(previous.clone())]);
+            assert!(owned.routes.is_empty());
+            assert!(fib.kernel.routes.is_empty() && fib.kernel.aliases.is_empty());
+        }
+        assert_eq!(source_specific, untouched);
     }
 
     #[cfg(target_os = "linux")]
