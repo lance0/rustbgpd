@@ -13600,15 +13600,17 @@ impl RibManager {
     ///    directly, no rescan: it beats the old minimum, hence every
     ///    untouched candidate, and its own peer's other candidates by
     ///    construction. Distinct unicast candidates are totally ordered
-    ///    through peer address and, within one peer, inbound path ID, so
-    ///    there is no iteration-order tie — it IS the full scan's winner.
+    ///    through peer address, then inbound path ID, then the immutable
+    ///    peer handle for two handles on one endpoint, so there is no
+    ///    iteration-order tie — it IS the full scan's winner.
     ///    `LocRib::recompute` over the singleton keeps the change
     ///    detection identical. Only taken with the BMP Loc-RIB tap off:
     ///    BMP path-marking needs the runner-up, which requires the full
     ///    candidate enumeration anyway.
     /// 6. Challenger ties the best → only possible for the same peer/path
-    ///    identity (case 2 covers that owner) and unreachable cross-peer →
-    ///    conservative full rescan.
+    ///    identity (case 2 covers that owner); two handles on one endpoint
+    ///    are ordered by the immutable handle, so cross-peer is unreachable
+    ///    and this stays a conservative full rescan.
     pub(super) fn recompute_best_after_announce(
         &mut self,
         peer: PeerId,

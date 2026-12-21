@@ -1,7 +1,8 @@
 import BestPath.Spec
 
-/-! Properties of the decision order, and the two cases where a stronger claim
-would be false: see `superseded_handles_tie` and `same_as_med_is_cyclic`. -/
+/-! Properties of the decision order, and the one case where a stronger claim
+would be false: see `same_as_med_is_cyclic`. Two handles of one endpoint are
+ordered by their handle, as `superseded_handles_order` records. -/
 
 namespace BestPath
 open Std
@@ -63,26 +64,32 @@ theorem cmp_order_append (ss ts : List Step) (a b : Route) :
   | nil => rfl
   | cons s ss ih => simp [cmp, ih, Ordering.then_assoc]
 
-/-- Only two paths with one endpoint and one path identifier can tie. -/
+/-- Only two paths with one endpoint, path identifier and handle can tie. -/
 theorem tie_same_identity {f : Family} {orr : Bool} {a b : Route}
-    (h : cmp (order f orr) a b = .eq) : a.endpoint = b.endpoint ∧ a.pathId = b.pathId := by
+    (h : cmp (order f orr) a b = .eq) :
+    a.endpoint = b.endpoint ∧ a.pathId = b.pathId ∧ a.handle = b.handle := by
   rw [cmp_eq_iff] at h
   have hp := h .peer (by simp [order])
   have hi := h .pathId (by simp [order])
-  simp only [Route.key, List.cons.injEq, and_true] at hp hi
-  exact ⟨Endpoint.key_injective hp, by omega⟩
+  have hh := h .handle (by simp [order])
+  simp only [Route.key, List.cons.injEq, and_true] at hp hi hh
+  exact ⟨Endpoint.key_injective hp, by omega, by omega⟩
 
-/-- When every earlier step ties, the endpoint decides, then the path identifier. -/
+/-- When every earlier step ties, the endpoint decides, then the path
+identifier, then the stable handle of two live neighbors on one endpoint. -/
 theorem final_tie_break {f : Family} {orr : Bool} {a b : Route}
-    (h : ∀ s ∈ order f orr, s ≠ .peer → s ≠ .pathId → a.key s = b.key s) :
+    (h : ∀ s ∈ order f orr, s ≠ .peer → s ≠ .pathId → s ≠ .handle → a.key s = b.key s) :
     cmp (order f orr) a b =
-      (compare a.endpoint.key b.endpoint.key).then (compare (a.pathId : Int) b.pathId) := by
-  have split : ∃ ss, order f orr = ss ++ [.peer, .pathId] ∧ .peer ∉ ss ∧ .pathId ∉ ss := by
-    refine ⟨(order f orr).dropLast.dropLast, ?_⟩
+      (compare a.endpoint.key b.endpoint.key).then
+        ((compare (a.pathId : Int) b.pathId).then (compare (a.handle : Int) b.handle)) := by
+  have split : ∃ ss, order f orr = ss ++ [.peer, .pathId, .handle] ∧
+      .peer ∉ ss ∧ .pathId ∉ ss ∧ .handle ∉ ss := by
+    refine ⟨(order f orr).dropLast.dropLast.dropLast, ?_⟩
     cases f <;> cases orr <;> decide
-  obtain ⟨ss, hs, hp, hi⟩ := split
+  obtain ⟨ss, hs, hp, hi, hh⟩ := split
   have hss : cmp ss a b = .eq := (cmp_eq_iff ..).mpr fun s hm =>
     h s (by simp [hs, hm]) (fun e => hp (e ▸ hm)) (fun e => hi (e ▸ hm))
+      (fun e => hh (e ▸ hm))
   rw [hs, cmp_order_append, hss]
   have single (x y : Int) : compare [x] [y] = compare x y := by
     simp only [List.compare_eq_compareLex, List.compareLex_cons_cons, List.compareLex_nil_nil]
@@ -91,7 +98,7 @@ theorem final_tie_break {f : Family} {orr : Bool} {a b : Route}
 
 /-- For two IPv4 neighbors that is the numerically lower address. -/
 theorem lower_address_wins {f : Family} {orr : Bool} {a b : Route}
-    (h : ∀ s ∈ order f orr, s ≠ .peer → s ≠ .pathId → a.key s = b.key s)
+    (h : ∀ s ∈ order f orr, s ≠ .peer → s ≠ .pathId → s ≠ .handle → a.key s = b.key s)
     (ha : a.endpoint.v6 = b.endpoint.v6) (hlt : a.endpoint.addr < b.endpoint.addr) :
     cmp (order f orr) a b = .lt := by
   rw [final_tie_break h]
@@ -101,11 +108,24 @@ theorem lower_address_wins {f : Family} {orr : Bool} {a b : Route}
 
 /-- For two paths of one neighbor it is the lower path identifier. -/
 theorem lower_path_id_wins {f : Family} {orr : Bool} {a b : Route}
-    (h : ∀ s ∈ order f orr, s ≠ .peer → s ≠ .pathId → a.key s = b.key s)
+    (h : ∀ s ∈ order f orr, s ≠ .peer → s ≠ .pathId → s ≠ .handle → a.key s = b.key s)
     (he : a.endpoint = b.endpoint) (hlt : a.pathId < b.pathId) :
     cmp (order f orr) a b = .lt := by
   rw [final_tie_break h, he]
-  simpa using Int.compare_eq_lt.mpr (by omega)
+  have hp : compare (a.pathId : Int) (b.pathId : Int) = .lt :=
+    Int.compare_eq_lt.mpr (by omega)
+  simp [hp]
+
+/-- Two handles of one endpoint with the same path identifier order by the
+lower stable handle. -/
+theorem lower_handle_wins {f : Family} {orr : Bool} {a b : Route}
+    (h : ∀ s ∈ order f orr, s ≠ .peer → s ≠ .pathId → s ≠ .handle → a.key s = b.key s)
+    (he : a.endpoint = b.endpoint) (hi : a.pathId = b.pathId) (hlt : a.handle < b.handle) :
+    cmp (order f orr) a b = .lt := by
+  rw [final_tie_break h, he, hi]
+  have hh : compare (a.handle : Int) (b.handle : Int) = .lt :=
+    Int.compare_eq_lt.mpr (by omega)
+  simp [hh]
 
 /-! ## Selection returns a minimum, whatever the arrival order -/
 
@@ -153,14 +173,14 @@ theorem isBest_tie {ss : List Step} {l l' : List Route} {a b : Route}
     cmp ss a b = .eq :=
   OrientedCmp.isLE_antisymm (ha.2 b ((hm b).mpr hb.1)) (hb.2 a ((hm a).mp ha.1))
 
-/-- No two candidates share both an endpoint and a path identifier. -/
+/-- No two candidates share the same handle and path identifier. -/
 def Distinct (l : List Route) : Prop :=
-  ∀ a ∈ l, ∀ b ∈ l, a.endpoint = b.endpoint → a.pathId = b.pathId → a = b
+  ∀ a ∈ l, ∀ b ∈ l, a.id = b.id → a = b
 
 theorem isBest_unique {f : Family} {orr : Bool} {l : List Route} {a b : Route}
     (hd : Distinct l) (ha : IsBest (order f orr) l a) (hb : IsBest (order f orr) l b) : a = b :=
-  have ⟨he, hi⟩ := tie_same_identity (isBest_tie (fun _ => Iff.rfl) ha hb)
-  hd a ha.1 b hb.1 he hi
+  have ⟨_, hi, hh⟩ := tie_same_identity (isBest_tie (fun _ => Iff.rfl) ha hb)
+  hd a ha.1 b hb.1 (Prod.ext hh hi)
 
 /-- Permuting the candidates selects the same route. -/
 theorem best_order_independent {f : Family} {orr : Bool} {l l' : List Route}
@@ -241,11 +261,10 @@ theorem challenge_eq_full_scan {f : Family} {orr : Bool} {l ch : List Route} {u 
 def run (us : List Update) : List Route := us.foldl (fun l u => u.apply l) []
 
 /-- Any history of UPDATEs leaves distinct candidates, if no UPDATE announces a
-path twice and no two live neighbor handles share an endpoint. -/
+path twice. Two handles of one endpoint are ordered by their handle after the
+path identifier, so they need not share an endpoint assumption. -/
 theorem run_distinct {us : List Update}
-    (hu : ∀ u ∈ us, ∀ a ∈ u.announce, ∀ b ∈ u.announce, a.id = b.id → a = b)
-    (hh : ∀ u ∈ us, ∀ a ∈ u.announce, ∀ v ∈ us, ∀ b ∈ v.announce,
-      a.endpoint = b.endpoint → a.handle = b.handle) :
+    (hu : ∀ u ∈ us, ∀ a ∈ u.announce, ∀ b ∈ u.announce, a.id = b.id → a = b) :
     Distinct (run us) := by
   let Known (r : Route) := ∃ u ∈ us, r ∈ u.announce
   have step : ∀ (vs : List Update) (l : List Route), (∀ v ∈ vs, v ∈ us) →
@@ -274,11 +293,9 @@ theorem run_distinct {us : List Update}
         · exact absurd he (clash a ha b hb)
         · exact absurd he.symm (clash b hb a ha)
         · exact hu v hvm a ha b hb he
-  have ⟨hk, hd⟩ := step us [] (fun _ h => h) (by simp) (by simp)
-  intro a ha b hb he hi
-  obtain ⟨u, hum, hua⟩ := hk a ha
-  obtain ⟨v, hvm, hvb⟩ := hk b hb
-  exact hd a ha b hb (Prod.ext (hh u hum a hua v hvm b hvb he) hi)
+  have ⟨_, hd⟩ := step us [] (fun _ h => h) (by simp) (by simp)
+  intro a ha b hb hid
+  exact hd a ha b hb hid
 
 /-! ## What does not hold -/
 
@@ -289,12 +306,14 @@ private def sample : Route where
   clusterList := none; cost := none; srv6Usable := true
 
 /-- Two live handles on one endpoint (a superseded session and its successor)
-break antisymmetry: different routes tie and the first one seen wins. This is
-why `best_order_independent` needs `Distinct`. -/
-theorem superseded_handles_tie : ∃ a b : Route, a.handle ≠ b.handle ∧ ∀ f orr,
-    cmp (order f orr) a b = .eq ∧
-    best (order f orr) [a, b] = some a ∧ best (order f orr) [b, a] = some b :=
-  ⟨sample, { sample with handle := 2 }, by decide, by intro f orr; cases f <;> cases orr <;> decide⟩
+are ordered by the immutable handle after the path identifier: the lower
+handle wins in either arrival order. -/
+theorem superseded_handles_order : ∃ a b : Route,
+    a.handle ≠ b.handle ∧ a.endpoint = b.endpoint ∧ a.pathId = b.pathId ∧ ∀ f orr,
+      cmp (order f orr) a b = .lt ∧ cmp (order f orr) b a = .gt ∧
+      best (order f orr) [a, b] = some a ∧ best (order f orr) [b, a] = some a :=
+  ⟨sample, { sample with handle := 2 }, by decide, rfl, rfl, by
+    intro f orr; cases f <;> cases orr <;> decide⟩
 
 /-- The rule rustbgpd does not implement: MED compared only between routes from
 one neighboring AS. -/

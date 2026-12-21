@@ -443,7 +443,7 @@ Decode UPDATEs. Support IPv4 unicast NLRI. Support attributes: ORIGIN, AS_PATH (
 
 ### Milestone 2: "Decide" `[complete]`
 
-Unicast Loc-RIB best-path selection is minimal but deterministic. Its comparison function is a **total preorder**: any two paths compare, and the order is transitive. Two paths tie only when they share both a peer endpoint and an inbound Add-Path identifier. Two current neighbors never do. A replaced dynamic neighbor whose retained routes are still being deleted can tie with its successor at the same address. Per-client ORR selection inserts the conditional step 5.3 into the same rule order.
+Unicast Loc-RIB best-path selection is minimal but deterministic. Its comparison function is a **total order** on distinct route identities: any two paths compare, the order is transitive, and ties are resolved by the peer endpoint, inbound Add-Path identifier, then the immutable peer handle. Two live handles of a replaced dynamic neighbor on the same endpoint therefore order deterministically rather than depending on map iteration. Per-client ORR selection inserts the conditional step 5.3 into the same rule order.
 
 A route that carries SRv6 service SIDs but none that is valid and applicable is excluded before the comparison (see [service eligibility](../reference/path-attribute-registry.md#srv6-service-eligibility)).
 
@@ -464,6 +464,7 @@ Best-path rules (implemented), applied in order:
 | 5.6 | Shortest CLUSTER_LIST length (RFC 4456 §9) |
 | 6 | Lowest peer address, IPv4 before IPv6; for neighbors on one link-local address, the interface name compared bytewise (reported as `lower_peer_address`) |
 | 7 | Lowest inbound Add-Path path identifier (same-peer route identity only; reported as `lower_path_id` in explain) |
+| 8 | Lowest immutable peer handle when two live handles of one neighbor share an endpoint and path identifier (reported as `lower_peer_address`, with the handle named in the detail) |
 
 Without RPKI/ASPA cache data, routes have the neutral NotFound and Unknown states. Local LLGR retention requires negotiated LLGR and a nonzero `llgr_stale_time`; a received `LLGR_STALE` community still demotes a route without local LLGR retention. Step 5.3 is absent from global Loc-RIB selection. A client without a resolved ORR vantage uses the standard best path.
 

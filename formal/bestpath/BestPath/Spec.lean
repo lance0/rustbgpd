@@ -37,7 +37,8 @@ structure Endpoint where
 
 /-- The inputs of selection. `none` is an absent attribute. -/
 structure Route where
-  /-- The neighbor's identity in the RIB. Selection never reads it. -/
+  /-- The neighbor's identity in the RIB. Selection reads it only after the
+  endpoint and path identifier tie. -/
   handle : Nat
   endpoint : Endpoint
   pathId : Nat
@@ -82,7 +83,7 @@ end Route
 
 inductive Step
   | stale | rpki | aspa | localPref | asPath | origin | med | ebgp
-  | orrCost | identifier | clusterList | peer | pathId
+  | orrCost | identifier | clusterList | peer | pathId | handle
   deriving DecidableEq, Repr
 
 /-- Keys compare lexicographically, so `[]` is below every other key. -/
@@ -113,6 +114,8 @@ def Route.key (r : Route) : Step → Key
   -- IPv4 before IPv6, numeric address, unscoped first, interface name bytewise.
   | .peer => r.endpoint.key
   | .pathId => [r.pathId]
+  -- Two live handles of one endpoint, after the endpoint and path identifier.
+  | .handle => [r.handle]
 
 /-- The decision order. There is no configuration knob: `orr` is true only when
 ranking for a route-reflector client with a resolved `orr_vantage`. -/
@@ -120,7 +123,7 @@ def order (f : Family) (orr : Bool) : List Step :=
   .stale :: (if f = .unicast then [.rpki, .aspa] else []) ++
     [.localPref, .asPath, .origin, .med, .ebgp] ++
     (if orr then [.orrCost] else []) ++
-    [.identifier, .clusterList, .peer, .pathId]
+    [.identifier, .clusterList, .peer, .pathId, .handle]
 
 /-- `lt` when `a` is preferred over `b`. -/
 def cmp : List Step → Route → Route → Ordering

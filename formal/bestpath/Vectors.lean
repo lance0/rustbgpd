@@ -35,7 +35,7 @@ def Mutation.order (m : Mutation) (f : Family) (orr : Bool) : List Step :=
       | some a, some b => (all.set n b).set (n + 1) a
       | _, _ => all
     | none => all
-  let all := if m.arrival then all.filter (fun s => s ≠ .peer ∧ s ≠ .pathId) else all
+  let all := if m.arrival then all.filter (fun s => s ≠ .peer ∧ s ≠ .pathId ∧ s ≠ .handle) else all
   all.filter (· ∈ BestPath.order f orr)
 
 /-- The code `rbgp` prints for the deciding step. -/
@@ -56,7 +56,7 @@ def reason (steps : List Step) (a b : Route) : String :=
     if [a, b].all fun r => r.kind ≠ .local ∧ r.originatorId.isSome then "lower_originator_id"
     else "lower_bgp_identifier"
   | some .clusterList => "shorter_cluster_list"
-  | some .peer => "lower_peer_address"
+  | some .peer | some .handle => "lower_peer_address"
   | some .pathId | none => "lower_path_id"
 
 /-! ## Generation -/
@@ -133,7 +133,8 @@ def genRoutes (f : Family) : Gen (List Route) := do
       let kind ← if handle = 0 then pure .local else pick [.ebgp, .ibgp, .ibgp]
       sessions := sessions.push
         { handle, kind, routerId := ← if handle = 0 then pure 0 else pick [1, 1, 2] }
-  -- Half the cases put both handles of the shared endpoint in play.
+  -- Half the cases put both handles of the shared endpoint in play. Selection
+  -- orders them by the handle after the path identifier.
   if let some s := sessions.find? (·.handle = 3) then
     if ← chance 50 then
       sessions := (sessions.filter (·.handle ≠ 4)).push { s with handle := 4 }
