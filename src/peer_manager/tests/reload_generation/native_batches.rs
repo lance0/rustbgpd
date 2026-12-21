@@ -503,6 +503,40 @@ async fn check_bound_replay(dataset: bool) {
     }
 }
 
+fn dynamic_rs_config(fixture: &RsFixture, control: bool, hold: u16, deny: &str) -> Config {
+    let path = fixture.dir.path().join("members.rpol");
+    let policy = format!(
+        "prefix-set primary {{ {deny} }}\n\
+         policy members-out {{\n\
+           term selected {{ if route.prefix in primary {{ reject }} }}\n\
+           term rest {{ accept }}\n\
+         }}"
+    );
+    std::fs::write(&path, policy).unwrap();
+    fixture.write_toml(&format!(
+        r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+[global.telemetry]
+log_format = "json"
+[policy]
+rpol_files = [{path:?}]
+[peer_groups.members]
+hold_time = {hold}
+route_server_client = true
+rs_control_communities = {control}
+export_policy_chain = ["members-out"]
+[[dynamic_neighbors]]
+prefix = "10.9.0.0/24"
+peer_group = "members"
+remote_asn = 65030
+"#
+    ));
+    fixture.load()
+}
+
 fn write_bound_config(fixture: &RsFixture, control: bool, deny: &str, dataset: bool, extra: &str) {
     let path = fixture.dir.path().join("members.rpol");
     let (declaration, binding) = if dataset {
@@ -646,6 +680,142 @@ async fn bound_replay(prior: bool, next: bool, dataset: bool) -> bool {
     }
     harness.shutdown().await;
     delivered
+}
+
+async fn dynamic_rs_reload_delivers(control_before: bool, control_after: bool) -> bool {
+    use rustbgpd_wire::{Origin, PathAttribute};
+    let fixture = RsFixture::new();
+    let old = dynamic_rs_config(&fixture, control_before, 90, "198.51.100.0/24");
+    let (mut harness, _writers) = registered_generation(&old).await;
+    let dynamic = harness.add_dynamic("10.9.0.2", "members", true);
+    let peer = harness.mgr.rib_peer_of(&dynamic);
+    let managed = &harness.mgr.peers[&dynamic];
+    let session_id = managed.session_id();
+    assert_eq!(
+        managed.transport_config.rs_control_communities,
+        control_before
+    );
+    let rs_control_asn = control_before.then_some(65001);
+    let tx = harness.mgr.rib_tx.clone();
+
+    let source = Ipv4Addr::new(10, 0, 0, 50);
+    let source_peer = PeerId::from_addr(IpAddr::V4(source));
+    let (mut source_up, _) = generation_peer_up(source_peer, 9001, None);
+    if let RibUpdate::PeerUp {
+        sendable_families, ..
+    } = &mut source_up
+    {
+        sendable_families.clear();
+    }
+    tx.send(source_up).await.unwrap();
+    let mut update = condition_route_update();
+    let RibUpdate::RoutesReceived {
+        session_id: source_session,
+        announced,
+        ..
+    } = &mut update
+    else {
+        unreachable!()
+    };
+    *source_session = 9001;
+    announced[0].attributes = rustbgpd_rib::AttrSet::new(vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::Communities(vec![65030]),
+    ]);
+    let target = announced[0].prefix;
+    tx.send(update).await.unwrap();
+
+    tx.send(RibUpdate::SetPeerExportEncoder {
+        peer,
+        session_id,
+        encoder: Arc::new(crate::test_support::AnyExport),
+    })
+    .await
+    .unwrap();
+    tx.send(RibUpdate::SetPeerRsControl {
+        peer,
+        session_id,
+        rs_control_asn,
+    })
+    .await
+    .unwrap();
+    let (mut up, mut rx) = generation_peer_up(peer, session_id, managed.export_policy.clone());
+    if let RibUpdate::PeerUp { peer_asn, .. } = &mut up {
+        *peer_asn = 65030;
+    }
+    managed
+        .handle()
+        .rib_registration_state()
+        .send_test_lifecycle(&tx, up)
+        .await
+        .unwrap();
+
+    let mut initial = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let page = rx.recv().await.unwrap();
+            initial.extend(
+                page.announce
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| page.announces(*i))
+                    .map(|(_, route)| route.prefix),
+            );
+            if !page.end_of_rib.is_empty() {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("initial replay did not end");
+    assert!(!initial.contains(&target), "old policy must deny the route");
+
+    let candidate = dynamic_rs_config(&fixture, control_after, 60, "203.0.113.0/24");
+    let outcome = harness.apply(&candidate).await;
+    assert!(
+        matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        harness.mgr.peers[&dynamic]
+            .transport_config
+            .rs_control_communities,
+        control_before,
+        "dynamic session keeps its prior transport settings"
+    );
+    let mut delivered = false;
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(page) = rx.recv().await {
+            delivered |= page
+                .announce
+                .iter()
+                .enumerate()
+                .any(|(i, route)| route.prefix == target && page.announces(i));
+        }
+    })
+    .await;
+    harness.shutdown().await;
+    delivered
+}
+
+#[tokio::test]
+async fn dynamic_rs_reload_does_not_mix_new_chain_with_old_rs_control() {
+    assert!(
+        !dynamic_rs_reload_delivers(false, true).await,
+        "new policy allows the route, old RS control (knob off) delivers it, but the committed config suppresses 0:65030"
+    );
+}
+
+#[tokio::test]
+async fn dynamic_rs_reload_controls_policy_move_and_rs_suppression() {
+    assert!(
+        dynamic_rs_reload_delivers(false, false).await,
+        "without RS control the moved allow policy must deliver the route"
+    );
+    assert!(
+        !dynamic_rs_reload_delivers(true, true).await,
+        "with RS control on from the start, the 0:65030 tag suppresses the route"
+    );
 }
 
 #[tokio::test]

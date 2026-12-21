@@ -2232,6 +2232,29 @@ async fn generation_dynamic_hot_group_updates_transport_and_preserves_identity()
 }
 
 #[tokio::test]
+async fn dynamic_deferred_group_reshape_keeps_old_export_policy() {
+    let fixture = RsFixture::new();
+    let prior = fixture.load();
+    let mut harness = GenerationHarness::new(&prior);
+    let peer = harness.add_dynamic("10.9.0.2", "members", true);
+    std::fs::write(fixture.dir.path().join("members.rpol"), RS_RPOL_MED_20).unwrap();
+    let mut candidate = fixture.load();
+    let group = candidate.peer_groups.get_mut("members").unwrap();
+    group.hold_time = Some(60);
+    group.rs_control_communities = Some(true);
+    let outcome = harness.apply(&candidate).await;
+    assert!(
+        matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+        "{outcome:?}"
+    );
+    // The dynamic session keeps its old transport settings until reconnect.
+    // Its export chain must stay paired with those settings, not move live.
+    assert_eq!(harness.export_med_of(&peer), Some(10));
+    assert_eq!(harness.export_installs("10.9.0.2"), 0);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
 async fn generation_dynamic_hot_group_keeps_mixed_reshape_deferred() {
     let fixture = RsFixture::new();
     let prior = fixture.load();
