@@ -57,7 +57,9 @@
 //! a group member that fell behind in `W`. A position is read only
 //! through [`RibManager::live_cursor`], which has none for `W` and `D`:
 //! the drain, the list trim and its cap, the settle check, an absorption
-//! (refused as for capacity) and the shutdown flush all see no cursor.
+//! (refused as for capacity) and the shutdown flush all see no cursor. The
+//! flush compares the rows such a receiver was sent instead
+//! ([`RibManager::evicted_close_flush`]).
 //!
 //! | Event | `K`/`C` | `W` | `D` |
 //! | --- | --- | --- | --- |
@@ -3705,9 +3707,14 @@ impl RibManager {
     /// only announce stay owed; a whole family whose latch is busy is
     /// skipped. Nothing waits.
     pub(super) fn owing_close_flush(&mut self) {
-        let peers: Vec<PeerId> = self.owing_peers.iter().copied().collect();
+        // An eviction drops the whole record of a receiver outside a group.
+        let mut peers = self.owing_peers.clone();
+        peers.extend(&self.owed_row_evicted);
         for peer in peers {
             self.fence_owing(peer);
+            if self.owed_row_evicted.contains(&peer) {
+                self.evicted_close_flush(peer);
+            }
             for family in OwedFamily::ALL {
                 let Some(owing) = self.owing(peer) else {
                     break;
@@ -3756,6 +3763,81 @@ impl RibManager {
             // Settle only freed markers; announcements left owed must not be absorbed.
             self.settle_free_eor(peer);
         }
+    }
+
+    /// The close flush of a receiver the cap evicted: its debt is gone and
+    /// the resync tick will not rebuild it, so compare the rows it was sent
+    /// with current state. A withdrawal can only be owed for one of those.
+    /// All its `FlowSpec` rules are read, since a rule kept across a restart
+    /// still filters traffic. Any other table is read only up to
+    /// [`OWED_ROWS_SLACK`] rows, so a full table never holds up shutdown.
+    /// During a unicast release a missing winner is no reason to withdraw, so
+    /// unicast is left out; the drain itself skips a family under a hold.
+    fn evicted_close_flush(&mut self, peer: PeerId) {
+        let Some(sent) = self.adj_ribs_out.get(&peer) else {
+            return;
+        };
+        let mut drain = OwingDrain::new(peer, OwedFamily::IPV4_FLOWSPEC, usize::MAX);
+        drain.close = true;
+        let checkpoint = || self.replacement_checkpoint(false);
+        drain.flowspec.extend(
+            sent.iter_flowspec()
+                .inspect(|_| checkpoint())
+                .map(crate::route::FlowSpecRoute::selection_key),
+        );
+        let readable = |family: OwedFamily| {
+            self.owing_family_in_scope(peer, family)
+                && !(family.is_unicast() && self.release_resync_waits(peer))
+        };
+        let read = |rows: usize, families: [OwedFamily; 2]| {
+            let bounded = rows <= OWED_ROWS_SLACK;
+            if !bounded {
+                debug!(%peer, family = ?families[0], rows, "sent rows not compared at close: owed withdrawals may be unsent");
+            }
+            families.map(|family| bounded && readable(family))
+        };
+        let [v4, v6] = read(sent.len(), OwedFamily::UNICAST);
+        if v4 || v6 {
+            drain.unicast.extend(
+                sent.iter()
+                    .inspect(|_| checkpoint())
+                    .map(|route| route.prefix)
+                    .filter(|prefix| [v4, v6][afi_index(prefix)]),
+            );
+        }
+        let [v4, v6] = read(
+            sent.labeled_len(),
+            [OwedFamily::IPV4_LABELED, OwedFamily::IPV6_LABELED],
+        );
+        if v4 || v6 {
+            drain.labeled.extend(
+                sent.iter_labeled()
+                    .inspect(|_| checkpoint())
+                    .map(|route| route.nlri.key())
+                    .filter(|prefix| [v4, v6][afi_index(prefix)]),
+            );
+        }
+        let [v4, v6] = read(sent.vpn_len(), [OwedFamily::VPNV4, OwedFamily::VPNV6]);
+        if v4 || v6 {
+            drain.vpn.extend(
+                sent.iter_vpn()
+                    .inspect(|_| checkpoint())
+                    .map(|route| route.nlri.key())
+                    .filter(|key| {
+                        [v4, v6][usize::from(OwedFamily::vpn_of(key) == OwedFamily::VPNV6)]
+                    }),
+            );
+        }
+        if read(sent.evpn_len(), [OwedFamily::EVPN; 2])[0] {
+            drain.evpn.extend(
+                sent.iter_evpn()
+                    .inspect(|_| checkpoint())
+                    .map(crate::route::EvpnRibRoute::key),
+            );
+        }
+        // Announcements it left out are still part of the lost debt, and a
+        // refused envelope changes nothing: neither is recorded again.
+        self.distribute_owing_drain(&mut drain);
     }
 
     /// Owed state toward `peer` for tests and the oracles: every key and

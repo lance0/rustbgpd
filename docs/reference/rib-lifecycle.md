@@ -876,6 +876,26 @@ counted in `bgp_rib_outbound_owing_fallback_total`.
   not delay recovery: local rules and withdrawals go out during the hold.
   Received rules wait for release, then drain from a fresh inventory.
 
+**Shutdown.** Before the sessions close, the RIB makes one attempt to send
+each receiver the withdrawals it is owed (`owing_close_flush`). An evicted
+receiver has no list position, so the RIB compares the rows it was sent with
+what it should have now, and withdraws the difference
+(`begin_close_withdraws_flowspec_owed_to_an_evicted_group_member` in
+[`tests/outbound_owing/close_eviction.rs`](../../crates/rib/src/manager/tests/outbound_owing/close_eviction.rs)).
+The work grows with evicted receivers × the rows each was sent. FlowSpec is
+always compared in full. These withdrawals are not sent, and the receiver
+drops the routes when its session closes, or keeps them as stale if it
+negotiated graceful restart:
+
+- another family's, for an evicted receiver that was sent more than 4,096
+  rows of it (IPv4 and IPv6 rows counted together);
+- another family's, for an evicted receiver, while a selection hold covers
+  that family or its unicast release is still publishing;
+- BGP-LS and RT-Constrain, for a receiver evicted outside a group;
+- any family's, for a receiver marked dirty without an eviction, which only
+  the resync tick repairs;
+- any that the receiver's full channel refuses.
+
 Owed rows that cannot drain for a reason other than credit or channel
 space (a missing encoder, EVPN recovery, a selection gate) are dropped,
 and the receiver is marked dirty and resynced as a whole peer, counted in
