@@ -1766,7 +1766,7 @@ async fn assert_generation_operator_read_boundaries(
                 .filter(|counter| counter.export_installs.load(Ordering::SeqCst) >= 1)
                 .count(),
             if dataset {
-                0
+                1 // The retiring member took an independent dataset pin.
             } else if compensate {
                 2
             } else {
@@ -1774,12 +1774,16 @@ async fn assert_generation_operator_read_boundaries(
             },
         );
         if compensate {
-            assert_eq!(
-                counters[&"10.0.0.2".parse::<IpAddr>().unwrap()]
-                    .export_installs
-                    .load(Ordering::SeqCst),
-                0
-            );
+            let retiring = &counters[&"10.0.0.2".parse::<IpAddr>().unwrap()];
+            if dataset {
+                let installed = retiring.installed_export.lock().unwrap();
+                assert!(Arc::ptr_eq(
+                    &installed.as_ref().unwrap().compiled().datasets[0].handle,
+                    prior.policy.dataset_bindings.get("members").unwrap()
+                ));
+            } else {
+                assert_eq!(retiring.export_installs.load(Ordering::SeqCst), 0);
+            }
         }
         let (reply, mut response) = oneshot::channel();
         operator_tx
@@ -4532,6 +4536,19 @@ async fn generation_preserves_distinct_dataset_names_with_equal_contents() {
     relay.await.unwrap();
 }
 
+fn assert_dataset_binding_restored(
+    counters: &GenerationSessionCounters,
+    live: &Arc<rustbgpd_policy::datasets::DatasetHandle>,
+) {
+    for installed in [&counters.installed_import, &counters.installed_export] {
+        let chain = installed.lock().unwrap();
+        assert!(Arc::ptr_eq(
+            &chain.as_ref().unwrap().compiled().datasets[0].handle,
+            live
+        ));
+    }
+}
+
 #[tokio::test]
 async fn dataset_generation_with_unused_set_changes_still_refreshes_and_compensates() {
     for compensate in [false, true] {
@@ -4608,27 +4625,25 @@ async fn dataset_generation_with_unused_set_changes_still_refreshes_and_compensa
         assert_eq!(calls.len(), if compensate { 2 } else { 1 });
         assert!(calls.iter().all(|peers| peers.len() == 3));
         for (address, counters) in &harness.counters {
-            assert_eq!(counters.import_installs.load(Ordering::SeqCst), 0);
-            assert_eq!(counters.export_installs.load(Ordering::SeqCst), 0);
-            assert_eq!(
-                counters.route_refreshes.load(Ordering::SeqCst),
-                if *address == "10.0.0.9".parse::<IpAddr>().unwrap() {
-                    0
-                } else if compensate {
-                    4
-                } else {
-                    2
-                }
-            );
-            let expected = if *address == "10.0.0.9".parse::<IpAddr>().unwrap() {
-                Vec::new()
+            let retiring = compensate && *address == "2001:db8::3".parse::<IpAddr>().unwrap();
+            if retiring {
+                // Both pinning the retiring reader and restoring the live
+                // binding change policy identity, unlike an unused set edit.
+                assert_dataset_binding_restored(counters, &live);
             } else {
-                [(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)].repeat(if compensate {
-                    2
-                } else {
-                    1
-                })
+                assert_eq!(counters.import_installs.load(Ordering::SeqCst), 0);
+                assert_eq!(counters.export_installs.load(Ordering::SeqCst), 0);
+            }
+            let passes = if *address == "10.0.0.9".parse::<IpAddr>().unwrap() {
+                0
+            } else if retiring {
+                4
+            } else if compensate {
+                2
+            } else {
+                1
             };
+            let expected = [(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)].repeat(passes);
             assert_eq!(*counters.refresh_families.lock().unwrap(), expected);
         }
         harness.shutdown().await;

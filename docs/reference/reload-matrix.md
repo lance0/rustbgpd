@@ -144,6 +144,9 @@ for example, with `max_prefix_action = "shutdown"`, lowering a per-family
 inbound cap below the current count tears down the session immediately. Mixing
 a hot-applied edit with a session-reset edit on the same neighbor applies both
 through one session rebuild.
+On the generation route, a static neighbor awaiting replacement or removal
+keeps its old import and export chains, including their dataset contents,
+until the old session stops.
 
 In `rustbgpd --diff --json`, a field's `impact: "hot_applied"` describes
 this in-place application path; it is not a promise that BGP stays Established.

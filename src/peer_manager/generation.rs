@@ -73,6 +73,9 @@ pub(crate) enum ReloadGenerationOutcome {
 /// Everything the generation resolved before touching a peer.
 struct ResolvedGeneration {
     policy_targets: Vec<ResolvedPeerPolicy>,
+    // A retiring session cannot settle an import debt for its successor.
+    // Only merge these pins after qualifying the continuing policy targets.
+    retirement_pins: Vec<ResolvedPeerPolicy>,
     /// `(next, prior)` per hot-updated peer. The prior carries the candidate
     /// policies so restoring it touches knobs only; the policy snapshot owns
     /// policy restoration.
@@ -379,7 +382,17 @@ impl PeerManager {
             .prepare_dataset_dependents(&candidate, &changed_datasets, &mut resolved.policy_targets)
             .await
         {
-            Ok(dependents) => dependents,
+            Ok(dependents) => {
+                if !resolved.retirement_pins.is_empty() {
+                    resolved
+                        .policy_targets
+                        .append(&mut resolved.retirement_pins);
+                    resolved.policy_targets.sort_unstable_by(|a, b| {
+                        (a.address, &a.interface).cmp(&(b.address, &b.interface))
+                    });
+                }
+                dependents
+            }
             Err(error) => return ReloadGenerationOutcome::RejectedNoEffect(error),
         };
         // A chain install, dataset publication or conditional gate can send
@@ -883,6 +896,7 @@ impl PeerManager {
 
         let mut resolved = ResolvedGeneration {
             policy_targets: Vec::new(),
+            retirement_pins: Vec::new(),
             hot: Vec::new(),
             replace: Vec::new(),
             remove: Vec::new(),
@@ -999,19 +1013,18 @@ impl PeerManager {
         live.sort();
         let mut stores = crate::config::ChunkedSetStore::default();
         for peer in live {
-            if matches!(
+            let retiring = matches!(
                 kinds.get(peer),
                 Some(ReloadPeerActionKind::Replace | ReloadPeerActionKind::Remove)
-            ) {
-                continue;
-            }
+            );
             let managed = &self.peers[peer];
-            let needs_pin = (managed.transport_config.interface_only || managed.is_dynamic)
-                && !changed_datasets.is_empty()
-                && [&managed.import_policy, &managed.export_policy]
-                    .into_iter()
-                    .flatten()
-                    .any(|chain| changing(chain.compiled()));
+            let needs_pin =
+                (retiring || managed.transport_config.interface_only || managed.is_dynamic)
+                    && !changed_datasets.is_empty()
+                    && [&managed.import_policy, &managed.export_policy]
+                        .into_iter()
+                        .flatten()
+                        .any(|chain| changing(chain.compiled()));
             let mut retirement = || {
                 needs_pin.then(|| ResolvedPeerPolicy {
                     address: peer.address,
@@ -1020,6 +1033,12 @@ impl PeerManager {
                     export_policy: managed.export_policy.as_ref().map(&mut pin),
                 })
             };
+            // Publication reaches established writers before the old session
+            // stops. Keep its dataset readers on the retiring generation.
+            if retiring {
+                resolved.retirement_pins.extend(retirement());
+                continue;
+            }
             let neighbor = match record(peer) {
                 Some(neighbor) => neighbor.into_owned(),
                 None if managed.is_dynamic => {
