@@ -365,10 +365,12 @@ impl PeerManager {
         actions: Vec<ReloadPeerAction>,
         datasets: PreparedDatasetGeneration,
     ) -> ReloadGenerationOutcome {
-        let mut resolved = match self.resolve_reload_generation(&candidate, &actions) {
-            Ok(resolved) => resolved,
-            Err(error) => return ReloadGenerationOutcome::RejectedNoEffect(error),
-        };
+        let changed_datasets = datasets.changed_names();
+        let mut resolved =
+            match self.resolve_reload_generation(&candidate, &actions, &changed_datasets) {
+                Ok(resolved) => resolved,
+                Err(error) => return ReloadGenerationOutcome::RejectedNoEffect(error),
+            };
         let conditional = match self.conditional_set(&candidate) {
             Ok(set) => set,
             Err(error) => {
@@ -377,7 +379,6 @@ impl PeerManager {
                 ));
             }
         };
-        let changed_datasets = datasets.changed_names();
         let dependents = match self
             .prepare_dataset_dependents(&candidate, &changed_datasets, &mut resolved.policy_targets)
             .await
@@ -768,6 +769,7 @@ impl PeerManager {
         &self,
         candidate: &Config,
         actions: &[ReloadPeerAction],
+        changed_datasets: &[String],
     ) -> Result<ResolvedGeneration, String> {
         // The coordinator's post-pin `validate()` bounded every named chain,
         // and nothing after it edits one. Pins applied after that validation
@@ -876,6 +878,40 @@ impl PeerManager {
             }
         }
 
+        // Skipping a policy install alone would leave the old session reading
+        // the live handles. Give all retiring readers of each changing handle
+        // one independent pin through the ordinary rollback-capable snapshot.
+        let changing = |chain: &rustbgpd_policy::ir::CompiledChain| {
+            changed_datasets
+                .iter()
+                .any(|name| chain.references_dataset(name))
+        };
+        let mut pins = BTreeMap::new();
+        let mut pin = |chain: &PolicyChain| {
+            if !changing(chain.compiled()) {
+                return chain.share();
+            }
+            let mut pinned = chain.clone();
+            for member in &mut pinned.policies {
+                if let Some(body) = &mut member.rpol
+                    && changing(body)
+                {
+                    for slot in &mut Arc::make_mut(body).datasets {
+                        if changed_datasets
+                            .iter()
+                            .any(|name| name == slot.name.as_ref())
+                        {
+                            let copy = pins
+                                .entry(Arc::as_ptr(&slot.handle))
+                                .or_insert_with(|| Arc::new(slot.handle.retirement_copy()));
+                            slot.handle = Arc::clone(copy);
+                        }
+                    }
+                }
+            }
+            pinned
+        };
+
         // Final chains for every live peer that keeps its session, static and
         // dynamic. Replaced peers receive their chains on re-add.
         let mut live: Vec<&PeerKey> = self.peers.keys().collect();
@@ -889,6 +925,20 @@ impl PeerManager {
                 continue;
             }
             let managed = &self.peers[peer];
+            let needs_pin = managed.transport_config.interface_only
+                && !changed_datasets.is_empty()
+                && [&managed.import_policy, &managed.export_policy]
+                    .into_iter()
+                    .flatten()
+                    .any(|chain| changing(chain.compiled()));
+            let mut retirement = || {
+                needs_pin.then(|| ResolvedPeerPolicy {
+                    address: peer.address,
+                    interface: peer.interface.clone(),
+                    import_policy: managed.import_policy.as_ref().map(&mut pin),
+                    export_policy: managed.export_policy.as_ref().map(&mut pin),
+                })
+            };
             let neighbor = match record(peer) {
                 Some(neighbor) => neighbor.into_owned(),
                 None if managed.is_dynamic => {
@@ -897,7 +947,10 @@ impl PeerManager {
                 // ADR-0142: the candidate deletes or moves the interface-only
                 // neighbor that owns this bound peer. The port reconcile ends
                 // its session once the generation commits.
-                None if self.unnumbered_owner_of(peer).is_some() => continue,
+                None if self.unnumbered_owner_of(peer).is_some() => {
+                    resolved.policy_targets.extend(retirement());
+                    continue;
+                }
                 None => {
                     return Err(format!(
                         "static peer {peer} has no neighbor record in the candidate and no removal action"
@@ -925,15 +978,28 @@ impl PeerManager {
             };
             retain_installed_policy(managed.import_policy.as_ref(), &mut chains.import);
             retain_installed_policy(managed.export_policy.as_ref(), &mut chains.export);
-            if managed.policy_settled(chains.import.as_ref(), chains.export.as_ref()) {
+            let settled = managed.policy_settled(chains.import.as_ref(), chains.export.as_ref());
+            if settled && !needs_pin {
                 continue;
             }
-            resolved.policy_targets.push(ResolvedPeerPolicy {
-                address: peer.address,
-                interface: peer.interface.clone(),
-                import_policy: chains.import,
-                export_policy: chains.export,
-            });
+            // Port reconciliation replaces this session after commit. Until
+            // then, keep its chains paired with its old settings (including
+            // RS control). A local override can leave a group edit live.
+            if managed.transport_config.interface_only
+                && let Some(interface) = peer.interface.as_deref()
+                && let Some(prior) = self.current_config.neighbors.interface_only_on(interface)
+                && self.current_config.bind_time_settings(prior)
+                    != candidate.bind_time_settings(&neighbor)
+            {
+                resolved.policy_targets.extend(retirement());
+            } else if !settled {
+                resolved.policy_targets.push(ResolvedPeerPolicy {
+                    address: peer.address,
+                    interface: peer.interface.clone(),
+                    import_policy: chains.import,
+                    export_policy: chains.export,
+                });
+            }
         }
         Ok(resolved)
     }

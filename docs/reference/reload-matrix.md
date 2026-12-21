@@ -462,6 +462,10 @@ configuration:
 | Policy-only edit (`import_policy*`, `export_policy*`, policy definitions) | Live, as for a static neighbor; the session is kept. A config transaction applies it to the bound peer through the live-policy executor, which restores the prior chains if persistence fails. |
 | `tcp_mss`, directly or through the peer group | restart-required. SIGHUP keeps the running neighbor for this reload, with its running peer group if the reload removes that group, and logs an `ERROR`. A new neighbor that would take a clamp, its own or a new group's, is held until restart. `rustbgpd --diff` reports it with the other `tcp_mss` changes and routes the rest of the reload as SIGHUP applies it; a config transaction rejects it. |
 
+If a SIGHUP changes both session settings and policy, the old session uses
+its prior policy and dataset contents until the rebind. Other neighbors
+using the same datasets see the new contents without a reset.
+
 Neighbors whose settings did not change keep their sessions.
 
 These changes are refused before any effect, with the running configuration
