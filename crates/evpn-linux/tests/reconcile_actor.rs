@@ -14490,3 +14490,6 @@ mod lost_rows;
 
 #[path = "reconcile_actor/silent_cleanup.rs"]
 mod silent_cleanup;
+
+#[path = "reconcile_actor/l3_write_recovery.rs"]
+mod l3_write_recovery;

@@ -113,6 +113,7 @@ struct State {
     /// Prefixes looked up, in order.
     route_lookups: Vec<EvpnIpPrefixValue>,
     snapshot_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+    l3_dump_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     probes: InstanceProbes,
     /// Per-VNI override for whether the fake probe resolves a VXLAN
     /// target. Absent means the fake's bridge/VXLAN target is present.
@@ -381,6 +382,7 @@ impl InMemoryDataplane {
                 found_routes: BTreeSet::new(),
                 route_lookups: Vec::new(),
                 snapshot_gate: None,
+                l3_dump_gate: None,
                 probes: InstanceProbes::new(),
                 probe_target_resolved: BTreeMap::new(),
                 failures: VecDeque::new(),
@@ -710,8 +712,15 @@ impl Dataplane for InMemoryDataplane {
         ip_vrfs: &IpVrfTable,
         prior_tables: &BTreeMap<u32, IpVrfId>,
     ) -> impl Future<Output = Option<L3AdoptionDump>> + Send {
+        let gate = self.state.lock().expect("poisoned").l3_dump_gate.take();
         let result = self.dump_l3_adoption_candidates_inner(ip_vrfs, prior_tables);
-        async move { result }
+        async move {
+            if let Some((started, resume)) = gate {
+                let _ = started.send(());
+                let _ = resume.await;
+            }
+            result
+        }
     }
 
     fn lookup_remote_fdb(
@@ -2429,6 +2438,13 @@ impl NexthopOps for InMemoryDataplane {
                     .to_owned(),
             ));
         }
+        let (lands, reply) = take_row_reply(&mut state, |op| {
+            matches!(op, DataplaneOp::InstallL3FdbNhg { l3vxlan_ifindex: i, router_mac: m, .. }
+                if (*i, *m) == (l3vxlan_ifindex, router_mac))
+        });
+        if !lands {
+            return reply;
+        }
         state.l3_vxlan_fdb.insert(
             (l3vxlan_ifindex, router_mac),
             InMemoryL3VxlanFdb {
@@ -2436,7 +2452,7 @@ impl NexthopOps for InMemoryDataplane {
                 marked: true,
             },
         );
-        Ok(())
+        reply
     }
 
     async fn remove_l3_fdb_nhg_row(
@@ -2454,8 +2470,14 @@ impl NexthopOps for InMemoryDataplane {
         if let Some(e) = take_universal_failure(&mut state) {
             return Err(e);
         }
-        state.l3_vxlan_fdb.remove(&(l3vxlan_ifindex, router_mac));
-        Ok(())
+        let (lands, reply) = take_row_reply(&mut state, |op| {
+            matches!(op, DataplaneOp::RemoveL3FdbNhg { l3vxlan_ifindex: i, router_mac: m, .. }
+                if (*i, *m) == (l3vxlan_ifindex, router_mac))
+        });
+        if lands {
+            state.l3_vxlan_fdb.remove(&(l3vxlan_ifindex, router_mac));
+        }
+        reply
     }
 
     async fn dump_owned_nexthops(&mut self) -> Result<Vec<KernelNexthop>, DataplaneError> {
@@ -2692,6 +2714,15 @@ impl InMemoryHandle {
         let (entered, started) = oneshot::channel();
         let (release, resume) = oneshot::channel();
         self.state.lock().expect("poisoned").snapshot_gate = Some((entered, resume));
+        (started, release)
+    }
+
+    /// Pause one L3 adoption census after it captures the kernel view.
+    #[must_use]
+    pub fn gate_next_l3_dump(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, started) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        self.state.lock().expect("poisoned").l3_dump_gate = Some((entered, resume));
         (started, release)
     }
 

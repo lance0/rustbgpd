@@ -773,6 +773,13 @@ or installs remote prefixes.
    `RouterMacConflict` (two prefixes mapping `(L3VXLAN ifindex,
    router_mac)` to different next-hops drop *both*) or `FamilyMismatch`
    (`L3Drop` in `crates/evpn-linux/src/l3_diff.rs`).
+6. If the log reports `L3 write unanswered`, the kernel did not confirm a
+   route, neighbor or Router MAC change. The daemon waits up to two seconds
+   for each reply. It pauses further L3 changes until it can verify the row
+   on the original device and table. Check `ip route show table TABLE`,
+   `ip neigh show dev L3VXLAN` and `bridge fdb show dev L3VXLAN` against the
+   intended next hops. If a lookup cannot prove that a missing row is gone,
+   the daemon keeps retrying. L2 reconciliation continues.
 
 ## A repaired self leg survives and the MAC is treated as foreign
 
