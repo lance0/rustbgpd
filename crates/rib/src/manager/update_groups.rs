@@ -2876,12 +2876,11 @@ impl RibManager {
             .is_none_or(tokio::sync::mpsc::Sender::is_closed)
     }
 
-    /// Whether `peer`'s open outbound channel has no free slot, so a send
-    /// attempted now is certain to fail.
+    /// Whether an open writer cannot admit a send, including a reload hold.
     pub(in crate::manager) fn outbound_channel_full(&self, peer: PeerId) -> bool {
         self.outbound_peers
             .get(&peer)
-            .is_some_and(|sender| sender.capacity() == 0)
+            .is_some_and(|sender| sender.capacity() == 0 || self.export_reload_held(peer))
     }
 
     pub(in crate::manager) fn group_recovery_fallback(

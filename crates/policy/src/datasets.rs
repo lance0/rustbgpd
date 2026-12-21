@@ -248,6 +248,13 @@ impl DatasetHandle {
         }
     }
 
+    /// Whether this handle is a frozen retirement copy, independent of
+    /// further publications under the same dataset name.
+    #[must_use]
+    pub const fn is_retiring(&self) -> bool {
+        self.retiring
+    }
+
     /// Dataset name.
     #[must_use]
     pub fn name(&self) -> &Arc<str> {

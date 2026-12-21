@@ -737,6 +737,9 @@ enum FullPassPath {
 struct DirtyEpisode {
     since: tokio::time::Instant,
     counted_reconcile_refusal: bool,
+    /// A cohort released together must not rebuild all its private tables
+    /// in the next route change. Cleared with the dirty episode.
+    reload_released: bool,
 }
 
 impl DirtyEpisode {
@@ -744,6 +747,7 @@ impl DirtyEpisode {
         Self {
             since: tokio::time::Instant::now(),
             counted_reconcile_refusal: false,
+            reload_released: false,
         }
     }
 }
@@ -1035,6 +1039,9 @@ pub struct RibManager {
     orr_page_topology_builds: usize,
     /// Local cluster ID for route reflection (RFC 4456). `None` = not an RR.
     cluster_id: Option<Ipv4Addr>,
+    /// Owned by the peer manager's serialized reload, not a registration:
+    /// even a reconnect during the policy walk must wait for both settings.
+    export_reload_holds: BTreeSet<crate::PeerEndpoint>,
     /// Peers that failed a `try_send()` and need a full export resync.
     /// Ordered (`BTreeSet`) so the resync tick can round-robin fairly via
     /// [`Self::dirty_resync_cursor`] instead of re-drawing an arbitrary
@@ -3623,6 +3630,7 @@ impl RibManager {
             #[cfg(test)]
             orr_page_topology_builds: 0,
             cluster_id,
+            export_reload_holds: BTreeSet::new(),
             dirty_peers: BTreeSet::new(),
             dirty_since: HashMap::new(),
             dirty_resync_cursor: None,
@@ -5534,6 +5542,10 @@ impl RibManager {
                     .dirty_since
                     .get(&last)
                     .is_some_and(|episode| episode.counted_reconcile_refusal);
+            let released = self
+                .dirty_since
+                .get(&last)
+                .is_some_and(|episode| episode.reload_released);
             let built = self.distribute_changes_without_stale_flush(recovery.then_some(last));
             let still_dirty = self.dirty_peers.contains(&last);
             if built || !still_dirty {
@@ -5573,11 +5585,10 @@ impl RibManager {
             if ran {
                 return true;
             }
-            // An ORR resync walks every Loc-RIB prefix privately for one peer.
-            // End the tick after one ORR client build so K=8 and K=32 bound
-            // each turn identically; report backlog only when the peer made
-            // progress and another due unit remains.
-            if self.peer_orr_vantage.contains_key(&last) && built {
+            // ORR and reload-released private resyncs can each walk the
+            // entire Loc-RIB. End the tick after one build; report backlog
+            // only when the peer made progress and another unit remains.
+            if built && (released || self.peer_orr_vantage.contains_key(&last)) {
                 if (!still_dirty || self.selection_partial_caught_up(last))
                     && self.dirty_unit_remains(&attempted)
                 {
@@ -7212,6 +7223,22 @@ impl RibManager {
                 replay,
                 reply,
             } => self.handle_replay_peer_outbound(peer, session_id, families, &replay, reply),
+            RibUpdate::SetExportReloadHolds { peers, reply } => {
+                if peers.is_empty() {
+                    // Mark the current registrations, not the ones that
+                    // happened to be live when the hold began.
+                    for &peer in &self.dirty_peers {
+                        if self.export_reload_held(peer)
+                            && let Some(episode) = self.dirty_since.get_mut(&peer)
+                        {
+                            episode.reload_released = true;
+                        }
+                    }
+                    self.outbound_latch_released.notify_one();
+                }
+                self.export_reload_holds = peers;
+                let _ = reply.send(());
+            }
             RibUpdate::RefreshPeerOutbound { peer, reply } => {
                 self.handle_refresh_peer_outbound(peer, reply);
             }

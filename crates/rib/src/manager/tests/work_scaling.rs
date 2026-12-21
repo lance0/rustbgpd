@@ -4341,6 +4341,7 @@ mod cohort_capture;
 mod cold_cohort_ownership;
 mod held_activation;
 mod idle_pass_capture;
+mod reload_hold_resync;
 mod restore_cohort_count;
 mod retained_residue;
 mod rs_control_reload;
