@@ -5443,6 +5443,52 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn transaction_deadline_applies_when_the_read_is_already_ready() {
+        for late in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (connected, accepted) = tokio::join!(TcpStream::connect(addr), listener.accept());
+            let (mut cache, _) = accepted.unwrap();
+            let socket = connected.unwrap().into_std().unwrap();
+            let observer = TcpStream::from_std(socket.try_clone().unwrap()).unwrap();
+            let mut stream = TcpStream::from_std(socket).unwrap();
+            let (tx, mut updates) = updates(4);
+            let mut client = RtrClient::new(test_config(addr, 60, 1, 3600), tx);
+            let mut read_buf = [0; 8192];
+            let mut parse_buf = Vec::new();
+            let fetch = client.fetch_until_end_of_data(
+                &mut stream,
+                &mut read_buf,
+                &mut parse_buf,
+                QueryKind::Reset,
+            );
+            tokio::pin!(fetch);
+            tokio::select! {
+                result = &mut fetch => panic!("finished before response: {result:?}"),
+                query = read_pdu(&mut cache) => assert_eq!(query, RtrPdu::ResetQuery),
+            }
+            // The client is parked on read. Delay its next poll and make both
+            // the timer and the read ready, without consuming the response.
+            if late {
+                advance(TRANSACTION_DEADLINE + Duration::from_secs(1)).await;
+            }
+            write_pdus(&mut cache, &timed_table(1, &[1], 1, 7200)).await;
+            assert_eq!(observer.peek(&mut [0]).await.unwrap(), 1);
+            let result = fetch.await;
+            let published = updates.try_recv().ok();
+            if late {
+                assert!(
+                    matches!(result, Err(RtrError::TransactionTimeout)) && published.is_none(),
+                    "late response: {result:?}, published: {published:?}"
+                );
+            } else {
+                result.unwrap();
+                assert!(matches!(published, Some(VrpUpdate::FullTable { .. })));
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn transaction_deadline_drops_stalled_transfer() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
