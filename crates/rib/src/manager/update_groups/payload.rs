@@ -23,6 +23,9 @@ pub(in crate::manager) struct GroupDelta {
     /// `None` for a withdrawal.
     pub(in crate::manager) new: Option<(Route, Option<NextHopAction>)>,
     pub(in crate::manager) local_source: Option<crate::adj_rib_out::LocalExportSource>,
+    /// Received Add-Path source path id for the staged route, retained so
+    /// read-time validation refreshes can select the exact source path.
+    pub(in crate::manager) received_source_path_id: u32,
     /// Source peer of the group-table entry this delta replaces, read
     /// BEFORE commit. `None` = the key was not previously staged.
     pub(in crate::manager) old_source: Option<PeerId>,
@@ -108,6 +111,7 @@ impl PriorGroupSlots {
                 nh: self.nh.as_ref(),
                 source_attrs: self.source_attrs.as_ref(),
                 policy_label: None,
+                received_source_path_id: 0,
             });
         }
         self.lane.as_ref().map(RunnerUp::adv_entry)
@@ -126,6 +130,7 @@ impl PriorGroupSlots {
             nh: self.nh.as_ref(),
             source_attrs: self.source_attrs.as_ref(),
             policy_label: None,
+            received_source_path_id: 0,
         };
         resolve_member_slot(
             #[cfg(test)]
@@ -305,6 +310,8 @@ pub(in crate::manager) struct RunnerUp {
     /// without this field no emit, count, or replay seam could know
     /// which member the substitution targets.
     pub(in crate::manager) winner_source: PeerId,
+    /// Received Add-Path source path id of this runner-up's route.
+    pub(in crate::manager) received_source_path_id: u32,
 }
 
 impl RunnerUp {
@@ -315,6 +322,7 @@ impl RunnerUp {
             nh: self.nh.as_ref(),
             source_attrs: self.source_attrs.as_ref(),
             policy_label: self.policy_label.as_ref(),
+            received_source_path_id: self.received_source_path_id,
         }
     }
 }
@@ -339,6 +347,8 @@ pub(in crate::manager) struct AdvEntry<'a> {
     /// Decision attribution of the permitting evaluation (`None` = absent or
     /// empty chain) — join-time counter replay residue.
     pub(in crate::manager) policy_label: Option<&'a PolicyLabel>,
+    /// Received Add-Path source path id of the resolved route.
+    pub(in crate::manager) received_source_path_id: u32,
 }
 
 /// One exception-lane transition of a per-client-best staging pass
@@ -786,6 +796,7 @@ impl GroupStageOutput {
                             nh: entry.nh.as_ref(),
                             source_attrs: entry.source_attrs.as_ref(),
                             policy_label: None,
+                            received_source_path_id: entry.received_source_path_id,
                         },
                     )
                 })
@@ -813,6 +824,7 @@ impl GroupStageOutput {
                     nh: action.as_ref(),
                     source_attrs: delta.prior_source_attrs.as_ref(),
                     policy_label: None,
+                    received_source_path_id: delta.received_source_path_id,
                 })
             };
             entry.map(|entry| (key, entry))
@@ -1676,6 +1688,7 @@ fn emit_pcb_source_flip(
             nh: entry.nh.as_ref(),
             source_attrs: entry.source_attrs.as_ref(),
             policy_label: entry.policy_label.as_ref(),
+            received_source_path_id: entry.received_source_path_id,
         })
     } else {
         Some(AdvEntry {
@@ -1684,6 +1697,7 @@ fn emit_pcb_source_flip(
             nh: nh.as_ref(),
             source_attrs: delta.source_attrs.as_ref(),
             policy_label: delta.policy_label.as_ref(),
+            received_source_path_id: delta.received_source_path_id,
         })
     }
     .and_then(|entry| prepare_pcb_slot(entry, rs_control));

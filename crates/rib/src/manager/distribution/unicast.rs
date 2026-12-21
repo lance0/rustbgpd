@@ -3390,7 +3390,11 @@ impl RibManager {
         if changed {
             checkpoint();
             result.record_local_source(best, modified.path_id);
-            result.push_unicast(modified, nh_action, None);
+            result.push_unicast(
+                modified,
+                nh_action,
+                (best.path_id != 0).then_some(best.path_id),
+            );
         }
 
         // Clean up any stale multi-path entries if this prefix was previously
@@ -3682,10 +3686,14 @@ impl RibManager {
         if changed {
             checkpoint();
             result.record_local_source(best, modified.path_id);
-            result.push_unicast(modified, nh_action, None);
+            result.push_unicast(
+                modified,
+                nh_action,
+                (best.path_id != 0).then_some(best.path_id),
+            );
         }
 
-        // Clean up any stale multi-path entries if this prefix was
+        // Clean up any stale multi-path entries if this prefix is
         // previously advertised via Add-Path and is now single-best.
         for &path_id in &existing_path_ids {
             checkpoint();
@@ -4444,6 +4452,7 @@ impl PcbWalk {
             policy_label: label,
             winner_source: self.winner_source.unwrap_or(candidate.peer),
             local_source: crate::adj_rib_out::LocalExportSource::from_route(candidate),
+            received_source_path_id: candidate.path_id,
         };
         if super::otc_role_blocks(group_local_role) {
             let can_diagnose = self.diagnostic_sources.len() < 2
@@ -4534,7 +4543,11 @@ impl PcbWalk {
         if changed {
             checkpoint();
             out.record_local_source(candidate, modified.path_id);
-            out.push_unicast(modified, nh_action, None);
+            out.push_unicast(
+                modified,
+                nh_action,
+                (candidate.path_id != 0).then_some(candidate.path_id),
+            );
         }
         false
     }

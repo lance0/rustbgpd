@@ -108,6 +108,7 @@ mod tests {
             prefix,
             path_id: 0,
             local_source: route.as_ref().and_then(LocalExportSource::from_route),
+            received_source_path_id: 0,
             new: route.map(|route| (route, None)),
             old_source: None,
             prior_source_attrs: None,

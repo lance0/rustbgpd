@@ -2780,3 +2780,146 @@ fn advertised_route_validation_state_follows_cache_updates() {
     advertised_route_validation_state_case(false);
     advertised_route_validation_state_case(true);
 }
+
+fn advertised_route_validation_state_two_candidates_case(grouped: bool) {
+    use crate::update::RouteQueryFilter;
+    use rustbgpd_rpki::{AspaRecord, AspaTable, VrpEntry, VrpTable};
+    use rustbgpd_wire::{AspaValidation, AspaValidationContext};
+
+    let mut manager = if grouped {
+        let (_tx, rx) = mpsc::channel(1);
+        RibManager::new(
+            rx,
+            dummy_query_rx(),
+            None,
+            Some(Ipv4Addr::new(192, 0, 2, 254)),
+            BgpMetrics::new(),
+        )
+    } else {
+        delta_manager()
+    };
+    let source = Ipv4Addr::new(1, 0, 0, 1);
+    let target = peer_v4(Ipv4Addr::new(1, 0, 0, 2));
+    let (outbound_tx, _outbound_rx) = mpsc::channel(64);
+    manager.handle_update(RibUpdate::PeerUp {
+        supersedes: None,
+        per_client_best: false,
+        interpret_rfc1997: true,
+        session_id: 0,
+        peer: target,
+        peer_asn: 65001,
+        peer_router_id: Ipv4Addr::new(1, 0, 0, 2),
+        outbound_tx,
+        export_policy: None,
+        sendable_families: ipv4_sendable(),
+        is_ebgp: true,
+        route_reflector_client: false,
+        orr_vantage: None,
+        add_path_send_families: if grouped {
+            vec![]
+        } else {
+            vec![((Afi::Ipv4, Safi::Unicast), 8)]
+        },
+        negotiated_orf_recv: vec![],
+        negotiated_llgr_families: vec![],
+    });
+    assert_eq!(manager.grouped_member_of(target).is_some(), grouped);
+
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), 24);
+    let context = |neighbor_asn| {
+        crate::route::AspaContextId::intern(AspaValidationContext {
+            neighbor_asn: Some(neighbor_asn),
+            local_role: None,
+            first_as_check_exempt: false,
+        })
+    };
+    let mut first = make_route_with_as_path(prefix, source, vec![65002, 65001]);
+    first.path_id = 1;
+    first.aspa_context = context(65002);
+    let mut second = make_route_with_as_path(prefix, source, vec![65002, 65004]);
+    second.path_id = 2;
+    second.aspa_context = context(65002);
+    receive_batch(&mut manager, peer_v4(source), vec![first, second], None);
+    drain_route_chunks(&mut manager);
+
+    let advertised = |manager: &mut RibManager, filter: Option<&RouteQueryFilter>| {
+        let (reply, mut response) = oneshot::channel();
+        manager.handle_query_routes_page_versioned(
+            RouteQueryScope::Advertised { peer: target },
+            filter,
+            None,
+            None,
+            10,
+            reply,
+        );
+        response.try_recv().unwrap().unwrap().routes
+    };
+    assert!(advertised(&mut manager, None).iter().all(|route| {
+        route.validation_state == RpkiValidation::NotFound
+            && route.aspa_state == AspaValidation::Unknown
+    }));
+
+    let vrps = Arc::new(VrpTable::new(vec![VrpEntry {
+        prefix: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 0)),
+        prefix_len: 24,
+        max_len: 24,
+        origin_asn: 65001,
+    }]));
+    manager.handle_rpki_cache_update(vrps, None);
+    let aspa = Arc::new(AspaTable::new(vec![
+        AspaRecord {
+            customer_asn: 65001,
+            provider_asns: vec![65002],
+        },
+        AspaRecord {
+            customer_asn: 65004,
+            provider_asns: vec![65005],
+        },
+    ]));
+    manager.handle_aspa_cache_update(aspa, None);
+
+    let best = manager.loc_rib.get(&Prefix::V4(prefix)).unwrap();
+    let (best_validation, best_aspa) = (best.validation_state, best.aspa_state);
+    assert_eq!(best_validation, RpkiValidation::Valid);
+    assert_eq!(best_aspa, AspaValidation::Valid);
+    let rows = advertised(&mut manager, None);
+    if grouped {
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].validation_state, best_validation);
+        assert_eq!(rows[0].aspa_state, best_aspa);
+    } else {
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter().any(|route| {
+                route.validation_state == RpkiValidation::Valid
+                    && route.aspa_state == AspaValidation::Valid
+            }),
+            "the valid Add-Path candidate stayed stale: {rows:?}"
+        );
+        assert!(
+            rows.iter().any(|route| {
+                route.validation_state == RpkiValidation::Invalid
+                    && route.aspa_state == AspaValidation::Invalid
+            }),
+            "the invalid Add-Path candidate stayed stale: {rows:?}"
+        );
+    }
+    let valid_filter: RouteQueryFilter = Box::new(|route| {
+        route.validation_state == RpkiValidation::Valid && route.aspa_state == AspaValidation::Valid
+    });
+    let filtered = advertised(&mut manager, Some(&valid_filter));
+    assert_eq!(filtered.len(), 1);
+    if !grouped {
+        let invalid_filter: RouteQueryFilter = Box::new(|route| {
+            route.validation_state == RpkiValidation::Invalid
+                && route.aspa_state == AspaValidation::Invalid
+        });
+        assert_eq!(advertised(&mut manager, Some(&invalid_filter)).len(), 1);
+    }
+}
+
+#[test]
+fn advertised_route_validation_state_follows_cache_updates_for_two_candidates() {
+    advertised_route_validation_state_two_candidates_case(false);
+    advertised_route_validation_state_two_candidates_case(true);
+}

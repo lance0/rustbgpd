@@ -1335,9 +1335,12 @@ impl GroupRibOut {
             }
             #[cfg(feature = "bench-internals")]
             let observation = table_growth_observation(&self.table);
-            let old_peer = self
-                .table
-                .insert_with_next_hop(route.clone(), nh.clone(), &mut || {});
+            let old_peer = self.table.insert_with_next_hop_and_source(
+                route.clone(),
+                nh.clone(),
+                delta.received_source_path_id,
+                &mut || {},
+            );
             self.table.set_local_export_source(key, delta.local_source);
             #[cfg(feature = "bench-internals")]
             observe_table_growth(&self.table, "commit", observation);
@@ -1557,6 +1560,7 @@ impl GroupRibOut {
                 self.source_attrs.get(&key)
             },
             policy_label: None,
+            received_source_path_id: 0,
         };
         let lane = self
             .per_client_best
@@ -2258,6 +2262,7 @@ impl GroupRibOut {
                 self.source_attrs.get(&(*prefix, path_id))
             },
             policy_label: self.permit_policy_label.as_ref(),
+            received_source_path_id: self.table.received_export_source(prefix, path_id),
         }
     }
 

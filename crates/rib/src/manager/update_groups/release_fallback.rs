@@ -479,6 +479,7 @@ mod tests {
                     source_attrs: None,
                     policy_label: None,
                     winner_source: peer,
+                    received_source_path_id: 0,
                 });
             }
             RsFallback::new(rows)
@@ -578,6 +579,7 @@ mod tests {
                 local_source: None,
                 policy_label: None,
                 winner_source: peer_v4(other),
+                received_source_path_id: 0,
             }
         };
         let winner = entry(other, 0, true);
