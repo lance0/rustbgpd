@@ -5879,7 +5879,7 @@ fn relay_conditional_sets_to_real_rib(
                     log.lock().unwrap().push("reobserve".to_string());
                     let _ = real_tx.send(command).await;
                 }
-                RibUpdate::RoutesReceived { .. } => {
+                RibUpdate::SetExportReloadHolds { .. } | RibUpdate::RoutesReceived { .. } => {
                     let _ = real_tx.send(command).await;
                 }
                 other => {

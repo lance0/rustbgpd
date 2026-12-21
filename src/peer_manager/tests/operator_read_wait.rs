@@ -1901,7 +1901,8 @@ async fn reload_replacement_undo_hold_time(conditional_restore_succeeds: bool) -
         let mut read_reply = Some(read_reply);
         while let Some(update) = rib_rx.recv().await {
             match update {
-                RibUpdate::InstallConditionalAdvertisements { .. } => {
+                RibUpdate::SetExportReloadHolds { .. }
+                | RibUpdate::InstallConditionalAdvertisements { .. } => {
                     let _ = real_rib_tx.send(update).await;
                 }
                 RibUpdate::RestoreConditionalAdvertisements { capture, reply } => {

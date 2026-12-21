@@ -401,12 +401,18 @@ impl PeerManager {
         // A chain install, dataset publication or conditional gate can send
         // immediately. Reversing the order just exposes old policy under the
         // new encoder instead. Keep admission closed through compensation too.
-        let gates_changed =
-            self.conditional_install_uncertain || conditional != self.conditional_advertisements;
-        let holds = self.hot_export_holds(
-            resolved.hot.iter().map(|(next, _)| next),
-            !changed_datasets.is_empty() || gates_changed,
-        );
+        let external_change = self.conditional_install_uncertain
+            || conditional != self.conditional_advertisements
+            || !changed_datasets.is_empty();
+        let mut holds =
+            self.hot_export_holds(resolved.hot.iter().map(|(next, _)| next), external_change);
+        if external_change {
+            // Gate changes resync the still-registered writer before its
+            // replacement. Hold both incarnations through apply or unwind.
+            holds.extend(resolved.replace.iter().map(|next| {
+                rustbgpd_rib::PeerEndpoint::new(next.address, next.interface.as_deref())
+            }));
+        }
         let held = !holds.is_empty();
         if held {
             if let Err(failure) = self.require_rib_room(OperatorReadAdmission::Served).await {

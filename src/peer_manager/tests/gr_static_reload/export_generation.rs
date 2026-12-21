@@ -257,6 +257,58 @@ async fn group_permit_must_strip_private_as_from_the_first_update() {
     assert!(paths.iter().all(|p| p == &expected), "{paths:?}");
 }
 
+async fn detach_gate(before: bool, after: bool) -> Vec<AsPath> {
+    let config = |control: bool, attachments: &str| {
+        load_test_config(&format!(
+            r#"{BASE}
+[policy.conditional_advertisements.backup]
+advertise_policy = "pass"
+advertise_if = "present"
+condition_prefixes = ["10.0.0.0/8"]
+{CLIENT}
+route_server_client = true
+rs_control_communities = {control}
+export_policy_chain = ["pass"]
+conditional_advertisements = [{attachments}]"#
+        ))
+    };
+    let (mut f, mut socket) = Box::pin(client(&config(before, "\"backup\""))).await;
+    announce(&f, target()).await;
+    let replaced = Box::pin(reload(
+        &mut f,
+        config(after, ""),
+        PreparedDatasetGeneration::default(),
+    ))
+    .await;
+    assert_eq!(replaced, before != after);
+    if !replaced {
+        announce(&f, barrier()).await;
+    }
+    let seen = read_exports(&mut socket, replaced).await;
+    f.rib_task.abort();
+    seen.paths
+}
+
+#[tokio::test]
+async fn detaching_gate_respects_existing_rs_control() {
+    assert_eq!(
+        Box::pin(detach_gate(false, false)).await,
+        [path(vec![OBSERVER_ASN])]
+    );
+    assert_eq!(
+        Box::pin(detach_gate(true, true)).await,
+        Vec::<AsPath>::new()
+    );
+}
+
+#[tokio::test]
+async fn detaching_gate_cannot_bypass_rs_control_before_replacement() {
+    assert_eq!(
+        Box::pin(detach_gate(false, true)).await,
+        Vec::<AsPath>::new()
+    );
+}
+
 async fn rs_exports(before: bool, after: bool) -> Vec<AsPath> {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("config.toml");
