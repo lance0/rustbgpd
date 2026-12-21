@@ -3514,7 +3514,8 @@ impl RibManager {
     fn initialize_outbound_registration_gauges(&mut self, peer: PeerId) {
         let series = self.bind_peer_series(peer);
         let unicast = crate::manager::helpers::UNICAST_FAMILIES;
-        crate::manager::helpers::set_bound_rib_prefixes(&series, unicast, [0, 0]);
+        let received = self.ribs.get(&peer).map_or([0, 0], AdjRibIn::unicast_lens);
+        crate::manager::helpers::set_bound_rib_prefixes(&series, unicast, received);
         // Selective steady-state refresh relies on every family series already
         // existing. Eager zeroes also keep scrape shape stable for a peer that
         // never advertises one of the negotiated families.

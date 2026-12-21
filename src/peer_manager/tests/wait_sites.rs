@@ -2004,6 +2004,7 @@ fn attach_held_bfd_actor(manager: PeerManager, peer: IpAddr, gate: Gate) -> Peer
                 .iter()
                 .filter(|params| params.enabled)
                 .map(|params| crate::bfd_runtime::BfdStateChange {
+                    scope_permit: None,
                     revision: params.revision,
                     peer: params.peer,
                     state: rustbgpd_bfd::SessionState::Down,

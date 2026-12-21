@@ -502,6 +502,16 @@ impl PeerManager {
         let accepted_generation = tcp_ao_generation.unwrap_or(self.tcp_ao_generation);
         let mut peer_key = self.inbound_peer_key(peer_addr);
         if let Some(key) = &peer_key {
+            if let SocketAddr::V6(v6) = peer_addr
+                && v6.ip().is_unicast_link_local()
+                && !self.peers[key]
+                    .transport_config
+                    .link_state
+                    .bfd_permits_scope(v6.scope_id())
+            {
+                info!(%peer_addr, "BFD — dropping inbound connection on an unapproved scope");
+                return;
+            }
             self.adopt_inbound_link_local_scope(key, peer_addr);
         }
         // An unmatched source can only become a peer by dynamic acceptance or

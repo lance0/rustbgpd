@@ -1424,9 +1424,13 @@ match resolves `interface` to its current index, from the link monitor's
 snapshot when it has a complete one and from the kernel otherwise. An
 interface that is deleted and recreated under the same name is therefore
 dialed and accepted at its new index without a reload, and a configured BFD
-session moves to the new index when the link monitor sees the change. Until
-the BFD runtime confirms that move, a strict-BFD neighbor is held, and the
-move is retried. While no interface has that name, connection attempts fail as
+session moves to the new index when the link monitor sees the change. A
+strict neighbor accepts a connection or redials only when BFD permits BGP
+on that index. If the monitor shows that the old index now belongs to a
+different interface, BFD stops sending there, including any `AdminDown`
+retries. If the configured name is absent, BFD waits for it to return.
+A missing index alone does not retire the BFD session. While no interface
+has the configured name, connection attempts fail as
 unreachable and are retried on the normal timer, and inbound connections for
 the neighbor are not matched. At startup, a static link-local neighbor whose
 interface is not present yet is deferred with a warning rather than failing
