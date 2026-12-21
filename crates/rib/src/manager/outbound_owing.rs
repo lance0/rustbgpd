@@ -1363,7 +1363,7 @@ impl OwingGate {
 pub(super) struct OwedAbsorption<'a> {
     family: OwedFamily,
     owing: &'a PeerOwing,
-    cursor: Option<(RowCursor, u64)>,
+    cursor: Option<u64>,
 }
 
 /// One drain step, a barrier's absorption or a close flush, run through the
@@ -3528,6 +3528,82 @@ impl RibManager {
         });
     }
 
+    /// Copy straight into the drain. A key may be both in the set kept at
+    /// overflow and in the log, so count attempts across both, not set size.
+    fn copy_barrier_rows<K: Copy + Eq + Hash, S: std::hash::BuildHasher>(
+        &self,
+        target: &mut HashSet<K, S>,
+        kept: &OwedKeys<K>,
+        rows: &OwedRows<K>,
+        cursor: Option<u64>,
+    ) {
+        let suffix = cursor
+            .into_iter()
+            .flat_map(|at| rows.order.range(at.saturating_add(1)..).map(|(_, key)| key));
+        for (index, &key) in kept.iter().chain(suffix).enumerate() {
+            #[cfg(test)]
+            if let Some(observe) = &self.replacement_readiness_test_hook {
+                observe("before_barrier_insert");
+            }
+            target.insert(key);
+            if (index + 1).is_multiple_of(CHUNK_ROWS) {
+                self.replacement_checkpoint(false);
+            }
+        }
+    }
+
+    // Borrow, never pop: refusal must leave both the set and the cursor intact.
+    fn barrier_drain(&self, peer: PeerId, debt: &OwedAbsorption<'_>) -> OwingDrain {
+        let OwedAbsorption {
+            family,
+            owing,
+            cursor,
+        } = *debt;
+        let Some(list) = family.row_cursor() else {
+            return OwingDrain::whole(peer, family);
+        };
+        let mut drain = OwingDrain::new(peer, family, usize::MAX);
+        match list {
+            RowCursor::Ipv4Unicast | RowCursor::Ipv6Unicast => self.copy_barrier_rows(
+                &mut drain.unicast,
+                &owing.unicast[family.unicast_index()],
+                &self.owed_rows[list as usize],
+                cursor,
+            ),
+            RowCursor::Ipv4Labeled | RowCursor::Ipv6Labeled => self.copy_barrier_rows(
+                &mut drain.labeled,
+                &owing.labeled[list as usize - OwedFamily::LABELED_CURSOR],
+                &self.owed_rows[list as usize],
+                cursor,
+            ),
+            RowCursor::Vpnv4 | RowCursor::Vpnv6 => {
+                let i = vpn_list(list);
+                self.copy_barrier_rows(
+                    &mut drain.vpn,
+                    &owing.vpn[i],
+                    &self.owed_vpn_rows[i],
+                    cursor,
+                );
+            }
+            RowCursor::Evpn => {
+                self.copy_barrier_rows(&mut drain.evpn, &owing.evpn, &self.owed_evpn_rows, cursor);
+            }
+            RowCursor::Ipv4Flow
+            | RowCursor::Ipv6Flow
+            | RowCursor::Vpnv4Flow
+            | RowCursor::Vpnv6Flow => {
+                // FlowSpec starts at a cursor, with no explicit keys.
+                self.append_cursor(
+                    &mut drain,
+                    list,
+                    cursor.expect("owed FlowSpec cursor"),
+                    DrainScope::All,
+                );
+            }
+        }
+        drain
+    }
+
     /// Absorb `peer`'s owed state of `family` into `operation` ahead of the
     /// operation's barrier: the owed keys, or the whole family, are staged
     /// by diff into one envelope on a reserved slot. Nothing owed is a no-op.
@@ -3541,26 +3617,11 @@ impl RibManager {
         family: (Afi, Safi),
         operation: &mut OutboundOperation,
     ) -> Result<(), OutboundCommitFailure> {
-        let Some(OwedAbsorption {
-            family,
-            owing,
-            cursor,
-        }) = self.check_owed_absorption(peer, family)?
-        else {
+        let Some(debt) = self.check_owed_absorption(peer, family)? else {
             return Ok(());
         };
-        let mut drain = if owing.is_whole(family) && !family.has_cursor() {
-            OwingDrain::whole(peer, family)
-        } else {
-            // Copied, not popped: a refusal leaves the set and the cursor
-            // as they were. A cursor's remainder joins the keys.
-            let keys = owing.copy_keys(family, DrainScope::All, usize::MAX);
-            let mut drain = OwingDrain::keyed(peer, family, usize::MAX, keys);
-            if let Some((list, cursor)) = cursor {
-                self.append_cursor(&mut drain, list, cursor, DrainScope::All);
-            }
-            drain
-        };
+        let family = debt.family;
+        let mut drain = self.barrier_drain(peer, &debt);
         drain.slot = Some(
             operation
                 .slot()
@@ -3619,7 +3680,7 @@ impl RibManager {
             let pos = self
                 .live_cursor(peer, owing, list as usize)
                 .ok_or(super::outbound_credit::CREDIT_REFUSAL)?;
-            Some((list, pos))
+            Some(pos)
         } else {
             None
         };
