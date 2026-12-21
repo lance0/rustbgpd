@@ -7152,8 +7152,9 @@ async fn changed_definition_with_swapped_condition_dataset_applies_against_candi
         matches!(outcome, ReloadGenerationOutcome::Applied(_)),
         "{outcome:?}"
     );
-    assert_eq!(conditional_log(&log), ["install [10.0.0.2]", "reobserve"]);
-    // Both requests were acknowledged, so the RIB has already applied them.
+    // The definition reads the new contents from its install on.
+    assert_eq!(conditional_log(&log), ["install [10.0.0.2]"]);
+    // The request was acknowledged, so the RIB has already applied it.
     assert_eq!(condition_state(&metrics).as_deref(), Some("absent"));
     assert_eq!(
         condition_permitted(&metrics),
@@ -7171,10 +7172,8 @@ async fn changed_definition_with_swapped_condition_dataset_applies_against_candi
 /// condition prefix in `primary`, so `backup` suppresses. Candidate:
 /// advertise-if-present with the prefix dropped from `primary`. Under the
 /// prior contents the edited definition would advertise; under the
-/// candidate contents it suppresses. The gate must read suppress both when
-/// the re-observation reaches the RIB (between the install and the
-/// re-observation, where the policy phase and the dataset refresh can
-/// resync attached peers) and after commit.
+/// candidate contents it suppresses. The gate must read suppress throughout
+/// the generation, whose steps can resync attached peers, and after commit.
 #[tokio::test]
 async fn changed_definition_is_not_applied_against_the_prior_condition_dataset() {
     let fixture = RsFixture::new();
@@ -7192,21 +7191,16 @@ async fn changed_definition_is_not_applied_against_the_prior_condition_dataset()
     .await
     .expect("advertise-if-absent suppresses while primary-up matches");
 
-    // Sample the gate when the re-observation arrives: the install has been
-    // acknowledged, and nothing has evaluated the candidate contents yet.
-    let at_reobserve = Arc::new(Mutex::new(None));
+    // Sample the gate before every command the generation sends.
+    let samples = Arc::new(Mutex::new(Vec::new()));
     let (tx, mut rx) = mpsc::channel::<RibUpdate>(64);
     let relay_tx = std::mem::replace(&mut harness.mgr.rib_tx, tx);
-    let slot = Arc::clone(&at_reobserve);
+    let sampled = Arc::clone(&samples);
     let sample_metrics = metrics.clone();
     let interposer = tokio::spawn(async move {
         while let Some(command) = rx.recv().await {
-            if matches!(
-                command,
-                RibUpdate::ReobserveConditionalAdvertisements { .. }
-            ) {
-                *slot.lock().unwrap() = Some(condition_permitted(&sample_metrics));
-            }
+            let permitted = condition_permitted(&sample_metrics);
+            sampled.lock().unwrap().push(permitted);
             if relay_tx.send(command).await.is_err() {
                 break;
             }
@@ -7231,11 +7225,12 @@ async fn changed_definition_is_not_applied_against_the_prior_condition_dataset()
         matches!(outcome, ReloadGenerationOutcome::Applied(_)),
         "{outcome:?}"
     );
-    assert_eq!(conditional_log(&log), ["install [10.0.0.2]", "reobserve"]);
-    assert_eq!(
-        *at_reobserve.lock().unwrap(),
-        Some(Some(false)),
-        "the install must not advertise on the prior dataset's contents"
+    assert_eq!(conditional_log(&log), ["install [10.0.0.2]"]);
+    let samples = samples.lock().unwrap().clone();
+    assert!(!samples.is_empty());
+    assert!(
+        samples.iter().all(|permitted| *permitted == Some(false)),
+        "the gate must not advertise on the prior dataset's contents: {samples:?}"
     );
     assert_eq!(condition_state(&metrics).as_deref(), Some("absent"));
     assert_eq!(condition_permitted(&metrics), Some(false));

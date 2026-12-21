@@ -506,12 +506,19 @@ impl PeerManager {
         if changed.is_empty() {
             return false;
         }
+        let gate_reads = |set, peer: &rustbgpd_rib::PeerEndpoint| {
+            gate(set, peer).into_iter().any(|gate| {
+                let condition = gate.condition_policy.as_ref();
+                (std::iter::once(&gate.advertise_policy).chain(condition))
+                    .any(|policy| reads_changing_dataset(policy.compiled(), changed))
+            })
+        };
         let settings = self.hot_export_holds(resolved.hot.iter().map(|(next, _)| next), true);
         let installed = &self.conditional_advertisements;
         self.peers.iter().any(|(peer, managed)| {
             let endpoint = peer.rib_endpoint();
             if resolved.retiring.contains(peer) {
-                return installed.advertise_policy_references(&endpoint, changed);
+                return gate_reads(installed, &endpoint);
             }
             let target = (resolved.policy_targets)
                 .binary_search_by(|target| {
@@ -531,8 +538,8 @@ impl PeerManager {
                     .chain(next.into_iter().flatten())
                     .flatten())
                 .any(|chain| reads_changing_dataset(chain.compiled(), changed))
-                    || installed.advertise_policy_references(&endpoint, changed)
-                    || conditional.advertise_policy_references(&endpoint, changed))
+                    || gate_reads(installed, &endpoint)
+                    || gate_reads(conditional, &endpoint))
         })
     }
 
