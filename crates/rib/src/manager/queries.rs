@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
 use rustbgpd_policy::PolicyChain;
-use rustbgpd_wire::{Afi, Prefix, Safi};
+use rustbgpd_wire::{Afi, AspaValidation, Prefix, RpkiValidation, Safi};
 use tokio::sync::broadcast;
 use tracing::{debug, warn};
 
@@ -38,15 +38,76 @@ thread_local! {
 }
 
 /// The advertised path ID is an outbound rank, not a received ID. Use the
-/// retained source's flags only when all its paths for this NLRI agree.
+/// retained source's live fields only when all its paths for this NLRI agree.
 /// Never substitute a new winner, or change an entry in the committed table.
-fn consensus(mut paths: impl Iterator<Item = (bool, bool)>) -> Option<(bool, bool)> {
-    let first = paths.next()?;
-    paths.all(|flags| flags == first).then_some(first)
+fn consensus<T: Copy + PartialEq>(mut values: impl Iterator<Item = T>) -> Option<T> {
+    let first = values.next()?;
+    values.all(|value| value == first).then_some(first)
+}
+
+type RouteRowFilter<'a> = dyn Fn(&crate::route::Route) -> bool + Send + Sync + 'a;
+
+#[derive(Clone, Copy)]
+struct SourceFields {
+    flags: Option<(bool, bool)>,
+    validation: Option<(RpkiValidation, AspaValidation)>,
+}
+
+fn source_fields(rib: &AdjRibIn, prefix: &Prefix) -> SourceFields {
+    let mut paths = rib.iter_prefix(prefix);
+    let Some(first) = paths.next() else {
+        return SourceFields {
+            flags: None,
+            validation: None,
+        };
+    };
+    let flags = (
+        first.is_stale,
+        first.is_llgr_stale || first.attributes.summary().llgr_stale,
+    );
+    let validation = (first.validation_state, first.aspa_state);
+    let mut validation_agree = true;
+    for path in paths {
+        if (
+            path.is_stale,
+            path.is_llgr_stale || path.attributes.summary().llgr_stale,
+        ) != flags
+        {
+            return SourceFields {
+                flags: None,
+                validation: None,
+            };
+        }
+        if (path.validation_state, path.aspa_state) != validation {
+            validation_agree = false;
+        }
+    }
+    SourceFields {
+        flags: Some(flags),
+        validation: validation_agree.then_some(validation),
+    }
+}
+
+fn apply_source_fields(row: &mut crate::route::Route, fields: SourceFields) {
+    if let Some((is_stale, is_llgr_stale)) = fields.flags {
+        row.is_stale = is_stale;
+        row.is_llgr_stale = is_llgr_stale;
+    }
+    if let Some((validation_state, aspa_state)) = fields.validation {
+        row.validation_state = validation_state;
+        row.aspa_state = aspa_state;
+    }
+}
+
+fn refresh_route_live_fields(ribs: &HashMap<PeerId, AdjRibIn>, row: &mut crate::route::Route) {
+    let Some(rib) = ribs.get(&row.peer) else {
+        return;
+    };
+    apply_source_fields(row, source_fields(rib, &row.prefix));
 }
 
 trait AdvertisedRow: Sized {
-    fn refresh_flags(manager: &RibManager, rows: &mut [Self]);
+    fn refresh_live_fields(manager: &RibManager, rows: &mut [Self]);
 }
 
 // Only the index and NLRI identity differ between families. A sorted page
@@ -58,7 +119,7 @@ macro_rules! advertised_row {
     };
     ($ty:ident, |$rib:ident, $row:ident| $paths:expr, $same:expr) => {
         impl AdvertisedRow for crate::route::$ty {
-            fn refresh_flags(manager: &RibManager, rows: &mut [Self]) {
+            fn refresh_live_fields(manager: &RibManager, rows: &mut [Self]) {
                 let same_nlri: fn(&Self, &Self) -> bool = $same;
                 for ranks in rows.chunk_by_mut(|a, b| a.peer == b.peer && same_nlri(a, b)) {
                     let $row = &ranks[0];
@@ -81,9 +142,21 @@ macro_rules! advertised_row {
     };
 }
 
-advertised_row!(Route, |rib, row| rib.iter_prefix(&row.prefix), |a, b| a
-    .prefix
-    == b.prefix);
+impl AdvertisedRow for crate::route::Route {
+    fn refresh_live_fields(manager: &RibManager, rows: &mut [Self]) {
+        for ranks in rows.chunk_by_mut(|a, b| a.peer == b.peer && a.prefix == b.prefix) {
+            let peer = ranks[0].peer;
+            let prefix = ranks[0].prefix;
+            let Some(rib) = manager.ribs.get(&peer) else {
+                continue;
+            };
+            let fields = source_fields(rib, &prefix);
+            for rank in ranks {
+                apply_source_fields(rank, fields);
+            }
+        }
+    }
+}
 advertised_row!(
     VpnRibRoute,
     |rib, row| rib.iter_vpn_for_nlri(&row.nlri.key()),
@@ -665,9 +738,9 @@ thread_local! {
 }
 
 impl RibManager {
-    fn refresh_advertised_flags<R: AdvertisedRow>(&self, scope: RouteQueryScope, rows: &mut [R]) {
+    fn refresh_advertised_fields<R: AdvertisedRow>(&self, scope: RouteQueryScope, rows: &mut [R]) {
         if matches!(scope, RouteQueryScope::Advertised { .. }) {
-            R::refresh_flags(self, rows);
+            R::refresh_live_fields(self, rows);
         }
     }
 
@@ -739,7 +812,7 @@ impl RibManager {
                 }
                 if filter.is_none_or(|filter| filter(route)) {
                     let mut row = route.clone();
-                    AdvertisedRow::refresh_flags(self, std::slice::from_mut(&mut row));
+                    AdvertisedRow::refresh_live_fields(self, std::slice::from_mut(&mut row));
                     rows.push(row);
                 }
             }
@@ -965,7 +1038,7 @@ impl RibManager {
                     page_size,
                 ),
             };
-            self.refresh_advertised_flags(scope, &mut page.routes);
+            self.refresh_advertised_fields(scope, &mut page.routes);
             page.version = version;
             Ok(page)
         });
@@ -1054,7 +1127,7 @@ impl RibManager {
                     }
                 }
             };
-            self.refresh_advertised_flags(scope, &mut page.routes);
+            self.refresh_advertised_fields(scope, &mut page.routes);
             page.version = version;
             Ok(page)
         });
@@ -1119,7 +1192,7 @@ impl RibManager {
                     key,
                 ),
             };
-            self.refresh_advertised_flags(scope, &mut page.routes);
+            self.refresh_advertised_fields(scope, &mut page.routes);
             page.version = version;
             Ok(page)
         });
@@ -1187,7 +1260,7 @@ impl RibManager {
                     key,
                 ),
             };
-            self.refresh_advertised_flags(scope, &mut page.routes);
+            self.refresh_advertised_fields(scope, &mut page.routes);
             page.version = version;
             Ok(page)
         });
@@ -1245,7 +1318,7 @@ impl RibManager {
                     flowspec_page_key,
                 ),
             };
-            self.refresh_advertised_flags(scope, &mut page.routes);
+            self.refresh_advertised_fields(scope, &mut page.routes);
             page.version = version;
             Ok(page)
         });
@@ -1468,7 +1541,7 @@ impl RibManager {
                     key,
                 ),
             };
-            self.refresh_advertised_flags(scope, &mut page.routes);
+            self.refresh_advertised_fields(scope, &mut page.routes);
             page.version = version;
             Ok(page)
         });
@@ -1619,6 +1692,18 @@ impl RibManager {
             }
             _ => version,
         };
+        let advertised_filter: Option<Box<RouteRowFilter<'_>>> = filter
+            .filter(|_| matches!(scope, RouteQueryScope::Advertised { .. }))
+            .map(|filter| {
+                let ribs = &self.ribs;
+                Box::new(move |route: &crate::route::Route| {
+                    let mut row = route.clone();
+                    refresh_route_live_fields(ribs, &mut row);
+                    filter(&row)
+                }) as Box<RouteRowFilter<'_>>
+            });
+        let original_filter: Option<&RouteRowFilter<'_>> = filter.map(|filter| &**filter);
+        let row_filter = advertised_filter.as_deref().or(original_filter);
         // A grouped member that missed delivery lists what it admitted, the
         // same state unicast export explain reads: its regroup baseline, or
         // a refusal when no admitted record exists.
@@ -1638,8 +1723,8 @@ impl RibManager {
             if let Some(baseline) = self.grouped_dirty_unicast_baseline(peer) {
                 // The baseline is unordered, so each page scans it whole;
                 // it exists only until the member's next successful resync.
-                let mut page = page_routes(baseline.unicast.values(), filter, after, page_size);
-                self.refresh_advertised_flags(scope, &mut page.routes);
+                let mut page = page_routes(baseline.unicast.values(), row_filter, after, page_size);
+                self.refresh_advertised_fields(scope, &mut page.routes);
                 self.advertised_next_hops(peer, &mut page.routes, Some(baseline));
                 // Advertised rows carry outbound path IDs, so they are not
                 // tagged; see `tag_injected_rows`.
@@ -1764,7 +1849,7 @@ impl RibManager {
                         // an ungrouped client's Adj-RIB-Out holds it. Other
                         // members filter the borrowed shared rows.
                         Some(routes) => {
-                            match filter.filter(|_| self.rs_control_context(peer).is_some()) {
+                            match row_filter.filter(|_| self.rs_control_context(peer).is_some()) {
                                 Some(filter) => {
                                     let wire_form = |route: &crate::route::Route| {
                                         let mut row = route.clone();
@@ -1776,7 +1861,7 @@ impl RibManager {
                                     };
                                     page_routes(routes, Some(&wire_form), after, page_size)
                                 }
-                                None => page_routes(routes, filter, after, page_size),
+                                None => page_routes(routes, row_filter, after, page_size),
                             }
                         }
                         None => page_routes(
@@ -1784,7 +1869,7 @@ impl RibManager {
                                 .get(&peer)
                                 .into_iter()
                                 .flat_map(|rib| rib.iter_query_prefix(prefix)),
-                            filter,
+                            row_filter,
                             after,
                             page_size,
                         ),
@@ -1880,7 +1965,7 @@ impl RibManager {
         };
         if let RouteQueryScope::Advertised { peer } = scope {
             self.rewrite_grouped_advertised_rows(peer, &mut page.routes);
-            self.refresh_advertised_flags(scope, &mut page.routes);
+            self.refresh_advertised_fields(scope, &mut page.routes);
             self.advertised_next_hops(peer, &mut page.routes, None);
         } else {
             self.tag_injected_rows(&mut page);
@@ -3271,7 +3356,7 @@ impl RibManager {
         let companion = lookup(&companion_key);
         let result = crate::srv6::inspect_argument_pair(lookup(&key), companion);
         let mut companion = companion.cloned();
-        self.refresh_advertised_flags(scope, companion.as_mut_slice());
+        self.refresh_advertised_fields(scope, companion.as_mut_slice());
         crate::update::ExplainSrv6Argument {
             companion_key,
             companion,
@@ -3365,7 +3450,7 @@ impl RibManager {
             });
         }
         let mut advertised = rib_out.get_evpn(&key).cloned();
-        AdvertisedRow::refresh_flags(self, advertised.as_mut_slice());
+        AdvertisedRow::refresh_live_fields(self, advertised.as_mut_slice());
         crate::update::ExplainEvpnExport {
             peer,
             decision,
