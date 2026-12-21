@@ -39,13 +39,16 @@ use super::policy::{
 use super::{OperatorReadAdmission, PeerManager};
 
 /// Counts of the per-peer actions one generation applied.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct ReloadGenerationReceipt {
     pub(crate) policy_updated: usize,
     pub(crate) hot_updated: usize,
     pub(crate) replaced: usize,
     pub(crate) added: usize,
     pub(crate) removed: usize,
+    /// The dataset handles the generation runs, when it bound changed
+    /// contents to new ones instead of publishing them in place.
+    pub(crate) datasets: Option<rustbgpd_policy::datasets::DatasetBindings>,
 }
 
 impl std::fmt::Display for ReloadGenerationReceipt {
@@ -86,6 +89,8 @@ struct ResolvedGeneration {
     replace: Vec<PeerManagerNeighborConfig>,
     remove: Vec<PeerKey>,
     add: Vec<PeerManagerNeighborConfig>,
+    /// Live sessions that keep their installed chains until they stop.
+    retiring: BTreeSet<PeerKey>,
 }
 
 /// A removed peer with the runtime state a faithful re-add needs.
@@ -99,8 +104,7 @@ struct RemovedPeer {
 #[derive(Default)]
 struct AppliedEffects {
     dataset_prior: Option<DatasetRollback>,
-    // Some, even when empty, means publication changed content. An inner
-    // reshape can consume dataset_prior but cannot settle the RIB refresh.
+    // Some, even when empty, means publication changed content.
     dataset_dependents: Option<Vec<DatasetDependent>>,
     policy_priors: Option<Vec<ResolvedPeerPolicy>>,
     prior_config: Option<Config>,
@@ -363,23 +367,32 @@ impl PeerManager {
     /// plan the coordinator derived from the prior and candidate configs.
     pub(super) async fn apply_reload_generation_inner(
         &mut self,
-        candidate: Config,
+        mut candidate: Config,
         actions: Vec<ReloadPeerAction>,
-        datasets: PreparedDatasetGeneration,
+        mut datasets: PreparedDatasetGeneration,
     ) -> ReloadGenerationOutcome {
-        let changed_datasets = datasets.changed_names();
-        let mut resolved =
-            match self.resolve_reload_generation(&candidate, &actions, &changed_datasets) {
-                Ok(resolved) => resolved,
-                Err(error) => return ReloadGenerationOutcome::RejectedNoEffect(error),
-            };
-        let conditional = match self.conditional_set(&candidate) {
-            Ok(set) => set,
-            Err(error) => {
-                return ReloadGenerationOutcome::RejectedNoEffect(format!(
-                    "conditional advertisements: {error}"
-                ));
-            }
+        let loaded_datasets = datasets.changed_names();
+        let mut changed_datasets = loaded_datasets.clone();
+        let resolve = |candidate: &Config, changed: &[String]| {
+            let resolved = self.resolve_reload_generation(candidate, &actions, changed)?;
+            let conditional = (self.conditional_set(candidate))
+                .map_err(|error| format!("conditional advertisements: {error}"))?;
+            Ok((resolved, conditional))
+        };
+        let mut plan = resolve(&candidate, &changed_datasets);
+        // Published contents reach every reader of a live handle at once.
+        // When a session could read them beside another generation's policy,
+        // bind them to the candidate's chains instead and publish nothing.
+        if let Ok((resolved, conditional)) = &plan
+            && self.dataset_change_needs_new_handles(resolved, conditional, &changed_datasets)
+        {
+            datasets.rebind(&mut candidate);
+            changed_datasets.clear();
+            plan = resolve(&candidate, &changed_datasets);
+        }
+        let (mut resolved, conditional) = match plan {
+            Ok(plan) => plan,
+            Err(error) => return ReloadGenerationOutcome::RejectedNoEffect(error),
         };
         let dependents = match self
             .prepare_dataset_dependents(&candidate, &changed_datasets, &mut resolved.policy_targets)
@@ -403,7 +416,7 @@ impl PeerManager {
         // new encoder instead. Keep admission closed through compensation too.
         let external_change = self.conditional_install_uncertain
             || conditional != self.conditional_advertisements
-            || !changed_datasets.is_empty();
+            || !loaded_datasets.is_empty();
         let mut holds =
             self.hot_export_holds(resolved.hot.iter().map(|(next, _)| next), external_change);
         if external_change {
@@ -432,6 +445,7 @@ impl PeerManager {
             resolved,
             datasets,
             changed_datasets,
+            &loaded_datasets,
             conditional,
             dependents,
         ))
@@ -469,7 +483,61 @@ impl PeerManager {
             })
     }
 
+    /// Whether changed dataset contents must come in handles of their own.
+    /// Published in place, they would meet another generation's policy on a
+    /// session that reads them and either continues with a changed chain,
+    /// gate or export setting, or retires: its chains are pinned to the prior
+    /// contents, but its conditional advertisement is not.
+    fn dataset_change_needs_new_handles(
+        &self,
+        resolved: &ResolvedGeneration,
+        conditional: &rustbgpd_rib::ConditionalAdvertisementSet,
+        changed: &[String],
+    ) -> bool {
+        fn gate<'a>(
+            set: &'a rustbgpd_rib::ConditionalAdvertisementSet,
+            peer: &rustbgpd_rib::PeerEndpoint,
+        ) -> Vec<&'a rustbgpd_rib::ConditionalAdvertisement> {
+            let names = set.attachments.get(peer).into_iter().flatten();
+            names
+                .filter_map(|name| set.definitions.iter().find(|gate| gate.name == *name))
+                .collect()
+        }
+        if changed.is_empty() {
+            return false;
+        }
+        let settings = self.hot_export_holds(resolved.hot.iter().map(|(next, _)| next), true);
+        let installed = &self.conditional_advertisements;
+        self.peers.iter().any(|(peer, managed)| {
+            let endpoint = peer.rib_endpoint();
+            if resolved.retiring.contains(peer) {
+                return installed.advertise_policy_references(&endpoint, changed);
+            }
+            let target = (resolved.policy_targets)
+                .binary_search_by(|target| {
+                    (target.address, &target.interface).cmp(&(peer.address, &peer.interface))
+                })
+                .map(|index| &resolved.policy_targets[index])
+                .ok();
+            let chains = [&managed.import_policy, &managed.export_policy];
+            let next = target.map(|target| [&target.import_policy, &target.export_policy]);
+            let moves = next.is_some_and(|next| next != chains)
+                || settings.contains(&endpoint)
+                || self.conditional_install_uncertain
+                || gate(installed, &endpoint) != gate(conditional, &endpoint);
+            moves
+                && ((chains
+                    .into_iter()
+                    .chain(next.into_iter().flatten())
+                    .flatten())
+                .any(|chain| reads_changing_dataset(chain.compiled(), changed))
+                    || installed.advertise_policy_references(&endpoint, changed)
+                    || conditional.advertise_policy_references(&endpoint, changed))
+        })
+    }
+
     #[expect(
+        clippy::too_many_arguments,
         clippy::too_many_lines,
         reason = "the generation keeps its ordered phases and their failure classification in one auditable flow"
     )]
@@ -479,6 +547,7 @@ impl PeerManager {
         resolved: ResolvedGeneration,
         datasets: PreparedDatasetGeneration,
         changed_datasets: Vec<String>,
+        loaded_datasets: &[String],
         conditional: rustbgpd_rib::ConditionalAdvertisementSet,
         dependents: Vec<DatasetDependent>,
     ) -> ReloadGenerationOutcome {
@@ -488,6 +557,8 @@ impl PeerManager {
             replaced: resolved.replace.len(),
             added: resolved.add.len(),
             removed: resolved.remove.len(),
+            datasets: (changed_datasets.is_empty() && !loaded_datasets.is_empty())
+                .then(|| candidate.policy.dataset_bindings.clone()),
         };
         info!(%receipt, "reload generation resolved; applying");
         let mut applied = AppliedEffects::default();
@@ -766,7 +837,6 @@ impl PeerManager {
                 .apply_peer_reshape_snapshot_classified(
                     resolved.replace,
                     applied.prior_config.as_ref(),
-                    &mut applied.dataset_prior,
                     false,
                 )
                 .await
@@ -830,7 +900,7 @@ impl PeerManager {
             self.sync_dynamic_max_prefix_restart_for_group(name);
         }
         self.reconcile_stale_dynamic_max_prefix_restarts();
-        for name in &changed_datasets {
+        for name in loaded_datasets {
             self.metrics.record_policy_dataset_loaded(name);
         }
         // Binding changes: an added dataset gets a loaded timestamp, a
@@ -904,6 +974,7 @@ impl PeerManager {
             replace: Vec::new(),
             remove: Vec::new(),
             add: Vec::new(),
+            retiring: BTreeSet::new(),
         };
         for (peer, kind) in &kinds {
             let managed = self.peers.get(peer);
@@ -1034,6 +1105,7 @@ impl PeerManager {
             // Publication reaches established writers before the old session
             // stops. Keep its dataset readers on the retiring generation.
             if retiring {
+                resolved.retiring.insert(peer.clone());
                 resolved.retirement_pins.extend(retirement());
                 continue;
             }
@@ -1046,6 +1118,7 @@ impl PeerManager {
                 // neighbor that owns this bound peer. The port reconcile ends
                 // its session once the generation commits.
                 None if self.unnumbered_owner_of(peer).is_some() => {
+                    resolved.retiring.insert(peer.clone());
                     resolved.policy_targets.extend(retirement());
                     continue;
                 }
@@ -1070,6 +1143,7 @@ impl PeerManager {
                         %error,
                         "reload generation: dynamic peer chains unresolvable; session keeps its prior chains"
                     );
+                    resolved.retiring.insert(peer.clone());
                     resolved.policy_targets.extend(retirement());
                     continue;
                 }
@@ -1078,7 +1152,9 @@ impl PeerManager {
             retain_installed_policy(managed.import_policy.as_ref(), &mut chains.import);
             retain_installed_policy(managed.export_policy.as_ref(), &mut chains.export);
             let settled = managed.policy_settled(chains.import.as_ref(), chains.export.as_ref());
-            if settled && !needs_pin {
+            // Its gate can read a changing dataset even when its chains do not.
+            let gated = !changed_datasets.is_empty() && managed.transport_config.interface_only;
+            if settled && !needs_pin && !gated {
                 continue;
             }
             // Keep chains and RS control paired until rebind or reconnect.
@@ -1098,6 +1174,7 @@ impl PeerManager {
                 .as_ref()
                 .is_some_and(|range| hot_groups.binary_search(&range.peer_group.as_str()).is_ok());
             if rebind || managed.dynamic_policy_deferred(candidate, hot) {
+                resolved.retiring.insert(peer.clone());
                 resolved.policy_targets.extend(retirement());
             } else if !settled {
                 resolved.policy_targets.push(ResolvedPeerPolicy {
@@ -1145,8 +1222,8 @@ impl PeerManager {
         }
     }
 
-    /// Restore retained priors in reverse application order. Every step is
-    /// attempted; the aggregated error names each one that failed.
+    /// Restore retained priors in reverse order. Keep both gates if any
+    /// restoration failed: a session may still run a candidate chain.
     #[expect(
         clippy::too_many_lines,
         reason = "reload unwind restores each applied phase in reverse order and gates reads on prior errors"
@@ -1156,11 +1233,6 @@ impl PeerManager {
         mut applied: AppliedEffects,
     ) -> Result<(), String> {
         self.restore_bfd_reload_lookup();
-        // Restore every content pin and error before any session or policy
-        // restoration can evaluate a chain against the prior generation.
-        if let Some(prior) = applied.dataset_prior {
-            prior.restore();
-        }
         // Rebuilt peers resolve global transport settings from this snapshot.
         // Restore it before any re-add, including diagnostic retention knobs.
         if let Some(prior_config) = applied.prior_config {
@@ -1172,12 +1244,6 @@ impl PeerManager {
             );
         }
         let mut failures = Vec::new();
-        // Before any re-added peer registers, so it comes back gated.
-        if let Some(prior) = applied.conditional_prior
-            && let Err(error) = self.restore_conditional_advertisements(prior).await
-        {
-            failures.push(format!("restore conditional advertisements: {error}"));
-        }
         for peer in applied.added.into_iter().rev() {
             if let Err(error) = self.delete_peer(peer.clone(), false).await {
                 failures.push(format!("delete added {peer}: {error}"));
@@ -1211,6 +1277,12 @@ impl PeerManager {
                 .await
         {
             failures.push(error.to_string());
+        }
+        // Restore the contents once no session of the failed generation runs:
+        // its chains read the live handles. Rebuilt sessions hold a copy of
+        // the prior contents, so only then may the captured chains return.
+        if let Some(prior) = applied.dataset_prior {
+            prior.restore();
         }
         for (prior, latch) in applied.hot_priors.into_iter().rev() {
             let peer = PeerKey::new(prior.address, prior.interface.clone());
@@ -1262,6 +1334,14 @@ impl PeerManager {
             .await
         {
             failures.push(format!("restore dataset dependents: {error}"));
+        }
+        // Re-added peers were gated throughout. Never drop the candidate
+        // gate while a candidate chain may still be installed.
+        if failures.is_empty()
+            && let Some(prior) = applied.conditional_prior
+            && let Err(error) = self.restore_conditional_advertisements(prior).await
+        {
+            failures.push(format!("restore conditional advertisements: {error}"));
         }
         if failures.is_empty() {
             Ok(())

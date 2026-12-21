@@ -7,6 +7,8 @@ use crate::peer_manager::generation::ReloadGenerationOutcome;
 use crate::test_support::route_from_peer;
 use rustbgpd_wire::{AsPath, AsPathSegment, Ipv6Prefix, Origin, PathAttribute};
 
+mod datasets;
+
 const BASE: &str = r#"
 [global]
 asn = 65001

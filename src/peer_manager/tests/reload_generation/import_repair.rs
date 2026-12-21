@@ -155,22 +155,29 @@ async fn down_import_edit_then_reconnect_replays_installed_and_published_data() 
 #[tokio::test(start_paused = true)]
 async fn repairing_one_member_preserves_a_siblings_new_import_chain() {
     let fixture = dataset_generation_fixture();
-    let prior = fixture.load();
-    let mut h = GenerationHarness::new(&prior);
     let [owed, changed] = members();
-    h.owe(&owed);
     std::fs::write(
         fixture.dir.path().join("members.rpol"),
-        format!("{DATASET_RPOL}\npolicy sibling {{ term all {{ set local-pref 330; accept }} }}"),
+        format!(
+            "{DATASET_RPOL}\npolicy plain {{ term all {{ accept }} }}\n\
+             policy sibling {{ term all {{ set local-pref 330; accept }} }}"
+        ),
     )
     .unwrap();
+    // The sibling reads no dataset, so the contents still change in place.
+    let chains = |config: &mut Config, import: &str| {
+        let sibling = (config.neighbors.all_mut())
+            .find(|n| n.address == changed.address.to_string())
+            .unwrap();
+        sibling.import_policy_chain = vec![import.into()];
+        sibling.export_policy_chain = vec!["plain".into()];
+    };
+    let mut prior = fixture.load();
+    chains(&mut prior, "plain");
+    let mut h = GenerationHarness::new(&prior);
+    h.owe(&owed);
     let (mut candidate, prepared) = prepare_dataset_candidate(&fixture, &prior);
-    candidate
-        .neighbors
-        .all_mut()
-        .find(|n| n.address == changed.address.to_string())
-        .unwrap()
-        .import_policy_chain = vec!["sibling".into()];
+    chains(&mut candidate, "sibling");
     let actions = plan_reload_peer_actions(&prior, &candidate).unwrap();
     let outcome = Box::pin(h.mgr.apply_reload_generation(candidate, actions, prepared)).await;
     let ReloadGenerationOutcome::Applied(receipt) = outcome else {

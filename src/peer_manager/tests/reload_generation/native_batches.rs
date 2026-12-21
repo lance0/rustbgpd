@@ -2,6 +2,8 @@
 use super::*;
 use serde_json::{Value, json};
 
+mod dataset_work;
+
 async fn apply_native(
     internal: &mpsc::Sender<InternalCommand>,
     operation_id: Option<u64>,
@@ -855,7 +857,6 @@ async fn dynamic_reshape_pins_both_chains_through_later_hot_and_dataset_reloads(
     let fixture = RsFixture::new();
     write_dynamic_reshape(&fixture, 90, 120, "198.51.100.0/24", RUNNING);
     let initial = fixture.load();
-    let live = initial.policy.dataset_bindings.get("primary").unwrap();
     let mut harness = GenerationHarness::new(&initial);
     let peer = harness.add_dynamic("10.9.0.2", "members", true);
     let _writers = register_inventory(&mut harness).await;
@@ -899,6 +900,8 @@ async fn dynamic_reshape_pins_both_chains_through_later_hot_and_dataset_reloads(
             matches!(outcome, ReloadGenerationOutcome::Applied(_)),
             "{outcome:?}"
         );
+        let running = &harness.mgr.current_config.policy.dataset_bindings;
+        let live = Arc::clone(running.get("primary").unwrap());
         let managed = &harness.mgr.peers[&peer];
         assert_eq!(managed.transport_config.peer.hold_time, 90);
         assert_eq!(managed.transport_config.gr_peer_restart_time_max, cap);
@@ -914,7 +917,7 @@ async fn dynamic_reshape_pins_both_chains_through_later_hot_and_dataset_reloads(
         for chain in [import.compiled(), export_chain.as_ref()] {
             assert_eq!(chain.evaluate(&route).action, expected);
             assert_eq!(
-                Arc::ptr_eq(&chain.datasets[0].handle, live),
+                Arc::ptr_eq(&chain.datasets[0].handle, &live),
                 live_binding,
                 "only an installed candidate follows the live binding"
             );
@@ -925,7 +928,7 @@ async fn dynamic_reshape_pins_both_chains_through_later_hot_and_dataset_reloads(
             .lock()
             .unwrap()
             .iter()
-            .any(|(kind, peers)| *kind == "reevaluate" && peers.contains(&peer.address));
+            .any(|(_, peers)| peers.contains(&peer.address));
         if !live_binding && let Some(prior) = &frozen {
             assert!(Arc::ptr_eq(handle, prior), "reuse the frozen handle");
             assert_eq!(counters(), before, "no reinstall or import refresh");
@@ -937,7 +940,7 @@ async fn dynamic_reshape_pins_both_chains_through_later_hot_and_dataset_reloads(
                     .zip(before)
                     .all(|(now, old)| now > old)
             );
-            assert!(refreshed, "the swap reached a live reader");
+            assert!(refreshed, "the change reached a live reader");
             frozen = (!live_binding).then(|| Arc::clone(handle));
         }
     }

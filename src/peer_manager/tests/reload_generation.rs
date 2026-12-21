@@ -1584,7 +1584,14 @@ async fn assert_generation_operator_read_boundaries(
     dataset: bool,
 ) {
     let fixture = if dataset {
-        dataset_generation_fixture()
+        let fixture = dataset_generation_fixture();
+        // The hot member reads no dataset, so its export settings can change
+        // beside contents that are published in place.
+        let toml = std::fs::read_to_string(&fixture.config_path).unwrap();
+        let chain = "hold_time = 180\nexport_policy_chain = [\"members-out\"]";
+        assert!(toml.contains(chain));
+        std::fs::write(&fixture.config_path, toml.replace(chain, "hold_time = 180")).unwrap();
+        fixture
     } else {
         RsFixture::new()
     };
@@ -2766,9 +2773,20 @@ async fn refused_limit_after_policy_effects_unwinds_or_fences() {
         let fixture = dataset_generation_fixture();
         std::fs::write(
             fixture.dir.path().join("members.rpol"),
-            format!("{DATASET_RPOL}\npolicy other-out {{ term all {{ set med 20; accept }} }}"),
+            format!(
+                "{DATASET_RPOL}\npolicy plain-out {{ term all {{ set med 10; accept }} }}\n\
+                 policy other-out {{ term all {{ set med 20; accept }} }}"
+            ),
         )
         .unwrap();
+        // The bystander reads no dataset, so the contents change in place.
+        let toml = std::fs::read_to_string(&fixture.config_path)
+            .unwrap()
+            .replace(
+                "hold_time = 180\nexport_policy_chain = [\"members-out\"]",
+                "hold_time = 180\nexport_policy_chain = [\"plain-out\"]",
+            );
+        std::fs::write(&fixture.config_path, &toml).unwrap();
         let prior = fixture.load();
         let live = Arc::clone(prior.policy.dataset_bindings.get("members").unwrap());
         let mut harness = GenerationHarness::new(&prior);
@@ -2782,13 +2800,9 @@ async fn refused_limit_after_policy_effects_unwinds_or_fences() {
                 .store(1, Ordering::SeqCst);
         }
         // Only the bystander's chain and the group's limit move.
-        let toml = std::fs::read_to_string(&fixture.config_path).unwrap();
         let edited = toml
             .replace("max_prefixes = 1000", "max_prefixes = 2000")
-            .replace(
-                "hold_time = 180\nexport_policy_chain = [\"members-out\"]",
-                "hold_time = 180\nexport_policy_chain = [\"other-out\"]",
-            );
+            .replace("plain-out", "other-out");
         std::fs::write(&fixture.config_path, edited).unwrap();
         let (candidate, prepared) = prepare_dataset_candidate(&fixture, &prior);
         let actions = plan_reload_peer_actions(&prior, &candidate).unwrap();
@@ -5474,9 +5488,9 @@ async fn dataset_generation_late_reshape_compensates_fresh_clean_down_session() 
             .unwrap(),
         &vec![
             (key("10.0.0.2".parse().unwrap()), "members".to_string(), 2),
-            (key("10.0.0.2".parse().unwrap()), "members".to_string(), 3),
+            (key("10.0.0.2".parse().unwrap()), "members".to_string(), 1),
         ],
-        "the inner prior-session construction must see restored contents"
+        "the recreated session reads the prior contents before they are republished"
     );
     assert_eq!(live.pin().data.records(), 1);
     assert_ne!(
@@ -5534,8 +5548,12 @@ async fn dataset_generation_unknown_state_rejects_before_publish_and_fences_afte
     }
 }
 
+/// The contents change on their own, but a kept session's chain changes from
+/// reading the dataset to not reading it. The old chain keeps the old
+/// contents until it is replaced, so nothing is published or re-evaluated in
+/// either direction, and the captured chains return to the live handle.
 #[tokio::test]
-async fn dataset_generation_restores_old_only_dependency_after_chain_change() {
+async fn dataset_generation_rolls_back_new_handles_without_republishing() {
     let fixture = dataset_generation_fixture();
     let prior = fixture.load();
     let live = Arc::clone(prior.policy.dataset_bindings.get("members").unwrap());
@@ -5564,31 +5582,32 @@ async fn dataset_generation_restores_old_only_dependency_after_chain_change() {
         matches!(outcome, ReloadGenerationOutcome::FullyCompensated(_)),
         "{outcome:?}"
     );
-    assert_eq!(live.pin().generation, 3);
-    let bystander = "10.0.0.9".parse::<IpAddr>().unwrap();
-    assert_eq!(
-        exports
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|peers| peers.contains(&bystander))
-            .count(),
-        2,
-        "the old-only export dependency is refreshed both forward and during restoration"
-    );
-    assert!(
-        harness.mgr.peers[&key(bystander)]
-            .export_policy
-            .as_ref()
-            .unwrap()
-            .references_dataset("members")
-    );
+    assert_eq!((live.pin().generation, live.pin().data.records()), (1, 1));
+    assert!(exports.lock().unwrap().is_empty());
+    for managed in harness.mgr.peers.values() {
+        let chain = managed.export_policy.as_ref().unwrap();
+        let slot = chain.compiled().referenced_datasets().next().unwrap();
+        assert!(Arc::ptr_eq(&slot.handle, &live));
+        assert!(!managed.pending_refresh && !managed.pending_export_apply);
+    }
+    assert!(Arc::ptr_eq(
+        harness
+            .mgr
+            .current_config
+            .policy
+            .dataset_bindings
+            .get("members")
+            .unwrap(),
+        &live
+    ));
     harness.shutdown().await;
     relay.await.unwrap();
 }
 
+/// Chains that start reading the dataset in the reload that changes it are
+/// installed with the new contents; the prior handle is never written.
 #[tokio::test]
-async fn dataset_generation_refreshes_candidate_only_dependencies() {
+async fn dataset_generation_installs_new_readers_with_the_new_contents() {
     let fixture = dataset_generation_fixture();
     let rpol_path = fixture.dir.path().join("members.rpol");
     let referencing_policy = std::fs::read_to_string(&rpol_path).unwrap();
@@ -5598,6 +5617,7 @@ async fn dataset_generation_refreshes_candidate_only_dependencies() {
     )
     .unwrap();
     let prior = fixture.load();
+    let old = Arc::clone(prior.policy.dataset_bindings.get("members").unwrap());
     let mut harness = GenerationHarness::new(&prior);
     let (exports, relay) = intercept_dataset_rib(&mut harness, 0);
     std::fs::write(&rpol_path, referencing_policy).unwrap();
@@ -5608,27 +5628,103 @@ async fn dataset_generation_refreshes_candidate_only_dependencies() {
             .apply_reload_generation(candidate, Vec::new(), prepared),
     )
     .await;
+    let ReloadGenerationOutcome::Applied(receipt) = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(receipt.policy_updated, 3);
+    let bound = receipt.datasets.expect("the reload bound a new handle");
+    let next = bound.get("members").unwrap();
+    assert_eq!((next.pin().generation, next.pin().data.records()), (2, 2));
+    assert_eq!((old.pin().generation, old.pin().data.records()), (1, 1));
     assert!(
-        matches!(outcome, ReloadGenerationOutcome::Applied(_)),
-        "{outcome:?}"
-    );
-    let calls = exports.lock().unwrap().clone();
-    assert_eq!(calls.len(), 1);
-    assert_eq!(
-        calls[0].len(),
-        3,
-        "all candidate-only export dependencies are recomputed"
+        exports.lock().unwrap().is_empty(),
+        "installing the chains is the only export work"
     );
     for managed in harness.mgr.peers.values() {
-        assert!(!managed.pending_refresh);
-        assert!(!managed.pending_export_apply);
+        let export = managed.export_policy.as_ref().unwrap();
+        let slot = export.compiled().referenced_datasets().next().unwrap();
+        assert!(Arc::ptr_eq(&slot.handle, next));
+        assert!(!managed.pending_refresh && !managed.pending_export_apply);
     }
     harness.shutdown().await;
     relay.await.unwrap();
 }
 
+/// A member added before a later failure runs the live handle, and a replaced
+/// one is rebuilt on a copy of the prior contents. Both are settled before
+/// the contents return, so neither runs its policy on the other contents.
 #[tokio::test]
-async fn dataset_generation_single_replacement_failure_restores_data_before_construction() {
+async fn dataset_generation_restores_contents_after_its_sessions() {
+    let fixture = dataset_generation_fixture();
+    let prior = fixture.load();
+    let live = Arc::clone(prior.policy.dataset_bindings.get("members").unwrap());
+    let mut harness = GenerationHarness::new(&prior);
+    harness.mgr.dataset_generations_at_peer_construction = Some(Vec::new());
+    let (exports, relay) = intercept_dataset_rib(&mut harness, 0);
+    let (mut candidate, prepared) = prepare_dataset_candidate(&fixture, &prior);
+    let replaced = "10.0.0.2".parse::<IpAddr>().unwrap();
+    candidate
+        .neighbors
+        .iter_mut()
+        .find(|neighbor| neighbor.address == "10.0.0.2")
+        .unwrap()
+        .hold_time = Some(60);
+    let mut added = candidate.neighbors[0].clone();
+    added.address = "10.0.0.50".into();
+    added.hold_time = None;
+    candidate.neighbors.push(added);
+    harness.mgr.fail_next_peer_start = true;
+    let actions = plan_reload_peer_actions(&prior, &candidate).unwrap();
+    let outcome = Box::pin(
+        harness
+            .mgr
+            .apply_reload_generation(candidate, actions, prepared),
+    )
+    .await;
+    assert!(
+        matches!(outcome, ReloadGenerationOutcome::FullyCompensated(_)),
+        "{outcome:?}"
+    );
+    assert_eq!((live.pin().generation, live.pin().data.records()), (3, 1));
+    let seen = harness.mgr.dataset_generations_at_peer_construction.take();
+    let seen = seen.unwrap();
+    let rebuilt = (key(replaced), "members".to_string(), 1);
+    assert_eq!(
+        seen.last(),
+        Some(&rebuilt),
+        "the rebuilt session starts on the prior contents: {seen:?}"
+    );
+    assert!(
+        seen[..seen.len() - 1]
+            .iter()
+            .all(|(_, _, generation)| *generation == 2)
+    );
+    let managed = &harness.mgr.peers[&key(replaced)];
+    for chain in [&managed.import_policy, &managed.export_policy] {
+        let compiled = chain.as_ref().unwrap().compiled();
+        let slot = compiled.referenced_datasets().next().unwrap();
+        assert!(
+            Arc::ptr_eq(&slot.handle, &live),
+            "the copy is retired again"
+        );
+    }
+    // The rebuilt session is down, so its export is settled on its own.
+    let mut refreshed = exports.lock().unwrap().clone();
+    let forward = refreshed.remove(0);
+    let mut restored = refreshed.concat();
+    restored.sort_unstable();
+    assert_eq!(forward.len(), 3);
+    assert!(forward.iter().all(|peer| restored.contains(peer)));
+    assert_eq!(harness.mgr.current_config, prior);
+    harness.shutdown().await;
+    relay.await.unwrap();
+}
+
+/// A replacement whose add fails is rebuilt on its captured chains, which the
+/// generation pinned to the prior contents. The inner recovery publishes
+/// nothing: the contents return when the whole generation unwinds.
+#[tokio::test]
+async fn dataset_generation_single_replacement_failure_rebuilds_on_prior_contents() {
     let fixture = dataset_generation_fixture();
     let prior = fixture.load();
     let live = Arc::clone(prior.policy.dataset_bindings.get("members").unwrap());
@@ -5642,10 +5738,16 @@ async fn dataset_generation_single_replacement_failure_restores_data_before_cons
     original.import_policy = harness.mgr.peers[&key("10.0.0.2".parse().unwrap())]
         .import_policy
         .clone();
+    // The pin the generation installs on a session it will replace.
+    let body = original.import_policy.as_mut().unwrap().policies[0]
+        .rpol
+        .as_mut()
+        .unwrap();
+    Arc::make_mut(body).datasets[0].handle = Arc::new(live.retirement_copy());
     harness.mgr.add_peer(original, false).await.unwrap();
     harness.mgr.disable_peer(peer.clone(), None).await.unwrap();
     let (candidate, prepared) = prepare_dataset_candidate(&fixture, &prior);
-    let mut dataset_prior = Some(prepared.publish());
+    let _published = prepared.publish();
     harness.mgr.replace_current_config(candidate);
     harness.mgr.dataset_generations_at_peer_construction = Some(Vec::new());
     let mut replacement = make_config(addr, 65002);
@@ -5654,12 +5756,7 @@ async fn dataset_generation_single_replacement_failure_restores_data_before_cons
     // deleted: this synthetic interface cannot resolve through the OS.
     let outcome = harness
         .mgr
-        .apply_peer_reshape_snapshot_classified(
-            vec![replacement],
-            Some(&prior),
-            &mut dataset_prior,
-            false,
-        )
+        .apply_peer_reshape_snapshot_classified(vec![replacement], Some(&prior), false)
         .await;
     assert!(
         matches!(
@@ -5668,19 +5765,15 @@ async fn dataset_generation_single_replacement_failure_restores_data_before_cons
         ),
         "replacement add failure must restore the prior peer"
     );
-    assert!(
-        dataset_prior.is_none(),
-        "inner recovery consumed the receipt exactly once"
-    );
-    assert_eq!(live.pin().generation, 3);
+    assert_eq!(live.pin().generation, 2);
     assert_eq!(
         harness
             .mgr
             .dataset_generations_at_peer_construction
             .as_ref()
             .unwrap(),
-        &vec![(peer, "members".to_string(), 3)],
-        "the restoring session is constructed only after old data is published"
+        &vec![(peer, "members".to_string(), 1)],
+        "the restoring session never reads the failed generation's contents"
     );
     harness.shutdown().await;
 }

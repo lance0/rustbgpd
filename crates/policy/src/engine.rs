@@ -1859,6 +1859,31 @@ impl PolicyChain {
             || self == other
     }
 
+    /// Keep counting in `installed`'s counters when this chain replaces it
+    /// with the same rules, bound to another handle of the same datasets
+    /// (ADR-0103 Decision 5.3: a content change resets no counters). Any
+    /// other difference leaves this chain's counters alone.
+    pub fn continue_counters(&mut self, installed: &Self) {
+        let mut rebound = false;
+        let mut policies = installed.policies.clone();
+        for (old, new) in policies.iter_mut().zip(&self.policies) {
+            if let (Some(old), Some(new)) = (&mut old.rpol, &new.rpol)
+                && old.datasets != new.datasets
+            {
+                let slots = Arc::make_mut(old).datasets.iter_mut();
+                for (old, new) in slots.zip(&new.datasets) {
+                    if (&old.name, old.kind) == (&new.name, new.kind) {
+                        old.handle = Arc::clone(&new.handle);
+                        rebound = true;
+                    }
+                }
+            }
+        }
+        if rebound && policies == self.policies {
+            self.hits = OnceLock::from(Arc::clone(installed.hit_counters()));
+        }
+    }
+
     /// Reuse a resolved chain's immutable IR for a new installation. Evaluations
     /// through this handle start at zero and cannot affect the source's counters.
     #[must_use]

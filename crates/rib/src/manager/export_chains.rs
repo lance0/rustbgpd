@@ -95,9 +95,12 @@ impl ExportChains {
     pub(super) fn replace(
         &mut self,
         peer: PeerId,
-        chain: Option<PolicyChain>,
+        mut chain: Option<PolicyChain>,
     ) -> Option<Option<PolicyChain>> {
         self.version += 1;
+        if let (Some(next), Some(Some(installed))) = (&mut chain, self.peers.get(&peer)) {
+            next.continue_counters(installed);
+        }
         self.peers.insert(peer, chain)
     }
 
