@@ -492,3 +492,52 @@ async fn a_deleted_ports_bound_session_does_not_follow_a_dataset_swap() {
     Box::pin(assert_reload_pins(&fixture, &mut harness, &peer)).await;
     harness.shutdown().await;
 }
+
+/// Chains install before the dataset is published, so a session whose new
+/// import chain is the first to read that dataset needs a second refresh:
+/// the first one was judged by the old contents.
+#[tokio::test]
+async fn an_import_chain_that_starts_reading_a_swapped_dataset_refreshes_again() {
+    let peers = |chain: &str| {
+        format!(
+            r#"[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+import_policy_chain = ["{chain}"]
+[policy.definitions.open]
+default_action = "permit"
+[peer_groups.members]
+import_policy_chain = ["{chain}"]
+export_policy_chain = ["open"]
+[[dynamic_neighbors]]
+prefix = "10.9.0.0/24"
+peer_group = "members"
+remote_asn = 65030"#
+        )
+    };
+    let fixture = RsFixture::new();
+    native_batches::write_bound_config(&fixture, false, "198.51.100.0/24", true, &peers("open"));
+    let prior = fixture.load();
+    let mut harness = GenerationHarness::new(&prior);
+    let dynamic = harness.add_dynamic("10.9.0.2", "members", true);
+    let next = peers("members-out");
+    native_batches::write_bound_config(&fixture, false, "203.0.113.0/24", true, &next);
+    let (candidate, actions, datasets) = prepare_condition_dataset_candidate(&fixture, &prior);
+    let outcome = Box::pin(
+        harness
+            .mgr
+            .apply_reload_generation(candidate, actions, datasets),
+    )
+    .await;
+    assert!(
+        matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+        "{outcome:?}"
+    );
+    for peer in [key(FIRST.parse().unwrap()), dynamic] {
+        let session = &harness.counters[&peer.address];
+        assert_eq!(session.import_installs.load(Ordering::SeqCst), 1, "{peer}");
+        assert_eq!(session.route_refreshes.load(Ordering::SeqCst), 2, "{peer}");
+        assert!(!harness.mgr.peers[&peer].pending_refresh, "{peer}");
+    }
+    harness.shutdown().await;
+}
