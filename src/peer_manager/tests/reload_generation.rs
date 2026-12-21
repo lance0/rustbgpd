@@ -2271,6 +2271,71 @@ async fn dynamic_deferred_group_reshape_keeps_old_export_policy() {
 }
 
 #[tokio::test]
+async fn dynamic_policy_waits_for_deferred_export_knobs_after_hold_reverts() {
+    use rustbgpd_transport::RemovePrivateAs;
+
+    for private_as in [true, false] {
+        let fixture = RsFixture::new();
+        let base = fixture.base_toml();
+        let (groups, _) = base.split_once("[[neighbors]]").unwrap();
+        let config = |hold, cap, knob: &str| {
+            fixture.write_toml(&format!(
+                r#"{}{knob}
+gr_peer_restart_time_max = {cap}
+[[dynamic_neighbors]]
+prefix = "10.9.0.0/24"
+peer_group = "members"
+remote_asn = 65030"#,
+                groups.replace("hold_time = 90", &format!("hold_time = {hold}"))
+            ));
+            fixture.load()
+        };
+        let mut harness = GenerationHarness::new(&config(90, 120, ""));
+        let peer = harness.add_dynamic("10.9.0.2", "members", true);
+        std::fs::write(fixture.dir.path().join("members.rpol"), RS_RPOL_MED_20).unwrap();
+        let knob = if private_as {
+            r#"remove_private_as = "all""#
+        } else {
+            r#"local_ipv6_nexthop = "2001:db8::1""#
+        };
+
+        // Both hold changes skip hot application. Only the final cap-only
+        // edit actually installs the pending export setting on the session.
+        for (hold, cap, med) in [(60, 120, 10), (90, 120, 10), (90, 180, 20)] {
+            let outcome = harness.apply(&config(hold, cap, knob)).await;
+            assert!(
+                matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+                "{outcome:?}"
+            );
+            assert_eq!(
+                harness.export_med_of(&peer),
+                Some(med),
+                "{knob}, hold={hold}"
+            );
+            let updates = harness.counters[&peer.address]
+                .runtime_knobs
+                .lock()
+                .unwrap();
+            if med == 10 {
+                assert!(updates.is_empty());
+                assert_eq!(harness.export_installs("10.9.0.2"), 0);
+            } else {
+                assert_eq!(updates.len(), 1);
+                if private_as {
+                    assert_eq!(updates[0].remove_private_as, RemovePrivateAs::All);
+                } else {
+                    assert_eq!(
+                        updates[0].local_ipv6_nexthop,
+                        Some("2001:db8::1".parse().unwrap())
+                    );
+                }
+            }
+        }
+        harness.shutdown().await;
+    }
+}
+
+#[tokio::test]
 async fn generation_dynamic_hot_group_keeps_mixed_reshape_deferred() {
     let fixture = RsFixture::new();
     let prior = fixture.load();

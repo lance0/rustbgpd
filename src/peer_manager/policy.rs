@@ -5496,7 +5496,7 @@ impl PeerManager {
                         peer_key, target_range.addr, target_range.prefix_len
                     )
                 })?;
-            if managed.dynamic_policy_deferred(&self.current_config) {
+            if managed.dynamic_policy_deferred(&self.current_config, false) {
                 continue;
             }
             targets.push(ResolvedPeerPolicy {
@@ -8512,7 +8512,7 @@ impl PeerManager {
             };
             let is_dynamic = managed.is_dynamic;
             let address = peer_key.address;
-            if managed.dynamic_policy_deferred(next_config) {
+            if managed.dynamic_policy_deferred(next_config, false) {
                 continue;
             }
             // Static neighbors resolve from their `[[neighbors]]` record.
@@ -8850,7 +8850,7 @@ impl PeerManager {
             .iter()
             .filter(|(_, managed)| {
                 managed.remote_asn != self.local_asn
-                    && !managed.dynamic_policy_deferred(&next_config)
+                    && !managed.dynamic_policy_deferred(&next_config, false)
             })
             .map(|(peer, _)| peer.clone())
             .collect();
@@ -9031,7 +9031,7 @@ impl PeerManager {
             .iter()
             .filter(|(_, managed)| {
                 managed.remote_asn != self.local_asn
-                    && !managed.dynamic_policy_deferred(&next_config)
+                    && !managed.dynamic_policy_deferred(&next_config, false)
             })
             .map(|(peer, _)| peer.clone())
             .collect();
@@ -9782,7 +9782,11 @@ impl PeerManager {
                 )
                 .map_err(catalog_config_error)?;
             let mut next = Self::peer_manager_config_from_resolved(resolved, false);
-            if managed.dynamic_policy_deferred(next_config) {
+            if managed.dynamic_policy_deferred(next_config, true) {
+                // A later limit-only edit must not bring forward the other
+                // half of a deferred export change under the old chains.
+                next.local_ipv6_nexthop = prior.local_ipv6_nexthop;
+                next.remove_private_as = prior.remove_private_as;
                 next.import_policy = managed.import_policy.as_ref().map(PolicyChain::share);
                 next.export_policy = managed.export_policy.as_ref().map(PolicyChain::share);
             }

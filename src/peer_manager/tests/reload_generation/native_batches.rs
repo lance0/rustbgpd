@@ -714,7 +714,7 @@ async fn seed_controlled_route(tx: &mpsc::Sender<RibUpdate>) -> rustbgpd_wire::P
     target
 }
 
-async fn dynamic_rs_reload_delivers(control_before: bool, control_after: bool) -> bool {
+async fn dynamic_rs_reload_delivers(control_before: bool, control_after: bool, hold: u16) -> bool {
     let fixture = RsFixture::new();
     let old = dynamic_rs_config(&fixture, control_before, 90, "198.51.100.0/24");
     let (mut harness, _writers) = registered_generation(&old).await;
@@ -773,12 +773,6 @@ async fn dynamic_rs_reload_delivers(control_before: bool, control_after: bool) -
     .await
     .expect("initial replay did not end");
 
-    // The controls exercise a live policy-only edit, not a deferred hold-time change.
-    let hold = if control_before == control_after {
-        90
-    } else {
-        60
-    };
     let candidate = dynamic_rs_config(&fixture, control_after, hold, "203.0.113.0/24");
     let outcome = harness.apply(&candidate).await;
     assert!(
@@ -814,20 +808,23 @@ async fn dynamic_rs_reload_delivers(control_before: bool, control_after: bool) -
 
 #[tokio::test]
 async fn dynamic_rs_reload_does_not_mix_new_chain_with_old_rs_control() {
-    assert!(
-        !Box::pin(dynamic_rs_reload_delivers(false, true)).await,
-        "new policy allows the route, old RS control (knob off) delivers it, but the committed config suppresses 0:65030"
-    );
+    // With hold unchanged, only the RS-control difference can defer policy.
+    for hold in [90, 60] {
+        assert!(
+            !Box::pin(dynamic_rs_reload_delivers(false, true, hold)).await,
+            "old policy denies the route, new RS control suppresses 0:65030 (hold={hold})"
+        );
+    }
 }
 
 #[tokio::test]
 async fn dynamic_rs_reload_controls_policy_move_and_rs_suppression() {
     assert!(
-        Box::pin(dynamic_rs_reload_delivers(false, false)).await,
+        Box::pin(dynamic_rs_reload_delivers(false, false, 90)).await,
         "without RS control the moved allow policy must deliver the route"
     );
     assert!(
-        !Box::pin(dynamic_rs_reload_delivers(true, true)).await,
+        !Box::pin(dynamic_rs_reload_delivers(true, true, 90)).await,
         "with RS control on from the start, the 0:65030 tag suppresses the route"
     );
 }
@@ -835,11 +832,12 @@ async fn dynamic_rs_reload_controls_policy_move_and_rs_suppression() {
 #[tokio::test]
 async fn dynamic_reshape_pins_both_chains_through_later_hot_and_dataset_reloads() {
     let fixture = RsFixture::new();
-    let write = |hold: u16, cap: u16, deny: &str| {
+    let write = |hold: u16, cap: u16, deny: &str, nexthop: &str| {
         let group = format!(
             r#"[peer_groups.members]
 hold_time = {hold}
 gr_peer_restart_time_max = {cap}
+local_ipv6_nexthop = "{nexthop}"
 route_server_client = true
 rs_control_communities = false
 import_policy_chain = ["members-out"]
@@ -851,7 +849,7 @@ remote_asn = 65030"#
         );
         write_bound_config(&fixture, false, deny, true, &group);
     };
-    write(90, 120, "198.51.100.0/24");
+    write(90, 120, "198.51.100.0/24", "2001:db8::1");
     let mut harness = GenerationHarness::new(&fixture.load());
     let peer = harness.add_dynamic("10.9.0.2", "members", true);
     let _writers = register_inventory(&mut harness).await;
@@ -860,12 +858,34 @@ remote_asn = 65030"#
         Ipv4Addr::new(198, 51, 100, 0),
         24,
     )));
-    for (hold, cap, deny, expected) in [
-        (60, 120, "203.0.113.0/24", PolicyAction::Deny),
-        (60, 180, "192.0.2.0/24", PolicyAction::Deny),
-        (90, 180, "203.0.113.0/24", PolicyAction::Permit),
+    for (hold, cap, deny, nexthop, expected) in [
+        (60, 120, "203.0.113.0/24", "2001:db8::1", PolicyAction::Deny),
+        (60, 180, "192.0.2.0/24", "2001:db8::1", PolicyAction::Deny),
+        (
+            90,
+            180,
+            "203.0.113.0/24",
+            "2001:db8::1",
+            PolicyAction::Permit,
+        ),
+        // A cap-only update while hold is deferred must not pull the
+        // pending next hop into the old policy.
+        (
+            60,
+            180,
+            "198.51.100.0/24",
+            "2001:db8::2",
+            PolicyAction::Permit,
+        ),
+        (
+            60,
+            240,
+            "198.51.100.0/24\n192.0.2.0/24",
+            "2001:db8::2",
+            PolicyAction::Permit,
+        ),
     ] {
-        write(hold, cap, deny);
+        write(hold, cap, deny, nexthop);
         let (candidate, actions, datasets) =
             prepare_condition_dataset_candidate(&fixture, &harness.mgr.current_config);
         let outcome = Box::pin(
@@ -881,6 +901,10 @@ remote_asn = 65030"#
         let managed = &harness.mgr.peers[&peer];
         assert_eq!(managed.transport_config.peer.hold_time, 90);
         assert_eq!(managed.transport_config.gr_peer_restart_time_max, cap);
+        assert_eq!(
+            managed.transport_config.local_ipv6_nexthop,
+            Some("2001:db8::1".parse().unwrap())
+        );
         let export =
             rib_installed_export_chain(&harness.mgr.rib_tx, harness.mgr.rib_peer_of(&peer))
                 .await
