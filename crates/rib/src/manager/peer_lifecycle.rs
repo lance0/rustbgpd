@@ -3003,22 +3003,26 @@ impl RibManager {
         // check needs the staged OPEN context; without it nothing is removed.
         // The F bit is not consulted (see rfc-notes, "All GR Families
         // Retained").
-        let unlisted_families: Vec<(Afi, Safi)> = gr_context
+        let (gr_omitted, llgr_omitted): (Vec<_>, Vec<_>) = gr_context
             .as_ref()
             .map(|context| {
-                let gr_phase = self
+                let gr_omitted = self
                     .gr_peers
                     .get(&peer)
                     .into_iter()
                     .flatten()
-                    .filter(|family| !context.peer_gr_families.contains(family));
-                let llgr_phase = self
+                    .filter(|family| !context.peer_gr_families.contains(family))
+                    .copied()
+                    .collect();
+                let llgr_omitted = self
                     .llgr_peers
                     .get(&peer)
                     .into_iter()
                     .flatten()
-                    .filter(|family| !negotiated_llgr_families.contains(family));
-                gr_phase.chain(llgr_phase).copied().collect()
+                    .filter(|family| !negotiated_llgr_families.contains(family))
+                    .copied()
+                    .collect();
+                (gr_omitted, llgr_omitted)
             })
             .unwrap_or_default();
 
@@ -3062,7 +3066,21 @@ impl RibManager {
             self.arm_gr_timer(peer, srt, srt);
             info!(%peer, stale_routes_time = srt, "peer re-established during LLGR — waiting for End-of-RIB");
         }
-        for (afi, safi) in unlisted_families {
+        for &(afi, safi) in &gr_omitted {
+            let keep_llgr = negotiated_llgr_families.contains(&(afi, safi))
+                && !llgr_omitted.contains(&(afi, safi));
+            if keep_llgr {
+                info!(%peer, ?afi, ?safi, "re-established session omits a retained family from GR but still lists it for LLGR — removing only its GR-stale routes");
+                self.remove_unrefreshed_gr_family_keeping_llgr(peer, afi, safi);
+            } else {
+                info!(%peer, ?afi, ?safi, "re-established session does not list a retained family in its GR/LLGR capability — removing its stale routes");
+                self.remove_unrefreshed_stale_family(peer, afi, safi);
+            }
+        }
+        for &(afi, safi) in &llgr_omitted {
+            if gr_omitted.contains(&(afi, safi)) {
+                continue;
+            }
             info!(%peer, ?afi, ?safi, "re-established session does not list a retained family in its GR/LLGR capability — removing its stale routes");
             self.remove_unrefreshed_stale_family(peer, afi, safi);
         }

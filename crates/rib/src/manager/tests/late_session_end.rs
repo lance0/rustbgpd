@@ -1451,6 +1451,50 @@ async fn second_reconnect_must_list_the_original_llgr_family() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn second_reconnect_omitting_only_gr_keeps_the_original_llgr_path() {
+    for end_first in [true, false] {
+        for expire in [false, true] {
+            let mut m = test_manager();
+            replay_before_expiry(&mut m, true).await;
+            let key = (peer(), Afi::Ipv4, Safi::Unicast);
+            let deadline = m.llgr_stale_deadlines[&key];
+            if end_first {
+                m.handle_update(llgr_restart_end(2));
+            }
+
+            // Session 2 refreshed only route 1. Session 3 drops IPv4 from
+            // GR, but preserves forwarding and still lists IPv4 for LLGR.
+            let mut llgr = llgr_both();
+            llgr[0].forwarding_preserved = true;
+            m.handle_update(reconnect_context(3, vec![DUAL_STACK[1]], llgr));
+            peer_up_superseding(&mut m, 3, Some(2));
+            assert_eq!(held(&m, 1), None, "GR-stale path must be removed");
+            assert!(m.loc_rib.get(&v4(1)).is_none());
+            assert_eq!(
+                held(&m, 2),
+                Some((false, true, true)),
+                "end_first={end_first}"
+            );
+            assert!(m.loc_rib.get(&v4(2)).unwrap().is_llgr_stale);
+            assert_eq!(m.llgr_stale_deadlines[&key], deadline);
+            assert_eq!(super::gr_llgr::gr_gauges(&m, peer()), (1.0, 1.0));
+
+            announce(&mut m, 3, 1);
+            if expire {
+                tokio::time::advance(deadline - tokio::time::Instant::now()).await;
+                m.sweep_expired_llgr_stale(deadline);
+            } else {
+                end_of_rib(&mut m, 3);
+            }
+            assert_eq!(held(&m, 1), Some((false, false, true)));
+            assert_eq!(held(&m, 2), None);
+            assert!(m.loc_rib.get(&v4(2)).is_none());
+            assert!(!m.llgr_stale_deadlines.contains_key(&key));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn original_llst_while_down_expires_both_stale_kinds_without_renewal() {
     let mut m = test_manager();
     replay_before_expiry(&mut m, true).await;
