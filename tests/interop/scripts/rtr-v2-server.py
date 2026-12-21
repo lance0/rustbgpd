@@ -12,6 +12,7 @@ import json
 import os
 import socket
 import struct
+import threading
 import time
 
 LISTEN_PORT = int(os.environ.get("RTR_LISTEN_PORT", "3323"))
@@ -21,9 +22,9 @@ LISTEN_PORT = int(os.environ.get("RTR_LISTEN_PORT", "3323"))
 TCP_MD5_KEY = os.environ.get("RTR_TCP_MD5_KEY", "").encode()
 SESSION_ID = 1
 SERIAL = 1
-REFRESH = 30
-RETRY = 5
-EXPIRE = 120
+REFRESH = int(os.environ.get("RTR_REFRESH", "30"))
+RETRY = int(os.environ.get("RTR_RETRY", "5"))
+EXPIRE = int(os.environ.get("RTR_EXPIRE", "120"))
 OUTPUT_FILE = "/tmp/rtr-server-status.json"
 
 # RTR protocol versions
@@ -59,6 +60,20 @@ ASPAS = [
     (1, 65004, [65099]),         # 65004 only authorizes 65099 (not 65002)
 ]
 # Note: 65005 has NO ASPA record → Unknown
+
+if os.environ.get("RTR_RECORDS_JSON"):
+    with open(os.environ["RTR_RECORDS_JSON"], encoding="utf-8") as records_file:
+        records = json.load(records_file)
+    ROAS = [
+        (1, row["prefix_len"], row["max_len"], socket.inet_aton(row["prefix"]), row["asn"])
+        for row in records.get("roas", [])
+    ]
+    ASPAS = [
+        (1, row["customer"], row["providers"])
+        for row in records.get("aspas", [])
+    ]
+
+STATUS_LOCK = threading.Lock()
 
 
 def recv_exact(sock, n):
@@ -201,8 +216,9 @@ def write_status(queries_served):
         "queries_served": queries_served,
         "timestamp": time.time(),
     }
-    with open(OUTPUT_FILE, "w") as f:
-        json.dump(status, f)
+    with STATUS_LOCK:
+        with open(OUTPUT_FILE, "w") as f:
+            json.dump(status, f)
 
 
 def install_tcp_md5(sock, key):
@@ -232,7 +248,12 @@ def main():
         print("RTR: TCP MD5 required from every peer", flush=True)
     srv.bind(("0.0.0.0", LISTEN_PORT))
     srv.listen(2)
-    srv.settimeout(300)
+    # No accept timeout: an established RTR client can stay connected for the
+    # whole test run, and exiting accept() would kill the daemon client
+    # threads. The server runs until its harness stops it: the M27/M104 lab
+    # containers are stopped by containerlab destroy (the CI action always
+    # destroys the topology), and test-rtr-tcp-md5 kills the local process.
+    # M59 uses its separate unchanged rtr-v2-server-m59.py.
 
     print(f"RTR v2 server listening on :{LISTEN_PORT}", flush=True)
     write_status(0)
@@ -240,9 +261,9 @@ def main():
     try:
         while True:
             conn, addr = srv.accept()
-            handle_client(conn, addr)
-    except socket.timeout:
-        print("RTR: no connections for 5 minutes, exiting", flush=True)
+            threading.Thread(
+                target=handle_client, args=(conn, addr), daemon=True
+            ).start()
     except KeyboardInterrupt:
         print("RTR: shutting down", flush=True)
     finally:

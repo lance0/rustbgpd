@@ -1,0 +1,14 @@
+protocol rpki rpki_aspa {
+       aspa { table ASPA; };
+
+       # ASPA payloads require RTR version 2 (ARouteServer 1.27 rpki.j2).
+       min version 2;
+
+       remote 192.0.2.14;
+       port 3323;
+
+       refresh keep 30;
+       retry keep 5;
+       expire keep 600;
+       transport tcp;
+}
