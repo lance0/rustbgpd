@@ -503,7 +503,7 @@ async fn check_bound_replay(dataset: bool) {
     }
 }
 
-fn write_bound_config(fixture: &RsFixture, control: bool, deny: &str, dataset: bool) {
+fn write_bound_config(fixture: &RsFixture, control: bool, deny: &str, dataset: bool, extra: &str) {
     let path = fixture.dir.path().join("members.rpol");
     let (declaration, binding) = if dataset {
         std::fs::write(fixture.dir.path().join("primary.list"), deny).unwrap();
@@ -540,6 +540,7 @@ families = ["ipv4_unicast"]
 route_server_client = true
 rs_control_communities = {control}
 export_policy_chain = ["members-out"]
+{extra}
 "#
     ));
 }
@@ -547,9 +548,9 @@ export_policy_chain = ["members-out"]
 async fn bound_replay(prior: bool, next: bool, dataset: bool) -> bool {
     use rustbgpd_wire::{Origin, PathAttribute};
     let fixture = RsFixture::new();
-    write_bound_config(&fixture, prior, "198.51.100.0/24", dataset);
+    write_bound_config(&fixture, prior, "198.51.100.0/24", dataset, "");
     let old = fixture.load();
-    write_bound_config(&fixture, next, "203.0.113.0/24", dataset);
+    write_bound_config(&fixture, next, "203.0.113.0/24", dataset, "");
     let (candidate, actions, datasets) = if dataset {
         prepare_condition_dataset_candidate(&fixture, &old)
     } else {
@@ -645,6 +646,82 @@ async fn bound_replay(prior: bool, next: bool, dataset: bool) -> bool {
     }
     harness.shutdown().await;
     delivered
+}
+
+#[tokio::test]
+async fn rebind_isolates_both_directions_and_rollback_restores_live_datasets() {
+    let fixture = RsFixture::new();
+    let shared = r#"
+import_policy_chain = ["members-out"]
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+route_server_client = true
+rs_control_communities = false
+import_policy_chain = ["members-out"]
+export_policy_chain = ["members-out"]"#;
+    write_bound_config(&fixture, false, "198.51.100.0/24", true, shared);
+    let old = fixture.load();
+    let mut harness = GenerationHarness::new(&old);
+    let bound = harness.add_bound_interface_only("swp1", "fe80::2", 7);
+    let other = key("10.0.0.2".parse().unwrap());
+    let _writers = register_inventory(&mut harness).await;
+    write_bound_config(&fixture, true, "203.0.113.0/24", true, shared);
+    // The continuing member refuses the first refresh after publication.
+    harness.counters[&other.address]
+        .refresh_failures
+        .lock()
+        .unwrap()
+        .push_back(rustbgpd_transport::PeerCommandError::SendFailed(
+            "refused after publication".to_owned(),
+        ));
+    let mut route = sample_route();
+    route.prefix = Some(rustbgpd_wire::Prefix::V4(rustbgpd_wire::Ipv4Prefix::new(
+        Ipv4Addr::new(198, 51, 100, 0),
+        24,
+    )));
+    for rollback in [true, false] {
+        let (candidate, actions, datasets) = prepare_condition_dataset_candidate(&fixture, &old);
+        let outcome = Box::pin(
+            harness
+                .mgr
+                .apply_reload_generation(candidate, actions, datasets),
+        )
+        .await;
+        if rollback {
+            assert!(
+                matches!(outcome, ReloadGenerationOutcome::FullyCompensated(_)),
+                "{outcome:?}"
+            );
+        } else {
+            assert!(
+                matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+                "{outcome:?}"
+            );
+        }
+        let live = old.policy.dataset_bindings.get("primary").unwrap();
+        for peer in [&bound, &other] {
+            let export =
+                rib_installed_export_chain(&harness.mgr.rib_tx, harness.mgr.rib_peer_of(peer))
+                    .await
+                    .unwrap();
+            let import = harness.mgr.peers[peer].import_policy.as_ref().unwrap();
+            let expected = if rollback || peer == &bound {
+                PolicyAction::Deny
+            } else {
+                PolicyAction::Permit
+            };
+            for chain in [import.compiled(), export.as_ref()] {
+                assert_eq!(chain.evaluate(&route).action, expected, "{peer}");
+                assert_eq!(
+                    Arc::ptr_eq(&chain.datasets[0].handle, live),
+                    rollback || peer == &other,
+                    "only the retiring session stops following later updates"
+                );
+            }
+        }
+    }
+    harness.shutdown().await;
 }
 
 const INVENTORY_ROWS: u16 = 128;

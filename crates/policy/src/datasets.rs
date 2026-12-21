@@ -197,6 +197,8 @@ pub struct DatasetHandle {
     name: Arc<str>,
     kind: DatasetKind,
     current: ArcSwap<DatasetSnapshot>,
+    /// Retirement copies must not join a live policy's update group.
+    pub(crate) retiring: bool,
     /// Most recent refresh failure; load-path only, never touched by
     /// evaluation. Cleared on the next successful refresh.
     last_error: Mutex<Option<String>>,
@@ -228,6 +230,20 @@ impl DatasetHandle {
             name: Arc::from(name),
             kind,
             current: ArcSwap::new(snapshot),
+            retiring: false,
+            last_error: Mutex::new(None),
+        }
+    }
+
+    /// Keep a retiring session on the current contents across publication.
+    /// Share the indexed data, but never publish to this copy.
+    #[must_use]
+    pub fn retirement_copy(&self) -> Self {
+        Self {
+            name: Arc::clone(&self.name),
+            kind: self.kind,
+            current: ArcSwap::new(self.pin()),
+            retiring: true,
             last_error: Mutex::new(None),
         }
     }

@@ -7370,11 +7370,22 @@ policy peer-guard {
         assert_eq!(chain.evaluate(&ctx).action, PolicyAction::Deny);
 
         let before_swap = chain.clone();
+        let mut retiring = chain.clone();
+        retiring.datasets[0].handle = Arc::new(customers.retirement_copy());
+        assert_ne!(
+            chain, retiring,
+            "retiring readers cannot share a live table"
+        );
         customers
             .refresh(DatasetData::Asn(AsnSet::new([64500, 64999])))
             .expect("content changed");
         // Same chain instance, new verdict: the swap reached it.
         assert_eq!(chain.evaluate(&ctx).action, PolicyAction::Permit);
+        assert_eq!(retiring.evaluate(&ctx).action, PolicyAction::Deny);
+        let mut later = chain.clone();
+        later.datasets[0].handle = Arc::new(customers.retirement_copy());
+        assert_ne!(retiring, later, "different retirements read different data");
+        assert_eq!(later.evaluate(&ctx).action, PolicyAction::Permit);
         // …and identity is stable: content is data, not program
         // (ADR-0103 Decision 5.3).
         assert_eq!(chain, before_swap);
