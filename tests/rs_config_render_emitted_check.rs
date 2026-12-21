@@ -104,6 +104,51 @@ fn emitted_config_passes_rustbgpd_check_strict() {
     );
 }
 
+#[test]
+/// An enabled RTR-sourced ASPA context renders import rejection, the export
+/// deny/strip policy, and RTR caches, and the daemon's strict check accepts it
+/// (which also compiles the emitted `.rpol` policy).
+fn emitted_rtr_aspa_policy_passes_rpol_and_daemon_checks() {
+    let mut value: serde_yaml::Value = serde_yaml::from_str(FIXTURE).expect("fixture parses");
+    value["clients"]
+        .as_sequence_mut()
+        .expect("clients list")
+        .retain(|c| c["id"].as_str() != Some("AS51325_1"));
+    value["irrdb_info"]
+        .as_mapping_mut()
+        .expect("irrdb_info mapping")
+        .remove(serde_yaml::Value::String("AS51325_bundle".to_owned()));
+    value["aspa_supported_by_target"] = true.into();
+    value["rpki_aspas"] = serde_yaml::from_str("[]").unwrap();
+    value["cfg"]["rpki_aspas"] = serde_yaml::from_str("{source: rtr}").unwrap();
+    value["cfg"]["filtering"]["rpki_aspa_verification"] =
+        serde_yaml::from_str("{enabled: true, reject_invalid: true}").unwrap();
+    value["cfg"]["communities"]["rpki_aspa_verification_valid"] =
+        serde_yaml::from_str("{std: '65500:40', lrg: '65500:1:40'}").unwrap();
+    let rendered = render(&serde_yaml::to_string(&value).unwrap(), &rtr_options()).unwrap();
+    let config = &rendered.files["config.toml"];
+    assert!(
+        config.contains("\n[rpki]\n[[rpki.cache_servers]]\naddress = \"127.0.0.1:3323\"\n"),
+        "{config}"
+    );
+    assert!(
+        config.contains("\nexport_chain = [\"rs-aspa-export\", \"rs-transparent-export\"]\n"),
+        "{config}"
+    );
+    assert!(
+        rendered.files["policy/client-as4242-1.rpol"]
+            .contains("term reject-aspa-invalid { if route.aspa == invalid { reject } }")
+    );
+    assert!(
+        rendered.files["policy/client-as4242-1.rpol"]
+            .contains("term tag-aspa-valid { if route.aspa == valid { add community 65500:40; add large-community 65500:1:40 } }")
+    );
+    assert!(rendered.files["policy/rs-hygiene.rpol"].contains(
+        "term strip-aspa-valid { remove community 65500:40; remove large-community 65500:1:40 }"
+    ));
+    assert_candidate_passes_checks(&rendered.files);
+}
+
 fn assert_candidate_passes_checks(files: &std::collections::BTreeMap<String, String>) {
     for (path, source) in files.iter().filter(|(path, _)| path.ends_with(".rpol")) {
         let report = rustbgpd_policy::rpol::check_rpol(source);

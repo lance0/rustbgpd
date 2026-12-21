@@ -3430,7 +3430,7 @@ fn allow_as_set_is_refused_at_both_levels() {
 }
 
 #[test]
-fn aspa_verification_is_refused_at_both_levels() {
+fn aspa_verification_renders_rtr_and_refuses_json_and_per_client_enable() {
     let general = (
         "    rpki_aspa_verification:\n      enabled: false\n",
         "    rpki_aspa_verification:\n      enabled: true\n",
@@ -3439,34 +3439,190 @@ fn aspa_verification_is_refused_at_both_levels() {
         "      rpki_aspa_verification:\n        enabled: false\n",
         "      rpki_aspa_verification:\n        enabled: true\n",
     );
-    for (edits, scope) in [
-        (
-            &[general][..],
-            "filtering.rpki_aspa_verification is enabled",
+    let source_rtr = ("    source: json\n", "    source: rtr\n");
+
+    // ARouteServer's default file source is not something the daemon can read.
+    let items = refusals(render(&ars_127(&[general]), &rtr_options()));
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert!(
+        items[0].contains("cfg.rpki_aspas.source=json") && items[0].contains("RTR version 2"),
+        "{items:?}"
+    );
+
+    // Enabled with source rtr renders RTR caches, import rejection, and the
+    // export-side deny/strip policy.
+    let rendered =
+        render(&ars_127(&[general, source_rtr]), &rtr_options()).expect("rtr ASPA renders");
+    let config = &rendered.files["config.toml"];
+    assert!(
+        config.contains("\n[rpki]\n[[rpki.cache_servers]]\naddress = \"127.0.0.1:3323\"\n"),
+        "{config}"
+    );
+    assert!(
+        config.contains("\nexport_chain = [\"rs-aspa-export\", \"rs-transparent-export\"]\n"),
+        "{config}"
+    );
+    let client_rpol = &rendered.files["policy/client-as64500-1.rpol"];
+    assert!(
+        client_rpol.contains("term reject-aspa-invalid { if route.aspa == invalid { reject } }"),
+        "{client_rpol}"
+    );
+    assert!(
+        client_rpol.contains("test client-as64500-1-aspa-invalid-is-rejected"),
+        "{client_rpol}"
+    );
+    let hygiene = &rendered.files["policy/rs-hygiene.rpol"];
+    assert!(
+        hygiene.contains(
+            "policy rs-aspa-export {\n\
+             \x20   term deny-aspa-invalid { if route.aspa == invalid { reject } }\n}"
         ),
-        (
-            &[client],
-            "client AS64500_1: rpki_aspa_verification is enabled",
-        ),
-        (
-            &[general, client],
-            "filtering.rpki_aspa_verification is enabled",
-        ),
-    ] {
-        let items = refusals(render(&ars_127(edits), &rtr_options()));
-        assert_eq!(items.len(), 1, "{items:?}");
-        assert!(items[0].starts_with(scope), "{items:?}");
-        assert!(items[0].contains("set enabled to False"), "{items:?}");
+        "{hygiene}"
+    );
+    for rpol in ["policy/rs-hygiene.rpol", "policy/client-as64500-1.rpol"] {
+        let report = run_rpol_tests(&rendered.files[rpol]).unwrap();
+        assert!(report.all_passed(), "{rpol}: {:?}", report.failures);
     }
-    // `reject_invalid` does nothing while verification is off.
-    let inert = ars_127(&[(
-        "      rpki_aspa_verification:\n        enabled: false\n        reject_invalid: true\n",
-        "      rpki_aspa_verification:\n        enabled: false\n        reject_invalid: false\n",
-    )]);
+
+    // A client copying the general enabled value renders without a second refusal.
+    render(&ars_127(&[general, source_rtr, client]), &rtr_options())
+        .expect("general + client enabled renders");
+    // The BIRD template ignores a client's enabled flag; enabling only there is
+    // refused instead of being silently dropped.
+    let items = refusals(render(&ars_127(&[client, source_rtr]), &rtr_options()));
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert!(
+        items[0].starts_with("client AS64500_1: rpki_aspa_verification is enabled"),
+        "{items:?}"
+    );
+    assert!(items[0].contains("set enabled to False"), "{items:?}");
+    // RTR source requires a cache address.
+    let items = refusals(render(
+        &ars_127(&[general, source_rtr]),
+        &Options::default(),
+    ));
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert!(items[0].contains("--rtr-cache"), "{items:?}");
+    // Unknown source is refused while verification is enabled.
+    let source_unknown = ("    source: json\n", "    source: http\n");
+    let items = refusals(render(&ars_127(&[general, source_unknown]), &rtr_options()));
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert!(
+        items[0].contains("unknown cfg.rpki_aspas.source `http`"),
+        "{items:?}"
+    );
+
+    // `reject_invalid` does nothing while verification is off, and the source
+    // is likewise inert while off.
+    let inert = ars_127(&[
+        (
+            "      rpki_aspa_verification:\n        enabled: false\n        reject_invalid: true\n",
+            "      rpki_aspa_verification:\n        enabled: false\n        reject_invalid: false\n",
+        ),
+        source_rtr,
+    ]);
     assert_eq!(
         render(&inert, &Options::default()).unwrap().files,
         render(ARS_127, &Options::default()).unwrap().files
     );
+}
+
+#[test]
+fn aspa_verification_tags_and_per_client_reject_follow_arouteserver() {
+    let general = (
+        "    rpki_aspa_verification:\n      enabled: false\n",
+        "    rpki_aspa_verification:\n      enabled: true\n",
+    );
+    let source_rtr = ("    source: json\n", "    source: rtr\n");
+    let client_reject_false = (
+        "      rpki_aspa_verification:\n        enabled: false\n        reject_invalid: true\n",
+        "      rpki_aspa_verification:\n        enabled: false\n        reject_invalid: false\n",
+    );
+    let rendered = render(
+        &ars_127(&[general, source_rtr, client_reject_false]),
+        &rtr_options(),
+    )
+    .expect("per-client reject_invalid: false renders");
+    let client = &rendered.files["policy/client-as64500-1.rpol"];
+    assert!(
+        !client.contains("term reject-aspa-invalid"),
+        "per-client reject_invalid: false must keep ASPA-invalid routes:\n{client}"
+    );
+    assert!(
+        rendered.files["config.toml"]
+            .contains("\nexport_chain = [\"rs-aspa-export\", \"rs-transparent-export\"]\n"),
+        "{}",
+        rendered.files["config.toml"]
+    );
+    let with_test = format!(
+        "{client}\n\
+         test aspa-invalid-accepted-when-reject-disabled {{\n\
+         \x20   dataset client-as64500-1-origins {{ 64496 }}\n\
+         \x20   dataset client-as64500-1-prefixes {{ 192.0.2.0/24 }}\n\
+         \x20   route {{ prefix 192.0.2.0/24; as-path \"64496\"; aspa invalid }}\n\
+         \x20   expect client-as64500-1 == accept\n\
+         }}\n"
+    );
+    let report = run_rpol_tests(&with_test).unwrap();
+    assert!(report.all_passed(), "{:?}", report.failures);
+    let report = run_rpol_tests(&rendered.files["policy/rs-hygiene.rpol"]).unwrap();
+    assert!(report.all_passed(), "{:?}", report.failures);
+
+    let unset = |name: &str| {
+        format!(
+            "    {name}:\n      ext: null\n      lrg: null\n      peer_as: false\n      std: null\n"
+        )
+    };
+    let set = |name: &str, lrg: &str, std: &str| {
+        format!(
+            "    {name}:\n      ext: null\n      lrg: {lrg}\n      peer_as: false\n      std: {std}\n"
+        )
+    };
+    let mut text = ars_127(&[general, source_rtr]);
+    for (name, lrg, std) in [
+        ("rpki_aspa_verification_valid", "64496:40:1", "64512:41"),
+        ("rpki_aspa_verification_unknown", "64496:40:2", "64512:42"),
+        ("rpki_aspa_verification_invalid", "64496:40:3", "64512:43"),
+    ] {
+        assert!(text.contains(&unset(name)), "{name}");
+        text = text.replace(&unset(name), &set(name, lrg, std));
+    }
+    let rendered = render(&text, &rtr_options()).expect("ASPA tags render");
+    let client = &rendered.files["policy/client-as64500-1.rpol"];
+    for term in [
+        "term tag-aspa-valid { if route.aspa == valid { add community 64512:41; add large-community 64496:40:1 } }",
+        "term tag-aspa-unknown { if route.aspa == unknown { add community 64512:42; add large-community 64496:40:2 } }",
+        "term tag-aspa-invalid { if route.aspa == invalid { add community 64512:43; add large-community 64496:40:3 } }",
+    ] {
+        assert!(client.contains(term), "{term}\n{client}");
+    }
+    let hygiene = &rendered.files["policy/rs-hygiene.rpol"];
+    for term in [
+        "term strip-aspa-valid { remove community 64512:41; remove large-community 64496:40:1 }",
+        "term strip-aspa-unknown { remove community 64512:42; remove large-community 64496:40:2 }",
+        "term strip-aspa-invalid { remove community 64512:43; remove large-community 64496:40:3 }",
+    ] {
+        assert!(hygiene.contains(term), "{term}\n{hygiene}");
+    }
+    let with_tests = format!(
+        "{client}\n\
+         test aspa-valid-route-tags {{\n\
+         \x20   dataset client-as64500-1-origins {{ 64496 }}\n\
+         \x20   dataset client-as64500-1-prefixes {{ 192.0.2.0/24 }}\n\
+         \x20   route {{ prefix 192.0.2.0/24; as-path \"64496\"; aspa valid }}\n\
+         \x20   expect client-as64500-1 == accept with community 64512:41, large-community 64496:40:1\n\
+         }}\n\
+         test aspa-unknown-route-tags {{\n\
+         \x20   dataset client-as64500-1-origins {{ 64496 }}\n\
+         \x20   dataset client-as64500-1-prefixes {{ 192.0.2.0/24 }}\n\
+         \x20   route {{ prefix 192.0.2.0/24; as-path \"64496\"; aspa unknown }}\n\
+         \x20   expect client-as64500-1 == accept with community 64512:42, large-community 64496:40:2\n\
+         }}\n"
+    );
+    let report = run_rpol_tests(&with_tests).unwrap();
+    assert!(report.all_passed(), "{:?}", report.failures);
+    let report = run_rpol_tests(hygiene).unwrap();
+    assert!(report.all_passed(), "{:?}", report.failures);
 }
 
 #[test]

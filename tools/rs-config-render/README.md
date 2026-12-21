@@ -442,10 +442,10 @@ the renderer does with the options those releases added:
 | Option | Since | Rendered as |
 |---|---|---|
 | `filtering.allow_as_set` | 1.24 | `False` (the default) is what the daemon always does: a route with an AS_SET in its AS_PATH is treated as withdrawn. `True` is refused, general or per client |
-| `filtering.rpki_aspa_verification` | 1.25 | refused when `enabled` is true, general or per client; see [ASPA verification](#aspa-verification) |
-| `communities.rpki_aspa_verification_valid`, `_unknown`, `_invalid` | 1.25 | scrubbed on entry, as arouteserver does even with verification off |
+| `filtering.rpki_aspa_verification` | 1.25 | enabled with `cfg.rpki_aspas.source: rtr` and `--rtr-cache` renders import rejection/tagging and export filtering; JSON or unset source and a per-client `enabled: true` with the general switch off are refused; see [ASPA verification](#aspa-verification) |
+| `communities.rpki_aspa_verification_valid`, `_unknown`, `_invalid` | 1.25 | scrubbed on entry always; added as state tags on import while ASPA verification is enabled and stripped on export |
 | `communities.rpki_aspa_verification_not_performed` | 1.25 | refused when configured |
-| `communities.reject_cause_map` entry `16` | 1.25 | refused when configured and a client uses `tag_and_reject` (the cause is ASPA-invalid, which a rendered policy never reports) |
+| `communities.reject_cause_map` entry `16` | 1.25 | refused when configured and a client uses `tag_and_reject` (the rendered import policy rejects ASPA-invalid without emitting a reject-cause community) |
 | `blackhole_filtering.client_community` | 1.27 | rendered in each client's blackhole export policy; see [Client RTBH community](#client-rtbh-community) |
 
 The renderer auto-detects and ingests both on-disk forms of
@@ -473,8 +473,8 @@ and against a live run of the pinned arouteserver image by
 | File | Contents |
 |---|---|
 | `config.toml` | RS globals, RPKI cache servers, one `[[neighbors]]` per client: transparent `route_server_client` session, `role = "route_server"` (plus `strict_role = true` when the client's effective `roles.strict_mode` is on), `md5_password` from the client's `password`, strict next-hop ownership, an explicit `rs_control_communities` (on only when the site configures exactly the daemon's control matrix, see below), both unicast families on an RFC 8950 session, per-family max-prefix ceilings and OpenBGPD-style timed restart, per-client import policy chain, `per_client_best` (or Add-Path when the context enables it); plus `ebgp_requires_policy = true` and explicit transparent or blackhole-aware export chains |
-| `policy/rs-hygiene.rpol` | Shared import hygiene: scrub every configured `*_validated_*` tag (`route_validated_via_white_list`, `prefix_validated_via_rpki_roas`, `prefix_validated_via_arin_whois_db_dump`, `prefix_validated_via_registrobr_whois_db_dump`) whether or not the renderer sets it, and every configured internal `rpki_bgp_origin_validation_valid`/`unknown`/`invalid`, `rpki_aspa_verification_valid`/`unknown`/`invalid`, or `reject_cause_map_*` community and every `custom_communities` entry (the renderer sets none of these); reject invalid/private/reserved ASNs in the path, transit-free ASNs (only when `transit_free.action` is `reject`; a null or absent action disables the filter, as in arouteserver) and never-via-route-servers ASNs, AS_PATH length cap, bogon and black-list prefixes, prefix-length windows, and RPKI origin validation. RPKI-invalid routes are rejected when `rpki_bgp_origin_validation.reject_invalid` is true (the default). With `reject_invalid: false` they are accepted and kept in the Adj-RIB-In, visible to `rbgp rib received` and the explain surfaces, and ordinary RPKI-invalid routes are never announced: the file then also defines `rs-rpki-invalid-export`, which leads every client's export chain, ahead of site hooks and blackhole policy, and rejects them. The exception is an authorized blackhole request (accepted by client import and tagged BLACKHOLE, in a family with an active blackhole policy): as in arouteserver and per [RFC 7999 §3.3](https://www.rfc-editor.org/rfc/rfc7999.html#section-3.3), it is not origin-validated and follows each client's blackhole export policy, including `announce_to_client`. No RFC 8097 validation-state tag is added, because route-server-client export would pass it to every member |
-| `policy/client-<id>.rpol` | Dataset declarations for the client's IRR prefix/origin filters, an RPKI-valid accept term bound to the origin dataset when `irrdb.use_rpki_roas_as_route_objects` is enabled, one ordered accept term per `white_list_route` entry (optionally bound to `route.origin-as`, tagged when the site configures `route_validated_via_white_list` and `tag_as_set`), one accept term (`route.origin-as in … && route.prefix in …`), and an unconditional reject tail |
+| `policy/rs-hygiene.rpol` | Shared import hygiene: scrub every configured `*_validated_*` tag (`route_validated_via_white_list`, `prefix_validated_via_rpki_roas`, `prefix_validated_via_arin_whois_db_dump`, `prefix_validated_via_registrobr_whois_db_dump`) whether or not the renderer sets it, and every configured internal `rpki_bgp_origin_validation_valid`/`unknown`/`invalid`, `rpki_aspa_verification_valid`/`unknown`/`invalid`, or `reject_cause_map_*` community and every `custom_communities` entry (the renderer sets only the ASPA state tags when ASPA verification is enabled); reject invalid/private/reserved ASNs in the path, transit-free ASNs (only when `transit_free.action` is `reject`; a null or absent action disables the filter, as in arouteserver) and never-via-route-servers ASNs, AS_PATH length cap, bogon and black-list prefixes, prefix-length windows, and RPKI origin validation. RPKI-invalid routes are rejected when `rpki_bgp_origin_validation.reject_invalid` is true (the default). With `reject_invalid: false` they are accepted and kept in the Adj-RIB-In, visible to `rbgp rib received` and the explain surfaces, and ordinary RPKI-invalid routes are never announced: the file then also defines `rs-rpki-invalid-export`, which leads every client's export chain, ahead of site hooks and blackhole policy, and rejects them. The exception is an authorized blackhole request (accepted by client import and tagged BLACKHOLE, in a family with an active blackhole policy): as in arouteserver and per [RFC 7999 §3.3](https://www.rfc-editor.org/rfc/rfc7999.html#section-3.3), it is not origin-validated and follows each client's blackhole export policy, including `announce_to_client`. No RFC 8097 validation-state tag is added, because route-server-client export would pass it to every member |
+| `policy/client-<id>.rpol` | Dataset declarations for the client's IRR prefix/origin filters, an RPKI-valid accept term bound to the origin dataset when `irrdb.use_rpki_roas_as_route_objects` is enabled, ASPA state-tag and invalid-rejection terms when ASPA verification is enabled, one ordered accept term per `white_list_route` entry (optionally bound to `route.origin-as`, tagged when the site configures `route_validated_via_white_list` and `tag_as_set`), one accept term (`route.origin-as in … && route.prefix in …`), and an unconditional reject tail |
 | `datasets/client-<id>-origins.list` | Sorted, deduplicated origin ASNs (IRR members plus `white_list_asn`), one canonical entry per line |
 | `datasets/client-<id>-prefixes.list` | Sorted, deduplicated ordinary IRR prefix members plus `white_list_pref` entries (subtree unless bounded, as arouteserver reads them), one canonical entry per line |
 | `datasets/client-<id>-blackhole-cover.list` | Present only for an active blackhole family; the same-family IRR cover with its effective lower bound and forced `le 32`/`le 128` |
@@ -578,9 +578,12 @@ cannot reproduce its tagging and inbound anti-spoof scrubbing), `next_hop.policy
 than `strict`
 (`same-as` needs the deferred fleet-inventory mode), `reject_policy`
 `tag` (it accepts invalid routes into the master table), `prepend_rs_as`,
-`perform_graceful_shutdown`,
- `filtering.allow_as_set: True` and an enabled
- `filtering.rpki_aspa_verification`, general or per client,
+ `perform_graceful_shutdown`,
+ `filtering.allow_as_set: True`,
+ an enabled `filtering.rpki_aspa_verification` when
+ `cfg.rpki_aspas.source` is JSON or unset (or when no `--rtr-cache` is given),
+ a per-client `rpki_aspa_verification.enabled: true` while the general switch
+ is off (the BIRD template ignores it), and
  `rfc1997_wellknown_communities.policy: rfc1997` (the rendered sessions pass
  NO_EXPORT through to members, as the default `pass` does),
  a nonzero `graceful_shutdown.local_pref` while graceful shutdown is enabled
@@ -690,9 +693,11 @@ unknown key at any level the renderer reads fails the render with exit 1 naming
 the key, so an option a later arouteserver adds is not dropped. Settings that
 only say where arouteserver fetches its data are accepted and not looked into,
 because the context already holds the result: `cfg.rpki_roas`,
-`cfg.rpki_aspas`, `filtering.never_via_route_servers`, the `peering_db` maps
-under `max_prefix`, and a client's `as_sets`. Extra keys on an `irrdb_info`
-bundle are ignored too; arouteserver puts only labels there.
+`filtering.never_via_route_servers`, the `peering_db` maps under `max_prefix`,
+and a client's `as_sets`; `cfg.rpki_aspas` is parsed for its `source`, and its
+JSON-only fetch settings are ignored when the source is RTR (JSON is refused
+while verification is enabled). Extra keys on an `irrdb_info` bundle are
+ignored too; arouteserver puts only labels there.
 
 ARouteServer resolves every client option over the general one before the
 dump, so per-client values are read client-first:
@@ -714,6 +719,11 @@ dump, so per-client values are read client-first:
   origin validation is enabled) `rpki_bgp_origin_validation.reject_invalid`
   are enforced by the shared hygiene policy, so a client value that differs
   from the general one is refused with exit 2 naming the client and key.
+- While ASPA verification is enabled, `rpki_aspa_verification.reject_invalid`
+  is resolved per client (default `true`): `true` rejects ASPA-invalid routes
+  on import, `false` keeps them and adds any configured state tags. The
+  per-client `rpki_aspa_verification.enabled` is ignored as in BIRD's template;
+  setting it true while the general switch is off is refused.
 - `graceful_shutdown.enabled: false` on a client is refused while the general
   switch is on: the daemon honors GRACEFUL_SHUTDOWN for every session.
 - `prepend_rs_as: true`, `custom_options` (daemon-specific configuration
@@ -729,38 +739,38 @@ arouteserver-rendered BIRD.
 
 ### ASPA verification
 
-`filtering.rpki_aspa_verification.enabled: True` is refused. arouteserver's
-JSON source and reject cause 16 have no counterpart in the rendered files, so
-the renderer does not claim to reproduce the option. The daemon does verify
-ASPA itself, from RTR caches that speak version 2. To reject ASPA-invalid
-routes, leave the option off in arouteserver and add a
-[site-local](#local-customization) import policy:
+`filtering.rpki_aspa_verification.enabled: True` is rendered when
+`cfg.rpki_aspas.source` is `rtr` and at least one `--rtr-cache` is given. The
+daemon verifies upstream ASPA from RTR version 2 (the rendered sessions are
+route-server-client sessions with `role = "route_server"`, so routes whose
+local role is not `customer` use the upstream check); the emitted `[rpki]`
+cache servers are the same ones used for origin validation and ROA route
+objects, and are also written when only ASPA verification is enabled.
 
-```text
-policy site-aspa {
-    term reject-aspa-invalid {
-        if route.aspa == invalid { reject }
-    }
-}
-```
+On import, the per-client effective `rpki_aspa_verification.reject_invalid`
+defaults to `true`. When true, the client policy rejects ASPA-invalid routes
+with `term reject-aspa-invalid`; when false, it accepts them so the master
+table and looking glass can see them. Configured
+`communities.rpki_aspa_verification_valid`, `_unknown`, and `_invalid` (standard
+or large form) are added on receipt by `term tag-aspa-<state>` regardless of
+`reject_invalid`; shared hygiene still scrubs member-sent copies.
 
-with `import_chain = ["site-aspa"]` in the merge file. arouteserver does not
-verify blackhole requests, so a site with an active blackhole policy may exempt
-its blackhole markers: `BLACKHOLE` and every `communities.blackholing` value.
-Exempt them only in the family whose `policy_ipv4` or `policy_ipv6` is set;
-elsewhere a member could tag an ordinary route to skip the check. For IPv4:
+As in arouteserver, every client's export chain also filters ASPA-invalid
+routes, even when `reject_invalid` is false: `rs-aspa-export` follows
+`rs-rpki-invalid-export` (when present) and precedes site hooks and the
+transparent or blackhole base policy. It strips configured ASPA state tags
+before announcements, rejects `route.aspa == invalid` for ordinary routes, and
+exempts authorized `BLACKHOLE` requests only in the family with an active
+blackhole policy (RFC 7999 §3.3; arouteserver does not ASPA-validate
+blackhole requests).
 
-```text
-policy site-aspa {
-    term reject-aspa-invalid {
-        if route.aspa == invalid && !(route.family == ipv4-unicast && route.communities has BLACKHOLE) { reject }
-    }
-}
-```
-
-The renderer writes the `[rpki]` caches only when origin validation or
-`use_rpki_roas_as_route_objects` is enabled; without either, every route reads
-`unknown` and the term rejects nothing.
+`cfg.rpki_aspas.source: json` (arouteserver's default) is refused because the
+daemon has no file-based ASPA input, and an unset source is treated the same
+way. `communities.rpki_aspa_verification_not_performed` stays refused: neither
+disabled-mode nor blackhole-request not-performed tagging is rendered. Local
+arouteserver hooks such as `announce_aspa_invalid_to_client` are outside the
+context and are not reproduced; the default non-announcement behavior is
+rendered. `communities.reject_cause_map` entry `16` stays refused.
 
 ### Client RTBH community
 
@@ -831,8 +841,8 @@ arouteserver 1.25 added (`ASPA_TOP_LEVEL_KEYS` and `ASPA_SECTION_NAMES`).
 --out-dir <DIR>        output directory: absent or an empty mode-0700
                        directory; files are written mode 0600
 --rtr-cache <ADDR>     RTR cache host:port, repeatable; required when the
-                       context enables RPKI origin validation (the context
-                       carries no cache address)
+                       context enables RPKI origin validation or RTR-sourced
+                       ASPA verification (the context carries no cache address)
 --min-prefixes <N>     per-client prefix-set plausibility floor (default 1)
 --min-origins <N>      per-client origin-set plausibility floor (default 1)
 --allow-shape-drift    proceed despite a fingerprint mismatch
@@ -869,8 +879,8 @@ next-hop changes, AS prepends, community removals or variables, and configured
 BLACKHOLE-marker synthesis are refused. The renderer validates and compiles the
 whole bundle in memory before touching the output directory, emits exact source
 bytes as `policy/site-local-NNN.rpol`, and attests source/emitted/config hashes
-and requested/final chains under `site_local` in the receipt. Generated safety
-always stays final: import is hygiene, global hook, neighbor hook, client deny;
-export is global hook, neighbor hook, then transparent or BLACKHOLE base. With
-`reject_invalid: false`, `rs-rpki-invalid-export` comes first on export, so a
-site hook cannot announce an ordinary RPKI-invalid route.
+and requested/final chains under `site_local` in the receipt. Import order is
+hygiene, global hook, neighbor hook, client deny; export order is
+`rs-rpki-invalid-export` (when present), `rs-aspa-export` (when present),
+global hook, neighbor hook, then transparent or BLACKHOLE base. A site hook
+therefore cannot announce an ordinary RPKI-invalid or ASPA-invalid route.
