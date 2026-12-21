@@ -980,7 +980,7 @@ impl crate::dataplane::NexthopOps for LinuxDataplane {
         self.nexthop_socket
             .add_fdb_member(id, gateway)
             .await
-            .map_err(map_nexthop_error)
+            .map_err(map_nexthop_add_error)
     }
 
     async fn add_nexthop_group(
@@ -1003,7 +1003,7 @@ impl crate::dataplane::NexthopOps for LinuxDataplane {
         self.nexthop_socket
             .add_fdb_group(id, &members)
             .await
-            .map_err(map_nexthop_error)
+            .map_err(map_nexthop_add_error)
     }
 
     async fn del_nexthop(&mut self, id: u32) -> Result<(), DataplaneError> {
@@ -1080,6 +1080,17 @@ impl crate::dataplane::NexthopOps for LinuxDataplane {
     }
 }
 
+// Only a submitted add can leave an object behind. Keep a local connect/send
+// failure distinct from an I/O error reported after submission by a backend.
+pub(crate) fn map_nexthop_add_error(error: nexthop_raw::NexthopError) -> DataplaneError {
+    match error {
+        nexthop_raw::NexthopError::Io(err) => {
+            DataplaneError::Other(format!("nexthop not sent: {err}"))
+        }
+        other => map_nexthop_error(other),
+    }
+}
+
 /// Map `NexthopError` (slice-2 socket-layer typed failure) into the
 /// dataplane-wide `DataplaneError`. `Io` propagates;
 /// `Kernel(errno)` routes through [`map_nexthop_kernel_errno`] for
@@ -1092,6 +1103,7 @@ impl crate::dataplane::NexthopOps for LinuxDataplane {
 fn map_nexthop_error(e: nexthop_raw::NexthopError) -> DataplaneError {
     match e {
         nexthop_raw::NexthopError::Io(io) => DataplaneError::Io(io),
+        nexthop_raw::NexthopError::Unconfirmed(s) => DataplaneError::UnconfirmedNexthop(s),
         nexthop_raw::NexthopError::Kernel(errno) => map_nexthop_kernel_errno(errno),
         nexthop_raw::NexthopError::Validation(v) => {
             DataplaneError::InvalidArgument(format!("nexthop validation: {v}"))
