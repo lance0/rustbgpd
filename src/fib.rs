@@ -586,6 +586,11 @@ pub(crate) struct FibKernelSnapshot {
     /// order, without allocating a list per uncontested prefix.
     pub routes: BTreeMap<FibRouteKey, FibKernelRoute>,
     pub aliases: BTreeMap<FibRouteKey, Vec<FibKernelRoute>>,
+    /// `(key, row)` for kernel multipath rows whose dumped hop order differs
+    /// from the canonical order this daemon emits. `row` is 0 for the first
+    /// row and 1+ for its alias index. A positional DELROUTE cannot prove it
+    /// selects such a row, so deletion treats it as a conflict.
+    pub(crate) reordered_multipath: BTreeSet<(FibRouteKey, usize)>,
 }
 
 impl FibKernelRoute {
@@ -607,23 +612,30 @@ impl FibKernelSnapshot {
     /// later aliases: the dump projection omits details such as preferred
     /// source, so two exact matches cannot identify which one we installed.
     pub(crate) fn delete_conflict(&self, first: &FibKernelRoute, route: &FibRoute) -> bool {
-        let Some(aliases) = self.aliases.get(&route.key) else {
-            return false;
-        };
-        let mut rows = std::iter::once(first).chain(aliases);
-        for row in rows.by_ref() {
+        let aliases = self.aliases.get(&route.key).into_iter().flatten();
+        let mut rows = std::iter::once(first).chain(aliases).enumerate();
+        for (row_index, row) in rows.by_ref() {
             if row.matches(route) {
+                if self.reordered_multipath.contains(&(route.key, row_index)) {
+                    return true;
+                }
                 break;
             }
             if row.protocol == FibKernelProtocol::Bgp
                 && row.target.next_hops.iter().any(|hop| {
-                    hop.addr.is_unspecified() || hop.addr == route.target.next_hops[0].addr
+                    let route_hop = route.target.next_hops[0];
+                    hop.addr.is_unspecified()
+                        || (hop.addr == route_hop.addr
+                            && match (hop.scope, route_hop.scope) {
+                                (Some(row_scope), Some(route_scope)) => row_scope == route_scope,
+                                _ => true,
+                            })
                 })
             {
                 return true;
             }
         }
-        rows.any(|row| row.matches(route))
+        rows.any(|(_, row)| row.matches(route))
     }
 }
 

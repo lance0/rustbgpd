@@ -3908,16 +3908,26 @@ fn ingest_route_message(
     } else {
         FibKernelProtocol::Other
     };
-    let target = extract_gateway(msg)
-        .unwrap_or_else(|| FibRouteTarget::single(unspecified_for_prefix(prefix)));
+    let (target, reordered) = extract_gateway_and_order(msg).unwrap_or_else(|| {
+        (
+            FibRouteTarget::single(unspecified_for_prefix(prefix)),
+            false,
+        )
+    });
     let row = FibKernelRoute { target, protocol };
-    match snapshot.routes.entry(key) {
+    let row_index = match snapshot.routes.entry(key) {
         std::collections::btree_map::Entry::Vacant(slot) => {
             slot.insert(row);
+            0
         }
         std::collections::btree_map::Entry::Occupied(_) => {
-            snapshot.aliases.entry(key).or_default().push(row);
+            let rows = snapshot.aliases.entry(key).or_default();
+            rows.push(row);
+            rows.len()
         }
+    };
+    if reordered {
+        snapshot.reordered_multipath.insert((key, row_index));
     }
 }
 
@@ -3980,8 +3990,17 @@ fn extract_prefix(msg: &netlink_packet_route::route::RouteMessage) -> Option<Pre
 /// reduce to a sorted/deduped set, so `Gateway(x)` and `MultiPath([x])` compare
 /// equal and the diff never flaps when the kernel echoes a different-but-
 /// equivalent representation than we emitted.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", test))]
 fn extract_gateway(msg: &netlink_packet_route::route::RouteMessage) -> Option<FibRouteTarget> {
+    extract_gateway_and_order(msg).map(|(target, _)| target)
+}
+
+/// Like [`extract_gateway`], also reporting whether a multipath row's dumped
+/// hop order differs from the canonical order this daemon emits.
+#[cfg(target_os = "linux")]
+fn extract_gateway_and_order(
+    msg: &netlink_packet_route::route::RouteMessage,
+) -> Option<(FibRouteTarget, bool)> {
     use netlink_packet_route::route::RouteAttribute;
     let oif = msg.attributes.iter().find_map(|attr| match attr {
         RouteAttribute::Oif(ifindex) if *ifindex != 0 => Some(*ifindex),
@@ -3997,22 +4016,29 @@ fn extract_gateway(msg: &netlink_packet_route::route::RouteMessage) -> Option<Fi
                     .map(next_hop_gateway)
                     .collect::<Option<Vec<_>>>()?;
                 if !gateways.is_empty() {
+                    let raw_order = gateways.clone();
                     let target = FibRouteTarget::from_next_hops(gateways);
-                    return (target.next_hops.len() == next_hops.len()).then_some(target);
+                    if target.next_hops.len() != next_hops.len() {
+                        return None;
+                    }
+                    let reordered = raw_order != target.next_hops;
+                    return Some((target, reordered));
                 }
             }
             RouteAttribute::Gateway(addr) => {
                 if let Some(next_hop) = route_address_ip(addr) {
-                    return Some(FibRouteTarget::from_next_hops([next_hop_from_dump(
-                        next_hop, 1, oif,
-                    )]));
+                    return Some((
+                        FibRouteTarget::from_next_hops([next_hop_from_dump(next_hop, 1, oif)]),
+                        false,
+                    ));
                 }
             }
             RouteAttribute::Via(via) => {
                 if let Some(next_hop) = route_via_ip(via) {
-                    return Some(FibRouteTarget::from_next_hops([next_hop_from_dump(
-                        next_hop, 1, oif,
-                    )]));
+                    return Some((
+                        FibRouteTarget::from_next_hops([next_hop_from_dump(next_hop, 1, oif)]),
+                        false,
+                    ));
                 }
             }
             _ => {}
@@ -7232,6 +7258,162 @@ metric = 200
         let plan = compute_fib_diff(&intent, &owned, &snapshot);
         assert_eq!(plan.ops, []);
         assert_eq!(plan.drops, [FibDrop::ForeignRouteExists { key: ours.key }]);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn reversed_multipath_withdraw_route() -> (FibRoute, netlink_packet_route::route::RouteMessage)
+    {
+        use netlink_packet_route::route::RouteAttribute;
+
+        let route = FibRoute {
+            table_name: "edge".to_string(),
+            key: key(v4(24)),
+            target: FibRouteTarget::from_next_hops([
+                FibNextHop::equal(ip("192.0.2.1")),
+                FibNextHop::equal(ip("192.0.2.2")),
+            ]),
+            peer: ip("198.51.100.1"),
+            peer_scope: AspaContextId::DEFAULT,
+            origin_type: RouteOrigin::Ebgp,
+            path_id: 0,
+        };
+        let mut msg = build_route_message(&route).unwrap();
+        for attr in &mut msg.attributes {
+            if let RouteAttribute::MultiPath(hops) = attr {
+                hops.reverse();
+            }
+        }
+        (route, msg)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn reversed_order_ecmp_withdraw_preserves_route_and_receipt() {
+        let (route, reversed) = reversed_multipath_withdraw_route();
+        let mut fib = FakeFib::default();
+        ingest_route_message(&reversed, &config().tables, &mut fib.kernel);
+        let mut owned = FibOwnedState {
+            routes: BTreeMap::from([(route.key, route.clone())]),
+            ..Default::default()
+        };
+
+        let statuses = reconcile_for_test(Vec::new(), &mut fib, &mut owned).await;
+
+        assert!(
+            fib.applied.is_empty(),
+            "reordered multipath row must not be deleted: {:?}",
+            fib.applied
+        );
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].reason, "foreign_route_exists");
+        assert_eq!(owned.routes[&route.key], route);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn reversed_order_ecmp_shutdown_drain_preserves_route_and_receipt() {
+        let (route, reversed) = reversed_multipath_withdraw_route();
+        let mut fib = FakeFib::default();
+        ingest_route_message(&reversed, &config().tables, &mut fib.kernel);
+        let mut owned = FibOwnedState {
+            routes: BTreeMap::from([(route.key, route.clone())]),
+            ..Default::default()
+        };
+        let (status_tx, _status_rx) = watch::channel(Arc::default());
+
+        drain_owned(&config(), &mut fib, &metrics(), &status_tx, &mut owned).await;
+
+        assert!(
+            fib.applied.is_empty(),
+            "drain must not delete a reordered multipath row: {:?}",
+            fib.applied
+        );
+        assert_eq!(owned.routes[&route.key], route);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn scoped_route_and_snapshot(
+        route_scope: Option<u32>,
+        earlier_scope: Option<u32>,
+    ) -> (FibRoute, FibOwnedState, FibKernelSnapshot) {
+        let hop = |scope: Option<u32>| FibNextHop {
+            addr: ip("fe80::1"),
+            scope: scope.map(|ifindex| FibNextHopScope { ifindex }),
+            weight: 1,
+        };
+        let route = FibRoute {
+            table_name: "edge".to_string(),
+            key: key(v4(24)),
+            target: FibRouteTarget::from_next_hops([hop(route_scope)]),
+            peer: ip("198.51.100.1"),
+            peer_scope: AspaContextId::DEFAULT,
+            origin_type: RouteOrigin::Ebgp,
+            path_id: 0,
+        };
+        let earlier_target = FibRouteTarget::from_next_hops([hop(earlier_scope)]);
+        let snapshot = FibKernelSnapshot {
+            routes: BTreeMap::from([(
+                route.key,
+                FibKernelRoute {
+                    target: earlier_target,
+                    protocol: FibKernelProtocol::Bgp,
+                },
+            )]),
+            aliases: BTreeMap::from([(
+                route.key,
+                vec![FibKernelRoute {
+                    target: route.target.clone(),
+                    protocol: FibKernelProtocol::Bgp,
+                }],
+            )]),
+            ..Default::default()
+        };
+        let owned = FibOwnedState {
+            routes: BTreeMap::from([(route.key, route.clone())]),
+            ..Default::default()
+        };
+        (route, owned, snapshot)
+    }
+
+    #[tokio::test]
+    async fn earlier_scoped_bgp_alias_with_a_different_scope_clears_and_unknown_scope_blocks() {
+        let (route, owned, snapshot) = scoped_route_and_snapshot(Some(3), Some(2));
+        let mut fib = FakeFib {
+            kernel: snapshot.clone(),
+            ..Default::default()
+        };
+        let mut owned_withdraw = owned.clone();
+        let statuses = reconcile_for_test(Vec::new(), &mut fib, &mut owned_withdraw).await;
+        assert!(statuses.is_empty(), "{statuses:?}");
+        let [FibOp::Remove(remove)] = fib.applied.as_slice() else {
+            panic!("expected one remove, got {:?}", fib.applied);
+        };
+        assert_eq!(remove.key, route.key);
+        assert!(owned_withdraw.routes.is_empty());
+
+        let mut fib = FakeFib {
+            kernel: snapshot,
+            ..Default::default()
+        };
+        let mut owned_drain = owned.clone();
+        let (status_tx, _status_rx) = watch::channel(Arc::default());
+        drain_owned(
+            &config(),
+            &mut fib,
+            &metrics(),
+            &status_tx,
+            &mut owned_drain,
+        )
+        .await;
+        assert_eq!(fib.applied.len(), 1, "drain must withdraw the owned route");
+        assert!(owned_drain.routes.is_empty());
+
+        for (route_scope, earlier_scope) in [(None, Some(2)), (Some(3), None)] {
+            let (route, owned, snapshot) = scoped_route_and_snapshot(route_scope, earlier_scope);
+            let plan = compute_fib_diff(&FibIntent::default(), &owned, &snapshot);
+            assert!(plan.ops.is_empty(), "unknown scope must stay conservative");
+            assert_eq!(plan.drops, [FibDrop::ForeignRouteExists { key: route.key }]);
+        }
     }
 
     #[cfg(target_os = "linux")]
