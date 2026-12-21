@@ -521,8 +521,7 @@ impl RibManager {
         } else if self.llgr_peers.get(&peer).is_some_and(HashSet::is_empty) {
             self.llgr_peers.remove(&peer);
         }
-        // A family that returned with zero LLST can still have its original
-        // deadline without joining the new LLGR waiter set.
+        // An original LLST can outlast a reconnect's GR wait.
         if !self.in_graceful_restart(peer) {
             if gr {
                 info!(%peer, "graceful restart complete — all End-of-RIB received");

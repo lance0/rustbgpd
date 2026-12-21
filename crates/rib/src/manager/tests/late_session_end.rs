@@ -1290,6 +1290,69 @@ fn llgr_restart_end(session_id: u64) -> RibUpdate {
 }
 
 #[tokio::test(start_paused = true)]
+async fn zero_llst_reconnect_keeps_the_original_route_across_replacement_and_failover() {
+    for failover in [false, true] {
+        let mut m = test_manager();
+        peer_up(&mut m, 1);
+        announce(&mut m, 1, 1);
+        // Replacement has only IPv4. Failover also finishes IPv6 first.
+        let count = if failover { 2 } else { 1 };
+        let mut down = llgr_restart_end(1);
+        if let RibUpdate::PeerGracefulRestart {
+            peer_llgr_families, ..
+        } = &mut down
+        {
+            peer_llgr_families.truncate(count);
+        }
+        m.handle_update(down);
+        tokio::time::advance(Duration::from_secs(90)).await;
+        m.sweep_gr_stale(peer());
+        let v4_key = (peer(), Afi::Ipv4, Safi::Unicast);
+        let deadline = m.llgr_stale_deadlines[&v4_key];
+
+        let mut llgr = llgr_both();
+        llgr.truncate(count);
+        llgr[0].stale_time = 0;
+        let open = |id| reconnect_context(id, DUAL_STACK[..count].to_vec(), llgr.clone());
+        m.handle_update(open(2));
+        peer_up_superseding(&mut m, 2, Some(1));
+        if failover {
+            // Keep session 2 as the collision survivor while 3 waits for EoR.
+            m.handle_update(open(3));
+            peer_up(&mut m, 3);
+        }
+        tokio::time::advance(Duration::from_secs(120)).await;
+        m.sweep_gr_stale(peer());
+        assert_eq!(held(&m, 1), Some((false, true, true)));
+        assert_eq!(m.llgr_stale_deadlines[&v4_key], deadline);
+
+        if failover {
+            // An unrelated EoR must not clear the last retention entry.
+            m.handle_update(RibUpdate::EndOfRib {
+                peer: peer(),
+                session_id: 3,
+                afi: Afi::Ipv6,
+                safi: Safi::Unicast,
+            });
+            peer_down(&mut m, 3);
+            assert_eq!(m.current_session_id(peer()), Some(2));
+        } else {
+            m.handle_update(open(3));
+            peer_up_superseding(&mut m, 3, Some(2));
+            assert_eq!(m.current_session_id(peer()), Some(3));
+        }
+        assert_eq!(
+            held(&m, 1),
+            Some((false, true, true)),
+            "failover={failover}"
+        );
+        assert_eq!(m.next_llgr_deadline(), Some(deadline));
+        m.sweep_expired_llgr_stale(deadline);
+        assert_eq!(held(&m, 1), None);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn ipv6_eor_keeps_the_original_ipv4_llst_active_after_zero_on_reconnect() {
     use super::gr_llgr::gr_gauges;
 
