@@ -11,6 +11,7 @@
 #                     same command again resumes: legs with a result are kept,
 #                     whether they finished or not. Interrupted and INVALID
 #                     legs run again; the first attempt moves to set-aside/.
+#                     Changed settings, sources or builds are refused.
 #   --smoke           50 clients x 20,000 routes on a laptop. It checks the
 #                     pipeline; its numbers must not be compared with anything.
 #   --preflight-only  check the host and exit
@@ -31,7 +32,8 @@ BIRD_SHA256=7f56164eead51c2d16aea85cef784376e13fb58afd167587027e91e401b38209
 GOBGP_VERSION=4.11.0 # checksum: .github/pinned-archives.sha256
 OPENBGPD_IMAGE=openbgpd/openbgpd@sha256:8f4b44f25796beaecb72ab7f099a3914961ac444a9de094ffca6a4614e741412
 RUST_PIN=1.100.0
-PREFIX=rbgp-rerun
+# Unique per run, so the cleanup can never reach another run's containers.
+PREFIX=rbgp-rerun-$$
 PORT=1790
 
 # Print one leg's outcome as `RESULT<TAB>LAST_MILESTONE`. A leg that did not
@@ -111,6 +113,8 @@ done
     exit 2
 }
 mem_available_gib() { awk '/^MemAvailable:/ {print int($2 / 1048576)}' /proc/meminfo; }
+# A resumed run keeps the memory limit it started with.
+[ -n "${RSS_LIMIT_GIB:-}" ] || RSS_LIMIT_GIB=$(sed -n 's/^rss_limit_gib=//p' "$OUT/manifest.txt" 2>/dev/null) || true
 if [ -z "${RSS_LIMIT_GIB:-}" ]; then
     RSS_LIMIT_GIB=$(($(mem_available_gib) * 6 / 10))
     [ "$RSS_LIMIT_GIB" -le 100 ] || RSS_LIMIT_GIB=100
@@ -151,9 +155,8 @@ preflight() {
         else
             docker buildx version >/dev/null 2>&1 ||
                 bad 'docker buildx is missing' 'install the Docker buildx plugin'
-            for name in bird obgpd gobgp; do
-                [ -z "$(docker ps -aq --filter "name=^/$PREFIX-$name\$")" ] ||
-                    bad "a container named $PREFIX-$name already exists" "docker rm -f $PREFIX-$name, if an interrupted run left it"
+            for name in $(docker ps -a --filter 'name=^/rbgp-rerun-' --format '{{.Names}}'); do
+                bad "the container $name exists" "wait for the run that owns it, or docker rm -f $name if a killed run left it"
             done
         fi
     fi
@@ -217,24 +220,60 @@ preflight() {
 preflight || exit 1
 [ -z "$PREFLIGHT_ONLY" ] || exit 0
 
-# One directory holds one shape of one commit.
+# Hold the host lock from here to the end of the builds, so they cannot disturb
+# another benchmark. run-matrix.sh then takes it for each leg.
+# shellcheck disable=SC1091 # REPO is resolved dynamically above
+source "$REPO/tests/soak/host-lock.sh"
+acquire_rustbgpd_host_lock || exit $?
+
+# One directory holds one campaign: one shape, one set of legs, one source tree
+# and one set of generator and harness inputs. run-matrix.sh would also read
+# these two knobs, which would give rustbgpd alone another workload.
+unset CHANGED_PEERS PROBE_PREFIXES
+source_hash() {
+    {
+        git -C "$REPO" rev-parse HEAD
+        git -C "$REPO" diff HEAD --binary --no-ext-diff
+        (cd "$REPO" && git ls-files -z --others --exclude-standard | xargs -0r sha256sum)
+    } | sha256sum | cut -d' ' -f1
+}
 manifest() {
     echo "mode=$MODE peers=$PEERS prefixes=$PREFIXES reloads=$RELOADS control=$CONTROL flapped=$FLAP flap_rounds=$ROUNDS"
+    echo "runs=$RUNS daemons=${DAEMON_LIST[*]}"
     echo "commit=$(git -C "$REPO" rev-parse HEAD) bird=$BIRD_VERSION gobgp=$GOBGP_VERSION openbgpd=$OPENBGPD_IMAGE"
-    echo "bird_threads=$BIRD_THREADS bird_table_options=${GEN_BIRD_TABLE_OPTIONS:-} bird_channel_options=${GEN_BIRD_CHANNEL_OPTIONS:-}"
-    echo "harness_timeout_secs=$HARNESS_TIMEOUT_SECS"
+    echo "source=$(source_hash)"
+    echo "bird_threads=$BIRD_THREADS harness_timeout_secs=$HARNESS_TIMEOUT_SECS"
+    echo "rss_limit_gib=$RSS_LIMIT_GIB"
+    echo "inputs=$(jq -ncS 'env | with_entries(select(.key | test("^(GEN_|RELOADSTALL_)")))')"
 }
-if [ -e "$OUT/manifest.txt" ]; then
-    diff "$OUT/manifest.txt" <(manifest) >&2 || {
-        echo "$OUT holds a run with other settings (< recorded, > requested); use a new OUT_DIR" >&2
+# The binaries and images that the legs run.
+builds() {
+    local image id
+    (cd "$REPO" && sha256sum target/release/rustbgpd target/release/rbgp target/scale/reloadstall) || return 1
+    for image in "${IMAGES[@]}"; do
+        id=$(docker image inspect --format '{{.Id}}' "$image") || return 1
+        echo "$id  $image"
+    done
+}
+same_campaign() { # RECORD CMD
+    diff "$OUT/$1" <("$2") >&2 || {
+        echo "$OUT/$1 no longer matches (< recorded, > now); restore it, or use a new OUT_DIR" >&2
         exit 2
     }
+}
+if [ -e "$OUT/manifest.txt" ]; then
+    same_campaign manifest.txt manifest
 elif [ -d "$OUT" ] && [ -n "$(find "$OUT" -mindepth 1 -print -quit)" ]; then
     echo "$OUT is not empty and has no manifest.txt; use a new OUT_DIR" >&2
     exit 2
 fi
 mkdir -p "$OUT/legs"
 manifest >"$OUT/manifest.txt"
+exec {OUT_LOCK_FD}>"$OUT/.lock"
+flock -n "$OUT_LOCK_FD" || {
+    echo "another run is using $OUT" >&2
+    exit 75
+}
 [ -z "$SMOKE" ] || echo 'pipeline check at a reduced shape; not a measurement' >"$OUT/SMOKE"
 
 ulimit -n 65536
@@ -250,24 +289,39 @@ step() { # LABEL LOG CMD...
     }
 }
 wants() { [[ " ${DAEMON_LIST[*]} " == *" $1 "* ]]; }
-cd "$REPO"
-step 'build rustbgpd' "$OUT/build-rustbgpd.log" \
-    cargo build --release --locked -p rustbgpd -p rustbgpctl -p rs-config-render
-step 'build the harness' "$OUT/build-harness.log" \
-    cargo build --profile scale --locked -p reloadstall
-rustc -Vv >"$OUT/toolchain.txt"
-if wants bird; then
-    step "build BIRD $BIRD_VERSION" "$OUT/build-bird.log" docker build \
+BIRD_IMAGE=localhost/rustbgpd-rerun/bird:$BIRD_VERSION
+GOBGP_IMAGE=localhost/rustbgpd-rerun/gobgp:$GOBGP_VERSION
+IMAGES=()
+! wants bird || IMAGES+=("$BIRD_IMAGE")
+! wants gobgp || IMAGES+=("$GOBGP_IMAGE")
+! wants openbgpd || IMAGES+=("$OPENBGPD_IMAGE")
+build_all() {
+    step 'build rustbgpd' "$OUT/build-rustbgpd.log" \
+        cargo build --release --locked -p rustbgpd -p rustbgpctl -p rs-config-render
+    step 'build the harness' "$OUT/build-harness.log" \
+        cargo build --profile scale --locked -p reloadstall
+    rustc -Vv >"$OUT/toolchain.txt"
+    ! wants bird || step "build BIRD $BIRD_VERSION" "$OUT/build-bird.log" docker build \
         -f tests/interop/Dockerfile.bird3 --build-arg "BIRD_VERSION=$BIRD_VERSION" \
-        --build-arg "BIRD_SHA256=$BIRD_SHA256" -t "localhost/rustbgpd-rerun/bird:$BIRD_VERSION" tests/interop
-fi
-if wants gobgp; then
-    step "build the GoBGP $GOBGP_VERSION image" "$OUT/build-gobgp.log" docker build \
+        --build-arg "BIRD_SHA256=$BIRD_SHA256" -t "$BIRD_IMAGE" tests/interop
+    ! wants gobgp || step "build the GoBGP $GOBGP_VERSION image" "$OUT/build-gobgp.log" docker build \
         -f tests/interop/Dockerfile.gobgp-v47 --build-arg "GOBGP_VERSION=$GOBGP_VERSION" \
         --build-arg "GOBGP_SHA256=$(.github/scripts/archive-pin.sh "gobgp_${GOBGP_VERSION}_linux_amd64.tar.gz")" \
-        -t "localhost/rustbgpd-rerun/gobgp:$GOBGP_VERSION" tests/interop
+        -t "$GOBGP_IMAGE" tests/interop
+    ! wants openbgpd || step 'pull OpenBGPD' "$OUT/pull-openbgpd.log" docker pull "$OPENBGPD_IMAGE"
+}
+cd "$REPO"
+# A resumed run uses the recorded builds: building an image again can change its
+# ID even from the same inputs.
+if [ -e "$OUT/builds.txt" ]; then
+    same_campaign builds.txt builds
+else
+    build_all
+    builds >"$OUT/builds.tmp"
+    mv "$OUT/builds.tmp" "$OUT/builds.txt"
 fi
-if wants openbgpd; then step 'pull OpenBGPD' "$OUT/pull-openbgpd.log" docker pull "$OPENBGPD_IMAGE"; fi
+flock -u "$RUSTBGPD_HOST_LOCK_FD"
+exec {RUSTBGPD_HOST_LOCK_FD}>&-
 
 # What a reader needs to judge the result; no host name or user name.
 {
@@ -279,11 +333,11 @@ if wants openbgpd; then step 'pull OpenBGPD' "$OUT/pull-openbgpd.log" docker pul
     for key in net/core/somaxconn net/ipv4/tcp_rmem net/ipv4/tcp_wmem net/ipv4/tcp_mem; do
         echo "${key//\//.} = $(cat "/proc/sys/$key")"
     done
-    sha256sum target/release/rustbgpd target/scale/reloadstall
+    cat "$OUT/builds.txt"
 } >"$OUT/environment.txt"
 
-# The preflight proved these names were free, so they can only be this run's.
-trap 'docker rm -f "$PREFIX-bird" "$PREFIX-obgpd" "$PREFIX-gobgp" >/dev/null 2>&1 || true' EXIT
+trap 'docker rm -f "$PREFIX-bird" "$PREFIX-obgpd" "$PREFIX-gobgp" >/dev/null 2>&1 || true
+rm -rf "/tmp/$PREFIX-"{rustbgpd,bird,openbgpd,gobgp}' EXIT
 trap 'exit 130' INT TERM
 
 export N_PEERS=$PEERS TOTAL_PREFIXES=$PREFIXES RELOADS CONTROL_SECS=$CONTROL PORT BIRD_THREADS
@@ -306,12 +360,15 @@ for ((run = 1; run <= RUNS; run++)); do
                 mkdir -p "$OUT/set-aside"
                 mv "$dir" "$OUT/set-aside/$leg.$(date +%s)"
             fi
+            # A long run can outlive an edit or a rebuild of the checkout.
+            same_campaign manifest.txt manifest
+            same_campaign builds.txt builds
             flap='' rounds=''
             [ "$scenario" = s2 ] || flap=$FLAP rounds=$ROUNDS
             echo "$leg: running"
             rc=0
             FLAPSTORM=$flap FLAP_ROUNDS=$rounds ARTIFACTS_DIR=$dir \
-                bash "$MATRIX/run-matrix.sh" "$daemon" >"$OUT/$leg.log" 2>&1 || rc=$?
+                bash "$MATRIX/run-matrix.sh" "$daemon" {OUT_LOCK_FD}>&- >"$OUT/$leg.log" 2>&1 || rc=$?
             if [ ! -s "$dir/$daemon/status" ]; then
                 echo "$leg: the runner stopped before the leg started (rc=$rc); fix the cause and run the same command again" >&2
                 tail -n 5 "$OUT/$leg.log" >&2
