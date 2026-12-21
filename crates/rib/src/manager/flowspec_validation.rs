@@ -2403,12 +2403,12 @@ mod tests {
 
     /// An eBGP rule whose selected cover is a local API injection names that
     /// local cover in the received view. `build_injected_route` writes an
-    /// empty AS_PATH attribute for a default injection, so this uses the real
+    /// empty `AS_PATH` attribute for a default injection, so this uses the real
     /// API route shape and the local peer identity rather than the evaluator
     /// fixture's synthetic absent path and same-peer originator.
     ///
     /// Break-to-red: checking the originator before the local-cover case, or
-    /// requiring an absent AS_PATH instead of an empty one, reports
+    /// requiring an absent `AS_PATH` instead of an empty one, reports
     /// `originator_mismatch` instead of the documented local-cover reason.
     #[test]
     fn api_local_cover_reports_local_covering_unicast() {
