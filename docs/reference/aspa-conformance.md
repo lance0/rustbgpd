@@ -64,15 +64,14 @@ lossless Adj-RIB-In retention.
   §5.2–§5.7, the -26→-27 delta was editorial, and the meaningful
   -25→-26 clarifications (consecutive-duplicate compression,
   semantic-invalid first-AS handling) are implemented and covered below.
-- **draft-ietf-sidrops-8210bis-27** (13 August 2026) — the RTR client's
-  ASPA transport is drift-checked against revision 27. PDU type assignments
+- **draft-ietf-sidrops-8210bis-31** (2 December 2026) — the RTR client's
+  ASPA transport is drift-checked against revision 31. PDU type assignments
   remain unchanged (End of Data 7, Cache Reset 8, ASPA 11), and the prior
   session-version and malformed-ASPA tightenings remain implemented. Revision
-  27 also requires a router client to reject noncanonical host bits in IPv4
-  and IPv6 Prefix PDUs; that negotiated-v2 boundary is implemented below.
-  The new paragraph labels Error Code 1 as "Corrupt Data" even though the
-  draft's registry assigns Corrupt Data to code 0, so rustbgpd follows the
-  internally consistent registry value.
+  27's noncanonical Prefix host-bit rejection remains required; that
+  negotiated-v2 boundary is implemented below. Revision 31 also makes the
+  ASPA announcement requirement to exclude duplicate Provider ASNs explicit;
+  the strictly increasing provider check enforces it.
 
 **Refresh trigger:** re-verify this page when either draft is
 published as an RFC, and review the revision delta whenever either
@@ -186,11 +185,11 @@ together behind that gate or not at all, because an intermediate
 ranking would create a behavior epoch without satisfying the draft's
 complete mitigation.
 
-## ASPA transport over RTR v2 (draft-ietf-sidrops-8210bis-27)
+## ASPA transport over RTR v2 (draft-ietf-sidrops-8210bis-31)
 
 | # | Requirement | Status | What exists | Evidence |
 |---|-------------|--------|-------------|----------|
-| 1 | ASPA PDU (type 11) decode with §5.12 shape enforcement | Implemented | Announce requires at least one provider, strictly increasing order, no AS 0 among multiple providers; withdraw requires no provider list and PDU length exactly 12; violations draw Error Report code 9. | §5.12 tests in `crates/rpki/src/rtr_client.rs` |
+| 1 | ASPA PDU (type 11) decode with §5.12 shape enforcement | Implemented | Announce requires at least one provider, strictly increasing order (enforcing the explicit no-duplicate Provider ASN MUST), no AS 0 among multiple providers; withdraw requires no provider list and PDU length exactly 12; violations draw Error Report code 9. | §5.12 tests in `crates/rpki/src/rtr_client.rs` |
 | 2 | §5.12 replacement semantics | Implemented | Within one cache an announcement replaces the customer's provider set (never merges) and a withdrawal removes the customer ASN; proven live, including a valid→invalid REPLACE that a merge would have left valid. | `crates/rpki/src/aspa.rs` · M84 row in [interop.md](../interop.md) |
 | 3 | §7 version negotiation with v1 fallback | Implemented | A fresh connection probes v2 unless it resumes data held from a v1 session. An Unsupported Protocol Version error (code 4) during negotiation, or a failure before the cache accepts v2 when no v2 epoch is held, lands v1 for that attempt; with a held v2 epoch only the explicit code-4 rejection permits this downgrade. A v1 session entered by fallback reconnects to probe v2 again at its first refresh at least one hour later, so a transient failure does not keep a v2-capable cache at v1; a refused probe returns to v1 at once. If the probe times out or otherwise fails and v1 data remains valid, the client resumes v1 and waits another hour before probing again. It uses a Serial Query unless the cache epoch was lost. At v1 no ASPA PDUs arrive, but held v2 ASPAs remain in that cache's table and can keep determining validation results until the v1 End of Data replaces its data or it expires; other caches can continue supplying ASPA. Proven against StayRTR (v1-only) alongside Routinator (v2) and a deterministic v2 ASPA source. | M84 row in [interop.md](../interop.md) |
 | 4 | Per-cache session/serial epoch with retention across resync | Implemented | Cache state is one per-cache `(version, session ID, serial)` epoch advanced only at validated End of Data; identity mismatches force a Reset Query resync while validated data (including ASPA) is retained until replaced or expired. | M84 row in [interop.md](../interop.md) · [RTR notes in rfc-notes.md](rfc-notes.md#rfc-6811--rpki-origin-validation--rfc-8210--rtr) |
