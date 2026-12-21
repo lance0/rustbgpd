@@ -997,6 +997,10 @@ Interpretation decisions:
   below), so BMP collectors receive no reason code for this step.
 - RFC 5004 (retain the existing external best path across identifier
   changes) is not implemented.
+- The [Lean best-path model](../../formal/bestpath/README.md) states the
+  unicast, VPN and labeled-unicast order, proves that selection among
+  candidates with distinct endpoints or path identifiers does not depend on
+  arrival order, and replays its cases through the RIB. It is not a CI gate.
 
 ---
 

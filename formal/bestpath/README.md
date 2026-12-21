@@ -1,0 +1,55 @@
+# Best-path model
+
+Run `just check-bestpath` from the repository root to check the proofs about the [decision order](BestPath/Spec.lean) in Lean and replay its generated cases through `rustbgpd-rib`. This is a local check, not a CI gate. It takes about a minute once the Rust tests are built.
+
+Use [elan](https://github.com/leanprover/elan), Bash, GNU coreutils, awk and the workspace Rust toolchain. `lean-toolchain` pins Lean 4.36.0, which elan downloads once. The project uses only the core library. Set `BESTPATH_SEED` to a number to replay another set of cases.
+
+## Model
+
+The model covers IPv4 and IPv6 unicast, VPN and labeled unicast. Each step maps a route to a key, the lower key wins, and the first step whose keys differ decides:
+
+| Step | Lower key |
+|---|---|
+| Stale tier | Fresh, then GR-stale, then LLGR-stale or carrying `LLGR_STALE` |
+| RPKI (unicast) | Valid, then NotFound, then Invalid |
+| ASPA (unicast) | Valid and Unknown together, then Invalid |
+| `LOCAL_PREF` | Higher value; absent is 100 |
+| `AS_PATH` | Fewer ASNs; an `AS_SET` is one, absent is 0 |
+| `ORIGIN` | IGP, EGP, Incomplete; absent is Incomplete |
+| MED | Lower value between any two routes; absent is 0 |
+| Session type | eBGP, then iBGP and local routes together |
+| Interior cost | Known before unknown, then lower. Only for a client with a resolved `orr_vantage` |
+| Identifier | Local routes, then lower `ORIGINATOR_ID`, or the neighbor's BGP Identifier without one |
+| `CLUSTER_LIST` | Shorter; absent is 0 |
+| Endpoint | IPv4 before IPv6, lower address, no interface first, then interface name by bytes |
+| Path identifier | Lower received Add-Path identifier |
+
+No configuration option changes this order. There is no `always-compare-med` or deterministic-MED option because MED is always compared. A unicast or VPN route without a usable SRv6 service SID is removed before the comparison.
+
+## Proofs
+
+[Proofs.lean](BestPath/Proofs.lean) uses no `sorry` and only Lean's standard axioms (`propext`, `Classical.choice`, `Quot.sound`), which the recipe checks:
+
+- `cmp_total_preorder`, `order_total_preorder`: the comparison is reflexive, total and transitive.
+- `tie_same_identity`: two routes tie only when they share an endpoint and a path identifier.
+- `final_tie_break`, `lower_address_wins`, `lower_path_id_wins`: when every earlier step ties, the endpoint decides, then the path identifier.
+- `best_isBest`, `isBest_tie`, `best_order_independent`: selection returns a minimum, all minima tie, and permuting distinct candidates selects the same route.
+- `challenge_isBest`, `challenge_eq_full_scan`: after an UPDATE that leaves the stored best alone, comparing it with the changed paths selects what a full scan selects.
+- `run_distinct`: a history of UPDATEs leaves distinct candidates if no two live neighbor handles share an endpoint.
+
+Two theorems record what does not hold:
+
+- `superseded_handles_tie`: a superseded session and its successor on one endpoint can hold different routes that tie. The first one seen then wins, so the order-independence theorems require distinct candidates. The rank of the winner is order-independent even then.
+- `same_as_med_is_cyclic`: comparing MED only between routes from one neighboring AS, which RFC 4271 section 9.1.2.2 describes and rustbgpd does not do, lets three routes beat each other in a cycle. Comparing MED between all routes avoids that.
+
+## Replay
+
+[Vectors.lean](Vectors.lean) writes 30,000 cases, 10,000 per family, with the answers of the spec. The routes of a case start as copies of one route and each redraws up to three attributes from two to six values, so most comparisons reach a late step. The [Rust test](../../crates/rib/src/manager/tests/bestpath_model.rs) checks:
+
+- each pair of routes in both directions, with and without interior costs, and for unicast the reported reason;
+- a one-shot `LocRib` recompute over the candidates in two orders;
+- the Loc-RIB best after each of two to eight UPDATEs per case, received through `RibManager`. An UPDATE withdraws, replaces and announces paths of one neighbor, so the shortcuts that keep or challenge the stored best run too. When superseded handles tie, any of the tied routes is accepted.
+
+The recipe then changes the spec and requires a difference from Rust: each of the twelve exchanges of neighboring steps, and arrival order in place of the final tie-break.
+
+The proofs are about the model. The replay is what connects it to Rust, and it samples. It does not cover FlowSpec, EVPN, BGP-LS and RT-Constrain selection, ECMP grouping, per-client and Add-Path ranking, the paged selection after a restart, in-place stale marking, or a session whose handle no longer resolves. Existing Rust tests cover those separately.
