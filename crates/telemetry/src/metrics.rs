@@ -12798,7 +12798,7 @@ mod tests {
             "peer-labeled families not reaped: {leftovers:?}"
         );
         // The other peer's series are untouched.
-        assert_eq!(series_for_peer(&m, "10.0.0.2").len(), 93);
+        assert_eq!(series_for_peer(&m, "10.0.0.2").len(), 94);
     }
 
     /// The sample lines of the families a [`RibPeerSeries`] writes.
