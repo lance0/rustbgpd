@@ -11,6 +11,7 @@ use rustbgpd_api::proto;
 use rustbgpd_api::server::ConfigTransactionApplyError;
 
 mod disable_timeout;
+mod member_without_range;
 mod range_members;
 
 /// A daemon with one Established client.
@@ -87,15 +88,20 @@ impl Daemon {
         plan.await.unwrap().unwrap()
     }
 
+    /// The number of routes the member is sent.
+    async fn sent(&self) -> usize {
+        let (reply, count) = oneshot::channel();
+        let peer = self.source_peer;
+        let query = RibUpdate::QueryAdvertisedCount { peer, reply };
+        self.rib_tx.send(query).await.unwrap();
+        count.await.unwrap()
+    }
+
     /// Wait until the member is sent `routes` routes.
     async fn sends(&self, routes: usize, context: &(dyn std::fmt::Debug + Sync)) {
         let mut sent = usize::MAX;
         for _ in 0..200 {
-            let (reply, count) = oneshot::channel();
-            let peer = self.source_peer;
-            let query = RibUpdate::QueryAdvertisedCount { peer, reply };
-            self.rib_tx.send(query).await.unwrap();
-            sent = count.await.unwrap();
+            sent = self.sent().await;
             if sent == routes {
                 return;
             }
