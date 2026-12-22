@@ -155,7 +155,7 @@ Fatal(e) == \/ e[1] = "length"
 Refused(s, e) ==
     /\ s.ver = 2
     /\ \/ e[1] = "error" /\ e[2] = 4
-       \/ e[1] = "closed" /\ ~s.neg /\ (s.ev = 0 \/ (Rule("probe-refusal") /\ s.ev # 2))
+       \/ (e[1] = "closed" \/ (e[1] = "timeout" /\ Rule("silence-refuses"))) /\ ~s.neg /\ (s.ev = 0 \/ (Rule("probe-refusal") /\ s.ev # 2))
 End(c, s, e) ==
     LET zero == e[1] = "error" /\ e[2] = 0
         void == e[1] = "mismatch" \/ (zero /\ Rule("resync-on-error-0"))

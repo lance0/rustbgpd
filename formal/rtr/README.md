@@ -36,16 +36,17 @@ A cache has a session, a serial and a table for each pair of them. It speaks ver
 | `Union` | The published records are the union of what the caches hold. A record that two caches have survives the loss of one, and a dead cache's own records go. |
 | `Settles` | Once events stop, the cache's latest table is in use at the best version it speaks, and stays in use. |
 
-TLC explores one cache through two events (2,006,728 distinct states), and two caches with a common record through one event (1,331,086), or through two if the manager keeps up (231,375). `Settles` covers one cache through two events with a prompt manager (96,852). The recipe fails if any action is never taken. There is no trace-length cutoff.
+TLC explores one cache through two events (2,291,066 distinct states), and two caches with a common record through one event (1,374,916), or through two if the manager keeps up (312,024). `Settles` covers one cache through two events with a prompt manager (134,052). The recipe fails if any action is never taken. There is no trace-length cutoff.
 
 Time runs in ticks: refresh 2, retry 1, transaction deadline 1, version 2 probe 3, expire 9, or 4 with two caches. The order of the first four matches the defaults. Nine ticks are enough for a refresh, an unanswered probe and the retries that two events can cost.
 
-The recipe then removes one rule at a time through `Dropped`. TLC must report the named property and exit with status 12, or 13 for `Settles`, so a parse error, a timeout or another violation fails the run. The first six were shipped bugs:
+The recipe then removes one rule at a time through `Dropped`. TLC must report the named property and exit with status 12, or 13 for `Settles`, so a parse error, a timeout or another violation fails the run. The first seven were shipped bugs:
 
 | Rule removed | Violates |
 |---|---|
 | A client with version 1 data resumes at version 1 and accepts another refusal (three rules, as it was before them) | `AnsweringCacheKeepsData` |
-| After a failed probe the client returns to version 1 and waits before the next probe | `AnsweringCacheKeepsData` |
+| After a failed probe the client returns to version 1 and waits before the next probe; an unanswered one counts as a refusal (both rules) | `AnsweringCacheKeepsData` |
+| An unanswered version 2 query counts as a refusal | `Settles` |
 | The manager checks the expiry of an update before it installs it | `NothingExpired` |
 | A wrong-length Prefix PDU flushes the cache's data | `FatalFlushes` |
 | Error 0 keeps the data | `NoNeedlessGap` |
@@ -83,8 +84,7 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 
 ## Left out
 
-- A cache that never answers version 2 while the client holds no version 1 data. The client does not count silence as a refusal, so it keeps asking with version 2 and `Settles` does not hold. The RFC requires error 4 from such a cache.
-- Expire Intervals too short for an unanswered probe: a refresh, the transaction deadline and a retry must fit. The draft only requires Expire to be larger than Refresh and Retry.
+- Expire Intervals too short for an unanswered probe: a refresh and the transaction deadline must fit. The draft only requires Expire to be larger than Refresh and Retry.
 - A Cache Reset that answers no query, or a second one for the same query. PDUs do not name their query, so if one crosses a Serial Query, the client takes the answer to that query as the answer to its Reset Query. Caches send Cache Reset only in response to a Serial Query (§5.6 of the draft).
 - A version 2 cache replaced by a version 1 cache that does not send error 4. The client keeps its version 2 state and data until they expire, and the model accepts that expiry.
 - PDUs of another version, malformed PDUs other than a Prefix PDU of the wrong length, and unordered ASPA providers. The client ends the session and keeps its data, as it does for a lost connection. The codec tests cover the PDUs themselves.

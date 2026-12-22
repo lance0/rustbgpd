@@ -57,8 +57,7 @@ prompt='s/Lag = TRUE/Lag = FALSE/'
 one='s/Budget = 2/Budget = 1/'
 # Data lives for a shorter time here, so ordinary retries can outlast it.
 two='s/Caches = .*/Caches = {"a", "b"}/;s/Protos = .*/Protos = {"v2"}/;s/Expire = 9/Expire = 4/;/^INVARIANT Answering/d'
-# A cache that never answers version 2 does not settle. See the README.
-settles="$prompt;s/, \"silent\"//;s/^INIT .*/SPECIFICATION Spec/;/^NEXT/d;/^INVARIANT/d;s/^CHECK_DEADLOCK .*/PROPERTY Settles/"
+settles="$prompt;s/^INIT .*/SPECIFICATION Spec/;/^NEXT/d;/^INVARIANT/d;s/^CHECK_DEADLOCK .*/PROPERTY Settles/"
 
 start accept one-cache '' Reply Update Restart Outage Hang Recover Break ClientStep Deliver PendingExpiry \
     Take LoseUpdate Tick
@@ -69,7 +68,8 @@ start accept settles "$settles"
 # Shipped bugs.
 start reject version-2-loop AnsweringCacheKeepsData '"resume-at-v1", "probe-refusal", "rearm-after-probe"' \
     "$prompt;$one;s/Protos = .*/Protos = {\"close\"}/"
-start reject silent-probe AnsweringCacheKeepsData '"rearm-after-probe"'
+start reject silent-probe AnsweringCacheKeepsData '"rearm-after-probe", "silence-refuses"'
+start reject silent-first-query Settles '"silence-refuses"' "$settles"
 start reject late-manager NothingExpired '"manager-checks-expiry"'
 start reject wrong-length FatalFlushes '"flush-wrong-length"'
 start reject flush-on-error-0 NoNeedlessGap '"retain-on-error-0"'
