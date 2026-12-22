@@ -2065,9 +2065,9 @@ stays `Down` in this case â€” the remote-AdminDown cause is tracked separately â
 `GetBfdSessions` still shows `Down` and reports
 `remote_administrative_down = true`; the BGP coupling uses that cause to permit
 BGP.) In non-strict mode, a detection timeout or remote-signaled `Down` tears
-BGP down only after BFD reached `Up`; a handshake timeout does not. If the
-remote clears `AdminDown` while BFD remains `Down`, its administrative permit
-ends in both modes and BGP is torn down.
+BGP down only after BFD reached `Up`; a handshake timeout does not. An `Up`
+packet that arrives after the peer's `AdminDown`, because it was delayed or the
+peer has just enabled BFD again, does not count as a failure in either mode.
 
 When the peer ends `AdminDown` and BFD enters `Init`, strict mode applies
 again:
