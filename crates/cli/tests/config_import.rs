@@ -2408,6 +2408,53 @@ fn frr_no_default_ipv4_neighbor_with_no_active_family_warns() {
 }
 
 #[test]
+fn frr_timers_connect_does_not_replace_hold_time() {
+    let source = "router bgp 65000\n\
+                  bgp router-id 192.0.2.10\n\
+                  no bgp default ipv4-unicast\n\
+                  neighbor 192.0.2.1 remote-as 64496\n\
+                  neighbor 192.0.2.1 timers 3 9\n\
+                  neighbor 192.0.2.1 timers connect 1\n\
+                  address-family ipv4 unicast\n\
+                   neighbor 192.0.2.1 activate\n\
+                  exit-address-family\n!\n";
+    let imported =
+        import_source(SourceFormat::Frr, "frr-connect-timer.conf", source).expect("translates");
+    let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid toml");
+    let n = &doc["neighbors"].as_array().expect("neighbors")[0];
+    assert_eq!(n["hold_time"].as_integer(), Some(9));
+    assert!(
+        imported.report.warnings.is_empty(),
+        "timers connect is a skip, not a keepalive/hold warning: {:?}",
+        imported.report.warnings
+    );
+    assert!(
+        imported
+            .report
+            .skipped
+            .iter()
+            .any(|s| s.stanza.contains("timers connect")),
+        "{:?}",
+        imported.report.skipped
+    );
+    assert_eq!(imported.report.exit_code, 2);
+
+    let only_connect = "router bgp 65000\n\
+                        bgp router-id 192.0.2.10\n\
+                        neighbor 192.0.2.1 remote-as 64496\n\
+                        neighbor 192.0.2.1 timers connect 1\n!\n";
+    let imported = import_source(SourceFormat::Frr, "frr-connect-only.conf", only_connect)
+        .expect("translates");
+    let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid toml");
+    let n = &doc["neighbors"].as_array().expect("neighbors")[0];
+    assert!(
+        n.get("hold_time").is_none(),
+        "connect timer must not invent hold_time: {n}"
+    );
+    assert_eq!(imported.report.exit_code, 2);
+}
+
+#[test]
 fn bird_multicast_and_multiword_channels_are_skipped_not_unicast() {
     let source = "router id 192.0.2.1;\n\
                   protocol bgp foo {\n\
