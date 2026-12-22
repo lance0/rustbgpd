@@ -210,17 +210,16 @@ fn ebgp_requires_policy_diff_is_restart_required_named_and_pinned() {
     assert!(downgrade.rfc8212_posture().policy_effective);
 }
 
-/// Representation-only changes are still restart-required and survive both
-/// text/JSON rendering. Pinning must restore the complete raw tuple, not just
-/// its equal effective false value.
+/// The daemon's own saved form of an omitted tuple stays visible in both
+/// renderings but is no change to apply; a partial edit stays restart-required.
+/// Pinning must restore the complete raw tuple, not just its equal effective
+/// false value.
 #[test]
 fn rfc8212_representation_only_diff_and_pin_cover_the_complete_raw_tuple() {
     let old = parse(valid_toml()).unwrap();
     let explicit = parse(&rfc8212_representation_toml(Some("1"), Some(false))).unwrap();
     let diff = super::diff_config(&old, &explicit);
-    assert!(diff.config_epoch_changed);
-    assert!(diff.ebgp_requires_policy_changed);
-    assert!(diff.has_restart_required_changes());
+    assert!(!diff.has_any_changes());
     let json = super::config_diff_json_value(&diff);
     assert_eq!(
         json["config_epoch"]["before"]["raw"],
@@ -232,17 +231,14 @@ fn rfc8212_representation_only_diff_and_pin_cover_the_complete_raw_tuple() {
     let text = super::format_config_diff(&diff);
     assert!(text.contains("config_epoch: raw=<omitted> effective=1 source=omitted -> raw=1 effective=1 source=explicit"), "{text}");
     assert!(text.contains("[global].ebgp_requires_policy: raw=<omitted> effective=false source=legacy_omission -> raw=false effective=false source=explicit_false"), "{text}");
+    assert!(!text.contains("restart"), "{text}");
+    assert!(super::classify_config_transaction_v1(&diff).is_noop());
 
-    let class = super::classify_config_transaction_v1(&diff);
-    assert!(
-        class
-            .restart_required_sections
-            .contains(&"config_epoch".to_string())
-    );
-    assert!(
-        class
-            .restart_required_sections
-            .contains(&"[global].ebgp_requires_policy".to_string())
+    // Dropping the explicit tuple again is an operator edit.
+    let class = super::classify_config_transaction_v1(&super::diff_config(&explicit, &old));
+    assert_eq!(
+        class.restart_required_sections,
+        ["config_epoch", "[global].ebgp_requires_policy"]
     );
 
     // The fully explicit epoch-1/false tuple is the canonical writer's form of
@@ -254,6 +250,7 @@ fn rfc8212_representation_only_diff_and_pin_cover_the_complete_raw_tuple() {
 
     // A partial representation edit is not that form: pinned and reported.
     let mut partial = parse(&rfc8212_representation_toml(Some("1"), None)).unwrap();
+    assert!(super::diff_config(&old, &partial).config_epoch_changed);
     assert!(super::pin_rfc8212_posture_startup_only(&mut partial, &old));
     assert_eq!(partial.rfc8212_posture(), old.rfc8212_posture());
     assert!(!super::diff_config(&old, &partial).has_any_changes());

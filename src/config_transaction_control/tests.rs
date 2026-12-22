@@ -1912,7 +1912,8 @@ async fn fake_typed_transaction_manager_actor(
             rx.close();
         }
         match command {
-            InternalCommand::SequentialCatalogDelete { .. } => {
+            InternalCommand::PendingStops { .. }
+            | InternalCommand::SequentialCatalogDelete { .. } => {
                 panic!("unexpected sequential reload deletion")
             }
             InternalCommand::PlanTransactionConfig {
@@ -2286,6 +2287,20 @@ import_policy_chain = ["f"]
     ))
 }
 
+/// Run a transaction with the `save` that answers its file event. A refused
+/// transaction sends no such event and ends without the save.
+pub(crate) async fn with_save<T>(
+    transaction: impl Future<Output = T>,
+    save: impl Future<Output = ()>,
+) -> T {
+    let mut transaction = Box::pin(transaction);
+    tokio::pin!(save);
+    tokio::select! {
+        result = &mut transaction => result,
+        () = &mut save => transaction.await,
+    }
+}
+
 /// Exercise the actual planner, stage, apply and persistence boundary with a
 /// peer manager whose dynamic session has already gone idle.
 pub(crate) async fn apply_live_policy_test_transaction(
@@ -2320,7 +2335,7 @@ pub(crate) async fn apply_live_policy_test_transaction(
             ack.fail_write("test refused persistence");
         }
     };
-    let (result, ()) = tokio::join!(apply, save);
+    let result = with_save(apply, save).await;
     if persist {
         let response = result.unwrap();
         assert!(response.human_text.contains("live policy-impact"));
@@ -2378,7 +2393,7 @@ where
             "test refused persistence".to_string(),
         ));
     };
-    let (result, ()) = tokio::join!(apply, save);
+    let result = with_save(apply, save).await;
     result.unwrap_err()
 }
 
@@ -4475,7 +4490,8 @@ families = ["ipv4_unicast"]
     tokio::spawn(async move {
         while let Some(command) = internal_rx.recv().await {
             match command {
-                InternalCommand::SequentialCatalogDelete { .. } => {
+                InternalCommand::PendingStops { .. }
+                | InternalCommand::SequentialCatalogDelete { .. } => {
                     panic!("unexpected sequential reload deletion")
                 }
                 InternalCommand::PlanTransactionConfig {

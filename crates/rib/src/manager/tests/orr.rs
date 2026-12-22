@@ -1410,6 +1410,102 @@ async fn bgpls_withdrawal_of_all_links_reverts_orr_peers_to_standard_best() {
     );
 }
 
+/// A neighbor supplies the topology that makes a client prefer Y over X, and
+/// ends. An UPDATE that adds Y is ranked as in arrival order: it may pass the
+/// neighbor's cleanup, but not a queued session end that takes the topology
+/// away, or the client would be sent Y and then X again.
+#[tokio::test(start_paused = true)]
+async fn an_update_passing_a_topology_supplier_ranks_as_in_arrival_order() {
+    let y = Some(orr_nh_y());
+    // The supplier stays: the client moves to Y.
+    topology_supplier(false, |_| vec![], true, y).await;
+    // Its departure runs, and its cleanup is queued.
+    let cleanup = super::inbound_overtake::deletion::cleanup;
+    topology_supplier(true, |peer| cleanup(peer).into(), true, None).await;
+    // Its session end is queued too, or alone.
+    let down = |peer| RibUpdate::PeerDown {
+        peer,
+        session_id: 0,
+    };
+    let deleted = |peer| std::iter::once(down(peer)).chain(cleanup(peer)).collect();
+    topology_supplier(false, deleted, false, None).await;
+    topology_supplier(false, |peer| vec![down(peer)], false, None).await;
+}
+
+/// Queue `behind` and then Y, behind a table or, if `departing`, behind the
+/// supplier's running departure. `overtakes` says that Y must pass something in
+/// the lane; `sent` is the next hop the client is sent, in both arms.
+async fn topology_supplier(
+    departing: bool,
+    behind: impl Fn(PeerId) -> Vec<RibUpdate>,
+    overtakes: bool,
+    sent: Option<IpAddr>,
+) {
+    let feed = peer_v4(ORR_FEED);
+    for strict in [true, false] {
+        let (tx, rx) = mpsc::channel(64);
+        let cluster = Some(Ipv4Addr::new(10, 255, 0, 1));
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, cluster, BgpMetrics::new());
+        manager.parked.strict_fifo = strict;
+        let actor = tokio::spawn(manager.run_actor());
+        let client = peer_v4(Ipv4Addr::new(10, 0, 0, 3));
+        let mut client = orr_client_peer_up(&tx, client, Some(vantage_at_node_b())).await;
+        for source in [ORR_SRC_X, ORR_SRC_Y] {
+            register_orr_source(&tx, source).await;
+        }
+        tx.send(registering_peer_up(feed, 0)).await.unwrap();
+        feed_square_topology(&tx, ORR_FEED).await;
+        let table = |base: u32, count| {
+            (0..count)
+                .map(|index| Ipv4Prefix::new(Ipv4Addr::from(base + index), 32))
+                .collect::<Vec<_>>()
+        };
+        let own = table(0x0a09_0000, 12_000).into_iter();
+        let own = own.map(|prefix| make_route(prefix, ORR_FEED)).collect();
+        announce_unicast(&tx, ORR_FEED, own).await;
+        let x = |prefix| ibgp_route(prefix, ORR_SRC_X, orr_nh_x());
+        announce_unicast(&tx, ORR_SRC_X, vec![x(orr_prefix())]).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        while client.try_recv().is_ok() {}
+
+        // No await until the actor is to take the first message.
+        if departing {
+            let down = RibUpdate::PeerDown {
+                peer: feed,
+                session_id: 0,
+            };
+            tx.try_send(down).unwrap();
+            tokio::task::yield_now().await;
+        } else {
+            let more = table(0x0a0a_0000, 2_000).into_iter().map(x).collect();
+            announce_unicast(&tx, ORR_SRC_X, more).await;
+        }
+        for update in behind(feed) {
+            tx.try_send(update).unwrap();
+        }
+        let y = ibgp_route(orr_prefix(), ORR_SRC_Y, orr_nh_y());
+        announce_unicast(&tx, ORR_SRC_Y, vec![y]).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        drop(tx);
+        let manager = actor.await.unwrap();
+        let passed = super::inbound_overtake::overtakes(&manager);
+        let passed = passed.iter().any(|(_, count)| *count > 0.0);
+        if strict || overtakes {
+            assert_eq!(passed, !strict);
+        }
+        let mut wire = Vec::new();
+        while let Ok(update) = client.try_recv() {
+            let (prefix, _) = orr_prefix_key();
+            let gone = update.withdraw.iter().filter(|row| row.0 == prefix);
+            wire.extend(gone.map(|_| None));
+            let routes = update.announce.iter().filter(|row| row.prefix == prefix);
+            wire.extend(routes.map(|route| Some(route.next_hop)));
+        }
+        let sent = Vec::from_iter(sent.map(Some));
+        assert_eq!(wire, sent, "strict: {strict}");
+    }
+}
+
 /// A client that establishes AFTER the routes and topology are in place
 /// gets its per-vantage best in the initial table dump.
 #[tokio::test]

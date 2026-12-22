@@ -131,6 +131,35 @@ pub(crate) fn peer_info(address: IpAddr) -> PeerInfo {
     }
 }
 
+/// A negotiated session whose import policy installs these addresses for
+/// `next-hop self`.
+pub(crate) fn negotiated_session(
+    self_ipv4: &str,
+    self_ipv6: Option<&str>,
+) -> rustbgpd_transport::NegotiatedSessionState {
+    rustbgpd_transport::NegotiatedSessionState {
+        bmp_peer_up_pending: false,
+        local_address: None,
+        import_next_hop_self: rustbgpd_transport::PrePolicyNextHopSelf {
+            ipv4: self_ipv4.parse().unwrap(),
+            ipv6: self_ipv6.map(|address| address.parse().unwrap()),
+        },
+        hold_time: 90,
+        keepalive_interval: 30,
+        remote_router_id: "192.0.2.9".parse().unwrap(),
+        four_octet_as: true,
+        families: Vec::new(),
+        add_path_receive_families: Vec::new(),
+        peer_route_refresh: false,
+        import_replay_available: false,
+        peer_enhanced_route_refresh: false,
+        peer_extended_message: false,
+        outbound_max_message_bytes: rustbgpd_wire::MAX_MESSAGE_LEN,
+        notification_graceful_restart: false,
+        graceful_restart: None,
+    }
+}
+
 pub(crate) fn route_event(prefix: Prefix, peer: IpAddr) -> RouteEvent {
     RouteEvent {
         event_id: 1,
