@@ -1214,7 +1214,7 @@ async fn parked_and_hashed_rows_stay_within_their_caps() {
     // are hashed over two seams.
     assert!(manager.parked.take().is_some());
     let mut seams = 0;
-    while manager.parked.candidate().is_none() {
+    while manager.parked.candidate(None).is_none() {
         let work = manager.parked.read_ahead(
             &mut manager.rx,
             &manager.ribs,
@@ -1560,7 +1560,7 @@ async fn counting_parked_messages_is_linear_in_the_messages_read() {
     manager
         .parked
         .read_ahead(&mut manager.rx, &manager.ribs, false, None, &noop);
-    assert!(manager.parked.candidate().is_some());
+    assert!(manager.parked.candidate(None).is_some());
     assert!(take_count_visits() <= 3);
 }
 
@@ -1647,7 +1647,7 @@ async fn cold_reconnect_probes_gr_retention_and_topology_suppliers() {
             manager.take_overtake(RibInboundOvertakeSeam::Drain),
             Overtake::Read
         ));
-        assert!(manager.parked.candidate().is_none());
+        assert!(manager.parked.candidate(None).is_none());
     }
 }
 
@@ -1683,7 +1683,7 @@ fn only_resets_of_peers_with_a_table_count_toward_the_probe_limit() {
         manager
             .parked
             .read_ahead(&mut manager.rx, &manager.ribs, false, None, &|_, _| false);
-        assert_eq!(manager.parked.candidate().is_some(), passes, "{tables}");
+        assert_eq!(manager.parked.candidate(None).is_some(), passes, "{tables}");
     }
 
     // A route ahead of a reset may give the peer the table it clears.
@@ -1695,7 +1695,7 @@ fn only_resets_of_peers_with_a_table_count_toward_the_probe_limit() {
     manager
         .parked
         .read_ahead(&mut manager.rx, &manager.ribs, false, None, &|_, _| false);
-    assert!(manager.parked.candidate().is_none());
+    assert!(manager.parked.candidate(None).is_none());
 }
 
 /// UPDATEs that must wait stay unhashed at the tail. Reaching the last one
@@ -1715,7 +1715,7 @@ fn hashing_waiting_updates_is_linear_in_the_messages_read() {
         manager
             .parked
             .read_ahead(&mut manager.rx, &manager.ribs, false, None, &|_, _| false);
-        assert!(manager.parked.candidate().is_none());
+        assert!(manager.parked.candidate(None).is_none());
         let read = manager.parked.len();
         assert_eq!(read, usize::try_from(waiting).unwrap() + 1);
         let visits = take_count_visits();
@@ -1751,12 +1751,12 @@ async fn table_probes_are_reserved_within_the_seam_budget() {
         .parked
         .read_ahead(&mut manager.rx, &manager.ribs, false, None, &noop);
     assert_eq!(first, INSPECT_WORK_PER_SEAM, "the hashes fill the seam");
-    assert!(manager.parked.candidate().is_none(), "the probes wait");
+    assert!(manager.parked.candidate(None).is_none(), "the probes wait");
     let second = manager
         .parked
         .read_ahead(&mut manager.rx, &manager.ribs, false, None, &noop);
     assert_eq!(second, usize::from(ends) * (OVERTAKE_ROWS + 1));
-    assert!(manager.parked.candidate().is_some());
+    assert!(manager.parked.candidate(None).is_some());
 }
 
 /// A small UPDATE parked behind the head is a route message like any other:

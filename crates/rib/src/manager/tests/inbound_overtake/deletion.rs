@@ -49,8 +49,10 @@ fn with_neighbor(
     keys: u32,
     strict: bool,
 ) -> (mpsc::Sender<RibUpdate>, RibManager, Log, Vec<Log>, PeerId) {
-    let (tx, mut manager, log, wires) = wired_fleet(2, RECEIVERS);
+    // Nothing else carries the neighbor's label.
+    let (tx, mut manager, log, wires) = wired_fleet(0, RECEIVERS);
     manager.parked.strict_fifo = strict;
+    register_test_peer(&mut manager, peer_v4(source(1)), 0);
     let peer = handle(source(0));
     register_test_peer(&mut manager, peer, 0);
     manager.handle_update(rows_of(peer, 0, keys));
@@ -76,6 +78,9 @@ enum Queued {
     /// As `AfterEnd`, with a third neighbor's UPDATE between: it announces
     /// prefixes the departure still owes.
     BehindShared,
+    /// That UPDATE comes before the cleanup, so it is the head that waits for
+    /// the departure.
+    BehindSharedHead,
 }
 
 /// Departure pages opened before another neighbor's second UPDATE.
@@ -88,6 +93,9 @@ async fn pages(keys: u32, queued: Queued) -> usize {
     } else {
         manager.handle_update(end(peer));
         assert!(manager.source_departure.is_some());
+    }
+    if let Queued::BehindSharedHead = queued {
+        queue.push(rows(source(1), keys - 16, 16));
     }
     if !matches!(queued, Queued::Disable) {
         queue.extend(cleanup(peer));
@@ -116,6 +124,7 @@ async fn an_update_behind_a_deletion_waits_a_flat_number_of_pages() {
         Queued::AfterEnd,
         Queued::WithEnd,
         Queued::BehindShared,
+        Queued::BehindSharedHead,
     ] {
         for keys in [8_192, 32_768] {
             let before = Box::pin(pages(keys, queued)).await;
@@ -190,6 +199,10 @@ fn restarting(peer: PeerId) -> RibUpdate {
 #[tokio::test(start_paused = true)]
 async fn an_update_passes_only_the_departing_neighbors_cleanup() {
     let open: fn(&mut RibManager) = |_| {};
+    let with_own_route: fn(&mut RibManager) = |manager| {
+        manager.handle_update(rows(source(1), 900_000, 1));
+        drain_route_chunks(manager);
+    };
     let unrelated = || rows(OTHER, 900_000, 1);
     let did = Box::pin(passed("unrelated", open, end, |peer| {
         after_cleanup(peer, [unrelated()])
@@ -245,7 +258,17 @@ async fn an_update_passes_only_the_departing_neighbors_cleanup() {
     }))
     .await;
 
-    // A neighbor that is deleted without a session end queued ahead.
+    // The same, with the shared one at the head until the departure ends.
+    let did = Box::pin(passed("shared head", open, end, |peer| {
+        let mut queue = vec![rows(source(1), 0, 16)];
+        queue.extend(after_cleanup(peer, [unrelated()]));
+        queue
+    }))
+    .await;
+    assert!(did, "shared head");
+
+    // A neighbor that is deleted without a session end queued ahead is passed
+    // under the same table checks as a session end.
     let did = Box::pin(passed("another cleanup", open, end, |peer| {
         after_cleanup(
             peer,
@@ -253,7 +276,20 @@ async fn an_update_passes_only_the_departing_neighbors_cleanup() {
         )
     }))
     .await;
-    assert!(!did, "another cleanup");
+    assert!(did, "another cleanup");
+    let did = Box::pin(passed(
+        "another cleanup, its prefix",
+        with_own_route,
+        end,
+        |peer| {
+            after_cleanup(
+                peer,
+                cleanup(peer_v4(source(1))).into_iter().chain([unrelated()]),
+            )
+        },
+    ))
+    .await;
+    assert!(!did, "another cleanup, its prefix");
 }
 
 /// What closes the lane for a session end closes it for a deletion.
@@ -291,25 +327,24 @@ async fn a_condition_or_prefix_limit_keeps_a_deletion_in_arrival_order() {
     }
 }
 
-/// A small table is withdrawn in one turn, without a departure. The cleanup,
-/// counted behind the queued session end, stays passable afterwards; what it
-/// leaves is the same as in arrival order.
+/// A small table is withdrawn in one turn, without a departure. The cleanup is
+/// passed after that too; what is left is the same as in arrival order.
 #[tokio::test(start_paused = true)]
 async fn a_cleanup_whose_session_end_needed_no_departure_keeps_the_result() {
     let mut seen = Vec::new();
     for strict in [true, false] {
         let (tx, manager, log, wires, peer) = with_neighbor(4, strict);
         let mut queue = vec![rows(source(1), 800_000, MEMBER_ROWS), end(peer)];
-        // One shares a prefix with the deleted table.
-        queue.extend(after_cleanup(
-            peer,
-            [
-                rows(OTHER, 900_000, 1),
-                rows(source(1), 0, 1),
-                rows(OTHER, 900_001, 1),
-            ],
-        ));
-        let (manager, _) = Box::pin(run(tx, manager, &log, queue)).await;
+        queue.extend(cleanup(peer));
+        // One shares a prefix with the deleted table. The others differ in
+        // width, and one passes at each seam.
+        queue.push(rows(source(1), 0, 1));
+        queue.extend((1..=4).map(|width| rows(OTHER, 900_000 + width * 100, width)));
+        let (manager, order) = Box::pin(run(tx, manager, &log, queue)).await;
+        let at = |kind: &str| order.iter().position(|seen| seen == kind).unwrap();
+        let between = at("peer_down")..at("peer_lifecycle");
+        let passed = (1..=4).any(|width| between.contains(&position(&order, width)));
+        assert_eq!(passed, !strict, "{order:?}");
         assert_eq!(PAGES.get(), 0, "no departure");
         assert!(!peer.is_live(), "the handle is released");
         let routes: BTreeMap<_, _> = manager
@@ -317,8 +352,6 @@ async fn a_cleanup_whose_session_end_needed_no_departure_keeps_the_result() {
             .iter()
             .map(|route| (route.prefix, route.next_hop))
             .collect();
-        let passed = overtakes(&manager).iter().any(|(_, count)| *count > 0.0);
-        assert_eq!(passed, !strict);
         seen.push((routes, sequences(&wires[0])));
     }
     assert_eq!(seen[0], seen[1]);

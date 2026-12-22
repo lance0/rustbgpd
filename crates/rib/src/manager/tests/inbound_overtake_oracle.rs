@@ -464,7 +464,10 @@ async fn outcome(
     capped: bool,
     deletes: bool,
 ) -> (Outcome, Vec<Streams>, f64) {
-    let (tx, mut manager, _log, mut wires) = wired_fleet(SOURCES, RECEIVERS);
+    // With `deletes` the queue brings the sources up, on handles of their own:
+    // no other peer may carry their labels.
+    let registered = if deletes { 0 } else { SOURCES };
+    let (tx, mut manager, _log, mut wires) = wired_fleet(registered, RECEIVERS);
     manager.parked.strict_fifo = mode != Mode::Lane;
     if mode == Mode::Reference {
         manager.distribution_window_limits.messages = 1;

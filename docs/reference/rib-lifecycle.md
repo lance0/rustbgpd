@@ -249,12 +249,11 @@ table, and hands updates to each session over a bounded channel.
     order; two sessions' updates for different prefixes may not.
   - **A deleted neighbor's cleanup.** Deleting a neighbor queues its final
     cleanup behind its session-down. Such an UPDATE may pass that cleanup
-    while the neighbor's routes are being withdrawn, or while its
-    session-down is still queued ahead, under the same prefix rules. It waits
-    about as long as it would if the neighbor were only disabled. If it names
-    a prefix that is still to be withdrawn, it stays in the queue, and later
-    independent UPDATEs may pass it. A deletion outside those two cases keeps
-    arrival order.
+    under the same rules as a session-down: not if the neighbor holds one of
+    its prefixes, or has routes for one still to be withdrawn. It waits about
+    as long as it would if the neighbor were only disabled. An UPDATE that
+    names a prefix still to be withdrawn stays in the queue, and later
+    independent UPDATEs may pass it.
   - **Queued refresh requests.** At 10,000 or more unicast prefixes in the
     Loc-RIB, one such UPDATE may also pass other peers' queued IPv4 or IPv6
     unicast ROUTE-REFRESH requests, even for the same family. It may pass

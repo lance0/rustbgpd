@@ -14,18 +14,12 @@
 //! - it is unicast-only route input of at most [`OVERTAKE_ROWS`] rows;
 //! - nothing from its own session is ahead, so per-session order holds;
 //! - everything ahead is on the passable allowlist ([`classify`]): another
-//!   session's `PeerUp`, `PeerDown`, unicast-only route input, or session
+//!   session's `PeerUp`, `PeerDown`, a deleted neighbor's final cleanup
+//!   (`PeerDeleted`, `ReleasePeer`), unicast-only route input, or session
 //!   context staged for a session that has not registered. Any other kind
 //!   is a barrier, and a new kind is a barrier until it is listed. Context
 //!   of a live session is a barrier too: it changes what later exports see
 //!   without resyncing earlier ones, or resends a table;
-//! - a deleted neighbor's final cleanup (`PeerDeleted`, `ReleasePeer`) is
-//!   passable if, when it is counted, that neighbor's own session change is
-//!   parked ahead or its departure is running. It stays passable after both
-//!   are over: it resets the same state as a session end, so the prefix and
-//!   BGP-LS checks below cover it, and the rest of its work names only the
-//!   deleted handle. The condition keeps a deletion on its own, which starts
-//!   its own departure, in arrival order;
 //! - on a large table the message may instead pass queued unicast refresh
 //!   requests and independent routes, but not session changes as well. The
 //!   original request and its coalescing flag stay parked until dispatch;
@@ -51,7 +45,8 @@
 //! [`INSPECT_WORK_PER_SEAM`] row hashes and table lookups; a message whose
 //! rows do not fit what is left waits for the next seam. Admission is one
 //! binary search and one removal from a deque of at most [`PARK_LIMIT`]
-//! entries. Nothing is read while the head is itself a small UPDATE, so a
+//! entries. Nothing is read while the head is itself a small UPDATE, unless
+//! it must wait for the running departure, so a
 //! stream of small UPDATEs, and a burst of tables with none behind it, pay
 //! no hashing at all.
 
@@ -114,13 +109,12 @@ enum Parked<'a> {
         announced: &'a [Route],
         withdrawn: &'a [(Prefix, u32)],
     },
-    /// Session bring-up or teardown: it resets the session's Adj-RIB-In.
+    /// Session bring-up or teardown, or a deleted neighbor's final cleanup:
+    /// it resets the peer's Adj-RIB-In, and the rest names only that peer.
     Reset(PeerId),
     /// Session context, naming the session it belongs to.
     Context(PeerId, u64),
     Refresh(PeerId),
-    /// A deleted neighbor's final cleanup.
-    Cleanup(PeerId),
     /// Everything else: nothing behind it may pass.
     Barrier,
 }
@@ -136,16 +130,16 @@ fn classify(update: &RibUpdate, shape: RouteInput) -> Parked<'_> {
         };
     }
     match op {
-        RibUpdate::PeerUp { peer, .. } | RibUpdate::PeerDown { peer, .. } => Parked::Reset(*peer),
+        RibUpdate::PeerUp { peer, .. }
+        | RibUpdate::PeerDown { peer, .. }
+        | RibUpdate::PeerDeleted { peer, .. }
+        | RibUpdate::ReleasePeer { peer } => Parked::Reset(*peer),
         RibUpdate::RouteRefreshRequest {
             peer,
             afi: rustbgpd_wire::Afi::Ipv4 | rustbgpd_wire::Afi::Ipv6,
             safi: rustbgpd_wire::Safi::Unicast,
             ..
         } => Parked::Refresh(*peer),
-        RibUpdate::PeerDeleted { peer, .. } | RibUpdate::ReleasePeer { peer } => {
-            Parked::Cleanup(*peer)
-        }
         RibUpdate::PeerFamilySendable {
             peer, session_id, ..
         }
@@ -271,14 +265,11 @@ impl Ahead {
     /// not registered: `live` says whether the session it names is
     /// registered now, and a parked `PeerUp` ahead says it soon will be. A
     /// context change of a live session takes effect for later exports
-    /// without resyncing earlier ones, so nothing may pass it. A cleanup is
-    /// passable only if counted behind its peer's own session change, or while
-    /// that peer is `departing`.
+    /// without resyncing earlier ones, so nothing may pass it.
     fn count(
         &mut self,
         update: &RibUpdate,
         shape: RouteInput,
-        departing: Option<PeerId>,
         live: &impl Fn(PeerId, u64) -> bool,
     ) -> bool {
         match classify(update, shape) {
@@ -299,18 +290,13 @@ impl Ahead {
                 *self.sessions.entry(peer).or_default() += 1;
                 *self.resets.entry(peer).or_default() += 1;
             }
-            Parked::Cleanup(peer) if departing == Some(peer) || self.resets.contains_key(&peer) => {
-                self.session_changes += 1;
-                *self.sessions.entry(peer).or_default() += 1;
-                *self.resets.entry(peer).or_default() += 1;
-            }
             Parked::Context(peer, session)
                 if !live(peer, session) && !self.resets.contains_key(&peer) =>
             {
                 self.session_changes += 1;
                 *self.sessions.entry(peer).or_default() += 1;
             }
-            Parked::Context(..) | Parked::Cleanup(_) | Parked::Barrier => {
+            Parked::Context(..) | Parked::Barrier => {
                 self.barriers += 1;
                 return false;
             }
@@ -343,7 +329,7 @@ impl Ahead {
                 self.refreshes -= 1;
                 forget(&mut self.sessions, &peer);
             }
-            Parked::Reset(peer) | Parked::Cleanup(peer) => {
+            Parked::Reset(peer) => {
                 self.session_changes -= 1;
                 forget(&mut self.sessions, &peer);
                 forget(&mut self.resets, &peer);
@@ -608,16 +594,10 @@ impl ParkedPrimaries {
     /// Uncounted entries are a run at the head (returned heads) and a run
     /// at the tail (the newest messages), so only those two runs are
     /// visited: the cost is the entries counted, not the deque's length.
-    fn count_parked(
-        &mut self,
-        keep: usize,
-        departure: Option<&SourceDeparture>,
-        live: &impl Fn(PeerId, u64) -> bool,
-    ) {
+    fn count_parked(&mut self, keep: usize, live: &impl Fn(PeerId, u64) -> bool) {
         if self.uncounted <= keep {
             return;
         }
-        let departing = departure.map(|work| work.source);
         let end = self.entries.len() - keep;
         let mut tail = end;
         while tail > 0 && self.entries[tail - 1].indexed == Indexed::No {
@@ -635,10 +615,7 @@ impl ParkedPrimaries {
             #[cfg(test)]
             COUNT_VISITS.set(COUNT_VISITS.get() + 1);
             let entry = &mut self.entries[at];
-            entry.indexed = if self
-                .ahead
-                .count(&entry.update, entry.shape, departing, live)
-            {
+            entry.indexed = if self.ahead.count(&entry.update, entry.shape, live) {
                 Indexed::Counted
             } else {
                 Indexed::Barrier
@@ -661,7 +638,7 @@ impl ParkedPrimaries {
         live: &impl Fn(PeerId, u64) -> bool,
         work: &mut usize,
     ) -> bool {
-        self.count_parked(1, departure, live);
+        self.count_parked(1, live);
         // One lookup per peer with a parked reset, charged below once the
         // rows ahead are hashed: those may need a whole seam.
         let resets = self.ahead.resets.len();
@@ -747,17 +724,13 @@ impl ParkedPrimaries {
         live: &impl Fn(PeerId, u64) -> bool,
     ) -> usize {
         self.peek(rx);
-        if self
-            .entries
-            .front()
-            .is_none_or(|head| small_routes(&head.update, head.shape))
-        {
+        if self.entries.is_empty() || self.small_head(departure) {
             return 0;
         }
         // A previously admitted owner can return a head while a candidate
         // waits. Restore the head's counts before checking which lane applies.
         if self.candidate.is_some() || self.tail_pending {
-            self.count_parked(1, departure, live);
+            self.count_parked(1, live);
             if !large_table && self.crosses_refresh() {
                 return 0;
             }
@@ -776,7 +749,7 @@ impl ParkedPrimaries {
             if self.entries.len() >= PARK_LIMIT || rx.is_empty() {
                 break;
             }
-            self.count_parked(0, departure, live);
+            self.count_parked(0, live);
             if self.ahead.barriers > 0
                 || (self.crosses_refresh() && (!large_table || self.ahead.session_changes != 0))
                 || self.ahead.parked_rows >= PARK_ROW_LIMIT
@@ -812,28 +785,35 @@ impl ParkedPrimaries {
         self.ahead.parked_rows
     }
 
+    /// The head is a small UPDATE that the ordinary FIFO path can admit. It
+    /// is not worth passing: it costs what the candidate costs. One that must
+    /// wait for the departure, or that is parked behind the head, is passed
+    /// like any other route message, when its session and prefixes differ.
+    fn small_head(&self, departure: Option<&SourceDeparture>) -> bool {
+        self.entries.front().is_some_and(|head| {
+            small_routes(&head.update, head.shape)
+                && departure.is_none_or(|work| work.independent(&head.update, head.shape))
+        })
+    }
+
     fn candidate_at(&self) -> Option<usize> {
         let seq = self.candidate?;
         let at = self
             .entries
             .binary_search_by_key(&seq, |entry| entry.seq)
             .expect("a candidate is parked until it leaves");
-        // The head is admitted by the ordinary FIFO path, and a head that is
-        // itself a small UPDATE is not worth passing: it costs what the
-        // candidate costs. A small UPDATE parked behind the head is passed
-        // like any other route message, when its session and prefixes
-        // differ.
-        let small_head = self
-            .entries
-            .front()
-            .is_some_and(|head| small_routes(&head.update, head.shape));
-        (at > 0 && !small_head).then_some(at)
+        // The head is admitted by the ordinary FIFO path.
+        (at > 0).then_some(at)
     }
 
     /// The first parked message that may pass what is ahead of it. `None`
-    /// when it is the head itself.
-    pub(super) fn candidate(&self) -> Option<(&RibUpdate, RouteInput)> {
+    /// when it is the head itself, or the head is as cheap.
+    pub(super) fn candidate(
+        &self,
+        departure: Option<&SourceDeparture>,
+    ) -> Option<(&RibUpdate, RouteInput)> {
         self.candidate_at()
+            .filter(|_| !self.small_head(departure))
             .map(|at| (&self.entries[at].update, self.entries[at].shape))
     }
 
