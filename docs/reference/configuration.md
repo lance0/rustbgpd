@@ -2939,16 +2939,18 @@ family has returned and sent its own End-of-RIB. This needs no setting.
   startup, a neighbor that returns with Restart State set or without
   Graceful Restart for the family, and one that is deleted during the wait. A
   reload that changes a neighbor's families rebuilds it, which ends the wait
-  for it too. A neighbor that is disabled during the wait counts as missing
-  until the 30 seconds are over.
+  for it too.
+- **Disabled during the wait.** Disabling a neighbor does not end the wait for
+  it: it counts as missing until 30 seconds after daemon start.
 - **Not held.** Announcements and withdrawals, End-of-RIB toward a neighbor
   that is itself restarting (Restart State) or has no Graceful Restart, and
   the RT-Constrain family's End-of-RIB, because a neighbor can hold back its
   VPN routes until it arrives. `/readyz` does not depend on the wait. A cold
   start has none.
-- **During the wait.** A ROUTE-REFRESH from a helper is answered right after
-  the End-of-RIB, as whenever End-of-RIB is held (RFC 7313 §4); operator
-  outbound replay is refused. An injected blackhole or FlowSpec rule that is
+- **During the wait.** A ROUTE-REFRESH from a helper is kept and answered
+  right after End-of-RIB, as whenever End-of-RIB is held (RFC 7313 §4), so the
+  answer can take as long as the wait. Changed routes are still sent
+  meanwhile. Operator outbound replay is refused. An injected blackhole or FlowSpec rule that is
   deleted while a helper reconnects is still withdrawn from it, within the
   limits described [below](#planned-restart-end-of-rib-grace-window). A second
   planned restart sends no held End-of-RIB.

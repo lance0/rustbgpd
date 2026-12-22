@@ -98,8 +98,9 @@ impl RibManager {
     }
 
     /// Apply `change` to every family, and release the markers of a family
-    /// it leaves without an awaited neighbor. They leave through the paged
-    /// marker queue, never in this call.
+    /// it leaves without an awaited neighbor. This call only queues them, one
+    /// step per owed marker: the paged marker ticks send them, and what the
+    /// wait kept for deleted routes retires in pages too.
     fn change_eor_sources(&mut self, mut change: impl FnMut((Afi, Safi), &mut Sources)) {
         let Some(wait) = self.eor_sources.as_mut() else {
             return;
@@ -117,7 +118,7 @@ impl RibManager {
         }
         if !released.is_empty() {
             self.eor.queue_released_markers(&released);
-            self.request_helper_stale_retire();
+            self.schedule_release_helper_retirement();
         }
     }
 
@@ -247,7 +248,7 @@ impl RibManager {
             warn!(
                 count,
                 neighbors = %names.join(","),
-                "planned restart: End-of-RIB no longer waits for these Graceful Restart neighbors; a helper now removes the routes it still holds stale from before the restart"
+                "planned restart: End-of-RIB no longer waits for these Graceful Restart neighbors; when End-of-RIB reaches a helper, it removes the routes it still holds stale from before the restart"
             );
         }
     }

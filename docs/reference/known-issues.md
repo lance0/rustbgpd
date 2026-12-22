@@ -338,8 +338,9 @@ resolved.
   policy, or is still held by selection deferral or by the ORF gate on the
   family's table (below), or, toward an Add-Path receiver, the replacement
   is advertised with a different path ID and the stale RTBH keeps its own.
-  The selection and grace holds on End-of-RIB end at the later of selection
-  release and the end of the grace window. A third hold can outlast both:
+  These holds on End-of-RIB end at the latest of selection release, the end
+  of the wait for returning neighbors and the end of the grace window. A
+  further hold can outlast them:
   when the new session negotiated Outbound Route Filtering (RFC 5291) for
   the family, its initial End-of-RIB also waits for the table that the
   peer's first ROUTE-REFRESH unlocks, for up to 60 seconds after the
@@ -348,7 +349,8 @@ resolved.
   End-of-RIB held until t=70 s. A family whose ROUTE-REFRESH has already
   arrived keeps its End-of-RIB behind that refresh's table, even past the
   60 seconds. No carried key of the family is withdrawn while the ORF gate
-  holds its table, or after selection and grace have both ended, so in
+  holds its table, or after selection, the wait for neighbors and grace
+  have all ended, so in
   that tail a deleted RTBH not yet withdrawn stays until End-of-RIB. The end
   of a hold is not transmission: the released End-of-RIB is queued behind
   earlier updates to the peer, and a full outbound queue, a pending resync

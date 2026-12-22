@@ -1989,16 +1989,15 @@ impl RibManager {
             || self.eor_sources_awaited(Some(family))
     }
 
-    /// A hold source went away (a selection family released, a grace window
-    /// ended or was removed, or a family no longer waits for a route source):
-    /// retire what it may have freed.
+    /// A hold source went away (a selection family released, or a grace
+    /// window ended or was removed): retire what it may have freed.
     pub(super) fn request_helper_stale_retire(&mut self) {
         self.helper_stale_hold_ends = self.helper_stale_hold_ends.saturating_add(1);
         self.retire_helper_stale_exempt();
     }
 
-    /// A terminal unicast release can free carriers and ledgers unrelated
-    /// to its live receiver roster. Page both owner indexes and their keys.
+    /// A terminal unicast release or the last awaited route source can free
+    /// unrelated carriers and ledgers. Page both owner indexes and their keys.
     pub(super) fn schedule_release_helper_retirement(&mut self) {
         if (!self.helper_stale_exempt.is_empty() || !self.hold_exempt_withdrawn.is_empty())
             && !self.release_markers_active()

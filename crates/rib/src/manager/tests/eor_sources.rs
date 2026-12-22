@@ -737,6 +737,69 @@ async fn released_markers_leave_in_bounded_pages() {
     }
 }
 
+/// The end of the wait walks the owed markers once and frees at most one page
+/// of the deleted routes kept for the helpers; later turns free the rest.
+#[tokio::test(start_paused = true)]
+async fn the_end_of_the_wait_frees_kept_routes_in_bounded_pages() {
+    const ROWS: u32 = 1_500;
+    let page = crate::outbound_credit::CHUNK_ROWS;
+    let kept = |manager: &RibManager| -> usize {
+        manager
+            .hold_exempt_withdrawn
+            .values()
+            .map(std::collections::BTreeSet::len)
+            .sum()
+    };
+    for receivers in [8_u8, 32] {
+        // Selection was released before; only the wait holds End-of-RIB.
+        let start = Instant::now();
+        let sources = [source(X, &[V4]), source(OTHER, &[V6])];
+        let mut manager = cold().with_eor_source_wait(sources, start, start + MARKER);
+        let mut outputs = Vec::new();
+        for index in 0..receivers {
+            let peer = peer_v4(Ipv4Addr::new(10, 1, 0, index));
+            let open = Open {
+                families: vec![V4, V6],
+                ..helper_only()
+            };
+            outputs.push(up(&mut manager, peer, 1, open));
+            manager.record_hold_exempt_withdrawn(
+                crate::manager::HoldWithdrawOwner::Peer(peer),
+                (0..ROWS).map(|index| {
+                    let host = Ipv4Prefix::new(Ipv4Addr::from(0x0a02_0000 + index), 32);
+                    (Prefix::V4(host), 0)
+                }),
+                "helper_stale_exempt",
+            );
+        }
+        drain_unicast_release(&mut manager);
+        let receivers = usize::from(receivers);
+        let all = receivers * usize::try_from(ROWS).unwrap();
+
+        // IPv4 ends first: each helper still owes IPv6, so nothing is freed.
+        let work = super::work_scaling::checkpoints_in(|| delete(&mut manager, X, false));
+        assert_eq!(work.get("released_marker_queue"), Some(&(2 * receivers)));
+        while manager.marker_release_pending() {
+            manager.service_marker_release_backlog(PAGE);
+        }
+        drain_unicast_release(&mut manager);
+        assert_eq!(kept(&manager), all);
+
+        // IPv6 ends the wait.
+        let work = super::work_scaling::checkpoints_in(|| delete(&mut manager, OTHER, false));
+        assert_eq!(work.get("released_marker_queue"), Some(&receivers));
+        let mut left = kept(&manager);
+        assert!(all - left <= page, "{} freed by the release", all - left);
+        while manager.unicast_release_runnable() {
+            manager.advance_unicast_release();
+            let now = kept(&manager);
+            assert!(left - now <= page, "{} freed in one turn", left - now);
+            left = now;
+        }
+        assert_eq!(left, 0);
+    }
+}
+
 /// The limit passes while a departed neighbor's withdrawals are still being
 /// sent: End-of-RIB follows them.
 #[tokio::test(start_paused = true)]

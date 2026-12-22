@@ -1394,10 +1394,12 @@ missing. After a planned restart, End-of-RIB for a family toward helpers
 [waits](configuration.md#planned-restart-wait-for-returning-neighbors) until
 every configured Graceful Restart neighbor of the family has sent its own: 30
 seconds from process start for one without a session, the marker deadline for
-one with a session. Routes and withdrawals do not wait. A receiver with
-Restart State gets End-of-RIB at once, because its own selection waits for it
-(§4.1), and the RT-Constrain End-of-RIB does not wait, because it can gate a
-peer's VPN routes (RFC 4684 §6).
+one with a session. Routes and withdrawals do not wait. End-of-RIB
+toward a receiver with Restart State does not wait for missing sources,
+because that receiver's own selection waits for it (§4.1), and neither does
+the RT-Constrain End-of-RIB, because it can gate a peer's VPN routes (RFC 4684
+§6). Every other hold on End-of-RIB still applies to both. A ROUTE-REFRESH
+from a helper is answered after the held End-of-RIB (RFC 7313 §4).
 
 RFC 4724 has the restarting speaker send End-of-RIB once its initial update is
 complete. With the opt-in

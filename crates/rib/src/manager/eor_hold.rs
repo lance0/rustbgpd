@@ -19,7 +19,7 @@
 //! the RT-Constrain membership hold and a refused send. The other reasons
 //! are read from their owners (the selection gate, the grace window, the
 //! awaited route sources, the EVPN feed, the resync flags and the owed keys)
-//! each time, so no copy of them can go stale. Their owners call `release_eor_hold` when they clear;
+//! each time, so no copy can go stale. Owners call `release_eor_hold` on clear;
 //! a test build checks after every actor turn that no marker was left ready
 //! but unsent (`assert_eor_settled`).
 
@@ -222,8 +222,7 @@ pub(super) struct EorObligations {
     /// Debt and hold ownership stay in their original records.
     retry: BTreeSet<PeerId>,
     /// Markers whose peer was visited while departure owned its family, and
-    /// those of a family that no longer waits for a route source
-    /// ([`Self::queue_released_markers`]).
+    /// those of a family that no longer waits for a route source.
     /// The terminal and subsequent marker ticks release a bounded page each.
     departure_waiters: BTreeMap<PeerId, smallvec::SmallVec<[(Afi, Safi); 2]>>,
     /// Last peer served from [`Self::departure_waiters`], for cyclic rotation.
@@ -313,6 +312,8 @@ impl EorObligations {
     pub(super) fn queue_released_markers(&mut self, families: &[(Afi, Safi)]) {
         for (&peer, owed) in &self.owed {
             for (family, _) in owed {
+                #[cfg(test)]
+                super::slice_timing::checkpoint(Some("released_marker_queue"));
                 if families.contains(family) {
                     let queued = self.departure_waiters.entry(peer).or_default();
                     if !queued.contains(family) {
