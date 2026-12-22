@@ -5841,7 +5841,9 @@ reports `owned_route_drifted`, releases ownership, and preserves the live
 kernel row. Linux can leave a live route out of a dump while other routes are
 deleted. If a dump shows another route but not the recorded one, the daemon
 first reads up to two more times, half a second apart. If another writer
-deletes a wanted row, the next reconcile installs it again. The unicast FIB never claims a
+deletes a wanted row, the next reconcile installs it again. While fast route
+changes put that off in a table with `max_routes` or `allowed_peer_groups`,
+status shows `rejected/route_churn_deferred`. The unicast FIB never claims a
 route that uses a nexthop object (`nhid`), even when Linux also lists the
 gateway rustbgpd recorded.
 

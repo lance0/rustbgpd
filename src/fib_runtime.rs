@@ -1475,6 +1475,7 @@ where
         })
         .collect();
     let mut deferred_holds = BTreeMap::new();
+    let mut deferred_repairs = Vec::new();
     plan.ops.retain(|op| {
         let keep = keep_churn_op(
             op,
@@ -1488,6 +1489,9 @@ where
         if !keep && let Some(kind) = unresolved_op_kind(op) {
             let route = op_route(op);
             deferred_holds.insert(route.key, (route.clone(), kind));
+            if kind == UnresolvedOpKind::Add && owned.routes.contains_key(&route.key) {
+                deferred_repairs.push(route.clone());
+            }
         }
         keep
     });
@@ -1500,7 +1504,7 @@ where
         metrics.record_fib_routes_rejected(kind.reason_label(), count);
     }
     let prior_keys = owned.routes.len();
-    let outcome = apply_plan(
+    let mut outcome = apply_plan(
         config,
         fib,
         metrics,
@@ -1528,6 +1532,18 @@ where
         // batch receipt survives, restart may claim a matching BGP row that
         // another writer installed for an unattempted target.
         let _ = persist_owned_state(config, owned, metrics);
+    }
+    // The read showed no row for these owned routes, and routes that change
+    // too fast put the repair off to a later pass.
+    for route in deferred_repairs {
+        if !unresolved.routes.contains_key(&route.key) {
+            outcome.failed_keys.insert(route.key);
+            outcome.failures.push(status_for_route(
+                &route,
+                FibRuntimeState::Rejected,
+                "route_churn_deferred".to_string(),
+            ));
+        }
     }
     let mut statuses = build_statuses(
         config,
