@@ -3070,6 +3070,56 @@ fn frr_unknown_address_family_header_stops_the_previous_family() {
 }
 
 #[test]
+fn frr_interface_neighbor_activation_is_reported_for_both_families() {
+    let source = "router bgp 65001\n\
+                  bgp router-id 10.0.0.1\n\
+                  neighbor FABRIC peer-group\n\
+                  neighbor FABRIC remote-as external\n\
+                  neighbor swp1 interface peer-group FABRIC\n\
+                  neighbor swp2 interface remote-as external\n\
+                  neighbor 192.0.2.1 remote-as 65002\n\
+                  address-family ipv4 unicast\n\
+                   neighbor swp2 activate\n\
+                   no neighbor swp2 activate\n\
+                   neighbor FABRIC activate\n\
+                  exit-address-family\n\
+                  address-family ipv6 unicast\n\
+                   neighbor swp1 activate\n\
+                   neighbor swp2 activate\n\
+                  exit-address-family\n";
+    let imported = import_source(SourceFormat::Frr, "if.conf", source).expect("translates");
+    assert_eq!(imported.report.exit_code, 2);
+    for (stanza, guidance) in [
+        (
+            "neighbor swp2 activate",
+            "carry the activation over by hand",
+        ),
+        (
+            "no neighbor swp2 activate",
+            "carry the deactivation over by hand",
+        ),
+        (
+            "neighbor swp1 activate",
+            "carry the activation over by hand",
+        ),
+    ] {
+        let skip = imported
+            .report
+            .skipped
+            .iter()
+            .find(|s| s.stanza == stanza)
+            .unwrap_or_else(|| panic!("missing skip for {stanza}: {:?}", imported.report.skipped));
+        assert!(skip.guidance.contains(guidance), "{skip:?}");
+        assert!(
+            skip.guidance
+                .contains("neither an imported IP neighbor nor a declared peer group"),
+            "{skip:?}"
+        );
+        assert!(!skip.guidance.contains("FRR"), "{skip:?}");
+    }
+}
+
+#[test]
 fn frr_unusual_order_commands_are_reported() {
     let cases = [
         (

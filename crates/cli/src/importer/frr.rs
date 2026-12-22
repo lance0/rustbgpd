@@ -625,8 +625,8 @@ fn activate_family(
         model,
         line,
         text.to_owned(),
-        "peer group is not declared; FRR rejects activating an undeclared peer group — \
-         declare it first or verify by hand",
+        "peer name is neither an imported IP neighbor nor a declared peer group — carry the \
+         activation over by hand if needed",
     );
 }
 
@@ -687,8 +687,8 @@ fn deactivate_family(
         model,
         line,
         text.to_owned(),
-        "peer group is not declared; FRR rejects deactivating an undeclared peer group — \
-         declare it first or verify by hand",
+        "peer name is neither an imported IP neighbor nor a declared peer group — carry the \
+         deactivation over by hand if needed",
     );
 }
 
