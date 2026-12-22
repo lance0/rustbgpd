@@ -35,15 +35,15 @@ fn refresh(m: &mut RibManager) {
     accepted.try_recv().unwrap().unwrap();
 }
 
-/// Deliver the pages to the member's view, counting withdrawals.
+/// Deliver the pages to the member's view and return every withdrawal sent.
 fn deliver(
     rx: &mut mpsc::Receiver<OutboundRouteUpdate>,
     held: &mut BTreeMap<Prefix, PeerId>,
-) -> usize {
-    let mut withdrawn = 0;
+) -> Vec<Prefix> {
+    let mut withdrawn = Vec::new();
     while let Ok(page) = rx.try_recv() {
         for &(prefix, _) in page.unicast_withdrawals() {
-            withdrawn += 1;
+            withdrawn.push(prefix);
             held.remove(&prefix);
         }
         for (i, row) in page.announce.iter().enumerate() {
@@ -145,6 +145,8 @@ fn forced_refresh_of_a_behind_member_delivers_its_missed_withdrawals() {
                     }
                 }
                 assert!(m.dirty_peers.contains(&peer), "{shape:?} {loss:?}");
+                let before = held.clone();
+                let recorded = m.pending_group_admitted.get(&peer).is_some();
                 if order == Refresh::WhileFull {
                     refresh(&mut m);
                 }
@@ -153,7 +155,7 @@ fn forced_refresh_of_a_behind_member_delivers_its_missed_withdrawals() {
                     refresh(&mut m);
                 }
                 drain_resync_ticks(&mut m);
-                deliver(&mut rx, &mut held);
+                let mut withdrawn = deliver(&mut rx, &mut held);
                 assert!(!m.dirty_peers.contains(&peer));
                 assert!(!m.force_outbound_peers.contains(&peer));
                 let gid = m.grouped_member_of(peer).unwrap();
@@ -167,6 +169,16 @@ fn forced_refresh_of_a_behind_member_delivers_its_missed_withdrawals() {
                     })
                     .collect();
                 assert_eq!(held, want, "{shape:?} {loss:?} {order:?} proof {proof}");
+                // Without a complete record of what the member holds, it may
+                // also get withdrawals for routes it never had.
+                if recorded {
+                    withdrawn.sort_unstable();
+                    let missed: Vec<_> = before
+                        .into_keys()
+                        .filter(|prefix| !want.contains_key(prefix))
+                        .collect();
+                    assert_eq!(withdrawn, missed, "{shape:?} {loss:?} {order:?}");
+                }
             }
         }
     }
@@ -179,7 +191,7 @@ fn forced_refresh_of_a_current_member_withdraws_nothing() {
         let before = held.clone();
         held.clear();
         refresh(&mut m);
-        assert_eq!(deliver(&mut rx, &mut held), 0, "{shape:?}");
+        assert_eq!(deliver(&mut rx, &mut held), [], "{shape:?}");
         assert_eq!(held, before, "{shape:?}");
     }
 }

@@ -274,9 +274,10 @@ impl RibManager {
             else {
                 // A dirty member may still hold a key that stays in the
                 // shared table: no tombstone records the missed withdrawal,
-                // so a forced refresh owes it too. The admitted proof below
-                // decides whether this receiver actually needs it. Keys of
-                // a regroup baseline are added below.
+                // so a forced refresh owes it too. A complete admitted proof
+                // below drops the key if the member never held it; without
+                // one the withdrawal goes out anyway. Keys of a regroup
+                // baseline are added below.
                 if is_dirty
                     && group
                         .adv_entry(member, &staged.prefix, staged.path_id)
