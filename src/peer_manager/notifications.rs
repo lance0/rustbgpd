@@ -545,12 +545,12 @@ impl PeerManager {
             .dampening_admission
             .as_ref()
             .is_some_and(rustbgpd_rib::dampening::DampeningAdmission::is_blocked);
-        // A dynamic primary's exit retires the peer. A policy walk that owns
-        // the actor holds the whole notice, before the crash is counted.
+        // A dynamic primary's exit retires the peer, and a replacement cannot
+        // prove the rollback of an import its predecessor ran. A policy walk
+        // that owns the actor holds the whole notice, before the crash is
+        // counted.
         if !pending
-            && dynamic
-            && enabled
-            && !blocked
+            && ((dynamic && enabled && !blocked) || self.rolling_back_import_of(&peer_key))
             && self
                 .hold_for_owned_walk(SessionNotification::TaskExited {
                     session_id,
@@ -1467,6 +1467,9 @@ impl PeerManager {
                                     .get_mut(&peer_key)
                                     .and_then(|m| m.pending_inbound.take())
                                 {
+                                    self.metrics.record_inbound_connection_drop(
+                                        rustbgpd_telemetry::reason_labels::InboundConnectionDropReason::SessionStateUnknown,
+                                    );
                                     info!(peer = %peer_addr, "primary state query timed out after BackToIdle; dropping inbound collision candidate");
                                     self.queue_notification_retirement(
                                         &peer_key,
@@ -1611,14 +1614,16 @@ impl PeerManager {
                         },
                     )
                 };
+                // A session that ran on after its peer was disabled must not
+                // arm the restart: the disable stands.
                 let (pending, restart_seconds) =
                     self.peers
                         .get_mut(&peer_key)
                         .map_or((None, None), |managed| {
-                            managed.enabled = false;
+                            let was_enabled = std::mem::replace(&mut managed.enabled, false);
                             (
                                 managed.pending_inbound.take(),
-                                managed.max_prefix_restart_seconds,
+                                (managed.max_prefix_restart_seconds).filter(|_| was_enabled),
                             )
                         });
                 if self.peers.contains_key(&peer_key) {

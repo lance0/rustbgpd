@@ -1857,8 +1857,9 @@ pub struct ExplainAdvertisedRoute {
     /// ladder selects a route, and for other families.
     pub route_path_id: Option<u32>,
     /// Interface of `route_peer` when it is a scoped (IPv6 link-local)
-    /// neighbor, from the selected unicast route's recorded source
-    /// provenance. `None` for numbered peers and other families.
+    /// neighbor: a unicast route's recorded source provenance, or the
+    /// neighbor's own interface for a VPN or labeled route. `None` for
+    /// numbered peers.
     pub route_peer_interface: Option<Arc<str>>,
     /// Selected best route type.
     pub route_type: Option<rustbgpd_policy::RouteType>,
@@ -2056,6 +2057,9 @@ pub struct ExplainSrv6Argument {
 /// Bounded exact-key EVPN selection and optional export snapshot.
 #[derive(Debug, Clone)]
 pub struct ExplainEvpnRoute {
+    /// The peer table as of this reply, for rendering its handles after the
+    /// RIB moves on.
+    pub peer_scope: PeerScope,
     pub key: EvpnRouteKey,
     pub received_from: Option<PeerId>,
     /// Retained accepted source route; absence is not import-rejection history.

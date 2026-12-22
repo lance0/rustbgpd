@@ -599,6 +599,10 @@ async fn negotiated_snapshot_uses_only_fresh_established_actor_state() {
     state.negotiated_session = Some(rustbgpd_transport::NegotiatedSessionState {
         bmp_peer_up_pending: false,
         local_address: Some("192.0.2.44".parse().unwrap()),
+        import_next_hop_self: rustbgpd_transport::PrePolicyNextHopSelf {
+            ipv4: "192.0.2.44".parse().unwrap(),
+            ipv6: None,
+        },
         hold_time: 33,
         keepalive_interval: 11,
         remote_router_id: Ipv4Addr::new(192, 0, 2, 7),
@@ -606,6 +610,7 @@ async fn negotiated_snapshot_uses_only_fresh_established_actor_state() {
         families: vec![(Afi::Ipv6, Safi::Unicast)],
         add_path_receive_families: Vec::new(),
         peer_route_refresh: true,
+        import_replay_available: true,
         peer_enhanced_route_refresh: true,
         peer_extended_message: true,
         outbound_max_message_bytes: rustbgpd_wire::EXTENDED_MAX_MESSAGE_LEN,

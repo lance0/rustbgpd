@@ -124,6 +124,10 @@ fn negotiated_session(route_refresh: bool) -> rustbgpd_transport::NegotiatedSess
     rustbgpd_transport::NegotiatedSessionState {
         bmp_peer_up_pending: false,
         local_address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        import_next_hop_self: rustbgpd_transport::PrePolicyNextHopSelf {
+            ipv4: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            ipv6: None,
+        },
         hold_time: 90,
         keepalive_interval: 30,
         remote_router_id: Ipv4Addr::new(192, 0, 2, 1),
@@ -131,6 +135,7 @@ fn negotiated_session(route_refresh: bool) -> rustbgpd_transport::NegotiatedSess
         families: vec![(rustbgpd_wire::Afi::Ipv4, rustbgpd_wire::Safi::Unicast)],
         add_path_receive_families: Vec::new(),
         peer_route_refresh: route_refresh,
+        import_replay_available: route_refresh,
         peer_enhanced_route_refresh: false,
         peer_extended_message: false,
         outbound_max_message_bytes: rustbgpd_wire::MAX_MESSAGE_LEN,

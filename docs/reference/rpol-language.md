@@ -2535,20 +2535,29 @@ Changes (up to 2):
   active GR/LLGR window until re-sync/EOR. Rejected routes are not
   stored there, so the dry run shows candidate rejections or modifications
   among retained post-policy routes, but not which routes it would newly
-  admit. If an earlier policy rewrote a prefix or origin attribute, the
-  candidate sees that stored value rather than the original received value.
+  admit. The candidate sees the values the installed import policy stored,
+  not the ones the neighbor sent, so where that policy changes an attribute
+  the candidate tests, the result can differ from a real import. With
+  `retain_pre_policy`, [`rbgp policy compare --direction import`](#comparing-a-candidate-with-the-installed-export-chain)
+  evaluates the received routes instead.
   Inspect currently rejected routes with
   `rbgp rib received PEER --rejected`, which keeps only the most recent
   rejections per peer (`[policy.reject_retention]`).
+  `next-hop self` stands for the address import installs on the source
+  neighbor's session, so a route that already has it does not count as
+  modified. Without an Established session that address is unknown, and the
+  write counts as a change.
 - `--direction export` evaluates Loc-RIB best routes, with `--neighbor`
   setting the peer context guards see (`peer.address`, `peer.asn`,
-  `peer.group`).
+  `peer.group`). A policy that uses `prepend as peer` is refused, as it is
+  when attached to an export chain; `policy compare` refuses it too.
 - `--family ipv4_unicast|ipv6_unicast` filters the snapshot; V1 scope
   is IPv4/IPv6 unicast routes (other families are not walked).
 - `--limit N` caps how many routes are evaluated (`N` ≥ 1; `--limit 0` is
   a usage error); `--all`, the default, evaluates every route.
   `--show-changes N` caps the before/after attribute diff samples
-  (`N` ≤ 1000).
+  (`N` ≤ 1000). Diffs and rejected routes stop where the response reaches about 3 MiB; the
+  output says so, and the counts stay complete.
 - The daemon runs at most two `policy test` and `policy compare` requests at
   once per API listener and refuses more with `RESOURCE_EXHAUSTED`. A walk
   that runs longer than 60 s stops with `DEADLINE_EXCEEDED` and reports how
@@ -2633,8 +2642,32 @@ Attributes changed (showing 1 of 1):
 - Like `policy test`, the run moves no counters, logs no evaluation
   warnings, and requires `SensitiveRead`. `--json` emits the chains, counts
   and samples structurally. The `ComparePolicy` RPC is outside the v1
-  stability inventory. Export only: an import comparison over the retained
-  post-policy Adj-RIB-In would not see routes the installed chain rejected.
+  stability inventory.
+
+`--direction import` compares the peer's import chain instead, over every
+IPv4 and IPv6 unicast route the peer's session was given before import policy.
+Routes the installed chain rejects are evaluated too, so *newly accepted* is
+exact, unlike `policy test --direction import`:
+
+- It needs the routes that
+  [`retain_pre_policy`](configuration.md#keep-pre-policy-routes-retain_pre_policy)
+  keeps. Without that setting on the neighbor the command fails with
+  `FAILED_PRECONDITION`.
+- It never reports a result over part of the input. When a compared family is
+  incomplete it fails with `FAILED_PRECONDITION` and names the reason and the
+  one command that completes it. `rbgp rib received PEER --pre-policy` shows
+  the same per-family state. `--family` leaves the other family out. A route
+  refresh makes its family incomplete until it ends.
+- A family whose End-of-RIB has not arrived is compared over the routes
+  received so far, and the output says so.
+- The baseline is the chain the session runs now. After an import chain change
+  that the peer's routes were not yet re-evaluated for, the Adj-RIB-In can
+  still hold the older chain's results.
+- If the peer's routes, or the RPKI or ASPA data, change during the walk, it
+  fails with `ABORTED`; run it again. A peer whose table changes all the time
+  may need `--family` or `--limit` to finish between two changes.
+- Announcements stopped before import policy (loops, OTC, next-hop ownership,
+  treat-as-withdraw) are on neither side.
 
 ### Explain — which term decided, and why
 

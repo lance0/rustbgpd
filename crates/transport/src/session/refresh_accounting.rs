@@ -192,8 +192,10 @@ impl PeerSession {
                 })
                 .map(|&(afi, _)| afi)
                 .collect();
+            // An `EoRR` still held at the deadline counts as late.
+            let timed_out = window.deadline <= Instant::now();
             if let Some(retention) = self.validation_retention.as_mut() {
-                retention.end_refresh(afi, &unicast);
+                retention.end_refresh(afi, &unicast, timed_out);
             }
         }
         self.arm_refresh_accounting_timer();

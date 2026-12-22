@@ -11324,7 +11324,7 @@ _rbgp() {
             return 0
             ;;
         rbgp__subcmd__policy__subcmd__compare)
-            opts="-a -s -j -h --policy --replace --neighbor --family --limit --all --max-samples --dataset --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --help"
+            opts="-a -s -j -h --policy --replace --neighbor --direction --family --limit --all --max-samples --dataset --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --help"
             local rbgp_positional=1 rbgp_value=0 rbgp_options=1 rbgp_file_allowed=1 rbgp_word rbgp_short
             for rbgp_word in "${COMP_WORDS[@]:1:COMP_CWORD-1}"; do
                 if [[ ${rbgp_value} == 1 ]]; then rbgp_value=0; [[ ${rbgp_word} == "=" ]] && rbgp_value=1; continue; fi
@@ -11333,7 +11333,7 @@ _rbgp() {
                         --) rbgp_options=0; continue ;;
                         "=") rbgp_value=1; continue ;;
                         --*=*) continue ;;
-                        "--addr"|"--dataset"|"--family"|"--json-version"|"--limit"|"--max-samples"|"--neighbor"|"--policy"|"--replace"|"--tls-ca"|"--tls-cert"|"--tls-key"|"--tls-server-name"|"--token-file"|"-a"|"-s") rbgp_value=1; continue ;;
+                        "--addr"|"--dataset"|"--direction"|"--family"|"--json-version"|"--limit"|"--max-samples"|"--neighbor"|"--policy"|"--replace"|"--tls-ca"|"--tls-cert"|"--tls-key"|"--tls-server-name"|"--token-file"|"-a"|"-s") rbgp_value=1; continue ;;
                         --*) continue ;;
                         -?*)
                             rbgp_short="${rbgp_word:1}"
@@ -11373,6 +11373,10 @@ _rbgp() {
                     ;;
                 --neighbor)
                     COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --direction)
+                    COMPREPLY=($(compgen -W "import export" -- "${cur}"))
                     return 0
                     ;;
                 --family)
@@ -13395,7 +13399,7 @@ _rbgp() {
             return 0
             ;;
         rbgp__subcmd__rib__subcmd__received)
-            opts="-a -p -l -c -s -j -h --family --count --age --rejected --limit --prefix --longer --origin-asn --community --large-community --rpki-state --aspa-state --as-path-contains --page-token --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --json-lines --no-color --pager --help"
+            opts="-a -p -l -c -s -j -h --family --count --age --rejected --pre-policy --limit --prefix --longer --origin-asn --community --large-community --rpki-state --aspa-state --as-path-contains --page-token --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --json-lines --no-color --pager --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0

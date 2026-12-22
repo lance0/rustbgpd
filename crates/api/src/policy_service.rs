@@ -5,8 +5,8 @@ use std::net::IpAddr;
 use std::time::{Duration, UNIX_EPOCH};
 
 use rustbgpd_transport::{
-    CachedOutcome, ImportExplainReply, LookupResult, RejectedRoutesReply, ResolvedMatch,
-    SessionQueryOutcome,
+    CachedOutcome, ImportExplainReply, LookupResult, PrePolicyNextHopSelf, RejectedRoutesReply,
+    ResolvedMatch, SessionQueryOutcome,
 };
 use rustbgpd_wire::{Afi, Ipv4Prefix, Ipv6Prefix, Prefix, Safi};
 use tokio::sync::mpsc;
@@ -598,9 +598,7 @@ impl PolicyService {
     async fn walk_dry_run_pages<S, F>(
         &self,
         slot: &DryRunSlot,
-        rib_tx: &mpsc::Sender<rustbgpd_rib::RibUpdate>,
-        query_scope: rustbgpd_rib::RouteQueryScope,
-        row_scope: Option<&PeerKey>,
+        source: DryRunSource<'_>,
         deadline: tokio::time::Instant,
         mut page: rustbgpd_rib::RoutePage,
         limit: u32,
@@ -666,16 +664,12 @@ impl PolicyService {
             if tokio::time::Instant::now() >= deadline {
                 return Err(expired(evaluated));
             }
-            let result = tokio::time::timeout_at(
-                deadline,
-                query_test_policy_page(rib_tx, query_scope, Some(after), Some(snapshot_version)),
-            )
-            .await;
+            let result =
+                tokio::time::timeout_at(deadline, source.page_after(after, snapshot_version)).await;
             if tokio::time::Instant::now() >= deadline {
                 return Err(expired(evaluated));
             }
             page = result.map_err(|_| expired(evaluated))??;
-            require_row_scope(row_scope, &page.routes)?;
         }
     }
 
@@ -713,8 +707,8 @@ impl PolicyService {
         result
     }
 
-    /// Attach the daemon's local ASN, which `ComparePolicy` stamps into
-    /// candidate members as configuration resolution does.
+    /// Attach the daemon's local ASN, which policy dry runs stamp into
+    /// candidates as configuration resolution does.
     #[must_use]
     pub fn with_local_asn(mut self, asn: u32) -> Self {
         self.local_asn = Some(asn);
@@ -913,7 +907,9 @@ async fn owned_policy_mutation_body(
     }
 }
 
-fn encode_rejected_route_page_key(key: &rustbgpd_transport::ImportDecisionKey) -> String {
+pub(crate) fn encode_rejected_route_page_key(
+    key: &rustbgpd_transport::ImportDecisionKey,
+) -> String {
     let prefix = match key.prefix {
         Prefix::V4(p) => format!("4:{}/{}", p.addr, p.len),
         Prefix::V6(p) => format!("6:{}/{}", p.addr, p.len),
@@ -924,7 +920,7 @@ fn encode_rejected_route_page_key(key: &rustbgpd_transport::ImportDecisionKey) -
     )
 }
 
-fn decode_rejected_route_page_key(
+pub(crate) fn decode_rejected_route_page_key(
     value: &str,
 ) -> Result<rustbgpd_transport::ImportDecisionKey, Status> {
     let invalid = || Status::invalid_argument("invalid page_token");
@@ -1818,6 +1814,22 @@ impl proto::policy_service_server::PolicyService for PolicyService {
         }))
     }
 
+    async fn list_pre_policy_routes(
+        &self,
+        request: Request<proto::ListPrePolicyRoutesRequest>,
+    ) -> Result<Response<proto::ListPrePolicyRoutesResponse>, Status> {
+        let req = request.into_inner();
+        let peer = crate::peer_selector::require_neighbor(
+            "peer_address",
+            &req.peer_address,
+            "",
+            self.import_roster.as_ref(),
+        )?;
+        crate::pre_policy::list(&self.peer_mgr_tx, &peer, &req)
+            .await
+            .map(Response::new)
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "linear request-validate, compile, snapshot, evaluate pipeline; splitting would scatter the dry-run contract"
@@ -1897,7 +1909,7 @@ impl proto::policy_service_server::PolicyService for PolicyService {
                     .map(Ok)
             })
             .await?;
-        let chain = match compiled {
+        let mut chain = match compiled {
             Ok(chain) => chain,
             Err(diagnostics) => {
                 return Ok(Response::new(proto::TestPolicyResponse {
@@ -1907,6 +1919,7 @@ impl proto::policy_service_server::PolicyService for PolicyService {
                 }));
             }
         };
+        attach_candidate(&mut chain, import, self.local_asn)?;
         let deadline = self.dry_run_deadline_from_now();
 
         // Start the version-fenced route walk before reading peer context.
@@ -1966,20 +1979,30 @@ impl proto::policy_service_server::PolicyService for PolicyService {
             compiled: true,
             ..Default::default()
         };
+        // The samples share the reply with the term hits, sized here at their
+        // widest counts.
+        let widest: Vec<_> = hits.iter().map(|hits| vec![u64::MAX; hits.len()]).collect();
+        let used = proto::TestPolicyResponse {
+            term_hits: render_test_policy_term_hits(&chain, &widest),
+            ..Default::default()
+        }
+        .encoded_len();
         let walk_chain = std::sync::Arc::clone(&chain);
-        let (mut response, hits) = self
+        let ((mut response, _), hits) = self
             .walk_dry_run_pages(
                 &slot,
-                rib_tx,
-                query_scope,
-                row_scope,
+                DryRunSource::Rib {
+                    tx: rib_tx,
+                    query_scope,
+                    row_scope,
+                },
                 deadline,
                 page,
                 req.limit,
-                (response, hits),
-                move |page, (response, hits)| {
-                    run_test_policy_page(&walk_chain, page, &scope, &peer_context, response, hits);
-                    response.routes_evaluated
+                ((response, used), hits),
+                move |page, (progress, hits)| {
+                    run_test_policy_page(&walk_chain, page, &scope, &peer_context, progress, hits);
+                    progress.0.routes_evaluated
                 },
             )
             .await?;
@@ -2019,6 +2042,15 @@ impl proto::policy_service_server::PolicyService for PolicyService {
                 "policies must name 1 to {COMPARE_POLICY_MAX_MEMBERS} candidate members"
             )));
         }
+        let direction = match req.direction.as_str() {
+            "" | "export" => "export",
+            "import" => "import",
+            other => {
+                return Err(Status::invalid_argument(format!(
+                    "direction must be \"import\" or \"export\", got {other:?}"
+                )));
+            }
+        };
         if !req.replace_member.is_empty() && req.policies.len() != 1 {
             return Err(Status::invalid_argument(
                 "replace_member takes exactly one candidate policy",
@@ -2085,49 +2117,60 @@ impl proto::policy_service_server::PolicyService for PolicyService {
                 return Ok(Response::new(proto::ComparePolicyResponse {
                     compiled: false,
                     diagnostics,
+                    direction: direction.to_string(),
                     ..Default::default()
                 }));
             }
         };
+        for chain in &mut compiled {
+            attach_candidate(chain, direction == "import", self.local_asn)?;
+        }
         let deadline = self.dry_run_deadline_from_now();
         let mut charge =
             |policy: &rustbgpd_policy::ir::CompiledPolicy| charge_chain_budget(&mut budget, policy);
 
-        // The baseline is the chain the live distribution path evaluates
-        // for this peer, read before the walk starts.
+        // The baseline is the chain the live path evaluates for this peer,
+        // read before the walk starts: for import with the first page of the
+        // session's input, for export from the outbound registration.
         let rib_tx = self.rib_tx.as_ref().ok_or_else(|| {
             Status::failed_precondition("route snapshot runtime unavailable on this listener")
         })?;
-        let installed = self
-            .dry_run_setup_read(
-                deadline,
-                "RIB",
-                rib_manager_read(rib_tx, |reply| RibUpdate::QueryInstalledExportChain {
-                    peer: target,
-                    reply,
-                }),
-            )
-            .await?
-            .ok_or_else(|| {
-            Status::failed_precondition(format!(
-                "peer {target} has no live outbound registration; its export chain is installed per session"
-            ))
-        })?;
-        // The chain belongs to the registered session's neighbor, which a
-        // reload may have moved to another interface since the selector was
-        // parsed.
-        if installed.peer_interface.as_deref() != target_key.interface.as_deref() {
-            return Err(Status::not_found(format!(
-                "neighbor {target_key} not found"
-            )));
-        }
-        let installed = installed.chain;
-        let local_asn = self
-            .local_asn
-            .or_else(|| installed.as_ref().and_then(|chain| chain.local_asn));
-        for chain in &mut compiled {
-            chain.local_asn = local_asn;
-        }
+        let (installed, import) = if direction == "import" {
+            let first = crate::pre_policy::Walk::start(
+                &self.peer_mgr_tx,
+                &target_key,
+                family_filter.map(|v4| if v4 { Afi::Ipv4 } else { Afi::Ipv6 }),
+            );
+            let (walk, page) = self
+                .dry_run_setup_read(deadline, "neighbor's session", first)
+                .await?;
+            (page.chain.clone(), Some((walk, page)))
+        } else {
+            let installed = self
+                .dry_run_setup_read(
+                    deadline,
+                    "RIB",
+                    rib_manager_read(rib_tx, |reply| RibUpdate::QueryInstalledExportChain {
+                        peer: target,
+                        reply,
+                    }),
+                )
+                .await?
+                .ok_or_else(|| {
+                Status::failed_precondition(format!(
+                    "peer {target} has no live outbound registration; its export chain is installed per session"
+                ))
+            })?;
+            // The chain belongs to the registered session's neighbor, which a
+            // reload may have moved to another interface since the selector was
+            // parsed.
+            if installed.peer_interface.as_deref() != target_key.interface.as_deref() {
+                return Err(Status::not_found(format!(
+                    "neighbor {target_key} not found"
+                )));
+            }
+            (installed.chain, None)
+        };
         let candidate = if req.replace_member.is_empty() {
             let members: Vec<_> = req
                 .policies
@@ -2142,7 +2185,7 @@ impl proto::policy_service_server::PolicyService for PolicyService {
         } else {
             let installed = installed.as_deref().ok_or_else(|| {
                 Status::failed_precondition(format!(
-                    "peer {target} has no installed export chain to replace a member of"
+                    "peer {target} has no installed {direction} chain to replace a member of"
                 ))
             })?;
             let names = chain_member_names(installed);
@@ -2193,48 +2236,79 @@ impl proto::policy_service_server::PolicyService for PolicyService {
         // read the same snapshot or a refresh mid-walk reads as a difference.
         let frames = ComparePolicyFrames::pin(&installed, &candidate);
 
-        let page = self
-            .dry_run_setup_read(
-                deadline,
-                "RIB",
-                query_test_policy_page(rib_tx, RouteQueryScope::Best, None, None),
+        let next_hop_self = import.as_ref().map(|(_, page)| page.next_hop_self);
+        let families_without_end_of_rib = import.as_ref().map_or_else(Vec::new, |(_, page)| {
+            let afi = family_filter.map(|v4| if v4 { Afi::Ipv4 } else { Afi::Ipv6 });
+            crate::pre_policy::families_without_end_of_rib(afi, page)
+        });
+        let (source, page, peer_context) = if let Some((walk, page)) = import {
+            // The ASN and group the session evaluates import policy with.
+            let context = page.peer_asn.map(|asn| {
+                let peer = DryRunPeer {
+                    asn,
+                    group: page.peer_group.clone(),
+                    next_hop_self,
+                };
+                (target_key.clone(), peer)
+            });
+            (
+                DryRunSource::PrePolicy(walk),
+                crate::pre_policy::dry_run_page(page),
+                context.into_iter().collect(),
             )
-            .await?;
-        let peer_context = self
-            .dry_run_setup_read(
-                deadline,
-                "peer manager",
-                dry_run_peer_context(
-                    &self.peer_mgr_tx,
-                    self.operator_tx.as_ref(),
-                    Some(&target_key),
-                ),
-            )
-            .await?;
+        } else {
+            let page = self
+                .dry_run_setup_read(
+                    deadline,
+                    "RIB",
+                    query_test_policy_page(rib_tx, RouteQueryScope::Best, None, None),
+                )
+                .await?;
+            let peer_context = self
+                .dry_run_setup_read(
+                    deadline,
+                    "peer manager",
+                    dry_run_peer_context(
+                        &self.peer_mgr_tx,
+                        self.operator_tx.as_ref(),
+                        Some(&target_key),
+                    ),
+                )
+                .await?;
+            let source = DryRunSource::Rib {
+                tx: rib_tx,
+                query_scope: RouteQueryScope::Best,
+                row_scope: None,
+            };
+            (source, page, peer_context)
+        };
 
         let scope = ComparePolicyScope {
             target: target_key.clone(),
             family_filter,
             limit: req.limit as usize,
             max_samples: req.max_samples as usize,
+            next_hop_self,
         };
         let response = proto::ComparePolicyResponse {
             compiled: true,
             installed_chain: chain_member_names(&installed),
             candidate_chain: chain_member_names(&candidate),
+            direction: direction.to_string(),
+            families_without_end_of_rib,
             ..Default::default()
         };
-        let response = self
+        // The samples share the reply with the chains' member names.
+        let used = response.encoded_len();
+        let (response, _) = self
             .walk_dry_run_pages(
                 &slot,
-                rib_tx,
-                RouteQueryScope::Best,
-                None,
+                source,
                 deadline,
                 page,
                 req.limit,
-                response,
-                move |page, response| {
+                (response, used),
+                move |page, progress| {
                     run_compare_policy_page(
                         &installed,
                         &candidate,
@@ -2242,9 +2316,9 @@ impl proto::policy_service_server::PolicyService for PolicyService {
                         page,
                         &scope,
                         &peer_context,
-                        response,
+                        progress,
                     );
-                    response.routes_evaluated
+                    progress.0.routes_evaluated
                 },
             )
             .await?;
@@ -2523,7 +2597,13 @@ async fn dry_run_peer_context(
         .map(|info| {
             (
                 PeerKey::new(info.address, info.interface),
-                (info.remote_asn, info.peer_group),
+                DryRunPeer {
+                    asn: info.remote_asn,
+                    group: info.peer_group,
+                    next_hop_self: info
+                        .negotiated_session
+                        .map(|session| session.import_next_hop_self),
+                },
             )
         })
         .collect())
@@ -2693,6 +2773,26 @@ fn compile_candidate(
         })
 }
 
+/// Attach a compiled candidate to a direction as configuration resolution
+/// does: `prepend as self` gets the daemon's ASN, and `prepend as peer` is
+/// refused on export, where the receiver rejects it as a loop.
+fn attach_candidate(
+    chain: &mut rustbgpd_policy::ir::CompiledChain,
+    import: bool,
+    local_asn: Option<u32>,
+) -> Result<(), Status> {
+    if !import && let Some((policy, term)) = chain.peer_prepend_action() {
+        return Err(Status::invalid_argument(format!(
+            "policy {:?} (term {:?}) uses `prepend as peer`, which is import-only; \
+             use `prepend as self` or a literal ASN on export",
+            policy.unwrap_or("<unnamed>"),
+            term.unwrap_or("<unnamed>"),
+        )));
+    }
+    chain.local_asn = local_asn;
+    Ok(())
+}
+
 async fn query_test_policy_page(
     rib_tx: &mpsc::Sender<rustbgpd_rib::RibUpdate>,
     scope: rustbgpd_rib::RouteQueryScope,
@@ -2725,6 +2825,44 @@ async fn query_test_policy_page(
     })
 }
 
+/// Where a dry run's walk reads the pages after its first.
+enum DryRunSource<'a> {
+    /// A RIB table, fenced by the first page's version.
+    Rib {
+        tx: &'a mpsc::Sender<rustbgpd_rib::RibUpdate>,
+        query_scope: rustbgpd_rib::RouteQueryScope,
+        /// Refuse a page with a row of another interface's neighbor.
+        row_scope: Option<&'a PeerKey>,
+    },
+    /// The input one session keeps from before import policy.
+    PrePolicy(crate::pre_policy::Walk),
+}
+
+impl DryRunSource<'_> {
+    async fn page_after(
+        &self,
+        after: rustbgpd_rib::RouteQueryKey,
+        version: rustbgpd_rib::RoutePageVersion,
+    ) -> Result<rustbgpd_rib::RoutePage, Status> {
+        match self {
+            Self::Rib {
+                tx,
+                query_scope,
+                row_scope,
+            } => {
+                let page =
+                    query_test_policy_page(tx, *query_scope, Some(after), Some(version)).await?;
+                require_row_scope(*row_scope, &page.routes)?;
+                Ok(page)
+            }
+            Self::PrePolicy(walk) => {
+                let page = walk.page_after((after.0, after.2)).await?;
+                Ok(crate::pre_policy::dry_run_page(page))
+            }
+        }
+    }
+}
+
 /// Route selection scope for one `TestPolicy` dry run.
 struct TestPolicyScope {
     /// Import (Adj-RIB-In snapshot, peer context from each route's
@@ -2746,14 +2884,15 @@ struct TestPolicyScope {
 
 /// Evaluate the compiled candidate policy read-only over the route
 /// snapshot: counts, per-term hit counters, and up to
-/// `scope.show_changes` before/after diff samples. Pure function of
+/// `scope.show_changes` before/after diff samples. The progress is the
+/// response so far and its encoded size. Pure function of
 /// its inputs — no daemon state is touched (ADR-0096 Decision 6).
 fn run_test_policy_page(
     chain: &rustbgpd_policy::ir::CompiledChain,
     page: &rustbgpd_rib::RoutePage,
     scope: &TestPolicyScope,
     peer_context: &DryRunPeerContext,
-    response: &mut proto::TestPolicyResponse,
+    (response, sample_bytes): &mut (proto::TestPolicyResponse, usize),
     hits: &mut [Vec<u64>],
 ) {
     use rustbgpd_policy::PolicyAction;
@@ -2787,45 +2926,85 @@ fn run_test_policy_page(
         response.routes_evaluated += 1;
         let result = chain.evaluate_recording_hits(&ctx, hits);
         if result.action == PolicyAction::Permit {
+            // Import installs an address at once; at export the sending
+            // session resolves `self`.
+            let next_hop_self = ctx_peer
+                .filter(|_| scope.import)
+                .and_then(|key| peer_context.get(key))
+                .and_then(|peer| peer.next_hop_self);
             response.accepted += 1;
-            if route_export_changed(
+            if route_result_changed(
                 route,
                 &rustbgpd_policy::RouteModifications::default(),
                 &result.modifications,
+                next_hop_self,
             ) {
                 response.modified += 1;
-                if response.diffs.len() < scope.show_changes {
-                    response.diffs.push(proto::TestPolicyDiff {
+                push_sample(
+                    &mut response.diffs,
+                    scope.show_changes,
+                    sample_bytes,
+                    &mut response.samples_truncated,
+                    || proto::TestPolicyDiff {
                         prefix: route.prefix.addr_string(),
                         prefix_length: u32::from(route.prefix.prefix_len()),
                         peer: peers.display(route.peer),
-                        peer_interface: route
-                            .peer_interface()
-                            .as_deref()
-                            .unwrap_or_default()
-                            .to_string(),
-                        changes: render_modification_changes(route, &result.modifications),
-                    });
-                }
+                        peer_interface: route_source_interface(route),
+                        changes: render_modification_changes(
+                            route,
+                            &result.modifications,
+                            next_hop_self,
+                        ),
+                    },
+                );
             }
         } else {
             response.rejected += 1;
-            if response.rejected_routes.len() < scope.show_rejected {
-                response
-                    .rejected_routes
-                    .push(proto::TestPolicyRejectedRoute {
-                        prefix: route.prefix.addr_string(),
-                        prefix_length: u32::from(route.prefix.prefix_len()),
-                        peer: peers.display(route.peer),
-                        peer_interface: route
-                            .peer_interface()
-                            .as_deref()
-                            .unwrap_or_default()
-                            .to_string(),
-                    });
-            }
+            push_sample(
+                &mut response.rejected_routes,
+                scope.show_rejected,
+                sample_bytes,
+                &mut response.samples_truncated,
+                || proto::TestPolicyRejectedRoute {
+                    prefix: route.prefix.addr_string(),
+                    prefix_length: u32::from(route.prefix.prefix_len()),
+                    peer: peers.display(route.peer),
+                    peer_interface: route_source_interface(route),
+                },
+            );
         }
     }
+}
+
+/// Add one sample to its class, up to `max`. `bytes` is the response's
+/// encoded size: where a sample would make it too large every class stops, so
+/// each keeps the first of its routes.
+fn push_sample<T: prost::Message>(
+    samples: &mut Vec<T>,
+    max: usize,
+    bytes: &mut usize,
+    truncated: &mut bool,
+    sample: impl FnOnce() -> T,
+) {
+    if samples.len() >= max || *truncated {
+        return;
+    }
+    let sample = sample();
+    *bytes += crate::list_page::repeated_message_encoded_len(&sample);
+    if *bytes > crate::list_page::LIST_PAGE_MAX_BYTES {
+        *truncated = true;
+    } else {
+        samples.push(sample);
+    }
+}
+
+/// The interface recorded with a route from a link-local neighbor, or empty.
+fn route_source_interface(route: &rustbgpd_rib::Route) -> String {
+    route
+        .peer_interface()
+        .as_deref()
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// The neighbor a route was learned from: its address as of the page's RIB
@@ -2837,10 +3016,18 @@ fn route_source_key(route: &rustbgpd_rib::Route, peers: &rustbgpd_rib::PeerScope
     )
 }
 
-/// Peer context for dry runs: neighbor -> (remote ASN, peer group). Keyed by
-/// the scoped neighbor, so two neighbors on one link-local address keep
-/// their own ASN and group.
-type DryRunPeerContext = std::collections::HashMap<PeerKey, (u32, Option<String>)>;
+/// What a dry run knows of one neighbor.
+struct DryRunPeer {
+    asn: u32,
+    group: Option<String>,
+    /// What `next-hop self` installs on routes imported from it; unknown
+    /// without an Established session.
+    next_hop_self: Option<PrePolicyNextHopSelf>,
+}
+
+/// Peer context for dry runs. Keyed by the scoped neighbor, so two neighbors
+/// on one link-local address keep their own.
+type DryRunPeerContext = std::collections::HashMap<PeerKey, DryRunPeer>;
 
 /// The rendered `AS_PATH` string, only when some guard needs it.
 fn dry_run_as_path_string(route: &rustbgpd_rib::Route, needed: bool) -> String {
@@ -2866,7 +3053,7 @@ fn dry_run_route_context<'a>(
 
     let (peer_asn, peer_group) = ctx_peer
         .and_then(|key| peer_context.get(key))
-        .map_or((None, None), |(asn, group)| (Some(*asn), group.as_deref()));
+        .map_or((None, None), |peer| (Some(peer.asn), peer.group.as_deref()));
     RouteContext {
         prefix: Some(route.prefix),
         next_hop: Some(route.next_hop),
@@ -2922,7 +3109,8 @@ fn compile_compare_candidates(
 
 /// Route selection scope for one `ComparePolicy` run.
 struct ComparePolicyScope {
-    /// Export target: its address and peer context are the evaluation context.
+    /// The compared neighbor: its address and peer context are the
+    /// evaluation context.
     target: PeerKey,
     /// `Some(true)` = IPv4 only, `Some(false)` = IPv6 only.
     family_filter: Option<bool>,
@@ -2930,6 +3118,8 @@ struct ComparePolicyScope {
     limit: usize,
     /// Max samples per class.
     max_samples: usize,
+    /// Import only: what `next-hop self` installs on the session's routes.
+    next_hop_self: Option<PrePolicyNextHopSelf>,
 }
 
 /// Member names of a compiled chain, in evaluation order.
@@ -2944,10 +3134,12 @@ fn chain_member_names(chain: &rustbgpd_policy::ir::CompiledChain) -> Vec<String>
 /// What an accepted route leaves a chain with, in canonical form: attributes
 /// in type-code order with community sets sorted and deduplicated (`AS_PATH`
 /// and Partial flags kept as they are), and the effective next hop, where
-/// `None` is next-hop self.
-fn exported_attributes(
+/// `None` is next-hop self at export. Import installs an address at once, so
+/// there `next_hop_self` says which.
+fn resulting_attributes(
     route: &rustbgpd_rib::Route,
     mods: &rustbgpd_policy::RouteModifications,
+    next_hop_self: Option<PrePolicyNextHopSelf>,
 ) -> (Vec<rustbgpd_wire::PathAttribute>, Option<IpAddr>) {
     use rustbgpd_policy::NextHopAction;
     use rustbgpd_wire::PathAttribute;
@@ -2962,7 +3154,9 @@ fn exported_attributes(
         }
         None => Some(route.next_hop),
         Some(NextHopAction::Specific(address)) => Some(address),
-        Some(NextHopAction::Self_) => None,
+        Some(NextHopAction::Self_) => {
+            next_hop_self.map(|local| local.resolve(route.prefix, route.next_hop))
+        }
     };
     // An IPv4 rewrite is also written into a NEXT_HOP attribute; `next_hop`
     // already carries it.
@@ -3015,7 +3209,8 @@ impl ComparePolicyFrames {
 /// routes they treat differently. Both run through the dry-run evaluator
 /// without coverage grids, so no live counter moves, no evaluation-error
 /// WARN is logged and nothing is allocated per route for coverage; both
-/// read datasets from `frames`, pinned once per run.
+/// read datasets from `frames`, pinned once per run. The progress is the
+/// response so far and the encoded size of its samples.
 fn run_compare_policy_page(
     installed: &rustbgpd_policy::ir::CompiledChain,
     candidate: &rustbgpd_policy::ir::CompiledChain,
@@ -3023,7 +3218,7 @@ fn run_compare_policy_page(
     page: &rustbgpd_rib::RoutePage,
     scope: &ComparePolicyScope,
     peer_context: &DryRunPeerContext,
-    response: &mut proto::ComparePolicyResponse,
+    (response, sample_bytes): &mut (proto::ComparePolicyResponse, usize),
 ) {
     use rustbgpd_policy::PolicyAction;
     let (routes, peers) = (&page.routes, &page.peer_scope);
@@ -3060,7 +3255,12 @@ fn run_compare_policy_page(
                 &mut response.newly_accepted_routes,
             ),
             (PolicyAction::Permit, PolicyAction::Permit)
-                if route_export_changed(route, &before.modifications, &after.modifications) =>
+                if route_result_changed(
+                    route,
+                    &before.modifications,
+                    &after.modifications,
+                    scope.next_hop_self,
+                ) =>
             {
                 (
                     &mut response.attributes_changed,
@@ -3070,22 +3270,28 @@ fn run_compare_policy_page(
             _ => continue,
         };
         *count += 1;
-        if samples.len() < scope.max_samples {
-            let changes = |result: &rustbgpd_policy::PolicyResult| {
-                if result.action == PolicyAction::Permit {
-                    render_modification_changes(route, &result.modifications)
-                } else {
-                    Vec::new()
-                }
-            };
-            samples.push(proto::ComparePolicyRoute {
+        let changes = |result: &rustbgpd_policy::PolicyResult| {
+            if result.action == PolicyAction::Permit {
+                render_modification_changes(route, &result.modifications, scope.next_hop_self)
+            } else {
+                Vec::new()
+            }
+        };
+        push_sample(
+            samples,
+            scope.max_samples,
+            sample_bytes,
+            &mut response.samples_truncated,
+            || proto::ComparePolicyRoute {
                 prefix: route.prefix.addr_string(),
                 prefix_length: u32::from(route.prefix.prefix_len()),
                 peer: peers.display(route.peer),
                 installed_changes: changes(&before),
                 candidate_changes: changes(&after),
-            });
-        }
+                path_id: route.path_id,
+                peer_interface: route_source_interface(route),
+            },
+        );
     }
 }
 
@@ -3111,19 +3317,22 @@ fn render_test_policy_term_hits(
         .collect()
 }
 
-/// Whether `after` leaves the route with different exported attributes or
-/// next hop than `before`, using the same canonical comparison as
+/// Whether `after` leaves the route with different attributes or next hop
+/// than `before`, using the same canonical comparison as
 /// `ComparePolicy`: attribute and community-set order, duplicate writes and a
 /// next-hop rewrite to the route's own next hop do not count.
-fn route_export_changed(
+fn route_result_changed(
     route: &rustbgpd_rib::Route,
     before: &rustbgpd_policy::RouteModifications,
     after: &rustbgpd_policy::RouteModifications,
+    next_hop_self: Option<PrePolicyNextHopSelf>,
 ) -> bool {
-    before != after && exported_attributes(route, before) != exported_attributes(route, after)
+    before != after
+        && resulting_attributes(route, before, next_hop_self)
+            != resulting_attributes(route, after, next_hop_self)
 }
 
-/// Values of one community attribute kind from an `exported_attributes`
+/// Values of one community attribute kind from a `resulting_attributes`
 /// canonical attribute list.
 fn exported_attribute_values<T: Copy>(
     attributes: &[rustbgpd_wire::PathAttribute],
@@ -3209,12 +3418,14 @@ fn append_effective_extended_community_delta(
 fn render_modification_changes(
     route: &rustbgpd_rib::Route,
     mods: &rustbgpd_policy::RouteModifications,
+    next_hop_self: Option<PrePolicyNextHopSelf>,
 ) -> Vec<String> {
     use rustbgpd_wire::PathAttribute;
 
+    let unmodified = rustbgpd_policy::RouteModifications::default();
     let (before_attributes, before_next_hop) =
-        exported_attributes(route, &rustbgpd_policy::RouteModifications::default());
-    let (after_attributes, after_next_hop) = exported_attributes(route, mods);
+        resulting_attributes(route, &unmodified, next_hop_self);
+    let (after_attributes, after_next_hop) = resulting_attributes(route, mods, next_hop_self);
     if before_attributes == after_attributes && before_next_hop == after_next_hop {
         return Vec::new();
     }
@@ -3315,6 +3526,7 @@ mod tests {
     use crate::import_roster::ImportRosterPublisher;
     use crate::peer_types::{CatalogMutationError, PolicyAsPathPrependConfig};
     use crate::proto::policy_service_server::PolicyService as PolicyServiceRpc;
+    use crate::test_support::{installed_rpol_chain, installed_rpol_chain_bound};
     use rustbgpd_rib::AttrSet;
     use tokio::sync::mpsc::error::TryRecvError;
     use tokio::sync::oneshot;
@@ -3358,6 +3570,7 @@ mod tests {
         GetNeighborPolicyChains,
         ExplainImportPolicy,
         ListRejectedRoutes,
+        ListPrePolicyRoutes,
         TestPolicy,
         ComparePolicy,
         GetValidationPolicyPosture,
@@ -3365,7 +3578,7 @@ mod tests {
 
     /// `GetPolicyStats` reads only published rosters (ADR-0136), so it sends
     /// to no actor and has no row here.
-    const POLICY_READS: [PolicyRead; 11] = [
+    const POLICY_READS: [PolicyRead; 12] = [
         PolicyRead::ListPolicies,
         PolicyRead::GetPolicy,
         PolicyRead::ListNeighborSets,
@@ -3374,6 +3587,7 @@ mod tests {
         PolicyRead::GetNeighborPolicyChains,
         PolicyRead::ExplainImportPolicy,
         PolicyRead::ListRejectedRoutes,
+        PolicyRead::ListPrePolicyRoutes,
         PolicyRead::TestPolicy,
         PolicyRead::ComparePolicy,
         PolicyRead::GetValidationPolicyPosture,
@@ -3457,6 +3671,15 @@ mod tests {
             PolicyRead::ListRejectedRoutes => PolicyServiceRpc::list_rejected_routes(
                 service,
                 Request::new(proto::ListRejectedRoutesRequest {
+                    peer_address: "192.0.2.1".into(),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .map(|_| ()),
+            PolicyRead::ListPrePolicyRoutes => PolicyServiceRpc::list_pre_policy_routes(
+                service,
+                Request::new(proto::ListPrePolicyRoutesRequest {
                     peer_address: "192.0.2.1".into(),
                     ..Default::default()
                 }),
@@ -5031,24 +5254,7 @@ policy customer-in(peer_lp: u32) {
     }
 
     fn test_route_prefix(prefix: Prefix) -> rustbgpd_rib::Route {
-        rustbgpd_rib::Route {
-            prefix,
-            next_hop: "10.0.0.9".parse().unwrap(),
-            link_local_next_hop: None,
-            next_hop_scope: None,
-            peer: PeerId::from_addr("10.0.0.9".parse().unwrap()),
-            attributes: AttrSet::new(Vec::new()),
-            received_at: rustbgpd_rib::route::ReceivedAt::now(),
-            origin_type: rustbgpd_rib::RouteOrigin::Ebgp,
-            peer_router_id: std::net::Ipv4Addr::UNSPECIFIED,
-            is_stale: false,
-            is_llgr_stale: false,
-            path_id: 0,
-            validation_state: rustbgpd_wire::RpkiValidation::NotFound,
-            aspa_state: rustbgpd_wire::AspaValidation::Unknown,
-            received_as_path: None,
-            aspa_context: rustbgpd_rib::route::AspaContextId::DEFAULT,
-        }
+        crate::test_support::unicast_route(prefix, "10.0.0.9".parse().unwrap())
     }
 
     /// An injected route's unspecified next hop is already next-hop self, so
@@ -5062,15 +5268,13 @@ policy customer-in(peer_lp: u32) {
         };
         let mut route = test_route("203.0.113.0", 24);
         route.next_hop = std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
-        assert_ne!(
-            exported_attributes(&route, &rustbgpd_policy::RouteModifications::default()),
-            exported_attributes(&route, &self_mods)
-        );
+        let changed = |route: &rustbgpd_rib::Route| {
+            let unmodified = rustbgpd_policy::RouteModifications::default();
+            route_result_changed(route, &unmodified, &self_mods, None)
+        };
+        assert!(changed(&route));
         route.origin_type = rustbgpd_rib::RouteOrigin::Local;
-        assert_eq!(
-            exported_attributes(&route, &rustbgpd_policy::RouteModifications::default()),
-            exported_attributes(&route, &self_mods)
-        );
+        assert!(!changed(&route));
     }
 
     fn customer_route(index: u32) -> rustbgpd_rib::Route {
@@ -5657,6 +5861,155 @@ policy p {
         );
     }
 
+    /// On import, `next-hop self` is the address the source neighbor's session
+    /// installs, so a route that already has it is not changed. Neighbors on
+    /// one link-local address resolve to their own; without a session the
+    /// address is unknown and the write counts as a change.
+    #[tokio::test]
+    async fn test_policy_import_resolves_next_hop_self_per_neighbor() {
+        const SELF_V4: &str = "198.51.100.1";
+        const SELF_V6: &str = "2001:db8::1";
+        let run = async |mut route: rustbgpd_rib::Route, next_hop: &str, direction: &str| {
+            route.next_hop = next_hop.parse().unwrap();
+            let mut numbered = crate::test_support::peer_info(route.peer.addr());
+            numbered.negotiated_session =
+                Some(crate::test_support::negotiated_session(SELF_V4, None));
+            let mut eth0 = scoped_peer_info("eth0");
+            eth0.negotiated_session = Some(crate::test_support::negotiated_session(
+                SELF_V4,
+                Some(SELF_V6),
+            ));
+            let mut eth1 = scoped_peer_info("eth1");
+            eth1.negotiated_session = Some(crate::test_support::negotiated_session(
+                "198.51.100.2",
+                Some("2001:db8::2"),
+            ));
+            let peers = vec![numbered, eth0, eth1, scoped_peer_info("eth2")];
+            let (svc, _) = policy_dry_run_service_with_peers(vec![route], None, None, peers);
+            let request = proto::TestPolicyRequest {
+                rpol_source: "policy p { term t { set next-hop self; accept } }".into(),
+                policy: "p".into(),
+                direction: direction.into(),
+                show_changes: 1,
+                ..Default::default()
+            };
+            let response = PolicyServiceRpc::test_policy(&svc, Request::new(request))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(response.accepted, 1);
+            assert_eq!(response.diffs.len() as u64, response.modified);
+            response.modified
+        };
+        let v4 = || test_route("10.10.1.0", 24);
+        let scoped_v6 = |interface| rustbgpd_rib::Route {
+            prefix: ipv6_route(1).prefix,
+            ..scoped_route("10.10.1.0", interface)
+        };
+        for (route, next_hop, modified) in [
+            (v4(), SELF_V4, 0),
+            (v4(), "10.0.0.9", 1),
+            // No local IPv6 address: import keeps the received next hop.
+            (ipv6_route(1), "2001:db8::9", 0),
+            (scoped_v6("eth0"), SELF_V6, 0),
+            (scoped_v6("eth1"), SELF_V6, 1),
+            (scoped_v6("eth1"), "2001:db8::2", 0),
+            (scoped_v6("eth2"), SELF_V6, 1),
+        ] {
+            let context = format!("{} {next_hop}", route.prefix);
+            assert_eq!(run(route, next_hop, "import").await, modified, "{context}");
+        }
+        // Export keeps `self`: the session that sends the route resolves it.
+        assert_eq!(run(v4(), SELF_V4, "export").await, 1);
+    }
+
+    /// Samples are cut before the response outgrows a client's default 4 MiB
+    /// message limit, and the counts still cover every route.
+    #[tokio::test]
+    async fn test_policy_cuts_samples_at_the_byte_budget() {
+        use prost::Message;
+        use std::fmt::Write;
+
+        let run = async |communities: u32| {
+            let mut source = String::from(
+                "prefix-set odd { 10.10.0.0/28 }\n\
+                 policy p { term r { if route.prefix in odd { reject } } term t { ",
+            );
+            for value in 0..communities {
+                let _ = write!(source, "add community 65001:{value}; ");
+            }
+            source.push_str("accept } }");
+            let svc = test_policy_service(customer_routes(1001));
+            let request = proto::TestPolicyRequest {
+                rpol_source: source,
+                policy: "p".into(),
+                show_changes: 1000,
+                show_rejected: 1000,
+                ..test_policy_request()
+            };
+            PolicyServiceRpc::test_policy(&svc, Request::new(request))
+                .await
+                .unwrap()
+                .into_inner()
+        };
+        let cut = run(256).await;
+        assert!(cut.encoded_len() < 4 * 1024 * 1024, "{}", cut.encoded_len());
+        assert_eq!((cut.modified, cut.rejected), (1000, 1));
+        assert!(cut.samples_truncated);
+        assert!(cut.diffs.len() > 100);
+        let whole = run(1).await;
+        assert_eq!((whole.diffs.len(), whole.rejected_routes.len()), (1000, 1));
+        assert!(!whole.samples_truncated);
+    }
+
+    /// The names a reply repeats from the request count toward the same byte
+    /// budget: long ones leave room for fewer samples.
+    #[tokio::test]
+    async fn dry_run_samples_share_the_byte_budget_with_names() {
+        use prost::Message;
+        use std::fmt::Write;
+
+        let name = "n".repeat(3 * 512 * 1024);
+        let mut actions = String::new();
+        for value in 0..256 {
+            let _ = write!(actions, "add community 65001:{value}; ");
+        }
+        let request = proto::TestPolicyRequest {
+            rpol_source: format!("policy p {{ term {name} {{ {actions} accept }} }}"),
+            policy: "p".into(),
+            show_changes: 1000,
+            ..test_policy_request()
+        };
+        let svc = test_policy_service(customer_routes(1000));
+        let tested = PolicyServiceRpc::test_policy(&svc, Request::new(request))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(
+            tested.encoded_len() < 4 * 1024 * 1024,
+            "{}",
+            tested.encoded_len()
+        );
+        assert_eq!(tested.modified, 1000);
+        assert!(tested.samples_truncated && !tested.diffs.is_empty());
+
+        let source = format!("policy {name} {{ term t {{ {actions} accept }} }}");
+        let request = proto::ComparePolicyRequest {
+            max_samples: 1000,
+            ..compare_request(&source, &[&name], "")
+        };
+        let compared = run_compare(customer_routes(1000), None, request)
+            .await
+            .unwrap();
+        assert!(
+            compared.encoded_len() < 4 * 1024 * 1024,
+            "{}",
+            compared.encoded_len()
+        );
+        assert_eq!(compared.attributes_changed, 1000);
+        assert!(compared.samples_truncated && !compared.attributes_changed_routes.is_empty());
+    }
+
     /// `rpol` source with one typecheck error per policy.
     fn error_dense_rpol(policies: usize) -> String {
         use std::fmt::Write as _;
@@ -6040,9 +6393,11 @@ policy p {
             }
             let walk = svc.walk_dry_run_pages(
                 &slot,
-                &rib_tx,
-                rustbgpd_rib::RouteQueryScope::Best,
-                None,
+                DryRunSource::Rib {
+                    tx: &rib_tx,
+                    query_scope: rustbgpd_rib::RouteQueryScope::Best,
+                    row_scope: None,
+                },
                 deadline,
                 rustbgpd_rib::RoutePage {
                     releasing: [false; 2],
@@ -6236,6 +6591,74 @@ policy p {
             "{}",
             status.message()
         );
+    }
+
+    /// `prepend as self` resolves to the daemon's ASN, as it does once the
+    /// policy is attached.
+    #[tokio::test]
+    async fn test_policy_resolves_prepend_as_self() {
+        for direction in ["import", "export"] {
+            let svc = test_policy_service(vec![test_route("192.0.2.0", 24)])
+                .with_local_asn(COMPARE_LOCAL_ASN);
+            let response = PolicyServiceRpc::test_policy(
+                &svc,
+                Request::new(proto::TestPolicyRequest {
+                    rpol_source: "policy p { term t { prepend as self 1; accept } }".to_string(),
+                    policy: "p".to_string(),
+                    direction: direction.to_string(),
+                    show_changes: 1,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            assert_eq!(
+                (response.accepted, response.rejected, response.modified),
+                (1, 0, 1),
+                "{direction}"
+            );
+            assert_eq!(
+                response.diffs[0].changes,
+                [format!("as_path prepend {COMPARE_LOCAL_ASN} x1")]
+            );
+        }
+    }
+
+    /// Configuration refuses `prepend as peer` on an export chain, so neither
+    /// dry run previews one. Import keeps it.
+    #[tokio::test]
+    async fn dry_runs_refuse_prepend_as_peer_on_export() {
+        let source = "policy p { term t { prepend as peer 1; accept } }";
+        let test = |direction: &str| {
+            let svc = test_policy_service(vec![test_route("192.0.2.0", 24)]);
+            let request = proto::TestPolicyRequest {
+                rpol_source: source.to_string(),
+                policy: "p".to_string(),
+                direction: direction.to_string(),
+                peer: COMPARE_PEER.to_string(),
+                ..Default::default()
+            };
+            async move { PolicyServiceRpc::test_policy(&svc, Request::new(request)).await }
+        };
+        assert!(test("import").await.unwrap().into_inner().compiled);
+        let tested = test("export").await.map(|_| ()).unwrap_err();
+        let compared = run_compare(
+            vec![test_route("192.0.2.0", 24)],
+            None,
+            compare_request(source, &["p"], ""),
+        )
+        .await
+        .map(|_| ())
+        .unwrap_err();
+        for status in [tested, compared] {
+            assert_eq!(status.code(), tonic::Code::InvalidArgument);
+            assert!(
+                status.message().contains("`prepend as peer`"),
+                "{}",
+                status.message()
+            );
+        }
     }
 
     /// A candidate source that references a dataset compiles per the
@@ -6468,48 +6891,7 @@ policy client-x {
 
     const COMPARE_PEER: &str = "198.51.100.77";
 
-    /// The chain a config resolve installs from `source`: each member an
-    /// `.rpol`-backed `NamedPolicy`, compiled with live hit counters.
-    fn installed_rpol_chain(source: &str, members: &[&str]) -> rustbgpd_policy::PolicyChain {
-        installed_rpol_chain_bound(source, members, &[])
-    }
-
-    /// [`installed_rpol_chain`] with live dataset bindings `(name, entries)`.
-    fn installed_rpol_chain_bound(
-        source: &str,
-        members: &[&str],
-        datasets: &[(&str, &str)],
-    ) -> rustbgpd_policy::PolicyChain {
-        let file = rustbgpd_policy::rpol::RpolFile::parse(source).unwrap();
-        let declared: std::collections::HashMap<_, _> = file.dataset_decls().collect();
-        let mut bindings = rustbgpd_policy::datasets::DatasetBindings::new();
-        for (name, entries) in datasets {
-            let kind = declared[name];
-            bindings.insert(Arc::new(rustbgpd_policy::datasets::DatasetHandle::new(
-                name,
-                kind,
-                rustbgpd_policy::rpol::parse_dataset_text(entries, kind).unwrap(),
-            )));
-        }
-        let mut store = rustbgpd_policy::sets::SetStore::new();
-        let chain = rustbgpd_policy::PolicyChain::from_named(
-            members
-                .iter()
-                .map(|name| {
-                    let mut compiled = file
-                        .compile_policy_bound(name, &[], &mut store, &bindings)
-                        .unwrap()
-                        .unwrap();
-                    compiled.local_asn = Some(COMPARE_LOCAL_ASN);
-                    rustbgpd_policy::NamedPolicy::from_rpol((*name).to_string(), Arc::new(compiled))
-                })
-                .collect(),
-        );
-        let _ = chain.hit_counters();
-        chain
-    }
-
-    const COMPARE_LOCAL_ASN: u32 = 64_500;
+    const COMPARE_LOCAL_ASN: u32 = crate::test_support::RPOL_LOCAL_ASN;
 
     /// One route per class the fixture separates: a bogon, a customer
     /// route, a blocked route and an ordinary route.
@@ -6643,6 +7025,38 @@ policy client-x {
     /// Control: the installed source compared with itself, as a replaced
     /// member or as the whole chain, flips nothing. The installed chain's
     /// live hit counters do not move.
+    /// Samples tell two neighbors on one link-local address apart, in every
+    /// class; a numbered source has no interface.
+    #[tokio::test]
+    async fn compare_policy_samples_carry_the_source_interface() {
+        let routes = || {
+            vec![
+                scoped_route("10.1.0.0", "eth0"),
+                scoped_route("10.2.0.0", "eth1"),
+                test_route("10.3.0.0", 24),
+            ]
+        };
+        let numbered = test_route("10.3.0.0", 24).peer.to_string();
+        let expected = [(LINK_LOCAL, "eth0"), (LINK_LOCAL, "eth1"), (&numbered, "")]
+            .map(|(peer, interface)| (peer.to_string(), interface.to_string()));
+        let accept = "policy p { term t { accept } }";
+        let reject = "policy p { term t { reject } }";
+        let set = "policy p { term t { set med 5; accept } }";
+        for (installed, candidate) in [(accept, reject), (reject, accept), (accept, set)] {
+            let chain = installed_rpol_chain(installed, &["p"]);
+            let request = compare_request(candidate, &["p"], "");
+            let response = run_compare(routes(), Some(&chain), request).await.unwrap();
+            let sources: Vec<_> = response
+                .newly_rejected_routes
+                .into_iter()
+                .chain(response.newly_accepted_routes)
+                .chain(response.attributes_changed_routes)
+                .map(|route| (route.peer, route.peer_interface))
+                .collect();
+            assert_eq!(sources, expected, "{installed} {candidate}");
+        }
+    }
+
     #[tokio::test]
     async fn compare_policy_identical_candidate_has_an_empty_diff() {
         let installed = installed_rpol_chain(COMPARE_INSTALLED_RPOL, &["rs-hygiene", "client-x"]);
@@ -6820,7 +7234,7 @@ policy client-x {
                 .refresh(rustbgpd_policy::rpol::parse_dataset_text("", bogons.kind).unwrap())
                 .is_some()
         );
-        let mut response = proto::ComparePolicyResponse::default();
+        let mut progress = (proto::ComparePolicyResponse::default(), 0);
         run_compare_policy_page(
             &installed,
             &candidate,
@@ -6834,11 +7248,12 @@ policy client-x {
                 family_filter: None,
                 limit: 0,
                 max_samples: 10,
+                next_hop_self: None,
             },
             &DryRunPeerContext::new(),
-            &mut response,
+            &mut progress,
         );
-        assert_eq!(compare_counts(&response), (4, 0, 0, 0));
+        assert_eq!(compare_counts(&progress.0), (4, 0, 0, 0));
     }
 
     /// Comparison members compile from the submitted file's literal tables,
@@ -8811,9 +9226,18 @@ policy client-x {
     fn dry_run_peer_context_keeps_same_address_neighbors_apart() {
         let scoped = |name: &str| PeerKey::new(link_local(), Some(name.to_string()));
         let context: DryRunPeerContext = [
-            (scoped("eth0"), (65_000, None)),
-            (scoped("eth1"), (65_001, Some("fabric".to_string()))),
+            ("eth0", 65_000, None),
+            ("eth1", 65_001, Some("fabric".to_string())),
         ]
+        .map(|(name, asn, group)| {
+            let next_hop_self = None;
+            let peer = DryRunPeer {
+                asn,
+                group,
+                next_hop_self,
+            };
+            (scoped(name), peer)
+        })
         .into_iter()
         .collect();
         let route = scoped_route("192.0.2.0", "eth1");

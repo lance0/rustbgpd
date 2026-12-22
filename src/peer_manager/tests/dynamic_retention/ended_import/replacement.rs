@@ -207,10 +207,14 @@ async fn check_loss(loss: Loss, owed_export: bool) {
         driver
     );
     let failure = failure.unwrap_err();
-    let replaced = !matches!(loss, Loss::NoReplacement | Loss::DynamicDuringCohort);
+    // An exit before OLD leaves nothing that ran it: this source never
+    // registered, so no teardown receipt can stand in for the
+    // acknowledgement. After OLD the walk holds the exit, and the source it
+    // restored settles as if it were still there.
+    let unproven = loss == Loss::BeforeOld;
     assert_eq!(
         failure.kind,
-        if replaced {
+        if unproven {
             PolicySnapshotFailureKind::CompensationAmbiguous
         } else {
             PolicySnapshotFailureKind::FullyCompensated
@@ -218,23 +222,31 @@ async fn check_loss(loss: Loss, owed_export: bool) {
         "{loss:?}: {}",
         failure.message()
     );
-    if replaced {
+    if unproven {
         assert_eq!(
             failure.code.as_str(),
-            "policy_rollback_peer_gone",
+            "policy_rollback_pending_debt",
             "{loss:?}: {}",
             failure.message()
         );
     }
     let peer = &mgr.peers[&key(source)];
-    assert_eq!(peer.session_id() != original, replaced);
+    assert_eq!(peer.session_id(), original, "{loss:?}: replaced mid-walk");
+    assert_eq!((&peer.import_policy, &peer.export_policy), (&None, &None));
     assert_eq!(
         (peer.pending_refresh, peer.pending_export_apply),
-        (replaced, owed_export && !dynamic),
+        (unproven, owed_export && loss == Loss::NoReplacement),
         "{loss:?}: an import-only loss must not arm export"
     );
     if dynamic {
         assert_clean_readmission(&mut mgr, original).await;
+    } else if loss != Loss::NoReplacement {
+        while let Ok(notice) = mgr.session_notify_rx.try_recv() {
+            mgr.handle_session_notification(notice).await;
+        }
+        let peer = &mgr.peers[&key(source)];
+        assert_ne!(peer.session_id(), original, "{loss:?}: replaced after it");
+        assert_eq!((&peer.import_policy, &peer.export_policy), (&None, &None));
     }
     assert_partitions(&mgr, &mut partitions, cohort, other, remainder);
     router.abort();
@@ -262,7 +274,7 @@ fn assert_partitions(
 }
 
 #[tokio::test]
-async fn import_only_replacement_before_restore_during_restore_or_during_second_partition() {
+async fn import_only_exit_before_restore_during_restore_or_during_second_partition() {
     for (loss, owed_export) in [
         (Loss::BeforeOld, false),
         (Loss::DuringRemainder, false),

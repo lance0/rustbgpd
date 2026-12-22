@@ -54,19 +54,27 @@ impl PeerManager {
     ) {
         let mut context = context();
         assert!(self.begin_owned_walk());
-        self.preflight_import_transitions(
-            &targets,
-            &mut context.forward,
-            context.operator_reads,
-            Some(&mut context.down_imports),
-        )
-        .await
-        .unwrap_or_else(|error| {
-            panic!(
-                "the forward import changes did not qualify: {}",
-                error.message
+        // Read-only. A session that answers too late leaves no proof that it is
+        // down, so ask again.
+        loop {
+            let started = tokio::time::Instant::now();
+            self.preflight_import_transitions(
+                &targets,
+                &mut context.forward,
+                context.operator_reads,
+                Some(&mut context.down_imports),
             )
-        });
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "the forward import changes did not qualify: {}",
+                    error.message
+                )
+            });
+            if started.elapsed() < super::super::PEER_QUERY_TIMEOUT {
+                break;
+            }
+        }
         let captured = self
             .apply_resolved_policy_snapshot_authoritatively(
                 targets,

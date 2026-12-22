@@ -157,7 +157,9 @@ boolean: epoch-less omission becomes `config_epoch = 1` plus
 operator file does not rewrite its bytes.
 
 A supported config transaction with a real non-posture mutation atomically materializes the exact unchanged
-effective posture (legacy omission becomes epoch 1 plus explicit false; epoch-2 omission becomes epoch 2 plus explicit true). Posture-only, effective-value, or partial materialization changes are rejected.
+effective posture (legacy omission becomes epoch 1 plus explicit false; epoch-2 omission becomes epoch 2 plus explicit true). Effective-value and partial materialization changes are rejected.
+A file whose only difference from the running config is that materialized pair,
+such as the file rustbgpd itself saved, plans as `noop`.
 Boot, SIGHUP, and general diff candidates remain source-preserving; targeted CRUD is unchanged.
 
 Linux operators can make the representation change explicitly, offline and in
@@ -646,7 +648,8 @@ Every affected peer is checked before any peer is modified, and one
 unqualified peer rejects the whole edit:
 
 - an Established peer that never negotiated RFC 2918 Route Refresh is
-  rejected. Bounce the session (`rbgp neighbor <addr> disable --reason
+  rejected, unless [`retain_pre_policy`](#keep-pre-policy-routes-retain_pre_policy)
+  keeps all its routes. Bounce the session (`rbgp neighbor <addr> disable --reason
   "rfc8212 policy transition"` then `rbgp neighbor <addr> enable`) or let it
   reconnect — it relearns everything under the new chain — then reapply.
 - a peer that is down while the RIB still holds its graceful-restart or
@@ -675,12 +678,14 @@ Adj-RIB-In afterwards depends on negotiated Route Refresh, so a fleet-wide
 transition must not hide inside a SIGHUP. A reload that changes the field logs
 an `ERROR`, keeps the running value at the startup value, and reports the
 candidate as restart-required; `rustbgpd --diff` and the v1 runtime
-configuration transaction name representation-only epoch/presence changes as
+configuration transaction name partial epoch/presence changes as
 well as `[global].ebgp_requires_policy`, rather than only the `[global]`
 section. The v1 transaction rejects such a candidate outright instead of
 persisting or partly adopting it. A runtime mutation rewrites the file with the
-explicit effective epoch and boolean; reloading that unedited file keeps the
-running tuple and logs nothing, because the effective posture did not change.
+explicit effective epoch and boolean. The effective posture did not change, so
+reloading that unedited file keeps the running tuple and logs nothing,
+`rbgp config plan` reports no changes, and `rustbgpd --diff` and
+`rbgp config diff` print the tuple transition as information only.
 
 ---
 
@@ -1156,6 +1161,7 @@ complete atomic block. There is no probe or automatic legacy fallback.
 | `next_hop_ownership`   | string   | no       | --      | ADR-0107 pre-policy NEXT_HOP ownership enforcement for route-server clients (RFC 7948 §4.8). `"strict_peer"` accepts a unicast announcement only when its complete wire next-hop identity is the advertising session's own address; non-conforming announcements are rejected before import policy (fail-closed, treat-as-withdraw). Requires `route_server_client = true`; inherits from the peer-group (see below) |
 | `interpret_rfc1997`    | bool     | no       | (derived) | Honor RFC 1997 `NO_EXPORT`/`NO_EXPORT_SUBCONFED` at egress: routes received with either community are not advertised to this neighbor when it is eBGP. Default: `true` unless `route_server_client = true` (route servers pass communities through transparently and let members enforce them). Inherits from the peer-group; set explicitly to override either default (see below) |
 | `accept_origin_validation_state` | bool | no | `false` | Accept RFC 8097 Origin Validation State Extended Communities from external (eBGP) peers. Default `false` drops these communities from received routes before policy evaluation and before the route enters the RIB; other extended communities are preserved and route-server clients and iBGP peers keep them. Inherits from the peer-group (see below) |
+| `retain_pre_policy` | bool | no | `false` | Keep the IPv4 and IPv6 unicast routes this neighbor sends as import policy receives them, accepted or rejected. Import policy changes then run over the kept routes instead of asking the neighbor for a route refresh. Costs memory; set a received-prefix limit with it. Applied without a session reset. Outside the v1 inventory. Inherits from the peer-group (see [below](#keep-pre-policy-routes-retain_pre_policy)) |
 | `rs_control_communities` | bool   | no       | (derived) | Interpret RFC 7947 §2.3.2 / RFC 8195 route-server control communities set by this member: per-target announce suppression, announce-only overrides, and prepend toward a target, keyed on the *target* peer's ASN. Acted-on control communities are scrubbed from this session's outbound announcements. Default: `true` when `route_server_client = true`, `false` otherwise. Inherits from the peer-group; set explicitly to override either default (see below) |
 | `role`                 | string   | no       | --      | Local BGP Role for RFC 9234 route-leak protection: `"provider"`, `"route_server"`, `"route_server_client"`, `"customer"`, or `"peer"` (eBGP only; `"rs"` and `"rs-client"` are accepted aliases) |
 | `strict_role`          | bool     | no       | false   | Require the peer to advertise a compatible BGP Role capability; only valid when `role` is set |
@@ -1829,7 +1835,8 @@ makes no connection attempts, refuses inbound connections and reads 0 in
 Cease/Administrative Shutdown carrying `admin_down_reason` (inside a Cease /
 Hard Reset when the peer negotiated RFC 8538 Notification Graceful Restart),
 and clearing it enables the peer. The [reload matrix](reload-matrix.md#administrative-state)
-classifies both.
+classifies both, and says what the reload reports when a busy session has not
+taken the stop yet.
 
 The runtime `rbgp neighbor <addr> enable|disable` toggle stays transient (it
 is not persisted to the file). A reload acts only when the resolved
@@ -2065,9 +2072,9 @@ stays `Down` in this case — the remote-AdminDown cause is tracked separately �
 `GetBfdSessions` still shows `Down` and reports
 `remote_administrative_down = true`; the BGP coupling uses that cause to permit
 BGP.) In non-strict mode, a detection timeout or remote-signaled `Down` tears
-BGP down only after BFD reached `Up`; a handshake timeout does not. If the
-remote clears `AdminDown` while BFD remains `Down`, its administrative permit
-ends in both modes and BGP is torn down.
+BGP down only after BFD reached `Up`; a handshake timeout does not. An `Up`
+packet that arrives after the peer's `AdminDown`, because it was delayed or the
+peer has just enabled BFD again, does not count as a failure in either mode.
 
 When the peer ends `AdminDown` and BFD enters `Init`, strict mode applies
 again:
@@ -2082,8 +2089,9 @@ again:
   in `Init`, the session closes with Cease/BFD Down.
 
 A local operator disable or delete stops BGP through the normal neighbor
-lifecycle. Disabling a neighbor also drains BFD, even if the BGP stop
-command fails. The command still reports the failure. A disabled neighbor
+lifecycle. Disabling a neighbor also drains BFD, even if a busy BGP session
+has not taken the stop yet or the stop fails. The command reports either. A
+disabled neighbor
 retains no BFD hold across reload. On re-enable, strict mode waits for a
 fresh BFD handshake, unless the peer reports AdminDown.
 
@@ -3379,6 +3387,76 @@ every community in an attribute is removed, the attribute is omitted.
 Posture block, and `NeighborState.effective_posture` exposes it to API
 clients.
 
+#### Keep pre-policy routes (`retain_pre_policy`)
+
+```toml
+[[neighbors]]
+address = "192.0.2.1"
+remote_asn = 64501
+retain_pre_policy = true
+max_prefixes_received_ipv4_unicast = 200000
+max_prefixes_received_ipv6_unicast = 50000
+```
+
+With `retain_pre_policy = true` the session keeps every IPv4 and IPv6 unicast
+route given to import policy, whether policy accepted it or not. It is off by
+default and inherits from the peer group. While a family's kept routes are
+complete:
+
+- A change of the import policy, or of a dataset or RPKI or ASPA data it
+  matches on, runs over the kept routes, and no ROUTE-REFRESH is sent for the
+  family. The peer sends nothing again. The import policy of a peer without the
+  Route Refresh capability can then change while it stays connected, as long as
+  every negotiated family is IPv4 or IPv6 unicast.
+- `rbgp rib received PEER --pre-policy` lists what the peer sends.
+- `rbgp policy compare --direction import` compares a candidate import policy
+  with the installed one before it is applied.
+
+The work is done in batches between the session's other work, and the new
+policy reaches the last route when they are done. `rbgp neighbor PEER
+refresh-in` still asks the peer, and other address families always use Route
+Refresh.
+
+**When the kept routes are complete.** A family that is not complete is never
+used in place of the peer: a policy change asks for a route refresh as it does
+without the setting, and a peer that cannot do one refuses the change.
+
+| Situation | Complete again |
+|---|---|
+| The setting is on when the session starts | From the start |
+| Turned on for a connected peer with enhanced route refresh (RFC 7313) | When the route refresh that the daemon requests by itself has ended |
+| Turned on for a connected peer without it | After the session resets |
+| The peer's own refresh is running | When it ends |
+| A prefix or path limit withheld a route | After a later refresh in which nothing is withheld, or a session reset |
+| The peer sent more routes than are kept | The same |
+| A reload that turned the setting off failed and was rolled back | As when it is turned on for a connected peer |
+
+`rbgp rib received PEER --pre-policy` shows the state of each family with the
+reason and the command that completes it; see the
+[list of reasons](api.md#list-a-peers-pre-policy-routes).
+
+**Memory.** A kept route costs about 210 bytes besides its attributes, which
+the session keeps once per distinct set; 1.2 million routes from one peer added
+about 240 MiB in a test. Re-evaluating them makes no further copy. A family
+keeps at most as many routes as its received-prefix limit, or 2,097,152 without
+one (about 420 MiB); above that the family's kept routes are dropped, a warning
+is logged and the session goes on without them. If a re-evaluation of them had
+not finished, the daemon requests a route refresh instead, and resets the
+session of a peer that cannot do one: its remaining routes would otherwise stay
+as the previous policy left them.
+`bgp_import_retained_routes{peer}` counts live routes and is absent while the
+setting is off. After an enhanced refresh, expired routes can still occupy
+memory until the session frees them in batches. Including those routes, a
+family can hold up to twice its peak live route count.
+
+Turning the setting on or off by reload does not reset the session. Turning it
+off frees the kept routes, after any re-evaluation still under way. With
+`[rpki] local_revalidation` the session goes on keeping what
+[that setting](#local-re-evaluation-rfc-9324) needs.
+
+That switch checks every kept route once in a single session turn: about 10 ms
+for 400,000 routes and up to about 40 ms for a million.
+
 #### RFC 1997 `NO_EXPORT` egress enforcement (`interpret_rfc1997`)
 
 Routes received carrying `NO_EXPORT` (0xFFFFFF01) or `NO_EXPORT_SUBCONFED`
@@ -3932,9 +4010,11 @@ Drops are counted in
 drop sites and are recorded even while the limiter is disabled, and
 `notification_backoff` counts the NOTIFICATION reconnect-backoff hold, and
 `rib_cleanup_pending` counts connections refused while a deleted neighbor's
-RIB cleanup waits for RIB mailbox room, and `bfd_unavailable` counts
+RIB cleanup waits for RIB mailbox room, `bfd_unavailable` counts
 dynamic-range connections refused because their BFD session could not be
-registered without waiting. See
+registered without waiting, and `session_state_unknown` counts connections
+dropped because the neighbor's existing session did not answer a state query
+in time. See
 `docs/reference/operations.md` for the metric reference.
 
 ---
@@ -4149,7 +4229,12 @@ that cache, it checks only the affected routes described above. It checks
 all retained routes if there is no previous table or the list of changes
 is larger than the new table. In either case it works in batches.
 
-Each session keeps at most 65,536 retained rejects. A session that exceeds the
+When an enhanced refresh ends, routes the peer did not send again immediately
+stop counting toward the reject limit. The session frees their retained input
+in batches, including during incoming UPDATEs. Prefix-limit accounting still
+walks the session's routes at the start and end of a refresh.
+
+Each session keeps at most 65,536 live retained rejects. A session that exceeds the
 bound discards its retained input, logs a warning, and falls back to inbound
 Route Refresh for later changes until the session resets;
 `bgp_validation_import_refreshes_total{outcome="fallback_refresh"}` counts each
@@ -4166,7 +4251,8 @@ The retained input costs memory in proportion to the routes received from
 validation-dependent peers. RFC 9324 Section 4 requires this control to be
 global, so it is not available per neighbor. Like the rest of `[rpki]`,
 changing it requires a restart. IRR and other policy dataset swaps still use
-Route Refresh.
+Route Refresh, unless the neighbor keeps all its routes under
+[`retain_pre_policy`](#keep-pre-policy-routes-retain_pre_policy).
 
 Drop RPKI-invalid routes (recommended):
 
@@ -5902,6 +5988,13 @@ list, then exit. It accepts no live changes. SIGHUP logs the restart requirement
 and leaves the runtime unchanged. If you delete all tables at runtime instead,
 the reconciler stays idle and accepts new tables without a restart.
 
+**Settle a pending commit-confirm before you upgrade from a release that
+accepted `metric = 0`.** If the retained prior config still holds `metric = 0`,
+the upgraded daemon stops at startup with "v3 commit-confirm boot authority is
+invalid or unavailable" and changes nothing on disk: start the previous release
+to recover the prior and end the transaction, set a nonzero metric, then upgrade
+again.
+
 **gRPC / CLI runtime CRUD** (same lifecycle rules as SIGHUP): `RibService`
 exposes `SetFibTable` (create-or-replace by name — the request carries the full
 table definition, not a patch), `DeleteFibTable`, and `ListFibTables`, surfaced
@@ -5944,8 +6037,9 @@ unsupported candidates without mutation, applies live runtime state when the
 family has one, persists the exact accepted candidate with an acknowledgement,
 and rolls runtime state back if apply or persistence fails. Live policy-chain
 impact uses Route Refresh to re-evaluate already-received routes, so every
-impacted Established peer must have negotiated Route Refresh or the transaction
-is rejected and rolled back. Dynamic-range peer-group reassignments and mixed
+impacted Established peer must have negotiated Route Refresh, or keep all its
+routes under [`retain_pre_policy`](#keep-pre-policy-routes-retain_pre_policy),
+or the transaction is rejected and rolled back. Dynamic-range peer-group reassignments and mixed
 policy/session effective-impact candidates remain rejected until dedicated
 executors exist.
 When either the running or candidate config references external `.rpol` graphs

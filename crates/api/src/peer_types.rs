@@ -365,8 +365,9 @@ pub enum PeerLifecycleError {
     /// (gRPC callers map to `FAILED_PRECONDITION`).
     Precondition(String),
     /// A command may have been delivered but its reply was lost; the caller
-    /// must not assume nothing happened (gRPC callers map to
-    /// `DEADLINE_EXCEEDED`).
+    /// must not assume nothing happened. A disable that returns this has
+    /// disabled the peer, and its session has not stopped yet (gRPC callers
+    /// map to `DEADLINE_EXCEEDED`).
     DeadlineExceeded(String),
     /// An interface-only neighbor (ADR-0142) is already configured on this
     /// interface (gRPC callers map to `ALREADY_EXISTS`).
@@ -798,6 +799,9 @@ pub struct DynamicPeerBounceOutcome {
     /// Members of an affected group left running because no configured range
     /// would accept them into it again.
     pub kept: Vec<String>,
+    /// Members that ended before their reset, whose routes the changed import
+    /// policy withdraws, but the RIB did not confirm it (`"<peer>: <error>"`).
+    pub not_withdrawn: Vec<String>,
 }
 
 impl DynamicPeerBounceOutcome {
@@ -811,6 +815,12 @@ impl DynamicPeerBounceOutcome {
     #[must_use]
     pub fn failure_list(&self) -> String {
         first_ten(&self.failures, "; ")
+    }
+
+    /// The first ten [`Self::not_withdrawn`], and how many more there are.
+    #[must_use]
+    pub fn not_withdrawn_list(&self) -> String {
+        first_ten(&self.not_withdrawn, "; ")
     }
 }
 
@@ -1634,6 +1644,15 @@ pub enum PeerManagerCommand {
         /// `None` for a stale scope, as for `ExplainImportPolicy`.
         reply: oneshot::Sender<Option<SessionQueryOutcome<RejectedRoutesReply>>>,
     },
+    /// Find the session whose retained pre-policy input a caller will read.
+    /// The caller pages from the session itself, so a long read never waits
+    /// in the peer manager.
+    GetPrePolicyReader {
+        /// Neighbor, with the selector's interface scope.
+        peer: PeerKey,
+        /// `None` without a session for exactly that neighbor.
+        reply: oneshot::Sender<Option<rustbgpd_transport::PrePolicyReader>>,
+    },
     /// Query a single named policy definition.
     GetPolicy {
         /// Policy definition name.
@@ -1882,7 +1901,11 @@ pub enum OwnedCatalogMutationOutcome {
 /// Actor-owned settlement proof for a SIGHUP hot peer update.
 #[derive(Debug)]
 pub enum OwnedHotUpdatePeerOutcome {
-    Success,
+    Success {
+        /// The update disabled the peer, and its session has not taken the
+        /// stop yet.
+        stop_pending: bool,
+    },
     RejectedNoEffect(PeerLifecycleError),
     KnownDivergence(PeerLifecycleError),
 }
@@ -2500,6 +2523,9 @@ pub struct PeerManagerNeighborConfig {
     /// RFC 8097 origin-validation-state extended-community opt-out for
     /// ordinary eBGP sessions (resolved; config default `false`).
     pub accept_origin_validation_state: bool,
+    /// Keep the unicast input of import policy (resolved; config default
+    /// `false`).
+    pub retain_pre_policy: bool,
     /// RFC 7947 §2.3.2 route-server control communities: per-target
     /// announce/prepend steering plus outbound scrub (resolved; config
     /// default `route_server_client`).

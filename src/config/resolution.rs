@@ -1385,6 +1385,10 @@ impl Config {
             .accept_origin_validation_state
             .or_else(|| group.and_then(|g| g.accept_origin_validation_state))
             .unwrap_or(false);
+        transport.retain_pre_policy = neighbor
+            .retain_pre_policy
+            .or_else(|| group.and_then(|g| g.retain_pre_policy))
+            .unwrap_or(false);
         // RFC 7947 §2.3.2 control communities default on for
         // route-server clients (the standard IXP posture) and off for
         // everyone else; set explicitly to override either default.
@@ -1558,6 +1562,7 @@ impl Config {
             next_hop_ownership: None,
             interpret_rfc1997: None,
             accept_origin_validation_state: None,
+            retain_pre_policy: None,
             rs_control_communities: None,
             role: None,
             strict_role: None,
@@ -1656,7 +1661,8 @@ impl Config {
     }
 
     /// Whether a range with this `remote_asn` accepts an OPEN from `peer_asn`
-    /// into `group_name`.
+    /// into `group_name`. A `peer_asn` of 0 is one not known yet: only a
+    /// range that takes every AS accepts it.
     pub(crate) fn dynamic_range_accepts_asn(
         &self,
         remote_asn: u32,
@@ -1665,7 +1671,7 @@ impl Config {
     ) -> bool {
         self.peer_groups.get(group_name).is_some_and(|group| {
             if Self::dynamic_remote_asn(remote_asn, group).is_external() {
-                peer_asn != self.global.asn
+                peer_asn != 0 && peer_asn != self.global.asn
             } else {
                 remote_asn == 0 || remote_asn == peer_asn
             }

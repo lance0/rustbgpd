@@ -322,18 +322,18 @@ fn registration_of_rr_non_client_uses_the_authoritative_group_build() {
 }
 
 #[test]
-fn registration_with_local_role_uses_the_authoritative_group_build() {
+fn registration_with_a_blocking_role_uses_the_authoritative_group_build() {
     let mut manager = staging_manager();
     manager.first_group_build_min_routes = 0;
     manager.handle_update(crate::RibUpdate::SetPeerExportContext {
         peer: MEMBER,
         session_id: 1,
-        local_role: Some(BgpRole::Provider),
+        local_role: Some(BgpRole::Customer),
     });
     // This helper requires the initial EoR immediately after PeerUp.
     let _receiver = register_growth_peer(&mut manager, MEMBER, 1);
     let gid = manager.grouped_member_of(MEMBER).expect("group installed");
-    assert_eq!(manager.group_ribs[&gid].local_role, Some(BgpRole::Provider));
+    assert_eq!(manager.group_ribs[&gid].local_role, Some(BgpRole::Customer));
     assert!(manager.pending_initial_registrations.is_empty());
 }
 

@@ -72,6 +72,133 @@ fn runtime_neighbor_add_does_not_read_unchanged_credentials() {
     assert_eq!(first.unwrap(), "neighbor_added");
 }
 
+/// A credential file that does not answer must not stop the peer manager. Each
+/// request compares the running config with a new one on the actor's task.
+#[test]
+fn config_comparisons_do_not_read_credentials_on_the_actor() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // An abort and an automatic revert plan with the same command.
+    let cases = ["peer-group edit", "diff", "apply", "revert"];
+    let mut first = Vec::new();
+    for case in cases {
+        let directory = tempfile::tempdir().unwrap();
+        let token = directory.path().join("token");
+        std::fs::write(&token, "operator-token\n").unwrap();
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let (events, observed) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(compare_with_held_credential(case, token, events, held));
+        });
+        // The actor's thread sends both events: a credential read reaches its
+        // hold before the actor can answer.
+        first.push((case, observed.recv_timeout(Duration::from_secs(10))));
+        let _ = release.send(());
+        thread.join().unwrap();
+    }
+    assert_eq!(first, cases.map(|case| (case, Ok("answered"))));
+}
+
+async fn compare_with_held_credential(
+    case: &str,
+    token: std::path::PathBuf,
+    events: std::sync::mpsc::Sender<&'static str>,
+    held: std::sync::mpsc::Receiver<()>,
+) {
+    let mut running = load_test_config(
+        "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n[global.telemetry]\nlog_format = \"json\"\n[peer_groups.members]\nhold_time = 90\n",
+    );
+    let listener = running.global.telemetry.grpc_uds.as_mut().unwrap();
+    listener.token_file = Some(token.display().to_string());
+    running.validate().unwrap();
+    let mut candidate = running.clone();
+    candidate.peer_groups.get_mut("members").unwrap().hold_time = Some(60);
+    candidate.validate().unwrap();
+
+    let mut manager = test_peer_manager();
+    manager.replace_current_config(running);
+    let (rib_tx, mut rib_rx) = mpsc::channel(4);
+    manager.rib_tx = rib_tx;
+    tokio::spawn(async move {
+        while let Some(update) = rib_rx.recv().await {
+            if let RibUpdate::QueryUpdateGroupSnapshot { reply } = update {
+                let _ = reply.send(rustbgpd_rib::UpdateGroupSnapshot::default());
+            }
+        }
+    });
+    let (commands, incoming) = mpsc::channel(4);
+    let (internal, internal_rx) = mpsc::channel(4);
+    manager.rx = incoming;
+    manager.internal_rx = Some(internal_rx);
+    // The snapshot of a revert was made when its config was accepted.
+    let accepted = crate::config::AcceptedConfigSnapshot::from_config_for_test(candidate.clone());
+    crate::config::credential_read_probe::arm(token, events.clone(), held);
+    if case == "diff" {
+        // The part of a `config diff` that follows the load off the actor.
+        let diff = manager.diff_loaded_runtime_config(&Ok(candidate)).unwrap();
+        assert!(diff.has_actionable_changes, "{diff:?}");
+        events.send("answered").unwrap();
+        return;
+    }
+    let actor = tokio::spawn(manager.run());
+    if case == "peer-group edit" {
+        let (reply, result) = oneshot::channel();
+        commands
+            .send(PeerManagerCommand::SequentialSetPeerGroup {
+                name: "members".to_string(),
+                definition: Box::new(super::peer_groups::edge_group_definition(Some(60))),
+                reply,
+            })
+            .await
+            .unwrap();
+        let result = result.await.unwrap();
+        assert!(
+            matches!(
+                result,
+                rustbgpd_api::peer_types::OwnedCatalogMutationOutcome::Success
+            ),
+            "{result:?}"
+        );
+    } else {
+        let (reply, planned) = oneshot::channel();
+        let command = if case == "apply" {
+            InternalCommand::PlanTransactionConfig {
+                candidate: Box::new(candidate),
+                expected_runtime_snapshot_token: None,
+                reply,
+            }
+        } else {
+            InternalCommand::PlanAcceptedTransactionConfig {
+                snapshot: accepted,
+                expected_runtime_snapshot_token: None,
+                read_coordinator: None,
+                restore: true,
+                reply,
+            }
+        };
+        internal.send(command).await.unwrap();
+        let planned = planned.await.unwrap().unwrap();
+        assert_eq!(
+            planned.plan.status,
+            rustbgpd_api::peer_types::RuntimeConfigTransactionStatus::Committable
+        );
+    }
+    let (reply, ping) = oneshot::channel();
+    commands
+        .send(PeerManagerCommand::Ping { reply })
+        .await
+        .unwrap();
+    ping.await.unwrap();
+    events.send("answered").unwrap();
+    commands.send(PeerManagerCommand::Shutdown).await.unwrap();
+    actor.await.unwrap();
+}
+
 #[tokio::test]
 async fn runtime_create_rejects_an_omitted_listen_family_before_mutation() {
     let (_tx, rx) = mpsc::channel(16);
@@ -1757,7 +1884,7 @@ async fn dynamic_purge_keeps_a_member_whose_as_its_group_no_longer_accepts() {
     let group = mgr.current_config.peer_groups.get_mut("ix-members");
     group.unwrap().route_server_client = Some(true);
     let mut members = Vec::new();
-    // The last has not sent its OPEN yet.
+    // The last has not sent its OPEN yet, and will refuse one from the local AS.
     for (session_id, asn) in (11..).zip([65030, 65001, 0]) {
         let addr = IpAddr::V4(Ipv4Addr::new(10, 30, 0, u8::try_from(session_id).unwrap()));
         let counters = Arc::new(FakePeerCounters::default());
@@ -1772,7 +1899,9 @@ async fn dynamic_purge_keeps_a_member_whose_as_its_group_no_longer_accepts() {
             16,
             "ix-members",
         );
-        mgr.peers.get_mut(&key(addr)).unwrap().remote_asn = asn;
+        let member = mgr.peers.get_mut(&key(addr)).unwrap();
+        member.remote_asn = asn;
+        member.transport_config.peer.remote_asn_external = asn == 0;
         members.push(counters);
     }
 
@@ -2286,6 +2415,16 @@ async fn neighbor_policy_reads_with_a_stale_scope_are_not_found() {
                 peer: key.clone(),
                 after: None,
                 page_size: None,
+                reply,
+            }),
+        )
+        .await;
+        assert_eq!(response.await.unwrap().is_some(), managed, "{key}");
+
+        let (reply, response) = oneshot::channel();
+        let _ = Box::pin(
+            mgr.dispatch_command(PeerManagerCommand::GetPrePolicyReader {
+                peer: key.clone(),
                 reply,
             }),
         )

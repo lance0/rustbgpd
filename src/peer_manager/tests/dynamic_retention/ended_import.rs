@@ -583,10 +583,11 @@ pub(in crate::peer_manager::tests) async fn drive_wait_site(mgr: &mut PeerManage
     assert!(mgr.peers[&key(MEMBER)].pending_refresh);
 }
 
-async fn supervised_restore(held_before_old: bool) {
+async fn supervised_restore(held_before_old: bool, dynamic: bool) {
     let (mut mgr, rib, task) = manager_with_rib();
     let (end, notice_sent, release_task) =
         supervised_source(&mut mgr, rib.clone(), MEMBER, 50, held_before_old).await;
+    mgr.peers.get_mut(&key(MEMBER)).unwrap().is_dynamic = dynamic;
     let old_export = mgr.peers[&key(MEMBER)].export_policy.clone();
     let sibling = "192.0.2.33".parse().unwrap();
     let (last, gate) = gate_peer(sibling, ImportPolicyInstall::Change);
@@ -637,7 +638,16 @@ async fn supervised_restore(held_before_old: bool) {
         (!held_before_old, false)
     );
     release_task.send(()).unwrap();
-    if held_before_old {
+    if held_before_old && !dynamic {
+        while let Ok(notice) = mgr.session_notify_rx.try_recv() {
+            mgr.handle_session_notification(notice).await;
+        }
+        let successor = &mgr.peers[&key(MEMBER)];
+        assert_ne!(successor.session_id(), 50, "replaced after the walk");
+        assert!(successor.import_policy.is_none());
+        assert_eq!(successor.export_policy, old_export);
+        assert!(!successor.pending_refresh && !successor.pending_export_apply);
+    } else if held_before_old {
         // The captured export bit belonged to the retired dynamic primary.
         // Both OLD chains were adopted; it does not survive as a successor's debt.
         wait_until_member_leaves(&mut mgr).await;
@@ -651,6 +661,8 @@ async fn supervised_restore(held_before_old: bool) {
 /// substitute for the missing acknowledgement.
 #[tokio::test]
 async fn held_exit_before_old_but_not_a_lost_old_reply_adopts_after_ordered_teardown() {
-    supervised_restore(true).await;
-    supervised_restore(false).await;
+    for dynamic in [true, false] {
+        supervised_restore(true, dynamic).await;
+        supervised_restore(false, dynamic).await;
+    }
 }
