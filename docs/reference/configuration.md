@@ -1441,9 +1441,10 @@ surfaces keep the two together:
 - `rbgp` prints such a neighbor as `fe80::5054:ff:fe00:1%eth1` and accepts that
   form wherever it takes a neighbor address.
 - The gRPC API reports the address as a bare IP literal with a separate
-  interface field, and every request that selects a neighbor by address needs
-  the scope: a bare link-local selector is `INVALID_ARGUMENT`, even when only
-  one neighbor uses the address. See
+  interface field, except for `OrrVantageStatusEntry.peers`, whose link-local
+  entries include their scope (`fe80::1%eth0`). Every request that selects a
+  neighbor by address needs the scope: a bare link-local selector is
+  `INVALID_ARGUMENT`, even when only one neighbor uses the address. See
   [scoped neighbor identity](api.md#scoped-neighbor-identity) in the API
   reference.
 - Prometheus labels it with the same scoped value, `peer="fe80::5054:ff:fe00:1%eth1"`;

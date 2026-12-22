@@ -2369,21 +2369,33 @@ impl RibManager {
                     .map(crate::route::VpnRibRoute::key),
             );
         }
-        vpn.extend(
-            self.deferred_selection_keys
-                .vpn
-                .keys()
-                .inspect(|_| checkpoint())
-                .filter(|key| key.afi_safi() == family)
-                .cloned(),
-        );
+        // An export input can change for a held row whose winner does not: a
+        // dataset, or its source's client role. Update groups kept their old
+        // rows then, so every recorded key is staged again, and after an
+        // overflow every key of the family.
+        let mut restage = ReleaseKeys::new();
+        for key in self
+            .deferred_selection_keys
+            .vpn
+            .keys()
+            .inspect(|_| checkpoint())
+            .filter(|key| key.afi_safi() == family)
+        {
+            restage.insert(key.nlri_key);
+            vpn.insert(key.clone());
+        }
         self.deferred_selection_keys.vpn.retain(|key, ()| {
             checkpoint();
             key.afi_safi() != family
         });
         let mut vpn = vpn.into_set(&mut checkpoint);
         if !vpn.is_empty() {
-            self.recompute_vpn_keys(&vpn);
+            if overflowed {
+                restage.extend(vpn.iter().inspect(|_| checkpoint()).map(|key| key.nlri_key));
+            }
+            let mut restage = restage.into_set(&mut checkpoint);
+            self.recompute_and_distribute_vpn(&vpn, None, Some(&restage));
+            super::retire_hash_set(&mut restage, &mut checkpoint);
             if !self.peer_unexportable.is_empty() {
                 let gone: Vec<_> = vpn
                     .iter()

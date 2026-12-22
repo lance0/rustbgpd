@@ -1002,7 +1002,10 @@ impl InMemoryDataplane {
             SelfLegAction::Create(target) | SelfLegAction::Replace(target) => {
                 (row.dst, row.nh_id) = match target {
                     SelfTarget::Vtep(dst) => (Some(dst), None),
-                    SelfTarget::Group(nh_id) => (None, Some(nh_id)),
+                    SelfTarget::Group(nh_id) => {
+                        require_nexthop(&state, nh_id)?;
+                        (None, Some(nh_id))
+                    }
                 };
                 row.flags.self_flag = true;
                 row.flags.self_repair = true;
@@ -2238,6 +2241,16 @@ fn collect_l3_routes(state: &State, ip_vrfs: &IpVrfTable, out: &mut L3AdoptionDu
     }
 }
 
+// Linux answers EINVAL to a group or an FDB row naming an absent nexthop ID.
+fn require_nexthop(state: &State, id: u32) -> Result<(), DataplaneError> {
+    if !state.nexthop_ops.contains_key(&id) {
+        return Err(DataplaneError::InvalidArgument(format!(
+            "nexthop {id:#x} does not exist"
+        )));
+    }
+    Ok(())
+}
+
 /// Pop the next "universal" (`target: None`) injected failure from
 /// the queue, if any. `NexthopOps` methods (called via
 /// `apply_nhg_op`) do not carry a `DataplaneOp` to match against,
@@ -2319,6 +2332,9 @@ impl NexthopOps for InMemoryDataplane {
         if let Some(e) = take_universal_failure(&mut state) {
             return Err(e);
         }
+        for member in member_ids {
+            require_nexthop(&state, *member)?;
+        }
         state.nexthop_ops.insert(
             id,
             KernelNexthop {
@@ -2380,6 +2396,7 @@ impl NexthopOps for InMemoryDataplane {
         if !lands {
             return reply;
         }
+        require_nexthop(&state, nh_id)?;
         // Mirror into `state.kernel` so a subsequent `dump_snapshot`
         // reflects the row — without this, the slice 3b drift check
         // in `compute_diff` Pass 1b would see no row, treat it as
@@ -2457,13 +2474,7 @@ impl NexthopOps for InMemoryDataplane {
         if let Some(e) = take_universal_failure(&mut state) {
             return Err(e);
         }
-        // Mirror Linux vxlan_fdb_add: NDA_NH_ID referencing a nonexistent
-        // nexthop ID is rejected as EINVAL (permanent until the group exists).
-        if !state.nexthop_ops.contains_key(&nh_id) {
-            return Err(DataplaneError::InvalidArgument(format!(
-                "vxlan FDB nexthop group {nh_id:#x} does not exist"
-            )));
-        }
+        require_nexthop(&state, nh_id)?;
         // Mirror Linux vxlan_fdb_add: NLM_F_REPLACE with NDA_NH_ID over an
         // existing scalar destination row is rejected until the scalar row is
         // deleted first.

@@ -1417,6 +1417,21 @@ async fn l2_foreign_masters_survive_tracked_self_repair_and_withdrawal() {
 /// would `NLM_F_REPLACE` the foreign object at this ID.
 const FOREIGN_NHID: u32 = 0x3000_0001;
 
+/// A MAC on a segment that 10.0.0.2 and `alias` share.
+fn l2_nhg_entry(segment: u8, alias: &str) -> RemoteMacEntry {
+    RemoteMacEntry {
+        remote_vtep_ip: "10.0.0.2".parse().unwrap(),
+        mobility_sequence: None,
+        alias_vtep_ips: vec![alias.parse().unwrap()],
+        alias_group_key: Some((
+            rustbgpd_evpn::EthernetSegmentIdentifier::new([segment; 10]),
+            rustbgpd_evpn::EthernetTagId(0),
+        )),
+        single_active_backup_vtep_ip: None,
+        source: RemoteMacSource::EvpnRibBestPath,
+    }
+}
+
 fn l2_nhg_macs(desired: bool) -> RemoteMacTable {
     let mut builder = RemoteMacTable::builder();
     if desired {
@@ -1424,17 +1439,7 @@ fn l2_nhg_macs(desired: bool) -> RemoteMacTable {
             .insert(
                 EvpnInstanceId::new(L2_VNI).unwrap(),
                 l2_mac(),
-                RemoteMacEntry {
-                    remote_vtep_ip: "10.0.0.2".parse().unwrap(),
-                    mobility_sequence: None,
-                    alias_vtep_ips: vec!["10.0.0.3".parse().unwrap()],
-                    alias_group_key: Some((
-                        rustbgpd_evpn::EthernetSegmentIdentifier::new([7; 10]),
-                        rustbgpd_evpn::EthernetTagId(0),
-                    )),
-                    single_active_backup_vtep_ip: None,
-                    source: RemoteMacSource::EvpnRibBestPath,
-                },
+                l2_nhg_entry(7, "10.0.0.3"),
             )
             .unwrap();
     }
@@ -1451,6 +1456,148 @@ fn l2_nhg_intent(generation: u64, desired: bool) -> Arc<DataplaneIntent> {
         remote_ip_prefixes: Arc::new(RemoteIpPrefixTable::new()),
         managed_netdevs: Arc::new(rustbgpd_evpn::ManagedNetdevTable::new()),
     })
+}
+
+#[tokio::test]
+async fn l2_missing_nhg_repair_restores_mac() {
+    if !netns_gate() {
+        return;
+    }
+    if !is_inner() {
+        let ns = NetnsFixture::create("lost-group");
+        setup_l2_topology(&ns);
+        run_inner(&ns, "l2_missing_nhg_repair_restores_mac");
+        return;
+    }
+    let (tx, mut reports, shutdown, join) = spawn_reconcile_actor_with(ReconcileActorConfig {
+        periodic_dump: Duration::from_secs(2),
+        ..ReconcileActorConfig::for_tests()
+    })
+    .await;
+    tx.send(l2_nhg_intent(1, true)).unwrap();
+    let first = wait_for_report_generation(&mut reports, 1).await;
+    assert!(first.failed.is_empty(), "{:?}", first.failed);
+    let mac = mac_str(l2_mac());
+    let before = l2_self_row(&mac).expect("initial VXLAN row");
+    let id = before
+        .split_once("nhid ")
+        .unwrap()
+        .1
+        .split_whitespace()
+        .next()
+        .unwrap();
+    run(
+        "bridge",
+        &["fdb", "del", &mac, "dev", "vxlan100", "self", "nhid", id],
+    );
+    run("bridge", &["fdb", "del", &mac, "dev", "vxlan100", "master"]);
+    run("ip", &["nexthop", "del", "id", id]);
+    assert!(l2_self_row(&mac).is_none());
+    tx.send(l2_nhg_intent(2, true)).unwrap();
+    // Linux may install the bridge leg before rejecting the VXLAN
+    // write. A restored group alone is not a forwarding entry.
+    let mut rejected = false;
+    let mut repaired = false;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let report = reports.recv().await.unwrap();
+            rejected |= report
+                .failed
+                .iter()
+                .any(|failure| failure.retry_in_ms == 0 && failure.error.contains("os error 22"));
+            repaired |= report.fdb_nhg_drift_counters.groups_replaced > 0;
+            if repaired && has_tokens(&l2_self_row(&mac), &format!("nhid {id} extern_learn")) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("periodic repair must restore the VXLAN row");
+    assert!(rejected, "missing group did not reject the FDB write");
+    shutdown.cancel();
+    join.await.unwrap();
+}
+
+/// The VTEPs the kernel forwards `mac` to through its nexthop group.
+fn l2_group_vteps(mac: &str) -> Vec<String> {
+    let after = |text: &str, key: &str| {
+        let mut words = text.split_whitespace();
+        words.find(|word| *word == key)?;
+        words.next().map(str::to_owned)
+    };
+    let nexthop = |id: &str| shell("ip", &["nexthop", "show", "id", id]);
+    let Some(group) = l2_self_row(mac).and_then(|row| after(&row, "nhid")) else {
+        return Vec::new();
+    };
+    let members = after(&nexthop(&group), "group").unwrap_or_default();
+    let mut vteps: Vec<String> = members
+        .split('/')
+        .filter_map(|id| after(&nexthop(id), "via"))
+        .collect();
+    vteps.sort();
+    vteps
+}
+
+/// `ip nexthop flush` removes the members too. A segment that then loses a
+/// VTEP, and a new segment that shares one, both name a missing member.
+#[tokio::test]
+async fn l2_flushed_nexthop_members_restore_every_segment() {
+    if !netns_gate() {
+        return;
+    }
+    if !is_inner() {
+        let ns = NetnsFixture::create("lost-members");
+        setup_l2_topology(&ns);
+        run_inner(&ns, "l2_flushed_nexthop_members_restore_every_segment");
+        return;
+    }
+    let (tx, mut reports, shutdown, join) = spawn_reconcile_actor_with(ReconcileActorConfig {
+        periodic_dump: Duration::from_secs(2),
+        ..ReconcileActorConfig::for_tests()
+    })
+    .await;
+    tx.send(l2_nhg_intent(1, true)).unwrap();
+    let first = wait_for_report_generation(&mut reports, 1).await;
+    assert!(first.failed.is_empty(), "{:?}", first.failed);
+    let mac = mac_str(l2_mac());
+    assert_eq!(l2_group_vteps(&mac), ["10.0.0.2", "10.0.0.3"]);
+
+    run("ip", &["nexthop", "flush"]);
+    assert!(l2_self_row(&mac).is_none(), "the flush kept the VXLAN row");
+    let other = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x34]);
+    let mut macs = RemoteMacTable::builder();
+    for (address, entry) in [
+        (l2_mac(), l2_nhg_entry(7, "10.0.0.4")),
+        (other, l2_nhg_entry(8, "10.0.0.3")),
+    ] {
+        let vni = EvpnInstanceId::new(L2_VNI).unwrap();
+        macs.insert(vni, address, entry).unwrap();
+    }
+    let mut intent = DataplaneIntent::clone(&l2_nhg_intent(2, true));
+    intent.remote_macs = Arc::new(macs.build());
+    tx.send(Arc::new(intent)).unwrap();
+
+    let other = mac_str(other);
+    let mut rejected = false;
+    let restored = tokio::time::timeout(Duration::from_secs(10), async {
+        while l2_group_vteps(&mac) != ["10.0.0.2", "10.0.0.4"]
+            || l2_group_vteps(&other) != ["10.0.0.2", "10.0.0.3"]
+        {
+            let report = reports.recv().await.unwrap();
+            let mut errors = report.failed.iter().map(|failure| &failure.error);
+            rejected |= errors.any(|error| error.contains("nexthop kernel errno 22"));
+        }
+    })
+    .await;
+    assert!(rejected, "no group write named a missing member");
+    assert!(
+        restored.is_ok(),
+        "{mac}: {:?}, {other}: {:?}",
+        l2_group_vteps(&mac),
+        l2_group_vteps(&other)
+    );
+    shutdown.cancel();
+    join.await.unwrap();
 }
 
 fn foreign_nhid_line() -> String {

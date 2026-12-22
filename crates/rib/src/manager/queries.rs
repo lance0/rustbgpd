@@ -5290,13 +5290,13 @@ impl RibManager {
                     .resolve_node(vantage)
                     .and_then(|ix| self.orr.topology.node_key(ix));
                 let descriptors = node.map(crate::orr::NodeDescriptors::parse);
-                let mut peers: Vec<IpAddr> = self
+                let mut peers: Vec<_> = self
                     .peer_orr_vantage
                     .iter()
                     .filter(|&(_, &bound)| bound == vantage)
-                    .map(|(&peer, _)| peer.addr())
+                    .filter_map(|(&peer, _)| peer.endpoint())
                     .collect();
-                peers.sort();
+                peers.sort_unstable();
                 crate::orr::OrrVantageStatus {
                     vantage,
                     resolved,
