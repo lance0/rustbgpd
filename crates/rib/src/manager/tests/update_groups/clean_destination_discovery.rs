@@ -1042,6 +1042,16 @@ fn exhausted_rewind_budget_hands_off_to_paged_retirement_and_fenced_discovery() 
     expect_marker(&mut feeds, 0xFDE8_2102);
 }
 
+// Keep the stopped-walk fixture ineligible: the source has a control
+// community, stripped by both policies, on the action-only row.
+fn tagged_hop(prefix: Ipv4Prefix) -> Route {
+    let mut route = make_route_with_lp(prefix, OVERLAP_SOURCE, 100);
+    AttrSet::edit(&mut route.attributes, |attrs| {
+        attrs.push(PathAttribute::Communities(vec![0xFDE9]));
+    });
+    route
+}
+
 /// Retags one prefix, and changes only the next hop of `hops`.
 fn next_hop_edit(hops: [Ipv4Prefix; 2]) -> PolicyChain {
     let mut entries: Vec<_> = hops
@@ -1049,6 +1059,7 @@ fn next_hop_edit(hops: [Ipv4Prefix; 2]) -> PolicyChain {
             let mut entry = deny_statement(prefix);
             entry.action = PolicyAction::Permit;
             entry.modifications.set_next_hop = Some(rustbgpd_policy::NextHopAction::Self_);
+            entry.modifications.communities_remove.push(0xFDE9);
             entry
         })
         .into();
@@ -1087,13 +1098,9 @@ fn assert_stopped_row_recheck(rows: usize, clear: bool, add: bool) {
     let case = format!("rows={rows} clear={clear} add={add}");
     let fixture = || {
         let (mut manager, peers, mut feeds) =
-            direct_clean_transition_manager_with_policy(&old, 8, 1, None);
+            direct_clean_transition_fixture(&old, 8, 1, None, Some(RS_ASN));
         seed(&mut manager, &mut feeds, u32::try_from(rows).unwrap() - 1);
-        churn_fixture_source(
-            &mut manager,
-            vec![make_route_with_lp(stopped, OVERLAP_SOURCE, 100)],
-            vec![],
-        );
+        churn_fixture_source(&mut manager, vec![tagged_hop(stopped)], vec![]);
         for feed in &mut feeds {
             while feed.try_recv().map(delivered).is_ok() {}
         }
@@ -1116,9 +1123,7 @@ fn assert_stopped_row_recheck(rows: usize, clear: bool, add: bool) {
     for actor in [&mut manager, &mut control] {
         churn_fixture_source(
             actor,
-            add.then(|| make_route_with_lp(joined, OVERLAP_SOURCE, 100))
-                .into_iter()
-                .collect(),
+            add.then(|| tagged_hop(joined)).into_iter().collect(),
             clear.then_some(Prefix::V4(stopped)).into_iter().collect(),
         );
     }
@@ -1197,13 +1202,9 @@ fn stopped_row_commit_work(rows: u32) -> usize {
     let [stopped, joined] = [5000, 5001].map(overlap_prefix);
     let next = next_hop_edit([stopped, joined]);
     let (mut manager, peers, mut feeds) =
-        direct_clean_transition_manager_with_policy(&old, 8, 1, None);
+        direct_clean_transition_fixture(&old, 8, 1, None, Some(RS_ASN));
     seed(&mut manager, &mut feeds, rows - 1);
-    churn_fixture_source(
-        &mut manager,
-        vec![make_route_with_lp(stopped, OVERLAP_SOURCE, 100)],
-        vec![],
-    );
+    churn_fixture_source(&mut manager, vec![tagged_hop(stopped)], vec![]);
     manager.flush_poll_budget = Duration::MAX;
     let (reply, mut response) = oneshot::channel();
     manager.begin_destination_prestage(peers[0], Some(&next), reply);

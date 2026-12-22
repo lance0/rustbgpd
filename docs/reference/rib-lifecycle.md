@@ -1173,6 +1173,16 @@ changed sessions to the RIB, which moves them by one of three paths.
   split horizon and route-server control. A new denial generates one
   event per client except the source. Renaming the policy keeps the
   denial history and counts new evaluations under the new name.
+  When only the next-hop action changes, the RIB compares the old and new
+  wire forms once per route for clients with the same encoding settings.
+  It checks each client's message size limit even when it sends nothing.
+  Each client receives only changed routes, never its own routes. For
+  example, adding next-hop self can change reflected routes but leave
+  locally originated routes unchanged. The group can share one pattern
+  of changed and unchanged rows alongside clients that need all or none.
+  Two different mixed patterns, or a changed set that also needs
+  route-server control rules, send the cohort to the fallback before
+  any client moves.
   An outstanding encoding refusal prevents a
   clean move. Once a policy move or resync settles a denied
   prefix for a client with no remaining route to advertise, the earlier
@@ -1272,8 +1282,9 @@ changed sessions to the RIB, which moves them by one of three paths.
   adopts a prepared table handed over from a classified single-group clean
   fallback instead of rebuilding it, retiring an emptied source table in pages
   when the whole cohort moves together; the paced per-member walk also adopts
-  that table when the batch hands all members back (such as a next-hop-only
-  change or an all-deferred limited batch). Mixed-profile or pre-classification
+  that table when the batch hands all members back (for example, after
+  conflicting next-hop comparisons or an all-deferred limited batch).
+  Mixed-profile or pre-classification
   authoritative fallbacks return no prepared table so the peer manager discards
   it in pages before the authoritative batch. If another cohort
   finishes its initial replay while the batch waits for a joining peer's
