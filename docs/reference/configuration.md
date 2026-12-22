@@ -3062,12 +3062,13 @@ session's routes stale until End-of-RIB. While End-of-RIB toward it is held,
 by selection deferral, the wait for returning neighbors or this grace window,
 rustbgpd withdraws an RTBH or host route deleted since then, but not one whose
 prefix still has another route, local or received from another peer, even if
-this peer's export policy denies it. The helper keeps that RTBH until an ordinary route for the
-prefix is advertised to it at the same key, or until End-of-RIB, whichever
-comes first. An RTBH controller that replaces a blackhole with an ordinary
-route at the same prefix should expect the RTBH to stay while that
-replacement is export-denied, held by selection deferral or an ORF gate, or
-advertised to an Add-Path receiver under a different path ID, and should keep
+this peer's export policy denies it. The helper keeps that RTBH until an
+ordinary route for the prefix is advertised to it at the same key, or until
+End-of-RIB, whichever comes first. An RTBH controller that replaces a
+blackhole with an ordinary route at the same prefix should expect the RTBH to
+stay while that replacement is export-denied, held by selection deferral or an
+ORF gate, or advertised to an Add-Path receiver under a different path ID, and
+should keep
 `gr_eor_grace_time` short. End-of-RIB is released only when every hold on
 it has ended, and those three are not the only ones:
 for a family the new session negotiated Outbound Route Filtering for, the
