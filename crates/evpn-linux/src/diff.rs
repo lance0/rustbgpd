@@ -469,12 +469,14 @@ fn peer_sync_pass(
 ) {
     let target = |vni, mac| peer_sync_target(desired, snapshot, probes, instances, vni, mac);
     // An incomplete link list can hide a port that is still there.
+    let shown: Option<BTreeSet<_>> = snapshot.link_dump_incomplete.then(|| {
+        let ports = snapshot.bridge_ports.values();
+        ports.map(|port| port.ifindex).collect()
+    });
     let hidden = |ifindex| {
-        snapshot.link_dump_incomplete
-            && !snapshot
-                .bridge_ports
-                .values()
-                .any(|port| port.ifindex == ifindex)
+        shown
+            .as_ref()
+            .is_some_and(|shown| !shown.contains(&ifindex))
     };
     for (&(vni, vlan, mac), &ifindex) in &owned.peer_sync {
         if target(vni, mac) != Some((vlan, ifindex)) && !hidden(ifindex) {
