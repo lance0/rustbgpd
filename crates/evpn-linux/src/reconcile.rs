@@ -20644,6 +20644,42 @@ mod accepted_probe_tests {
         }
     }
 
+    /// The whole port is blocked, but the reply is lost. Before that, the port
+    /// was forwarding, or it was blocked in another bridge. Once its segment is
+    /// gone, the port must be opened again.
+    #[tokio::test(start_paused = true)]
+    async fn whole_port_block_without_a_reply_is_removed_with_its_segment() {
+        for moved in [false, true] {
+            let (mut actor, handle, op, intent) = blocking_actor(true);
+            show_port(&handle, Some("eth2"));
+            handle.set_bridge_port_bridge("eth2", 5);
+            if moved {
+                actor.reconcile_once_for_test().await;
+                show_port(&handle, Some("eth2"));
+                handle.set_bridge_port_bridge("eth2", 9);
+                handle.set_link_dump_incomplete(true);
+            } else {
+                let blocked = intent.borrow().clone();
+                let forwarding = rustbgpd_evpn::AcGateState::Forwarding;
+                intent.send_replace(Arc::new(ac_intent_for_port("eth2", forwarding)));
+                actor.reconcile_once_for_test().await;
+                intent.send_replace(blocked);
+            }
+            handle.inject_lost_reply(op, true);
+            actor.reconcile_once_for_test().await;
+            handle.set_link_dump_incomplete(false);
+            assert!(eth2_is_blocked(&handle, true), "moved: {moved}");
+            assert_eq!(actor.ac_gate_unconfirmed_ifindexes(), [10]);
+
+            intent.send_replace(Arc::new(DataplaneIntent::empty()));
+            for _ in 0..3 {
+                tokio::time::advance(Duration::from_secs(10)).await;
+                actor.reconcile_once_for_test().await;
+            }
+            assert!(!eth2_is_blocked(&handle, true), "moved: {moved}");
+        }
+    }
+
     /// Block `eth2` like another program: its flooding, or the whole port.
     fn block_eth2(handle: &crate::in_memory::InMemoryHandle, whole_port: bool) {
         if whole_port {
