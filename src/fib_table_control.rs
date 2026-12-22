@@ -2025,4 +2025,314 @@ families = ["ipv4_unicast"]
         });
         assert_eq!(cfg.families, vec!["ipv6_unicast"]);
     }
+
+    #[tokio::test]
+    async fn rejected_reload_fib_edit_survives_a_later_fib_table_set() {
+        use rustbgpd_api::gnmi_dialout::{DialoutManager, GnmiService};
+        use rustbgpd_api::owner_publication::{
+            OWNER_PUBLICATION_TIMEOUT, dispatch_configured_owner_publication,
+        };
+        use rustbgpd_api::peer_types::{
+            ConfiguredOwnerPublicationOperation, ConfiguredOwnerPublicationReceipt, SequentialHonor,
+        };
+        use rustbgpd_api::runtime_config_settlement::{
+            OwnedRuntimeConfigOutcome, RuntimeConfigOperationKind,
+        };
+        use rustbgpd_telemetry::BgpMetrics;
+
+        use crate::config_persister::{ConfigMutation, ConfigPersister};
+        use crate::peer_manager::InternalCommand;
+        use crate::reload::{
+            SighupCompletion, SighupReloadOutcome, SighupReloadPlan, SighupReloadTrace,
+            finalize_sighup_authority, reload_config_with_tcp_ao_recorded,
+            run_config_bridge_accepted,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let initial_toml = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[[fib_tables]]
+name = "edge"
+table_id = 100
+metric = 200
+families = ["ipv4_unicast"]
+"#;
+        let updated_toml = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+honor_blackhole = true
+
+[global.telemetry]
+log_format = "json"
+
+[[fib_tables]]
+name = "edge2"
+table_id = 101
+metric = 200
+families = ["ipv4_unicast"]
+"#;
+        std::fs::write(
+            &config_path,
+            crate::test_support::tier_authorized_uds_test_config(initial_toml),
+        )
+        .unwrap();
+        let initial: Config = Config::load_with_diagnostics(config_path.to_str().unwrap()).unwrap();
+        let old_table = initial.fib_tables[0].clone();
+        let new_table = table("edge2", 101);
+        let core = table("core", 1002);
+        let initial_accepted = Arc::new(AcceptedConfigSnapshot::load(&config_path, None).unwrap());
+
+        let (event_tx, event_rx) = mpsc::channel::<ConfigEvent>(16);
+        let (mutation_tx, mutation_rx) = mpsc::channel::<ConfigMutation>(16);
+        let (bridge_replace_tx, bridge_replace_rx) = mpsc::channel(2);
+        let (accepted_tx, accepted_rx) = watch::channel(Arc::clone(&initial_accepted));
+        let persister = ConfigPersister::new_accepted(
+            mutation_rx,
+            config_path.clone(),
+            Arc::clone(&initial_accepted),
+            None,
+        );
+        let persister_coordinator = RuntimeConfigCoordinator::new();
+        let _persister_task =
+            tokio::spawn(persister.run(persister_coordinator.try_acquire().unwrap()));
+        let _bridge_task = tokio::spawn(run_config_bridge_accepted(
+            event_rx,
+            bridge_replace_rx,
+            mutation_tx,
+            accepted_tx,
+        ));
+
+        std::fs::write(
+            &config_path,
+            crate::test_support::tier_authorized_uds_test_config(updated_toml),
+        )
+        .unwrap();
+        let desired = Arc::new(
+            AcceptedConfigSnapshot::load_for_reload(
+                &config_path,
+                &initial_accepted,
+                &initial.policy.dataset_bindings,
+            )
+            .unwrap(),
+        );
+        assert_eq!(desired.config_ref().fib_tables, vec![new_table.clone()]);
+
+        let (peer_tx, mut peer_rx) = mpsc::channel::<PeerManagerCommand>(16);
+        let _peer_task = tokio::spawn(async move {
+            let mut publication = None;
+            while let Some(command) = peer_rx.recv().await {
+                match command {
+                    PeerManagerCommand::SequentialHonor {
+                        setting: SequentialHonor::Blackhole(true),
+                        reply,
+                        ..
+                    } => {
+                        let _ = reply.send(Ok(()));
+                    }
+                    PeerManagerCommand::ConfiguredOwnerPublication { operation, reply } => {
+                        match operation {
+                            ConfiguredOwnerPublicationOperation::Begin => {
+                                assert!(publication.is_none());
+                                let receipt = ConfiguredOwnerPublicationReceipt(1);
+                                publication = Some(receipt);
+                                let _ = reply.send(Ok(receipt));
+                            }
+                            ConfiguredOwnerPublicationOperation::Publish(receipt)
+                            | ConfiguredOwnerPublicationOperation::Discard(receipt) => {
+                                assert_eq!(publication.take(), Some(receipt));
+                                let _ = reply.send(Ok(receipt));
+                            }
+                        }
+                    }
+                    PeerManagerCommand::StageFibTables { reply, .. } => {
+                        let _ = reply.send(Ok(()));
+                    }
+                    PeerManagerCommand::SetFibTablesSnapshot { reply, .. } => {
+                        let _ = reply.send(());
+                    }
+                    _ => panic!("unexpected peer-manager command during FIB edit test"),
+                }
+            }
+        });
+        let (internal_tx, mut internal_rx) = mpsc::channel::<InternalCommand>(4);
+        let _internal_task = tokio::spawn(async move {
+            let Some(InternalCommand::ReplaceConfigSnapshot {
+                config,
+                ack: Some(ack),
+                ..
+            }) = internal_rx.recv().await
+            else {
+                panic!("expected runtime snapshot adoption");
+            };
+            assert_eq!(config.fib_tables, vec![table("edge", 100)]);
+            let _ = ack.send(Ok(()));
+        });
+
+        let (fib_tx, mut fib_rx) = mpsc::channel::<FibRuntimeCommand>(8);
+        let _fib_task = tokio::spawn(async move {
+            let mut reload_attempt = true;
+            while let Some(command) = fib_rx.recv().await {
+                match command {
+                    FibRuntimeCommand::OwnedReplaceTables { tables, reply } if reload_attempt => {
+                        reload_attempt = false;
+                        assert_eq!(tables, vec![table("edge2", 101)]);
+                        let _ = reply.send(OwnedFibReplaceOutcome::RejectedNoEffect(
+                            "simulated FIB reconcile failure".to_string(),
+                        ));
+                    }
+                    FibRuntimeCommand::OwnedReplaceTables { tables, reply } => {
+                        assert_eq!(tables, vec![table("edge", 100), table("core", 1002)]);
+                        let _ = reply.send(OwnedFibReplaceOutcome::Applied);
+                    }
+                    FibRuntimeCommand::GetTables { reply } => {
+                        let _ = reply.send(vec![table("edge", 100)]);
+                    }
+                }
+            }
+        });
+
+        let publication = dispatch_configured_owner_publication(
+            &peer_tx,
+            OWNER_PUBLICATION_TIMEOUT,
+            None,
+            ConfiguredOwnerPublicationOperation::Begin,
+        )
+        .await
+        .begin_result()
+        .unwrap();
+        let trace = Arc::new(std::sync::Mutex::new(SighupReloadTrace::default()));
+        let outcome = reload_config_with_tcp_ao_recorded(
+            SighupReloadPlan {
+                running_cluster_id: None,
+                baseline_runtime: initial.clone(),
+                desired: Arc::clone(&desired),
+                honor_redrive: crate::reload::HonorRedrive::default(),
+            },
+            None,
+            initial.global.telemetry.grpc_uds.as_ref(),
+            &peer_tx,
+            Some(&internal_tx),
+            None,
+            Some(&fib_tx),
+            None,
+            None,
+            None,
+            Some(Arc::clone(&trace)),
+        )
+        .await;
+        let authority = match outcome {
+            SighupReloadOutcome::Acknowledged(authority) => authority,
+            other => panic!("expected known-partial acknowledgement, got {other:?}"),
+        };
+        assert!(matches!(
+            authority.completion,
+            SighupCompletion::KnownPartial { .. }
+        ));
+        assert_eq!(authority.runtime.fib_tables, vec![old_table.clone()]);
+        assert_eq!(
+            authority.desired.config_ref().fib_tables,
+            vec![new_table.clone()]
+        );
+
+        let dialout = Arc::new(tokio::sync::Mutex::new(DialoutManager::new(
+            GnmiService::new(
+                65001,
+                "10.0.0.1".to_string(),
+                AuthTier::OperatorOnly,
+                peer_tx.clone(),
+            ),
+            BgpMetrics::new(),
+        )));
+        let runtime_config_lock = RuntimeConfigCoordinator::new();
+        let watchdog = RuntimeConfigSettlementWatchdog::new();
+        let (operation, guard) = watchdog.register_owned(
+            RuntimeConfigOperationKind::Sighup,
+            runtime_config_lock.clone(),
+            runtime_config_lock.acquire().await.unwrap(),
+            DaemonGate::new(),
+            None,
+            None,
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        );
+        let finalized = finalize_sighup_authority(
+            &operation,
+            &peer_tx,
+            publication,
+            authority,
+            &internal_tx,
+            &bridge_replace_tx,
+            &dialout,
+            None,
+        )
+        .await;
+        assert!(matches!(
+            finalized,
+            OwnedRuntimeConfigOutcome::AcknowledgedAuthority(_)
+        ));
+        assert!(operation.try_settle());
+        drop(guard);
+        assert_eq!(
+            accepted_rx.borrow().config_ref().fib_tables,
+            vec![new_table.clone()],
+            "the partial reload must adopt the edited file before the later mutation"
+        );
+
+        let control = make_owned_fib_table_control_fn(
+            FibTableControlDeps {
+                local_forwarding_state: None,
+                fib_cmd_tx: Some(fib_tx.clone()),
+                peer_mgr_tx: peer_tx.clone(),
+                rib_tx: None,
+                config_tx: Some(event_tx.clone()),
+                lock: runtime_config_lock,
+                config_mutation_gate: None,
+                startup_tables: vec![old_table.clone()],
+                confirm_journal_path: None,
+                config_history_dir: None,
+                accepted_rx: Some(accepted_rx.clone()),
+            },
+            RuntimeConfigSettlementWatchdog::new(),
+            DaemonGate::new(),
+        );
+        let (rib_tx, _rib_rx) = mpsc::channel(1);
+        let service = RibService::with_status_snapshots(
+            rib_tx,
+            Arc::new(Vec::new),
+            rustbgpd_api::rib_service::FibRouteSnapshotReader::default(),
+        )
+        .with_fib_table_control(AuthTier::OperatorOnly, Some(control));
+
+        let result = service
+            .set_fib_table(Request::new(proto::SetFibTableRequest {
+                table: Some(config_to_proto(&core)),
+            }))
+            .await;
+        let written = Config::load_with_diagnostics(config_path.to_str().unwrap()).unwrap();
+        let written_names: Vec<&str> = written.fib_tables.iter().map(|t| t.name.as_str()).collect();
+        let accepted_names: Vec<String> = accepted_rx
+            .borrow()
+            .config_ref()
+            .fib_tables
+            .iter()
+            .map(|t| t.name.clone())
+            .collect();
+        assert!(
+            written_names.contains(&"edge2"),
+            "later FIB-table Set erased the rejected reload edit from the file: \
+             result={result:?}, accepted={accepted_names:?}, file={written_names:?}"
+        );
+        if result.is_ok() {
+            assert!(written_names.contains(&"core"));
+        }
+    }
 }
