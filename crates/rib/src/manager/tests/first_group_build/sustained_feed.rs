@@ -136,9 +136,8 @@ impl Counts {
 /// queued ahead of the feed's message `marker_at`.
 async fn feed_counts(feed: Feed, messages: u32, rows: u32, marker_at: u32, joiner: bool) -> Counts {
     let (mut manager, primary, marker) = feed_fixture(feed, messages, rows);
-    // A first-group build keeps the queue in arrival order. The arm without
-    // a joiner is its FIFO reference, so it does not let the marker pass the
-    // feed either.
+    // Compare primary turns at identical input positions, without allowing
+    // the independent marker to pass the feed in either arm.
     manager.parked.strict_fifo = true;
     let table = manager.loc_rib.len();
     let mut counts = Counts::default();
@@ -522,18 +521,121 @@ async fn actor_finishes_first_group_build_after_sustained_new_prefix_growth_stop
     );
 }
 
-/// A live first-group build keeps the queue in strict arrival order: the
-/// overtake lane is closed and reads nothing ahead of the channel.
+/// A cold founder is already scanning when the rest of the fleet reconnects.
+/// Count actual setup dispatches and discovery work, not wall-clock time.
 #[tokio::test]
-async fn a_live_first_group_build_keeps_the_overtake_lane_closed() {
-    use crate::manager::Overtake;
-    let (mut manager, primary, marker) = feed_fixture(Feed::Announce, 4, 1024);
-    let _founder = join(&mut manager, receiver(1), 1, &DUAL);
-    assert!(manager.first_group_build.is_some());
-    primary
-        .try_send(feed_message(Feed::Announce, 0, 1024))
+async fn cold_reconnect_burst_admits_an_unrelated_update_before_publication() {
+    use crate::manager::slice_timing::group_work;
+    use crate::manager::tests::lifecycle::{session_peer_up, test_session_routes_received};
+
+    let mut costs = Vec::new();
+    // Without and with routes of their own behind each registration.
+    for (clients, own_routes) in [
+        (8, 0),
+        (32, 0),
+        (64, 0),
+        (65, 0),
+        (100, 0),
+        (65, 1),
+        (100, 4),
+    ] {
+        let (mut manager, _, mut expected) = fixture(4096);
+        let (tx, rx) = mpsc::channel(1024);
+        manager.rx = rx;
+        manager.initial_dump_defer_min_routes = 0;
+        manager.initial_member_replays.min_routes = Some(1);
+        let mut founder = join(&mut manager, receiver(1), 1, &DUAL);
+        assert!(manager.first_group_build.is_some());
+        let discovery = || {
+            group_work()
+                .get("first_group_discovery")
+                .copied()
+                .unwrap_or(0)
+        };
+        let before = discovery();
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&log);
+        manager.test_primary_update_hook = Some(Arc::new(move |update| {
+            let work = (update.session_peer() == Some(peer_v4(OTHER))).then(discovery);
+            seen.lock().unwrap().push(work);
+        }));
+        let mut writers = Vec::new();
+        for index in 2..=clients + 1 {
+            let peer = receiver(index);
+            let (out, rx) = mpsc::channel(64);
+            writers.push(rx);
+            let up = session_peer_up(peer, 1, out, DUAL.to_vec());
+            for message in reconnect_registration(peer, 1, up) {
+                if !matches!(message, RibUpdate::SetPeerWithheldFamilies { .. }) {
+                    tx.try_send(message).unwrap();
+                }
+            }
+            if own_routes > 0 {
+                // They lose to the table's, like the last member's below.
+                let routes = (1..=own_routes)
+                    .map(|at| route(prefixes(at)[0], MEMBER(index), 50))
+                    .collect();
+                tx.try_send(test_session_routes_received(peer, 1, routes))
+                    .unwrap();
+            }
+        }
+        let marker = prefixes(u16::MAX)[0];
+        // A losing alternative leaves the founder's view independent of
+        // whether its replay finishes before the last registration.
+        let own = prefixes(1)[1];
+        // The last member's own UPDATE is first in line for a chance
+        // to pass. It must wait for its registration; the next one need not.
+        let last = clients + 1;
+        tx.try_send(test_session_routes_received(
+            receiver(last),
+            1,
+            vec![route(own, MEMBER(last), 50)],
+        ))
         .unwrap();
-    primary.try_send(marker_message(marker)).unwrap();
+        tx.try_send(test_routes_received(
+            peer_v4(OTHER),
+            vec![route(marker, OTHER, 190)],
+        ))
+        .unwrap();
+        let (reply, count) = oneshot::channel();
+        tx.try_send(RibUpdate::QueryLocRibCount { reply }).unwrap();
+        let actor = tokio::spawn(manager.run_actor());
+        assert_eq!(count.await.unwrap(), expected.len() + 1, "lost the marker");
+        let (ahead, work) = log
+            .lock()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .find_map(|(i, &work)| work.map(|w| (i, w - before)))
+            .unwrap();
+        costs.push((clients, own_routes, ahead, work));
+        expected.insert(marker, (peer_v4(OTHER), 190));
+        assert_initial(&mut founder, &expected, &DUAL).await;
+        drop(tx);
+        let manager = actor.await.unwrap();
+        assert!(
+            manager.ribs[&receiver(last)]
+                .iter_prefix(&own)
+                .next()
+                .is_some()
+        );
+        assert_paced_fallbacks_where(&manager.metrics, |job| job == "first_group_build", &[]);
+    }
+    eprintln!("clients, own routes, setup dispatches, discovery buckets: {costs:?}");
+    assert!(
+        costs
+            .iter()
+            .all(|&(_, _, ahead, work)| ahead < 8 && work <= 8 * PAGE),
+        "{costs:?}"
+    );
+}
+
+/// A writer claiming the founder keeps its FIFO and reads nothing ahead.
+#[tokio::test]
+async fn a_first_group_writer_keeps_the_overtake_lane_closed() {
+    use crate::manager::Overtake;
+    let (mut manager, primary, _writers) = gr_writer_fixture(prefixes(1)[0], prefixes(2)[0]);
+    primary.try_send(marker_message(feed_key(1))).unwrap();
     assert!(matches!(
         manager.take_overtake(RibInboundOvertakeSeam::Drain),
         Overtake::Keep

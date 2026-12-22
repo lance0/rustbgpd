@@ -663,6 +663,7 @@ fn check_initial_replay_with_grace(grace_first: bool, rewind: bool) {
         m.handle_update(RibUpdate::RefreshPeerOutbound {
             peer: TARGET,
             reply,
+            done: None,
         });
         res.try_recv().unwrap().unwrap();
         assert!(m.is_initial_member_replay(TARGET));
@@ -1052,6 +1053,7 @@ async fn a_force_bit_kept_for_a_deferred_family_holds_no_other_marker() {
         manager.handle_update(RibUpdate::RefreshPeerOutbound {
             peer: TARGET,
             reply,
+            done: None,
         });
         assert!(
             manager.force_outbound_peers.contains(&TARGET),
@@ -1187,7 +1189,11 @@ fn markers_of(rx: &mut mpsc::Receiver<OutboundRouteUpdate>, family: (Afi, Safi))
 /// allows and keeps its force bit for the deferred family.
 fn force_under_the_gate(manager: &mut RibManager, peer: PeerId) {
     let (reply, _response) = oneshot::channel();
-    manager.handle_update(RibUpdate::RefreshPeerOutbound { peer, reply });
+    manager.handle_update(RibUpdate::RefreshPeerOutbound {
+        peer,
+        reply,
+        done: None,
+    });
     assert!(manager.force_outbound_peers.contains(&peer), "kept");
     assert!(!manager.dirty_peers.contains(&peer));
 }
@@ -1590,6 +1596,7 @@ async fn a_peer_resynced_by_the_release_pass_holds_the_whole_family_at_its_marke
                 manager.handle_update(RibUpdate::RefreshPeerOutbound {
                     peer: TARGET,
                     reply,
+                    done: None,
                 });
             }
         }

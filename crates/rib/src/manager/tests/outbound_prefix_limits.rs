@@ -690,7 +690,7 @@ fn operator_force_refresh_preserves_outbound_prefix_cap() {
     assert_eq!(admitted.len(), 1);
 
     let (reply, mut result) = oneshot::channel();
-    manager.handle_refresh_peer_outbound(peer, reply);
+    manager.handle_refresh_peer_outbound(peer, reply, None);
     assert_eq!(result.try_recv().unwrap(), Ok(()));
     assert_eq!(
         wire_prefixes(&mut outbound_rx),

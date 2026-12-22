@@ -255,7 +255,11 @@ async fn a_forced_outbound_refresh_mid_replay_reconciles_in_pages() {
     let mut state = inventory(&first);
     let before = whole_table_units(&manager);
     let (reply, result) = oneshot::channel();
-    manager.handle_update(RibUpdate::RefreshPeerOutbound { peer, reply });
+    manager.handle_update(RibUpdate::RefreshPeerOutbound {
+        peer,
+        reply,
+        done: None,
+    });
     assert!(manager.is_initial_member_replay(peer));
     drop(first);
     let actor = tokio::spawn(manager.run_actor());
@@ -513,7 +517,11 @@ async fn a_forced_reconcile_that_falls_back_keeps_its_resync_forced() {
     let sent: BTreeSet<_> = first.announce.iter().map(|row| row.prefix).collect();
     let mut state = inventory(&first);
     let (reply, _result) = oneshot::channel();
-    manager.handle_update(RibUpdate::RefreshPeerOutbound { peer, reply });
+    manager.handle_update(RibUpdate::RefreshPeerOutbound {
+        peer,
+        reply,
+        done: None,
+    });
     assert!(manager.is_initial_member_replay(peer));
     assert!(!manager.force_outbound_peers.contains(&peer));
     let _ = manager.recover_initial_member_replay(peer, PacedFallbackCause::GroupChanged);

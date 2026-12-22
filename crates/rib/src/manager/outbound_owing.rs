@@ -2189,7 +2189,7 @@ impl RibManager {
                     || self.helper_stale_exempt.get(&peer).is_some_and(|carried| {
                         carried
                             .keys
-                            .range((*prefix, 0)..=(*prefix, u32::MAX))
+                            .range(super::peer_lifecycle::prefix_keys(*prefix))
                             .next()
                             .is_some()
                     })
@@ -3712,6 +3712,7 @@ impl RibManager {
         let mut peers = self.owing_peers.clone();
         peers.extend(&self.owed_row_evicted);
         peers.extend(&self.dirty_peers);
+        peers.extend(self.resync_reconciles().map(|(peer, _)| peer));
         for peer in peers {
             self.fence_owing(peer);
             if self.outbound_channel_gone(peer) {
@@ -3725,6 +3726,9 @@ impl RibManager {
             } else {
                 0
             };
+            if self.resync_reconcile_since(peer).is_some() && !self.close_flush_has_no_room(peer) {
+                self.flush_reconcile_withdrawals(peer);
+            }
             if !evicted && self.owing(peer).is_none() {
                 // No recorded debt to release, including marker holds.
                 continue;

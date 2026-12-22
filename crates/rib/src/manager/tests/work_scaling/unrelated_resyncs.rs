@@ -125,6 +125,7 @@ fn refresh_peer_outbound() {
             m.handle_update(RibUpdate::RefreshPeerOutbound {
                 peer: target(),
                 reply,
+                done: None,
             });
             rx.try_recv().unwrap().unwrap();
         })

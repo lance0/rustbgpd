@@ -3042,4 +3042,68 @@ mod tests {
         drop(updates);
         manager.abort();
     }
+
+    #[test]
+    fn server_vrp_table_remove_decrements_ipv6_count() {
+        let v4 = entry(Ipv4Addr::new(203, 0, 113, 0), 24, 24, 65001);
+        let v6 = entry_v6("2001:db8::".parse().unwrap(), 32, 32, 65002);
+        let mut table = ServerVrpTable::from_entries([v4.clone(), v6.clone()]);
+        assert_eq!(table.counts(), (1, 1));
+        assert!(table.remove(&v6));
+        assert_eq!(table.counts(), (1, 0));
+        assert!(table.remove(&v4));
+        assert_eq!(table.counts(), (0, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn update_at_exact_expiry_is_discarded() {
+        let (rib_tx, _rib_rx) = mpsc::channel(16);
+        let mut mgr = manager(rib_tx);
+        let at = TokioInstant::now();
+        assert!(mgr.discard_if_expired(server1(), at, "full table").await);
+    }
+
+    #[tokio::test]
+    async fn connected_servers_counts_caches_with_tables() {
+        let (rib_tx, _rib_rx) = mpsc::channel(16);
+        let mut mgr = manager(rib_tx);
+        assert_eq!(mgr.connected_servers(), 0);
+        mgr.apply(VrpUpdate::FullTable {
+            server: server1(),
+            entries: vec![],
+            aspa_records: vec![],
+        })
+        .await;
+        assert_eq!(mgr.connected_servers(), 1);
+    }
+
+    #[tokio::test]
+    async fn full_table_change_scope_names_only_changed_customers() {
+        let (rib_tx, _rib_rx) = mpsc::channel(16);
+        let (aspa_tx, mut aspa_rx) = mpsc::channel(16);
+        let mut mgr = manager(rib_tx).with_aspa_tx(aspa_tx);
+        let table = |provider_65002: u32| VrpUpdate::FullTable {
+            server: server1(),
+            entries: vec![],
+            aspa_records: vec![
+                AspaRecord {
+                    customer_asn: 65001,
+                    provider_asns: vec![65101],
+                },
+                AspaRecord {
+                    customer_asn: 65002,
+                    provider_asns: vec![provider_65002],
+                },
+            ],
+        };
+        mgr.apply(table(65102)).await;
+        let initial = aspa_rx.try_recv().unwrap();
+        assert!(initial.changed_customer_asns.is_none());
+        mgr.apply(table(65202)).await;
+        let changed = aspa_rx.try_recv().unwrap();
+        assert_eq!(
+            changed.changed_customer_asns,
+            Some(FxHashSet::from_iter([65002]))
+        );
+    }
 }

@@ -877,7 +877,7 @@ mod tests {
                 peer,
                 HelperStaleExempt {
                     ended: ended.downgrade(),
-                    keys: (keys..2 * keys).map(|i| (prefix(i), 0)).collect(),
+                    keys: (keys..2 * keys).map(|i| (prefix(i), 0).into()).collect(),
                     settled: true,
                     release_changed: [false; 2],
                     orf_blocked: vec![],

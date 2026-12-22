@@ -1071,10 +1071,11 @@ pub enum PeerCommand {
     /// dump. RFC 4271 §6.8: an Established connection wins a collision, so a
     /// primary that established while the manager resolved the collision is
     /// kept. Replies `Ok(false)` and keeps running when Established; otherwise
-    /// replies `Ok(true)` and ends as [`Self::CollisionDump`] does. While RIB
-    /// admission is held, a dump is refused before it happens.
+    /// replies `Ok(true)` and ends as [`Self::CollisionDump`] does, also
+    /// while RIB admission is held: the held messages are still delivered,
+    /// after the reply.
     CollisionDumpUnlessEstablished {
-        /// Whether the session was dumped, or why retirement was refused.
+        /// Whether the session was dumped.
         reply: oneshot::Sender<Result<bool, PeerCommandError>>,
         /// Withdrawn by a caller whose wait ended: the command is then a
         /// no-op.
@@ -3658,7 +3659,8 @@ impl PeerHandle {
 
     /// Dump the session as a collision loser unless it is Established
     /// ([`PeerCommand::CollisionDumpUnlessEstablished`]). Outcomes as for
-    /// [`Self::shutdown_unless_established_timeout`].
+    /// [`Self::shutdown_unless_established_timeout`], except that held RIB
+    /// admission does not refuse it.
     ///
     /// # Errors
     ///

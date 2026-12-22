@@ -103,6 +103,7 @@ impl HoldEvent {
                 manager.handle_update(RibUpdate::RefreshPeerOutbound {
                     peer: subject,
                     reply,
+                    done: None,
                 });
                 result.try_recv().unwrap().unwrap();
             }
@@ -379,7 +380,11 @@ fn a_force_waiting_for_unicast_leaves_the_evpn_release_rebuild_to_the_tick() {
     assert!(manager.owes_held_rebuild(peer, FAMILY));
     receivers.push(hold_family(&mut manager, v4_waiter, V4));
     let (reply, mut result) = oneshot::channel();
-    manager.handle_update(RibUpdate::RefreshPeerOutbound { peer, reply });
+    manager.handle_update(RibUpdate::RefreshPeerOutbound {
+        peer,
+        reply,
+        done: None,
+    });
     result.try_recv().unwrap().unwrap();
     assert!(manager.force_outbound_peers.contains(&peer));
     assert!(!manager.dirty_peers.contains(&peer));
@@ -409,7 +414,11 @@ fn a_discharged_evpn_rebuild_is_not_recorded_again_behind_the_unicast_hold() {
     assert!(manager.owes_held_rebuild(peer, FAMILY));
     receivers.push(hold_family(&mut manager, v4_waiter, V4));
     let (reply, mut result) = oneshot::channel();
-    manager.handle_update(RibUpdate::RefreshPeerOutbound { peer, reply });
+    manager.handle_update(RibUpdate::RefreshPeerOutbound {
+        peer,
+        reply,
+        done: None,
+    });
     result.try_recv().unwrap().unwrap();
     let recoveries = recoveries_observed(&manager);
     release(&mut manager);
