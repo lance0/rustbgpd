@@ -216,6 +216,12 @@ drain reason and through the recovery delay:
 - Without an `interface`, or if it is not itself a port of that bridge, every
   CE-facing port of the bridge is suppressed. One such case is a bond whose
   VLAN subinterface is the bridge port.
+- The daemon sets the flood flags of every CE-facing port of a bridge where it
+  enforces a segment, and turns flooding on where no segment suppresses it. A
+  port that an earlier daemon left suppressed recovers at the first pass.
+- Changing `interface` moves the suppression at once, and the old port floods
+  again. Disconnect the CE from the old port first. Otherwise it can receive
+  BUM frames twice.
 - Linux flood flags cover the whole port, not one VLAN. If two segments share
   a port, a drained one does not suppress it while this PE is DF for the other,
   because the other would lose BUM frames too. The CE can then receive frames
@@ -225,10 +231,11 @@ drain reason and through the recovery delay:
 - A drained single-active segment with an `interface` still blocks its whole
   port for all traffic, as before. That includes another segment on that port.
 - Suppression ends when the segment is elected DF again after the last drain
-  reason and the DF wait. A daemon that starts with the link down writes it
-  again, whatever flags the port still has.
+  reason and the DF wait. The first pass after a start writes the flags of each
+  port again, whatever the kernel has. Later passes compare with the last
+  write that the kernel confirmed, not with the flags that the port has now.
 
-Two limits are older than this amendment and remain:
+Three limits are older than this amendment and remain:
 
 - The daemon writes no flood flags on a bridge that has several VXLAN ports, or
   one VXLAN device shared by several VNIs. A drained segment there keeps
@@ -238,6 +245,10 @@ Two limits are older than this amendment and remain:
   from the configuration before the next start, the daemon no longer manages
   the port, and it stays suppressed. See
   [the recovery steps](../how-to/evpn-vtep-troubleshooting.md#access-port-still-suppresses-flooding-after-a-crash).
+- Linux turns flooding on when a port joins a bridge. If a suppressed port
+  leaves its bridge and joins again before the next pass, under the same name
+  and ifindex, the daemon does not notice, and the port floods until its role
+  changes or the daemon restarts.
 
 `apply_bum_enforcement = false` still leaves all ports alone.
 

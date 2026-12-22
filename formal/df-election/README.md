@@ -62,7 +62,7 @@ The recipe edits temporary copies of the model and checks only the named invaria
 - Capabilities other than Don't Preempt. [RFC 8584 §2.2](https://www.rfc-editor.org/rfc/rfc8584#section-2.2) also asks for the default algorithm when they differ. The daemon compares the algorithm alone.
 - Several originator addresses or route distinguishers for one edge, Type 4 routes without the ES-Import route target, and stale routes kept by Graceful Restart.
 - Attachment-circuit blocking of a bound single-active segment, which follows the same roles.
-- The other ports of the bridge. A segment whose `interface` is a port of the bridge leaves them alone, and any other segment suppresses all of them.
+- The other ports of the bridge. A segment whose `interface` is a port of the bridge does not suppress them, and any other segment suppresses all of them.
 - Several DF Election communities on one route, which the daemon reads as the default algorithm.
 - Bridges whose flood flags cannot be written, or whose port serves several segments.
 - What remote edges send. A stopped daemon leaves its flags in place, but it withdraws its Type 3 route, so the model does not count it as a forwarder.

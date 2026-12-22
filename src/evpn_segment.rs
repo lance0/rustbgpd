@@ -8060,7 +8060,8 @@ mod tests {
         });
         kernel.insert_bridge_port("es0", 10, Some(3));
         kernel.insert_bridge_port("eth1", 11, Some(3));
-        compute_flag_plan(&build_bum_enforcement_status(&actor.bum.borrow(), &kernel))
+        let rows = build_bum_enforcement_status(&actor.bum.borrow(), &kernel);
+        compute_flag_plan(&rows, &kernel)
     }
 
     /// RFC 8584 §2.1: an edge whose segment is down is not the forwarder. A
@@ -8081,13 +8082,13 @@ mod tests {
                 assert!(control.replace_segments(Arc::new(segments)));
                 answer_for(&mut actor, Duration::from_secs(40), &remote).await;
                 let before = flood_plan(&actor);
-                assert_eq!(before, [port(10, elected)], "only the segment's port");
+                assert_eq!(before, [port(10, elected), port(11, allow)]);
 
                 assert!(control.replace_drained_esis(drained_set(&[esi(1)])));
                 answer_for(&mut actor, Duration::from_secs(40), &remote).await;
                 assert!(actor.injected.is_empty(), "the drain withdrew every route");
                 let drained = flood_plan(&actor);
-                assert_eq!(drained, [port(10, suppress)], "{mode:?}");
+                assert_eq!(drained, [port(10, suppress), port(11, allow)], "{mode:?}");
                 assert!(
                     !diff_flag_plans(&before, &drained).contains(&port(10, allow)),
                     "the drained edge starts to flood toward the CE"
@@ -8116,10 +8117,11 @@ mod tests {
         assert!(actor.injected.is_empty(), "no route while drained");
         assert_eq!(
             diff_flag_plans(&[], &flood_plan(&actor)),
-            [BumPortFlagPlan {
-                ifindex: 10,
-                flags: BumPortFlags::suppress_all(),
-            }]
+            [
+                (10, BumPortFlags::suppress_all()),
+                (11, BumPortFlags::allow_all())
+            ]
+            .map(|(ifindex, flags)| BumPortFlagPlan { ifindex, flags })
         );
         actor.finish().await;
     }

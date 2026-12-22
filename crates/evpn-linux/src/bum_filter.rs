@@ -29,6 +29,8 @@
 
 use rustbgpd_evpn::{BumEnforcementReadiness, BumEnforcementStatus, BumForwardingAction};
 
+use crate::snapshot::KernelSnapshot;
+
 /// Per-port bridge flood-flag triplet.
 ///
 /// Each field is the desired *enabled* state: `true` means "allow
@@ -152,14 +154,28 @@ pub struct BumPortFlagPlan {
 /// pairs that share a CE port), the suppress action wins — failing
 /// open would forward CE-facing BUM that some segment requires us
 /// to drop.
+///
+/// A bridge with a `Ready` row gets a plan for every CE-facing port, with
+/// `allow_all` where no row suppresses. The first pass after a restart then
+/// repairs ports that an earlier daemon left suppressed.
 #[must_use]
-pub fn compute_flag_plan(rows: &[BumEnforcementStatus]) -> Vec<BumPortFlagPlan> {
+pub fn compute_flag_plan(
+    rows: &[BumEnforcementStatus],
+    snapshot: &KernelSnapshot,
+) -> Vec<BumPortFlagPlan> {
     use std::collections::BTreeMap;
 
     let mut by_ifindex: BTreeMap<u32, BumPortFlags> = BTreeMap::new();
     for row in rows {
         if row.readiness != BumEnforcementReadiness::Ready {
             continue;
+        }
+        if let Some(link) = snapshot.links.get(&row.bridge) {
+            for &ifindex in &link.ce_port_ifindexes {
+                by_ifindex
+                    .entry(ifindex)
+                    .or_insert(BumPortFlags::allow_all());
+            }
         }
         let new = BumPortFlags::for_action(row.action);
         for &ifindex in &row.ce_port_ifindexes {
@@ -284,7 +300,7 @@ mod tests {
                 reason: "missing VXLAN".into(),
             },
         )];
-        assert_eq!(compute_flag_plan(&rows).len(), 0);
+        assert_eq!(compute_flag_plan(&rows, &KernelSnapshot::new()).len(), 0);
     }
 
     #[test]
@@ -294,7 +310,7 @@ mod tests {
             vec![10, 11, 12],
             BumEnforcementReadiness::Ready,
         )];
-        let plan = compute_flag_plan(&rows);
+        let plan = compute_flag_plan(&rows, &KernelSnapshot::new());
         assert_eq!(plan.len(), 3);
         for entry in &plan {
             assert_eq!(entry.flags, BumPortFlags::suppress_all());
@@ -320,7 +336,7 @@ mod tests {
                 BumEnforcementReadiness::Ready,
             ),
         ];
-        let plan = compute_flag_plan(&rows);
+        let plan = compute_flag_plan(&rows, &KernelSnapshot::new());
         assert_eq!(plan.len(), 3);
         let by_ifindex: std::collections::BTreeMap<u32, BumPortFlags> =
             plan.iter().map(|p| (p.ifindex, p.flags)).collect();

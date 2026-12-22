@@ -207,8 +207,8 @@ mod tests {
         snapshot
     }
 
-    fn suppressed_ports(rows: &[BumEnforcementStatus]) -> Vec<u32> {
-        crate::compute_flag_plan(rows)
+    fn suppressed_ports(rows: &[BumEnforcementStatus], snapshot: &KernelSnapshot) -> Vec<u32> {
+        crate::compute_flag_plan(rows, snapshot)
             .into_iter()
             .filter(|plan| plan.flags == crate::BumPortFlags::suppress_all())
             .map(|plan| plan.ifindex)
@@ -239,7 +239,11 @@ mod tests {
                 assert_eq!(rows[0].readiness, BumEnforcementReadiness::Ready);
                 assert_eq!(rows[0].ce_port_ifindexes, ports, "{interface:?}");
                 let suppressed = if role.is_df() { vec![] } else { ports.clone() };
-                assert_eq!(suppressed_ports(&rows), suppressed, "{interface:?}");
+                assert_eq!(
+                    suppressed_ports(&rows, &snapshot),
+                    suppressed,
+                    "{interface:?}"
+                );
             }
         }
     }
@@ -268,7 +272,7 @@ mod tests {
                 .clone_from(&other);
             let rows = build_bum_enforcement_status(&table, &snapshot);
             let case = format!("{drained:?} {other:?} {other_role:?}");
-            assert_eq!(suppressed_ports(&rows), suppressed, "{case}");
+            assert_eq!(suppressed_ports(&rows, &snapshot), suppressed, "{case}");
             assert_eq!(
                 rows[0].readiness == BumEnforcementReadiness::Ready,
                 !suppressed.is_empty(),

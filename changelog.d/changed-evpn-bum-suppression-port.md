@@ -6,4 +6,7 @@
   broadcast, unknown-unicast and multicast frames. The rule also applies while
   the segment is drained. Without an `interface`, or if it is not itself a port
   of the bridge, the segment still suppresses every CE-facing port. Set
-  `interface` if other hosts share the bridge.
+  `interface` if other hosts share the bridge. The first pass after the upgrade
+  turns flooding on again on the other ports, even if the older daemon was
+  killed. Before changing `interface` to another port, disconnect the CE from
+  the old one.

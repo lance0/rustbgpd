@@ -2402,7 +2402,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // trust `last_bum_plan` (observed flood flags only settle or retry
         // ports in `bum_unconfirmed`).
         let bum_enforcement = build_bum_enforcement_status(&intent.bum_enforcement, &snapshot);
-        let new_bum_plan = crate::bum_filter::compute_flag_plan(&bum_enforcement);
+        let new_bum_plan = crate::bum_filter::compute_flag_plan(&bum_enforcement, &snapshot);
         let ac_resolution =
             crate::ac_gate::resolve_ac_gate_plan(&intent.bum_enforcement, &snapshot);
         self.settle_unconfirmed_ports(&snapshot, &new_bum_plan, &ac_resolution);
@@ -18266,6 +18266,57 @@ mod accepted_probe_tests {
         let mut intent = DataplaneIntent::empty();
         intent.bum_enforcement = Arc::new(bum);
         intent
+    }
+
+    /// An earlier daemon suppressed every CE-facing port of the bridge and was
+    /// killed. The first pass suppresses the segment's own port alone and
+    /// restores the other one. It leaves bridges without a ready row alone.
+    #[tokio::test(start_paused = true)]
+    async fn first_pass_restores_ports_that_an_earlier_daemon_suppressed() {
+        let suppress = crate::bum_filter::BumPortFlags::suppress_all();
+        let allow = crate::bum_filter::BumPortFlags::allow_all();
+        for (role, bound) in [
+            (rustbgpd_evpn::DfRole::NonDf, suppress),
+            (rustbgpd_evpn::DfRole::Df, allow),
+        ] {
+            for ready in [true, false] {
+                let dp = crate::in_memory::InMemoryDataplane::new();
+                let handle = dp.handle();
+                let mut links = port_test_bridge_links("br100", vec![10, 11]);
+                if !ready {
+                    // As for a bridge with several VXLAN ports.
+                    links.get_mut("br100").unwrap().vxlan = None;
+                }
+                links.extend(port_test_bridge_links("br200", vec![12]));
+                handle.set_links(links);
+                for (name, ifindex) in [("eth2", 10), ("eth3", 11), ("eth4", 12)] {
+                    handle.set_bridge_port_with_flags(
+                        name,
+                        ifindex,
+                        Some(crate::ac_gate::BR_STATE_FORWARDING),
+                        crate::bum_filter::ObservedBumPortFlags::from_flags(suppress),
+                    );
+                }
+                let mut bum = rustbgpd_evpn::BumEnforcementTable::new();
+                bum.insert(
+                    rustbgpd_evpn::EthernetSegmentIdentifier::new([1; 10]),
+                    EvpnInstanceId::new(100).unwrap(),
+                    role,
+                    "br100".to_string(),
+                )
+                .port = Some("eth2".to_string());
+                let mut intent = DataplaneIntent::empty();
+                intent.bum_enforcement = Arc::new(bum);
+                let (mut actor, _intent_tx) = port_test_actor(dp, intent);
+                actor.reconcile_once_for_test().await;
+                let written: Vec<_> = handle.bum_port_flags().into_iter().collect();
+                if ready {
+                    assert_eq!(written, [(10, bound), (11, allow)]);
+                } else {
+                    assert_eq!(written, []);
+                }
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]
