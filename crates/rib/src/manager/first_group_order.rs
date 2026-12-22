@@ -131,7 +131,7 @@ fn applies_before_writer(next: &RibUpdate) -> bool {
         RibUpdate::CaptureRetainedRedial { .. }
         | RibUpdate::EndRetainedThrough { .. }
         | RibUpdate::RetireEorGraceInterface { .. }
-        | RibUpdate::BeginClose
+        | RibUpdate::BeginClose { .. }
         | RibUpdate::QueryRoutesPage { .. }
         | RibUpdate::QueryBestRoutes { .. }
         | RibUpdate::QueryBestRoutesPage { .. }
@@ -443,7 +443,7 @@ impl RibManager {
         }
         if matches!(
             next,
-            RibUpdate::BeginClose | RibUpdate::RetireEorGraceInterface { .. }
+            RibUpdate::BeginClose { .. } | RibUpdate::RetireEorGraceInterface { .. }
         ) {
             return Intake::Hold;
         }
