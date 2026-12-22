@@ -134,4 +134,14 @@ mod tests {
         );
         assert!(alloc.is_empty());
     }
+
+    #[test]
+    fn is_empty_reflects_allocated_and_released_values() {
+        let mut alloc = DiscriminatorAllocator::new();
+        assert!(alloc.is_empty());
+        assert_eq!(alloc.allocate(|| 9), Ok(9));
+        assert!(!alloc.is_empty());
+        alloc.release(9);
+        assert!(alloc.is_empty());
+    }
 }

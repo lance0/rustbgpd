@@ -588,4 +588,16 @@ mod tests {
         assert!(!replay.cancel_and_check_view_reset());
         assert!(!replay.is_valid());
     }
+
+    #[tokio::test]
+    async fn abandoning_a_registered_peer_epoch_wakes_the_manager() {
+        let epoch = BmpPeerEpoch::default();
+        let wake = std::sync::Arc::new(tokio::sync::Notify::new());
+        epoch.register(&wake);
+        epoch.abandon();
+        assert!(epoch.abandoned());
+        tokio::time::timeout(std::time::Duration::from_millis(100), wake.notified())
+            .await
+            .expect("abandon did not wake the registered manager");
+    }
 }

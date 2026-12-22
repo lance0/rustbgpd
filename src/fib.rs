@@ -18,6 +18,7 @@ use rustbgpd_wire::Prefix;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::{IpAddr, Ipv6Addr};
+use std::time::Duration;
 
 use crate::config::FibTableConfig;
 use crate::fib_common::{prefix_and_nexthop_same_family, table_allows_prefix};
@@ -579,6 +580,16 @@ pub(crate) fn resolve_in_flight(owned: &mut FibOwnedState, kernel: &FibKernelSna
     true
 }
 
+/// Complete kernel reads in a row that must leave a recorded route out before
+/// it counts as gone.
+///
+/// Linux can skip live routes when routes before them are deleted during a
+/// read (IPv6: anywhere in the table; IPv4: at a message boundary, when an
+/// address has several routes). It does not report that.
+pub(crate) const MAX_MISSED_READS: usize = 3;
+/// Reads right after each other can leave out the same route.
+pub(crate) const MISSED_READ_PAUSE: Duration = Duration::from_millis(500);
+
 /// Observed kernel route snapshot for the Linux FIB actor.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct FibKernelSnapshot {
@@ -604,6 +615,53 @@ impl FibKernelRoute {
 }
 
 impl FibKernelSnapshot {
+    /// Owned keys where ownership would end although the read shows neither
+    /// recorded value: another row has the key, or a request without an answer
+    /// waits for this read. `at_shutdown`, ownership also ends without any row.
+    pub(crate) fn unsettled_keys(
+        &self,
+        owned: &FibOwnedState,
+        at_shutdown: bool,
+    ) -> Vec<FibRouteKey> {
+        let unsettled = |route: &FibRoute| {
+            let alternate = owned.in_flight.get(&route.key);
+            match self.routes.get(&route.key) {
+                None => at_shutdown || alternate.is_some(),
+                Some(first) => !std::iter::once(route)
+                    .chain(alternate)
+                    .any(|value| self.contains_owned(first, value)),
+            }
+        };
+        let routes = owned.routes.values().filter(|route| unsettled(route));
+        routes.map(|route| route.key).collect()
+    }
+
+    /// Take the rows of `key` from a later read, if it shows any.
+    pub(crate) fn update_key(&mut self, key: FibRouteKey, later: &Self) {
+        let Some(first) = later.routes.get(&key) else {
+            return;
+        };
+        self.routes.insert(key, first.clone());
+        let siblings = later.aliases.get(&key).cloned().unwrap_or_default();
+        let rows = 1 + siblings.len();
+        let previous = self
+            .aliases
+            .insert(key, siblings)
+            .map_or(0, |rows| rows.len());
+        for row in (0..rows.max(1 + previous)).map(|index| (key, index)) {
+            for (mine, theirs) in [
+                (&mut self.reordered_multipath, &later.reordered_multipath),
+                (&mut self.nexthop_object_rows, &later.nexthop_object_rows),
+            ] {
+                if theirs.contains(&row) {
+                    mine.insert(row);
+                } else {
+                    mine.remove(&row);
+                }
+            }
+        }
+    }
+
     pub(crate) fn contains_owned(&self, first: &FibKernelRoute, route: &FibRoute) -> bool {
         let owned = |index, row: &FibKernelRoute| {
             row.matches(route) && !self.nexthop_object_rows.contains(&(route.key, index))
@@ -2552,6 +2610,40 @@ mod tests {
 
         assert_eq!(plan.ops, vec![FibOp::Replace { previous, desired }]);
         assert_eq!(plan.drops.len(), 0);
+    }
+
+    /// Our row stands in front of another program's row, and the read shows
+    /// only the other one. The rows of a later read take its place.
+    #[test]
+    fn a_later_read_replaces_the_rows_of_an_unsettled_key() {
+        let ours = one_route(key(v4_prefix(2, 24)), "203.0.113.1");
+        let owned = FibOwnedState {
+            routes: BTreeMap::from([(ours.key, ours.clone())]),
+            ..Default::default()
+        };
+        let other = kernel("203.0.113.2", FibKernelProtocol::Other);
+        let mut read = FibKernelSnapshot {
+            routes: BTreeMap::from([(ours.key, other.clone())]),
+            nexthop_object_rows: BTreeSet::from([(ours.key, 0)]),
+            ..Default::default()
+        };
+        let later = FibKernelSnapshot {
+            routes: BTreeMap::from([(ours.key, kernel("203.0.113.1", FibKernelProtocol::Bgp))]),
+            aliases: BTreeMap::from([(ours.key, vec![other])]),
+            nexthop_object_rows: BTreeSet::from([(ours.key, 1)]),
+            ..Default::default()
+        };
+        assert_eq!(read.unsettled_keys(&owned, false), [ours.key]);
+        read.update_key(ours.key, &later);
+        assert_eq!(read, later);
+        assert_eq!(read.unsettled_keys(&owned, true), []);
+
+        // A missing row counts only when ownership would end with it.
+        let none = FibKernelSnapshot::default();
+        assert_eq!(none.unsettled_keys(&owned, false), []);
+        assert_eq!(none.unsettled_keys(&owned, true), [ours.key]);
+        read.update_key(ours.key, &none);
+        assert_eq!(read, later);
     }
 
     #[test]

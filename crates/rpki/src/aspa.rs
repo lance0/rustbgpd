@@ -196,4 +196,24 @@ mod tests {
         }]);
         assert_eq!(t1, t2);
     }
+
+    #[test]
+    fn len_and_is_empty_reflect_customer_count() {
+        let empty = AspaTable::new(Vec::new());
+        assert_eq!(empty.len(), 0);
+        assert!(empty.is_empty());
+
+        let table = AspaTable::new(vec![
+            AspaRecord {
+                customer_asn: 65001,
+                provider_asns: vec![65002],
+            },
+            AspaRecord {
+                customer_asn: 65003,
+                provider_asns: vec![65004],
+            },
+        ]);
+        assert_eq!(table.len(), 2);
+        assert!(!table.is_empty());
+    }
 }
