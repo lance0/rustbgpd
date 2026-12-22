@@ -100,7 +100,7 @@ Add the published codec and its buffer type as direct dependencies:
 
 ```toml
 [dependencies]
-rustbgpd-wire = "0.30.0"
+rustbgpd-wire = "0.30.1"
 bytes = "1"
 ```
 

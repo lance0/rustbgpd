@@ -71,7 +71,7 @@ published wire crate, so depend on the wire version this release pairs with:
 ```toml
 [dependencies]
 rustbgpd-rpki = "0.12.1"
-rustbgpd-wire = "0.30.0"
+rustbgpd-wire = "0.30.1"
 ```
 
 To build against a source checkout instead, take both crates from the same

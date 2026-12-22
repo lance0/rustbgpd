@@ -64,7 +64,7 @@ categories = ["network-programming"]
 
 [workspace.dependencies]
 # Internal crates
-rustbgpd-wire = { path = "crates/wire", version = "0.30.0" }
+rustbgpd-wire = { path = "crates/wire", version = "0.30.1" }
 rustbgpd-bfd = { path = "crates/bfd", version = "0.89.0" }
 rustbgpd-fsm = { path = "crates/fsm", version = "0.17.0" }
 rustbgpd-transport = { path = "crates/transport", version = "0.89.0" }
