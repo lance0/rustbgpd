@@ -164,7 +164,9 @@ fn generation_session(addr: IpAddr) -> (PeerHandle, Arc<GenerationSessionCounter
                         let _ = reply.send(Ok(false));
                     }
                 }
-                PeerCommand::SendRouteRefresh { afi, safi, reply } => {
+                PeerCommand::SendRouteRefresh {
+                    afi, safi, reply, ..
+                } => {
                     in_task.refresh_families.lock().unwrap().push((afi, safi));
                     in_task.route_refreshes.fetch_add(1, Ordering::SeqCst);
                     if let Some(answer) = in_task.on_refresh.lock().unwrap().take() {
@@ -423,6 +425,7 @@ impl GenerationHarness {
                     tcp_ao_protected,
                     tcp_ao_rotation: TcpAoRotationStatus::default(),
                     accepted_dynamic_range: None,
+                    next_dynamic_range: None,
                     pending_refresh: false,
                     pending_export_apply: false,
                     advertise_graceful_shutdown: false,
@@ -5948,7 +5951,7 @@ peer_group = "edge"
     hot.description = "sequential description".into();
     assert!(matches!(
         harness.mgr.hot_update_peer_owned(hot).await,
-        rustbgpd_api::peer_types::OwnedHotUpdatePeerOutcome::Success,
+        rustbgpd_api::peer_types::OwnedHotUpdatePeerOutcome::Success { .. },
     ));
     assert_eq!(harness.mgr.peers[&peer].session_id(), session_id);
     assert_eq!(

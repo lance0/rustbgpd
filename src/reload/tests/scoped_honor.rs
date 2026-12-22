@@ -455,7 +455,11 @@ async fn partial_round(
                             ))
                             .unwrap();
                     } else {
-                        reply.send(OwnedHotUpdatePeerOutcome::Success).unwrap();
+                        reply
+                            .send(OwnedHotUpdatePeerOutcome::Success {
+                                stop_pending: false,
+                            })
+                            .unwrap();
                     }
                 }
                 PeerManagerCommand::ReconcilePeers {

@@ -24,6 +24,7 @@ use rustbgpd_api::import_roster::{
 };
 use rustbgpd_api::peer_types::PeerKey;
 use rustbgpd_transport::PeerHandle;
+use tokio::task::JoinHandle;
 
 use super::ManagedPeerState;
 use crate::config::Config;
@@ -33,6 +34,9 @@ pub(super) struct ManagedPeer {
     handle: PeerHandle,
     session_id: u64,
     recovery_reset: Option<super::recovery::SessionRecoveryReset>,
+    /// The `Stop` that timed out waiting for room in this session's queue and
+    /// is still in line.
+    late_stop: Option<JoinHandle<()>>,
     state: ManagedPeerState,
 }
 
@@ -42,6 +46,7 @@ impl ManagedPeer {
             handle,
             session_id,
             recovery_reset: None,
+            late_stop: None,
             state,
         }
     }
@@ -147,6 +152,18 @@ impl PeerTable {
         (pending.session_id == session_id).then_some((&pending.handle, &mut pending.recovery_reset))
     }
 
+    /// Whether the current session's timed-out `Stop` is still in line.
+    pub(super) fn late_stop_pending(&self, key: &PeerKey) -> bool {
+        self.peers
+            .get(key)
+            .and_then(|peer| peer.late_stop.as_ref())
+            .is_some_and(|stop| !stop.is_finished())
+    }
+
+    pub(super) fn late_stop_mut(&mut self, key: &PeerKey) -> Option<&mut Option<JoinHandle<()>>> {
+        self.peers.get_mut(key).map(|peer| &mut peer.late_stop)
+    }
+
     pub(super) fn recovery_reset_sessions(&self) -> impl Iterator<Item = (u64, bool)> + '_ {
         self.peers.values().flat_map(|peer| {
             [
@@ -243,6 +260,7 @@ impl PeerTable {
             std::mem::replace(&mut peer.session_id, session_id),
         );
         peer.recovery_reset = None;
+        peer.late_stop = None;
         self.publish();
         Some(previous)
     }

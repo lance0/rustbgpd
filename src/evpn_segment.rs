@@ -1707,8 +1707,8 @@ fn publish_enforcement_table(
                 interface = entry.interface.as_str(),
                 "single-active ES has split DF roles across its member VNIs \
                  (RFC 8584 service carving): the whole-port AC gate stays \
-                 forwarding and only per-VNI BUM flood flags enforce — \
-                 partial enforcement until the roles converge"
+                 forwarding; Linux BUM flags also cover the whole port, \
+                 so a shared trunk can flood on non-DF VLANs"
             );
         }
     }

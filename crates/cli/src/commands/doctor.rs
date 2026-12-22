@@ -999,19 +999,32 @@ fn peer_checks(
             detail: format!("{state_prefix} ({latch}) {since}{cause}"),
         })
     } else {
+        // A session busy enough to leave its stop waiting may not answer the
+        // state read either.
+        let (status, session) = if stale {
+            (
+                CheckStatus::Warn,
+                "; its session did not answer the state read and may still be up",
+            )
+        } else if state == "Established" {
+            (
+                CheckStatus::Warn,
+                ", but its session has not taken the stop yet and stays up until it does",
+            )
+        } else {
+            (CheckStatus::Ok, "")
+        };
         match reported {
-            Some(ReportedAdminState::OperatorDisabled) => Some(format!(
-                "peer {address} is administratively disabled by operator{state_suffix}"
-            )),
-            Some(ReportedAdminState::ConfigAdminDown) => Some(format!(
-                "peer {address} is administratively disabled by config admin_down{state_suffix}"
-            )),
+            Some(ReportedAdminState::OperatorDisabled) => Some("operator"),
+            Some(ReportedAdminState::ConfigAdminDown) => Some("config admin_down"),
             _ => None,
         }
-        .map(|detail| Check {
+        .map(|owner| Check {
             name: format!("peer.{address}.session"),
-            status: CheckStatus::Ok,
-            detail,
+            status,
+            detail: format!(
+                "peer {address} is administratively disabled by {owner}{state_suffix}{session}"
+            ),
         })
     };
     if let Some(hold) = hold {
@@ -7194,9 +7207,9 @@ remote_asn = 65003
                 retained_session_evidence_with_admin(Some(1), None, None),
             );
             assert_eq!(checks.len(), 1, "{admin_state}: {checks:?}");
-            assert_eq!(checks[0].status, CheckStatus::Ok, "{admin_state}");
+            assert_eq!(checks[0].status, CheckStatus::Warn, "{admin_state}");
             assert!(
-                checks[0].detail.contains(want),
+                checks[0].detail.contains(want) && checks[0].detail.ends_with("may still be up"),
                 "{admin_state}: {}",
                 checks[0].detail
             );
@@ -7270,6 +7283,40 @@ remote_asn = 65003
                     .contains("state read timed out (stale) — session task busy"),
                 "{admin_state:?} {countdown:?}: {}",
                 checks[0].detail
+            );
+        }
+    }
+
+    /// A disabled peer whose session is still up needs the operator's eye.
+    #[test]
+    fn disabled_peer_with_a_running_session_warns() {
+        for (admin_state, owner) in [
+            ("operator_disabled", "operator"),
+            ("config_admin_down", "config admin_down"),
+        ] {
+            let checks = peer_checks(
+                "10.0.0.2",
+                "10.0.0.2",
+                "Established",
+                false,
+                None,
+                false,
+                "",
+                60,
+                0,
+                SessionHistoryEvidence::Unavailable,
+                1_000_000,
+                "",
+                Some(admin_state),
+            );
+            assert_eq!(checks.len(), 1, "{checks:?}");
+            assert_eq!(checks[0].status, CheckStatus::Warn);
+            assert_eq!(
+                checks[0].detail,
+                format!(
+                    "peer 10.0.0.2 is administratively disabled by {owner} (state Established), \
+                     but its session has not taken the stop yet and stays up until it does"
+                )
             );
         }
     }
