@@ -32,5 +32,6 @@ macro_rules! report_stderr {
 pub mod extcomm;
 pub mod importer;
 pub mod ribdiff;
+pub mod ribdiff_snapshot;
 pub mod ribsnap;
 pub mod ribsnap_bmp;

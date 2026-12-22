@@ -2711,6 +2711,10 @@ grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
 Each route event arrives as a `BgpEvent` whose `route` payload is the same
 `RouteEvent` message that `ListRouteEvents` returns. Event types: `ROUTE_EVENT_TYPE_ADDED`, `ROUTE_EVENT_TYPE_WITHDRAWN`,
 `ROUTE_EVENT_TYPE_BEST_CHANGED`, and `ROUTE_EVENT_TYPE_POLICY_FILTERED`.
+A best-changed event can repeat the same winner when the route's attributes
+or staleness changed. It is not a record of staleness: when a peer enters
+graceful restart, a prefix with no other path sends no event. Read
+`stale` from the route instead.
 Policy-filtered events are route-level export-policy denials: `peer_address`
 is the source route peer, `target_peer_address` is the outbound peer whose
 export policy denied the route, and `reason` is currently `policy_denied`.

@@ -2050,7 +2050,7 @@ impl PeerSession {
                 self.local_notification_teardown = false;
                 info!(peer = %self.peer_label, "purge reset requested");
                 let reason = rustbgpd_wire::notification::encode_shutdown_communication(
-                    "path-attribute discard configuration changed",
+                    "inbound route configuration changed",
                 );
                 self.drive_fsm(Event::AdministrativeReset {
                     reason: Some(reason),

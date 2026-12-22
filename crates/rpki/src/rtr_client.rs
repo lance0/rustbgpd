@@ -46,6 +46,51 @@ const MAX_READ_BUF: usize = 256 * 1024;
 /// over-limit length field is corrupt framing (Error Code 0).
 const MAX_PDU_LEN: usize = 65_535;
 
+/// Maximum bytes of peer-supplied RTR error text emitted in one log field.
+const MAX_LOGGED_ERROR_TEXT_BYTES: usize = 512;
+/// Visible mark appended when escaped error text is shortened.
+const ERROR_TEXT_TRUNCATION_MARK: &str = "...";
+
+/// Escape peer-supplied RTR Error Report text to printable ASCII and bound it
+/// for logging. `RtrError::ServerError.text` stays verbatim for library
+/// callers; every log site passes it through this helper.
+fn sanitized_error_text(text: &str) -> String {
+    let escaped_len = text.chars().fold(0usize, |total, character| {
+        total.saturating_add(character.escape_default().count())
+    });
+    if escaped_len <= MAX_LOGGED_ERROR_TEXT_BYTES {
+        return text.chars().flat_map(char::escape_default).collect();
+    }
+    let limit = MAX_LOGGED_ERROR_TEXT_BYTES - ERROR_TEXT_TRUNCATION_MARK.len();
+    let mut out = String::with_capacity(MAX_LOGGED_ERROR_TEXT_BYTES);
+    for character in text.chars() {
+        let escaped_len = character.escape_default().count();
+        if out.len() + escaped_len > limit {
+            break;
+        }
+        out.extend(character.escape_default());
+    }
+    out.push_str(ERROR_TEXT_TRUNCATION_MARK);
+    out
+}
+
+/// Display peer-supplied server-error text through the log sanitizer without
+/// changing the public `RtrError` value or its `Display` implementation.
+struct LoggableRtrError<'a>(&'a RtrError);
+
+impl std::fmt::Display for LoggableRtrError<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            RtrError::ServerError { code, text } => write!(
+                formatter,
+                "server error (code {code}): {}",
+                sanitized_error_text(text)
+            ),
+            other => write!(formatter, "{other}"),
+        }
+    }
+}
+
 // 8210bis §6 legal bounds for the End of Data timing parameters. The
 // refresh/retry minimums are 1 s, which every non-zero value already
 // satisfies; an End of Data zero is handled as "not provided" (see
@@ -856,7 +901,7 @@ impl RtrClient {
 
             warn!(
                 server = %self.config.server_addr,
-                error = %error,
+                error = %LoggableRtrError(&error),
                 "RTR session ended"
             );
             disconnect_sent = true;
@@ -905,8 +950,8 @@ impl RtrClient {
         if matches!(error, RtrError::ServerError { code: 4, .. }) {
             return true;
         }
-        // Server closed the connection, or answered with a lower version
-        // byte, before this attempt's version was accepted: no epoch is
+        // Server closed the connection, answered with a lower version byte
+        // or never answered, before this attempt's version was accepted: no epoch is
         // held, or the held epoch is from v1 and this attempt probes v2.
         // Real-world caches like GoRTR and StayRTR disconnect on
         // unsupported versions instead of sending error code 4. A PDU that
@@ -921,7 +966,10 @@ impl RtrClient {
                 .is_none_or(|epoch| epoch.version < self.negotiated_version)
             && matches!(
                 error,
-                RtrError::Io(_) | RtrError::ConnectionClosed | RtrError::VersionMismatch { .. }
+                RtrError::Io(_)
+                    | RtrError::ConnectionClosed
+                    | RtrError::VersionMismatch { .. }
+                    | RtrError::TransactionTimeout
             )
     }
 
@@ -964,7 +1012,7 @@ impl RtrClient {
                     drop(stream);
                     warn!(
                         server = %self.config.server_addr,
-                        error = %error,
+                        error = %LoggableRtrError(&error),
                         "RTR session ended after v1 fallback"
                     );
                     disconnect_sent = true;
@@ -1437,7 +1485,7 @@ impl RtrClient {
                     warn!(
                         server = %self.config.server_addr,
                         code,
-                        text = %text,
+                        text = %sanitized_error_text(&text),
                         "RTR error report received"
                     );
                     return Err(RtrError::ServerError { code, text });
@@ -1943,7 +1991,7 @@ impl RtrClient {
                             warn!(
                                 server = %self.config.server_addr,
                                 code,
-                                text = %text,
+                                text = %sanitized_error_text(&text),
                                 "RTR error report received"
                             );
                             // An Error Report is fatal to the session, and
@@ -4331,6 +4379,73 @@ mod tests {
         assert!(
             matches!(refresh, VrpUpdate::IncrementalUpdate { .. }),
             "{probes} silent v2 probes, then {refresh:?}"
+        );
+    }
+
+    /// Serve a cache that speaks version 1 and never answers version 2, until
+    /// `stop` has passed. Returns the queries it saw.
+    async fn serve_v1_silent_at_v2(
+        listener: &TcpListener,
+        end_of_data: (u32, u32, u32),
+        stop: Duration,
+    ) -> Vec<u8> {
+        use crate::rtr_codec::{RTR_VERSION, RTR_VERSION_2};
+        let mut versions = Vec::new();
+        let (refresh, retry, expire) = end_of_data;
+        let _ = timeout(stop, async {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut header = [0u8; 8];
+                while stream.read_exact(&mut header).await.is_ok() {
+                    let mut rest = vec![0u8; usize::from(header[7]) - 8];
+                    stream.read_exact(&mut rest).await.unwrap();
+                    versions.push(header[0]);
+                    if header[0] == RTR_VERSION_2 {
+                        continue;
+                    }
+                    let mut pdus = timed_table(1, &[1], retry, expire);
+                    if let Some(RtrPdu::EndOfData { refresh: r, .. }) = pdus.last_mut() {
+                        *r = refresh;
+                    }
+                    write_pdus_version(&mut stream, &pdus, RTR_VERSION).await;
+                }
+            }
+        })
+        .await;
+        versions
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cache_silent_at_v2_is_tried_at_v1_on_a_first_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, _updates) = updates(64);
+        let client = tokio::spawn(RtrClient::new(test_config(addr, 3600, 600, 7200), tx).run());
+        let day = Duration::from_hours(24);
+        let versions = serve_v1_silent_at_v2(&listener, (3600, 600, 7200), day).await;
+        client.abort();
+        assert!(versions.contains(&1), "queries in one day: {versions:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_v2_probe_does_not_outlast_short_lived_data() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut updates) = updates(64);
+        let client = tokio::spawn(RtrClient::new(test_config(addr, 3600, 600, 7200), tx).run());
+        // The first connection is lost, so the client falls back to version 1.
+        drop(listener.accept().await.unwrap());
+        // The cache's timers satisfy the draft: expire is above both others.
+        let day = Duration::from_hours(24);
+        let versions = serve_v1_silent_at_v2(&listener, (3600, 600, 4400), day).await;
+        client.abort();
+        let mut seen = Vec::new();
+        while let Ok(update) = updates.try_recv() {
+            seen.push(matches!(update, VrpUpdate::ServerDown { .. }));
+        }
+        assert!(
+            !seen.contains(&true),
+            "removals {seen:?}, queries in one day: {versions:?}"
         );
     }
 
@@ -7844,5 +7959,200 @@ mod tests {
             client_handle.abort();
             let _ = client_handle.await;
         }
+    }
+
+    #[derive(Clone, Debug, Default)]
+    struct CapturedFields(Vec<(String, String)>);
+
+    impl tracing::field::Visit for CapturedFields {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.push((field.name().to_owned(), format!("{value:?}")));
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0.push((field.name().to_owned(), value.to_owned()));
+        }
+    }
+
+    struct LogCapture(std::sync::Arc<std::sync::Mutex<Vec<CapturedFields>>>);
+
+    impl tracing::Subscriber for LogCapture {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut fields = CapturedFields::default();
+            event.record(&mut fields);
+            self.0.lock().unwrap().push(fields);
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    fn log_fields(events: &[CapturedFields], name: &str) -> Vec<String> {
+        events
+            .iter()
+            .flat_map(|fields| {
+                fields
+                    .0
+                    .iter()
+                    .filter(|(field, _)| field == name)
+                    .map(|(_, value)| value.clone())
+            })
+            .collect()
+    }
+
+    /// Run one real `RtrClient` session through `connect_and_run` with a mock
+    /// cache that sends an Error Report, once on the fetch path and once after
+    /// an established epoch on the idle path.
+    async fn capture_error_report_logs(text: &str, idle: bool) -> Vec<CapturedFields> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (vrp_tx, vrp_rx) = updates(8);
+        let mut client = zero_retry_client(addr, vrp_tx);
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _guard = tracing::subscriber::set_default(LogCapture(std::sync::Arc::clone(&captured)));
+        tracing::callsite::rebuild_interest_cache();
+        let report_text = text.to_string();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut vrp_rx = vrp_rx;
+            if idle {
+                establish_epoch_with_timers(&mut stream, &mut vrp_rx, 0, 3600).await;
+            } else {
+                assert_eq!(read_pdu(&mut stream).await, RtrPdu::ResetQuery);
+            }
+            write_pdu(
+                &mut stream,
+                RtrPdu::ErrorReport {
+                    code: 2,
+                    pdu: vec![],
+                    text: report_text,
+                },
+            )
+            .await;
+            let mut probe = [0u8; 1];
+            let _ = stream.read(&mut probe).await;
+        });
+        client.connect_and_run().await.unwrap();
+        server.await.unwrap();
+        captured.lock().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn error_report_logs_escape_controls_and_bidi() {
+        let hostile = "first\nsecond\r\t\u{1b}[31m\u{202e}tail";
+        let escaped = "first\\nsecond\\r\\t\\u{1b}[31m\\u{202e}tail";
+        for idle in [false, true] {
+            let logs = capture_error_report_logs(hostile, idle).await;
+            for field in ["text", "error"] {
+                let values = log_fields(&logs, field);
+                assert!(!values.is_empty(), "idle={idle} field={field}: {logs:?}");
+                for value in values {
+                    assert!(!value.contains('\n'), "idle={idle} {field}: {value:?}");
+                    assert!(!value.contains('\r'), "idle={idle} {field}: {value:?}");
+                    assert!(!value.contains('\t'), "idle={idle} {field}: {value:?}");
+                    assert!(!value.contains('\u{1b}'), "idle={idle} {field}: {value:?}");
+                    assert!(
+                        !value.contains('\u{202e}'),
+                        "idle={idle} {field}: {value:?}"
+                    );
+                }
+            }
+            assert!(
+                log_fields(&logs, "text")
+                    .iter()
+                    .any(|value| value.contains(escaped)),
+                "idle={idle}: {logs:?}"
+            );
+            assert!(
+                log_fields(&logs, "error")
+                    .iter()
+                    .any(|value| { value.contains(&format!("server error (code 2): {escaped}")) }),
+                "idle={idle}: {logs:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn error_report_logs_bound_long_text_with_a_marker() {
+        let logs = capture_error_report_logs(&"x".repeat(65_519), false).await;
+        let text = log_fields(&logs, "text")
+            .into_iter()
+            .find(|value| value.contains('x'))
+            .expect("error report text log field");
+        assert!(text.len() <= 512, "len={} {text:?}", text.len());
+        assert!(text.ends_with("..."), "{text:?}");
+        let error = log_fields(&logs, "error")
+            .into_iter()
+            .find(|value| value.contains("server error"))
+            .expect("session error log field");
+        let trimmed = error
+            .strip_prefix("server error (code 2): ")
+            .unwrap_or(&error);
+        assert!(trimmed.len() <= 512, "len={} {trimmed:?}", trimmed.len());
+        assert!(trimmed.ends_with("..."), "{trimmed:?}");
+    }
+
+    #[tokio::test]
+    async fn error_report_short_text_is_logged_unchanged() {
+        let logs = capture_error_report_logs("cache shutdown", false).await;
+        assert!(
+            log_fields(&logs, "text")
+                .iter()
+                .any(|value| value == "cache shutdown"),
+            "{logs:?}"
+        );
+        assert!(
+            log_fields(&logs, "error")
+                .iter()
+                .any(|value| value == "server error (code 2): cache shutdown"),
+            "{logs:?}"
+        );
+    }
+
+    #[test]
+    fn server_error_keeps_public_text_and_display_verbatim() {
+        let text = "first\nsecond\r\t\u{1b}[31m\u{202e}tail";
+        let error = RtrError::ServerError {
+            code: 2,
+            text: text.to_string(),
+        };
+        let RtrError::ServerError { text: stored, .. } = &error else {
+            unreachable!("constructed ServerError");
+        };
+        assert_eq!(stored, text);
+        assert_eq!(error.to_string(), format!("server error (code 2): {text}"));
+    }
+
+    #[test]
+    fn sanitized_error_text_never_splits_an_escape_sequence() {
+        let escaped = sanitized_error_text(&"\u{1b}".repeat(200));
+        assert_eq!(escaped.matches("\\u{1b}").count(), 84, "{escaped:?}");
+        assert_eq!(escaped.len(), 84 * 6 + 3, "{escaped:?}");
+        assert!(escaped.ends_with("..."), "{escaped:?}");
+        assert!(escaped.is_ascii(), "{escaped:?}");
+
+        let exact = "x".repeat(MAX_LOGGED_ERROR_TEXT_BYTES);
+        assert_eq!(sanitized_error_text(&exact), exact);
+        let cut = "x".repeat(MAX_LOGGED_ERROR_TEXT_BYTES + 1);
+        assert_eq!(
+            sanitized_error_text(&cut),
+            format!(
+                "{}...",
+                "x".repeat(MAX_LOGGED_ERROR_TEXT_BYTES - ERROR_TEXT_TRUNCATION_MARK.len())
+            )
+        );
     }
 }

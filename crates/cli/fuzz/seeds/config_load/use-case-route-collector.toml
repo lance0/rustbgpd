@@ -1,0 +1,78 @@
+[global]
+asn = 65534
+router_id = "10.255.0.1"
+listen_port = 179
+ebgp_requires_policy = true
+
+[global.telemetry]
+prometheus_addr = "0.0.0.0:9179"
+log_format = "json"
+
+[global.telemetry.grpc_uds]
+path = "/var/lib/rustbgpd/grpc.sock"
+principal = "looking-glass"
+
+[security.grpc.roles]
+looking-glass = "observer"
+
+# Uncomment this complete recipe for an authenticated remote looking glass.
+# Bearer tokens do not encrypt traffic; prefer an mTLS proxy off-box.
+# use-case-remote-tcp:begin
+# [global.telemetry.grpc_tcp]
+# enabled = true
+# address = "0.0.0.0:50051"
+# token_file = "/etc/rustbgpd/grpc-token"
+# principal = "looking-glass"
+# use-case-remote-tcp:end
+
+# RPKI — annotate every route with validation state
+[rpki]
+[[rpki.cache_servers]]
+address = "127.0.0.1:3323"
+
+# MRT periodic dumps for archive
+[mrt]
+output_dir = "/var/lib/rustbgpd/mrt"
+dump_interval = 7200           # every 2 hours
+compress = true
+file_prefix = "collector"
+
+# BMP stream to OpenBMP
+[bmp]
+sys_name = "rustbgpd-collector"
+[[bmp.collectors]]
+address = "10.0.0.100:5000"
+
+# Peers — deliberately import everything and export nothing
+[policy]
+import_chain = ["observe-all"]
+export_chain = ["deny-all"]
+
+[policy.definitions.observe-all]
+default_action = "permit"
+
+[policy.definitions.deny-all]
+default_action = "deny"
+[[policy.definitions.deny-all.statements]]
+action = "deny"
+prefix = "0.0.0.0/0"
+le = 32
+
+[[policy.definitions.deny-all.statements]]
+action = "deny"
+prefix = "::/0"
+le = 128
+
+[[neighbors]]
+address = "10.0.0.1"
+remote_asn = 64501
+description = "upstream-a"
+families = ["ipv4_unicast", "ipv6_unicast"]
+max_prefixes = 1000000
+
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 64502
+description = "upstream-b"
+families = ["ipv4_unicast", "ipv6_unicast"]
+max_prefixes = 1000000
