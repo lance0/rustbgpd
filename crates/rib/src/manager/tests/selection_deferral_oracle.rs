@@ -1144,6 +1144,7 @@ impl Harness {
                     self.manager.handle_update(RibUpdate::RefreshPeerOutbound {
                         peer: peer_v4(OBSERVER),
                         reply,
+                        done: None,
                     });
                     result.try_recv().unwrap().unwrap();
                 }

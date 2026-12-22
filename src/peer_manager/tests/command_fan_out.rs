@@ -382,7 +382,7 @@ async fn global_graceful_shutdown_toggles_wedged_peers_in_one_window() {
     let recorded = refreshed.clone();
     tokio::spawn(async move {
         while let Some(update) = rib_rx.recv().await {
-            if let RibUpdate::RefreshPeerOutbound { peer, reply } = update {
+            if let RibUpdate::RefreshPeerOutbound { peer, reply, .. } = update {
                 recorded.lock().unwrap().push(vec![peer]);
                 let _ = reply.send(Ok(()));
             }
@@ -509,9 +509,10 @@ async fn gshut_refreshes_interleave_with_later_route_updates() {
         "the later route update is ahead of the next replay"
     );
     let mut refreshed = 1;
-    while let Ok(RibUpdate::RefreshPeerOutbound { reply, .. }) = rib_rx.try_recv() {
+    while let Ok(RibUpdate::RefreshPeerOutbound { reply, done, .. }) = rib_rx.try_recv() {
         assert!(rib_rx.try_recv().is_err(), "still one at a time");
         reply.send(Ok(())).unwrap();
+        drop(done);
         refreshed += 1;
         settle().await;
     }
@@ -520,6 +521,72 @@ async fn gshut_refreshes_interleave_with_later_route_updates() {
         GSHUT_HEALTHY.len(),
         "every peer is refreshed once"
     );
+}
+
+/// One stopped reader leaves seven slots for the rest of the fleet.
+#[tokio::test(start_paused = true)]
+async fn gshut_paces_healthy_replays_but_moves_past_a_stalled_writer() {
+    let (mut mgr, mut rx, _tx) = gshut_manager_with_rib_queue();
+    for i in 1..=8 {
+        let addr = IpAddr::V4(Ipv4Addr::new(127, 0, 1, i));
+        insert_test_managed_peer(&mut mgr, addr, acking_gshut_session(), false);
+    }
+    mgr.set_graceful_shutdown(None, true).await.unwrap();
+    let mut open = Vec::new();
+    let mut seen = HashSet::new();
+    for i in 0..11 {
+        settle().await;
+        if open.len() == 8 {
+            assert!(rx.is_empty(), "request {i} exceeded the window");
+            if i == 10 {
+                tokio::time::advance(Duration::from_secs(4)).await;
+                settle().await;
+                assert!(rx.is_empty(), "released a wait too early");
+                tokio::time::advance(Duration::from_secs(1)).await;
+            } else {
+                // Keep the first page held. Any other completion makes room.
+                open.pop().unwrap();
+            }
+            settle().await;
+        }
+        let Ok(RibUpdate::RefreshPeerOutbound {
+            peer,
+            reply,
+            done: Some(done),
+        }) = rx.try_recv()
+        else {
+            panic!("missing refresh {i}");
+        };
+        assert!(seen.insert(peer));
+        reply.send(Ok(())).unwrap();
+        if i == 10 {
+            assert!(open.iter().all(oneshot::Sender::is_closed));
+            open.clear();
+        }
+        open.push(done);
+    }
+    settle().await;
+    assert!(!open[0].is_closed());
+    drop(mgr);
+    settle().await;
+    assert!(open[0].is_closed(), "wait outlived the refresher");
+}
+
+#[tokio::test(start_paused = true)]
+async fn refresh_out_returns_on_acceptance_without_waiting_for_replay() {
+    let (mut mgr, mut rx, _tx) = gshut_manager_with_rib_queue();
+    let start = tokio::time::Instant::now();
+    let respond = async {
+        let Some(RibUpdate::RefreshPeerOutbound { reply, done, .. }) = rx.recv().await else {
+            panic!("refresh missing");
+        };
+        reply.send(Ok(())).unwrap();
+        done
+    };
+    let peer = key(GSHUT_HEALTHY[0]);
+    let (result, _replay_still_running) = tokio::join!(mgr.refresh_outbound(peer), respond);
+    result.unwrap();
+    assert_eq!(start.elapsed(), Duration::ZERO);
 }
 
 /// The toggle never waits on the RIB: one that never answers neither delays
@@ -605,6 +672,7 @@ async fn a_toggle_mid_refresh_refreshes_the_in_flight_peer_again() {
     let Ok(RibUpdate::RefreshPeerOutbound {
         peer: first,
         reply: first_reply,
+        ..
     }) = rib_rx.try_recv()
     else {
         panic!("the first refresh is sent");
@@ -615,10 +683,11 @@ async fn a_toggle_mid_refresh_refreshes_the_in_flight_peer_again() {
     let mut order = vec![first];
     first_reply.send(Ok(())).unwrap();
     settle().await;
-    while let Ok(RibUpdate::RefreshPeerOutbound { peer, reply }) = rib_rx.try_recv() {
+    while let Ok(RibUpdate::RefreshPeerOutbound { peer, reply, done }) = rib_rx.try_recv() {
         assert!(rib_rx.try_recv().is_err(), "still one at a time");
         order.push(peer);
         reply.send(Ok(())).unwrap();
+        drop(done);
         settle().await;
     }
     assert_eq!(order.len(), 3, "{order:?}");

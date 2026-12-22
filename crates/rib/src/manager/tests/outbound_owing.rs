@@ -5518,7 +5518,11 @@ fn release_family_and_collect(
 fn refresh_full_receiver(manager: &mut RibManager, peer: PeerId) {
     assert!(manager.outbound_channel_full(peer));
     let (reply, mut response) = oneshot::channel();
-    manager.handle_update(RibUpdate::RefreshPeerOutbound { peer, reply });
+    manager.handle_update(RibUpdate::RefreshPeerOutbound {
+        peer,
+        reply,
+        done: None,
+    });
     response.try_recv().unwrap().unwrap();
     assert!(manager.force_outbound_peers.contains(&peer));
 }
@@ -6261,7 +6265,11 @@ fn check_mixed_family_release_wakes_caught_up_receiver(
     manager.owe_eor(peer, V4);
     if forced {
         let (reply, mut response) = oneshot::channel();
-        manager.handle_update(RibUpdate::RefreshPeerOutbound { peer, reply });
+        manager.handle_update(RibUpdate::RefreshPeerOutbound {
+            peer,
+            reply,
+            done: None,
+        });
         response.try_recv().unwrap().unwrap();
         assert!(manager.force_outbound_peers.contains(&peer));
     } else {
@@ -6536,7 +6544,11 @@ fn check_rtc_release_membership_and_routes(add_interest: bool) {
     assert!(!manager.selection_deferred(vpn));
     manager.owe_eor(peer, V4);
     let (reply, mut response) = oneshot::channel();
-    manager.handle_update(RibUpdate::RefreshPeerOutbound { peer, reply });
+    manager.handle_update(RibUpdate::RefreshPeerOutbound {
+        peer,
+        reply,
+        done: None,
+    });
     response.try_recv().unwrap().unwrap();
     assert!(manager.force_outbound_peers.contains(&peer));
     assert!(

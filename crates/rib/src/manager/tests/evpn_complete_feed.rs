@@ -1836,7 +1836,11 @@ fn review_forced_settled_owned_replay_emits_the_actual_inventory() {
     admit_converged_owned(&mut manager, peer, gid, &mut output, &route);
     let resets = count_reset_attempts(&mut manager);
     let (reply, mut response) = tokio::sync::oneshot::channel();
-    manager.handle_update(RibUpdate::RefreshPeerOutbound { peer, reply });
+    manager.handle_update(RibUpdate::RefreshPeerOutbound {
+        peer,
+        reply,
+        done: None,
+    });
     assert!(response.try_recv().unwrap().is_ok());
     let mut announced = Vec::new();
     while let Ok(update) = output.try_recv().map(delivered) {
@@ -1874,7 +1878,11 @@ fn review_forced_private_handoff_replay_preserves_held_marker_debt() {
         assert!(output.try_recv().map(delivered).is_err());
         let resets = count_reset_attempts(&mut manager);
         let (reply, mut response) = tokio::sync::oneshot::channel();
-        manager.handle_update(RibUpdate::RefreshPeerOutbound { peer, reply });
+        manager.handle_update(RibUpdate::RefreshPeerOutbound {
+            peer,
+            reply,
+            done: None,
+        });
         assert!(response.try_recv().unwrap().is_ok());
         let mut announced = Vec::new();
         while let Ok(update) = output.try_recv().map(delivered) {
