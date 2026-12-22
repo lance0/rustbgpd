@@ -242,11 +242,19 @@ table, and hands updates to each session over a bounded channel.
     unicast route messages, and the context a session stages before it
     registers. It never passes a message of its own session, a route message
     that carries one of its prefixes, the session-up or session-down of a
-    session that holds one of its prefixes, or a context change of a session
-    that is already registered, such as a family that becomes sendable and
-    exports its table and End-of-RIB. A session's own updates and every prefix's
+    session that holds one of its prefixes or any BGP-LS route, or a context
+    change of a session that is already registered, such as a family that
+    becomes sendable and exports its table and End-of-RIB. BGP-LS counts
+    because optimal route reflection can rank every prefix by it. A session's own updates and every prefix's
     updates therefore keep their arrival order; two sessions' updates for
     different prefixes may not.
+  - **A deleted neighbor's cleanup.** Deleting a neighbor queues its final
+    cleanup behind its session-down. Such an UPDATE may pass that cleanup
+    under the same rules as a session-down: not if the neighbor holds one of
+    its prefixes, or has routes for one still to be withdrawn. It waits about
+    as long as it would if the neighbor were only disabled. An UPDATE that
+    names a prefix still to be withdrawn stays in the queue, and later
+    independent UPDATEs may pass it.
   - **Queued refresh requests.** At 10,000 or more unicast prefixes in the
     Loc-RIB, one such UPDATE may also pass other peers' queued IPv4 or IPv6
     unicast ROUTE-REFRESH requests, even for the same family. It may pass
@@ -1614,7 +1622,7 @@ delivers routes, frees private tables or does both.
 | End-of-RIB hold and conditional-advertisement timers | Run only if their expiry sends nothing |
 | Dirty resync, owed rows, initial replays, and first-group registration or publication | Wait, except that an active single-best first-group build gets one private discovery or repair page after each retirement page and each route chunk of an admitted UPDATE. Per-client-best builds wait for the departure and can be restarted by a large one |
 | End-of-RIB for the job's families | If the job delivers routes, waits until it ends, including any private pages after the last withdrawal. A job that only frees private tables holds no family, but marker retries still wait |
-| Session changes, commands and other primary messages | Stay in queue order behind the job |
+| Session changes, commands and other primary messages | Stay in queue order behind the job. A small UPDATE can pass the departing neighbor's own deletion cleanup |
 
 This hold has no fixed time limit, but the job cannot starve. Its detached
 tables cannot grow, and each private page except the last spends all 1,024
