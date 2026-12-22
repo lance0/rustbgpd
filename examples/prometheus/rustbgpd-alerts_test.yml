@@ -1205,6 +1205,59 @@ tests:
                 expired, or delivering no data; prefix origin validation
                 is not filtering anything.
 
+  # Both routers lose a third. Only edge1 has a second cache masking it.
+  - interval: 1m
+    input_series:
+      - series: 'bgp_rpki_vrps{afi="ipv4",instance="edge1"}'
+        values: "300x10"
+      - series: 'bgp_rpki_cache_records{cache="a:1",kind="ipv4",instance="edge1"}'
+        values: "200 100x6 200x2"
+      - series: 'bgp_rpki_cache_records{cache="a:1",kind="ipv6",instance="edge1"}'
+        values: "90x10"
+      - series: 'bgp_rpki_cache_records{cache="a:1",kind="aspa",instance="edge1"}'
+        values: "10x10"
+      - series: 'bgp_rpki_cache_records{cache="b:1",kind="ipv4",instance="edge1"}'
+        values: "300x10"
+      - series: 'bgp_rpki_cache_records{cache="a:1",kind="ipv4",instance="edge2"}'
+        values: "60 40x6 60x2"
+      - series: 'bgp_rpki_cache_record_drop{cache="a:1",instance="edge1"}'
+        values: "0 1x6 0x2"
+      - series: 'bgp_rpki_cache_record_drop{cache="b:1",instance="edge1"}'
+        values: "0x10"
+      - series: 'bgp_rpki_cache_record_drop{cache="a:1",instance="edge2"}'
+        values: "0 1x6 0x2"
+    alert_rule_test:
+      - eval_time: 0m
+        alertname: RpkiCacheRecordDrop
+        exp_alerts: []
+      - eval_time: 1m
+        alertname: RpkiCacheRecordDrop
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: edge1, cache: "a:1"}
+            exp_annotations:
+              summary: "RPKI cache a:1 lost records on edge1"
+              description: "The accepted record count fell by more than 10%. Check rbgp rpki caches and the validator logs."
+          - exp_labels: {severity: warning, instance: edge2, cache: "a:1"}
+            exp_annotations:
+              summary: "RPKI cache a:1 lost records on edge2"
+              description: "The accepted record count fell by more than 10%. Check rbgp rpki caches and the validator logs."
+      - eval_time: 5m
+        alertname: RpkiCacheRecordDisagreement
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: RpkiCacheRecordDisagreement
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: edge1, cache: "a:1"}
+            exp_annotations:
+              summary: "RPKI cache a:1 has fewer records on edge1"
+              description: "For 5 minutes this cache has held over 10% fewer records than the largest cache. Compare trust anchors and validator logs."
+      - eval_time: 9m
+        alertname: RpkiCacheRecordDrop
+        exp_alerts: []
+      - eval_time: 9m
+        alertname: RpkiCacheRecordDisagreement
+        exp_alerts: []
+
   # ── RpkiCacheEndOfDataNotReady ────────────────────────────────
   - interval: 1m
     input_series:

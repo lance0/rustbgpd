@@ -245,6 +245,10 @@ pub struct CacheInventoryAttachment {
 struct InternalCacheState {
     connected: bool,
     accepted: Option<AcceptedMetadata>,
+    // Last accepted count, frozen across a drop so a second low End of
+    // Data neither clears the warning nor raises another one.
+    record_baseline: usize,
+    record_drop: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -276,6 +280,8 @@ impl CacheInventoryAttachment {
                     InternalCacheState {
                         connected: false,
                         accepted: None,
+                        record_baseline: 0,
+                        record_drop: false,
                     },
                 )
             })
@@ -336,6 +342,7 @@ pub struct AspaTableUpdate {
 }
 
 type EndOfDataObserver = Box<dyn Fn(SocketAddr, Option<Instant>) + Send + Sync>;
+type RecordObserver = Box<dyn Fn(SocketAddr, Option<AcceptedCacheState>, bool) + Send + Sync>;
 
 /// What the inventory channel adds to a data update: applied in the same
 /// commit as the data it describes.
@@ -392,6 +399,7 @@ pub struct VrpManager {
     readiness_observer: Option<Box<dyn Fn(SocketAddr, bool) + Send + Sync>>,
     connectivity_observer: Option<Box<dyn Fn(SocketAddr, bool) + Send + Sync>>,
     end_of_data_observer: Option<EndOfDataObserver>,
+    record_observer: Option<RecordObserver>,
     fault_observer: Option<Box<dyn Fn() + Send + Sync>>,
     resync_observer: Option<Box<dyn Fn(SocketAddr, bool) + Send + Sync>>,
     /// Receivers for updates from RTR clients and inventory queries, and
@@ -423,6 +431,7 @@ impl VrpManager {
             readiness_observer: None,
             connectivity_observer: None,
             end_of_data_observer: None,
+            record_observer: None,
             fault_observer: None,
             resync_observer: None,
             cache_inventory,
@@ -481,6 +490,19 @@ impl VrpManager {
         self
     }
 
+    /// Observe the retained inventory row and whether its record total is
+    /// still over 10% below the pre-drop count. Called after each accepted
+    /// full table or delta, even if another cache masks the change in the
+    /// union. Flush and expiry report `None, false`; disconnect retains data.
+    #[must_use]
+    pub fn with_record_observer(
+        mut self,
+        observer: impl Fn(SocketAddr, Option<AcceptedCacheState>, bool) + Send + Sync + 'static,
+    ) -> Self {
+        self.record_observer = Some(Box::new(observer));
+        self
+    }
+
     /// Observe each panic the manager recovers from; see [`Self::run`].
     #[must_use]
     pub fn with_fault_observer(mut self, observer: impl Fn() + Send + Sync + 'static) -> Self {
@@ -527,6 +549,37 @@ impl VrpManager {
             {
                 panic!("injected VRP manager fault");
             }
+        }
+    }
+
+    fn notify_records(&mut self, server: SocketAddr) {
+        let Some(state) = self.cache_inventory.states.get(&server) else {
+            return;
+        };
+        let accepted = state
+            .accepted
+            .as_ref()
+            .map(|meta| self.accepted_state(server, meta));
+        let current = accepted.as_ref().map_or(0, |row| {
+            row.vrp_v4_count + row.vrp_v6_count + row.aspa_count
+        });
+        let previous = state.record_baseline;
+        let low =
+            accepted.is_some() && crate::record_drop::large_drop(previous as u128, current as u128);
+        if low && !state.record_drop {
+            warn!(%server, previous, current, "RPKI cache record count dropped");
+        }
+        let state = self
+            .cache_inventory
+            .states
+            .get_mut(&server)
+            .expect("registered cache");
+        state.record_drop = low;
+        if !low {
+            state.record_baseline = current;
+        }
+        if let Some(observer) = &self.record_observer {
+            self.observe(|| observer(server, accepted, low));
         }
     }
 
@@ -729,11 +782,32 @@ impl VrpManager {
         self.distribute(staged).await;
     }
 
-    fn observe_removed(&self, server: SocketAddr) {
+    fn observe_removed(&mut self, server: SocketAddr) {
+        self.notify_records(server);
         if let Some(observer) = &self.readiness_observer {
             self.observe(|| observer(server, false));
         }
         self.notify_end_of_data(server);
+    }
+
+    fn accepted_state(
+        &self,
+        server: SocketAddr,
+        metadata: &AcceptedMetadata,
+    ) -> AcceptedCacheState {
+        let (vrp_v4_count, vrp_v6_count) = self
+            .server_tables
+            .get(&server)
+            .map_or((0, 0), ServerVrpTable::counts);
+        AcceptedCacheState {
+            protocol_version: metadata.version,
+            session_id: metadata.session_id,
+            serial: metadata.serial,
+            vrp_v4_count,
+            vrp_v6_count,
+            aspa_count: self.server_aspa_tables.get(&server).map_or(0, HashMap::len),
+            age_seconds: metadata.accepted_at.elapsed().as_secs(),
+        }
     }
 
     fn cache_list(&self) -> CacheList {
@@ -745,21 +819,10 @@ impl VrpManager {
             .iter()
             .take(MAX_CACHE_ROWS)
             .map(|(&server, state)| {
-                let accepted = state.accepted.as_ref().map(|metadata| {
-                    let (vrp_v4_count, vrp_v6_count) = self
-                        .server_tables
-                        .get(&server)
-                        .map_or((0, 0), ServerVrpTable::counts);
-                    AcceptedCacheState {
-                        protocol_version: metadata.version,
-                        session_id: metadata.session_id,
-                        serial: metadata.serial,
-                        vrp_v4_count,
-                        vrp_v6_count,
-                        aspa_count: self.server_aspa_tables.get(&server).map_or(0, HashMap::len),
-                        age_seconds: metadata.accepted_at.elapsed().as_secs(),
-                    }
-                });
+                let accepted = state
+                    .accepted
+                    .as_ref()
+                    .map(|meta| self.accepted_state(server, meta));
                 CacheState {
                     server,
                     connected: state.connected,
@@ -929,6 +992,7 @@ impl VrpManager {
             self.distribute(staged).await;
             server
         };
+        self.notify_records(server);
         if let Some(observer) = &self.readiness_observer {
             self.observe(|| observer(server, true));
         }
@@ -1538,6 +1602,54 @@ mod tests {
         assert!(!mgr.server_tables.contains_key(&server1()));
         assert!(!mgr.server_aspa_tables.contains_key(&server1()));
         assert_eq!(observed.lock().unwrap().last(), Some(&(server1(), false)));
+    }
+
+    #[tokio::test]
+    async fn record_drop_tracks_consecutive_sets_until_recovery_or_expiry() {
+        let (tx, _rx) = mpsc::channel(16);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let mut mgr = manager(tx).with_record_observer(move |_, row, low| {
+            sink.lock()
+                .unwrap()
+                .push((row.map(|r| r.vrp_v4_count), low));
+        });
+        let server = server1();
+        let full = |n| VrpUpdate::FullTable {
+            server,
+            entries: (0..n).map(host).collect(),
+            aspa_records: vec![],
+        };
+        mgr.apply(full(100)).await;
+        mgr.apply(full(90)).await; // exactly 10%: move the baseline
+        mgr.apply(full(81)).await;
+        mgr.apply(full(72)).await;
+        mgr.handle_enhanced_update(EnhancedVrpUpdate::Disconnected {
+            server,
+            flush: false,
+        })
+        .await;
+        mgr.handle_enhanced_update(EnhancedVrpUpdate::Connected { server })
+            .await;
+        mgr.apply(full(72)).await;
+        mgr.apply(full(73)).await; // within 10% of 81
+        mgr.apply(full(0)).await;
+        mgr.apply(VrpUpdate::ServerDown { server }).await;
+        mgr.apply(full(1)).await;
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                (Some(100), false),
+                (Some(90), false),
+                (Some(81), false),
+                (Some(72), true),
+                (Some(72), true),
+                (Some(73), false),
+                (Some(0), true),
+                (None, false),
+                (Some(1), false),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -2421,6 +2533,57 @@ mod tests {
         mgr.handle_enhanced_update(full(server2(), earlier(1)))
             .await;
         assert_eq!(events.lock().unwrap().len(), count);
+    }
+
+    #[tokio::test]
+    async fn record_drop_compares_complete_sets_across_reconnect_but_not_expiry() {
+        let (rib_tx, _rib_rx) = mpsc::channel(16);
+        let server = server1();
+        let (attachment, _updates, _queries) = CacheInventoryAttachment::new([server]);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&events);
+        let mut mgr =
+            VrpManager::new(attachment, rib_tx).with_record_observer(move |_, row, low| {
+                sink.lock()
+                    .unwrap()
+                    .push((row.map(|r| r.vrp_v4_count), low));
+            });
+        let full = |session_id, count| EnhancedVrpUpdate::Full {
+            charge: test_charge(),
+            server,
+            entries: (0..count).map(host).collect(),
+            aspa_records: vec![],
+            version: 2,
+            session_id,
+            serial: 1,
+            accepted_at: Instant::now(),
+            expires_at: far_expiry(),
+        };
+        mgr.handle_enhanced_update(full(1, 10)).await;
+        mgr.handle_enhanced_update(EnhancedVrpUpdate::Disconnected {
+            server,
+            flush: false,
+        })
+        .await;
+        mgr.handle_enhanced_update(EnhancedVrpUpdate::Connected { server })
+            .await;
+        mgr.handle_enhanced_update(full(2, 10)).await;
+        mgr.handle_enhanced_update(full(3, 9)).await; // exactly 10% is not a drop
+        mgr.handle_enhanced_update(full(4, 0)).await; // empty, not expired
+        mgr.handle_enhanced_update(EnhancedVrpUpdate::Expired { server })
+            .await;
+        mgr.handle_enhanced_update(full(5, 1)).await;
+        assert_eq!(
+            *events.lock().unwrap(),
+            [
+                (Some(10), false),
+                (Some(10), false),
+                (Some(9), false),
+                (Some(0), true),
+                (None, false),
+                (Some(1), false),
+            ]
+        );
     }
 
     #[tokio::test]

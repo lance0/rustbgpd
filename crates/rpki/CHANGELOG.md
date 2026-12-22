@@ -5,6 +5,10 @@ Daemon and workspace changes remain in the repository-level `CHANGELOG.md`.
 
 ## Unreleased
 
+- `VrpManager::with_record_observer` reports each cache's retained counts
+  and flags a drop of more than 10% at an accepted End of Data. A flush
+  or expiry removes the baseline. Validation is unchanged.
+
 - `RtrClient` logs escape RTR Error Report text to printable ASCII and cap
   each logged value at 512 bytes with a `...` cut marker. The public
   `RtrError::ServerError.text` value and its `Display` remain unchanged.

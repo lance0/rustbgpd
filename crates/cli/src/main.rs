@@ -21,6 +21,8 @@ mod host_ipv6;
 mod neighbor_observation;
 mod output;
 mod pager;
+#[path = "../../rpki/src/record_drop.rs"]
+mod record_drop;
 #[cfg(test)]
 mod test_support;
 mod tui;
