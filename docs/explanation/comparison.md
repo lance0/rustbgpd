@@ -590,14 +590,18 @@ member individually.
     `AIGP` and uses the first two for reflection loop checks, but its [path
     comparison](https://github.com/osrg/gobgp/blob/v4.12.0/internal/pkg/table/destination.go#L440-L540)
     does not read them. The router-ID step compares the advertising peer's ID.
-    [^frr-stale]: FRR 10.7.1 ranks paths carrying `LLGR_STALE` last. An
-    ordinary graceful-restart stale path loses only at the final
-    neighbor-address tiebreak. [^rpki-step]: FRR 10.7.1, BIRD 3.3.3 and
-    2.19.3, GoBGP v4.12.0 and OpenBGPD 9.3 apply RPKI origin state through
-    policy, for example by rejecting Invalid routes or setting LOCAL_PREF.
-    [^openbgpd-ecmp]: OpenBGPD 9.3 identifies equal-cost paths and can send
-    them with `announce add-path send ecmp`; it installs only the best path in
-    the kernel routing table.
+
+[^frr-stale]: FRR 10.7.1 ranks paths carrying `LLGR_STALE` last. An ordinary
+    graceful-restart stale path loses only at the final neighbor-address
+    tiebreak.
+
+[^rpki-step]: FRR 10.7.1, BIRD 3.3.3 and 2.19.3, GoBGP v4.12.0 and OpenBGPD 9.3
+    apply RPKI origin state through policy, for example by rejecting Invalid
+    routes or setting LOCAL_PREF.
+
+[^openbgpd-ecmp]: OpenBGPD 9.3 identifies equal-cost paths and can send them
+    with `announce add-path send ecmp`; it installs only the best path in the
+    kernel routing table.
 
 [^multipath]: Classic unicast multipath/ECMP FIB install ships (ADR-0066):
     `[[fib_tables]].maximum_paths` selects N equal-cost BGP paths per prefix
