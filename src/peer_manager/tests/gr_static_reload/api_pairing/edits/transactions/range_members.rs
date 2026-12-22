@@ -329,55 +329,72 @@ async fn a_transaction_leaves_a_member_accepted_after_its_commit_alone() {
 }
 
 /// A connection that lost the collision sent its OPEN first, with another AS.
-/// A range that takes only the live session's AS still resets the member.
+/// The member takes the AS of the session it keeps, also if that session's
+/// `Established` event was dropped, and a range that takes only that AS
+/// resets it.
 #[tokio::test]
 async fn a_collision_loser_does_not_name_the_members_as() {
-    let mut config = range_config("permit-all");
-    config.dynamic_neighbors[0].remote_asn = 0;
-    let (mut mgr, rib_tx, rib_task) = manager_with_rib_for(config);
-    let connect = async |mgr: &mut PeerManager| {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let socket = TcpStream::connect(listener.local_addr().unwrap());
-        let (socket, accepted) = tokio::join!(socket, listener.accept());
-        let mut socket = socket.unwrap();
-        mgr.handle_inbound(accepted.unwrap().0, sock(SOURCE), None, None)
+    // The router ID in the loser's OPEN decides whether the first connection
+    // is kept or the second one replaces it.
+    for (promoted, loser_id) in [(false, 9), (true, 11)] {
+        let mut config = range_config("permit-all");
+        config.dynamic_neighbors[0].remote_asn = 0;
+        let (mut mgr, rib_tx, rib_task) = manager_with_rib_for(config);
+        // Sessions drop every lifecycle event, as they do on a full channel.
+        mgr.session_lifecycle_rx.close();
+        let connect = async |mgr: &mut PeerManager| {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let socket = TcpStream::connect(listener.local_addr().unwrap());
+            let (socket, accepted) = tokio::join!(socket, listener.accept());
+            let mut socket = socket.unwrap();
+            mgr.handle_inbound(accepted.unwrap().0, sock(SOURCE), None, None)
+                .await;
+            let open = read_bgp_message(&mut socket, &mut BytesMut::new()).await;
+            assert!(matches!(open, Message::Open(_)));
+            socket
+        };
+        let first = connect(&mut mgr).await;
+        let second = connect(&mut mgr).await;
+        let candidate = mgr.peers[&key(SOURCE)].pending_inbound.as_ref();
+        let candidate = candidate.unwrap().session_id;
+        let (mut winner, mut loser) = if promoted {
+            (second, first)
+        } else {
+            (first, second)
+        };
+        let mut open = graceful_open(OBSERVER_ASN);
+        open.bgp_identifier = Ipv4Addr::new(loser_id, 0, 0, 2);
+        send_bgp_message(&mut loser, &Message::Open(open)).await;
+        let notice = mgr.session_notify_rx.recv().await.unwrap();
+        mgr.handle_session_notification(notice).await;
+        ended(loser).await;
+        let kept = mgr.peers[&key(SOURCE)].session_id();
+        assert_eq!(kept == candidate, promoted);
+
+        send_bgp_message(&mut winner, &Message::Open(dual_stack_open())).await;
+        send_bgp_message(&mut winner, &Message::Keepalive).await;
+        await_peer_established(&mut mgr, SOURCE).await;
+        assert_eq!(
+            mgr.peers[&key(SOURCE)].remote_asn,
+            SOURCE_ASN,
+            "promoted: {promoted}"
+        );
+
+        mgr.current_config.dynamic_neighbors[0].remote_asn = SOURCE_ASN;
+        mgr.dynamic_ranges = PeerManager::parse_dynamic_ranges(&mgr.current_config);
+        let ranges = [rustbgpd_api::peer_types::DynamicRangeTarget {
+            addr: "127.0.0.0".parse().unwrap(),
+            prefix_len: 24,
+            peer_group: "edge".into(),
+        }];
+        let outcome = mgr
+            .bounce_dynamic_peers_for_ranges(&ranges, &[], u64::MAX)
             .await;
-        let open = read_bgp_message(&mut socket, &mut BytesMut::new()).await;
-        assert!(matches!(open, Message::Open(_)));
-        socket
-    };
-    let mut winner = connect(&mut mgr).await;
-    let mut loser = connect(&mut mgr).await;
-    assert!(mgr.peers[&key(SOURCE)].pending_inbound.is_some());
-    // Below the local router ID, so the first connection is kept.
-    let mut open = graceful_open(OBSERVER_ASN);
-    open.bgp_identifier = Ipv4Addr::new(9, 0, 0, 2);
-    send_bgp_message(&mut loser, &Message::Open(open)).await;
-    let notice = mgr.session_notify_rx.recv().await.unwrap();
-    mgr.handle_session_notification(notice).await;
-    ended(loser).await;
-    assert_eq!(mgr.peers[&key(SOURCE)].remote_asn, OBSERVER_ASN);
-
-    send_bgp_message(&mut winner, &Message::Open(dual_stack_open())).await;
-    send_bgp_message(&mut winner, &Message::Keepalive).await;
-    await_peer_established(&mut mgr, SOURCE).await;
-    mgr.drain_ready_session_lifecycle_notifications();
-    assert_eq!(mgr.peers[&key(SOURCE)].remote_asn, SOURCE_ASN);
-
-    mgr.current_config.dynamic_neighbors[0].remote_asn = SOURCE_ASN;
-    mgr.dynamic_ranges = PeerManager::parse_dynamic_ranges(&mgr.current_config);
-    let ranges = [rustbgpd_api::peer_types::DynamicRangeTarget {
-        addr: "127.0.0.0".parse().unwrap(),
-        prefix_len: 24,
-        peer_group: "edge".into(),
-    }];
-    let outcome = mgr
-        .bounce_dynamic_peers_for_ranges(&ranges, &[], u64::MAX)
-        .await;
-    assert_eq!(outcome.signaled, 1, "{outcome:?}");
-    ended(winner).await;
-    drop(rib_tx);
-    rib_task.abort();
+        assert_eq!(outcome.signaled, 1, "{outcome:?}");
+        ended(winner).await;
+        drop(rib_tx);
+        rib_task.abort();
+    }
 }
 
 /// A reload that changes the discard list resets a member whose range an
