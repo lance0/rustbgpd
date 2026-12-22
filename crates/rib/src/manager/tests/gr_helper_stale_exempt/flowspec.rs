@@ -7,6 +7,9 @@ use std::collections::HashMap;
 use super::*;
 use crate::route::{FlowSpecKey, FlowSpecRoute};
 
+mod held_export;
+mod held_learned;
+
 const SESSION: u64 = 82;
 
 /// When the rule is removed, relative to the client's flap and the hold.
@@ -229,7 +232,7 @@ fn learn(manager: &mut RibManager, flowspec_announced: Vec<FlowSpecRoute>) {
     drain_route_chunks(manager);
 }
 
-fn end_session(manager: &mut RibManager, family: (Afi, Safi)) {
+pub(super) fn end_session(manager: &mut RibManager, family: (Afi, Safi)) {
     end_session_id(manager, SESSION, family);
 }
 
@@ -616,10 +619,10 @@ async fn learned_flowspec_rule_sent_after_the_removal_stays_at_the_helper() {
     assert_eq!(rules[&key], (peer_v4(SOURCE), false));
 }
 
-/// A rule that is still injected waits in the carry when the new session does
-/// not advertise it, without a running timer. Its removal then releases it.
+/// The new session may not have a rule that is still injected, so the stale
+/// copy leaves at once. No timer keeps running for it.
 #[tokio::test(start_paused = true)]
-async fn unsent_flowspec_rule_leaves_the_helper_once_it_is_removed() {
+async fn denied_flowspec_rule_leaves_the_returning_helper_at_once() {
     for leased in [false, true] {
         let case = Case { leased, ..PLAIN };
         let injected = rule(case, 1, crate::PeerId::LOCAL);
@@ -647,16 +650,17 @@ async fn unsent_flowspec_rule_leaves_the_helper_once_it_is_removed() {
             true,
             Some(deny),
         );
-        let kept = [key.clone()];
-        settle(&mut manager, &mut new_rx, &mut rules, family, &kept);
-        assert_eq!(rules[&key], (crate::PeerId::LOCAL, true));
-        assert!(manager.helper_stale_exempt[&peer_v4(OBSERVER)].settled);
-        assert!(!manager.resync_tick_pending(), "the timer stops");
-
-        remove(&mut manager, case, key.clone()).await;
-        assert!(manager.resync_tick_pending(), "leased {leased}");
         settle(&mut manager, &mut new_rx, &mut rules, family, &[]);
         assert!(manager.selection_deferred(family));
+        assert!(rules.is_empty(), "leased {leased}: {rules:?}");
+        assert!(manager.helper_stale_exempt.is_empty());
+        assert!(!manager.resync_tick_pending(), "the timer stops");
+
+        remove(&mut manager, case, key).await;
+        assert_eq!(
+            settle(&mut manager, &mut new_rx, &mut rules, family, &[]),
+            0
+        );
         assert!(rules.is_empty(), "leased {leased}: {rules:?}");
     }
 }

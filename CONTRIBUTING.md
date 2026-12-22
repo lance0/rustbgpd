@@ -168,6 +168,10 @@ The recipes intentionally expose their direct commands:
 - `just check-route-request` checks the [route request model](formal/route-request/README.md)
   with TLC: RT-Constrain membership, prefix filters, withdrawals and the markers
   that complete a table. It is optional, requires Java and takes about a minute.
+- `just check-restart-hold` checks the
+  [planned restart model](formal/restart-hold/README.md) with TLC: what slow
+  and returning clients keep while selection or End-of-RIB waits. It is
+  optional, requires Java and takes about a minute.
 - `just check-session-takeover` checks the
   [model of session takeover](formal/session-takeover/README.md) with TLC:
   collisions, early reconnects, range members and retained routes. It is also
