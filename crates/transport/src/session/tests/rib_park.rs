@@ -893,6 +893,7 @@ async fn refused_updates_leave_the_parked_session_unchanged() {
         let (reply, answer) = oneshot::channel();
         let command = match update {
             "import" => PeerCommand::UpdateImportPolicy {
+                limits: None,
                 policy: Some(chain()),
                 install: crate::ImportPolicyInstall::Change,
                 reply,
@@ -955,6 +956,7 @@ async fn a_parked_session_takes_an_import_restore_an_export_policy_and_a_complet
     let chain = deny_export_to_peer_group("members");
     let (reply, mut answer) = oneshot::channel();
     let command = PeerCommand::UpdateImportPolicy {
+        limits: None,
         policy: Some(Box::new(chain.clone())),
         install: crate::ImportPolicyInstall::Restore,
         reply,

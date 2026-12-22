@@ -50,6 +50,7 @@ prints the result as `SIGHUP reload route`:
 | **generation** | Static or interface-only `[[neighbors]]`, `[peer_groups]`, BFD member attachments (including a `[[dynamic_neighbors]]` range's `bfd`), inline policy / neighbor sets / global chains, `[policy.conditional_advertisements]` definitions and neighbor or peer-group attachments, `.rpol` content, dataset contents, dataset bindings (added, removed, or re-mapped `[policy.datasets]` entries), or outbound prefix maxima changed without an incompatible family. This includes adding or removing a whole static neighbor that carries `md5_password` or `ttl_security` | One owned runtime generation: one action per static neighbor from one resolved candidate; a later failure restores retained state and rejects cleanly when compensation is confirmed. Uncertain settlement recovery-fences the daemon |
 | **sequential** | No generation-class or dataset change, or a generation-class change together with TCP-AO rotation or a listener MD5/GTSM edit while dataset contents, dataset bindings, and BFD attachments are unchanged | The existing per-subsystem steps. A listener MD5/GTSM edit applies before the remaining steps; a later failure reconciles the listener with the acknowledged partial runtime's inventory before halting with an authoritative known-partial receipt (a reconciliation that cannot settle fences as known divergence) |
 | **rejected** | A sequential reload (TCP-AO rotation or listener MD5/GTSM edit) changes both policy (catalog, datasets, inline rules or chain attachments) and export settings on any group or neighbor. `--diff` and SIGHUP reject even edits on different peers, a dynamic group's chain change with `route_server_client`, or moving `remove_private_as` between group and neighbor without changing its final value. | No effect. Split into two reloads: apply authentication separately, then reload policy and export settings together. |
+| **rejected** | A sequential reload changes inbound prefix limits or their action alongside an import policy change. This check includes group and neighbor edits on different peers and treats changes to `.rpol`, dataset bindings or a named neighbor set as possible import changes. | No effect. Reload authentication separately, then reload policy and limits together. |
 | **rejected** | Dataset content/binding or BFD attachment changes combined with TCP-AO rotation or a listener MD5/GTSM edit; a sequential candidate that adds, removes or edits an interface-only neighbor; a sequential candidate whose peer-group edit adds or changes a config-file-only group field (below), or that changes a conditional-advertisement definition or neighbor attachment; or a generation-class/dataset change combined with `[[dynamic_neighbors]]`, EVPN runtime tables, `[[fib_tables]]`, or `honor_graceful_shutdown` / `honor_blackhole` | No effect; apply independently reloadable families separately |
 
 The sequential route applies peer-group edits as `SetPeerGroup` definitions,
@@ -263,6 +264,25 @@ fresh interface resolution before any reload effects. Configuration impact
 planning and policy-only transactions also retain the scoped peer in their
 policy targets without requiring a fresh interface lookup. Transaction edits
 that rebuild sessions still require fresh scope resolution during planning.
+
+### Inbound limits and import policy
+
+When a live edit changes both the import chain and inbound limits, the new
+limits apply from the first UPDATE evaluated by the new chain, including
+Route Refresh replies. Rollback restores the pair. The limit-only behavior
+in the table below is unchanged.
+
+With `shutdown`, the accepted count may already exceed the new limit before
+the peer replays routes that the new chain denies. That excess has up to
+five minutes from installation to drain. A second combined edit keeps the
+first deadline. A warning threshold change or a limit change in another
+family leaves the allowance intact. Growth above the inherited count trips
+the limit, and each drop in usage reduces the allowance. If input is waiting
+for RIB admission at the deadline, the session allows up to five extra
+seconds for buffered replies. Remaining excess shuts the session down,
+even if the peer sent nothing. Received-prefix limits count before policy and get no
+allowance. With `block`, existing routes stay but new prefixes cannot take
+a slot beyond the new limit.
 
 ### Administrative state
 
@@ -553,10 +573,11 @@ identity, interface, learned ASN and administrative state.
 If the group changes settings that require a new session, an accepted dynamic
 member keeps its running import and export policies and their dataset contents
 until reconnect. Later reloads still compare against the running session.
-The member keeps `local_ipv6_nexthop` and `remove_private_as` with those
-policies. Restoring just the original hold time does not release a policy
-if either export setting is still pending. Policy edits apply live when the
-settings match again or an all-hot edit brings the export settings up to date.
+Restoring just the original hold time does not release a policy while
+inbound prefix limits, their action, `local_ipv6_nexthop` or
+`remove_private_as` are still pending. The policy can move when the settings
+match again, an all-hot edit installs the pending settings with it, or the
+peer reconnects.
 RIB-owned outbound prefix maxima and manager-owned max-prefix restart scheduling
 still update separately. Per-peer tracing directives remain scoped to configured
 static neighbors.

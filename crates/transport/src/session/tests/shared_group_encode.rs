@@ -728,6 +728,7 @@ async fn assert_shared_group_failed_stream_keeps_mutation_before_later_query(can
         }
         commands
             .try_send(PeerCommand::UpdateImportPolicy {
+                limits: None,
                 policy: Some(Box::new(PolicyChain::new(vec![Policy {
                     entries: vec![],
                     default_action: PolicyAction::Deny,
@@ -1033,6 +1034,7 @@ async fn shared_group_elected_encoder_queues_routine_commands_and_stops_for_a_cl
             acks.push(ack);
             commands
                 .try_send(PeerCommand::UpdateImportPolicy {
+                    limits: None,
                     policy: Some(Box::new(PolicyChain::new(vec![Policy {
                         entries: vec![],
                         default_action: PolicyAction::Deny,
@@ -1442,6 +1444,7 @@ async fn shared_group_elected_encoder_keeps_mutation_before_later_read() {
     let (reply, mut mutation) = oneshot::channel();
     commands
         .try_send(PeerCommand::UpdateImportPolicy {
+            limits: None,
             policy: Some(Box::new(PolicyChain::new(vec![Policy {
                 entries: vec![],
                 default_action: PolicyAction::Deny,
@@ -4301,6 +4304,7 @@ async fn shared_group_elected_encoder_keeps_mutation_before_later_route_refresh(
     let (reply, mut mutation) = oneshot::channel();
     commands
         .try_send(PeerCommand::UpdateImportPolicy {
+            limits: None,
             policy: Some(Box::new(PolicyChain::new(vec![Policy {
                 entries: vec![],
                 default_action: PolicyAction::Deny,

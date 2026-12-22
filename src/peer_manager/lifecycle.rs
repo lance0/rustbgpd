@@ -9,6 +9,7 @@ use rustbgpd_api::peer_types::{
     SessionLifecycleEventType, SetGshutError,
 };
 use rustbgpd_rib::{RibCommandError, RibUpdate};
+use rustbgpd_transport::handle::ImportLimits;
 use rustbgpd_transport::{PeerCommand, PeerCommandError};
 use rustbgpd_transport::{PeerHandle, SessionIdentity, TcpAoKeyring};
 use rustbgpd_wire::{Afi, Safi};
@@ -22,6 +23,70 @@ use super::{
     ManagedPeer, OperatorReadAdmission, PEER_LIFECYCLE_COMMAND_TIMEOUT, PEER_POLICY_UPDATE_TIMEOUT,
     PeerManager, PeerShutdownOutcome,
 };
+
+pub(super) fn import_limits(config: &PeerManagerNeighborConfig) -> ImportLimits {
+    ImportLimits {
+        max_prefixes: config.max_prefixes,
+        max_prefixes_ipv4: config.max_prefixes_ipv4,
+        max_prefixes_ipv6: config.max_prefixes_ipv6,
+        max_prefixes_received_ipv4: config.max_prefixes_received_ipv4,
+        max_prefixes_received_ipv6: config.max_prefixes_received_ipv6,
+        max_prefixes_family: config.max_prefixes_family,
+        max_prefix_action: config.max_prefix_action,
+        max_prefix_warning_percent: config.max_prefix_warning_percent,
+    }
+}
+
+pub(super) fn copy_import_limits(
+    to: &mut PeerManagerNeighborConfig,
+    from: &PeerManagerNeighborConfig,
+) {
+    to.max_prefixes = from.max_prefixes;
+    to.max_prefixes_ipv4 = from.max_prefixes_ipv4;
+    to.max_prefixes_ipv6 = from.max_prefixes_ipv6;
+    to.max_prefixes_received_ipv4 = from.max_prefixes_received_ipv4;
+    to.max_prefixes_received_ipv6 = from.max_prefixes_received_ipv6;
+    to.max_prefixes_family = from.max_prefixes_family;
+    to.max_prefix_action = from.max_prefix_action;
+    to.max_prefix_warning_percent = from.max_prefix_warning_percent;
+}
+
+pub(super) struct ImportLimitPair {
+    change: ImportLimits,
+    restore: ImportLimits,
+}
+
+impl ImportLimitPair {
+    pub(super) fn for_install(
+        &self,
+        install: rustbgpd_transport::ImportPolicyInstall,
+    ) -> ImportLimits {
+        match install {
+            rustbgpd_transport::ImportPolicyInstall::Change => self.change,
+            rustbgpd_transport::ImportPolicyInstall::Restore => self.restore,
+        }
+    }
+}
+
+impl ManagedPeerState {
+    pub(super) fn pair_limits(
+        &self,
+        config: &PeerManagerNeighborConfig,
+        target: Option<&rustbgpd_policy::PolicyChain>,
+    ) -> Option<ImportLimitPair> {
+        if self.import_policy.as_ref() == target && !self.import_install_unknown {
+            return None;
+        }
+        let restore = ImportLimits::from(&self.transport_config);
+        let change = import_limits(config);
+        (change != restore).then_some(ImportLimitPair { change, restore })
+    }
+
+    pub(super) fn adopt_import_limits(&mut self, limits: ImportLimits) {
+        self.max_prefixes = limits.max_prefixes;
+        limits.apply(&mut self.transport_config);
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 enum LinkLocalScopeAdmission {
@@ -2324,14 +2389,9 @@ impl PeerManager {
             let export_knobs_changed = tc.local_ipv6_nexthop != config.local_ipv6_nexthop
                 || tc.remove_private_as != config.remove_private_as;
             (
-                tc.max_prefixes != config.max_prefixes
-                    || tc.max_prefixes_ipv4 != config.max_prefixes_ipv4
-                    || tc.max_prefixes_ipv6 != config.max_prefixes_ipv6
-                    || tc.max_prefixes_received_ipv4 != config.max_prefixes_received_ipv4
-                    || tc.max_prefixes_received_ipv6 != config.max_prefixes_received_ipv6
-                    || tc.max_prefixes_family != config.max_prefixes_family
-                    || tc.max_prefix_action != config.max_prefix_action
-                    || tc.max_prefix_warning_percent != config.max_prefix_warning_percent
+                ((managed.import_policy == config.import_policy
+                    && !managed.import_install_unknown)
+                    && ImportLimits::from(tc) != import_limits(&config))
                     || tc.gr_stale_routes_time != config.gr_stale_routes_time
                     || tc.gr_peer_restart_time_max != config.gr_peer_restart_time_max
                     || export_knobs_changed,
@@ -2355,15 +2415,27 @@ impl PeerManager {
         // A later knob or refresh failure can leave session effects applied
         // before bookkeeping. Owned callers must classify that as divergence.
         if policies_changed {
-            self.update_runtime_policies_in_place(
-                peer.clone(),
-                config.import_policy.clone(),
-                config.export_policy.clone(),
-                install,
-                window,
-            )
-            .await
-            .map_err(|failure| {
+            // An inline update is one member, even in a SetPeerGroup cohort.
+            // Its compensation supplies the old config as the target.
+            if let Some(mut limits) =
+                self.peers[&peer].pair_limits(&config, config.import_policy.as_ref())
+            {
+                if install == rustbgpd_transport::ImportPolicyInstall::Restore {
+                    std::mem::swap(&mut limits.change, &mut limits.restore);
+                }
+                self.paired_import_limits.insert(peer.clone(), limits);
+            }
+            let result = self
+                .update_runtime_policies_in_place(
+                    peer.clone(),
+                    config.import_policy.clone(),
+                    config.export_policy.clone(),
+                    install,
+                    window,
+                )
+                .await;
+            self.paired_import_limits.remove(&peer);
+            result.map_err(|failure| {
                 // A refused install changed nothing, and the policy step is the
                 // update's first effect, so the whole update had none.
                 if failure.refused_without_effect() {
@@ -2508,16 +2580,8 @@ impl PeerManager {
             .ok_or_else(|| PeerLifecycleError::NotFound(peer.clone()))?;
         managed.description.clone_from(&config.description);
         managed.admin_down.clone_from(&config.admin_down);
-        managed.max_prefixes = config.max_prefixes;
+        managed.adopt_import_limits(import_limits(&config));
         managed.max_prefix_restart_seconds = config.max_prefix_restart_seconds;
-        managed.transport_config.max_prefixes = config.max_prefixes;
-        managed.transport_config.max_prefixes_ipv4 = config.max_prefixes_ipv4;
-        managed.transport_config.max_prefixes_ipv6 = config.max_prefixes_ipv6;
-        managed.transport_config.max_prefixes_received_ipv4 = config.max_prefixes_received_ipv4;
-        managed.transport_config.max_prefixes_received_ipv6 = config.max_prefixes_received_ipv6;
-        managed.transport_config.max_prefixes_family = config.max_prefixes_family;
-        managed.transport_config.max_prefix_action = config.max_prefix_action;
-        managed.transport_config.max_prefix_warning_percent = config.max_prefix_warning_percent;
         managed.transport_config.gr_stale_routes_time = config.gr_stale_routes_time;
         managed.transport_config.gr_peer_restart_time_max = config.gr_peer_restart_time_max;
         managed.transport_config.local_ipv6_nexthop = config.local_ipv6_nexthop;

@@ -175,7 +175,7 @@ fn next_definition(
     definition
 }
 
-async fn set_peer_group(
+pub(super) async fn set_peer_group(
     f: &mut Retained,
     definition: PeerGroupDefinition,
 ) -> OwnedCatalogMutationOutcome {

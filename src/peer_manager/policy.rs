@@ -22,6 +22,7 @@ use rustbgpd_rib::{
 };
 use rustbgpd_telemetry::BgpMetrics;
 use rustbgpd_transport::StateQueryOutcome;
+use rustbgpd_transport::handle::ImportLimits;
 use tokio::sync::oneshot;
 use tracing::{info, warn};
 
@@ -36,6 +37,7 @@ use crate::policy_admin::{
 
 use super::ManagedPeerState;
 use super::conditional::{ConditionalReplyWait, ConditionalRequestError};
+use super::generation::retain_installed_policy;
 use super::retained_dynamic::{ImportEdit, ImportRetry};
 use super::{
     CLEAN_STATE_QUERY_WINDOW, OperatorReadAdmission, PEER_POLICY_UPDATE_TIMEOUT,
@@ -4163,6 +4165,16 @@ impl PeerManager {
                 target.import_policy.as_ref(),
                 target.export_policy.as_ref(),
             );
+            let limits = self
+                .paired_import_limits
+                .get(peer_key)
+                .map(|pair| pair.for_install(context.install));
+            if held && let Some(limits) = limits {
+                self.peers
+                    .get_mut(peer_key)
+                    .expect("adopted member")
+                    .adopt_import_limits(limits);
+            }
             if import_changed && !held {
                 let import_commands = self
                     .peers
@@ -4176,6 +4188,7 @@ impl PeerManager {
                             import_commands,
                             target.import_policy.clone(),
                             context.install,
+                            limits,
                         ),
                         "update_import_policy",
                     )
@@ -4242,11 +4255,14 @@ impl PeerManager {
                         ),
                     }));
                 }
-                self.peers
+                let managed = self
+                    .peers
                     .get_mut(peer_key)
-                    .expect("cohort peer existed after import hot-apply")
-                    .import_policy
-                    .clone_from(&target.import_policy);
+                    .expect("cohort peer existed after import hot-apply");
+                managed.import_policy.clone_from(&target.import_policy);
+                if let Some(limits) = limits {
+                    managed.adopt_import_limits(limits);
+                }
                 // Refresh follows the cohort RIB step. Record the install
                 // now even if its connection has not yet entered retention.
                 if context.install == rustbgpd_transport::ImportPolicyInstall::Change {
@@ -4329,6 +4345,9 @@ impl PeerManager {
                 // does both for a member it covers.
                 let failing_import_restore = if import_changed && !restoring && !include_in_restore
                 {
+                    let restore_limits = self.paired_import_limits.get(peer_key).map(|pair| {
+                        pair.for_install(rustbgpd_transport::ImportPolicyInstall::Restore)
+                    });
                     let import_restore_commands = self
                         .peers
                         .get(peer_key)
@@ -4341,17 +4360,23 @@ impl PeerManager {
                                 import_restore_commands,
                                 prior.policy.import_policy.clone(),
                                 rustbgpd_transport::ImportPolicyInstall::Restore,
+                                restore_limits,
                             ),
                             "update_import_policy",
                         )
                         .await
                     {
                         Ok(()) => {
-                            self.peers
+                            let managed = self
+                                .peers
                                 .get_mut(peer_key)
-                                .expect("cohort peer existed after import restore")
+                                .expect("cohort peer existed after import restore");
+                            managed
                                 .import_policy
                                 .clone_from(&prior.policy.import_policy);
+                            if let Some(limits) = restore_limits {
+                                managed.adopt_import_limits(limits);
+                            }
                             // The session ran the NEW import chain from the
                             // setup hot-apply until this reassert, so routes
                             // accepted in that window sit in Adj-RIB-In/LocRib
@@ -7319,11 +7344,21 @@ impl PeerManager {
         use std::fmt::Write as _;
         let address = peer_key.address;
 
+        let limits = self
+            .paired_import_limits
+            .get(&peer_key)
+            .map(|pair| pair.for_install(install));
         if self.adopt_policies_of_held_task_exit(
             &peer_key,
             import_policy.as_ref(),
             export_policy.as_ref(),
         ) {
+            if let Some(limits) = limits {
+                self.peers
+                    .get_mut(&peer_key)
+                    .expect("adopted peer")
+                    .adopt_import_limits(limits);
+            }
             return Ok(());
         }
 
@@ -7434,6 +7469,7 @@ impl PeerManager {
                 commands,
                 import_policy.clone(),
                 install,
+                limits,
                 PEER_POLICY_UPDATE_TIMEOUT,
             ))
             .await
@@ -7468,6 +7504,9 @@ impl PeerManager {
         } else {
             if import_changed {
                 managed.import_policy = import_policy;
+                if let Some(limits) = limits {
+                    managed.adopt_import_limits(limits);
+                }
             }
             managed.import_install_unknown = false;
             false
@@ -9871,7 +9910,7 @@ impl PeerManager {
                 "peer group {group} vanished from the updated config while hot-applying it"
             )));
         };
-        let mut dynamic_members: Vec<PeerKey> = self
+        let mut dynamic_members: Vec<_> = self
             .peers
             .iter()
             .filter(|(peer_key, managed)| {
@@ -9882,31 +9921,50 @@ impl PeerManager {
                         .is_some_and(|accepted| accepted.peer_group == group)
                     && !seen.contains(*peer_key)
             })
-            .map(|(peer_key, _)| peer_key.clone())
             .collect();
-        dynamic_members.sort();
-        for peer_key in dynamic_members {
-            let Some(managed) = self.peers.get(&peer_key) else {
-                continue;
+        dynamic_members.sort_unstable_by_key(|(peer, _)| *peer);
+        for (peer_key, managed) in dynamic_members {
+            let prior = Self::removed_peer_config(peer_key, managed);
+            // ADR-0112: use the pinned classification even when the OPEN
+            // replaced an accept-any range's sentinel with a learned ASN.
+            let resolve = |config: &Config, settings| {
+                config
+                    .resolve_dynamic_neighbor(
+                        peer_key.address,
+                        managed.remote_asn,
+                        &managed.description,
+                        settings,
+                        group,
+                        managed.rfc8212_external,
+                    )
+                    .map_err(catalog_config_error)
             };
-            let prior = Self::removed_peer_config(&peer_key, managed);
-            let resolved = next_config
-                .resolve_dynamic_neighbor(
-                    peer_key.address,
-                    managed.remote_asn,
-                    &managed.description,
-                    group_config,
-                    group,
-                    // ADR-0112: `remote_asn` is the ASN learned from OPEN,
-                    // which may have replaced an accept-any range's sentinel,
-                    // so re-resolution takes the pinned classification.
-                    managed.rfc8212_external,
-                )
-                .map_err(catalog_config_error)?;
+            let resolved = resolve(next_config, group_config)?;
             let mut next = Self::peer_manager_config_from_resolved(resolved, false);
             if managed.dynamic_policy_deferred(next_config, true) {
-                // A later limit-only edit must not bring forward the other
-                // half of a deferred export change under the old chains.
+                // Ignore unused RPOL sets against both the running and the
+                // last configured chain. Only a coupled limit must wait.
+                let running_limits = super::lifecycle::import_limits(&prior);
+                retain_installed_policy(prior.import_policy.as_ref(), &mut next.import_policy);
+                if super::lifecycle::import_limits(&next) != running_limits
+                    && next.import_policy != prior.import_policy
+                {
+                    let settings = self.current_config.peer_groups.get(group).ok_or_else(|| {
+                        CatalogMutationError::internal(format!(
+                            "missing prior peer group {group} for dynamic member {peer_key}"
+                        ))
+                    })?;
+                    let previous = resolve(&self.current_config, settings)?;
+                    retain_installed_policy(
+                        previous.import_policy.as_ref(),
+                        &mut next.import_policy,
+                    );
+                    if previous.import_policy != next.import_policy
+                        || ImportLimits::from(&previous.transport_config) != running_limits
+                    {
+                        super::lifecycle::copy_import_limits(&mut next, &prior);
+                    }
+                }
                 next.local_ipv6_nexthop = prior.local_ipv6_nexthop;
                 next.remove_private_as = prior.remove_private_as;
                 next.import_policy = managed.import_policy.as_ref().map(PolicyChain::share);
