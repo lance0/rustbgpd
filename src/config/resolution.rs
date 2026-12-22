@@ -1610,7 +1610,7 @@ impl Config {
             .map(|resolved| resolved.transport_config)
     }
 
-    pub(super) fn resolve_dynamic_range_for_comparison(
+    pub(crate) fn resolve_dynamic_range_for_comparison(
         &self,
         addr: IpAddr,
         range: &super::DynamicNeighborConfig,

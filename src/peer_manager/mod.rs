@@ -670,7 +670,7 @@ pub(crate) struct PlannedTransactionConfig {
     pub(crate) candidate: Box<Config>,
 }
 
-pub(crate) use generation::ReloadGenerationOutcome;
+pub(crate) use generation::{ReloadGenerationOutcome, dynamic_group_changed};
 
 /// A debug-build-only, one-shot failure for a controlled SIGHUP regression.
 #[cfg(all(debug_assertions, not(test)))]
@@ -3468,6 +3468,7 @@ impl PeerManager {
             PeerManagerCommand::BounceDynamicRangePeers {
                 ranges,
                 purge_ranges,
+                groups,
                 reply,
             } => {
                 let mut outcome = self
@@ -3478,11 +3479,15 @@ impl PeerManager {
                     )
                     .await;
                 // A member that ended after the commit never got the reset:
-                // withdraw what it left behind.
-                self.retention.claim_on_retirement.clear();
-                if let Err(unsettled) = boxed(|| self.settle_snapshot_imports()).await {
-                    outcome.not_withdrawn = unsettled;
+                // withdraw what it left behind. Without ranges there is no
+                // reset, only the report below.
+                if !ranges.is_empty() {
+                    self.retention.claim_on_retirement.clear();
+                    if let Err(unsettled) = boxed(|| self.settle_snapshot_imports()).await {
+                        outcome.not_withdrawn = unsettled;
+                    }
                 }
+                outcome.kept = self.members_left_running(|name| groups.iter().any(|g| g == name));
                 let _ = reply.send(outcome);
             }
             PeerManagerCommand::StageFibTables { tables, reply } => {

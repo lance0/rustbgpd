@@ -3,7 +3,7 @@ use crate::proto::{NeighborRibStatus as Status, NeighborState};
 
 /// Session inventory and RIB summary are consecutive reads. Each deadline
 /// covers admission and reply; the dashboard budgets both before delivery.
-pub(crate) const PEER_MANAGER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+pub const PEER_MANAGER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 pub(crate) const RIB_SNAPSHOT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl NeighborState {
