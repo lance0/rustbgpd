@@ -10,7 +10,8 @@ and workspace changes remain in the repository-level `CHANGELOG.md`.
   addresses, like the check on received routes.
 - `FlowSpecRule::display_string()` now separates OR terms with `, ` and AND
   terms with ` & `. It writes bitmasks as four lowercase hex digits followed
-  by `/match` or `/any`. Update code that compares or parses this text.
+  by `/match` or `/any`, and a numeric operator with all three comparison bits
+  set as `<>=` instead of `?`. Update code that compares or parses this text.
 
 ## 0.30.0 - 2026-12-20
 
