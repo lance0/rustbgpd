@@ -35,7 +35,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   window (`gr_eor_grace_time`) ended. The returning client now gets the
   withdrawal right after its first routes, for IPv4, IPv6 and VPN FlowSpec. A
   rule that is still injected is not withdrawn. Removed RTBH routes already
-  had this protection.
+  had this protection. Releases 0.88.0 and 0.89.0 have this defect, and earlier
+  releases may too.
 
 ### Upgrade notes
 
