@@ -128,6 +128,7 @@ impl RibManager {
         // OLD before marking dirty so regroup recovery retains its withdrawals.
         let replaying =
             self.fall_back_initial_member_replay(peer, PacedFallbackCause::GroupChanged);
+        self.end_first_table(peer, PacedFallbackCause::GroupChanged);
         if self.drop_peer_owing(peer) || replaying {
             let marked = self.mark_outbound_dirty(peer);
             if marked && replaying {
