@@ -1,7 +1,8 @@
-//! Lost kernel replies to nexthop-group FDB row writes. The next
-//! snapshot decides what the write did before any ownership changes.
+//! Rejected and unanswered nexthop-group FDB row writes. A new
+//! snapshot decides whether a write landed or lost its dependency.
 
 use super::*;
+use rustbgpd_evpn_linux::dataplane::KernelNexthopKind;
 
 const VTEPS: [&str; 2] = ["10.0.0.2", "10.0.0.3"];
 
@@ -78,6 +79,93 @@ async fn publish(
         .send(intent(generation, instances(), macs))
         .unwrap();
     wait_for_generation(h, generation).await
+}
+
+/// The kernel loses a group and its VXLAN rows. One bridge row survives;
+/// another MAC needs the whole pair and a third joins before the drift read.
+#[tokio::test(start_paused = true)]
+async fn recreated_group_unblocks_all_missing_mac_rows() {
+    let mut h = spawn();
+    let v = vni(100);
+    assert!(publish(&mut h, 1, grouped(&[1, 2])).await.failed.is_empty());
+    let id = h.handle.kernel_fdb_nh_id(v, mac(1)).unwrap();
+    h.handle.force_remove_fdb(v, None, mac(1));
+    h.handle.pre_load_fdb(
+        v,
+        KernelFdbEntry {
+            nh_id: None,
+            ..other_group_row(2)
+        },
+    );
+    h.handle.force_remove_nexthop_op(id).unwrap();
+
+    let wanted = grouped(&[1, 2, 3]);
+    let failed = publish(&mut h, 2, wanted.clone()).await.failed;
+    assert_eq!(failed.len(), 3, "{failed:?}");
+    assert!(failed.iter().all(|f| f.retry_in_ms == 0));
+    assert!(publish(&mut h, 3, wanted.clone()).await.failed.is_empty());
+    let drift = next_periodic_report(&mut h).await;
+    assert_eq!(drift.fdb_nhg_drift_counters.groups_replaced, 1);
+    assert!(h.handle.nexthop_ops().contains_key(&id));
+    // No further intent is needed.
+    assert!(next_periodic_report(&mut h).await.failed.is_empty());
+    for m in 1..=3 {
+        assert_eq!(h.handle.kernel_fdb_nh_id(v, mac(m)), Some(id), "MAC {m}");
+    }
+    let snapshot = h.handle.kernel_snapshot();
+    assert!(snapshot.find_fdb(v, mac(2)).unwrap().is_repaired_self());
+    h.shutdown().await;
+}
+
+/// A kernel that keeps refusing costs one write per MAC and one extra pass
+/// per drift check, and each refusal is reported once.
+#[tokio::test(start_paused = true)]
+async fn refused_group_rows_run_once_per_drift_check() {
+    const MACS: [u8; 3] = [1, 2, 3];
+    const REFUSED_CHECKS: u64 = 3;
+    let mut h = spawn();
+    let v = vni(100);
+    // Drift checks start once startup adoption is done.
+    publish(&mut h, 1, grouped(&[])).await;
+    // The first write and each of its retries consume one refusal.
+    for _ in 0..=REFUSED_CHECKS {
+        for id in MACS {
+            let op = install(id, false);
+            h.handle.inject_failure_permission_denied(Some(op));
+        }
+    }
+    let failed = publish(&mut h, 2, grouped(&MACS)).await.failed;
+    assert_eq!(failed.len(), MACS.len(), "{failed:?}");
+    let dumps = h.handle.snapshot_dump_calls();
+    let reports = wait(&mut h, REFUSED_CHECKS * 60 + 5).await;
+    assert!(reports.iter().all(|report| report.failed.is_empty()));
+    assert!(MACS.iter().all(|&id| !h.handle.kernel_has_fdb(v, mac(id))));
+    assert_eq!(
+        h.handle.snapshot_dump_calls() - dumps,
+        2 * REFUSED_CHECKS,
+        "one periodic pass and one retry pass per check"
+    );
+    wait(&mut h, 60).await;
+    for id in MACS {
+        assert_eq!(kernel_vteps(&h, id), VTEPS.map(ipa), "MAC {id}");
+    }
+    h.shutdown().await;
+}
+
+/// A failed repair leaves the refused row for the next check.
+#[tokio::test(start_paused = true)]
+async fn mac_returns_after_a_failed_group_repair() {
+    let mut h = spawn();
+    let (id, _) = install_and_settle_multihomed(&mut h).await;
+    h.handle.force_remove_fdb(vni(100), None, mac(1));
+    h.handle.force_remove_nexthop_op(id).unwrap();
+    assert_eq!(publish(&mut h, 2, grouped(&[1])).await.failed.len(), 1);
+    h.handle.inject_add_nexthop_group_failure();
+    wait(&mut h, 65).await;
+    assert!(kernel_vteps(&h, 1).is_empty());
+    wait(&mut h, 60).await;
+    assert_eq!(kernel_vteps(&h, 1), VTEPS.map(ipa));
+    h.shutdown().await;
 }
 
 /// Publish while the kernel leaves this MAC's live row out of the next
@@ -906,5 +994,235 @@ async fn shutdown_waits_once_for_a_silent_lookup() {
             references,
             "the nexthop cleanup read the kernel again"
         );
+    }
+}
+
+/// Two MACs on two segments that share both VTEPs.
+fn two_segments() -> RemoteMacTable {
+    let mut table = RemoteMacTable::builder();
+    for (id, segment) in [(1, 7), (2, 8)] {
+        let entry = entry_multi_homed(VTEPS[0], &[VTEPS[1]], segment);
+        table.insert(vni(100), mac(id), entry).unwrap();
+    }
+    table.build()
+}
+
+/// What `ip nexthop flush` leaves: no nexthops and no VXLAN rows using them.
+fn flush_nexthops(h: &Harness, macs: &[u8]) {
+    for &id in macs {
+        h.handle.force_remove_fdb(vni(100), None, mac(id));
+    }
+    for id in h.handle.nexthop_ops().into_keys() {
+        h.handle.force_remove_nexthop_op(id).unwrap();
+    }
+}
+
+/// Let this much time pass without a new intent. A drift check runs every
+/// 60 seconds.
+async fn wait(h: &mut Harness, seconds: u64) -> Vec<rustbgpd_evpn::DataplaneReport> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
+    let mut reports = Vec::new();
+    while let Ok(Some(report)) = tokio::time::timeout_at(deadline, h.report_rx.recv()).await {
+        reports.push(report);
+    }
+    reports
+}
+
+/// The VTEPs the kernel forwards this MAC to.
+fn kernel_vteps(h: &Harness, id: u8) -> Vec<IpAddr> {
+    let nexthops = h.handle.nexthop_ops();
+    let kind = |id: u32| nexthops.get(&id).map(|nexthop| &nexthop.kind);
+    let group = h.handle.kernel_fdb_nh_id(vni(100), mac(id));
+    let Some(KernelNexthopKind::Group { member_ids }) = group.and_then(kind) else {
+        return Vec::new();
+    };
+    let gateway = |id: &u32| match kind(*id) {
+        Some(KernelNexthopKind::Member { gateway }) => Some(*gateway),
+        _ => None,
+    };
+    let mut vteps: Vec<IpAddr> = member_ids.iter().filter_map(gateway).collect();
+    vteps.sort();
+    vteps
+}
+
+/// A joining MAC is refused, then the last MAC that holds the group leaves
+/// before the drift check. Nothing tracks the lost group any more, but a
+/// retry can create a new one.
+#[tokio::test(start_paused = true)]
+async fn joining_mac_returns_after_the_last_group_holder_left() {
+    let mut h = spawn();
+    publish(&mut h, 1, grouped(&[1])).await;
+    flush_nexthops(&h, &[1]);
+    let failed = publish(&mut h, 2, grouped(&[1, 3])).await.failed;
+    assert_eq!(failed.len(), 2, "{failed:?}");
+    publish(&mut h, 3, grouped(&[3])).await;
+    wait(&mut h, 65).await;
+    assert_eq!(kernel_vteps(&h, 3), VTEPS.map(ipa));
+    h.shutdown().await;
+}
+
+/// A repair whose reply was lost, or another program, put the group back:
+/// the check finds it in place and repairs nothing.
+#[tokio::test(start_paused = true)]
+async fn mac_returns_when_the_check_finds_its_group_in_place() {
+    let mut h = spawn();
+    let (id, _) = install_and_settle_multihomed(&mut h).await;
+    h.handle.force_remove_fdb(vni(100), None, mac(1));
+    let group = h.handle.force_remove_nexthop_op(id).unwrap();
+    assert_eq!(publish(&mut h, 2, grouped(&[1])).await.failed.len(), 1);
+    h.handle.pre_load_nexthop_op(group);
+    wait(&mut h, 65).await;
+    assert_eq!(kernel_vteps(&h, 1), VTEPS.map(ipa));
+    h.shutdown().await;
+}
+
+/// A new segment shares VTEPs whose nexthops the kernel lost.
+#[tokio::test(start_paused = true)]
+async fn new_segment_installs_after_its_members_return() {
+    let mut h = spawn();
+    publish(&mut h, 1, grouped(&[1])).await;
+    flush_nexthops(&h, &[1]);
+    let failed = publish(&mut h, 2, two_segments()).await.failed;
+    assert_eq!(failed.len(), 2, "{failed:?}");
+    wait(&mut h, 65).await;
+    for id in 1..=2 {
+        assert_eq!(kernel_vteps(&h, id), VTEPS.map(ipa), "MAC {id}");
+    }
+    h.shutdown().await;
+}
+
+/// A VTEP leaves the segment while the member that stays is missing. The
+/// drift check restores the old set, so the change must run again.
+#[tokio::test(start_paused = true)]
+async fn group_drops_a_withdrawn_vtep_after_a_lost_member_returns() {
+    for flush_all in [false, true] {
+        let mut h = spawn();
+        let (id, members) = install_and_settle_multihomed(&mut h).await;
+        if flush_all {
+            flush_nexthops(&h, &[1]);
+        } else {
+            h.handle.force_remove_nexthop_op(members[0]).unwrap();
+            h.handle
+                .force_set_group_members(id, vec![members[1]])
+                .unwrap();
+        }
+        let mut wanted = RemoteMacTable::builder();
+        let entry = entry_multi_homed(VTEPS[0], &["10.0.0.4"], 7);
+        wanted.insert(vni(100), mac(1), entry).unwrap();
+        let failed = publish(&mut h, 2, wanted.build()).await.failed;
+        assert!(!failed.is_empty());
+        wait(&mut h, 65).await;
+        assert_eq!(
+            kernel_vteps(&h, 1),
+            [ipa(VTEPS[0]), ipa("10.0.0.4")],
+            "flush_all: {flush_all}"
+        );
+        h.shutdown().await;
+    }
+}
+
+/// One MAC fails while the daemon starts, and another program flushes the
+/// nexthops before its retry. Both writes are then refused with startup
+/// adoption still open.
+#[tokio::test(start_paused = true)]
+async fn macs_refused_during_startup_return() {
+    let mut h = spawn();
+    h.handle.inject_failure_io(Some(install(2, false)));
+    let failed = publish(&mut h, 1, grouped(&[1, 2])).await.failed;
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    flush_nexthops(&h, &[1]);
+    let refused = h.next_report().await.failed;
+    assert_eq!(refused.len(), 2, "{refused:?}");
+    assert!(refused.iter().all(|failure| failure.retry_in_ms == 0));
+    wait(&mut h, 125).await;
+    for id in 1..=2 {
+        assert_eq!(kernel_vteps(&h, id), VTEPS.map(ipa), "MAC {id}");
+    }
+    h.shutdown().await;
+}
+
+/// Preload MAC 1 with the one-member group of an earlier run and return the
+/// VTEP it forwards to.
+fn preload_earlier_group(h: &Harness, member: u32, group: u32) -> IpAddr {
+    let gateway = ipa(VTEPS[0]);
+    for (id, kind) in [
+        (member, KernelNexthopKind::Member { gateway }),
+        (
+            group,
+            KernelNexthopKind::Group {
+                member_ids: vec![member],
+            },
+        ),
+    ] {
+        let nexthop = rustbgpd_evpn_linux::dataplane::KernelNexthop { id, kind };
+        h.handle.pre_load_nexthop_op(nexthop);
+    }
+    let mut row = other_group_row(1);
+    row.nh_id = Some(group);
+    h.handle.pre_load_fdb(vni(100), row);
+    gateway
+}
+
+/// A refused MAC still forwards through the group of an earlier run. That
+/// group stays until the MAC has moved to a new one.
+#[tokio::test(start_paused = true)]
+async fn refused_mac_keeps_the_group_of_an_earlier_run() {
+    use rustbgpd_evpn_linux::nh_id_alloc::{NHG_TAG, VTEP_NH_TAG};
+    let mut h = spawn();
+    let (member, group) = (VTEP_NH_TAG | 1, NHG_TAG | 1);
+    let gateway = preload_earlier_group(&h, member, group);
+    for _ in 0..3 {
+        let op = install(1, false);
+        h.handle.inject_failure_permission_denied(Some(op));
+    }
+    let failed = publish(&mut h, 1, grouped(&[1])).await.failed;
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    // One pass ends startup adoption, then two checks are refused again.
+    for _ in 0..3 {
+        wait(&mut h, 60).await;
+        assert_eq!(kernel_vteps(&h, 1), [gateway]);
+    }
+    wait(&mut h, 125).await;
+    assert_eq!(kernel_vteps(&h, 1), VTEPS.map(ipa));
+    let nexthops = h.handle.nexthop_ops();
+    assert!(!nexthops.contains_key(&group) && !nexthops.contains_key(&member));
+    h.shutdown().await;
+}
+
+/// A check clears the refusal, and the retry fails for another reason. The
+/// earlier run's group stays even if no dump shows its row, until the MAC has
+/// moved to a new group or is withdrawn.
+#[tokio::test(start_paused = true)]
+async fn failed_retry_keeps_the_group_of_an_earlier_run() {
+    use rustbgpd_evpn_linux::nh_id_alloc::{NHG_TAG, VTEP_NH_TAG};
+    for withdraw in [false, true] {
+        let mut h = spawn();
+        let (member, group) = (VTEP_NH_TAG | 1, NHG_TAG | 1);
+        preload_earlier_group(&h, member, group);
+        let op = install(1, false);
+        h.handle.inject_failure_permission_denied(Some(op.clone()));
+        let failed = publish(&mut h, 1, grouped(&[1])).await.failed;
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        // One pass ends startup adoption, the next check clears the refusal,
+        // and from then on each retry fails until the errors are used up.
+        for _ in 0..60 {
+            h.handle.inject_failure_io(Some(op.clone()));
+        }
+        wait(&mut h, 125).await;
+        // Like a row that no dump shows any more.
+        h.handle.force_remove_fdb(vni(100), None, mac(1));
+        wait(&mut h, 65).await;
+        assert!(h.handle.nexthop_ops().contains_key(&group));
+
+        if withdraw {
+            publish(&mut h, 2, grouped(&[])).await;
+            wait(&mut h, 65).await;
+        } else {
+            wait(&mut h, 400).await;
+            assert_eq!(kernel_vteps(&h, 1), VTEPS.map(ipa));
+        }
+        let nexthops = h.handle.nexthop_ops();
+        assert!(!nexthops.contains_key(&group) && !nexthops.contains_key(&member));
+        h.shutdown().await;
     }
 }
