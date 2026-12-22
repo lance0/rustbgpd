@@ -61,11 +61,16 @@ reject() {
 
 one='s/{a, b}/{a}/;/^SYMMETRY/d'
 two_reloads="$one;s/MaxGen = 1/MaxGen = 2/"
+import_one="$one;s/ImportCase = FALSE/ImportCase = TRUE/"
 start accept Reload two-sessions '' \
     Begin Reject TakeHold OpenGate InstallChain Publish HotUpdate RemovePeer ReplacePeer AddPeer \
     Advance Commit CloseGate Fail UndoSession UndoFails UndoContents UndoAdvance \
     Release FailStop Down Reconnect Accept Rebind
 start accept Reload two-reloads "$two_reloads"
+start accept Reload import-one "$import_one" \
+    Begin Reject TakeHold OpenGate InstallChain Publish HotUpdate RemovePeer ReplacePeer AddPeer \
+    Advance Commit CloseGate Fail UndoSession UndoFails UndoContents UndoAdvance \
+    Release FailStop Down Reconnect Accept Rebind
 start accept Datasets one-dataset-set '' \
     Reload Lock Save Odd Store Even Clear Start LoadPrior LoadCurrent Finish Retry
 
@@ -102,6 +107,14 @@ fault unwind-skips-settings RolledBack 's/phase = "undoHot" -> .*/phase = "undoH
 fault addition-forgotten Applied 's/old.roster -> "add"$/old.roster -> "none"/'
 fault hold-kept HoldReleased "s/holds' = {}/holds' = holds/"
 fault unwind-stalls Progress 's/^    \/\\ pc \\in Unwinding \/\\ todo = {}/    \/\\ pc \\in Unwinding \\ {"undoAdd"} \/\\ todo = {}/'
+
+# Import policy and inbound limits pair through the dataset handle choice,
+# install, rollback and hot-settings undo. One session is enough.
+import_drop() { start reject Reload "import-without-$1-$2" "$2" "$import_one;s/Dropped = {}/Dropped = {\"$1\"}/" ''; }
+import_drop import-limits ImportLoaded
+import_drop paired-install ImportPaired
+import_drop import-rollback ImportPaired
+import_drop copy-import-limits ImportPaired
 
 # Two reloads of the datasets are enough for every fault.
 datasets() { start reject Datasets "datasets-without-$1" "$2" "s/MaxReload = 3/MaxReload = 2/;s/Dropped = {}/Dropped = {\"$1\"}/" ''; }

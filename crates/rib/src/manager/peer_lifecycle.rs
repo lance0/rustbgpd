@@ -62,6 +62,8 @@ pub(super) enum AfterDeparture {
         keep_series: bool,
     },
     Rebind(crate::PeerEndpoint),
+    /// The source's routes stay, stale.
+    Retention,
     Replacement,
     Failback,
 }
@@ -74,6 +76,7 @@ impl AfterDeparture {
                 manager.finish_peer_deleted(peer, label, keep_series);
             }
             Self::Rebind(endpoint) => manager.finish_rebind_peer(peer, endpoint),
+            Self::Retention => manager.finish_paged_retention(peer),
             Self::Replacement => {
                 manager.register_active_session(peer, ActiveSessionRegistration::PeerUp);
             }
@@ -2765,10 +2768,14 @@ impl RibManager {
                 let retained: Vec<(Afi, Safi)> = gr.iter().chain(&llgr_only).copied().collect();
                 let inherit =
                     supersedes.and_then(|retired| self.record_retiring_supplier(peer, retired));
+                // The registration that follows needs the finished tables.
+                let refused = self
+                    .needs_paged_retention(peer)
+                    .then_some(PacedFallbackCause::IneligibleShape);
                 let original_rows = self.with_selection_readiness(|manager| {
                     // PeerUp carries no terminal cause. N alone cannot establish a graceful end.
                     manager.mark_gr_retention_with_readiness(
-                        peer, &retained, &llgr_only, false, inherit,
+                        peer, &retained, &llgr_only, false, inherit, false,
                     )
                 });
                 self.settle_ended_session_retention(
@@ -2779,7 +2786,7 @@ impl RibManager {
                     stale_routes_time,
                 );
                 self.prune_stale_suppliers(peer);
-                self.note_gr_departure_if_rows_removed(peer, original_rows);
+                self.finish_unpaged_retention(peer, refused, original_rows);
             }
             // Transport recreates the outbound channel whenever a session
             // ends, so one connection never registers twice.
@@ -3465,7 +3472,11 @@ impl RibManager {
         if pace && self.start_initial_member_replay(peer) {
             return None;
         }
-        self.note_unpaced_initial_table(peer, unpaced);
+        // A private Add-Path client's unicast routes follow in pages. The turn
+        // still sends its other families.
+        if !self.start_first_table(peer) {
+            self.note_unpaced_initial_table(peer, unpaced);
+        }
         Some(pace)
     }
 
@@ -4276,6 +4287,8 @@ impl RibManager {
                 self.grouped_join_prefix_scope(peer, group, &mut || {
                     checkpoint_at("initial_inventory");
                 })
+            } else if self.loc_rib.first_table_open(peer) {
+                HashSet::new()
             } else {
                 let mut all_prefixes: HashSet<Prefix> = self
                     .loc_rib

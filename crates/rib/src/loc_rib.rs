@@ -62,6 +62,18 @@ struct RegistrationScans {
     members: BTreeMap<PeerId, RegistrationScan>,
     // One circular scan per join cohort, shared by every member riding it.
     cohorts: BTreeMap<u32, RegistrationScan>,
+    // The first tables of private clients.
+    first_tables: BTreeMap<PeerId, FirstTable>,
+}
+
+/// The first table of a private client. The owed-row log records the changes
+/// behind its scan, so the scan keeps no repairs.
+#[derive(Default)]
+struct FirstTable {
+    /// Its place in join order.
+    place: u64,
+    restarts: u16,
+    scan: RegistrationScan,
 }
 
 impl RegistrationScans {
@@ -134,6 +146,11 @@ impl RegistrationScan {
     ) {
         self.rewind_before_insert(routes, prefix);
         self.record(prefix, previous);
+    }
+
+    /// Whether nothing was read. A scan that rewound has read keys.
+    fn unread(&self) -> bool {
+        (self.shard, self.bucket, self.rewinds) == (0, 0, 0)
     }
 
     fn rewind_before_insert(
@@ -421,6 +438,9 @@ impl LocRib {
                         && let Some(build) = &mut scans.build
                     {
                         build.rewind_before_insert(&self.routes, prefix);
+                    }
+                    for table in scans.first_tables.values_mut() {
+                        table.scan.rewind_before_insert(&self.routes, prefix);
                     }
                     for scan in scans.repair_scans_mut() {
                         scan.before_write(&self.routes, prefix, previous.map(|(route, _)| route));
@@ -873,9 +893,112 @@ impl LocRib {
         }
     }
 
+    /// Scan the table for `peer`'s first table, behind every client already
+    /// scanning.
+    pub(crate) fn start_first_table_scan(&mut self, peer: PeerId) {
+        let place = self.first_tables().map(|(place, _)| place + 1).max();
+        self.registration_scans
+            .get_or_insert_with(Box::default)
+            .first_tables
+            .insert(
+                peer,
+                FirstTable {
+                    place: place.unwrap_or(0),
+                    ..FirstTable::default()
+                },
+            );
+    }
+
+    /// Clients whose first table is not fully read, with their places in join
+    /// order.
+    pub(crate) fn first_tables(&self) -> impl Iterator<Item = (u64, PeerId)> {
+        self.registration_scans
+            .iter()
+            .flat_map(|scans| &scans.first_tables)
+            .map(|(&peer, table)| (table.place, peer))
+    }
+
+    fn first_table(&self, peer: PeerId) -> Option<&FirstTable> {
+        self.registration_scans.as_ref()?.first_tables.get(&peer)
+    }
+
+    /// Whether `peer`'s first table is not fully read.
+    pub(crate) fn first_table_open(&self, peer: PeerId) -> bool {
+        self.first_table(peer).is_some()
+    }
+
+    /// Whether no page of `peer`'s first table was read yet.
+    pub(crate) fn first_table_unread(&self, peer: PeerId) -> bool {
+        self.first_table(peer)
+            .is_some_and(|table| table.restarts == 0 && table.scan.unread())
+    }
+
+    /// Read `peer`'s first table from its start again. `None` when it was
+    /// restarted `limit` times, else whether pages were read since the last
+    /// start.
+    pub(crate) fn restart_first_table(&mut self, peer: PeerId, limit: u16) -> Option<bool> {
+        let scans = self.registration_scans.as_mut()?;
+        let table = scans.first_tables.get_mut(&peer)?;
+        let read = !table.scan.unread();
+        if read {
+            if table.restarts == limit {
+                return None;
+            }
+            table.restarts += 1;
+            table.scan = RegistrationScan::default();
+        }
+        Some(read)
+    }
+
+    /// How often inserts moved the buckets under `peer`'s first table, so that
+    /// it read a shard from its start again.
+    pub(crate) fn first_table_rewinds(&self, peer: PeerId) -> u16 {
+        self.first_table(peer).map_or(0, |table| table.scan.rewinds)
+    }
+
+    /// Whether `peer`'s first table has pages to read.
+    #[cfg(test)]
+    pub(crate) fn first_table_pages_left(&self, peer: PeerId) -> bool {
+        self.first_table(peer)
+            .is_some_and(|table| !table.scan.discovery_finished)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_first_table_rewinds(&mut self, peer: PeerId, count: u16) {
+        let scans = self.registration_scans.as_mut().unwrap();
+        scans.first_tables.get_mut(&peer).unwrap().scan.rewinds = count;
+    }
+
+    /// The next page of `peer`'s first table. The call behind the last page
+    /// ends the scan, so it stays open until that page is sent.
+    pub(crate) fn take_first_table_page(&mut self, peer: PeerId) -> Option<Vec<Prefix>> {
+        let scans = self.registration_scans.as_mut()?;
+        let scan = &mut scans.first_tables.get_mut(&peer)?.scan;
+        if scan.discovery_finished {
+            self.stop_first_table_scan(peer);
+            return Some(Vec::new());
+        }
+        Some(Self::take_scan_page(&self.routes, scan, false, true).keys)
+    }
+
+    /// Whether a scan ended.
+    pub(crate) fn stop_first_table_scan(&mut self, peer: PeerId) -> bool {
+        let stopped = self
+            .registration_scans
+            .as_mut()
+            .is_some_and(|scans| scans.first_tables.remove(&peer).is_some());
+        if stopped {
+            self.release_idle_registration_scans();
+        }
+        stopped
+    }
+
     fn release_idle_registration_scans(&mut self) {
         if self.registration_scans.as_ref().is_some_and(|scans| {
-            scans.build.is_none() && scans.members.is_empty() && scans.cohorts.is_empty()
+            scans.build.is_none()
+                && scans.members.is_empty()
+                && scans.cohorts.is_empty()
+                && scans.first_tables.is_empty()
         }) {
             self.registration_scans = None;
         }

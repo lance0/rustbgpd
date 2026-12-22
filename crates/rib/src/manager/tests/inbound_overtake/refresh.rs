@@ -204,7 +204,7 @@ async fn a_returned_request_still_fences_a_cached_candidate_on_departure() {
     tx.try_send(rows(OTHER, TABLE, 1)).unwrap();
     let departure = RibInboundOvertakeSeam::Departure;
     assert!(matches!(m.take_overtake(departure), Overtake::Keep));
-    assert!(m.parked.candidate(None).is_some());
+    assert!(m.parked.candidate(&m.ribs, None).is_some());
     let held = m.parked.take_classified().unwrap();
     m.parked.put_classified(held);
     assert!(matches!(m.take_overtake(departure), Overtake::Keep));
@@ -259,6 +259,36 @@ async fn size_session_and_prefix_fences_apply_across_a_refresh() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_request_and_a_unicast_end_marker_never_pass_together() {
+    for marker_first in [true, false] {
+        let (tx, mut m, _) = fleet(1, 0);
+        seed(&mut m, TABLE);
+        let mut pair = [
+            refresh(client(1)),
+            RibUpdate::EndOfRib {
+                peer: client(1),
+                session_id: 1,
+                afi: FAMILY.0,
+                safi: FAMILY.1,
+            },
+        ];
+        if marker_first {
+            pair.reverse();
+        }
+        for message in pair {
+            tx.try_send(message).unwrap();
+        }
+        tx.try_send(rows(OTHER, TABLE, 1)).unwrap();
+        assert!(matches!(
+            m.take_overtake(RibInboundOvertakeSeam::Drain),
+            Overtake::Keep
+        ));
+        assert_eq!(m.parked.len(), 2);
+        assert_eq!(m.rx.len(), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn session_and_policy_work_cannot_be_crossed_together_with_a_request() {
     let peer = peer_v4(source(1));
     let mut collision = registering_peer_up(peer, 2);
@@ -267,6 +297,12 @@ async fn session_and_policy_work_cannot_be_crossed_together_with_a_request() {
     };
     *supersedes = std::num::NonZeroU64::new(1);
     let barriers = [
+        RibUpdate::EndOfRib {
+            peer: client(1),
+            session_id: 1,
+            afi: FAMILY.0,
+            safi: FAMILY.1,
+        },
         down(source(1)),
         registering_peer_up(peer, 1),
         collision,
