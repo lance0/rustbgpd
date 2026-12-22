@@ -26,6 +26,29 @@ fn clients(count: u8) -> impl Iterator<Item = Ipv4Addr> {
     (100..100 + count).map(|n| Ipv4Addr::new(192, 0, 2, n))
 }
 
+fn grace_manager(
+    windows: impl IntoIterator<Item = (Ipv4Addr, tokio::time::Instant)>,
+) -> RibManager {
+    RibManager::new(
+        mpsc::channel(1).1,
+        dummy_query_rx(),
+        None,
+        None,
+        BgpMetrics::new(),
+    )
+    .with_eor_grace(crate::EorGraceConfig {
+        peers: windows
+            .into_iter()
+            .map(|(ip, deadline)| crate::EorGracePeerConfig {
+                peer: peer_v4(ip).into(),
+                deadline,
+                families: vec![FAMILY],
+            })
+            .collect(),
+        replay_owners: vec![],
+    })
+}
+
 fn remaining(manager: &RibManager) -> usize {
     manager
         .helper_stale_exempt
@@ -35,6 +58,7 @@ fn remaining(manager: &RibManager) -> usize {
         + manager
             .hold_exempt_withdrawn
             .values()
+            .chain(&manager.helper_retired)
             .map(BTreeSet::len)
             .sum::<usize>()
 }
@@ -400,28 +424,15 @@ fn owner_lookups_spend_the_retirement_page() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     let later = deadline + Duration::from_secs(10);
     let kept = 3 * CHUNK_ROWS;
-    let helpers: Vec<_> = (0..=kept).map(|i| peer_v4(host(200, i).addr)).collect();
-    let mut m = RibManager::new(
-        mpsc::channel(1).1,
-        dummy_query_rx(),
-        None,
-        None,
-        BgpMetrics::new(),
-    )
-    .with_eor_grace(crate::EorGraceConfig {
-        peers: helpers
+    let helpers: Vec<_> = (0..=kept).map(|i| host(200, i).addr).collect();
+    let mut m = grace_manager(
+        helpers
             .iter()
             .enumerate()
-            .map(|(i, &peer)| crate::EorGracePeerConfig {
-                peer: peer.into(),
-                deadline: if i == 0 { deadline } else { later },
-                families: vec![FAMILY],
-            })
-            .collect(),
-        replay_owners: vec![],
-    });
-    for &peer in &helpers {
-        m.helper_stale_exempt.insert(peer, carry(&gone(1)));
+            .map(|(i, &ip)| (ip, if i == 0 { deadline } else { later })),
+    );
+    for &ip in &helpers {
+        m.helper_stale_exempt.insert(peer_v4(ip), carry(&gone(1)));
     }
     let checks = |work: &Work| work.get("helper_stale_retire").copied().unwrap_or(0);
     let mut peak = checks(&checkpoints_in(|| m.expire_eor_grace(deadline)));
@@ -437,23 +448,7 @@ fn owner_lookups_spend_the_retirement_page() {
 fn group_ledger_outlives_another_members_window() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     let later = deadline + Duration::from_secs(10);
-    let mut m = RibManager::new(
-        mpsc::channel(1).1,
-        dummy_query_rx(),
-        None,
-        None,
-        BgpMetrics::new(),
-    )
-    .with_eor_grace(crate::EorGraceConfig {
-        peers: [(HELPERS[0], later), (HELPERS[1], deadline)]
-            .map(|(ip, deadline)| crate::EorGracePeerConfig {
-                peer: peer_v4(ip).into(),
-                deadline,
-                families: vec![FAMILY],
-            })
-            .to_vec(),
-        replay_owners: vec![],
-    });
+    let mut m = grace_manager([(HELPERS[0], later), (HELPERS[1], deadline)]);
     let (tx, mut rx, _) = register(&mut m, SESSION, true, false);
     let _other = register_peer(&mut m, HELPERS[1], 90, true, false, false);
     let mut rib = PeerRib::new();
@@ -478,4 +473,111 @@ fn group_ledger_outlives_another_members_window() {
     drain_resync_ticks(&mut m);
     assert_eq!(apply(&mut rx, &mut rib, None), 0, "End-of-RIB stays held");
     assert!(rib.is_empty(), "the client still has {rib:?}");
+}
+
+// Keys freed or rechecked and owners looked up all spend one allowance.
+#[test]
+fn retirement_and_recheck_share_one_turn() {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let later = deadline + Duration::from_secs(10);
+    for retire_first in [true, false] {
+        let mut m = grace_manager([(HELPERS[0], later), (HELPERS[1], deadline)]);
+        let (_, _output, _) = register(&mut m, SESSION, false, false);
+        drain_resync_ticks(&mut m);
+        // Whichever runs first leaves half the page to the other.
+        let (freed, checked) = if retire_first {
+            (CHUNK_ROWS / 2, 3 * CHUNK_ROWS)
+        } else {
+            (3 * CHUNK_ROWS, CHUNK_ROWS / 2)
+        };
+        for (ip, rows) in [(HELPERS[0], checked), (HELPERS[1], freed)] {
+            m.helper_stale_exempt
+                .insert(peer_v4(ip), carry(&gone(rows)));
+        }
+        m.helper_rows_left = Some(CHUNK_ROWS);
+        let ended = peer_v4(HELPERS[1]);
+        let work = checkpoints_in(|| {
+            if retire_first {
+                m.expire_eor_grace(deadline);
+                m.resync_dirty_peers_bounded();
+            } else {
+                m.resync_dirty_peers_bounded();
+                m.expire_eor_grace(deadline);
+            }
+        });
+        let left = m.helper_stale_exempt.get(&ended).map(|c| c.keys.len());
+        let freed = freed - left.unwrap_or(0);
+        // A freed owner reports a second checkpoint for its removal.
+        let lookups = work["helper_stale_retire"] - usize::from(left.is_none());
+        let checked = work["helper_stale_exempt"];
+        assert!(freed > 0 && checked > 0, "freed {freed}, checked {checked}");
+        assert!(
+            lookups + freed + checked <= CHUNK_ROWS,
+            "{lookups} lookups, {freed} freed, {checked} checked"
+        );
+    }
+}
+
+// The owner can leave after its hold ended and before its page: the record
+// it leaves behind is freed in the same pages.
+#[test]
+fn a_departing_owner_leaves_its_record_to_the_pages() {
+    #[derive(Debug, PartialEq)]
+    enum Leaves {
+        Flaps,
+        Regroups,
+        Deleted,
+    }
+    let peer = peer_v4(OBSERVER);
+    let mut over = Vec::new();
+    for leaves in [Leaves::Flaps, Leaves::Regroups, Leaves::Deleted] {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        let mut m = grace_manager([OBSERVER, WAITER].map(|ip| (ip, deadline)));
+        let grouped = leaves == Leaves::Regroups;
+        let (_, _output, _) = register(&mut m, SESSION, grouped, false);
+        drain_resync_ticks(&mut m);
+        let owner = m
+            .grouped_member_of(peer)
+            .map_or(HoldWithdrawOwner::Peer(peer), HoldWithdrawOwner::Group);
+        // Another helper's record keeps the first pages busy.
+        m.helper_stale_exempt
+            .insert(peer_v4(WAITER), carry(&gone(3 * CHUNK_ROWS)));
+        m.hold_exempt_withdrawn.insert(owner, gone(3 * CHUNK_ROWS));
+        m.expire_eor_grace(deadline);
+        assert_eq!(m.hold_exempt_withdrawn[&owner].len(), 3 * CHUNK_ROWS);
+        let before = remaining(&m);
+        m.helper_rows_left = Some(CHUNK_ROWS);
+        match leaves {
+            Leaves::Flaps => clean_end(&mut m, SESSION),
+            Leaves::Regroups => {
+                let (reply, mut response) = oneshot::channel();
+                m.handle_update(RibUpdate::ReplacePeerExportPolicy {
+                    expected_registration: None,
+                    peer,
+                    export_policy: Some(crate::manager::tests::update_groups::community_chain(
+                        0xFC00_0001,
+                    )),
+                    reply,
+                });
+                response.try_recv().unwrap().unwrap();
+            }
+            Leaves::Deleted => {
+                m.handle_update(RibUpdate::PeerDeleted {
+                    peer,
+                    label: None,
+                    keep_series: false,
+                });
+                drain_source_departure(&mut m);
+            }
+        }
+        assert!(!m.hold_exempt_withdrawn.contains_key(&owner), "{leaves:?}");
+        let freed = before - remaining(&m);
+        if freed > CHUNK_ROWS {
+            over.push(format!("{leaves:?} freed {freed}"));
+        }
+        m.helper_rows_left = None;
+        drain_unicast_release(&mut m);
+        assert_eq!(remaining(&m), 0, "{leaves:?}");
+    }
+    assert!(over.is_empty(), "in one turn: {over:?}");
 }

@@ -5668,8 +5668,12 @@ impl RibManager {
     }
 
     fn remove_group_with_readiness(&mut self, gid: usize) {
-        self.hold_exempt_withdrawn
-            .remove(&super::HoldWithdrawOwner::Group(gid));
+        if let Some(ledger) = self
+            .hold_exempt_withdrawn
+            .remove(&super::HoldWithdrawOwner::Group(gid))
+        {
+            self.retire_helper_set(ledger);
+        }
         if let Some(mut group) = self.group_ribs.remove(&gid) {
             group.retire_with(&mut || self.replacement_checkpoint_at("retirement", false));
             self.replacement_checkpoint_at("retirement", true);

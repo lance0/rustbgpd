@@ -1572,6 +1572,9 @@ pub struct RibManager {
     /// have become retirable. The wait for route sources starts its own pass.
     helper_stale_hold_ends: u32,
     release_helper_retirement: Option<peer_lifecycle::ReleaseHelperRetirement>,
+    /// Records whose owner left before their page: the retirement lane frees
+    /// what the turn's allowance did not cover.
+    helper_retired: Vec<BTreeSet<ExemptKey>>,
     /// One allowance across nested distribution, resync and release passes.
     /// Outside the actor loop a standalone driver call gets one page.
     helper_rows_left: Option<usize>,
@@ -3820,6 +3823,7 @@ impl RibManager {
             hold_exempt_withdrawn: BTreeMap::new(),
             helper_stale_hold_ends: 0,
             release_helper_retirement: None,
+            helper_retired: Vec::new(),
             helper_rows_left: None,
             helper_retry_after: None,
             helper_stale_exempt: BTreeMap::new(),

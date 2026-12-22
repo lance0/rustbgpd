@@ -1384,7 +1384,8 @@ impl RibManager {
     fn carry_helper_stale_exempt(&mut self, peer: PeerId, session_id: u64) {
         let queued = self
             .hold_exempt_withdrawn
-            .remove(&super::HoldWithdrawOwner::Peer(peer));
+            .remove(&super::HoldWithdrawOwner::Peer(peer))
+            .unwrap_or_default();
         let helper = self
             .live_sessions
             .get(&peer)
@@ -1399,16 +1400,18 @@ impl RibManager {
             self.peer_may_hold_stale.insert(peer);
         } else {
             self.peer_may_hold_stale.remove(&peer);
+            self.retire_helper_set(queued);
             return;
         }
         // Carry while our next End-of-RIB toward the peer may be held: by a
         // selection hold, armed now or later, by its replay grace window, or
         // by the wait for returning route sources.
         if !self.helper_stale_may_hold(peer) {
+            self.retire_helper_set(queued);
             return;
         }
         self.with_peer_teardown_readiness(|manager| {
-            manager.carry_helper_stale_exempt_owned(peer, queued.unwrap_or_default());
+            manager.carry_helper_stale_exempt_owned(peer, queued);
         });
     }
 
@@ -1472,6 +1475,7 @@ impl RibManager {
             }
         }
         let Some(ended) = self.outbound_peers.get(&peer).map(mpsc::Sender::downgrade) else {
+            self.retire_helper_set(keys);
             return;
         };
         // An earlier session's carry also moves to this session when it
@@ -1558,9 +1562,19 @@ impl RibManager {
     /// A deleted or rebound neighbor's next session is a different peer's.
     fn forget_helper_stale_exempt(&mut self, peer: PeerId) {
         self.peer_may_hold_stale.remove(&peer);
-        self.helper_stale_exempt.remove(&peer);
-        self.hold_exempt_withdrawn
-            .remove(&super::HoldWithdrawOwner::Peer(peer));
+        if let Some(carried) = self.helper_stale_exempt.remove(&peer) {
+            self.retire_helper_set(carried.keys);
+        }
+        self.retire_peer_hold_ledger(peer);
+    }
+
+    fn retire_peer_hold_ledger(&mut self, peer: PeerId) {
+        if let Some(ledger) = self
+            .hold_exempt_withdrawn
+            .remove(&super::HoldWithdrawOwner::Peer(peer))
+        {
+            self.retire_helper_set(ledger);
+        }
     }
 
     /// Whether the prefix still has a candidate route this peer could be
@@ -2127,7 +2141,21 @@ impl RibManager {
     }
 
     pub(super) fn release_helper_retirement_pending(&self) -> bool {
-        self.release_helper_retirement.is_some()
+        self.release_helper_retirement.is_some() || !self.helper_retired.is_empty()
+    }
+
+    /// Free a record its owner left behind: now what this turn's allowance
+    /// still covers, the rest in the retirement lane.
+    pub(super) fn retire_helper_set(&mut self, mut keys: std::collections::BTreeSet<ExemptKey>) {
+        let mut budget = self
+            .helper_rows_left
+            .unwrap_or(crate::outbound_credit::CHUNK_ROWS);
+        if !retire_helper_keys(&mut keys, &mut budget) {
+            self.helper_retired.push(keys);
+        }
+        if self.helper_rows_left.is_some() {
+            self.helper_rows_left = Some(budget);
+        }
     }
 
     /// Whether a returned helper's record waits for a recheck it can take.
@@ -2150,6 +2178,13 @@ impl RibManager {
             .helper_rows_left
             .unwrap_or(crate::outbound_credit::CHUNK_ROWS);
         while budget > 0 {
+            if let Some(keys) = self.helper_retired.last_mut() {
+                if !retire_helper_keys(keys, &mut budget) {
+                    break;
+                }
+                self.helper_retired.pop();
+                continue;
+            }
             budget -= 1; // the owner lookup, even when a grace window keeps it
             self.replacement_checkpoint_at("helper_stale_retire", false);
             match self.release_helper_retirement {
@@ -2617,8 +2652,7 @@ impl RibManager {
         }
         // After leaving the group, which hands the group's hold ledger to
         // the peer's.
-        self.hold_exempt_withdrawn
-            .remove(&super::HoldWithdrawOwner::Peer(peer));
+        self.retire_peer_hold_ledger(peer);
         // The extra-withdraw drop above mutates residue even for a peer
         // whose membership removal doesn't touch a group.
         self.refresh_group_residue_gauge();
