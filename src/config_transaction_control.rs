@@ -18,6 +18,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, Semaphore, mpsc, oneshot, watch};
 
 use rustbgpd_api::health_probe::DaemonGate;
+use rustbgpd_api::neighbor_observation::PEER_MANAGER_READ_TIMEOUT;
 use rustbgpd_api::owner_publication::{
     OWNER_PUBLICATION_TIMEOUT, dispatch_configured_owner_publication,
 };
@@ -66,7 +67,7 @@ use crate::fib_table_control::{
 use crate::gnmi_set_bridge;
 use crate::peer_manager::{
     InternalCommand, PlannedTransactionConfig, TransactionConfigRollbackToken,
-    TransactionConfigScope, reset_sessions_without_route_refresh,
+    TransactionConfigScope, dynamic_group_changed, reset_sessions_without_route_refresh,
 };
 use crate::reload::transaction_config_snapshot_accepted;
 use rustbgpd_transport::ImportPolicyInstall;
@@ -3286,7 +3287,7 @@ async fn commit_apply_family_inner(
             ))
         }
         ApplyFamily::CatalogSnapshot => {
-            commit_candidate_snapshot_locked(
+            sessions.dynamic_bounce = commit_candidate_snapshot_locked(
                 &deps.peer_mgr_tx,
                 peer_mgr_internal_tx,
                 config_tx,
@@ -3309,7 +3310,7 @@ async fn commit_apply_family_inner(
             ))
         }
         ApplyFamily::LivePolicyImpact => {
-            let (refreshed, reset) = commit_live_policy_impact_locked(
+            let (refreshed, reset, left) = commit_live_policy_impact_locked(
                 &deps.peer_mgr_tx,
                 peer_mgr_internal_tx,
                 config_tx,
@@ -3320,6 +3321,7 @@ async fn commit_apply_family_inner(
             )
             .await?;
             sessions.reset_sessions = reset;
+            sessions.dynamic_bounce = left;
             Ok(committable_response(
                 post_commit_runtime_snapshot_token,
                 supported_sections,
@@ -3369,7 +3371,12 @@ async fn commit_apply_family_inner(
             ))
         }
     };
-    response.map(|response| (response, sessions))
+    response.map(|mut response| {
+        for sentence in not_reset(&sessions.dynamic_bounce) {
+            let _ = writeln!(response.human_text, "{sentence}");
+        }
+        (response, sessions)
+    })
 }
 
 #[expect(
@@ -3729,7 +3736,7 @@ async fn commit_candidate_snapshot_locked(
     candidate: &Config,
     scope: TransactionConfigScope,
     progress: &RuntimeConfigMutationProgress,
-) -> Result<(), ApplyFailure> {
+) -> Result<DynamicPeerBounceOutcome, ApplyFailure> {
     let permit = reserve_persist_permit(config_tx, progress).await?;
     progress.begin_mutation();
     #[cfg(debug_assertions)]
@@ -3741,6 +3748,7 @@ async fn commit_candidate_snapshot_locked(
     let rollback =
         stage_preloaded_config_snapshot(peer_mgr_internal_tx, Box::new(candidate.clone()), scope)
             .await?;
+    let groups = changed_dynamic_groups(rollback.previous(), candidate);
     progress.begin_settling();
     if let Err(failure) = staged.commit().await {
         if failure.fence_reason.is_some() {
@@ -3751,7 +3759,7 @@ async fn commit_candidate_snapshot_locked(
     // LAN-277 window (a): the candidate is durable on disk from here on — a
     // finalization failure must not be reported as a clean no-commit failure.
     commit_config_snapshot_stage(peer_mgr_tx).await?;
-    Ok(())
+    Ok(send_bounce_dynamic_range_peers(peer_mgr_tx, Vec::new(), Vec::new(), groups).await)
 }
 
 /// `[[dynamic_neighbors]]` commits replace the range set through the staged
@@ -3965,9 +3973,8 @@ struct PeerSessionReshapeCommit {
 }
 
 /// Human text for a committed peer-group/session reshape: static reconfigure
-/// count, dynamic reset count, any per-peer signaling failures (which keep
-/// their running config until reconnect — reported, never swallowed), and the
-/// members left running because they could not come back.
+/// count and dynamic reset count. [`not_reset`] adds the sessions that keep
+/// their running config, for every family.
 fn peer_session_reshape_commit_message(commit: &PeerSessionReshapeCommit) -> String {
     let mut message = format!(
         "Committed peer-group/session reshape runtime config transaction.\n{} live session(s) reconfigured.\n",
@@ -3980,15 +3987,12 @@ fn peer_session_reshape_commit_message(commit: &PeerSessionReshapeCommit) -> Str
             commit.dynamic_bounce.signaled
         );
     }
-    for sentence in not_reset(&commit.dynamic_bounce) {
-        let _ = writeln!(message, "{sentence}");
-    }
     message
 }
 
-/// One sentence for each kind of dynamic session a reshape is not known to have
-/// settled. One that could not be signaled may already run the config
-/// in force, if an earlier reset did not reach it either.
+/// One sentence for each kind of dynamic session that a transaction is not
+/// known to have settled. One that could not be signaled may already run the
+/// config in force, if an earlier reset did not reach it either.
 fn not_reset(bounce: &DynamicPeerBounceOutcome) -> Vec<String> {
     let mut sentences = Vec::new();
     if !bounce.failures.is_empty() {
@@ -4000,7 +4004,7 @@ fn not_reset(bounce: &DynamicPeerBounceOutcome) -> Vec<String> {
     }
     if !bounce.kept.is_empty() {
         sentences.push(format!(
-            "{} live dynamic session(s) left running: {}. No configured range would accept them into their peer group again, so they keep their running config until they end.",
+            "{} live dynamic session(s) left running: {}. No configured range would accept them into their peer group again, so each keeps the old settings named here until its session ends. You can end a session, but it can come back into its peer group only if a configured range accepts it.",
             bounce.kept.len(),
             bounce.kept_names()
         ));
@@ -4011,6 +4015,12 @@ fn not_reset(bounce: &DynamicPeerBounceOutcome) -> Vec<String> {
             bounce.not_withdrawn.len(),
             bounce.not_withdrawn_list()
         ));
+    }
+    if bounce.unchecked {
+        sentences.push(
+            "The daemon could not check whether live dynamic sessions that no configured range accepts any more keep their old settings."
+                .to_string(),
+        );
     }
     sentences
 }
@@ -4065,6 +4075,7 @@ async fn commit_peer_session_reshape_locked(
         );
     }
     let reconfigured = targets.static_targets.len();
+    let groups = changed_dynamic_groups(rollback.previous(), candidate);
 
     let priors = match send_apply_peer_reshape_snapshot(peer_mgr_tx, targets.static_targets).await {
         Ok(priors) => priors,
@@ -4102,6 +4113,7 @@ async fn commit_peer_session_reshape_locked(
         peer_mgr_tx,
         targets.dynamic_bounce_ranges,
         targets.dynamic_purge_ranges,
+        groups,
     )
     .await;
     Ok(PeerSessionReshapeCommit {
@@ -4110,19 +4122,53 @@ async fn commit_peer_session_reshape_locked(
     })
 }
 
+/// The peer groups whose dynamic members' settings or policies the transaction
+/// changes. Compares the two configs, so a member that is already behind does
+/// not make an unrelated edit concern its group. Includes added groups: a group
+/// can be deleted and come back while a member of it is up.
+pub(crate) fn changed_dynamic_groups(previous: &Config, candidate: &Config) -> Vec<String> {
+    let groups = previous.peer_groups.keys();
+    let added = candidate.peer_groups.keys();
+    groups
+        .chain(added.filter(|name| !previous.peer_groups.contains_key(*name)))
+        .filter(|name| dynamic_group_changed(previous, candidate, name))
+        .cloned()
+        .collect()
+}
+
 /// Send `BounceDynamicRangePeers` after a successful persist. Best-effort by
 /// contract: the transaction is already durable, so a command-channel failure
 /// is folded into the outcome's failure list (the affected sessions keep
 /// their running config until they reconnect) instead of failing the commit.
-async fn send_bounce_dynamic_range_peers(
+/// Without ranges it only asks which members of `groups` are left running, and
+/// a manager that does not answer in time does not hold the caller.
+pub(crate) async fn send_bounce_dynamic_range_peers(
     peer_mgr_tx: &mpsc::Sender<PeerManagerCommand>,
     ranges: Vec<DynamicRangeTarget>,
     purge_ranges: Vec<DynamicRangeTarget>,
+    groups: Vec<String>,
 ) -> DynamicPeerBounceOutcome {
-    if ranges.is_empty() {
+    if ranges.is_empty() && groups.is_empty() {
         return DynamicPeerBounceOutcome::default();
     }
-    let unavailable = |ranges: &[DynamicRangeTarget]| DynamicPeerBounceOutcome {
+    let unchecked = !groups.is_empty();
+    let (reply, answer) = oneshot::channel();
+    let command = PeerManagerCommand::BounceDynamicRangePeers {
+        ranges: ranges.clone(),
+        purge_ranges,
+        groups,
+        reply,
+    };
+    let exchange = async {
+        peer_mgr_tx.send(command).await.ok()?;
+        answer.await.ok()
+    };
+    let outcome = if ranges.is_empty() {
+        (tokio::time::timeout(PEER_MANAGER_READ_TIMEOUT, exchange).await).unwrap_or(None)
+    } else {
+        exchange.await
+    };
+    outcome.unwrap_or_else(|| DynamicPeerBounceOutcome {
         failures: ranges
             .iter()
             .map(|range| {
@@ -4132,24 +4178,9 @@ async fn send_bounce_dynamic_range_peers(
                 )
             })
             .collect(),
+        unchecked,
         ..Default::default()
-    };
-    let (reply_tx, reply_rx) = oneshot::channel();
-    if peer_mgr_tx
-        .send(PeerManagerCommand::BounceDynamicRangePeers {
-            ranges: ranges.clone(),
-            purge_ranges,
-            reply: reply_tx,
-        })
-        .await
-        .is_err()
-    {
-        return unavailable(&ranges);
-    }
-    match reply_rx.await {
-        Ok(outcome) => outcome,
-        Err(_) => unavailable(&ranges),
-    }
+    })
 }
 
 /// Resolved commit set for a peer-group/session reshape transaction: static
