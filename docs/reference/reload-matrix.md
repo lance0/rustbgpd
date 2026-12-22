@@ -229,7 +229,10 @@ the member:
   match, uses its peer group and accepts its AS number. That includes a member
   whose range has since been narrowed or split.
 - Any other member stays up, because it might not be accepted again: no range
-  covers it, a range of another group does, or the range takes another AS. It
+  covers it, a range of another group does, or the range takes another AS. A
+  range with `remote_asn = 0` takes any AS except the local one when its group
+  sets `route_server_client`, `role`, `next_hop_ownership` or
+  `remove_private_as`. The member
   keeps its old session settings and policy until its session ends. The reply
   to the transaction gives the number of these members and names up to ten.
   `SetPeerGroup` has an empty reply, so there, and on SIGHUP, the daemon logs a
@@ -242,6 +245,11 @@ the member:
 
 To move a member that was left up to the new settings, configure a range that
 accepts it, then reset its session.
+
+An abort or automatic rollback of a confirmed transaction resets members by the
+same rules. If it leaves one up, or cannot signal one, the abort's reply and
+the recorded outcome in `GetConfigTransactionStatus` say that not every live
+session runs the restored config, and name up to ten of each.
 
 Identical peer-group or peer-group-membership mutations are treated as runtime
 no-ops: they return success without publishing a policy event or rebuilding

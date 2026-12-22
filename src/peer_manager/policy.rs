@@ -9653,14 +9653,16 @@ impl PeerManager {
             })
             .collect::<Vec<_>>();
         ranges.sort_by_key(|range| (range.addr, range.prefix_len));
-        let outcome = self.bounce_dynamic_peers_for_ranges(&ranges, &ranges).await;
+        let outcome = self
+            .bounce_dynamic_peers_for_ranges(&ranges, &ranges, u64::MAX)
+            .await;
         if outcome.failures.is_empty() {
             Ok(outcome.signaled)
         } else {
             Err(format!(
                 "failed to purge-reset {} dynamic peer-group inheritor(s): {}",
                 outcome.failures.len(),
-                outcome.failures.join("; ")
+                outcome.failure_list()
             ))
         }
     }

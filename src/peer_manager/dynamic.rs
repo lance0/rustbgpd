@@ -493,18 +493,24 @@ impl PeerManager {
         })
     }
 
-    /// The range in `ranges` that would accept a new connection from the
+    /// The configured range that would accept a new connection from the
     /// dynamic member `peer` into the peer group it is in now.
     pub(super) fn readmitting_range(
-        ranges: &[DynamicRange],
+        &self,
         peer: &PeerKey,
         managed: &ManagedPeerState,
     ) -> Option<AcceptedDynamicRange> {
         let accepted = managed.accepted_dynamic_range.as_ref()?;
-        select_dynamic_range(ranges, peer.address)
+        self.match_dynamic_range(peer.address)
             .filter(|range| {
                 range.peer_group == accepted.peer_group
-                    && (range.remote_asn == 0 || range.remote_asn == managed.remote_asn)
+                    // 0: its OPEN has not named an AS yet, so none is refused.
+                    && (managed.remote_asn == 0
+                        || self.current_config.dynamic_range_accepts_asn(
+                            range.remote_asn,
+                            &range.peer_group,
+                            managed.remote_asn,
+                        ))
             })
             .map(DynamicRange::accepted_attribution)
     }

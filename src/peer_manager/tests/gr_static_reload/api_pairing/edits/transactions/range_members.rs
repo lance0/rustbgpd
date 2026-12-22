@@ -192,20 +192,109 @@ async fn a_reset_range_member_stays_drained() {
     }
 }
 
-/// One reload narrows the range and changes the discard list: the ranges of
-/// the reloaded file decide.
+/// A rolled-back transaction does not claim a full restore while a member it
+/// could not reset runs on: neither the abort's reply nor, after a timeout,
+/// the recorded outcome.
 #[tokio::test]
-async fn a_reload_resets_a_member_of_the_range_it_narrows() {
+async fn a_rollback_names_the_members_it_could_not_reset() {
+    for expires in [false, true] {
+        let mut config = range_config("permit-all");
+        let (f, _socket) = Box::pin(range_client(config.clone())).await;
+        let queue = f.mgr.peers[&key(SOURCE)].handle().commands_sender();
+        let mut daemon = run(f);
+        // The session takes no command, so neither reset reaches it.
+        let _slots = queue.reserve_many(queue.max_capacity()).await.unwrap();
+        config.peer_groups.get_mut("edge").unwrap().hold_time = Some(45);
+        let timeout = if expires { 1 } else { 60 };
+        let applied = daemon.apply_for(&config, "undo", timeout, async { true });
+        let text = applied.await.unwrap().human_text;
+        assert!(text.contains("could not be signaled"), "{text}");
+        let expected = |text: &str| {
+            text.contains("runs the restored config. 1 dynamic session(s)/range(s) could not")
+                && text.contains("127.0.0.7: stop timed out")
+        };
+        if expires {
+            persist(&mut daemon.persist, async { true }).await;
+        } else {
+            let text = daemon.abort("undo").await.unwrap().human_text;
+            assert!(expected(&text), "{text}");
+        }
+        let status = daemon.controller.status_fn();
+        let mut text = String::new();
+        for _ in 0..200 {
+            let request = proto::GetConfigTransactionStatusRequest::default();
+            text = status(request).await.unwrap().human_text;
+            if expected(&text) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(expected(&text), "{text}");
+        daemon.stop();
+    }
+}
+
+/// The commit reopens dynamic accepts before the transaction's reset arrives.
+/// A session accepted in between is left alone, unless it still runs the
+/// settings of one it replaced.
+#[tokio::test]
+async fn a_transaction_leaves_a_member_accepted_after_its_commit_alone() {
+    let (mut f, socket) = Box::pin(range_client(range_config("permit-all"))).await;
+    let accepted = f.mgr.peers[&key(SOURCE)].session_id();
+    let (reply, committed) = oneshot::channel();
+    let command = PeerManagerCommand::CommitConfigSnapshotStage { reply };
+    let _ = Box::pin(f.mgr.dispatch_command(command)).await;
+    committed.await.unwrap().unwrap();
+    assert!(f.mgr.sessions_before_commit > accepted);
+
+    f.mgr.sessions_before_commit = accepted;
+    let range = rustbgpd_api::peer_types::DynamicRangeTarget {
+        addr: "127.0.0.0".parse().unwrap(),
+        prefix_len: 24,
+        peer_group: "edge".into(),
+    };
+    for stale in [false, true] {
+        if stale {
+            let edge = f.mgr.current_config.peer_groups.get_mut("edge");
+            edge.unwrap().hold_time = Some(45);
+        }
+        let (reply, outcome) = oneshot::channel();
+        let command = PeerManagerCommand::BounceDynamicRangePeers {
+            ranges: vec![range.clone()],
+            purge_ranges: Vec::new(),
+            reply,
+        };
+        let _ = Box::pin(f.mgr.dispatch_command(command)).await;
+        let outcome = outcome.await.unwrap();
+        assert_eq!(outcome.signaled, usize::from(stale), "{outcome:?}");
+        assert!(outcome.kept.is_empty(), "{outcome:?}");
+    }
+    ended(socket).await;
+    f.rib_task.abort();
+}
+
+/// A reload that changes the discard list resets a member whose range an
+/// earlier change narrowed.
+#[tokio::test]
+async fn a_reload_resets_a_member_of_a_narrowed_range() {
     let mut config = range_config("permit-all");
-    config
-        .peer_groups
-        .get_mut("edge")
-        .unwrap()
-        .route_server_client = Some(true);
-    let (mut f, socket) = Box::pin(range_client(config.clone())).await;
-    config.dynamic_neighbors[0].prefix = "127.0.0.0/25".into();
+    let edge = config.peer_groups.get_mut("edge").unwrap();
+    edge.route_server_client = Some(true);
+    let (mut f, socket) = Box::pin(range_client(config)).await;
+    f.mgr.delete_dynamic_range("127.0.0.0/24").unwrap();
+    let narrowed = "127.0.0.0/25".to_string();
+    f.mgr
+        .add_dynamic_range(narrowed, "edge".into(), SOURCE_ASN, None)
+        .unwrap();
+    let mut config = f.mgr.current_config.clone();
     let edge = config.peer_groups.get_mut("edge").unwrap();
     edge.discard_path_attributes = Some(BTreeSet::from([4]));
+    let diff = crate::config::diff_config(&f.mgr.current_config, &config);
+    let families = crate::config::SighupReloadFamilies::from_diff(&diff);
+    assert_eq!(
+        crate::config::classify_sighup_reload(families),
+        crate::config::SighupReloadRoute::Generation
+    );
     let actions = plan_reload_peer_actions(&f.mgr.current_config, &config).unwrap();
     let reload =
         f.mgr

@@ -2889,10 +2889,12 @@ impl PeerManager {
     /// they re-accept under the current (already staged) runtime config.
     ///
     /// A member is reset when the range that would accept it now (longest
-    /// match in the current config, whatever range accepted it) is one of
+    /// match, whatever range accepted it) is one of
     /// `ranges` and keeps it in its group. A member that no configured range
     /// would accept into its group again might not come back, so it stays up
-    /// on its running config and is named in the outcome.
+    /// on its running config and is named in the outcome. A session with an ID
+    /// of `sessions_before` or above that already runs the current settings
+    /// was accepted under them and is left alone.
     ///
     /// The dynamic counterpart of [`Self::apply_peer_reshape_snapshot`]: an
     /// accepted dynamic peer cannot be delete/re-added — it exists only
@@ -2922,6 +2924,7 @@ impl PeerManager {
         &mut self,
         ranges: &[DynamicRangeTarget],
         purge_ranges: &[DynamicRangeTarget],
+        sessions_before: u64,
     ) -> DynamicPeerBounceOutcome {
         let mut outcome = DynamicPeerBounceOutcome::default();
         if ranges.is_empty() {
@@ -2940,8 +2943,6 @@ impl PeerManager {
             self.sync_dynamic_max_prefix_restart_for_group(peer_group);
         }
 
-        // Not `dynamic_ranges`: a reload adopts those after this sweep.
-        let configured = Self::parse_dynamic_ranges(&self.current_config);
         let mut matched = Vec::new();
         let mut kept = Vec::new();
         for (key, managed) in &self.peers {
@@ -2949,10 +2950,14 @@ impl PeerManager {
                 && managed.enabled
                 && (managed.accepted_dynamic_range.as_ref())
                     .is_some_and(|accepted| peer_groups.contains(accepted.peer_group.as_str()));
-            if !in_group {
+            // The ID alone does not say it: a session that replaced one still
+            // connecting starts from that one's settings.
+            if !in_group
+                || (managed.session_id() >= sessions_before && self.dynamic_takeover_admitted(key))
+            {
                 continue;
             }
-            match Self::readmitting_range(&configured, key, managed) {
+            match self.readmitting_range(key, managed) {
                 Some(range)
                     if ranges.iter().any(|target| {
                         target.addr == range.addr

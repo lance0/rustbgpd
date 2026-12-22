@@ -104,7 +104,10 @@ impl Daemon {
     }
 
     /// Abort a pending transaction. A refused abort stages no file.
-    async fn abort(&mut self, confirm_id: &str) -> Result<(), ConfigTransactionApplyError> {
+    async fn abort(
+        &mut self,
+        confirm_id: &str,
+    ) -> Result<proto::AbortConfigTransactionResponse, ConfigTransactionApplyError> {
         let request = proto::AbortConfigTransactionRequest {
             confirm_id: confirm_id.into(),
         };
@@ -112,8 +115,8 @@ impl Daemon {
         let save = persist(&mut self.persist, async { true });
         tokio::pin!(abort, save);
         tokio::select! {
-            aborted = &mut abort => aborted.map(drop),
-            () = &mut save => abort.await.map(drop),
+            aborted = &mut abort => aborted,
+            () = &mut save => abort.await,
         }
     }
 
@@ -125,12 +128,25 @@ impl Daemon {
         confirm_id: &str,
         before_publish: F,
     ) -> Result<proto::ConfigTransactionApplyResponse, ConfigTransactionApplyError> {
+        let timeout = if confirm_id.is_empty() { 0 } else { 60 };
+        self.apply_for(next, confirm_id, timeout, before_publish)
+            .await
+    }
+
+    /// [`Self::apply`], with the confirmation timeout in seconds.
+    async fn apply_for<F: Future<Output = bool>>(
+        &mut self,
+        next: &Config,
+        confirm_id: &str,
+        confirm_timeout_seconds: u32,
+        before_publish: F,
+    ) -> Result<proto::ConfigTransactionApplyResponse, ConfigTransactionApplyError> {
         let candidate_toml = crate::config::persisted_config_document(next).unwrap();
         let request = proto::ApplyConfigTransactionRequest {
             expected_runtime_snapshot_token: self.token(&candidate_toml).await,
             candidate_toml,
             confirm_id: confirm_id.to_owned(),
-            confirm_timeout_seconds: if confirm_id.is_empty() { 0 } else { 60 },
+            confirm_timeout_seconds,
             ..Default::default()
         };
         let apply = self.controller.clone().apply(request);

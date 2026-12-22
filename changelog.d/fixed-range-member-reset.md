@@ -9,5 +9,6 @@
   **Operator-visible:** these changes reset sessions that stayed up before. A
   member that no range would accept into its group again now stays up; the
   transaction reply counts and names these members, and other paths log a
-  warning. See
+  warning. The outcome of an aborted or expired confirmed transaction names them
+  too, instead of reporting a clean rollback. See
   [which dynamic members are reset](../docs/reference/reload-matrix.md#which-dynamic-members-are-reset).

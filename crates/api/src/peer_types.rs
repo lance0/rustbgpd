@@ -804,12 +804,22 @@ impl DynamicPeerBounceOutcome {
     /// The first ten [`Self::kept`] members, and how many more there are.
     #[must_use]
     pub fn kept_names(&self) -> String {
-        match self.kept.get(..10) {
-            Some(named) if self.kept.len() > 10 => {
-                format!("{} and {} more", named.join(", "), self.kept.len() - 10)
-            }
-            _ => self.kept.join(", "),
+        first_ten(&self.kept, ", ")
+    }
+
+    /// The first ten [`Self::failures`], and how many more there are.
+    #[must_use]
+    pub fn failure_list(&self) -> String {
+        first_ten(&self.failures, "; ")
+    }
+}
+
+fn first_ten(items: &[String], separator: &str) -> String {
+    match items.get(..10) {
+        Some(named) if items.len() > 10 => {
+            format!("{} and {} more", named.join(separator), items.len() - 10)
         }
+        _ => items.join(separator),
     }
 }
 
@@ -3179,7 +3189,7 @@ pub enum Rfc8212PolicyStatus {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn kept_members_are_named_up_to_ten() {
+    fn kept_and_failed_members_are_named_up_to_ten() {
         let mut outcome = super::DynamicPeerBounceOutcome {
             kept: (0..10).map(|n| n.to_string()).collect(),
             ..Default::default()
@@ -3189,6 +3199,11 @@ mod tests {
         assert_eq!(
             outcome.kept_names(),
             "0, 1, 2, 3, 4, 5, 6, 7, 8, 9 and 1 more"
+        );
+        outcome.failures = outcome.kept.clone();
+        assert_eq!(
+            outcome.failure_list(),
+            "0; 1; 2; 3; 4; 5; 6; 7; 8; 9 and 1 more"
         );
     }
 
