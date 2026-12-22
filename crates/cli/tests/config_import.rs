@@ -2537,6 +2537,304 @@ afi-safi-name = "ipv6-unicast"
 }
 
 #[test]
+fn frr_member_deactivation_stays_through_group_inheritance() {
+    let source = "router bgp 65000\n\
+                  bgp router-id 192.0.2.10\n\
+                  neighbor G peer-group\n\
+                  neighbor G remote-as 65000\n\
+                  neighbor 192.0.2.1 peer-group G\n\
+                  address-family ipv6 unicast\n\
+                   neighbor G activate\n\
+                  exit-address-family\n\
+                  address-family ipv4 unicast\n\
+                   no neighbor 192.0.2.1 activate\n\
+                  exit-address-family\n!\n";
+    let imported =
+        import_source(SourceFormat::Frr, "frr-member-deactivate.conf", source).expect("translates");
+    assert!(
+        imported.report.warnings.is_empty(),
+        "{:?}",
+        imported.report.warnings
+    );
+    assert_eq!(imported.report.exit_code, 0);
+    let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid toml");
+    assert!(
+        doc["peer_groups"]["G"].get("families").is_none(),
+        "group must not re-add the member's deactivated family: {}",
+        imported.config_toml
+    );
+    let n = &doc["neighbors"].as_array().expect("neighbors")[0];
+    assert_eq!(
+        n["families"]
+            .as_array()
+            .expect("families")
+            .iter()
+            .map(|v| v.as_str().expect("str"))
+            .collect::<Vec<_>>(),
+        vec!["ipv6_unicast"]
+    );
+    assert_eq!(n["disable_ipv4_unicast"].as_bool(), Some(true));
+}
+
+#[test]
+fn frr_group_deactivation_updates_current_members_and_order_is_member_override() {
+    let base = "router bgp 65000\n\
+                bgp router-id 192.0.2.10\n\
+                neighbor G peer-group\n\
+                neighbor G remote-as 65000\n\
+                neighbor 192.0.2.1 peer-group G\n\
+                address-family ipv6 unicast\n\
+                 neighbor G activate\n\
+                exit-address-family\n\
+                address-family ipv4 unicast\n";
+    let tail = " exit-address-family\n!\n";
+    let group_clears =
+        format!("{base}  neighbor 192.0.2.1 activate\n  no neighbor G activate\n{tail}");
+    let imported = import_source(SourceFormat::Frr, "frr-group-clears.conf", &group_clears)
+        .expect("translates");
+    assert!(
+        imported.report.warnings.is_empty(),
+        "{:?}",
+        imported.report.warnings
+    );
+    assert_eq!(imported.report.exit_code, 0);
+    let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid toml");
+    assert_eq!(
+        doc["peer_groups"]["G"]["families"]
+            .as_array()
+            .expect("group families")
+            .iter()
+            .map(|v| v.as_str().expect("str"))
+            .collect::<Vec<_>>(),
+        vec!["ipv6_unicast"]
+    );
+    let n = &doc["neighbors"].as_array().expect("neighbors")[0];
+    assert_eq!(
+        n["families"]
+            .as_array()
+            .expect("neighbor families")
+            .iter()
+            .map(|v| v.as_str().expect("str"))
+            .collect::<Vec<_>>(),
+        vec!["ipv6_unicast"]
+    );
+
+    let member_override =
+        format!("{base}  no neighbor G activate\n  neighbor 192.0.2.1 activate\n{tail}");
+    let imported = import_source(
+        SourceFormat::Frr,
+        "frr-member-override.conf",
+        &member_override,
+    )
+    .expect("translates");
+    assert!(
+        imported.report.warnings.is_empty(),
+        "{:?}",
+        imported.report.warnings
+    );
+    assert_eq!(imported.report.exit_code, 0);
+    let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid toml");
+    let n = &doc["neighbors"].as_array().expect("neighbors")[0];
+    assert_eq!(
+        n["families"]
+            .as_array()
+            .expect("neighbor families")
+            .iter()
+            .map(|v| v.as_str().expect("str"))
+            .collect::<Vec<_>>(),
+        vec!["ipv6_unicast", "ipv4_unicast"]
+    );
+}
+
+#[test]
+fn frr_canonical_ipv6_deactivation_applies_to_the_same_neighbor() {
+    let source = "router bgp 65000\n\
+                  bgp router-id 192.0.2.10\n\
+                  neighbor 2001:db8::1 remote-as 65000\n\
+                  address-family ipv4 unicast\n\
+                   no neighbor 2001:0db8::1 activate\n\
+                  exit-address-family\n\
+                  address-family ipv6 unicast\n\
+                   neighbor 2001:db8::1 activate\n\
+                  exit-address-family\n!\n";
+    let imported =
+        import_source(SourceFormat::Frr, "frr-canonical-v6.conf", source).expect("translates");
+    assert!(
+        imported.report.warnings.is_empty(),
+        "{:?}",
+        imported.report.warnings
+    );
+    assert_eq!(imported.report.exit_code, 0);
+    let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid toml");
+    let n = &doc["neighbors"].as_array().expect("neighbors")[0];
+    assert_eq!(n["address"].as_str(), Some("2001:db8::1"));
+    assert_eq!(
+        n["families"]
+            .as_array()
+            .expect("families")
+            .iter()
+            .map(|v| v.as_str().expect("str"))
+            .collect::<Vec<_>>(),
+        vec!["ipv6_unicast"]
+    );
+    assert_eq!(n["disable_ipv4_unicast"].as_bool(), Some(true));
+}
+
+#[test]
+fn frr_bang_and_nested_exit_preserve_the_bgp_block() {
+    let source = "router bgp 65000\n\
+                  bgp router-id 192.0.2.10\n\
+                  neighbor 192.0.2.1 remote-as 64496\n\
+                  bmp targets bmp1\n\
+                   bmp connect 192.0.2.10 port 1789\n\
+                  exit\n\
+                  !\n\
+                  address-family ipv6 unicast\n\
+                   neighbor 192.0.2.1 activate\n\
+                  exit-address-family\n\
+                  exit\n\
+                  !\n\
+                  interface lo\n\
+                   ip address 192.0.2.10/32\n\
+                  exit\n\
+                  !\n\
+                  router bgp 65000\n\
+                  bgp router-id 192.0.2.10\n\
+                  neighbor 192.0.2.2 remote-as 64497\n\
+                  address-family ipv6 unicast\n\
+                   neighbor 192.0.2.2 activate\n\
+                  exit-address-family\n\
+                  exit\n";
+    let imported = import_source(SourceFormat::Frr, "frr-nested.conf", source).expect("translates");
+    let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid toml");
+    let neighbors = doc["neighbors"].as_array().expect("neighbors");
+    assert_eq!(neighbors.len(), 2, "{}", imported.config_toml);
+    for neighbor in neighbors {
+        let families: Vec<&str> = neighbor["families"]
+            .as_array()
+            .expect("families")
+            .iter()
+            .map(|v| v.as_str().expect("str"))
+            .collect();
+        assert_eq!(families, vec!["ipv6_unicast", "ipv4_unicast"]);
+    }
+    assert_eq!(imported.report.exit_code, 2);
+    assert!(
+        imported
+            .report
+            .skipped
+            .iter()
+            .any(|skip| skip.stanza.contains("bmp targets bmp1")),
+        "{:?}",
+        imported.report.skipped
+    );
+}
+
+#[test]
+fn bird_template_family_resolves_before_default_warning() {
+    let source = "router id 192.0.2.10;\n\
+                  template bgp t {\n\
+                    local as 65000;\n\
+                    ipv6;\n\
+                  }\n\
+                  protocol bgp p from t {\n\
+                    neighbor 2001:db8::1 as 65000;\n\
+                    ipv4 multicast;\n\
+                  }\n";
+    let imported =
+        import_source(SourceFormat::Bird, "bird-template-v6.conf", source).expect("translates");
+    assert!(
+        imported
+            .report
+            .warnings
+            .iter()
+            .all(|warning| !warning.contains("default families")),
+        "{:?}",
+        imported.report.warnings
+    );
+    let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid toml");
+    let n = &doc["neighbors"].as_array().expect("neighbors")[0];
+    assert_eq!(n["peer_group"].as_str(), Some("t"));
+    assert_eq!(n["disable_ipv4_unicast"].as_bool(), Some(true));
+    assert_eq!(
+        doc["peer_groups"]["t"]["families"][0].as_str(),
+        Some("ipv6_unicast")
+    );
+}
+
+#[test]
+fn gobgp_numbered_ipv6_neighbor_without_afi_safis_is_ipv6_only() {
+    let source = r#"
+[global.config]
+as = 65000
+router-id = "192.0.2.10"
+
+[[neighbors]]
+[neighbors.config]
+neighbor-address = "2001:db8::1"
+peer-as = 65000
+"#;
+    let imported =
+        import_source(SourceFormat::Gobgp, "gobgp-v6-default.toml", source).expect("translates");
+    assert!(
+        imported.report.warnings.is_empty(),
+        "{:?}",
+        imported.report.warnings
+    );
+    assert_eq!(imported.report.exit_code, 0);
+    let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid toml");
+    let n = &doc["neighbors"].as_array().expect("neighbors")[0];
+    assert_eq!(
+        n["families"]
+            .as_array()
+            .expect("families")
+            .iter()
+            .map(|v| v.as_str().expect("str"))
+            .collect::<Vec<_>>(),
+        vec!["ipv6_unicast"]
+    );
+    assert_eq!(n["disable_ipv4_unicast"].as_bool(), Some(true));
+
+    let explicit_ipv4 = source.replace(
+        "peer-as = 65000\n",
+        "peer-as = 65000\n[[neighbors.afi-safis]]\n[neighbors.afi-safis.config]\nafi-safi-name = \"ipv4-unicast\"\n",
+    );
+    let imported =
+        import_source(SourceFormat::Gobgp, "gobgp-v6-v4.toml", &explicit_ipv4).expect("translates");
+    let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid toml");
+    let n = &doc["neighbors"].as_array().expect("neighbors")[0];
+    assert_eq!(n["families"][0].as_str(), Some("ipv4_unicast"));
+    assert!(n.get("disable_ipv4_unicast").is_none());
+    assert_eq!(imported.report.exit_code, 0);
+
+    let inherited = r#"
+[global.config]
+as = 65000
+router-id = "192.0.2.10"
+
+[[peer-groups]]
+[peer-groups.config]
+peer-group-name = "G"
+peer-as = 65001
+[[peer-groups.afi-safis]]
+[peer-groups.afi-safis.config]
+afi-safi-name = "ipv6-unicast"
+
+[[neighbors]]
+[neighbors.config]
+neighbor-address = "2001:db8::2"
+peer-group = "G"
+"#;
+    let imported =
+        import_source(SourceFormat::Gobgp, "gobgp-v6-group.toml", inherited).expect("translates");
+    assert_eq!(imported.report.exit_code, 0);
+    let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid toml");
+    let n = &doc["neighbors"].as_array().expect("neighbors")[0];
+    assert_eq!(n["peer_group"].as_str(), Some("G"));
+    assert_eq!(n["disable_ipv4_unicast"].as_bool(), Some(true));
+}
+
+#[test]
 fn bird_multicast_and_multiword_channels_are_skipped_not_unicast() {
     let source = "router id 192.0.2.1;\n\
                   protocol bgp foo {\n\

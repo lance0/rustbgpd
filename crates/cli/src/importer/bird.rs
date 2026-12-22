@@ -8,8 +8,8 @@
 //! hand-translation, never guessed at.
 
 use super::{
-    FamilyLimit, GENERIC_GUIDANCE, Group, LimitNote, MaxPrefixAction, Model, Neighbor,
-    RPOL_GUIDANCE, Skip,
+    FamilyLimit, FamilySource, GENERIC_GUIDANCE, Group, LimitNote, MaxPrefixAction, Model,
+    Neighbor, RPOL_GUIDANCE, Skip,
 };
 
 const INCLUDE_GUIDANCE: &str = "BIRD imports are deliberately single-file; flatten all referenced \
@@ -599,14 +599,13 @@ fn channel_stmt(model: &mut Model, stack: &mut [Frame], ipv6: bool, line: usize,
 }
 
 fn finalize_bgp(model: &mut Model, acc: BgpAcc) {
-    if acc.families.is_empty() && acc.unsupported_channel {
-        model.warnings.push(format!(
-            "{}: source names no supported ipv4/ipv6 unicast channel; rustbgpd enables default \
-             families when `families` is omitted — activate the intended families or remove the \
-             peer by hand",
-            scope(&acc)
-        ));
-    }
+    let family_source = if !acc.families.is_empty() {
+        FamilySource::Supported
+    } else if acc.unsupported_channel {
+        FamilySource::UnsupportedOnly
+    } else {
+        FamilySource::Unspecified
+    };
     if let (Some(keepalive), Some(hold)) = (acc.keepalive, acc.hold_time)
         && u32::from(keepalive) != u32::from(hold) / 3
     {
@@ -624,6 +623,8 @@ fn finalize_bgp(model: &mut Model, acc: BgpAcc) {
             hold_time: acc.hold_time,
             keepalive: acc.keepalive.map(u32::from),
             families: acc.families,
+            family_source,
+            omit_families: false,
             ipv4_limit: acc.ipv4_limit,
             ipv6_limit: acc.ipv6_limit,
             max_prefix_action: None,
@@ -648,13 +649,13 @@ fn finalize_bgp(model: &mut Model, acc: BgpAcc) {
         remote_asn: acc.remote_asn,
         description: acc.description,
         peer_group: acc.from,
-        peer_group_line: 0,
-        family_activation_lines: Vec::new(),
         hold_time: acc.hold_time,
         keepalive: acc.keepalive.map(u32::from),
         max_prefixes_ipv4_unlimited: false,
         max_prefixes_ipv6_unlimited: false,
         families: acc.families,
+        family_source,
+        source_name: Some(format!("protocol {}", acc.name)),
         ipv4_limit: acc.ipv4_limit,
         ipv6_limit: acc.ipv6_limit,
         max_prefix_action: None,

@@ -4,8 +4,8 @@
 //! consumed keys. Report a line only for a unique source match.
 
 use super::{
-    FamilyLimit, GENERIC_GUIDANCE, Group, ImportError, MaxPrefixAction, Model, Neighbor,
-    RPOL_GUIDANCE, Skip,
+    FamilyLimit, FamilySource, GENERIC_GUIDANCE, Group, ImportError, MaxPrefixAction, Model,
+    Neighbor, RPOL_GUIDANCE, Skip,
 };
 
 /// Parse the supported structural configuration, recording unsupported keys.
@@ -275,14 +275,6 @@ fn global(model: &mut Model, source: &str, value: &toml::Value) {
             ),
         }
     }
-}
-
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
-enum FamilySource {
-    #[default]
-    Unspecified,
-    Supported,
-    UnsupportedOnly,
 }
 
 /// Shared shape of `[[neighbors]]` and `[[peer-groups]]` entries.
@@ -784,13 +776,13 @@ fn neighbor(model: &mut Model, source: &str, idx: usize, value: &toml::Value) {
         remote_asn: s.remote_asn,
         description: s.description,
         peer_group: s.peer_group,
-        peer_group_line: 0,
-        family_activation_lines: Vec::new(),
         hold_time: s.hold_time,
         keepalive: s.keepalive,
         max_prefixes_ipv4_unlimited: s.max_prefixes_ipv4_unlimited,
         max_prefixes_ipv6_unlimited: s.max_prefixes_ipv6_unlimited,
         families: s.families,
+        family_source: s.family_source,
+        source_name: None,
         ipv4_limit: s.max_prefixes_ipv4_unicast.map(|limit| FamilyLimit {
             limit,
             line: 0,
@@ -846,6 +838,8 @@ fn peer_group(model: &mut Model, source: &str, value: &toml::Value) {
         hold_time: s.hold_time,
         keepalive: s.keepalive,
         families: s.families,
+        family_source: s.family_source,
+        omit_families: false,
         ipv4_limit: s.max_prefixes_ipv4_unicast.map(|limit| FamilyLimit {
             limit,
             line: 0,

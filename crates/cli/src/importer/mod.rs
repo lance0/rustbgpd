@@ -127,6 +127,14 @@ pub struct FamilyLimit {
     pub note: Option<LimitNote>,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum FamilySource {
+    #[default]
+    Unspecified,
+    Supported,
+    UnsupportedOnly,
+}
+
 #[derive(Debug, Default)]
 pub struct Group {
     pub name: String,
@@ -139,6 +147,10 @@ pub struct Group {
     pub hold_time: Option<u16>,
     pub keepalive: Option<u32>,
     pub families: Vec<String>,
+    pub family_source: FamilySource,
+    /// The source active family list cannot be inherited safely; emit none and
+    /// write each member's exact list instead.
+    pub omit_families: bool,
     pub ipv4_limit: Option<FamilyLimit>,
     pub ipv6_limit: Option<FamilyLimit>,
     pub max_prefix_action: Option<MaxPrefixAction>,
@@ -158,15 +170,14 @@ pub struct Neighbor {
     pub remote_asn: Option<u32>,
     pub description: Option<String>,
     pub peer_group: Option<String>,
-    /// 1-based source line of the peer-group join (0 = unknown).
-    pub peer_group_line: usize,
-    /// 1-based source lines of explicit family activations.
-    pub family_activation_lines: Vec<(String, usize)>,
     pub hold_time: Option<u16>,
     pub keepalive: Option<u32>,
     pub max_prefixes_ipv4_unlimited: bool,
     pub max_prefixes_ipv6_unlimited: bool,
     pub families: Vec<String>,
+    pub family_source: FamilySource,
+    /// Source protocol name used by BIRD diagnostics.
+    pub source_name: Option<String>,
     pub ipv4_limit: Option<FamilyLimit>,
     pub ipv6_limit: Option<FamilyLimit>,
     pub max_prefix_action: Option<MaxPrefixAction>,
@@ -864,6 +875,7 @@ fn resolve_one_group_chain(
     let parent_hold = groups[parent_idx].hold_time;
     let parent_keepalive = groups[parent_idx].keepalive;
     let parent_families = groups[parent_idx].families.clone();
+    let parent_family_source = groups[parent_idx].family_source;
     let parent_v4 = groups[parent_idx].ipv4_limit.clone();
     let parent_v6 = groups[parent_idx].ipv6_limit.clone();
     let parent_auth = groups[parent_idx].auth_present;
@@ -885,6 +897,13 @@ fn resolve_one_group_chain(
         merged.append(&mut child.families);
         dedupe(&mut merged);
         child.families = merged;
+    }
+    if !child.families.is_empty() {
+        child.family_source = FamilySource::Supported;
+    } else if child.family_source == FamilySource::Unspecified
+        && parent_family_source == FamilySource::UnsupportedOnly
+    {
+        child.family_source = FamilySource::UnsupportedOnly;
     }
     if child.ipv4_limit.is_none() {
         child.ipv4_limit = parent_v4.map(|mut limit| {
@@ -1002,11 +1021,19 @@ fn family_active(families: &[String], family: &str) -> bool {
     families.is_empty() || families.iter().any(|candidate| candidate == family)
 }
 
-fn group_warned_limit_conflict(group: Option<&Group>) -> bool {
+fn family_active_for(format: SourceFormat, families: &[String], family: &str) -> bool {
+    if format == SourceFormat::Frr {
+        families.iter().any(|candidate| candidate == family)
+    } else {
+        family_active(families, family)
+    }
+}
+
+fn group_warned_limit_conflict(format: SourceFormat, group: Option<&Group>) -> bool {
     group.is_some_and(|group| {
-        family_active(&group.families, "ipv4_unicast")
+        family_active_for(format, &group.families, "ipv4_unicast")
             && group.ipv4_limit.is_some()
-            && family_active(&group.families, "ipv6_unicast")
+            && family_active_for(format, &group.families, "ipv6_unicast")
             && group.ipv6_limit.is_some()
     })
 }
@@ -1051,7 +1078,7 @@ fn resolve_limits_and_families(
         .collect();
     for group in groups.iter_mut() {
         let scope = format!("peer group {}", group.name);
-        let v4 = if family_active(&group.families, "ipv4_unicast") {
+        let v4 = if family_active_for(format, &group.families, "ipv4_unicast") {
             group.ipv4_limit.as_ref().map(|limit| {
                 (
                     limit.action.unwrap_or(MaxPrefixAction::Shutdown),
@@ -1061,7 +1088,7 @@ fn resolve_limits_and_families(
         } else {
             None
         };
-        let v6 = if family_active(&group.families, "ipv6_unicast") {
+        let v6 = if family_active_for(format, &group.families, "ipv6_unicast") {
             group.ipv6_limit.as_ref().map(|limit| {
                 (
                     limit.action.unwrap_or(MaxPrefixAction::Shutdown),
@@ -1094,11 +1121,24 @@ fn resolve_limits_and_families(
             .peer_group
             .as_ref()
             .and_then(|name| groups.iter().find(|g| &g.name == name));
+        if format == SourceFormat::Gobgp
+            && neighbor.family_source == FamilySource::Unspecified
+            && neighbor.families.is_empty()
+            && group.is_none_or(|group| {
+                group.family_source == FamilySource::Unspecified && group.families.is_empty()
+            })
+            && matches!(
+                neighbor.address.parse::<std::net::IpAddr>(),
+                Ok(std::net::IpAddr::V6(_))
+            )
+        {
+            neighbor.families.push("ipv6_unicast".to_owned());
+        }
         // rustbgpd replaces the group's family list whenever a neighbor sets
-        // `families`. BIRD and FRR add member families on top of the group's,
-        // whereas GoBGP replaces `peer-groups.afi-safis` when a neighbor sets
-        // `neighbors.afi-safis` (`OverwriteNeighborConfigWithPeerGroup`).
-        if format != SourceFormat::Gobgp
+        // `families`. BIRD adds member families on top of the group's; GoBGP
+        // replaces `peer-groups.afi-safis` when a neighbor sets
+        // `neighbors.afi-safis`; FRR already resolved its exact member state.
+        if format == SourceFormat::Bird
             && !neighbor.families.is_empty()
             && let Some(group) = group
             && !group.families.is_empty()
@@ -1108,7 +1148,15 @@ fn resolve_limits_and_families(
             dedupe(&mut merged);
             neighbor.families = merged;
         }
-        let active_families: &[String] = if !neighbor.families.is_empty() {
+        let active_families: &[String] = if format == SourceFormat::Frr {
+            if !neighbor.families.is_empty() {
+                &neighbor.families
+            } else if group.is_some_and(|group| !group.omit_families) {
+                &group.expect("checked Some").families
+            } else {
+                &[]
+            }
+        } else if !neighbor.families.is_empty() {
             &neighbor.families
         } else if let Some(group) = group {
             &group.families
@@ -1116,7 +1164,7 @@ fn resolve_limits_and_families(
             &neighbor.families
         };
         let group_name = group.map(|g| g.name.as_str());
-        let eff_v4 = if family_active(active_families, "ipv4_unicast") {
+        let eff_v4 = if family_active_for(format, active_families, "ipv4_unicast") {
             effective_family_action(
                 format,
                 group_name,
@@ -1126,7 +1174,7 @@ fn resolve_limits_and_families(
         } else {
             None
         };
-        let eff_v6 = if family_active(active_families, "ipv6_unicast") {
+        let eff_v6 = if family_active_for(format, active_families, "ipv6_unicast") {
             effective_family_action(
                 format,
                 group_name,
@@ -1140,7 +1188,7 @@ fn resolve_limits_and_families(
         // or when both limits came from the group but the group did not see
         // the conflict because the member activates a family the group keeps
         // inactive (its limit is then absent from the group's active pair).
-        let group_warned_conflict = group_warned_limit_conflict(group);
+        let group_warned_conflict = group_warned_limit_conflict(format, group);
         let neighbor_contributed = neighbor.ipv4_limit.is_some() || neighbor.ipv6_limit.is_some();
         let warn_on_conflict = neighbor_contributed || !group_warned_conflict;
         let scope = format!("neighbor {}", neighbor.address);
@@ -1153,6 +1201,32 @@ fn resolve_limits_and_families(
         {
             if let Some(note) = &limit.note {
                 emit_limit_note(&scope, note, emitted, warnings);
+            }
+        }
+    }
+    if format == SourceFormat::Bird {
+        for neighbor in neighbors.iter() {
+            let group = neighbor
+                .peer_group
+                .as_ref()
+                .and_then(|name| groups.iter().find(|group| &group.name == name));
+            if !neighbor.families.is_empty()
+                || group.is_some_and(|group| !group.families.is_empty())
+            {
+                continue;
+            }
+            let group_unsupported =
+                group.is_some_and(|group| group.family_source == FamilySource::UnsupportedOnly);
+            if neighbor.family_source == FamilySource::UnsupportedOnly || group_unsupported {
+                let scope = neighbor
+                    .source_name
+                    .as_deref()
+                    .unwrap_or(neighbor.address.as_str());
+                warnings.push(format!(
+                    "{scope}: source names no supported ipv4/ipv6 unicast channel; rustbgpd \
+                     enables default families when `families` is omitted — activate the intended \
+                     families or remove the peer by hand"
+                ));
             }
         }
     }
@@ -1297,7 +1371,9 @@ fn emit_toml(
         if let Some(hold) = group.hold_time {
             let _ = writeln!(out, "hold_time = {hold}");
         }
-        write_families(&mut out, &group.families);
+        if !group.omit_families {
+            write_families(&mut out, &group.families);
+        }
         if let Some(limit) = &group.ipv4_limit {
             let _ = writeln!(out, "max_prefixes_ipv4_unicast = {}", limit.limit);
         }
@@ -1362,7 +1438,9 @@ fn emit_toml(
 fn neighbor_omits_ipv4(neighbor: &Neighbor, group: Option<&Group>) -> bool {
     let families: &[String] = if !neighbor.families.is_empty() {
         &neighbor.families
-    } else if let Some(group) = group {
+    } else if let Some(group) = group
+        && !group.omit_families
+    {
         &group.families
     } else {
         &[]
