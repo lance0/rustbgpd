@@ -1158,7 +1158,9 @@ fn two_term_filter(denied_block: u32, tag: u32) -> PolicyChain {
 /// both 2-term (`bounded_reload_policy == true`) and 10-term policies with
 /// prepared-table handover build the destination once, retire the emptied
 /// source table in pages (never synchronously in the commit turn), and keep
-/// peak single-turn checkpoints at or below the non-handover (`main`) value.
+/// peak single-turn checkpoints at or below the non-handover value. Both arms
+/// sort the same denials, but each set iterates in its own random order, so the
+/// sort's comparison count is left out of the peak.
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
@@ -1172,6 +1174,14 @@ async fn large_table_handover_pages_source_retirement_at_12288_routes() {
 
     const ROWS: u32 = 12_288;
     const MEMBERS: usize = 8;
+
+    fn ordered_checkpoints() -> usize {
+        checkpoint_count()
+            - checkpoints()
+                .get("policy_filtered_sort")
+                .copied()
+                .unwrap_or(0)
+    }
 
     async fn run_case(
         old: &PolicyChain,
@@ -1197,12 +1207,12 @@ async fn large_table_handover_pages_source_retirement_at_12288_routes() {
             ($rx:expr) => {{
                 let mut rx = $rx;
                 std::future::poll_fn(|cx| {
-                    let cp0 = checkpoint_count();
+                    let cp0 = ordered_checkpoints();
                     let _ = actor.as_mut().poll(cx);
                     for (writer, view) in writers.iter_mut().zip(&mut views) {
                         apply_wire_updates(writer, view);
                     }
-                    max_poll_checkpoints = max_poll_checkpoints.max(checkpoint_count() - cp0);
+                    max_poll_checkpoints = max_poll_checkpoints.max(ordered_checkpoints() - cp0);
                     match rx.try_recv() {
                         Ok(val) => Poll::Ready(val),
                         Err(oneshot::error::TryRecvError::Empty) => {
@@ -1282,12 +1292,12 @@ async fn large_table_handover_pages_source_retirement_at_12288_routes() {
 
         drop(tx);
         let manager = std::future::poll_fn(|cx| {
-            let cp0 = checkpoint_count();
+            let cp0 = ordered_checkpoints();
             let poll = actor.as_mut().poll(cx);
             for (writer, view) in writers.iter_mut().zip(&mut views) {
                 apply_wire_updates(writer, view);
             }
-            max_poll_checkpoints = max_poll_checkpoints.max(checkpoint_count() - cp0);
+            max_poll_checkpoints = max_poll_checkpoints.max(ordered_checkpoints() - cp0);
             poll
         })
         .await;
@@ -1333,6 +1343,10 @@ async fn large_table_handover_pages_source_retirement_at_12288_routes() {
         let (no_ho_max, _, no_ho_staged, _, _, _) = Box::pin(run_case(&old, &new, false)).await;
         let (ho_max, ho_auth_ret, ho_staged, ho_sync, ho_build_pages, ho_ret_pages) =
             Box::pin(run_case(&old, &new, true)).await;
+        assert!(
+            checkpoints().contains_key("policy_filtered_sort"),
+            "{label}: the denial sort must stay under its own stage"
+        );
         assert_eq!(
             no_ho_staged,
             2 * ROWS as usize,

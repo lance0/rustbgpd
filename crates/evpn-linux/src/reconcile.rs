@@ -17741,6 +17741,21 @@ mod accepted_probe_tests {
 
     struct WarnCounter {
         warns: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        _second: tracing::Dispatch,
+    }
+
+    impl WarnCounter {
+        /// Tests run on parallel threads. With a single registered dispatcher,
+        /// tracing-core asks only the calling thread's default when it caches a
+        /// callsite, so a neighbor thread without a subscriber can cache it as
+        /// never-interested for everyone. A second live dispatcher makes it
+        /// consult every registered one.
+        fn dispatch(warns: &std::sync::Arc<std::sync::atomic::AtomicUsize>) -> tracing::Dispatch {
+            tracing::Dispatch::new(Self {
+                warns: warns.clone(),
+                _second: tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()),
+            })
+        }
     }
 
     impl tracing::Subscriber for WarnCounter {
@@ -17760,6 +17775,18 @@ mod accepted_probe_tests {
         }
         fn enter(&self, _span: &tracing::span::Id) {}
         fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    #[test]
+    fn warn_counter_sees_a_callsite_first_hit_on_another_thread() {
+        fn hit() {
+            tracing::warn!("first hit without a subscriber");
+        }
+        let warns = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dispatch = WarnCounter::dispatch(&warns);
+        std::thread::spawn(hit).join().unwrap();
+        tracing::dispatcher::with_default(&dispatch, hit);
+        assert_eq!(warns.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
@@ -17801,9 +17828,7 @@ mod accepted_probe_tests {
         let mut empty_live = crate::l3_adoption::L3AdoptionDump::default();
         empty_live.verified_scopes.insert(vrf_id, (101, ifindex));
         let warns = std::sync::Arc::new(AtomicUsize::new(0));
-        let dispatch = tracing::Dispatch::new(WarnCounter {
-            warns: warns.clone(),
-        });
+        let dispatch = WarnCounter::dispatch(&warns);
         let run_drift = |actor: &mut ReconcileActor<crate::in_memory::InMemoryDataplane>,
                          live: &crate::l3_adoption::L3AdoptionDump,
                          now_ms: u64| {
@@ -17926,9 +17951,7 @@ mod accepted_probe_tests {
         let probes = InstanceProbes::new();
         let unconfirmed = BTreeSet::new();
         let warns = std::sync::Arc::new(AtomicUsize::new(0));
-        let dispatch = tracing::Dispatch::new(WarnCounter {
-            warns: warns.clone(),
-        });
+        let dispatch = WarnCounter::dispatch(&warns);
         let run = |actor: &mut ReconcileActor<InMemoryDataplane>| {
             let mut snapshot = KernelSnapshot::new();
             snapshot.insert_fdb(vni, repaired(a));
@@ -18022,9 +18045,7 @@ mod accepted_probe_tests {
         actor.state.repaired_self.insert(key);
         let desired = RemoteMacTable::builder().build();
         let warns = std::sync::Arc::new(AtomicUsize::new(0));
-        let dispatch = tracing::Dispatch::new(WarnCounter {
-            warns: warns.clone(),
-        });
+        let dispatch = WarnCounter::dispatch(&warns);
         let withdraw_with_conflict = |actor: &mut ReconcileActor<InMemoryDataplane>| {
             handle.pre_load_fdb(vni, repaired(b));
             let mut snapshot = KernelSnapshot::new();
@@ -20024,9 +20045,7 @@ mod accepted_probe_tests {
         handle.inject_failure_link_not_found(op);
 
         let warns = std::sync::Arc::new(AtomicUsize::new(0));
-        let dispatch = tracing::Dispatch::new(WarnCounter {
-            warns: warns.clone(),
-        });
+        let dispatch = WarnCounter::dispatch(&warns);
         let mut failed_reports = 0;
         for pass in 0..20 {
             tracing::dispatcher::with_default(&dispatch, || {
@@ -20071,9 +20090,7 @@ mod accepted_probe_tests {
         handle.inject_failure_permission_denied(Some(op));
 
         let warns = std::sync::Arc::new(AtomicUsize::new(0));
-        let dispatch = tracing::Dispatch::new(WarnCounter {
-            warns: warns.clone(),
-        });
+        let dispatch = WarnCounter::dispatch(&warns);
         for _ in 0..5 {
             tracing::dispatcher::with_default(&dispatch, || {
                 futures::executor::block_on(actor.reconcile_once_for_test());
