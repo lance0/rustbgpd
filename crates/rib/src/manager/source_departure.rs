@@ -8,7 +8,7 @@
 use rustbgpd_telemetry::metrics::RibActorWorkUnit;
 
 use super::distribution::ReleaseDistribution;
-use super::graceful_restart::RetentionPages;
+use super::graceful_restart::{RetentionMark, RetentionPages};
 use super::helpers::{LOCAL_PEER, prefix_family, unicast_deferral_exempt};
 use super::initial_member_replay::PacedFallbackCause;
 use super::intake::{RouteInput, operation};
@@ -130,29 +130,15 @@ enum Page {
 /// Unicast rows a departure selects in pages.
 enum SourceInput {
     Detached(Box<AdjRibIn>),
-    Retained {
-        removed: HashSet<Prefix>,
-        promote: Vec<(Afi, Safi)>,
-    },
+    Retained(Box<RetentionPages>),
 }
 
 impl SourceInput {
-    /// The job's detached table, retained pages and retired prefixes.
-    fn into_parts(
-        self,
-    ) -> (
-        Option<Box<AdjRibIn>>,
-        Option<Box<RetentionPages>>,
-        Vec<Prefix>,
-    ) {
+    /// The job's detached table and retained pages.
+    fn into_parts(self) -> (Option<Box<AdjRibIn>>, Option<Box<RetentionPages>>) {
         match self {
-            Self::Detached(rib) => (Some(rib), None, Vec::new()),
-            Self::Retained { removed, promote } => {
-                let mut removed: Vec<_> = removed.into_iter().collect();
-                removed.sort_unstable();
-                let pages = RetentionPages::new(promote);
-                (None, Some(Box::new(pages)), removed)
-            }
+            Self::Detached(rib) => (Some(rib), None),
+            Self::Retained(pages) => (None, Some(pages)),
         }
     }
 }
@@ -464,13 +450,12 @@ impl RibManager {
         self.install_source_departure(source, affected, best, fs_affected, None);
     }
 
-    /// Re-select in pages a table whose rows have just been marked stale,
-    /// `removed` lists the prefixes that lost rows, and promote the GR-stale
-    /// rows of `promote` as their pages come.
+    /// Mark a retained table stale and re-select it in pages, and promote the
+    /// GR-stale rows of `promote` as their pages come.
     pub(super) fn start_paged_retention(
         &mut self,
         source: PeerId,
-        removed: HashSet<Prefix>,
+        mark: Option<RetentionMark>,
         promote: Vec<(Afi, Safi)>,
     ) {
         self.install_source_departure(
@@ -478,7 +463,9 @@ impl RibManager {
             HashSet::new(),
             HashSet::new(),
             &HashSet::new(),
-            Some(SourceInput::Retained { removed, promote }),
+            Some(SourceInput::Retained(Box::new(RetentionPages::new(
+                mark, promote,
+            )))),
         );
     }
 
@@ -543,8 +530,7 @@ impl RibManager {
         input: Option<SourceInput>,
     ) {
         debug_assert!(self.source_departure.is_none());
-        let (detached, retention, retired_prefixes) =
-            input.map_or_else(Default::default, SourceInput::into_parts);
+        let (detached, retention) = input.map_or_else(Default::default, SourceInput::into_parts);
         let (held, unicast) = self.departure_unicast_keys(&affected, &best);
         let readiness = self.replacement_readiness.clone();
         let checkpoint = || super::replacement_readiness_checkpoint(&readiness, false);
@@ -570,10 +556,6 @@ impl RibManager {
                     family_keys.insert((afi, Safi::Unicast), count);
                 }
             }
-        }
-        for prefix in &retired_prefixes {
-            checkpoint();
-            *family_keys.entry(prefix_family(prefix)).or_default() += 1;
         }
         if detached.is_none() && family_keys.is_empty() {
             return;
@@ -613,7 +595,7 @@ impl RibManager {
             private_only: false,
             had_input: retention.is_none(),
             retention,
-            retired_prefixes,
+            retired_prefixes: Vec::new(),
             best,
             held,
             unicast,
@@ -677,9 +659,8 @@ impl RibManager {
         let readiness = self.replacement_readiness.clone();
         if let Some(mut pages) = work.retention.take() {
             let source = work.source;
-            let removed = std::mem::take(&mut work.retired_prefixes);
             let mut progress = 0;
-            let affected = self.retention_page(source, &mut pages, &removed, &mut || {
+            let affected = self.retention_page(source, &mut pages, &mut || {
                 progress += 1;
                 super::replacement_readiness_checkpoint_at(&readiness, "gr_page", false);
             });
@@ -688,7 +669,6 @@ impl RibManager {
                 .as_mut()
                 .expect("departure owns the actor");
             work.retention = Some(pages);
-            work.retired_prefixes = removed;
             work.progress += progress;
             self.select_departure_page(affected);
             return;
