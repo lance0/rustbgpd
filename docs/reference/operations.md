@@ -756,7 +756,7 @@ rejected without committing the candidate.
 Peer-group/session reshape transactions can also rebuild affected sessions
 (for example, a peer-group `hold_time` edit inherited by existing members):
 static neighbors are reconfigured in place with captured prior peer configs and
-rollback, and live dynamic sessions accepted by an affected
+rollback, and live dynamic sessions covered by an affected
 `[[dynamic_neighbors]]` range are gracefully reset after persist so they
 re-accept under the committed config on reconnect (ADR-0086). Mixed-family
 candidates, dynamic-range peer-group reassignments, mixed policy/session

@@ -308,6 +308,7 @@ impl PeerManager {
                     tcp_ao_protected,
                     tcp_ao_rotation: rustbgpd_transport::TcpAoRotationStatus::default(),
                     accepted_dynamic_range: None,
+                    next_dynamic_range: None,
                     pending_refresh: false,
                     pending_export_apply: false,
                     advertise_graceful_shutdown: false,

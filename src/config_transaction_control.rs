@@ -1611,10 +1611,10 @@ impl ConfigTransactionController {
         let pending = self.matching_pending(&confirm_id).await?;
         progress.begin_settling();
         match self.rollback_pending_locked(&pending, progress).await {
-            Ok((response, reset_sessions)) => {
+            Ok((response, sessions)) => {
                 let outcome = rollback_outcome(
                     "Aborted confirmed config transaction and restored the previous runtime config",
-                    &reset_sessions,
+                    &sessions,
                 );
                 self.remove_pending_after_rollback(
                     &confirm_id,
@@ -2207,7 +2207,7 @@ impl ConfigTransactionController {
                     .rollback_pending_locked(&pending, &progress)
                     .await
                 {
-                    Ok((response, reset_sessions)) => {
+                    Ok((response, sessions)) => {
                         controller
                             .remove_pending_after_rollback(
                                 &confirm_id,
@@ -2215,7 +2215,7 @@ impl ConfigTransactionController {
                                 response.runtime_snapshot_token,
                                 rollback_outcome(
                                     "Confirmed config transaction timed out and was automatically rolled back",
-                                    &reset_sessions,
+                                    &sessions,
                                 ),
                                 false,
                             )
@@ -2308,13 +2308,13 @@ impl ConfigTransactionController {
     }
 
     /// Roll a pending confirmed transaction back to its prior snapshot.
-    /// Returns the response and the sessions the rollback reset because
-    /// their peers did not negotiate Route Refresh.
+    /// Returns the response and what became of the sessions it could not
+    /// restore in place.
     async fn rollback_pending_locked(
         &self,
         pending: &PendingConfirmedTransaction,
         progress: &RuntimeConfigMutationProgress,
-    ) -> Result<(proto::ConfigTransactionApplyResponse, Vec<PeerKey>), ConfigTransactionApplyError>
+    ) -> Result<(proto::ConfigTransactionApplyResponse, SessionReport), ConfigTransactionApplyError>
     {
         // No expected runtime snapshot token: that token is a caller's
         // Plan→Apply change detector and hashes the live update-group
@@ -2388,11 +2388,12 @@ impl ConfigTransactionController {
                 result => break result,
             }
         };
-        let (response, reset_sessions) = result.map_err(ApplyFailure::into_apply_error)?;
-        if !reset_sessions.is_empty() {
+        let (response, sessions) = result.map_err(ApplyFailure::into_apply_error)?;
+        if !sessions.reset_sessions.is_empty() {
             warn!(
                 confirm_id = %pending.confirm_id,
-                reset_sessions = %reset_sessions
+                reset_sessions = %sessions
+                    .reset_sessions
                     .iter()
                     .map(ToString::to_string)
                     .collect::<Vec<_>>()
@@ -2409,7 +2410,7 @@ impl ConfigTransactionController {
             Ok(
                 proto::ConfigTransactionPlanStatus::Noop
                 | proto::ConfigTransactionPlanStatus::Committable,
-            ) => Ok((response, reset_sessions)),
+            ) => Ok((response, sessions)),
             Ok(proto::ConfigTransactionPlanStatus::Rejected) => {
                 Err(ConfigTransactionApplyError::FailedPrecondition(format!(
                     "confirmed-transaction rollback was rejected; the unconfirmed candidate is still running: {}",
@@ -2903,7 +2904,7 @@ async fn apply_config_transaction_locked_with_preloaded(
     progress: &RuntimeConfigMutationProgress,
     verify_external_inputs: bool,
     install: ImportPolicyInstall,
-) -> Result<(proto::ConfigTransactionApplyResponse, Vec<PeerKey>), ApplyFailure> {
+) -> Result<(proto::ConfigTransactionApplyResponse, SessionReport), ApplyFailure> {
     let (plan, candidate, typed_plan) = if let Some(planned) = preloaded {
         (planned.plan, planned.candidate, true)
     } else {
@@ -2968,17 +2969,23 @@ async fn apply_config_transaction_locked_with_preloaded(
                         plan.update_group_impact,
                     )),
                 },
-                Vec::new(),
+                SessionReport::default(),
             ));
         }
         RuntimeConfigTransactionStatus::Rejected => {
-            return Ok((rejected_response(plan.runtime_snapshot_token), Vec::new()));
+            return Ok((
+                rejected_response(plan.runtime_snapshot_token),
+                SessionReport::default(),
+            ));
         }
         RuntimeConfigTransactionStatus::Committable => {}
     }
 
     let Some(family) = apply_family(&plan.supported_sections) else {
-        return Ok((rejected_response(plan.runtime_snapshot_token), Vec::new()));
+        return Ok((
+            rejected_response(plan.runtime_snapshot_token),
+            SessionReport::default(),
+        ));
     };
 
     let peer_mgr_internal_tx = peer_mgr_internal_tx.ok_or_else(|| {
@@ -3069,7 +3076,7 @@ async fn apply_config_transaction_locked_with_preloaded(
         progress,
     )
     .await;
-    let (mut response, reset_sessions) = match committed {
+    let (mut response, sessions) = match committed {
         Ok(committed) => committed,
         Err(error) => {
             if error.fence_reason.is_none() {
@@ -3130,7 +3137,7 @@ async fn apply_config_transaction_locked_with_preloaded(
             reason,
         )
     })?;
-    Ok((response, reset_sessions))
+    Ok((response, sessions))
 }
 
 #[expect(
@@ -3149,7 +3156,7 @@ async fn commit_apply_family(
     update_group_impact: proto::UpdateGroupImpactPlan,
     install: ImportPolicyInstall,
     progress: &RuntimeConfigMutationProgress,
-) -> Result<(proto::ConfigTransactionApplyResponse, Vec<PeerKey>), ApplyFailure> {
+) -> Result<(proto::ConfigTransactionApplyResponse, SessionReport), ApplyFailure> {
     // ADR-0113 deliberately INVERTS ADR-0076's apply-live-before-persist
     // order for outbound prefix maxima. Applying a raise or removal first
     // would admit routes above the old maximum, and a later persistence
@@ -3219,7 +3226,7 @@ async fn prepare_outbound_prefix_limit_transaction(
 async fn finish_outbound_prefix_limit_transaction(
     deps: &FibTableControlDeps,
     prepared: Option<u64>,
-    committed: &Result<(proto::ConfigTransactionApplyResponse, Vec<PeerKey>), ApplyFailure>,
+    committed: &Result<(proto::ConfigTransactionApplyResponse, SessionReport), ApplyFailure>,
 ) -> Result<(), ApplyFailure> {
     let (Some(rib_tx), Some(txn)) = (deps.rib_tx.as_ref(), prepared) else {
         return Ok(());
@@ -3257,11 +3264,11 @@ async fn commit_apply_family_inner(
     update_group_impact: proto::UpdateGroupImpactPlan,
     install: ImportPolicyInstall,
     progress: &RuntimeConfigMutationProgress,
-) -> Result<(proto::ConfigTransactionApplyResponse, Vec<PeerKey>), ApplyFailure> {
+) -> Result<(proto::ConfigTransactionApplyResponse, SessionReport), ApplyFailure> {
     // Every full snapshot can move a gate, even if no live import chain
     // changes. Carry the direction of the confirmed revert through staging.
     let scope = full_snapshot_scope(install);
-    let mut reset_sessions = Vec::new();
+    let mut sessions = SessionReport::default();
     let response = match family {
         ApplyFamily::FibTables => {
             commit_fib_transaction(
@@ -3331,7 +3338,7 @@ async fn commit_apply_family_inner(
                 progress,
             )
             .await?;
-            reset_sessions = reset;
+            sessions.reset_sessions = reset;
             Ok(committable_response(
                 post_commit_runtime_snapshot_token,
                 supported_sections,
@@ -3352,10 +3359,12 @@ async fn commit_apply_family_inner(
                 progress,
             )
             .await?;
+            let message = peer_session_reshape_commit_message(&commit);
+            sessions.dynamic_bounce = commit.dynamic_bounce;
             Ok(committable_response(
                 post_commit_runtime_snapshot_token,
                 supported_sections,
-                peer_session_reshape_commit_message(&commit),
+                message,
                 Some(update_group_impact),
             ))
         }
@@ -3379,7 +3388,7 @@ async fn commit_apply_family_inner(
             ))
         }
     };
-    response.map(|response| (response, reset_sessions))
+    response.map(|response| (response, sessions))
 }
 
 #[expect(
@@ -3956,6 +3965,15 @@ async fn commit_static_neighbors_locked(
     Ok(())
 }
 
+/// What a committed transaction did to live sessions beyond applying the
+/// config in place. A confirmed rollback puts it in its outcome.
+#[derive(Default)]
+struct SessionReport {
+    /// Reset because the peer did not negotiate Route Refresh.
+    reset_sessions: Vec<PeerKey>,
+    dynamic_bounce: DynamicPeerBounceOutcome,
+}
+
 /// Outcome of a committed peer-group/session reshape transaction.
 struct PeerSessionReshapeCommit {
     /// Static members reconfigured in place with captured priors.
@@ -3966,8 +3984,9 @@ struct PeerSessionReshapeCommit {
 }
 
 /// Human text for a committed peer-group/session reshape: static reconfigure
-/// count, dynamic reset count, and any per-peer signaling failures (which keep
-/// their running config until reconnect — reported, never swallowed).
+/// count, dynamic reset count, any per-peer signaling failures (which keep
+/// their running config until reconnect — reported, never swallowed), and the
+/// members left running because they could not come back.
 fn peer_session_reshape_commit_message(commit: &PeerSessionReshapeCommit) -> String {
     let mut message = format!(
         "Committed peer-group/session reshape runtime config transaction.\n{} live session(s) reconfigured.\n",
@@ -3980,23 +3999,40 @@ fn peer_session_reshape_commit_message(commit: &PeerSessionReshapeCommit) -> Str
             commit.dynamic_bounce.signaled
         );
     }
-    if !commit.dynamic_bounce.failures.is_empty() {
-        let _ = writeln!(
-            message,
-            "{} dynamic session(s)/range(s) could not be signaled and keep their running config until they reconnect: {}",
-            commit.dynamic_bounce.failures.len(),
-            commit.dynamic_bounce.failures.join("; ")
-        );
+    for sentence in not_reset(&commit.dynamic_bounce) {
+        let _ = writeln!(message, "{sentence}");
     }
     message
+}
+
+/// One sentence for each kind of live dynamic session a reshape is not known
+/// to have reset. One that could not be signaled may already run the config
+/// in force, if an earlier reset did not reach it either.
+fn not_reset(bounce: &DynamicPeerBounceOutcome) -> Vec<String> {
+    let mut sentences = Vec::new();
+    if !bounce.failures.is_empty() {
+        sentences.push(format!(
+            "The reset of {} dynamic session(s)/range(s) could not be confirmed, so they may still run their old config until they reconnect: {}",
+            bounce.failures.len(),
+            bounce.failure_list()
+        ));
+    }
+    if !bounce.kept.is_empty() {
+        sentences.push(format!(
+            "{} live dynamic session(s) left running: {}. No configured range would accept them into their peer group again, so they keep their running config until they end.",
+            bounce.kept.len(),
+            bounce.kept_names()
+        ));
+    }
+    sentences
 }
 
 /// Commit a peer-group/session reshape transaction: durably stage the
 /// candidate on disk, stage the candidate snapshot, reconfigure the affected
 /// concrete static peers (capturing prior configs), publish the staged
 /// candidate, and roll back live peers + snapshot on a publication failure.
-/// After a successful publish, gracefully reset the live dynamic sessions accepted by
-/// the affected ranges — they re-accept under the committed (already staged)
+/// After a successful publish, gracefully reset the live dynamic sessions the
+/// affected ranges cover — they re-accept under the committed (already staged)
 /// config on reconnect. The dynamic reset is deliberately post-persist and
 /// best-effort: a failed transaction never flaps a dynamic peer, and a
 /// per-peer signaling failure degrades to the documented
@@ -4100,12 +4136,12 @@ async fn send_bounce_dynamic_range_peers(
     }
     let unavailable = |ranges: &[DynamicRangeTarget]| DynamicPeerBounceOutcome {
         signaled: 0,
+        kept: Vec::new(),
         failures: ranges
             .iter()
             .map(|range| {
                 format!(
-                    "{}/{} ({}): peer manager unavailable; live dynamic sessions keep \
-                     their running config until they reconnect",
+                    "{}/{} ({}): peer manager unavailable",
                     range.addr, range.prefix_len, range.peer_group
                 )
             })
@@ -4921,15 +4957,19 @@ fn peer_reconfigure_error_to_apply_error(
 /// The outcome of a completed commit-confirm rollback, naming the sessions
 /// it reset. A reset session is part of a successful rollback: the prior
 /// config is live, and the peer resends its routes under it.
-fn rollback_outcome(summary: &str, reset_sessions: &[PeerKey]) -> String {
-    if reset_sessions.is_empty() {
+fn rollback_outcome(summary: &str, sessions: &SessionReport) -> String {
+    let mut outcome = if sessions.reset_sessions.is_empty() {
         format!("{summary}.")
     } else {
         format!(
             "{summary}; {}.",
-            reset_sessions_without_route_refresh(reset_sessions)
+            reset_sessions_without_route_refresh(&sessions.reset_sessions)
         )
+    };
+    for sentence in not_reset(&sessions.dynamic_bounce) {
+        let _ = write!(outcome, " {sentence}");
     }
+    outcome
 }
 
 fn confirm_abort_rollback_error(

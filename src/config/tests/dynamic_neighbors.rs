@@ -95,6 +95,14 @@ fn dynamic_open_enforces_only_the_configured_asn_constraint() {
     ] {
         let cfg = parse(&dynamic_modes_toml(fields, asn)).unwrap();
         let peer = resolve_dynamic_modes(&cfg, asn).transport_config.peer;
+        let group = &cfg.dynamic_neighbors[0].peer_group;
+        for from in [65001, 65002, 65003] {
+            assert_eq!(
+                cfg.dynamic_range_accepts_asn(asn, group, u32::from(from)),
+                validate_open(&open_from(from), &peer).is_ok(),
+                "{fields}: AS {from}"
+            );
+        }
         let local = validate_open(&open_from(65001), &peer);
         if accepts_local {
             local.unwrap();
