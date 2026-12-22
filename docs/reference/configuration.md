@@ -4424,7 +4424,10 @@ route; an evaluation error also suppresses it (fail closed: an action that
 needs a value it cannot compute; a condition on a missing value is simply
 false, see [Conditions never fail](rpol-language.md#conditions-never-fail));
 only a clean reject lets the route continue to the neighbor's export chain,
-which still applies its modifications. Earlier export checks (split horizon, route
+which still applies its modifications. For each export decision, the
+`advertise_policy` checks and the export chain read the same set of dataset
+contents, even during a reload. This does not change when a `condition_policy`
+observation takes effect. Earlier export checks (split horizon, route
 reflection, family, LLGR, ORF, RFC 1997, route-server control) keep their
 order and their first denial. Suppression is a silent withdraw: it is not an
 export-policy denial and does not appear in policy counters. Under Add-Path

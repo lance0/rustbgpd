@@ -9,8 +9,9 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use rustbgpd_policy::PolicyChain;
+use rustbgpd_policy::datasets::{DatasetBindings, DatasetData, DatasetHandle, DatasetKind};
 use rustbgpd_policy::rpol::RpolFile;
-use rustbgpd_policy::sets::SetStore;
+use rustbgpd_policy::sets::{PrefixSet, PrefixSetEntry, SetStore};
 use tokio::time::advance;
 
 use super::*;
@@ -126,12 +127,22 @@ struct Shape {
     rr_client: bool,
     per_client_best: bool,
     add_path: bool,
+    vantage: Option<IpAddr>,
 }
 
 fn peer_up(
     manager: &mut RibManager,
     peer: Ipv4Addr,
     shape: Shape,
+) -> mpsc::Receiver<OutboundRouteUpdate> {
+    peer_up_with_policy(manager, peer, shape, None)
+}
+
+fn peer_up_with_policy(
+    manager: &mut RibManager,
+    peer: Ipv4Addr,
+    shape: Shape,
+    export_policy: Option<PolicyChain>,
 ) -> mpsc::Receiver<OutboundRouteUpdate> {
     let (outbound_tx, outbound_rx) = mpsc::channel(256);
     manager.handle_update(RibUpdate::PeerUp {
@@ -141,11 +152,11 @@ fn peer_up(
         peer_asn: if shape.ibgp { 65001 } else { 65100 },
         peer_router_id: Ipv4Addr::UNSPECIFIED,
         outbound_tx,
-        export_policy: None,
+        export_policy,
         sendable_families: ipv4_sendable(),
         is_ebgp: !shape.ibgp,
         route_reflector_client: shape.rr_client,
-        orr_vantage: None,
+        orr_vantage: shape.vantage,
         per_client_best: shape.per_client_best,
         interpret_rfc1997: true,
         add_path_send_families: if shape.add_path {
@@ -1546,35 +1557,233 @@ async fn restore_during_a_settle_window_reinstates_state_and_wire() {
     assert_eq!(withdrawn, BTreeSet::from([(v4(controlled()), 0)]));
 }
 
+fn data(prefix: Option<Ipv4Prefix>) -> DatasetData {
+    DatasetData::Prefix(PrefixSet::new(
+        prefix.map(|prefix| PrefixSetEntry::exact(v4(prefix))),
+    ))
+}
+
+fn dataset_chain(name: &str, handle: &Arc<DatasetHandle>, rule: &str) -> PolicyChain {
+    let mut bindings = DatasetBindings::new();
+    bindings.insert(Arc::clone(handle));
+    let compiled = RpolFile::parse(&format!(
+        "dataset prefix-set {name}\npolicy p {{ term t {{ if route.prefix in {name}{rule} }} }}"
+    ))
+    .unwrap()
+    .compile_policy_bound("p", &[], &mut SetStore::new(), &bindings)
+    .unwrap()
+    .unwrap();
+    PolicyChain::from_named(vec![rustbgpd_policy::NamedPolicy::from_rpol(
+        "p".to_string(),
+        Arc::new(compiled),
+    )])
+}
+
+// The old second predicate and the new first predicate each stop the route.
+// Neither live export nor explain may combine the two passing halves.
+#[tokio::test(start_paused = true)]
+async fn publication_between_export_walks_cannot_open_a_route() {
+    for shape in [
+        Shape::default(),
+        Shape {
+            add_path: true,
+            ..Shape::default()
+        },
+        Shape {
+            per_client_best: true,
+            ..Shape::default()
+        },
+        Shape {
+            ibgp: true,
+            rr_client: true,
+            vantage: Some(Ipv4Addr::new(10, 0, 1, 3).into()),
+            ..Shape::default()
+        },
+    ] {
+        for two_gates in [false, true] {
+            interleaved_export(shape, two_gates);
+        }
+    }
+}
+
+fn dataset_receiver(
+    shape: Shape,
+    two_gates: bool,
+    first: &Arc<DatasetHandle>,
+    second: &Arc<DatasetHandle>,
+) -> (RibManager, mpsc::Receiver<OutboundRouteUpdate>) {
+    let gate = |name, handle| {
+        definition(
+            dataset_chain(name, handle, " { accept } reject"),
+            ConditionalAdvertiseIf::Present,
+        )
+    };
+    let mut set = install_set(gate("first", first), &[TARGET]);
+    let export = if two_gates {
+        let mut next = gate("second", second);
+        next.name = Arc::from("other-gate");
+        set.attachments
+            .values_mut()
+            .next()
+            .unwrap()
+            .push(Arc::clone(&next.name));
+        set.definitions.push(next);
+        None
+    } else {
+        Some(dataset_chain("second", second, " { reject } accept"))
+    };
+    let mut manager = manager_with(set);
+    if shape.vantage.is_some() {
+        register_test_peer(&mut manager, ip(BYSTANDER), 0);
+        manager.handle_bgpls_routes_received(
+            ip(BYSTANDER),
+            crate::orr::fixtures::square_topology(BYSTANDER),
+            vec![],
+        );
+    }
+    let rx = peer_up_with_policy(&mut manager, TARGET, shape, export);
+    if let Some(vantage) = shape.vantage {
+        assert!(
+            manager.orr.spf.contains_key(&vantage),
+            "must take the ORR path"
+        );
+    }
+    (manager, rx)
+}
+
+fn move_prefix(from: Arc<DatasetHandle>, to: Arc<DatasetHandle>) {
+    let changes = [(from, data(None)), (to, data(Some(controlled())))];
+    assert_eq!(DatasetHandle::refresh_batch(changes).count(), 2);
+}
+
+fn interleaved_export(shape: Shape, two_gates: bool) {
+    use crate::manager::conditional_advertisement::AFTER_ADVERTISE_POLICY;
+    let first = Arc::new(DatasetHandle::new("first", DatasetKind::Prefix, data(None)));
+    let second = Arc::new(DatasetHandle::new(
+        "second",
+        DatasetKind::Prefix,
+        data(Some(controlled())),
+    ));
+    let (mut manager, mut rx) = dataset_receiver(shape, two_gates, &first, &second);
+    let publish = || {
+        let first = Arc::clone(&first);
+        let second = Arc::clone(&second);
+        AFTER_ADVERTISE_POLICY.set(Some(Box::new(move || move_prefix(second, first))));
+    };
+    publish();
+    announce(
+        &mut manager,
+        SOURCE,
+        vec![route(controlled(), SOURCE, 100, false)],
+    );
+    assert!(AFTER_ADVERTISE_POLICY.take().is_none());
+    assert_eq!(
+        drain(&mut rx),
+        Wire::default(),
+        "mixed decision, two gates: {two_gates}"
+    );
+    assert!(!has(&manager, TARGET, controlled()));
+
+    let reset = || {
+        move_prefix(Arc::clone(&first), Arc::clone(&second));
+        publish();
+    };
+    reset();
+    assert_eq!(
+        explain(&mut manager, TARGET, controlled()).decision,
+        ExplainDecision::Deny
+    );
+    assert!(AFTER_ADVERTISE_POLICY.take().is_none());
+    if shape.add_path {
+        // Best-path explain reports ranks on siblings, not the best.
+        announce(
+            &mut manager,
+            SOURCE2,
+            vec![route(controlled(), SOURCE2, 50, false)],
+        );
+        reset();
+        let (ranks, _) = explain_ranks_and_adj_rib_out(&mut manager, ip(TARGET), v4(controlled()));
+        assert!(AFTER_ADVERTISE_POLICY.take().is_none());
+        assert!(ranks.is_empty(), "{ranks:?}");
+    }
+    // A later decision sees fresh contents. Removing both stops must permit.
+    first.refresh(data(None)).unwrap();
+    announce(
+        &mut manager,
+        SOURCE,
+        vec![route(controlled(), SOURCE, 200, false)],
+    );
+    assert!(has(&manager, TARGET, controlled()));
+    assert_eq!(
+        explain(&mut manager, TARGET, controlled()).decision,
+        ExplainDecision::Advertise
+    );
+    if shape.add_path {
+        let (ranks, held) =
+            explain_ranks_and_adj_rib_out(&mut manager, ip(TARGET), v4(controlled()));
+        assert!(held.contains_key(&ip(SOURCE2)));
+        assert_eq!(ranks, held);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn conditional_pin_work_skips_unattached_peers() {
+    let frames = || {
+        super::super::slice_timing::group_work()
+            .get("conditional_dataset_frames")
+            .copied()
+            .unwrap_or_default()
+    };
+    for k in [8_u8, 32] {
+        let peers: Vec<_> = (1..=k).map(|i| Ipv4Addr::new(192, 0, 2, i)).collect();
+        let dataset = Arc::new(DatasetHandle::new(
+            "blocked",
+            DatasetKind::Prefix,
+            data(None),
+        ));
+        for attached in [false, true] {
+            let set = install_set(
+                definition(
+                    dataset_chain("blocked", &dataset, " { accept } reject"),
+                    ConditionalAdvertiseIf::Present,
+                ),
+                if attached { &peers } else { &[] },
+            );
+            let mut manager = manager_with(set);
+            manager.test_force_ungrouped = true;
+            let mut outputs: Vec<_> = peers
+                .iter()
+                .map(|&peer| {
+                    let export = dataset_chain("blocked", &dataset, " { reject } accept");
+                    peer_up_with_policy(&mut manager, peer, Shape::default(), Some(export))
+                })
+                .collect();
+            let before = frames();
+            announce(
+                &mut manager,
+                SOURCE,
+                vec![route(controlled(), SOURCE, 100, false)],
+            );
+            assert_eq!(
+                frames() - before,
+                if attached { 2 * usize::from(k) } else { 0 }
+            );
+            for (&peer, rx) in peers.iter().zip(&mut outputs) {
+                assert_eq!(drain(rx), wire(&[(controlled(), 0)], &[]));
+                let hits = manager.export_policy_for(ip(peer)).unwrap().hit_counters();
+                assert_eq!(hits.evals(), 1);
+            }
+        }
+    }
+}
+
 /// A dataset swap reaches both predicates: `ReevaluatePeerExportPolicies`
 /// re-gates an attached peer's `advertise_policy`, and a re-observation
 /// moves a `condition_policy` under the debounce.
 #[tokio::test(start_paused = true)]
 async fn dataset_swap_reaches_both_predicates() {
-    use rustbgpd_policy::datasets::{DatasetBindings, DatasetData, DatasetHandle, DatasetKind};
-    use rustbgpd_policy::sets::{PrefixSet, PrefixSetEntry};
-
-    let data = |prefix: Option<Ipv4Prefix>| {
-        DatasetData::Prefix(PrefixSet::new(prefix.map(|prefix| PrefixSetEntry {
-            prefix: v4(prefix),
-            ge: None,
-            le: None,
-        })))
-    };
     let dataset_policy = |name: &str, handle: &Arc<DatasetHandle>, extra: &str| {
-        let mut bindings = DatasetBindings::new();
-        bindings.insert(Arc::clone(handle));
-        let compiled = RpolFile::parse(&format!(
-            "dataset prefix-set {name}\npolicy p {{ term t {{ if route.prefix in {name}{extra} {{ accept }} reject }} }}"
-        ))
-        .unwrap()
-        .compile_policy_bound("p", &[], &mut SetStore::new(), &bindings)
-        .unwrap()
-        .unwrap();
-        PolicyChain::from_named(vec![rustbgpd_policy::NamedPolicy::from_rpol(
-            "p".to_string(),
-            Arc::new(compiled),
-        )])
+        dataset_chain(name, handle, &format!("{extra} {{ accept }} reject"))
     };
     let advertised_set = Arc::new(DatasetHandle::new(
         "controlled",
