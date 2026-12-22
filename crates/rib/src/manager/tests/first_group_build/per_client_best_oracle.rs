@@ -270,6 +270,58 @@ fn change_runner(
         .check(manager.loc_rib.get(&prefix).unwrap(), prefix, false);
 }
 
+// Only a role that can withhold a route needs the one-turn table, whichever
+// kind of group its client belongs to.
+#[test]
+fn only_a_role_that_withholds_routes_keeps_the_one_turn_table() {
+    use rustbgpd_wire::BgpRole;
+
+    let (mut manager, _tx, _) = fixture(1);
+    let mut n = 0;
+    for per_client in [false, true] {
+        for (role, paged) in [
+            (BgpRole::RouteServer, true),
+            (BgpRole::Provider, true),
+            (BgpRole::RouteServerClient, false),
+            (BgpRole::Customer, false),
+            (BgpRole::Peer, false),
+        ] {
+            let mut receivers = Vec::new();
+            // The first client builds the group's table, the second joins it.
+            for first in [true, false] {
+                n += 1;
+                manager.handle_update(RibUpdate::SetPeerExportContext {
+                    peer: receiver(n),
+                    session_id: 1,
+                    local_role: Some(role),
+                });
+                let (mut up, rx) = registration(&mut manager, n, false);
+                let RibUpdate::PeerUp {
+                    per_client_best, ..
+                } = &mut up
+                else {
+                    unreachable!()
+                };
+                *per_client_best = per_client;
+                manager.handle_update(up);
+                let context = format!("{role:?} per_client={per_client} first={first}");
+                if first {
+                    assert_eq!(manager.first_group_build.is_some(), paged, "{context}");
+                }
+                settle(&mut manager);
+                assert!(manager.grouped_member_of(receiver(n)).is_some());
+                let record = manager.live_sessions[&receiver(n)].last().unwrap();
+                assert_eq!(manager.paced_session_shape(record), paged, "{context}");
+                receivers.push(rx);
+            }
+            assert_eq!(
+                manager.grouped_member_of(receiver(n - 1)),
+                manager.grouped_member_of(receiver(n)),
+            );
+        }
+    }
+}
+
 #[test]
 fn per_client_best_founder_repairs_runner_up_churn_before_first_replay() {
     let mut candidates = inputs();
@@ -455,11 +507,11 @@ fn first_per_client_best_build_admits_only_eligible_unicast() {
     ] {
         let (mut up, _rx) = registration(&mut manager, n, case != WithoutControl);
         if case == WithRole {
-            // RFC 9234 OTC filtering stays on the synchronous builder.
+            // A role that can withhold a route stays on the one-turn builder.
             manager.handle_update(RibUpdate::SetPeerExportContext {
                 peer: receiver(n),
                 session_id: 1,
-                local_role: Some(rustbgpd_wire::BgpRole::RouteServer),
+                local_role: Some(rustbgpd_wire::BgpRole::RouteServerClient),
             });
         }
         let RibUpdate::PeerUp {
