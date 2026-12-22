@@ -14,10 +14,12 @@ mod dial_import;
 mod down_import_settle;
 mod established_import_claim;
 mod export_generation;
+mod group_move;
 mod import_pairing;
 mod import_probe;
 mod kept_input;
 mod limit_rollback;
+mod mixed_import;
 mod refused_policy;
 mod restart_reconnect;
 mod staged_commit;
@@ -183,7 +185,8 @@ fn manager_with_rib_and_roster_for(
 ) {
     let (rib_tx, rib_rx) = mpsc::channel(64);
     let (_query_tx, query_rx) = mpsc::channel(4);
-    let rib = RibManager::new(rib_rx, query_rx, None, None, BgpMetrics::new())
+    let cluster_id = config.cluster_id();
+    let rib = RibManager::new(rib_rx, query_rx, None, cluster_id, BgpMetrics::new())
         .with_conditional_advertisements(config.conditional_advertisement_set().unwrap());
     let exports = rib.export_roster();
     let rib_task = tokio::spawn(rib.run());
@@ -197,7 +200,7 @@ fn manager_with_rib_and_roster_for(
             .router_id
             .parse()
             .expect("configured router id"),
-        None,
+        cluster_id,
         None,
         BgpMetrics::new(),
         rib_tx.clone(),
@@ -300,26 +303,19 @@ async fn establish_peer_with(
     ));
     send_bgp_message(&mut client, &Message::Open(open)).await;
     send_bgp_message(&mut client, &Message::Keepalive).await;
-    if mgr.peers[&key(address)].pending_inbound.is_some() {
-        let notice = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let notice = mgr
-                    .session_notify_rx
-                    .recv()
-                    .await
-                    .expect("the session notification channel stays open");
-                if matches!(
-                    &notice,
-                     SessionNotification::OpenReceived { peer_addr, .. } if *peer_addr == address
-                ) {
-                    return notice;
-                }
+    // Handling the retired session's last notice can consume the candidate's
+    // OpenReceived in the same round. Wait for promotion, not a second notice.
+    if let Some(candidate) = mgr.peers[&key(address)].pending_inbound.as_ref() {
+        let id = candidate.session_id;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while mgr.peers[&key(address)].pending_inbound.is_some() {
+                let notice = mgr.session_notify_rx.recv().await.unwrap();
                 mgr.handle_session_notification(notice).await;
             }
         })
         .await
-        .expect("the source candidate reports its OPEN");
-        mgr.handle_session_notification(notice).await;
+        .expect("the inbound collision resolves");
+        assert_eq!(mgr.peers[&key(address)].session_id(), id);
     }
     await_peer_established(mgr, address).await;
     (client, mgr.peers[&key(address)].session_id())
