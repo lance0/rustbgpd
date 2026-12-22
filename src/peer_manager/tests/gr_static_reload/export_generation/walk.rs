@@ -228,33 +228,34 @@ struct Walk {
 }
 
 impl Walk {
-    /// Request a refresh. Returns what was announced before the replay, and
-    /// the replayed table.
+    /// Request a refresh. Returns everything announced until its end, even if
+    /// withdrawn again, and the replayed table.
     async fn refresh(&mut self) -> (BTreeSet<Ipv4Prefix>, BTreeSet<Ipv4Prefix>) {
         use rustbgpd_wire::{RouteRefreshMessage, RouteRefreshSubtype};
         let request = RouteRefreshMessage::new(Afi::Ipv4, Safi::Unicast);
         send_bgp_message(&mut self.socket, &Message::RouteRefresh(request)).await;
-        let (mut before, mut table, mut replaying) = (BTreeSet::new(), BTreeSet::new(), false);
+        let (mut heard, mut table, mut replaying) = (BTreeSet::new(), BTreeSet::new(), false);
         loop {
             let next = read_bgp_message(&mut self.socket, &mut self.buf);
             let next = tokio::time::timeout(Duration::from_secs(10), next).await;
             match next.expect("the refresh is answered") {
                 Message::RouteRefresh(marker) => match marker.subtype() {
                     RouteRefreshSubtype::BoRR => replaying = true,
-                    RouteRefreshSubtype::EoRR => return (before, table),
+                    RouteRefreshSubtype::EoRR => return (heard, table),
                     _ => {}
                 },
                 Message::Update(update) => {
                     let parsed = update.parse(true, false, &[]).unwrap();
                     let announced = parsed.announced.iter().map(|route| route.prefix);
-                    let announced = announced.filter(|prefix| prefix.addr.octets()[0] == 10);
+                    let announced: Vec<_> = announced
+                        .filter(|prefix| prefix.addr.octets()[0] == 10)
+                        .collect();
+                    heard.extend(&announced);
                     if replaying {
                         for route in &parsed.withdrawn {
                             table.remove(&route.prefix);
                         }
                         table.extend(announced);
-                    } else {
-                        before.extend(announced);
                     }
                 }
                 Message::Notification(reason) => panic!("unexpected close: {reason:?}"),
@@ -335,7 +336,7 @@ impl Walk {
 
     /// Refresh until the table is exactly `want`. While the closing install is
     /// owed, the previous gate may still withhold some of it. Returns what
-    /// was announced ahead of the replays.
+    /// was announced on the way.
     async fn settle(
         &mut self,
         want: &BTreeSet<Ipv4Prefix>,
@@ -345,8 +346,8 @@ impl Walk {
         let mut announced = BTreeSet::new();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
-            let (before, table) = self.refresh().await;
-            announced.extend(before);
+            let (heard, table) = self.refresh().await;
+            announced.extend(heard);
             if table == *want || (owed && table.is_subset(want)) {
                 return announced;
             }
@@ -457,6 +458,8 @@ async fn walk(seed: u64) {
             walk.f.mgr.run_due_reconciles().await;
         }
         relay.offering.store(false, Ordering::SeqCst);
+        // Answered only after the relay has finished its last offer.
+        advertised_count(&walk.f.mgr.rib_tx, walk.f.source_peer).await;
         if running.differs_in_contents_only(next) && change == Change::Reload && !was_owed {
             let sent = relay.gate_installs.load(Ordering::SeqCst) - installs;
             assert_eq!(sent, 0, "{label}: new contents alone install no gate");
@@ -470,11 +473,17 @@ async fn walk(seed: u64) {
         let routes: Vec<_> = (0..offers).chain([FIRST_OFFER]).flat_map(offer).collect();
         let want = routes.iter().copied();
         let want = want.filter(|prefix| settled.allows(class(*prefix)));
-        let announced = walk.settle(&want.collect(), owed, &label).await;
+        let mut announced = walk.settle(&want.collect(), owed, &label).await;
+        walk.f.rib_tx.send(update(&[], &routes)).await.unwrap();
+        loop {
+            let (heard, table) = walk.refresh().await;
+            announced.extend(heard);
+            if table.is_empty() {
+                break;
+            }
+        }
         let mixed = mixed(announced, running, next);
         assert_eq!(mixed, [], "{label}: neither configuration sends these");
-        walk.f.rib_tx.send(update(&[], &routes)).await.unwrap();
-        while !walk.refresh().await.1.is_empty() {}
         running = settled;
         was_owed = owed;
     }

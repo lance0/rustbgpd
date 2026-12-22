@@ -495,7 +495,7 @@ async fn a_deleted_ports_bound_session_does_not_follow_a_dataset_swap() {
 
 /// A new import chain that starts to read a changed dataset arrives with the
 /// new contents, so the refresh after its install is the only one it needs.
-/// `a_new_import_chain_accepts_what_its_dataset_allows` checks the routes.
+/// `a_new_import_chain_cannot_read_the_old_dataset` checks the routes.
 #[tokio::test]
 async fn an_import_chain_that_starts_reading_a_changed_dataset_refreshes_once() {
     let peers = |chain: &str| {
