@@ -2819,11 +2819,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         //      `apply_plan` and never land in `failed`, so once any
         //      InstallFdbNhg has been recorded permanent, the next
         //      pass sees `failed.is_empty()` even though the desired
-        //      Install never executed. A future operator config
-        //      change (or kernel upgrade) could clear the
-        //      suppression, at which point those NHIDs would have
-        //      been claimed. Cleanup must therefore block when any
-        //      FDB-NHG op is permanently suppressed.
+        //      Install never executed. The MAC may still forward
+        //      through a prior run's group, so deletion waits. The
+        //      phase still ends: the drift check repairs what a
+        //      refused write named, runs it again, and takes over
+        //      this deletion.
         //   2. Even with no suppression, the kernel snapshot may
         //      still hold FDB rows referencing adopted NHIDs (e.g.,
         //      a MAC whose Install hasn't been emitted yet because
@@ -2832,9 +2832,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         //      set: any adopted ID a kernel FDB row points at, plus
         //      its group members.
         //
-        // Marks `adoption_done` only on a fully-clean cleanup: no
-        // apply failures, no NHG suppression, every staged
-        // stale-delete succeeded. Otherwise next pass retries.
+        // Marks `adoption_done` when no apply failed and every
+        // staged stale-delete succeeded or was left to the drift
+        // check. Otherwise next pass retries.
         // Track whether adoption flipped to `true` *this* pass — the
         // first drift cycle has to wait one full `periodic_dump`
         // interval after that, otherwise we'd issue a second
@@ -4564,7 +4564,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                             tracing::warn!(
                                 ?op,
                                 error = %err,
-                                "dataplane op failed permanently; suppressed until op shape changes"
+                                "dataplane op failed permanently; suppressed until op shape \
+                                 changes, or until the next periodic check for port and \
+                                 nexthop-group writes"
                             );
                         }
                     }
@@ -4792,10 +4794,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     ///    `UpdateFdbNhgMembers` / `RemoveFdbNhg`), block cleanup
     ///    entirely. Permanently-suppressed ops `continue` out of
     ///    `apply_plan` without joining `failed`, so the outer
-    ///    `failed.is_empty()` gate alone can't detect this case;
-    ///    a future config change could clear the suppression and
-    ///    those NHIDs would have been claimed if Install had
-    ///    succeeded, so we mustn't pre-emptively delete them.
+    ///    `failed.is_empty()` gate alone can't detect this case.
+    ///    The refused MAC may still forward through a prior run's
+    ///    group: deleting that group also deletes the row, and a
+    ///    kernel dump can leave the row out.
     ///
     /// 2. **Retention set** — even without suppression, scan
     ///    `snapshot.iter_fdb()` for FDB rows whose `nh_id` is in
@@ -4804,8 +4806,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     ///    pointing at a group implies all its member NHs are still
     ///    in use even though we don't track them in `groups` yet).
     ///
-    /// Returns `true` only when (a) the suppression gate let
-    /// cleanup proceed, and (b) every staged delete succeeded. On
+    /// Returns `true` when every staged delete succeeded, or when the
+    /// suppression gate left them to the next drift check, which calls
+    /// this again. Startup adoption must not wait for that gate: only
+    /// the drift check repairs and retries a refused write. On
     /// per-ID failure the allocator slot stays reserved and the
     /// entry stays in `adopted_unreferenced` so the next reconcile
     /// pass retries — releasing the slot on a transient netlink
@@ -4827,10 +4831,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             tracing::warn!(
                 adopted = self.state.adopted_unreferenced.len(),
                 "adoption cleanup blocked: FDB-NHG op(s) permanently suppressed; \
-                 adopted IDs retained until suppression clears (op-shape change \
-                 or daemon restart)"
+                 adopted IDs retained while each periodic check retries the op(s)"
             );
-            return false;
+            return true;
         }
 
         // (2) Retention set from kernel snapshot. Walk every FDB row;
@@ -22628,6 +22631,37 @@ mod accepted_probe_tests {
     #[tokio::test(start_paused = true)]
     async fn nexthop_startup_retry_preserves_detached_member_after_lost_replace() {
         startup_retry(true).await;
+    }
+
+    /// The check creates the lost group but gets no answer. The next pass
+    /// installs the refused MAC all the same.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn refused_mac_returns_after_an_unconfirmed_group_repair() {
+        let dp = crate::in_memory::InMemoryDataplane::new();
+        let h = dp.handle();
+        h.set_probe(vni(100), InstanceProbe::Ready);
+        let (mut actor, mut reports, tx) = flood_test_actor(dp);
+        tx.send_replace(Arc::new(startup_intent(1)));
+        actor.reconcile_once_for_test().await;
+        assert!(actor.state.adoption_done);
+        let mac = MacAddress::new([2, 0, 0, 0, 0, 1]);
+        let id = h.kernel_fdb_nh_id(vni(100), mac).unwrap();
+        h.force_remove_fdb(vni(100), None, mac);
+        h.force_remove_nexthop_op(id).unwrap();
+        while reports.try_recv().is_ok() {}
+        actor.reconcile_once_for_test().await;
+        assert_eq!(reports.try_recv().unwrap().failed.len(), 1);
+
+        tokio::time::advance(actor.config.periodic_dump).await;
+        actor.dataplane.lose_group_ack = true;
+        actor.reconcile_once_for_test().await;
+        assert!(!actor.dataplane.lose_group_ack, "no group was written");
+        assert!(h.nexthop_ops().contains_key(&id));
+        assert_eq!(h.kernel_fdb_nh_id(vni(100), mac), None);
+        assert_eq!(actor.state.nhg_refusals_due, Some(Instant::now()));
+        actor.reconcile_once_for_test().await;
+        assert_eq!(h.kernel_fdb_nh_id(vni(100), mac), Some(id));
     }
 
     async fn missing_nexthop_inventory(l3: bool) {

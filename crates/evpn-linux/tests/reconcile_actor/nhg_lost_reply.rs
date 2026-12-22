@@ -1120,3 +1120,64 @@ async fn group_drops_a_withdrawn_vtep_after_a_lost_member_returns() {
         h.shutdown().await;
     }
 }
+
+/// One MAC fails while the daemon starts, and another program flushes the
+/// nexthops before its retry. Both writes are then refused with startup
+/// adoption still open.
+#[tokio::test(start_paused = true)]
+async fn macs_refused_during_startup_return() {
+    let mut h = spawn();
+    h.handle.inject_failure_io(Some(install(2, false)));
+    let failed = publish(&mut h, 1, grouped(&[1, 2])).await.failed;
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    flush_nexthops(&h, &[1]);
+    let refused = h.next_report().await.failed;
+    assert_eq!(refused.len(), 2, "{refused:?}");
+    assert!(refused.iter().all(|failure| failure.retry_in_ms == 0));
+    wait(&mut h, 125).await;
+    for id in 1..=2 {
+        assert_eq!(kernel_vteps(&h, id), VTEPS.map(ipa), "MAC {id}");
+    }
+    h.shutdown().await;
+}
+
+/// A refused MAC still forwards through the group of an earlier run. That
+/// group stays until the MAC has moved to a new one.
+#[tokio::test(start_paused = true)]
+async fn refused_mac_keeps_the_group_of_an_earlier_run() {
+    use rustbgpd_evpn_linux::nh_id_alloc::{NHG_TAG, VTEP_NH_TAG};
+    let mut h = spawn();
+    let (member, group) = (VTEP_NH_TAG | 1, NHG_TAG | 1);
+    let gateway = ipa(VTEPS[0]);
+    for (id, kind) in [
+        (member, KernelNexthopKind::Member { gateway }),
+        (
+            group,
+            KernelNexthopKind::Group {
+                member_ids: vec![member],
+            },
+        ),
+    ] {
+        let nexthop = rustbgpd_evpn_linux::dataplane::KernelNexthop { id, kind };
+        h.handle.pre_load_nexthop_op(nexthop);
+    }
+    let mut row = other_group_row(1);
+    row.nh_id = Some(group);
+    h.handle.pre_load_fdb(vni(100), row);
+    for _ in 0..3 {
+        let op = install(1, false);
+        h.handle.inject_failure_permission_denied(Some(op));
+    }
+    let failed = publish(&mut h, 1, grouped(&[1])).await.failed;
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    // One pass ends startup adoption, then two checks are refused again.
+    for _ in 0..3 {
+        wait(&mut h, 60).await;
+        assert_eq!(kernel_vteps(&h, 1), [gateway]);
+    }
+    wait(&mut h, 125).await;
+    assert_eq!(kernel_vteps(&h, 1), VTEPS.map(ipa));
+    let nexthops = h.handle.nexthop_ops();
+    assert!(!nexthops.contains_key(&group) && !nexthops.contains_key(&member));
+    h.shutdown().await;
+}
