@@ -12,6 +12,27 @@ const DISCARDED: &str = "bgp_vpn_flowspec_nlri_discarded_total";
 
 mod shutdown;
 
+pub(super) fn local_rule((afi, safi): (Afi, Safi)) -> FlowSpecRoute {
+    let vpn = vpn_rule(afi, 40);
+    FlowSpecRoute {
+        rule: vpn.rule,
+        afi,
+        rd: (safi == Safi::FlowSpecVpn).then_some(vpn.rd),
+        peer: PeerId::LOCAL,
+        attributes: AttrSet::new(vec![
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath { segments: vec![] }),
+        ]),
+        received_at: Instant::now(),
+        origin_type: rustbgpd_rib::RouteOrigin::Local,
+        peer_router_id: Ipv4Addr::UNSPECIFIED,
+        is_stale: false,
+        is_llgr_stale: false,
+        path_id: 0,
+        received_as_path: None,
+    }
+}
+
 /// The next message the peer receives. A missing message fails the test
 /// instead of leaving it waiting forever.
 async fn read_message(server: &mut tokio::net::TcpStream) -> Message {

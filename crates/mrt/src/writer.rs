@@ -1258,4 +1258,44 @@ mod tests {
         assert!(published.exists());
         assert!(!newer.exists());
     }
+
+    #[test]
+    fn output_and_run_descriptors_are_close_on_exec() {
+        use nix::fcntl::{FcntlArg, FdFlag, fcntl};
+
+        let dir = private_tempdir();
+        let config = retaining(dir.path(), 10);
+        let output = open_output_dir(&config).unwrap();
+        let flags = FdFlag::from_bits_truncate(fcntl(&output.file, FcntlArg::F_GETFD).unwrap());
+        assert!(flags.contains(FdFlag::FD_CLOEXEC));
+
+        let mut dump = StreamingDump::new(&config).unwrap();
+        let run = dump.create_run().unwrap();
+        let flags = FdFlag::from_bits_truncate(fcntl(&run, FcntlArg::F_GETFD).unwrap());
+        assert!(flags.contains(FdFlag::FD_CLOEXEC));
+    }
+
+    #[test]
+    fn flushing_a_stage_writes_buffered_bytes_to_disk() {
+        for compress in [false, true] {
+            let dir = private_tempdir();
+            let config = MrtWriterConfig {
+                compress,
+                ..retaining(dir.path(), 10)
+            };
+            let mut dump = StreamingDump::new(&config).unwrap();
+            dump.write_all(b"flush-visible").unwrap();
+            dump.flush().unwrap();
+            let entry = std::fs::read_dir(dir.path())
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap();
+            assert!(
+                entry.metadata().unwrap().len() > 0,
+                "compress={compress}: flush must write buffered stage bytes"
+            );
+            drop(dump);
+        }
+    }
 }

@@ -3873,4 +3873,299 @@ mod tests {
         assert_eq!(manifest.identity.views.len(), 512);
         assert!(load_warm_bundle(&dir, &expected(&id), freshness()).is_ok());
     }
+
+    #[test]
+    fn warm_bundle_limits_and_validation_boundaries() {
+        assert_eq!(MAX_WARM_BUNDLE_MANIFEST_BYTES, 8 * 1024 * 1024);
+        assert_eq!(MAX_WARM_BUNDLE_SNAPSHOT_BYTES, 512 * 1024 * 1024);
+        assert_eq!(MAX_OPAQUE_GENERATION_BYTES, 128);
+        assert_eq!(MAX_PIT_VIEW_BYTES, 65_535);
+        assert_eq!(STREAM_BUFFER_BYTES, 16 * 1024);
+
+        let id = identity();
+        assert!(validate_identity(&id).is_ok());
+        let mut zero = id.clone();
+        zero.created_at_utc_seconds = 0;
+        assert!(validate_identity(&zero).is_ok());
+        let mut negative = id.clone();
+        negative.created_at_utc_seconds = -1;
+        assert!(matches!(
+            validate_identity(&negative),
+            Err(WarmBundleError::InvalidOpaqueIdentity { .. })
+        ));
+
+        assert!(validate_opaque("field", "abcd", 4).is_ok());
+        for value in ["", "abcde", "ab\ncd"] {
+            assert!(matches!(
+                validate_opaque("field", value, 4),
+                Err(WarmBundleError::InvalidOpaqueIdentity { .. })
+            ));
+        }
+        assert!(validate_digest("digest", SHA).is_ok());
+        for bad in [
+            "a".repeat(63),
+            "A".repeat(64),
+            format!("{SHA}g"),
+            String::new(),
+        ] {
+            assert!(matches!(
+                validate_digest("digest", &bad),
+                Err(WarmBundleError::InvalidDigest { .. })
+            ));
+        }
+        let valid_artifact = WarmBundleArtifactV1 {
+            path: snapshot_name(SHA),
+            size_bytes: MAX_WARM_BUNDLE_SNAPSHOT_BYTES,
+            sha256: SHA.to_string(),
+        };
+        assert!(validate_snapshot_path(&valid_artifact).is_ok());
+        for bad in [".", "..", "a/b", "a\\b", "snapshot-wrong.mrt"] {
+            let mut artifact = valid_artifact.clone();
+            artifact.path = bad.to_string();
+            assert!(
+                matches!(
+                    validate_snapshot_path(&artifact),
+                    Err(WarmBundleError::InvalidSnapshotPath { .. })
+                ),
+                "{bad}"
+            );
+        }
+        let mut manifest = WarmBundleManifestV1 {
+            format_version: WARM_BUNDLE_FORMAT_VERSION,
+            identity: id.clone(),
+            snapshot: valid_artifact,
+            view_route_counts: vec![0; id.views.len()],
+        };
+        assert!(validate_manifest_structure(&manifest).is_ok());
+        manifest.snapshot.size_bytes += 1;
+        assert!(matches!(
+            validate_manifest_structure(&manifest),
+            Err(WarmBundleError::FileTooLarge {
+                role: "snapshot",
+                ..
+            })
+        ));
+
+        let mut expected_empty = expected(&id);
+        expected_empty.views.clear();
+        assert!(matches!(
+            validate_expected(&expected_empty),
+            Err(WarmBundleError::EmptyViews)
+        ));
+        let mut expected_opaque = expected(&id);
+        expected_opaque.checkpoint_generation.clear();
+        assert!(matches!(
+            validate_expected(&expected_opaque),
+            Err(WarmBundleError::InvalidOpaqueIdentity { .. })
+        ));
+
+        let freshness = WarmBundleFreshnessV1 {
+            now_utc_seconds: NOW,
+            max_age_seconds: 60,
+            max_future_skew_seconds: 5,
+        };
+        assert!(validate_freshness(NOW + 5, freshness).is_ok());
+        assert!(matches!(
+            validate_freshness(NOW + 6, freshness),
+            Err(WarmBundleError::FutureTimestamp)
+        ));
+        assert!(validate_freshness(NOW - 60, freshness).is_ok());
+        assert!(matches!(
+            validate_freshness(NOW - 61, freshness),
+            Err(WarmBundleError::Expired)
+        ));
+        assert!(is_ipv6_link_local("fe80::1".parse().unwrap()));
+        assert!(!is_ipv6_link_local("2001:db8::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn warm_bundle_descriptor_and_temp_entry_guards() {
+        use nix::fcntl::{FcntlArg, FdFlag, fcntl};
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = opened(&temp);
+        let fd_flags =
+            |file: &File| FdFlag::from_bits_truncate(fcntl(file, FcntlArg::F_GETFD).unwrap());
+        assert!(fd_flags(&dir.file).contains(FdFlag::FD_CLOEXEC));
+        let child = temp.path().join("child");
+        fs::create_dir(&child).unwrap();
+        fs::set_permissions(&child, fs::Permissions::from_mode(0o700)).unwrap();
+        let child_dir = WarmBundleDirectory::open_at(&dir.file, temp.path(), "child").unwrap();
+        assert!(fd_flags(&child_dir.file).contains(FdFlag::FD_CLOEXEC));
+        for bad in ["", ".", "..", "a/b", "a/"] {
+            assert!(matches!(
+                WarmBundleDirectory::open_at(&dir.file, temp.path(), bad),
+                Err(WarmBundleError::InvalidSnapshotPath { .. })
+            ));
+        }
+        let file_path = temp.path().join("artifact");
+        fs::write(&file_path, b"abcd").unwrap();
+        fs::set_permissions(&file_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let entry =
+            open_entry(&dir, "artifact", "artifact", OFlag::O_RDONLY, Mode::empty()).unwrap();
+        assert!(fd_flags(&entry).contains(FdFlag::FD_CLOEXEC));
+
+        let fifo = temp.path().join("fifo");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+        let fd =
+            nix::fcntl::open(&fifo, OFlag::O_RDONLY | OFlag::O_NONBLOCK, Mode::empty()).unwrap();
+        assert!(matches!(
+            validate_owner_mode(&File::from(fd), &fifo, "fifo", false),
+            Err(WarmBundleError::UnsafeFileType { .. })
+        ));
+
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o500)).unwrap();
+        let error = create_temp(&dir, "manifest.json").unwrap_err();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        match error {
+            WarmBundleError::Io { source, .. } => {
+                assert_eq!(source.kind(), io::ErrorKind::PermissionDenied);
+            }
+            other => panic!("unexpected create_temp error: {other}"),
+        }
+    }
+
+    #[test]
+    fn bounded_helpers_accept_exact_caps_and_reject_overflow() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = opened(&temp);
+        fs::write(temp.path().join("artifact"), b"abcd").unwrap();
+        fs::set_permissions(
+            temp.path().join("artifact"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        assert!(read_entry_bounded(&dir, "artifact", "artifact", 4).is_ok());
+        assert!(matches!(
+            read_entry_bounded(&dir, "artifact", "artifact", 3),
+            Err(WarmBundleError::FileTooLarge { .. })
+        ));
+
+        let path = temp.path().join("hash");
+        fs::write(&path, b"abcd").unwrap();
+        let mut file = File::open(&path).unwrap();
+        assert_eq!(
+            hash_file_bounded(&mut file, &path, "snapshot", 4)
+                .unwrap()
+                .0,
+            4
+        );
+        let mut file = File::open(&path).unwrap();
+        assert!(matches!(
+            hash_file_bounded(&mut file, &path, "snapshot", 3),
+            Err(WarmBundleError::FileTooLarge { .. })
+        ));
+        assert_eq!(
+            read_open_file_bounded(File::open(&path).unwrap(), &path, "snapshot", 4, 4).unwrap(),
+            b"abcd"
+        );
+        assert!(matches!(
+            read_open_file_bounded(File::open(&path).unwrap(), &path, "snapshot", 3, 4),
+            Err(WarmBundleError::FileTooLarge { .. })
+        ));
+
+        let mut writer = BoundedManifestWriter::new(5);
+        writer.write_all(b"12345").unwrap();
+        assert!(writer.write(b"x").is_err());
+    }
+
+    #[test]
+    fn cleanup_unlink_fault_marks_first_candidate_and_empty_cleanup_skips_sync() {
+        let empty = tempfile::tempdir().unwrap();
+        let empty_dir = opened(&empty);
+        assert_eq!(
+            scavenge_owned_entries_inner(&empty_dir, FaultPoint::CleanupDirSync)
+                .unwrap()
+                .removed(),
+            0
+        );
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = opened(&temp);
+        let id = identity();
+        let current = write_warm_bundle(&dir, id.clone(), &valid_snapshot(&id)).unwrap();
+        let first = snapshot_name(&"0".repeat(64));
+        let second = snapshot_name(&"f".repeat(64));
+        assert_ne!(first, current.snapshot.path);
+        assert_ne!(second, current.snapshot.path);
+        fs::write(temp.path().join(&first), b"first").unwrap();
+        fs::write(temp.path().join(&second), b"second").unwrap();
+        let report = scavenge_owned_entries_inner(&dir, FaultPoint::CleanupUnlink).unwrap();
+        assert_eq!(report.removed(), 1);
+        assert_eq!(report.failed(), 1);
+        assert!(
+            report
+                .first_failure()
+                .is_some_and(|error| error.to_string().contains(&first))
+        );
+        assert!(temp.path().join(&first).exists());
+        assert!(!temp.path().join(&second).exists());
+    }
+
+    #[test]
+    fn recovered_snapshot_with_only_one_counter_is_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = opened(&temp);
+        let id = identity();
+        let full = recovered_attributes();
+        for attributes in [full[..4].to_vec(), full[4..].to_vec()] {
+            let mut snapshot = valid_snapshot(&id);
+            let record_offset = last_record_offset(&snapshot);
+            let payload_len = u32::from_be_bytes(
+                snapshot[record_offset + 8..record_offset + 12]
+                    .try_into()
+                    .unwrap(),
+            );
+            let attr_len_offset = snapshot.len() - 2;
+            assert_eq!(&snapshot[attr_len_offset..], &[0, 0]);
+            snapshot[attr_len_offset..]
+                .copy_from_slice(&u16::try_from(attributes.len()).unwrap().to_be_bytes());
+            snapshot[record_offset + 8..record_offset + 12].copy_from_slice(
+                &(payload_len + u32::try_from(attributes.len()).unwrap()).to_be_bytes(),
+            );
+            snapshot.extend_from_slice(&attributes);
+            assert!(matches!(
+                write_warm_bundle(&dir, id.clone(), &snapshot),
+                Err(WarmBundleError::RecoveredMrtData { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn scavenge_does_not_treat_unsafe_manifest_as_missing() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = opened(&temp);
+        let target = temp.path().join("manifest-target");
+        fs::write(&target, b"{}").unwrap();
+        symlink(&target, temp.path().join(WARM_BUNDLE_MANIFEST_FILE)).unwrap();
+        assert!(scavenge_owned_entries_inner(&dir, FaultPoint::None).is_err());
+
+        let stale = snapshot_name(SHA);
+        fs::write(temp.path().join(&stale), b"stale").unwrap();
+        assert!(scavenge_owned_entries_inner(&dir, FaultPoint::None).is_err());
+        assert!(temp.path().join(&stale).is_file());
+
+        assert!(
+            cleanup_owned_candidates(&dir, CleanupManifestGuard::Missing, FaultPoint::None, None)
+                .is_err()
+        );
+        assert!(temp.path().join(&stale).is_file());
+    }
+
+    #[test]
+    fn replacing_a_manifest_leaves_no_temporary_backup() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = opened(&temp);
+        let first = identity();
+        write_warm_bundle(&dir, first.clone(), &valid_snapshot(&first)).unwrap();
+        let mut second = first.clone();
+        second.checkpoint_generation = "boot-42".to_string();
+        write_warm_bundle(&dir, second.clone(), &valid_snapshot(&second)).unwrap();
+        let leftovers: Vec<_> = fs::read_dir(temp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with('.'))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp entries: {leftovers:?}");
+    }
 }
