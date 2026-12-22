@@ -366,7 +366,16 @@ impl RibManager {
                     .get(&peer)
                     .is_some_and(crate::adj_rib_out::AdjRibOut::has_local_export_sources)
             {
-                for &key in updates.clone().flat_map(|u| &u.withdraw) {
+                for key in updates.clone().flat_map(|u| {
+                    u.withdraw.iter().copied().chain(
+                        u.announce
+                            .iter()
+                            .filter(|r| {
+                                Some(r.peer) != u.announce_source_exclusion && r.peer != LOCAL_PEER
+                            })
+                            .map(|r| (r.prefix, r.path_id)),
+                    )
+                }) {
                     self.replacement_checkpoint(false);
                     if self.adj_ribs_out[&peer]
                         .local_export_source(&key.0, key.1)

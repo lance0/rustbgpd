@@ -229,7 +229,7 @@ fn learn(manager: &mut RibManager, flowspec_announced: Vec<FlowSpecRoute>) {
     drain_route_chunks(manager);
 }
 
-fn end_session(manager: &mut RibManager, family: (Afi, Safi)) {
+pub(super) fn end_session(manager: &mut RibManager, family: (Afi, Safi)) {
     end_session_id(manager, SESSION, family);
 }
 

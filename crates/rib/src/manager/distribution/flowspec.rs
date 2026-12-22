@@ -742,6 +742,7 @@ impl RibManager {
             return changed_keys;
         }
 
+        self.recheck_helper_stale_flowspec(&changed_keys);
         let lens = self.loc_rib.family_lens();
         crate::manager::helpers::set_loc_rib_prefixes(
             &self.metrics,

@@ -8365,10 +8365,9 @@ impl RibManager {
                     rib_out.reserve_rtc_with(additional, &mut checkpoint);
                     tick(None, true);
                 }
-                // Queued is not delivered: a session ending first leaves an
-                // exempt row it withdrew stale at a GR helper, and this table
-                // will no longer name it. Read its provenance before the commit.
-                let queued_exempt_withdrawals: Vec<super::ExemptKey> = if hold_active {
+                // Neither a withdrawal nor a replacement proves the helper
+                // read it. Save the displaced exemption before losing its source.
+                let mut queued_exempt_withdrawals: Vec<super::ExemptKey> = if hold_active {
                     let unicast = withdraw
                         .iter()
                         .inspect(|_| checkpoint())
@@ -8421,7 +8420,13 @@ impl RibManager {
                 }
                 for route in &flowspec_announce {
                     tick(Some("family_commit"), false);
-                    rib_out.insert_flowspec(route.clone());
+                    if let Some(old) = rib_out.replace_flowspec(route.clone())
+                        && hold_active
+                        && old.peer == LOCAL_PEER
+                        && route.peer != LOCAL_PEER
+                    {
+                        queued_exempt_withdrawals.push(old.selection_key().into());
+                    }
                 }
                 for key in &flowspec_withdraw {
                     tick(Some("family_commit"), false);
@@ -8508,12 +8513,17 @@ impl RibManager {
                         .filter(|route| announce_source_exclusion != Some(route.peer))
                     {
                         checkpoint();
-                        rib_out.set_local_export_source(
-                            (route.prefix, route.path_id),
-                            committed_local_sources
-                                .get(&(route.prefix, route.path_id))
-                                .copied(),
-                        );
+                        let key = (route.prefix, route.path_id);
+                        let source = committed_local_sources.get(&key).copied();
+                        if hold_active
+                            && !source.is_some_and(|s| s.deferral_exempt)
+                            && rib_out
+                                .local_export_source(&key.0, key.1)
+                                .is_some_and(|s| s.deferral_exempt)
+                        {
+                            queued_exempt_withdrawals.push(key.into());
+                        }
+                        rib_out.set_local_export_source(key, source);
                     }
                 }
                 queued_exempt_withdrawals

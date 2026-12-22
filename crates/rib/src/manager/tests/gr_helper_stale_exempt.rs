@@ -2942,7 +2942,11 @@ fn carried_keys_are_grouped_by_family() {
     for family in 0..4 {
         for rd in [None, Some(rustbgpd_wire::RouteDistinguisher([0xff; 8]))] {
             let rule = make_flowspec_route(SOURCE).rule;
-            keys.push(super::ExemptKey::FlowSpec(family, Arc::new((rd, rule))));
+            keys.push(super::ExemptKey::FlowSpec(
+                family,
+                Arc::new((rd, rule)),
+                rd.is_some(),
+            ));
         }
     }
     assert!(keys.is_sorted());
