@@ -721,6 +721,8 @@ pub(in crate::manager) struct GroupRibOut {
     /// Non-owning older universe; removed keys stay unadmitted and new OLD
     /// keys use charged sparse additions. Storage lives only in the ledger.
     recovery_snapshot: Option<admitted_recovery::SnapshotHandle>,
+    /// The hinted pool still names exactly the group's unicast keys and slots.
+    recovery_keys_current: bool,
     /// Received RTC/reflection input beside the single post-policy EVPN body.
     pub(in crate::manager) evpn_inputs: FastMap<rustbgpd_wire::EvpnRouteKey, EvpnGroupInput>,
     pub(in crate::manager) evpn_policy_denied:
@@ -1067,6 +1069,7 @@ impl GroupRibOut {
             table: AdjRibOut::with_capacity(GROUP_FILTERED_PLACEHOLDER, capacity)
                 .with_vpn_key_log(),
             recovery_snapshot: None,
+            recovery_keys_current: false,
             evpn_inputs: FastMap::default(),
             evpn_policy_denied: FastMap::default(),
             source_attrs: PolicyRows::default(),
@@ -1307,6 +1310,9 @@ impl GroupRibOut {
     /// Commit one staged delta into the group table, keeping the
     /// source-count and next-hop-override residue in sync.
     fn apply_delta(&mut self, delta: &GroupDelta) {
+        // Only insertions and removals invalidate the pool's inverse positions.
+        // Attribute edits and source flips keep the same key and slot; capture
+        // subtracts today's sources, never a previous member's exclusions.
         let key = (delta.prefix, delta.path_id);
         self.rs_index_proof = None;
         if let Some(log) = &mut self.inventory_log {
@@ -1344,6 +1350,8 @@ impl GroupRibOut {
             if old_peer != Some(route.peer) {
                 if let Some(old_peer) = old_peer {
                     self.dec_source(old_peer, &delta.prefix);
+                } else {
+                    self.recovery_keys_current = false;
                 }
                 self.inc_source(route.peer, &delta.prefix);
             }
@@ -1352,6 +1360,7 @@ impl GroupRibOut {
                 .table
                 .withdraw_returning_peer(&delta.prefix, delta.path_id)
             {
+                self.recovery_keys_current = false;
                 self.dec_source(old_peer, &delta.prefix);
             }
             if !self.source_control_passthrough {
@@ -3014,7 +3023,7 @@ impl RibManager {
         }
         super::with_executor_handoff(|| {
             self.with_replacement_readiness(|manager| {
-                manager.capture_group_admitted_keys_with_readiness(peer, true)
+                manager.capture_group_admitted_keys_with_readiness(peer, true, false)
             })
         });
     }
@@ -3073,7 +3082,11 @@ impl RibManager {
         // Activate the interior checkpoints without admitting other work.
         super::with_executor_handoff(|| {
             self.with_replacement_readiness(|manager| {
-                manager.capture_group_admitted_keys_with_readiness(peer, mark_dirty_on_refusal)
+                manager.capture_group_admitted_keys_with_readiness(
+                    peer,
+                    mark_dirty_on_refusal,
+                    false,
+                )
             })
         })
     }
@@ -3107,7 +3120,14 @@ impl RibManager {
         }
         for (gid, members) in cohorts {
             if let [peer] = members[..] {
-                if self.capture_group_admitted_keys(peer) {
+                // A lone shared-capture candidate needs no cohort walk if
+                // split horizon is its only per-member exclusion.
+                let plain = !self.peer_rs_control.contains_key(&peer);
+                if super::with_executor_handoff(|| {
+                    self.with_replacement_readiness(|manager| {
+                        manager.capture_group_admitted_keys_with_readiness(peer, true, plain)
+                    })
+                }) {
                     captured.push(peer);
                 }
                 continue;
@@ -3299,7 +3319,7 @@ impl RibManager {
         else {
             return begun
                 .into_iter()
-                .filter(|&peer| self.capture_begun_group_admitted_keys(peer, true))
+                .filter(|&peer| self.capture_begun_group_admitted_keys(peer, true, false))
                 .collect();
         };
         #[cfg(test)]
@@ -3341,12 +3361,14 @@ impl RibManager {
         // on it is sealed.
         if !captured.is_empty()
             && let Some(group) = self.group_ribs.get_mut(&gid)
+            && group.recovery_snapshot != capture.handle
         {
+            group.recovery_keys_current = true;
             group.recovery_snapshot = capture.handle;
         }
         self.refresh_group_recovery_gauges();
         for peer in capture.individual {
-            if self.capture_begun_group_admitted_keys(peer, true) {
+            if self.capture_begun_group_admitted_keys(peer, true, false) {
                 captured.push(peer);
             }
         }
@@ -3356,7 +3378,7 @@ impl RibManager {
     /// Test oracle: a proof served by a cohort capture equals the member's
     /// own group projection, key for key.
     #[cfg(test)]
-    fn assert_cohort_proof_matches_own_capture(&self, peer: PeerId) {
+    pub(in crate::manager) fn assert_cohort_proof_matches_own_capture(&self, peer: PeerId) {
         use admitted_recovery::Key;
         let group = &self.group_ribs[&self.grouped_member_of(peer).expect("grouped")];
         let rs_control = self
@@ -3399,6 +3421,7 @@ impl RibManager {
         &mut self,
         peer: PeerId,
         mark_dirty_on_refusal: bool,
+        plain: bool,
     ) -> bool {
         let mut checkpoint = self.group_capture_checkpoint();
         if let Err(error) = self.with_summary_recovery_ledger(None, |ledger, _, _, live| {
@@ -3407,7 +3430,7 @@ impl RibManager {
             self.record_group_recovery_refusal(peer, error, mark_dirty_on_refusal);
             return false;
         }
-        self.capture_begun_group_admitted_keys(peer, mark_dirty_on_refusal)
+        self.capture_begun_group_admitted_keys(peer, mark_dirty_on_refusal, plain)
     }
 
     #[expect(
@@ -3418,6 +3441,7 @@ impl RibManager {
         &mut self,
         peer: PeerId,
         mark_dirty_on_refusal: bool,
+        plain: bool,
     ) -> bool {
         use admitted_recovery::Key;
         let gid = self.grouped_member_of(peer);
@@ -3507,6 +3531,7 @@ impl RibManager {
         } else {
             let mut capture = |ledger: &mut admitted_recovery::AdmittedRecovery,
                                group: Option<&GroupRibOut>,
+                               ribs: &HashMap<PeerId, crate::adj_rib_in::AdjRibIn>,
                                rejected: Option<&HashSet<ExactExportKey>>,
                                limits: Option<
                 &super::outbound_prefix_limits::OutboundPrefixLimits,
@@ -3559,15 +3584,25 @@ impl RibManager {
                         Key::Vpn(key.nlri_key, key.path_id)
                     })
                 };
-                let result = ledger.capture_full_old_with_checkpoint(
-                    peer,
-                    group.recovery_snapshot,
-                    &group.table,
-                    true,
-                    project_uc,
-                    project_vpn,
-                    &mut checkpoint,
-                );
+                let shortcut = if plain {
+                    ledger.capture_plain_old(peer, group, ribs, &mut checkpoint)
+                } else {
+                    Ok(None)
+                };
+                let result = match shortcut {
+                    Ok(Some(outcome)) => Ok(outcome),
+                    // An optional allocation refused once must go straight
+                    // to flat capture, not try to build the same pool twice.
+                    other => ledger.capture_full_old_with_checkpoint(
+                        peer,
+                        group.recovery_snapshot,
+                        &group.table,
+                        other.is_ok(),
+                        project_uc,
+                        project_vpn,
+                        &mut checkpoint,
+                    ),
+                };
                 if let Ok(outcome) = &result {
                     snapshot_handle = outcome.handle;
                 }
@@ -3583,6 +3618,7 @@ impl RibManager {
                     capture(
                         ledger,
                         group,
+                        &manager.ribs,
                         manager.peer_unexportable.get(&peer),
                         manager.outbound_prefix_limits.get(&peer),
                         live,
@@ -3592,6 +3628,7 @@ impl RibManager {
                 capture(
                     &mut self.pending_group_admitted,
                     gid.and_then(|gid| self.group_ribs.get(&gid)),
+                    &self.ribs,
                     self.peer_unexportable.get(&peer),
                     self.outbound_prefix_limits.get(&peer),
                     None,
@@ -3604,10 +3641,11 @@ impl RibManager {
             self.adj_rib_out_commit_stats.group_capture_projections += projections.get();
         }
         if let (Some(gid), Some(handle)) = (gid, snapshot_handle) {
-            self.group_ribs
-                .get_mut(&gid)
-                .expect("captured group")
-                .recovery_snapshot = Some(handle);
+            let group = self.group_ribs.get_mut(&gid).expect("captured group");
+            if group.recovery_snapshot != Some(handle) {
+                group.recovery_keys_current = true;
+                group.recovery_snapshot = Some(handle);
+            }
         }
         if let Err(error) = result {
             self.record_group_recovery_refusal(peer, error, mark_dirty_on_refusal);
@@ -3699,10 +3737,10 @@ impl RibManager {
                     .flatten()
             });
         if let Some(handle) = handle {
-            self.group_ribs
-                .get_mut(&gid)
-                .expect("captured group")
-                .recovery_snapshot = Some(handle);
+            let group = self.group_ribs.get_mut(&gid).expect("captured group");
+            // An empty proof can already own a different, older pool.
+            group.recovery_keys_current &= group.recovery_snapshot == Some(handle);
+            group.recovery_snapshot = Some(handle);
         }
     }
 

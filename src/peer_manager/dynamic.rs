@@ -467,8 +467,7 @@ impl PeerManager {
         managed: &ManagedPeerState,
     ) -> bool {
         managed
-            .accepted_dynamic_range
-            .as_ref()
+            .carry_over_range()
             .is_some_and(|accepted| self.dynamic_range_admits(accepted, managed.remote_asn))
     }
 
@@ -687,7 +686,7 @@ impl PeerManager {
             refresh: managed.pending_refresh,
             export_apply: managed.pending_export_apply,
             graceful_shutdown: managed.advertise_graceful_shutdown,
-            accepted_range: managed.accepted_dynamic_range.clone(),
+            accepted_range: managed.carry_over_range().cloned(),
             remote_asn: managed.remote_asn,
         };
         let cap = self.dynamic_neighbor_limit as usize;

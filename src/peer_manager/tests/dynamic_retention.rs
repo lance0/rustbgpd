@@ -661,6 +661,35 @@ async fn unretained_member_goes_at_idle_and_a_removed_range_takes_a_retained_one
     rib_task.abort();
 }
 
+/// A reset member's routes are retained for the range that accepts it next.
+/// Its running session still names the range that accepted it.
+#[tokio::test]
+async fn a_reset_member_of_a_narrowed_range_is_retained_in_the_new_range() {
+    let (mut mgr, _rib_tx, rib_task) = manager_with_rib();
+    let mut client = accept(&mut mgr).await;
+    establish_restarting(&mut mgr, &mut client).await;
+    let accepted = mgr.peers[&key(MEMBER)].accepted_dynamic_range.clone();
+    mgr.current_config.dynamic_neighbors[0].prefix = "127.0.0.0/28".into();
+    mgr.dynamic_ranges = PeerManager::parse_dynamic_ranges(&mgr.current_config);
+    let range = mgr.dynamic_ranges[0].accepted_attribution();
+    assert_ne!(accepted.as_ref(), Some(&range));
+    let target = rustbgpd_api::peer_types::DynamicRangeTarget {
+        addr: range.addr,
+        prefix_len: range.prefix_len,
+        peer_group: range.peer_group.clone(),
+    };
+
+    let outcome = mgr
+        .bounce_dynamic_peers_for_ranges(&[target], &[], u64::MAX)
+        .await;
+
+    assert_eq!(outcome.signaled, 1, "{outcome:?}");
+    assert_eq!(mgr.peers[&key(MEMBER)].accepted_dynamic_range, accepted);
+    drop_until_idle(&mut mgr, client).await;
+    assert_eq!(mgr.retained_dynamic[&key(MEMBER)].accepted, range);
+    rib_task.abort();
+}
+
 /// A retained member has no session to reset. A purge of its group leaves it
 /// waiting; it takes the new settings when it reconnects.
 #[tokio::test]

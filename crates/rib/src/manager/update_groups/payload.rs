@@ -514,8 +514,12 @@ pub(in crate::manager) struct CleanPolicyTransitionInventory {
     pub(in crate::manager) withdraw: crate::update::SharedWithdrawals,
     pub(in crate::manager) announce: std::sync::Arc<Vec<Route>>,
     pub(in crate::manager) next_hop_override: std::sync::Arc<Vec<Option<NextHopAction>>>,
-    /// The RFC 7947 control rule of each `announce` row (empty: all `0`).
+    /// RFC 7947 rule IDs or, for action comparisons, one shared silence
+    /// mask. The two uses are mutually exclusive.
     pub(in crate::manager) rules: std::sync::Arc<Vec<u32>>,
+    pub(in crate::manager) compare_actions: bool,
+    /// Once a mixed class claims the column, later classes may only read it.
+    pub(in crate::manager) action_exclusion: Option<Arc<crate::update::RuleExclusion>>,
     pub(in crate::manager) classes: Box<super::RuleClasses>,
     /// Each cohort RS ASN's rewritten rows, built after the inventory when
     /// any row carries a rule and the cohort has rs-control members.
@@ -528,6 +532,17 @@ pub(in crate::manager) struct CleanPolicyTransitionInventory {
 }
 
 impl CleanPolicyTransitionInventory {
+    /// If no writer owns the payload (including all-silent commits), the
+    /// actor must release the route shells in pages. Take the last reference
+    /// atomically: the writer can drain its envelope during the commit.
+    pub(in crate::manager) fn take_unsent_actions(&mut self) -> Option<Vec<Route>> {
+        if self.compare_actions && self.announce.len() > crate::loc_rib::REGISTRATION_PAGE_SIZE {
+            Arc::into_inner(std::mem::take(&mut self.announce))
+        } else {
+            None
+        }
+    }
+
     /// The interned control set of row `index`, `None` for rule `0`.
     #[cfg(test)]
     pub(in crate::manager) fn row_control(
@@ -593,6 +608,7 @@ pub(in crate::manager) struct CleanPolicyTransitionInventoryBuilder {
     pub(super) next_hop_override: Vec<Option<NextHopAction>>,
     pub(super) rules: Vec<u32>,
     pub(super) classes: Box<super::RuleClasses>,
+    pub(super) compare_actions: bool,
     pub(super) permit_totals: HashMap<Option<String>, u64>,
     pub(super) permit_by_source: HashMap<PeerId, HashMap<Option<String>, u64>>,
 }
@@ -631,8 +647,9 @@ impl CleanPolicyTransitionInventoryBuilder {
         checkpoint(true);
         let next_hop_override = Arc::new(self.next_hop_override);
         checkpoint(true);
-        // An all-zero column carries no rule: keep the envelope's default.
-        let rules = if self.classes.is_empty() {
+        // Reuse the aligned column for receiver comparisons rather than
+        // allocating or initializing a second vector under the fence.
+        let rules = if self.classes.is_empty() && !self.compare_actions {
             Arc::default()
         } else {
             Arc::new(self.rules)
@@ -664,6 +681,8 @@ impl CleanPolicyTransitionInventoryBuilder {
             next_hop_override,
             rules,
             classes: self.classes,
+            compare_actions: self.compare_actions,
+            action_exclusion: None,
             variants: Box::default(),
             permit_totals: self.permit_totals,
             permit_by_source: self.permit_by_source,

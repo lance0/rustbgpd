@@ -53,7 +53,7 @@ impl Receiver {
 
 struct Fleet {
     manager: RibManager,
-    _tx: mpsc::Sender<RibUpdate>,
+    tx: mpsc::Sender<RibUpdate>,
     writers: Vec<PeerId>,
     receivers: Vec<Receiver>,
 }
@@ -74,6 +74,16 @@ fn register(
     rs_control: bool,
     odd: Option<Odd>,
 ) -> mpsc::Receiver<OutboundRouteUpdate> {
+    register_session(manager, index, 1, rs_control, odd)
+}
+
+fn register_session(
+    manager: &mut RibManager,
+    index: usize,
+    session_id: u64,
+    rs_control: bool,
+    odd: Option<Odd>,
+) -> mpsc::Receiver<OutboundRouteUpdate> {
     let peer = member(index);
     let owner = u64::try_from(index).unwrap() + 1;
     let encoder = if odd == Some(Odd::Narrow) {
@@ -83,18 +93,18 @@ fn register(
     };
     manager.handle_update(RibUpdate::SetPeerExportEncoder {
         peer,
-        session_id: 1,
+        session_id,
         encoder,
     });
     if rs_control {
         manager.handle_update(RibUpdate::SetPeerRsControl {
             peer,
-            session_id: 1,
+            session_id,
             rs_control_asn: Some(RS_AS),
         });
     }
     let (outbound_tx, outbound_rx) = mpsc::channel(CAP);
-    let mut up = test_peer_up(peer, 1, outbound_tx);
+    let mut up = test_peer_up(peer, session_id, outbound_tx);
     if let RibUpdate::PeerUp {
         peer_asn,
         negotiated_orf_recv,
@@ -153,7 +163,7 @@ fn fleet(k: usize, rs_control: bool, odd: Option<(usize, Odd)>) -> Fleet {
     }
     let mut fleet = Fleet {
         manager,
-        _tx: tx,
+        tx,
         writers,
         receivers,
     };
@@ -278,6 +288,269 @@ impl Fleet {
 
 fn no_suppression(_: usize) -> Vec<Prefix> {
     Vec::new()
+}
+
+#[tokio::test(start_paused = true)]
+async fn lone_full_writer_projects_no_rows_in_the_actor() {
+    for rows in [1_024_usize, 4_096] {
+        let mut f = fleet(2, false, None);
+        f.receivers.iter_mut().for_each(Receiver::read);
+        for block in 0..rows / 512 {
+            f.announce(external(), 0, 10 + block, 512);
+            f.receivers.iter_mut().for_each(Receiver::read);
+        }
+        let size = f.rows();
+        assert_eq!(size, rows + ROWS + 1 + 2 * OWN);
+        f.fill(0);
+        let before = slice_timing::group_work();
+        let projections = f.projections();
+        f.tx.try_send(routes_from(external(), 0, 9, 1)).unwrap();
+        f.manager.rx.close();
+        f.manager = Box::pin(f.manager.run_actor()).await;
+        f.assert_all_missed_with_proof(&[member(0)]);
+        let work = slice_timing::group_work();
+        let delta = |key: &str| work[key] - before.get(key).copied().unwrap_or(0);
+        assert_eq!(f.projections() - projections, 0);
+        assert_eq!(delta("capture_mask_words"), size.div_ceil(64));
+        assert_eq!(delta("capture_source_probes"), OWN);
+        f.heal();
+        f.assert_exact(no_suppression);
+    }
+}
+
+impl Fleet {
+    fn check_capture(&mut self, index: usize, projections: usize) {
+        let peer = self.writers[index];
+        let before = self.projections();
+        assert_eq!(
+            self.manager.capture_group_admitted_keys_batch(&[peer]),
+            [peer]
+        );
+        assert_eq!(self.projections() - before, projections);
+        self.manager.assert_cohort_proof_matches_own_capture(peer);
+    }
+
+    fn check_stopped_writer(&self, index: usize) {
+        let proof = self
+            .manager
+            .pending_group_admitted
+            .get(&self.writers[index])
+            .unwrap();
+        let sent = &self.receivers[index].admitted;
+        assert_eq!(proof.len(), sent.len());
+        for &key in sent.keys() {
+            assert!(proof.contains(&ExactExportKey::Unicast(key, 0)), "{key}");
+        }
+    }
+}
+
+#[test]
+fn attribute_and_source_changes_keep_pool_positions_but_not_exclusions() {
+    use super::super::lifecycle::test_session_routes_received;
+    let mut f = fleet(3, false, None);
+    f.receivers[1..].iter_mut().for_each(Receiver::read);
+    let key = prefix(1, 0);
+    let IpAddr::V4(addr) = external().addr() else {
+        unreachable!()
+    };
+    let mut row = make_route_with_lp(key, addr, 200);
+    f.manager
+        .handle_update(test_routes_received(external(), vec![row.clone()]));
+    drain_route_chunks(&mut f.manager);
+    f.assert_all_missed_with_proof(&[member(0)]);
+    f.check_capture(1, 0);
+    f.manager.release_group_admitted_keys(member(1));
+    // The alternate has identical attributes and next hop. Removing the
+    // original leaves the same key but changes who must not receive it.
+    set_peer(&mut row, member(1));
+    f.manager
+        .handle_update(test_session_routes_received(member(1), 1, vec![row]));
+    drain_route_chunks(&mut f.manager);
+    let key = Prefix::V4(key);
+    f.withdraw(external(), 0, key);
+    assert_eq!(
+        f.manager.group_ribs[&f.gid()]
+            .table
+            .get(&key, 0)
+            .unwrap()
+            .peer,
+        member(1)
+    );
+    f.check_capture(1, 0);
+    assert!(
+        !f.manager
+            .pending_group_admitted
+            .get(&member(1))
+            .unwrap()
+            .contains(&ExactExportKey::Unicast(key, 0))
+    );
+    f.manager.release_group_admitted_keys(member(1));
+    f.check_stopped_writer(0);
+    f.receivers[1..].iter_mut().for_each(Receiver::read);
+    f.announce(external(), 0, 9, 1);
+    f.check_capture(2, 2 * f.rows());
+    f.manager.release_group_admitted_keys(member(2));
+    f.check_stopped_writer(0);
+    f.heal();
+    f.assert_exact(no_suppression);
+}
+
+#[test]
+fn cohort_recapture_does_not_make_an_old_pool_current() {
+    let mut f = fleet(5, false, None);
+    f.receivers[2..].iter_mut().for_each(Receiver::read);
+    // The first two writers hold the pool from before the insertion.
+    f.announce(external(), 0, 9, 1);
+    f.assert_all_missed_with_proof(&f.writers[..2]);
+    f.receivers[2..].iter_mut().for_each(Receiver::read);
+    // The next cohort can share that pool with a sparse addition. The
+    // last writer must still include the new key in its own proof.
+    let cohort = &f.writers[2..4];
+    assert_eq!(f.manager.capture_group_admitted_keys_batch(cohort), cohort);
+    assert!(
+        f.receivers[4]
+            .admitted
+            .contains_key(&Prefix::V4(prefix(9, 0)))
+    );
+    assert_eq!(
+        f.manager.capture_group_admitted_keys_batch(&[member(4)]),
+        [member(4)]
+    );
+    for index in 0..5 {
+        f.check_stopped_writer(index);
+    }
+}
+
+#[test]
+fn losing_paths_and_filtered_prefixes_do_not_hide_own_winners() {
+    let mut f = fleet(2, false, None);
+    let rows = f.rows();
+    let peer = member(0);
+    // Prefix 1 has an external winner, 9 is absent from the group, and
+    // 100 is ours. Multiple received paths still cost one probe per prefix.
+    let mut row = make_route(prefix(1, 0), Ipv4Addr::LOCALHOST);
+    set_peer(&mut row, peer);
+    let input = f.manager.ribs.get_mut(&peer).unwrap();
+    for id in 1..rows - OWN {
+        row.path_id = u32::try_from(id).unwrap();
+        input.insert(row.clone());
+    }
+    row.prefix = Prefix::V4(prefix(9, 0));
+    let probes = || {
+        slice_timing::group_work()
+            .get("capture_source_probes")
+            .copied()
+            .unwrap_or(0)
+    };
+    for (id, projections, expected) in [(1, 0, OWN + 2), (2, 2 * rows, 0)] {
+        row.path_id = id;
+        f.manager.ribs.get_mut(&peer).unwrap().insert(row.clone());
+        let before = probes();
+        f.check_capture(0, projections);
+        assert_eq!(probes() - before, expected);
+        f.check_stopped_writer(0);
+        f.manager.release_group_admitted_keys(peer);
+    }
+}
+
+#[test]
+fn changed_input_falls_back_without_building_another_pool() {
+    for replace in [false, true] {
+        let mut f = fleet(2, false, None);
+        let input = f.manager.ribs.get_mut(&member(0)).unwrap();
+        assert!(input.withdraw(&Prefix::V4(prefix(100, 1)), 0));
+        if replace {
+            // Equal count, wrong second winner. The first bit was already cleared.
+            let mut row = make_route(prefix(101, 0), Ipv4Addr::LOCALHOST);
+            set_peer(&mut row, member(0));
+            input.insert(row);
+        }
+        let before = slice_timing::group_work();
+        f.check_capture(0, 2 * f.rows());
+        f.check_stopped_writer(0);
+        let after = slice_timing::group_work();
+        assert_eq!(
+            after["capture_pool_keys"] - before.get("capture_pool_keys").copied().unwrap_or(0),
+            f.rows()
+        );
+        f.check_capture(1, 0);
+    }
+}
+
+#[test]
+fn lone_control_member_still_checks_suppressions() {
+    let mut f = fleet(2, true, None);
+    f.check_capture(1, 2 * f.rows());
+    f.check_stopped_writer(1);
+    assert!(!f.receivers[1].admitted.contains_key(&tagged()));
+}
+
+#[test]
+fn refused_plain_pool_takes_flat_capture_once() {
+    let mut f = fleet(2, false, None);
+    let ledger = &mut f.manager.pending_group_admitted;
+    ledger.insert_empty(member(5)).unwrap();
+    ledger.insert_empty(member(6)).unwrap();
+    ledger.remove(&member(6));
+    ledger.fail_next_allocation_for_test();
+    let attempts = ledger.optional_share_attempts_for_test();
+    f.check_capture(0, 2 * f.rows());
+    f.check_stopped_writer(0);
+    assert_eq!(
+        f.manager
+            .pending_group_admitted
+            .optional_share_attempts_for_test(),
+        attempts + 1
+    );
+}
+
+proptest::proptest! {
+    #[test]
+    fn staggered_refusals_and_rejoin_keep_each_writers_own_keys(
+        edits in proptest::collection::vec((0usize..32, 0usize..3, proptest::bool::ANY), 1..48)
+    ) {
+        let mut f = fleet(3, false, None);
+        f.receivers.iter_mut().for_each(Receiver::read);
+        for (n, owner, add) in edits {
+            let from = if owner == 2 {external()} else {member(owner)};
+            let block = 3 + n + owner * 32;
+            let session = u64::from(owner != 2);
+            if add {
+                f.announce(from, session, block, 1);
+            } else {
+                f.withdraw(from, session, Prefix::V4(prefix(block, 0)));
+            }
+            f.receivers.iter_mut().for_each(Receiver::read);
+        }
+        f.fill(0);
+        f.check_capture(0, 0);
+        f.manager.release_group_admitted_keys(member(0));
+        f.withdraw(external(), 0, Prefix::V4(prefix(1, 0)));
+        f.receivers[1..].iter_mut().for_each(Receiver::read);
+        f.check_capture(1, 2 * f.rows());
+        f.manager.release_group_admitted_keys(member(1));
+        // Restoring the old row count does not restore the old slot identity.
+        f.announce(external(), 0, 200, 1);
+        f.receivers[1..].iter_mut().for_each(Receiver::read);
+        f.fill(1);
+        f.check_capture(1, 2 * f.rows());
+        f.manager.release_group_admitted_keys(member(1));
+        f.withdraw(external(), 0, Prefix::V4(prefix(1, 1)));
+        f.assert_all_missed_with_proof(&[member(0), member(1)]);
+        f.check_stopped_writer(0);
+        f.check_stopped_writer(1);
+        f.manager.handle_update(RibUpdate::PeerDown {peer:member(0), session_id:1});
+        drain_source_departure(&mut f.manager);
+        assert!(!f.manager.pending_group_admitted.contains_key(&member(0)));
+        f.check_stopped_writer(1);
+        f.receivers[2].read();
+        f.receivers[0] = Receiver {
+            rx: Some(register_session(&mut f.manager, 0, 2, false, None)),
+            ..Receiver::default()
+        };
+        f.heal();
+        f.assert_exact(no_suppression);
+    }
 }
 
 /// The work contract: K clean, full members of one group capture in one
