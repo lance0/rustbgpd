@@ -1,0 +1,93 @@
+# Which RIB inputs may pass the queue head?
+
+Run `just check-inbound-order` from the workspace root with Java, Bash and
+GNU coreutils. [The shared runner](../tlc.sh) checks the TLA+ tools 1.7.4
+jar against its pinned hash. The first run needs curl unless `TLA2TOOLS_JAR`
+points to a local copy. This is a local TLC check, not a Rust replay.
+
+[InboundOrder](InboundOrder.tla) gives each arrival a number. One RIB
+processes it immediately. The other parks it, then chooses between FIFO,
+the first eligible small UPDATE and work on a running departure. More
+input can arrive between steps. At every empty queue with no job, compare
+both received tables (including stale bits), the Loc-RIB and the stable
+client's table. For example, if a stale winner goes away at End-of-RIB
+and a second source then announces the prefix, the client must see the
+withdrawal. Comparing only the last winner would miss that error.
+
+## What the checks mean
+
+- `History` compares changes per prefix, including withdrawals, with one
+  message per distribution window. Repeating a row is not a change. The
+  relative order of different prefixes can change. In the daemon a wider
+  window can also coalesce intermediate changes. The [Rust oracle](../../crates/rib/src/manager/tests/inbound_overtake_oracle.rs)
+  checks that case separately.
+- `PerPeer` compares each session's sequence of admitted numbers with the
+  corresponding prefix of the FIFO sequence. `Inbound` compares the sender's
+  paths and stale set at every sweep and the rows left afterwards.
+- `Outbound` lets the client's initial marker become due at any cut. When
+  it goes out, the received rows must match a fresh selection over admitted
+  input. A refresh sends a full image before its basic End-of-RIB. Its
+  answer can include an UPDATE that passed the request. It must cover the
+  table at dispatch, not the one at arrival. Queued work alone does not
+  hold a marker. `Tables` also checks the number of answers at rest.
+- `Position` keeps the remaining arrival numbers in order. `HeadService`
+  allows one ordinary pass, then requires the head at the next ordinary
+  admission, even if the last pass was during departure. `Paid` allows one
+  extra pass per 16,384 completed input slots, retired keys or receiver-keys
+  during a job. A pass spends the whole balance. FIFO dispatch of an
+  independent head costs no such credit. `Fenced` checks admission against
+  the job's original keys even after the source loses its last path.
+
+The bound counts **admissions**, not polls or milliseconds. Inspections,
+queries and failed attempts that put the same head back spend no admission.
+Each page consumes one item and each dispatch removes one message. With
+finite input only the drained state can loop; TLC checks for deadlock.
+
+## Action map
+
+Paths below are in [the RIB manager](../../crates/rib/src/manager/). The
+mapping is manual. The overtake tests live in `tests/inbound_overtake.rs`.
+
+| Model | Rust |
+|---|---|
+| `Arrive`, `Across`, `Candidate` | `parked_primaries.rs`: `classify`, `Ahead::could_pass`, `Ahead::passes`, `read_ahead`, `decide_tail` |
+| `CanPass`, `Dispatch`, `Admit` | `mod.rs`: `take_overtake`, `drain_primary_unit`, `run_actor`, `admit_fifo`; `parked_primaries.rs`: `small_head`, `take_candidate`, `admitted`, `put_classified` |
+| `Apply`, `Complete`, `Publish` | `mod.rs`: `handle_update`, `traced_route_chunk`; `peer_lifecycle.rs`: `handle_peer_up`, `handle_peer_down`; `route_refresh.rs`: `handle_route_refresh_request`, `resolve_end_of_rib_with_readiness` |
+| `Begin`, `Independent` | `source_departure.rs`: `install_source_departure`, `SourceDeparture::independent_routes`; `graceful_restart.rs`: `RetentionPages::source_left` |
+| `Page`, `Finish` | `source_departure.rs`: `poll_source_departure_unit`, `select_departure_input_page`, `advance_source_departure`; `graceful_restart.rs`: `retention_page` |
+| `Send`, refresh answer | `eor_hold.rs`: `eor_holds`, `settle_eor_now`; `source_departure.rs`: `finish_source_departure_markers`; `route_refresh.rs`: `handle_route_refresh_request` |
+
+## Bounds and exceptions
+
+Two unicast senders, one possible BGP-LS supplier and one stable client.
+Two visible prefixes. Fresh paths beat stale paths; A wins ties except at
+the client when the supplier makes B closer. Five starts cover one path,
+a stale path, competing paths, topology and a selection gate that can arm
+on A's return. TLC explores up to three arrivals from `Inputs` and four
+six-message orders with arbitrary service between arrivals. They cover
+repeated passes of one head, reconnect, partial replay and stale sweep.
+One job detaches a table, marks it stale, or removes a `NO_LLGR` path on
+promotion. Each page represents a full credit's work, including one page
+outside the visible prefixes. Selection and delivery of a page are atomic.
+
+The small message has one row (Rust admits up to 16). A bulk message has
+one visible key. Refresh uses the large-table case (at least 10,000 prefixes
+including background routes); below that threshold it stays FIFO. The
+model rechecks eligibility at every seam, so it can also try orders lost
+to a one-time parking decision, a read budget or a missed opportunity.
+It omits the hash index, queue capacity, timer cutoffs, staged session
+context, competing jobs, writer backpressure and transport. A refresh is
+one complete answer, not a coalesced cohort or a request during a hold.
+
+**No outbound prefix limit.** With one free slot, admitting y before x can
+change which route the client gets permanently. The daemon disables the
+lane for any such limit. Conditional advertisements and RFC 9117 FlowSpec
+validation also couple different prefixes and are excluded. Selection
+holds are included: the lane closes even before the gate arms, and release
+is atomic here. Other families, Add-Path, policy changes, session collisions
+and the details of best-path ranking are outside this check.
+
+[The recipe](check.sh) requires examples of ordinary and paged passes,
+including two passes of the same head. It then removes one rule at a time.
+Each negative run must violate its named invariant with TLC exit 12. A
+parse error, timeout or failure of a different property fails the recipe.
