@@ -658,19 +658,21 @@ containerlab is the test harness — not "where feasible," but the default. Ever
 
 ### Fuzzing
 
-23 libFuzzer targets across seven crates, each with its own `fuzz/` workspace:
+33 libFuzzer targets across seven crates, each with its own `fuzz/` workspace:
 
 - `crates/wire/fuzz` (13) — OPEN / UPDATE / message and Route Refresh
   decoding, Route Distinguisher parsing, and per-family NLRI decoders
   (FlowSpec, EVPN, BGP-LS, MPLS-VPN, labeled-unicast, RT-Constrain) plus an
   EVPN encode target and a canonical structured UPDATE encoder target.
-- `crates/policy/fuzz` (4) — `.rpol` compilation, dataset parsing, mixed-chain compilation, and mixed-chain explain/live-walk agreement.
+- `crates/policy/fuzz` (6) — `.rpol` compilation, dataset parsing, mixed-chain compilation, mixed-chain explain/live-walk agreement, formatter idempotence/policy equivalence, and file-graph resolution/confinement.
 - `crates/mrt/fuzz` (2) — snapshot-reader drain and warm-bundle manifest.
 - `crates/bfd/fuzz` (1) — BFD control-packet decoding.
 - `crates/rpki/fuzz` (1) — RTR PDU decoding.
 - `crates/evpn/fuzz` (1) — Route Target parsing.
-- `crates/cli/fuzz` (1) — the `rbgp diff snapshot` BMP and MRT capture
-  adapters.
+- `crates/cli/fuzz` (9) — the `rbgp diff snapshot` BMP and MRT capture
+  adapters and NDJSON snapshot parser, BIRD/FRR/GoBGP config importers, daemon
+  configuration loading and reload diff/classification, gNMI dial-out path
+  parsing, and startup state-file readers.
 
 Run them per crate — `cd` into the owning crate and use `cargo fuzz list` /
 `cargo fuzz run <target>` on the pinned nightly. Tracked seed corpora live

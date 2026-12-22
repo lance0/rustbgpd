@@ -1757,6 +1757,8 @@ them bounds how long a turn takes.
   ([`tests/stalled_receiver_oracle.rs`](../../crates/rib/src/manager/tests/stalled_receiver_oracle.rs)),
   and a selection hold against a reference model
   ([`tests/selection_deferral_oracle.rs`](../../crates/rib/src/manager/tests/selection_deferral_oracle.rs)).
+  A [TLA+ model](../../formal/update-groups/README.md) checks the records
+  that update groups keep for this.
 - **A withdrawal names a route the receiver holds.** The update-group
   oracle checks it in every interval, and the refresh tests named under
   [Refresh, ORF and RT-Constrain](#refresh-orf-and-rt-constrain) check it

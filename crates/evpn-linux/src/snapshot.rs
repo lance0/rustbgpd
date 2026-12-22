@@ -458,6 +458,8 @@ pub struct KernelBridgePortVlanInfo {
 pub struct KernelBridgePortInfo {
     /// Kernel ifindex of the port.
     pub ifindex: u32,
+    /// Kernel ifindex of its bridge (`IFLA_MASTER`).
+    pub bridge: u32,
     /// Observed `IFLA_BRPORT_STATE` scalar (`BR_STATE_*`: 0 disabled,
     /// 1 listening, 2 learning, 3 forwarding, 4 blocking). `None`
     /// when the kernel dump did not report port state.
@@ -995,6 +997,9 @@ pub struct KernelSnapshot {
     /// Per-bridge link info, indexed by bridge name. Used by the probe
     /// pass; the diff function itself does not read this.
     pub links: BTreeMap<String, KernelLinkInfo>,
+    /// BUM uses bridge membership even when there is no single fixed VNI.
+    /// Keep it separate from the legacy FDB and peer-sync port index.
+    pub(crate) bum_vlans: BTreeMap<String, BumVlans>,
     /// VXLAN links by name. Used by ADR-0091 managed-netdev status and
     /// lifecycle to classify desired VXLAN rows and rustbgpd-stamped VXLAN
     /// orphans independently of bridge readiness.
@@ -1017,7 +1022,29 @@ pub struct KernelSnapshot {
     pub link_dump_incomplete: bool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct BumVlans {
+    pub ports: Vec<u32>,
+    pub configured: BTreeSet<u16>,
+    /// VNI -> (bridge VID, VXLAN ifindex) for unambiguous targets only.
+    pub targets: BTreeMap<u32, (u16, u32)>,
+    pub stale: bool,
+}
+
 impl KernelSnapshot {
+    pub(crate) fn hold_bum_port(&self, port: u32) -> bool {
+        self.bum_vlans
+            .values()
+            .any(|v| v.stale && v.ports.contains(&port))
+    }
+
+    /// Whether `ifindex` is the bridge port `name` in the bridge with ifindex
+    /// `bridge`.
+    pub(crate) fn shows_port(&self, ifindex: u32, name: &str, bridge: u32) -> bool {
+        let port = self.bridge_ports.get(name);
+        port.is_some_and(|port| (port.ifindex, port.bridge) == (ifindex, bridge))
+    }
+
     /// Empty snapshot.
     #[must_use]
     pub fn new() -> Self {
@@ -1278,8 +1305,8 @@ impl KernelSnapshot {
         self.link_names.contains_key(name)
     }
 
-    /// Add (or overwrite) one named bridge port. Used by the Linux
-    /// dump and by tests staging AC-gate state.
+    /// Add (or overwrite) one named bridge port. Used by tests staging
+    /// AC-gate state.
     pub fn insert_bridge_port(&mut self, name: &str, ifindex: u32, state: Option<u8>) {
         self.insert_bridge_port_with_flags(
             name,
@@ -1290,7 +1317,7 @@ impl KernelSnapshot {
     }
 
     /// Record a non-VXLAN bridge port with its observed port state and BUM
-    /// flood flags.
+    /// flood flags, for tests that need no particular bridge.
     pub fn insert_bridge_port_with_flags(
         &mut self,
         name: &str,
@@ -1302,6 +1329,7 @@ impl KernelSnapshot {
             name.to_string(),
             KernelBridgePortInfo {
                 ifindex,
+                bridge: 0,
                 state,
                 flood_flags,
             },

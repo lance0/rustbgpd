@@ -18,14 +18,26 @@ ROOT = Path(__file__).resolve().parents[1]
 EXPECTED_TARGETS: dict[str, tuple[str, ...]] = {
     "crates/bfd": ("decode_bfd_control",),
     "crates/cli": (
+        "config_diff",
+        "config_load",
+        "gnmi_path",
         "import_bird",
         "import_frr",
         "import_gobgp",
+        "ribdiff_snapshot",
         "ribsnap_convert",
+        "state_file",
     ),
     "crates/evpn": ("parse_rt",),
     "crates/mrt": ("snapshot_reader_drain", "warm_bundle_manifest"),
-    "crates/policy": ("compile_chain", "dataset_parse", "explain_walk", "rpol_compile"),
+    "crates/policy": (
+        "compile_chain",
+        "dataset_parse",
+        "explain_walk",
+        "rpol_compile",
+        "rpol_format",
+        "rpol_graph",
+    ),
     "crates/rpki": ("decode_rtr_pdu",),
     "crates/wire": (
         "decode_bgpls",
@@ -231,6 +243,22 @@ EXPECTED_SEED_SHA256 = {
     # fixtures in crates/cli/src/ribsnap_bmp.rs and ribsnap.rs.
     "crates/cli/fuzz/seeds/ribsnap_convert/bmp_golden_capture": "e37ecbeb7572f44e3513c0f6836f9fb6a4f8531db3148528956e85c81662fe24",
     "crates/cli/fuzz/seeds/ribsnap_convert/mrt_sample_dump": "ef0fbd5ef7c5e2493ca2861e63376677317063eab33840446f430d08f781f4a7",
+    # Producer-format goldens from crates/cli/tests/fixtures/ribsnap, plus
+    # schema-v1, empty, and over-max_routes boundary seeds.
+    "crates/cli/fuzz/seeds/ribdiff_snapshot/bird-m83.ndjson": "cd0000d48fe267a1443feb0c65a47f724d7e7eda2624734275e90d9c72e483c9",
+    "crates/cli/fuzz/seeds/ribdiff_snapshot/empty.ndjson": "60f98dc7f63aa4a661953465d49ff83e6df96bbb47a5478fe116a15deaf16422",
+    "crates/cli/fuzz/seeds/ribdiff_snapshot/from-bmp.ndjson": "efbc63af252b74be9fa90fc8ae99f752a568f2004ba3003af8f7841292da47ff",
+    "crates/cli/fuzz/seeds/ribdiff_snapshot/from-mrt.ndjson": "aeda872918d9795196f1fed502cc84058e296cf942c6b42b971e4db7afa79a81",
+    "crates/cli/fuzz/seeds/ribdiff_snapshot/many-routes.ndjson": "1f0504af6b3272cd564613616bac8a986a6de80d964c04bc76da9b8e797b0735",
+    "crates/cli/fuzz/seeds/ribdiff_snapshot/rr-from-bmp.ndjson": "f8d96fafe1dde98cf3b511bf2beaf9404ca5468da238becdf42ac43e9355f25a",
+    "crates/cli/fuzz/seeds/ribdiff_snapshot/v1-minimal.ndjson": "eff15ed3743ce79f84087edd0055492c325da9e6d8181251c09f853c8607f28b",
+    # Dial-out path strings from crates/api/src/gnmi_dialout.rs constants and
+    # boundary forms (concrete peer, slash in key, malformed key block).
+    "crates/cli/fuzz/seeds/gnmi_path/concrete-session-state": "5e8a3ea53a5d90146c1c48674d2f21aac64ecf3390db780de861bf681d37110f",
+    "crates/cli/fuzz/seeds/gnmi_path/global-as": "04e10cc3c592c349f4cac2b07ced265d196324ca30a7b466b5e4e0b9f4ad3ad4",
+    "crates/cli/fuzz/seeds/gnmi_path/malformed-unterminated": "3bbfd61964ddc93c0358b2a5f507b798d50764bf153cf5f78d9d60301162e59e",
+    "crates/cli/fuzz/seeds/gnmi_path/session-state": "ba9f086be5baa1d69ca4b158160b82b0c20ebe4c34962515e70e430ec739bb79",
+    "crates/cli/fuzz/seeds/gnmi_path/slash-in-key": "a95744c006495035d83ad68623159bee1c5b0a85dab155a233ed8a98363fb28c",
     # Importer seeds: the checked-in import fixtures plus 64 KiB structural
     # inputs that keep the long-input path in every campaign.
     "crates/cli/fuzz/seeds/import_bird/bird.conf": "5c5f67dac1a5f31d029f8f95c35e4667618645fdb85d144dc3b547b3a5507ddf",
@@ -243,6 +271,35 @@ EXPECTED_SEED_SHA256 = {
     "crates/cli/fuzz/seeds/import_gobgp/gobgp.toml": "e417106b776a37e1bb8a41f78dab0676013f6858b43ce374333b9da08aaf2449",
     "crates/cli/fuzz/seeds/import_gobgp/long.toml": "5f09a43f70705f393bfb3ed0c4a12358d818c5a71833bf4f18ab2b97c0f10f13",
     "crates/cli/fuzz/seeds/import_gobgp/mapped.toml": "a31f04187fd71f1fdd481570c439534c8580988153d7e2f2c954e2b39ebaf6d9",
+    # Shipped standalone example configs and docs fences loaded by
+    # starter_configs_check_strict; config_diff pairs use a `---` line.
+    "crates/cli/fuzz/seeds/config_load/ddos-mitigation.toml": "a651208270ce65ee60d85314935598d1ba35041e981a6a6abc7f26958a02e982",
+    "crates/cli/fuzz/seeds/config_load/evpn-vtep-leaf.toml": "4add0d76dfc4f7fca2e7f622c96c607ed070819e56f14e1f7d1566b7d939a2c5",
+    "crates/cli/fuzz/seeds/config_load/flowspec-controller.toml": "d9dac79a16ca3163559aa674c9a4ce52d8aefa2a8b091fd7cc474f7c217ab048",
+    "crates/cli/fuzz/seeds/config_load/hosting-provider.toml": "ed3c398c9bf45d0da0a8ec0c067fa4ea55c0ac61d28ee353d16507f9f588db03",
+    "crates/cli/fuzz/seeds/config_load/linux-edge-fib.toml": "c46921d11dd3794793a71415a073fd066381bae86fa8e71faab46d5a702c3a77",
+    "crates/cli/fuzz/seeds/config_load/minimal.toml": "bdeac6cd5a47366352495f1e07044ef43405c2d5ca988acf6d21e66a2b244e95",
+    "crates/cli/fuzz/seeds/config_load/reflector-evpn.toml": "348d33b587567e90329d39af484dbc2e4d182809af7d55262e8c9bd8b686f90f",
+    "crates/cli/fuzz/seeds/config_load/reflector-unicast.toml": "44a472497c4dc9e9874dcee25c429305ad1f0284e99d9ad240e70beb871f0514",
+    "crates/cli/fuzz/seeds/config_load/route-collector.toml": "bb743e4d7314da8e8db8fe2ef0c084489e00829aac65460f020c032177850cfb",
+    "crates/cli/fuzz/seeds/config_load/route-reflector.toml": "1fe96ab05378ce4949c1fcb2c55bfe7bd9a688a92d883a474613055336bbf104",
+    "crates/cli/fuzz/seeds/config_load/rr-evpn-fabric.toml": "e1d4fea852f17b10e99d6cc5c669dccf6dffb1608d28e9d783b5cb687891b806",
+    "crates/cli/fuzz/seeds/config_load/use-case-ddos-mitigation.toml": "f47cd6b2104bf0b7117517b9d3018ad8629df082219857d055c992e276f5af7c",
+    "crates/cli/fuzz/seeds/config_load/use-case-hosting-provider.toml": "7643f556ab1eb95036c2e90e8117455d2076ecf3949effd9941c03ecc8ff263e",
+    "crates/cli/fuzz/seeds/config_load/use-case-route-collector.toml": "aed9232bbf588d706211de7857682e0ae0f272b9e9e9c8aa9da5f88ebe43d963",
+    "crates/cli/fuzz/seeds/config_diff/evpn-pair.toml": "5064e51c2dbe15b599b271521b7e14a5ac13035ae31f51f72ba3226d5ffd0831",
+    "crates/cli/fuzz/seeds/config_diff/evpn-vtep-leaf.toml": "4add0d76dfc4f7fca2e7f622c96c607ed070819e56f14e1f7d1566b7d939a2c5",
+    "crates/cli/fuzz/seeds/config_diff/fib-pair.toml": "24d2436f68022e10fd55e3afc80a4deb4ccdddf00216d6849ef43355064b3440",
+    "crates/cli/fuzz/seeds/config_diff/linux-edge-fib.toml": "c46921d11dd3794793a71415a073fd066381bae86fa8e71faab46d5a702c3a77",
+    "crates/cli/fuzz/seeds/config_diff/minimal-pair.toml": "65f46a5a6c1bde38a2652ceece8e8ed950b5e3ddf7d460f59eadce3d30ac53c7",
+    "crates/cli/fuzz/seeds/config_diff/minimal.toml": "bdeac6cd5a47366352495f1e07044ef43405c2d5ca988acf6d21e66a2b244e95",
+    # Released startup state fixtures prefixed by the target surface selector.
+    "crates/cli/fuzz/seeds/state_file/blackhole_owned": "94799cf312b048323194714372d087804dad64678ea8e6eba82ab62d74278e49",
+    "crates/cli/fuzz/seeds/state_file/commit_locator": "22b50e60a1481d36feee387a932f02db07d14cf408cfc9f83cae5c62514952b6",
+    "crates/cli/fuzz/seeds/state_file/commit_metadata": "40b04d67b9294c16b2e37b57b9f15065426ed558193d06fa1841a24095eb7115",
+    "crates/cli/fuzz/seeds/state_file/fib_owned": "1dde912223225fdecaefda80da70c4c87e03bbd46567ab0036cc243782d7fd58",
+    "crates/cli/fuzz/seeds/state_file/gr_restart": "223016b282abd59d00af44a5951342768007d6c9a707eb9e3665902be7469f6c",
+    "crates/cli/fuzz/seeds/state_file/gr_restart-no-checkpoint": "84fa3101408e2f055c01ab0fba409d8f1eafd24140613ad72abbc21c68be214c",
     "crates/rpki/fuzz/seeds/decode_rtr_pdu/reset_query_v1": "3f33bec1b1e4e0e57201c2ff1b686e818650c8fc291d24d3076e571ae73b309c",
     "crates/wire/fuzz/seeds/decode_bgpls/known_node": "de440b029fb1601647c130a36a9deb92c1d9cf47d65541264baa1ec2d4ac3a18",
     "crates/wire/fuzz/seeds/decode_evpn/imet_v4": "02eaa7c86172f117702c97ae2bcdc9fe093a99309fd327d77941aa2c321ffb77",
@@ -783,10 +840,15 @@ def repository_seed_contents() -> dict[str, bytes]:
     seed_roots = {
         "crates/bfd/fuzz/seeds": {"decode_bfd_control"},
         "crates/cli/fuzz/seeds": {
+            "config_diff",
+            "config_load",
+            "gnmi_path",
             "import_bird",
             "import_frr",
             "import_gobgp",
+            "ribdiff_snapshot",
             "ribsnap_convert",
+            "state_file",
         },
         "crates/rpki/fuzz/seeds": {"decode_rtr_pdu"},
         "crates/wire/fuzz/seeds": set(EXPECTED_TARGETS["crates/wire"]),
