@@ -1627,8 +1627,10 @@ to fail a deployment check. `rbgp doctor` reports unusable addresses as failures
 when run through a local Unix socket in the daemon's network namespace. An absent
 interface-only port can still appear after startup.
 If the daemon is unavailable, doctor reports host IPv6 state as unavailable.
-Runtime monitoring retains the running interface-only ports across reloads;
-changing that neighbor set requires a restart.
+Monitoring follows the running interface-only neighbors: a reload or config
+transaction that adds or removes one updates the monitored ports without a
+restart. A neighbor kept until restart because of a `tcp_mss` change stays
+monitored.
 
 On dedicated interface-only fabric ports, disable kernel RA default-route learning
 with `net.ipv6.conf.<interface>.accept_ra=0` or
@@ -1798,7 +1800,9 @@ families = ["ipv4_unicast", "ipv6_unicast"]
   [reload matrix](reload-matrix.md#interface-only-neighbors). A runtime
   `SetPeerGroup` edit also rebinds interface-only members whose session
   settings change; unchanged members keep their sessions.
-  Inbound sessions are accepted only from the learned address.
+  While an address is bound, inbound sessions are accepted from it. See
+  Inbound learning above for when a connection from another address can bind
+  the neighbor.
 - **Operator removal.** Delete the configured neighbor live, bound or unbound,
   with `rbgp neighbor swp1 delete`, or `DeleteNeighbor` with an empty address
   and `interface = "swp1"`. Deleting only its learned endpoint by scoped
@@ -2723,9 +2727,9 @@ Graceful Restart is enabled by default. rustbgpd implements:
 
 - **Helper mode (receiving speaker):** when a peer with GR capability
   restarts, routes for families listed in its GR capability are preserved as
-  stale during the restart window, including IPv4/IPv6 FlowSpec. IPv4 VPN
-  FlowSpec also participates in GR negotiation, though received VPN rules
-  are currently discarded. A Restart Time of zero or an unlisted family
+  stale during the restart window, including IPv4/IPv6 FlowSpec. IPv4 and
+  IPv6 VPN FlowSpec also participate in GR negotiation, though received VPN
+  rules are currently discarded. A Restart Time of zero or an unlisted family
   skips this window: routes are withdrawn immediately unless
   [LLGR](#long-lived-graceful-restart-rfc-9494) applies. Re-advertisements replace
   stale routes; each End-of-RIB marker removes the remaining stale routes
@@ -2740,8 +2744,10 @@ Graceful Restart is enabled by default. rustbgpd implements:
   rustbgpd does not restore routing state or verify kernel-state survival.
   The optional shutdown warm checkpoint is publication-only and does not
   change that claim.
-  ADR-0061 FIB programming is opt-in and scoped; crash-left rows are preserved
-  as foreign rather than adopted.
+  ADR-0061 FIB programming is opt-in and scoped; crash recovery re-owns only
+  exact-match rows recorded in `fib-owned.json` (see
+  [`[[fib_tables]]`](#fib_tables)), and other crash-left rows are reported as
+  foreign rather than adopted.
 
 ```toml
 [[neighbors]]
@@ -2913,7 +2919,7 @@ gr_eor_grace_time = 25   # off by default
   `bgp_gr_eor_grace_released_total{peer,reason="deadline"}` increments. The
   release is timer-driven: rustbgpd does not know whether replay finished, and
   a route not re-injected by then is removed by the helper at that End-of-RIB.
-  When listed controllers have not signalled (below), the release is a WARN
+  When listed controllers have not signaled (below), the release is a WARN
   log whose `awaiting` field names them. Either release log lists the held
   families in `held_families` and, in `pending_families`, those whose
   End-of-RIB did not leave with the release: another hold still keeps it
@@ -2927,7 +2933,7 @@ gr_eor_grace_time = 25   # off by default
   (`CheckLiveness`) before it replays, re-adds its full desired state, then
   calls [`InjectionService.MarkReplayComplete`](api.md#replay-complete-signal)
   with its name and that incarnation. Once every listed controller has
-  signalled, every held End-of-RIB is released at once (a neighbor that
+  signaled, every held End-of-RIB is released at once (a neighbor that
   establishes later gets End-of-RIB right after its initial table) and
   `bgp_gr_eor_grace_released_total{peer,reason="replay_complete"}`
   increments. The signal travels through the RIB queue behind the
@@ -3331,6 +3337,24 @@ Precedence: if the session negotiates Add-Path send for a family, that
 family uses Add-Path and `per_client_best` is ignored for it — the
 negotiated capability outranks the fallback (this is not an error).
 
+Notes:
+
+- Requires `route_server_client = true` (and therefore eBGP); validation
+  rejects it otherwise. It is mutually exclusive with `orr_vantage` by
+  construction (ORR requires an iBGP route-reflector client).
+- Per-client-best peers with shareable export chains and unicast-only
+  sessions join update groups (ADR-0126): the candidate walk runs once
+  per group — the first permitted candidate is the shared winner, and
+  the member sourcing it receives the staged runner-up instead — so
+  the mitigation costs one extra export evaluation per overlapped
+  changed prefix, not O(members). `rbgp neighbor <peer>` reports
+  `group:N` for such members; `bgp_update_group_runner_up_entries`
+  tracks the staged runner-up lane (grows with announcement overlap,
+  never with member count). A peer-context export chain, or a session
+  negotiating VPNv4/VPNv6 or RT-Constrain, keeps the peer on the
+  per-peer path with the existing `per_client_best` ungrouped reason,
+  counted in `bgp_update_group_fallback_peers`.
+
 #### RFC 8097 Origin Validation State communities (`accept_origin_validation_state`)
 
 RFC 8097 defines the non-transitive Origin Validation State Extended
@@ -3373,24 +3397,6 @@ policy that *removes* it cannot bypass the suppression. iBGP neighbors
 are never suppressed — RFC 1997 permits intra-AS advertisement. The
 export-explain ladder reports the suppression on the `no_export` gate
 rung.
-
-Notes:
-
-- Requires `route_server_client = true` (and therefore eBGP); validation
-  rejects it otherwise. It is mutually exclusive with `orr_vantage` by
-  construction (ORR requires an iBGP route-reflector client).
-- Per-client-best peers with shareable export chains and unicast-only
-  sessions join update groups (ADR-0126): the candidate walk runs once
-  per group — the first permitted candidate is the shared winner, and
-  the member sourcing it receives the staged runner-up instead — so
-  the mitigation costs one extra export evaluation per overlapped
-  changed prefix, not O(members). `rbgp neighbor <peer>` reports
-  `group:N` for such members; `bgp_update_group_runner_up_entries`
-  tracks the staged runner-up lane (grows with announcement overlap,
-  never with member count). A peer-context export chain, or a session
-  negotiating VPNv4/VPNv6 or RT-Constrain, keeps the peer on the
-  per-peer path with the existing `per_client_best` ungrouped reason,
-  counted in `bgp_update_group_fallback_peers`.
 
 #### Route-server control communities (RFC 7947 §2.3.2 / RFC 8195, `rs_control_communities`)
 
@@ -3624,7 +3630,7 @@ reference-counted.
 
 - **Per receiving peer:**
   - FlowSpec does not use shared update-group outbound tables (update groups
-    cover unicast, VPN, and EVPN only); every receiving peer that negotiates a
+    cover unicast and VPN only); every receiving peer that negotiates a
     FlowSpec family maintains its own `Adj-RIB-Out` map for FlowSpec.
   - Advertised FlowSpec state therefore grows proportionally to **advertised
     rules × receiving peers × rule complexity (components and operator
@@ -4424,7 +4430,10 @@ route; an evaluation error also suppresses it (fail closed: an action that
 needs a value it cannot compute; a condition on a missing value is simply
 false, see [Conditions never fail](rpol-language.md#conditions-never-fail));
 only a clean reject lets the route continue to the neighbor's export chain,
-which still applies its modifications. Earlier export checks (split horizon, route
+which still applies its modifications. For each export decision, the
+`advertise_policy` checks and the export chain read the same set of dataset
+contents, even during a reload. This does not change when a `condition_policy`
+observation takes effect. Earlier export checks (split horizon, route
 reflection, family, LLGR, ORF, RFC 1997, route-server control) keep their
 order and their first denial. Suppression is a silent withdraw: it is not an
 export-policy denial and does not appear in policy counters. Under Add-Path
@@ -4460,7 +4469,13 @@ against the current RIB. A failed generation restores the previous
 definitions with their applied state and settle deadlines. A dataset swap
 read by an `advertise_policy` re-evaluates the attached neighbors' exports;
 one read by a `condition_policy` re-observes the condition under
-`settle_time`.
+`settle_time`. The exception is a reload that also changes the policy,
+conditional advertisements or export settings of a neighbor that reads a
+changed dataset, or that removes or replaces a neighbor whose conditional
+advertisement reads one: every condition whose `condition_policy` or
+`advertise_policy` reads any dataset changed in that reload is then evaluated
+at once, on every neighbor, and a `settle_time` already running for it ends.
+To keep the delay, change the datasets and the policy in two separate reloads.
 
 Differences from FRR's `advertise-map`: conditions are event-driven rather
 than scanned every 60 seconds; the advertise policy only filters, so the
@@ -5875,6 +5890,12 @@ peer-group, policy, or dataset changes is rejected before any effect; reload
 the table edit on its own
 ([SIGHUP reload routes](reload-matrix.md#sighup-reload-routes)).
 
+If the kernel refuses to withdraw a route from a removed table or a removed
+address family, the daemon restores the previous tables and exits 70, which
+ends every BGP session. Fix rows that `rbgp rib fib` shows as `failed` before
+you remove a table or a family; see the
+[reload matrix](reload-matrix.md#fib_tables-and-fib-runtime).
+
 **If rustbgpd starts without `[[fib_tables]]`, restart to add the first table.**
 A recovery worker may finish an interrupted change to or from an empty table
 list, then exit. It accepts no live changes. SIGHUP logs the restart requirement
@@ -6614,13 +6635,16 @@ otherwise. Dropping an entry never raises a link. Held links are released:
 
 - on clean shutdown, after the EVPN sessions close;
 - after any exit by `rustbgpd --release-core-isolation --runtime-state-dir DIR`,
-  which both shipped systemd units (`rustbgpd.service` and `rustbgpd@.service`)
-  run as `ExecStopPost=-` (recording any helper failure in the journal without
-  restarting a cleanly stopped daemon). It does not read the
+  which the two shipped host systemd units (`rustbgpd.service` and
+  `rustbgpd@.service`) run as `ExecStopPost=-` (recording any helper failure in
+  the journal without restarting a cleanly stopped daemon). It does not read the
   config, refuses while a daemon holds the lock, exits 0 only when no owned link
   is left down, and exits 1 for a missing directory, an unreadable receipt or an
-  ambiguous entry. Supervisors without a stop hook (plain containers, runit,
-  OpenRC without `stop_post`) must run it after the daemon exits;
+  ambiguous entry. The shipped container unit (`rustbgpd-container.service`)
+  does not run it, and grants the daemon only `CAP_NET_BIND_SERVICE`, not the
+  `CAP_NET_ADMIN` that changing link state needs. If you use core isolation in a
+  container, or under a supervisor without a stop hook (runit, OpenRC without
+  `stop_post`), run the command yourself after the daemon exits;
 - at the next start, which adopts matching entries into the startup hold and
   raises entries whose binding is gone or whose table is disabled.
 
@@ -7141,8 +7165,8 @@ processing and socket writes may still be pending. `rbgp doctor` warns while
 the reload is `converging` and the oldest pending resync is at least 60
 seconds old. `--json` exposes the same record for automation.
 
-1. **Generation** — changes to static `[[neighbors]]`, `[peer_groups]`,
-   BFD member attachments, inline policy definitions, neighbor sets, global chains,
+1. **Generation** — changes to static or interface-only `[[neighbors]]`,
+   `[peer_groups]`, BFD member attachments, inline policy definitions, neighbor sets, global chains,
    `[policy.conditional_advertisements]` definitions and neighbor or
    peer-group `conditional_advertisements` attachments, `.rpol` content,
    `[policy.datasets]` contents or bindings, or outbound prefix maxima settle
@@ -7160,8 +7184,8 @@ seconds old. `--json` exposes the same record for automation.
    change combined with TCP-AO rotation or a listener MD5/GTSM edit (a
    changed password or GTSM setting on a neighbor that stays configured, or
    on a dynamic range) while dataset contents, dataset bindings, and BFD
-   member attachments are unchanged and no config-file-only peer-group field
-   or conditional-advertisement change is present (item 3), runs
+   member attachments are unchanged and none of the changes listed in item 3
+   is present, runs
    per-subsystem steps in dependency
    order: listener authentication, EVPN runtime, and outbound prefix maxima;
    definitions and global chains; the `[[neighbors]]` reconcile; the
@@ -7178,12 +7202,23 @@ seconds old. `--json` exposes the same record for automation.
    change combined with `[[dynamic_neighbors]]`, EVPN runtime tables,
    `[[fib_tables]]`, or `honor_graceful_shutdown` / `honor_blackhole`, are
    rejected before any effect. So is a sequential candidate (TCP-AO rotation
-   or a listener MD5/GTSM edit) whose peer-group edit adds or changes a
-   config-file-only group field such as `role`, `strict_role`,
-   `prefix_orf_receive`, `disable_ipv4_unicast` or `link_local_next_hop`
-   (the full list is in the [reload matrix](reload-matrix.md#sighup-reload-routes)),
-   or that changes a conditional-advertisement definition or attachment.
-   Apply those families in separate reloads.
+   or a listener MD5/GTSM edit) that also does any of the following:
+   - adds or changes a config-file-only peer-group field such as `role`,
+     `strict_role`, `prefix_orf_receive`, `disable_ipv4_unicast` or
+     `link_local_next_hop`;
+   - changes a conditional-advertisement definition or attachment;
+   - adds, removes or edits an interface-only neighbor, directly or through
+     its peer group;
+   - edits `[policy.route_flap_dampening]`;
+   - changes both policy (definitions, inline rules or chain attachments) and
+     export settings (such as `route_server_client`, `remove_private_as`,
+     `families` or `add_path`) on any group or neighbor, even on different
+     ones.
+
+   The [reload matrix](reload-matrix.md#sighup-reload-routes) lists every such
+   field and setting. Apply independently reloadable families in separate
+   reloads: the authentication change first, then policy and export settings
+   together.
 
 A candidate that fails to parse or validate, or whose `.rpol` or dataset files
 fail to load, is rejected before any effect on every route. A lost
@@ -7236,7 +7271,9 @@ the steps that applied.
 ## Validation rules
 
 The following checks run at startup. Any failure prevents the daemon from
-starting. Each quoted error is a literal fragment of the message that
+starting. The table is not exhaustive: the field tables above give each
+field's accepted values, and `rustbgpd --check` validates a whole file.
+Each quoted error is a literal fragment of the message that
 `rustbgpd --check` prints: `...` stands for the offending value or other
 variable text, `<value>` for the configured number, and `/` separates the
 messages of different cases. Unquoted text describes the error instead of
@@ -7308,6 +7345,7 @@ quoting it:
 | `runtime_state_dir` must not be empty, must be absolute, and must not contain `..` components | `invalid runtime_state_dir ...: must not be empty` / `must be absolute` / `must not contain '..' components` |
 | `[[fib_tables]].name` must be unique and match the identifier rule | `invalid FIB table config: duplicate name` / `invalid FIB table config: name ...: must match` |
 | `[[fib_tables]].table_id` must be unique and must not be `0`, `252`, `253`, `254`, or `255` | `invalid FIB table config: duplicate table_id` / `table_id ... is reserved` |
+| `[[fib_tables]].metric` must be 1 through 4294967295 | `Linux treats metric 0 as unset` |
 | `[[fib_tables]].families` must be non-empty, contain no duplicates, and contain only `ipv4_unicast` / `ipv6_unicast` | `families must not be empty` / `duplicate family` / `unsupported family` |
 | `[[fib_tables]].allowed_peer_groups` entries must reference existing peer groups and contain no duplicates | `allowed_peer_groups references undefined peer_group` / `duplicate allowed_peer_groups entry` |
 | `[[fib_tables]].allowed_neighbors` entries must parse as IP addresses and contain no duplicates | `invalid allowed_neighbors entry` / `duplicate allowed_neighbors entry` |

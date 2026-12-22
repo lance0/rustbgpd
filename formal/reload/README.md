@@ -94,7 +94,7 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 | `Rebind` | `run_due_reconciles` in `src/peer_manager/mod.rs`; `reconcile_unnumbered` and `install_binding_gate` in `src/peer_manager/unnumbered.rs` |
 | `Reload` in `Datasets` | `StagedDatasetCommit::commit` and `DatasetRollback::restore` in `src/config/mod.rs`; `DatasetHandle::refresh_batch` in `crates/policy/src/datasets.rs` |
 | `Lock`, `Save`, `Odd`, `Store`, `Even`, `Clear` in `Datasets` | `DatasetHandle::publish` in `crates/policy/src/datasets.rs` |
-| `Start`, `Finish`, `Retry` in `Datasets` | `consistent` in `crates/policy/src/datasets.rs`; `CompiledChain::pin_datasets` in `crates/policy/src/eval.rs` |
+| `Start`, `Finish`, `Retry` in `Datasets` | `consistent` in `crates/policy/src/datasets.rs`; `CompiledChain::pin_datasets` and `PinnedFrame::pin_group` in `crates/policy/src/eval.rs` |
 | `LoadPrior`, `LoadCurrent` in `Datasets` | `DatasetHandle::pin_at` in `crates/policy/src/datasets.rs` |
 
 ## Left out
@@ -104,7 +104,7 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 - Catalog edits, config transactions and peer group changes, which use the same gate-then-chain order.
 - Condition observation and settle time of conditional advertisements. The gate is one versioned value plus the contents that its `advertise_policy` or `condition_policy` reads. After contents change in place, the code keeps a condition's last decision until it observes the condition again and `settle_time` passes; the model applies the new contents at once.
 - Batching of the policy walk. Sessions take their chains one at a time in any order, which allows every batch order.
-- Contents that change in place between two evaluations for one export. The code evaluates each conditional advertisement and the export chain separately, and each reads its own set of datasets. If a publication lands between them, a route that both configurations hold back can be sent until the refresh after the reload withdraws it. `Reload` publishes contents to a session's gate and chain in a single step and does not show this.
+- Individual policy walks within one export. The RIB takes one dataset snapshot across the active `advertise_policy` predicates and the export chain before it evaluates any of them. `Datasets` models the shared read, not the number or order of predicates. Condition observation remains separate.
 - Memory ordering. `Datasets` makes every load and store atomic and visible at once; it checks the order of the steps, not the fences in the code.
 - A closing gate install that fails and is retried later. The code keeps both gates until the retry; the model closes them before the generation ends.
 - Time, and progress under a RIB that never replies.

@@ -189,8 +189,10 @@ learned over iBGP arrives as Unknown.
 | 5 | §5.9/§5.10 canonical Prefix PDU network addresses | Implemented | Under negotiated v2, IPv4 and IPv6 Prefix PDUs with nonzero host bits are fatal corrupt data: the client sends Error Report code 0 with the offending frame, closes, flushes that cache's previously learned data, and publishes none of the incomplete transaction. RTR v1 still accepts nonzero host bits; invalid prefix-length and max-length PDUs on either version share the fatal code-0 flush disposition. | Codec boundary tables and end-to-end client test in `crates/rpki/src/rtr_codec.rs` and `crates/rpki/src/rtr_client.rs` |
 
 The full RTR conformance notes — timer bounds, error-code
-dispositions, and the two documented deviations (Error Codes 6 and 7
-are not detected) — live in
+dispositions, and the documented deviations (Error Codes 6 and 7 are not
+detected; after a fatal error that the router itself detects in a cache's PDUs,
+other than an invalid Prefix PDU, it keeps that cache's last accepted data
+until replacement or expiry) — live in
 [rfc-notes.md](rfc-notes.md#rfc-6811--rpki-origin-validation--rfc-8210--rtr).
 
 ## Route-server rollout positioning

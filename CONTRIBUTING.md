@@ -541,11 +541,13 @@ crates/
   evpn-linux/            # Linux kernel dataplane for EVPN VTEP mode (#[cfg(target_os = "linux")]): rtnetlink reconciler, FDB / link / IP-VRF dumps, RTNLGRP_NEIGH classifier, RTNLGRP_IPV4_ROUTE / RTNLGRP_IPV6_ROUTE route observer (Gate 9 slice 6), L3 FIB programming (Gate 9 slice 6 PR B), nexthop_raw raw-netlink FDB-NHG primitive + group_state refcount + nh_id_alloc tag bits (ADR-0059 aliasing-ECMP)
   api/                   # gRPC server (tonic) — thirteen services (twelve native rustbgpd.v1 + vendored gnmi.gNMI)
   telemetry/             # Prometheus metrics + structured tracing
+  tls/                   # Shared TLS 1.3 policy for the gRPC listener and rbgp
   cli/                   # rbgp — gRPC CLI with human-readable and JSON output
 proto/                   # gRPC proto definitions (rustbgpd.v1)
 tests/interop/           # Containerlab topologies and configs
 examples/                # Runnable configurations and client examples
-labs/                    # Containerlab labs (quickstart, RR, IXP, monitoring)
+labs/                    # Local labs (quickstart, RR, IXP, monitoring, SONiC sidecar)
+formal/                  # Formal models and the scripts that check them
 tools/                   # Companion tools: rs-config-render, MCP server, GoBGP bridge
 integrations/            # Third-party integrations (IXP Manager)
 docs/README.md           # Documentation table of contents
@@ -576,12 +578,12 @@ These are not guidelines — they are enforced invariants:
 - `fsm` never imports tokio, never touches I/O
 - `policy` depends only on `wire`
 - `rpki` depends only on `wire`
-- `telemetry` has no internal dependencies; `bmp` depends on `wire` and `telemetry`
+- `telemetry` and `tls` have no internal dependencies; `bmp` depends on `wire` and `telemetry`
 - `rib` depends on `wire`, `policy`, `telemetry`, `rpki`, and `bmp`
 - `transport` owns BGP peer session I/O and drives the FSM — it depends on `wire`, `fsm`, `rib`, `policy`, `rpki`, `telemetry`, and `bmp`
 - `evpn` is the local-VTEP domain crate — depends only on `wire`, never on `rib` or `transport`, never programs the kernel
 - `evpn-linux` is the Linux kernel dataplane for EVPN VTEP mode — depends only on `evpn`, never on `rib` or `transport`
-- `cli` depends only on `wire` and `policy` (client-only proto stubs; dev tests also use `api`, `evpn`, `telemetry`, and `bmp`)
+- `cli` depends only on `wire`, `policy`, and `tls` (client-only proto stubs; dev tests also use `api`, `evpn`, `telemetry`, and `bmp`)
 
 ### Bumping Dependencies
 

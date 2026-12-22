@@ -35,12 +35,13 @@ Preferred posture:
 
 ### Unix socket path integrity
 
-UDS startup fails if the socket's immediate parent is not owned by the daemon's
-effective UID or has group/world write bits. That directory must also allow
-the daemon read/write/search access for locking and socket creation. Missing
-parents are created owner-only. The configured path must be absolute, end in
-a filename, contain no `..`, and traverse no symlinks, including ancestor
-symlinks such as `/var/run` on systems where it points to `/run`.
+UDS startup fails if the socket's immediate parent is not owned by the
+daemon's effective UID or has group/world write bits. That directory must also
+allow the daemon read/write/search access for locking and socket creation.
+Missing parents are created owner-only. The configured path must be absolute,
+end in a filename with no trailing slash or final `.`, contain no `..`, and
+traverse no symlinks, including ancestor symlinks such as `/var/run` on
+systems where it points to `/run`.
 
 Each ancestor must be owned by root or the daemon's effective UID. Group/world
 write is allowed on an ancestor only when it is sticky and the next path
@@ -50,6 +51,11 @@ non-sticky ancestors that would let another UID replace the socket's subtree.
 Root, the daemon UID, and privileged mount-namespace administrators remain
 trusted; use a local filesystem that enforces Linux permissions and sticky
 directory semantics.
+
+On Linux, `rustbgpd --check` checks the path and the directories that already
+exist, and exits 1 for an invalid path or an unsafe type or mode. A directory
+owned by another user, or one it cannot inspect, only prints a note, because
+`--check` can run under a different account than the daemon.
 
 Binding, permission changes, stale-socket removal, and cleanup stay relative
 to pinned directory or inode descriptors. Linux creates the socket with no
@@ -722,7 +728,8 @@ the roadmap:
   decision under the pre-1.0 alpha stability posture, once the implicit
   `local-operator` identity reduced the migration for local-only deployments
   to deleting the `[security.grpc]` block (named-principal setups keep a
-  three-line tier config; the rejection message carries the paste block).
+  three-line tier config; once the `legacy` value is gone, the error for a
+  listener without a principal or role entry includes the TOML to add).
   Under tier enforcement, an
   owner-only UDS socket (no group/world mode bits, e.g. the default `0o600`)
   with no `principal` — including the implicit default listener — authorizes

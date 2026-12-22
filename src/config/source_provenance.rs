@@ -667,7 +667,7 @@ impl AcceptedConfigSnapshot {
         Ok(config)
     }
 
-    fn require_same_external_roster(&self, config: &Config) -> Result<(), String> {
+    pub(crate) fn require_same_external_roster(&self, config: &Config) -> Result<(), String> {
         if config.policy.rpol_files != self.config.policy.rpol_files
             || config.policy.rpol_roots != self.config.policy.rpol_roots
             || config.policy.rpol_max_graph_bytes != self.config.policy.rpol_max_graph_bytes

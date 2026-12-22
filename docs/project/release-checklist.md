@@ -46,7 +46,8 @@ applicable to the release diff actually ran before tagging.
       is green. It runs unfiltered on every pull request and main-branch push,
       covering metric consumers and metric release notes, public tracker-ID and
       artifact-home-path hygiene, whole-tree Markdown claims against the code,
-      site ingest sources, SIGHUP architecture route coverage, pinned IXP
+      site ingest sources, freshness of the generated capability, leg and lab
+      indexes, SIGHUP architecture route coverage, pinned IXP
       Manager docs, release-checklist source paths, and
       performance receipt provenance and freshness. Its `markdown-pinned-tests`
       job runs the Rust tests that read a changed Markdown file, as listed in
@@ -625,11 +626,12 @@ If the release includes EVPN changes (any commit touching
 `crates/rib/src/`, the EVPN gRPC surface, `crates/evpn-linux/src/`,
 `crates/evpn/src/`, `src/evpn_ack.rs`, `src/evpn_dataplane.rs`,
 `src/evpn_es_drain.rs`, `src/evpn_es_link_drain.rs`, `src/evpn_imet.rs`,
-`src/evpn_auto_esi.rs`, `src/evpn_l3_originator.rs`, `src/evpn_originator/`,
+`src/evpn_auto_esi.rs`, `src/evpn_core_isolation.rs`,
+`src/evpn_l3_originator.rs`, `src/evpn_originator/`,
 `src/evpn_plan_decomposer.rs`, `src/evpn_runtime_converger.rs`,
-`src/evpn_segment.rs`, or `src/evpn_svi.rs`), run at least one of
-M29 (capability sanity) or M30 (real Type 2 reflection). Run M33
-(scale) before any release that claims new performance numbers:
+`src/evpn_segment.rs`, or `src/evpn_svi.rs`), run at least one of M29
+(capability sanity) or M30 (real Type 2 reflection). Run M33 (scale) before
+any release that claims new performance numbers:
 
 ```bash
 # Capability sanity — fastest EVPN smoke
@@ -745,6 +747,12 @@ containerlab deploy -t tests/interop/m71-evpn-esi-overlay-type5-receive-gobgp.cl
 bash tests/interop/scripts/test-m71-evpn-esi-overlay-type5-receive-gobgp.sh
 containerlab destroy -t tests/interop/m71-evpn-esi-overlay-type5-receive-gobgp.clab.yml --cleanup
 ```
+
+If the release touches **ADR-0140 core isolation**
+(`src/evpn_core_isolation.rs`) or all-active forwarding, also confirm M121
+(`tests/interop/scripts/test-m121-evpn-all-active-frr.sh`) in the hosted
+`Kernel Dataplane` workflow. That job skips its lab steps with a warning when
+the runner kernel rejects FRR's VXLAN FDB nexthop entry; a skip is not a pass.
 
 If the release touches **ADR-0061 / ADR-0066 / ADR-0068 general unicast FIB**
 (`src/fib.rs`, `src/fib_common.rs`, `src/fib_runtime.rs`,
@@ -979,10 +987,12 @@ Before rolling any versions:
     Each tarball contains `rustbgpd`, `rbgp`, `rs-config-render`,
     `birdwatcher-adapter`, `LICENSE-MIT`, `LICENSE-APACHE`, `LICENSES.md`,
     and `rustbgpd.schema.json`. The archive's shared assets contain the CLI and
-    daemon man pages, shell completions, `rustbgpd.service`, `rustbgpd@.service`,
-    the opt-in dataplane drop-in, Grafana dashboards, and Prometheus alert rules
-    with their tests. The workflow asserts these files and the root
-    payload except the schema; the runtime image likewise ships both licenses
+    daemon man pages, shell completions, the BIRD, FRR and GoBGP snapshot
+    adapters, the gRPC schema, the route-server and route-reflector starter
+    files, `rustbgpd.service`, `rustbgpd@.service`, `rustbgpd-container.service`,
+    the opt-in dataplane and unnumbered drop-ins, Grafana dashboards, and
+    Prometheus alert rules with their tests. The workflow asserts these files
+    and the root payload except the schema; the runtime image likewise ships both licenses
     at `/`.
     The version-less filenames are what powers the static
     `releases/latest/download/` URLs in `docs/how-to/deployment.md`; if the

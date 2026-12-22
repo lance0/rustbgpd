@@ -159,7 +159,7 @@ This is the "MRT reader / monitor / analyzer" consumer. Links only
 ```toml
 # Cargo.toml
 [dependencies]
-rustbgpd-wire = "0.30.0"
+rustbgpd-wire = "0.30.1"
 bytes = "1"
 ```
 
@@ -219,7 +219,7 @@ intentional split (ADR-0005: pure state machine, no I/O in the FSM).
 ```toml
 # Cargo.toml
 [dependencies]
-rustbgpd-wire = "0.30.0"
+rustbgpd-wire = "0.30.1"
 rustbgpd-fsm = "0.17.0"
 bytes = "1"
 tokio = { version = "1", features = ["net", "io-util", "time", "rt"] }
@@ -283,7 +283,7 @@ wire boundary. This example resolves entirely from crates.io.
 # Cargo.toml
 [dependencies]
 rustbgpd-rpki = "0.12.1"
-rustbgpd-wire = "0.30.0"
+rustbgpd-wire = "0.30.1"
 ```
 
 ```rust
@@ -363,9 +363,9 @@ with (§7).
 remain demand-gated.** Release-by-release changes, including which wire line
 each FSM and RPKI release pairs with, live in each crate's changelog:
 [wire](../../crates/wire/CHANGELOG.md), [fsm](../../crates/fsm/CHANGELOG.md),
-and [rpki](../../crates/rpki/CHANGELOG.md). The wire README's compatibility
-notes itemize the migration for each breaking wire line from 0.15.0 onward;
-the [wire changelog](../../crates/wire/CHANGELOG.md) records earlier lines.
+and [rpki](../../crates/rpki/CHANGELOG.md). The wire changelog itemizes
+the changes in every breaking wire line; the wire README names the current
+pairing.
 
 1. **`rustbgpd-wire`.** This is the foundation —
    dependent crate versions cannot publish before their wire dependency exists
@@ -416,7 +416,7 @@ the [wire changelog](../../crates/wire/CHANGELOG.md) records earlier lines.
 | # | Consumer | What it does today | What it links from rustbgpd | API surface it needs | Honest read |
 |---|----------|-------------------|-----------------------------|----------------------|--------------|
 | 1 | **BGP test harness / fuzzer** (à la GoBGP's `internal/testing`, or a Rust peer for FRR interop CI) | Replays PCAPs/MRT, speaks BGP to a device under test, asserts on received UPDATEs | `rustbgpd-wire` (decode/encode), `rustbgpd-fsm` (drive a peer) | `decode_message`, `encode_message`, `Message`/`ParsedUpdate`, `Session::handle_event` | **Highest-leverage, lowest-friction.** Pure codec + pure FSM. No network state, no RIB. The checked-in `examples/peer-loop/` proves this embedding boundary. |
-| 2 | **MRT route collector / analyzer** (à la BGPKIT-parser use case, but with *encode* too) | Reads RFC 6396 dumps, decodes UPDATEs, builds reports; some also synthesize test traffic | `rustbgpd-wire` for decode; optionally `rustbgpd-mrt` later for the dump container | `decode_message`, `ParsedUpdate`, `PathAttribute`, `Prefix`, EVPN/FlowSpec/BGP-LS NLRI types | **Strong fit.** The wire crate already decodes everything BGPKIT-parser parses *plus* BGP-LS, ORF, PMSI, OTC. The gap is the MRT container — `rustbgpd-mrt` closes it but is not yet published. |
+| 2 | **MRT route collector / analyzer** (the BGPKIT-parser use case) | Reads RFC 6396 dumps, decodes UPDATEs, builds reports; some also synthesize test traffic | `rustbgpd-wire` for decode; optionally `rustbgpd-mrt` later for the dump container | `decode_message`, `ParsedUpdate`, `PathAttribute`, `Prefix`, EVPN/FlowSpec/BGP-LS NLRI types | **Strong fit.** The wire crate encodes and decodes UPDATEs with typed EVPN, FlowSpec, VPN, BGP-LS, PMSI and OTC support. The gap is the MRT container — `rustbgpd-mrt` closes it but is not yet published. |
 | 3 | **k8s BGP sidecar / minimal speaker** (the Cilium-embeds-GoBGP niche, in Rust) | Advertises pod/service CIDRs to a top-of-rack router; needs a *speaker*, not a router | `rustbgpd-wire` + `rustbgpd-fsm` (+ `rustbgpd-rpki` for origin validation) | `Session`, `PeerConfig`, `Action`, `encode_message`, `VrpTable` | **Real but hard.** GoBGP (Apache-2.0) is a Go library as well as a daemon, so Cilium embeds the full library (not just the codec) to get a session runtime + RIB + policy. rustbgpd offers only codec+FSM as a library; the sidecar would have to own the RIB-less "speaker" path itself. These crates do not replace an in-process GoBGP embedding; they are the option for a *Rust-native* sidecar that wants no CGo and a smaller blast radius. |
 | 4 | **RPKI validator / RTR cache client** (à la Routinator consumer, or a VRP-driven policy gate) | Maintains a VRP table from one or more RTR caches; validates origins | `rustbgpd-rpki` (`VrpTable`, `RtrClient`, `VrpManager`), `rustbgpd-wire` (`RpkiValidation`) | `VrpTable::validate`, `RtrClient` async session, `VrpManager` merge | **Strong fit, resolvable from crates.io today.** Table validation is synchronous; cache acquisition and merging are Tokio-coupled. The validation-state type lives in the compatible wire line. |
 | 5 | **BMP monitor / telemetry sink** (à la OpenBMP, or a Rust BMP collector) | Receives RFC 7854 BMP messages, decodes per-peer UPDATEs, exports metrics | `rustbgpd-wire` (decode embedded UPDATEs), `rustbgpd-bmp` later | `decode_message`, `PathAttribute`, `MpReachNlri` | **Medium.** BMP message framing is small; the value is the embedded UPDATE decode, which `wire` already does. `rustbgpd-bmp` is the container/framing; publish it once a collector asks. |
@@ -468,13 +468,14 @@ To be the de facto Rust BGP codec, the concrete gaps:
 
 ## 7. Published-crate release boundary
 
-Each crate's README is its crates.io landing page and names that release's own
-version in its install snippet; its `CHANGELOG.md` records what changed and
-which wire line an FSM or RPKI release pairs with. The examples in §3 pin one
-coordinated set, so the wire types an embedder uses directly unify with those
-the FSM and RPKI crates expose; an unpinned newest release of each can mix
-wire lines while a coordinated publish is in progress. The release preflight
-checks these pins against the crate manifests.
+Each crate's README is its crates.io landing page. The wire and RPKI READMEs
+name that release's own version in their install snippets. Each crate's
+`CHANGELOG.md` records what changed and which wire line an FSM or RPKI release
+pairs with. The examples in §3 pin one coordinated set, so the wire types an
+embedder uses directly unify with those the FSM and RPKI crates expose; an
+unpinned newest release of each can mix wire lines while a coordinated publish
+is in progress. The release preflight checks these pins against the crate
+manifests.
 
 The ordering rules that govern these publishes are:
 
@@ -528,17 +529,17 @@ gRPC consumer gains from the recent proto additions
 - **Live update-group comparison** — set
   `GetNeighborStateRequest.compare_address` (plus the matching
   `compare_interface` identity field when present) to compare two configured
-  peers.
-  The response's optional `NeighborState.update_group_comparison` carries an
-  ID-free `shared`, `separate`, `private`, or `unknown` verdict, each side's
-  membership (`grouped`, `unknown`, or a private-path reason), and the stable
-  semantic differences between two separate groups: export policy, session
-  kind, RR-client role, local BGP role, RFC 1997 mode, negotiated families, and
-  LLGR families. `private` means at least one side uses a per-peer fallback;
-  inspect the two membership fields for the reason. `unknown` means at least
-  one configured peer has no live outbound registration or its group metadata
-  is unavailable. Process-local values such as `NeighborState.update_group =
-  "group:N"` remain diagnostic only and must not be persisted as identifiers.
+  peers. The response's optional `NeighborState.update_group_comparison`
+  carries an ID-free `shared`, `separate`, `private`, or `unknown` verdict,
+  each side's membership (`grouped`, `unknown`, or a private-path reason), and
+  the stable semantic differences between two separate groups: export policy,
+  session kind, RR-client role, local BGP role, RFC 1997 mode, negotiated
+  families, LLGR families, and per-client best. `private` means at least one
+  side uses a per-peer fallback; inspect the two membership fields for the
+  reason. `unknown` means at least one configured peer has no live outbound
+  registration or its group metadata is unavailable. Process-local values such
+  as `NeighborState.update_group = "group:N"` remain diagnostic only and must
+  not be persisted as identifiers.
 
   The primary peer still uses `GetNeighborStateRequest.address` plus
   `interface`. Both peers must exist. IPv6 global addresses are supported, but

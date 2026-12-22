@@ -1021,7 +1021,10 @@ impl RibManager {
                 let otc_blocked = match export_pol {
                     Some(chain) => {
                         let (result, evaluation, deny_term, _) =
-                            chain.compiled().evaluate_with_deny_attribution(&ctx);
+                            chain.compiled().evaluate_with_deny_attribution_in(
+                                &ctx,
+                                conditional.and_then(ConditionalGate::export_frame),
+                            );
                         if result.action == PolicyAction::Permit {
                             let (modified, _) = policy_memo.apply(candidate, &result.modifications);
                             if super::no_advertise_export_suppressed(modified.communities()) {
@@ -1452,8 +1455,11 @@ impl RibManager {
         // counts each route once, and double-counting explain calls
         // would skew both metrics (hence the IR-level non-counting
         // evaluation instead of `PolicyChain::evaluate_with_attribution`).
-        let (result, evaluation, policy_label, deny_validation) =
-            super::explain_export_evaluation(export_pol, &ctx);
+        let (result, evaluation, policy_label, deny_validation) = super::explain_export_evaluation(
+            export_pol,
+            &ctx,
+            conditional.and_then(ConditionalGate::export_frame),
+        );
         if result.action != PolicyAction::Permit {
             explain.decision = ExplainDecision::Deny;
             let (code, message) =
@@ -1616,7 +1622,14 @@ impl RibManager {
                     continue;
                 }
                 let candidate_result = match export_pol {
-                    Some(chain) => chain.compiled().evaluate_with_attribution(&candidate_ctx).0,
+                    Some(chain) => match conditional.and_then(ConditionalGate::export_frame) {
+                        Some(frame) => {
+                            frame
+                                .evaluate_with_attribution(chain.compiled(), &candidate_ctx, None)
+                                .0
+                        }
+                        None => chain.compiled().evaluate_with_attribution(&candidate_ctx).0,
+                    },
                     None => rustbgpd_policy::PolicyResult::permit(),
                 };
                 if candidate_result.action != PolicyAction::Permit {
@@ -2566,7 +2579,8 @@ impl RibManager {
                 continue;
             }
             checkpoint();
-            let (result, evaluation) = evaluate_chain_with_attribution(export_pol, &ctx);
+            let (result, evaluation) =
+                ConditionalGate::evaluate_export(conditional, export_pol, &ctx);
             checkpoint();
             record_export_policy_eval(metrics, policy_stats, target_peer_label, &evaluation);
             if result.action != PolicyAction::Permit {
@@ -3179,7 +3193,8 @@ impl RibManager {
             return;
         }
         checkpoint();
-        let (policy_result, evaluation) = target.evaluate_export_chain(export_pol, &ctx);
+        let (policy_result, evaluation) =
+            target.evaluate_export_chain_in(export_pol, &ctx, conditional);
         checkpoint();
         target.record_eval(&evaluation, best.peer);
         if let Some(trace) = target.trace() {
@@ -3611,7 +3626,8 @@ impl RibManager {
             return;
         }
         checkpoint();
-        let (policy_result, evaluation) = evaluate_chain_with_attribution(export_pol, &ctx);
+        let (policy_result, evaluation) =
+            ConditionalGate::evaluate_export(conditional, export_pol, &ctx);
         checkpoint();
         record_export_policy_eval(metrics, policy_stats, target_peer_label, &evaluation);
         if policy_result.action != PolicyAction::Permit {

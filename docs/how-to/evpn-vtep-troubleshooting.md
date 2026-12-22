@@ -707,7 +707,8 @@ row graphs both gauges. The alert pack mirrors the doctor verdicts:
 | `action_failed` | An admin-state write or receipt publication failed, or the runtime-state directory or its lock is unavailable; see the daemon log |
 
 Links that stay down after the daemon exited are released by the stop hook
-(`ExecStopPost=` in the shipped unit), by the next start, or by running the
+(`ExecStopPost=` in the host units `rustbgpd.service` and
+`rustbgpd@.service`), by the next start, or by running the
 helper by hand:
 
 ```bash

@@ -4334,7 +4334,7 @@ impl RibManager {
             .map(|spf| (&self.orr.topology, spf));
         let per_client_best = self.peer_per_client_best.contains(&peer);
         // ADR-0137: the initial dump goes through the same gate.
-        let conditional = self.conditional_gate(peer, false);
+        let conditional = self.conditional_gate(peer, false, export_pol.as_ref());
         let loc_rib = &self.loc_rib;
         let mut export_tally = crate::update::NeighborPolicyStats::default();
         let policy_stats = &mut export_tally;

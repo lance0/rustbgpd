@@ -245,6 +245,23 @@ Transaction and validation behavior:
 - Dynamic-neighbor state paths and native-only fields such as range
   `description` or explicit `remote_asn` are not supported by OpenConfig Set.
 
+### `Set` and edits that wait for a restart
+
+If the config file holds a restart-required edit that the daemon accepted on
+SIGHUP but does not run yet, a Set applies its operations to both the running
+config and the accepted file. The edit stays in the file and still waits for the
+restart. This also holds for a confirmed Set that is canceled or times out. If
+the operations are not valid against the accepted file, the Set is refused with
+`FAILED_PRECONDITION` and nothing changes.
+
+A Set that affects only settings in the file that are not running yet is refused
+with `FAILED_PRECONDITION`, and nothing changes. An example is the deletion of a
+neighbor that was added with `tcp_mss` and waits for a restart, or of one that a
+partly applied reload left only in the file. `rbgp config last-reload` lists
+these settings. Edit the file and reload, or restart the daemon first and retry.
+If the same Set also changes the running config, both changes are written. A Set
+that changes neither the file nor the running config still succeeds.
+
 ### `Set` commit-confirmed workflow
 
 The gNMI `Commit` extension maps onto the same ADR-0076 commit-confirmed
