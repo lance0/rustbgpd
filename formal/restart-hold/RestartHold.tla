@@ -1,0 +1,193 @@
+--------------------------- MODULE RestartHold ---------------------------
+EXTENDS TLC
+CONSTANTS Focus, Omit
+VARIABLES rib, slow, helper
+
+Keys == {"unicast", "flow"}
+Moving == IF Focus = "both" THEN Keys ELSE {Focus}
+Empty == [k \in Keys |-> "absent"]
+IsLocal(x) == x \in {"red", "blue"}
+Locals(table) == {k \in Keys : IsLocal(table[k])}
+Held(r) == r.phase = "hold" \/ r.grace
+MayHold(r) == r.phase # "released" \/ r.grace
+
+\* One startup waiter for both families. SelectionDeferral::classify_session
+\* arms the gate only when it registers. Other peers can already be up.
+\* `spare` is a live injection of the other family, checked at every drain.
+Start(g) == [phase |-> "waiting", grace |-> g,
+             local |-> [k \in Keys |-> IF k \in Moving THEN "absent" ELSE "red"],
+             learned |-> {}, selectedFlow |-> FALSE, frozen |-> FALSE]
+Session == [up |-> TRUE, sent |-> Empty, wire |-> Empty, stale |-> {},
+            queue |-> {}, marker |-> "owed", log |-> {}, carry |-> {}, replaced |-> {},
+            keepFlow |-> FALSE]
+
+\* filter_deferred_unicast_recovery / replaced_exempt_rows and
+\* select_validated_flowspec_keys. Freeze ordinary admissions during
+\* deferral. Local rows pass. A pre-hold replacement refused by a full
+\* writer is now a withdrawal, not permission to keep the old injection.
+Export(r, p, k) ==
+    IF IsLocal(r.local[k]) THEN r.local[k]
+    ELSE IF r.phase # "hold" THEN IF k \in r.learned THEN "learned" ELSE "absent"
+    ELSE IF Omit = "owed" /\ k = "unicast" /\ r.frozen /\ IsLocal(p.sent[k]) THEN p.sent[k]
+    ELSE IF p.sent[k] = "learned" THEN "learned" ELSE "absent"
+
+\* desires_unicast_prefix uses live Adj-RIB-In, not a frozen winner.
+\* desires_exempt_row: dormant learned FlowSpec candidates do not protect
+\* an outright removal. Only a previously advertised replacement can.
+Protect(r, p, k) ==
+    IF k = "unicast" THEN k \in r.learned \/ (Omit = "live-check" /\ r.frozen)
+    ELSE Omit # "protect" /\ k \in p.replaced /\ r.selectedFlow
+
+\* record_hold_exempt_withdrawn and flush_ready_helper_stale_exempt.
+\* Only an admitted change advances `sent`. Sending a carried removal or
+\* refreshing the key consumes the carry but can itself be lost in a flap.
+Admit(r, p) ==
+    LET out == [k \in Keys |-> Export(r, p, k)]
+        delta == {k \in Keys : p.sent[k] # out[k]}
+        displaced == {k \in delta : IsLocal(p.sent[k]) /\ ~IsLocal(out[k])
+                         /\ (Omit # "replacement" \/ out[k] = "absent")}
+        refreshed == {k \in p.carry : out[k] # "absent"}
+        remove == {k \in p.carry \ refreshed : Held(r) /\ ~Protect(r, p, k)}
+        done == refreshed \cup remove
+        logged == IF MayHold(r) THEN p.log \cup displaced \cup done ELSE {}
+    IN [p EXCEPT !.sent = out, !.queue = delta \cup remove, !.log = logged,
+                 !.carry = IF MayHold(r) THEN @ \ done ELSE {}, !.replaced = @ \ done]
+
+\* send_eor_markers / retry_eor_markers. The marker takes a separate
+\* writer slot behind the table. A grace window blocks only the marker.
+Busy(p) == p.queue # {} \/ p.marker = "queued"
+Pump(r, p) ==
+    IF ~p.up \/ Busy(p) THEN p
+    ELSE LET a == Admit(r, p)
+         IN IF a.marker = "owed" /\ ~Held(r) /\ a.queue = {}
+            THEN [a EXCEPT !.marker = "queued"] ELSE a
+
+\* Receiver, not RIB state: apply only the keys in this envelope. An
+\* End-of-RIB clears stale rows only (RFC 4724 section 4.2). A missing
+\* withdrawal cannot disappear by copying the new Adj-RIB-Out wholesale.
+Read(p) ==
+    LET sweep == IF p.marker = "queued" THEN p.stale ELSE {}
+        view == [k \in Keys |-> CASE k \in p.queue -> p.sent[k]
+                                 [] k \in sweep -> "absent"
+                                 [] OTHER -> p.wire[k]]
+    IN [p EXCEPT !.wire = view, !.stale = @ \ (p.queue \cup sweep),
+                 !.queue = {}, !.marker = IF @ = "queued" THEN "read" ELSE @]
+
+\* The first receiver never leaves. While its writer has space it reads
+\* synchronously, including any marker after the table. An occupied
+\* permit stops admission, not just reads. resync_dirty_peers_bounded
+\* retries against current inputs when the permit comes back.
+\* No Drop for this client, so its record for a future flap is unobservable.
+Serve(r) == [Read(Pump(r, Read(Pump(r, slow.view)))) EXCEPT !.log = {}]
+Publish(r) ==
+    /\ rib' = r
+    /\ slow' = IF slow.full THEN slow ELSE [slow EXCEPT !.view = Serve(r)]
+    /\ helper' = Pump(r, [helper EXCEPT !.keepFlow = @ /\ r.selectedFlow])
+
+Init ==
+    /\ \E g \in BOOLEAN : rib = Start(g)
+    /\ LET first == [Session EXCEPT !.sent = rib.local, !.wire = rib.local,
+                      !.marker = IF rib.grace THEN "owed" ELSE "read"]
+       IN /\ slow = [full |-> FALSE, view |-> first]
+          /\ helper = first
+
+\* inject_local_route / inject_local_flowspec, handle_withdraw_injected /
+\* handle_withdraw_flowspec, expire_injection_leases. Expiry of a current
+\* lease has the same forwarding effect as explicit deletion. Red and
+\* blue distinguish replacement from replay of the same value.
+Change(k, value, learned) ==
+    LET r == [rib EXCEPT !.local[k] = value, !.learned = learned,
+                         !.frozen = @ /\ ~(k = "unicast" /\ IsLocal(value)),
+                         !.selectedFlow = IF k # "flow" THEN @
+                              ELSE ~IsLocal(value) /\ "flow" \in learned /\ rib.phase # "hold"]
+    IN Publish(r)
+Inject(k) == \E value \in (IF Focus = "both" THEN {"red"} ELSE {"red", "blue"}) :
+                  /\ rib.local[k] # value
+                  /\ Change(k, value, rib.learned)
+Delete(k) == IsLocal(rib.local[k]) /\ Change(k, "absent", rib.learned)
+\* A single owner can lose both keys on the same lease expiry.
+Expire == \E expired \in SUBSET (Locals(rib.local) \cap Moving) :
+    /\ expired # {}
+    /\ Publish([rib EXCEPT
+          !.local = [k \in Keys |-> IF k \in expired THEN "absent" ELSE rib.local[k]],
+          !.selectedFlow = IF "flow" \in expired
+                           THEN rib.phase # "hold" /\ "flow" \in rib.learned ELSE @])
+\* recompute_best_inner / select_validated_flowspec_keys on a received
+\* announcement or withdrawal. Only one eligible other source per key.
+Learn(k) == Change(k, rib.local[k], IF k \in rib.learned THEN rib.learned \ {k}
+                                    ELSE rib.learned \cup {k})
+
+\* carry_helper_stale_exempt_owned. Tear down the writer, losing unread
+\* envelopes. Without GR the receiver loses its table as well. An earlier
+\* carry can cross more than one session; the last admission decides
+\* whether the FlowSpec key might now be a learned rule.
+Drop(gr) ==
+    /\ helper.up
+    /\ LET p == helper
+           keys == p.carry \cup p.log \cup Locals(p.sent)
+           kept == IF ~gr \/ ~MayHold(rib) THEN {}
+                   ELSE IF Omit = "flow-carry" THEN keys \ {"flow"} ELSE keys
+           replaced == {k \in kept : k = "flow" /\ (p.sent[k] = "learned" \/
+                                  (k \in p.replaced /\ k \notin p.log))}
+       IN helper' = [Session EXCEPT !.up = FALSE, !.carry = kept, !.replaced = replaced,
+                     \* Independent witness: the helper actually read the
+                     \* learned replacement and it is still selected.
+                     !.keepFlow = gr /\ rib.selectedFlow /\ p.wire["flow"] = "learned"
+                                  /\ (p.sent["flow"] = "learned" \/ p.keepFlow),
+                     !.wire = IF gr THEN p.wire ELSE Empty,
+                     !.stale = IF gr THEN {k \in Keys : p.wire[k] # "absent"} ELSE {}]
+    /\ UNCHANGED <<rib, slow>>
+
+\* handle_peer_up: a fresh session has no admitted rows. Do not treat a
+\* carried row as if the new writer had already refreshed it.
+Return == /\ ~helper.up
+          /\ helper' = Pump(rib, [helper EXCEPT !.up = TRUE])
+          /\ UNCHANGED <<rib, slow>>
+Drain == /\ Busy(helper)
+         /\ helper' = Pump(rib, Read(helper))
+         /\ UNCHANGED <<rib, slow>>
+\* The mixed run varies both keys at the helper against a current reader.
+\* The two single-family runs cross both writers' independent stalls.
+Block == /\ Focus # "both" /\ ~slow.full
+         /\ slow' = [slow EXCEPT !.full = TRUE]
+         /\ UNCHANGED <<rib, helper>>
+Retry == /\ slow.full
+         /\ slow' = [full |-> FALSE, view |-> Serve(rib)]
+         /\ UNCHANGED <<rib, helper>>
+
+\* classify_session, recompute_released_selection_family (last waiter or
+\* timeout), expire_eor_grace. Release and grace expiry can come in either order.
+Arm == /\ rib.phase = "waiting"
+       /\ Publish([rib EXCEPT !.phase = "hold",
+                     !.frozen = "unicast" \in rib.learned \ Locals(rib.local)])
+Release == /\ rib.phase # "released"
+           /\ Publish([rib EXCEPT !.phase = "released", !.frozen = FALSE,
+                     !.selectedFlow = "flow" \in rib.learned /\ ~IsLocal(rib.local["flow"])])
+GraceEnds == rib.grace /\ Publish([rib EXCEPT !.grace = FALSE])
+Next == \/ \E k \in Moving : Inject(k) \/ Delete(k) \/ Learn(k)
+        \/ Expire
+        \/ Block \/ Retry \/ Drain \/ Return \/ Drop(TRUE) \/ Drop(FALSE)
+        \/ Arm \/ Release \/ GraceEnds
+
+\* Independent expectations from current inputs and the receiver's own
+\* table. A candidate excuses only a stale helper row, never a refused
+\* withdrawal on a connected session. See docs/reference/known-issues.md.
+Settled == (IF slow.full THEN {} ELSE {slow.view}) \cup
+           (IF helper.up /\ ~Busy(helper) THEN {helper} ELSE {})
+Exception(p, k) == /\ k \in p.stale /\ Held(rib)
+                   /\ IF k = "unicast" THEN k \in rib.learned
+                      ELSE rib.selectedFlow /\ k \in p.replaced
+RemovedGone == \A p \in Settled, k \in Keys :
+    IsLocal(p.wire[k]) /\ ~IsLocal(rib.local[k]) => Exception(p, k)
+InjectedKept == \A p \in Settled, k \in Keys :
+    IsLocal(rib.local[k]) => p.wire[k] = rib.local[k]
+ReplayComplete == \A p \in Settled : rib.phase = "released" /\ ~rib.grace =>
+    /\ p.stale = {} /\ p.marker = "read"
+    /\ p.wire = [k \in Keys |-> IF IsLocal(rib.local[k]) THEN rib.local[k]
+                                  ELSE IF k \in rib.learned THEN "learned" ELSE "absent"]
+MarkerLast == helper.marker = "queued" => helper.queue = {}
+LearnedKept == helper.keepFlow => helper.wire["flow"] = "learned"
+SpareKept == \A k \in Keys \ Moving :
+    /\ slow.view.wire[k] = "red"
+    /\ (helper.up /\ k \notin helper.queue => helper.wire[k] = "red")
+=============================================================================

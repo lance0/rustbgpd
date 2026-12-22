@@ -1,0 +1,71 @@
+# What a client keeps during a planned restart
+
+`just check-restart-hold` runs [RestartHold.tla](RestartHold.tla) with TLC.
+It needs Java and uses the [shared runner](../tlc.sh). This is the sending
+side of Graceful Restart. The [retention model](../gr/README.md) checks the
+receiving side.
+
+A writer accepted a replacement for a blackhole route. Did the client read
+it before the connection ended? The RIB cannot tell. The model keeps three
+views separate: current candidates, rows admitted to the writer, and rows
+the client actually read. An update changes only the named keys. A client
+that keeps stale routes on disconnect clears the ones it has not refreshed
+when it reads End-of-RIB.
+
+## Histories
+
+Two clients share a unicast key and a FlowSpec key. The first can lose
+writer capacity and recover it at any time. The second can drop with a
+single unread envelope, keep or discard its routes, then return. It can
+flap again before it reads the replay. A read returns credit and runs the
+next retry. The first client reads immediately whenever it has capacity.
+
+Selection can start after both clients have received routes. The last
+waiter or a timeout releases selection. A separate replay grace window
+can expire before or after release. It holds the marker but not the table.
+The model checks three finite state spaces, with no limit on history length:
+
+- Vary the unicast route, leaving a FlowSpec rule injected throughout.
+- Vary the FlowSpec rule, leaving the unicast route injected throughout.
+- Vary both injections and their learned backups independently. The same
+  lease can expire for both keys in one step. Here the first client reads
+  immediately throughout. The second can still block on an unread envelope.
+
+The first two runs include a learned backup and two values of the injection.
+An injection wins when present. Delete and expiry of the current lease have
+the same effect. Either can be followed by another injection. The comments
+in the model name the corresponding functions under
+[`crates/rib/src/manager`](../../crates/rib/src/manager/).
+
+## Checks
+
+Check each client separately as soon as it has read its queue and any
+retry has drained. A blocked client cannot hide an error at the other one.
+
+- `RemovedGone`: the client no longer has a deleted injection. Only a
+  **stale** row can qualify for the [documented exceptions](../../docs/reference/known-issues.md).
+  A live alternative at the prefix protects unicast. A learned FlowSpec
+  rule protects a stale match only if the ended session advertised it and
+  it remains selected. A rule waiting for selection does not qualify.
+- `InjectedKept`: the client has the current value of every live injection,
+  including one injected again while the client was away.
+- `ReplayComplete`: after release and grace expiry, the drained client has
+  read the marker and holds exactly the selected table, with no stale rows.
+- `MarkerLast`: a queued marker never overtakes a pending table update.
+- `LearnedKept`: a helper that read a learned replacement keeps it while
+  it remains selected, even before the replay reaches it.
+- `SpareKept`: the continuously injected sibling stays present across
+  individual reads, including when the other key still has work queued.
+
+The script also requires counterexamples. It removes the withdrawal for a
+refused replacement, omits FlowSpec from the helper record, and forgets an
+unread replacement in each family. Other faults mistake a frozen winner
+for a live candidate, withdraw a learned replacement the helper read, or
+skip a live injection on reconnect. A timeout or a different failure does
+not count.
+
+The two families share gate transitions and a marker in this model. It
+collapses a successful table pass into one envelope, assumes both clients
+can receive both keys, and stays below the helper record limit. It does
+not check Add-Path, policy filtering, ORF, lease ownership, packet encoding,
+or progress when a writer never drains.
