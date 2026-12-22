@@ -78,6 +78,14 @@ impl Client {
     }
 }
 
+/// Candidate paths read so far on this thread.
+fn candidate_paths_read() -> usize {
+    super::super::slice_timing::group_work()
+        .get("first_pcb_gathered")
+        .copied()
+        .unwrap_or(0)
+}
+
 /// Join `clients` at once. Every client receives its exact table, then one
 /// End-of-RIB, and no part of it falls back to another path. Returns the most
 /// candidate paths one step read, and how many tables' worth of paths were
@@ -93,12 +101,7 @@ async fn join_at_once(routes: usize, clients: u8) -> (usize, f64) {
             .unwrap();
         receivers.push((outbound_rx, Client::default()));
     }
-    let read = || {
-        super::super::slice_timing::group_work()
-            .get("first_pcb_gathered")
-            .copied()
-            .unwrap_or(0)
-    };
+    let read = candidate_paths_read;
     let started = read();
     let mut peak = 0;
     let mut finished = Vec::new();
@@ -404,7 +407,14 @@ struct Rig {
     rows: Rows,
     /// End-of-RIB markers received, apart from those of refresh answers.
     markers: usize,
+    /// Answers to a route refresh received.
+    answers: usize,
+    /// Rows an operator's refresh has still to send again.
+    unsent: HashSet<(Prefix, u32)>,
+    /// Rows received although the client held them as they were.
+    repeated: usize,
     policy: Option<PolicyChain>,
+    families: Vec<(Afi, Safi)>,
 }
 
 const TABLE: usize = 4 * REGISTRATION_PAGE_SIZE;
@@ -421,9 +431,59 @@ impl Rig {
             output: mpsc::channel(1).1,
             rows: BTreeMap::new(),
             markers: 0,
+            answers: 0,
+            unsent: HashSet::new(),
+            repeated: 0,
             policy: None,
+            families: vec![V4],
         };
         rig.connect(1, limit);
+        rig
+    }
+
+    /// A client that is sent `families`, amid a selection hold of `held`.
+    fn hold(held: (Afi, Safi), families: &[(Afi, Safi)]) -> Self {
+        let waiter = peer_v4(Ipv4Addr::new(192, 0, 2, 83));
+        let mut rig = Self::join(usize::MAX, LIMIT);
+        rig.manager.handle_update(RibUpdate::PeerDown {
+            peer: rig.peer,
+            session_id: 1,
+        });
+        rig.manager = rig
+            .manager
+            .with_selection_deferral(SelectionDeferralConfig {
+                timeout: Duration::from_secs(60),
+                waiters: vec![SelectionDeferralWaiterConfig {
+                    peer: waiter.into(),
+                    families: vec![held],
+                }],
+            });
+        rig.manager.initial_member_replays.min_routes = Some(1);
+        rig.families = families.to_vec();
+        rig.connect(1, LIMIT);
+        rig.manager
+            .handle_update(RibUpdate::SetPeerGracefulRestartContext {
+                peer: waiter,
+                session_id: 1,
+                peer_restart_state: false,
+                peer_gr_helper: true,
+                peer_restart_time: 120,
+                peer_gr_families: vec![held],
+                peer_enhanced_refresh: true,
+                peer_llgr_families: vec![],
+                local_llgr_stale_time: 0,
+            });
+        let (outbound_tx, _output) = mpsc::channel(64);
+        let mut registration = test_peer_up(waiter, 1, outbound_tx);
+        let RibUpdate::PeerUp {
+            sendable_families, ..
+        } = &mut registration
+        else {
+            unreachable!()
+        };
+        *sendable_families = vec![held];
+        rig.manager.handle_update(registration);
+        assert!(rig.manager.selection_deferred(held));
         rig
     }
 
@@ -447,6 +507,7 @@ impl Rig {
         let RibUpdate::PeerUp {
             session_id,
             export_policy,
+            sendable_families,
             ..
         } = &mut registration
         else {
@@ -454,26 +515,43 @@ impl Rig {
         };
         *session_id = session;
         export_policy.clone_from(&self.policy);
+        sendable_families.clone_from(&self.families);
         self.manager.handle_update(registration);
         (self.output, self.rows, self.markers) = (output, BTreeMap::new(), 0);
+        (self.answers, self.unsent) = (0, HashSet::new());
         self.read();
     }
 
     /// Receive everything queued.
     fn read(&mut self) {
         while let Ok(update) = self.output.try_recv() {
+            if !update.refresh_markers.is_empty() {
+                assert_eq!(self.markers, 1, "answered before End-of-RIB");
+                self.answers += 1;
+            }
             for key in update.unicast_withdrawals() {
                 assert!(self.rows.remove(key).is_some(), "{key:?} was not held");
+                self.unsent.remove(key);
             }
             for route in update.announce.iter() {
-                self.rows.insert(
-                    (route.prefix, route.path_id),
-                    (route.peer, route.attributes.iter().cloned().collect()),
-                );
+                // The answer to a route refresh does not stand in for them.
+                if self.answers == 0 {
+                    self.unsent.remove(&(route.prefix, route.path_id));
+                }
+                let row = (route.peer, route.attributes.iter().cloned().collect());
+                let held = self.rows.insert((route.prefix, route.path_id), row.clone());
+                self.repeated += usize::from(held == Some(row));
             }
             // The answer to a route refresh carries its own.
             if update.refresh_markers.is_empty() {
-                self.markers += update.end_of_rib.len();
+                let unicast = |family: &&(Afi, Safi)| **family == V4;
+                let markers = update.end_of_rib.iter().filter(unicast).count();
+                let unsent = self.unsent.len();
+                assert!(
+                    markers == 0 || unsent == 0,
+                    "End-of-RIB before {unsent} rows of an outbound refresh"
+                );
+                self.markers += markers;
             }
         }
     }
@@ -507,7 +585,7 @@ impl Rig {
     }
 
     /// The client got one End-of-RIB and holds what one turn would send it
-    /// now. A path keeps the ID it was first sent with, so IDs can differ.
+    /// now, with the same denied paths on record. A path keeps the ID it was first sent with, so IDs can differ.
     fn assert_as_one_turn(&mut self, limit: u32) {
         let held = |rows: &Rows| {
             let mut held: Vec<_> = rows
@@ -518,7 +596,9 @@ impl Rig {
             held
         };
         assert_eq!(self.markers, 1, "one End-of-RIB");
+        assert_eq!(self.unsent.len(), 0, "rows a refresh did not send again");
         let rows = held(&self.rows);
+        let denied = records(&self.manager, self.peer, &[]).denied;
         self.manager.initial_member_replays.min_routes = Some(usize::MAX);
         self.manager.handle_update(RibUpdate::PeerDown {
             peer: self.peer,
@@ -527,6 +607,8 @@ impl Rig {
         self.connect(9, limit);
         assert!(!self.open());
         let one_turn = held(&self.rows);
+        let one_turn_denied = records(&self.manager, self.peer, &[]).denied;
+        assert!(denied == one_turn_denied, "denied paths on record");
         assert!(
             rows == one_turn,
             "{} rows, one turn sends {}",
@@ -554,6 +636,50 @@ impl Rig {
 
     fn withdraw(&mut self, source: u8, indices: impl Iterator<Item = usize>) {
         withdraw(&mut self.manager, source, indices);
+    }
+
+    /// The denied paths on record for the client, and the denials reported.
+    fn denials(&self) -> (usize, usize) {
+        let events = self.manager.route_event_history.iter();
+        let denied = crate::event::RouteEventType::PolicyFiltered;
+        (
+            records(&self.manager, self.peer, &[]).denied.len(),
+            events.filter(|event| event.event_type == denied).count(),
+        )
+    }
+
+    /// Reload the client's export policy with one that denies `denied`.
+    fn reload(&mut self, denied: &[usize]) {
+        let denied: Vec<_> = denied.iter().map(|&i| Prefix::V4(prefix(i))).collect();
+        self.reload_with(deny_prefixes_chain(&denied));
+    }
+
+    fn reload_with(&mut self, policy: PolicyChain) {
+        self.policy = Some(policy);
+        let (reply, mut result) = oneshot::channel();
+        self.manager
+            .handle_update(RibUpdate::ReplacePeerExportPolicy {
+                peer: self.peer,
+                expected_registration: None,
+                export_policy: self.policy.clone(),
+                reply,
+            });
+        result.try_recv().unwrap().unwrap();
+        self.read();
+    }
+
+    /// An operator's outbound refresh.
+    fn refresh(&mut self) {
+        self.read();
+        (self.answers, self.unsent) = (0, self.rows.keys().copied().collect());
+        let (reply, mut result) = oneshot::channel();
+        self.manager.handle_update(RibUpdate::RefreshPeerOutbound {
+            peer: self.peer,
+            reply,
+            done: None,
+        });
+        result.try_recv().unwrap().unwrap();
+        self.read();
     }
 }
 
@@ -612,44 +738,31 @@ fn a_paged_table_ends_under_steady_changes() {
     rig.assert_as_one_turn(LIMIT);
 }
 
-/// An export-policy reload and an operator's refresh send the rest of the
-/// table in one turn, and count why.
+/// An export-policy reload and an operator's refresh start the pages over.
+/// Neither reads the table in its own turn.
 #[test]
-fn a_resync_ends_a_paged_table_with_its_cause() {
+fn a_resync_restarts_a_paged_table() {
     let mut rig = Rig::paged();
-    let denied: Vec<_> = (0..TABLE)
-        .step_by(3)
-        .map(|index| Prefix::V4(prefix(index)))
-        .collect();
-    let (reply, mut result) = oneshot::channel();
-    rig.manager
-        .handle_update(RibUpdate::ReplacePeerExportPolicy {
-            peer: rig.peer,
-            expected_registration: None,
-            export_policy: Some(deny_prefixes_chain(&denied)),
-            reply,
-        });
-    result.try_recv().unwrap().unwrap();
-    rig.read();
+    let read = candidate_paths_read();
+    assert!(read > 0);
+    let denied: Vec<_> = (0..TABLE).step_by(3).collect();
+    rig.reload(&denied);
+    assert!(rig.open());
+    assert_eq!(candidate_paths_read(), read);
+    assert_eq!(rig.markers, 0);
     rig.finish();
-    assert_eq!(rig.markers, 1);
     assert_eq!(rig.rows.len(), (TABLE - denied.len()) * LIMIT as usize);
-    let denied: HashSet<_> = denied.into_iter().collect();
-    assert!(rig.rows.keys().all(|(prefix, _)| !denied.contains(prefix)));
     assert_paced_fallbacks(
         &rig.manager.metrics,
         &[("initial_replay", "already_dirty", 1.0)],
     );
+    rig.assert_as_one_turn(LIMIT);
 
     let mut rig = Rig::paged();
-    let (reply, mut result) = oneshot::channel();
-    rig.manager.handle_update(RibUpdate::RefreshPeerOutbound {
-        peer: rig.peer,
-        reply,
-        done: None,
-    });
-    result.try_recv().unwrap().unwrap();
-    rig.read();
+    let read = candidate_paths_read();
+    rig.refresh();
+    assert!(rig.open());
+    assert_eq!(candidate_paths_read(), read);
     rig.finish();
     assert_paced_fallbacks(
         &rig.manager.metrics,
@@ -658,54 +771,159 @@ fn a_resync_ends_a_paged_table_with_its_cause() {
     rig.assert_as_one_turn(LIMIT);
 }
 
-/// A restart selection hold of a family the client is not sent leaves its
-/// table alone: a resync during the hold ends it like any other.
+/// A resync before the first page starts nothing over. The client holds no
+/// row to send again, so a change amid the pages goes out once.
 #[test]
-fn a_hold_of_another_family_leaves_the_table_alone() {
-    const V6: (Afi, Safi) = (Afi::Ipv6, Safi::Unicast);
-    let waiter = peer_v4(Ipv4Addr::new(192, 0, 2, 83));
-    let mut rig = Rig::join(usize::MAX, LIMIT);
-    rig.manager.handle_update(RibUpdate::PeerDown {
-        peer: rig.peer,
-        session_id: 1,
-    });
-    rig.manager = rig
-        .manager
-        .with_selection_deferral(SelectionDeferralConfig {
-            timeout: Duration::from_secs(60),
-            waiters: vec![SelectionDeferralWaiterConfig {
-                peer: waiter.into(),
-                families: vec![V6],
-            }],
-        });
-    rig.manager.initial_member_replays.min_routes = Some(1);
-    rig.connect(1, LIMIT);
+fn a_resync_ahead_of_the_first_page_changes_nothing() {
+    let mut rig = Rig::join(1, LIMIT);
+    rig.reload(&[1, 2, 3]);
+    rig.refresh();
+    assert!(rig.manager.loc_rib.first_table_unread(rig.peer));
     rig.tick();
+    rig.change(1, 0..TABLE, 7);
     assert!(rig.open());
-    rig.manager
-        .handle_update(RibUpdate::SetPeerGracefulRestartContext {
-            peer: waiter,
-            session_id: 1,
-            peer_restart_state: false,
-            peer_gr_helper: true,
-            peer_restart_time: 120,
-            peer_gr_families: vec![V6],
-            peer_enhanced_refresh: true,
-            peer_llgr_families: vec![],
-            local_llgr_stale_time: 0,
-        });
-    let (outbound_tx, _output) = mpsc::channel(64);
-    let mut registration = test_peer_up(waiter, 1, outbound_tx);
+    rig.finish();
+    assert_eq!(rig.repeated, 0, "rows sent twice");
+    assert_paced_fallbacks(&rig.manager.metrics, &[]);
+    rig.assert_as_one_turn(LIMIT);
+}
+
+/// Reloads that arrive faster than the pages do not hold the table back: the
+/// ninth is one turn.
+#[test]
+fn repeated_reloads_finish_a_paged_table() {
+    let mut rig = Rig::paged();
+    for reload in 1..=9 {
+        rig.reload(&[reload, reload + 7]);
+        assert_eq!(rig.open(), reload < 9, "reload {reload}");
+        rig.tick();
+    }
+    rig.finish();
+    assert_paced_fallbacks(
+        &rig.manager.metrics,
+        &[
+            ("initial_replay", "already_dirty", 8.0),
+            ("initial_replay", "lag", 1.0),
+        ],
+    );
+    rig.assert_as_one_turn(LIMIT);
+}
+
+/// A resync sends the client's other families at once and leaves its unicast
+/// rows, and their End-of-RIB, to the pages.
+#[test]
+fn a_resync_of_another_family_keeps_the_table_paged() {
+    const EVPN: (Afi, Safi) = (Afi::L2Vpn, Safi::Evpn);
+    let (_tx, rx) = mpsc::channel(1);
+    let mut manager = seeded(rx, TABLE);
+    let source = Ipv4Addr::new(10, 0, 0, 1);
+    let mut update = test_routes_received(peer_v4(source), Vec::new());
+    let RibUpdate::RoutesReceived { evpn_announced, .. } = &mut update else {
+        unreachable!()
+    };
+    evpn_announced.push(make_evpn_imet(source, 7));
+    manager.handle_update(update);
+    drain_route_chunks(&mut manager);
+    let peer = peer_v4(Ipv4Addr::new(10, 0, 1, 1));
+    let (outbound_tx, mut output) = mpsc::channel(4096);
+    let mut registration = add_path_peer_up(1, LIMIT, outbound_tx);
     let RibUpdate::PeerUp {
         sendable_families, ..
     } = &mut registration
     else {
         unreachable!()
     };
-    *sendable_families = vec![V6];
-    rig.manager.handle_update(registration);
-    assert!(rig.manager.selection_deferred(V6));
+    *sendable_families = vec![V4, EVPN];
+    manager.handle_update(registration);
+    assert!(manager.loc_rib.first_table_open(peer));
+    let (mut rows, mut evpn, mut markers) = (HashSet::new(), 0, Vec::new());
+    let mut read = |manager: &mut RibManager| {
+        manager.resync_dirty_peers_bounded();
+        while let Ok(update) = output.try_recv() {
+            rows.extend(
+                update
+                    .announce
+                    .iter()
+                    .map(|route| (route.prefix, route.path_id)),
+            );
+            evpn += update.evpn_announce.len();
+            markers.extend(update.end_of_rib.iter().copied());
+        }
+        (rows.len(), evpn, markers.clone())
+    };
+    assert_eq!(read(&mut manager).1, 1);
+    manager.mark_outbound_dirty(peer);
+    // Dirty, so that the resync may carry markers, and forced, so that it
+    // sends the EVPN route again.
+    let (reply, mut result) = oneshot::channel();
+    manager.handle_update(RibUpdate::RefreshPeerOutbound {
+        peer,
+        reply,
+        done: None,
+    });
+    result.try_recv().unwrap().unwrap();
+    let (rows, evpn, markers) = read(&mut manager);
+    assert_eq!(evpn, 2);
+    assert!(!manager.dirty_peers.contains(&peer), "resynced");
+    assert!(manager.loc_rib.first_table_open(peer));
+    assert!(
+        rows < TABLE && markers == [EVPN],
+        "{rows} rows, {markers:?}"
+    );
+    while manager.owing(peer).is_some() {
+        read(&mut manager);
+    }
+    let (rows, _, markers) = read(&mut manager);
+    assert_eq!(rows, TABLE * LIMIT as usize);
+    assert_eq!(markers, [EVPN, V4]);
+    assert_paced_fallbacks(
+        &manager.metrics,
+        &[("initial_replay", "forced_resync", 1.0)],
+    );
+}
+
+/// A restart selection hold of a family the client is not sent leaves its
+/// table alone: a resync during the hold restarts it like any other.
+#[test]
+fn a_hold_of_another_family_leaves_the_table_alone() {
+    let mut rig = Rig::hold((Afi::Ipv6, Safi::Unicast), &[V4]);
+    rig.tick();
+    assert!(rig.open());
     rig.manager.mark_outbound_dirty(rig.peer);
+    rig.tick();
+    assert!(rig.open() && rig.rows.len() < TABLE);
+    rig.finish();
+    assert_paced_fallbacks(
+        &rig.manager.metrics,
+        &[("initial_replay", "already_dirty", 1.0)],
+    );
+    rig.assert_as_one_turn(LIMIT);
+}
+
+/// A prefix limit set amid the table caps the pages behind it. A resync under
+/// a limit is one turn.
+#[test]
+fn a_new_prefix_limit_caps_a_paged_table() {
+    let mut rig = Rig::paged();
+    let cap = TABLE - 100;
+    super::local_route_export::install_prefix_limits(
+        &mut rig.manager,
+        1,
+        rig.peer,
+        u32::try_from(cap).unwrap(),
+    );
+    rig.tick();
+    assert!(rig.open());
+    rig.finish();
+    let prefixes: HashSet<_> = rig.rows.keys().map(|(prefix, _)| prefix).collect();
+    assert_eq!((prefixes.len(), rig.markers), (cap, 1));
+    assert_paced_fallbacks(&rig.manager.metrics, &[]);
+
+    let mut rig = Rig::paged();
+    let cap = u32::try_from(TABLE).unwrap();
+    super::local_route_export::install_prefix_limits(&mut rig.manager, 1, rig.peer, cap);
+    rig.reload(&[1, 2, 3]);
+    assert!(!rig.open());
     rig.finish();
     assert_paced_fallbacks(
         &rig.manager.metrics,
@@ -914,6 +1132,216 @@ fn a_stopped_reader_falls_back_once_the_change_log_passes_it() {
     rig.assert_as_one_turn(LIMIT);
 }
 
+/// Whatever ends the pages of an unfinished outbound refresh passes the refresh
+/// on. The rows sent before it go out again, once with End-of-RIB, and a route
+/// refresh is answered behind that.
+#[test]
+fn a_fallback_finishes_an_outbound_refresh() {
+    use crate::manager::first_group_build::BEHIND_TURNS_BEFORE_SEAL;
+    type End = fn(&mut Rig);
+    type Causes = &'static [(&'static str, &'static str, f64)];
+    const REFRESH: (&str, &str, f64) = ("initial_replay", "forced_resync", 1.0);
+    const LAG: (&str, &str, f64) = ("initial_replay", "lag", 1.0);
+    let ends: [(End, Causes); 5] = [
+        (
+            fall_off_the_change_log,
+            &[REFRESH, ("owed_rows", "owed_row_cap", 1.0)],
+        ),
+        // A resync under a new prefix limit.
+        (
+            |rig| {
+                let limit = u32::try_from(TABLE).unwrap();
+                let peer = rig.peer;
+                super::local_route_export::install_prefix_limits(&mut rig.manager, 1, peer, limit);
+                rig.reload(&[1]);
+            },
+            &[("initial_replay", "already_dirty", 1.0), REFRESH],
+        ),
+        // More restarts than one table has.
+        (
+            |rig| {
+                for reload in 1..=8 {
+                    rig.tick();
+                    rig.reload(&[reload]);
+                }
+            },
+            &[("initial_replay", "already_dirty", 7.0), REFRESH, LAG],
+        ),
+        // Buckets that keep moving.
+        (
+            |rig| {
+                let budget = BEHIND_TURNS_BEFORE_SEAL;
+                let loc_rib = &mut rig.manager.loc_rib;
+                loc_rib.set_first_table_rewinds(rig.peer, budget);
+                rig.tick();
+            },
+            &[REFRESH, LAG],
+        ),
+        // A policy that asks who the client is changes its group key.
+        (
+            |rig| {
+                let mut policy = deny_prefixes_chain(&[Prefix::V4(prefix(1))]);
+                let entry = &mut policy.policies[0].policy.entries[0];
+                entry.match_neighbor_set = Some(rustbgpd_policy::NeighborSetMatch {
+                    addresses: vec![],
+                    remote_asns: vec![u32::MAX],
+                    peer_groups: vec![],
+                });
+                rig.reload_with(PolicyChain::from_named(policy.policies));
+            },
+            &[REFRESH, ("initial_replay", "group_changed", 1.0)],
+        ),
+    ];
+    let mut lost = Vec::new();
+    for (end, causes) in ends {
+        let mut rig = Rig::paged();
+        // Three pages, so that one more does not cover them.
+        rig.tick();
+        rig.tick();
+        rig.refresh();
+        assert!(rig.open());
+        rig.manager.handle_update(RibUpdate::RouteRefreshRequest {
+            peer: rig.peer,
+            session_id: 1,
+            afi: Afi::Ipv4,
+            safi: Safi::Unicast,
+            queued: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        });
+        end(&mut rig);
+        assert!(!rig.open(), "{causes:?}");
+        rig.finish();
+        assert!(rig.answers > 0, "{causes:?}");
+        assert_paced_fallbacks(&rig.manager.metrics, causes);
+        lost.push(std::mem::take(&mut rig.unsent).len());
+        rig.assert_as_one_turn(LIMIT);
+    }
+    assert_eq!(lost, [0; 5], "rows the refresh did not send again");
+}
+
+/// A route that leaves amid the pages of an outbound refresh and comes back as
+/// it was behind them is sent again too, from the change log. A route refresh
+/// that takes over the rest of the log does the same: the row goes out ahead of
+/// End-of-RIB and of the answer ([`Rig::read`] checks the order).
+#[test]
+fn an_outbound_refresh_covers_a_route_that_came_back() {
+    #[derive(Debug, PartialEq)]
+    enum Request {
+        None,
+        /// Pending when the last page goes out.
+        AmidPages,
+        BehindPages,
+    }
+    for request in [Request::None, Request::AmidPages, Request::BehindPages] {
+        let mut rig = Rig::paged();
+        rig.tick();
+        rig.refresh();
+        let gone = 0..64;
+        for source in 1..=SOURCES {
+            rig.withdraw(source, gone.clone());
+        }
+        let mut ticks = 0;
+        while rig.manager.loc_rib.first_table_pages_left(rig.peer) {
+            ticks += 1;
+            assert!(ticks < 40);
+            rig.tick();
+        }
+        // More than one step of the log ahead of the route.
+        rig.change(1, gone.end..TABLE, 1);
+        for source in 1..=SOURCES {
+            let address = Ipv4Addr::new(10, 0, 0, source);
+            let routes = gone.clone().map(|index| make_route(prefix(index), address));
+            rig.manager
+                .handle_update(test_routes_received(peer_v4(address), routes.collect()));
+            drain_route_chunks(&mut rig.manager);
+        }
+        let ask = |rig: &mut Rig| {
+            rig.manager.handle_update(RibUpdate::RouteRefreshRequest {
+                peer: rig.peer,
+                session_id: 1,
+                afi: Afi::Ipv4,
+                safi: Safi::Unicast,
+                queued: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            });
+        };
+        if request == Request::AmidPages {
+            ask(&mut rig);
+        }
+        while rig.open() {
+            ticks += 1;
+            assert!(ticks < 80);
+            rig.tick();
+        }
+        if request != Request::AmidPages {
+            assert!(!rig.unsent.is_empty() && rig.markers == 0, "in the log");
+        }
+        if request == Request::BehindPages {
+            ask(&mut rig);
+        }
+        while rig.markers == 0 {
+            ticks += 1;
+            assert!(ticks < 120);
+            rig.tick();
+        }
+        rig.finish();
+        assert_eq!(rig.answers > 0, request != Request::None, "{request:?}");
+        rig.assert_as_one_turn(LIMIT);
+    }
+}
+
+/// A resync that a restart selection hold of another family keeps open would
+/// hold the pages back until the release. The table goes out in its turn.
+#[test]
+fn a_resync_under_a_hold_of_another_family_is_one_turn() {
+    const VPN: (Afi, Safi) = (Afi::Ipv4, Safi::MplsVpn);
+    for force in [false, true] {
+        let mut rig = Rig::hold(VPN, &[V4, VPN]);
+        rig.tick();
+        assert!(rig.open());
+        assert!(rig.manager.selection_resync_held(rig.peer));
+        if force {
+            rig.refresh();
+        } else {
+            rig.reload(&[1, 2, 3]);
+        }
+        rig.finish();
+        assert!(rig.manager.selection_deferred(VPN));
+        let cause = if force {
+            "forced_resync"
+        } else {
+            "already_dirty"
+        };
+        assert_paced_fallbacks(&rig.manager.metrics, &[("initial_replay", cause, 1.0)]);
+        rig.assert_as_one_turn(LIMIT);
+    }
+}
+
+/// Pages that start over under the same policy report no denied path twice.
+#[test]
+fn a_restarted_table_reports_each_denial_once() {
+    let mut rig = Rig::join(usize::MAX, LIMIT);
+    rig.manager.handle_update(RibUpdate::PeerDown {
+        peer: rig.peer,
+        session_id: 1,
+    });
+    let denied: Vec<_> = (0..TABLE).step_by(8).collect();
+    let prefixes: Vec<_> = denied.iter().map(|&i| Prefix::V4(prefix(i))).collect();
+    rig.policy = Some(deny_prefixes_chain(&prefixes));
+    let (_, seen) = rig.denials();
+    rig.manager.initial_member_replays.min_routes = Some(1);
+    rig.connect(1, LIMIT);
+    rig.tick();
+    rig.tick();
+    let (_, paged) = rig.denials();
+    assert!(rig.open() && paged > seen, "the pages denied something");
+    rig.refresh();
+    assert!(rig.open());
+    rig.finish();
+    let (paths, events) = rig.denials();
+    assert_eq!(events - seen, denied.len() * usize::from(SOURCES));
+    assert_eq!(paths, events - seen, "paths on record");
+    rig.assert_as_one_turn(LIMIT);
+}
+
 /// A client that waits for its first page needs nothing from the change log:
 /// its pages read the table as it is by then. It keeps its paged table.
 #[test]
@@ -1059,26 +1487,8 @@ fn random_events_between_pages_leave_an_exact_table() {
                     safi: Safi::Unicast,
                     queued: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 }),
-                9 => {
-                    let (reply, _) = oneshot::channel();
-                    rig.manager.handle_update(RibUpdate::RefreshPeerOutbound {
-                        peer: rig.peer,
-                        reply,
-                        done: None,
-                    });
-                }
-                10 => {
-                    let denied: Vec<_> = indices.map(|i| Prefix::V4(prefix(i))).collect();
-                    rig.policy = Some(deny_prefixes_chain(&denied));
-                    let (reply, _) = oneshot::channel();
-                    rig.manager
-                        .handle_update(RibUpdate::ReplacePeerExportPolicy {
-                            peer: rig.peer,
-                            expected_registration: None,
-                            export_policy: rig.policy.clone(),
-                            reply,
-                        });
-                }
+                9 => rig.refresh(),
+                10 => rig.reload(&indices.collect::<Vec<_>>()),
                 _ => {}
             }
             rig.read();

@@ -2570,7 +2570,7 @@ RIB checks competing paths for that prefix against the same tables.
 | `cause` | Meaning |
 |---------|---------|
 | `group_changed` | The member's group, or the group table the job builds, changed under it |
-| `already_dirty` | An existing dirty mark made the member restart its replay or hand it to resync. For a client with Add-Path send, a resync, for example after an export-policy change, sent the rest of its initial table |
+| `already_dirty` | An existing dirty mark made the member restart its replay or hand it to resync. For a client with Add-Path send, a resync, for example after an export-policy change, started the pages of its initial table over, or sent the table in one turn if the client got an outbound prefix limit meanwhile or has another family under a restart selection hold |
 | `scan_repair_limit` | More rows changed behind the job's scan than its repair log holds (4,096) |
 | `cohort_lag` | A joiner fell 64 pages behind the Loc-RIB scan it shares with the other joiners of its group, because its writer stayed full while theirs drained, and left that scan |
 | `change_outside_scan` | A change reached the member outside its scan's repair scope |
@@ -2592,7 +2592,7 @@ RIB checks competing paths for that prefix against the same tables.
 | `proof_budget` | The replay's proof fits under neither recovery cap, for a joiner that shares another registration's one-turn send. A joiner that sends alone reports `peer_limit` or `daemon_limit` instead |
 | `policy_evaluation` | The export policy could not be evaluated privately, page by page |
 | `source_changed` | The reload lost its last eligible original session, its source or destination changed, or its RPKI/ASPA snapshot changed |
-| `lag` | A build or destination preparation exceeded its lag or rewind budget, or a clean cohort reached its precommit time limit. For `initial_replay` and `grouped_resync`, the replay rewound more than 8 times: churn overflowed its repair log, or policy moves, dirty marks, forced refreshes or releases arrived faster than its rescan could finish. For a client with Add-Path send, inserts moved the Loc-RIB's buckets under its initial table 64 times, and the table went out in one turn. For `release_selection`, a prefix finished over budget after the walk discarded eight partial selections |
+| `lag` | A build or destination preparation exceeded its lag or rewind budget, or a clean cohort reached its precommit time limit. For `initial_replay` and `grouped_resync`, the replay rewound more than 8 times: churn overflowed its repair log, or policy moves, dirty marks, forced refreshes or releases arrived faster than its rescan could finish. For a client with Add-Path send, inserts moved the Loc-RIB's buckets under one pass over its initial table 64 times, and the table went out in one turn. For `release_selection`, a prefix finished over budget after the walk discarded eight partial selections |
 | `slot_busy` | Another paced build held the build slot. For `source_retirement`, the slot already held another table, so the old table was released inside the commit |
 | `clean_transition` | A clean policy transition occupied or took over the requested slot |
 | `owed_row_cap` | The receiver fell behind the owed-row list cap during the job and was evicted to a whole-table resync; `bgp_rib_outbound_owing_fallback_total` counts the same eviction |

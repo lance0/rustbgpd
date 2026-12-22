@@ -942,6 +942,9 @@ pub(super) struct PeerOwing {
     /// A bit per [`OwedFamily`] owed whole. For a cursor family the bit
     /// says `cursor` is live.
     whole: u16,
+    /// Subset of `whole`: the walk sends rows again that the receiver
+    /// already holds (a forced resync left to a first table's pages).
+    resend: u16,
     /// Per cursor family ([`OwedFamily::CURSORS`]) owed whole: the
     /// [`OwedRows`] sequence drained up to.
     cursor: [u64; OwedFamily::CURSORS.len()],
@@ -1017,6 +1020,7 @@ impl PeerOwing {
             vpn: Default::default(),
             evpn: OwedKeys::default(),
             whole: 0,
+            resend: 0,
             cursor: Default::default(),
             marker: Default::default(),
             hold_cursor: Default::default(),
@@ -1041,6 +1045,11 @@ impl PeerOwing {
 
     pub(super) fn is_whole(&self, family: OwedFamily) -> bool {
         self.whole & family.bit() != 0
+    }
+
+    /// Whether what `family` owes is sent even where the receiver holds it.
+    fn resends(&self, family: OwedFamily) -> bool {
+        self.resend & family.bit() != 0
     }
 
     /// Owed keys of `family` exempt from its selection hold.
@@ -1220,6 +1229,7 @@ impl PeerOwing {
     /// The cursor of `index` caught up with its list.
     fn end_cursor(&mut self, index: usize) {
         self.whole &= !OwedFamily::CURSORS[index].bit();
+        self.resend &= self.whole;
         self.marker[index] = MarkerWalk::Idle;
         (self.cursor[index], self.hold_cursor[index]) = (0, 0);
     }
@@ -1383,6 +1393,8 @@ pub(super) struct OwingDrain {
     pub(super) close: bool,
     /// A reserved slot of the operation the drain joins (an absorption).
     pub(super) slot: Option<OutboundSlot>,
+    /// Send unicast rows the receiver already holds again.
+    pub(super) resend: bool,
     pub(super) unicast: HashSet<Prefix>,
     pub(super) labeled: FastSet<Prefix>,
     pub(super) vpn: FastSet<VpnRouteKey>,
@@ -1404,6 +1416,7 @@ impl OwingDrain {
             budget,
             close: false,
             slot: None,
+            resend: false,
             unicast: HashSet::new(),
             labeled: FastSet::default(),
             vpn: FastSet::default(),
@@ -1537,11 +1550,69 @@ impl RibManager {
         true
     }
 
+    /// Whether `peer` still owes rows of a forced resync that was left to the
+    /// pages of its first table.
+    pub(super) fn owes_resend(&self, peer: PeerId) -> bool {
+        self.owing(peer).is_some_and(|owing| owing.resend != 0)
+    }
+
+    /// `peer` is about to lose what it owes to a resync within its session.
+    /// A forced resync it had not finished passes to that one.
+    pub(super) fn pass_on_resend(&mut self, peer: PeerId) {
+        if self.owes_resend(peer) {
+            self.force_outbound_peers.insert(peer);
+        }
+    }
+
     /// Something else sends the rest of `peer`'s first table in one turn.
     pub(super) fn end_first_table(&mut self, peer: PeerId, cause: PacedFallbackCause) {
         if self.loc_rib.stop_first_table_scan(peer) {
             self.note_paced_fallback(PacedJob::InitialReplay, cause, peer);
         }
+    }
+
+    /// Whether a resync of `peer` leaves its unicast rows to the pages of its
+    /// first table. They start over, so that they carry what the resync is
+    /// for: `force` sends the rows it already holds again. Otherwise the
+    /// resync sends the rest of the table in one turn.
+    pub(super) fn restart_first_table(&mut self, peer: PeerId, force: bool) -> bool {
+        if !self.loc_rib.first_table_open(peer) {
+            return false;
+        }
+        let cause = if force {
+            PacedFallbackCause::ForcedResync
+        } else {
+            PacedFallbackCause::AlreadyDirty
+        };
+        // A client that never was in a group has no regroup residue. Only a
+        // whole resync settles a prefix limit set since the join.
+        debug_assert!(!self.pending_extra_withdraws.contains_key(&peer));
+        // A resync that a selection hold of another family keeps open would
+        // block the pages until the release.
+        if self.outbound_prefix_limits.contains_key(&peer) || self.selection_resync_held(peer) {
+            self.end_first_table(peer, cause);
+            return false;
+        }
+        // Resyncs that arrive faster than the pages end in one turn, as they
+        // do for a grouped member's replay.
+        let limit = super::initial_member_replay::MAX_REARMS;
+        // Before its first page the client holds nothing to send again.
+        let resend = force && !self.first_table_waits(peer);
+        let Some(read) = self.loc_rib.restart_first_table(peer, limit) else {
+            self.end_first_table(peer, PacedFallbackCause::Lag);
+            return false;
+        };
+        if resend && let Some(mut owing) = self.take_owing(peer) {
+            // Until each family's walk ends: a route can leave ahead of the
+            // scan and come back as it was behind it.
+            let [ipv4, ipv6] = OwedFamily::UNICAST.map(OwedFamily::bit);
+            owing.resend = owing.whole & (ipv4 | ipv6);
+            self.put_owing(peer, owing);
+        }
+        if read {
+            self.note_paced_fallback(PacedJob::InitialReplay, cause, peer);
+        }
+        true
     }
 
     /// Start `peer`'s first table in pages, in the send of a fresh
@@ -2120,18 +2191,16 @@ impl RibManager {
     /// (possibly evicted); release enrolls a fresh walk of all winners.
     pub(super) fn owing_resync_covered(&mut self, peer: PeerId) {
         self.settle_limit_inventory(peer, None);
-        // A first table has no family that a restart selection may hold.
-        let cause = if self.force_outbound_peers.contains(&peer) {
-            PacedFallbackCause::ForcedResync
-        } else {
-            PacedFallbackCause::AlreadyDirty
-        };
-        self.end_first_table(peer, cause);
+        let first_table = self.loc_rib.first_table_open(peer);
         let Some(mut owing) = self.take_owing(peer) else {
             return;
         };
         let cursors = OwedFamily::CURSORS.map(|family| owing.is_whole(family));
         for family in OwedFamily::ALL {
+            if family.is_unicast() && first_table {
+                // The resync left these rows to the pages.
+                continue;
+            }
             if family.is_flowspec()
                 || !family.afi_safis().iter().any(|&afi_safi| {
                     self.selection_deferred(afi_safi) || self.owed_release_open(afi_safi)
@@ -2770,6 +2839,7 @@ impl RibManager {
         };
         let from = owing.cursor_from(index, held);
         let mut drain = OwingDrain::new(peer, family, budget);
+        drain.resend = owing.resends(family);
         let pair = family.afi_safis()[0];
         let waiting = !held && self.eor_waits_only_on_cursor(peer, pair);
         let log_end = self.owed_rows_head(list);
@@ -3059,6 +3129,7 @@ impl RibManager {
         let popped = keys.len();
         let budget = Self::owing_step_budget(family, popped, budget);
         let mut drain = OwingDrain::keyed(peer, family, budget, keys.clone());
+        drain.resend = self.owing(peer).is_some_and(|owing| owing.resends(family));
         self.distribute_owing_drain(&mut drain);
         match drain.outcome {
             Some(Ok(())) => {
@@ -3501,6 +3572,7 @@ impl RibManager {
         }
         // A regrouped receiver must capture its group's table on the recovery tick.
         if self.grouped_member_of(peer).is_none() {
+            self.pass_on_resend(peer);
             self.owing_peers.remove(&peer);
             drop(self.take_owing(peer));
             self.loc_rib.stop_first_table_scan(peer);
@@ -3699,6 +3771,7 @@ impl RibManager {
     /// progress, so the peer resyncs instead.
     fn owing_fallback(&mut self, peer: PeerId, failure: OutboundCommitFailure) {
         debug!(%peer, reason = failure.as_str(), "owed keys cannot drain — peer resyncs");
+        self.pass_on_resend(peer);
         self.drop_peer_owing(peer);
         self.note_paced_fallback(PacedJob::OwedRows, failure.paced_fallback_cause(), peer);
         self.mark_outbound_dirty(peer);
@@ -3748,6 +3821,7 @@ impl RibManager {
             return OwingDrain::whole(peer, family);
         };
         let mut drain = OwingDrain::new(peer, family, usize::MAX);
+        drain.resend = owing.resends(family);
         match list {
             RowCursor::Ipv4Unicast | RowCursor::Ipv6Unicast => self.copy_barrier_rows(
                 &mut drain.unicast,

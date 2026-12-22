@@ -15166,6 +15166,14 @@ impl RibManager {
                         self.note_outbound_staging(peer);
                     }
                     let resync = is_dirty || is_force;
+                    let first_table_paged =
+                        resync && member_of.is_none() && self.restart_first_table(peer, is_force);
+                    // This resync covers a forced one that pages had not
+                    // finished, unless it leaves the rows to them.
+                    let is_force =
+                        is_force || (is_dirty && !first_table_paged && self.owes_resend(peer));
+                    // A drain can send unicast rows again without a resync.
+                    let resend = is_force || drain.as_deref().is_some_and(|drain| drain.resend);
                     if is_dirty && pass_kind == DistributionPass::EvictionRecovery(peer) {
                         eviction_started = Some(std::time::Instant::now());
                     }
@@ -15220,7 +15228,9 @@ impl RibManager {
                     let group_resync_assembles = group_resync_rows.is_some();
                     // Unicast has no whole-family drain: a receiver that
                     // owes it whole reads a row cursor, as keyed steps.
-                    let mut effective_prefixes: Cow<'_, HashSet<Prefix>> = if resync {
+                    let mut effective_prefixes: Cow<'_, HashSet<Prefix>> = if first_table_paged {
+                        Cow::Owned(HashSet::new())
+                    } else if resync {
                         let checkpoint = || self.replacement_checkpoint(false);
                         // A grouped resync does not stage per prefix. Project the
                         // two large tables onto the diagnostic keys instead of
@@ -16057,8 +16067,10 @@ impl RibManager {
                         // export view, so an empty filtered inventory is
                         // authoritative. An uninvolved sibling in the same
                         // empty-input pass was not re-evaluated: preserve its
-                        // retained policy-denial inventory.
-                        if resync {
+                        // retained policy-denial inventory. So are the rows a
+                        // resync left to the pages of a first table, which
+                        // compare them with that inventory.
+                        if resync && !first_table_paged {
                             self.clear_policy_filtered_routes_for_peer(peer);
                         }
                         // Resync flags must clear here too — otherwise a
@@ -16593,7 +16605,7 @@ impl RibManager {
                                 policy_stats,
                                 target_peer_label,
                                 &mut unicast,
-                                is_force,
+                                resend,
                                 &mut || checkpoint(),
                             );
                             super::extend_policy_filtered_routes_from_scratch(
@@ -16650,7 +16662,7 @@ impl RibManager {
                                 policy_stats,
                                 target_peer_label,
                                 &mut unicast,
-                                is_force,
+                                resend,
                                 &mut || checkpoint(),
                             );
                             super::extend_policy_filtered_routes_from_scratch(
@@ -16691,7 +16703,7 @@ impl RibManager {
                                 policy_stats,
                                 target_peer_label,
                                 &mut unicast,
-                                is_force,
+                                resend,
                                 &mut || checkpoint(),
                             );
                             super::extend_policy_filtered_routes_from_scratch(
@@ -16729,7 +16741,7 @@ impl RibManager {
                                 conditional.as_ref(),
                                 &mut export_memo,
                                 &mut unicast,
-                                is_force,
+                                resend,
                                 &mut || checkpoint(),
                             );
                             super::extend_policy_filtered_routes_from_scratch(
@@ -17440,7 +17452,7 @@ impl RibManager {
                                     local_sources: unicast.local_sources,
                                     clean_sibling_delta,
                                     otc_blocked: unicast.pcb_otc_blocked,
-                                    force_unicast_replay: is_force,
+                                    force_unicast_replay: resend,
                                     staged_departure_group: member_of.filter(|gid| {
                                         RELEASING
                                             && self.source_departure.is_some()
