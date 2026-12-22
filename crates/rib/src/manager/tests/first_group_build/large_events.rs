@@ -1175,6 +1175,7 @@ async fn ready_member_replay_does_not_starve_the_first_build_during_departure() 
     manager.handle_update(RibUpdate::RefreshPeerOutbound {
         peer: member,
         reply,
+        done: None,
     });
     assert!(manager.initial_member_replays.runnable());
     let founder = receiver(1);

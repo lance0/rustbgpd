@@ -91,7 +91,11 @@ fn refresh_request(manager: &mut RibManager, peer: PeerId) {
 
 fn operator_refresh(manager: &mut RibManager, peer: PeerId) {
     let (reply, mut result) = oneshot::channel();
-    manager.handle_update(RibUpdate::RefreshPeerOutbound { peer, reply });
+    manager.handle_update(RibUpdate::RefreshPeerOutbound {
+        peer,
+        reply,
+        done: None,
+    });
     result.try_recv().unwrap().unwrap();
 }
 

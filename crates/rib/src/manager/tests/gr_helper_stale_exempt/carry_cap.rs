@@ -51,7 +51,10 @@ fn flap_and_check(
     let keys = &manager.helper_stale_exempt[&peer].keys;
     let expected = (0..padding_rows).map(padding).chain(sentinels).take(CAP);
     assert_eq!(keys.len(), (padding_rows + 2).min(CAP));
-    assert!(keys.iter().copied().eq(expected), "exact carry for {peer}");
+    assert!(
+        keys.iter().cloned().eq(expected.map(Into::into)),
+        "exact carry for {peer}"
+    );
 }
 
 // The helper retains stale rows until their own family's End-of-RIB.

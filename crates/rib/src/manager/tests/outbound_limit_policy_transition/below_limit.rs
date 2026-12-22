@@ -789,7 +789,11 @@ async fn repair(path: Path, limit: Option<u32>, fix: Fix, present: bool) {
         }),
         Fix::OperatorRefresh => {
             let (reply, mut response) = oneshot::channel();
-            manager.handle_update(RibUpdate::RefreshPeerOutbound { peer, reply });
+            manager.handle_update(RibUpdate::RefreshPeerOutbound {
+                peer,
+                reply,
+                done: None,
+            });
             println!("[repair] reply {:?}", response.try_recv());
         }
         Fix::Limit(limit) => {

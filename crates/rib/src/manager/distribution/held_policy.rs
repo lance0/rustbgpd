@@ -466,20 +466,12 @@ impl RibManager {
                     }
                     let slot = group.adv_entry_post_backstop_for(peer, &p, id, rs);
                     let keep = slot.is_some_and(|entry| {
-                        let (_, large) =
-                            group.source_control_for_route(entry.route, entry.source_attrs);
-                        let mut row = entry.route.clone();
-                        rs_control::rs_control_route_rewrite(&mut row, large, rs);
                         self.outbound_prefix_limits
                             .get(&peer)
                             .is_none_or(|l| l.admits_grouped(&p))
-                            && encoder.as_ref().is_none_or(|s| {
-                                s.probe_announcement(crate::update::ExactExportCandidate::Unicast {
-                                    route: &row,
-                                    next_hop_override: entry.nh,
-                                })
-                                .is_ok()
-                            })
+                            && encoder
+                                .as_deref()
+                                .is_none_or(|s| group.entry_fits_writer(entry, rs, s))
                     });
                     if !keep {
                         rows.withdraw.push((p, id));

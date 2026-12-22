@@ -755,6 +755,12 @@ impl OutboundCommitBatch<'_> {
         self.shared_withdraw.as_deref().unwrap_or(&self.withdraw)
     }
 
+    /// O(1): the batch withdraws nothing and announces only keys the member
+    /// already holds, so only an exact-export overlay change is visible.
+    pub(in crate::manager) fn replay_page_unchanged(&self, prior_len: usize) -> bool {
+        self.unicast_withdrawals().is_empty() && self.unicast.announce.len() == prior_len
+    }
+
     pub(in crate::manager) fn retire_with(
         &mut self,
         checkpoint: &mut impl FnMut(),
@@ -1166,7 +1172,7 @@ impl SharedUnicastProbeCache {
 }
 
 #[inline(never)]
-fn probe_exact_export_announcements(
+pub(super) fn probe_exact_export_announcements(
     peer: PeerId,
     snapshot: &dyn crate::update::ExactExportSnapshot,
     candidates: &[crate::update::ExactExportCandidate<'_>],
@@ -8368,8 +8374,8 @@ impl RibManager {
                 // Queued is not delivered: a session ending first leaves an
                 // exempt row it withdrew stale at a GR helper, and this table
                 // will no longer name it. Read its provenance before the commit.
-                let queued_exempt_withdrawals: Vec<(Prefix, u32)> = if hold_active {
-                    withdraw
+                let queued_exempt_withdrawals: Vec<super::ExemptKey> = if hold_active {
+                    let unicast = withdraw
                         .iter()
                         .inspect(|_| checkpoint())
                         .filter(|(prefix, path_id)| {
@@ -8377,8 +8383,17 @@ impl RibManager {
                                 .local_export_source(prefix, *path_id)
                                 .is_some_and(|source| source.deferral_exempt)
                         })
-                        .copied()
-                        .collect()
+                        .map(|&key| key.into());
+                    let rules = flowspec_withdraw
+                        .iter()
+                        .inspect(|_| checkpoint())
+                        .filter(|key| {
+                            rib_out
+                                .get_flowspec(key)
+                                .is_some_and(|route| route.peer == LOCAL_PEER)
+                        })
+                        .map(|key| key.clone().into());
+                    unicast.chain(rules).collect()
                 } else {
                     Vec::new()
                 };
@@ -12420,6 +12435,7 @@ impl RibManager {
         &mut self,
         peer: PeerId,
         reply: tokio::sync::oneshot::Sender<Result<(), RibCommandError>>,
+        done: Option<tokio::sync::oneshot::Sender<()>>,
     ) {
         if !self.outbound_peers.contains_key(&peer) {
             let _ = reply.send(Err(RibCommandError::not_found(format!(
@@ -12445,9 +12461,11 @@ impl RibManager {
             self.mark_outbound_dirty(peer);
         }
         self.set_selection_partial_caught_up(peer, false);
-        self.force_outbound_peers.insert(peer);
-        self.refresh_eor_retry(peer);
-        self.distribute_scoped_resync([peer], HashMap::new(), false);
+        if !self.try_paged_refresh(peer, done) {
+            self.force_outbound_peers.insert(peer);
+            self.refresh_eor_retry(peer);
+            self.distribute_scoped_resync([peer], HashMap::new(), false);
+        }
         let _ = reply.send(Ok(()));
     }
 

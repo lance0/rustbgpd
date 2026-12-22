@@ -559,6 +559,7 @@ async fn refresh_peer_outbound_replays_only_the_target_exportable_inventory() {
     tx.send(RibUpdate::RefreshPeerOutbound {
         peer: target,
         reply,
+        done: None,
     })
     .await
     .unwrap();
@@ -709,6 +710,7 @@ async fn refresh_peer_outbound_replays_only_the_target_exportable_inventory() {
     tx.send(RibUpdate::RefreshPeerOutbound {
         peer: target,
         reply,
+        done: None,
     })
     .await
     .unwrap();
@@ -749,6 +751,7 @@ async fn refresh_peer_outbound_replays_only_the_target_exportable_inventory() {
     tx.send(RibUpdate::RefreshPeerOutbound {
         peer: sibling,
         reply,
+        done: None,
     })
     .await
     .unwrap();
@@ -1160,6 +1163,7 @@ async fn otc_is_rejected_before_grouped_and_private_adj_rib_out_commit() {
         tx.send(RibUpdate::RefreshPeerOutbound {
             peer: PeerId::from_addr((*peer).addr()),
             reply,
+            done: None,
         })
         .await
         .unwrap();
@@ -1391,6 +1395,7 @@ async fn assert_otc_backpressure_dedup(per_client_best: bool) {
     tx.send(RibUpdate::RefreshPeerOutbound {
         peer: target,
         reply,
+        done: None,
     })
     .await
     .unwrap();

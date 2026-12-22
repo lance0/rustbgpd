@@ -206,6 +206,7 @@ async fn force(run: &mut Run, family: (Afi, Safi), enabled: bool, sibling: bool)
     run.send(RibUpdate::RefreshPeerOutbound {
         peer: PeerId::from_ipv4(A),
         reply,
+        done: None,
     })
     .await;
     done.await.unwrap().unwrap();

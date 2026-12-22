@@ -5203,6 +5203,7 @@ async fn action_only_replacement_frames(
         .send(RibUpdate::RefreshPeerOutbound {
             peer: PeerId::from_addr(peers[0]),
             reply,
+            done: None,
         })
         .await
         .unwrap();

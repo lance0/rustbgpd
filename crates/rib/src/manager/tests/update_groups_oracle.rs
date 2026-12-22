@@ -1938,6 +1938,7 @@ impl Oracle {
             .send(RibUpdate::RefreshPeerOutbound {
                 peer: peer_v4(peer),
                 reply: reply_tx,
+                done: None,
             })
             .await
             .unwrap();
