@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# Run from the workspace root.
+set -euo pipefail
+model=formal/update-groups/UpdateGroups
+# shellcheck source=formal/tlc.sh
+source formal/tlc.sh
+
+# Two TLC runs at a time. Job control gives each its own process group, so an
+# interrupted recipe stops them.
+set -m
+stop() {
+    for job in $(jobs -rp); do kill -- "-$job" || true; done
+    rm -rf "$work"
+}
+trap stop EXIT
+pids=()
+start() {
+    while (($(jobs -rp | wc -l) >= 2)); do wait -n || true; done
+    "$@" &
+    pids+=($!)
+}
+
+# run_tlc NAME CFG-EDIT, in a directory of its own.
+run_tlc() {
+    mkdir "$work/$1"
+    sed "$2" "$model.cfg" >"$work/$1/UpdateGroups.cfg"
+    cp "$model.tla" "$work/$1/"
+    (cd "$work/$1" && timeout --foreground 300s java -Djava.io.tmpdir="$work/$1" -Xmx1g -XX:+UseParallelGC \
+        -XX:ParallelGCThreads=2 -cp "$jar" tlc2.TLC -workers 4 -cleanup -config UpdateGroups.cfg UpdateGroups) >"$work/$1/log" 2>&1
+}
+# accept NAME CFG-EDIT [ACTION...] fails if an ACTION is never taken.
+accept() {
+    local log=$work/$1/log
+    run_tlc "$1" "$2" || { cat "$log"; echo "$1: failed" >&2; exit 1; }
+    for action in "${@:3}"; do
+        grep -Fq "\"REACHED $action\"" "$log" || { echo "$1: $action is never reached" >&2; exit 1; }
+    done
+    echo "Passed: $1, $(grep -Eo '[0-9]+ distinct states' "$log" | tail -1), $(grep -Eo 'Finished in .* at' "$log")"
+}
+# reject NAME PROPERTY RULE [CFG-EDIT] removes the rule and checks only that
+# property. A parse error, timeout or other violation is not a counterexample.
+# TLC 1.7.4 returns 12 for an invariant and 13 for a property of steps.
+reject() {
+    local status=0 want=12 said="Error: Invariant $2 is violated." log=$work/$1/log
+    if [[ $2 == WorkEnds ]]; then want=13 said="Error: Action property $2 is violated."; fi
+    run_tlc "$1" "/^INVARIANT\|^PROPERTY/{/ $2\$/!d};${4-};s/Dropped = {}/Dropped = {$3}/" || status=$?
+    if [[ $status != "$want" ]] || ! grep -Fxq "$said" "$log"; then
+        cat "$log"
+        echo "$1: expected $2 counterexample (exit $want), got exit $status" >&2
+        exit 1
+    fi
+    echo "Counterexample: $1 ($2)"
+}
+
+events() { echo "s/Events = .*/Events = {$1}/"; }
+three='s/Clients = .*/Clients = {"a", "b", "c"}/;s/Start = .*/Start = {"a", "b", "c"}/'
+three+=";s/Lossy = .*/Lossy = FALSE/;$(events '"together", "clean"')"
+
+start accept everything '' Change ChangeWhilePrepared Leave Depart Join JoinInPages Drain Resync ResyncSolo \
+    Repair Page Finish GiveUp MoveAlone Redirect MoveTogether Prepare Commit Refuse
+start accept three-clients "$three" MoveTogether Commit Refuse
+start accept first-clients "s/Start = .*/Start = {}/;s/Budget = .*/Budget = 4/;$(events '"sessions", "pages"')" JoinInPages
+
+sessions=$(events '"sessions", "pages"')
+alone=$(events '"alone", "solo"')
+together=$(events '"together", "clean", "alone"')
+
+# Shipped bugs.
+start reject own-route-lost HoldsItsView '"record-flips"' "$sessions"
+start reject intended-as-sent HoldsItsView '"intended-is-not-sent"' "$alone"
+start reject second-move HoldsItsView '"keep-earlier-base"' "$alone"
+start reject withdrawal-left-behind HoldsItsView '"solo-extras"' "$alone"
+start reject withdrawal-of-unsent WithdrawsWhatWasSent '"only-what-was-sent"' "$sessions"
+start reject no-marker OneEndOfRib '"empty-resync-marker"' "$sessions"
+
+# Made-up faults for the other rules.
+start reject record-after-change HoldsItsView '"record-before-change"' "$sessions"
+start reject group-withdrawals HoldsItsView '"carry-withdrawals"' "$alone"
+start reject batch-withdrawals HoldsItsView '"batch-withdrawals"' "$together"
+start reject moving-tables HoldsItsView '"freeze-pair"' "$together"
+start reject own-route-back NoOwnRoute '"skip-source"' "$together"
+start reject early-marker OneEndOfRib '"marker-last"' "$sessions"
+start reject no-record-no-resync NothingStuck '"resync-without-record"' "$sessions"
+start reject resync-forever WorkEnds '"sent-is-settled"' "$sessions"
+
+for pid in "${pids[@]}"; do wait "$pid"; done

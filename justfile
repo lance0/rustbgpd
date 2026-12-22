@@ -90,6 +90,10 @@ check-paced-work:
 check-reload-model:
     bash formal/reload/check.sh
 
+# Check what each member of an update group has been sent in TLC.
+check-update-groups:
+    bash formal/update-groups/check.sh
+
 # Check the pinned developer tooling versions.
 check-devtools:
     python3 scripts/check_developer_tooling.py --self-test
