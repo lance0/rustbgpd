@@ -247,6 +247,19 @@ async fn cli_pre_policy_routes_page_and_name_the_fix() {
     assert_eq!(body["families"][1]["reason"], "started_late");
     assert_eq!(body["families"][1]["action"], "route_refresh");
 
+    // Rows of a page read during a refresh stay in the listing after the
+    // refresh ends, so the listing stays incomplete.
+    let mut refreshing = pages();
+    refreshing[0].families[0].complete = false;
+    refreshing[0].families[0].reason = "refreshing".into();
+    *server.state.pre_policy_pages.lock().await = refreshing;
+    let out = run(&server.addr, &[&["--json"], &command[..]].concat());
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["truncated"], false);
+    assert_eq!(body["families"][0]["complete"], false);
+    assert_eq!(body["families"][0]["reason"], "refreshing");
+    server.state.pre_policy_requests.lock().await.clear();
+
     // Off is said plainly, not shown as an empty table.
     *server.state.pre_policy_pages.lock().await = vec![proto::ListPrePolicyRoutesResponse {
         peer_address: "198.51.100.1".into(),

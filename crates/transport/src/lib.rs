@@ -91,8 +91,8 @@ pub use session::import_decision_cache::{
 pub use session::rejected_routes::{RejectedRouteEntry, RejectedRoutesReply};
 // Pre-policy retention read types, for the same two layers.
 pub use session::pre_policy::{
-    PRE_POLICY_MAX_PAGE_SIZE, PrePolicyAction, PrePolicyFamily, PrePolicyGap, PrePolicyPage,
-    PrePolicyReader, PrePolicyRoute, PrePolicyVersion,
+    PRE_POLICY_MAX_PAGE_SIZE, PrePolicyAction, PrePolicyFamily, PrePolicyGap, PrePolicyNextHopSelf,
+    PrePolicyPage, PrePolicyReader, PrePolicyRoute, PrePolicyVersion,
 };
 pub use session::{connect_authenticated, preflight_authenticated_dial};
 pub use socket_opts::{

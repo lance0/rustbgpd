@@ -6,22 +6,26 @@
 //! neighbor.
 
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use rustbgpd_fsm::SessionState;
+use rustbgpd_policy::NextHopAction;
 use rustbgpd_policy::ir::CompiledChain;
 use rustbgpd_rib::route::AspaContextId;
 use rustbgpd_rib::{AttrSet, Route, RouteOrigin};
 use rustbgpd_rpki::ValidationSnapshot;
-use rustbgpd_wire::{Afi, AspaValidation, PathAttribute, Prefix, RpkiValidation, Safi};
+use rustbgpd_wire::{
+    Afi, AspaValidation, Ipv4Prefix, Ipv6Prefix, PathAttribute, Prefix, RpkiValidation, Safi,
+};
 use tokio::sync::{mpsc, oneshot};
 
-use super::PeerSession;
 use super::inbound::RouteAttrBundle;
 use super::validation_retention::{
     RetainedKey, RetainedReach, RetainedRoute, ValidationRetention, family_index, prefix_afi,
 };
+use super::{LazyLocalAddr, PeerSession, resolve_import_nexthop};
 use crate::handle::{PeerCommand, PeerHandle, SessionQueryOutcome};
 
 /// Most routes one page returns.
@@ -117,6 +121,13 @@ impl PrePolicyVersion {
     pub fn new(store: (u64, u64), validation: Option<ValidationSnapshot>) -> Self {
         Self { store, validation }
     }
+
+    /// Identifies one store: it changes when the session or the setting
+    /// restarts, and stays the same while routes come and go.
+    #[must_use]
+    pub fn store_instance(&self) -> u64 {
+        self.store.0
+    }
 }
 
 impl PartialEq for PrePolicyVersion {
@@ -149,6 +160,26 @@ pub struct PrePolicyRoute {
     pub accepted: bool,
 }
 
+/// What `next-hop self` installs for an imported route of this session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrePolicyNextHopSelf {
+    /// For an IPv4 prefix.
+    pub ipv4: IpAddr,
+    /// For an IPv6 prefix; `None` keeps the received next hop.
+    pub ipv6: Option<IpAddr>,
+}
+
+impl PrePolicyNextHopSelf {
+    /// The next hop for a route of `prefix` received with `received`.
+    #[must_use]
+    pub fn resolve(&self, prefix: Prefix, received: IpAddr) -> IpAddr {
+        match prefix {
+            Prefix::V4(_) => self.ipv4,
+            Prefix::V6(_) => self.ipv6.unwrap_or(received),
+        }
+    }
+}
+
 /// One page of a session's retained input, with everything a caller needs to
 /// evaluate a policy on it.
 #[derive(Debug, Clone)]
@@ -169,6 +200,8 @@ pub struct PrePolicyPage {
     pub peer_asn: Option<u32>,
     /// Peer group import policy sees.
     pub peer_group: Option<String>,
+    /// What `next-hop self` resolves to in import policy.
+    pub next_hop_self: PrePolicyNextHopSelf,
     /// The installed import chain.
     pub chain: Option<Arc<CompiledChain>>,
 }
@@ -244,6 +277,7 @@ impl PeerSession {
             ),
             peer_asn: self.negotiated.as_ref().map(|n| n.peer_asn),
             peer_group: self.config.peer_group.clone(),
+            next_hop_self: self.pre_policy_next_hop_self(),
             chain: self
                 .import_policy
                 .as_ref()
@@ -271,6 +305,29 @@ impl PeerSession {
             page.has_more = rows.next().is_some();
         }
         let _ = reply.send(page);
+    }
+
+    /// Ask live import's own resolution for each family.
+    fn pre_policy_next_hop_self(&self) -> PrePolicyNextHopSelf {
+        let mut local_addr = LazyLocalAddr::default();
+        let mut resolve = |unspecified: IpAddr, prefix| {
+            resolve_import_nexthop(
+                Some(&NextHopAction::Self_),
+                unspecified,
+                prefix,
+                self.read_half.as_ref(),
+                &mut local_addr,
+                &self.config,
+            )
+        };
+        let v4 = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0));
+        let v6 = Prefix::V6(Ipv6Prefix::new(Ipv6Addr::UNSPECIFIED, 0));
+        PrePolicyNextHopSelf {
+            ipv4: resolve(Ipv4Addr::UNSPECIFIED.into(), v4),
+            // The received next hop comes back when there is no local one.
+            ipv6: Some(resolve(Ipv6Addr::UNSPECIFIED.into(), v6))
+                .filter(|address| !address.is_unspecified()),
+        }
     }
 
     /// State of every negotiated unicast family of an Established session.

@@ -2255,7 +2255,8 @@ message ListPrePolicyRoutesRequest {
   uint32 page_size = 3;
   // next_page_token of the previous page; empty for the first. Opaque and
   // process-local; a token of another neighbor or family filter returns
-  // INVALID_ARGUMENT.
+  // INVALID_ARGUMENT, and one from before the session or the setting last
+  // restarted returns ABORTED: list again from the first page.
   string page_token = 4;
 }
 
@@ -2384,6 +2385,8 @@ message ComparePolicyRoute {
   // like TestPolicyDiff.changes. Empty on the side that rejects.
   repeated string installed_changes = 4;
   repeated string candidate_changes = 5;
+  // Path ID the source peer sent; 0 without Add-Path.
+  uint32 path_id = 6;
 }
 
 message ComparePolicyResponse {
@@ -2409,6 +2412,12 @@ message ComparePolicyResponse {
   // Direction compared. Empty from a daemon that predates the field and
   // compares export whatever the request says.
   string direction = 12;
+  // Samples stop, in every class, where they would make the response too
+  // large. The counts always cover every evaluated route.
+  bool samples_truncated = 13;
+  // Import only: compared families whose End-of-RIB has not arrived on this
+  // session, so the comparison covers the routes received so far.
+  repeated AddressFamily families_without_end_of_rib = 14;
 }
 
 message TestPolicyDataset {

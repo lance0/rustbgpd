@@ -1063,7 +1063,9 @@ pub struct TransportConfig {
     pub local_revalidation: bool,
     /// Retain every IPv4/IPv6 unicast route given to import policy, accepted
     /// or rejected, for this session. Each family keeps at most its
-    /// received-prefix limit, or 2,097,152 routes without one. A kept route
+    /// received-prefix limit, or 2,097,152 routes without one. With Add-Path
+    /// receive that limit is multiplied by the per-prefix path limit, and an
+    /// unlimited path count allows at least 2,097,152 routes. A kept route
     /// costs about 208 bytes besides its attributes, so an unlimited family
     /// can reach about 415 MiB per session; set a received-prefix limit.
     /// Not reachable from the configuration file yet.

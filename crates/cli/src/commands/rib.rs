@@ -2908,6 +2908,7 @@ pub async fn pre_policy(
     };
     let mut shown = 0_u32;
     let mut routes = Vec::new();
+    let mut families: Vec<crate::proto::PrePolicyFamily> = Vec::new();
     let last = loop {
         let left = limit.map_or(ROUTE_PAGE_SIZE, |limit| limit - shown);
         request.page_size = left.min(ROUTE_PAGE_SIZE);
@@ -2919,6 +2920,18 @@ pub async fn pre_policy(
         .into_inner();
         check_page_token(&mut seen_tokens, &page.next_page_token)?;
         scope_address(&mut page.peer_address, &page.peer_interface);
+        // The rows are complete only if every page they came from was.
+        for family in &mut page.families {
+            let gap = |earlier: &&crate::proto::PrePolicyFamily| {
+                earlier.afi_safi == family.afi_safi && !earlier.complete
+            };
+            if family.complete
+                && let Some(earlier) = families.iter().find(gap)
+            {
+                family.clone_from(earlier);
+            }
+        }
+        families.clone_from(&page.families);
         let rows = std::mem::take(&mut page.routes);
         if json {
             shown += u32::try_from(rows.len()).unwrap_or(u32::MAX);

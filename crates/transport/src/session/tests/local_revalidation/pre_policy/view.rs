@@ -117,6 +117,47 @@ async fn a_listed_route_is_what_import_policy_is_given() {
     }
 }
 
+/// `next-hop self` in a comparison is the address live import installs.
+#[tokio::test]
+async fn a_page_resolves_next_hop_self_as_live_import_does() {
+    let local_v6: std::net::Ipv6Addr = "2001:db8::1".parse().unwrap();
+    for local_ipv6_nexthop in [None, Some(local_v6)] {
+        let mut to_self = deny_invalid_statement(true);
+        to_self.action = PolicyAction::Permit;
+        to_self.match_rpki_validation = None;
+        to_self.modifications.set_next_hop = Some(rustbgpd_policy::NextHopAction::Self_);
+        let mut f = fixture_with(model_vrps(), import_chain(vec![to_self]), |config| {
+            config.retain_pre_policy = true;
+            config.peer.families = vec![V4, V6];
+            config.local_ipv6_nexthop = local_ipv6_nexthop;
+        })
+        .await;
+        negotiate(&mut f.session, true, false);
+        let mut installed = BTreeMap::new();
+        for family in 0..2 {
+            f.session
+                .process_update(rich((model_prefix(family, 3), 0)))
+                .await;
+            while let Ok(update) = f.rib_rx.try_recv() {
+                if let RibUpdate::RoutesReceived { announced, .. } = update {
+                    installed.extend(announced.iter().map(|r| (r.prefix, r.next_hop)));
+                }
+            }
+        }
+        assert_eq!(installed.len(), 2);
+        let page = page(&mut f, None, None, 10);
+        for row in &page.routes {
+            let (prefix, received) = (row.route.prefix, row.route.next_hop);
+            assert_eq!(
+                page.next_hop_self.resolve(prefix, received),
+                installed[&prefix],
+                "{prefix:?} {local_ipv6_nexthop:?}"
+            );
+        }
+        assert_eq!(page.next_hop_self.ipv6, local_ipv6_nexthop.map(IpAddr::V6));
+    }
+}
+
 /// The listing shows the received attributes, not what policy made of them,
 /// and says which routes policy denied.
 #[tokio::test]

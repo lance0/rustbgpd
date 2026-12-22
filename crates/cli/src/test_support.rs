@@ -3523,8 +3523,7 @@ impl rustbgpd_api::proto::policy_service_server::PolicyService for MockPolicySer
                 prefix: "198.18.0.0".to_string(),
                 prefix_length: 15,
                 peer: "10.0.0.9".to_string(),
-                installed_changes: vec![],
-                candidate_changes: vec![],
+                ..Default::default()
             }],
             attributes_changed_routes: vec![server_proto::ComparePolicyRoute {
                 prefix: "192.0.2.0".to_string(),
@@ -3532,6 +3531,7 @@ impl rustbgpd_api::proto::policy_service_server::PolicyService for MockPolicySer
                 peer: "10.0.0.9".to_string(),
                 installed_changes: vec!["local_pref unset -> 200".to_string()],
                 candidate_changes: vec!["local_pref unset -> 300".to_string()],
+                path_id: 7,
             }],
             ..Default::default()
         }))

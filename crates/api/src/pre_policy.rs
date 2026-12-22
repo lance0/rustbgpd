@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use rustbgpd_transport::handle::SessionQueryOutcome;
 use rustbgpd_transport::{
-    PRE_POLICY_MAX_PAGE_SIZE, PrePolicyAction, PrePolicyFamily, PrePolicyGap, PrePolicyPage,
-    PrePolicyReader, PrePolicyVersion,
+    ImportDecisionKey, PRE_POLICY_MAX_PAGE_SIZE, PrePolicyAction, PrePolicyFamily, PrePolicyGap,
+    PrePolicyPage, PrePolicyReader, PrePolicyVersion,
 };
 use rustbgpd_wire::{Afi, Prefix};
 use tokio::sync::mpsc;
@@ -196,6 +196,16 @@ fn require_complete(peer: &PeerKey, afi: Option<Afi>, page: &PrePolicyPage) -> R
     Ok(())
 }
 
+/// Compared families whose End-of-RIB has not arrived on this session: they
+/// hold what the neighbor has sent so far.
+pub(crate) fn families_without_end_of_rib(afi: Option<Afi>, page: &PrePolicyPage) -> Vec<i32> {
+    page.families
+        .iter()
+        .filter(|family| !family.end_of_rib && afi.is_none_or(|afi| afi == family.afi))
+        .map(|family| family_to_proto(family.afi).into())
+        .collect()
+}
+
 /// The page in the form a dry run evaluates.
 pub(crate) fn dry_run_page(page: PrePolicyPage) -> rustbgpd_rib::RoutePage {
     rustbgpd_rib::RoutePage {
@@ -204,6 +214,19 @@ pub(crate) fn dry_run_page(page: PrePolicyPage) -> rustbgpd_rib::RoutePage {
         peer_scope: rustbgpd_rib::PeerScope::capture(),
         ..Default::default()
     }
+}
+
+/// Where the next page starts, bound to the store the page came from: after a
+/// session reset the same position belongs to another listing.
+fn encode_page_key(store: u64, key: &ImportDecisionKey) -> String {
+    format!("{store}@{}", encode_rejected_route_page_key(key))
+}
+
+fn decode_page_key(value: &str) -> Result<(u64, ImportDecisionKey), Status> {
+    let invalid = || Status::invalid_argument("invalid page_token");
+    let (store, key) = value.split_once('@').ok_or_else(invalid)?;
+    let store = store.parse().map_err(|_| invalid())?;
+    Ok((store, decode_rejected_route_page_key(key)?))
 }
 
 /// `PolicyService.ListPrePolicyRoutes`.
@@ -232,12 +255,21 @@ pub(crate) async fn list(
         &req.page_token,
         "pre_policy_routes",
         &scope,
-        decode_rejected_route_page_key,
+        decode_page_key,
     )?
     .unwrap_or((PRE_POLICY_MAX_PAGE_SIZE, None));
-    let after = after.map(|key| (key.prefix, key.path_id));
+    let (listed, after) = after
+        .map(|(store, key)| (store, (key.prefix, key.path_id)))
+        .unzip();
 
     let page = read_page(&reader(peer_mgr_tx, peer).await?, peer, afi, after, limit).await?;
+    let store = page.version.store_instance();
+    if listed.is_some_and(|listed| listed != store) {
+        return Err(Status::aborted(format!(
+            "the session with neighbor {peer} or its retain_pre_policy setting restarted \
+             during the listing; list again from the first page"
+        )));
+    }
     let mut has_more = page.has_more;
     let mut routes = Vec::with_capacity(page.routes.len());
     let mut bytes = 0_usize;
@@ -261,7 +293,7 @@ pub(crate) async fn list(
     let next_page_token = last
         .filter(|_| has_more)
         .map(|route| {
-            let key = rustbgpd_transport::ImportDecisionKey {
+            let key = ImportDecisionKey {
                 afi: match route.prefix {
                     Prefix::V4(_) => Afi::Ipv4,
                     Prefix::V6(_) => Afi::Ipv6,
@@ -273,12 +305,27 @@ pub(crate) async fn list(
             crate::list_page::encode_list_page_token(
                 "pre_policy_routes",
                 &scope,
-                &encode_rejected_route_page_key(&key),
+                &encode_page_key(store, &key),
             )
         })
         .unwrap_or_default();
-    let families = page
-        .families
+    Ok(proto::ListPrePolicyRoutesResponse {
+        peer_address: crate::peer_selector::address_echo(&req.peer_address, peer),
+        peer_interface: crate::peer_selector::interface_of(Some(peer)),
+        retention_enabled: page.enabled,
+        session_established: page.enabled && page.established,
+        families: families_to_proto(peer, afi, &page.families),
+        routes,
+        next_page_token,
+    })
+}
+
+fn families_to_proto(
+    peer: &PeerKey,
+    afi: Option<Afi>,
+    families: &[PrePolicyFamily],
+) -> Vec<proto::PrePolicyFamily> {
+    families
         .iter()
         .filter(|family| afi.is_none_or(|afi| afi == family.afi))
         .map(|family| proto::PrePolicyFamily {
@@ -297,16 +344,7 @@ pub(crate) async fn list(
             ceiling: u64::try_from(family.ceiling).unwrap_or(u64::MAX),
             end_of_rib_received: family.end_of_rib,
         })
-        .collect();
-    Ok(proto::ListPrePolicyRoutesResponse {
-        peer_address: crate::peer_selector::address_echo(&req.peer_address, peer),
-        peer_interface: crate::peer_selector::interface_of(Some(peer)),
-        retention_enabled: page.enabled,
-        session_established: page.enabled && page.established,
-        families,
-        routes,
-        next_page_token,
-    })
+        .collect()
 }
 
 #[cfg(test)]
@@ -366,6 +404,10 @@ mod tests {
             version: PrePolicyVersion::new((1, 1), None),
             peer_asn: Some(65_002),
             peer_group: None,
+            next_hop_self: rustbgpd_transport::PrePolicyNextHopSelf {
+                ipv4: "198.51.100.1".parse().unwrap(),
+                ipv6: None,
+            },
             chain: None,
         }
     }
@@ -508,6 +550,27 @@ mod tests {
         };
         let error = call(&svc, unknown).await.unwrap_err();
         assert_eq!(error.code(), Code::NotFound);
+    }
+
+    /// A page of another session cannot continue this listing: rows before the
+    /// token would be missing and rows of the old session would stay. Routes
+    /// that come and go on one session do not end it.
+    #[tokio::test]
+    async fn a_listing_ends_when_the_session_restarts() {
+        let rows = || (1..4).map(|last| row(v4(last), true, vec![])).collect();
+        let state = Arc::new(Mutex::new(whole_page(rows())));
+        let svc = service(&state, None);
+        let first = call(&svc, request(1, "")).await.unwrap();
+
+        state.lock().unwrap().version = PrePolicyVersion::new((1, 2), None);
+        let second = call(&svc, request(1, &first.next_page_token)).await;
+        assert_eq!(second.unwrap().routes.len(), 1);
+
+        state.lock().unwrap().version = PrePolicyVersion::new((2, 0), None);
+        let error = call(&svc, request(1, &first.next_page_token)).await;
+        let error = error.unwrap_err();
+        assert_eq!(error.code(), Code::Aborted);
+        assert!(error.message().contains("list again"), "{error}");
     }
 
     /// The operator reads the reason and one command to run.
@@ -654,6 +717,104 @@ policy member { term rest { set local-pref 200; accept } }
         assert_eq!(prefixes(&response.attributes_changed_routes), ["203.0.1.0"]);
     }
 
+    /// `next-hop self` means the address live import installs: the received
+    /// one when an IPv6 route has no local IPv6 address, and the same as a
+    /// chain that names that address.
+    #[tokio::test]
+    async fn import_comparison_resolves_next_hop_self() {
+        let member = |set: &str| format!("policy member {{ term t {{ {set} accept }} }}");
+        let to_self = member("set next-hop self;");
+        let cases = [
+            (v6(1), member(""), None, 0),
+            (v6(1), member(""), Some("2001:db8::1"), 1),
+            (v4(1), member("set next-hop 198.51.100.1;"), None, 0),
+            (v4(1), member("set next-hop 198.51.100.2;"), None, 1),
+        ];
+        for (prefix, installed, ipv6, changed) in cases {
+            let mut page = whole_page(vec![row(prefix, true, vec![])]);
+            page.chain = Some(installed_rpol_chain(&installed, &["member"]).compiled_shared());
+            page.next_hop_self.ipv6 = ipv6.map(|address| address.parse().unwrap());
+            let svc = service(&Arc::new(Mutex::new(page)), None);
+            let response = compare(svc, import_request(&to_self, &["member"])).await;
+            let response = response.unwrap();
+            assert_eq!(response.routes_evaluated, 1);
+            assert_eq!(response.attributes_changed, changed, "{installed} {ipv6:?}");
+        }
+    }
+
+    /// Paths of one prefix are told apart by their path ID.
+    #[tokio::test]
+    async fn import_comparison_samples_name_the_path() {
+        let paths = [(1, 10), (2, 20)].map(|(path_id, med)| {
+            let mut row = row(v4(1), true, vec![PathAttribute::Med(med)]);
+            row.route.path_id = path_id;
+            row
+        });
+        let svc = service(&Arc::new(Mutex::new(whole_page(paths.into()))), None);
+        let candidate = "policy new { term t { if route.med == 20 { reject } } \
+                         term rest { accept } }";
+        let response = compare(svc, import_request(candidate, &["new"])).await;
+        let rejected = response.unwrap().newly_rejected_routes;
+        let paths: Vec<_> = rejected.iter().map(|route| route.path_id).collect();
+        assert_eq!(paths, [2]);
+    }
+
+    /// Samples are cut before the response outgrows a client's default 4 MiB
+    /// message limit, and the counts still cover every route.
+    #[tokio::test]
+    async fn import_comparison_cuts_samples_at_the_byte_budget() {
+        let run = async |communities: u32| {
+            let rows = (0..=249)
+                .flat_map(|last| (0..4).map(move |path| (last, path)))
+                .map(|(last, path_id)| {
+                    let mut row = row(v4(last), true, vec![]);
+                    row.route.path_id = path_id;
+                    row
+                })
+                .collect();
+            let svc = service(&Arc::new(Mutex::new(whole_page(rows))), None);
+            let mut source = String::from("policy new { term t { ");
+            for value in 0..communities {
+                use std::fmt::Write;
+                let _ = write!(source, "add community 65001:{value}; ");
+            }
+            source.push_str("accept } }");
+            compare(svc, import_request(&source, &["new"]))
+                .await
+                .unwrap()
+        };
+        let cut = run(256).await;
+        assert!(prost::Message::encoded_len(&cut) < 4 * 1024 * 1024);
+        assert_eq!(cut.attributes_changed, 1000);
+        assert!(cut.samples_truncated);
+        assert!(cut.attributes_changed_routes.len() > 100);
+        let whole = run(1).await;
+        assert_eq!(whole.attributes_changed_routes.len(), 1000);
+        assert!(!whole.samples_truncated);
+    }
+
+    /// A family still filling is compared, and the answer says so.
+    #[tokio::test]
+    async fn import_comparison_names_families_without_end_of_rib() {
+        let mut page = whole_page(vec![row(v4(1), true, vec![])]);
+        page.families[1].end_of_rib = false;
+        let state = Arc::new(Mutex::new(page));
+        for (family, expected) in [
+            (proto::AddressFamily::Unspecified, true),
+            (proto::AddressFamily::Ipv6Unicast, true),
+            (proto::AddressFamily::Ipv4Unicast, false),
+        ] {
+            let request = proto::ComparePolicyRequest {
+                afi_safi: family.into(),
+                ..import_request(INSTALLED, &["member"])
+            };
+            let response = compare(service(&state, None), request).await.unwrap();
+            let ipv6 = i32::from(proto::AddressFamily::Ipv6Unicast);
+            let pending: Vec<i32> = expected.then_some(ipv6).into_iter().collect();
+            assert_eq!(response.families_without_end_of_rib, pending, "{family:?}");
+        }
+    }
+
     /// A comparison that would miss routes is refused with the setting, the
     /// reason and the fix. Another family's gap does not matter.
     #[tokio::test]
@@ -775,8 +936,8 @@ policy member { term rest { set local-pref 200; accept } }
         }
     }
 
-    /// A session that keeps its input, with a peer group and one VRP that
-    /// makes 203.0.11.0/24 Invalid. Keep the validation sender alive.
+    /// A session that keeps its input, with a peer group, one VRP that makes
+    /// 203.0.11.0/24 Invalid and an ASPA record that makes its paths Valid. Keep the validation sender alive.
     fn retaining_session(
         addr: std::net::SocketAddr,
         source: &str,
@@ -797,7 +958,13 @@ policy member { term rest { set local-pref 200; accept } }
         }]);
         let snapshot = rustbgpd_rpki::ValidationSnapshot {
             vrp_table: Some(Arc::new(vrps)),
-            aspa_table: None,
+            // The path 65002 65010 is Valid: 65002 is 65010's provider.
+            aspa_table: Some(Arc::new(rustbgpd_rpki::AspaTable::new(vec![
+                rustbgpd_rpki::AspaRecord {
+                    customer_asn: 65_010,
+                    provider_asns: vec![65_002],
+                },
+            ]))),
         };
         let (validation_tx, validation_rx) = tokio::sync::watch::channel(snapshot);
         let (rib_tx, mut rib_rx) = mpsc::channel(64);
@@ -889,7 +1056,7 @@ policy member { term rest { set local-pref 200; accept } }
             "route.origin-as == 65010",
             "route.communities has 65002:7",
             "route.rpki == invalid",
-            "route.aspa == unknown",
+            "route.aspa == valid",
             "!(exists route.local-pref)",
         ];
         let mut source = String::from("policy session {\n");

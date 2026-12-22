@@ -1471,6 +1471,7 @@ pub struct CompareOptions<'a> {
 struct JsonCompareRoute<'a> {
     prefix: String,
     peer: &'a str,
+    path_id: u32,
     installed_changes: &'a [String],
     candidate_changes: &'a [String],
 }
@@ -1492,6 +1493,11 @@ struct JsonCompare<'a> {
     newly_rejected_routes: Vec<JsonCompareRoute<'a>>,
     newly_accepted_routes: Vec<JsonCompareRoute<'a>>,
     attributes_changed_routes: Vec<JsonCompareRoute<'a>>,
+    /// Samples were cut to bound the response; the counts are complete.
+    samples_truncated: bool,
+    /// Compared families still being received: no End-of-RIB yet.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    families_without_end_of_rib: Vec<&'static str>,
 }
 
 fn compare_routes_to_json(routes: &[proto::ComparePolicyRoute]) -> Vec<JsonCompareRoute<'_>> {
@@ -1500,6 +1506,7 @@ fn compare_routes_to_json(routes: &[proto::ComparePolicyRoute]) -> Vec<JsonCompa
         .map(|route| JsonCompareRoute {
             prefix: format!("{}/{}", route.prefix, route.prefix_length),
             peer: &route.peer,
+            path_id: route.path_id,
             installed_changes: &route.installed_changes,
             candidate_changes: &route.candidate_changes,
         })
@@ -1525,7 +1532,43 @@ fn compare_to_json<'a>(
         newly_rejected_routes: compare_routes_to_json(&resp.newly_rejected_routes),
         newly_accepted_routes: compare_routes_to_json(&resp.newly_accepted_routes),
         attributes_changed_routes: compare_routes_to_json(&resp.attributes_changed_routes),
+        samples_truncated: resp.samples_truncated,
+        families_without_end_of_rib: resp
+            .families_without_end_of_rib
+            .iter()
+            .map(|&family| output::format_family(family))
+            .collect(),
     }
+}
+
+/// What the counts and samples of a comparison do not cover.
+fn compare_notes(resp: &proto::ComparePolicyResponse) -> Vec<String> {
+    let mut notes: Vec<_> = resp
+        .families_without_end_of_rib
+        .iter()
+        .map(|&family| {
+            format!(
+                "{}: only the routes received so far (no End-of-RIB yet)",
+                output::format_family(family)
+            )
+        })
+        .collect();
+    if resp.samples_truncated {
+        notes.push("samples cut to bound the response size; the counts are complete".to_string());
+    }
+    notes
+}
+
+fn compare_sample_line(route: &proto::ComparePolicyRoute) -> String {
+    let path = if route.path_id == 0 {
+        String::new()
+    } else {
+        format!(" path-id {}", route.path_id)
+    };
+    format!(
+        "{}/{}{path} (from {})",
+        route.prefix, route.prefix_length, route.peer
+    )
 }
 
 /// `rbgp policy compare` — compare a candidate chain with the one installed
@@ -1620,6 +1663,9 @@ pub async fn compare(
         resp.newly_accepted,
         resp.attributes_changed
     )?;
+    for note in compare_notes(&resp) {
+        outln!("  note: {note}")?;
+    }
     for (label, total, routes) in [
         (
             "Newly rejected",
@@ -1642,12 +1688,7 @@ pub async fn compare(
         }
         outln!("{label} (showing {} of {total}):", routes.len())?;
         for route in routes {
-            outln!(
-                "  {}/{} (from {})",
-                route.prefix,
-                route.prefix_length,
-                route.peer
-            )?;
+            outln!("  {}", compare_sample_line(route))?;
             for change in &route.installed_changes {
                 outln!("    installed: {change}")?;
             }
@@ -3471,9 +3512,28 @@ mod tests {
                 peer: "10.0.0.9".to_string(),
                 installed_changes: vec!["local_pref unset -> 200".to_string()],
                 candidate_changes: vec!["local_pref unset -> 300".to_string()],
+                path_id: 7,
             }],
+            samples_truncated: true,
+            families_without_end_of_rib: vec![crate::proto::AddressFamily::Ipv4Unicast as i32],
             ..Default::default()
         };
+        assert_eq!(
+            compare_sample_line(&resp.newly_rejected_routes[0]),
+            "198.18.0.0/15 (from 10.0.0.9)"
+        );
+        assert_eq!(
+            compare_sample_line(&resp.attributes_changed_routes[0]),
+            "192.0.2.0/24 path-id 7 (from 10.0.0.9)"
+        );
+        assert_eq!(
+            compare_notes(&resp),
+            [
+                "ipv4_unicast: only the routes received so far (no End-of-RIB yet)",
+                "samples cut to bound the response size; the counts are complete"
+            ]
+        );
+        assert!(compare_notes(&proto::ComparePolicyResponse::default()).is_empty());
         let json = serde_json::to_value(compare_to_json(
             &resp,
             &CompareOptions {
@@ -3496,6 +3556,9 @@ mod tests {
             "local_pref unset -> 300"
         );
         assert_eq!(json["installed_chain"][1], "client-x");
+        assert_eq!(json["attributes_changed_routes"][0]["path_id"], 7);
+        assert_eq!(json["samples_truncated"], true);
+        assert_eq!(json["families_without_end_of_rib"][0], "ipv4_unicast");
 
         let two = ["a".to_string(), "b".to_string()];
         let error = compare(
