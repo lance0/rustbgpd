@@ -1947,11 +1947,12 @@ Each entry of `families` has `complete`. An incomplete family also has a
 
 The action is `wait` where the table says so. Otherwise it is `route_refresh`
 when the peer supports enhanced route refresh (RFC 7313), which marks where the
-refresh ends. A complete family is incomplete again while a refresh runs, and
-its listing can then still show routes the peer no longer announces. Other peers need
-`session_reset`. When retention is turned on for a peer in graceful restart
-before its End-of-RIB, the family stays incomplete until a later refresh:
-End-of-RIB alone does not complete it. A complete family without
+refresh ends, and `session_reset` for other peers. When retention is turned on
+for a peer in graceful restart before its End-of-RIB, the family stays
+incomplete until a later refresh: End-of-RIB alone does not complete it.
+
+A complete family is incomplete again while a refresh runs, and its listing can
+then still show routes the peer no longer announces. A complete family without
 `end_of_rib_received` holds what has arrived so far.
 
 A family keeps at most as many routes as its received-prefix limit, or
