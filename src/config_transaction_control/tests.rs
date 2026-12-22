@@ -9675,6 +9675,378 @@ async fn gnmi_set_changes_the_accepted_file_and_the_running_config_separately() 
     }
 }
 
+/// The operations of a Set can fit the running config and not the accepted
+/// file. That is a precondition of the daemon, not a malformed request.
+#[tokio::test]
+async fn gnmi_set_that_conflicts_with_the_accepted_file_is_a_failed_precondition() {
+    let second = "[[neighbors]]\naddress = \"10.0.0.9\"\nremote_asn = 65009\n";
+    let describe = |address: &str| rustbgpd_api::server::GnmiSetTransaction {
+        operations: vec![rustbgpd_api::server::GnmiSetOperation::Update(gnmi_update(
+            gnmi_neighbor_config_path(address, "description"),
+            rustbgpd_api::gnmi::typed_value::Value::StringVal("core".to_string()),
+        ))],
+        ..gnmi_set_add_neighbor(address, 65009)
+    };
+    let accepted = Config::load_toml_with_diagnostics(&base_toml(""), "accepted").unwrap();
+    let (_accepted_tx, accepted_rx) =
+        watch::channel(AcceptedConfigSnapshot::from_config_for_test(accepted));
+    let snapshot_toml = Arc::new(Mutex::new(base_toml(second)));
+    let noop = || plan(RuntimeConfigTransactionStatus::Noop, Vec::new());
+    let (peer_tx, peer_rx) = mpsc::channel(8);
+    tokio::spawn(fake_snapshot_peer_manager(
+        peer_rx,
+        noop(),
+        snapshot_toml.clone(),
+        Arc::new(Mutex::new(Vec::new())),
+    ));
+    let (config_tx, mut config_rx) = mpsc::channel(8);
+    let controller = with_test_preloaded_plan(
+        ConfigTransactionController::new_accepted(
+            deps_value(None, peer_tx, Some(config_tx), Vec::new()),
+            BgpMetrics::new(),
+            accepted_rx,
+        ),
+        noop(),
+        snapshot_toml,
+    );
+    // Only the accepted file lacks 10.0.0.9.
+    let result = controller
+        .clone()
+        .apply_gnmi_set(describe("10.0.0.9"))
+        .await
+        .map(|_| ());
+    assert!(
+        matches!(&result, Err(GnmiSetError::FailedPrecondition(message))
+            if message.contains("accepted config file") && message.contains("peer-as")),
+        "{result:?}"
+    );
+    // Both lack 10.0.0.8, so the request itself is wrong.
+    let result = controller
+        .apply_gnmi_set(describe("10.0.0.8"))
+        .await
+        .map(|_| ());
+    assert!(
+        matches!(&result, Err(GnmiSetError::InvalidArgument(_))),
+        "{result:?}"
+    );
+    assert!(config_rx.try_recv().is_err());
+}
+
+/// The accepted config with a listener that waits for a restart and names
+/// `token`.
+fn waiting_listener_toml(token: &std::path::Path) -> String {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    std::fs::write(token, "0123456789abcdef0123456789abcdef\n").unwrap();
+    std::fs::set_permissions(token, std::fs::Permissions::from_mode(0o600)).unwrap();
+    format!(
+        "{}\n[global.telemetry.grpc_tcp]\naddress = \"127.0.0.1:0\"\ntoken_file = \"{}\"\n\
+         principal = \"{}\"\n",
+        base_toml(""),
+        token.display(),
+        "rustbgpd://operator/test-only"
+    )
+}
+
+/// The file that a waiting edit names disappears after the revert has checked
+/// the accepted config and before the config bridge stages it.
+#[tokio::test]
+async fn revert_survives_a_file_that_disappears_between_check_and_staging() {
+    let dir = tempfile::tempdir().unwrap();
+    let token = dir.path().join("token");
+    let config_path = dir.path().join("config.toml");
+    std::fs::write(&config_path, waiting_listener_toml(&token)).unwrap();
+    let accepted = Arc::new(AcceptedConfigSnapshot::load(&config_path, None).unwrap());
+
+    let (event_tx, event_rx) = mpsc::channel(1);
+    let (_replace_tx, replace_rx) = mpsc::channel(1);
+    let (mutation_tx, mutation_rx) = mpsc::channel(4);
+    let (accepted_tx, accepted_rx) = watch::channel(Arc::clone(&accepted));
+    tokio::spawn(
+        crate::config_persister::ConfigPersister::new_accepted(
+            mutation_rx,
+            config_path.clone(),
+            accepted,
+            None,
+        )
+        .run(
+            crate::RuntimeConfigCoordinator::new()
+                .try_acquire()
+                .unwrap(),
+        ),
+    );
+    tokio::spawn(crate::reload::run_config_bridge_accepted(
+        event_rx,
+        replace_rx,
+        mutation_tx,
+        accepted_tx,
+    ));
+
+    let dynamic_plan = || {
+        plan(
+            RuntimeConfigTransactionStatus::Committable,
+            vec!["[[dynamic_neighbors]]".to_string()],
+        )
+    };
+    let running = base_toml("");
+    let snapshot_toml = Arc::new(Mutex::new(running.clone()));
+    let (peer_tx, peer_rx) = mpsc::channel(8);
+    tokio::spawn(fake_snapshot_peer_manager(
+        peer_rx,
+        dynamic_plan(),
+        snapshot_toml.clone(),
+        Arc::new(Mutex::new(Vec::new())),
+    ));
+    // The revert asks for the runtime snapshot after its check and before it
+    // stages. Holding that request there fixes the order.
+    let (proxy_tx, mut proxy_rx) = mpsc::channel(8);
+    let reverting = Arc::new(AtomicBool::new(false));
+    let armed = Arc::clone(&reverting);
+    let removed = token.clone();
+    tokio::spawn(async move {
+        while let Some(command) = proxy_rx.recv().await {
+            if matches!(command, PeerManagerCommand::RuntimeConfigSnapshot { .. })
+                && armed.swap(false, Ordering::SeqCst)
+            {
+                std::fs::remove_file(&removed).unwrap();
+            }
+            if peer_tx.send(command).await.is_err() {
+                break;
+            }
+        }
+    });
+    let controller = with_test_preloaded_plan(
+        ConfigTransactionController::new_accepted(
+            deps_value(None, proxy_tx, Some(event_tx), Vec::new()),
+            BgpMetrics::new(),
+            accepted_rx,
+        ),
+        dynamic_plan(),
+        snapshot_toml.clone(),
+    );
+    controller
+        .clone()
+        .apply(confirmed_dynamic_request(
+            dynamic_candidate_toml(),
+            "deploy-1",
+            60,
+        ))
+        .await
+        .unwrap();
+    assert!(
+        std::fs::read_to_string(&config_path)
+            .unwrap()
+            .contains("192.0.2.0/24")
+    );
+
+    reverting.store(true, Ordering::SeqCst);
+    controller
+        .abort(proto::AbortConfigTransactionRequest {
+            confirm_id: "deploy-1".to_string(),
+        })
+        .await
+        .expect("the revert must not depend on the file");
+    assert!(!token.exists(), "the handshake must have run");
+    assert_snapshot_matches_config(&snapshot_toml.lock().await, &running);
+    assert_snapshot_matches_config(&std::fs::read_to_string(&config_path).unwrap(), &running);
+}
+
+/// A check that hangs holds one thread. Later checks fail at once instead of
+/// holding more, and a Set that needs one then changes nothing.
+#[tokio::test]
+async fn a_hung_document_check_admits_no_second_one() {
+    let accepted = Config::load_toml_with_diagnostics(
+        &base_toml("[[neighbors]]\naddress = \"10.0.0.9\"\nremote_asn = 65009\n"),
+        "accepted",
+    )
+    .unwrap();
+    let (_accepted_tx, accepted_rx) =
+        watch::channel(AcceptedConfigSnapshot::from_config_for_test(accepted));
+    let snapshot_toml = Arc::new(Mutex::new(base_toml("")));
+    let noop = || plan(RuntimeConfigTransactionStatus::Noop, Vec::new());
+    let (peer_tx, peer_rx) = mpsc::channel(8);
+    tokio::spawn(fake_snapshot_peer_manager(
+        peer_rx,
+        noop(),
+        snapshot_toml.clone(),
+        Arc::new(Mutex::new(Vec::new())),
+    ));
+    let (config_tx, mut config_rx) = mpsc::channel(8);
+    let controller = with_test_preloaded_plan(
+        ConfigTransactionController::new_accepted(
+            deps_value(None, peer_tx, Some(config_tx), Vec::new()),
+            BgpMetrics::new(),
+            accepted_rx,
+        ),
+        noop(),
+        snapshot_toml,
+    );
+    let delete = || {
+        let mut path = gnmi_neighbor_config_path("10.0.0.9", "peer-as");
+        path.elem.truncate(path.elem.len() - 2);
+        rustbgpd_api::server::GnmiSetTransaction {
+            operations: vec![rustbgpd_api::server::GnmiSetOperation::Delete(path)],
+            ..gnmi_set_add_neighbor("10.0.0.9", 65009)
+        }
+    };
+
+    let (release, hung) = std::sync::mpsc::channel::<()>();
+    let (started_tx, started) = oneshot::channel();
+    let owner = controller.clone();
+    let first = tokio::spawn(async move {
+        let progress = RuntimeConfigMutationProgress {
+            operation: None,
+            principal: None,
+        };
+        owner
+            .check_documents(&progress, move || {
+                let _ = started_tx.send(());
+                let _ = hung.recv();
+            })
+            .await
+    });
+    started.await.unwrap();
+    let result = controller
+        .clone()
+        .apply_gnmi_set(delete())
+        .await
+        .map(|_| ());
+    assert!(
+        matches!(&result, Err(GnmiSetError::Unavailable(message))
+            if message.contains("nothing was changed")),
+        "{result:?}"
+    );
+    drop(release);
+    first.await.unwrap().unwrap();
+    let result = controller.apply_gnmi_set(delete()).await.map(|_| ());
+    assert!(
+        matches!(&result, Err(GnmiSetError::FailedPrecondition(_))),
+        "{result:?}"
+    );
+    assert!(config_rx.try_recv().is_err());
+}
+
+/// Only a rejected document is replaced, and only once. Any other failure
+/// stands.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one table keeps the retried and the final failures side by side"
+)]
+async fn revert_stages_again_only_after_a_rejected_document() {
+    use rustbgpd_api::peer_types::CatalogMutationError;
+
+    let rejected = || {
+        Err(ConfigPersistError::Rejected(CatalogMutationError::invalid(
+            "missing file",
+        )))
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let accepted_toml = waiting_listener_toml(&dir.path().join("token"));
+    for (case, answers, attempts, reverted) in [
+        (
+            "rejected once",
+            vec![Some(rejected()), Some(Ok(()))],
+            2,
+            true,
+        ),
+        (
+            "rejected twice",
+            vec![Some(rejected()), Some(rejected()), Some(Ok(()))],
+            2,
+            false,
+        ),
+        (
+            "write failure",
+            vec![
+                Some(Err(ConfigPersistError::Write("full".to_string()))),
+                Some(Ok(())),
+            ],
+            1,
+            false,
+        ),
+        ("lost answer", vec![None, Some(Ok(()))], 1, false),
+    ] {
+        let accepted = Config::load_toml_with_diagnostics(&accepted_toml, "accepted").unwrap();
+        let (_accepted_tx, accepted_rx) =
+            watch::channel(AcceptedConfigSnapshot::from_config_for_test(accepted));
+        let dynamic_plan = || {
+            plan(
+                RuntimeConfigTransactionStatus::Committable,
+                vec!["[[dynamic_neighbors]]".to_string()],
+            )
+        };
+        let snapshot_toml = Arc::new(Mutex::new(base_toml("")));
+        let (peer_tx, peer_rx) = mpsc::channel(8);
+        tokio::spawn(fake_snapshot_peer_manager(
+            peer_rx,
+            dynamic_plan(),
+            snapshot_toml.clone(),
+            Arc::new(Mutex::new(Vec::new())),
+        ));
+        let documents = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&documents);
+        let (config_tx, mut config_rx) = mpsc::channel(8);
+        tokio::spawn(async move {
+            // The first request is the confirmed apply.
+            let mut answers = VecDeque::from(answers);
+            answers.push_front(Some(Ok(())));
+            while let Some(ConfigEvent::ConfigTransactionCommitted {
+                candidate_toml,
+                ack: Some(ConfigPersistAck::Staged { staged, commit }),
+                ..
+            }) = config_rx.recv().await
+            {
+                recorded.lock().await.push(candidate_toml);
+                let Some(answer) = answers.pop_front().flatten() else {
+                    continue;
+                };
+                let accepted = answer.is_ok();
+                let _ = staged.send(answer);
+                if accepted && let Ok(reply) = commit.await {
+                    let _ = reply.send(ConfigPersistCommitOutcome::PublishedDurable);
+                }
+            }
+        });
+        let controller = with_test_preloaded_plan(
+            ConfigTransactionController::new_accepted(
+                deps_value(None, peer_tx, Some(config_tx), Vec::new()),
+                BgpMetrics::new(),
+                accepted_rx,
+            ),
+            dynamic_plan(),
+            snapshot_toml.clone(),
+        );
+        controller
+            .clone()
+            .apply(confirmed_dynamic_request(
+                dynamic_candidate_toml(),
+                "deploy-1",
+                60,
+            ))
+            .await
+            .unwrap();
+        let result = controller
+            .abort(proto::AbortConfigTransactionRequest {
+                confirm_id: "deploy-1".to_string(),
+            })
+            .await;
+        assert_eq!(result.is_ok(), reverted, "{case}: {result:?}");
+        let documents = documents.lock().await;
+        assert_eq!(documents.len(), 1 + attempts, "{case}");
+        assert!(documents[1].contains("token_file"), "{case}");
+        assert!(
+            attempts == 1 || !documents[2].contains("token_file"),
+            "{case}"
+        );
+        assert_eq!(
+            snapshot_toml.lock().await.contains("192.0.2.0/24"),
+            !reverted,
+            "{case}"
+        );
+    }
+}
+
 /// A Set that changes nothing that runs is refused if the accepted file would
 /// change, and succeeds if neither would.
 #[tokio::test]

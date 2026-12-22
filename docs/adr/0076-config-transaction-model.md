@@ -384,8 +384,12 @@ and then the accepted config no longer validates. A revert must not depend on
 it. The accepted config is validated when the confirmed transaction starts and
 again at abort or timeout; if it fails or does not answer in time, the journal
 or the written file takes the running config, and a warning names the dropped
-edits. A boot revert has only the journal, so it still refuses to start if the
-file disappeared after the transaction began.
+edits. The file can still disappear after that check. If the config bridge then
+rejects the accepted config at staging, before any effect, the revert stages the
+running config once instead. No other failure is retried. One such check runs at
+a time, so a file system that does not answer holds at most one thread. A boot
+revert has only the journal, so it still refuses to start if the file
+disappeared after the transaction began.
 
 A native `ApplyConfigTransaction` or a history rollback still writes the document
 that the caller supplied or selected. The journal format is unchanged.

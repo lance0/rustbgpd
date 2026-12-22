@@ -251,8 +251,8 @@ If the config file holds a restart-required edit that the daemon accepted on
 SIGHUP but does not run yet, a Set applies its operations to both the running
 config and the accepted file. The edit stays in the file and still waits for the
 restart. This also holds for a confirmed Set that is canceled or times out. If
-the operations are not valid against the accepted file, the Set is refused and
-nothing changes.
+the operations are not valid against the accepted file, the Set is refused with
+`FAILED_PRECONDITION` and nothing changes.
 
 A Set that affects only settings in the file that are not running yet is refused
 with `FAILED_PRECONDITION`, and nothing changes. An example is the deletion of a

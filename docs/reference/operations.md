@@ -1495,11 +1495,11 @@ and the abort, timeout or startup revert of a confirmed transaction. The
 running value does not change before the restart.
 
 If such an edit names a file, for example `token_file`, and that file is missing
-or invalid when a confirmed transaction starts or is aborted or times out, the
-revert still runs. It writes the running config, and a warning names the edits
-that it drops from the config file. If the file disappears in the confirm window
-and the daemon also restarts in it, the start is refused; put the file back and
-start the daemon again.
+or invalid when a confirmed transaction starts, or at any point of its abort or
+timeout before the file is written, the revert still runs. It writes the running
+config, and a warning names the edits that it drops from the config file. If the
+file disappears in the confirm window and the daemon also restarts in it, the
+start is refused; put the file back and start the daemon again.
 
 `rbgp config apply` and `rbgp config rollback` are different: they write the
 document that you supply or select. A document that contains the waiting edit is
