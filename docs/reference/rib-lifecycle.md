@@ -918,16 +918,31 @@ counted in `bgp_rib_outbound_owing_fallback_total`.
   not delay recovery: local rules and withdrawals go out during the hold.
   Received rules wait for release, then drain from a fresh inventory.
 
-**Shutdown.** Before the sessions close, the RIB makes one attempt per
-receiver and family to send the withdrawals it is owed
-(`owing_close_flush`). An evicted receiver has no list position, so the RIB
+**Shutdown.** The daemon waits up to five seconds for the RIB to try to
+queue withdrawals before asking sessions to close. That one deadline
+includes queue admission, any wait behind a departure or first group
+build, and the withdrawal pass. If the wait expires or the RIB drops
+the reply, the daemon logs a warning and continues shutdown. The reply
+does not confirm delivery to the peer.
+
+The RIB makes one attempt per receiver and family (`owing_close_flush`).
+An evicted receiver has no list position, so the RIB
 compares the rows it was sent with what it should have now, and withdraws
 the difference, FlowSpec first
 (`begin_close_withdraws_flowspec_owed_to_an_evicted_group_member` in
 [`tests/outbound_owing/close_eviction.rs`](../../crates/rib/src/manager/tests/outbound_owing/close_eviction.rs)).
-The work grows with evicted receivers × the rows each was sent. FlowSpec is
-always compared in full. For an evicted receiver nothing is compared once
-its channel is closed or full, and a refused family is not tried again.
+A receiver waiting for a full resync (marked dirty) can also miss a
+FlowSpec withdrawal without losing its list position. Shutdown checks
+each such receiver's sent FlowSpec rules once, including VPN FlowSpec.
+A group member that lost its position but stayed clean can skip that
+check if its remaining record shows no FlowSpec changes pending.
+
+The work in this turn grows with the sum of the sent tables checked,
+not the number of rules in the Loc-RIB. There is no row limit for
+FlowSpec. The 4,096-row limit below counts live routes, not hash buckets:
+after a large table shrinks, walking a nonempty labeled, VPN, EVPN or
+FlowSpec table can still visit empty buckets. The comparison stops when
+the channel is closed or full, and a refused family is not tried again.
 These withdrawals are not sent, and the receiver drops the
 routes when its session closes, or keeps them as stale if it negotiated
 graceful restart:
@@ -937,8 +952,11 @@ graceful restart:
 - any family's, for a receiver under a policy reload hold, which admits
   nothing until the reload settles;
 - any family's, for a receiver with an EVPN recovery reset pending;
-- any family's, for a receiver marked dirty without an eviction, which only
-  the resync tick repairs;
+- unicast, labeled unicast, VPN, EVPN, BGP-LS and RT-Constrain withdrawals
+  missed by a dirty receiver without an eviction, unless recorded separately
+  as owed keys.
+  Those tables can require a full resync against shared group state or
+  routes still under selection. Shutdown does not run that resync;
 - unicast, labeled unicast, VPN or EVPN, for an evicted receiver that was
   sent more than 4,096 rows of that table (IPv4 and IPv6 counted together),
   except the owed keys a group member kept when it was evicted;
@@ -1188,6 +1206,16 @@ changed sessions to the RIB, which moves them by one of three paths.
   split horizon and route-server control. A new denial generates one
   event per client except the source. Renaming the policy keeps the
   denial history and counts new evaluations under the new name.
+  When only the next-hop action changes, the RIB compares the old and new
+  wire forms once per route for clients with the same encoding settings.
+  It checks each client's message size limit even when it sends nothing.
+  Each client receives only changed routes, never its own routes. For
+  example, adding next-hop self can change reflected routes but leave
+  locally originated routes unchanged. The group can share one pattern
+  of changed and unchanged rows alongside clients that need all or none.
+  Two different mixed patterns, or a changed set that also needs
+  route-server control rules, send the cohort to the fallback before
+  any client moves.
   An outstanding encoding refusal prevents a
   clean move. Once a policy move or resync settles a denied
   prefix for a client with no remaining route to advertise, the earlier
@@ -1287,8 +1315,9 @@ changed sessions to the RIB, which moves them by one of three paths.
   adopts a prepared table handed over from a classified single-group clean
   fallback instead of rebuilding it, retiring an emptied source table in pages
   when the whole cohort moves together; the paced per-member walk also adopts
-  that table when the batch hands all members back (such as a next-hop-only
-  change or an all-deferred limited batch). Mixed-profile or pre-classification
+  that table when the batch hands all members back (for example, after
+  conflicting next-hop comparisons or an all-deferred limited batch).
+  Mixed-profile or pre-classification
   authoritative fallbacks return no prepared table so the peer manager discards
   it in pages before the authoritative batch. If another cohort
   finishes its initial replay while the batch waits for a joining peer's

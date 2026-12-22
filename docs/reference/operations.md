@@ -496,6 +496,15 @@ terminal outcome (lost persistence acknowledgement, post-persist finalization
 failure, or compound rollback failure) likewise retains the journal and blocks
 all config mutations until a restart boot-reverts.
 
+Abort and timer rollback restore configuration, not runtime state. A neighbor
+the transaction deleted comes back as the pre-commit snapshot configures it: a
+runtime `rbgp neighbor <addr> disable`, a graceful-shutdown drain and a
+max-prefix or session-crash latch it had before the delete are gone, so it
+starts a session. Set `admin_down = true` on a neighbor that must stay down:
+that setting is part of the snapshot and survives the abort. A neighbor the
+transaction only changed keeps its runtime enable or disable, unless the
+change was to `admin_down` itself.
+
 The timer rollback runs under the same runtime-config coordinator as every
 other config mutation, so it waits for the current owner (a long apply, a
 reload, or a runtime-config read) to finish. It never gives up that wait: the
@@ -747,7 +756,7 @@ rejected without committing the candidate.
 Peer-group/session reshape transactions can also rebuild affected sessions
 (for example, a peer-group `hold_time` edit inherited by existing members):
 static neighbors are reconfigured in place with captured prior peer configs and
-rollback, and live dynamic sessions accepted by an affected
+rollback, and live dynamic sessions covered by an affected
 `[[dynamic_neighbors]]` range are gracefully reset after persist so they
 re-accept under the committed config on reconnect (ADR-0086). Mixed-family
 candidates, dynamic-range peer-group reassignments, mixed policy/session
@@ -1543,8 +1552,20 @@ rename.
     [fences and exits 70](#runtime-config-settlement-fail-stop). The
     supervisor restarts it from the edited file.
 
-Either way, `rbgp doctor` reports `daemon.config_freshness.<pid>` yellow until a
-SIGHUP adopts the edit. After that, mutations write the file again.
+A persisted FIB-table mutation also refuses with `FAILED_PRECONDITION` while
+the accepted config file's `[[fib_tables]]` differ from the running FIB
+reconciler, for example after a SIGHUP adopted the file but its FIB step was
+rejected. The error names the differing tables; nothing is changed. Another
+SIGHUP retries the FIB step, or restart rustbgpd if it still cannot apply it.
+To undo the rejected edit, change the file's `[[fib_tables]]` back to the
+running tables and send SIGHUP.
+
+For an edit the daemon has not adopted, `rbgp doctor` reports
+`daemon.config_freshness.<pid>` yellow until a SIGHUP adopts the edit. After a
+partly applied reload that adopted the file but could not apply its
+`[[fib_tables]]` edit, `rbgp doctor` can report the config freshness green while
+`SetFibTable` and `DeleteFibTable` still refuse. Once no pending edit or
+FIB-table mismatch remains, mutations write the file again.
 If you replace the file just after a successful daemon rename, the marker
 still records the daemon's write. A different modification time on the
 replacement warns of a pending edit even if the save finished before the

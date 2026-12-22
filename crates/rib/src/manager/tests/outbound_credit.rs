@@ -1398,7 +1398,7 @@ fn shutdown_withdrawals_bypass_spent_credit_after_begin_close() {
             while tx.try_send(OutboundRouteUpdate::default()).is_ok() {}
         }
         if begin_close {
-            manager.handle_update(RibUpdate::BeginClose);
+            manager.handle_update(RibUpdate::test_begin_close());
         }
         for route in &routes {
             routes_received(&mut manager, vec![], vec![], vec![], vec![route.key()]);

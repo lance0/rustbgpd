@@ -21,6 +21,9 @@ use crate::policy_admin::apply_config_event;
 
 use super::ManagedPeerState;
 use super::bfd::BfdHold;
+use super::conditional::{
+    ConditionalAdvertisementPrior, ConditionalReplyWait, ConditionalRequestError,
+};
 use super::{
     ManagedPeer, OperatorReadAdmission, PEER_LIFECYCLE_COMMAND_TIMEOUT, PEER_POLICY_UPDATE_TIMEOUT,
     PeerManager, PeerShutdownOutcome,
@@ -1588,6 +1591,57 @@ impl PeerManager {
         }
     }
 
+    /// Install `next_config`'s conditional advertisements ahead of the session
+    /// of `peer`, which it adds: the RIB may export as soon as that is up
+    /// (ADR-0137). A create that fails later restores the returned install.
+    async fn install_created_peer_gates(
+        &mut self,
+        peer: &PeerKey,
+        next_config: &crate::config::Config,
+    ) -> Result<
+        Option<ConditionalAdvertisementPrior>,
+        (PeerLifecycleError, RuntimeCreatePeerFailureEffect),
+    > {
+        self.install_conditional_advertisements_for(Some(next_config), ConditionalReplyWait::Owned)
+            .await
+            .map_err(|error| match error {
+                ConditionalRequestError::NotDispatched(error) => (
+                    PeerLifecycleError::Precondition(format!(
+                        "peer {peer} was not added and nothing changed: {error}"
+                    )),
+                    RuntimeCreatePeerFailureEffect::NoEffect,
+                ),
+                ConditionalRequestError::Unacknowledged(error) => (
+                    PeerLifecycleError::Internal(format!("adding peer {peer}: {error}")),
+                    RuntimeCreatePeerFailureEffect::CompensationAmbiguous,
+                ),
+            })
+    }
+
+    /// Take back the gates of a create that failed with `failure`, before it
+    /// reports: a range may next accept a member at the same address, and the
+    /// RIB finds gates by address.
+    async fn undo_created_peer_gates(
+        &mut self,
+        prior: Option<ConditionalAdvertisementPrior>,
+        failure: (PeerLifecycleError, RuntimeCreatePeerFailureEffect),
+    ) -> (PeerLifecycleError, RuntimeCreatePeerFailureEffect) {
+        let Some(prior) = prior else {
+            return failure;
+        };
+        let Err(restore) = self.restore_conditional_advertisements(prior).await else {
+            return failure;
+        };
+        self.conditional_reconcile_fenced = true;
+        (
+            PeerLifecycleError::Internal(format!(
+                "{}; restoring conditional advertisements: {restore}",
+                failure.0
+            )),
+            RuntimeCreatePeerFailureEffect::CompensationAmbiguous,
+        )
+    }
+
     pub(super) async fn runtime_create_peer_classified(
         &mut self,
         spec: Box<PresenceAwareNeighborCreate>,
@@ -1666,6 +1720,15 @@ impl PeerManager {
             PeerLifecycleError::Precondition(error)
         })?;
 
+        let prior_gates = match self.install_created_peer_gates(&peer, &next_config).await {
+            Ok(prior) => prior,
+            Err((error, effect)) => {
+                if let Some(slot) = &mut failure_effect {
+                    **slot = effect;
+                }
+                return Err(error);
+            }
+        };
         let (previous_config, bfd) = self.install_current_config(next_config);
         let failure = match bfd {
             // Without its member a strict neighbor would start ungated:
@@ -1688,25 +1751,22 @@ impl PeerManager {
                 )),
             },
         };
-        if let Some((error, effect)) = failure {
-            // Restoring the snapshot removes any member it added, except
-            // under a fenced coupling: that outcome stays ambiguous.
-            self.replace_current_config(previous_config);
-            if let Some(slot) = &mut failure_effect {
-                **slot = effect;
-            }
-            return Err(error);
+        let failure = match failure {
+            Some(failure) => Some(failure),
+            None => (self.add_peer(config, false).await.err())
+                .map(|error| (error, RuntimeCreatePeerFailureEffect::FullyCompensated)),
+        };
+        let Some(failure) = failure else {
+            return Ok(());
+        };
+        // Restoring the snapshot removes any member it added, except
+        // under a fenced coupling: that outcome stays ambiguous.
+        self.replace_current_config(previous_config);
+        let (error, effect) = self.undo_created_peer_gates(prior_gates, failure).await;
+        if let Some(slot) = &mut failure_effect {
+            **slot = effect;
         }
-        match self.add_peer(config, false).await {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                self.replace_current_config(previous_config);
-                if let Some(effect) = &mut failure_effect {
-                    **effect = RuntimeCreatePeerFailureEffect::FullyCompensated;
-                }
-                Err(error)
-            }
-        }
+        Err(error)
     }
 
     pub(super) async fn add_peer_with_admin_state(
@@ -2091,6 +2151,7 @@ impl PeerManager {
                         last_error: None,
                     },
                     accepted_dynamic_range: None,
+                    next_dynamic_range: None,
                     pending_refresh: false,
                     pending_export_apply: false,
                     advertise_graceful_shutdown,
@@ -2300,6 +2361,9 @@ impl PeerManager {
         // puts back the countdown its replacement canceled and cancels none.
         let carried = config.restore_max_prefix_countdown.take();
         let replay = config.restore_admin_enabled.is_some();
+        if replay && let Some(enabled) = self.staged_operator_admin.get(&peer) {
+            config.restore_admin_enabled = Some(*enabled);
+        }
         let (was_enabled, graceful_shutdown, enabled) = self
             .peers
             .get(&peer)
@@ -2311,6 +2375,9 @@ impl PeerManager {
                 )
             })
             .ok_or_else(|| PeerLifecycleError::NotFound(peer.clone()))?;
+        // No config change drains a neighbor or ends its drain, so the live
+        // state wins over the one a replayed prior captured.
+        config.restore_graceful_shutdown = graceful_shutdown;
 
         let mut previous = self
             .delete_peer_for_reconfigure(
@@ -3061,11 +3128,11 @@ impl PeerManager {
         let candidate =
             rollback_config.map(|prior| Box::new(self.replace_current_config(prior.clone())));
         // Replays the captured prior configs in reverse of the apply order.
-        // `reconfigure_peer` re-reads the live enabled / graceful-shutdown state
-        // and re-applies it, so rollback preserves the peer's current admin and
-        // GShut state rather than resurrecting a stale transient toggle. A
-        // prior also carries the admin state captured before the reshape,
-        // which `config_admin_enable` restores exactly.
+        // `reconfigure_peer` re-reads the live graceful-shutdown state and
+        // re-applies it, so rollback preserves the peer's current GShut state
+        // rather than resurrecting a stale transient toggle. The admin state
+        // is the one captured before the reshape, unless an operator enabled
+        // or disabled the peer since.
         //
         // Best-effort: a failed restore does not stop the sweep — every prior
         // is still attempted, so one stuck member cannot strand the others in
@@ -3098,8 +3165,16 @@ impl PeerManager {
         )))
     }
 
-    /// Gracefully reset the live dynamic sessions accepted by `ranges` so
+    /// Gracefully reset the live members of the peer groups of `ranges` so
     /// they re-accept under the current (already staged) runtime config.
+    ///
+    /// A member is reset when the range that would accept it now (longest
+    /// match, whatever range accepted it) is one of
+    /// `ranges` and keeps it in its group. A member that no configured range
+    /// would accept into its group again might not come back, so it stays up
+    /// on its running config and is named in the outcome. A session with an ID
+    /// of `sessions_before` or above that already runs the current settings
+    /// and policies was accepted under them and is left alone.
     ///
     /// The dynamic counterpart of [`Self::apply_peer_reshape_snapshot`]: an
     /// accepted dynamic peer cannot be delete/re-added — it exists only
@@ -3129,6 +3204,7 @@ impl PeerManager {
         &mut self,
         ranges: &[DynamicRangeTarget],
         purge_ranges: &[DynamicRangeTarget],
+        sessions_before: u64,
     ) -> DynamicPeerBounceOutcome {
         let mut outcome = DynamicPeerBounceOutcome::default();
         if ranges.is_empty() {
@@ -3143,47 +3219,59 @@ impl PeerManager {
             .iter()
             .map(|range| (range.addr, range.prefix_len, range.peer_group.as_str()))
             .collect();
-        for peer_group in peer_groups {
+        for peer_group in &peer_groups {
             self.sync_dynamic_max_prefix_restart_for_group(peer_group);
         }
 
-        let mut matched: Vec<PeerKey> = self
-            .peers
-            .iter()
-            .filter(|(_, managed)| {
-                managed.is_dynamic
-                    && managed.enabled
-                    && managed
-                        .accepted_dynamic_range
-                        .as_ref()
-                        .is_some_and(|accepted| {
-                            ranges.iter().any(|range| {
-                                range.addr == accepted.addr
-                                    && range.prefix_len == accepted.prefix_len
-                                    && range.peer_group == accepted.peer_group
-                            })
-                        })
-            })
-            .map(|(key, _)| key.clone())
-            .collect();
-        matched.sort();
+        let mut matched = Vec::new();
+        let mut kept = Vec::new();
+        for (key, managed) in &self.peers {
+            let in_group = managed.is_dynamic
+                && managed.enabled
+                && (managed.accepted_dynamic_range.as_ref())
+                    .is_some_and(|accepted| peer_groups.contains(accepted.peer_group.as_str()));
+            // The ID alone does not say it: a session that replaced another
+            // starts from that one's settings and policies.
+            if !in_group
+                || (managed.session_id() >= sessions_before && self.dynamic_takeover_admitted(key))
+            {
+                continue;
+            }
+            match self.readmitting_range(key, managed) {
+                Some(range)
+                    if ranges.iter().any(|target| {
+                        target.addr == range.addr
+                            && target.prefix_len == range.prefix_len
+                            && target.peer_group == range.peer_group
+                    }) =>
+                {
+                    matched.push((key.clone(), range));
+                }
+                // The change does not affect its range.
+                Some(_) => {}
+                None => kept.push(key),
+            }
+        }
+        matched.sort_by(|(a, _), (b, _)| a.cmp(b));
+        kept.sort();
+        outcome.kept = kept.into_iter().map(ToString::to_string).collect();
+        if !outcome.kept.is_empty() {
+            warn!(
+                members = outcome.kept.len(),
+                peers = %outcome.kept_names(),
+                "peer-group reshape: left dynamic sessions up that no configured range would \
+                 accept into their group again; they keep their running config until they end"
+            );
+        }
 
         let reason = rustbgpd_wire::notification::encode_shutdown_communication(
             "peer-group configuration change",
         );
         let mut signals = Vec::with_capacity(matched.len());
-        for peer_key in &matched {
+        for (peer_key, range) in &matched {
             let managed = &self.peers[peer_key];
-            let purge_routes = managed
-                .accepted_dynamic_range
-                .as_ref()
-                .is_some_and(|accepted| {
-                    purge_ranges.contains(&(
-                        accepted.addr,
-                        accepted.prefix_len,
-                        accepted.peer_group.as_str(),
-                    ))
-                });
+            let purge_routes =
+                purge_ranges.contains(&(range.addr, range.prefix_len, range.peer_group.as_str()));
             let primary = managed.handle().commands_sender();
             let pending = managed
                 .pending_inbound
@@ -3234,9 +3322,12 @@ impl PeerManager {
             .await_session_sweep(futures::future::join_all(signals))
             .await;
 
-        for (peer_key, signaled) in matched.into_iter().zip(signaled) {
+        for ((peer_key, range), signaled) in matched.into_iter().zip(signaled) {
             match signaled {
                 Ok(()) => {
+                    if let Some(managed) = self.peers.get_mut(&peer_key) {
+                        managed.next_dynamic_range = Some(range);
+                    }
                     info!(
                         peer = %peer_key,
                         "peer-group reshape: signaled dynamic session to reset; it \
@@ -4872,7 +4963,8 @@ fn hot_update_changes_policies(
 ///
 /// A replayed rollback prior ([`PeerManager::removed_peer_config`]) carries
 /// the admin state captured before the forward step and restores exactly that
-/// state, so compensation leaves an earlier runtime toggle intact.
+/// state, so compensation leaves an earlier runtime toggle intact. The peer
+/// manager replaces it when an operator toggled the peer after the capture.
 pub(super) fn config_admin_enable(
     managed: &ManagedPeerState,
     next: &PeerManagerNeighborConfig,

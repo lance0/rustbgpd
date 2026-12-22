@@ -75,6 +75,9 @@ fn community_chain_with_nh_diff_on_one(
         .modifications
         .communities_add
         .push(special_community);
+    // A tagged action-only change still stops the clean inventory:
+    // RS-control variants and receiver suppression use the same column.
+    special.modifications.communities_add.push(0xFDE9);
     if set_next_hop_self {
         special.modifications.set_next_hop = Some(rustbgpd_policy::NextHopAction::Self_);
     }

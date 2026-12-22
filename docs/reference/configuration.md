@@ -5919,6 +5919,13 @@ the committed table set, and reports whether the reconciler was started with an
 open command channel (it does not query the reconciler, so this is not a
 responsiveness check).
 
+If the accepted config file holds `[[fib_tables]]` changes that are not
+running in the reconciler — for example when a SIGHUP adopted the file but its
+FIB step was rejected — `SetFibTable` and `DeleteFibTable` refuse with
+`FAILED_PRECONDITION`, naming the differing tables, instead of overwriting the
+pending edit; nothing is applied or written. Retry SIGHUP to apply the
+accepted tables, or restart rustbgpd if the reconciler cannot apply them.
+
 **Config transactions** (ADR-0076): `ConfigService.PlanConfigTransaction` can
 validate a complete candidate TOML and return an optimistic runtime snapshot
 token; `ApplyConfigTransaction` commits one pure runtime family at a time:
@@ -5929,7 +5936,7 @@ impact for static neighbors and accepted dynamic peers. Peer-group/session
 reshape impact is also committable — for example a peer-group `hold_time` edit
 or a static neighbor peer-group reassignment that requires the affected
 sessions to be rebuilt. Static members are reconfigured in place with captured
-prior configs; live dynamic sessions accepted by an affected
+prior configs; live dynamic sessions covered by an affected
 `[[dynamic_neighbors]]` range are gracefully reset after persist and re-accept
 under the committed config on reconnect (ADR-0086). The apply path re-checks
 the token under the shared runtime-config coordinator, rejects mixed or

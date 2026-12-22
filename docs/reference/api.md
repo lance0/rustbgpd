@@ -1211,7 +1211,7 @@ executor stages the candidate on disk and the snapshot, reconfigures affected
 static peers with the same delete/re-add semantics as SIGHUP, captures prior
 peer configs for rollback, publishes the staged candidate with an
 acknowledgement, and restores both live peers and the snapshot on a publication
-failure. Live dynamic sessions accepted by an affected
+failure. Live dynamic sessions covered by an affected
 `[[dynamic_neighbors]]` range cannot be delete/re-added (they exist only
 because the remote dialed in), so after a successful persist the executor
 gracefully resets them with a Cease NOTIFICATION carrying an RFC 9003 shutdown
@@ -1220,7 +1220,12 @@ config, and the `dynamic_neighbor_limit` slot accounting stays owned by the
 normal session-idle reaping. The dynamic reset is post-persist and best-effort
 by contract: a failed transaction never flaps a dynamic peer, and a session
 that could not be signaled keeps its running config until it reconnects
-(reported in the apply response, never silently swallowed). Reassigning a
+(reported in the apply response, never silently swallowed). A member that no
+configured range would accept into its group again is left up on its running
+config; the response counts these members and names up to ten, unless no range
+uses the group any more
+([which members are reset](reload-matrix.md#which-dynamic-members-are-reset)).
+Reassigning a
 range to a different peer group remains a `[[dynamic_neighbors]]` record edit
 outside the reshape family (ADR-0086).
 
@@ -1254,7 +1259,7 @@ added at runtime.
 
 | RPC | Description |
 |-----|-------------|
-| `AddNeighbor` | Add a peer dynamically through the presence-aware intent (starts session immediately); waits for the atomic config-file update and leaves no runtime change on persistence failure. Refused with `FAILED_PRECONDITION` naming the covering range when the address falls in a `[[dynamic_neighbors]]` range whose peer group applies `md5_password` or `ttl_security` on the startup-pinned BGP listener (add via the config file and SIGHUP instead) |
+| `AddNeighbor` | Add a peer dynamically through the presence-aware intent (starts session immediately); waits for the atomic config-file update and leaves no runtime change on persistence failure. Refused with `FAILED_PRECONDITION` naming the covering range when the address falls in a `[[dynamic_neighbors]]` range whose peer group applies `md5_password` or `ttl_security` on the startup-pinned BGP listener (add via the config file and SIGHUP instead). A neighbor's conditional advertisements are installed before its session starts; when the RIB cannot take them within 5 seconds the add returns `FAILED_PRECONDITION` with nothing changed, and can be retried |
 | `DeleteNeighbor` | Remove a peer and tear down its session (Cease / Administrative Shutdown, inside a Cease / Hard Reset when the peer negotiated RFC 8538 Notification GR); waits for the atomic config-file update and rolls runtime back on persistence failure |
 | `ListNeighbors` | List peers with session state and counters; supports optional keyset pagination via `page_size` (0 = full list; values above 1000 clamp, and responses trim to ~3 MiB while keeping at least one row) and signed `page_token` / `next_page_token` + `total_count` in canonical IP/interface order (`page_token` with `page_size = 0`, malformed, or foreign tokens return `INVALID_ARGUMENT`). Keyset paging has no snapshot generation or `ABORTED` path: stable keys appear once, while a row whose key changes mid-walk (such as an unnumbered neighbor that binds) can be missed. Check `rib_status` on each page, including the last ([Partial neighbor listing](#partial-neighbor-listing)) |
 | `GetNeighborState` | Get detailed state for a single peer |
