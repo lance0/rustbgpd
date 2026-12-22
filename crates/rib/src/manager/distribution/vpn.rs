@@ -970,13 +970,6 @@ impl RibManager {
             }
         }
 
-        #[cfg(test)]
-        crate::orr::rebuild_growth::record_owned_set(
-            "changed_keys_vpn",
-            readiness.is_some(),
-            reserved,
-            &changed_keys,
-        );
         if !changed_keys.is_empty() {
             crate::manager::helpers::set_loc_rib_prefixes(
                 &self.metrics,
@@ -989,6 +982,13 @@ impl RibManager {
                 .into_iter()
                 .flatten()
                 .inspect(|_| self.replacement_checkpoint_at("selection_vpn", false)),
+        );
+        #[cfg(test)]
+        crate::orr::rebuild_growth::record_owned_set(
+            "changed_keys_vpn",
+            readiness.is_some(),
+            reserved,
+            &changed_keys,
         );
         self.distribute_vpn_changes(&changed_keys, &affected_nlri, None);
         super::super::retire_hash_set(&mut changed_keys, &mut checkpoint);
