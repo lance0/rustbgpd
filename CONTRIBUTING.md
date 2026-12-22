@@ -130,6 +130,9 @@ The recipes intentionally expose their direct commands:
   with TLC, including completion under sustained input. It requires Java.
 - `just check-reload-model` checks the [reload generation model](formal/reload/README.md)
   with TLC. It is also optional, requires Java and takes about two minutes.
+- `just check-rtr` checks the [RPKI-to-Router model](formal/rtr/README.md) with
+  TLC: version fallback, resets, expiry and the merge of several caches. It is
+  also optional, requires Java and takes about a minute.
 - `just test-ignored` runs the `#[ignore]`d receipts that need no privileges,
   extra environment, or release build: the RIB sizing harnesses, the extended
   update-group fault corpus, the policy-set allocation receipts, the
