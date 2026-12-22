@@ -16,6 +16,7 @@ mod established_import_claim;
 mod export_generation;
 mod import_pairing;
 mod import_probe;
+mod kept_input;
 mod limit_rollback;
 mod refused_policy;
 mod restart_reconnect;

@@ -4,7 +4,7 @@
 //! `main.rs`: gRPC config-event persistence, restart-required field pinning,
 //! and ordered peer-manager reconciliation.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -304,6 +304,7 @@ pub(crate) fn build_peer_mgr_config(
         fast_external_failover: tc.fast_external_failover,
         interpret_rfc1997: tc.interpret_rfc1997,
         accept_origin_validation_state: tc.accept_origin_validation_state,
+        retain_pre_policy: tc.retain_pre_policy,
         rs_control_communities: tc.rs_control_communities,
         remove_private_as: tc.remove_private_as,
         discard_path_attributes: tc.discard_path_attributes.clone(),
@@ -473,7 +474,15 @@ impl SighupReloadTrace {
 
 pub(crate) type SighupReloadTraceHandle = Arc<Mutex<SighupReloadTrace>>;
 
-fn neighbor_trace_target(neighbor: &config::Neighbor) -> String {
+#[cfg(test)]
+thread_local! {
+    static NEIGHBOR_KEYS_PARSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The runtime key of a validated neighbor. Parses the address.
+fn neighbor_peer_key(neighbor: &config::Neighbor) -> rustbgpd_api::peer_types::PeerKey {
+    #[cfg(test)]
+    NEIGHBOR_KEYS_PARSED.set(NEIGHBOR_KEYS_PARSED.get() + 1);
     rustbgpd_api::peer_types::PeerKey::new(
         neighbor
             .address
@@ -481,7 +490,10 @@ fn neighbor_trace_target(neighbor: &config::Neighbor) -> String {
             .expect("validated neighbor address"),
         neighbor.interface.clone(),
     )
-    .to_string()
+}
+
+fn neighbor_trace_target(neighbor: &config::Neighbor) -> String {
+    neighbor_peer_key(neighbor).to_string()
 }
 
 #[derive(Clone)]
@@ -723,6 +735,15 @@ impl<'a> SighupMutationProgress<'a> {
                 .lock()
                 .expect("SIGHUP trace poisoned")
                 .applied(bucket, target);
+        }
+    }
+
+    /// Report a disabled neighbor whose session has not taken the stop yet: a
+    /// planned effect the receipt lists as unapplied.
+    fn record_pending_stop(&self, peer: &rustbgpd_api::peer_types::PeerKey) {
+        if let Some(trace) = &self.trace {
+            let mut trace = trace.lock().expect("SIGHUP trace poisoned");
+            trace.plan("neighbors.stop", peer.to_string());
         }
     }
 
@@ -1601,6 +1622,7 @@ async fn hot_peer_step(
     progress: &mut SighupMutationProgress<'_>,
     config: PeerManagerNeighborConfig,
 ) -> Result<(), OwnedStepFailure> {
+    let peer = rustbgpd_api::peer_types::PeerKey::new(config.address, config.interface.clone());
     match dispatch_actor_mutation_step(peer_mgr_tx, progress, |reply| {
         PeerManagerCommand::HotUpdatePeer { config, reply }
     })
@@ -1609,8 +1631,11 @@ async fn hot_peer_step(
         ReloadDispatch::NotAccepted(error) => Err(OwnedStepFailure::Partial(
             ReloadStepError::NotAccepted(error),
         )),
-        ReloadDispatch::Replied(OwnedHotUpdatePeerOutcome::Success) => {
+        ReloadDispatch::Replied(OwnedHotUpdatePeerOutcome::Success { stop_pending }) => {
             progress.mark_accepted_effect();
+            if stop_pending {
+                progress.record_pending_stop(&peer);
+            }
             Ok(())
         }
         ReloadDispatch::Replied(OwnedHotUpdatePeerOutcome::RejectedNoEffect(error)) => Err(
@@ -3239,17 +3264,7 @@ async fn reload_config_with_tcp_ao_recorded_inner(
                     trace.plan("neighbors.hot_update", neighbor_trace_target(neighbor));
                 }
                 for neighbor in diff.added.iter().chain(&rebuild_changed) {
-                    trace.plan(
-                        "neighbors.reconcile",
-                        rustbgpd_api::peer_types::PeerKey::new(
-                            neighbor
-                                .address
-                                .parse()
-                                .expect("validated neighbor address"),
-                            neighbor.interface.clone(),
-                        )
-                        .to_string(),
-                    );
+                    trace.plan("neighbors.reconcile", neighbor_trace_target(neighbor));
                 }
                 for peer in &diff.removed {
                     trace.plan("neighbors.reconcile", peer.to_string());
@@ -4559,6 +4574,15 @@ async fn reload_config_with_tcp_ao_recorded_inner(
                             RuntimeConfigFenceReason::KnownDivergence,
                         );
                     }
+                    // One reply carries every effect, so one pass over each
+                    // list applies them all to the snapshot.
+                    let desired: HashMap<_, _> = new_config
+                        .neighbors
+                        .iter()
+                        .map(|neighbor| (neighbor_peer_key(neighbor), neighbor))
+                        .collect();
+                    let mut settled = HashSet::new();
+                    let mut installed = Vec::new();
                     for effect in &reconcile.effects {
                         progress.mark_accepted_effect();
                         let key = match effect {
@@ -4576,30 +4600,18 @@ async fn reload_config_with_tcp_ao_recorded_inner(
                             "neighbors.reconcile"
                         };
                         progress.record_applied(effect_bucket, key.to_string());
-                        working_config.neighbors.retain(|neighbor| {
-                            rustbgpd_api::peer_types::PeerKey::new(
-                                neighbor
-                                    .address
-                                    .parse()
-                                    .expect("validated neighbor address"),
-                                neighbor.interface.clone(),
-                            ) != *key
-                        });
+                        settled.insert(key);
                         if matches!(
                             effect,
                             PeerReconcileEffect::Added(_) | PeerReconcileEffect::Replaced(_)
-                        ) && let Some(neighbor) = new_config.neighbors.iter().find(|neighbor| {
-                            rustbgpd_api::peer_types::PeerKey::new(
-                                neighbor
-                                    .address
-                                    .parse()
-                                    .expect("validated neighbor address"),
-                                neighbor.interface.clone(),
-                            ) == *key
-                        }) {
-                            working_config.neighbors.push(neighbor.clone());
+                        ) {
+                            installed.extend(desired.get(key).copied().cloned());
                         }
                     }
+                    working_config
+                        .neighbors
+                        .retain(|neighbor| !settled.contains(&neighbor_peer_key(neighbor)));
+                    working_config.neighbors.extend(installed);
                     for failure in &reconcile.failures {
                         warn!(
                             bucket = "neighbors.reconcile",
@@ -5191,6 +5203,9 @@ async fn reload_generation_route(
     match reply_rx.await {
         Ok(ReloadGenerationOutcome::Applied(receipt)) => {
             progress.record_applied("generation.apply", "[config]");
+            for peer in &receipt.stops_pending {
+                progress.record_pending_stop(peer);
+            }
             // The next reload stages dataset contents against the running handles.
             if let Some(datasets) = receipt.datasets.clone() {
                 new_config.policy.dataset_bindings = datasets;
@@ -9735,6 +9750,8 @@ hold_time = 90
         Applied,
         /// Bind changed dataset contents in new handles instead of publishing.
         AppliedWithNewHandles,
+        /// Every hot-updated peer is disabled with its stop still in line.
+        AppliedStopsPending,
         RejectedNoEffect(&'static str),
         FullyCompensated(&'static str),
         CompensationAmbiguous(&'static str),
@@ -9800,9 +9817,19 @@ hold_time = 90
                     GenerationReply::PreflightRejected(_) => {
                         panic!("a preflight refusal scripted for a generation")
                     }
-                    GenerationReply::Applied | GenerationReply::AppliedWithNewHandles => {
+                    GenerationReply::Applied
+                    | GenerationReply::AppliedWithNewHandles
+                    | GenerationReply::AppliedStopsPending => {
                         drop(datasets.publish());
                         Some(ReloadGenerationOutcome::Applied(ReloadGenerationReceipt {
+                            stops_pending: actions
+                                .iter()
+                                .filter(|action| {
+                                    matches!(next, GenerationReply::AppliedStopsPending)
+                                        && action.kind == config::ReloadPeerActionKind::HotUpdate
+                                })
+                                .map(|action| action.key.clone())
+                                .collect(),
                             policy_updated: 0,
                             hot_updated: count(config::ReloadPeerActionKind::HotUpdate),
                             replaced: count(config::ReloadPeerActionKind::Replace),
@@ -9993,7 +10020,9 @@ hold_time = 90
                             config.scope_id, None,
                             "comparison scope cannot leave hot projection"
                         );
-                        let _ = reply.send(OwnedHotUpdatePeerOutcome::Success);
+                        let _ = reply.send(OwnedHotUpdatePeerOutcome::Success {
+                            stop_pending: false,
+                        });
                     }
                     PeerManagerCommand::ReconcilePeers {
                         added,
@@ -10275,6 +10304,149 @@ hold_time = 90
         }
     }
 
+    /// The reload is complete, and its record names the disabled neighbor
+    /// whose session has not stopped yet.
+    #[tokio::test]
+    async fn complete_generation_record_names_a_stop_in_line() {
+        let initial = load_config_from_toml("stop-pending-prior", baseline_toml());
+        let path = unique_temp_path("stop-pending");
+        let down = baseline_toml().replace("hold_time = 90", "hold_time = 90\nadmin_down = true");
+        std::fs::write(&path, down).unwrap();
+        let (peer_mgr_tx, _peer_mgr_rx) = mpsc::channel(8);
+        let (internal_tx, generation) =
+            spawn_generation_mock(vec![GenerationReply::AppliedStopsPending], None);
+        let trace: SighupReloadTraceHandle = Arc::default();
+        let authority = reload_config_recorded_with_internal(
+            path.to_str().unwrap(),
+            &initial,
+            initial.global.telemetry.grpc_tcp.as_ref(),
+            initial.global.telemetry.grpc_uds.as_ref(),
+            &peer_mgr_tx,
+            Some(&internal_tx),
+            None,
+            None,
+            Some(Arc::clone(&trace)),
+            None,
+        )
+        .await
+        .expect("the reload is applied");
+        drop(internal_tx);
+        generation.await.unwrap();
+        let record = crate::last_sighup_record(
+            std::time::SystemTime::now(),
+            &Ok(Ok(authority)),
+            &trace.lock().unwrap(),
+        );
+        assert_eq!(record.outcome, "complete");
+        let unapplied: Vec<_> = record
+            .unapplied
+            .iter()
+            .map(|effect| (effect.bucket.as_str(), effect.target.as_str()))
+            .collect();
+        assert_eq!(unapplied, [("neighbors.stop", "10.0.0.2")]);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// A rebuild that halts leaves exactly the settled neighbors in the
+    /// partial snapshot, and settling one more neighbor costs the same with
+    /// any number of them.
+    #[tokio::test]
+    async fn halted_rebuild_settles_each_neighbor_with_constant_work() {
+        use std::fmt::Write as _;
+        let config = |rows: &[(usize, &str)]| {
+            let mut toml = "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\n\
+                 listen_port = 179\n[global.telemetry]\nprometheus_addr = \"127.0.0.1:9179\"\n\
+                 log_format = \"json\"\n"
+                .to_string();
+            for (row, secret) in rows {
+                write!(
+                    toml,
+                    "[[neighbors]]\naddress = \"10.0.1.{row}\"\nremote_asn = 65002\n\
+                     md5_password = \"{secret}\"\n"
+                )
+                .unwrap();
+            }
+            load_config_from_toml("halted-rebuild", &toml)
+        };
+        let mut work = Vec::new();
+        for count in [8, 16, 32] {
+            // The first neighbor is removed, the second fails, the third loses
+            // its old session only, and one more is added.
+            let old: Vec<_> = (1..=count).map(|row| (row, "old")).collect();
+            let new: Vec<_> = (2..=count + 1).map(|row| (row, "new")).collect();
+            let key = |row| {
+                rustbgpd_api::peer_types::PeerKey::new(
+                    format!("10.0.1.{row}").parse().unwrap(),
+                    None,
+                )
+            };
+            let effects = std::iter::once(PeerReconcileEffect::Removed(key(1)))
+                .chain([PeerReconcileEffect::RemovedForFailedReplacement(key(3))])
+                .chain((4..=count).map(|row| PeerReconcileEffect::Replaced(key(row))))
+                .chain([PeerReconcileEffect::Added(key(count + 1))])
+                .collect();
+            let failure = rustbgpd_api::peer_types::ReconcileFailure {
+                kind: rustbgpd_api::peer_types::ReconcileFailureKind::ChangeRemove,
+                peer: key(2),
+                error: "injected".into(),
+            };
+            let (peer_mgr_tx, mut peer_mgr_rx) = mpsc::channel(8);
+            let actor = tokio::spawn(async move {
+                let command = peer_mgr_rx.recv().await.unwrap();
+                let PeerManagerCommand::ReconcilePeers { reply, .. } = command else {
+                    panic!("unexpected {}", cmd_tag(&command));
+                };
+                let outcome = rustbgpd_api::peer_types::PeerReconcileOutcome {
+                    effects,
+                    failures: vec![failure],
+                    ..Default::default()
+                };
+                reply.send(outcome).unwrap();
+            });
+            NEIGHBOR_KEYS_PARSED.set(0);
+            let outcome = reload_config_with_tcp_ao_recorded(
+                SighupReloadPlan {
+                    running_cluster_id: None,
+                    baseline_runtime: config(&old),
+                    desired: AcceptedConfigSnapshot::from_config_for_test(config(&new)),
+                    honor_redrive: HonorRedrive::default(),
+                },
+                None,
+                None,
+                &peer_mgr_tx,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await;
+            work.push(NEIGHBOR_KEYS_PARSED.get());
+            actor.await.unwrap();
+            let SighupReloadOutcome::Acknowledged(authority) = outcome else {
+                panic!("a halted rebuild yields partial authority: {outcome:?}");
+            };
+            assert!(matches!(
+                authority.completion,
+                SighupCompletion::KnownPartial { .. }
+            ));
+            let settled: Vec<_> = authority
+                .runtime
+                .neighbors
+                .iter()
+                .map(|n| (n.address.clone(), n.md5_password.clone().unwrap()))
+                .collect();
+            let expected: Vec<_> = std::iter::once((2, "old"))
+                .chain((4..=count + 1).map(|row| (row, "new")))
+                .map(|(row, secret)| (format!("10.0.1.{row}"), secret.to_string()))
+                .collect();
+            assert_eq!(settled, expected);
+        }
+        assert_eq!(work[2] - work[1], 2 * (work[1] - work[0]), "{work:?}");
+    }
+
     #[tokio::test]
     async fn scoped_hot_updates_keep_distinct_receipt_identities() {
         let scoped = |address: &str, interface: &str, description: &str| {
@@ -10308,7 +10480,7 @@ hold_time = 90
                 };
                 seen.push(config.interface.clone());
                 let outcome = if seen.len() == 1 {
-                    OwnedHotUpdatePeerOutcome::Success
+                    OwnedHotUpdatePeerOutcome::Success { stop_pending: true }
                 } else {
                     OwnedHotUpdatePeerOutcome::RejectedNoEffect(
                         rustbgpd_api::peer_types::PeerLifecycleError::Internal(
@@ -10350,6 +10522,9 @@ hold_time = 90
             panic!("expected one rejected hot update");
         };
         let trace = trace.lock().unwrap();
+        let mut owed = trace.planned.difference(&trace.applied);
+        let stop = owed.find(|effect| effect.bucket == "neighbors.stop");
+        assert!(stop.is_some_and(|stop| stop.target.ends_with(seen[0].as_deref().unwrap())));
         let planned: Vec<_> = trace
             .planned
             .iter()
@@ -18104,6 +18279,65 @@ remote_asn = 65002
             .unwrap();
     }
 
+    /// A revert that drops an edit writes a config whose credential file the
+    /// accepted config does not name. The bridge must stage it without a lookup
+    /// of that file, which can wait for a file system that does not answer.
+    #[test]
+    fn config_bridge_stages_a_revert_without_looking_up_credential_files() {
+        use rustbgpd_api::peer_types::ConfigEvent;
+
+        let token = "/dead-mount/token";
+        let table = "[global.telemetry.grpc_uds]\n";
+        let running = baseline_toml().replace(table, &format!("{table}token_file = \"{token}\"\n"));
+        assert_ne!(running, baseline_toml());
+        let (events, observed) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        let bridge = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let accepted = Config::load_toml_with_diagnostics(baseline_toml(), "accepted");
+                let accepted = AcceptedConfigSnapshot::from_config_for_test(accepted.unwrap());
+                let (event_tx, event_rx) = mpsc::channel(1);
+                let (replace_tx, replace_rx) = mpsc::channel(1);
+                let (mutation_tx, mut mutation_rx) = mpsc::channel(1);
+                let (accepted_tx, _accepted_rx) = watch::channel(accepted);
+                let bridge = tokio::spawn(run_config_bridge_accepted(
+                    event_rx,
+                    replace_rx,
+                    mutation_tx,
+                    accepted_tx,
+                ));
+                crate::config::credential_read_probe::arm(token.into(), events.clone(), held);
+                let (ack, _outcome) = oneshot::channel();
+                event_tx
+                    .send(ConfigEvent::ConfigTransactionCommitted {
+                        candidate_toml: running,
+                        principal: None,
+                        ack: Some(ConfigPersistAck::immediate(ack)),
+                    })
+                    .await
+                    .unwrap();
+                let staged =
+                    tokio::time::timeout(std::time::Duration::from_secs(10), mutation_rx.recv());
+                let ConfigMutation::ReplaceConfigAck(document, _) = staged.await.unwrap().unwrap()
+                else {
+                    panic!("the bridge must stage the document");
+                };
+                assert!(document.normalized_toml().contains(token));
+                events.send("staged").unwrap();
+                drop((mutation_rx, event_tx, replace_tx));
+                bridge.await.unwrap();
+            });
+        });
+        let first = observed.recv_timeout(std::time::Duration::from_secs(20));
+        let _ = release.send(());
+        bridge.join().unwrap();
+        assert_eq!(first, Ok("staged"));
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "the bridge fixture spells out one complete resolved neighbor literal inline"
@@ -18175,6 +18409,7 @@ remote_asn = 65002
                     fast_external_failover: true,
                     interpret_rfc1997: true,
                     accept_origin_validation_state: false,
+                    retain_pre_policy: false,
                     rs_control_communities: false,
                     remove_private_as: RemovePrivateAs::Disabled,
                     discard_path_attributes: std::sync::Arc::from([]),
@@ -18304,6 +18539,7 @@ remote_asn = 65002
                     fast_external_failover: true,
                     interpret_rfc1997: true,
                     accept_origin_validation_state: false,
+                    retain_pre_policy: false,
                     rs_control_communities: false,
                     remove_private_as: RemovePrivateAs::Disabled,
                     discard_path_attributes: std::sync::Arc::from([]),
