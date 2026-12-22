@@ -486,3 +486,32 @@ async fn a_group_added_again_names_a_member_of_the_deleted_one() {
     assert!(names(&reply, Some("session settings")), "{reply}");
     daemon.stop();
 }
+
+/// Deleting the group over the API has an empty reply too, so the log names
+/// the member.
+#[tokio::test]
+async fn delete_peer_group_logs_a_member_of_the_group() {
+    let (mut f, _socket) = Box::pin(range_client(range_config("permit-all"))).await;
+    f.mgr.delete_dynamic_range("127.0.0.0/24").unwrap();
+    let mut config = f.mgr.current_config.clone();
+    config.dynamic_neighbors.clear();
+    f.mgr.replace_current_config(config);
+    let mutation = OwnedCatalogMutation::DeletePeerGroup {
+        name: "edge".into(),
+    };
+    let log = CapturedLog::default();
+    let guard = log.install();
+    let (reply, outcome) = oneshot::channel();
+    let command = PeerManagerCommand::OwnedCatalogMutation { mutation, reply };
+    let _ = Box::pin(f.mgr.dispatch_command(command)).await;
+    let outcome = outcome.await.unwrap();
+    drop(guard);
+    assert!(
+        matches!(outcome, OwnedCatalogMutationOutcome::Success),
+        "{outcome:?}"
+    );
+    let text = log.text();
+    let left = "127.0.0.7 (policy and session settings)";
+    assert!(text.contains(left), "{text}");
+    f.rib_task.abort();
+}

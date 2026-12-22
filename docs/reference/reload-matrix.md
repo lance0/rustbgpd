@@ -269,8 +269,9 @@ change to what its group gives its members leaves it behind, with what it kept:
   the daemon could not check, or the reload lists
   `neighbors.left_running unknown (check not completed)`. The commit or reload
   stands.
-- The daemon also logs a warning in every case. For `SetPeerGroup` and a gNMI
-  `Set`, whose replies have no field for this, only the log names the members.
+- The daemon also logs a warning in every case. For `SetPeerGroup`,
+  `DeletePeerGroup` and a gNMI `Set`, whose replies have no field for this, only
+  the log names the members.
 
 To move such a member to the new settings, configure a range that accepts it,
 then reset its session. You can also end its session; it can then come back into

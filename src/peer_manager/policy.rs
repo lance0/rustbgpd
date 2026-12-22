@@ -9634,6 +9634,10 @@ impl PeerManager {
         }
         if let ConfigEvent::SetPeerGroup { name, .. } = &event {
             self.sync_dynamic_max_prefix_restart_for_group(name);
+        }
+        if let ConfigEvent::SetPeerGroup { name, .. } | ConfigEvent::DeletePeerGroup { name, .. } =
+            &event
+        {
             self.members_left_running(|group| group == name);
         }
         self.reconcile_stale_dynamic_max_prefix_restarts();
