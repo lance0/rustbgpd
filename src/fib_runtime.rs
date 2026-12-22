@@ -4195,6 +4195,9 @@ mod tests {
     struct FakeFib {
         progress: WorkerProgress,
         kernel: FibKernelSnapshot,
+        /// Live rows the next dump leaves out, as Linux can when other rows
+        /// change while it lists them.
+        omit_once: BTreeSet<FibRouteKey>,
         dump_calls: usize,
         hold_dump: Option<oneshot::Sender<()>>,
         dump_active: bool,
@@ -4257,13 +4260,15 @@ mod tests {
                 }
                 // Like the Linux dump (`ingest_route_message`), report only
                 // routes matching a requested table's id, metric, and family.
+                let omitted = std::mem::take(&mut self.omit_once);
                 let mut snapshot = self.kernel.clone();
                 snapshot.routes.retain(|key, _| {
-                    tables.iter().any(|table| {
-                        table.table_id == key.table_id
-                            && table.metric == key.metric
-                            && table_allows_prefix(table, key.prefix)
-                    })
+                    !omitted.contains(key)
+                        && tables.iter().any(|table| {
+                            table.table_id == key.table_id
+                                && table.metric == key.metric
+                                && table_allows_prefix(table, key.prefix)
+                        })
                 });
                 Ok(snapshot)
             })
@@ -12977,6 +12982,102 @@ metric = 200
 
         assert!(owned.routes.is_empty());
         assert!(status_rx.borrow().is_empty());
+    }
+
+    /// A dump can leave out a live row. At shutdown that row must be deleted
+    /// anyway or stay in the receipt, or no later start can remove it.
+    #[tokio::test]
+    async fn shutdown_dump_that_leaves_out_a_route_does_not_strand_it() {
+        let owned_route = fib_route(v4(24), ip("192.0.2.1"));
+        let mut fib = FakeFib::default();
+        fib.kernel.routes.insert(
+            owned_route.key,
+            FibKernelRoute {
+                target: owned_route.target.clone(),
+                protocol: FibKernelProtocol::Bgp,
+            },
+        );
+        fib.omit_once.insert(owned_route.key);
+        let mut owned = FibOwnedState {
+            routes: BTreeMap::from([(owned_route.key, owned_route.clone())]),
+            ..Default::default()
+        };
+        let (status_tx, _status_rx) = watch::channel(Arc::new(Vec::new()));
+
+        drain_owned(&config(), &mut fib, &metrics(), &status_tx, &mut owned).await;
+
+        assert!(
+            fib.kernel.routes.is_empty() || owned.routes.contains_key(&owned_route.key),
+            "the route stays in the kernel and the next start has no record of it"
+        );
+    }
+
+    /// Another program deletes the row of a capped table while the RIB
+    /// changes, so the repair waits for the next pass. Until then the row is
+    /// not installed, and the dump of this pass shows it.
+    #[tokio::test]
+    async fn missing_route_with_a_deferred_repair_is_not_reported_installed() {
+        let prefix = v4(24);
+        let desired = route(prefix, ip("192.0.2.1"));
+        let version = |generation| rustbgpd_rib::RoutePageVersion {
+            epoch: 0,
+            generation,
+        };
+        let (rib_tx, mut rib_rx) = mpsc::channel(8);
+        tokio::spawn(async move {
+            while let Some(update) = rib_rx.recv().await {
+                match update {
+                    RibUpdate::QueryFibInstallCandidatesPage {
+                        max_paths, reply, ..
+                    } => {
+                        let _ = reply.send(Ok(rustbgpd_rib::FibInstallCandidatesPage {
+                            candidates: routes_to_candidates(
+                                std::slice::from_ref(&desired),
+                                max_paths,
+                            ),
+                            next_cursor: None,
+                            observed_version: version(1),
+                        }));
+                    }
+                    RibUpdate::QueryDataplaneVersions { reply, .. } => {
+                        let _ = reply.send(Ok(rustbgpd_rib::DataplaneVersions {
+                            routes: version(2),
+                            peer_groups: rustbgpd_rib::RoutePageVersion::default(),
+                        }));
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let mut capped = table("edge", 1000, 200, &["ipv4_unicast"]);
+        capped.max_routes = Some(100);
+        let owned_route = fib_route(prefix, ip("192.0.2.1"));
+        let mut owned = FibOwnedState {
+            routes: BTreeMap::from([(owned_route.key, owned_route)]),
+            ..Default::default()
+        };
+        let mut fib = FakeFib::default();
+        let (status_tx, status_rx) = watch::channel(Arc::new(Vec::new()));
+        reconcile_once(
+            &config_with(vec![capped]),
+            &rib_tx,
+            &mut fib,
+            &metrics(),
+            &status_tx,
+            &mut owned,
+            &CancellationToken::new(),
+        )
+        .await;
+
+        assert!(fib.applied.is_empty(), "the repair is deferred");
+        assert!(fib.kernel.routes.is_empty());
+        let statuses = status_rx.borrow().clone();
+        assert!(
+            statuses
+                .iter()
+                .all(|status| status.state != FibRuntimeState::Installed),
+            "{statuses:?}"
+        );
     }
 
     #[tokio::test]

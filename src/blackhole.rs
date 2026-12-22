@@ -2658,6 +2658,9 @@ pub(super) mod tests {
     pub(super) struct FakeFib {
         installed: HashSet<Prefix>,
         foreign: HashSet<Prefix>,
+        /// Live rows the next dump leaves out, as Linux can when other rows
+        /// change while it lists them.
+        omit_once: HashSet<Prefix>,
         fail_install: HashMap<Prefix, String>,
         fail_remove: HashMap<Prefix, String>,
         fail_dump: Option<String>,
@@ -2737,9 +2740,11 @@ pub(super) mod tests {
                 if let Some(error) = &self.fail_dump {
                     return Err(BlackholeFibError::Known(error.clone()));
                 }
+                let omitted = std::mem::take(&mut self.omit_once);
                 let mut entries: Vec<KernelRouteEntry> = self
                     .installed
                     .iter()
+                    .filter(|prefix| !omitted.contains(prefix))
                     .map(|prefix| KernelRouteEntry {
                         prefix: *prefix,
                         marker: true,
@@ -2780,6 +2785,10 @@ pub(super) mod tests {
                 assert!(receipt_names(self.receipt_path.as_deref(), prefix));
                 if let Some(error) = self.fail_install.get(&prefix) {
                     return Err(BlackholeFibError::Known(error.clone()));
+                }
+                // `NLM_F_EXCL`: Linux refuses a second row at the same metric.
+                if self.installed.contains(&prefix) {
+                    return Err(BlackholeFibError::Known("File exists".to_string()));
                 }
                 if let Some((delay, notify)) = slow_install {
                     notify.notify_one();
@@ -7625,6 +7634,230 @@ pub(super) mod tests {
             "nodad",
         ]);
         true
+    }
+
+    fn enabled_config() -> BlackholeConfig {
+        BlackholeConfig {
+            enabled: true,
+            ..BlackholeConfig::default()
+        }
+    }
+
+    fn discard_route(prefix: Prefix) -> Route {
+        route(
+            prefix,
+            RouteOrigin::Ebgp,
+            vec![rustbgpd_wire::COMMUNITY_BLACKHOLE],
+        )
+    }
+
+    /// Runs one pass with `omitted` left out of its kernel dump.
+    async fn pass_with_omission(
+        routes: Vec<Route>,
+        fib: &mut FakeFib,
+        state: &mut ReconcilerState,
+        omitted: Option<Prefix>,
+    ) -> Vec<BlackholeStatus> {
+        let (status_tx, status_rx) = watch::channel(Vec::new());
+        fib.omit_once.extend(omitted);
+        reconcile_once(
+            enabled_config(),
+            &rib_with_routes(routes),
+            fib,
+            &BgpMetrics::with_registry(Registry::new()),
+            &status_tx,
+            state,
+        )
+        .await;
+        status_rx.borrow().clone()
+    }
+
+    fn state_with_receipt(receipt: impl IntoIterator<Item = Prefix>) -> ReconcilerState {
+        ReconcilerState::new(
+            enabled_config(),
+            tokio::time::Instant::now() + Duration::from_hours(1),
+            OwnershipState::ephemeral(receipt),
+        )
+    }
+
+    /// One dump that leaves out a live discard must not end ownership of it:
+    /// the row would discard traffic for good once BGP withdraws the prefix.
+    #[tokio::test]
+    async fn wanted_discard_left_out_of_one_dump_is_still_withdrawn_later() {
+        let prefix = v6(128);
+        let mut fib = FakeFib::default();
+        let mut state = state_with_receipt([]);
+        pass_with_omission(vec![discard_route(prefix)], &mut fib, &mut state, None).await;
+        assert!(fib.installed.contains(&prefix));
+
+        pass_with_omission(
+            vec![discard_route(prefix)],
+            &mut fib,
+            &mut state,
+            Some(prefix),
+        )
+        .await;
+        let statuses =
+            pass_with_omission(vec![discard_route(prefix)], &mut fib, &mut state, None).await;
+        eprintln!("status after a complete dump: {statuses:?}");
+        pass_with_omission(Vec::new(), &mut fib, &mut state, None).await;
+        drain_owned(
+            &mut fib,
+            &BgpMetrics::with_registry(Registry::new()),
+            &mut state,
+        )
+        .await;
+        assert!(
+            fib.installed.is_empty(),
+            "the withdrawn discard is still in the kernel without an owner"
+        );
+    }
+
+    #[tokio::test]
+    async fn withdrawn_discard_left_out_of_one_dump_is_still_deleted() {
+        let prefix = v6(128);
+        let mut fib = FakeFib::default();
+        let mut state = state_with_receipt([]);
+        pass_with_omission(vec![discard_route(prefix)], &mut fib, &mut state, None).await;
+
+        pass_with_omission(Vec::new(), &mut fib, &mut state, Some(prefix)).await;
+        pass_with_omission(Vec::new(), &mut fib, &mut state, None).await;
+        assert!(
+            fib.installed.is_empty(),
+            "the withdrawn discard is still in the kernel without an owner"
+        );
+    }
+
+    #[tokio::test]
+    async fn crash_leftover_left_out_of_the_first_dump_is_still_adopted() {
+        let prefix = v6(128);
+        let mut fib = FakeFib::default();
+        fib.installed.insert(prefix);
+        let mut state = state_with_receipt([prefix]);
+
+        pass_with_omission(Vec::new(), &mut fib, &mut state, Some(prefix)).await;
+        pass_with_omission(Vec::new(), &mut fib, &mut state, None).await;
+        assert!(
+            state.ownership.prefixes.contains(&prefix),
+            "the leftover discard is still in the kernel without a receipt"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_dump_that_leaves_out_a_discard_keeps_its_receipt() {
+        let prefix = v6(128);
+        let mut fib = FakeFib::default();
+        let mut state = state_with_receipt([]);
+        pass_with_omission(vec![discard_route(prefix)], &mut fib, &mut state, None).await;
+
+        fib.omit_once.insert(prefix);
+        drain_owned(
+            &mut fib,
+            &BgpMetrics::with_registry(Registry::new()),
+            &mut state,
+        )
+        .await;
+        assert!(
+            fib.installed.is_empty() || state.ownership.prefixes.contains(&prefix),
+            "the discard stays in the kernel and the next start has no receipt for it"
+        );
+    }
+
+    /// Privileged netns proof: on a real kernel, unrelated IPv6 route changes
+    /// in the main table must not cost the daemon its discard route.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn netns_blackhole_discard_survives_unrelated_route_churn() {
+        use std::fmt::Write as _;
+
+        const STABLE: usize = 4_000;
+        const CHURNED: usize = 1_000;
+        const PASSES: usize = 4_000;
+        if !enter_blackhole_netns("netns_blackhole_discard_survives_unrelated_route_churn") {
+            return;
+        }
+        let batch = |name: &str, verb: &str, base: usize, count: usize| {
+            let mut text = String::new();
+            for i in base..base + count {
+                writeln!(
+                    text,
+                    "route {verb} 2001:db8:{:x}:{:x}::/64 dev bh0 metric 50",
+                    0x100 + i / 256,
+                    i % 256
+                )
+                .unwrap();
+            }
+            let path = std::env::temp_dir().join(format!("bh-{}-{name}", std::process::id()));
+            std::fs::write(&path, text).unwrap();
+            path.to_str().unwrap().to_string()
+        };
+        // The churned rows sort before the stable ones, the stable ones
+        // before the discard.
+        let add = batch("add", "add", 0, CHURNED);
+        let del = batch("del", "del", 0, CHURNED);
+        let stable = batch("stable", "add", CHURNED, STABLE);
+        ip_cmd(&["-6", "-batch", &stable]);
+        let victim: Ipv6Addr = "2001:db8:ffff::66".parse().unwrap();
+        let prefix = Prefix::V6(Ipv6Prefix::new(victim, 128));
+
+        let metrics = BgpMetrics::with_registry(Registry::new());
+        let mut fib = LinuxBlackholeFib::connect(metrics.clone()).expect("netlink connect");
+        let (status_tx, _status_rx) = watch::channel(Vec::new());
+        let mut state = state_with_receipt([]);
+        let rib = rib_with_routes(vec![discard_route(prefix)]);
+        reconcile_once(
+            enabled_config(),
+            &rib,
+            &mut fib,
+            &metrics,
+            &status_tx,
+            &mut state,
+        )
+        .await;
+        assert!(state.owned.contains_key(&prefix));
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let churn = {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    ip_cmd(&["-6", "-batch", &add]);
+                    ip_cmd(&["-6", "-batch", &del]);
+                }
+            })
+        };
+        let mut lost_at = None;
+        for pass in 0..PASSES {
+            reconcile_once(
+                enabled_config(),
+                &rib,
+                &mut fib,
+                &metrics,
+                &status_tx,
+                &mut state,
+            )
+            .await;
+            if !state.owned.contains_key(&prefix) {
+                lost_at = Some(pass);
+                break;
+            }
+        }
+        stop.store(true, Ordering::SeqCst);
+        churn.join().unwrap();
+        reconcile_once(
+            enabled_config(),
+            &rib_with_routes(Vec::new()),
+            &mut fib,
+            &metrics,
+            &status_tx,
+            &mut state,
+        )
+        .await;
+        let row = ip_cmd(&["-6", "route", "show", "2001:db8:ffff::66/128"]);
+        assert!(
+            lost_at.is_none() && row.is_empty(),
+            "ownership lost at pass {lost_at:?}; after the withdrawal the kernel still has: {row}"
+        );
     }
 
     /// Privileged netns proof: a foreign route at another metric beside
