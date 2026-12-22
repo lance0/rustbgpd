@@ -866,6 +866,7 @@ fn limit_update(
         gr_peer_restart_time_max: session.config.gr_peer_restart_time_max,
         local_ipv6_nexthop: session.config.local_ipv6_nexthop,
         remove_private_as: session.config.remove_private_as,
+        retain_pre_policy: session.config.retain_pre_policy,
     }
 }
 
@@ -1901,6 +1902,7 @@ async fn rib_park_answers_route_refresh_without_releasing_held_input() {
         .send(PeerCommand::SendRouteRefresh {
             afi: Afi::Ipv4,
             safi: Safi::Unicast,
+            replay_retained: false,
             reply,
         })
         .await
@@ -1920,6 +1922,7 @@ async fn rib_park_answers_route_refresh_without_releasing_held_input() {
         .send(PeerCommand::SendRouteRefresh {
             afi: Afi::Ipv4,
             safi: Safi::Unicast,
+            replay_retained: false,
             reply,
         })
         .await

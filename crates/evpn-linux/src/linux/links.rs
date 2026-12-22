@@ -81,6 +81,8 @@ pub(crate) struct BridgeLink {
     /// Non-VXLAN bridge-member ifindexes. These are CE-facing
     /// candidates for Gate 8b BUM enforcement.
     pub ce_port_ifindexes: Vec<u32>,
+    /// Every non-VXLAN member, also one without VLAN rows or a resolved VNI.
+    pub port_ifindexes: Vec<u32>,
     /// VLAN membership observed on the bridge device itself.
     pub vlans: Vec<KernelBridgeVlanInfo>,
     /// VLAN tunnel mappings observed on the bridge device itself.
@@ -1413,6 +1415,7 @@ fn record_bridge_link(
             svd_vxlan_ports: Vec::new(),
             vxlan_attach_count: 0,
             ce_port_ifindexes: Vec::new(),
+            port_ifindexes: Vec::new(),
             vlans: bridge_vlans,
             vlan_tunnels,
             port_vlan_inventory: Vec::new(),
@@ -1630,10 +1633,11 @@ fn index_bridge_ports(
                 },
             );
         }
-        if let Some(bridge) = bridges.get_mut(bridge_name)
-            && bridge.vxlan.is_some()
-        {
-            bridge.ce_port_ifindexes.push(port.ifindex);
+        if let Some(bridge) = bridges.get_mut(bridge_name) {
+            bridge.port_ifindexes.push(port.ifindex);
+            if bridge.vxlan.is_some() {
+                bridge.ce_port_ifindexes.push(port.ifindex);
+            }
         }
     }
     for bridge in bridges.values_mut() {
@@ -2567,6 +2571,7 @@ mod tests {
         );
 
         assert_eq!(bridges["br100"].ce_port_ifindexes, [30]);
+        assert_eq!(bridges["br100"].port_ifindexes, [30]);
         assert!(bridge_ports_by_name.contains_key("swp1"));
         assert!(!bridge_ports_by_name.contains_key("vxlan100"));
         let inventory = &bridges["br100"].port_vlan_inventory;

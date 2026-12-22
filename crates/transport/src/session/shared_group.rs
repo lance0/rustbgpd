@@ -832,8 +832,13 @@ impl PeerSession {
                 self.answer_import_policy_term_hits(reply);
                 None
             }
-            crate::PeerCommand::SendRouteRefresh { afi, safi, reply } => {
-                let _ = reply.send(self.answer_route_refresh(afi, safi));
+            crate::PeerCommand::SendRouteRefresh {
+                afi,
+                safi,
+                replay_retained,
+                reply,
+            } => {
+                let _ = reply.send(self.answer_route_refresh(afi, safi, replay_retained));
                 None
             }
             crate::PeerCommand::ExplainImportPolicy {
@@ -852,6 +857,15 @@ impl PeerSession {
                 reply,
             } => {
                 self.answer_list_rejected_routes(after.as_ref(), page_size, reply);
+                None
+            }
+            crate::PeerCommand::ListPrePolicyRoutes {
+                afi,
+                after,
+                page_size,
+                reply,
+            } => {
+                self.answer_pre_policy_routes(afi, after.as_ref(), page_size, reply);
                 None
             }
             command => Some(command),

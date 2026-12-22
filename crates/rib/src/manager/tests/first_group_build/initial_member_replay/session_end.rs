@@ -171,7 +171,7 @@ async fn close_mid_replay_withdraws_a_rule_an_evicted_member_is_owed() {
     }
     assert!(m.owed_row_evicted.contains(&peer));
     assert!(m.is_initial_member_replay(peer), "still replaying");
-    m.handle_update(RibUpdate::BeginClose);
+    m.handle_update(RibUpdate::test_begin_close());
     let withdrawn: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
         .flat_map(|update| update.flowspec_withdraw.clone())
         .collect();

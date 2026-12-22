@@ -1095,7 +1095,7 @@ fn a_close_flush_mid_walk_sends_the_withdrawals_only() {
     received(&mut manager, &[], &[held[0]]);
     let peer = receivers[0].peer;
     let listed = manager.owed_rows[0].len();
-    manager.handle_update(RibUpdate::BeginClose);
+    manager.handle_update(RibUpdate::test_begin_close());
     receivers[0].write();
     let wire = &receivers[0].wire;
     assert_eq!(wire.withdrawn, [key(held[0])], "the withdrawal is flushed");

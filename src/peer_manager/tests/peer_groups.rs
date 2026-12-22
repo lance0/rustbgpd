@@ -2277,6 +2277,26 @@ async fn readd_rr_client_after_runtime_delete_is_allowed() {
         ))
         .await;
     assert!(result.is_ok(), "the RIB still reflects: {result:?}");
+
+    // The full-config add resolves the neighbor again, without a cluster id.
+    let mut neighbor = config.neighbors[0].clone();
+    neighbor.address = "10.0.0.10".to_string();
+    let resolved = config.resolve_neighbor(&neighbor).unwrap();
+    mgr.add_peer(
+        PeerManager::peer_manager_config_from_resolved(resolved, false),
+        true,
+    )
+    .await
+    .unwrap();
+    for address in ["10.0.0.9", "10.0.0.10"] {
+        assert_eq!(
+            mgr.peers[&key(address.parse().unwrap())]
+                .transport_config
+                .cluster_id,
+            startup_cluster,
+            "{address} prepends the running cluster id"
+        );
+    }
 }
 
 /// After a SIGHUP added the first RR client, the snapshot already derives the
