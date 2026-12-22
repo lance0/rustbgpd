@@ -8870,10 +8870,10 @@ printf '%s\n' "${COMPREPLY[@]}"
     #[test]
     fn test_parse_route_server_documented_neighbor_add() {
         let readme = include_str!("../../../examples/route-server/README.md");
-        let marker = "`rbgp neighbor 198.51.100.4 add";
-        let start = readme.find(marker).unwrap() + 1;
-        let end = start + readme[start..].find('`').unwrap();
-        let documented = readme[start..end].replace("\\\n", " ");
+        let documented = documented_continued_command(
+            readme,
+            "rbgp neighbor 198.51.100.4 add --remote-asn 64503",
+        );
         let cli = Cli::try_parse_from(documented.split_whitespace()).unwrap();
         let Command::Neighbor {
             address: Some(address),
