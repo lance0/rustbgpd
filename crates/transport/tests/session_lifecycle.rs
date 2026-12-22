@@ -131,6 +131,7 @@ fn transport_config(addr: SocketAddr) -> TransportConfig {
         reject_retention_enabled: true,
         reject_retention_capacity: 1024,
         local_revalidation: false,
+        retain_pre_policy: false,
         bmp_rib_out: false,
         slow_peer_threshold_pct: rustbgpd_transport::DEFAULT_SLOW_PEER_THRESHOLD_PCT,
         slow_peer_duration: rustbgpd_transport::DEFAULT_SLOW_PEER_DURATION_SECS,

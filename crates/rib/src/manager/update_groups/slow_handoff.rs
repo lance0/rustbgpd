@@ -143,7 +143,7 @@ impl RibManager {
         (group.members.len() > usize::from(slow)
             && group.members.contains(&peer) == slow
             && self.peer_is_ebgp.get(&peer) == Some(&true)
-            && group.local_role.is_none()
+            && !crate::manager::distribution::otc_role_blocks(group.local_role)
             && policy_transition::clean_inventory(group)
             && !group.has_policy_filtered_routes()
             && (!slow || private.is_empty())

@@ -37,7 +37,7 @@ pub enum Action {
     /// accompanies the new state.
     ///
     /// `old == new` is possible: it is a coupling-level re-report emitted when
-    /// the local state did not move but the remote flipped into or out of
+    /// the local state did not move but the remote went into
     /// `AdminDown` (query [`crate::Session::remote_admin_down`]), which RFC
     /// 5882 §4.1/§4.2 requires the BGP coupling to act on.
     StateChanged {

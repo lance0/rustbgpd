@@ -2695,7 +2695,7 @@ fn quarantine_on_shape_mismatch(
     clippy::too_many_lines,
     reason = "one load path validates the envelope, table signatures, and both route lists"
 )]
-fn load_owned_state(config: &FibRuntimeConfig) -> FibOwnedState {
+pub(crate) fn load_owned_state(config: &FibRuntimeConfig) -> FibOwnedState {
     let Some(path) = &config.owned_state_path else {
         return FibOwnedState::default();
     };
@@ -3063,14 +3063,10 @@ fn write_owned_state(
     write_owned_state_at(path, None, tables, owned)
 }
 
-fn write_owned_state_at(
-    path: &Path,
-    directory: Option<&std::fs::File>,
+pub(crate) fn encode_owned_state(
     tables: &[FibTableConfig],
     owned: &FibOwnedState,
-) -> Result<(), AtomicPublishError> {
-    let not_published =
-        |message: String| AtomicPublishError::NotPublished(io::Error::other(message));
+) -> Result<Vec<u8>, String> {
     let persisted = PersistedFibOwnedState {
         version: OWNED_STATE_VERSION,
         tables: table_signatures(tables),
@@ -3079,8 +3075,18 @@ fn write_owned_state_at(
         transition_tables: table_signatures(&owned.transition_tables),
         transition_empty: owned.transition_empty,
     };
-    let bytes = serde_json::to_vec(&persisted)
-        .map_err(|e| not_published(format!("serialize owned-state: {e}")))?;
+    serde_json::to_vec(&persisted).map_err(|e| format!("serialize owned-state: {e}"))
+}
+
+fn write_owned_state_at(
+    path: &Path,
+    directory: Option<&std::fs::File>,
+    tables: &[FibTableConfig],
+    owned: &FibOwnedState,
+) -> Result<(), AtomicPublishError> {
+    let not_published =
+        |message: String| AtomicPublishError::NotPublished(io::Error::other(message));
+    let bytes = encode_owned_state(tables, owned).map_err(not_published)?;
     if directory.is_none()
         && let Some(parent) = path.parent()
     {

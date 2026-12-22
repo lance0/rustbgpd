@@ -62,6 +62,10 @@ hooks:
 check-fsm:
     bash formal/fsm/check.sh
 
+# Check the ASPA proofs in Lean and replay the spec's cases through rustbgpd-rpki.
+check-aspa:
+    bash formal/aspa/check.sh
+
 # Check the best-path proofs in Lean and replay the spec's cases through rustbgpd-rib.
 check-bestpath:
     bash formal/bestpath/check.sh
@@ -89,6 +93,26 @@ check-paced-work:
 # Check reload generations against live sessions in TLC.
 check-reload-model:
     bash formal/reload/check.sh
+
+# Check when one neighbor may run (enable, limits, BFD, reload rollback) in TLC.
+check-neighbor-run-state:
+    bash formal/neighbor-run-state/check.sh
+
+# Check config transactions and commit-confirm recovery across crashes in TLC.
+check-config-transaction:
+    bash formal/config-transaction/check.sh
+
+# Check RPKI-to-Router cache sessions and the merge of their records in TLC.
+check-rtr:
+    bash formal/rtr/check.sh
+
+# Check two BFD ends on a lossy path, and what they report, in TLC.
+check-bfd:
+    bash formal/bfd/check.sh
+
+# Check what each member of an update group has been sent in TLC.
+check-update-groups:
+    bash formal/update-groups/check.sh
 
 # Check the pinned developer tooling versions.
 check-devtools:

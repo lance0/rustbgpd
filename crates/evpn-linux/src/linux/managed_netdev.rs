@@ -2263,6 +2263,7 @@ mod tests {
                     svd_vxlan_ports: Vec::new(),
                     vxlan_attach_count: 0,
                     ce_port_ifindexes: Vec::new(),
+                    port_ifindexes: Vec::new(),
                     vlans: Vec::new(),
                     vlan_tunnels: Vec::new(),
                     port_vlan_inventory: Vec::new(),
