@@ -1,5 +1,8 @@
+use rustbgpd_wire::BgpRole;
+
 use super::*;
 use crate::loc_rib::REGISTRATION_PAGE_SIZE;
+use crate::manager::distribution::otc_role_blocks;
 use crate::manager::{slice_timing, tests::grouped_move_work::measured};
 
 fn member(index: u8) -> PeerId {
@@ -40,11 +43,27 @@ fn fleet_with(
     rows: u32,
     entries: &[PolicyStatement],
 ) -> (RibManager, Vec<mpsc::Receiver<OutboundRouteUpdate>>) {
+    fleet_as(None, k, rows, entries)
+}
+
+/// Every other route already carries the RFC 9234 attribute, unless the role
+/// would withhold it.
+fn fleet_as(
+    role: Option<BgpRole>,
+    k: u8,
+    rows: u32,
+    entries: &[PolicyStatement],
+) -> (RibManager, Vec<mpsc::Receiver<OutboundRouteUpdate>>) {
     let (_tx, rx) = mpsc::channel(1);
     let mut m = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
     m.initial_member_replays.min_routes = Some(1);
     let mut writers = vec![];
     for i in 1..=k {
+        m.handle_update(RibUpdate::SetPeerExportContext {
+            peer: member(i),
+            session_id: 1,
+            local_role: role,
+        });
         let mut rx = join(&mut m, i, entries.to_vec());
         assert_eq!(
             rx.try_recv().map(delivered).unwrap().end_of_rib,
@@ -54,7 +73,15 @@ fn fleet_with(
     }
     for start in (0..rows).step_by(512) {
         let routes = (start..rows.min(start + 512))
-            .map(|n| make_route_with_lp(overlap_prefix(n), OVERLAP_SOURCE, 100))
+            .map(|n| {
+                let mut route = make_route_with_lp(overlap_prefix(n), OVERLAP_SOURCE, 100);
+                if n % 2 == 1 && !otc_role_blocks(role) {
+                    AttrSet::edit(&mut route.attributes, |attrs| {
+                        attrs.push(PathAttribute::OnlyToCustomer(65_099));
+                    });
+                }
+                route
+            })
             .collect();
         churn_fixture_source(&mut m, routes, vec![]);
     }
@@ -138,6 +165,37 @@ fn clean_handoff_bounds_both_directions() {
                 );
                 assert_eq!(drain(&mut writers[0]), if slow { rows as usize } else { 0 });
                 assert!(writers.iter().all(mpsc::Receiver::is_empty));
+            }
+        }
+    }
+}
+
+// Isolation changes who owns the rows, so a role that withholds none of them
+// makes no difference. A role that does keeps its private record of them.
+#[test]
+fn a_role_that_withholds_nothing_moves_in_pages() {
+    const ROWS: u32 = 4_097;
+    for (role, paged) in [
+        (BgpRole::RouteServer, true),
+        (BgpRole::Provider, true),
+        (BgpRole::RouteServerClient, false),
+        (BgpRole::Customer, false),
+        (BgpRole::Peer, false),
+    ] {
+        let (mut m, mut writers) = fleet_as(Some(role), 2, ROWS, &[]);
+        let peer = member(1);
+        let gid = m.grouped_member_of(peer).unwrap();
+        drain(&mut writers[0]);
+        for slow in [true, false] {
+            let held = m.actual_unicast_advertised_count(peer);
+            m.handle_update(signal(slow));
+            assert_eq!(m.slow_handoff_runnable(), paged, "{role:?} slow={slow}");
+            finish(&mut m);
+            assert_eq!(m.grouped_member_of(peer), (!slow).then_some(gid));
+            assert_eq!(m.actual_unicast_advertised_count(peer), held);
+            assert_eq!(held, ROWS as usize);
+            if paged {
+                assert!(writers.iter().all(mpsc::Receiver::is_empty), "{role:?}");
             }
         }
     }

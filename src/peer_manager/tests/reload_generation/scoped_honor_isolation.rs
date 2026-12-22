@@ -143,7 +143,7 @@ async fn unused_catalog_deletion_preserves_hot_permit_identity() {
     .await;
     let result = rx.await.unwrap();
     assert!(
-        matches!(result, OwnedHotUpdatePeerOutcome::Success),
+        matches!(result, OwnedHotUpdatePeerOutcome::Success { .. }),
         "{result:?}"
     );
     assert_installed(&harness, 30);

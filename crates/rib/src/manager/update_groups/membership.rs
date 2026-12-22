@@ -928,7 +928,10 @@ impl RibManager {
                 .iter()
                 .any(|f| f.1 == Safi::Unicast);
         !(record.registration_policy_fallback
-            || record.local_role.is_some()
+            // These roles withhold routes per member, and pages do not
+            // reconcile that record. The other two only add an attribute, in
+            // the session's encoder.
+            || crate::manager::distribution::otc_role_blocks(record.local_role)
             || (record.per_client_best && (!record.is_ebgp || record.export_policy.is_some()))
             || record.sendable_families.is_empty()
             || record.sendable_families.iter().any(|&family| {

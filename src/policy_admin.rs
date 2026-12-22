@@ -543,6 +543,10 @@ fn raw_identity(raw: &PresenceAwareNeighborCreate) -> (String, String) {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one literal names every neighbor field"
+)]
 fn raw_neighbor(raw: &PresenceAwareNeighborCreate) -> Result<Neighbor, ConfigError> {
     let (address, context) = raw_identity(raw);
     Ok(Neighbor {
@@ -621,6 +625,7 @@ fn raw_neighbor(raw: &PresenceAwareNeighborCreate) -> Result<Neighbor, ConfigErr
         next_hop_ownership: None,
         interpret_rfc1997: None,
         accept_origin_validation_state: None,
+        retain_pre_policy: None,
         rs_control_communities: None,
         role: raw.local_role.and_then(wire_role_to_config),
         strict_role: raw.strict_role,
@@ -929,6 +934,7 @@ fn apply_config_event_unvalidated(
                         .then_some(NextHopOwnershipConfig::StrictPeer),
                     interpret_rfc1997: None,
                     accept_origin_validation_state: None,
+                    retain_pre_policy: None,
                     rs_control_communities: None,
                     role: cfg.local_role.and_then(wire_role_to_config),
                     strict_role: Some(cfg.strict_role),
@@ -2039,6 +2045,7 @@ peer_group = "fabric"
             fast_external_failover: true,
             interpret_rfc1997: true,
             accept_origin_validation_state: false,
+            retain_pre_policy: false,
             rs_control_communities: false,
             remove_private_as: rustbgpd_transport::RemovePrivateAs::Disabled,
             discard_path_attributes: std::sync::Arc::from([]),
@@ -2224,6 +2231,7 @@ peer_group = "fabric"
                 next_hop_ownership: Some(NextHopOwnershipConfig::StrictPeer),
                 interpret_rfc1997: Some(false),
                 accept_origin_validation_state: Some(true),
+                retain_pre_policy: Some(true),
                 rs_control_communities: Some(false),
                 role: Some(BgpRoleConfig::RouteServer),
                 strict_role: Some(true),

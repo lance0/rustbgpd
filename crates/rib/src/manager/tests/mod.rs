@@ -1919,6 +1919,7 @@ mod conditional_advertisement;
 mod conditional_advertisement_export;
 mod cursor_presize;
 mod dataplane_paging;
+mod dataset_lookup;
 mod deferred_session_ingress;
 mod distribution_window;
 mod eor_deferral_accounting;
@@ -2069,15 +2070,20 @@ pub(in crate::manager) fn run_shutdown(
     for update in prelude {
         tx.try_send(update).unwrap();
     }
-    if matches!(signal, ShutdownSignal::BeginClose) {
-        tx.try_send(RibUpdate::BeginClose).unwrap();
-    }
+    let mut close = matches!(signal, ShutdownSignal::BeginClose).then(|| {
+        let (reply, done) = oneshot::channel();
+        tx.try_send(RibUpdate::BeginClose { reply }).unwrap();
+        done
+    });
     let before = crate::manager::slice_timing::group_work();
     drop(tx);
     let mut actor = Box::pin(manager.run_actor());
     let mut context = Context::from_waker(Waker::noop());
     for _ in 1..=MAX_TURNS {
         if let Poll::Ready(manager) = actor.as_mut().poll(&mut context) {
+            if let Some(done) = &mut close {
+                done.try_recv().expect("close turn acknowledged before EOF");
+            }
             let work = crate::manager::slice_timing::group_work()
                 .into_iter()
                 .map(|(stage, count)| {
