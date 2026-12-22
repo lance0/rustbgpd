@@ -4,7 +4,7 @@ use super::*;
 use bytes::Bytes;
 use rustbgpd_wire::{
     AsPath, BgpLsNlri, BgpLsNlriType, EthernetTagId, EvpnImet, EvpnRoute, ExtendedCommunity,
-    MpReachNlri, Origin, PathAttribute, RouteDistinguisher,
+    MpReachNlri, Origin, PathAttribute, RouteDistinguisher, RouteRefreshMessage,
 };
 
 const CONFIG: &str = r#"
@@ -137,7 +137,11 @@ async fn expect(socket: &mut TcpStream, buf: &mut BytesMut, id: u8, withdraw: bo
                     if mp.evpn_withdrawn.is_empty() && mp.bgpls_withdrawn.is_empty() {
                         continue;
                     }
-                    assert!(withdraw);
+                    assert!(
+                        withdraw,
+                        "unexpected {:?}/{:?} withdrawal before RD {id}",
+                        mp.afi, mp.safi
+                    );
                     (mp.afi, mp.safi, mp.evpn_withdrawn, mp.bgpls_withdrawn)
                 }
                 _ => continue,
@@ -171,7 +175,9 @@ async fn scenario() {
             .await
             .unwrap();
     }
-    let (mut observer, _) = Box::pin(establish_peer_with(&mut mgr, OBSERVER, open(8))).await;
+    let mut observer_open = open(8);
+    observer_open.capabilities.push(Capability::RouteRefresh);
+    let (mut observer, _) = Box::pin(establish_peer_with(&mut mgr, OBSERVER, observer_open)).await;
     let mut buf = BytesMut::new();
     let (mut old, retired) = Box::pin(establish_source_with(&mut mgr, open(7))).await;
     announce(&mut old, 1).await;
@@ -197,6 +203,13 @@ async fn scenario() {
     // A fresh pair proves the replacement can still receive after the late end.
     announce(&mut observer, 9).await;
     expect(&mut new, &mut reader, 9, false).await;
+    // Fence the late end on the observer's wire. Both RD 2 routes must
+    // replay without a withdrawal before disable can account for one.
+    for (afi, safi) in FAMILIES {
+        let request = RouteRefreshMessage::new(afi, safi);
+        send_bgp_message(&mut observer, &Message::RouteRefresh(request)).await;
+    }
+    expect(&mut observer, &mut buf, 2, false).await;
     Box::pin(mgr.disable_peer(key(SOURCE), None)).await.unwrap();
     expect(&mut observer, &mut buf, 2, true).await;
     Box::pin(mgr.enable_peer(key(SOURCE))).await.unwrap();
