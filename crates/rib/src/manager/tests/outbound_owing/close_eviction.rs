@@ -108,9 +108,20 @@ struct Stalled {
 /// `receivers` that were sent keys `0..held` of `family` and then read
 /// nothing, with keys 0 to 2 changed since ([`CHANGED`]).
 fn stalled(
+    manager: RibManager,
+    family: (Afi, Safi),
+    receivers: u8,
+    held: u16,
+) -> (RibManager, Vec<Stalled>) {
+    stalled_after_shrink(manager, family, receivers, held, held)
+}
+
+/// [`stalled`], after a table of `grown` keys shrank to `held`.
+fn stalled_after_shrink(
     mut manager: RibManager,
     family: (Afi, Safi),
     receivers: u8,
+    grown: u16,
     held: u16,
 ) -> (RibManager, Vec<Stalled>) {
     assert!(held >= CHANGED);
@@ -128,23 +139,31 @@ fn stalled(
             (peer, rx)
         })
         .collect();
-    for start in (0..held).step_by(CHUNK_ROWS) {
-        let end = held.min(start + u16::try_from(CHUNK_ROWS).unwrap());
-        change(&mut manager, family, start..end, [], 0);
+    let chunks = |keys: std::ops::Range<u16>| {
+        let end = keys.end;
+        keys.step_by(CHUNK_ROWS)
+            .map(move |start| start..end.min(start + u16::try_from(CHUNK_ROWS).unwrap()))
+    };
+    for keys in chunks(0..grown) {
+        change(&mut manager, family, keys, [], 0);
     }
     let receivers = outputs
         .drain(..)
         .map(|(peer, mut rx)| {
             // A refused tail of the first table drains as credit returns.
             let mut rows = 0;
-            for _ in 0..usize::from(held) {
+            for _ in 0..usize::from(grown) {
                 rows += sent(&send_all(&mut rx)).0.len();
-                if rows == usize::from(held) {
+                if rows == usize::from(grown) {
                     break;
                 }
                 manager.resync_dirty_peers_bounded();
             }
-            assert_eq!(rows, usize::from(held), "{family:?}: the first table");
+            assert_eq!(rows, usize::from(grown), "{family:?}: the first table");
+            for keys in chunks(held..grown) {
+                change(&mut manager, family, [], keys, 0);
+                send_all(&mut rx);
+            }
             let credit = manager.outbound_credit_handle(peer);
             let charge = OutboundCharge::new(&credit, manager.outbound_row_credit());
             Stalled {
@@ -694,4 +713,23 @@ fn begin_close_sends_the_kept_keys_of_a_large_group_table() {
     let (walked, withdrawn) = close_walk(&mut manager, &mut receivers);
     assert_eq!(walked, 0);
     assert_eq!(withdrawn, BTreeSet::from([name(L4, 0)]));
+}
+
+/// A table that shrank keeps its vacant slots, and the row limit does not
+/// count them: the flush must not visit them either.
+#[test]
+fn begin_close_visits_no_vacant_slot_of_a_table_that_shrank() {
+    for family in [FLOWSPEC[0], V4, V6, L4, P4, EVPN] {
+        let mut manager = manager(1 << 14);
+        manager.test_force_ungrouped = true;
+        let (mut manager, mut receivers) = stalled_after_shrink(manager, family, 1, 4_097, CHANGED);
+        evict(&mut manager, family, &mut receivers);
+        // Not `handle_update`: its test-only checks scan the source's slab.
+        let before = crate::test_support::VISITED_SLAB_SLOTS.get();
+        manager.begin_outbound_close();
+        let visited = crate::test_support::VISITED_SLAB_SLOTS.get() - before;
+        assert_eq!(visited, 0, "{family:?}: slots visited");
+        let (_, withdrawn) = sent(&send_all(&mut receivers[0].rx));
+        assert_eq!(BTreeSet::from_iter(withdrawn), both(family), "{family:?}");
+    }
 }
