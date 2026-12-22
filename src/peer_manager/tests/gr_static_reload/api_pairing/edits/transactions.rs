@@ -1,0 +1,451 @@
+//! Config transactions through the real controller, peer-manager run loop, RIB
+//! and session, with only the config file replaced.
+use super::*;
+use crate::config_transaction_control::ConfigTransactionController;
+use crate::fib_table_control::FibTableControlDeps;
+use rustbgpd_api::peer_types::{
+    ConfigEvent, ConfigPersistAck, ConfigPersistCommitOutcome, PeerInfo,
+    RuntimeConfigTransactionPlan, RuntimeConfigTransactionStatus,
+};
+use rustbgpd_api::proto;
+use rustbgpd_api::server::ConfigTransactionApplyError;
+
+/// A daemon with one Established client.
+pub(super) struct Daemon {
+    pub(super) peers: mpsc::Sender<PeerManagerCommand>,
+    pub(super) controller: ConfigTransactionController,
+    pub(super) persist: mpsc::Receiver<ConfigEvent>,
+    pub(super) rib_tx: mpsc::Sender<RibUpdate>,
+    pub(super) rib_task: tokio::task::JoinHandle<()>,
+    observer: Observer,
+    source_peer: PeerId,
+}
+
+pub(super) fn run(f: Retained) -> Daemon {
+    let Retained {
+        mut mgr,
+        rib_tx,
+        rib_task,
+        observer,
+        source_peer,
+    } = f;
+    let (peers, rx) = mpsc::channel(16);
+    let (internal, internal_rx) = mpsc::channel(4);
+    mgr.rx = rx;
+    mgr.internal_rx = Some(internal_rx);
+    tokio::spawn(mgr.run());
+    let (config_tx, persist) = mpsc::channel(4);
+    let deps = FibTableControlDeps {
+        local_forwarding_state: None,
+        fib_cmd_tx: None,
+        peer_mgr_tx: peers.clone(),
+        rib_tx: None,
+        config_tx: Some(config_tx),
+        lock: crate::RuntimeConfigCoordinator::new(),
+        config_mutation_gate: None,
+        startup_tables: Vec::new(),
+        confirm_journal_path: None,
+        config_history_dir: None,
+        accepted_rx: None,
+    };
+    let controller =
+        ConfigTransactionController::new(deps, BgpMetrics::new()).with_preloaded_planner(internal);
+    Daemon {
+        peers,
+        controller,
+        persist,
+        rib_tx,
+        rib_task,
+        observer,
+        source_peer,
+    }
+}
+
+impl Daemon {
+    pub(super) async fn token(&self, candidate_toml: &str) -> String {
+        self.plan_toml(candidate_toml).await.runtime_snapshot_token
+    }
+
+    async fn plan(&self, next: &Config) -> RuntimeConfigTransactionPlan {
+        self.plan_toml(&crate::config::persisted_config_document(next).unwrap())
+            .await
+    }
+
+    async fn plan_toml(&self, candidate_toml: &str) -> RuntimeConfigTransactionPlan {
+        let (reply, plan) = oneshot::channel();
+        let command = PeerManagerCommand::PlanConfigTransaction {
+            candidate_toml: candidate_toml.to_owned(),
+            expected_runtime_snapshot_token: None,
+            verify_external_inputs: true,
+            operator_sources: true,
+            reply,
+        };
+        self.peers.send(command).await.unwrap();
+        plan.await.unwrap().unwrap()
+    }
+
+    /// Wait until the member is sent `routes` routes.
+    async fn sends(&self, routes: usize, context: &(dyn std::fmt::Debug + Sync)) {
+        let mut sent = usize::MAX;
+        for _ in 0..200 {
+            let (reply, count) = oneshot::channel();
+            let peer = self.source_peer;
+            let query = RibUpdate::QueryAdvertisedCount { peer, reply };
+            self.rib_tx.send(query).await.unwrap();
+            sent = count.await.unwrap();
+            if sent == routes {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("{context:?}: {sent} routes sent, not {routes}");
+    }
+
+    /// Abort a pending transaction. A refused abort stages no file.
+    async fn abort(&mut self, confirm_id: &str) -> Result<(), ConfigTransactionApplyError> {
+        let request = proto::AbortConfigTransactionRequest {
+            confirm_id: confirm_id.into(),
+        };
+        let abort = self.controller.clone().abort(request);
+        let save = persist(&mut self.persist, async { true });
+        tokio::pin!(abort, save);
+        tokio::select! {
+            aborted = &mut abort => aborted.map(drop),
+            () = &mut save => abort.await.map(drop),
+        }
+    }
+
+    /// Apply `next`. `before_publish` runs after every runtime change and
+    /// before the file is replaced; it returns whether that succeeds.
+    async fn apply<F: Future<Output = bool>>(
+        &mut self,
+        next: &Config,
+        confirm_id: &str,
+        before_publish: F,
+    ) -> Result<proto::ConfigTransactionApplyResponse, ConfigTransactionApplyError> {
+        let candidate_toml = crate::config::persisted_config_document(next).unwrap();
+        let request = proto::ApplyConfigTransactionRequest {
+            expected_runtime_snapshot_token: self.token(&candidate_toml).await,
+            candidate_toml,
+            confirm_id: confirm_id.to_owned(),
+            confirm_timeout_seconds: if confirm_id.is_empty() { 0 } else { 60 },
+            ..Default::default()
+        };
+        let apply = self.controller.clone().apply(request);
+        let save = persist(&mut self.persist, before_publish);
+        let (result, ()) = tokio::join!(apply, save);
+        result
+    }
+
+    async fn commit(&mut self, next: &Config) {
+        let response = self.apply(next, "", async { true }).await.unwrap();
+        assert_eq!(
+            response.status,
+            proto::ConfigTransactionPlanStatus::Committable as i32,
+            "{response:?}"
+        );
+    }
+
+    async fn info(&self) -> PeerInfo {
+        let (reply, info) = oneshot::channel();
+        let peer = key(SOURCE);
+        let command = PeerManagerCommand::GetPeerState { peer, reply };
+        self.peers.send(command).await.unwrap();
+        info.await.unwrap().expect("the neighbor is configured")
+    }
+
+    async fn drain(peers: mpsc::Sender<PeerManagerCommand>) {
+        let (reply, done) = oneshot::channel();
+        let command = PeerManagerCommand::SetGracefulShutdown {
+            peer: Some(key(SOURCE)),
+            enabled: true,
+            reply,
+        };
+        peers.send(command).await.unwrap();
+        let _ = done.await.unwrap();
+    }
+
+    fn stop(self) {
+        drop(self.observer);
+        let _ = self.source_peer;
+        self.rib_task.abort();
+    }
+}
+
+pub(super) async fn persist(
+    events: &mut mpsc::Receiver<ConfigEvent>,
+    before_publish: impl Future<Output = bool>,
+) {
+    let Some(ConfigEvent::ConfigTransactionCommitted {
+        ack: Some(ConfigPersistAck::Staged { staged, commit }),
+        ..
+    }) = events.recv().await
+    else {
+        panic!("a transaction stages its candidate file");
+    };
+    staged.send(Ok(())).unwrap();
+    let reply = commit.await.expect("the transaction publishes its file");
+    let _ = reply.send(if before_publish.await {
+        ConfigPersistCommitOutcome::PublishedDurable
+    } else {
+        ConfigPersistCommitOutcome::NotPublished("refused by the test".into())
+    });
+}
+
+/// Control: a policy transaction reaches a live range member.
+#[tokio::test]
+async fn policy_transaction_reaches_a_live_range_member() {
+    let initial = range_config("permit-all");
+    let (f, mut socket) = Box::pin(range_client(initial.clone())).await;
+    let mut daemon = run(f);
+    let mut denied = initial;
+    denied
+        .peer_groups
+        .get_mut("edge")
+        .unwrap()
+        .export_policy_chain = vec!["deny-target".into()];
+    daemon.commit(&denied).await;
+    assert!(!target_reaches(&daemon.rib_tx, &mut socket).await);
+    daemon.stop();
+}
+
+/// Take the ranges under a live member of `edge` through `prefix, group`
+/// edits (`None` removes them), then have a transaction make `group` deny the
+/// target. Whether the member is still sent it.
+async fn sent_after_range_edits(edits: &[Option<(&str, &str)>], group: &str) -> bool {
+    let mut config = range_config("permit-all");
+    let other = config.peer_groups["edge"].clone();
+    config.peer_groups.insert("other".into(), other);
+    let (f, mut socket) = Box::pin(range_client(config.clone())).await;
+    let mut daemon = run(f);
+    let range = config.dynamic_neighbors[0].clone();
+    for edit in edits {
+        config.dynamic_neighbors = (edit.iter())
+            .map(|(prefix, group)| crate::config::DynamicNeighborConfig {
+                prefix: (*prefix).into(),
+                peer_group: (*group).into(),
+                ..range.clone()
+            })
+            .collect();
+        daemon.commit(&config).await;
+    }
+    let edited = config.peer_groups.get_mut(group).unwrap();
+    edited.export_policy_chain = vec!["deny-target".into()];
+    daemon.commit(&config).await;
+    let sent = target_reaches(&daemon.rib_tx, &mut socket).await;
+    daemon.stop();
+    sent
+}
+
+/// Narrowing a range keeps its live members. A later policy transaction for
+/// their group must reach them, as `SetPolicy` and a reload do.
+#[tokio::test]
+async fn policy_transaction_reaches_a_live_member_of_a_narrowed_range() {
+    let narrowed = [Some(("127.0.0.0/25", "edge"))];
+    assert!(!Box::pin(sent_after_range_edits(&narrowed, "edge")).await);
+}
+
+/// The member's own range is gone; another range still uses its group.
+#[tokio::test]
+async fn policy_transaction_reaches_a_member_through_another_range_of_its_group() {
+    let replaced = [Some(("10.99.0.0/24", "edge"))];
+    assert!(!Box::pin(sent_after_range_edits(&replaced, "edge")).await);
+}
+
+/// What the member runs beside what its group says.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Member {
+    Settled,
+    /// The group's hold time waits for a reconnect.
+    Deferred,
+    /// The group's hold time went and came back, with a policy edit between
+    /// that skipped the member.
+    Stale,
+}
+
+/// A live member of `edge` outside the exact range that accepted it, beside a
+/// static neighbor of `other`. It is sent both routes.
+async fn member_beside_static(member: Member, range: Option<&str>) -> (Daemon, TcpStream, Config) {
+    let mut config = range_config_with(
+        "edge-out",
+        &format!(
+            r#"
+[peer_groups.other]
+export_policy_chain = ["other-out"]
+[policy.definitions.edge-out]
+default_action = "permit"
+[policy.definitions.other-out]
+default_action = "permit"
+[policy.definitions.deny-all]
+default_action = "deny"
+[[neighbors]]
+address = "127.0.1.22"
+remote_asn = {OBSERVER_ASN}
+peer_group = "other"
+"#
+        ),
+    );
+    let neighbors = std::mem::take(&mut config.neighbors);
+    let (f, socket) = Box::pin(range_client(config.clone())).await;
+    let mut daemon = run(f);
+    config.neighbors = neighbors;
+    daemon.commit(&config).await;
+    config.dynamic_neighbors[0].prefix = "127.0.0.0/25".into();
+    daemon.commit(&config).await;
+    let steps: &[(Option<u16>, &str)] = match member {
+        Member::Settled => &[],
+        Member::Deferred => &[(Some(45), "edge-out")],
+        Member::Stale => &[
+            (Some(45), "edge-out"),
+            (Some(45), "deny-target"),
+            (None, "deny-target"),
+        ],
+    };
+    for (hold, chain) in steps {
+        let edge = config.peer_groups.get_mut("edge").unwrap();
+        edge.hold_time = *hold;
+        edge.export_policy_chain = vec![(*chain).into()];
+        daemon.commit(&config).await;
+    }
+    match range {
+        Some("127.0.0.0/25") => {}
+        Some(prefix) => {
+            config.dynamic_neighbors[0].prefix = prefix.into();
+            daemon.commit(&config).await;
+        }
+        None => {
+            config.dynamic_neighbors.clear();
+            daemon.commit(&config).await;
+        }
+    }
+    for prefix in [target(), barrier()] {
+        daemon.rib_tx.send(from_observer(prefix)).await.unwrap();
+    }
+    (daemon, socket, config)
+}
+
+/// Every combination of six edits, committed with a confirm window and then
+/// aborted. The abort is never refused, the member never keeps a policy that
+/// was not confirmed, and an edit elsewhere does not move its policy.
+async fn abort_every_edit(range: Option<&str>) {
+    use RuntimeConfigTransactionStatus as Status;
+    for member in [Member::Settled, Member::Deferred, Member::Stale] {
+        let (mut daemon, mut socket, before) = Box::pin(member_beside_static(member, range)).await;
+        daemon.sends(2, &"before any edit").await;
+        for edits in 1_u8..64 {
+            let has = |bit: u8| edits & (1 << bit) != 0;
+            let context = format!("{member:?} {range:?} {edits:06b}");
+            let mut next = before.clone();
+            let edge = next.peer_groups.get_mut("edge").unwrap();
+            if has(0) {
+                edge.hold_time = edge.hold_time.xor(Some(45));
+            }
+            if has(1) {
+                edge.remove_private_as = Some("all".into());
+            }
+            let chain = edge.export_policy_chain[0].clone();
+            if has(2) {
+                edge.export_policy_chain = vec!["deny-all".into()];
+            }
+            let deny_all = next.policy.definitions["deny-all"].clone();
+            if has(3) {
+                next.policy.definitions.insert(chain, deny_all.clone());
+            }
+            if has(4) {
+                next.peer_groups.get_mut("other").unwrap().hold_time = Some(45);
+            }
+            if has(5) {
+                next.policy.definitions.insert("other-out".into(), deny_all);
+            }
+            let session = has(0) || has(1);
+            let policy = (has(2) || has(3)) && !session && range.is_some();
+            // Policy moves and session changes of different members.
+            let mixed = (policy && has(4)) || (session && range.is_some() && has(5) && !has(4));
+            let status = daemon.plan(&next).await.status;
+            let expected = if mixed {
+                Status::Rejected
+            } else {
+                Status::Committable
+            };
+            assert_eq!(status, expected, "{context}");
+            if mixed {
+                continue;
+            }
+            daemon.apply(&next, "undo", async { true }).await.unwrap();
+            let reached = policy && member != Member::Deferred;
+            daemon.sends(if reached { 0 } else { 2 }, &context).await;
+            let aborted = daemon.abort("undo").await;
+            assert!(aborted.is_ok(), "{context}: {aborted:?}");
+            assert_eq!(daemon.plan(&before).await.status, Status::Noop, "{context}");
+            // An edit that reached a stale member leaves it settled.
+            let settled = reached && member == Member::Stale;
+            daemon.sends(if settled { 1 } else { 2 }, &context).await;
+            if settled {
+                daemon.stop();
+                (daemon, socket, _) = Box::pin(member_beside_static(member, range)).await;
+                daemon.sends(2, &"before any edit").await;
+            }
+        }
+        drop(socket);
+        daemon.stop();
+    }
+}
+
+#[tokio::test]
+async fn every_edit_can_be_aborted_beside_a_member_of_a_narrowed_range() {
+    Box::pin(abort_every_edit(Some("127.0.0.0/25"))).await;
+}
+
+#[tokio::test]
+async fn every_edit_can_be_aborted_beside_a_member_outside_a_narrowed_range() {
+    Box::pin(abort_every_edit(Some("127.0.0.128/25"))).await;
+}
+
+#[tokio::test]
+async fn every_edit_can_be_aborted_beside_a_member_of_a_replaced_range() {
+    Box::pin(abort_every_edit(Some("10.99.0.0/24"))).await;
+}
+
+/// No range uses the group: a transaction leaves the member's policy alone.
+#[tokio::test]
+async fn every_edit_can_be_aborted_beside_a_member_of_a_removed_range() {
+    Box::pin(abort_every_edit(None)).await;
+}
+
+fn static_config(hold_time: u16) -> Config {
+    load_test_config(&format!(
+        r#"{BASE}
+[[neighbors]]
+address = "{SOURCE}"
+remote_asn = {SOURCE_ASN}
+hold_time = {hold_time}
+families = ["ipv4_unicast", "ipv6_unicast"]
+"#
+    ))
+}
+
+/// A neighbor edit is rolled back because its file could not be replaced. An
+/// operator command answered in between is not part of the edit.
+async fn operator_command_then_rollback<F: Future<Output = ()>>(
+    command: impl FnOnce(mpsc::Sender<PeerManagerCommand>) -> F,
+) -> PeerInfo {
+    let (f, _socket) = Box::pin(client(&static_config(90))).await;
+    let mut daemon = run(f);
+    let operator = command(daemon.peers.clone());
+    let failed = daemon
+        .apply(&static_config(45), "", async {
+            operator.await;
+            false
+        })
+        .await;
+    assert!(failed.is_err(), "{failed:?}");
+    let info = daemon.info().await;
+    daemon.stop();
+    info
+}
+
+#[tokio::test]
+async fn rolled_back_neighbor_edit_keeps_an_operator_drain() {
+    let info = Box::pin(operator_command_then_rollback(Daemon::drain)).await;
+    assert!(info.graceful_shutdown_advertise_intent);
+}
