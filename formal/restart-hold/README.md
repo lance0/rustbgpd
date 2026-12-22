@@ -33,7 +33,8 @@ The model checks three finite state spaces, with no limit on history length:
 
 The first two runs include a learned backup and two values of the injection.
 An injection wins when present. Delete and expiry of the current lease have
-the same effect. Either can be followed by another injection. The comments
+the same effect. Either can be followed by another injection. A source can
+withdraw its route, or send it again unchanged, at any time. The comments
 in the model name the corresponding functions under
 [`crates/rib/src/manager`](../../crates/rib/src/manager/).
 
@@ -52,20 +53,25 @@ retry has drained. A blocked client cannot hide an error at the other one.
 - `ReplayComplete`: after release and grace expiry, the drained client has
   read the marker and holds exactly the selected table, with no stale rows.
 - `MarkerLast`: a queued marker never overtakes a pending table update.
-- `LearnedKept`: a helper that read a learned replacement keeps it while
-  it remains selected, even before the replay reaches it.
+- `LearnedKept`: the second client, once it read a learned FlowSpec rule,
+  keeps it for as long as the source offers it and no injection displaces
+  it. This holds while the client stays connected, after a flap, and when
+  the source sends the rule again during the hold.
 - `SpareKept`: the continuously injected sibling stays present across
   individual reads, including when the other key still has work queued.
 
 The script also requires counterexamples. It removes the withdrawal for a
 refused replacement, omits FlowSpec from the helper record, and forgets an
 unread replacement in each family. Other faults mistake a frozen winner
-for a live candidate, withdraw a learned replacement the helper read, or
-skip a live injection on reconnect. A timeout or a different failure does
+for a live candidate, withdraw a learned replacement the helper read,
+drop a learned rule that is sent again, or skip a live injection on
+reconnect. A timeout or a different failure does
 not count.
 
 The two families share gate transitions and a marker in this model. It
 collapses a successful table pass into one envelope, assumes both clients
-can receive both keys, and stays below the helper record limit. It does
+can receive both keys, and stays below the helper record limit. A learned
+route has one source and one value, so a changed rule or a second source is
+left to the unit tests. It does
 not check Add-Path, policy filtering, ORF, lease ownership, packet encoding,
 or progress when a writer never drains.

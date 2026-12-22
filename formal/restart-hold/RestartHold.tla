@@ -10,6 +10,8 @@ IsLocal(x) == x \in {"red", "blue"}
 Locals(table) == {k \in Keys : IsLocal(table[k])}
 Held(r) == r.phase = "hold" \/ r.grace
 MayHold(r) == r.phase # "released" \/ r.grace
+\* The source still has the rule and no injection displaced it.
+Offered(r) == "flow" \in r.learned /\ ~IsLocal(r.local["flow"])
 
 \* One startup waiter for both families. SelectionDeferral::classify_session
 \* arms the gate only when it registers. Other peers can already be up.
@@ -25,11 +27,13 @@ Session == [up |-> TRUE, sent |-> Empty, wire |-> Empty, stale |-> {},
 \* select_validated_flowspec_keys. Freeze ordinary admissions during
 \* deferral. Local rows pass. A pre-hold replacement refused by a full
 \* writer is now a withdrawal, not permission to keep the old injection.
+\* A withdrawn unicast route stays frozen; a FlowSpec rule leaves at once.
 Export(r, p, k) ==
     IF IsLocal(r.local[k]) THEN r.local[k]
     ELSE IF r.phase # "hold" THEN IF k \in r.learned THEN "learned" ELSE "absent"
     ELSE IF Omit = "owed" /\ k = "unicast" /\ r.frozen /\ IsLocal(p.sent[k]) THEN p.sent[k]
-    ELSE IF p.sent[k] = "learned" THEN "learned" ELSE "absent"
+    ELSE IF p.sent[k] = "learned" /\ (k = "unicast" \/ r.selectedFlow)
+         THEN "learned" ELSE "absent"
 
 \* desires_unicast_prefix uses live Adj-RIB-In, not a frozen winner.
 \* desires_exempt_row: dormant learned FlowSpec candidates do not protect
@@ -78,11 +82,15 @@ Read(p) ==
 \* permit stops admission, not just reads. resync_dirty_peers_bounded
 \* retries against current inputs when the permit comes back.
 \* No Drop for this client, so its record for a future flap is unobservable.
+\* The client read the learned rule while it was selected. From then on only
+\* the source or an injection ends this, not a change of the selection.
+Witness(r, p) == p.keepFlow \/ (r.selectedFlow /\ p.wire["flow"] = "learned"
+                                              /\ p.sent["flow"] = "learned")
 Serve(r) == [Read(Pump(r, Read(Pump(r, slow.view)))) EXCEPT !.log = {}]
 Publish(r) ==
     /\ rib' = r
     /\ slow' = IF slow.full THEN slow ELSE [slow EXCEPT !.view = Serve(r)]
-    /\ helper' = Pump(r, [helper EXCEPT !.keepFlow = @ /\ r.selectedFlow])
+    /\ helper' = Pump(r, [helper EXCEPT !.keepFlow = @ /\ Offered(r)])
 
 Init ==
     /\ \E g \in BOOLEAN : rib = Start(g)
@@ -99,7 +107,9 @@ Change(k, value, learned) ==
     LET r == [rib EXCEPT !.local[k] = value, !.learned = learned,
                          !.frozen = @ /\ ~(k = "unicast" /\ IsLocal(value)),
                          !.selectedFlow = IF k # "flow" THEN @
-                              ELSE ~IsLocal(value) /\ "flow" \in learned /\ rib.phase # "hold"]
+                              ELSE /\ ~IsLocal(value) /\ "flow" \in learned
+                                   /\ rib.phase # "hold" \/
+                                      (rib.selectedFlow /\ Omit # "sent-again")]
     IN Publish(r)
 Inject(k) == \E value \in (IF Focus = "both" THEN {"red"} ELSE {"red", "blue"}) :
                   /\ rib.local[k] # value
@@ -116,6 +126,9 @@ Expire == \E expired \in SUBSET (Locals(rib.local) \cap Moving) :
 \* announcement or withdrawal. Only one eligible other source per key.
 Learn(k) == Change(k, rib.local[k], IF k \in rib.learned THEN rib.learned \ {k}
                                     ELSE rib.learned \cup {k})
+\* The source sends the same route again, or restarts and its rows are kept.
+\* keeps_held_flowspec_winner: neither may drop a rule selected before the hold.
+SendAgain(k) == k \in rib.learned /\ Change(k, rib.local[k], rib.learned)
 
 \* carry_helper_stale_exempt_owned. Tear down the writer, losing unread
 \* envelopes. Without GR the receiver loses its table as well. An earlier
@@ -130,10 +143,7 @@ Drop(gr) ==
            replaced == {k \in kept : k = "flow" /\ (p.sent[k] = "learned" \/
                                   (k \in p.replaced /\ k \notin p.log))}
        IN helper' = [Session EXCEPT !.up = FALSE, !.carry = kept, !.replaced = replaced,
-                     \* Independent witness: the helper actually read the
-                     \* learned replacement and it is still selected.
-                     !.keepFlow = gr /\ rib.selectedFlow /\ p.wire["flow"] = "learned"
-                                  /\ (p.sent["flow"] = "learned" \/ p.keepFlow),
+                     !.keepFlow = gr /\ Witness(rib, p),
                      !.wire = IF gr THEN p.wire ELSE Empty,
                      !.stale = IF gr THEN {k \in Keys : p.wire[k] # "absent"} ELSE {}]
     /\ UNCHANGED <<rib, slow>>
@@ -144,7 +154,8 @@ Return == /\ ~helper.up
           /\ helper' = Pump(rib, [helper EXCEPT !.up = TRUE])
           /\ UNCHANGED <<rib, slow>>
 Drain == /\ Busy(helper)
-         /\ helper' = Pump(rib, Read(helper))
+         /\ LET read == Read(helper)
+            IN helper' = Pump(rib, [read EXCEPT !.keepFlow = Witness(rib, read)])
          /\ UNCHANGED <<rib, slow>>
 \* The mixed run varies both keys at the helper against a current reader.
 \* The two single-family runs cross both writers' independent stalls.
@@ -164,7 +175,7 @@ Release == /\ rib.phase # "released"
            /\ Publish([rib EXCEPT !.phase = "released", !.frozen = FALSE,
                      !.selectedFlow = "flow" \in rib.learned /\ ~IsLocal(rib.local["flow"])])
 GraceEnds == rib.grace /\ Publish([rib EXCEPT !.grace = FALSE])
-Next == \/ \E k \in Moving : Inject(k) \/ Delete(k) \/ Learn(k)
+Next == \/ \E k \in Moving : Inject(k) \/ Delete(k) \/ Learn(k) \/ SendAgain(k)
         \/ Expire
         \/ Block \/ Retry \/ Drain \/ Return \/ Drop(TRUE) \/ Drop(FALSE)
         \/ Arm \/ Release \/ GraceEnds

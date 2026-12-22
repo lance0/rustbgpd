@@ -24,5 +24,7 @@ done
 # learned replacement that the client actually read and the source still offers.
 reject frozen-winner RemovedGone 's/Omit = "none"/Omit = "live-check"/'
 reject read-rule LearnedKept 's/Focus = "unicast"/Focus = "flow"/;s/Omit = "none"/Omit = "protect"/'
+# Drop a learned rule because its source sent it again inside the hold.
+reject sent-again LearnedKept 's/Focus = "unicast"/Focus = "flow"/;s/Omit = "none"/Omit = "sent-again"/'
 # A stale carry must not withdraw a rule injected again while disconnected.
 reject reinjected InjectedKept 's/IF IsLocal(r.local\[k\]) THEN r.local\[k\]/IF IsLocal(r.local[k]) THEN IF k \\in p.carry THEN "absent" ELSE r.local[k]/'
