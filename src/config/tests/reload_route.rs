@@ -932,9 +932,10 @@ fn diff_rejects_sequential_candidate_adding_group_with_file_only_fields() {
 
 /// `describe_peer_group_changes` leaves the slow-peer knobs out, so the
 /// sequential check must not depend on it: a candidate that changes only a
-/// slow-peer field is still rejected and the field is named.
+/// slow-peer field is still rejected and the field is named. So is a group
+/// `admin_down`: no sequential group step disables a member.
 #[test]
-fn diff_rejects_sequential_candidate_changing_only_slow_peer_fields() {
+fn diff_rejects_sequential_candidate_changing_only_one_file_only_field() {
     let prior = rs(RS_TOML);
     let md5 = RS_TOML.replace(
         "hold_time = 180",
@@ -944,6 +945,7 @@ fn diff_rejects_sequential_candidate_changing_only_slow_peer_fields() {
         ("slow_peer_threshold_pct", "slow_peer_threshold_pct = 80"),
         ("slow_peer_duration", "slow_peer_duration = 30"),
         ("slow_peer_isolation", "slow_peer_isolation = true"),
+        ("admin_down", "admin_down = true"),
     ] {
         let candidate = rs(&md5.replace(
             "max_prefixes = 1000",

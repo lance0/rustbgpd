@@ -18,14 +18,24 @@
 //! its marker leaves depends on how its pages interleave with other input
 //! even in strict arrival order, so the table at a marker is pinned by the
 //! deterministic family-unlock test instead.
+//!
+//! A second set of queues also deletes sources: their final cleanup follows
+//! the session end, sometimes with a late message of the old session, and the
+//! address is added again under a new handle at once. Some sources enter
+//! Graceful Restart first, so the deletion itself removes the routes, or are
+//! deleted only after a new speaker took over their label. There the final
+//! per-source series must agree too.
 
 use super::exportability::ReusableExactExportEncoder;
+use super::inbound_overtake::deletion::{cleanup, handle};
 use super::inbound_overtake::{Log, collect, overtakes, prefix, source, wired_fleet};
 use super::lifecycle::{test_peer_up, test_session_routes_received};
 use super::*;
 
 const SOURCES: u8 = 6;
 const RECEIVERS: u16 = 4;
+/// Prefixes of a table whose removal is retired in several pages.
+const WIDE: u32 = 3_000;
 /// Prefixes any source may announce, so sources compete for them.
 const SHARED: u32 = 24;
 const MESSAGES: usize = 96;
@@ -57,18 +67,31 @@ fn receiver(index: u16) -> PeerId {
 }
 
 /// The queue for `seed`. A receiver that rejoins gets a new writer, whose
-/// wire log replaces the old one in `wires`.
+/// wire log replaces the old one in `wires`. With `deletes`, sources run on
+/// allocated handles and some session ends are followed by a deletion.
 #[expect(clippy::too_many_lines, reason = "one arm per generated message kind")]
-fn queue(seed: u64, wires: &mut [Log], stable: &mut [bool]) -> Vec<RibUpdate> {
+fn queue(seed: u64, deletes: bool, wires: &mut [Log], stable: &mut [bool]) -> Vec<RibUpdate> {
     let mut rng = Rng(seed);
     // The session each source's next message names, and whether it is up.
-    let mut sessions: Vec<(u64, bool)> = vec![(0, true); usize::from(SOURCES)];
+    let mut sessions: Vec<(u64, bool)> = vec![(0, !deletes); usize::from(SOURCES)];
+    let identity = |at| if deletes { handle(at) } else { peer_v4(at) };
+    let mut peers: Vec<_> = (0..SOURCES).map(|at| identity(source(at))).collect();
+    // Replaced handles whose cleanup is still to be queued, and where.
+    let mut replaced: Vec<(usize, PeerId)> = Vec::new();
     let mut receiver_sessions = vec![1_u64; usize::from(RECEIVERS)];
     let mut queue = Vec::new();
     while queue.len() < MESSAGES {
+        let queued = queue.len();
+        for (_, old) in replaced.extract_if(.., |(due, _)| *due <= queued) {
+            queue.extend(superseded_cleanup(old));
+        }
         let at = u8::try_from(rng.below(u32::from(SOURCES))).unwrap();
         let from = source(at);
-        let peer = peer_v4(from);
+        let peer = peers[usize::from(at)];
+        let make_route = |prefix, from| Route {
+            peer,
+            ..make_route(prefix, from)
+        };
         let (session, up) = sessions[usize::from(at)];
         let own = 10_000 * (u32::from(at) + 1);
         match rng.below(100) {
@@ -92,7 +115,13 @@ fn queue(seed: u64, wires: &mut [Log], stable: &mut [bool]) -> Vec<RibUpdate> {
             // A table-sized announcement that also contests a few prefixes.
             45..=59 if up => {
                 let base = own + rng.below(4) * 100;
-                let routes = (base..base + 40)
+                // Wide enough for a deletion to retire the table in pages.
+                let (base, width) = if deletes && rng.below(4) == 0 {
+                    (own + 1_000, WIDE)
+                } else {
+                    (base, 40)
+                };
+                let routes = (base..base + width)
                     .chain((0..rng.below(3)).map(|_| rng.below(SHARED)))
                     .map(|index| make_route(prefix(index), from))
                     .collect();
@@ -104,11 +133,47 @@ fn queue(seed: u64, wires: &mut [Log], stable: &mut [bool]) -> Vec<RibUpdate> {
                 queue.push(test_session_routes_received(peer, session - 1, routes));
             }
             63..=71 if up => {
-                queue.push(RibUpdate::PeerDown {
-                    peer,
-                    session_id: session,
+                let deletion = if deletes { rng.below(4) } else { 0 };
+                queue.push(if deletion < 2 {
+                    RibUpdate::PeerDown {
+                        peer,
+                        session_id: session,
+                    }
+                } else {
+                    restarting(peer, session)
                 });
                 sessions[usize::from(at)].1 = false;
+                if deletion != 0 {
+                    peers[usize::from(at)] = handle(from);
+                    if deletion == 3 {
+                        peer.supersede();
+                        let due = queue.len() + usize::try_from(rng.below(12)).unwrap();
+                        replaced.push((due, peer));
+                    } else {
+                        queue.extend(cleanup(peer));
+                    }
+                    if rng.below(2) == 0 {
+                        let routes = vec![make_route(prefix(rng.below(SHARED)), from)];
+                        queue.push(test_session_routes_received(peer, session, routes));
+                    }
+                    // Small UPDATEs of the others: one of them often shares
+                    // a prefix with the deleted table.
+                    for other in (0..SOURCES).filter(|other| *other != at) {
+                        let (session, up) = sessions[usize::from(other)];
+                        if up {
+                            let shared = [rng.below(SHARED), own + 1_000 + rng.below(WIDE)];
+                            let routes = shared[..=rng.below(2) as usize]
+                                .iter()
+                                .map(|&index| Route {
+                                    peer: peers[usize::from(other)],
+                                    ..super::make_route(prefix(index), source(other))
+                                })
+                                .collect();
+                            let peer = peers[usize::from(other)];
+                            queue.push(test_session_routes_received(peer, session, routes));
+                        }
+                    }
+                }
             }
             63..=79 if !up => {
                 sessions[usize::from(at)] = (session + 1, true);
@@ -173,7 +238,55 @@ fn queue(seed: u64, wires: &mut [Log], stable: &mut [bool]) -> Vec<RibUpdate> {
             _ => {}
         }
     }
+    queue.extend(
+        replaced
+            .into_iter()
+            .flat_map(|(_, old)| superseded_cleanup(old)),
+    );
     queue
+}
+
+/// The cleanup of a handle whose address a new neighbor took over: that one
+/// owns the label's series now.
+pub(super) fn superseded_cleanup(peer: PeerId) -> [RibUpdate; 2] {
+    let [mut deleted, release] = cleanup(peer);
+    if let RibUpdate::PeerDeleted { keep_series, .. } = &mut deleted {
+        *keep_series = true;
+    }
+    [deleted, release]
+}
+
+/// `peer`'s session ends and its routes are retained.
+fn restarting(peer: PeerId, session_id: u64) -> RibUpdate {
+    RibUpdate::PeerGracefulRestart {
+        session_id,
+        peer,
+        restart_time: 300,
+        stale_routes_time: 360,
+        gr_families: vec![(Afi::Ipv4, Safi::Unicast)],
+        peer_notification_gr: false,
+        peer_llgr_capable: false,
+        peer_llgr_families: vec![],
+        llgr_stale_time: 0,
+    }
+}
+
+/// The series that carry a source's label, with each gauge's value. Another
+/// kind reads as zero: how often it counted depends on the coalescing.
+pub(super) fn source_series(manager: &RibManager) -> BTreeMap<String, f64> {
+    let labels: Vec<_> = (0..SOURCES).map(|at| source(at).to_string()).collect();
+    let mut series = BTreeMap::new();
+    for family in manager.metrics.registry().gather() {
+        for metric in family.get_metric() {
+            let of_source = (metric.get_label().iter())
+                .any(|label| labels.iter().any(|source| source == label.value()));
+            if of_source {
+                let name = format!("{} {:?}", family.name(), metric.get_label());
+                series.insert(name, metric.get_gauge().get_value());
+            }
+        }
+    }
+    series
 }
 
 /// The table a receiver holds after its writer's UPDATE stream.
@@ -200,7 +313,7 @@ fn table(wire: &Log) -> BTreeMap<String, String> {
 /// resync tick, after however many queued messages the actor has applied by
 /// then. That depends on when the receiver's writer ran, so a repeat is not
 /// part of the order a run must keep.
-fn sequences(wire: &Log) -> BTreeMap<String, Vec<String>> {
+pub(super) fn sequences(wire: &Log) -> BTreeMap<String, Vec<String>> {
     let mut sequences: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for event in wire.lock().unwrap().iter() {
         if event.starts_with("E ") {
@@ -259,15 +372,24 @@ fn note_paced_departure(manager: &RibManager) {
 
 #[derive(Debug, PartialEq)]
 struct Outcome {
-    loc_rib: BTreeMap<Prefix, PeerId>,
+    loc_rib: BTreeMap<Prefix, IpAddr>,
     adj_rib_in: BTreeMap<String, usize>,
     receivers: Vec<BTreeMap<String, String>>,
+    series: BTreeMap<String, f64>,
 }
 
 /// The outcome, each stable receiver's per-prefix streams and the overtakes.
 /// `capped` gives receiver 0 an outbound prefix limit.
-async fn outcome(seed: u64, mode: Mode, capped: bool) -> (Outcome, Vec<Streams>, f64) {
-    let (tx, mut manager, _log, mut wires) = wired_fleet(SOURCES, RECEIVERS);
+async fn outcome(
+    seed: u64,
+    mode: Mode,
+    capped: bool,
+    deletes: bool,
+) -> (Outcome, Vec<Streams>, f64) {
+    // With `deletes` the queue brings the sources up, on handles of their own:
+    // no other peer may carry their labels.
+    let registered = if deletes { 0 } else { SOURCES };
+    let (tx, mut manager, _log, mut wires) = wired_fleet(registered, RECEIVERS);
     manager.parked.strict_fifo = mode != Mode::Lane;
     if mode == Mode::Reference {
         manager.distribution_window_limits.messages = 1;
@@ -284,7 +406,7 @@ async fn outcome(seed: u64, mode: Mode, capped: bool) -> (Outcome, Vec<Streams>,
     }
     manager.actor_turn_check = Some(note_paced_departure);
     let mut stable = vec![true; usize::from(RECEIVERS)];
-    for update in queue(seed, &mut wires, &mut stable) {
+    for update in queue(seed, deletes, &mut wires, &mut stable) {
         tx.try_send(update).unwrap();
     }
     let actor = tokio::spawn(manager.run_actor());
@@ -294,18 +416,39 @@ async fn outcome(seed: u64, mode: Mode, capped: bool) -> (Outcome, Vec<Streams>,
     let manager = actor.await.unwrap();
     tokio::time::sleep(Duration::from_secs(1)).await;
     let passed = overtakes(&manager).iter().map(|(_, count)| count).sum();
+    if deletes {
+        // No cleanup of an earlier neighbor took a source's gauges away.
+        let series = source_series(&manager);
+        for (peer, rib) in manager.ribs.iter().filter(|(_, rib)| !rib.is_empty()) {
+            let label = format!("{:?}", peer.to_string());
+            let gauge = series.iter().find(|(name, _)| {
+                name.starts_with("bgp_rib_prefixes ")
+                    && name.contains("ipv4_unicast")
+                    && name.contains(&label)
+            });
+            let held = gauge.map(|(_, held)| held.to_string());
+            let table = Some(rib.len().to_string());
+            assert_eq!(held, table, "seed {seed}, {mode:?}: {peer}");
+        }
+    }
     let outcome = Outcome {
         loc_rib: manager
             .loc_rib
             .iter()
-            .map(|route| (route.prefix, route.peer))
+            .map(|route| (route.prefix, route.next_hop))
             .collect(),
         adj_rib_in: manager
             .ribs
             .iter()
+            .filter(|(_, rib)| !rib.is_empty())
             .map(|(peer, rib)| (peer.to_string(), rib.len()))
             .collect(),
         receivers: wires.iter().map(table).collect(),
+        series: if deletes {
+            source_series(&manager)
+        } else {
+            BTreeMap::new()
+        },
     };
     let streams = wires
         .iter()
@@ -318,16 +461,28 @@ async fn outcome(seed: u64, mode: Mode, capped: bool) -> (Outcome, Vec<Streams>,
 
 #[tokio::test(start_paused = true)]
 async fn the_lane_leaves_the_tables_strict_fifo_leaves() {
+    Box::pin(compare(false)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_lane_leaves_what_strict_fifo_leaves_when_sources_are_deleted() {
+    Box::pin(compare(true)).await;
+}
+
+async fn compare(deletes: bool) {
     let mut passed = 0.0;
     let mut compared = 0;
     let mut marked = 0;
     for seed in SEEDS {
         // Every eighth seed caps a receiver, which closes the lane.
         let capped = seed % 8 == 0;
-        let (mut reference, shown, _) = Box::pin(outcome(seed, Mode::Reference, capped)).await;
-        let (mut fifo, fifo_streams, none) = Box::pin(outcome(seed, Mode::Fifo, capped)).await;
+        let (mut reference, shown, _) =
+            Box::pin(outcome(seed, Mode::Reference, capped, deletes)).await;
+        let (mut fifo, fifo_streams, none) =
+            Box::pin(outcome(seed, Mode::Fifo, capped, deletes)).await;
         assert!(none == 0.0, "seed {seed}: strict FIFO overtook");
-        let (mut lane, lane_streams, count) = Box::pin(outcome(seed, Mode::Lane, capped)).await;
+        let (mut lane, lane_streams, count) =
+            Box::pin(outcome(seed, Mode::Lane, capped, deletes)).await;
         if capped {
             // Which prefixes of one batch take the capped slots follows
             // table order, which differs between two managers.

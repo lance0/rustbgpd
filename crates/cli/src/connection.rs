@@ -1667,6 +1667,7 @@ mod tests {
             labels: vec![24017],
             next_hop: "192.0.2.1".to_string(),
             peer_address: "198.51.100.1".to_string(),
+            peer_interface: String::new(),
             as_path: vec![64512],
             communities: vec![],
             extended_communities: vec!["RT:65000:1".to_string()],

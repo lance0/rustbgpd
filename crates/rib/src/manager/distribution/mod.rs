@@ -3879,8 +3879,8 @@ impl ExportGateTrace {
             path_id: self.staged_path_id,
             route_peer: self.best_peer,
             route_path_id: self.best_path_id,
-            // The dry run records the source address only; the unicast
-            // explain answer fills this from the route's provenance.
+            // The dry run records the source peer only; the explain answer
+            // fills this.
             route_peer_interface: None,
             route_type: self.best_route_type,
             reasons,
