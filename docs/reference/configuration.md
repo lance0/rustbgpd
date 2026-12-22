@@ -5838,8 +5838,12 @@ routes in the kernel. This conservative rule avoids
 replacing or deleting FRR/BIRD routes in the same table and metric.
 If another writer changes a row while rustbgpd owns it, the next reconcile
 reports `owned_route_drifted`, releases ownership, and preserves the live
-kernel row. The unicast FIB never claims a route that uses a nexthop
-object (`nhid`), even when Linux also lists the gateway rustbgpd recorded.
+kernel row. Linux can leave a live route out of a dump while other routes are
+deleted. If a dump shows another route but not the recorded one, the daemon
+first reads up to two more times, half a second apart. If another writer
+deletes a wanted row, the next reconcile installs it again. The unicast FIB never claims a
+route that uses a nexthop object (`nhid`), even when Linux also lists the
+gateway rustbgpd recorded.
 
 Linux can keep multiple IPv4 routes with the same table, metric and prefix.
 Rustbgpd checks every such route against its recorded BGP next hops. When
@@ -5852,8 +5856,12 @@ the same request. These checks use the last kernel dump and do not serialize
 changes another writer makes to the same prefix between the dump and the write.
 
 **Shutdown and table retirement.** The daemon waits up to five seconds for
-the general FIB worker. A large table or a delayed kernel reply can leave
-routes forwarding after a clean stop. Once the drain starts, the warning
+the general FIB worker. It deletes the recorded rows that a kernel dump shows,
+and reads up to two more times if a recorded row is missing. A row that no
+dump shows stays in the owned state for the next start, and the warning below
+counts it. The daemon sends no delete for it, because the same request could
+remove another program's route. A large table or a delayed
+kernel reply can leave routes forwarding after a clean stop. Once the drain starts, the warning
 reports `remaining_owned_rows`: rows still owned at the cutoff, including
 any unconfirmed delete. This is not a fresh kernel count. If the worker
 has not entered the drain, the count is unavailable. With a readable

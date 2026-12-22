@@ -33,8 +33,9 @@ use crate::confirm_journal::AtomicPublishError;
 use crate::fib::{
     FibDrop, FibDropSampling, FibIntent, FibIntentBuilder, FibKernelProtocol, FibKernelRoute,
     FibKernelSnapshot, FibNextHop, FibNextHopScope, FibOp, FibOwnedState, FibPlan, FibRoute,
-    FibRouteKey, FibRouteTarget, FibTableKey, compute_fib_diff, fib_next_hop_installable,
-    is_ipv6_link_local, ordered_lookup, record_fib_success, resolve_in_flight,
+    FibRouteKey, FibRouteTarget, FibTableKey, MAX_MISSED_READS, MISSED_READ_PAUSE,
+    compute_fib_diff, fib_next_hop_installable, is_ipv6_link_local, ordered_lookup,
+    record_fib_success, resolve_in_flight,
 };
 use crate::fib_common::{fib_prefix_family, prefix_and_nexthop_same_family, table_allows_prefix};
 #[cfg(target_os = "linux")]
@@ -1441,7 +1442,7 @@ where
             fib.reset_after_timeout();
             return ReconcilePassOutcome::Cancelled;
         }
-        result = fib.dump(&dump_tables) => match result {
+        result = dump_until_settled(fib, &dump_tables, owned) => match result {
             Ok(snapshot) => snapshot,
             Err(e) => {
                 metrics.record_fib_kernel_failure("dump");
@@ -2052,6 +2053,33 @@ fn union_family(families: &mut Vec<String>, family: &str) {
     }
 }
 
+/// Read the kernel tables, and read them again while the result would end the
+/// ownership of a route that the read may have skipped. After
+/// [`MAX_MISSED_READS`] reads the last answer counts.
+async fn dump_until_settled<F>(
+    fib: &mut F,
+    tables: &[FibTableConfig],
+    owned: &FibOwnedState,
+) -> Result<FibKernelSnapshot, String>
+where
+    F: UnicastFib,
+{
+    let mut snapshot = fib.dump(tables).await?;
+    for _ in 1..MAX_MISSED_READS {
+        let unsettled = snapshot.unsettled_keys(owned, false);
+        if unsettled.is_empty() {
+            break;
+        }
+        tokio::time::sleep(MISSED_READ_PAUSE).await;
+        fib.worker_progress().checkpoint();
+        let later = fib.dump(tables).await?;
+        for key in unsettled {
+            snapshot.update_key(key, &later);
+        }
+    }
+    Ok(snapshot)
+}
+
 /// The tables a kernel dump must cover: the configured set plus any
 /// transition-generation table (or narrowed family) that still has owned or
 /// in-flight routes, plus the family of every still-owned or in-flight route,
@@ -2153,6 +2181,11 @@ fn unresolved_op_kind(op: &FibOp) -> Option<UnresolvedOpKind> {
     }
 }
 
+/// Delete the owned routes that a read shows, and read again up to
+/// [`MAX_MISSED_READS`] times while one is missing. A route that no read shows
+/// stays in the persisted state, and the next start decides. No delete is sent
+/// for it: Linux could apply the request to another program's nexthop-object or
+/// multipath route.
 async fn drain_owned_with_events<F>(
     config: &FibRuntimeConfig,
     fib: &mut F,
@@ -2162,6 +2195,30 @@ async fn drain_owned_with_events<F>(
     owned: &mut FibOwnedState,
     remaining: &AtomicUsize,
 ) where
+    F: UnicastFib,
+{
+    for read in 1..=MAX_MISSED_READS {
+        if drain_shown(config, fib, metrics, status_tx, event_tx, owned, remaining).await {
+            break;
+        }
+        if read < MAX_MISSED_READS {
+            tokio::time::sleep(MISSED_READ_PAUSE).await;
+        }
+    }
+}
+
+/// One read of [`drain_owned_with_events`]. Returns `false` if another read can
+/// help: this one was complete, but it left out an owned route.
+async fn drain_shown<F>(
+    config: &FibRuntimeConfig,
+    fib: &mut F,
+    metrics: &BgpMetrics,
+    status_tx: &watch::Sender<Arc<Vec<FibRuntimeStatus>>>,
+    event_tx: &broadcast::Sender<FibRuntimeEvent>,
+    owned: &mut FibOwnedState,
+    remaining: &AtomicUsize,
+) -> bool
+where
     F: UnicastFib,
 {
     let snapshot = match fib.dump(&tables_to_dump(config, owned)).await {
@@ -2174,46 +2231,32 @@ async fn drain_owned_with_events<F>(
                 owned,
                 &e,
             )));
-            return;
+            return true;
         }
     };
+    let missing: BTreeSet<_> = snapshot.unsettled_keys(owned, true).into_iter().collect();
+    if !missing.is_empty() {
+        warn!(
+            routes = missing.len(),
+            "kernel read before the shutdown drain does not show every general FIB route; keeping the missing ones in the owned state"
+        );
+    }
+    let mut undecided = owned.in_flight.clone();
+    undecided.retain(|key, _| missing.contains(key));
     let mut owned_changed = resolve_in_flight(owned, &snapshot);
+    owned.in_flight.append(&mut undecided);
     remaining.store(owned.routes.len(), Ordering::Relaxed);
-    let routes = owned.routes.values().cloned().collect::<Vec<_>>();
+    let mut routes = owned.routes.values().cloned().collect::<Vec<_>>();
+    routes.retain(|route| !missing.contains(&route.key));
     // One missed deadline ends the drain's kernel work; still-owned rows stay
     // in the persisted state for the first dump after restart.
     let mut dependency_unresponsive = false;
     for route in routes {
-        match snapshot.routes.get(&route.key) {
-            None => {
-                if owned.routes.remove(&route.key).is_some() {
-                    owned_changed = true;
-                    remaining.store(owned.routes.len(), Ordering::Relaxed);
-                }
-                continue;
-            }
-            Some(first) if snapshot.contains_owned(first, &route) => {
-                if snapshot.delete_conflict(first, &route) {
-                    warn!(table_id = route.key.table_id, metric = route.key.metric, prefix = %route.key.prefix, "preserving ambiguous general FIB aliases during shutdown drain");
-                    continue;
-                }
-            }
-            Some(kernel_route) => {
-                warn!(
-                    table = %route.table_name,
-                    table_id = route.key.table_id,
-                    metric = route.key.metric,
-                    prefix = %route.key.prefix,
-                    owned_next_hop = %route.target.primary(),
-                    kernel_next_hop = %kernel_route.target.primary(),
-                    "preserving foreign general FIB route during shutdown drain"
-                );
-                if owned.routes.remove(&route.key).is_some() {
-                    owned_changed = true;
-                    remaining.store(owned.routes.len(), Ordering::Relaxed);
-                }
-                continue;
-            }
+        if let Some(first) = snapshot.routes.get(&route.key)
+            && snapshot.delete_conflict(first, &route)
+        {
+            warn!(table_id = route.key.table_id, metric = route.key.metric, prefix = %route.key.prefix, "preserving ambiguous general FIB aliases during shutdown drain");
+            continue;
         }
         if dependency_unresponsive {
             continue;
@@ -2255,6 +2298,7 @@ async fn drain_owned_with_events<F>(
         let _ = persist_owned_state(config, owned, metrics);
     }
     status_tx.send_replace(Arc::default());
+    missing.is_empty() || dependency_unresponsive
 }
 
 #[cfg(test)]
@@ -7054,7 +7098,7 @@ metric = 200
                 )
                 .await;
                 assert!(fib.applied.is_empty(), "{:?}", fib.applied);
-                assert!(shutdown.routes.is_empty());
+                assert_eq!(shutdown.routes.len(), 1, "a stop does not decide");
 
                 let mut pending = FibOwnedState {
                     in_flight: receipt.routes.clone(),
@@ -7170,7 +7214,8 @@ metric = 200
             &mut draining,
         )
         .await;
-        assert!(owned.routes.is_empty() && draining.routes.is_empty());
+        assert!(owned.routes.is_empty());
+        assert_eq!(draining.routes.len(), 1, "a stop does not decide");
         assert_eq!(fib.applied, []);
         assert_eq!(fib.kernel.routes[&old.key].target, other.target);
     }
@@ -13012,6 +13057,40 @@ metric = 200
         );
     }
 
+    /// A crash left a change without an answer. The kernel has the new value,
+    /// but the first read leaves it out. Ownership of the new value must not
+    /// end on that read.
+    #[tokio::test]
+    async fn unanswered_change_left_out_of_one_dump_is_read_again() {
+        let old = fib_route(v4(24), ip("192.0.2.1"));
+        let new = fib_route(v4(24), ip("192.0.2.2"));
+        let mut fib = FakeFib::default();
+        fib.kernel.routes.insert(
+            new.key,
+            FibKernelRoute {
+                target: new.target.clone(),
+                protocol: FibKernelProtocol::Bgp,
+            },
+        );
+        fib.omit_once.insert(new.key);
+        let mut owned = FibOwnedState {
+            routes: BTreeMap::from([(old.key, old)]),
+            in_flight: BTreeMap::from([(new.key, new.clone())]),
+            ..Default::default()
+        };
+        let config = config();
+        let snapshot = dump_until_settled(&mut fib, &config.tables, &owned)
+            .await
+            .unwrap();
+        assert!(snapshot.contains_owned(&snapshot.routes[&new.key], &new));
+
+        fib.omit_once.insert(new.key);
+        let (status_tx, _status_rx) = watch::channel(Arc::new(Vec::new()));
+        drain_owned(&config, &mut fib, &metrics(), &status_tx, &mut owned).await;
+        assert!(fib.kernel.routes.is_empty());
+        assert!(owned.routes.is_empty() && owned.in_flight.is_empty());
+    }
+
     /// Another program deletes the row of a capped table while the RIB
     /// changes, so the repair waits for the next pass. Until then the row is
     /// not installed, and the dump of this pass shows it.
@@ -13081,7 +13160,7 @@ metric = 200
     }
 
     #[tokio::test]
-    async fn shutdown_drain_persists_owned_state_after_missing_kernel_route() {
+    async fn shutdown_drain_keeps_the_record_of_a_missing_kernel_route() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = config();
         config.owned_state_path = Some(dir.path().join("fib-owned.json"));
@@ -13100,18 +13179,31 @@ metric = 200
             routes: BTreeMap::from([(route.key, route)]),
             ..Default::default()
         };
+        persist_owned_state(&config, &owned, &metrics()).unwrap();
         let (status_tx, _status_rx) = watch::channel(Arc::new(Vec::new()));
 
         drain_owned(&config, &mut fib, &metrics(), &status_tx, &mut owned).await;
 
-        assert!(owned.routes.is_empty());
+        assert_eq!(fib.dump_calls, MAX_MISSED_READS);
+        // Protocol, metric and gateway do not name one row: Linux would also
+        // take another program's nexthop-object or multipath route.
         assert!(
-            config
-                .owned_state_path
-                .as_ref()
-                .is_some_and(|path| path.exists())
+            fib.applied.is_empty(),
+            "a row no read showed is not deleted"
         );
-        assert!(load_owned_state(&config).routes.is_empty());
+        assert_eq!(owned.routes.len(), 1);
+        // The next start reads again, sends the delete and drops the record.
+        let mut restarted = load_owned_state(&config);
+        assert_eq!(restarted.routes, owned.routes);
+        reconcile_config_for_test(
+            config,
+            rib_with_routes(Vec::new()),
+            &mut fib,
+            &mut restarted,
+        )
+        .await;
+        assert_eq!(fib.applied.len(), 1);
+        assert!(restarted.routes.is_empty());
     }
 
     #[tokio::test]
@@ -13155,7 +13247,7 @@ metric = 200
         drain_owned(&config(), &mut fib, &metrics(), &status_tx, &mut owned).await;
 
         assert_eq!(fib.applied.len(), 0);
-        assert!(owned.routes.is_empty());
+        assert_eq!(owned.routes.len(), 1, "a stop does not decide");
         assert!(status_rx.borrow().is_empty());
         assert_eq!(
             fib.kernel
