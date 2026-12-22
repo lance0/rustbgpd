@@ -1035,8 +1035,11 @@ generation numbers for both publication and compensation, settles policy
 changes, then publishes the prepared batch without yielding. A changed dataset
 advances from `g` to `g + 1`; compensation restores its prior contents as
 `g + 2`, so generations never move backward. Content-equal reloads do not
-advance the dataset generation. Evaluation still pins each dataset separately;
-this does not provide an atomic snapshot across multiple datasets.
+advance the dataset generation. Each policy evaluation reads the changed
+datasets as one set, never a mix of old and new contents. Peers do not all
+switch at the same moment; see
+[refresh and observability](rpol-language.md#refresh-failure-and-observability)
+for what counts as a separate evaluation.
 
 The generation refreshes the union of peers whose old or candidate chains
 reference changed datasets, including dynamic peers. Export recomputation
