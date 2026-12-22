@@ -3392,7 +3392,11 @@ impl PeerManager {
                 self.finish_snapshot_stage();
                 self.sessions_before_commit = self.next_session_id;
                 self.reconcile_stale_dynamic_max_prefix_restarts();
+                // Members the transaction resets run the old import policy
+                // until then. One that ends first must still be claimed.
+                let until_reset = self.retention.claim_on_retirement.clone();
                 let result = boxed(|| self.commit_import_retention()).await;
+                self.retention.claim_on_retirement = until_reset;
                 let _ = reply.send(result.map_err(|failure| failure.code));
             }
             PeerManagerCommand::RuntimeConfigSnapshot { reply } => {
@@ -3453,6 +3457,12 @@ impl PeerManager {
                         self.sessions_before_commit,
                     )
                     .await;
+                // A member that ended after the commit never got the reset:
+                // withdraw what it left behind.
+                self.retention.claim_on_retirement.clear();
+                if let Err(error) = boxed(|| self.settle_snapshot_imports()).await {
+                    outcome.failures.push(error);
+                }
                 outcome.kept = self.members_left_running(|name| groups.iter().any(|g| g == name));
                 let _ = reply.send(outcome);
             }

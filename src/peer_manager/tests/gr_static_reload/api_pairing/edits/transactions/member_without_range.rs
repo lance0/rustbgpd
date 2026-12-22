@@ -3,6 +3,7 @@
 use super::*;
 use crate::config::{PreparedDatasetGeneration, plan_reload_peer_actions};
 use crate::peer_manager::generation::ReloadGenerationOutcome;
+use crate::peer_manager::tests::admin_down::CapturedLog;
 
 /// Whether `text` names the member with exactly what it kept, or not at all.
 fn names(text: &str, kept: Option<&str>) -> bool {
@@ -232,4 +233,91 @@ async fn a_reload_names_a_member_it_leaves_on_its_old_settings() {
         assert_ne!(runs, ran, "step {step}");
     }
     f.rib_task.abort();
+}
+
+/// `SetPeerGroup` has an empty reply, so the log names the member and what it
+/// kept. A policy alone reaches it.
+#[tokio::test]
+async fn set_peer_group_logs_a_member_it_leaves_on_its_old_settings() {
+    let deny_all = "[policy.definitions.deny-all]\ndefault_action = \"deny\"\n";
+    let cases = [
+        (None, "deny-all", None),
+        (Some(45), "permit-all", Some("session settings")),
+        (Some(45), "deny-all", Some("policy and session settings")),
+    ];
+    for (hold_time, export, kept) in cases {
+        let config = range_config_with("permit-all", deny_all);
+        let (mut f, _socket) = Box::pin(range_client(config)).await;
+        f.mgr.delete_dynamic_range("127.0.0.0/24").unwrap();
+        let mut group = f.mgr.current_config.peer_groups["edge"].clone();
+        group.hold_time = hold_time;
+        group.export_policy_chain = vec![export.into()];
+        let mutation = OwnedCatalogMutation::SetPeerGroup {
+            name: "edge".into(),
+            definition: Box::new(crate::policy_admin::config_peer_group_to_api(&group)),
+        };
+        let log = CapturedLog::default();
+        let guard = log.install();
+        let (reply, outcome) = oneshot::channel();
+        let command = PeerManagerCommand::OwnedCatalogMutation { mutation, reply };
+        let _ = Box::pin(f.mgr.dispatch_command(command)).await;
+        let outcome = outcome.await.unwrap();
+        drop(guard);
+        assert!(
+            matches!(outcome, OwnedCatalogMutationOutcome::Success),
+            "{outcome:?}"
+        );
+        let text = log.text();
+        let warned = text.matches("left dynamic sessions up").count();
+        assert_eq!(warned, usize::from(kept.is_some()), "{text}");
+        if let Some(kept) = kept {
+            assert!(text.contains(&format!("127.0.0.7 ({kept})")), "{text}");
+        }
+        f.rib_task.abort();
+    }
+}
+
+/// The member's session ends after the commit, with its idle notice handled by
+/// then or still queued. It keeps nothing, so the reply does not name it.
+#[tokio::test]
+async fn a_member_that_ended_after_the_commit_is_not_named() {
+    for ended in [None, Some(false), Some(true)] {
+        let deny_all = "[policy.definitions.deny-all]\ndefault_action = \"deny\"\n";
+        let config = range_config_with("permit-all", deny_all);
+        let (mut f, socket) = Box::pin(range_client(config)).await;
+        f.mgr.delete_dynamic_range("127.0.0.0/24").unwrap();
+        deny_member(&mut f.mgr.current_config);
+        let mut socket = Some(socket);
+        if let Some(retired) = ended {
+            let member = &f.mgr.peers[&key(SOURCE)];
+            let (session, end) = (
+                member.session_id(),
+                member.handle().session_end_retention_state(),
+            );
+            drop(socket.take());
+            while !end.get().established {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            if retired {
+                await_back_to_idle(&mut f.mgr, session).await;
+            }
+            assert_eq!(f.mgr.peers.contains_key(&key(SOURCE)), !retired);
+        }
+        let (reply, outcome) = oneshot::channel();
+        let command = PeerManagerCommand::BounceDynamicRangePeers {
+            ranges: Vec::new(),
+            purge_ranges: Vec::new(),
+            groups: vec!["edge".into()],
+            reply,
+        };
+        let _ = Box::pin(f.mgr.dispatch_command(command)).await;
+        let outcome = outcome.await.unwrap();
+        let named: &[&str] = match ended {
+            None => &["127.0.0.7 (policy)"],
+            Some(_) => &[],
+        };
+        assert_eq!(outcome.kept, named, "ended: {ended:?}");
+        assert_eq!(outcome.failures, [] as [String; 0]);
+        f.rib_task.abort();
+    }
 }

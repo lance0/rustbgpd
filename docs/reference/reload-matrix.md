@@ -234,9 +234,10 @@ A config transaction that changes a peer group's session settings resets the
 group's live dynamic members. So does a `discard_path_attributes` change,
 through `SetPeerGroup` or SIGHUP as well; that reset also withdraws the
 member's routes. So does a transaction's reset if the group's import policy
-changed in effect, because the old policy accepted them. Any other reset lets
-graceful restart retain them. The ranges configured now decide, not the range
-that accepted the member:
+changed, because the old policy accepted them. A policy with another name counts
+as a change, even if its rules are the same. Any other reset lets graceful
+restart retain them. The ranges configured now decide, not the range that
+accepted the member:
 
 - A member is reset if the range that covers its address now, by longest
   match, uses its peer group and accepts its AS number. That includes a member
@@ -249,7 +250,8 @@ that accepted the member:
   its AS number is not known yet and the range might not take it.
 - A disabled member has no session to reset. Neither has a disconnected member
   whose routes graceful restart retains; those routes stay until it reconnects
-  or the restart timers expire. Both take the new settings on their next
+  or the restart timers expire, unless the transaction also changed the import
+  policy, which withdraws them. Both take the new settings on their next
   accepted connection.
 
 A member that stays up because no range would accept it into its group again
@@ -263,8 +265,8 @@ change to what its group gives its members leaves it behind, with what it kept:
 - `rbgp reload` and `rbgp config last-reload` list each under unapplied
   operations as `neighbors.left_running <peer> (<what it kept>)`. The reload is
   still `complete`.
-- `SetPeerGroup` has an empty reply, so the daemon logs a warning. The other two
-  log the same warning.
+- The daemon also logs a warning in every case. For `SetPeerGroup` and a gNMI
+  `Set`, whose replies have no field for this, only the log names the members.
 
 To move such a member to the new settings, configure a range that accepts it,
 then reset its session. You can also end its session; it can then come back into

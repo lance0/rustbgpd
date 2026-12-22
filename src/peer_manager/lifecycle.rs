@@ -3234,6 +3234,8 @@ impl PeerManager {
             .filter(|(peer, managed)| {
                 managed.is_dynamic
                     && managed.enabled
+                    // Ended, with its idle notice still queued.
+                    && !managed.handle().session_end_retention().established
                     && self.readmitting_range(peer, managed).is_none()
                     && managed
                         .peer_group

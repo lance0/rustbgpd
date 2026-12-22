@@ -563,3 +563,70 @@ async fn a_reset_member_does_not_keep_its_old_settings_through_a_collision() {
     ended(second).await;
     rib_task.abort();
 }
+
+/// The member's session drops after a transaction committed and before its
+/// reset arrives, with the idle notice handled by then or still queued. The
+/// reset still withdraws what the old import policy accepted and graceful
+/// restart kept.
+#[tokio::test]
+async fn a_reset_reaches_the_routes_of_a_member_that_dropped_after_the_commit() {
+    for retired_first in [true, false] {
+        for import_changes in [true, false] {
+            let case = format!("retired first: {retired_first}, import changes: {import_changes}");
+            let deny_all = "[policy.definitions.deny-all]\ndefault_action = \"deny\"\n";
+            let config = range_config_with("permit-all", deny_all);
+            let (mut f, mut socket) = Box::pin(range_client(config)).await;
+            send_bgp_message(&mut socket, &peer_update([10, 9, 0, 0], None)).await;
+            await_loc_rib_count(&f.rib_tx, 1).await;
+            let mut next = f.mgr.current_config.clone();
+            let edge = next.peer_groups.get_mut("edge").unwrap();
+            edge.hold_time = Some(45);
+            if import_changes {
+                edge.import_policy_chain = vec!["deny-all".into()];
+            }
+            let full = crate::peer_manager::TransactionConfigScope::Full;
+            Box::pin(f.mgr.stage_transaction_config(next, full))
+                .await
+                .unwrap();
+            let (reply, committed) = oneshot::channel();
+            let command = PeerManagerCommand::CommitConfigSnapshotStage { reply };
+            let _ = Box::pin(f.mgr.dispatch_command(command)).await;
+            committed.await.unwrap().unwrap();
+
+            let session = f.mgr.peers[&key(SOURCE)].session_id();
+            drop(socket);
+            let end = f.mgr.peers[&key(SOURCE)]
+                .handle()
+                .session_end_retention_state();
+            while !end.get().theirs {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            if retired_first {
+                await_back_to_idle(&mut f.mgr, session).await;
+                assert!(!f.mgr.peers.contains_key(&key(SOURCE)), "{case}");
+            }
+            assert_eq!(loc_rib_count(&f.rib_tx).await, 1, "{case}");
+
+            let (reply, outcome) = oneshot::channel();
+            let command = PeerManagerCommand::BounceDynamicRangePeers {
+                ranges: vec![rustbgpd_api::peer_types::DynamicRangeTarget {
+                    addr: "127.0.0.0".parse().unwrap(),
+                    prefix_len: 24,
+                    peer_group: "edge".into(),
+                }],
+                purge_ranges: Vec::new(),
+                groups: vec!["edge".into()],
+                reply,
+            };
+            let _ = Box::pin(f.mgr.dispatch_command(command)).await;
+            let outcome = outcome.await.unwrap();
+            assert!(outcome.failures.is_empty(), "{case}: {outcome:?}");
+            if !retired_first {
+                await_back_to_idle(&mut f.mgr, session).await;
+            }
+            let kept = loc_rib_count(&f.rib_tx).await;
+            assert_eq!(kept, usize::from(!import_changes), "{case}");
+            f.rib_task.abort();
+        }
+    }
+}
