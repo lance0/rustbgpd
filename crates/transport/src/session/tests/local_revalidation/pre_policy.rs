@@ -2,10 +2,14 @@
 //! given to import policy, and says when it does not.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::mem::discriminant;
 
 use super::*;
 use crate::config::MaxPrefixAction;
+use crate::session::pre_policy::PrePolicyGap;
 use crate::session::validation_retention::{Coverage, VALIDATION_REJECT_LIMIT};
+
+mod view;
 
 const V4: (Afi, Safi) = (Afi::Ipv4, Safi::Unicast);
 const V6: (Afi, Safi) = (Afi::Ipv6, Safi::Unicast);
@@ -155,7 +159,11 @@ async fn a_withheld_route_leaves_the_family_partial_until_a_clean_refresh() {
         f.announce(VALID).await;
         f.announce(OTHER).await;
         assert_eq!(f.retained(OTHER), None, "{limit}");
-        assert_eq!(state(&f), Coverage::Partial, "{limit}");
+        assert_eq!(
+            state(&f),
+            Coverage::Partial(PrePolicyGap::LimitWithheld),
+            "{limit}"
+        );
         assert_eq!(coverage(&f.session, Afi::Ipv6), Coverage::Complete);
         assert_eq!(f.retained(VALID), Some(true), "{limit}: kept input stays");
         assert_eq!(
@@ -165,7 +173,11 @@ async fn a_withheld_route_leaves_the_family_partial_until_a_clean_refresh() {
         );
 
         f.refresh_v4(&[VALID, OTHER]).await;
-        assert_eq!(state(&f), Coverage::Partial, "{limit}: withheld again");
+        assert_eq!(
+            state(&f),
+            Coverage::Partial(PrePolicyGap::LimitWithheld),
+            "{limit}: withheld again"
+        );
         f.refresh_v4(&[VALID]).await;
         assert_eq!(state(&f), Coverage::Complete, "{limit}");
     }
@@ -179,7 +191,10 @@ async fn an_add_path_beyond_the_receive_limit_leaves_the_family_partial() {
     })
     .await;
     negotiate(&mut f.session, true, true);
-    for (path_id, expected) in [(1, Coverage::Complete), (2, Coverage::Partial)] {
+    for (path_id, expected) in [
+        (1, Coverage::Complete),
+        (2, Coverage::Partial(PrePolicyGap::LimitWithheld)),
+    ] {
         f.session
             .process_update(ipv4_announce(prefix(VALID), path_id, true))
             .await;
@@ -249,7 +264,10 @@ async fn a_timed_out_refresh_does_not_complete_the_store() {
     f.announce(VALID).await;
     f.session.elapse_refresh_windows_for_test();
     f.session.expire_refresh_accounting_windows().unwrap();
-    assert_eq!(coverage(&f.session, Afi::Ipv4), Coverage::Partial);
+    assert_eq!(
+        coverage(&f.session, Afi::Ipv4),
+        Coverage::Partial(PrePolicyGap::RefreshTimedOut)
+    );
     assert_eq!(f.retained(VALID), Some(true));
 }
 
@@ -396,7 +414,10 @@ async fn switching_rules_keeps_input_but_not_unproved_completeness() {
     assert!(matches!(answer(&mut f), ImportRevalidation::Local { .. }));
 
     f.session.set_retain_pre_policy(true);
-    assert_eq!(coverage(&f.session, Afi::Ipv4), Coverage::Partial);
+    assert_eq!(
+        coverage(&f.session, Afi::Ipv4),
+        Coverage::Partial(PrePolicyGap::StartedLate)
+    );
     assert_eq!(f.retained(VALID), Some(true));
     assert!(f.session.revalidation_pending(), "queued work survives");
     assert_eq!(answer(&mut f), ImportRevalidation::Incomplete);
@@ -732,7 +753,7 @@ fn stored(session: &PeerSession, family: usize) -> BTreeMap<Key, (u32, bool)> {
     reason = "one model loop keeps the session and reference state in step"
 )]
 async fn random_input_matches_a_reference_and_complete_means_exact() {
-    let mut seen: HashMap<Coverage, u32> = HashMap::new();
+    let mut seen = HashMap::new();
     let mut replays = 0;
     let mut dropped_denials = 0;
     let shapes = [Limits::None, Limits::Ceiling, Limits::Block, Limits::Live]
@@ -948,7 +969,7 @@ async fn random_input_matches_a_reference_and_complete_means_exact() {
                     );
                 }
                 if enabled {
-                    *seen.entry(state).or_default() += 1;
+                    *seen.entry(discriminant(&state)).or_default() += 1;
                     assert_eq!(
                         state == Coverage::Complete,
                         reference.whole,
@@ -986,12 +1007,12 @@ async fn random_input_matches_a_reference_and_complete_means_exact() {
     for state in [
         Coverage::Missing,
         Coverage::Refilling,
-        Coverage::Partial,
+        Coverage::Partial(PrePolicyGap::LimitWithheld),
         Coverage::Complete,
         Coverage::Overflowed,
     ] {
         assert!(
-            seen.get(&state).copied().unwrap_or(0) > 100,
+            seen.get(&discriminant(&state)).copied().unwrap_or(0) > 100,
             "{state:?} was hardly exercised: {seen:?}"
         );
     }

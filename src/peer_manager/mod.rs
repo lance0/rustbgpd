@@ -3622,6 +3622,14 @@ impl PeerManager {
                 };
                 let _ = reply.send(result);
             }
+            PeerManagerCommand::GetPrePolicyReader { peer, reply } => {
+                let reader = self
+                    .peers
+                    .get(&peer)
+                    .filter(|_| self.stale_neighbor_scope(&peer).is_none())
+                    .map(|managed| managed.handle().pre_policy_reader());
+                let _ = reply.send(reader);
+            }
             PeerManagerCommand::GetPolicy { name, reply } => {
                 let _ = reply.send(named_policy_from_config(&self.current_config, &name));
             }

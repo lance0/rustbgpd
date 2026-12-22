@@ -2168,7 +2168,62 @@ impl PeerSession {
     }
     /// The receiving interface for a link-local primary next hop or a
     /// link-local companion; export forwards a companion only on that link.
-    fn link_local_next_hop_scope(
+    /// The next hop of routes in an UPDATE's body.
+    pub(super) fn body_next_hop(&self, attributes: &[PathAttribute]) -> IpAddr {
+        attributes
+            .iter()
+            .find_map(|a| {
+                if let PathAttribute::NextHop(nh) = a {
+                    Some(IpAddr::V4(*nh))
+                } else {
+                    None
+                }
+            })
+            // Validation already treated body NLRI without NEXT_HOP as
+            // withdrawn unless the session address is IPv4 and can stand in.
+            .unwrap_or(match self.peer_ip {
+                IpAddr::V4(v4) => IpAddr::V4(v4),
+                IpAddr::V6(_) => IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+            })
+    }
+
+    /// Whether a received attribute is discarded before policy and the RIB.
+    fn discards_attribute(&self, is_ebgp: bool, type_code: u8) -> bool {
+        external_neighbor_discard(is_ebgp, type_code)
+            || self
+                .config
+                .discard_path_attributes
+                .binary_search(&type_code)
+                .is_ok()
+    }
+
+    /// What import policy and the RIB see of a received attribute, or `None`
+    /// when they do not see it. The reasons are where `process_update`
+    /// normalizes.
+    pub(super) fn policy_attribute(
+        &self,
+        is_ebgp: bool,
+        attr: &PathAttribute,
+    ) -> Option<PathAttribute> {
+        if matches!(
+            attr,
+            PathAttribute::MpReachNlri(_) | PathAttribute::MpUnreachNlri(_)
+        ) || is_ebgp && matches!(attr, PathAttribute::LocalPref(_))
+            || self.discards_attribute(is_ebgp, attr.type_code())
+        {
+            return None;
+        }
+        if is_ebgp
+            && !self.config.route_server_client
+            && !self.config.accept_origin_validation_state
+        {
+            strip_origin_validation_state(attr.clone())
+        } else {
+            Some(attr.clone())
+        }
+    }
+
+    pub(super) fn link_local_next_hop_scope(
         &self,
         next_hop: IpAddr,
         link_local_next_hop: Option<std::net::Ipv6Addr>,
@@ -3329,22 +3384,7 @@ impl PeerSession {
             }
         }
         // 4. Build routes from body NLRI (IPv4) and MP-BGP NLRI
-        let body_next_hop: IpAddr = parsed
-            .attributes
-            .iter()
-            .find_map(|a| {
-                if let PathAttribute::NextHop(nh) = a {
-                    Some(IpAddr::V4(*nh))
-                } else {
-                    None
-                }
-            })
-            // Validation already treated body NLRI without NEXT_HOP as
-            // withdrawn unless the session address is IPv4 and can stand in.
-            .unwrap_or(match self.peer_ip {
-                IpAddr::V4(v4) => IpAddr::V4(v4),
-                IpAddr::V6(_) => IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
-            });
+        let body_next_hop = self.body_next_hop(&parsed.attributes);
         let now = Instant::now();
         let route_origin = if is_ebgp {
             rustbgpd_rib::RouteOrigin::Ebgp
@@ -3586,37 +3626,15 @@ impl PeerSession {
         // it retains `parsed.attributes` and clones into `route_attrs`.
         let retained_source: Vec<PathAttribute> = if retention_active {
             for attr in &parsed.attributes {
-                let normalized_out = matches!(
-                    attr,
-                    PathAttribute::MpReachNlri(_) | PathAttribute::MpUnreachNlri(_)
-                ) || is_ebgp && matches!(attr, PathAttribute::LocalPref(_));
-                let discarded = external_neighbor_discard(is_ebgp, attr.type_code())
-                    || self
-                        .config
-                        .discard_path_attributes
-                        .binary_search(&attr.type_code())
-                        .is_ok();
-                if discarded {
+                if self.discards_attribute(is_ebgp, attr.type_code()) {
                     *discarded_type_codes.entry(attr.type_code()).or_default() += 1;
                 }
-                if !(normalized_out || discarded) {
-                    let normalized = if drop_origin_validation_state {
-                        strip_origin_validation_state(attr.clone())
-                    } else {
-                        Some(attr.clone())
-                    };
-                    route_attrs.extend(normalized);
-                }
+                route_attrs.extend(self.policy_attribute(is_ebgp, attr));
             }
             parsed.attributes
         } else {
             for attr in parsed.attributes {
-                let discarded = external_neighbor_discard(is_ebgp, attr.type_code())
-                    || self
-                        .config
-                        .discard_path_attributes
-                        .binary_search(&attr.type_code())
-                        .is_ok();
+                let discarded = self.discards_attribute(is_ebgp, attr.type_code());
                 if discarded {
                     *discarded_type_codes.entry(attr.type_code()).or_default() += 1;
                 }

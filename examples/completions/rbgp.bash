@@ -13395,7 +13395,7 @@ _rbgp() {
             return 0
             ;;
         rbgp__subcmd__rib__subcmd__received)
-            opts="-a -p -l -c -s -j -h --family --count --age --rejected --limit --prefix --longer --origin-asn --community --large-community --rpki-state --aspa-state --as-path-contains --page-token --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --json-lines --no-color --pager --help"
+            opts="-a -p -l -c -s -j -h --family --count --age --rejected --pre-policy --limit --prefix --longer --origin-asn --community --large-community --rpki-state --aspa-state --as-path-contains --page-token --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --json-lines --no-color --pager --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0

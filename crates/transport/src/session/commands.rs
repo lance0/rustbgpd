@@ -2239,6 +2239,15 @@ impl PeerSession {
                 self.answer_list_rejected_routes(after.as_ref(), page_size, reply);
                 ControlFlow::Continue(())
             }
+            PeerCommand::ListPrePolicyRoutes {
+                afi,
+                after,
+                page_size,
+                reply,
+            } => {
+                self.answer_pre_policy_routes(afi, after.as_ref(), page_size, reply);
+                ControlFlow::Continue(())
+            }
             PeerCommand::QueryImportPolicyTermHits { reply } => {
                 self.answer_import_policy_term_hits(reply);
                 ControlFlow::Continue(())

@@ -1604,6 +1604,15 @@ pub enum PeerManagerCommand {
         /// `None` for a stale scope, as for `ExplainImportPolicy`.
         reply: oneshot::Sender<Option<SessionQueryOutcome<RejectedRoutesReply>>>,
     },
+    /// Find the session whose retained pre-policy input a caller will read.
+    /// The caller pages from the session itself, so a long read never waits
+    /// in the peer manager.
+    GetPrePolicyReader {
+        /// Neighbor, with the selector's interface scope.
+        peer: PeerKey,
+        /// `None` without a session for exactly that neighbor.
+        reply: oneshot::Sender<Option<rustbgpd_transport::PrePolicyReader>>,
+    },
     /// Query a single named policy definition.
     GetPolicy {
         /// Policy definition name.

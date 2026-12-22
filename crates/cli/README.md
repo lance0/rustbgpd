@@ -294,6 +294,7 @@ rbgp rib received <addr> --as-path-contains 64496
 rbgp rib received <addr> --age
 rbgp rib received <addr> --count
 rbgp rib received <addr> --rejected         # retained rejected routes with reject reasons
+rbgp rib received <addr> --pre-policy       # every route import policy was given (needs retain_pre_policy)
 rbgp rib recv <addr>                        # alias
 rbgp rib advertised <addr>
 rbgp rib advertised <addr> --prefix 203.0.113.0/24 --longer
@@ -457,7 +458,7 @@ accepting a complete result.
 JSON-lines supports the existing accepted-unicast filters, `--limit`, and
 `--page-token`.
 It cannot be combined with `--json`, `--count`, `--explain`, `--age`,
-`--rejected`, other RIB families, or `--pager always`.
+`--rejected`, `--pre-policy`, other RIB families, or `--pager always`.
 
 Complete human `rib`, `rib received`, and `rib advertised` unicast listings
 use `--pager auto` by default: a pager starts only when stdout is a terminal,
@@ -483,6 +484,13 @@ as a concrete nonzero example):
 WARNING: 3 older rejected route(s) were evicted since session reset; this listing may be incomplete
 WARNING: rejected-route eviction count is unavailable from this daemon; listing completeness is unknown
 ```
+
+`rib received <addr> --pre-policy` lists the IPv4 and IPv6 unicast routes a
+neighbor's session keeps from before import policy, with `accepted` or
+`rejected` for each. It accepts `--family` and `--limit`. A closing line per
+family says that the listing is complete, or why it is not and the one command
+that completes it. See
+[the API reference](../../docs/reference/api.md#list-a-peers-pre-policy-routes).
 
 JSON output exposes `evictions_since_reset`: zero means no eviction has occurred
 since the session reset, while a nonzero value means the listing may be

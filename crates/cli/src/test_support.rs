@@ -311,6 +311,10 @@ pub(crate) struct MockState {
     pub(crate) list_peer_groups_calls: AtomicUsize,
     pub(crate) list_rejected_routes_response: Mutex<Vec<server_proto::RejectedRoute>>,
     pub(crate) list_rejected_routes_page_size: Mutex<Option<usize>>,
+    // Every ListPrePolicyRoutes request; canned pages are served by request
+    // index.
+    pub(crate) pre_policy_requests: Mutex<Vec<server_proto::ListPrePolicyRoutesRequest>>,
+    pub(crate) pre_policy_pages: Mutex<Vec<server_proto::ListPrePolicyRoutesResponse>>,
     pub(crate) list_rejected_routes_evictions: Mutex<std::collections::VecDeque<Option<u64>>>,
     pub(crate) last_list_fib: Mutex<Option<server_proto::ListFibRoutesRequest>>,
     // Every ListBgpLsRibRoutes request, in order; canned pages are served by
@@ -3259,6 +3263,17 @@ impl rustbgpd_api::proto::policy_service_server::PolicyService for MockPolicySer
             next_page_token,
             total_count,
         }))
+    }
+
+    async fn list_pre_policy_routes(
+        &self,
+        request: Request<server_proto::ListPrePolicyRoutesRequest>,
+    ) -> Result<Response<server_proto::ListPrePolicyRoutesResponse>, Status> {
+        let mut requests = self.state.pre_policy_requests.lock().await;
+        let pages = self.state.pre_policy_pages.lock().await;
+        let page = pages.get(requests.len()).cloned().unwrap_or_default();
+        requests.push(request.into_inner());
+        Ok(Response::new(page))
     }
 
     async fn explain_import_policy(

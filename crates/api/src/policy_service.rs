@@ -913,7 +913,9 @@ async fn owned_policy_mutation_body(
     }
 }
 
-fn encode_rejected_route_page_key(key: &rustbgpd_transport::ImportDecisionKey) -> String {
+pub(crate) fn encode_rejected_route_page_key(
+    key: &rustbgpd_transport::ImportDecisionKey,
+) -> String {
     let prefix = match key.prefix {
         Prefix::V4(p) => format!("4:{}/{}", p.addr, p.len),
         Prefix::V6(p) => format!("6:{}/{}", p.addr, p.len),
@@ -924,7 +926,7 @@ fn encode_rejected_route_page_key(key: &rustbgpd_transport::ImportDecisionKey) -
     )
 }
 
-fn decode_rejected_route_page_key(
+pub(crate) fn decode_rejected_route_page_key(
     value: &str,
 ) -> Result<rustbgpd_transport::ImportDecisionKey, Status> {
     let invalid = || Status::invalid_argument("invalid page_token");
@@ -1816,6 +1818,22 @@ impl proto::policy_service_server::PolicyService for PolicyService {
             next_page_token,
             total_count,
         }))
+    }
+
+    async fn list_pre_policy_routes(
+        &self,
+        request: Request<proto::ListPrePolicyRoutesRequest>,
+    ) -> Result<Response<proto::ListPrePolicyRoutesResponse>, Status> {
+        let req = request.into_inner();
+        let peer = crate::peer_selector::require_neighbor(
+            "peer_address",
+            &req.peer_address,
+            "",
+            self.import_roster.as_ref(),
+        )?;
+        crate::pre_policy::list(&self.peer_mgr_tx, &peer, &req)
+            .await
+            .map(Response::new)
     }
 
     #[expect(
@@ -3349,6 +3367,7 @@ mod tests {
         GetNeighborPolicyChains,
         ExplainImportPolicy,
         ListRejectedRoutes,
+        ListPrePolicyRoutes,
         TestPolicy,
         ComparePolicy,
         GetValidationPolicyPosture,
@@ -3356,7 +3375,7 @@ mod tests {
 
     /// `GetPolicyStats` reads only published rosters (ADR-0136), so it sends
     /// to no actor and has no row here.
-    const POLICY_READS: [PolicyRead; 11] = [
+    const POLICY_READS: [PolicyRead; 12] = [
         PolicyRead::ListPolicies,
         PolicyRead::GetPolicy,
         PolicyRead::ListNeighborSets,
@@ -3365,6 +3384,7 @@ mod tests {
         PolicyRead::GetNeighborPolicyChains,
         PolicyRead::ExplainImportPolicy,
         PolicyRead::ListRejectedRoutes,
+        PolicyRead::ListPrePolicyRoutes,
         PolicyRead::TestPolicy,
         PolicyRead::ComparePolicy,
         PolicyRead::GetValidationPolicyPosture,
@@ -3448,6 +3468,15 @@ mod tests {
             PolicyRead::ListRejectedRoutes => PolicyServiceRpc::list_rejected_routes(
                 service,
                 Request::new(proto::ListRejectedRoutesRequest {
+                    peer_address: "192.0.2.1".into(),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .map(|_| ()),
+            PolicyRead::ListPrePolicyRoutes => PolicyServiceRpc::list_pre_policy_routes(
+                service,
+                Request::new(proto::ListPrePolicyRoutesRequest {
                     peer_address: "192.0.2.1".into(),
                     ..Default::default()
                 }),
@@ -5022,24 +5051,7 @@ policy customer-in(peer_lp: u32) {
     }
 
     fn test_route_prefix(prefix: Prefix) -> rustbgpd_rib::Route {
-        rustbgpd_rib::Route {
-            prefix,
-            next_hop: "10.0.0.9".parse().unwrap(),
-            link_local_next_hop: None,
-            next_hop_scope: None,
-            peer: PeerId::from_addr("10.0.0.9".parse().unwrap()),
-            attributes: AttrSet::new(Vec::new()),
-            received_at: rustbgpd_rib::route::ReceivedAt::now(),
-            origin_type: rustbgpd_rib::RouteOrigin::Ebgp,
-            peer_router_id: std::net::Ipv4Addr::UNSPECIFIED,
-            is_stale: false,
-            is_llgr_stale: false,
-            path_id: 0,
-            validation_state: rustbgpd_wire::RpkiValidation::NotFound,
-            aspa_state: rustbgpd_wire::AspaValidation::Unknown,
-            received_as_path: None,
-            aspa_context: rustbgpd_rib::route::AspaContextId::DEFAULT,
-        }
+        crate::test_support::unicast_route(prefix, "10.0.0.9".parse().unwrap())
     }
 
     /// An injected route's unspecified next hop is already next-hop self, so

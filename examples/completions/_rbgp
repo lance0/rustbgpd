@@ -1169,6 +1169,7 @@ _arguments "${_arguments_options[@]}" : \
 '(--age)--count[Print only the number of matching received routes]' \
 '(--rejected)--age[Append the original route receive age]' \
 '(--count)--rejected[Show the retained rejected routes with their reject reasons instead of the accepted Adj-RIB-In (the looking-glass filtered-route view; \[policy.reject_retention\])]' \
+'(--count --age --rejected)--pre-policy[Show every unicast route import policy was given, accepted or rejected, with its received attributes (needs retain_pre_policy)]' \
 '-l[Show longer (more specific) prefixes matching --prefix]' \
 '--longer[Show longer (more specific) prefixes matching --prefix]' \
 '(--json-lines)-j[Output in JSON format]' \
@@ -1207,6 +1208,7 @@ _arguments "${_arguments_options[@]}" : \
 '(--age)--count[Print only the number of matching received routes]' \
 '(--rejected)--age[Append the original route receive age]' \
 '(--count)--rejected[Show the retained rejected routes with their reject reasons instead of the accepted Adj-RIB-In (the looking-glass filtered-route view; \[policy.reject_retention\])]' \
+'(--count --age --rejected)--pre-policy[Show every unicast route import policy was given, accepted or rejected, with its received attributes (needs retain_pre_policy)]' \
 '-l[Show longer (more specific) prefixes matching --prefix]' \
 '--longer[Show longer (more specific) prefixes matching --prefix]' \
 '(--json-lines)-j[Output in JSON format]' \

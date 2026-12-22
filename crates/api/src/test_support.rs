@@ -31,6 +31,28 @@ pub(crate) fn metrics_text(metrics: &BgpMetrics) -> String {
     String::from_utf8(out).unwrap()
 }
 
+/// An eBGP route from `peer` with no attributes; `peer` is the next hop too.
+pub(crate) fn unicast_route(prefix: Prefix, peer: IpAddr) -> rustbgpd_rib::Route {
+    rustbgpd_rib::Route {
+        prefix,
+        next_hop: peer,
+        link_local_next_hop: None,
+        next_hop_scope: None,
+        peer: PeerId::from_addr(peer),
+        attributes: AttrSet::new(Vec::new()),
+        received_at: rustbgpd_rib::route::ReceivedAt::now(),
+        origin_type: rustbgpd_rib::RouteOrigin::Ebgp,
+        peer_router_id: std::net::Ipv4Addr::UNSPECIFIED,
+        is_stale: false,
+        is_llgr_stale: false,
+        path_id: 0,
+        validation_state: rustbgpd_wire::RpkiValidation::NotFound,
+        aspa_state: rustbgpd_wire::AspaValidation::Unknown,
+        received_as_path: None,
+        aspa_context: rustbgpd_rib::route::AspaContextId::DEFAULT,
+    }
+}
+
 pub(crate) fn peer_info(address: IpAddr) -> PeerInfo {
     PeerInfo {
         address,

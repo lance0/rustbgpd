@@ -1062,8 +1062,11 @@ pub struct TransportConfig {
     /// so a VRP or ASPA change is re-evaluated without Route Refresh.
     pub local_revalidation: bool,
     /// Retain every IPv4/IPv6 unicast route given to import policy, accepted
-    /// or rejected, for this session. Not reachable from the configuration
-    /// file yet: nothing outside the session reads the retained input.
+    /// or rejected, for this session. Each family keeps at most its
+    /// received-prefix limit, or 2,097,152 routes without one. A kept route
+    /// costs about 208 bytes besides its attributes, so an unlimited family
+    /// can reach about 415 MiB per session; set a received-prefix limit.
+    /// Not reachable from the configuration file yet.
     pub retain_pre_policy: bool,
     /// Emit RFC 8671 post-policy Adj-RIB-Out BMP route monitoring for
     /// every outbound UPDATE. Set when at least one BMP collector

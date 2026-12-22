@@ -1,5 +1,6 @@
 //! End-to-end CLI pagination contracts for `ListNeighbors`,
-//! `ListDynamicNeighbors`, `ListPeerGroups`, and `ListRejectedRoutes`.
+//! `ListDynamicNeighbors`, `ListPeerGroups`, `ListRejectedRoutes`, and
+//! `ListPrePolicyRoutes`.
 use rustbgpd_api::proto;
 use std::process::Command;
 use std::sync::atomic::Ordering;
@@ -151,6 +152,111 @@ async fn cli_list_commands_page_until_done() {
             "203.0.113.4/32",
             "203.0.113.5/32",
         ]
+    );
+}
+
+/// `rib received --pre-policy` pages, says which routes import policy rejects,
+/// and says why a family is incomplete and what completes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_pre_policy_routes_page_and_name_the_fix() {
+    let page = |rows: &[(u8, bool)], next: &str| proto::ListPrePolicyRoutesResponse {
+        peer_address: "198.51.100.1".into(),
+        retention_enabled: true,
+        session_established: true,
+        families: vec![
+            proto::PrePolicyFamily {
+                afi_safi: proto::AddressFamily::Ipv4Unicast as i32,
+                complete: true,
+                routes: 3,
+                ceiling: 100,
+                ..Default::default()
+            },
+            proto::PrePolicyFamily {
+                afi_safi: proto::AddressFamily::Ipv6Unicast as i32,
+                reason: "started_late".into(),
+                action: "route_refresh".into(),
+                detail: "retention started late; request a route refresh: COMMAND".into(),
+                ceiling: 100,
+                ..Default::default()
+            },
+        ],
+        routes: rows
+            .iter()
+            .map(|(last, accepted)| proto::PrePolicyRoute {
+                route: Some(proto::Route {
+                    prefix: format!("203.0.113.{last}"),
+                    prefix_length: 32,
+                    ..Default::default()
+                }),
+                accepted: *accepted,
+            })
+            .collect(),
+        next_page_token: next.into(),
+        ..Default::default()
+    };
+    let pages = || {
+        vec![
+            page(&[(1, true), (2, false)], "more"),
+            page(&[(3, true)], ""),
+        ]
+    };
+    let server = test_support::spawn_mock_server(None).await;
+    let command = ["rib", "received", "198.51.100.1", "--pre-policy"];
+
+    *server.state.pre_policy_pages.lock().await = pages();
+    let out = run(&server.addr, &command);
+    assert!(out.status.success(), "{out:?}");
+    let tokens: Vec<String> = std::mem::take(&mut *server.state.pre_policy_requests.lock().await)
+        .into_iter()
+        .map(|request| request.page_token)
+        .collect();
+    assert_eq!(tokens, ["", "more"]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(text.matches("Prefix").count(), 1, "{text}");
+    let imports: Vec<_> = text
+        .lines()
+        .filter(|line| line.starts_with("203."))
+        .map(|line| line.split_whitespace().nth(2).unwrap())
+        .collect();
+    assert_eq!(imports, ["accepted", "rejected", "accepted"]);
+    assert!(
+        text.contains("ipv4_unicast: complete, 3 routes received so far (no End-of-RIB yet)"),
+        "{text}"
+    );
+    assert!(
+        text.ends_with(
+            "WARNING: ipv6_unicast: incomplete, 0 routes: retention started late; \
+             request a route refresh: COMMAND\n"
+        ),
+        "{text}"
+    );
+
+    *server.state.pre_policy_pages.lock().await = pages();
+    let out = run(
+        &server.addr,
+        &[&["--json"], &command[..], &["--limit", "2"]].concat(),
+    );
+    assert!(out.status.success(), "{out:?}");
+    let requests = std::mem::take(&mut *server.state.pre_policy_requests.lock().await);
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].page_size, 2);
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["truncated"], true);
+    assert_eq!(body["routes"][1]["prefix"], "203.0.113.2/32");
+    assert_eq!(body["routes"][1]["accepted"], false);
+    assert_eq!(body["families"][1]["reason"], "started_late");
+    assert_eq!(body["families"][1]["action"], "route_refresh");
+
+    // Off is said plainly, not shown as an empty table.
+    *server.state.pre_policy_pages.lock().await = vec![proto::ListPrePolicyRoutesResponse {
+        peer_address: "198.51.100.1".into(),
+        ..Default::default()
+    }];
+    let out = run(&server.addr, &command);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(
+        text,
+        "Pre-policy routes are not kept for 198.51.100.1 (retain_pre_policy is off)\n"
     );
 }
 

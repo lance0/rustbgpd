@@ -1848,6 +1848,10 @@ enum RibAction {
         /// filtered-route view; [policy.reject_retention])
         #[arg(long, conflicts_with = "count")]
         rejected: bool,
+        /// Show every unicast route import policy was given, accepted or
+        /// rejected, with its received attributes (needs retain_pre_policy)
+        #[arg(long, conflicts_with_all = ["count", "age", "rejected"])]
+        pre_policy: bool,
         /// Return at most this many routes without walking the full table (1-1000)
         #[arg(long, value_parser = parse_route_limit, conflicts_with = "count")]
         limit: Option<u32>,
@@ -3028,6 +3032,7 @@ fn validate_rib_route_view_action(command: &Command) -> Result<(), CliError> {
             family: view_family,
             count: view_count,
             rejected,
+            pre_policy,
             limit: view_limit,
             filters,
             ..
@@ -3064,6 +3069,23 @@ fn validate_rib_route_view_action(command: &Command) -> Result<(), CliError> {
             if *parent_explain {
                 return Err(CliError::Argument(
                     "--explain is only valid for the default best-routes view (rib --prefix X --explain)".into(),
+                ));
+            }
+            if *pre_policy
+                && (prefix.is_some()
+                    || *longer
+                    || origin_asn.is_some()
+                    || !community.is_empty()
+                    || !large_community.is_empty()
+                    || rpki_state.is_some()
+                    || aspa_state.is_some()
+                    || as_path_contains.is_some()
+                    || page_token.is_some()
+                    || route_view_filters_requested(filters)
+                    || filters.page_token.is_some())
+            {
+                return Err(CliError::Argument(
+                    "--pre-policy supports only --family and --limit".into(),
                 ));
             }
             if *rejected
@@ -3164,11 +3186,16 @@ fn validate_rib_count_action(command: &Command) -> Result<(), CliError> {
         Some(RibAction::Received {
             count: view_count,
             rejected,
+            pre_policy,
             ..
         }) => {
             if route_count_requested(*count, *view_count) && *rejected {
                 Err(CliError::Argument(
                     "--count cannot be combined with --rejected".into(),
+                ))
+            } else if route_count_requested(*count, *view_count) && *pre_policy {
+                Err(CliError::Argument(
+                    "--count cannot be combined with --pre-policy".into(),
                 ))
             } else {
                 Ok(())
@@ -3211,6 +3238,7 @@ fn validate_rib_age_action(command: &Command) -> Result<(), CliError> {
             count: view_count,
             age: view_age,
             rejected,
+            pre_policy,
             ..
         }) => {
             let age = route_age_requested(*age, *view_age);
@@ -3225,6 +3253,10 @@ fn validate_rib_age_action(command: &Command) -> Result<(), CliError> {
             } else if age && *rejected {
                 Err(CliError::Argument(
                     "--age cannot be combined with --rejected".into(),
+                ))
+            } else if age && *pre_policy {
+                Err(CliError::Argument(
+                    "--age cannot be combined with --pre-policy".into(),
                 ))
             } else {
                 Ok(())
@@ -4363,8 +4395,9 @@ fn pager_supported(command: &Command) -> bool {
         Some(RibAction::Received {
             count: view_count,
             rejected,
+            pre_policy,
             ..
-        }) => !explain && !count && !view_count && !rejected,
+        }) => !explain && !count && !view_count && !rejected && !pre_policy,
         Some(RibAction::Advertised {
             count: view_count,
             explain: view_explain,
@@ -4404,6 +4437,7 @@ fn validate_json_lines(cli: &Cli) -> Result<(), CliError> {
             count: false,
             age: false,
             rejected: false,
+            pre_policy: false,
             ..
         })
         | Some(RibAction::Advertised {
@@ -5598,6 +5632,7 @@ async fn run(cli: Cli, binary_name: &'static str) -> Result<(), CliError> {
                     count: count_received,
                     age: age_received,
                     rejected,
+                    pre_policy,
                     limit: view_limit,
                     filters: view_filters,
                 }) => {
@@ -5628,6 +5663,16 @@ async fn run(cli: Cli, binary_name: &'static str) -> Result<(), CliError> {
                         ));
                     }
                     let f = resolve_family(&fam.or(family))?;
+                    if pre_policy {
+                        return commands::rib::pre_policy(
+                            connection,
+                            &address,
+                            f,
+                            filters.limit,
+                            json,
+                        )
+                        .await;
+                    }
                     if count {
                         commands::rib::count_received(connection, &address, f, &filters, json).await
                     } else if cli.json_lines {
@@ -9400,6 +9445,14 @@ printf '%s\n' "${COMPREPLY[@]}"
                 "--rejected does not support accepted-route family, prefix, path-attribute, or limit filters",
             ),
             (
+                "rbgp rib received 192.0.2.1 --pre-policy --prefix 203.0.113.0/24",
+                "--pre-policy supports only --family and --limit",
+            ),
+            (
+                "rbgp rib --origin-asn 64496 received 192.0.2.1 --pre-policy",
+                "--pre-policy supports only --family and --limit",
+            ),
+            (
                 "rbgp rib --limit 10 blackholes",
                 "--limit is only valid for best, received, or advertised routes",
             ),
@@ -9745,6 +9798,9 @@ printf '%s\n' "${COMPREPLY[@]}"
             "rbgp rib --prefix 203.0.113.0/24 --age --explain",
             "rbgp rib received 192.0.2.1 --age --count",
             "rbgp rib received 192.0.2.1 --age --rejected",
+            "rbgp rib received 192.0.2.1 --age --pre-policy",
+            "rbgp rib received 192.0.2.1 --count --pre-policy",
+            "rbgp rib received 192.0.2.1 --rejected --pre-policy",
             "rbgp rib advertised 192.0.2.2 --age --explain",
         ] {
             assert!(
@@ -9771,6 +9827,10 @@ printf '%s\n' "${COMPREPLY[@]}"
             (
                 "rbgp rib --age received 192.0.2.1 --rejected",
                 "--age cannot be combined with --rejected",
+            ),
+            (
+                "rbgp rib --age received 192.0.2.1 --pre-policy",
+                "--age cannot be combined with --pre-policy",
             ),
             (
                 "rbgp rib --prefix 203.0.113.0/24 --age advertised 192.0.2.2 --explain",
@@ -12451,6 +12511,7 @@ printf '%s\n' "${COMPREPLY[@]}"
         for args in [
             "rbgp rib --count",
             "rbgp rib received 192.0.2.1 --rejected",
+            "rbgp rib received 192.0.2.1 --pre-policy",
             "rbgp rib advertised 192.0.2.1 --count",
             "rbgp rib blackholes",
             "rbgp top",

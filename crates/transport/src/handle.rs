@@ -29,6 +29,7 @@ use crate::config::TransportConfig;
 use crate::error::TransportError;
 use crate::session::PeerSession;
 use crate::session::import_decision_cache::{AllPathMatchLimitExceeded, ImportExplainReply};
+use crate::session::pre_policy::{PrePolicyPage, PrePolicyReader};
 use crate::session::rejected_routes::RejectedRoutesReply;
 
 /// Why a [`PeerCommand::UpdateImportPolicy`] is sent.
@@ -1070,6 +1071,18 @@ pub enum PeerCommand {
         /// retention is enabled at all on this session.
         reply: oneshot::Sender<RejectedRoutesReply>,
     },
+    /// Read one page of the input `retain_pre_policy` keeps.
+    /// Read-only — must not mutate session state or counters.
+    ListPrePolicyRoutes {
+        /// One unicast family, or both.
+        afi: Option<Afi>,
+        /// Exclusive lower bound in `(prefix, path_id)` order.
+        after: Option<(Prefix, u32)>,
+        /// Most routes to return.
+        page_size: usize,
+        /// Reply channel.
+        reply: oneshot::Sender<PrePolicyPage>,
+    },
     /// Snapshot this session's live import-chain per-term hit counters
     /// (ADR-0096 Decision 3.3, the import-side read surface). Read-only
     /// — must not mutate session state or counters. `None` when no
@@ -1091,6 +1104,7 @@ impl PeerCommand {
             Self::QueryWarmCheckpointState { reply } => reply.is_closed(),
             Self::ExplainImportPolicy { reply, .. } => reply.is_closed(),
             Self::ListRejectedRoutes { reply, .. } => reply.is_closed(),
+            Self::ListPrePolicyRoutes { reply, .. } => reply.is_closed(),
             Self::QueryImportPolicyTermHits { reply } => reply.is_closed(),
             _ => false,
         }
@@ -1105,6 +1119,7 @@ impl PeerCommand {
             Self::QueryWarmCheckpointState { reply } => reply.poll_closed(cx).is_ready(),
             Self::ExplainImportPolicy { reply, .. } => reply.poll_closed(cx).is_ready(),
             Self::ListRejectedRoutes { reply, .. } => reply.poll_closed(cx).is_ready(),
+            Self::ListPrePolicyRoutes { reply, .. } => reply.poll_closed(cx).is_ready(),
             Self::QueryImportPolicyTermHits { reply } => reply.poll_closed(cx).is_ready(),
             _ => false,
         }
@@ -2568,7 +2583,7 @@ impl PeerHandle {
         self
     }
 
-    async fn query_outcome<T>(
+    pub(crate) async fn query_outcome<T>(
         commands: mpsc::Sender<PeerCommand>,
         deadline: Duration,
         build_command: impl FnOnce(oneshot::Sender<T>) -> PeerCommand,
@@ -4213,6 +4228,13 @@ impl PeerHandle {
             }
         })
         .await
+    }
+
+    /// Read access to the input this session keeps under
+    /// `retain_pre_policy`.
+    #[must_use]
+    pub fn pre_policy_reader(&self) -> PrePolicyReader {
+        PrePolicyReader::new(&self.commands)
     }
 
     /// LAN-472: bounded snapshot of this session's retained rejected

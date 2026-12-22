@@ -854,6 +854,15 @@ impl PeerSession {
                 self.answer_list_rejected_routes(after.as_ref(), page_size, reply);
                 None
             }
+            crate::PeerCommand::ListPrePolicyRoutes {
+                afi,
+                after,
+                page_size,
+                reply,
+            } => {
+                self.answer_pre_policy_routes(afi, after.as_ref(), page_size, reply);
+                None
+            }
             command => Some(command),
         }
     }
