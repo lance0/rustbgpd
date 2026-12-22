@@ -5,7 +5,7 @@ use super::{
 };
 use crate::config::PrefixLimitFamily;
 use crate::handle::{
-    ImportPolicyInstall, MaxPrefixState, PeerCommandError, WarmCheckpointSessionState,
+    ImportLimits, ImportPolicyInstall, MaxPrefixState, PeerCommandError, WarmCheckpointSessionState,
 };
 
 struct TcpAoSessionAddOnlyPlan {
@@ -180,6 +180,55 @@ fn sorted_family_limits<T>(
 }
 
 impl PeerSession {
+    fn install_import_limits(&mut self, limits: ImportLimits, with_policy: bool) {
+        let prior = ImportLimits::from(&self.config);
+        if prior == limits {
+            return;
+        }
+        let received_was_tracked = [
+            (Afi::Ipv4, self.config.max_prefixes_received_ipv4.is_some()),
+            (Afi::Ipv6, self.config.max_prefixes_received_ipv6.is_some()),
+        ];
+        if self.max_prefix_metric_lease.active {
+            for family in PrefixLimitFamily::ALL {
+                if limits.max_prefixes_family.get(family).is_none()
+                    && self.config.max_prefixes_family.get(family).is_some()
+                {
+                    self.metrics.remove_max_prefix_capacity(
+                        &self.peer_label,
+                        family.label(),
+                        "accepted",
+                    );
+                }
+            }
+        }
+        // An independent limit edit ends only the allowances it changes.
+        // Snapshot the old bounds only while an allowance is outstanding.
+        let previous = (!with_policy && self.import_excess.is_some())
+            .then(|| MaxPrefixScope::ALL.map(|scope| self.max_prefix_scope_usage(scope).1));
+        limits.apply(&mut self.config);
+        if with_policy {
+            self.allow_import_replay_excess();
+        } else if prior.max_prefix_action != limits.max_prefix_action {
+            self.import_excess = None;
+        } else if let Some(bounds) = previous {
+            self.reduce_import_replay_excess(Some(&bounds));
+        }
+        for (afi, was_tracked) in received_was_tracked {
+            let tracked = match afi {
+                Afi::Ipv4 => limits.max_prefixes_received_ipv4.is_some(),
+                _ => limits.max_prefixes_received_ipv6.is_some(),
+            };
+            if was_tracked && !tracked {
+                self.drop_received_tracking(afi);
+            } else if !was_tracked && tracked {
+                self.request_family_reannouncement(
+                    (afi, Safi::Unicast),
+                    "received-prefix bound enabled",
+                );
+            }
+        }
+    }
     /// The existing reconnect timer owns accepted starts until the previous
     /// epoch's held RIB messages are admitted; a later stop cancels it.
     async fn start_after_rib_admission(&mut self) {
@@ -325,13 +374,26 @@ impl PeerSession {
     /// outbound state: the request goes on the writer's priority channel and
     /// changes nothing an outbound encode or replay reads, so owned work
     /// answers it inline when it reaches the head of the held commands.
+    /// `replay_retained` lets kept input that covers the family stand in for
+    /// the peer; the run loop replays it.
     pub(super) fn answer_route_refresh(
         &mut self,
         afi: Afi,
         safi: Safi,
+        replay_retained: bool,
     ) -> Result<(), PeerCommandError> {
         if self.fsm.state() != SessionState::Established {
             return Err(PeerCommandError::NotEstablished);
+        }
+        if replay_retained && self.config.retain_pre_policy {
+            // Ahead of the capability: kept input can change the policy of a
+            // peer without it, which then has nothing in this family.
+            if !self.negotiated_families().contains(&(afi, safi)) {
+                return Err(PeerCommandError::FamilyNotNegotiated { afi, safi });
+            }
+            if self.replay_retained_family((afi, safi)) {
+                return Ok(());
+            }
         }
         // A family that is never requested needs no capability.
         if requests_route_refresh((afi, safi))
@@ -1486,6 +1548,7 @@ impl PeerSession {
                     families,
                     add_path_receive_families,
                     peer_route_refresh: negotiated.peer_route_refresh,
+                    import_replay_available: self.import_replay_available(),
                     peer_enhanced_route_refresh: negotiated.peer_enhanced_route_refresh,
                     peer_extended_message: negotiated.peer_extended_message,
                     outbound_max_message_bytes: self.outbound_max_message_len(),
@@ -2133,8 +2196,13 @@ impl PeerSession {
                 self.start_outbound_replay(reply).await;
                 ControlFlow::Continue(())
             }
-            PeerCommand::SendRouteRefresh { afi, safi, reply } => {
-                let _ = reply.send(self.answer_route_refresh(afi, safi));
+            PeerCommand::SendRouteRefresh {
+                afi,
+                safi,
+                replay_retained,
+                reply,
+            } => {
+                let _ = reply.send(self.answer_route_refresh(afi, safi, replay_retained));
                 ControlFlow::Continue(())
             }
             PeerCommand::RevalidateImport { delta, reply } => {
@@ -2144,6 +2212,7 @@ impl PeerSession {
             }
             PeerCommand::UpdateImportPolicy {
                 policy,
+                limits,
                 install,
                 reply,
             } => {
@@ -2154,9 +2223,7 @@ impl PeerSession {
                 }
                 if install.refused(
                     self.fsm.state() == SessionState::Established,
-                    self.negotiated
-                        .as_ref()
-                        .is_some_and(|negotiated| negotiated.peer_route_refresh),
+                    self.import_replay_available(),
                     changes_chain,
                 ) {
                     let _ = reply.send(Err(PeerCommandError::RouteRefreshUnsupported));
@@ -2165,6 +2232,7 @@ impl PeerSession {
                 if changes_chain {
                     if self.fsm.state() == SessionState::Established {
                         self.record_import_refresh_debt();
+                        self.restart_retained_replay();
                         if install == ImportPolicyInstall::Restore {
                             // Restore is final, not another provisional edit.
                             // Start every family over, including any still owed
@@ -2182,7 +2250,14 @@ impl PeerSession {
                     }
                 }
                 self.install_import_policy(policy);
-                let _ = reply.send(Ok(()));
+                if let Some(limits) = limits {
+                    // No await (or UPDATE) between these two publications.
+                    self.install_import_limits(*limits, changes_chain);
+                    let _ = reply.send(Ok(()));
+                    self.enforce_max_prefix_limits(false).await;
+                } else {
+                    let _ = reply.send(Ok(()));
+                }
                 ControlFlow::Continue(())
             }
             PeerCommand::EndRetainedThrough {
@@ -2242,6 +2317,15 @@ impl PeerSession {
                 self.answer_list_rejected_routes(after.as_ref(), page_size, reply);
                 ControlFlow::Continue(())
             }
+            PeerCommand::ListPrePolicyRoutes {
+                afi,
+                after,
+                page_size,
+                reply,
+            } => {
+                self.answer_pre_policy_routes(afi, after.as_ref(), page_size, reply);
+                ControlFlow::Continue(())
+            }
             PeerCommand::QueryImportPolicyTermHits { reply } => {
                 self.answer_import_policy_term_hits(reply);
                 ControlFlow::Continue(())
@@ -2278,6 +2362,7 @@ impl PeerSession {
                     gr_peer_restart_time_max,
                     local_ipv6_nexthop,
                     remove_private_as,
+                    retain_pre_policy,
                 } = *config;
                 // LAN-341 hot-apply: these knobs are read from
                 // `self.config` on every evaluation (see the command's
@@ -2288,45 +2373,20 @@ impl PeerSession {
                 // outbound routes after this swap, except when this command
                 // queues the IPv6 unlock's own resync and no other export
                 // knob changed.
-                let received_was_tracked = [
-                    (Afi::Ipv4, self.config.max_prefixes_received_ipv4.is_some()),
-                    (Afi::Ipv6, self.config.max_prefixes_received_ipv6.is_some()),
-                ];
-                self.config.max_prefixes = max_prefixes;
-                self.config.max_prefixes_ipv4 = max_prefixes_ipv4;
-                self.config.max_prefixes_ipv6 = max_prefixes_ipv6;
-                self.config.max_prefixes_received_ipv4 = max_prefixes_received_ipv4;
-                self.config.max_prefixes_received_ipv6 = max_prefixes_received_ipv6;
-                if self.max_prefix_metric_lease.active {
-                    for family in PrefixLimitFamily::ALL {
-                        if max_prefixes_family.get(family).is_none()
-                            && self.config.max_prefixes_family.get(family).is_some()
-                        {
-                            self.metrics.remove_max_prefix_capacity(
-                                &self.peer_label,
-                                family.label(),
-                                "accepted",
-                            );
-                        }
-                    }
-                }
-                self.config.max_prefixes_family = max_prefixes_family;
-                self.config.max_prefix_action = max_prefix_action;
-                self.config.max_prefix_warning_percent = max_prefix_warning_percent;
-                for (afi, was_tracked) in received_was_tracked {
-                    let tracked = match afi {
-                        Afi::Ipv4 => max_prefixes_received_ipv4.is_some(),
-                        _ => max_prefixes_received_ipv6.is_some(),
-                    };
-                    if was_tracked && !tracked {
-                        self.drop_received_tracking(afi);
-                    } else if !was_tracked && tracked {
-                        self.request_family_reannouncement(
-                            (afi, Safi::Unicast),
-                            "received-prefix bound enabled",
-                        );
-                    }
-                }
+                self.install_import_limits(
+                    ImportLimits {
+                        max_prefixes,
+                        max_prefixes_ipv4,
+                        max_prefixes_ipv6,
+                        max_prefixes_received_ipv4,
+                        max_prefixes_received_ipv6,
+                        max_prefixes_family,
+                        max_prefix_action,
+                        max_prefix_warning_percent,
+                    },
+                    false,
+                );
+                self.set_retain_pre_policy(retain_pre_policy);
                 self.config.gr_stale_routes_time = gr_stale_routes_time;
                 self.config.gr_peer_restart_time_max = gr_peer_restart_time_max;
                 let previous_local_ipv6_nexthop = self.config.local_ipv6_nexthop;

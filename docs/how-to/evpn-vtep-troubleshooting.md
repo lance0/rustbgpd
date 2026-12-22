@@ -266,10 +266,11 @@ these causes:
 
 ### Access port still suppresses flooding after a crash
 
-If an Ethernet Segment port was non-DF when rustbgpd stopped, Linux keeps
-its bridge-port flood flags. If the segment or port binding was removed
-before restart, rustbgpd no longer manages that port and cannot tell who
-set its flags. This is separate from a missing zero-MAC VXLAN flood row.
+If an Ethernet Segment port was non-DF or drained when rustbgpd was killed,
+Linux keeps its bridge-port flood flags. If the segment or port binding was
+removed before restart, rustbgpd no longer manages that port and cannot tell
+who set its flags. A clean stop restores flooding. This is separate from a
+missing zero-MAC VXLAN flood row.
 
 Inspect the affected access port with `bridge -d link show dev "$port"`.
 If it has left EVPN management **and its intended policy allows all three
@@ -706,7 +707,8 @@ row graphs both gauges. The alert pack mirrors the doctor verdicts:
 | `action_failed` | An admin-state write or receipt publication failed, or the runtime-state directory or its lock is unavailable; see the daemon log |
 
 Links that stay down after the daemon exited are released by the stop hook
-(`ExecStopPost=` in the shipped unit), by the next start, or by running the
+(`ExecStopPost=` in the host units `rustbgpd.service` and
+`rustbgpd@.service`), by the next start, or by running the
 helper by hand:
 
 ```bash

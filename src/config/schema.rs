@@ -1967,6 +1967,22 @@ define_neighbor_and_peer_group_configs! {
                 /// `accept_origin_validation_state`.
             }
         }
+        retain_pre_policy: Option<bool> {
+            neighbor {
+                /// Keep the IPv4 and IPv6 unicast routes this neighbor sends as
+                /// import policy receives them, accepted or rejected. Import policy
+                /// changes then run over the kept routes instead of asking the
+                /// neighbor for a route refresh, `rbgp rib received PEER
+                /// --pre-policy` lists them, and an import policy can be compared
+                /// before it is applied. Costs about 208 bytes per route besides
+                /// its attributes. Reload does not reset the session. Default:
+                /// `false`.
+            }
+            peer_group {
+                /// Pre-policy route retention inherited by neighbors in this group.
+                /// See the neighbor-level `retain_pre_policy`.
+            }
+        }
         rs_control_communities: Option<bool> {
             neighbor {
                 /// Interpret RFC 7947 §2.3.2 route-server control communities set by
@@ -2273,6 +2289,7 @@ impl fmt::Debug for Neighbor {
                 "accept_origin_validation_state",
                 &self.accept_origin_validation_state,
             )
+            .field("retain_pre_policy", &self.retain_pre_policy)
             .field("rs_control_communities", &self.rs_control_communities)
             .field("role", &self.role)
             .field("strict_role", &self.strict_role)
@@ -2524,6 +2541,7 @@ impl fmt::Debug for PeerGroupConfig {
                 "accept_origin_validation_state",
                 &self.accept_origin_validation_state,
             )
+            .field("retain_pre_policy", &self.retain_pre_policy)
             .field("rs_control_communities", &self.rs_control_communities)
             .field("role", &self.role)
             .field("strict_role", &self.strict_role)
@@ -2695,10 +2713,11 @@ pub struct BfdConfig {
     /// attachment to a profile defined at startup.
     #[serde(default = "default_bfd_enabled")]
     pub enabled: bool,
-    /// RFC 5882 strict mode: when true, the BGP session is not allowed to reach
-    /// Established until the BFD session is Up. Default false — BGP may
-    /// establish first, and a later BFD-down tears it down faster than the hold
-    /// timer. Enabling strict mode on reload can stop BGP until BFD is Up.
+    /// RFC 5882 strict mode: when true, new BGP connections and unfinished
+    /// handshakes are held until the BFD session is Up or the peer reports
+    /// `AdminDown`. Default false — BGP may establish first, and a later BFD-down
+    /// tears it down faster than the hold timer. Enabling strict mode on reload
+    /// can stop BGP until BFD is Up or the peer reports `AdminDown`.
     #[serde(default)]
     pub strict: bool,
     /// RFC 5883 multihop mode. The session runs over UDP/4784 instead of

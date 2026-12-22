@@ -294,6 +294,7 @@ rbgp rib received <addr> --as-path-contains 64496
 rbgp rib received <addr> --age
 rbgp rib received <addr> --count
 rbgp rib received <addr> --rejected         # retained rejected routes with reject reasons
+rbgp rib received <addr> --pre-policy       # every route import policy was given (needs retain_pre_policy)
 rbgp rib recv <addr>                        # alias
 rbgp rib advertised <addr>
 rbgp rib advertised <addr> --prefix 203.0.113.0/24 --longer
@@ -330,7 +331,7 @@ rbgp policy check <file.rpol> --coverage-matched-min 100 # require every source 
 rbgp policy check <file.rpol> --fail-on-empty --deny-lints=unreachable-term # CI gate: fail without tests or on a shadowed term
 rbgp policy fmt <file.rpol>... [--check]               # canonical .rpol formatter (in-place; --check for CI; - = stdin)
 rbgp policy test <file.rpol> --policy <name> --direction import|export [--neighbor <addr>]   # dry-run over the live RIB
-rbgp policy compare <file.rpol> --neighbor <addr> --policy <name> [--replace <member>]   # export changes vs the installed chain
+rbgp policy compare <file.rpol> --neighbor <addr> --policy <name> [--replace <member>] [--direction import]   # changes vs the installed chain
 rbgp policy stats --direction import|export|both [--neighbor <addr> | --allow-partial]  # live per-term hit counters
 rbgp policy counters --direction both                     # alias
 rbgp policy conditional-advertisements                  # conditional advertisement state (alias: conditional)
@@ -457,7 +458,7 @@ accepting a complete result.
 JSON-lines supports the existing accepted-unicast filters, `--limit`, and
 `--page-token`.
 It cannot be combined with `--json`, `--count`, `--explain`, `--age`,
-`--rejected`, other RIB families, or `--pager always`.
+`--rejected`, `--pre-policy`, other RIB families, or `--pager always`.
 
 Complete human `rib`, `rib received`, and `rib advertised` unicast listings
 use `--pager auto` by default: a pager starts only when stdout is a terminal,
@@ -483,6 +484,13 @@ as a concrete nonzero example):
 WARNING: 3 older rejected route(s) were evicted since session reset; this listing may be incomplete
 WARNING: rejected-route eviction count is unavailable from this daemon; listing completeness is unknown
 ```
+
+`rib received <addr> --pre-policy` lists the IPv4 and IPv6 unicast routes a
+neighbor's session keeps from before import policy, with `accepted` or
+`rejected` for each. It accepts `--family` and `--limit`. A closing line per
+family says that the listing is complete, or why it is not and the one command
+that completes it. See
+[the API reference](../../docs/reference/api.md#list-a-peers-pre-policy-routes).
 
 JSON output exposes `evictions_since_reset`: zero means no eviction has occurred
 since the session reset, while a nonzero value means the listing may be
@@ -938,7 +946,8 @@ capacity and per-family Paths-Limit state; it does not separately expose raw
 Birdwatcher's `rejected_routes_retained`. Peer-group detail counts inline
 policies, omits the raw Paths-Limit preference and never prints `md5_password`;
 `has_md5_password` is the presence indicator. Global status omits the API's
-policy-load timestamp, which remains available through the API and metrics;
+policy-load timestamp, which remains available through the API and metrics, and
+`bound_listeners`, which the API and the `rbgp doctor` bundle report;
 health reports the running daemon's `daemon_version` (`null` when the daemon
 reports none). Explain views preserve their existing outer identity and
 outcome-dependent null/omitted fields. Rejected
@@ -962,9 +971,9 @@ Use `rbgp -j --json-version 2 neighbor` for a versioned neighbor document:
 `summary` and neighbor actions too. Version 1 is refused on these commands
 because `prefixes_sent` now accepts `null`. Use `--json-version 2` for
 `flowspec` listings too: it reports `rbgp-json/2.0` and omits the legacy
-`components` field; `--json-version 1` remains available at 1.6 and keeps
+`components` field; `--json-version 1` remains available at 1.7 and keeps
 `components`. Other supported commands still use `--json-version 1` and report
-version 1.6. In either version, `data` contains the plain `-j` result,
+version 1.7. In either version, `data` contains the plain `-j` result,
 including empty arrays and bounded-list metadata, except that FlowSpec version
 2 omits `components`.
 The version describes the CLI JSON representation, not the daemon version.
@@ -987,6 +996,10 @@ resolved name); `stale` and `llgr_stale` to EVPN and FlowSpec route rows
 rows when a dataset change superseded the trace; and
 `notification_graceful_restart` to `neighbor`'s negotiated session object,
 reporting whether both sides advertised RFC 8538 notification support.
+Version 1.7 adds `best_aspa_invalid_hop` and `candidates[].aspa_invalid_hop` to
+the best-path explanations of `rib --explain` and `rib lookup`. They name the
+customer and the excluded provider when the current ASPA table proves the
+failing hop of an accepted route, and are omitted otherwise.
 Version 2.0 omits `components` from `flowspec` rows (selected, received, and
 advertised), leaving `component_details`, and lets `neighbor` and `summary`
 report `rib_status` with a nullable `prefixes_sent`.

@@ -70,7 +70,9 @@ fn sequenced_policy_state_handle(
                     restoring = install == rustbgpd_transport::ImportPolicyInstall::Restore;
                     let _ = reply.send(Ok(()));
                 }
-                PeerCommand::SendRouteRefresh { afi, safi, reply } => {
+                PeerCommand::SendRouteRefresh {
+                    afi, safi, reply, ..
+                } => {
                     if reply.send(Ok(())).is_ok()
                         && restoring
                         && let Some(acks) = &old_refresh
@@ -2664,10 +2666,12 @@ impl WindowRollback {
     async fn assert_obligation_heals(mut self, script: &WindowSessionScript) {
         script.held_refreshes.store(0, Ordering::SeqCst);
         let (prior_import, prior_export) = self.prior.clone();
-        self.mgr
-            .update_runtime_policies(self.b, Some(prior_import), Some(prior_export))
-            .await
-            .expect("the retry under the restored chains succeeds");
+        Box::pin(
+            self.mgr
+                .update_runtime_policies(self.b, Some(prior_import), Some(prior_export)),
+        )
+        .await
+        .expect("the retry under the restored chains succeeds");
         assert!(
             !self.holds_window_route().await,
             "the retained refresh obligation re-evaluates the route under the restored chain"
@@ -3636,4 +3640,40 @@ async fn assert_prior_export_serves_client(
     })
     .await
     .expect("OLD export permits the new prefix");
+}
+
+/// The peer table iterates in hash order; a refused edit must not depend on it.
+#[tokio::test]
+async fn catalog_targets_apply_in_neighbor_order() {
+    let mut mgr = dynamic_test_manager();
+    let peers: Vec<PeerKey> = (1..=16)
+        .map(|n| PeerKey::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, n)), None))
+        .collect();
+    for (session_id, peer) in (1..).zip(&peers) {
+        let handle = fake_peer_handle(
+            peer.address,
+            SessionState::Established,
+            None,
+            Arc::default(),
+        );
+        insert_test_dynamic_managed_peer(
+            &mut mgr,
+            peer.address,
+            session_id,
+            handle,
+            true,
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)),
+            24,
+            "ix-members",
+        );
+    }
+    let live = mgr.peers.keys().cloned();
+    let targets = mgr
+        .resolve_catalog_targets(&mgr.current_config, live, None)
+        .unwrap();
+    let applied: Vec<_> = targets
+        .iter()
+        .map(|target| PeerKey::new(target.address, target.interface.clone()))
+        .collect();
+    assert_eq!(applied, peers);
 }

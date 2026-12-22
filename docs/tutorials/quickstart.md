@@ -59,14 +59,16 @@ include it. The tarball commands above remain the manual equivalent. The
 [deployment guide](../how-to/deployment.md#verified-installer) covers the
 installer's release-asset path, explicit tags, and prefix mode.
 
-`rs-config-render` is the
-[IXP route-server config renderer](../../tools/rs-config-render/README.md);
-nothing below uses it, but it is in the same archive, so install it here
-rather than hunting for it the day you stand up a route server. The
-tarball also ships man pages, shell completions, and version-matched
-monitoring payloads under `share/`. The Grafana dashboards and Prometheus
-rules live in `share/monitoring/`; verify the alert pack without changing
-its relative `rule_files` reference:
+`rs-config-render` is the [IXP route-server config
+renderer](../../tools/rs-config-render/README.md); nothing below uses it, but
+it is in the same archive, so install it here rather than hunting for it the
+day you stand up a route server. The tarball also ships man pages, shell
+completions, and version-matched monitoring payloads under `share/`, plus the
+gRPC schema (`share/proto/`), route-server and route-reflector starter files
+(`share/examples/`), and the snapshot adapters for `rbgp diff advertised`
+(`share/ribsnap/`). The Grafana dashboards and Prometheus rules live in
+`share/monitoring/`; verify the alert pack without changing its relative
+`rule_files` reference:
 
 ```bash
 (cd share/monitoring && promtool test rules rustbgpd-alerts_test.yml)
@@ -383,10 +385,13 @@ First adapt the `lab` config from step 2 for a container. State under `/tmp`
 is outside the mounted volume. On the bridge network, a published port also
 can't reach a metrics listener on `127.0.0.1`. For host networking, leave the
 `prometheus_addr` line out of this command to keep metrics on `127.0.0.1`.
+The command also restores port 179, which the container publishes, if you
+changed it to 1179 in step 3.
 
 ```bash
 sed -i \
   -e 's#/tmp/rustbgpd#/var/lib/rustbgpd#g' \
+  -e 's/^listen_port = 1179/listen_port = 179/' \
   -e 's#^prometheus_addr = .*#prometheus_addr = "0.0.0.0:9179"#' \
   config.toml
 ```

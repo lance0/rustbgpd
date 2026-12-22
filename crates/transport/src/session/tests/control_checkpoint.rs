@@ -155,6 +155,7 @@ async fn live_policy_change_precedes_the_read_behind_it() {
     let (reply, mut installed) = oneshot::channel();
     commands
         .try_send(PeerCommand::UpdateImportPolicy {
+            limits: None,
             policy: Some(Box::new(PolicyChain::new(vec![Policy {
                 entries: vec![],
                 default_action: PolicyAction::Deny,
@@ -336,6 +337,7 @@ async fn route_refresh_is_one_priority_frame_and_keeps_errors() {
         .handle_command(PeerCommand::SendRouteRefresh {
             afi: Afi::Ipv4,
             safi: Safi::Unicast,
+            replay_retained: false,
             reply,
         })
         .await;
@@ -350,6 +352,7 @@ async fn route_refresh_is_one_priority_frame_and_keeps_errors() {
         .handle_command(PeerCommand::SendRouteRefresh {
             afi: Afi::Ipv4,
             safi: Safi::Unicast,
+            replay_retained: false,
             reply,
         })
         .await;
@@ -361,6 +364,7 @@ async fn route_refresh_is_one_priority_frame_and_keeps_errors() {
         .handle_command(PeerCommand::SendRouteRefresh {
             afi: Afi::Ipv6,
             safi: Safi::Unicast,
+            replay_retained: false,
             reply,
         })
         .await;
@@ -382,6 +386,7 @@ async fn route_refresh_is_one_priority_frame_and_keeps_errors() {
     member.handle_read_during_wait(PeerCommand::SendRouteRefresh {
         afi: Afi::Ipv4,
         safi: Safi::Unicast,
+        replay_retained: false,
         reply,
     });
     member.serve_deferred_reads();
@@ -726,6 +731,7 @@ async fn a_close_drain_that_encodes_for_its_group_serves_no_later_command() {
             .try_send(PeerCommand::SendRouteRefresh {
                 afi: Afi::Ipv4,
                 safi: Safi::Unicast,
+                replay_retained: false,
                 reply,
             })
             .unwrap();

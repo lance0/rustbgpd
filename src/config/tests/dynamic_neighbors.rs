@@ -95,6 +95,14 @@ fn dynamic_open_enforces_only_the_configured_asn_constraint() {
     ] {
         let cfg = parse(&dynamic_modes_toml(fields, asn)).unwrap();
         let peer = resolve_dynamic_modes(&cfg, asn).transport_config.peer;
+        let group = &cfg.dynamic_neighbors[0].peer_group;
+        for from in [65001, 65002, 65003] {
+            assert_eq!(
+                cfg.dynamic_range_accepts_asn(asn, group, u32::from(from)),
+                validate_open(&open_from(from), &peer).is_ok(),
+                "{fields}: AS {from}"
+            );
+        }
         let local = validate_open(&open_from(65001), &peer);
         if accepts_local {
             local.unwrap();
@@ -146,8 +154,8 @@ fn dynamic_discard_attributes_require_route_server_client_group_mode() {
 
 #[test]
 fn valid_dynamic_peer_modes_resolve_cluster_and_transport() {
-    // Load-bearing: removing the dynamic cluster scan loses both cluster
-    // assertions; treating wildcard ASN 0 as iBGP or dropping group inheritance
+    // Load-bearing: removing the dynamic cluster scan loses the cluster
+    // assertion; treating wildcard ASN 0 as iBGP or dropping group inheritance
     // breaks the valid route-server controls and resolved transport tuple.
     let rr = parse(&dynamic_modes_toml(
         "route_reflector_client = true\norr_vantage = \"192.0.2.7\"",
@@ -161,9 +169,8 @@ fn valid_dynamic_peer_modes_resolve_cluster_and_transport() {
         (
             rr_resolved.transport_config.route_reflector_client,
             rr_resolved.transport_config.orr_vantage,
-            rr_resolved.transport_config.cluster_id,
         ),
-        (true, Some("192.0.2.7".parse().unwrap()), cluster_id)
+        (true, Some("192.0.2.7".parse().unwrap()))
     );
 
     let rs_fields = "route_server_client = true\nper_client_best = true\n\

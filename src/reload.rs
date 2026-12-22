@@ -304,6 +304,7 @@ pub(crate) fn build_peer_mgr_config(
         fast_external_failover: tc.fast_external_failover,
         interpret_rfc1997: tc.interpret_rfc1997,
         accept_origin_validation_state: tc.accept_origin_validation_state,
+        retain_pre_policy: tc.retain_pre_policy,
         rs_control_communities: tc.rs_control_communities,
         remove_private_as: tc.remove_private_as,
         discard_path_attributes: tc.discard_path_attributes.clone(),
@@ -1323,11 +1324,22 @@ async fn mark_tcp_ao_failed(
     }
 }
 
+/// Index a config's static neighbors, so a pass over another config's
+/// neighbors does not search the whole list for each one.
+fn neighbors_by_key(
+    config: &Config,
+) -> std::collections::HashMap<(&str, Option<&str>), &config::Neighbor> {
+    config
+        .neighbors
+        .iter()
+        .map(|neighbor| (config::neighbor_key(neighbor), neighbor))
+        .collect()
+}
+
 fn copy_tcp_ao_runtime_fields(target: &mut Config, source: &Config) {
+    let desired_by_key = neighbors_by_key(source);
     for neighbor in &mut target.neighbors {
-        if let Some(desired) = source.neighbors.iter().find(|candidate| {
-            candidate.address == neighbor.address && candidate.interface == neighbor.interface
-        }) {
+        if let Some(desired) = desired_by_key.get(&config::neighbor_key(neighbor)) {
             neighbor.tcp_ao.clone_from(&desired.tcp_ao);
         }
     }
@@ -1351,12 +1363,19 @@ fn evpn_runtime_changed(new_config: &Config, current: &Config) -> bool {
 }
 
 fn copy_outbound_prefix_limit_fields(target: &mut Config, source: &Config) {
+    let desired_by_key = neighbors_by_key(source);
     for neighbor in &mut target.neighbors {
-        if let Some(desired) = source.neighbors.iter().find(|desired| {
-            desired.address == neighbor.address && desired.interface == neighbor.interface
-        }) {
-            neighbor.max_prefixes_out_ipv4_unicast = desired.max_prefixes_out_ipv4_unicast;
-            neighbor.max_prefixes_out_ipv6_unicast = desired.max_prefixes_out_ipv6_unicast;
+        let desired = desired_by_key
+            .get(&config::neighbor_key(neighbor))
+            .map(|desired| {
+                (
+                    desired.max_prefixes_out_ipv4_unicast,
+                    desired.max_prefixes_out_ipv6_unicast,
+                )
+            });
+        if let Some((ipv4, ipv6)) = desired {
+            neighbor.max_prefixes_out_ipv4_unicast = ipv4;
+            neighbor.max_prefixes_out_ipv6_unicast = ipv6;
         }
     }
     for (name, group) in &mut target.peer_groups {
@@ -18157,6 +18176,7 @@ remote_asn = 65002
                     fast_external_failover: true,
                     interpret_rfc1997: true,
                     accept_origin_validation_state: false,
+                    retain_pre_policy: false,
                     rs_control_communities: false,
                     remove_private_as: RemovePrivateAs::Disabled,
                     discard_path_attributes: std::sync::Arc::from([]),
@@ -18286,6 +18306,7 @@ remote_asn = 65002
                     fast_external_failover: true,
                     interpret_rfc1997: true,
                     accept_origin_validation_state: false,
+                    retain_pre_policy: false,
                     rs_control_communities: false,
                     remove_private_as: RemovePrivateAs::Disabled,
                     discard_path_attributes: std::sync::Arc::from([]),

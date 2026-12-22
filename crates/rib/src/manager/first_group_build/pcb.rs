@@ -63,6 +63,9 @@ impl FirstGroupPcb {
                 *behind_turns = 0;
                 self.pace = RepairPace::Watching;
             }
+            // The rejoin left: its turns are not the next one's. Keep the
+            // rest of the founder's equal turns.
+            (RepairPace::Sharing(_), false) => *behind_turns = 0,
             (RepairPace::Burst(_), true) => self.pace = RepairPace::Sharing(REGISTRATION_PAGE_SIZE),
             _ => {}
         }

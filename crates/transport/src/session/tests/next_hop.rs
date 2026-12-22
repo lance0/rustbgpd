@@ -2777,6 +2777,7 @@ pub(super) fn local_ipv6_nexthop_update(
         gr_peer_restart_time_max: config.gr_peer_restart_time_max,
         local_ipv6_nexthop: value,
         remove_private_as: config.remove_private_as,
+        retain_pre_policy: config.retain_pre_policy,
     }
 }
 

@@ -1571,11 +1571,25 @@ async fn idle_dynamic_release_clears_dynamic_max_prefix_latch() {
     assert_dynamic_neighbor_capacity(&mgr.metrics, 0.0, 100.0, 100.0, 0.0);
 }
 
+/// The dynamic test manager with these ranges of `ix-members` configured.
+fn manager_with_ranges(prefixes: &[&str]) -> PeerManager {
+    let mut mgr = dynamic_test_manager();
+    let range = mgr.current_config.dynamic_neighbors.remove(0);
+    mgr.current_config.dynamic_neighbors = (prefixes.iter())
+        .map(|prefix| crate::config::DynamicNeighborConfig {
+            prefix: (*prefix).to_string(),
+            ..range.clone()
+        })
+        .collect();
+    mgr.dynamic_ranges = PeerManager::parse_dynamic_ranges(&mgr.current_config);
+    mgr
+}
+
 /// Load-bearing transaction-bounce proof: removing the pre-filter policy sync
 /// leaves the matching disabled dynamic peer on `None` instead of 30 seconds.
 #[tokio::test]
 async fn bounce_dynamic_peers_signals_only_matching_enabled_dynamic_sessions() {
-    let mut mgr = dynamic_test_manager();
+    let mut mgr = manager_with_ranges(&["10.30.0.0/16", "10.40.0.0/16"]);
     mgr.current_config
         .peer_groups
         .get_mut("ix-members")
@@ -1659,11 +1673,14 @@ async fn bounce_dynamic_peers_signals_only_matching_enabled_dynamic_sessions() {
                 peer_group: "ix-members".to_string(),
             }],
             &[],
+            u64::MAX,
         )
         .await;
 
     assert_eq!(outcome.signaled, 1, "{outcome:?}");
     assert!(outcome.failures.is_empty(), "{outcome:?}");
+    // Its own range accepts it, and is not one of those that changed.
+    assert!(outcome.kept.is_empty(), "{outcome:?}");
     wait_counter(&matched_counters.stop_for_reconnect, 1).await;
     for counters in [&static_counters, &other_range_counters, &disabled_counters] {
         assert_eq!(counters.stop_for_reconnect.load(Ordering::SeqCst), 0);
@@ -1686,9 +1703,90 @@ async fn bounce_dynamic_peers_signals_only_matching_enabled_dynamic_sessions() {
     assert!(managed.is_dynamic);
 }
 
+/// A purge takes the members the ranges in force accept, whatever range
+/// accepted them, and nothing else at their addresses.
+#[tokio::test]
+async fn dynamic_purge_follows_the_ranges_in_force() {
+    let mut mgr = manager_with_ranges(&["10.30.0.0/25"]);
+    let accepted = IpAddr::V4(Ipv4Addr::new(10, 30, 0, 0));
+    let mut members = Vec::new();
+    for (session_id, octet) in (11..).zip([5, 6, 7, 200]) {
+        let addr = IpAddr::V4(Ipv4Addr::new(10, 30, 0, octet));
+        let counters = Arc::new(FakePeerCounters::default());
+        let handle = fake_peer_handle(addr, SessionState::Established, None, counters.clone());
+        insert_test_dynamic_managed_peer(
+            &mut mgr,
+            addr,
+            session_id,
+            handle,
+            true,
+            accepted,
+            24,
+            "ix-members",
+        );
+        members.push((addr, counters));
+    }
+    mgr.peers.get_mut(&key(members[1].0)).unwrap().enabled = false;
+    // An interface-only neighbor is bound to its interface, not to a range.
+    let discovered = mgr.peers.get_mut(&key(members[2].0)).unwrap();
+    discovered.is_dynamic = false;
+    discovered.accepted_dynamic_range = None;
+    discovered.transport_config.interface_only = true;
+
+    let signaled = mgr.purge_dynamic_group_inheritors("ix-members").await;
+
+    assert_eq!(signaled, Ok(1));
+    wait_counter(&members[0].1.purge_reset, 1).await;
+    for (addr, counters) in &members {
+        let purged = u32::from(*addr == members[0].0);
+        assert_eq!(
+            counters.purge_reset.load(Ordering::SeqCst),
+            purged,
+            "{addr}"
+        );
+        assert_eq!(counters.stop_for_reconnect.load(Ordering::SeqCst), 0);
+        assert!(mgr.peers.contains_key(&key(*addr)));
+    }
+}
+
+/// A range that takes any AS takes only external ones into a group that
+/// requires eBGP. A member of the local AS could not come back.
+#[tokio::test]
+async fn dynamic_purge_keeps_a_member_whose_as_its_group_no_longer_accepts() {
+    let mut mgr = manager_with_ranges(&["10.30.0.0/16"]);
+    let group = mgr.current_config.peer_groups.get_mut("ix-members");
+    group.unwrap().route_server_client = Some(true);
+    let mut members = Vec::new();
+    // The last has not sent its OPEN yet.
+    for (session_id, asn) in (11..).zip([65030, 65001, 0]) {
+        let addr = IpAddr::V4(Ipv4Addr::new(10, 30, 0, u8::try_from(session_id).unwrap()));
+        let counters = Arc::new(FakePeerCounters::default());
+        let handle = fake_peer_handle(addr, SessionState::Established, None, counters.clone());
+        insert_test_dynamic_managed_peer(
+            &mut mgr,
+            addr,
+            session_id,
+            handle,
+            true,
+            IpAddr::V4(Ipv4Addr::new(10, 30, 0, 0)),
+            16,
+            "ix-members",
+        );
+        mgr.peers.get_mut(&key(addr)).unwrap().remote_asn = asn;
+        members.push(counters);
+    }
+
+    let signaled = mgr.purge_dynamic_group_inheritors("ix-members").await;
+
+    assert_eq!(signaled, Ok(2));
+    wait_counter(&members[0].purge_reset, 1).await;
+    wait_counter(&members[2].purge_reset, 1).await;
+    assert_eq!(members[1].purge_reset.load(Ordering::SeqCst), 0);
+}
+
 #[tokio::test]
 async fn bounce_dynamic_peers_reports_signaling_failures_per_peer() {
-    let mut mgr = dynamic_test_manager();
+    let mut mgr = manager_with_ranges(&["10.30.0.0/16"]);
 
     // A handle whose session task is already gone: the stop signal fails.
     let (dead_tx, dead_rx) = mpsc::channel(1);
@@ -1732,6 +1830,7 @@ async fn bounce_dynamic_peers_reports_signaling_failures_per_peer() {
                 peer_group: "ix-members".to_string(),
             }],
             &[],
+            u64::MAX,
         )
         .await;
 
@@ -1752,7 +1851,7 @@ async fn bounce_dynamic_peers_reports_signaling_failures_per_peer() {
 
 #[tokio::test]
 async fn purge_dynamic_peers_signals_primary_and_pending_collision_generations() {
-    let mut mgr = dynamic_test_manager();
+    let mut mgr = manager_with_ranges(&["10.30.0.0/16"]);
     let addr = IpAddr::V4(Ipv4Addr::new(10, 30, 0, 5));
     let primary = Arc::new(FakePeerCounters::default());
     let pending = Arc::new(FakePeerCounters::default());
@@ -1779,7 +1878,11 @@ async fn purge_dynamic_peers_signals_primary_and_pending_collision_generations()
     };
 
     let outcome = mgr
-        .bounce_dynamic_peers_for_ranges(std::slice::from_ref(&range), std::slice::from_ref(&range))
+        .bounce_dynamic_peers_for_ranges(
+            std::slice::from_ref(&range),
+            std::slice::from_ref(&range),
+            u64::MAX,
+        )
         .await;
 
     assert_eq!(outcome.signaled, 1, "{outcome:?}");
@@ -1792,7 +1895,7 @@ async fn purge_dynamic_peers_signals_primary_and_pending_collision_generations()
 
 #[tokio::test]
 async fn dynamic_purge_pending_admission_failure_leaves_primary_untouched() {
-    let mut mgr = dynamic_test_manager();
+    let mut mgr = manager_with_ranges(&["10.30.0.0/16"]);
     let addr = IpAddr::V4(Ipv4Addr::new(10, 30, 0, 5));
     let primary = Arc::new(FakePeerCounters::default());
     insert_test_dynamic_managed_peer(
@@ -1820,7 +1923,11 @@ async fn dynamic_purge_pending_admission_failure_leaves_primary_untouched() {
     };
 
     let outcome = mgr
-        .bounce_dynamic_peers_for_ranges(std::slice::from_ref(&range), std::slice::from_ref(&range))
+        .bounce_dynamic_peers_for_ranges(
+            std::slice::from_ref(&range),
+            std::slice::from_ref(&range),
+            u64::MAX,
+        )
         .await;
 
     assert_eq!(outcome.signaled, 0, "{outcome:?}");
@@ -1834,7 +1941,7 @@ async fn dynamic_purge_pending_admission_failure_leaves_primary_untouched() {
 
 #[tokio::test]
 async fn dynamic_purge_primary_admission_failure_retires_purged_pending_generation() {
-    let mut mgr = dynamic_test_manager();
+    let mut mgr = manager_with_ranges(&["10.30.0.0/16"]);
     let addr = IpAddr::V4(Ipv4Addr::new(10, 30, 0, 5));
     let (dead_tx, dead_rx) = mpsc::channel(1);
     drop(dead_rx);
@@ -1869,7 +1976,11 @@ async fn dynamic_purge_primary_admission_failure_retires_purged_pending_generati
     };
 
     let outcome = mgr
-        .bounce_dynamic_peers_for_ranges(std::slice::from_ref(&range), std::slice::from_ref(&range))
+        .bounce_dynamic_peers_for_ranges(
+            std::slice::from_ref(&range),
+            std::slice::from_ref(&range),
+            u64::MAX,
+        )
         .await;
 
     assert_eq!(outcome.signaled, 0, "{outcome:?}");
@@ -2175,6 +2286,16 @@ async fn neighbor_policy_reads_with_a_stale_scope_are_not_found() {
                 peer: key.clone(),
                 after: None,
                 page_size: None,
+                reply,
+            }),
+        )
+        .await;
+        assert_eq!(response.await.unwrap().is_some(), managed, "{key}");
+
+        let (reply, response) = oneshot::channel();
+        let _ = Box::pin(
+            mgr.dispatch_command(PeerManagerCommand::GetPrePolicyReader {
+                peer: key.clone(),
                 reply,
             }),
         )

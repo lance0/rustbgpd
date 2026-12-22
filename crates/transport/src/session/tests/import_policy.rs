@@ -797,6 +797,7 @@ async fn query_import_policy_term_hits_snapshots_without_counting() {
         let (reply_tx, reply_rx) = oneshot::channel();
         let _ = session
             .handle_command(PeerCommand::UpdateImportPolicy {
+                limits: None,
                 policy: Some(Box::new(chain)),
                 install: crate::handle::ImportPolicyInstall::Change,
                 reply: reply_tx,
@@ -923,6 +924,7 @@ async fn query_import_policy_term_hits_snapshots_without_counting() {
     drop(lost_ack);
     let _ = session
         .handle_command(PeerCommand::UpdateImportPolicy {
+            limits: None,
             policy: Some(Box::new(candidate)),
             install: crate::handle::ImportPolicyInstall::Change,
             reply,
@@ -948,6 +950,7 @@ async fn query_import_policy_term_hits_snapshots_without_counting() {
     let (reply, response) = oneshot::channel();
     let _ = session
         .handle_command(PeerCommand::UpdateImportPolicy {
+            limits: None,
             policy: None,
             install: crate::handle::ImportPolicyInstall::Change,
             reply,
@@ -1208,6 +1211,7 @@ async fn explain_statement_trace_attributes_hit_and_skips_stale() {
     let (reply_tx, reply_rx) = oneshot::channel();
     let _ = session
         .handle_command(PeerCommand::UpdateImportPolicy {
+            limits: None,
             policy: Some(Box::new(chain)),
             install: crate::handle::ImportPolicyInstall::Change,
             reply: reply_tx,
@@ -1902,6 +1906,7 @@ async fn import_change_without_route_refresh_is_refused_by_the_session() {
         let (reply, response) = oneshot::channel();
         let _ = session
             .handle_command(PeerCommand::UpdateImportPolicy {
+                limits: None,
                 policy: policy.map(Box::new),
                 install,
                 reply,

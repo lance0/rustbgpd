@@ -159,8 +159,8 @@ const GR_MARKER_IO_DEADLINE: Duration = Duration::from_secs(5);
 /// actor round trip, so the bound matches the five-second actor drains below
 /// rather than any mutation budget.
 const RUNTIME_CONFIG_DRAIN_DEADLINE: Duration = Duration::from_secs(5);
-/// How long shutdown waits for the RIB's primary queue to admit
-/// `BeginClose`; the same bound as the EVPN originator drains after it.
+/// Shared by primary queue admission and the entire `BeginClose` turn,
+/// including time behind a paced departure or first group build.
 const RIB_BEGIN_CLOSE_DEADLINE: Duration = Duration::from_secs(5);
 static MARKER_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static WARM_CHECKPOINT_REVISION: AtomicU64 = AtomicU64::new(0);
@@ -4033,15 +4033,16 @@ async fn shutdown_wait<T>(
     }
 }
 
-/// Shutdown step 1.9a-close: queue `BeginClose` on the RIB's primary lane,
-/// for at most `deadline`. `Completed(false)`: the RIB is gone.
+/// Wait for the close turn itself: a query can pass a held `BeginClose`.
+/// `Completed(false)` means the primary lane or the reply was dropped.
 async fn begin_rib_outbound_close(
     rib_tx: &mpsc::Sender<RibUpdate>,
     deadline: Duration,
     stop_waiting: &tokio_util::sync::CancellationToken,
 ) -> ShutdownWait<bool> {
     shutdown_wait(Some(deadline), stop_waiting, async {
-        rib_tx.send(RibUpdate::BeginClose).await.is_ok()
+        let (reply, done) = oneshot::channel();
+        rib_tx.send(RibUpdate::BeginClose { reply }).await.is_ok() && done.await.is_ok()
     })
     .await
 }
@@ -6591,10 +6592,11 @@ async fn run<T>(
 
     // ADR-0085: resolved [[ethernet_segments]] interface bindings.
     // Initial value from the startup config; the reload apply
-    // republishes on every committed config advance. Two consumers:
-    // the link-drain coordinator (spawned further below) and the
-    // segment actor (bound-ness is the "locally attached" half of the
-    // decision 5 bias-eligibility condition).
+    // republishes on every committed config advance. The link-drain
+    // coordinator (spawned further below) sees committed bindings only.
+    // The segment actor (bound-ness is the "locally attached" half of the
+    // decision 5 bias-eligibility condition) has its own channel, which
+    // also carries the bindings of segments that an apply is adding.
     let initial_es_link_bindings = config
         .resolve_es_link_bindings(&evpn_auto_lacp_esis)
         .unwrap_or_else(|error| {
@@ -6605,6 +6607,8 @@ async fn run<T>(
     let (es_link_bindings_tx, es_link_bindings_rx) =
         watch::channel::<evpn_es_link_drain::EsLinkBindings>(Arc::new(initial_es_link_bindings));
     let es_link_bindings_tx = Arc::new(es_link_bindings_tx);
+    let (evpn_segment_link_bindings_tx, evpn_segment_link_bindings_rx) =
+        watch::channel(es_link_bindings_rx.borrow().clone());
 
     // EVPN Ethernet Segment orchestrator (Gate 8 multihoming
     // foundation — observable DF election, no enforcement). Its
@@ -6629,7 +6633,7 @@ async fn run<T>(
         evpn_dataplane_handle
             .as_ref()
             .map(evpn_dataplane::EvpnDataplaneHandle::same_esi_bias_sender),
-        Some(es_link_bindings_tx.subscribe()),
+        Some(evpn_segment_link_bindings_rx),
         metrics.clone(),
         evpn_segment_shutdown.clone(),
     );
@@ -6856,6 +6860,7 @@ async fn run<T>(
     .with_accepted_source(accepted_rx.clone())
     .with_metrics(metrics.clone())
     .with_es_link_bindings_publisher(es_link_bindings_tx.clone())
+    .with_segment_link_bindings_publisher(evpn_segment_link_bindings_tx)
     .with_core_isolation_publisher(Arc::new(core_isolation_tx))
     .with_forwarding_state(local_forwarding_state.clone())
     .with_auto_lacp_esis(evpn_auto_lacp_esis)
@@ -7545,6 +7550,7 @@ async fn run<T>(
             fast_external_failover: transport_config.fast_external_failover,
             interpret_rfc1997: transport_config.interpret_rfc1997,
             accept_origin_validation_state: transport_config.accept_origin_validation_state,
+            retain_pre_policy: transport_config.retain_pre_policy,
             rs_control_communities: transport_config.rs_control_communities,
             remove_private_as: transport_config.remove_private_as,
             discard_path_attributes: transport_config.discard_path_attributes.clone(),
@@ -8618,23 +8624,22 @@ async fn run<T>(
     // against channel capacity alone, not the peer's outbound credit, so a
     // receiver whose queue holds its whole credit still gets them ahead of
     // its Cease.
-    // This orders state only: a withdrawal still needs room in its
-    // session's channel and reaches the wire only within the close budget.
-    // Bounded: a primary queue that never drains must not keep the peer
-    // manager from starting its own bounded session close.
+    // Wait for the RIB's own withdrawal attempts before the peer manager
+    // starts closing sessions: a session stops draining at an empty queue.
+    // This does not wait for socket writes or guarantee channel space.
     let begin_close =
         begin_rib_outbound_close(&rib_tx, RIB_BEGIN_CLOSE_DEADLINE, &stop_waiting).await;
     match begin_close {
         ShutdownWait::Completed(true) => {}
         ShutdownWait::Completed(false) => {
             warn!(
-                "RIB closed before the outbound close began; shutdown withdrawals may wait on credit"
+                "RIB outbound close was not acknowledged; sessions may close before withdrawals are queued"
             );
         }
         _ => {
             warn!(
                 reason = begin_close.abandoned().unwrap_or("unknown"),
-                "stopped waiting to begin the RIB outbound close; shutdown withdrawals may wait on credit"
+                "stopped waiting for the RIB outbound close; sessions may close before withdrawals are queued"
             );
         }
     }
@@ -11276,6 +11281,9 @@ mod tests {
         let ordered_stages = [
             find("_evpn_apply_fence_guard = evpn_apply_fence"),
             find(
+                "begin_rib_outbound_close(&rib_tx, RIB_BEGIN_CLOSE_DEADLINE, &stop_waiting).await",
+            ),
+            find(
                 "if let Some(handle) = evpn_originator_handle {\n        info!(\"draining EVPN originator\");\n        handle.shutdown().await;",
             ),
             find(
@@ -11989,16 +11997,62 @@ mod tests {
         );
     }
 
-    /// A primary RIB queue that never drains holds `BeginClose` only until
-    /// its deadline, with no second signal; a queue with room admits it.
+    #[tokio::test(start_paused = true)]
+    async fn begin_close_waits_for_the_turn_not_just_admission() {
+        for acknowledge in [true, false] {
+            let stop = tokio_util::sync::CancellationToken::new();
+            let (tx, mut rx) = mpsc::channel(1);
+            let mut close = std::pin::pin!(begin_rib_outbound_close(
+                &tx,
+                RIB_BEGIN_CLOSE_DEADLINE,
+                &stop
+            ));
+            let update = tokio::select! {
+                biased;
+                outcome = &mut close => panic!("closed before dispatch: {outcome:?}"),
+                update = rx.recv() => update.unwrap(),
+            };
+            let RibUpdate::BeginClose { reply } = update else {
+                panic!("expected BeginClose");
+            };
+            if acknowledge {
+                reply.send(()).unwrap();
+            } else {
+                drop(reply);
+            }
+            assert_eq!(close.await, ShutdownWait::Completed(acknowledge));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn begin_close_shares_one_deadline_between_queue_and_held_turn() {
+        let stop = tokio_util::sync::CancellationToken::new();
+        let (tx, mut rx) = mpsc::channel(1);
+        let slot = tx.reserve().await.unwrap();
+        let started = tokio::time::Instant::now();
+        let actor = async {
+            tokio::time::advance(Duration::from_secs(4)).await;
+            drop(slot);
+            let Some(RibUpdate::BeginClose { reply }) = rx.recv().await else {
+                panic!("expected BeginClose");
+            };
+            reply
+        };
+        let (outcome, reply) = tokio::join!(
+            biased;
+            begin_rib_outbound_close(&tx, RIB_BEGIN_CLOSE_DEADLINE, &stop),
+            actor
+        );
+        assert_eq!(outcome, ShutdownWait::DeadlineExpired);
+        assert_eq!(started.elapsed(), RIB_BEGIN_CLOSE_DEADLINE);
+        assert!(reply.is_closed());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn begin_close_gives_up_on_a_full_rib_queue_at_its_deadline() {
         let stop_waiting = tokio_util::sync::CancellationToken::new();
-        let (rib_tx, mut rib_rx) = mpsc::channel(1);
-        assert_eq!(
-            begin_rib_outbound_close(&rib_tx, RIB_BEGIN_CLOSE_DEADLINE, &stop_waiting).await,
-            ShutdownWait::Completed(true)
-        );
+        let (rib_tx, rib_rx) = mpsc::channel(1);
+        let slot = rib_tx.reserve().await.unwrap();
         let started = tokio::time::Instant::now();
         let expired = tokio::time::timeout(
             2 * RIB_BEGIN_CLOSE_DEADLINE,
@@ -12009,7 +12063,7 @@ mod tests {
         assert_eq!(expired, ShutdownWait::DeadlineExpired);
         assert_eq!(started.elapsed(), RIB_BEGIN_CLOSE_DEADLINE);
         assert!(!stop_waiting.is_cancelled());
-        assert!(matches!(rib_rx.try_recv(), Ok(RibUpdate::BeginClose)));
+        drop(slot);
         drop(rib_rx);
         assert_eq!(
             begin_rib_outbound_close(&rib_tx, RIB_BEGIN_CLOSE_DEADLINE, &stop_waiting).await,
@@ -14768,6 +14822,7 @@ peer_group = "plain"
                     next_hop_ownership: None,
                     interpret_rfc1997: None,
                     accept_origin_validation_state: None,
+                    retain_pre_policy: None,
                     rs_control_communities: None,
                     role: None,
                     strict_role: None,
@@ -14843,6 +14898,7 @@ peer_group = "plain"
                     next_hop_ownership: None,
                     interpret_rfc1997: None,
                     accept_origin_validation_state: None,
+                    retain_pre_policy: None,
                     rs_control_communities: None,
                     role: None,
                     strict_role: None,
@@ -14918,6 +14974,7 @@ peer_group = "plain"
                     next_hop_ownership: None,
                     interpret_rfc1997: None,
                     accept_origin_validation_state: None,
+                    retain_pre_policy: None,
                     rs_control_communities: None,
                     role: None,
                     strict_role: None,

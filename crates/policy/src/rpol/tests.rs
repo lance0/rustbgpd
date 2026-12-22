@@ -7342,6 +7342,15 @@ policy peer-guard {
 
     #[test]
     fn dry_run_retries_both_frames_when_only_one_handle_is_shared() {
+        retry_frames(false);
+    }
+
+    #[test]
+    fn export_retries_all_frames_across_an_inactive_predicate() {
+        retry_frames(true);
+    }
+
+    fn retry_frames(export: bool) {
         let left = asn_handle("left", &[64500]);
         let right = asn_handle("right", &[64501]);
         let bindings = bindings_for(&[Arc::clone(&left), Arc::clone(&right)]);
@@ -7374,9 +7383,32 @@ policy peer-guard {
                 ]));
             })));
         })));
-        let [before, after] = crate::PinnedFrame::pin_all([&installed, &candidate]);
         let mut ctx = route_ctx(v4(10, 0, 0, 0, 24), &[], RpkiValidation::NotFound);
         ctx.origin_asn = Some(64500);
+        if export {
+            let frames = crate::PinnedFrame::pin_group(
+                &[Some(&installed), None, Some(&candidate)].into_iter(),
+            );
+            assert!(crate::datasets::AFTER_DATASET_PIN.take().is_none());
+            let hits = crate::PolicyHitCounters::for_chain(&installed);
+            assert_eq!(
+                frames[0]
+                    .evaluate_with_attribution(&installed, &ctx, Some(&hits))
+                    .0
+                    .action,
+                PolicyAction::Deny
+            );
+            assert_eq!(hits.evals(), 1);
+            assert_eq!(
+                frames[2]
+                    .evaluate_with_attribution(&candidate, &ctx, None)
+                    .0
+                    .action,
+                PolicyAction::Deny
+            );
+            return;
+        }
+        let [before, after] = crate::PinnedFrame::pin_all([&installed, &candidate]);
         assert_eq!(
             candidate.evaluate_pinned(&ctx, &after).action,
             PolicyAction::Deny

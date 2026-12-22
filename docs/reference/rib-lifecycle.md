@@ -44,17 +44,17 @@ finishes the unit it is in, and one unit can be a whole table.
 
 | Shape | [Session comes up](#session-comes-up) | [Steady state](#steady-state) | [Receiver falls behind](#receiver-falls-behind) | [Refresh, ORF, RTC](#refresh-orf-and-rt-constrain) | [Policy change](#policy-or-config-change) | [Restart](#restart) | [Session ends](#session-ends) |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Plain unicast, grouped | Table build **paced** ([receipt](../perf/first-group-build-registration-2026-11.md)); initial table **paced** from 10,000 routes | Read gate and window bound the input ahead of another peer's update, not one pass | Resync **paced** from 10,000 routes | **one turn** per request; queued requests share it | Filtered routes unchanged: **bounded turns**, updates held until the inventory is sealed. Otherwise one shared turn | **paced** between batches; input held inside a batch | Selection **one turn**. Large fanout **paced** |
+| Plain unicast, grouped | Table build **paced** ([receipt](../perf/first-group-build-registration-2026-11.md)); initial table **paced** from 10,000 routes | Read gate and window bound the input ahead of another peer's update, not one pass | Resync **paced** from 10,000 routes | **one turn** per request; queued requests share it | At most 1,024 prefixes switch between permitted and denied: **bounded turns**, updates held until the inventory is sealed. Otherwise one shared turn; an eligible destination table is built in pages first | **paced** between batches; input held inside a batch | Selection **paced** above 1,024 unicast slots, otherwise one turn. Large fanout **paced** |
 | Group-shareable export policy | Single-best unicast table build and initial table **paced** | As plain | As plain | As plain | As plain | As plain; not measured with policy | As plain. Policy shape not measured |
-| Route-server control, single best | Table build **one turn**, with the first client's control index; initial table **paced** from 10,000 routes, also for each client of a rejoining cohort | As plain; not measured | As plain; not measured | As plain; not measured | As plain; not measured | As plain; not measured | As plain; not measured |
-| Configured role | Table build and initial table together in **one turn**; not measured | As plain; not measured | As plain; not measured | As plain; not measured | As plain if nothing is OTC-blocked; not measured | As plain; not measured | As plain. Role shape not measured |
-| Route-server per-client best | Cold policy-free, role-free eBGP unicast group build and initial table **paced**; with export policy, initial table **one turn** | Window; per-client ranking not measured | As plain; not measured | One turn per request, never shared | Shared cohort **one turn**; other members **paced** by command; not measured | **paced** between batches, as plain; a crowded prefix alone | Selection **one turn**. Large fanout uses narrow key pages |
+| Route-server control, single best | Table build **paced**, with the first client's control index; initial table **paced** from 10,000 routes, also for each client of a rejoining cohort | As plain; not measured | As plain; not measured | As plain; not measured | As plain; not measured | As plain; not measured | As plain; not measured |
+| Configured role | Table build and initial table together in **one turn**; not measured | As plain; not measured | Resync **one turn**; not measured | As plain; not measured | As plain if nothing is OTC-blocked; not measured | As plain; not measured | As plain. Role shape not measured |
+| Route-server per-client best | Cold policy-free, role-free eBGP unicast group build and initial table **paced**; with export policy, initial table **one turn** | Window; per-client ranking not measured | Policy-free eBGP: as plain. With export policy: resync **one turn**. Not measured | One turn per request, never shared | Shared cohort **one turn**; other members **paced** by command; not measured | **paced** between batches, as plain; a crowded prefix alone | Selection **paced** above 1,024 unicast slots, otherwise one turn. Large fanout uses narrow key pages |
 | Kept private: ORF, ORR, conditional advertisement, peer-context policy, slow-peer isolation | Initial table **one turn** per receiver; not measured | Window; work grows with receivers | **paced** row cursor; fallback resync one turn | One turn per request | Members **paced** by command, a whole-table resync each; not measured | **paced** row cursor | Large fanout **paced**. Private single-best measured |
 | Add-Path send | As kept private; not measured | As kept private | As kept private; not measured with several paths | One turn per request | As kept private | As kept private; not measured with several paths | Large fanout uses narrow key pages. Not measured |
-| Dual-stack (IPv4 and IPv6 unicast) | As its row above; one table holds both families | As its row above | As above, per family | Per family | As its row above | Each family released separately | One selection turn, separate unicast pages per AFI |
+| Dual-stack (IPv4 and IPv6 unicast) | As its row above; one table holds both families | As its row above | As above, per family | Per family | As its row above | Each family released separately | Selection as its row above; separate unicast pages per AFI |
 | Unicast plus EVPN or VPN | Table build and initial table together in **one turn**; not measured | EVPN fanout in **bounded turns**; later input waits for it | EVPN and private VPN **paced** cursor; grouped VPN: member resync one turn | One turn; RT change walks the group VPN table | Members **paced** by command; not measured | Unicast as plain; VPN and EVPN selection one turn, private rows by cursor | Large unicast fanout **paced**. EVPN and VPN selection in teardown turn. Last member's group output **paced**, including VPN and per-client best paths, unless the group owns EVPN routes |
 | Labeled unicast | Initial table one turn; not measured | One message at a time; not measured | **paced** cursor per AFI; fallback resync one turn | One turn; not measured | Members **paced** by command; not measured | Selection one turn; rows by cursor; not timed | Labeled routes in teardown turn. Not measured |
-| Group member holding a private family | Private family built in the initial-table turn | Private family staged per receiver | EVPN or labeled cursor; far behind: a capture of the group table | As the family's row | Members **paced** by command; not measured | Private family follows from the resync ticks | By family. Large unicast and FlowSpec fanout **paced** |
+| Group member holding a private family | Private family built in the initial-table turn | Private family staged per receiver | EVPN, labeled or FlowSpec cursor; far behind: a capture of the group table | As the family's row | Members **paced** by command; not measured | Private family follows from the resync ticks | By family. Large unicast and FlowSpec fanout **paced** |
 
 How to read the rows:
 
@@ -123,15 +123,19 @@ What backs each **paced** and **bounded turns** mark:
   `a_labeled_release_drains_in_steps_of_one_chunk_charged_and_unlatched` in
   [`tests/owed_labeled_cursor.rs`](../../crates/rib/src/manager/tests/owed_labeled_cursor.rs);
   for VPN, `a_vpn_release_drains_in_steps_of_one_chunk_charged_and_unlatched`
-  in [`tests/owed_vpn_cursor.rs`](../../crates/rib/src/manager/tests/owed_vpn_cursor.rs).
+  in [`tests/owed_vpn_cursor.rs`](../../crates/rib/src/manager/tests/owed_vpn_cursor.rs);
+  for FlowSpec, `flowspec_cursor_drains_in_chunks_charged_with_one_marker`
+  in [`tests/outbound_owing/flowspec_cursor.rs`](../../crates/rib/src/manager/tests/outbound_owing/flowspec_cursor.rs).
   Work counts, not timings. The cursor runs from the resync tick, and route
   input is served between ticks.
 - *Policy change, clean cohort: bounded turns.*
   [ADR-0105](../adr/0105-grouped-export-policy-transition.md) and its
   [receipt](../perf/prestaged-transition-inventory-2026-10.md): 700 peers
-  with export policy, 400,400 prefixes. The path takes only a change that
-  leaves the set of filtered routes as it was (an attribute-only
-  change). While the transition is pending
+  with export policy, 400,400 prefixes. The receipt measured an
+  attribute-only change. The path also takes a change that switches at most
+  1,024 prefixes in total between permitted and denied, within the limits
+  under [Policy or config change](#policy-or-config-change). While the
+  transition is pending
   the actor serves readiness at every poll and a bounded number of reads
   between the polls before commit. Route input waits until the inventory is
   sealed; unicast updates can then run between polls, while session
@@ -154,7 +158,10 @@ What backs each **paced** and **bounded turns** mark:
   (94 s and 86 s for one turn before the fix).
 - *Session ends.* The [departure tests](../../crates/rib/src/manager/tests/source_departure.rs)
   admit an independent UPDATE between pages for grouped unicast, private
-  unicast and FlowSpec. The [departure receipt](https://github.com/lance0/rustbgpd/pull/3933)
+  unicast and FlowSpec.
+  `grouped_source_departure_bounds_input_visits_through_exact_delivery`
+  there bounds the source slots visited per page.
+  The [departure receipt](https://github.com/lance0/rustbgpd/pull/3933)
   measures private single-path convergence at 150 receivers × 37,000 routes.
   The initial teardown turn and the limits on admission are described under
   [Session ends](#session-ends).
@@ -280,7 +287,8 @@ table, and hands updates to each session over a bounded channel.
   readiness probe is answered while route updates wait.
 - **Resync tick.** A timer that retries receivers whose channel was full
   and delivers owed rows. It fires 10 ms after some receiver has owed
-  rows the tick can run, including when a slower one-second deadline was
+  rows the tick can run, or an ORR client whose writer has room waits for a
+  resync, including when a slower one-second deadline was
   already armed, and every 10 ms while such a backlog remains. That is how
   the RIB notices returned credit, which arrives without a message. Other
   retry work waits one second; an End-of-RIB a full writer refused is
@@ -311,7 +319,7 @@ flowchart TD
     J -->|"private"| V["Own table, one turn"]
     E --> F["First member: build group table"]
     E -->|"later member or queued joiner"| T
-    F --> N["Eligible single-best unicast: paced turns. Other shapes: in the replay turn"]
+    F --> N["Eligible single-best or policy-free per-client-best unicast: paced turns. Other shapes: in the replay turn"]
     N --> T["Replay group table: eligible at 10,000+ routes or when a sparse group spans more than one page"]
     T --> X["End-of-RIB per family"]
     V --> X
@@ -321,7 +329,8 @@ A new session registers at once on a quiet or small RIB. On a large busy
 one an ordinary registration waits behind queued input: for a bounded number
 of turns if its table goes out in pages, otherwise until a turn finds no
 input queued. A session
-eligible for the paced build (single-best unicast, first member of its group)
+eligible for the paced build (single-best unicast, or policy-free eBGP
+per-client best, first member of its group)
 is deferred on any large RIB, busy or quiet, and builds the group table
 in paced turns that run between queued input. A later member skips the
 build. Every session then gets its table, in pages if it takes the paged
@@ -680,7 +689,7 @@ flowchart TD
     A["Peer sends UPDATE"] --> B["Session decodes, applies import policy"]
     B --> C{"1,536 of its routes unfinished in the RIB?"}
     C -->|"yes"| D["Stop reading the socket until 1,024"]
-    C -->|"no"| E["Primary queue"]
+    C -->|"no"| E["Primary queue, bulk session input within 16,384 shared units"]
     D --> E
     E --> F["Adj-RIB-In and best path, 1,024 routes a chunk"]
     F --> G["Window closes, one distribution pass"]
@@ -702,21 +711,34 @@ resuming at 1,024 (`IngestBudget::gate_closed` in
 [`ingest_budget.rs`](../../crates/rib/src/ingest_budget.rs),
 [ADR-0078](../adr/0078-inbound-rib-backpressure.md)). The gate closes
 after the message whose routes reach 1,536, and a message already read is
-not held for budget, so one peer's burst puts under 1,536 routes plus that
-message (of any size) ahead of another peer's update, not the whole
-burst. With 1,200-route messages that is two messages, the workload of
+not held for the session budget, so one peer's burst puts under 1,536
+routes plus that message (of any size) ahead of another peer's update, not
+the whole burst. With 1,200-route messages that is two messages, the workload of
 `unpaced_burst_leaves_at_most_two_messages_ahead_of_another_source` in
 [`tests/ingest_budget.rs`](../../crates/transport/src/session/tests/ingest_budget.rs).
+
+All sessions also share 16,384 units of queued route input
+(`FLEET_INGEST_ROUTES` in
+[`ingest_budget.rs`](../../crates/rib/src/ingest_budget.rs)).
+A message takes one unit per route, at least 16 and at most the whole bound, and returns them when the RIB
+has finished it. A decoded message waits for its units in arrival order, and
+its session stops reading meanwhile (`cause="fleet_budget"` in
+`bgp_inbound_rib_backpressure_total`). Unicast input above 1,536 routes is
+sent in chunks of about that size, never splitting a prefix; other families
+are not split. An UPDATE of 1 to 16 routes takes no units while fewer than
+two of its session's earlier free ones are unfinished.
+
 An ORF update counts as the whole budget, so a session has one unfinished
-at a time. That bound holds for ordinary reads. Two paths process frames past a
-closed gate, and those frames can be UPDATEs: while the gate stays
+at a time. The 1,536-route bound holds for ordinary reads. Two paths
+process frames past a closed gate, and those frames can be UPDATEs: while the gate stays
 closed, each hold-timer expiry that finds a complete frame admits that one
 frame, for at most eight consecutive expiries (`MAX_GATE_HOLD_ADMISSIONS`);
 and when the peer closes or the connection fails behind unread input,
 every frame already in the read buffer is processed before the TCP
 failure, once per connection (`end_unread_connection` in
-[`fsm.rs`](../../crates/transport/src/session/fsm.rs)). The wait still grows with the number of peers bursting at once, and input
-that does not come from a session is not gated.
+[`fsm.rs`](../../crates/transport/src/session/fsm.rs)). The shared bound
+limits the bulk input that many peers bursting at once can queue, not the
+time to apply it. Input that does not come from a session is not gated.
 
 **Install and select.** A message's routes enter the peer's Adj-RIB-In in
 chunks of 1,024, and best path is recomputed for the affected prefixes.
@@ -732,9 +754,12 @@ message that crosses one is finished first, so a single 1,200-prefix
 UPDATE makes a 1,200-prefix window
 (`each_window_bound_splits_queued_input` in
 [`tests/distribution_window.rs`](../../crates/rib/src/manager/tests/distribution_window.rs)
-shows a three-route threshold producing four-route windows). They limit
-how much input is coalesced, not the work or duration of the pass. The
-window ends with one distribution pass over its affected prefixes. EVPN
+shows a three-route threshold producing four-route windows). There is one
+exception: past these limits a window still takes chunks of a split large
+UPDATE that are already queued and, once it holds a chunk, UPDATEs of at most
+16 routes, as long as it stays within 16,384 routes (`SPLIT_WINDOW_ROUTES`,
+same file as the limits). The thresholds limit how much input is
+coalesced, not the work or duration of the pass. The window ends with one distribution pass over its affected prefixes. EVPN
 and FlowSpec input never joins a window; VPN and labeled unicast arrive as
 their own messages. Each of those is distributed message by message.
 
@@ -756,6 +781,10 @@ about three links per router), it took 0.7–1.2 ms at 100 routers, 3–7 ms at
 27–30 ms at 2,000 routers and 32 vantage points. It grows with the number of
 BGP-LS routes and with routers times vantage points; reading the BGP-LS
 attributes was most of the time. These are indications, not a bound.
+Up to 32 BGP-LS UPDATEs next to each other in the queue share one rebuild
+(`ORR_REBUILD_COALESCE_MAX`). The rebuild marks the clients of each changed
+vantage dirty, and the [resync tick](#receiver-falls-behind) then resyncs
+them, one client per tick.
 
 **Private receivers.** The same pass stages each private receiver in turn,
 so its cost grows with receivers times changed rows. Two known
@@ -809,16 +838,18 @@ flowchart TD
     B -->|"no, cursor family, credit or channel spent"| F["Owe the keys, stay clean"]
     F -->|"set past a quarter of the table"| G["Row cursor, 1,024 keys a step"]
     G -->|"too far behind the list"| D
-    D --> H["Resync tick: whole table, one receiver a unit"]
+    D -->|"eligible grouped unicast, 10,000+ routes"| P["Paced reconcile: rescan and sweep in pages"]
+    D -->|"otherwise"| H["Resync tick: whole table, one receiver a unit"]
 ```
 
 The diagram covers unicast, labeled unicast, VPN and EVPN. Global and
 VPN FlowSpec skip the per-receiver key set and start at the row cursor
 on the first refusal. A cursor family the receiver holds
-privately is recorded as owed and sent later in charged steps; a family it
-shares with its group, or a receiver too far behind, is resynced whole by
-the resync tick. BGP-LS and RT-Constrain have no cursor: they
-are owed only whole and drain as one family-scoped resync outside the row
+privately is recorded as owed and sent later in charged steps. An eligible
+grouped unicast member with a large table is reconciled in pages (group
+member, below). Any other member that misses a shared update, or a receiver
+too far behind, is resynced whole by the resync tick. BGP-LS and
+RT-Constrain have no cursor: they are owed only whole and drain as one family-scoped resync outside the row
 credit (whole-family drain, below).
 
 **Shared or private.** What happens depends on whether the receiver holds
@@ -915,16 +946,31 @@ counted in `bgp_rib_outbound_owing_fallback_total`.
   not delay recovery: local rules and withdrawals go out during the hold.
   Received rules wait for release, then drain from a fresh inventory.
 
-**Shutdown.** Before the sessions close, the RIB makes one attempt per
-receiver and family to send the withdrawals it is owed
-(`owing_close_flush`). An evicted receiver has no list position, so the RIB
+**Shutdown.** The daemon waits up to five seconds for the RIB to try to
+queue withdrawals before asking sessions to close. That one deadline
+includes queue admission, any wait behind a departure or first group
+build, and the withdrawal pass. If the wait expires or the RIB drops
+the reply, the daemon logs a warning and continues shutdown. The reply
+does not confirm delivery to the peer.
+
+The RIB makes one attempt per receiver and family (`owing_close_flush`).
+An evicted receiver has no list position, so the RIB
 compares the rows it was sent with what it should have now, and withdraws
 the difference, FlowSpec first
 (`begin_close_withdraws_flowspec_owed_to_an_evicted_group_member` in
 [`tests/outbound_owing/close_eviction.rs`](../../crates/rib/src/manager/tests/outbound_owing/close_eviction.rs)).
-The work grows with evicted receivers × the rows each was sent. FlowSpec is
-always compared in full. For an evicted receiver nothing is compared once
-its channel is closed or full, and a refused family is not tried again.
+A receiver waiting for a full resync (marked dirty) can also miss a
+FlowSpec withdrawal without losing its list position. Shutdown checks
+each such receiver's sent FlowSpec rules once, including VPN FlowSpec.
+A group member that lost its position but stayed clean can skip that
+check if its remaining record shows no FlowSpec changes pending.
+
+The work in this turn grows with the sum of the sent tables checked,
+not the number of rules in the Loc-RIB. There is no row limit for
+FlowSpec. The 4,096-row limit below counts live routes, not hash buckets:
+after a large table shrinks, walking a nonempty labeled, VPN, EVPN or
+FlowSpec table can still visit empty buckets. The comparison stops when
+the channel is closed or full, and a refused family is not tried again.
 These withdrawals are not sent, and the receiver drops the
 routes when its session closes, or keeps them as stale if it negotiated
 graceful restart:
@@ -934,8 +980,11 @@ graceful restart:
 - any family's, for a receiver under a policy reload hold, which admits
   nothing until the reload settles;
 - any family's, for a receiver with an EVPN recovery reset pending;
-- any family's, for a receiver marked dirty without an eviction, which only
-  the resync tick repairs;
+- unicast, labeled unicast, VPN, EVPN, BGP-LS and RT-Constrain withdrawals
+  missed by a dirty receiver without an eviction, unless recorded separately
+  as owed keys.
+  Those tables can require a full resync against shared group state or
+  routes still under selection. Shutdown does not run that resync;
 - unicast, labeled unicast, VPN or EVPN, for an evicted receiver that was
   sent more than 4,096 rows of that table (IPv4 and IPv6 counted together),
   except the owed keys a group member kept when it was evicted;
@@ -943,7 +992,8 @@ graceful restart:
   The withdrawal of a local blackhole route is exempt and still goes out;
 - unicast, for an evicted receiver, while a unicast release is still
   publishing;
-- BGP-LS and RT-Constrain, for a receiver evicted outside a group.
+- BGP-LS and RT-Constrain, for a receiver evicted outside a group, or for
+  one that still has a whole-table update queued or being sent.
 
 Owed rows that cannot drain for a reason other than credit or channel
 space (a missing encoder, EVPN recovery, a selection gate) are dropped,
@@ -988,13 +1038,17 @@ still cost work per member. [Grouped capture tests](../../crates/rib/src/manager
 and [work-count receipt](https://github.com/lance0/rustbgpd/pull/3932).
 
 Route changes, validation changes, GR and LLGR sweeps, and End-of-RIB
-leave dirty grouped members for the resync tick and record withdrawals
-they missed. Explicit recovery retries the receivers affected by the
+leave the resync of dirty grouped members and dirty ORR clients to the
+resync tick, and record withdrawals the grouped members missed. A route
+change can still send its own delta to a waiting ORR client whose writer has
+room. Explicit recovery retries the receivers affected by the
 operation. A policy replacement retries its affected peers before replying.
-A refresh retries the requester. RT-Constrain and ORR changes retry the
-receivers whose export view changed. An unrelated dirty member waits for
-the tick, normally about one second after it went dirty. A full writer
-can leave even a retried member pending. [Recovery scope tests](../../crates/rib/src/manager/tests/work_scaling/unrelated_resyncs.rs)
+A refresh retries the requester. An RT-Constrain change retries the
+receiver whose membership changed. An ORR change retries nobody at once: it
+marks the clients of each changed vantage dirty for the tick, which fires
+every 10 ms while such a client's writer has room. An unrelated dirty member
+waits for the tick, normally about one second after it went dirty. A full
+writer can leave even a retried member pending. [Recovery scope tests](../../crates/rib/src/manager/tests/work_scaling/unrelated_resyncs.rs)
 and [policy retry contract](../adr/0105-grouped-export-policy-transition.md).
 
 **The resync tick.** Owed-key drains, deferred refresh answers and dirty
@@ -1002,8 +1056,10 @@ receivers share one 25 ms poll budget per tick, and each lane takes at
 least one unit before it checks the budget. Dirty receivers are taken one
 per unit, round-robin from where the last tick stopped, and a unit always
 finishes, so one unit can be a whole table (`resync_dirty_peers` in
-[`manager/mod.rs`](../../crates/rib/src/manager/mod.rs)). An evicted
-receiver's unit ends the tick, so queued input runs before the next one.
+[`manager/mod.rs`](../../crates/rib/src/manager/mod.rs)). A unit
+that resyncs an evicted receiver, an ORR client or a receiver still dirty
+when its policy reload hold ended also ends the tick, so queued input runs
+before the next one.
 A receiver whose channel has closed is dropped without a resync.
 
 When an owed-key drain runs out of time with more receivers ready,
@@ -1373,8 +1429,8 @@ receipt:
 **Private receivers.** A receiver that holds a released family in its own
 Adj-RIB-Out is owed the family whole instead of being staged in the
 release, so its rows go out from the resync tick: by row cursor for
-unicast, labeled unicast, VPN and EVPN, and as one operation per receiver
-for FlowSpec, BGP-LS and RT-Constrain
+unicast, labeled unicast, VPN, EVPN and FlowSpec, and as one operation per
+receiver for BGP-LS and RT-Constrain
 ([Receiver falls behind](#receiver-falls-behind)). Measured for unicast
 and EVPN: 150 private receivers, 150,000 rows, each receiver carrying one
 family, in the transport harness. The longest unrelated-peer gap was
@@ -1387,9 +1443,10 @@ RT-Constrain release in one turn per family: the release recomputes the
 family's held routes and stages a group-owned VPN table in that turn
 (`recompute_released_selection_family` in
 [`selection_deferral.rs`](../../crates/rib/src/manager/selection_deferral.rs)).
-That turn still grows with receivers × rows for a dirty or forced
-receiver's pending resync, the candidate scan of an Add-Path, ORR or
-per-client-best receiver, and a deferred ROUTE-REFRESH answer. Not
+That turn still grows with receivers × rows for the pending resync of a
+dirty or forced receiver without an ORR vantage (the tick resyncs dirty and
+forced ORR receivers, one per tick), the candidate scan of an Add-Path, ORR
+or per-client-best receiver, and a deferred ROUTE-REFRESH answer. Not
 measured.
 
 **End-of-RIB after a release.** A released family other than unicast
@@ -1430,7 +1487,7 @@ flowchart TD
     C --> D{"End type"}
     B -->|"no"| D
     D -->|"graceful restart"| R["Keep routes stale"]
-    D -->|"ordinary loss"| E["Select replacement paths and remove peer state"]
+    D -->|"ordinary loss"| E["Remove peer state, select replacement paths: in pages for a large unicast-only source"]
     E -->|"large non-GR unicast or FlowSpec fanout"| F["Deliver a page to its receivers"]
     F --> G["Check the next input before another page"]
     E -->|"other fanout"| H["Distribute in teardown"]
@@ -1438,8 +1495,9 @@ flowchart TD
 
 A session end can wait behind a policy change for the same peer. Once
 teardown starts, the RIB removes the source and selects replacement paths.
-A large ordinary unicast or FlowSpec departure can continue delivering
-those changes across actor turns.
+For a large unicast-only source it selects them in pages, across actor turns.
+A large ordinary unicast or FlowSpec departure can also deliver those
+changes across actor turns.
 
 **Which end.** A plain `PeerDown` removes the peer's routes. A graceful
 restart end keeps them as stale and starts the restart timer instead
@@ -1502,7 +1560,7 @@ delivers routes, frees private tables or does both.
 | Other operator reads and summaries | Wait |
 | Graceful-restart, LLGR, refresh-window and selection-deferral timers | Wait and keep their original deadlines. The attribute-GC timer also waits. If an admitted UPDATE triggers collection or a job finishes delivering routes, a small, unsplit table is swept immediately. For a split table, either trigger requests a sweep that runs in pages after the job ends |
 | End-of-RIB hold and conditional-advertisement timers | Run only if their expiry sends nothing |
-| Dirty resync, owed rows, initial replays, and first-group registration or publication | Wait, except that an active single-best first-group build gets one private discovery or repair page after each retirement page and each admitted multi-chunk UPDATE. Per-client-best builds wait for the departure and can be restarted by a large one |
+| Dirty resync, owed rows, initial replays, and first-group registration or publication | Wait, except that an active single-best first-group build gets one private discovery or repair page after each retirement page and each route chunk of an admitted UPDATE. Per-client-best builds wait for the departure and can be restarted by a large one |
 | End-of-RIB for the job's families | If the job delivers routes, waits until it ends, including any private pages after the last withdrawal. A job that only frees private tables holds no family, but marker retries still wait |
 | Session changes, commands and other primary messages | Stay in queue order behind the job |
 
@@ -1550,10 +1608,11 @@ threshold applies to ordinary loss outside graceful restart.
   the primary queue can run once the staged page finishes its receiver
   pass. A conflicting head stays in place and holds later messages.
 - On an empty queue, or behind a head already known to conflict, the
-  actor can run consecutive delivery units for a nominal 10 ms. It divides
-  65,536 by the receiver count to size a quiet page, with a minimum of one
-  key and a maximum of 256. Dirty, forced, owing or helper-stale receivers
-  keep the narrow schedule. Mixed rosters, Add-Path send, per-client best and resolved ORR
+  actor can run consecutive delivery units for a nominal 10 ms. A quiet
+  private unicast or FlowSpec page is 65,536 divided by the receiver count,
+  with a minimum of one key and a maximum of 256. A quiet page for a plain
+  grouped unicast roster is up to 1,024 keys, whatever the roster size.
+  Dirty, forced, owing or helper-stale receivers keep the narrow schedule. Mixed rosters, Add-Path send, per-client best and resolved ORR
   keep narrow unicast key pages. The actor checks the queue between units.
   The late-arrival tests check the new best route before the last
   withdrawal for private unicast, grouped unicast and FlowSpec.

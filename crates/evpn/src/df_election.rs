@@ -811,4 +811,76 @@ mod tests {
         let b: IpAddr = Ipv4Addr::new(10, 0, 0, 10).into();
         assert!(a < b);
     }
+
+    /// Every edge computes the same single forwarder from the same candidates,
+    /// in any arrival order. The addresses mix both families, and the small
+    /// value ranges make preference and weight ties common.
+    #[test]
+    fn every_edge_and_arrival_order_agrees_on_one_forwarder() {
+        // 0.0.0.2 and ::2 carry the same low 31 bits, so their HRW weights tie.
+        let addresses = ["::2", "10.0.0.10", "0.0.0.2", "10.0.0.2"].map(ip);
+        let members = [vni(1), vni(2), vni(3), vni(101)];
+        let election = DfElection::new(esi(1), members);
+        let mut settings = vec![
+            (DfAlgorithm::DefaultModulo, 32_767, false),
+            (DfAlgorithm::HighestRandomWeight, 32_767, false),
+        ];
+        for algorithm in [
+            DfAlgorithm::HighestPreference,
+            DfAlgorithm::LowestPreference,
+        ] {
+            for preference in [1, 2] {
+                for dont_preempt in [false, true] {
+                    settings.push((algorithm, preference, dont_preempt));
+                }
+            }
+        }
+        for count in 1..=addresses.len() {
+            // Each candidate takes each of the settings independently.
+            for mut choice in 0..settings.len().pow(u32::try_from(count).unwrap()) {
+                let mut candidates = Vec::new();
+                for &originator_ip in &addresses[..count] {
+                    let (df_algorithm, df_preference, df_dont_preempt) =
+                        settings[choice % settings.len()];
+                    choice /= settings.len();
+                    candidates.push(DfCandidate {
+                        originator_ip,
+                        df_preference,
+                        df_dont_preempt,
+                        df_algorithm,
+                    });
+                }
+                let expected: Vec<_> = candidates
+                    .iter()
+                    .map(|edge| election.run(&candidates, edge.originator_ip).unwrap())
+                    .collect();
+                for member in members {
+                    let forwarders = expected.iter().filter(|roles| roles[&member].is_df());
+                    assert_eq!(forwarders.count(), 1, "{member:?}: {candidates:?}");
+                }
+                // Heap's algorithm visits every order.
+                let edges = candidates.clone();
+                let mut swaps = vec![0; count];
+                let mut index = 0;
+                while index < count {
+                    if swaps[index] < index {
+                        let other = if index % 2 == 0 { 0 } else { swaps[index] };
+                        candidates.swap(other, index);
+                        for (edge, roles) in edges.iter().zip(&expected) {
+                            assert_eq!(
+                                &election.run(&candidates, edge.originator_ip).unwrap(),
+                                roles,
+                                "{candidates:?}"
+                            );
+                        }
+                        swaps[index] += 1;
+                        index = 0;
+                    } else {
+                        swaps[index] = 0;
+                        index += 1;
+                    }
+                }
+            }
+        }
+    }
 }

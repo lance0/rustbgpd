@@ -794,8 +794,13 @@ When an attached neighbor's policy or settings change in the same reload, or
 its session ends, both sides of the pair must read their own contents. The
 new contents then go into a new dataset handle, so the candidate definition
 differs and pairs like an edited one. It is evaluated at once: `settle_time`
-damps a flapping condition, not an operator's edit. A dataset swap without
-such a change keeps the debounced re-observation.
+damps a flapping condition, not an operator's edit. The new handles cover
+every dataset changed in the reload, not only the ones that neighbor reads,
+because the changed datasets are published as one set: a policy that reads
+several never combines new and old contents. A condition of an unrelated
+neighbor that reads another changed dataset is therefore also evaluated at
+once, which ends a `settle_time` already running for it. A dataset swap
+without such a change keeps the debounced re-observation.
 
 ## Consequences
 

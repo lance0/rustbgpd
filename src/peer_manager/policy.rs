@@ -22,6 +22,7 @@ use rustbgpd_rib::{
 };
 use rustbgpd_telemetry::BgpMetrics;
 use rustbgpd_transport::StateQueryOutcome;
+use rustbgpd_transport::handle::ImportLimits;
 use tokio::sync::oneshot;
 use tracing::{info, warn};
 
@@ -36,6 +37,7 @@ use crate::policy_admin::{
 
 use super::ManagedPeerState;
 use super::conditional::{ConditionalReplyWait, ConditionalRequestError};
+use super::generation::retain_installed_policy;
 use super::retained_dynamic::{ImportEdit, ImportRetry};
 use super::{
     CLEAN_STATE_QUERY_WINDOW, OperatorReadAdmission, PEER_POLICY_UPDATE_TIMEOUT,
@@ -661,8 +663,10 @@ impl PolicySnapshotFailure {
 
     /// The settlement outcome this failure reports to an owned caller.
     pub(super) fn into_owned_outcome(self) -> OwnedCatalogMutationOutcome {
-        // The reply carries only the closed failure code; the message names
-        // the peers and the remedy, so the daemon log keeps it.
+        // This error is only the closed failure code; the message names the
+        // peers and the remedy, so the daemon log keeps it. After a clean
+        // rollback, a reload or peer-group edit appends the neighbors its
+        // prefix limits stopped (`finish_limit_rollback`).
         warn!(
             error = self.code.as_str(),
             reason = %self.message,
@@ -1681,7 +1685,7 @@ impl PeerManager {
         if state.fsm_state == SessionState::Established {
             if state
                 .negotiated_session
-                .is_some_and(|negotiated| negotiated.peer_route_refresh)
+                .is_some_and(|negotiated| negotiated.import_replay_available)
             {
                 return Ok(true);
             }
@@ -1848,7 +1852,7 @@ impl PeerManager {
                 }
                 state
                     .negotiated_session
-                    .is_some_and(|negotiated| !negotiated.peer_route_refresh)
+                    .is_some_and(|negotiated| !negotiated.import_replay_available)
                     .then(|| PolicyApplyFailure {
                         code: RuntimeConfigPolicyFailureCode::PreflightRejected,
                         message: import_refresh_refusal(peer_key),
@@ -4163,6 +4167,16 @@ impl PeerManager {
                 target.import_policy.as_ref(),
                 target.export_policy.as_ref(),
             );
+            let limits = self
+                .paired_import_limits
+                .get(peer_key)
+                .map(|pair| pair.for_install(context.install));
+            if held && let Some(limits) = limits {
+                self.peers
+                    .get_mut(peer_key)
+                    .expect("adopted member")
+                    .adopt_import_limits(limits);
+            }
             if import_changed && !held {
                 let import_commands = self
                     .peers
@@ -4176,6 +4190,7 @@ impl PeerManager {
                             import_commands,
                             target.import_policy.clone(),
                             context.install,
+                            limits,
                         ),
                         "update_import_policy",
                     )
@@ -4242,11 +4257,14 @@ impl PeerManager {
                         ),
                     }));
                 }
-                self.peers
+                let managed = self
+                    .peers
                     .get_mut(peer_key)
-                    .expect("cohort peer existed after import hot-apply")
-                    .import_policy
-                    .clone_from(&target.import_policy);
+                    .expect("cohort peer existed after import hot-apply");
+                managed.import_policy.clone_from(&target.import_policy);
+                if let Some(limits) = limits {
+                    managed.adopt_import_limits(limits);
+                }
                 // Refresh follows the cohort RIB step. Record the install
                 // now even if its connection has not yet entered retention.
                 if context.install == rustbgpd_transport::ImportPolicyInstall::Change {
@@ -4329,6 +4347,9 @@ impl PeerManager {
                 // does both for a member it covers.
                 let failing_import_restore = if import_changed && !restoring && !include_in_restore
                 {
+                    let restore_limits = self.paired_import_limits.get(peer_key).map(|pair| {
+                        pair.for_install(rustbgpd_transport::ImportPolicyInstall::Restore)
+                    });
                     let import_restore_commands = self
                         .peers
                         .get(peer_key)
@@ -4341,17 +4362,23 @@ impl PeerManager {
                                 import_restore_commands,
                                 prior.policy.import_policy.clone(),
                                 rustbgpd_transport::ImportPolicyInstall::Restore,
+                                restore_limits,
                             ),
                             "update_import_policy",
                         )
                         .await
                     {
                         Ok(()) => {
-                            self.peers
+                            let managed = self
+                                .peers
                                 .get_mut(peer_key)
-                                .expect("cohort peer existed after import restore")
+                                .expect("cohort peer existed after import restore");
+                            managed
                                 .import_policy
                                 .clone_from(&prior.policy.import_policy);
+                            if let Some(limits) = restore_limits {
+                                managed.adopt_import_limits(limits);
+                            }
                             // The session ran the NEW import chain from the
                             // setup hot-apply until this reassert, so routes
                             // accepted in that window sit in Adj-RIB-In/LocRib
@@ -4387,6 +4414,7 @@ impl PeerManager {
                                         .soft_reset_in_reporting_delivery(
                                             peer_key.clone(),
                                             Vec::new(),
+                                            true,
                                         )
                                         .await;
                                     match self
@@ -6905,7 +6933,7 @@ impl PeerManager {
                 if dependent.import
                     && !state
                         .negotiated_session
-                        .is_some_and(|negotiated| negotiated.peer_route_refresh)
+                        .is_some_and(|negotiated| negotiated.import_replay_available)
                 {
                     return Err(format!(
                         "dataset dependent {peer} has no Route Refresh capability"
@@ -7129,7 +7157,7 @@ impl PeerManager {
             if dependent.import
                 && *is_established
                 && let Err(failure) = self
-                    .soft_reset_in_reporting_delivery(dependent.peer.clone(), Vec::new())
+                    .soft_reset_in_reporting_delivery(dependent.peer.clone(), Vec::new(), true)
                     .await
             {
                 let message = format!(
@@ -7283,11 +7311,21 @@ impl PeerManager {
         use std::fmt::Write as _;
         let address = peer_key.address;
 
+        let limits = self
+            .paired_import_limits
+            .get(&peer_key)
+            .map(|pair| pair.for_install(install));
         if self.adopt_policies_of_held_task_exit(
             &peer_key,
             import_policy.as_ref(),
             export_policy.as_ref(),
         ) {
+            if let Some(limits) = limits {
+                self.peers
+                    .get_mut(&peer_key)
+                    .expect("adopted peer")
+                    .adopt_import_limits(limits);
+            }
             return Ok(());
         }
 
@@ -7398,6 +7436,7 @@ impl PeerManager {
                 commands,
                 import_policy.clone(),
                 install,
+                limits,
                 PEER_POLICY_UPDATE_TIMEOUT,
             ))
             .await
@@ -7432,6 +7471,9 @@ impl PeerManager {
         } else {
             if import_changed {
                 managed.import_policy = import_policy;
+                if let Some(limits) = limits {
+                    managed.adopt_import_limits(limits);
+                }
             }
             managed.import_install_unknown = false;
             false
@@ -8159,10 +8201,18 @@ impl PeerManager {
         event: ConfigEvent,
         affected_peers: Option<Vec<PeerKey>>,
     ) -> OwnedCatalogMutationOutcome {
+        // Policy-only SetPeerGroup edits take the snapshot path, not the
+        // hot cohort, but can still shut down a member during refresh.
+        let enabled =
+            matches!(event, ConfigEvent::SetPeerGroup { .. }).then(|| self.enabled_before_change());
         self.begin_import_retention_scope();
         // Keep the refresh state out of every command-dispatch poll frame.
         let outcome = Box::pin(self.apply_policy_change_owned_inner(event, affected_peers)).await;
-        self.finish_catalog_import_retention(outcome).await
+        if let Some(enabled) = enabled {
+            Box::pin(self.finish_group_change(enabled, outcome)).await
+        } else {
+            self.finish_catalog_import_retention(outcome).await
+        }
     }
 
     /// Settle a catalog edit's collected claims at its own commit point.
@@ -8475,7 +8525,7 @@ impl PeerManager {
         Ok(applied)
     }
 
-    fn resolve_catalog_targets(
+    pub(super) fn resolve_catalog_targets(
         &self,
         next_config: &Config,
         peers: impl IntoIterator<Item = PeerKey>,
@@ -8489,6 +8539,10 @@ impl PeerManager {
         // peers to their captured priors; a compound rollback failure is surfaced
         // and may leave the existing per-peer retry intent armed.
         let resolve_started = Instant::now();
+        // Callers may pass the peer table's hash order. Members apply in this
+        // order, so sort it: a refused edit then always reaches the same ones.
+        let mut peers: Vec<PeerKey> = peers.into_iter().collect();
+        peers.sort_unstable();
         let mut targets: Vec<ResolvedPeerPolicy> = Vec::new();
         let mut stores = crate::config::ChunkedSetStore::default();
         for peer_key in peers {
@@ -8668,6 +8722,7 @@ impl PeerManager {
             next_hop_ownership: None,
             interpret_rfc1997: None,
             accept_origin_validation_state: None,
+            retain_pre_policy: None,
             rs_control_communities: None,
             role: None,
             strict_role: None,
@@ -9223,6 +9278,7 @@ impl PeerManager {
             fast_external_failover: tc.fast_external_failover,
             interpret_rfc1997: tc.interpret_rfc1997,
             accept_origin_validation_state: tc.accept_origin_validation_state,
+            retain_pre_policy: tc.retain_pre_policy,
             rs_control_communities: tc.rs_control_communities,
             remove_private_as: tc.remove_private_as,
             discard_path_attributes: tc.discard_path_attributes.clone(),
@@ -9280,6 +9336,7 @@ impl PeerManager {
         affected_peers: Vec<PeerKey>,
         listener_converged: bool,
     ) -> OwnedCatalogMutationOutcome {
+        let enabled = self.enabled_before_change();
         self.begin_import_retention_scope();
         // The body clones the running configuration onto its own stack frame;
         // boxing it keeps every caller's future under clippy's size ceiling.
@@ -9292,7 +9349,30 @@ impl PeerManager {
         ))
         .await;
         self.peers.end_batch(batch);
-        self.finish_catalog_import_retention(result).await
+        Box::pin(self.finish_group_change(enabled, result)).await
+    }
+
+    async fn finish_group_change(
+        &mut self,
+        enabled: Vec<PeerKey>,
+        result: OwnedCatalogMutationOutcome,
+    ) -> OwnedCatalogMutationOutcome {
+        let mut outcome = self.finish_catalog_import_retention(result).await;
+        Box::pin(self.finish_limit_rollback(
+            enabled,
+            match &mut outcome {
+                OwnedCatalogMutationOutcome::FullyCompensated(
+                    CatalogMutationError::FailedPrecondition(message)
+                    | CatalogMutationError::Internal(message)
+                    | CatalogMutationError::Invalid(message)
+                    | CatalogMutationError::NotFound(message)
+                    | CatalogMutationError::RestartRequired(message),
+                ) => Some(message),
+                _ => None,
+            },
+        ))
+        .await;
+        outcome
     }
 
     #[expect(
@@ -9589,10 +9669,11 @@ impl PeerManager {
         }
     }
 
-    /// Purge-reset every live dynamic session inheriting `group` after the
+    /// Purge-reset the live dynamic sessions inheriting `group` after the
     /// group's ingress discard list changed. Any failed signal is surfaced:
     /// leaving a live session on the prior normalization contract is not a
-    /// successful catalog replacement.
+    /// successful catalog replacement. A member that no range would accept
+    /// into `group` again is left up and logged, not a failure.
     pub(super) async fn purge_dynamic_group_inheritors(
         &mut self,
         group: &str,
@@ -9613,14 +9694,16 @@ impl PeerManager {
             })
             .collect::<Vec<_>>();
         ranges.sort_by_key(|range| (range.addr, range.prefix_len));
-        let outcome = self.bounce_dynamic_peers_for_ranges(&ranges, &ranges).await;
+        let outcome = self
+            .bounce_dynamic_peers_for_ranges(&ranges, &ranges, u64::MAX)
+            .await;
         if outcome.failures.is_empty() {
             Ok(outcome.signaled)
         } else {
             Err(format!(
                 "failed to purge-reset {} dynamic peer-group inheritor(s): {}",
                 outcome.failures.len(),
-                outcome.failures.join("; ")
+                outcome.failure_list()
             ))
         }
     }
@@ -9702,7 +9785,7 @@ impl PeerManager {
             ..Default::default()
         };
         for (next, prior) in cohort {
-            let peer = PeerKey::new(next.address, next.interface.clone());
+            let peer = self.capture_limit_rollback(&next);
             let latch = self.max_prefix_latches.get(&peer).cloned();
             let Err(error) = self
                 .hot_update_peer_in_place(
@@ -9850,7 +9933,7 @@ impl PeerManager {
                 "peer group {group} vanished from the updated config while hot-applying it"
             )));
         };
-        let mut dynamic_members: Vec<PeerKey> = self
+        let mut dynamic_members: Vec<_> = self
             .peers
             .iter()
             .filter(|(peer_key, managed)| {
@@ -9861,31 +9944,50 @@ impl PeerManager {
                         .is_some_and(|accepted| accepted.peer_group == group)
                     && !seen.contains(*peer_key)
             })
-            .map(|(peer_key, _)| peer_key.clone())
             .collect();
-        dynamic_members.sort();
-        for peer_key in dynamic_members {
-            let Some(managed) = self.peers.get(&peer_key) else {
-                continue;
+        dynamic_members.sort_unstable_by_key(|(peer, _)| *peer);
+        for (peer_key, managed) in dynamic_members {
+            let prior = Self::removed_peer_config(peer_key, managed);
+            // ADR-0112: use the pinned classification even when the OPEN
+            // replaced an accept-any range's sentinel with a learned ASN.
+            let resolve = |config: &Config, settings| {
+                config
+                    .resolve_dynamic_neighbor(
+                        peer_key.address,
+                        managed.remote_asn,
+                        &managed.description,
+                        settings,
+                        group,
+                        managed.rfc8212_external,
+                    )
+                    .map_err(catalog_config_error)
             };
-            let prior = Self::removed_peer_config(&peer_key, managed);
-            let resolved = next_config
-                .resolve_dynamic_neighbor(
-                    peer_key.address,
-                    managed.remote_asn,
-                    &managed.description,
-                    group_config,
-                    group,
-                    // ADR-0112: `remote_asn` is the ASN learned from OPEN,
-                    // which may have replaced an accept-any range's sentinel,
-                    // so re-resolution takes the pinned classification.
-                    managed.rfc8212_external,
-                )
-                .map_err(catalog_config_error)?;
+            let resolved = resolve(next_config, group_config)?;
             let mut next = Self::peer_manager_config_from_resolved(resolved, false);
             if managed.dynamic_policy_deferred(next_config, true) {
-                // A later limit-only edit must not bring forward the other
-                // half of a deferred export change under the old chains.
+                // Ignore unused RPOL sets against both the running and the
+                // last configured chain. Only a coupled limit must wait.
+                let running_limits = super::lifecycle::import_limits(&prior);
+                retain_installed_policy(prior.import_policy.as_ref(), &mut next.import_policy);
+                if super::lifecycle::import_limits(&next) != running_limits
+                    && next.import_policy != prior.import_policy
+                {
+                    let settings = self.current_config.peer_groups.get(group).ok_or_else(|| {
+                        CatalogMutationError::internal(format!(
+                            "missing prior peer group {group} for dynamic member {peer_key}"
+                        ))
+                    })?;
+                    let previous = resolve(&self.current_config, settings)?;
+                    retain_installed_policy(
+                        previous.import_policy.as_ref(),
+                        &mut next.import_policy,
+                    );
+                    if previous.import_policy != next.import_policy
+                        || ImportLimits::from(&previous.transport_config) != running_limits
+                    {
+                        super::lifecycle::copy_import_limits(&mut next, &prior);
+                    }
+                }
                 next.local_ipv6_nexthop = prior.local_ipv6_nexthop;
                 next.remove_private_as = prior.remove_private_as;
                 next.import_policy = managed.import_policy.as_ref().map(PolicyChain::share);

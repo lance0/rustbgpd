@@ -93,7 +93,7 @@ and RPCs in it stay alpha; the
 | `GlobalService` | `GetGlobal` | Daemon identity |
 | `ConfigService` | `DiffRuntimeConfig`, `PlanConfigTransaction`, `StreamPlanConfigTransaction`, `StreamApplyConfigTransaction`, `ApplyConfigTransaction`, `ConfirmConfigTransaction`, `AbortConfigTransaction`, `GetConfigTransactionStatus`, `GetLastSighupReload`, `GetEffectiveConfig`, `ListConfigHistory`, `PreviewConfigRollback`, `RollbackConfigTransaction` | Candidate-vs-live config diff, effective running config with defaults resolved (selected default-empty policy lists omitted) and secrets redacted, plus the v1 config-transaction lifecycle: validate/plan, commit/apply (incl. commit-confirmed), confirm, abort, status, and the bounded recorded config history with Junos-style `rollback N` through the same transaction executor; outside-v1 reads include the latest SIGHUP receipt, while streams provide bounded large-candidate plan and apply ingress |
 | `NeighborService` | `AddNeighbor`, `DeleteNeighbor`, `ListNeighbors`, `GetNeighborState`, `EnableNeighbor`, `DisableNeighbor`, `SoftResetIn`, `RefreshOutbound`, `ReplayOutbound`, `ResetNeighbor`, `SetGracefulShutdown`, `AddDynamicNeighbor`, `DeleteDynamicNeighbor`, `ListDynamicNeighbors` | Peer lifecycle, inbound soft reset, single-peer outbound re-advertisement, administrative session reset, RFC 8326 graceful-shutdown toggle, and dynamic-neighbor CRUD — `AddDynamicNeighbor` / `DeleteDynamicNeighbor` add and remove `[[dynamic_neighbors]]` prefix ranges at runtime (queued to the config file), `ListDynamicNeighbors` for visibility |
-| `PolicyService` | `ListPolicies`, `GetPolicy`, `SetPolicy`, `DeletePolicy`, `ListNeighborSets`, `GetNeighborSet`, `SetNeighborSet`, `DeleteNeighborSet`, `GetGlobalPolicyChains`, `GetNeighborPolicyChains`, `SetGlobalImportChain`, `SetGlobalExportChain`, `ClearGlobalImportChain`, `ClearGlobalExportChain`, `SetNeighborImportChain`, `SetNeighborExportChain`, `ClearNeighborImportChain`, `ClearNeighborExportChain`, `ExplainImportPolicy`, `ListRejectedRoutes`, `TestPolicy`, `ComparePolicy`, `GetPolicyStats`, `GetValidationPolicyPosture`, `ListConditionalAdvertisements` | Named policy CRUD, neighbor sets, global/per-neighbor chain attachment, import-policy diagnostics, read-only candidate-policy dry runs, live counters, bounded invalid-validation disposition posture, and conditional-advertisement state |
+| `PolicyService` | `ListPolicies`, `GetPolicy`, `SetPolicy`, `DeletePolicy`, `ListNeighborSets`, `GetNeighborSet`, `SetNeighborSet`, `DeleteNeighborSet`, `GetGlobalPolicyChains`, `GetNeighborPolicyChains`, `SetGlobalImportChain`, `SetGlobalExportChain`, `ClearGlobalImportChain`, `ClearGlobalExportChain`, `SetNeighborImportChain`, `SetNeighborExportChain`, `ClearNeighborImportChain`, `ClearNeighborExportChain`, `ExplainImportPolicy`, `ListRejectedRoutes`, `ListPrePolicyRoutes`, `TestPolicy`, `ComparePolicy`, `GetPolicyStats`, `GetValidationPolicyPosture`, `ListConditionalAdvertisements` | Named policy CRUD, neighbor sets, global/per-neighbor chain attachment, import-policy diagnostics, read-only candidate-policy dry runs, live counters, bounded invalid-validation disposition posture, and conditional-advertisement state |
 | `PeerGroupService` | `ListPeerGroups`, `GetPeerGroup`, `SetPeerGroup`, `DeletePeerGroup`, `SetNeighborPeerGroup`, `ClearNeighborPeerGroup` | Peer-group CRUD and neighbor membership assignment |
 | `RibService` | `ListReceivedRoutes`, `ListBestRoutes`, `ListAdvertisedRoutes`, `ExplainAdvertisedRoute`, `ExplainBestPath`, `LookupBestPath`, `ListFlowSpecRoutes`, `ListReceivedEvpnRoutes`, `ListAdvertisedEvpnRoutes`, `ExplainEvpnRoute`, `ListOrrTopologyNodes`, `ListOrrTopologyLinks`, `ListOrrStatus`, `ListVpnRibRoutes`, `ListLabeledRibRoutes`, `ListRtcRibRoutes`, `ListBgpLsRibRoutes`, `ListBestEvpnRoutes`, `ListBlackholeDiscards`, `ListFibRoutes`, `ListFibTables`, `SetFibTable`, `DeleteFibTable`, `ListRouteEvents` | Query-only RIB route surfaces (incl. EVPN, BGP-LS, VPNv4/v6, RT-Constrain, and labeled-unicast), the RFC 9107 ORR / BGP-LS topology read surface (`ListOrrTopologyNodes` / `ListOrrTopologyLinks` / `ListOrrStatus`), BLACKHOLE discard status, paginated FIB status, runtime FIB-table CRUD, exact explain plus outside-v1 global LPM, and recent route-event history; live route streaming is owned by `EventService.WatchEvents` |
 | `BfdService` | `GetBfdSessions` | BFD session inspection (single-hop and multihop) for configured static neighbors, interface-only bindings and dynamic-range sessions |
@@ -261,7 +261,9 @@ explicit owner decision under the project's pre-1.0 alpha stability posture
 deployments: for them the migration is deleting the `[security.grpc]` block.
 A stuck operator keeps a named-principal setup working with three lines —
 `enforcement = "tier"` plus a `[security.grpc.roles]` entry mapping the
-listener's `principal`; the rejection message carries the exact paste block.
+listener's `principal`. The error for `legacy` itself has no migration text.
+Once that value is removed, a listener that still lacks a principal or role
+entry is rejected with a message that includes the TOML to add.
 [`docs/reference/security.md`](security.md) covers deployment hardening for this surface,
 and [ADR-0064](../adr/0064-grpc-authorization.md) records the tier model itself and
 which of its slices remain open.
@@ -274,7 +276,7 @@ for `grpc_authz` logs and the related Prometheus metrics live in
 | `GlobalService` | `GetGlobal` | — |
 | `ConfigService` | `GetConfigTransactionStatus`, `GetLastSighupReload`, `GetEffectiveConfig`, `ListConfigHistory`, `PreviewConfigRollback` | `DiffRuntimeConfig`, `PlanConfigTransaction`, `StreamPlanConfigTransaction` (operator-only: they compare candidate TOML with the live config, including its secrets), `StreamApplyConfigTransaction`, `ApplyConfigTransaction` (pure `[[fib_tables]]`, pure `[[dynamic_neighbors]]`, static `[[neighbors]]` add/delete/modify, catalog-only policy/neighbor-set/peer-group/global-chain changes, pure live policy-chain impact for static neighbors and accepted dynamic peers, or peer-group/session reshape impact for static members and live dynamic sessions; mixed or unsupported candidates rejected without mutation), `ConfirmConfigTransaction`, `AbortConfigTransaction`, `RollbackConfigTransaction` |
 | `NeighborService` | `ListNeighbors`, `GetNeighborState`, `ListDynamicNeighbors` | `AddNeighbor`, `DeleteNeighbor`, `EnableNeighbor`, `DisableNeighbor`, `SoftResetIn`, `RefreshOutbound`, `ReplayOutbound`, `ResetNeighbor`, `AddDynamicNeighbor`, `DeleteDynamicNeighbor`, `SetGracefulShutdown` |
-| `PolicyService` | `ListPolicies`, `GetPolicy`, `ListNeighborSets`, `GetNeighborSet`, `GetGlobalPolicyChains`, `GetNeighborPolicyChains`, `ExplainImportPolicy`, `ListRejectedRoutes`, `TestPolicy`, `ComparePolicy`, `GetPolicyStats`, `GetValidationPolicyPosture`, `ListConditionalAdvertisements` | `SetPolicy`, `DeletePolicy`, `SetNeighborSet`, `DeleteNeighborSet`, `SetGlobalImportChain`, `SetGlobalExportChain`, `ClearGlobalImportChain`, `ClearGlobalExportChain`, `SetNeighborImportChain`, `SetNeighborExportChain`, `ClearNeighborImportChain`, `ClearNeighborExportChain` |
+| `PolicyService` | `ListPolicies`, `GetPolicy`, `ListNeighborSets`, `GetNeighborSet`, `GetGlobalPolicyChains`, `GetNeighborPolicyChains`, `ExplainImportPolicy`, `ListRejectedRoutes`, `ListPrePolicyRoutes`, `TestPolicy`, `ComparePolicy`, `GetPolicyStats`, `GetValidationPolicyPosture`, `ListConditionalAdvertisements` | `SetPolicy`, `DeletePolicy`, `SetNeighborSet`, `DeleteNeighborSet`, `SetGlobalImportChain`, `SetGlobalExportChain`, `ClearGlobalImportChain`, `ClearGlobalExportChain`, `SetNeighborImportChain`, `SetNeighborExportChain`, `ClearNeighborImportChain`, `ClearNeighborExportChain` |
 | `PeerGroupService` | `ListPeerGroups`, `GetPeerGroup` | `SetPeerGroup`, `DeletePeerGroup`, `SetNeighborPeerGroup`, `ClearNeighborPeerGroup` |
 | `RibService` | All read/list/explain RPCs (incl. `ListFibTables`) | `SetFibTable`, `DeleteFibTable` |
 | `EventService` | All RPCs | None |
@@ -370,7 +372,7 @@ neighbor; the interface is empty for a numbered neighbor:
 | `OrrExplainCandidate` | `peer_interface` |
 | `ExplainBestPathResponse` | `peer_interface` |
 | `PathExportDispositionEntry` | `peer_interface` |
-| `ExplainImportPolicyResponse`, `ImportExplainMatch`, `ListRejectedRoutesResponse` | `peer_interface` |
+| `ExplainImportPolicyResponse`, `ImportExplainMatch`, `ListRejectedRoutesResponse`, `ListPrePolicyRoutesResponse` | `peer_interface` |
 | `SessionEvent`, `NotificationEvent`, `PolicyEvent` | `peer_interface` |
 | `FibRouteStatus`, `BlackholeDiscard`, `DataplaneRouteEvent` | `peer_interface` |
 | `BfdSession`, `BfdSessionEvent` | `peer_interface` |
@@ -517,8 +519,11 @@ If a `tcp_ao` key is configured on a host where the primitive fails,
 listener setup aborts startup, and active-open setup rejects that connect
 attempt without falling back to unauthenticated TCP. Dynamic-range keys are
 config-file-only: runtime range CRUD rejects protected ranges and overlaps.
-SIGHUP can append a non-preferred successor generation; selection,
-deprecation, deletion, and protected-owner CRUD are not exposed.
+SIGHUP can append a non-preferred successor. A later SIGHUP can select it and
+deprecate its predecessor, and a still later one can delete deprecated keys
+that are neither Current nor RNext. Each reload performs only one of these
+steps. Key edits or reordering and protected-owner CRUD require a restart, and
+no RPC exposes key rotation.
 `tcp_ao_detail` carries human-readable probe detail alongside it, populated only
 when `tcp_ao_support` is `TCP_AO_SUPPORT_UNSUPPORTED` or
 `TCP_AO_SUPPORT_PROBE_FAILED`, and empty otherwise.
@@ -1084,8 +1089,10 @@ runtime mutation. Ordinary unconfirmed Apply remains available.
 (Each value is prefixed `CONFIG_TRANSACTION_CONFIRMATION_STATUS_` in the proto.)
 Confirmed lifecycle transitions are also exposed through the bounded Prometheus
 counter `bgp_config_transaction_lifecycle_total{operation, outcome}`:
-`operation` is `confirm`, `abort`, or `auto_revert`; `outcome` is `success` or
-`failure`. The metric deliberately does not include `confirm_id`, candidate
+`operation` is `confirm`, `abort`, `auto_revert`, or `boot_revert` (an
+unconfirmed transaction reverted at daemon startup, counted only as `success`);
+`outcome` is `success` or `failure`. The metric deliberately does not include
+`confirm_id`, candidate
 TOML, peer labels, or error strings.
 
 Apply a pure full-set `[[fib_tables]]` transaction:
@@ -1204,7 +1211,7 @@ executor stages the candidate on disk and the snapshot, reconfigures affected
 static peers with the same delete/re-add semantics as SIGHUP, captures prior
 peer configs for rollback, publishes the staged candidate with an
 acknowledgement, and restores both live peers and the snapshot on a publication
-failure. Live dynamic sessions accepted by an affected
+failure. Live dynamic sessions covered by an affected
 `[[dynamic_neighbors]]` range cannot be delete/re-added (they exist only
 because the remote dialed in), so after a successful persist the executor
 gracefully resets them with a Cease NOTIFICATION carrying an RFC 9003 shutdown
@@ -1213,7 +1220,11 @@ config, and the `dynamic_neighbor_limit` slot accounting stays owned by the
 normal session-idle reaping. The dynamic reset is post-persist and best-effort
 by contract: a failed transaction never flaps a dynamic peer, and a session
 that could not be signaled keeps its running config until it reconnects
-(reported in the apply response, never silently swallowed). Reassigning a
+(reported in the apply response, never silently swallowed). A member that no
+configured range would accept into its group again is left up on its running
+config; the response counts these members and names up to ten
+([which members are reset](reload-matrix.md#which-dynamic-members-are-reset)).
+Reassigning a
 range to a different peer group remains a `[[dynamic_neighbors]]` record edit
 outside the reshape family (ADR-0086).
 
@@ -1247,7 +1258,7 @@ added at runtime.
 
 | RPC | Description |
 |-----|-------------|
-| `AddNeighbor` | Add a peer dynamically through the presence-aware intent (starts session immediately); waits for the atomic config-file update and leaves no runtime change on persistence failure. Refused with `FAILED_PRECONDITION` naming the covering range when the address falls in a `[[dynamic_neighbors]]` range whose peer group applies `md5_password` or `ttl_security` on the startup-pinned BGP listener (add via the config file and SIGHUP instead) |
+| `AddNeighbor` | Add a peer dynamically through the presence-aware intent (starts session immediately); waits for the atomic config-file update and leaves no runtime change on persistence failure. Refused with `FAILED_PRECONDITION` naming the covering range when the address falls in a `[[dynamic_neighbors]]` range whose peer group applies `md5_password` or `ttl_security` on the startup-pinned BGP listener (add via the config file and SIGHUP instead). A neighbor's conditional advertisements are installed before its session starts; when the RIB cannot take them within 5 seconds the add returns `FAILED_PRECONDITION` with nothing changed, and can be retried |
 | `DeleteNeighbor` | Remove a peer and tear down its session (Cease / Administrative Shutdown, inside a Cease / Hard Reset when the peer negotiated RFC 8538 Notification GR); waits for the atomic config-file update and rolls runtime back on persistence failure |
 | `ListNeighbors` | List peers with session state and counters; supports optional keyset pagination via `page_size` (0 = full list; values above 1000 clamp, and responses trim to ~3 MiB while keeping at least one row) and signed `page_token` / `next_page_token` + `total_count` in canonical IP/interface order (`page_token` with `page_size = 0`, malformed, or foreign tokens return `INVALID_ARGUMENT`). Keyset paging has no snapshot generation or `ABORTED` path: stable keys appear once, while a row whose key changes mid-walk (such as an unnumbered neighbor that binds) can be missed. Check `rib_status` on each page, including the last ([Partial neighbor listing](#partial-neighbor-listing)) |
 | `GetNeighborState` | Get detailed state for a single peer |
@@ -1741,8 +1752,9 @@ changes do not retroactively re-evaluate existing Adj-RIB-In state; use
 | `ClearNeighborImportChain` / `ClearNeighborExportChain` | Remove one neighbor's chain assignment |
 | `ExplainImportPolicy` | Explain why a prefix was permitted / denied / withdrawn / evicted / stale / not-seen on import for a given neighbor, reading the per-session import-decision cache (ADR-0073). For `.rpol` chain members the statement trace names the deciding term and carries per-term trace lines (ADR-0096). An all-path query above 4096 matches returns `RESOURCE_EXHAUSTED`; specify `path_id` for a point lookup. A bounded read timeout returns `DEADLINE_EXCEEDED`, not synthetic `NO_SESSION`. Side-effect-free; IPv4/IPv6 unicast only. `SensitiveRead` tier. |
 | `ListRejectedRoutes` | List rejected inbound routes a peer's session has retained, ordered by `(afi, safi, prefix, path_id)`, each tagged with its canonical reject-reason token (`policy_reject`, `otc_route_leak`, `next_hop_ownership`, `as_path_loop`, `rr_loop`, `treat_as_withdraw`), a bounded sub-reason detail, and a best-effort attribute summary. A named `.rpol` deny identifies its deciding `policy:term`; named TOML/default denies retain policy-only detail. The enumeration complement to `ExplainImportPolicy`'s point lookup. Retention is a bounded per-peer LRU (`[policy.reject_retention]`); the response reports `retention_enabled`, `capacity`, and optional `evictions_since_reset` (absent from older daemons) so completeness is explicit. Supports optional keyset pagination via `page_size` (0 = full store; values above 1000 clamp, trimmed to ~3 MiB while keeping at least one row) and peer-bound signed `page_token` / `next_page_token` + `total_count` (`page_token` with `page_size = 0`, malformed, or cross-peer tokens return `INVALID_ARGUMENT`; no snapshot generation or `ABORTED` path). A bounded read timeout returns `DEADLINE_EXCEEDED`, not `NOT_FOUND`. Side-effect-free; IPv4/IPv6 unicast only. CLI: `rbgp rib received <peer> --rejected`. `SensitiveRead` tier. |
+| `ListPrePolicyRoutes` | List the IPv4 and IPv6 unicast routes a neighbor's session keeps under `retain_pre_policy`, as import policy is given them, each with whether import policy accepted it, and say for every family whether the list is complete. Always paged: at most 1,000 routes, trimmed to ~3 MiB. Outside the v1 inventory. `SensitiveRead` tier. See [List a peer's pre-policy routes](#list-a-peers-pre-policy-routes). |
 | `TestPolicy` | Dry-run a candidate `.rpol` policy (source sent in the request, compiled before RIB access) read-only over a version-fenced walk of the retained post-policy Adj-RIB-In (import) or Loc-RIB best routes (export). Import sees routes admitted by import policy when they were received or last re-evaluated: retained Adj-RIB-In under an active GR/LLGR window, or not yet re-evaluated after an import-policy change, can hold routes the installed chain would now reject, and routes a candidate would newly admit are not visible (`ListRejectedRoutes` lists recent rejections). Routes are evaluated in canonical `(prefix, peer, path_id)` order in pages capped at 1,000; family, `limit`, `show_changes`, counts, and term hits apply globally; `limit = 0` evaluates the whole walk. Candidate `datasets` carry `{name, entries}` text, with at most 16 bindings and a 4 MiB encoded-request limit; missing, duplicate, undeclared, or malformed bindings return `INVALID_ARGUMENT`. `show_rejected` returns up to 1,000 candidate rejections among retained post-policy routes, and `show_changes` up to 1,000 diffs; a larger value of either returns `INVALID_ARGUMENT`. Each listener runs at most two `TestPolicy` and `ComparePolicy` requests at once, and a request holds its slot from compile through its last evaluated page; a request past that returns `RESOURCE_EXHAUSTED`. The compile runs off the async workers under a 30 s bound, and each route page is evaluated on the blocking pool; the RIB and peer reads that set up the walk and the walk itself share a 60 s bound, after which the request returns `DEADLINE_EXCEEDED`, naming how many routes it evaluated (or the read it was waiting on), with no partial response. A page already being evaluated when the client cancels or the deadline passes (at most 1,000 routes) finishes before its slot frees. A conservative mutation of the selected Received/Best table returns `ABORTED` with no partial response: retry the whole RPC from the beginning. Paging-generation exhaustion or an unavailable RIB backend returns `UNAVAILABLE`. No route, session, or counter impact; IPv4/IPv6 unicast (ADR-0096). CLI: `rbgp policy test`. `SensitiveRead` tier. |
-| `ComparePolicy` | Compare a candidate `.rpol` export chain with the export chain installed for one peer (`peer`, required), over the same version-fenced walk of Loc-RIB best routes. `policies` lists candidate policies from `rpol_source` in chain order (at most 64); with `replace_member`, the single candidate replaces that exactly named installed member and every other installed member stays in place. The installed chain is read from the peer's live outbound registration when the walk starts; a peer without one, or a `replace_member` request for a peer with no installed chain, returns `FAILED_PRECONDITION`, and a `replace_member` that does not name exactly one installed member returns `INVALID_ARGUMENT`, as does a composed candidate chain that exceeds the configuration structural bound (`MAX_CHAIN_NODES`), whose static loops exceed `MAX_EVAL_COST`, or that references more than 16 datasets. Each member keeps its own dataset binding, so a candidate dataset that shares a name with an installed one does not replace it, and candidate members resolve `prepend as self` to the daemon's ASN. Attribute changes are compared on a canonical form: attribute and community-set order and a next-hop rewrite to the route's own next hop do not count. Returns both chains' member names, `routes_evaluated`, exact `newly_rejected`, `newly_accepted` and `attributes_changed` counts, and up to `max_samples` (at most 1,000) routes per class with each side's rendered attribute changes. Policy chains only: native egress steps (split horizon, iBGP/RR rules, RS control communities, OTC, NO_EXPORT, ORF, families) apply to neither side. `limit = 0` evaluates the whole walk. Compile diagnostics, datasets, size limit, paging, the shared admission slots, the compile and walk deadlines, `ABORTED` and `UNAVAILABLE` behave as for `TestPolicy`. No route, session, or counter impact; IPv4/IPv6 unicast export only; outside the v1 inventory. CLI: `rbgp policy compare`. `SensitiveRead` tier. |
+| `ComparePolicy` | Compare a candidate `.rpol` chain with the chain installed for one peer (`peer`, required). `direction` is `export` (the default when empty) or `import`, and the response repeats it. Export walks the same version-fenced Loc-RIB best routes as `TestPolicy`. Import walks the routes the peer's session keeps under `retain_pre_policy`, rejected ones included, and returns `FAILED_PRECONDITION` with the reason and the fix when the setting is off, the session is not Established or a requested family is [incomplete](#list-a-peers-pre-policy-routes); `families_without_end_of_rib` names compared families that are still being received. `policies` lists candidate policies from `rpol_source` in chain order (at most 64); with `replace_member`, the single candidate replaces that exactly named installed member and every other installed member stays in place. The installed export chain is read from the peer's live outbound registration when the walk starts; a peer without one, or a `replace_member` request for a peer with no installed chain, returns `FAILED_PRECONDITION`, and a `replace_member` that does not name exactly one installed member returns `INVALID_ARGUMENT`, as does a composed candidate chain that exceeds the configuration structural bound (`MAX_CHAIN_NODES`), whose static loops exceed `MAX_EVAL_COST`, or that references more than 16 datasets. Each member keeps its own dataset binding, so a candidate dataset that shares a name with an installed one does not replace it, and candidate members resolve `prepend as self` to the daemon's ASN. Attribute changes are compared on a canonical form: attribute and community-set order and a next-hop rewrite to the route's own next hop do not count; for import, `next-hop self` is the address the session installs. Returns both chains' member names, `routes_evaluated`, exact `newly_rejected`, `newly_accepted` and `attributes_changed` counts, and up to `max_samples` (at most 1,000) routes per class with their path ID and each side's rendered attribute changes. Samples stop at about 3 MiB in total, with `samples_truncated` set. Policy chains only: native egress steps (split horizon, iBGP/RR rules, RS control communities, OTC, NO_EXPORT, ORF, families) apply to neither side. `limit = 0` evaluates the whole walk. Compile diagnostics, datasets, size limit, paging, the shared admission slots, the compile and walk deadlines, `ABORTED` and `UNAVAILABLE` behave as for `TestPolicy`. No route, session, or counter impact; IPv4/IPv6 unicast only; outside the v1 inventory. CLI: `rbgp policy compare`. `SensitiveRead` tier. |
 | `GetPolicyStats` | Read live per-term hit counters for installed policy chains (since chain install; direction `import`, `export`, or `both`). Each row's `policy_generation` names its counters: the install generation for import chains, the counter-instance id for export chains. Explicit-peer validation plus export, import, and dataset reads share one absolute 2 s deadline. Peer validation, import counters and dataset status come from the roster the peer manager publishes, and export counters from the roster the RIB manager publishes, not from an actor query, so success does not show that the peer manager or the RIB manager is making progress; readiness and health test that. A request that sees, after its capture, that either owner has stopped returns `UNAVAILABLE`. Reads stop on caller disconnect. By default, errors return no partial rows; unfiltered import/both requests may opt in to partial session-closure results as described below. Chainless sessions contribute no row; unknown peers return `NOT_FOUND`. Export rows derive `peer_interface` from their own chain's neighbor handle (see [scoped neighbor identity](#scoped-neighbor-identity)). CLI: `rbgp policy stats`. `SensitiveRead` tier. |
 | `GetValidationPolicyPosture` | Conservatively classifies RPKI-invalid and ASPA-invalid routes as `ENFORCED`, `UNENFORCED`, `UNKNOWN`, or `NOT_APPLICABLE` for installed static/dynamic peers and one prospective row per accepted dynamic range. ASPA scopes for iBGP sessions are `NOT_APPLICABLE`, and an aggregate with no applicable scopes is `NOT_APPLICABLE`; an incomplete aggregate is never `ENFORCED`. The bounded response reports `complete` and `omitted`. This proves policy disposition only, not validator readiness, connectivity, configured intent, FIB state, or runtime enforcement. `SensitiveRead` tier; outside the narrow v1-stable surface. |
 | `ListConditionalAdvertisements` | List installed conditional-advertisement definitions (ADR-0137), including those referenced by configured interface-only neighbors before binding, sorted by name. Each entry reports `advertise_if`, every condition entry (`prefix` plus optional range `ge`/`le`) with its own `state` (`present`, `absent`, or `unknown`), `present_prefix_count`, and up to eight `present_prefixes` in address order, the tracked `observed` condition and `observed_for_ms`, the `applied` gate (`pending`, `advertise`, or `suppress`), `settle_time_seconds`, `settle_pending` with `settle_remaining_ms`, `selection_deferred` (an RFC 4724 hold), and `attached_neighbors`, one row per static or bound interface-only neighbor sorted by address then interface, with a bare `peer_address` and the `peer_interface` of a link-local neighbor (empty for a numbered one). Unbound interface-only neighbors contribute no attachment row. Attachments retained during neighbor teardown may remain visible; internal retiring copies are omitted. The superseded `attached_peers` field 11 is reserved. One RIB read, bounded by a 2 s deadline covering admission and reply (`DEADLINE_EXCEEDED`); it has no priority over route work. Side-effect-free: it reports the tracker's recorded verdicts and evaluates no policy. CLI: `rbgp policy conditional-advertisements`. `SensitiveRead` tier; alpha, outside the v1-stable surface. |
@@ -1912,6 +1924,64 @@ a positive count means the listing may be incomplete, while absent means the
 older serving daemon cannot answer. CLI:
 `rbgp rib received <peer> --rejected`.
 
+### List a peer's pre-policy routes
+
+`ListPrePolicyRoutes` answers "what does this peer send, before my import
+policy". The session keeps the routes only when `retain_pre_policy` is on for
+the neighbor ([configuration](configuration.md#keep-pre-policy-routes-retain_pre_policy)), and
+answers `retention_enabled: false` otherwise.
+
+```bash
+grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
+  -d '{"peer_address": "10.0.0.2"}' \
+  localhost:50051 rustbgpd.v1.PolicyService/ListPrePolicyRoutes
+```
+
+A route is shown as import policy is given it: the received attributes after
+the daemon's own normalization, with the RPKI and ASPA states of now.
+`accepted` is import policy's latest verdict. Announcements stopped before
+import policy (loops, OTC, next-hop ownership, treat-as-withdraw) are not
+listed; `ListRejectedRoutes` shows those.
+
+Each entry of `families` has `complete`. An incomplete family also has a
+`reason`, the `action` that completes it, and both as a sentence in `detail`:
+
+| Reason | Meaning |
+|---|---|
+| `started_late` | Retention was turned on after routes may have arrived |
+| `refreshing` | The peer is re-sending the family; wait |
+| `sweeping` | A refresh ended and the routes the peer did not re-send are being removed; wait |
+| `refresh_timed_out` | The last route refresh did not finish before its deadline |
+| `limit_withheld` | A prefix or path limit withheld a route; raise that limit first |
+| `ceiling_exceeded` | The peer sent more routes than are kept, so the family's routes were dropped |
+| `graceful_restart` | The RIB still holds routes from before the peer's graceful restart; wait |
+
+The action is `wait` where the table says so. Otherwise it is `route_refresh`
+when the peer supports enhanced route refresh (RFC 7313), which marks where the
+refresh ends, and `session_reset` for other peers. When retention is turned on
+for a peer in graceful restart before its End-of-RIB, the family stays
+incomplete until a later refresh: End-of-RIB alone does not complete it.
+
+A complete family is incomplete again while a refresh runs, and its listing can
+then still show routes the peer no longer announces. A complete family without
+`end_of_rib_received` holds what has arrived so far.
+
+A family keeps at most as many routes as its received-prefix limit, or
+2,097,152 without one. With Add-Path receive the ceiling counts paths, not
+prefixes: it is the received-prefix limit times `add_path.receive_max`, and
+without a `receive_max` it is never below 2,097,152. For example, a
+limit of 100,000 prefixes with `receive_max = 8` allows 800,000 routes, about
+160 MiB. `ceiling` in the response is the number in force.
+
+A kept route costs about 208 bytes besides its attributes, which the session
+keeps once per distinct set. At 2,097,152 routes a family takes about 415 MiB per session, so set a received-prefix limit on
+every neighbor that retains its input.
+
+Pages read live state. A route that changes between two pages is listed in its
+old or new form, or not at all. A page token belongs to one session: if the
+session or the setting restarts between two pages, the next one returns
+`ABORTED` and the listing has to start again. CLI: `rbgp rib received <peer> --pre-policy`.
+
 ### Create or replace a named policy
 
 ```bash
@@ -2074,7 +2144,7 @@ route changes through `EventService.WatchEvents`.
 | `ListBlackholeDiscards` | RFC 7999 BLACKHOLE kernel-discard install status when `[global] honor_blackhole = true` and `[global] install_blackhole_discard = true` |
 | `ListFibRoutes` | ADR-0061 general unicast Linux FIB route status for configured `[[fib_tables]]` |
 | `ListFibTables` | List the committed `[[fib_tables]]` and whether the FIB reconciler was started with an open command channel; `UNAVAILABLE` if that channel has closed. Served without querying the reconciler, so `runtime_available = true` is not a responsiveness guarantee (`sensitive_read`) |
-| `SetFibTable` | Create-or-replace a `[[fib_tables]]` entry by name (upsert; full definition, not a patch) at runtime; hot-applies through the reconciler and persists. Requires the reconciler running (≥1 table at startup) else `FAILED_PRECONDITION` (`mutating`) |
+| `SetFibTable` | Create-or-replace a `[[fib_tables]]` entry by name (upsert; full definition, not a patch) at runtime; `metric` must be 1 through 4294967295 (0, which is also what an omitted field sends, returns `INVALID_ARGUMENT`); hot-applies through the reconciler and persists. Requires the reconciler running (≥1 table at startup) else `FAILED_PRECONDITION` (`mutating`) |
 | `DeleteFibTable` | Remove a `[[fib_tables]]` entry by name at runtime; `NOT_FOUND` if absent (`mutating`) |
 | `ListRouteEvents` | Recent unicast route add / withdraw / best-change / export-policy-filtered event history from the bounded in-memory RIB ring |
 
@@ -2231,7 +2301,9 @@ through one RPC shape.
 Use a live stream when you need a tail, `ListRouteEvents` when you need recent
 route context after the fact, and status RPCs for current ownership/readiness
 state. `WatchEvents` does not replay `ListRouteEvents`; clients that need both
-context and a live tail should query history first, then subscribe.
+context and a live tail should open `WatchEvents` first, then call
+`ListRouteEvents`, and skip live route events whose `event_id` the history
+already returned.
 
 ### List received routes (Adj-RIB-In)
 
@@ -2755,7 +2827,7 @@ no forwarding or enforcement guarantee for any action.
 returns `INVALID_ARGUMENT`, because two values of one action interfere
 (RFC 8955 §7.7). Traffic-rate-bytes and traffic-rate-packets are distinct
 types and may be combined. `redirect` and `redirect_ip` may repeat with
-distinct values: the redirect-to-IP draft load-shares across several target
+distinct values: RFC 10085 load-shares across several target
 addresses and selects the highest-valued of several VRF redirects. An
 identical typed action given twice, including the same `redirect_ip` address
 and copy bit, returns `INVALID_ARGUMENT`. A `traffic_rate` or
@@ -2783,8 +2855,7 @@ addresses must be IP literals; unspecified, multicast and IPv4 broadcast
 addresses, hostnames, CIDRs and scoped literals return `INVALID_ARGUMENT`
 before mutation. Originated reserved bits are zero; received reserved bits
 are ignored by the typed projection and retained raw. This follows
-[draft-ietf-idr-flowspec-redirect-ip-16](https://datatracker.ietf.org/doc/html/draft-ietf-idr-flowspec-redirect-ip-16),
-which is still an Internet-Draft. Neither the existing VRF `redirect` action
+[RFC 10085](https://www.rfc-editor.org/rfc/rfc10085). Neither the existing VRF `redirect` action
 nor the legacy next-hop-based `0x0800` encoding is an alias for this action.
 
 Pin controller stubs to a release that implements these fields: an older
@@ -4432,7 +4503,7 @@ routes and rules in one RIB turn, logs a WARN line with the counts and the
 lag from the deadline, and counts it in
 `bgp_injection_lease_expiries_total{owner}`.
 
-| Rule | Behaviour |
+| Rule | Behavior |
 |---|---|
 | `owner` | 1-64 bytes of `[A-Za-z0-9._-]`, else `INVALID_ARGUMENT` |
 | `lease_seconds` | 5-3600, else `INVALID_ARGUMENT` |
@@ -4667,7 +4738,7 @@ against that. They are part of the
 [v1 contract](v1-stable-contract.md#guarded-flowspec-mutations), which pins
 their API shape only.
 
-| RPC | Behaviour |
+| RPC | Behavior |
 |---|---|
 | `IssueMutationWindow(owner, window_seconds)` | Issues a window living `window_seconds` (1..=120). An owner holds at most 64 live windows and the daemon 4,096; past either cap the call is `RESOURCE_EXHAUSTED` |
 | `AddGuardedFlowSpec(rule, lease, window, admission_revision)` | A leased FlowSpec add, checked against the window when it commits. The owner's deadline becomes `max(current, min(now + lease_seconds, window expiry))`: the add caps any extension at its window but keeps a later deadline set earlier, which the new rule then shares. `admission_revision` is a nonzero client-chosen value stored with the rule |
@@ -4770,7 +4841,7 @@ still apply.
 | Result | Meaning |
 |--------|---------|
 | OK `RELEASED` | This owner was the last one awaited; the replay grace hold was released. Other convergence gates still apply. |
-| OK `RECORDED` | Recorded; `awaiting` lists the listed owners that have not signalled |
+| OK `RECORDED` | Recorded; `awaiting` lists the listed owners that have not signaled |
 | OK `NOT_EXPECTED` | The owner is not in `gr_eor_replay_owners`; nothing changed (logged at WARN) |
 | OK `NOT_HOLDING` | No End-of-RIB is held: a cold boot, no window configured, or the window already ended. Nothing is released; the signal is still recorded for this incarnation |
 | `FAILED_PRECONDITION`, `ErrorInfo` reason `INCARNATION_MISMATCH` | `I` is not the current incarnation: the daemon restarted. Nothing changed; read `I` again and replay again |
@@ -4973,7 +5044,7 @@ enforcement guarantees.
 The [pinned GoBGP qualification](../artifacts/interop/vpn-flowspec-qualification-20261106/README.md)
 covers RD/RT preservation, replacement, withdrawal, family isolation and
 239/240-byte NLRI framing. Nonzero IPv6 prefix offsets do not interoperate
-with GoBGP 4.11.0: its codec uses the full prefix length instead of the
+with GoBGP 4.11.0 or 4.12.0: its codec uses the full prefix length instead of the
 RFC 8956 pattern length. Offset-zero IPv6 and IPv4 checks passed; router
 installation and forwarding remain unqualified.
 
@@ -5223,9 +5294,9 @@ Daemon lifecycle, health checks, and metrics.
 |-----|-------------|
 | `CheckLiveness` | Empty authenticated request; Read tier. A response means only the gRPC handler answered, without actor readiness or topology. Its one field, `incarnation`, is drawn at random at daemon start (the lease `incarnation`) and changes on every start. Outside the narrow v1 contract; older servers return `UNIMPLEMENTED`, or an `incarnation` of zero. |
 | `GetHealth` | Returns health status, uptime, active peers, total routes; core actor probes are bounded by the same 200 ms deadline as HTTP `/readyz` |
-| `GetMetrics` | Returns Prometheus metrics as text; returns `DEADLINE_EXCEEDED` when the wait for the shared one-at-a-time render exceeds 5 s; the render itself is not cancelled |
+| `GetMetrics` | Returns Prometheus metrics as text; returns `DEADLINE_EXCEEDED` when the wait for the shared one-at-a-time render exceeds 5 s; the render itself is not canceled |
 | `Shutdown` | Initiates graceful shutdown |
-| `TriggerMrtDump` | Triggers an on-demand MRT TABLE_DUMP_V2 dump; bounded server-side to 30 minutes (`DEADLINE_EXCEEDED`), cancelling an unfinished queued or in-flight dump while leaving an already-published file committed |
+| `TriggerMrtDump` | Triggers an on-demand MRT TABLE_DUMP_V2 dump; bounded server-side to 30 minutes (`DEADLINE_EXCEEDED`), canceling an unfinished queued or in-flight dump while leaving an already-published file committed |
 
 ### Health check
 
@@ -5366,6 +5437,7 @@ semantics used by both `ApplyEvpnRuntime` and SIGHUP reload.
 | `GetIpVrf`          | Detail view of a single IP-VRF including the seven readiness predicates (`not_ready_reasons`) when `readiness_state != Ready` and scoped remote Type 5 projection-drop counts |
 | `ListDuplicateMacQuarantines` | List at most 4096 active duplicate-MAC local-origin quarantine keys from one actor-published snapshot, ordered by VNI and raw MAC. `omitted` is exact and `complete` is true exactly when no rows were omitted. |
 | `ClearDuplicateMacQuarantine` | Clear one RFC 7432 §15.1 duplicate-MAC local-origin quarantine by `(vni, mac)`. Returns `cleared=false` when no active quarantine exists; read-only listeners reject it. |
+| `SetEthernetSegmentDrain` | Add or remove the `operator` drain reason on one configured Ethernet Segment (ADR-0084); see [Drain or undrain an Ethernet Segment](#drain-or-undrain-an-ethernet-segment) |
 | `ApplyEvpnRuntime` | Validate or apply a full candidate EVPN runtime model through the ADR-0063 coordinator. `validate_only=true` returns the plan without mutation; no-op applies succeed. Supported live changes include single L2VNI/IP-VRF/Ethernet-Segment add/delete/redefine, additive build-up, atomic tenant teardown, `ip_vrf` relink, and decomposable mixed edits ordered as deletes -> redefines -> `ip_vrf` relinks -> adds. A binding-only or `[evpn_core_isolation]`-only change returns `COMMITTED` with the EVPN model generation unchanged, and plans report `bindings_changed`; a dry run names what would be updated after the shape or step verdict. L2VNI add/delete republishes the current instance table to the segment actor so later ES add/redefine can bind a VNI added at runtime, including the first segment on a daemon started without one; ES-member L2VNI redefine rebuilds the segment actor's Type 1/4 routes from the candidate instance snapshot. L3VNI/device/table IP-VRF identity changes remain restart-required by design. Unsupported dependency cycles fail closed before commit; mid-sequence convergence failures stop after already committed generations; unrestored failures pin the coordinator and increment `evpn_runtime_decomposed_fail_stops_total`. |
 
 No per-instance create or delete RPC exists; instance changes go through
@@ -5389,8 +5461,9 @@ mixed edits. The
 mixed-edit decomposer applies primitive commits in a fixed order — deletes,
 redefines, `ip_vrf` relinks, then adds — so operators may observe multiple
 runtime generations for one SIGHUP or `ApplyEvpnRuntime` request. ES
-add/redefine can reference a member VNI added by an earlier live L2VNI add when
-the segment actor is already running; ES-member L2VNI redefine rebuilds Type 4 /
+add/redefine can reference a member VNI added by an earlier live L2VNI add,
+including the first segment on a daemon started without one; ES-member L2VNI
+redefine rebuilds Type 4 /
 EAD-per-ES / EAD-per-EVI routes from the candidate instance snapshot while
 retaining the stable ESI label. L3VNI/device/table IP-VRF identity changes
 remain restart-required by design. Unsupported dependency cycles fail closed
@@ -5790,9 +5863,9 @@ L3VNI/device/table identity, a single Ethernet Segment add/delete/redefine,
 additive build-up, an atomic tenant teardown, or an `ip_vrf` relink
 against the committed model; the response
 carries the committed generation and outcome. L3VNI/device/table IP-VRF identity changes remain restart-required by design.
-Unsupported dependency cycles, an ES referencing an unknown member VNI, or an ES
-apply with no running segment actor are rejected with `FAILED_PRECONDITION`
-before commit; decomposable mixed edits may commit multiple generations and
+Unsupported dependency cycles or an ES referencing an unknown member VNI are
+rejected with `FAILED_PRECONDITION` before commit; decomposable mixed edits may
+commit multiple generations and
 fail-stop on a later primitive convergence failure as described above.
 
 ---

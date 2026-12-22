@@ -1320,7 +1320,7 @@ impl PeerManager {
                 {
                     return;
                 }
-                self.learn_dynamic_remote_asn(&peer_key, peer_asn);
+                self.learn_dynamic_remote_asn(&peer_key, peer_asn, false);
                 if let Some(pending) = self
                     .peers
                     .get(&peer_key)
@@ -1603,7 +1603,7 @@ impl PeerManager {
                 } else {
                     let counted = if received { "received" } else { "accepted" };
                     family.map_or_else(
-                        || format!("max-prefix limit exceeded: {count} accepted, bound {bound}"),
+                        || format!("aggregate max-prefix limit exceeded: {count} accepted, bound {bound}"),
                         |(afi, safi)| {
                             format!(
                                 "max-prefix limit exceeded for {afi:?}/{safi:?}: {count} {counted}, bound {bound}"
@@ -1630,6 +1630,19 @@ impl PeerManager {
                     error.clone(),
                     restart_seconds,
                 );
+                if let Some(watch) = self.limit_rollback.get_mut(&peer_key) {
+                    // Another terminal incident must never be lifted with this one.
+                    // Settlement checks the latch's source and the current
+                    // primary against the session captured before the edit.
+                    watch.candidate_only =
+                        installed && !path_limit && watch.covers(family, received, bound, count);
+                    // Disabling drains BFD here or on generation abort. Save
+                    // a failure already handled before this breach so a static
+                    // neighbor still waits for a fresh permit on rollback.
+                    watch.bfd_failure = self.bfd_coupling.as_ref().is_some_and(|coupling| {
+                        coupling.held_down.get(&peer_addr) == Some(&super::bfd::BfdHold::Failure)
+                    });
+                }
                 self.set_bfd_peer_disabled(peer_addr, true);
 
                 let stop_primary = self
@@ -1855,7 +1868,9 @@ impl PeerManager {
             return;
         }
         if let Some(peer_asn) = *peer_asn {
-            self.learn_dynamic_remote_asn(&peer_key, peer_asn);
+            // The first OPEN can be a collision loser's.
+            let established = *new == rustbgpd_fsm::SessionState::Established;
+            self.learn_dynamic_remote_asn(&peer_key, peer_asn, established);
         }
         self.note_unnumbered_session_state(&peer_key, *old, *new);
         self.publish_state_lifecycle_event(&peer_key, role, *old, *new, teardown_cause.as_deref());
@@ -1868,11 +1883,15 @@ impl PeerManager {
         }
     }
 
-    fn learn_dynamic_remote_asn(&mut self, peer_key: &PeerKey, peer_asn: u32) {
+    /// A dynamic member keeps the AS of the first OPEN until its session is
+    /// `established`, which settles it.
+    fn learn_dynamic_remote_asn(&mut self, peer_key: &PeerKey, peer_asn: u32, established: bool) {
         let Some(managed) = self.peers.get_mut(peer_key).filter(|_| peer_asn != 0) else {
             return;
         };
-        if managed.is_dynamic && managed.remote_asn == 0 {
+        if managed.is_dynamic
+            && (managed.remote_asn == 0 || established && managed.remote_asn != peer_asn)
+        {
             managed.remote_asn = peer_asn;
             managed.transport_config.peer.remote_asn = peer_asn;
             managed.transport_config.peer.remote_asn_external = false;

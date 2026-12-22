@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "contract": "rustbgpd-rs-rr-v1",
-  "baseline_release": "v0.88.0",
+  "baseline_release": "v0.89.0",
   "scope": "Narrow route-server, route-reflector and FlowSpec controller product contract; unlisted surfaces are not stable by implication.",
   "roles": [
     {
@@ -194,8 +194,10 @@
       {"path": "DynamicNeighborConfig.bfd", "classification": "outside_v1"},
       {"path": "Neighbor.bfd", "classification": "outside_v1"},
       {"path": "Neighbor.interface", "classification": "outside_v1"},
+      {"path": "Neighbor.retain_pre_policy", "classification": "outside_v1"},
       {"path": "Neighbor.tcp_ao", "classification": "outside_v1"},
-      {"path": "PeerGroupConfig.bfd", "classification": "outside_v1"}
+      {"path": "PeerGroupConfig.bfd", "classification": "outside_v1"},
+      {"path": "PeerGroupConfig.retain_pre_policy", "classification": "outside_v1"}
     ]
   },
   "grpc": {
@@ -217,7 +219,7 @@
       {"service": "RibService", "methods": ["ListBestEvpnRoutes"], "stable_request_values": {"ListBestEvpnRoutesRequest.route_type_filter": [1, 2, 3, 4, 5]}, "excluded_message_fields": ["EvpnRouteEntry.prefix_sid", "EvpnRouteEntry.smet"], "signature_sha256": "974000361496221551f9eb2d43ca7e4181eb86b1b7b0e93a9cdcfad667c42eed", "message_graph_sha256": "93d19f6b13ccb5b7da88b78f3a32e517bc9fa2f5d56d682ef3c3a8efb1e76077"}
     ],
     "explicitly_unstable_message_fields": ["AddFlowSpecRequest.rd", "AddFlowSpecRequest.route_targets", "AddressFamily.ADDRESS_FAMILY_L3VPN_IPV4_FLOWSPEC", "AddressFamily.ADDRESS_FAMILY_L3VPN_IPV6_FLOWSPEC", "BgpEvent.bfd", "BgpEvent.dataplane", "BgpEvent.dataplane_route", "BgpEvent.evpn", "ConfigTransactionApplyResponse.update_group_impact", "ConfigTransactionPlanResponse.update_group_impact", "DeleteFlowSpecRequest.rd", "DeleteGuardedFlowSpecRequest.rd", "DiffRuntimeConfigResponse.diff_json", "EvpnRouteEntry.prefix_sid", "EvpnRouteEntry.smet", "ExplainAdvertisedRouteResponse.update_group_id", "FlowSpecRouteEntry.rd", "FlowSpecRouteEntry.route_targets", "FlowSpecValidationStatus.*", "LeasedFlowSpecKey.rd", "ListFlowSpecExportDispositionsRequest.rd", "ListPeerEvpnRoutesRequest.esi_filter", "ListPeerEvpnRoutesRequest.mac_filter", "ListPeerEvpnRoutesRequest.vni_filter", "NeighborConfig.paths_limit_receive_max", "NeighborState.paths_limits", "NeighborState.prefixes_sent_pending", "NeighborState.slow_peer", "NeighborState.tcp_ao", "NeighborState.tcp_ao_applied_generation", "NeighborState.tcp_ao_desired_generation", "NeighborState.tcp_ao_health", "NeighborState.tcp_ao_rotation_error", "NeighborState.tcp_ao_rotation_phase", "NeighborState.update_group", "NeighborState.update_group_recovery_fallback", "PathsLimitState.*", "PeerGroupDefinition.paths_limit_receive_max", "ReceivedFlowSpecRouteEntry.path_id", "ReceivedFlowSpecRouteEntry.pending", "ReceivedFlowSpecRouteEntry.reason", "ReceivedFlowSpecRouteEntry.validation", "SelectionDeferralFamilyState.waiter_session_id", "UpdateGroupFamilyImpact.*", "UpdateGroupImpactPlan.*", "UpdateGroupImpactRollup.*"],
-    "explicitly_outside_v1": ["ControlService.CheckLiveness", "gnmi.gNMI", "BfdService", "RpkiService", "EvpnService", "ConfigService.GetLastSighupReload", "ConfigService.ListConfigHistory", "ConfigService.PreviewConfigRollback", "ConfigService.RollbackConfigTransaction", "ConfigService.StreamPlanConfigTransaction", "ConfigService.StreamApplyConfigTransaction", "InjectionService.AddEvpnRoute", "InjectionService.DeleteEvpnRoute", "InjectionService.BatchListPathExportDispositions", "InjectionService.ListFlowSpecExportDispositions", "InjectionService.BatchListFlowSpecExportDispositions", "InjectionService.MarkReplayComplete", "RibService.ListBlackholeDiscards", "RibService.ExplainEvpnRoute", "RibService.ListFibRoutes", "RibService.ListFibTables", "RibService.SetFibTable", "RibService.DeleteFibTable", "RibService.LookupBestPath", "NeighborService.ReplayOutbound", "EventService.ListEvpnEvents", "PolicyService.ListRejectedRoutes", "PolicyService.ComparePolicy", "PolicyService.GetValidationPolicyPosture", "PolicyService.ListConditionalAdvertisements"],
+    "explicitly_outside_v1": ["ControlService.CheckLiveness", "gnmi.gNMI", "BfdService", "RpkiService", "EvpnService", "ConfigService.GetLastSighupReload", "ConfigService.ListConfigHistory", "ConfigService.PreviewConfigRollback", "ConfigService.RollbackConfigTransaction", "ConfigService.StreamPlanConfigTransaction", "ConfigService.StreamApplyConfigTransaction", "InjectionService.AddEvpnRoute", "InjectionService.DeleteEvpnRoute", "InjectionService.BatchListPathExportDispositions", "InjectionService.ListFlowSpecExportDispositions", "InjectionService.BatchListFlowSpecExportDispositions", "InjectionService.MarkReplayComplete", "RibService.ListBlackholeDiscards", "RibService.ExplainEvpnRoute", "RibService.ListFibRoutes", "RibService.ListFibTables", "RibService.SetFibTable", "RibService.DeleteFibTable", "RibService.LookupBestPath", "NeighborService.ReplayOutbound", "EventService.ListEvpnEvents", "PolicyService.ListRejectedRoutes", "PolicyService.ListPrePolicyRoutes", "PolicyService.ComparePolicy", "PolicyService.GetValidationPolicyPosture", "PolicyService.ListConditionalAdvertisements"],
     "retired_methods": ["RibService.ListBgpLsRoutes", "RibService.ListEvpnRoutes", "RibService.ListLabeledRoutes", "RibService.ListRtcRoutes", "RibService.ListTopologyLinks", "RibService.ListTopologyNodes", "RibService.ListVpnRoutes"]
   },
   "cli": {
@@ -227,7 +229,7 @@
     "exit_code_contract": {"source": "crates/cli/src/main.rs", "usage_error": 64, "command_exit_codes": {"config abort": [0, 1], "config apply": [0, 1, 3], "config confirm": [0, 1], "config diff": [0, 1, 2, 3], "config plan": [0, 1, 2, 3], "diff advertised": [0, 1, 2], "doctor": [0, 1, 2]}, "test_source": "crates/cli/tests/argument_errors.rs", "test": "usage_errors_never_exit_with_a_detailed_code", "test_linkage": "USAGE"},
     "versioned_json_contracts": [
       {
-        "id": "rbgp-json/1.6",
+        "id": "rbgp-json/1.7",
         "command_paths": ["config abort", "config apply", "config confirm", "config effective", "config plan", "config status", "dynamic-neighbor", "global", "gshut", "health", "neighbor-set", "peer-group", "policy explain", "policy list", "policy stats", "policy test", "rib", "rib advertised", "rib received", "shutdown"],
         "source": "crates/cli/src/output.rs",
         "test": "versioned_json_document_preserves_payload_and_inventory_floor",
@@ -1137,6 +1139,20 @@
       "from_release": "v0.87.0",
       "to_release": "v0.88.0",
       "fixture_directory": "tests/fixtures/v1-stable/v0.87.0/route-server",
+      "source_directory": "examples/route-server",
+      "files": [
+        {"path": "config.toml", "sha256": "243314f80d91fbc7e87e73dfd09afa884de9feb9fb24e363e7f8f727987b94c0"},
+        {"path": "hygiene.rpol", "sha256": "e5516c56c69a1ac33b1fc8d43a6c10236e58be0602ad64131481d4c314a12635"}
+      ],
+      "semantic_toml_sha256": "c95411fc1f1b08f3e9370ea8aaa6ac405d8302fe42cddb6038c559c5ba0a5927",
+      "validation_source": "src/config/tests/mod.rs",
+      "validation_test": "config::tests::v1_stable_archived_fixtures_parse",
+      "result": "accepted_without_config_migration"
+    },
+    {
+      "from_release": "v0.88.0",
+      "to_release": "v0.89.0",
+      "fixture_directory": "tests/fixtures/v1-stable/v0.88.0/route-server",
       "source_directory": "examples/route-server",
       "files": [
         {"path": "config.toml", "sha256": "243314f80d91fbc7e87e73dfd09afa884de9feb9fb24e363e7f8f727987b94c0"},

@@ -177,6 +177,7 @@ async fn install_permit_while_established(fixture: &RetainedRows) {
         commands,
         Some(permit_chain()),
         ImportPolicyInstall::Change,
+        None,
     )
     .await
     .expect("the Established source accepts a changed import chain");
@@ -262,7 +263,7 @@ async fn committed_admitted_refresh_without_replay_completion_withdraws_on_drop(
     assert!(
         fixture
             .mgr
-            .soft_reset_in_reporting_delivery(key(SOURCE), Vec::new())
+            .soft_reset_in_reporting_delivery(key(SOURCE), Vec::new(), true)
             .await
             .is_ok(),
         "the Established source admits the Route Refresh"

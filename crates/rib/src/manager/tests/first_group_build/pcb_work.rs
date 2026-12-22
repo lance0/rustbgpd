@@ -955,10 +955,11 @@ fn two_alternating_repairs_cannot_starve_a_queued_rejoin() {
 }
 
 /// A founder whose destination a recovering member also needs, once the
-/// running handoff ends. Keeps the receivers alive.
+/// running handoff ends. Member 5 stays slow, and needs it too when it
+/// recovers. Keeps the receivers alive.
 fn founder_ahead_of_rejoin() -> (RibManager, Vec<mpsc::Receiver<OutboundRouteUpdate>>) {
     let (mut m, _tx, _) = fixture(0);
-    let mut receivers = vec![register(&mut m, 1, CLIENT_ASN)];
+    let mut receivers: Vec<_> = [1, 5].map(|n| register(&mut m, n, CLIENT_ASN)).into();
     for n in [2, 3] {
         let (sender, rx) = mpsc::channel(32);
         m.handle_update(test_peer_up(receiver(n), 1, sender));
@@ -977,6 +978,7 @@ fn founder_ahead_of_rejoin() -> (RibManager, Vec<mpsc::Receiver<OutboundRouteUpd
         session_id: 1,
         slow,
     };
+    m.handle_update(slow(5, true));
     m.handle_update(slow(1, true));
     m.handle_update(slow(2, true));
     assert!(m.slow_handoff.is_some());
@@ -1059,8 +1061,8 @@ fn queued_rejoin_after(prior: usize) {
     assert!(m.grouped_member_of(receiver(1)).is_some());
 }
 
-// A rejoin that leaves must not cost the founder its own lag allowance, nor
-// leave it the rest of an interrupted burst.
+// A rejoin that leaves must not cost the founder its own lag allowance, leave
+// it the rest of an interrupted burst, or shorten the next rejoin's wait.
 #[test]
 fn departed_rejoin_restores_the_founders_priority() {
     for interrupts_burst in [false, true] {
@@ -1093,6 +1095,24 @@ fn departed_rejoin_restores_the_founders_priority() {
         }
         let normal = if interrupts_burst { PAGE } else { SEAL_BUDGET };
         assert!(turns >= normal, "priority after {turns} turns");
+        // The turns the first rejoin waited do not count against the founder
+        // when another one arrives, queued behind a second handoff.
+        for n in [2, 5] {
+            m.handle_update(RibUpdate::PeerSlowState {
+                peer: receiver(n),
+                session_id: 1,
+                slow: false,
+            });
+        }
+        assert!(m.slow_handoff.is_some());
+        finish_handoff(&mut m);
+        let mut turns = 0;
+        while !m.slow_handoff_runnable() {
+            churn.turn(&mut m);
+            turns += 1;
+            assert!(turns <= 512, "the second rejoin still waits");
+        }
+        assert!(turns >= SEAL_BUDGET, "retired after {turns} turns");
     }
 }
 

@@ -317,11 +317,19 @@ these are things to look at, not failures. These conditions are counted today:
 9. on Linux, a host IPv6 prerequisite on the `interface` of a neighbor that
    sets one: `ipv6_disabled`, `link_local_missing`, `link_local_tentative`,
    `link_local_dad_failed`, `ra_default_route` (Router Advertisements can
-   install a default route outside BGP), or `ipv6_state_unavailable`.
+   install a default route outside BGP), or `ipv6_state_unavailable`;
+10. a peer group or `[[neighbors]]` entry that sets `gr_peer_restart_time_max`,
+    `gr_stale_routes_time` or a non-zero `llgr_stale_time` while its
+    `graceful_restart` is `false` (for a neighbor, the value after peer-group
+    inheritance), so the timers have no effect;
+11. a certificate in `tls_client_ca_file` whose issuer and subject differ,
+    when `tls_client_crl_file` is set. The daemon treats it as a trust anchor,
+    which a CRL cannot revoke.
 
 `<n>` counts one warning per eBGP boundary in condition 1, per certificate in
-condition 4, per file in condition 5 and per interface finding in condition 9;
-conditions 2, 3, 6, 7 and 8 count once each, however many neighbors they name.
+conditions 4 and 11, per file in condition 5, per interface finding in
+condition 9 and per peer group or neighbor in condition 10; conditions 2, 3, 6,
+7 and 8 count once each, however many neighbors they name.
 
 All are legitimate configurations and none is rejected; none should reach
 production unnoticed.
@@ -487,6 +495,15 @@ and the daemon log carry the reason. A confirmed apply that itself fails without
 terminal outcome (lost persistence acknowledgement, post-persist finalization
 failure, or compound rollback failure) likewise retains the journal and blocks
 all config mutations until a restart boot-reverts.
+
+Abort and timer rollback restore configuration, not runtime state. A neighbor
+the transaction deleted comes back as the pre-commit snapshot configures it: a
+runtime `rbgp neighbor <addr> disable`, a graceful-shutdown drain and a
+max-prefix or session-crash latch it had before the delete are gone, so it
+starts a session. Set `admin_down = true` on a neighbor that must stay down:
+that setting is part of the snapshot and survives the abort. A neighbor the
+transaction only changed keeps its runtime enable or disable, unless the
+change was to `admin_down` itself.
 
 The timer rollback runs under the same runtime-config coordinator as every
 other config mutation, so it waits for the current owner (a long apply, a
@@ -734,12 +751,13 @@ static neighbors' or accepted dynamic peers' resolved import/export policy
 chains; the executor re-applies those chains to live sessions and rolls them
 back if apply or persistence fails.
 Because import-chain changes are re-evaluated with Route Refresh, every impacted
-Established peer must have negotiated Route Refresh or the transaction is
-rejected without committing the candidate.
+Established peer must have negotiated Route Refresh, or keep all its routes
+under [`retain_pre_policy`](configuration.md#keep-pre-policy-routes-retain_pre_policy), or
+the transaction is rejected without committing the candidate.
 Peer-group/session reshape transactions can also rebuild affected sessions
 (for example, a peer-group `hold_time` edit inherited by existing members):
 static neighbors are reconfigured in place with captured prior peer configs and
-rollback, and live dynamic sessions accepted by an affected
+rollback, and live dynamic sessions covered by an affected
 `[[dynamic_neighbors]]` range are gracefully reset after persist so they
 re-accept under the committed config on reconnect (ADR-0086). Mixed-family
 candidates, dynamic-range peer-group reassignments, mixed policy/session
@@ -808,7 +826,7 @@ socket and permission to signal the daemon's process (its user or root), which
 it signals through a pidfd so a reused PID is never hit; against a TCP endpoint
 it refuses and points to `rbgp config last-reload`. It returns the first
 settled reload whose `CLOCK_MONOTONIC` start stamp is at or after the moment
-it signalled, so that reload read the config file after the command's signal.
+it signaled, so that reload read the config file after the command's signal.
 When another sender signals at the same time, that reload may have been
 started by the other signal; it still read the file after this one, which is
 what an operator who edited the file before running the command needs.
@@ -835,7 +853,8 @@ What happens:
    reports dataset bindings; SIGHUP also checks staged dataset contents and
    loader errors when choosing the actual route.
 2. **Generation route** — a candidate whose reload-applied changes are
-   static `[[neighbors]]`, `[peer_groups]`, BFD member attachments, inline policy definitions,
+   static or interface-only `[[neighbors]]`, `[peer_groups]`, BFD member
+   attachments, inline policy definitions,
    neighbor sets, global chains, conditional-advertisement definitions and
    neighbor attachments, changed `.rpol` content (imports included),
    dataset contents, dataset bindings (added, removed, or re-mapped
@@ -893,7 +912,14 @@ What happens:
    such as `role`, `strict_role`, `prefix_orf_receive`,
    `disable_ipv4_unicast` or `link_local_next_hop`, or when it changes a
    conditional-advertisement definition or attachment; the reason names the
-   group and field or the definition or neighbor. See the
+   group and field or the definition or neighbor. It is also rejected when it
+   adds, removes or edits an interface-only neighbor, directly or through its
+   peer group, when it edits `[policy.route_flap_dampening]`, or when it
+   changes both policy (definitions, inline rules or chain attachments) and
+   export settings (for example `remove_private_as`, `local_ipv6_nexthop`,
+   `route_server_client`, `families` or `add_path`) on any group or neighbor,
+   even on different peers. In that last case reload the authentication change
+   first, then the policy and export settings together. See the
    [reload matrix](reload-matrix.md#sighup-reload-routes). Apply
    independently reloadable families in separate reloads.
 5. **Automatic Route Refresh on import-policy hot-apply** — when a
@@ -903,7 +929,9 @@ What happens:
    skips that request during an edit or rollback. Reloads that require
    a confirmed state still stop if they cannot obtain one. A successful
    request means the session accepted it, not that the peer has finished
-   replaying its routes.
+   replaying its routes. A session that keeps all its routes under
+   [`retain_pre_policy`](configuration.md#keep-pre-policy-routes-retain_pre_policy)
+   accepts the request by re-evaluating those, and the peer is not asked.
 
    A session that missed its state query has 500 ms to accept the request,
    then one retry from two seconds of retry time that all peers of the
@@ -941,7 +969,10 @@ publication-failure compensation use these same admission points.
 context; their route pages retain their version fence, without a shared
 generation pin across peer context and routes. `ComparePolicy` reads the
 installed export chain in one RIB query before its first page, so a chain
-installed after the walk starts is not its baseline.
+installed after the walk starts is not its baseline. An import comparison asks
+the peer manager only for the session to read. The chain, the peer context and
+every page then come from that session, and a change to its routes or
+validation data ends the walk with `ABORTED`.
 
 When a reload's export-policy transition is rejected and rolled back, the peer
 manager serves session snapshots, import-statistics collections,
@@ -1044,7 +1075,7 @@ for what counts as a separate evaluation.
 The generation refreshes the union of peers whose old or candidate chains
 reference changed datasets, including dynamic peers. Export recomputation
 preserves installed chain instances and counters. Established import dependents
-must support Route Refresh. A positively down peer needs no import replay when
+must support Route Refresh or keep all their routes under `retain_pre_policy`. A positively down peer needs no import replay when
 the RIB confirms it retains no GR/LLGR routes; any remaining export registration
 is still recomputed. Unknown session state, lost acknowledgement, or unresolved
 required refresh work cannot produce a successful settlement. Import refresh
@@ -1487,6 +1518,27 @@ Keep the annotated config under version control and treat the daemon's file as
 generated output. A deployment that only ever edits the file and sends SIGHUP
 keeps its comments; SIGHUP alone never writes the file.
 
+**Edits that wait for a restart.** After a SIGHUP, the file can hold a
+[restart-required](reload-matrix.md) edit that the daemon accepted but does not
+run yet; `rbgp config last-reload` lists it. The rewritten file keeps that edit
+for the neighbor, dynamic-neighbor, policy and peer-group commands, gNMI `Set`,
+and the abort, timeout or startup revert of a confirmed transaction. The
+running value does not change before the restart.
+
+If such an edit names a file, for example `token_file`, and that file is missing
+or invalid when a confirmed transaction starts, or at any point of its abort or
+timeout before the file is written, the revert still runs. It writes the running
+config, and a warning names the edits that it drops from the config file. If the
+file disappears in the confirm window and the daemon also restarts in it, the
+start is refused; put the file back and start the daemon again.
+
+`rbgp config apply` and `rbgp config rollback` are different: they write the
+document that you supply or select. A document that contains the waiting edit is
+rejected as restart-required, and one without it removes the edit from the
+file. Restart the daemon first, so that the edit takes effect, and then apply.
+For example, after a gNMI `Set` that kept a waiting edit, `rbgp config rollback 1`
+is refused as restart-required until the restart.
+
 A persisted mutation never overwrites an edit the daemon has not adopted.
 Before it writes, the daemon checks that the file still holds the bytes it
 last read (at boot or SIGHUP) or wrote. The check runs when the mutation
@@ -1506,8 +1558,20 @@ rename.
     [fences and exits 70](#runtime-config-settlement-fail-stop). The
     supervisor restarts it from the edited file.
 
-Either way, `rbgp doctor` reports `daemon.config_freshness.<pid>` yellow until a
-SIGHUP adopts the edit. After that, mutations write the file again.
+A persisted FIB-table mutation also refuses with `FAILED_PRECONDITION` while
+the accepted config file's `[[fib_tables]]` differ from the running FIB
+reconciler, for example after a SIGHUP adopted the file but its FIB step was
+rejected. The error names the differing tables; nothing is changed. Another
+SIGHUP retries the FIB step, or restart rustbgpd if it still cannot apply it.
+To undo the rejected edit, change the file's `[[fib_tables]]` back to the
+running tables and send SIGHUP.
+
+For an edit the daemon has not adopted, `rbgp doctor` reports
+`daemon.config_freshness.<pid>` yellow until a SIGHUP adopts the edit. After a
+partly applied reload that adopted the file but could not apply its
+`[[fib_tables]]` edit, `rbgp doctor` can report the config freshness green while
+`SetFibTable` and `DeleteFibTable` still refuse. Once no pending edit or
+FIB-table mismatch remains, mutations write the file again.
 If you replace the file just after a successful daemon rename, the marker
 still records the daemon's write. A different modification time on the
 replacement warns of a pending edit even if the save finished before the
@@ -3012,6 +3076,7 @@ name it.
 | `bgp_inbound_connections_dropped_total{reason}` | Accept-path inbound connection drops by bounded reason: `unconfigured`, `rate_limited` (ADR-0120 `[inbound_admission]`), `dynamic_limit`, `notification_backoff` (a configured neighbor held by its escalated NOTIFICATION reconnect wait), `rib_cleanup_pending` (a deleted neighbor's RIB cleanup was waiting for RIB mailbox room), or `bfd_unavailable` (a BFD range's new session could not register its BFD session without waiting). All six series are exported at 0 from startup |
 | `bgp_bmp_identity_conflicts_total{outcome}` | Neighbors admitted at a link-local address another BMP-monitored neighbor holds: `refused` before the session starts, or `excluded` from BMP when every collector sets `on_identity_conflict = "exclude"`. Both series are exported at 0 from startup |
 | `bgp_bmp_identity_excluded_neighbors` | Neighbors whose sessions currently report nothing to BMP for an identity conflict |
+| `bgp_import_retained_routes{peer}` | IPv4 and IPv6 unicast routes the session keeps under [`retain_pre_policy`](configuration.md#keep-pre-policy-routes-retain_pre_policy), accepted or rejected by import policy. About 210 bytes each besides their attributes. 0 while the session is down or after a family passed its ceiling; absent while the setting is off, also when `[rpki] local_revalidation` keeps routes. |
 | `bgp_max_prefix_usage{peer,family,stage}` | Live session-actor max-prefix enforcement count. `family` is `aggregate`, `ipv4_unicast`, `ipv6_unicast`, or a non-unicast family (`l3vpn_ipv4_unicast`, `l3vpn_ipv6_unicast`, `ipv4_labeled_unicast`, `ipv6_labeled_unicast`, `l2vpn_evpn`, `ipv4_flowspec`, `ipv6_flowspec`, `rtc`, `linkstate`, `linkstate_vpn`); `stage` is `accepted` (after import policy) or `received` (before import policy, unicast only). Series are absent while the session is down, and the `received` and non-unicast family series are absent while their bound is unset |
 | `bgp_max_prefix_limit{peer,family,stage}` | Effective finite bound for the same family and stage; absent means unlimited, never zero |
 | `bgp_max_prefix_headroom{peer,family,stage}` | Saturating `limit - usage` for a finite bound; absent when unlimited or disconnected |
@@ -3728,7 +3793,7 @@ The RPCs that deserve the most attention are:
 
 | Class | Examples | Guardrail |
 |-------|----------|-----------|
-| Large sensitive reads | `ListReceivedRoutes`, `ListBestRoutes`, `ListAdvertisedRoutes`, `ListFlowSpecRoutes`, `ComparePolicy`, `GetMetrics` | Prefer pagination or narrow filters, set client deadlines, and alert on sustained `sensitive_read` volume |
+| Large sensitive reads | `ListReceivedRoutes`, `ListBestRoutes`, `ListAdvertisedRoutes`, `ListPrePolicyRoutes`, `ListFlowSpecRoutes`, `ComparePolicy`, `GetMetrics` | Prefer pagination or narrow filters, set client deadlines, and alert on sustained `sensitive_read` volume |
 | Live streams | `EventService.WatchEvents` | Keep clients draining, reconnect after `stream_lagged`, and alert on subscriber count or lag spikes |
 | History queries | `ListRouteEvents`, `ListSessionEvents`, `ListPolicyEvents` | Histories are bounded and process-local; use explicit limits for dashboards |
 | Mutating calls | Neighbor, policy, peer-group, injection RPCs | Use listener `max_tier`, role enforcement, and audit alerts on `mutating` volume |
@@ -3908,7 +3973,7 @@ counters, using a 15-minute increase window:
 | `bgp_gr_active_peers` | Peers currently in GR stale-route state |
 | `bgp_gr_stale_routes` | Routes currently held stale (GR-stale or LLGR-stale); falls as the peer re-advertises or withdraws them before End-of-RIB |
 | `bgp_gr_timer_expired_total` | GR timers that expired (routes swept) |
-| `bgp_gr_eor_grace_released_total{peer,reason}` | Planned-restart End-of-RIB grace windows that ended and released any held End-of-RIB toward the peer (an End-of-RIB that another hold still keeps, or whose table is still owed to the peer, stays pending until that hold ends or the resync ticks send the table; the release log names it in `pending_families`); `reason` is `deadline` (the window's deadline passed) or `replay_complete` (every controller listed in [`gr_eor_replay_owners`](configuration.md#planned-restart-end-of-rib-grace-window) signalled replay complete first); see [`gr_eor_grace_time`](configuration.md#planned-restart-end-of-rib-grace-window) |
+| `bgp_gr_eor_grace_released_total{peer,reason}` | Planned-restart End-of-RIB grace windows that ended and released any held End-of-RIB toward the peer (an End-of-RIB that another hold still keeps, or whose table is still owed to the peer, stays pending until that hold ends or the resync ticks send the table; the release log names it in `pending_families`); `reason` is `deadline` (the window's deadline passed) or `replay_complete` (every controller listed in [`gr_eor_replay_owners`](configuration.md#planned-restart-end-of-rib-grace-window) signaled replay complete first); see [`gr_eor_grace_time`](configuration.md#planned-restart-end-of-rib-grace-window) |
 | `bgp_selection_deferral_active{family}` | Planned-restart family convergence/release gate (1 = active); it remains active while collision failback waits for EoRR even after route selection is staged |
 | `bgp_selection_deferral_waiters{family}` | Frozen-roster peers still blocking family convergence/release, including an `awaiting_refresh` survivor after route selection is staged |
 | `bgp_selection_deferral_releases_total{family,reason}` | Family gates released after `all_eor`, `collision_refresh`, `all_excluded`, or `timer` |
@@ -4037,7 +4102,7 @@ series at Down; a session flap retains its counters.
 
 | Metric | What it tells you |
 |--------|-------------------|
-| `bgp_config_transaction_lifecycle_total{operation, outcome}` | Confirmed config transaction lifecycle transitions. `operation` is `confirm`, `abort`, or `auto_revert`; `outcome` is `success` or `failure`. |
+| `bgp_config_transaction_lifecycle_total{operation, outcome}` | Confirmed config transaction lifecycle transitions. `operation` is `confirm`, `abort`, `auto_revert`, or `boot_revert` (an unconfirmed transaction reverted at daemon startup, counted only as `success`); `outcome` is `success` or `failure`. |
 
 Alert on `outcome="failure"`: it means an operator abort or timer-driven
 auto-revert attempted rollback but could not complete, and
@@ -5786,7 +5851,8 @@ rbgp peer-group detach 10.0.0.5
 ```
 
 `rbgp policy compare` reports the routes the candidate would newly reject,
-newly accept or send with different attributes; see
+newly accept or send with different attributes. `--direction import` compares
+an import chain, over routes kept from before import policy; see
 [comparing a candidate with the installed export chain](rpol-language.md#comparing-a-candidate-with-the-installed-export-chain).
 
 `--from-file` accepts JSON whose shape mirrors the proto message
@@ -6018,12 +6084,13 @@ session machinery:
 > multi-homing enforcement, auto-derived RTs, partial ADR-0063 live
 > EVPN runtime mutation, receive-side RFC 9135 overlay-index recursion,
 > native GW-IP + ESI overlay-index Type 5 origination, single-active
-> and all-active ESI overlay-index Type 5 receive, and controller Gateway
-> Address Type 5 injection have since shipped.
+> and all-active ESI overlay-index Type 5 receive, controller Gateway
+> Address Type 5 injection, single-homed VLAN-aware bundle members (non-zero
+> Ethernet Tag) and managed netdevs have since shipped.
 > Still ahead: remaining ADR-0063 shapes, Linux softswitch local-bias
-> split-horizon, true shared-VNI / non-zero Ethernet Tag service, managed
-> netdev ergonomics, service-provider EVPN breadth, and deeper cross-vendor/scale
-> validation. See
+> split-horizon, multihomed VLAN-aware bundle members, locally assigned VNIs,
+> Type 5 routes with a non-zero Ethernet Tag, service-provider EVPN breadth,
+> and deeper cross-vendor/scale validation. See
 > [`evpn-enablement.md`](../project/evpn-enablement.md) for the gate ladder,
 > [`evpn-alpha-soak.md`](../how-to/evpn-alpha-soak.md) for the residual
 > alpha-confidence checklist, and

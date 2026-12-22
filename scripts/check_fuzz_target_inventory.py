@@ -17,7 +17,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 EXPECTED_TARGETS: dict[str, tuple[str, ...]] = {
     "crates/bfd": ("decode_bfd_control",),
-    "crates/cli": ("ribsnap_convert",),
+    "crates/cli": (
+        "import_bird",
+        "import_frr",
+        "import_gobgp",
+        "ribsnap_convert",
+    ),
     "crates/evpn": ("parse_rt",),
     "crates/mrt": ("snapshot_reader_drain", "warm_bundle_manifest"),
     "crates/policy": ("compile_chain", "dataset_parse", "explain_walk", "rpol_compile"),
@@ -226,6 +231,18 @@ EXPECTED_SEED_SHA256 = {
     # fixtures in crates/cli/src/ribsnap_bmp.rs and ribsnap.rs.
     "crates/cli/fuzz/seeds/ribsnap_convert/bmp_golden_capture": "e37ecbeb7572f44e3513c0f6836f9fb6a4f8531db3148528956e85c81662fe24",
     "crates/cli/fuzz/seeds/ribsnap_convert/mrt_sample_dump": "ef0fbd5ef7c5e2493ca2861e63376677317063eab33840446f430d08f781f4a7",
+    # Importer seeds: the checked-in import fixtures plus 64 KiB structural
+    # inputs that keep the long-input path in every campaign.
+    "crates/cli/fuzz/seeds/import_bird/bird.conf": "5c5f67dac1a5f31d029f8f95c35e4667618645fdb85d144dc3b547b3a5507ddf",
+    "crates/cli/fuzz/seeds/import_bird/long.conf": "218d7f6ead414e399ab04d8f763b3b12e02e50c7e8b1ede5654ea2cf1f071e4a",
+    "crates/cli/fuzz/seeds/import_frr/frr.conf": "06946af3d6cbe4db53601bb1cdea783407a1b6f90ef8efdbc25ad8718a717099",
+    "crates/cli/fuzz/seeds/import_frr/long.conf": "932a2ca5ba0e2666692f7eea27f29acb3a0e3b162572ee62a4d413aa48fc8d90",
+    "crates/cli/fuzz/seeds/import_frr/mapped.conf": "82b1c09957d18689c34ae8d434f9c9edaaf88ae7c45fb8c3023fcc2b027c830c",
+    "crates/cli/fuzz/seeds/import_frr/sibling-af.conf": "30046d4682e94088d7acf37f3205c341cd512631245fed4b077084ccb3a4d16e",
+    "crates/cli/fuzz/seeds/import_frr/vrf-scope.conf": "323296d697de886637531b2a6dda04723e4f72179d807361063bbcf2de0b90d3",
+    "crates/cli/fuzz/seeds/import_gobgp/gobgp.toml": "e417106b776a37e1bb8a41f78dab0676013f6858b43ce374333b9da08aaf2449",
+    "crates/cli/fuzz/seeds/import_gobgp/long.toml": "5f09a43f70705f393bfb3ed0c4a12358d818c5a71833bf4f18ab2b97c0f10f13",
+    "crates/cli/fuzz/seeds/import_gobgp/mapped.toml": "a31f04187fd71f1fdd481570c439534c8580988153d7e2f2c954e2b39ebaf6d9",
     "crates/rpki/fuzz/seeds/decode_rtr_pdu/reset_query_v1": "3f33bec1b1e4e0e57201c2ff1b686e818650c8fc291d24d3076e571ae73b309c",
     "crates/wire/fuzz/seeds/decode_bgpls/known_node": "de440b029fb1601647c130a36a9deb92c1d9cf47d65541264baa1ec2d4ac3a18",
     "crates/wire/fuzz/seeds/decode_evpn/imet_v4": "02eaa7c86172f117702c97ae2bcdc9fe093a99309fd327d77941aa2c321ffb77",
@@ -765,7 +782,12 @@ def validate_seed_corpus(seed_contents: Mapping[str, bytes]) -> None:
 def repository_seed_contents() -> dict[str, bytes]:
     seed_roots = {
         "crates/bfd/fuzz/seeds": {"decode_bfd_control"},
-        "crates/cli/fuzz/seeds": {"ribsnap_convert"},
+        "crates/cli/fuzz/seeds": {
+            "import_bird",
+            "import_frr",
+            "import_gobgp",
+            "ribsnap_convert",
+        },
         "crates/rpki/fuzz/seeds": {"decode_rtr_pdu"},
         "crates/wire/fuzz/seeds": set(EXPECTED_TARGETS["crates/wire"]),
     }

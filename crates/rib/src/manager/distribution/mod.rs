@@ -25,6 +25,7 @@ use rustbgpd_wire::{
 };
 use tracing::{debug, info, warn};
 
+use super::conditional_advertisement::ConditionalGate;
 use super::eor_hold::EorTrigger;
 use super::helpers::{
     LOCAL_PEER, bgpls_route_family, bgpls_routes_equal, evpn_routes_equal, gauge_val,
@@ -3535,6 +3536,7 @@ thread_local! {
 fn explain_export_evaluation(
     export_pol: Option<&PolicyChain>,
     ctx: &RouteContext<'_>,
+    frame: Option<&rustbgpd_policy::PinnedFrame>,
 ) -> (
     rustbgpd_policy::PolicyResult,
     PolicyEvaluation,
@@ -3553,8 +3555,9 @@ fn explain_export_evaluation(
             Vec::new(),
         );
     };
-    let (result, evaluation, deny_term, tested) =
-        chain.compiled().evaluate_with_deny_attribution(ctx);
+    let (result, evaluation, deny_term, tested) = chain
+        .compiled()
+        .evaluate_with_deny_attribution_in(ctx, frame);
     #[cfg(test)]
     if let Some(hook) = AFTER_EXPORT_EXPLAIN_WALK.take() {
         hook();
@@ -3822,12 +3825,25 @@ impl<'a> ExportTarget<'a> {
         export_pol: Option<&PolicyChain>,
         ctx: &RouteContext<'_>,
     ) -> (rustbgpd_policy::PolicyResult, PolicyEvaluation) {
+        self.evaluate_export_chain_in(export_pol, ctx, None)
+    }
+
+    fn evaluate_export_chain_in(
+        &mut self,
+        export_pol: Option<&PolicyChain>,
+        ctx: &RouteContext<'_>,
+        conditional: Option<&ConditionalGate>,
+    ) -> (rustbgpd_policy::PolicyResult, PolicyEvaluation) {
         match self {
             Self::Peer { .. } | Self::Group { .. } => {
-                evaluate_chain_with_attribution(export_pol, ctx)
+                ConditionalGate::evaluate_export(conditional, export_pol, ctx)
             }
             Self::Explain { trace, .. } => {
-                let (result, evaluation, label, codes) = explain_export_evaluation(export_pol, ctx);
+                let (result, evaluation, label, codes) = explain_export_evaluation(
+                    export_pol,
+                    ctx,
+                    conditional.and_then(ConditionalGate::export_frame),
+                );
                 trace.evaluated_label = export_pol.map(|_| label);
                 trace.deny_validation = codes;
                 (result, evaluation)
@@ -14739,8 +14755,8 @@ impl RibManager {
                     {
                         self.set_selection_partial_caught_up(peer, false);
                     }
-                    // A drain never runs a peer's resync: its callers skip
-                    // dirty and forced peers.
+                    // A drain never runs a peer's resync, even when the
+                    // close flush checks a dirty receiver's sent rows.
                     // A parked member or a dirty ungrouped ORR peer waiting
                     // for its resync tick still has exact Adj-RIB-Out
                     // admission. For a dirty ORR peer in an ordinary change
@@ -16228,7 +16244,7 @@ impl RibManager {
                         (
                             self.peer_orf_filters.get(&peer),
                             self.peer_orf_pending.get(&peer),
-                            self.conditional_gate(peer, false),
+                            self.conditional_gate(peer, false, export_pol.as_ref()),
                         )
                     } else {
                         (None, None, None)

@@ -22,7 +22,7 @@ impl ManagedPeerState {
     pub(super) fn dynamic_policy_deferred(
         &self,
         candidate: &crate::config::Config,
-        applies_export_knobs: bool,
+        applies_hot_knobs: bool,
     ) -> bool {
         if !self.is_dynamic {
             return false;
@@ -39,7 +39,7 @@ impl ManagedPeerState {
         fresh.peer_group.clone_from(&running.peer_group);
         fresh.cluster_id = running.cluster_id;
         fresh.bmp_rib_out = running.bmp_rib_out;
-        crate::config::transport_session_change(fresh, running, applies_export_knobs)
+        crate::config::transport_session_change(fresh, running, applies_hot_knobs)
             == Some(crate::config::ReloadPeerActionKind::Replace)
     }
 
@@ -282,7 +282,7 @@ impl PeerManager {
     /// accept takes the current ones. Compiles the group's policies, so an
     /// accept runs it last, after the accept rate; it runs again at the
     /// reconnect's promotion, for an edit made in between.
-    fn dynamic_takeover_admitted(&self, peer_key: &PeerKey) -> bool {
+    pub(super) fn dynamic_takeover_admitted(&self, peer_key: &PeerKey) -> bool {
         if !self.dynamic_takeover_in_range(peer_key, None) {
             return false;
         }
@@ -1750,6 +1750,7 @@ impl PeerManager {
                 config.gr_peer_restart_time_max,
                 config.local_ipv6_nexthop,
                 config.remove_private_as,
+                config.retain_pre_policy,
                 // The knobs the manager already runs for this neighbor.
                 false,
                 PEER_POLICY_UPDATE_TIMEOUT,

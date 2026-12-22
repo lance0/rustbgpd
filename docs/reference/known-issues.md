@@ -298,8 +298,8 @@ resolved.
 
 - **Moving clients between export policies can delay other groups.** At
   32 sessions, eight movers and 12,288 IPv4 routes, the worst wire wait
-  when moving into a new group was 24–31 ms with the outbound-limit fix in
-  this release, against 51–61 ms on the earlier `8bc2a8e53`. Moving one
+  when moving into a new group was 24–31 ms with the outbound-limit fix
+  released in v0.85.0, against 51–61 ms on the earlier `8bc2a8e53`. Moving one
   limited client per command costs time on cold moves (149 ms with the
   fix vs 140 ms on main, cold forward without the startup hold) and
   memory on restore. One client's
@@ -379,7 +379,7 @@ resolved.
 ## Resolved
 
 - **A new client could receive routes from before a dataset refresh
-  (fixed on main after v0.88.0).** From v0.85.0 through v0.88.0, this
+  (fixed in v0.89.0).** From v0.85.0 through v0.88.0, this
   could happen when a dataset changed after the RIB finished a shared
   export table that used it but before the first client joined. The
   refresh could report success yet the next client could receive a newly
@@ -500,7 +500,8 @@ resolved.
   [Link-Local Next Hop limits](limitations.md#transport-and-session-features).
 
 - **Native gRPC mTLS (resolved).** TCP listeners terminate TLS
-  in-process via tonic + rustls/ring. Configure via three TOML keys
+  in-process via tonic + rustls with the aws-lc-rs provider, TLS 1.3 only.
+  Configure via three TOML keys
   on `[global.telemetry.grpc_tcp]`: `tls_cert_file` (server identity),
   `tls_key_file` (server private key), `tls_client_ca_file` (CA used
   to verify client certificates). All three are required together —
@@ -538,8 +539,9 @@ resolved.
   `ManualStart` immediately as a synchronous follow-up, causing 29K+ cycles
   in 10 seconds. Fixed by introducing a deferred reconnect timer that waits
   `connect_retry_secs` (default 5s) before reconnecting. TCP-level connection
-  refusals use the separate fast-retry / exponential-backoff path; persistent
-  OPEN rejection deliberately uses the fixed Idle reconnect guard. Discovered
+  refusals use the separate fast-retry / exponential-backoff path. Repeated
+  OPEN rejection doubles the Idle reconnect wait from `connect_retry_secs`
+  up to 300 s. Discovered
   during malformed OPEN interop testing against FRR.
 
 - **Unknown NOTIFICATION codes mapped to Cease (fixed).** The wire decoder
@@ -788,6 +790,12 @@ resolved.
   persisted owned-state that drifted are reported once as `owned_route_drifted`.
   If the route remains desired on a later pass, the same live row is then
   reported as ordinary foreign state after ownership is released.
+  One exception: the file records both table sets of the latest runtime table
+  change. After a restart, the daemon withdraws the matching recorded rows of
+  a table that is in only one of the two sets and that the config no longer
+  has. If neither set was empty and the config has no tables at all, it leaves
+  the routes in the kernel. See
+  [table retirement](configuration.md#fib_tables).
 
 - **An interrupted FIB batch can make a foreign route look owned after a
   restart.** The general FIB and the blackhole worker each save their owned
@@ -844,8 +852,11 @@ resolved.
   successful steps is not implemented. Generation-class or dataset changes
   mixed with `[[dynamic_neighbors]]`, EVPN runtime tables, `[[fib_tables]]`,
   or `honor_graceful_shutdown` / `honor_blackhole` are rejected before any
-  effect, as is a TCP-AO or listener MD5/GTSM candidate that also changes a
-  config-file-only peer-group field or a conditional advertisement. See
+  effect. So is a TCP-AO or listener MD5/GTSM candidate that also changes
+  dataset contents or bindings, a BFD attachment, a config-file-only
+  peer-group field, a conditional advertisement, an interface-only neighbor or
+  `[policy.route_flap_dampening]`, or that changes both policy and export
+  settings, even on different peers. See
   [SIGHUP reload routes](reload-matrix.md#sighup-reload-routes).
 - **Injected routes support multiple paths via path_id.** `InjectionService`
   supports multiple injected routes per prefix using explicit `path_id`.

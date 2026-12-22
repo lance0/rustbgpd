@@ -375,7 +375,7 @@ comparison to look at next.
 | Surface | What it answers |
 |---------|-----------------|
 | `rbgp policy test <file> --policy <p> --direction <d>` | Read-only dry run of a *candidate* policy against the live RIB: accepted/rejected/modified counts, term hits, per-attribute before/after diffs ([rpol-language.md](../reference/rpol-language.md)) |
-| `rbgp policy compare <file> --neighbor <addr> --policy <p> [--replace <member>]` | Read-only comparison of a candidate export chain with the chain installed for one peer: newly rejected, newly accepted and attribute-changed routes, with exact counts and capped samples ([rpol-language.md](../reference/rpol-language.md#comparing-a-candidate-with-the-installed-export-chain)) |
+| `rbgp policy compare <file> --neighbor <addr> --policy <p> [--replace <member>]` | Read-only comparison of a candidate chain with the chain installed for one peer (export; `--direction import` needs routes kept from before import policy): newly rejected, newly accepted and attribute-changed routes, with exact counts and capped samples ([rpol-language.md](../reference/rpol-language.md#comparing-a-candidate-with-the-installed-export-chain)) |
 | `rbgp policy check <file>` | Offline parse/typecheck plus the file's in-language `test` blocks — no daemon needed |
 | `rbgp policy stats --direction import\|export\|both` (alias `counters`) | Live per-term hit counters: which policy terms actually fire |
 | `rbgp config diff <candidate>` / `rbgp config plan <candidate>` | What a config change would touch, each field annotated hot-applied / session reset / restart required ([OPERATIONS.md](../reference/operations.md#config-diff-dry-run-reload)) |
@@ -383,6 +383,13 @@ comparison to look at next.
 | `rbgp doctor` | Red/green triage checks plus a redacted support bundle ([OPERATIONS.md](../reference/operations.md#support-bundles-and-triage-checks-rbgp-doctor)) |
 
 ### Check ASPA evidence
+
+For an accepted ASPA-invalid route, `rbgp rib --prefix P --explain` prints the
+customer and excluded provider below the winner or candidate, or
+`no proven hop`. JSON uses `best_aspa_invalid_hop` and
+`candidates[].aspa_invalid_hop`.
+See [Explain a best-path
+decision](../reference/operations.md#explain-a-best-path-decision).
 
 For an ASPA rejection shown by `rbgp rib received PEER --rejected`, use
 `rbgp rpki aspa CUSTOMER_ASN` to inspect the reported customer's merged

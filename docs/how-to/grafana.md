@@ -279,8 +279,12 @@ inside the bounded window does.
   session or selection-deferral family is created, before its producer actor
   runs. Prometheus still has to scrape that zero value to establish a sampled
   baseline, as with any pull-based counter.
-- Max-prefix capacity panels use the bounded `aggregate`, `ipv4_unicast`,
-  and `ipv6_unicast` scopes. Limit/headroom series
+- Max-prefix capacity panels show one series per peer, `family` and `stage`.
+  `family` is `aggregate`, `ipv4_unicast`, `ipv6_unicast`,
+  `l3vpn_ipv4_unicast`, `l3vpn_ipv6_unicast`, `ipv4_labeled_unicast`,
+  `ipv6_labeled_unicast`, `l2vpn_evpn`, `ipv4_flowspec`, `ipv6_flowspec`,
+  `rtc`, `linkstate` or `linkstate_vpn`. `stage` is `accepted`, plus
+  `received` for the two unicast families. Limit/headroom series
   are intentionally absent for unlimited scopes, and every capacity series is
   absent while the session is down; no-data is therefore distinct from zero
   headroom.

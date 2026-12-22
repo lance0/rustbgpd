@@ -866,6 +866,7 @@ fn limit_update(
         gr_peer_restart_time_max: session.config.gr_peer_restart_time_max,
         local_ipv6_nexthop: session.config.local_ipv6_nexthop,
         remove_private_as: session.config.remove_private_as,
+        retain_pre_policy: session.config.retain_pre_policy,
     }
 }
 
@@ -892,6 +893,7 @@ async fn refused_updates_leave_the_parked_session_unchanged() {
         let (reply, answer) = oneshot::channel();
         let command = match update {
             "import" => PeerCommand::UpdateImportPolicy {
+                limits: None,
                 policy: Some(chain()),
                 install: crate::ImportPolicyInstall::Change,
                 reply,
@@ -954,6 +956,7 @@ async fn a_parked_session_takes_an_import_restore_an_export_policy_and_a_complet
     let chain = deny_export_to_peer_group("members");
     let (reply, mut answer) = oneshot::channel();
     let command = PeerCommand::UpdateImportPolicy {
+        limits: None,
         policy: Some(Box::new(chain.clone())),
         install: crate::ImportPolicyInstall::Restore,
         reply,
@@ -1899,6 +1902,7 @@ async fn rib_park_answers_route_refresh_without_releasing_held_input() {
         .send(PeerCommand::SendRouteRefresh {
             afi: Afi::Ipv4,
             safi: Safi::Unicast,
+            replay_retained: false,
             reply,
         })
         .await
@@ -1918,6 +1922,7 @@ async fn rib_park_answers_route_refresh_without_releasing_held_input() {
         .send(PeerCommand::SendRouteRefresh {
             afi: Afi::Ipv4,
             safi: Safi::Unicast,
+            replay_retained: false,
             reply,
         })
         .await

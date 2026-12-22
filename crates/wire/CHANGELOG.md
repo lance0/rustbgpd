@@ -3,6 +3,16 @@
 This changelog covers the independently published `rustbgpd-wire` crate. Daemon
 and workspace changes remain in the repository-level `CHANGELOG.md`.
 
+## 0.30.1 - 2026-12-22
+
+- New `is_valid_ipv4_nexthop` reports whether an IPv4 address can be sent as a
+  BGP next hop. It rejects unspecified, loopback, multicast and broadcast
+  addresses, like the check on received routes.
+- `FlowSpecRule::display_string()` now separates OR terms with `, ` and AND
+  terms with ` & `. It writes bitmasks as four lowercase hex digits followed
+  by `/match` or `/any`, and a numeric operator with all three comparison bits
+  set as `<>=` instead of `?`. Update code that compares or parses this text.
+
 ## 0.30.0 - 2026-12-20
 
 - Upgrade `rustbgpd-fsm` to 0.17 and `rustbgpd-rpki` to 0.12 if your
