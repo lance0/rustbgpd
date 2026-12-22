@@ -306,6 +306,18 @@ resolved.
   move can still span its whole table. The [policy-move measurements](../perf/rib-pacing-waits-2026-12.md#policy-moves-with-limited-clients)
   do not qualify larger tables or fleets where every client has a limit.
 
+- **A link-local GR helper that reconnects without Extended Next Hop can
+  keep a deleted IPv4 blackhole until End-of-RIB.** On a scoped link-local
+  session, rustbgpd cannot send IPv4 withdrawals without that capability.
+  If the helper reconnects again with Extended Next Hop while selection
+  or replay grace still holds End-of-RIB, rustbgpd retries the withdrawal.
+  Otherwise the helper clears the stale route at IPv4 End-of-RIB.
+  IPv6 withdrawals still work without a local IPv6 next hop, including
+  when the helper negotiates Add-Path.
+  A helper that had Add-Path and reconnects without it can also keep the
+  deleted route until End-of-RIB, because the new session cannot name the
+  old path ID.
+
 - **A GR helper can keep a deleted RTBH whose prefix still has another
   route until End-of-RIB.** This applies after a planned restart, when a
   receiver that is a Graceful Restart helper flaps while End-of-RIB toward
@@ -316,8 +328,9 @@ resolved.
   RFC 4724 §4.2 has the helper keep the ended session's routes stale until
   our End-of-RIB. rustbgpd carries the ended session's RTBH and host
   (deferral-exempt) keys to the next session and, while End-of-RIB toward
-  the helper is held by one of these three,
-  withdraws each one that was deleted and whose prefix has no other route.
+  the helper is held by selection deferral or the replay grace window,
+  withdraws each one that was deleted and whose prefix has no other route
+  if the session can carry the withdrawal.
   It deliberately does not withdraw a deleted RTBH whose prefix still has
   another candidate: a local route, or one received from another peer.
   Queued updates are discarded when a session ends, so the RIB cannot
@@ -365,13 +378,17 @@ resolved.
   `gr_eor_grace_time` (`--check` warns above 240 seconds; the schema
   maximum is 4095). Tracking is
   limited to 65,536 carried keys per helper peer, and 65,536
-  withdrawn-in-hold keys per peer or update group; keys past that limit are
+  withdrawn or replaced keys per peer or update group; keys past that limit are
   not recorded, so a deleted RTBH among them stays at the helper until
   its family's End-of-RIB. IPv4 and IPv6 share the per-helper allowance.
   Injected FlowSpec rules use the same tracking and allowance. A deleted or
   expired rule is withdrawn even when a received rule has the same match: the
   received rule then follows at selection release, as for a client that
-  stayed connected.
+  stayed connected. There is one exception. If rustbgpd queued a learned
+  replacement before the disconnect, the helper may hold either rule.
+  While that replacement remains selected and may go to the helper, rustbgpd
+  leaves the stale rule in place until it can send the replacement or
+  End-of-RIB. Otherwise rustbgpd withdraws the stale rule during the hold.
   When a group stages local routes during the paged build for its first
   receiver, it visits its current exempt IPv4 keys before its IPv6 keys
   when collecting the carry. IPv4 can fill the remaining allowance.

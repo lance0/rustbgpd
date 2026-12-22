@@ -90,6 +90,10 @@ check-df-election:
 check-evpn-port-blocks:
     bash formal/evpn-port-blocks/check.sh
 
+# Check which RIB inputs can pass the head without changing route delivery.
+check-inbound-order:
+    bash formal/inbound-order/check.sh
+
 # Check paced RIB event ordering, recovery and progress under continuous input.
 check-paced-work:
     bash formal/paced-work/check.sh
@@ -129,6 +133,10 @@ check-owed-withdrawals:
 # Check what a peer receives behind RT-Constrain and ORF gates in TLC.
 check-route-request:
     bash formal/route-request/check.sh
+
+# Check which injected rows survive a planned restart at each client.
+check-restart-hold:
+    bash formal/restart-hold/check.sh
 
 # Check how one connection to a neighbor takes over from another in TLC.
 check-session-takeover:
