@@ -1365,4 +1365,109 @@ mod tests {
         assert_eq!(original.pin().data, asn_data(&[64502]));
         assert_eq!(copy.pin().data, asn_data(&[64503]));
     }
+
+    #[test]
+    fn dataset_budgets_records_and_route_key_diff_cover_boundaries() {
+        use crate::sets::{
+            CommunityField, CommunityPattern, CommunitySet, PrefixSet, PrefixSetEntry,
+        };
+        use rustbgpd_wire::{Ipv4Prefix, Prefix};
+        use std::net::Ipv4Addr;
+
+        assert_eq!(MAX_DATASET_BYTES, 67_108_864);
+        assert_eq!(MAX_DATASET_RECORDS, 1_000_000);
+        assert_eq!(MAX_UNIT_DATASETS, 16);
+
+        let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 8));
+        let other = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(192, 168, 0, 0), 16));
+        let old = DatasetData::Prefix(PrefixSet::new([PrefixSetEntry::exact(prefix)]));
+        let same = DatasetData::Prefix(PrefixSet::new([PrefixSetEntry::exact(prefix)]));
+        let different = DatasetData::Prefix(PrefixSet::new([PrefixSetEntry::exact(other)]));
+        assert!(!old.route_key_verdict_differs(&same, prefix, None));
+        assert!(old.route_key_verdict_differs(&different, prefix, None));
+        let neither = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(172, 16, 0, 0), 12));
+        assert!(!old.route_key_verdict_differs(&different, neither, None));
+
+        let asn_old = asn_data(&[64500]);
+        let asn_new = asn_data(&[64501]);
+        assert!(asn_old.route_key_verdict_differs(&asn_new, prefix, Some(64500)));
+        assert!(!asn_old.route_key_verdict_differs(&asn_new, prefix, Some(64502)));
+        assert!(!asn_old.route_key_verdict_differs(&asn_new, prefix, None));
+
+        let pattern = CommunityPattern::Standard {
+            asn: CommunityField::exact(64500),
+            value: CommunityField::exact(1),
+        };
+        let community = DatasetData::Community(CommunitySet::with_patterns([], [pattern]));
+        assert_eq!(community.records(), 1);
+        let community = DatasetData::Community(CommunitySet::new([
+            crate::engine::CommunityMatch::Standard { value: 1 },
+            crate::engine::CommunityMatch::Standard { value: 2 },
+        ]));
+        assert_eq!(community.records(), 2);
+    }
+
+    #[test]
+    fn retirement_copy_bindings_and_error_limit_cover_exact_edges() {
+        let handle = Arc::new(DatasetHandle::new(
+            "customers",
+            DatasetKind::Asn,
+            asn_data(&[64500]),
+        ));
+        assert!(!handle.is_retiring());
+        let retiring = handle.retirement_copy();
+        assert!(retiring.is_retiring());
+        assert!(!handle.is_retiring());
+        assert_eq!(retiring.name().as_ref(), "customers");
+
+        let mut bindings = DatasetBindings::new();
+        assert!(bindings.is_empty());
+        assert_eq!(bindings.len(), 0);
+        assert_eq!(bindings.handles().count(), 0);
+        bindings.insert(Arc::clone(&handle));
+        assert!(!bindings.is_empty());
+        assert_eq!(bindings.len(), 1);
+        let names: Vec<_> = bindings.handles().map(|h| h.name().to_string()).collect();
+        assert_eq!(names, ["customers"]);
+
+        let exact = "x".repeat(512);
+        handle.record_error(exact.clone());
+        assert_eq!(handle.status().last_error.as_deref(), Some(exact.as_str()));
+        let over = "y".repeat(513);
+        handle.record_error(over);
+        let stored = handle.status().last_error.unwrap();
+        assert!(stored.ends_with(" [truncated]"), "{stored:?}");
+        assert!(stored.len() <= 512);
+    }
+
+    #[test]
+    fn unchanged_check_requires_equal_size_bytes_and_mtime() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("data.txt");
+        std::fs::write(&path, b"abcd").unwrap();
+        let before = std::fs::metadata(&path).unwrap();
+        assert!(check_unchanged_after_read(&before, &before, 4).is_ok());
+        assert!(check_unchanged_after_read(&before, &before, 3).is_err());
+
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(2))
+            .unwrap();
+        drop(file);
+        let after = std::fs::metadata(&path).unwrap();
+        assert_ne!(before.modified().unwrap(), after.modified().unwrap());
+        assert_eq!(before.len(), after.len());
+        assert!(check_unchanged_after_read(&before, &after, 4).is_err());
+    }
+
+    #[test]
+    fn after_read_hook_guard_clears_the_hook_on_drop() {
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = Arc::clone(&fired);
+        let guard = set_after_read_hook(None, move |_| {
+            seen.store(true, Ordering::SeqCst);
+        });
+        drop(guard);
+        run_after_read_hook(Path::new("/unused"));
+        assert!(!fired.load(Ordering::SeqCst));
+    }
 }
