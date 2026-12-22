@@ -3224,7 +3224,7 @@ fn assert_walk_resumes(manager: &mut RibManager, first: &RouteExportPage) {
     assert_eq!(rest.version, first.version);
 }
 
-fn install_prefix_limits(manager: &mut RibManager, txn: u64, peer: PeerId, ipv4: u32) {
+pub(super) fn install_prefix_limits(manager: &mut RibManager, txn: u64, peer: PeerId, ipv4: u32) {
     let config = crate::update::OutboundPrefixLimitConfig {
         neighbors: [(
             peer.addr().into(),

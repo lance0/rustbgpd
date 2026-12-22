@@ -24,7 +24,16 @@
 //! address is added again under a new handle at once. Some sources enter
 //! Graceful Restart first, so the deletion itself removes the routes, or are
 //! deleted only after a new speaker took over their label. There the final
-//! per-source series must agree too.
+//! per-source series must agree too. New receivers also join in bursts, each
+//! as the first members of a group, so that UPDATEs pass while the group's
+//! first table is built. What such a receiver is sent before its table is
+//! complete depends on the pages, so only its final table is compared.
+//!
+//! A third set of queues is mostly End-of-RIB markers of restarted sources,
+//! whose stale routes still win many prefixes, and small UPDATEs that compete
+//! with them. An UPDATE that passes a marker it depends on leaves the same
+//! tables, but the receivers do not see the sweep's withdrawal. Each run has
+//! one message per window, so the streams must be equal, not just coalesce.
 
 use super::exportability::ReusableExactExportEncoder;
 use super::inbound_overtake::deletion::{cleanup, handle};
@@ -39,6 +48,9 @@ const WIDE: u32 = 3_000;
 /// Prefixes any source may announce, so sources compete for them.
 const SHARED: u32 = 24;
 const MESSAGES: usize = 96;
+/// Queue lengths at which a burst of new receivers joins a group of its own.
+const COLD_JOINS: [usize; 2] = [32, 64];
+const JOINERS: u16 = 3;
 /// Fixed seeds; each runs once under strict FIFO and once with the lane.
 const SEEDS: [u64; 32] = [
     1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
@@ -68,9 +80,10 @@ fn receiver(index: u16) -> PeerId {
 
 /// The queue for `seed`. A receiver that rejoins gets a new writer, whose
 /// wire log replaces the old one in `wires`. With `deletes`, sources run on
-/// allocated handles and some session ends are followed by a deletion.
+/// allocated handles, some session ends are followed by a deletion, and new
+/// receivers join, whose logs are added to `wires`.
 #[expect(clippy::too_many_lines, reason = "one arm per generated message kind")]
-fn queue(seed: u64, deletes: bool, wires: &mut [Log], stable: &mut [bool]) -> Vec<RibUpdate> {
+fn queue(seed: u64, deletes: bool, wires: &mut Vec<Log>, stable: &mut Vec<bool>) -> Vec<RibUpdate> {
     let mut rng = Rng(seed);
     // The session each source's next message names, and whether it is up.
     let mut sessions: Vec<(u64, bool)> = vec![(0, !deletes); usize::from(SOURCES)];
@@ -80,8 +93,67 @@ fn queue(seed: u64, deletes: bool, wires: &mut [Log], stable: &mut [bool]) -> Ve
     let mut replaced: Vec<(usize, PeerId)> = Vec::new();
     let mut receiver_sessions = vec![1_u64; usize::from(RECEIVERS)];
     let mut queue = Vec::new();
+    let mut cold_joins = COLD_JOINS.into_iter().enumerate().peekable();
     while queue.len() < MESSAGES {
         let queued = queue.len();
+        if let Some((burst, _)) = cold_joins.next_if(|(_, due)| deletes && *due <= queued) {
+            // A table that takes several pages to read, if a source is up.
+            if let Some(at) = (0..SOURCES).find(|at| sessions[usize::from(*at)].1) {
+                let peer = peers[usize::from(at)];
+                let base = 10_000 * (u32::from(at) + 1) + 1_000;
+                let routes = (base..base + WIDE)
+                    .map(|index| Route {
+                        peer,
+                        ..make_route(prefix(index), source(at))
+                    })
+                    .collect();
+                let session = sessions[usize::from(at)].0;
+                queue.push(test_session_routes_received(peer, session, routes));
+            }
+            for joiner in 0..JOINERS {
+                let peer = receiver(u16::try_from(wires.len()).unwrap());
+                let (outbound_tx, outbound_rx) = mpsc::channel(256);
+                let mut up = test_peer_up(peer, 1, outbound_tx);
+                let RibUpdate::PeerUp {
+                    is_ebgp,
+                    route_reflector_client,
+                    ..
+                } = &mut up
+                else {
+                    unreachable!()
+                };
+                // Each burst founds another group.
+                *is_ebgp = burst == 0;
+                *route_reflector_client = burst != 0;
+                queue.extend(reconnect_registration(peer, 1, up));
+                wires.push(collect(outbound_rx));
+                stable.push(false);
+                // Fence the founder's registration so the contested updates
+                // exercise the running build, not just the queue before it.
+                if joiner == 0 {
+                    queue.push(RibUpdate::QueryLocRibCount {
+                        reply: oneshot::channel().0,
+                    });
+                }
+                queue.push(RibUpdate::EndOfRib {
+                    peer,
+                    session_id: 1,
+                    afi: Afi::Ipv4,
+                    safi: Safi::Unicast,
+                });
+            }
+            for at in 0..SOURCES {
+                let (session, up) = sessions[usize::from(at)];
+                if up {
+                    let peer = peers[usize::from(at)];
+                    let routes = vec![Route {
+                        peer,
+                        ..make_route(prefix(rng.below(SHARED)), source(at))
+                    }];
+                    queue.push(test_session_routes_received(peer, session, routes));
+                }
+            }
+        }
         for (_, old) in replaced.extract_if(.., |(due, _)| *due <= queued) {
             queue.extend(superseded_cleanup(old));
         }
@@ -342,10 +414,13 @@ fn markers(wire: &Log) -> Vec<String> {
         .collect()
 }
 
-/// Whether `stream` is `reference` with intermediate states left out.
+/// Whether `stream` is `reference` with intermediate states left out. A
+/// prefix that comes and goes within one window is not sent at all.
 fn coalesces(stream: &[String], reference: &[String]) -> bool {
     let mut rest = reference.iter();
-    stream.iter().all(|state| rest.any(|seen| seen == state)) && stream.last() == reference.last()
+    let end = stream.last().map_or("W", String::as_str);
+    stream.iter().all(|state| rest.any(|seen| seen == state))
+        && reference.last().is_some_and(|last| last == end)
 }
 
 /// One stable receiver's per-prefix sequences and its End-of-RIB markers.
@@ -362,11 +437,22 @@ enum Mode {
 
 thread_local! {
     static PACED_DEPARTURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Overtakes seen at the last turn of a running first-group build.
+    static BUILD_BASE: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+    static PASSED_IN_BUILD: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
 }
 
-fn note_paced_departure(manager: &RibManager) {
+fn overtaken(manager: &RibManager) -> f64 {
+    overtakes(manager).iter().map(|(_, count)| count).sum()
+}
+
+fn note_paced_work(manager: &RibManager) {
     if manager.source_departure.is_some() {
         PACED_DEPARTURE.set(true);
+    }
+    let building = (manager.first_group_build.is_some()).then(|| overtaken(manager));
+    if let (Some(base), Some(now)) = (BUILD_BASE.replace(building), building) {
+        PASSED_IN_BUILD.set(PASSED_IN_BUILD.get() + now - base);
     }
 }
 
@@ -404,7 +490,13 @@ async fn outcome(
         .expect("preflight passes");
         apply(&mut manager, 1, true).expect("activation passes");
     }
-    manager.actor_turn_check = Some(note_paced_departure);
+    manager.actor_turn_check = Some(note_paced_work);
+    if deletes {
+        manager.first_group_build_min_routes = 1;
+        manager.initial_dump_defer_min_routes = 0;
+        manager.initial_member_replays.min_routes = Some(1);
+    }
+    BUILD_BASE.set(None);
     let mut stable = vec![true; usize::from(RECEIVERS)];
     for update in queue(seed, deletes, &mut wires, &mut stable) {
         tx.try_send(update).unwrap();
@@ -415,7 +507,7 @@ async fn outcome(
     drop(tx);
     let manager = actor.await.unwrap();
     tokio::time::sleep(Duration::from_secs(1)).await;
-    let passed = overtakes(&manager).iter().map(|(_, count)| count).sum();
+    let passed = overtaken(&manager);
     if deletes {
         // No cleanup of an earlier neighbor took a source's gauges away.
         let series = source_series(&manager);
@@ -517,17 +609,16 @@ async fn compare(deletes: bool) {
                     "seed {seed}: {name} stable receiver {at} was sent different End-of-RIB markers"
                 );
                 marked += marks.len();
-                assert_eq!(
-                    stream.keys().collect::<Vec<_>>(),
-                    reference.keys().collect::<Vec<_>>(),
-                    "seed {seed}: {name} stable receiver {at} was sent different prefixes"
+                assert!(
+                    stream.keys().all(|key| reference.contains_key(key)),
+                    "seed {seed}: {name} stable receiver {at} was sent another prefix"
                 );
-                for (key, sent) in stream {
+                for (key, shown) in reference {
+                    let sent = stream.get(key).map_or(&[][..], Vec::as_slice);
                     assert!(
-                        coalesces(sent, &reference[key]),
+                        coalesces(sent, shown),
                         "seed {seed}: {name} stable receiver {at}, {key}: sent {sent:?}, \
-                         arrival order shows {:?}",
-                        reference[key]
+                         arrival order shows {shown:?}"
                     );
                     compared += 1;
                 }
@@ -544,4 +635,95 @@ async fn compare(deletes: bool) {
     assert!(compared > 1_000, "{compared} streams compared");
     assert!(marked > 100, "{marked} End-of-RIB markers compared");
     assert!(PACED_DEPARTURE.get(), "no seed paced a source departure");
+    if deletes {
+        let passed = PASSED_IN_BUILD.get();
+        eprintln!("{passed} of them during a first-group build");
+        assert!(passed >= 16.0, "{passed} overtakes during a build");
+    }
+}
+
+/// Sources `0..RESTARTED` came back with stale routes and owe a marker.
+const RESTARTED: u8 = 3;
+
+/// Each receiver's per-prefix streams, the Loc-RIB and the overtakes.
+async fn marker_outcome(seed: u64, strict: bool) -> (Vec<Streams>, Vec<String>, f64) {
+    let mut rng = Rng(seed);
+    let (tx, mut manager, _log, wires) = wired_fleet(SOURCES, RECEIVERS);
+    manager.parked.strict_fifo = strict;
+    manager.distribution_window_limits.messages = 1;
+    for at in 0..RESTARTED {
+        let peer = peer_v4(source(at));
+        // Few enough that a sweep often leaves a prefix with no route.
+        let routes = (0..6)
+            .map(|_| make_route(prefix(rng.below(SHARED)), source(at)))
+            .collect();
+        manager.handle_update(test_session_routes_received(peer, 0, routes));
+        drain_route_chunks(&mut manager);
+        if at == 0 {
+            let family = vec![(Afi::Ipv4, Safi::Unicast)];
+            manager.handle_update(gr_with_llgr(peer, 300, family.clone(), family, 3_600));
+            manager.sweep_gr_stale(peer);
+        } else {
+            manager.handle_update(restarting(peer, 0));
+        }
+        manager.handle_update(registering_peer_up(peer, 1));
+    }
+    for _ in 0..48 {
+        let fresh = RESTARTED + u8::try_from(rng.below(3)).unwrap();
+        let back = u8::try_from(rng.below(u32::from(RESTARTED))).unwrap();
+        let (at, session_id) = match rng.below(10) {
+            0..=1 => {
+                tx.try_send(RibUpdate::EndOfRib {
+                    peer: peer_v4(source(back)),
+                    session_id: 1,
+                    afi: Afi::Ipv4,
+                    safi: Safi::Unicast,
+                })
+                .unwrap();
+                continue;
+            }
+            2 => (back, 1),
+            _ => (fresh, 0),
+        };
+        let shared = prefix(rng.below(SHARED));
+        let withdraws = rng.below(3) == 0;
+        let routes = (!withdraws).then(|| make_route(shared, source(at)));
+        let mut update = test_session_routes_received(
+            peer_v4(source(at)),
+            session_id,
+            routes.into_iter().collect(),
+        );
+        if let RibUpdate::RoutesReceived { withdrawn, .. } = &mut update
+            && withdraws
+        {
+            withdrawn.push((Prefix::V4(shared), 0));
+        }
+        tx.try_send(update).unwrap();
+    }
+    drop(tx);
+    let manager = Box::pin(manager.run_actor()).await;
+    // Let the writers' collectors drain.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let mut loc_rib: Vec<_> = (manager.loc_rib.iter())
+        .map(|route| format!("{:?} {} {}", route.prefix, route.next_hop, route.is_stale))
+        .collect();
+    loc_rib.sort();
+    let streams = (wires.iter())
+        .map(|wire| (sequences(wire), markers(wire)))
+        .collect();
+    (streams, loc_rib, overtaken(&manager))
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_lane_shows_receivers_every_sweep_strict_fifo_shows() {
+    let mut passed = 0.0;
+    for seed in 1..=64 {
+        let (shown, fifo, none) = Box::pin(marker_outcome(seed, true)).await;
+        assert!(none == 0.0, "seed {seed}: strict FIFO overtook");
+        let (streams, lane, count) = Box::pin(marker_outcome(seed, false)).await;
+        assert_eq!(lane, fifo, "seed {seed}: {count} overtakes");
+        assert_eq!(streams, shown, "seed {seed}: {count} overtakes");
+        passed += count;
+    }
+    assert!(passed >= 256.0, "the oracle exercised {passed} overtakes");
 }

@@ -7,6 +7,7 @@ mod last_group;
 mod limited_pages;
 mod private_retirement;
 mod private_retirement_work;
+mod restart_entry;
 mod stale_expiry;
 
 use std::cell::Cell;

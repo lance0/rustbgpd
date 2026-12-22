@@ -497,7 +497,7 @@ impl ValidationState {
         }
     }
 
-    fn eligible(&self, route: &FlowSpecRoute, loc: &LocRib) -> bool {
+    pub(super) fn eligible(&self, route: &FlowSpecRoute, loc: &LocRib) -> bool {
         if self.local_as.is_none() || route.origin_type == RouteOrigin::Local {
             return true;
         }

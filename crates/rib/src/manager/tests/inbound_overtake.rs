@@ -3,6 +3,7 @@
 //! unicast refresh requests on large tables. Driven through the real actor loop.
 
 pub(super) mod deletion;
+mod end_of_rib;
 mod refresh;
 
 use std::sync::Mutex;
@@ -469,7 +470,7 @@ async fn a_wide_or_non_unicast_update_keeps_fifo() {
     .await;
 }
 
-/// On a small table these all close the lane: End-of-RIB, route refresh,
+/// On a small table these all close the lane: non-unicast End-of-RIB, route refresh,
 /// a policy change, an injection and a query.
 #[tokio::test(start_paused = true)]
 async fn a_message_off_the_allowlist_closes_the_lane() {
@@ -481,7 +482,7 @@ async fn a_message_off_the_allowlist_closes_the_lane() {
                 peer: peer_v4(source(1)),
                 session_id: 0,
                 afi: Afi::Ipv4,
-                safi: Safi::Unicast,
+                safi: Safi::RtConstrain,
             }),
         ),
         (
@@ -1147,15 +1148,15 @@ async fn an_update_for_a_key_the_live_departure_owes_keeps_fifo() {
     );
 }
 
-/// Sixty-five session ends are parked, the last one of a session that holds
-/// prefix P, then a small UPDATE for P. Beyond [`RESET_SESSIONS_LIMIT`]
-/// sessions nothing is checked and nothing passes.
+/// Even the last of a long run of session ends fences its own prefixes.
 #[tokio::test(start_paused = true)]
-async fn nothing_passes_more_session_ends_than_the_lane_checks() {
-    use crate::manager::parked_primaries::RESET_SESSIONS_LIMIT;
-    let ends = u8::try_from(RESET_SESSIONS_LIMIT).unwrap() + 1;
+async fn a_conflict_in_the_last_of_many_session_ends_keeps_fifo() {
+    let ends = 100;
     let (tx, mut manager, log) = fleet(ends + 1, 2);
     manager.handle_update(rows(source(ends), 500_000, 1));
+    for index in 1..ends {
+        manager.handle_update(rows(source(index), 600_000 + u32::from(index), 1));
+    }
     drain_route_chunks(&mut manager);
     let mut queue = vec![rows(source(0), 0, MEMBER_ROWS)];
     queue.extend((1..=ends).map(|index| down(source(index))));
@@ -1211,7 +1212,7 @@ async fn parked_and_hashed_rows_stay_within_their_caps() {
     // are hashed over two seams.
     assert!(manager.parked.take().is_some());
     let mut seams = 0;
-    while manager.parked.candidate(None).is_none() {
+    while manager.parked.candidate(&manager.ribs, None).is_none() {
         let work = manager.parked.read_ahead(
             &mut manager.rx,
             &manager.ribs,
@@ -1557,19 +1558,194 @@ async fn counting_parked_messages_is_linear_in_the_messages_read() {
     manager
         .parked
         .read_ahead(&mut manager.rx, &manager.ribs, false, None, &noop);
-    assert!(manager.parked.candidate(None).is_some());
+    assert!(manager.parked.candidate(&manager.ribs, None).is_some());
     assert!(take_count_visits() <= 3);
+}
+
+/// Resets of peers without a table need no prefix probes. They still
+/// fence their own routes and any subsequent live context.
+#[test]
+fn cold_reconnect_resets_without_a_table_are_not_probed() {
+    for peers in [64, 65, 100] {
+        let (tx, mut manager, _) = fleet(0, 0);
+        for index in 0..peers {
+            tx.try_send(registering_peer_up(peer_v4(source(index)), 1))
+                .unwrap();
+        }
+        tx.try_send(rows(source(0), 1, 1)).unwrap();
+        tx.try_send(rows(OTHER, 2, 1)).unwrap();
+        let work =
+            manager
+                .parked
+                .read_ahead(&mut manager.rx, &manager.ribs, false, None, &|_, _| false);
+        let resets = usize::from(peers);
+        assert_eq!(work, resets + 1, "a lookup per reset and one hashed row");
+        let passed = manager.parked.take_candidate().unwrap();
+        assert_eq!(passed.session_peer(), Some(peer_v4(OTHER)));
+        assert_eq!(manager.parked.len(), usize::from(peers) + 1);
+        tx.try_send(RibUpdate::SetPeerExportContext {
+            peer: peer_v4(source(0)),
+            session_id: 1,
+            local_role: None,
+        })
+        .unwrap();
+        tx.try_send(rows(OTHER, 3, 1)).unwrap();
+        assert!(matches!(
+            manager.take_overtake(RibInboundOvertakeSeam::Drain),
+            Overtake::Keep
+        ));
+        assert_eq!(
+            manager.rx.len(),
+            1,
+            "live context behind PeerUp is a barrier"
+        );
+    }
+}
+
+#[tokio::test]
+async fn cold_reconnect_probes_gr_retention_and_topology_suppliers() {
+    let peer = peer_v4(source(0));
+    for topology in [false, true] {
+        let (tx, mut manager, _) = fleet(1, 0);
+        if topology {
+            manager.handle_update(RibUpdate::BgpLsRoutesReceived {
+                peer,
+                session_id: 0,
+                announced: crate::orr::fixtures::square_topology(source(0)),
+                withdrawn: vec![],
+            });
+            assert!(manager.ribs[&peer].bgpls_len() > 0);
+        } else {
+            manager.handle_update(rows(source(0), 11, 1));
+            drain_route_chunks(&mut manager);
+            manager.handle_update(RibUpdate::PeerGracefulRestart {
+                peer,
+                session_id: 0,
+                restart_time: 90,
+                stale_routes_time: 120,
+                gr_families: vec![(Afi::Ipv4, Safi::Unicast)],
+                peer_notification_gr: false,
+                peer_llgr_capable: false,
+                peer_llgr_families: vec![],
+                llgr_stale_time: 0,
+            });
+            assert!(
+                manager
+                    .loc_rib
+                    .get(&Prefix::V4(prefix(11)))
+                    .unwrap()
+                    .is_stale
+            );
+        }
+        tx.try_send(registering_peer_up(peer_v4(source(1)), 1))
+            .unwrap();
+        tx.try_send(registering_peer_up(peer, 1)).unwrap();
+        tx.try_send(rows(OTHER, 11, 1)).unwrap();
+        assert!(matches!(
+            manager.take_overtake(RibInboundOvertakeSeam::Drain),
+            Overtake::Read
+        ));
+        assert!(manager.parked.candidate(&manager.ribs, None).is_none());
+    }
+}
+
+#[test]
+fn repeated_resets_charge_one_lookup_per_peer_and_probe_each_table_once() {
+    for tables in [0, 64, 65, 100] {
+        // The sources with a table end, some are deleted, and all come back,
+        // behind the routes of a client that is already up.
+        let (tx, mut manager, _) = fleet(102, 0);
+        for index in 0..tables {
+            manager.handle_update(rows(source(index), u32::from(index), 1));
+        }
+        drain_route_chunks(&mut manager);
+        tx.try_send(rows(source(101), 500, 17)).unwrap();
+        for index in 0..100 {
+            let peer = peer_v4(source(index));
+            if index < tables {
+                tx.try_send(down(source(index))).unwrap();
+            }
+            if index % 8 == 0 && index < tables {
+                tx.try_send(RibUpdate::PeerDeleted {
+                    peer,
+                    label: None,
+                    keep_series: true,
+                })
+                .unwrap();
+            }
+            tx.try_send(registering_peer_up(peer, 1)).unwrap();
+            // The marker and PeerUp share a table probe.
+            tx.try_send(RibUpdate::EndOfRib {
+                peer,
+                session_id: 1,
+                afi: Afi::Ipv4,
+                safi: Safi::Unicast,
+            })
+            .unwrap();
+        }
+        tx.try_send(rows(OTHER, 1_000, 1)).unwrap();
+        let work =
+            manager
+                .parked
+                .read_ahead(&mut manager.rx, &manager.ribs, false, None, &|_, _| false);
+        assert_eq!(work, 17 + 100 + usize::from(tables));
+        assert!(
+            manager.parked.candidate(&manager.ribs, None).is_some(),
+            "{tables}"
+        );
+    }
+
+    // A route ahead of a reset may give the peer the table it clears.
+    let (tx, mut manager, _) = fleet(1, 0);
+    tx.try_send(rows(source(0), 11, 17)).unwrap();
+    tx.try_send(registering_peer_up(peer_v4(source(0)), 1))
+        .unwrap();
+    tx.try_send(rows(OTHER, 11, 1)).unwrap();
+    manager
+        .parked
+        .read_ahead(&mut manager.rx, &manager.ribs, false, None, &|_, _| false);
+    assert!(manager.parked.candidate(&manager.ribs, None).is_none());
+}
+
+/// UPDATEs that must wait stay unhashed at the tail. Reaching the last one
+/// does not visit the others again.
+#[test]
+fn hashing_waiting_updates_is_linear_in_the_messages_read() {
+    use crate::manager::parked_primaries::take_count_visits;
+    for waiting in [128, 511] {
+        let (tx, mut manager, _log) = fleet(1, 0);
+        tx.try_send(rows(source(0), 0, MEMBER_ROWS)).unwrap();
+        for index in 0..waiting {
+            // Each is from another peer and shares a prefix with the table.
+            let from = Ipv4Addr::from(0x0b00_0000 + index);
+            tx.try_send(rows(from, 0, 1)).unwrap();
+        }
+        take_count_visits();
+        manager
+            .parked
+            .read_ahead(&mut manager.rx, &manager.ribs, false, None, &|_, _| false);
+        assert!(manager.parked.candidate(&manager.ribs, None).is_none());
+        let read = manager.parked.len();
+        assert_eq!(read, usize::try_from(waiting).unwrap() + 1);
+        let visits = take_count_visits();
+        assert!(visits <= 3 * read, "{visits} entries visited for {read}");
+    }
 }
 
 /// The table probes of the final check are charged to the seam's budget
 /// before they run: 32,768 parked rows fill one seam, and the probes of a
-/// 16-row UPDATE against 64 parked session ends wait for the next.
+/// 16-row UPDATE against 100 parked session ends wait for the next.
 #[tokio::test(start_paused = true)]
 async fn table_probes_are_reserved_within_the_seam_budget() {
-    use crate::manager::parked_primaries::{INSPECT_WORK_PER_SEAM, RESET_SESSIONS_LIMIT};
+    use crate::manager::parked_primaries::INSPECT_WORK_PER_SEAM;
     const TABLES: u8 = 32;
-    let ends = u8::try_from(RESET_SESSIONS_LIMIT).unwrap();
+    let ends = 100;
     let (tx, mut manager, _log) = fleet(TABLES + ends, 2);
+    for index in 0..ends {
+        let row = 800_000 + u32::from(index);
+        manager.handle_update(rows(source(TABLES + index), row, 1));
+    }
+    drain_route_chunks(&mut manager);
     for index in 0..TABLES {
         tx.try_send(rows(source(index), u32::from(index) * 2_000, 1_024))
             .unwrap();
@@ -1584,12 +1760,47 @@ async fn table_probes_are_reserved_within_the_seam_budget() {
         .parked
         .read_ahead(&mut manager.rx, &manager.ribs, false, None, &noop);
     assert_eq!(first, INSPECT_WORK_PER_SEAM, "the hashes fill the seam");
-    assert!(manager.parked.candidate(None).is_none(), "the probes wait");
+    assert!(
+        manager.parked.candidate(&manager.ribs, None).is_none(),
+        "the probes wait"
+    );
     let second = manager
         .parked
         .read_ahead(&mut manager.rx, &manager.ribs, false, None, &noop);
-    assert_eq!(second, usize::from(ends) * OVERTAKE_ROWS);
-    assert!(manager.parked.candidate(None).is_some());
+    assert_eq!(second, usize::from(ends) * (OVERTAKE_ROWS + 1));
+    assert!(manager.parked.candidate(&manager.ribs, None).is_some());
+}
+
+/// A running departure's table is probed as well, so its share is reserved
+/// too: with eight units left in the seam, a 16-row UPDATE waits for the next.
+#[tokio::test(start_paused = true)]
+async fn a_running_departures_probes_are_reserved_within_the_seam_budget() {
+    use crate::manager::parked_primaries::INSPECT_WORK_PER_SEAM;
+    const TABLES: u8 = 32;
+    let (tx, mut manager, _log) = fleet(TABLES + 1, 32);
+    manager.handle_update(rows(source(TABLES), 800_000, 3_000));
+    drain_route_chunks(&mut manager);
+    manager.handle_update(down(source(TABLES)));
+    assert!(manager.source_departure.is_some());
+    for index in 0..TABLES {
+        let count = if index == 0 { 1_016 } else { 1_024 };
+        tx.try_send(rows(source(index), u32::from(index) * 2_000, count))
+            .unwrap();
+    }
+    tx.try_send(rows(OTHER, 900_000, u32::try_from(OVERTAKE_ROWS).unwrap()))
+        .unwrap();
+    let noop = |_: PeerId, _: u64| false;
+    let departure = manager.source_departure.as_deref();
+    let first = manager
+        .parked
+        .read_ahead(&mut manager.rx, &manager.ribs, false, departure, &noop);
+    assert_eq!(first, INSPECT_WORK_PER_SEAM - 8, "the probes wait");
+    assert!(manager.parked.candidate(&manager.ribs, departure).is_none());
+    let second = manager
+        .parked
+        .read_ahead(&mut manager.rx, &manager.ribs, false, departure, &noop);
+    assert_eq!(second, OVERTAKE_ROWS);
+    assert!(manager.parked.candidate(&manager.ribs, departure).is_some());
 }
 
 /// A small UPDATE parked behind the head is a route message like any other:

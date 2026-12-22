@@ -25,9 +25,13 @@ check() {
 }
 reject() {
     local status=0
-    sed "$2" "$src/PacedWork.tla" >PacedWork.tla
-    cp PacedWork.cfg "$1.cfg"
-    run_tlc "$1" PacedWork || status=$?
+    local model=${3:-PacedWork}
+    sed "$2" "$src/$model.tla" >"$model.tla"
+    sed '/^PROPERTY /d' "$model.cfg" >"$1.cfg"
+    if [[ $model = Progress ]]; then
+        echo 'CONSTANT Focus = "large"' >>"$1.cfg"
+    fi
+    run_tlc "$1" "$model" || status=$?
     if [[ $status != 12 ]] || ! grep -Fxq "Error: Invariant $1 is violated." "$1.log"; then
         cat "$1.log"
         echo "FAIL: expected $1 counterexample (exit 12), got $status"
@@ -57,12 +61,24 @@ reject DirtyAge 's/^Redirect(n) == .*/Redirect(n) == 1/'
 reject Classified 's/^      \[\] j = "replay" -> {"refresh"}/      [] j = "replay" -> {}/'
 reject FallbackRecorded 's/Note(\(\[s EXCEPT !\.phase = "whole".*\]\),why)/\1/'
 cp "$src/PacedWork.tla" .
-for job in first replay pcb reload departure; do
+for job in first replay pcb large access reload departure; do
     cp Progress.cfg "$job.cfg"
     echo "CONSTANT Focus = \"$job\"" >>"$job.cfg"
     case "$job" in
-        first|replay|pcb) expect_cycle "$job" ;;
-        reload|departure) check "$job" Progress ;;
+        first|replay|large) expect_cycle "$job" ;;
+        *) check "$job" Progress ;;
     esac
 done
+
+cycle_without() {
+    sed "$3" "$src/Progress.tla" >Progress.tla
+    cp "$2.cfg" "$1.cfg"
+    expect_cycle "$1"
+}
+cycle_without no-boost pcb 's/pcb.share = 1 -> Burst/pcb.share = 1 -> 0/'
+cycle_without single-alternator access 's/slots.due\[open\]/slots.due[FALSE]/;s/!\[open\] = ~founder/![FALSE] = ~founder/'
+cycle_without rotate-on-stall access 's/IF send THEN Other/IF ~founder THEN Other/'
+cycle_without skip-join access 's/join == founder .*/join == FALSE/'
+cycle_without unlimited-log access 's/IF drain THEN @+1 ELSE @/IF drain THEN 0 ELSE @/'
+reject FairShare 's/pcb.burst = 1 -> Burst/pcb.burst = 1 -> 1/' Progress
 exit "$failed"

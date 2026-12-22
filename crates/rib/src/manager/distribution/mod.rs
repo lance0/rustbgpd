@@ -755,6 +755,12 @@ impl OutboundCommitBatch<'_> {
         self.shared_withdraw.as_deref().unwrap_or(&self.withdraw)
     }
 
+    /// O(1): the batch withdraws nothing and announces only keys the member
+    /// already holds, so only an exact-export overlay change is visible.
+    pub(in crate::manager) fn replay_page_unchanged(&self, prior_len: usize) -> bool {
+        self.unicast_withdrawals().is_empty() && self.unicast.announce.len() == prior_len
+    }
+
     pub(in crate::manager) fn retire_with(
         &mut self,
         checkpoint: &mut impl FnMut(),
@@ -1166,7 +1172,7 @@ impl SharedUnicastProbeCache {
 }
 
 #[inline(never)]
-fn probe_exact_export_announcements(
+pub(super) fn probe_exact_export_announcements(
     peer: PeerId,
     snapshot: &dyn crate::update::ExactExportSnapshot,
     candidates: &[crate::update::ExactExportCandidate<'_>],
@@ -5931,8 +5937,8 @@ impl RibManager {
                         self.selection_deferred(prefix_family(&route.prefix))
                             && !self.unicast_export_deferral_exempt(route, &mut unicast_deferral_exemptions)
                     })
-                // A deferred FlowSpec Loc-RIB holds only injected rules, so
-                // their announces and withdrawals pass; a received rule here
+                // Injected FlowSpec rules pass, and so do withdrawals. Staging
+                // drops learned rules (`hold_learned_flowspec`), so one here
                 // would be a selection leak.
                 || batch
                     .flowspec_announce
@@ -8365,11 +8371,10 @@ impl RibManager {
                     rib_out.reserve_rtc_with(additional, &mut checkpoint);
                     tick(None, true);
                 }
-                // Queued is not delivered: a session ending first leaves an
-                // exempt row it withdrew stale at a GR helper, and this table
-                // will no longer name it. Read its provenance before the commit.
-                let queued_exempt_withdrawals: Vec<(Prefix, u32)> = if hold_active {
-                    withdraw
+                // Neither a withdrawal nor a replacement proves the helper
+                // read it. Save the displaced exemption before losing its source.
+                let mut queued_exempt_withdrawals: Vec<super::ExemptKey> = if hold_active {
+                    let unicast = withdraw
                         .iter()
                         .inspect(|_| checkpoint())
                         .filter(|(prefix, path_id)| {
@@ -8377,8 +8382,17 @@ impl RibManager {
                                 .local_export_source(prefix, *path_id)
                                 .is_some_and(|source| source.deferral_exempt)
                         })
-                        .copied()
-                        .collect()
+                        .map(|&key| key.into());
+                    let rules = flowspec_withdraw
+                        .iter()
+                        .inspect(|_| checkpoint())
+                        .filter(|key| {
+                            rib_out
+                                .get_flowspec(key)
+                                .is_some_and(|route| route.peer == LOCAL_PEER)
+                        })
+                        .map(|key| key.clone().into());
+                    unicast.chain(rules).collect()
                 } else {
                     Vec::new()
                 };
@@ -8412,7 +8426,13 @@ impl RibManager {
                 }
                 for route in &flowspec_announce {
                     tick(Some("family_commit"), false);
-                    rib_out.insert_flowspec(route.clone());
+                    if let Some(old) = rib_out.replace_flowspec(route.clone())
+                        && hold_active
+                        && old.peer == LOCAL_PEER
+                        && route.peer != LOCAL_PEER
+                    {
+                        queued_exempt_withdrawals.push(old.selection_key().into());
+                    }
                 }
                 for key in &flowspec_withdraw {
                     tick(Some("family_commit"), false);
@@ -8499,12 +8519,17 @@ impl RibManager {
                         .filter(|route| announce_source_exclusion != Some(route.peer))
                     {
                         checkpoint();
-                        rib_out.set_local_export_source(
-                            (route.prefix, route.path_id),
-                            committed_local_sources
-                                .get(&(route.prefix, route.path_id))
-                                .copied(),
-                        );
+                        let key = (route.prefix, route.path_id);
+                        let source = committed_local_sources.get(&key).copied();
+                        if hold_active
+                            && !source.is_some_and(|s| s.deferral_exempt)
+                            && rib_out
+                                .local_export_source(&key.0, key.1)
+                                .is_some_and(|s| s.deferral_exempt)
+                        {
+                            queued_exempt_withdrawals.push(key.into());
+                        }
+                        rib_out.set_local_export_source(key, source);
                     }
                 }
                 queued_exempt_withdrawals
@@ -12420,6 +12445,7 @@ impl RibManager {
         &mut self,
         peer: PeerId,
         reply: tokio::sync::oneshot::Sender<Result<(), RibCommandError>>,
+        done: Option<tokio::sync::oneshot::Sender<()>>,
     ) {
         if !self.outbound_peers.contains_key(&peer) {
             let _ = reply.send(Err(RibCommandError::not_found(format!(
@@ -12445,9 +12471,11 @@ impl RibManager {
             self.mark_outbound_dirty(peer);
         }
         self.set_selection_partial_caught_up(peer, false);
-        self.force_outbound_peers.insert(peer);
-        self.refresh_eor_retry(peer);
-        self.distribute_scoped_resync([peer], HashMap::new(), false);
+        if !self.try_paged_refresh(peer, done) {
+            self.force_outbound_peers.insert(peer);
+            self.refresh_eor_retry(peer);
+            self.distribute_scoped_resync([peer], HashMap::new(), false);
+        }
         let _ = reply.send(Ok(()));
     }
 
@@ -13632,6 +13660,36 @@ impl RibManager {
             .collect()
     }
 
+    /// The keys `keep` holds back whose row at `peer` is still an exempt local
+    /// route. The group replaced it while this writer was full, and a held
+    /// announcement cannot, so it is owed a withdrawal, as at a private
+    /// writer. The release announces the replacement.
+    fn replaced_exempt_rows(
+        &self,
+        peer: PeerId,
+        announce: &[crate::route::Route],
+        keep: &[bool],
+    ) -> Vec<(Prefix, u32)> {
+        let Some(rib) = self
+            .adj_ribs_out
+            .get(&peer)
+            .filter(|rib| rib.has_local_export_sources())
+        else {
+            return Vec::new();
+        };
+        announce
+            .iter()
+            .zip(keep)
+            .filter(|(_, keep)| !**keep)
+            .map(|(route, _)| (route.prefix, route.path_id))
+            .filter(|(prefix, path_id)| {
+                self.replacement_checkpoint(false);
+                rib.local_export_source(prefix, *path_id)
+                    .is_some_and(|source| source.deferral_exempt)
+            })
+            .collect()
+    }
+
     /// Partial recovery exports local RTBH while ordinary admitted rows stay frozen.
     fn filter_deferred_unicast_recovery(
         &mut self,
@@ -13662,6 +13720,13 @@ impl RibManager {
             .collect();
         let mut partial = keep.iter().any(|keep| !keep);
         if partial {
+            let replaced = self.replaced_exempt_rows(peer, &batch.unicast.announce, &keep);
+            if !replaced.is_empty() {
+                if let Some(shared) = batch.shared_withdraw.take() {
+                    batch.withdraw = shared.to_vec();
+                }
+                batch.withdraw.extend(replaced);
+            }
             batch
                 .unicast
                 .retain_keep(&keep, &mut || self.replacement_checkpoint(false));
@@ -15111,6 +15176,14 @@ impl RibManager {
                         self.note_outbound_staging(peer);
                     }
                     let resync = is_dirty || is_force;
+                    let first_table_paged =
+                        resync && member_of.is_none() && self.restart_first_table(peer, is_force);
+                    // This resync covers a forced one that pages had not
+                    // finished, unless it leaves the rows to them.
+                    let is_force =
+                        is_force || (is_dirty && !first_table_paged && self.owes_resend(peer));
+                    // A drain can send unicast rows again without a resync.
+                    let resend = is_force || drain.as_deref().is_some_and(|drain| drain.resend);
                     if is_dirty && pass_kind == DistributionPass::EvictionRecovery(peer) {
                         eviction_started = Some(std::time::Instant::now());
                     }
@@ -15165,7 +15238,9 @@ impl RibManager {
                     let group_resync_assembles = group_resync_rows.is_some();
                     // Unicast has no whole-family drain: a receiver that
                     // owes it whole reads a row cursor, as keyed steps.
-                    let mut effective_prefixes: Cow<'_, HashSet<Prefix>> = if resync {
+                    let mut effective_prefixes: Cow<'_, HashSet<Prefix>> = if first_table_paged {
+                        Cow::Owned(HashSet::new())
+                    } else if resync {
                         let checkpoint = || self.replacement_checkpoint(false);
                         // A grouped resync does not stage per prefix. Project the
                         // two large tables onto the diagnostic keys instead of
@@ -16002,8 +16077,10 @@ impl RibManager {
                         // export view, so an empty filtered inventory is
                         // authoritative. An uninvolved sibling in the same
                         // empty-input pass was not re-evaluated: preserve its
-                        // retained policy-denial inventory.
-                        if resync {
+                        // retained policy-denial inventory. So are the rows a
+                        // resync left to the pages of a first table, which
+                        // compare them with that inventory.
+                        if resync && !first_table_paged {
                             self.clear_policy_filtered_routes_for_peer(peer);
                         }
                         // Resync flags must clear here too — otherwise a
@@ -16538,7 +16615,7 @@ impl RibManager {
                                 policy_stats,
                                 target_peer_label,
                                 &mut unicast,
-                                is_force,
+                                resend,
                                 &mut || checkpoint(),
                             );
                             super::extend_policy_filtered_routes_from_scratch(
@@ -16595,7 +16672,7 @@ impl RibManager {
                                 policy_stats,
                                 target_peer_label,
                                 &mut unicast,
-                                is_force,
+                                resend,
                                 &mut || checkpoint(),
                             );
                             super::extend_policy_filtered_routes_from_scratch(
@@ -16636,7 +16713,7 @@ impl RibManager {
                                 policy_stats,
                                 target_peer_label,
                                 &mut unicast,
-                                is_force,
+                                resend,
                                 &mut || checkpoint(),
                             );
                             super::extend_policy_filtered_routes_from_scratch(
@@ -16674,7 +16751,7 @@ impl RibManager {
                                 conditional.as_ref(),
                                 &mut export_memo,
                                 &mut unicast,
-                                is_force,
+                                resend,
                                 &mut || checkpoint(),
                             );
                             super::extend_policy_filtered_routes_from_scratch(
@@ -16721,14 +16798,26 @@ impl RibManager {
                             &mut export_memo,
                             &mut || checkpoint(),
                         );
-                        fs_announce.retain(|route| {
-                            checkpoint();
-                            route.peer == LOCAL_PEER
-                                || !self.selection_deferral.as_ref().is_some_and(|selection| {
-                                    selection.selection_deferred(route.family())
-                                })
-                        });
-                        if !resync {
+                        Self::hold_learned_flowspec(
+                            self.selection_deferral.as_ref(),
+                            rib_out,
+                            &mut fs_announce,
+                            &mut fs_withdraw,
+                            &mut || checkpoint(),
+                        );
+                        if resync {
+                            // The resync can follow a policy change, which can
+                            // bar this peer from a rule that a settled carry
+                            // still protects.
+                            if let Some(carried) = self.helper_stale_exempt.get_mut(&peer)
+                                && matches!(
+                                    carried.keys.last(),
+                                    Some(super::ExemptKey::FlowSpec(..))
+                                )
+                            {
+                                carried.settled = false;
+                            }
+                        } else {
                             // A drain sends what the peer lacks: a rule it
                             // already holds unchanged is not announced again.
                             fs_announce.retain(|route| {
@@ -17372,7 +17461,7 @@ impl RibManager {
                                     local_sources: unicast.local_sources,
                                     clean_sibling_delta,
                                     otc_blocked: unicast.pcb_otc_blocked,
-                                    force_unicast_replay: is_force,
+                                    force_unicast_replay: resend,
                                     staged_departure_group: member_of.filter(|gid| {
                                         RELEASING
                                             && self.source_departure.is_some()
@@ -17560,12 +17649,9 @@ impl RibManager {
                             }
                         }
                     } else {
-                        // Removing a blocked first choice can leave its already-sent
-                        // alternate unchanged. Clear the remembered edge for the next block.
-                        if member_of.is_none()
-                            && per_client_best
-                            && self.peer_otc_blocked.contains_key(&peer)
-                        {
+                        // A blocked path can leave while the paths already sent stay as
+                        // they are. Clear the remembered edge for the next block.
+                        if member_of.is_none() && self.peer_otc_blocked.contains_key(&peer) {
                             self.reconcile_peer_otc_blocked(peer, &effective_prefixes, Vec::new());
                         }
                         super::retire_vec(&mut unicast.withdraw, &mut || {

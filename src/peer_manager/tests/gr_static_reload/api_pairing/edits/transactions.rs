@@ -11,6 +11,7 @@ use rustbgpd_api::proto;
 use rustbgpd_api::server::ConfigTransactionApplyError;
 
 mod disable_timeout;
+mod member_without_range;
 mod range_members;
 
 /// A daemon with one Established client.
@@ -87,15 +88,20 @@ impl Daemon {
         plan.await.unwrap().unwrap()
     }
 
+    /// The number of routes the member is sent.
+    async fn sent(&self) -> usize {
+        let (reply, count) = oneshot::channel();
+        let peer = self.source_peer;
+        let query = RibUpdate::QueryAdvertisedCount { peer, reply };
+        self.rib_tx.send(query).await.unwrap();
+        count.await.unwrap()
+    }
+
     /// Wait until the member is sent `routes` routes.
     async fn sends(&self, routes: usize, context: &(dyn std::fmt::Debug + Sync)) {
         let mut sent = usize::MAX;
         for _ in 0..200 {
-            let (reply, count) = oneshot::channel();
-            let peer = self.source_peer;
-            let query = RibUpdate::QueryAdvertisedCount { peer, reply };
-            self.rib_tx.send(query).await.unwrap();
-            sent = count.await.unwrap();
+            sent = self.sent().await;
             if sent == routes {
                 return;
             }
@@ -443,7 +449,9 @@ async fn abort_every_edit(range: Option<&str>) {
             let aborted = daemon.abort("undo").await;
             assert!(aborted.is_ok(), "{context}: {aborted:?}");
             assert_eq!(daemon.plan(&before).await.status, Status::Noop, "{context}");
-            // An edit that reached a stale member leaves it settled.
+            // After an abort the member runs what the restored config says,
+            // not an older policy it ran before: an edit that reached a stale
+            // member leaves it settled.
             let settled = reached && member == Member::Stale;
             daemon.sends(if settled { 1 } else { 2 }, &context).await;
             if settled {

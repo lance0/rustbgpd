@@ -1,13 +1,10 @@
 # Paced RIB work
 
 `just check-paced-work` runs TLC on the RIB's event ordering and completion
-rules. **First-group build, initial replay and per-client best have no
-completion guarantee under endless input.** A green run requires safety,
-the three seeded invariant failures, completion for reload and departure,
-and a `Completes` counterexample for each of the other three jobs (TLC exit
-13 and a cycle). An unexpected proof fails the command: when a fix removes
-a cycle, update the model and switch that job to require completion. This
-is an optional local check.
+rules. A lone per-client-best build finishes if its outstanding repairs fit
+one priority burst. Above that budget the actor bounds the pause, not the
+time to finish. The check distinguishes access to a turn from completion
+under endless changes. This is an optional local check.
 
 Run from the repository root with Bash, GNU coreutils and Java (tested with
 OpenJDK 21). The script downloads TLA+ tools 1.7.4 and verifies the pinned
@@ -58,26 +55,36 @@ particular key, a successful page or a finish. There is no trace cutoff or
 state constraint. The writer accepts every page. This checks route churn,
 not perpetual replacement, closed writers or starvation by other actor lanes.
 
-* **First and replay:** a cold founder shares registration turns with a
-  coalescing replay. A one-chunk message gives one turn after admission
-  (the founder can't publish) and one after distribution (the replay sends).
-  Each message can add zero or one page of distinct changes to both scans.
-  A scan starts with four discovery pages left. Each repair page removes at
-  most 1,024 keys; above 2,048 repairs take every turn. Adding one page per
-  message can replace every drained page forever without exceeding 4,096.
-  Neither the founder's three overflow retries nor the replay's eight rearms
-  bound this case. An unpublished group and a missing initial End-of-RIB can
-  persist even while the writer accepts updates.
-* **Per-client best:** after discovery, two crowded keys each take multiple
-  polls to rank. Collapse a stretch of unchanged polls to one rank step.
-  Change B while ranking A, then A while ranking B. Each completed rank
-  clears its own discard count. The two-discard forced rank and the second
-  overflow fallback never have to fire.
+* **Access:** a busy lane alternates between registration and replay
+  separately inside a batch and at its boundary. Pending distribution
+  leaves the replay at the head. At a boundary the oldest eligible paged
+  join gets in after enough busy registration turns. Two ready clients
+  each get a scan turn, even when one drains an ordered log first. We
+  scale the 64-turn join wait and eight cumulative log turns to two each.
+* **First and replay:** in a second run there is no pending distribution
+  at admission. Both jobs can scan then, but only a boundary can finish.
+  A one-chunk message adds zero or one page of distinct repairs per job.
+  At one page per message, each job can spend every turn replacing a
+  drained page without overflowing the four-page log. This run isolates
+  coalesced repairs, not ordered-log drains or new joins.
+* **Per-client best:** after discovery, two crowded keys need repeated
+  ranking. A losing-path change can invalidate a partial rank or queue a
+  completed key again. The lone founder borrows up to four turns after
+  two lagging turns (1,024 after 64 in Rust). It cannot force a rank
+  during the burst. Two steps per key fit and finish; four per key need
+  not. `FairShare` counts actual borrowed turns and requires at least
+  that many normal turns before borrowing again after exhaustion.
 * **Reload:** the same four-page suffix with one input page per poll at most.
   Closing discovery seals intake (empty residual frontier here); 64 behind
   turns cause counted retirement and fallback. Both paths finish.
 * **Departure:** four detached pages. Independent input cannot grow that
   inventory and conflicting input waits. All pages finish.
+
+The recipe requires a `Completes` cycle (TLC exit 13) for dense first
+build, coalescing replay and over-budget ranks. It also requires cycles
+when a temporary edit removes the boost, shares one alternator, rotates
+a stalled head, skips the join or forgets log charges. Shortening the
+normal interval must violate `FairShare` (exit 12).
 
 ## What the actor did under finite input
 
@@ -129,7 +136,7 @@ and bounds when the corresponding owner changes.
 | `Changes`, `Write`, `Page`, `Repair` | `../loc_rib.rs`: `RegistrationScan::record`, `behind`, `take_scan_page` |
 | `Recover`, `Reconcile`, `Redirect` | `initial_member_replay.rs`: `recover_initial_member_replay`, `move_blocked_policy_member`, `enroll_grouped_reconcile`, `replay_writer_current` |
 | `Retry`, `Overflow`, `Note`, `Whole` | `first_group_build.rs`: `advance_first_group_build_inner`, `count_founder_overflow`, `authoritative_registration_due`, `retire_reload_build`; `initial_member_replay.rs`: `note_paced_fallback`, `recover_initial_member_replay` |
-| `Input`, `Serve`, `SharedInput`, `SharedPoll` | `mod.rs`: `run_actor`, `drain_ready_updates`; `initial_member_replay.rs`: `service_initial_member_replay`, `advance_initial_member_replay`; `first_group_build.rs`: `advance_busy_first_group` |
-| `RankInput`, `RankPoll` | `first_group_build/pcb.rs`: `FirstGroupPcb::advance`, `discard`; `../loc_rib.rs`: `registration_candidate_queued` |
+| `Input`, `Serve`, `Shared`, `Access` | `mod.rs`: `run_actor`, `drain_ready_updates`; `initial_member_replay.rs`: `service_initial_member_replay`, `advance_initial_member_replay`; `initial_member_replay/changes.rs`: `take_ordered_turn`, `push`; `first_group_build.rs`: `advance_busy_first_group` |
+| `RankInput`, `RankPoll` | `first_group_build/pcb.rs`: `FirstGroupPcb::advance`, `discard`, `finish_turn`; `first_group_build.rs`: `pcb_burst_due`; `../loc_rib.rs`: `registration_candidate_queued` |
 | `ReloadInput`, `ReloadPoll` | `first_group_build.rs`: `first_group_outrun`, `advance_first_group_page`, `commit_authoritative_reload` |
 | Departure `Poll`, `Finish` | `source_departure.rs`: `classify`, `poll_source_departure_unit`, `advance_departure_retirement_page` |

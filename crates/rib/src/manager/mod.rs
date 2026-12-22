@@ -23,6 +23,7 @@ mod dampening_history;
 mod distribution;
 mod eor_grace;
 mod eor_hold;
+mod eor_sources;
 mod evpn_recovery;
 mod export_chains;
 mod first_group_build;
@@ -93,9 +94,11 @@ use rustbgpd_telemetry::metrics::StaleSessionMessageKind as Kind;
 use rustbgpd_telemetry::metrics::StaleSessionMessageKind::{
     BgpLs, Eor, Labeled, Orf, Refresh, Rtc, Vpn,
 };
-use rustbgpd_wire::{Afi, BgpRole, Prefix, Safi};
+use rustbgpd_wire::{Afi, BgpRole, FlowSpecRule, Ipv6Prefix, Prefix, RouteDistinguisher, Safi};
 use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{debug, info, warn};
+
+use crate::route::FlowSpecKey;
 
 /// Let independent response tasks run while a synchronous actor retains
 /// exclusive state ownership. Current-thread embedders remain synchronous.
@@ -1261,6 +1264,9 @@ pub struct RibManager {
     /// Controllers whose replay-complete signals release the grace windows
     /// early, and the ones that have signalled.
     eor_replay: eor_grace::ReplayWait,
+    /// Neighbors whose return our End-of-RIB waits for after a planned
+    /// restart; `None` once nobody is awaited.
+    eor_sources: Option<eor_sources::EorSources>,
     /// Process-start RFC 4724 route-selection gates. `None` on cold starts.
     selection_deferral: Option<selection_deferral::SelectionDeferral>,
     /// While staging, retain explicitly requested retries, including cross-family
@@ -1362,6 +1368,9 @@ pub struct RibManager {
     /// the reference for an entry that skips unchanged ones.
     #[cfg(test)]
     full_restart_entry: bool,
+    /// Rows a table must exceed to page its retention, and rows per page.
+    #[cfg(test)]
+    retention_page_rows: usize,
     #[cfg(test)]
     marker_retry_test_hook: Option<Arc<dyn Fn(&'static str) + Send + Sync>>,
     #[cfg(test)]
@@ -1550,23 +1559,22 @@ pub struct RibManager {
     /// intersects these with the member's actual admitted-key proof. Cleared
     /// on resync success.
     pending_extra_withdraws: HashMap<PeerId, update_groups::ExtraWithdraws>,
-    /// Exempt (RTBH or host) unicast keys withdrawn outright while our
-    /// End-of-RIB may be held (a selection gate or replay grace): per update
-    /// group, and per private receiver once its withdrawal is queued. A
-    /// session that ends before its queued withdrawal reaches the peer
-    /// leaves that row stale at a GR helper, and the group table or
-    /// Adj-RIB-Out no longer names it. Bounded per owner by
+    /// Exempt (RTBH, host or injected `FlowSpec`) keys withdrawn or replaced
+    /// while End-of-RIB may be held (a selection gate, replay grace or an
+    /// awaited source): per update group and per receiver. A session that ends
+    /// before the change reaches the peer leaves that row stale at a GR helper.
+    /// The group table or Adj-RIB-Out no longer names it. Bounded per owner by
     /// [`HELPER_STALE_EXEMPT_LIMIT`]; retired once nothing can hold that
     /// End-of-RIB.
-    hold_exempt_withdrawn: BTreeMap<HoldWithdrawOwner, BTreeSet<(Prefix, u32)>>,
+    hold_exempt_withdrawn: BTreeMap<HoldWithdrawOwner, BTreeSet<ExemptKey>>,
     /// Hold sources (a selection family, a grace window) that went away
     /// since the last retirement pass; nonzero means a carry or ledger may
-    /// have become retirable.
+    /// have become retirable. The wait for route sources starts its own pass.
     helper_stale_hold_ends: u32,
     release_helper_retirement: Option<peer_lifecycle::ReleaseHelperRetirement>,
-    /// Exempt unicast keys an ended session of a GR-capable peer may still
+    /// Exempt keys an ended session of a GR-capable peer may still
     /// hold as stale (RFC 4724 §4.2). The peer drops stale routes only at
-    /// our End-of-RIB, which a selection hold or replay grace can defer, so
+    /// our End-of-RIB, which selection, grace or an awaited source can hold, so
     /// the next session withdraws the ones it does not advertise while it
     /// is held. Bounded by the exempt rows; retired per family once that
     /// End-of-RIB is sent or can no longer be held.
@@ -2639,17 +2647,102 @@ enum HoldWithdrawOwner {
     Peer(PeerId),
 }
 
+/// `FlowSpec` families in [`ExemptKey`] order.
+const EXEMPT_FLOWSPEC: [(Afi, Safi); 4] = [
+    (Afi::Ipv4, Safi::FlowSpec),
+    (Afi::Ipv6, Safi::FlowSpec),
+    (Afi::Ipv4, Safi::FlowSpecVpn),
+    (Afi::Ipv6, Safi::FlowSpecVpn),
+];
+
+/// A row that passes a selection hold: injected RTBH or host unicast, or an
+/// injected `FlowSpec` rule. The order keeps each family's keys together:
+/// IPv4 unicast, IPv6 unicast, then [`EXEMPT_FLOWSPEC`].
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ExemptKey {
+    Unicast(Prefix, u32),
+    /// Family index, rule, and whether the ended session last advertised
+    /// a learned replacement. Only the carry, not the queue ledger, sets it.
+    FlowSpec(u8, Arc<(Option<RouteDistinguisher>, FlowSpecRule)>, bool),
+}
+
+impl ExemptKey {
+    fn family(&self) -> (Afi, Safi) {
+        match self {
+            Self::Unicast(prefix, _) => prefix_family(prefix),
+            Self::FlowSpec(family, ..) => EXEMPT_FLOWSPEC[usize::from(*family)],
+        }
+    }
+
+    /// The `FlowSpec` key, if this is one.
+    fn flowspec(&self) -> Option<FlowSpecKey> {
+        let Self::FlowSpec(family, rule, _) = self else {
+            return None;
+        };
+        Some(FlowSpecKey {
+            afi: EXEMPT_FLOWSPEC[usize::from(*family)].0,
+            rd: rule.0,
+            rule: rule.1.clone(),
+        })
+    }
+
+    fn with_replacement(mut self, learned: bool) -> Self {
+        if let Self::FlowSpec(_, _, replaced) = &mut self {
+            *replaced = learned;
+        }
+        self
+    }
+
+    /// The lowest possible key of the families after `family`.
+    fn past(family: (Afi, Safi)) -> Self {
+        let next = match family {
+            (Afi::Ipv4, Safi::Unicast) => {
+                let lowest = Ipv6Prefix::new(std::net::Ipv6Addr::UNSPECIFIED, 0);
+                return Self::Unicast(Prefix::V6(lowest), 0);
+            }
+            (_, Safi::Unicast) => 0,
+            family => flowspec_index(family) + 1,
+        };
+        Self::FlowSpec(
+            next,
+            Arc::new((None, FlowSpecRule { components: vec![] })),
+            false,
+        )
+    }
+}
+
+fn flowspec_index(family: (Afi, Safi)) -> u8 {
+    let index = EXEMPT_FLOWSPEC.iter().position(|&known| known == family);
+    u8::try_from(index.expect("a FlowSpec family")).expect("four families")
+}
+
+impl From<(Prefix, u32)> for ExemptKey {
+    fn from((prefix, path_id): (Prefix, u32)) -> Self {
+        Self::Unicast(prefix, path_id)
+    }
+}
+
+impl From<FlowSpecKey> for ExemptKey {
+    fn from(key: FlowSpecKey) -> Self {
+        Self::FlowSpec(
+            flowspec_index(key.family()),
+            Arc::new((key.rd, key.rule)),
+            false,
+        )
+    }
+}
+
 /// Exempt keys a GR-capable peer may hold stale from an ended session.
 #[derive(Debug)]
 struct HelperStaleExempt {
     /// The ended session's writer. Its withdrawals belong to a later one.
     ended: mpsc::WeakSender<OutboundRouteUpdate>,
-    /// Ordered so a flush can look up one prefix's keys, and so the first
-    /// and last keys name every unicast family present (IPv4 sorts first).
-    keys: BTreeSet<(Prefix, u32)>,
+    /// Ordered so a flush can look up one prefix's keys and step from
+    /// family to family.
+    keys: BTreeSet<ExemptKey>,
     /// The last flush withdrew everything it could: each remaining key waits
-    /// for a route change on its prefix or for an ORF gate in `orf_blocked`,
-    /// and a later flush re-checks only those, so neither the resync timer
+    /// for a route change, a gate or a session that can encode a withdrawal.
+    /// A later flush re-checks only those, so neither the resync timer
     /// nor an unrelated distribution pass walks the set again. Cleared when
     /// a flush cannot finish: a full writer, or a skipped set whose prefixes
     /// changed. The resync timer then runs until a flush settles it.
@@ -3701,6 +3794,7 @@ impl RibManager {
             eor_grace: HashMap::new(),
             eor_grace_deadlines: graceful_restart::DeadlineMap::default(),
             eor_replay: eor_grace::ReplayWait::default(),
+            eor_sources: None,
             selection_deferral: None,
             selection_release_staging: None,
             unicast_release: selection_deferral::UnicastReleases::default(),
@@ -3801,6 +3895,8 @@ impl RibManager {
             actor_turn_check: None,
             #[cfg(test)]
             full_restart_entry: false,
+            #[cfg(test)]
+            retention_page_rows: ROUTES_RECEIVED_CHUNK_SIZE,
             #[cfg(test)]
             marker_retry_test_hook: None,
             #[cfg(test)]
@@ -4428,13 +4524,14 @@ impl RibManager {
         }
     }
 
-    /// The nearest `EoR` hold deadline: an RFC 4684 §6 or ORF cap, or a grace
-    /// window.
+    /// The nearest `EoR` hold deadline: an RFC 4684 §6 or ORF cap, a grace
+    /// window, or a route-source limit.
     fn next_eor_hold_deadline(&mut self) -> Option<tokio::time::Instant> {
         [
             self.eor.next_rt_membership_cap(),
             self.orf_eor_hold.min(),
             self.next_eor_grace_deadline(),
+            self.next_eor_source_deadline(),
         ]
         .into_iter()
         .flatten()
@@ -4451,6 +4548,7 @@ impl RibManager {
     /// still holds stays owed.
     fn expire_eor_holds(&mut self, due: tokio::time::Instant) {
         self.expire_eor_grace(due);
+        self.expire_eor_sources(due);
         for peer in self.eor.rt_membership_caps_due(due) {
             info!(
                 %peer,
@@ -6063,8 +6161,8 @@ impl RibManager {
     ///
     /// The lane is closed, and nothing is read ahead, while any owner
     /// counts or holds queued primaries: an armed expiry cutoff, a captured
-    /// first-group commit frontier, a first-group build with its deferred
-    /// intents or retained session end, a staged release delivery, an owed
+    /// first-group commit frontier, any first-group work except a single-best
+    /// founder scanning without a writer or intents, a staged release delivery, an owed
     /// ORR rebuild, or an admitted route batch that has not finished. At the
     /// drain and receive seams it also stays closed until the head has been
     /// admitted once since the last overtake.
@@ -6097,7 +6195,10 @@ impl RibManager {
                 self.first_group_held_head,
                 first_group_order::HeldHead::Primary
             )
-            || self.first_group_build.is_some()
+            || self
+                .first_group_build
+                .as_ref()
+                .is_some_and(|job| !job.allows_overtake())
             || !self.first_group_deferred_intents.is_empty()
             || self.session_end_retained()
             || self.first_group_replay_due()
@@ -6128,7 +6229,7 @@ impl RibManager {
         } else {
             Overtake::Read
         };
-        let Some((candidate, shape)) = self.parked.candidate(departure) else {
+        let Some((candidate, shape)) = self.parked.candidate(&self.ribs, departure) else {
             return keep;
         };
         // Only the ordinary alternating seams can pass a refresh. On a
@@ -6146,7 +6247,7 @@ impl RibManager {
         ) || self
             .source_departure
             .as_ref()
-            .is_some_and(|work| !work.independent(candidate, shape))
+            .is_some_and(|work| !work.independent(&self.ribs, candidate, shape))
         {
             return keep;
         }
@@ -6562,6 +6663,7 @@ impl RibManager {
                     transitions,
                     "interface-only neighbor removed from configuration",
                 );
+                self.retire_eor_source_interface(&interface);
                 self.retire_eor_grace_interface(interface);
             }
             RibUpdate::CaptureRetainedRedial {
@@ -7265,8 +7367,8 @@ impl RibManager {
                 self.export_reload_holds = peers;
                 let _ = reply.send(());
             }
-            RibUpdate::RefreshPeerOutbound { peer, reply } => {
-                self.handle_refresh_peer_outbound(peer, reply);
+            RibUpdate::RefreshPeerOutbound { peer, reply, done } => {
+                self.handle_refresh_peer_outbound(peer, reply, done);
             }
             RibUpdate::ReevaluatePeerExportPolicies {
                 peers,
@@ -7335,6 +7437,7 @@ impl RibManager {
                         // deferred.
                         self.rtc_membership_complete(peer);
                     }
+                    self.eor_source_synced(peer, (afi, safi));
                 }
             }
             RibUpdate::RouteRefreshRequest {
@@ -7382,12 +7485,10 @@ impl RibManager {
                     // its refreshed membership ends with the EoRR that
                     // closes an active RTC refresh window. A stray or
                     // duplicate EoRR (ignored below) proves nothing.
-                    let rtc_refresh_completed = (afi, safi)
-                        == crate::route::RtcRibRouteKey::afi_safi()
-                        && self
-                            .refresh_in_progress
-                            .get(&peer)
-                            .is_some_and(|families| families.contains(&(afi, safi)));
+                    let refresh_completed = self
+                        .refresh_in_progress
+                        .get(&peer)
+                        .is_some_and(|families| families.contains(&(afi, safi)));
                     self.handle_end_route_refresh(peer, afi, safi);
                     if let Some(transition) =
                         self.selection_deferral_end_route_refresh(peer, session_id, (afi, safi))
@@ -7398,8 +7499,11 @@ impl RibManager {
                         );
                     }
                     // After the transition, as on the EoR path.
-                    if rtc_refresh_completed {
-                        self.rtc_membership_complete(peer);
+                    if refresh_completed {
+                        if (afi, safi) == crate::route::RtcRibRouteKey::afi_safi() {
+                            self.rtc_membership_complete(peer);
+                        }
+                        self.eor_source_synced(peer, (afi, safi));
                     }
                 }
             }
@@ -8542,7 +8646,7 @@ impl RibManager {
             self.decrement_refresh_stale_count(peer, afi, safi, count);
         }
         self.update_peer_refresh_metrics(peer);
-        self.recompute_and_distribute_vpn(&affected, Some(source));
+        self.recompute_and_distribute_vpn(&affected, Some(source), None);
         if !affected.is_empty() {
             self.defer_attr_gc(displaced);
             self.sync_attr_intern_gauge();
@@ -8556,7 +8660,7 @@ impl RibManager {
     /// to the next-best candidate (or are withdrawn downstream), mirroring
     /// the unicast/FlowSpec/EVPN/BGP-LS recompute + distribution pattern.
     fn recompute_vpn_keys(&mut self, affected: &HashSet<crate::route::VpnRibRouteKey>) {
-        self.recompute_and_distribute_vpn(affected, None);
+        self.recompute_and_distribute_vpn(affected, None, None);
     }
 
     fn handle_labeled_routes_received(

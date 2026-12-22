@@ -752,6 +752,7 @@ async fn gr_expiry_over_4096_stale_routes_keeps_the_first_build() {
         peer_llgr_families: vec![],
         llgr_stale_time: 0,
     });
+    drain_source_departure(&mut manager);
     assert_eq!(manager.retained_stale_count(source), u64::from(FLAP_ROUTES));
 
     let founder = receiver(1);
@@ -1022,6 +1023,7 @@ fn mark_stale_peer(manager: &mut RibManager, peer: PeerId, llgr: bool) {
         },
         llgr_stale_time: if llgr { 3600 } else { 0 },
     });
+    drain_source_departure(manager);
 }
 
 fn disjoint_update_prefix() -> Prefix {
@@ -1173,6 +1175,7 @@ async fn ready_member_replay_does_not_starve_the_first_build_during_departure() 
     manager.handle_update(RibUpdate::RefreshPeerOutbound {
         peer: member,
         reply,
+        done: None,
     });
     assert!(manager.initial_member_replays.runnable());
     let founder = receiver(1);

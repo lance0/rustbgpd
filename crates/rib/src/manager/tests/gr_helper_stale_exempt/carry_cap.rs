@@ -51,7 +51,10 @@ fn flap_and_check(
     let keys = &manager.helper_stale_exempt[&peer].keys;
     let expected = (0..padding_rows).map(padding).chain(sentinels).take(CAP);
     assert_eq!(keys.len(), (padding_rows + 2).min(CAP));
-    assert!(keys.iter().copied().eq(expected), "exact carry for {peer}");
+    assert!(
+        keys.iter().cloned().eq(expected.map(Into::into)),
+        "exact carry for {peer}"
+    );
 }
 
 // The helper retains stale rows until their own family's End-of-RIB.
@@ -210,4 +213,28 @@ fn paced_group_helper_carry_cap_and_per_family_end_of_rib() {
         assert_eq!(markers, &order);
         assert!(stale.is_empty());
     }
+}
+
+/// A second flap adds its keys to an earlier carry, not beyond the limit.
+#[test]
+fn a_second_flap_keeps_a_full_carry_at_the_limit() {
+    let mut manager = manager_with_dormant_waiter();
+    let peer = peer_v4(OBSERVER);
+    for (session_id, keys) in [(82, 0..CAP - 1), (182, CAP - 2..CAP + 1)] {
+        let _session = register(&mut manager, session_id, false, true);
+        manager.hold_exempt_withdrawn.insert(
+            super::super::HoldWithdrawOwner::Peer(peer),
+            keys.map(|index| padding(index).into()).collect(),
+        );
+        clean_end(&mut manager, session_id);
+    }
+    let carried = &manager.helper_stale_exempt[&peer].keys;
+    assert!(
+        carried
+            .iter()
+            .cloned()
+            .eq((0..CAP).map(|index| padding(index).into())),
+        "one new key fits, {} carried",
+        carried.len()
+    );
 }

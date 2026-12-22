@@ -90,6 +90,10 @@ check-df-election:
 check-evpn-port-blocks:
     bash formal/evpn-port-blocks/check.sh
 
+# Check which RIB inputs can pass the head without changing route delivery.
+check-inbound-order:
+    bash formal/inbound-order/check.sh
+
 # Check paced RIB event ordering, recovery and progress under continuous input.
 check-paced-work:
     bash formal/paced-work/check.sh
@@ -97,6 +101,10 @@ check-paced-work:
 # Check reload generations against live sessions in TLC.
 check-reload-model:
     bash formal/reload/check.sh
+
+# Check who owns the kernel routes of [[fib_tables]] and BLACKHOLE in TLC.
+check-fib-ownership:
+    bash formal/fib-ownership/check.sh
 
 # Check when one neighbor may run (enable, limits, BFD, reload rollback) in TLC.
 check-neighbor-run-state:
@@ -117,6 +125,23 @@ check-bfd:
 # Check what each member of an update group has been sent in TLC.
 check-update-groups:
     bash formal/update-groups/check.sh
+
+# Check what a slow client's sender still owes it in TLC.
+check-owed-withdrawals:
+    bash formal/owed-withdrawals/check.sh
+
+# Check what a peer receives behind RT-Constrain and ORF gates in TLC.
+check-route-request:
+    bash formal/route-request/check.sh
+
+# Check which injected rows survive a planned restart at each client.
+check-restart-hold:
+    bash formal/restart-hold/check.sh
+
+# Check how one connection to a neighbor takes over from another in TLC.
+check-session-takeover:
+    bash formal/session-takeover/check.sh
+
 
 # Check the pinned developer tooling versions.
 check-devtools:

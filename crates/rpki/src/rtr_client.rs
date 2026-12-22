@@ -7961,6 +7961,464 @@ mod tests {
         }
     }
 
+    #[test]
+    fn record_budget_limit_getter_and_reservation_accounting() {
+        let budget = RecordBudget::new(10);
+        assert_eq!(budget.limit(), 10);
+
+        let mut held = Reservation::charged(&budget, 2, 1);
+        assert_eq!(held.announced(), 2);
+        let delta = Reservation::charged(&budget, 3, 4);
+        held.absorb(delta);
+        assert_eq!(budget.used(), 10);
+        assert_eq!(held.announced(), 5);
+        held.release_withdrawn();
+        assert_eq!(budget.used(), 5);
+        assert_eq!(held.announced(), 5);
+    }
+
+    #[test]
+    fn teardown_report_maps_invalid_version_and_skips_incomplete() {
+        let frame = [2, 1, 0, 0, 0, 0, 0, 8];
+        assert_eq!(
+            teardown_report(
+                &RtrError::Decode(RtrDecodeError::InvalidVersion(0)),
+                &frame,
+                false,
+                crate::rtr_codec::RTR_VERSION_2,
+            ),
+            Some((4, frame.to_vec(), "unsupported protocol version"))
+        );
+        assert_eq!(
+            teardown_report(
+                &RtrError::Decode(RtrDecodeError::Incomplete),
+                &frame,
+                false,
+                crate::rtr_codec::RTR_VERSION_2,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn should_fallback_requires_a_lower_held_epoch() {
+        let mut client = RtrClient::new(
+            test_config("127.0.0.1:1".parse().unwrap(), 60, 5, 3600),
+            updates(1).0,
+        );
+        client.negotiated_version = crate::rtr_codec::RTR_VERSION_2;
+        client.negotiation_complete = false;
+        client.epoch = Some(CacheEpoch {
+            version: crate::rtr_codec::RTR_VERSION,
+            session_id: 7,
+            serial: 1,
+        });
+        assert!(client.should_fallback_to_v1(&RtrError::ConnectionClosed));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disconnected_at_expiry_boundary_keeps_v2_reprobe_armed() {
+        let mut client = RtrClient::new(
+            test_config("127.0.0.1:1".parse().unwrap(), 60, 5, 3600),
+            updates(1).0,
+        );
+        let now = TokioInstant::now();
+        client.negotiated_version = crate::rtr_codec::RTR_VERSION_2;
+        client.v2_reprobe_at = Some(now);
+        client.data_expires_at = Some(now + Duration::from_secs(5));
+        client.retry_interval = Duration::from_secs(5);
+        client.handle_disconnected_session(false).await;
+        assert_eq!(
+            client.negotiated_version,
+            crate::rtr_codec::RTR_VERSION_2,
+            "expiry at the retry boundary must not re-arm v1"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn v1_session_returns_at_due_reprobe_before_next_query() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (vrp_tx, _updates) = updates(8);
+        let mut client = RtrClient::new(test_config(addr, 1, 1, 3600), vrp_tx);
+        client.negotiated_version = crate::rtr_codec::RTR_VERSION;
+        client.v2_reprobe_at = Some(TokioInstant::now());
+        let (connected, accepted) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let mut server = accepted.unwrap().0;
+        let mut stream = connected.unwrap();
+        let handle = tokio::spawn(async move { client.run_session(&mut stream).await });
+
+        assert_eq!(
+            read_pdu_with_version(&mut server).await,
+            (crate::rtr_codec::RTR_VERSION, RtrPdu::ResetQuery)
+        );
+        write_pdus_version(
+            &mut server,
+            &[
+                RtrPdu::CacheResponse { session_id: 7 },
+                RtrPdu::Ipv4Prefix {
+                    flags: 1,
+                    prefix_len: 24,
+                    max_len: 24,
+                    prefix: Ipv4Addr::new(203, 0, 113, 0),
+                    asn: 65001,
+                },
+                RtrPdu::EndOfData {
+                    session_id: 7,
+                    serial: 1,
+                    refresh: 1,
+                    retry: 1,
+                    expire: 3600,
+                },
+            ],
+            crate::rtr_codec::RTR_VERSION,
+        )
+        .await;
+        let result = timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("v1 session did not return at the due v2 re-probe")
+            .expect("session task panicked");
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn fatal_error_report_sends_one_flush_disconnect_update() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (raw_tx, mut raw_rx) = mpsc::channel(16);
+        let (resync, resync_rx) =
+            tokio::sync::watch::channel(crate::vrp_manager::ResyncRequests::new());
+        let _resync = resync;
+        let handle = CacheUpdateHandle(raw_tx, resync_rx);
+        let task = tokio::spawn(zero_retry_client(addr, handle).run());
+
+        let (mut stream, _) = listener.accept().await.unwrap();
+        assert_eq!(read_pdu(&mut stream).await, RtrPdu::ResetQuery);
+        write_pdu(
+            &mut stream,
+            RtrPdu::ErrorReport {
+                code: 13,
+                pdu: vec![],
+                text: "shutdown".into(),
+            },
+        )
+        .await;
+        let (mut reconnect, _) = timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("client did not reconnect after fatal Error Report")
+            .unwrap();
+        assert_eq!(read_pdu(&mut reconnect).await, RtrPdu::ResetQuery);
+
+        let mut disconnected = Vec::new();
+        let mut events = Vec::new();
+        while let Ok(update) = raw_rx.try_recv() {
+            if let EnhancedVrpUpdate::Disconnected { flush, .. } = &update {
+                disconnected.push(*flush);
+            }
+            events.push(update);
+        }
+        assert_eq!(
+            disconnected,
+            vec![true],
+            "fatal Error Report must yield one flush disconnect: {events:?}"
+        );
+        task.abort();
+        let _ = task.await;
+    }
+
+    fn v6_prefix(flags: u8, last: u16) -> RtrPdu {
+        RtrPdu::Ipv6Prefix {
+            flags,
+            prefix_len: 128,
+            max_len: 128,
+            prefix: std::net::Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, last),
+            asn: 65_002,
+        }
+    }
+
+    #[tokio::test]
+    async fn ipv6_prefixes_apply_announcements_and_ignore_withdrawals() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (vrp_tx, mut vrp_rx) = updates(8);
+        let task = tokio::spawn(RtrClient::new(test_config(addr, 60, 5, 120), vrp_tx).run());
+
+        let (mut stream, _) = listener.accept().await.unwrap();
+        assert_eq!(read_pdu(&mut stream).await, RtrPdu::ResetQuery);
+        let prefix = std::net::Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1);
+        write_pdus(
+            &mut stream,
+            &[
+                RtrPdu::CacheResponse { session_id: 7 },
+                v6_prefix(1, 1),
+                v6_prefix(0, 2),
+                RtrPdu::EndOfData {
+                    session_id: 7,
+                    serial: 1,
+                    refresh: 60,
+                    retry: 5,
+                    expire: 120,
+                },
+            ],
+        )
+        .await;
+        let update = timeout(Duration::from_secs(2), vrp_rx.recv())
+            .await
+            .expect("IPv6 table was not published")
+            .unwrap();
+        assert_eq!(
+            update,
+            VrpUpdate::FullTable {
+                server: addr,
+                entries: vec![VrpEntry {
+                    prefix: std::net::IpAddr::V6(prefix),
+                    prefix_len: 128,
+                    max_len: 128,
+                    origin_asn: 65_002,
+                }],
+                aspa_records: vec![],
+            }
+        );
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn ipv6_payload_before_cache_response_tears_down_without_error_report() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (vrp_tx, mut vrp_rx) = updates(8);
+        let task = tokio::spawn(zero_retry_client(addr, vrp_tx).run());
+        let (mut stream, _) = listener.accept().await.unwrap();
+        assert_eq!(read_pdu(&mut stream).await, RtrPdu::ResetQuery);
+        write_pdus(
+            &mut stream,
+            &[
+                v6_prefix(1, 1),
+                RtrPdu::EndOfData {
+                    session_id: 7,
+                    serial: 1,
+                    refresh: 60,
+                    retry: 5,
+                    expire: 120,
+                },
+            ],
+        )
+        .await;
+        let mut buf = [0u8; 64];
+        let n = timeout(Duration::from_secs(2), stream.read(&mut buf))
+            .await
+            .expect("session did not tear down")
+            .expect("read failed");
+        assert_eq!(
+            n,
+            0,
+            "IPv6 payload before CacheResponse must close without an Error Report: {:?}",
+            &buf[..n]
+        );
+        assert!(vrp_rx.try_recv().is_err());
+        task.abort();
+        let _ = task.await;
+    }
+
+    async fn run_full_table_case(limit: usize, payloads: Vec<RtrPdu>, publish: bool) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (vrp_tx, mut vrp_rx) = updates(8);
+        let mut client = zero_retry_client(addr, vrp_tx);
+        client.max_transaction_records = limit;
+        let task = tokio::spawn(client.run());
+        let (mut stream, _) = listener.accept().await.unwrap();
+        assert_eq!(read_pdu(&mut stream).await, RtrPdu::ResetQuery);
+        let mut pdus = vec![RtrPdu::CacheResponse { session_id: 7 }];
+        pdus.extend(payloads);
+        pdus.push(RtrPdu::EndOfData {
+            session_id: 7,
+            serial: 1,
+            refresh: 60,
+            retry: 0,
+            expire: 3600,
+        });
+        write_pdus(&mut stream, &pdus).await;
+        if publish {
+            let update = timeout(Duration::from_secs(2), vrp_rx.recv())
+                .await
+                .expect("table at exact record limit was not published")
+                .unwrap();
+            assert!(matches!(update, VrpUpdate::FullTable { .. }));
+        } else {
+            let (mut next, _) = timeout(Duration::from_secs(2), listener.accept())
+                .await
+                .expect("record budget overrun did not drop the connection")
+                .unwrap();
+            assert_eq!(read_pdu(&mut next).await, RtrPdu::ResetQuery);
+            assert!(vrp_rx.try_recv().is_err());
+        }
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transaction_record_limit_accepts_exact_limit_and_counts_each_family() {
+        run_full_table_case(2, vec![host_prefix(1, 1), host_prefix(1, 2)], true).await;
+        run_full_table_case(2, vec![v6_prefix(1, 1), v6_prefix(1, 2)], true).await;
+        let aspa = |last: u32| RtrPdu::Aspa {
+            flags: 1,
+            customer_asn: 65_000 + last,
+            provider_asns: vec![65_001],
+        };
+        run_full_table_case(2, vec![aspa(1), aspa(2)], true).await;
+
+        run_full_table_case(
+            2,
+            vec![v6_prefix(1, 1), v6_prefix(1, 2), v6_prefix(1, 3)],
+            false,
+        )
+        .await;
+        run_full_table_case(2, vec![aspa(1), aspa(2), aspa(3)], false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn byte_budget_accepts_exact_transaction_size() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (vrp_tx, mut vrp_rx) = updates(8);
+        let mut client = RtrClient::new(test_config(addr, 60, 5, 120), vrp_tx);
+        client.max_transaction_bytes = 8 + 20 + 24;
+        let task = tokio::spawn(client.run());
+        let (mut stream, _) = listener.accept().await.unwrap();
+        assert_eq!(read_pdu(&mut stream).await, RtrPdu::ResetQuery);
+        write_pdus(
+            &mut stream,
+            &[
+                RtrPdu::CacheResponse { session_id: 7 },
+                RtrPdu::Ipv4Prefix {
+                    flags: 1,
+                    prefix_len: 24,
+                    max_len: 24,
+                    prefix: Ipv4Addr::new(203, 0, 113, 0),
+                    asn: 65_001,
+                },
+                RtrPdu::EndOfData {
+                    session_id: 7,
+                    serial: 1,
+                    refresh: 60,
+                    retry: 5,
+                    expire: 120,
+                },
+            ],
+        )
+        .await;
+        let update = timeout(Duration::from_secs(2), vrp_rx.recv())
+            .await
+            .expect("transaction at exact byte budget was not published")
+            .unwrap();
+        assert!(matches!(update, VrpUpdate::FullTable { .. }));
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn byte_budget_rejects_complete_transaction_over_limit() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (vrp_tx, mut vrp_rx) = updates(8);
+        let mut client = zero_retry_client(addr, vrp_tx);
+        client.max_transaction_bytes = 8 + 20 + 24 - 1;
+        let task = tokio::spawn(client.run());
+        let (mut stream, _) = listener.accept().await.unwrap();
+        assert_eq!(read_pdu(&mut stream).await, RtrPdu::ResetQuery);
+        write_pdus(
+            &mut stream,
+            &[
+                RtrPdu::CacheResponse { session_id: 7 },
+                RtrPdu::Ipv4Prefix {
+                    flags: 1,
+                    prefix_len: 24,
+                    max_len: 24,
+                    prefix: Ipv4Addr::new(203, 0, 113, 0),
+                    asn: 65_001,
+                },
+                RtrPdu::EndOfData {
+                    session_id: 7,
+                    serial: 1,
+                    refresh: 60,
+                    retry: 5,
+                    expire: 120,
+                },
+            ],
+        )
+        .await;
+        let (mut next, _) = timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("byte budget overrun did not drop the connection")
+            .unwrap();
+        assert_eq!(read_pdu(&mut next).await, RtrPdu::ResetQuery);
+        assert!(vrp_rx.try_recv().is_err());
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn v1_fallback_fatal_error_sends_one_flush_disconnect_update() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (raw_tx, mut raw_rx) = mpsc::channel(16);
+        let (resync, resync_rx) =
+            tokio::sync::watch::channel(crate::vrp_manager::ResyncRequests::new());
+        let _resync = resync;
+        let handle = CacheUpdateHandle(raw_tx, resync_rx);
+        let task = tokio::spawn(zero_retry_client(addr, handle).run());
+
+        let (mut v2, _) = listener.accept().await.unwrap();
+        assert_eq!(read_pdu(&mut v2).await, RtrPdu::ResetQuery);
+        write_pdu(
+            &mut v2,
+            RtrPdu::ErrorReport {
+                code: 4,
+                pdu: vec![],
+                text: "unsupported protocol version".into(),
+            },
+        )
+        .await;
+        let (mut v1, _) = listener.accept().await.unwrap();
+        assert_eq!(
+            read_pdu_with_version(&mut v1).await,
+            (crate::rtr_codec::RTR_VERSION, RtrPdu::ResetQuery)
+        );
+        write_pdu_version(
+            &mut v1,
+            RtrPdu::ErrorReport {
+                code: 13,
+                pdu: vec![],
+                text: "shutdown".into(),
+            },
+            crate::rtr_codec::RTR_VERSION,
+        )
+        .await;
+        let (mut after, _) = timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("client did not continue after fatal v1 fallback Error Report")
+            .unwrap();
+        assert_eq!(read_pdu(&mut after).await, RtrPdu::ResetQuery);
+
+        let mut disconnected = Vec::new();
+        let mut events = Vec::new();
+        while let Ok(update) = raw_rx.try_recv() {
+            if let EnhancedVrpUpdate::Disconnected { flush, .. } = &update {
+                disconnected.push(*flush);
+            }
+            events.push(update);
+        }
+        assert_eq!(
+            disconnected,
+            vec![false, true],
+            "v1 fallback fatal Error Report must add one flush disconnect: {events:?}"
+        );
+        task.abort();
+        let _ = task.await;
+    }
+
     #[derive(Clone, Debug, Default)]
     struct CapturedFields(Vec<(String, String)>);
 

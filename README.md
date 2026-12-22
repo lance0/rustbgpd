@@ -7,6 +7,7 @@
 
 [![Build](https://github.com/lance0/rustbgpd/actions/workflows/ci.yml/badge.svg)](https://github.com/lance0/rustbgpd/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue.svg)](LICENSE-MIT)
+[![Sponsor](https://img.shields.io/badge/Sponsor-lance0-ea4aaa?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/lance0)
 
 **An API-first BGP daemon in Rust for route servers, route reflectors, and network automation.**
 
@@ -21,7 +22,7 @@ them, and stream routing events to your own tools.
 
 **Stability:** inventoried route-server, route-reflector, and scoped FlowSpec
 controller surfaces have a [narrow v1 compatibility contract](docs/reference/v1-stable-contract.md),
-with release baseline v0.89.0. The project remains alpha overall; unlisted surfaces,
+with release baseline v0.89.1. The project remains alpha overall; unlisted surfaces,
 EVPN outside scoped Types 1–5 reflection, and Linux dataplane features are
 outside that promise.
 [Stability and compatibility](docs/reference/stability.md) explains the boundaries.

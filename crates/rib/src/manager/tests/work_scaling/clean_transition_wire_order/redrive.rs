@@ -1231,7 +1231,7 @@ async fn grace_markers_follow_the_withdrawal_across_a_cut() {
         member(92),
         crate::manager::HelperStaleExempt {
             ended: ended.downgrade(),
-            keys: [(Prefix::V4(prefix(42, 0)), 0)].into(),
+            keys: [(Prefix::V4(prefix(42, 0)), 0).into()].into(),
             settled: true,
             release_changed: [false; 2],
             orf_blocked: vec![],

@@ -1316,7 +1316,11 @@ For `known_partial`, applied identities come from acknowledged reload operations
 and unapplied identities are planned operations that failed or were not reached.
 A `complete` reload can list `neighbors.stop <peer>` there: the reload disabled
 that neighbor, but its session had not taken the stop yet
-([Administrative state](reload-matrix.md#administrative-state)).
+([Administrative state](reload-matrix.md#administrative-state)). It can also
+list `neighbors.left_running <peer> (<what it kept>)`: a dynamic neighbor that no
+range would accept into its peer group again keeps its old policy, session
+settings or both
+([Which dynamic members are reset](reload-matrix.md#which-dynamic-members-are-reset)).
 One aggregate generation apply is one operation; startup-pinned fields and
 no-ops are absent. Each list retains
 at most 32 identities and reports total and omitted counts. Recovery-fenced
@@ -2533,8 +2537,18 @@ page-by-page view can show them a state that never existed as a whole. These
 causes count synchronous input selection. Receiver delivery can still run in
 pages. If the detached input was refused, its subsequent receiver delivery adds
 no second departure count. Deletion, failover, session replacement, GR entry and stale-route expiry count
-`ineligible_shape` when they synchronously remove routes. GR-to-LLGR
-promotion that retains every route and cleanup of an empty peer add zero.
+`ineligible_shape` when they synchronously remove routes. Cleanup of an empty
+peer adds zero.
+
+GR entry and GR-to-LLGR promotion of more than 1,024 physical unicast slots
+re-select the retained routes in pages of the same job. A table that cannot
+use the pages is re-selected in one turn and counts once, even if it keeps
+every route: `slot_busy` and `selection_release` as above, and
+`ineligible_shape` also when a unicast family with routes is not retained,
+when a new session replaces the old one before it ended, and when the restart
+timer ends after the peer has returned. A smaller table that keeps every route
+adds zero. An outbound prefix limit does not refuse these pages either, with
+the same effect on a client at its limit.
 
 After a cache update the RIB checks unicast routes in batches. When a
 full VRP scan overlaps an ASPA update, the scan starts again with both
@@ -2549,8 +2563,8 @@ RIB checks competing paths for that prefix against the same tables.
 | `first_group_build` | A cold group's first table, including export-policy groups |
 | `per_client_best_build` | A per-client-best founder's first table |
 | `reload_build` | An export-policy reload's destination table |
-| `initial_replay` | A grouped member's initial table |
-| `source_departure` | Withdrawals and replacements after a source session ends |
+| `initial_replay` | A grouped member's initial table, or the unicast initial table of a client with Add-Path send |
+| `source_departure` | Withdrawals and replacements after a source session ends, and re-selection of the routes a restart keeps |
 | `release_selection` | Best-path selection during IPv4 or IPv6 unicast release |
 | `release_fanout` | Delivery of rows released by RFC 4724 selection deferral |
 | `grouped_resync` | The resync of a group member that fell behind, from 10,000 routes |
@@ -2566,7 +2580,7 @@ RIB checks competing paths for that prefix against the same tables.
 | `cause` | Meaning |
 |---------|---------|
 | `group_changed` | The member's group, or the group table the job builds, changed under it |
-| `already_dirty` | An existing dirty mark made the member restart its replay or hand it to resync |
+| `already_dirty` | An existing dirty mark made the member restart its replay or hand it to resync. For a client with Add-Path send, a resync, for example after an export-policy change, started the pages of its initial table over, or sent the table in one turn if the client got an outbound prefix limit meanwhile or has another family under a restart selection hold |
 | `scan_repair_limit` | More rows changed behind the job's scan than its repair log holds (4,096) |
 | `cohort_lag` | A joiner fell 64 pages behind the Loc-RIB scan it shares with the other joiners of its group, because its writer stayed full while theirs drained, and left that scan |
 | `change_outside_scan` | A change reached the member outside its scan's repair scope |
@@ -2575,7 +2589,7 @@ RIB checks competing paths for that prefix against the same tables.
 | `writer_unavailable` | The member's writer was full, closed or not registered |
 | `commit_refused` | A fail-closed commit gate refused the page; `bgp_outbound_commit_refusals_total` has the reason |
 | `release_fanout` | A selection-release fan-out reached a replaying member |
-| `forced_resync` | An operator outbound refresh, a non-IMMEDIATE ORF reset, or a pre-End-of-RIB ORF IMMEDIATE change forced a resync of a replaying member |
+| `forced_resync` | An operator outbound refresh, a non-IMMEDIATE ORF reset, or a pre-End-of-RIB ORF IMMEDIATE change forced a resync of a replaying member or of a client with Add-Path send amid its initial table |
 | `selection_release` | A family selection release, or a partial one, was pending |
 | `ineligible_shape` | For `initial_replay`, the registration's shape is not paced (see the lifecycle matrix). For `reload_build`, the batch needs a one-turn build, for example because members come from different groups, take different policies or send different family sets. A group sending both IPv4 and IPv6 unicast can use the paged build. For `source_retirement`, a policy change frees the old table in one pass if it uses per-client best paths, stages VPN routes, owns EVPN routes or holds OTC entries. On disconnect, including graceful restart, only a shared table that owns EVPN routes takes this fallback. Reflectors keep EVPN output private |
 | `ungrouped` | The member has no update group |
@@ -2588,7 +2602,7 @@ RIB checks competing paths for that prefix against the same tables.
 | `proof_budget` | The replay's proof fits under neither recovery cap, for a joiner that shares another registration's one-turn send. A joiner that sends alone reports `peer_limit` or `daemon_limit` instead |
 | `policy_evaluation` | The export policy could not be evaluated privately, page by page |
 | `source_changed` | The reload lost its last eligible original session, its source or destination changed, or its RPKI/ASPA snapshot changed |
-| `lag` | A build or destination preparation exceeded its lag or rewind budget, or a clean cohort reached its precommit time limit. For `initial_replay` and `grouped_resync`, the replay rewound more than 8 times: churn overflowed its repair log, or policy moves, dirty marks, forced refreshes or releases arrived faster than its rescan could finish. For `release_selection`, a prefix finished over budget after the walk discarded eight partial selections |
+| `lag` | A build or destination preparation exceeded its lag or rewind budget, or a clean cohort reached its precommit time limit. For `initial_replay` and `grouped_resync`, the replay rewound more than 8 times: churn overflowed its repair log, or policy moves, dirty marks, forced refreshes or releases arrived faster than its rescan could finish. For a client with Add-Path send, inserts moved the Loc-RIB's buckets under one pass over its initial table 64 times, and the table went out in one turn. For `release_selection`, a prefix finished over budget after the walk discarded eight partial selections |
 | `slot_busy` | Another paced build held the build slot. For `source_retirement`, the slot already held another table, so the old table was released inside the commit |
 | `clean_transition` | A clean policy transition occupied or took over the requested slot |
 | `owed_row_cap` | The receiver fell behind the owed-row list cap during the job and was evicted to a whole-table resync; `bgp_rib_outbound_owing_fallback_total` counts the same eviction |
@@ -3144,7 +3158,7 @@ name it.
 | `bgp_rib_outbound_registration_failover_total{peer}` | Outbound registrations handed to another live session for the same address after the active session's `PeerDown`/GR-down (the symmetric collision interleaving: the loser's `PeerUp` replaced the winner's registration before the loser went down). The exact nonzero, unambiguous survivor enters `awaiting_refresh`, is re-registered, receives the staged initial table without EoR, and is asked for an inbound ROUTE-REFRESH; matching post-failback BoRR/EoRR completes convergence |
 | `bgp_rib_dirty_resync_total{outcome}` | Dirty-peer resync timer outcomes: `still_dirty` when a tick leaves a dirty peer or another retry pending and the timer re-arms; `owing` when a tick leaves only owed private-family routes. A drain that ran out of time can resume between polls after queued updates get a turn. The RIB still polls every 10 ms for returned credit or channel capacity. A whole-family drain behind a live operation wakes when that operation completes. `cleared` means a tick drained the work, or the RIB loop noticed at the end of an iteration that a message handler such as session teardown drained it. A drain on a loop path that continues before that check is not counted, so a missing `cleared` does not prove that resync is stalled. Retries of a refused End-of-RIB marker and the paced release of markers after selection run on their own timers and record no outcome here. Every series is exported at 0 from startup |
 | `bgp_rib_outbound_owing_fallback_total` | Peers that owed private-family routes and fell back to a whole-peer resync instead: the owed routes could not be sent for a reason other than a full channel or spent credit (a missing export encoder, EVPN recovery admission), or a gated update was refused for credit, or a receiver that fell behind (it stopped reading, or read more slowly than new routes replaced old ones) had more of the list of changed unicast, labeled-unicast, VPN or EVPN routes still to read than twice the family's peak plus 4,096 routes, where the peak is the most routes one pass accounted for while a receiver was owed the family: the family's table after the pass plus the routes the pass carried. That takes one to three tables' worth of prefixes the list has not held before (three after a selection release); one large withdrawal, a peer loss or a selection release does not reach that cap. Every receiver that far behind is counted and marked for resync after the pass, and the list is cut back to the cap there. Each such resync is one whole-table operation outside the receiver's credit, in one RIB turn that grows with the table; only the resync tick runs it, one receiver per unit, and no update pass does. A receiver with a live whole-table operation or a full channel waits at the ordinary retry interval. While receivers wait for it, the other receivers' drain steps still run on every tick, for about 25 ms per resync. A ROUTE-REFRESH from a receiver waiting for it is answered after the resync and the initial End-of-RIB, with its BoRR and EoRR. The recovery build is timed in `bgp_rib_outbound_eviction_recovery_seconds`. Expected to stay at 0 |
-| `bgp_rib_outbound_owing_flips_total` | Private families a receiver began to owe whole rather than route by route: its owed set exceeded its byte cap (a quarter of the family's Loc-RIB plus the peer's Adj-RIB-Out at the estimated per-key cost, with a 64-key floor), or a FlowSpec, BGP-LS or RT-Constrain update was deferred by spent credit or a full channel, or joined an already owed whole-family pass; an RFC 4724 selection release also owes the released family whole to each such receiver. An IPv4 or IPv6 unicast, labeled-unicast or VPN family, or EVPN, owed whole drains as bounded steps over the routes that changed since, each an ordinary update charged against the receiver's credit; its owed set is kept and stops growing, and the family stays owed whole (so it is counted once) until that set is empty and every later change has been sent. Any other family (FlowSpec, BGP-LS, RT-Constrain) drains by one family-scoped diff once credit and channel capacity are available |
+| `bgp_rib_outbound_owing_flips_total` | Private families a receiver began to owe whole rather than route by route: its owed set exceeded its byte cap (a quarter of the family's Loc-RIB plus the peer's Adj-RIB-Out at the estimated per-key cost, with a 64-key floor), or a FlowSpec, BGP-LS or RT-Constrain update was deferred by spent credit or a full channel, or joined an already owed whole-family pass; an RFC 4724 selection release also owes the released family whole to each such receiver, and a client with Add-Path send starts by owing its unicast initial table from 10,000 routes. An IPv4 or IPv6 unicast, labeled-unicast or VPN family, or EVPN, owed whole drains as bounded steps over the routes that changed since, each an ordinary update charged against the receiver's credit; its owed set is kept and stops growing, and the family stays owed whole (so it is counted once) until that set is empty and every later change has been sent. Any other family (FlowSpec, BGP-LS, RT-Constrain) drains by one family-scoped diff once credit and channel capacity are available |
 | `bgp_rib_outbound_eviction_recovery_seconds{outcome}` | Wall-clock duration of one receiver's whole-table recovery by the resync tick: after the owed-row list cap evicts it, or after a resync inside an EVPN or labeled-unicast selection hold left the rows of the held family it holds to a rebuild that follows the release. Timing starts after whole-table operation preflight and ends after that receiver's build, commit handling and cleanup. `processed` means the data commit succeeded or the diff needed no send. `commit_refused` counts a build whose data commit failed. A retry can supply another observation. Other dirty resyncs and preflight refusals supply none. Both outcomes start at zero. The debug event `owed-row cap eviction recovery built` carries the peer, elapsed duration and commit refusal flag. |
 | `bgp_rib_outbound_owed_drain_step_seconds{scope}` | Wall-clock duration of one owed-route drain step toward one receiver on the RIB actor. The closed `scope` set is `cursor` (up to 1,024 routes of an IPv4 or IPv6 unicast, labeled-unicast or VPN family, or of EVPN, owed whole, sent as a charged ordinary update), `keyed` (up to 1,024 routes of a receiver's owed set) and `whole` (one whole-family pass of a FlowSpec, BGP-LS or RT-Constrain family, including one sent for a waiting End-of-RIB). A step runs to completion, so every other peer's updates wait for it; a resync tick runs steps for about 25 ms. `cursor` and `keyed` steps do not grow with the table; a `whole` step does. Bucket edges include 0.05 and 0.25. Every series is exported at 0 from startup |
 | `bgp_rib_outbound_dirty_peers` | Peers currently marked dirty and awaiting outbound resync, sampled from the RIB's dirty set once per manager loop iteration. A group member whose resync reconciles in pages counts until the reconcile completes. A healthy episode returns to 0 within seconds; under steady churn it can stay above 0 while every peer keeps resyncing. `rbgp doctor` and `rbgp neighbor` identify the peers |
@@ -3155,7 +3169,7 @@ name it.
 | `bgp_rib_outbound_operations_live` | Whole-table outbound operations (initial advertisement, refresh response, resync, complete EVPN feed, operator replay) still queued or being sent, at most one per peer. They carry no row credit, so each is a whole table held for a peer until it is delivered. Sampled with `bgp_rib_outbound_credit_rows` |
 | `bgp_rib_ingest_channel_depth` | Queued `RibUpdate` messages (one per inbound UPDATE or control event, not routes) waiting for the RIB manager, sampled once per manager loop iteration: the ingest channel plus the updates the manager has already received and not yet admitted (one held while a distribution window decides whether to extend, or up to 1,024 read ahead while it looks for a small UPDATE that may pass queued session work). Producers block only when the channel itself is full, so a reading can exceed the channel capacity by up to 1,024; a sustained reading at or above the channel capacity means the channel is full or close to it |
 | `bgp_inbound_rib_backpressure_total{peer,cause}` | Counts episodes in which a session stops reading its socket while a route message or a prefix-filter (ORF) update waits for RIB admission. `channel_full` means the RIB input channel was full (ADR-0078); a sustained rate means the RIB is not keeping up. `fleet_budget` means the message was waiting for a share of the fleet's 16,384 units, for example when many peers answer Route Refresh at once. An UPDATE of 1 to 16 routes uses no units while fewer than two of the session's earlier such free UPDATEs are still queued or being applied. An UPDATE with no routes uses no units. Every other UPDATE costs its route count, with a minimum of 16 and a maximum of 16,384. Large unicast UPDATEs are charged in chunks of about 1,536 routes, without splitting a prefix. A pause for the session's own ingest budget is not counted |
-| `bgp_rib_inbound_overtake_total{seam}` | Small unicast UPDATEs (at most 16 routes) the RIB admitted ahead of other sessions' queued bring-up, teardown and route messages. With at least 10,000 unicast prefixes in the Loc-RIB, an UPDATE can also pass queued unicast Route Refresh requests at `drain` and `receive`. The closed `seam` set is `departure` (between two key pages of a paced source departure, once it has completed 16,384 receiver-keys of its own work), `drain` (between queued updates while paced work is pending) and `receive` (at the ordinary receive). A session's own messages always keep their order, and so do two sessions' messages for the same prefix. It stays flat while a conditional advertisement is defined, any outbound prefix limit is configured, RFC 9117 FlowSpec validation is enabled or a planned restart's selection deferral may still hold a family, because the queue then keeps strict arrival order. Report-only: a flat counter during a flap means every queued UPDATE kept arrival order, which is the behavior before this counter existed. See [RIB lifecycle](rib-lifecycle.md#overview) |
+| `bgp_rib_inbound_overtake_total{seam}` | Small unicast UPDATEs (at most 16 routes) the RIB admitted ahead of other sessions' queued bring-up, teardown, IPv4 or IPv6 unicast End-of-RIB and route messages. With at least 10,000 unicast prefixes in the Loc-RIB, an UPDATE can also pass queued unicast Route Refresh requests at `drain` and `receive`. The closed `seam` set is `departure` (between two key pages of a paced source departure, once it has completed 16,384 receiver-keys of its own work), `drain` (between queued updates while paced work is pending) and `receive` (at the ordinary receive). A session's own messages always keep their order, and so do two sessions' messages for the same prefix. It stays flat while a conditional advertisement is defined, any outbound prefix limit is configured, RFC 9117 FlowSpec validation is enabled or a planned restart's selection deferral may still hold a family, because the queue then keeps strict arrival order. Report-only: a flat counter during a flap means every queued UPDATE kept arrival order, which is the behavior before this counter existed. See [RIB lifecycle](rib-lifecycle.md#overview) |
 | `bgp_rib_policy_transition_in_progress` | Whether the RIB actor owns an atomic export-policy transition (`1` = in progress). Mutations remain fenced until the transition is terminal; general RIB queries are served from the pre-commit state between the pre-commit polls and wait only through the commit batches, while the dedicated core-readiness lane remains responsive throughout |
 | `bgp_rib_policy_transition_last_duration_milliseconds` | Monotonic elapsed duration of the most recently completed atomic export-policy transition; retained across idle periods for post-event diagnosis |
 | `bgp_rib_policy_transition_actor_poll_duration_seconds{poll_kind}` | Duration of each real RIB actor transition poll. Bounded `poll_kind` values are `bounded` (chunked phase work), `prefix_snapshot` (destination and inventory setup polls), `finalize` (pre-commit validation), and `commit` (`CommitMembers` batches, at most eight members flushed per poll, with retries for affected peers in the terminal batch) |
@@ -4321,6 +4335,8 @@ rustbgpd uses structured logging: JSON under `log_format = "json"` (the
 | `metrics/readiness supervisor exited unexpectedly; /metrics, /readyz and /livez stay down until the daemon restarts` | ERROR | The task that restarts the server ended, which is a defect. Not fatal: BGP keeps running without the listener |
 | `metrics/readiness thread panicked` | WARN | The metrics/readiness thread panicked outside its serving task; logged when the thread is joined before its restart, after the panic report |
 | `End-of-RIB left to the resync tick: the release of its last hold did not send it` | WARN | The resync tick found an End-of-RIB toward `peer` for `families` that nothing held and that no refused send explains, and sent it. The hold that ended last should have sent the marker itself, so it was delayed by at most one tick. Logged once per marker, whether or not the peer's writer had room; a refused send is retried without another log line |
+| `planned restart: End-of-RIB toward Graceful Restart helpers waits for the configured Graceful Restart neighbors to return` | INFO | Logged once at the start after a planned restart. A neighbor without a session is waited for until `return_limit_secs` after daemon start; see [Planned-restart wait for returning neighbors](configuration.md#planned-restart-wait-for-returning-neighbors) |
+| `planned restart: End-of-RIB no longer waits for these Graceful Restart neighbors; when End-of-RIB reaches a helper, it removes the routes it still holds stale from before the restart` | WARN | A limit of that wait passed: `neighbors` (up to 16 of `count`) did not return within 30 seconds of the start, lost their session after that before sending End-of-RIB, or had not sent it when the restart-marker window ended. A helper keeps the routes learned only from them until End-of-RIB reaches it, which another neighbor or another hold can still delay; they return when the neighbor sends them |
 | `injection lease expiry task exited unexpectedly` | ERROR | Fatal — coordinated shutdown follows |
 | `listener accept failing; backing off` | ERROR | A gRPC TCP, gRPC UDS or metrics listener hit resource exhaustion (EMFILE, ENFILE, ENOMEM or ENOBUFS). Accepts back off from 100 ms, doubling to a 1 s cap; the line is logged once per episode and then every 60th failure, with `listener`, `failures` and `backoff_ms` |
 | `listener accept recovered` | INFO | The next connection was accepted after a backoff episode; `failures` counts the episode |
@@ -5002,6 +5018,12 @@ exportable routes through the live export path
 (`NeighborService.RefreshOutbound`) without tearing down or renegotiating
 the session. Useful when a peer is suspected of having missed or dropped
 advertisements and you want to reconverge it without a flap.
+
+While a large unicast resend runs in pages, a ROUTE-REFRESH request from
+that peer waits for the resend to finish. This also applies to a resend
+after a graceful shutdown toggle. As during a paged initial table, the
+RIB can refuse `replay-out` even when the writer has room. Retry
+`replay-out` after the resend; the peer need not repeat its request.
 
 ### Replay outbound unicast with a completion boundary
 
@@ -5843,7 +5865,9 @@ topology inputs are present, the stable
 `orr_topology_input_diagnostics` reason is explicitly aggregate and
 non-decisive; it does not replace the winner's decisive interior-cost reason.
 `rbgp orr` always prints a `Topology inputs:` aggregate line; JSON and
-`ListOrrStatus` expose the same five counters. For negotiated IPv4/IPv6
+`ListOrrStatus` expose the same five counters. Bound peers in the `Peers`
+column and in `vantages[].peers` use the scoped label for link-local
+neighbors (`fe80::1%eth0`). For negotiated IPv4/IPv6
 unicast Add-Path send, `--source-peer` plus `--source-path-id` makes export
 explain follow one exact Adj-RIB-In path through eligibility, policy, the
 `add_path_send_max` cut and its outbound path ID, OTC/exact-wire checks, and
@@ -5987,12 +6011,14 @@ that times out keeps its setting and is reported as a failure; run the command
 again to apply it now, otherwise the neighbor gets it when its session is set
 up again. The re-emission of routes already in `AdjRibOut`, which puts the
 change on the wire without waiting for an unrelated RIB event, follows in the
-background: one peer at a time, each after the RIB finished the previous one,
-so the peers' own route updates are not held behind every replay. A reload or
+background. The refresher waits for the RIB to accept each request before
+submitting the next. It waits for up to eight replays at once. After five
+seconds it logs the peer and frees that wait slot without canceling the
+replay. A reload or
 `SetPeerGroup` that changes `remove_private_as` or `local_ipv6_nexthop` queues
 its peers' re-emission on the same queue once each session accepts the new
 value. Each time that queue empties the daemon logs `forced outbound refreshes
-complete` with `refreshed`, `skipped` (peers not Established) and `failed`
+accepted` with `refreshed` (accepted), `skipped` (peers not Established) and `failed`
 counts; a failed refresh also logs a warning naming the peer. Receiver-side
 verification is still required to prove delivery.
 

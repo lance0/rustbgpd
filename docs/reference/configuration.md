@@ -477,37 +477,48 @@ prefixes this daemon may have installed. It is a superset of the daemon's
 kernel discard rows at every instant: each reconcile pass writes its install
 candidates into the receipt before installing them, checks a fresh kernel
 route dump for our marker (`RTPROT_BGP` + `RTN_BLACKHOLE`, at metric 1024 for
-IPv6) before withdrawing or reaping rows, and releases ownership without
-deleting when a row is already absent or replaced by a foreign route. Before
-each destructive delete batch, it also verifies that the durable receipt still
+IPv6) before withdrawing or reaping rows, and deletes only rows that the dump
+shows. One dump does not prove that a row is gone, because Linux can leave a
+live route out while other routes are deleted. The receipt therefore stays
+until five dumps in a row lack the marker row, each at least 20 seconds after
+the one before. With the 30-second pass this takes about two minutes. The
+daemon then logs a warning and forgets the row without a delete, also if a
+foreign route has taken its place. A withdrawn row that waits for this, or an
+unclaimed one from an earlier run, shows `failed/remove_deferred`. A wanted row
+that is missing is installed again at once, and its receipt stays until the
+kernel accepts it. A missing row leaves the active metric, but keeps its slot
+under the active cap until its receipt is gone. Before each destructive delete batch, it also verifies that the durable receipt still
 matches the last accepted or attempted set; a receipt that disappeared,
 changed, or is unreadable fail-stops the batch as `ownership_state_unavailable`
 without sending any delete. The receipt is written at most once for the pass's
 installs, once for each batch of removals, and once to drop candidates that
 were not installed. A crash at any point therefore leaves every daemon row
 receipted. Only candidates that can be installed are written ahead: no more
-than the active cap still allows, and no more than the receipt's limit of
-1,000,000 prefixes, in admission order. The rest report
+than the active cap still allows, and no more new prefixes than fit the
+receipt's limit of 1,000,000, in admission order. The rest report
 `rejected/active_limit_exceeded` and retry on the next pass. Before installing,
 the daemon reads the receipt back, so it never installs on the strength of a
 receipt that was deleted or changed outside it. Restart adopts only
-receipt∩marker and forgets receipted prefixes that have no marker row;
-unreceipted marker-identical rows remain foreign. Unclaimed receipt rows stay
+receipt∩marker and forgets receipted prefixes that have no marker row after
+the same five dumps; unreceipted marker-identical rows remain foreign. Unclaimed receipt rows stay
 `adopted_pending_reap` until the 500 s deferral expires.
 
 If a kernel route dump fails, removals wait for the next event or 30-second
 periodic reconcile pass and remain visible in status as `failed/dump_failed`.
 An install whose reply is lost stays visible as `failed/install_unknown` until
-a fresh dump settles it, including after a failed dump, while the active count
-continues to track only confirmed owned and adopted-pending rows.
+a fresh dump, including after a failed dump. It then counts as owned, present
+or missing like any other row.
 Shutdown cleanup is bounded and best effort within one five-second shutdown
-deadline covering an in-flight request, the drain's kernel read, and deletes.
+deadline covering an in-flight request, the drain's kernel reads, and deletes.
 It cancels any in-flight reconcile dump and retires its socket, runs one
 kernel route dump for both families, and deletes only rows confirmed as our
-marker. If that read fails or times out, every owned row stays in the
-ownership receipt and no delete is sent; remaining deletes are capped by the
-same deadline, and anything not cleaned stays named in the receipt. A
-replacement between the dump and delete remains possible.
+marker. If the dump lacks an owned row, it reads up to two more times. A row
+that no dump shows, and every row after a failed read, stays in the ownership
+receipt without a delete; remaining deletes are capped by the same deadline,
+and anything not cleaned stays named in the receipt. The next start reads
+again. A replacement between the dump and delete remains possible. The IPv6
+delete ignores the route type but names the loopback device, so it cannot take
+a unicast route on another device.
 
 A failed receipt write (for example a full disk) refuses that pass's new
 installs as `failed/receipt_write_failed` and retries on the next pass.
@@ -525,8 +536,8 @@ replacement by an identical marker remains the value-identity limit.
 BLACKHOLE-marked best route the daemon has observed: `installed`
 (`installed` / `owned` / `adopted` / `adopted_pending_reap`), `rejected`
 (`broad_prefix` / `not_ebgp` / `active_limit_exceeded` / `install_rate_limited`), or `failed` (`foreign_route_exists`,
-`dump_failed`, `install_unknown`, `remove_unknown`, `kernel_unresponsive`,
-`remove_failed`, `reap_failed`, `ownership_state_unavailable`,
+`dump_failed`, `install_unknown`, `remove_unknown`, `remove_deferred`,
+`kernel_unresponsive`, `remove_failed`, `reap_failed`, `ownership_state_unavailable`,
 `receipt_write_failed`, or the kernel install error). The same surface is available as JSON with
 `rbgp -j rib blackholes`. Adoption and reaping are counted by
 `bgp_blackhole_discard_adopted_total` and
@@ -552,6 +563,18 @@ are startup-only in this slice because the kernel-discard reconciler is
 spawned once at daemon boot. A SIGHUP that edits those fields logs an error
 and pins the live config snapshot back until restart. When FIB discard is not
 configured, `honor_blackhole` remains hot-applied through the peer manager.
+
+Turning off `honor_blackhole` or `install_blackhole_discard` does not remove
+the discard rows that a crash or an incomplete stop left behind: with either
+one off at startup, nothing reads the receipt. Stop the daemon cleanly before
+you change them, then check that no row is left with
+`ip -4 route show table main type blackhole proto bgp` and
+`ip -6 route show table main type blackhole proto bgp`. If there is one that
+`blackhole-owned.json` names, delete it:
+`ip -4 route del blackhole 203.0.113.66/32 proto bgp`, or
+`ip -6 route del blackhole 2001:db8::66/128 dev lo proto bgp metric 1024`.
+Keep `dev lo`: without it, Linux can delete another program's IPv6 route with
+that prefix, protocol, and metric.
 
 The `"BLACKHOLE"` alias is accepted everywhere `match_community`,
 `set_community_add`, and `set_community_remove` parse community values, so
@@ -1240,9 +1263,11 @@ recovery, if rustbgpd cannot identify the routes the peer holds, it sends
 a withdrawal for each replacement the limit blocks. Otherwise the peer
 could keep the old route even after the source withdraws it.
 
-When a source disconnects, the daemon can process a new route before it
-finishes sending the withdrawals. A client at its limit can therefore
-record a blocked attempt even if those withdrawals will free space.
+When a source disconnects or restarts, the daemon can process a new route
+before it finishes sending the withdrawals and backup routes. A client at
+its limit can therefore record a blocked attempt even if those withdrawals
+will free space, and the new route can take the last free slot before a
+backup route does.
 Once a slot opens, the daemon rechecks that client's routes for the
 affected family without waiting for another UPDATE.
 
@@ -1416,9 +1441,10 @@ surfaces keep the two together:
 - `rbgp` prints such a neighbor as `fe80::5054:ff:fe00:1%eth1` and accepts that
   form wherever it takes a neighbor address.
 - The gRPC API reports the address as a bare IP literal with a separate
-  interface field, and every request that selects a neighbor by address needs
-  the scope: a bare link-local selector is `INVALID_ARGUMENT`, even when only
-  one neighbor uses the address. See
+  interface field, except for `OrrVantageStatusEntry.peers`, whose link-local
+  entries include their scope (`fe80::1%eth0`). Every request that selects a
+  neighbor by address needs the scope: a bare link-local selector is
+  `INVALID_ARGUMENT`, even when only one neighbor uses the address. See
   [scoped neighbor identity](api.md#scoped-neighbor-identity) in the API
   reference.
 - Prometheus labels it with the same scoped value, `peer="fe80::5054:ff:fe00:1%eth1"`;
@@ -2885,14 +2911,77 @@ so an already-withdrawn identity cannot remain stale. All labels are bounded by
 configured family and release reason.
 See [ADR-0024](../adr/0024-graceful-restart.md).
 
+#### Planned-restart wait for returning neighbors
+
+A Graceful Restart helper keeps rustbgpd's routes from before a planned
+restart as stale and removes every one that has not been sent again when
+End-of-RIB arrives (RFC 4724 §4.2). A helper that reconnects before the
+neighbor its routes came from would lose them until that neighbor is back.
+After a planned restart, rustbgpd therefore holds End-of-RIB for a family
+toward helpers until every configured Graceful Restart neighbor of that
+family has returned and sent its own End-of-RIB. This needs no setting.
+
+- **Limits.** A neighbor that has not returned is waited for until 30 seconds
+  after daemon start. One that is back is waited for until its End-of-RIB, at
+  the latest until the restart-marker window ends (the largest
+  `gr_restart_time`, counted from shutdown), so a large table is not cut off.
+  A session that drops before its End-of-RIB counts as missing again; the 30
+  seconds do not start over, and past them the neighbor is no longer waited
+  for.
+- **Per family.** The wait is separate for each family, so with
+  `[flowspec] validation = "rfc9117"` a FlowSpec rule can leave a helper at
+  the FlowSpec End-of-RIB because its unicast route comes from a neighbor that
+  is still missing and is not configured for FlowSpec.
+- **Cost.** A route that a neighbor withdrew while rustbgpd was down, or that
+  export policy now denies, stays at the helpers until End-of-RIB. **When one
+  configured Graceful Restart neighbor of the family does not return, that is
+  up to 30 seconds after daemon start, where it used to be about one second,
+  and it happens at every planned restart while that neighbor is down.**
+  Traffic for such a route can be lost for that time. A neighbor that returns
+  but never sends End-of-RIB extends it to the end of the restart-marker
+  window. To avoid the wait for a neighbor that is known to be away, set
+  [`admin_down = true`](#administrative-down-admin_down) or
+  `graceful_restart = false` on it, or delete it, before the restart.
+- **Not waited for.** Dynamic neighbors, neighbors with `admin_down = true` at
+  startup, a neighbor that returns with Restart State set or without Graceful
+  Restart for the family, and one that is deleted during the wait. After a
+  session collision, a neighbor that falls back to its older session is waited
+  for only if it supports enhanced route refresh (RFC 7313), because its
+  End-of-RIB may have been sent already.
+- **Changed during the wait.** The neighbors and families to wait for are
+  fixed at startup. A reload that removes a family from a neighbor ends the
+  wait for that family only once the neighbor returns with the new families;
+  until then it counts as missing, for up to 30 seconds after daemon start. A
+  neighbor or family added by a reload is not waited for.
+- **Disabled during the wait.** Disabling a neighbor does not end the wait for
+  it: it counts as missing until 30 seconds after daemon start.
+- **Not held.** Announcements and withdrawals, End-of-RIB toward a neighbor
+  that is itself restarting (Restart State) or has no Graceful Restart, and
+  the RT-Constrain family's End-of-RIB, because a neighbor can hold back its
+  VPN routes until it arrives. `/readyz` does not depend on the wait. A cold
+  start has none.
+- **During the wait.** A ROUTE-REFRESH from a helper is kept and answered
+  right after End-of-RIB, as whenever End-of-RIB is held (RFC 7313 §4), so the
+  answer can take as long as the wait. Changed routes are still sent
+  meanwhile. Operator outbound replay is refused. A policy reload is applied,
+  but without the pacing that otherwise splits its work for these helpers, so
+  it can take one longer turn. An injected blackhole or FlowSpec rule that is
+  deleted while a helper reconnects is still withdrawn from it, within the
+  limits described [below](#planned-restart-end-of-rib-grace-window). A second
+  planned restart sends no held End-of-RIB.
+- **Log.** Startup logs that End-of-RIB waits. When a limit ends the wait for
+  a neighbor, or its session drops after the 30 seconds and before its
+  End-of-RIB, a WARN line names it in `neighbors`.
+
 #### Planned-restart End-of-RIB grace window
 
 After a planned restart, an injection controller (for example a DDoS detector
 feeding blackholes through `rustbgpd-gobgp-bridge`) re-adds its routes only
 once it notices the restart. Without a window, rustbgpd sends End-of-RIB with
-its initial table, about a second after the session returns. The upstream
-helper then removes every stale route it kept from the previous session, and
-a blackhole stays missing until the controller replays it.
+its initial table, about a second after the session returns, unless it still
+[waits for a neighbor](#planned-restart-wait-for-returning-neighbors). The
+upstream helper then removes every stale route it kept from the previous
+session, and a blackhole stays missing until the controller replays it.
 
 `gr_eor_grace_time` holds End-of-RIB toward one static neighbor (or the static
 members of a peer group) for that many seconds after daemon start:
@@ -2913,8 +3002,7 @@ gr_eor_grace_time = 25   # off by default
   Forwarding State bit clear (configured kernel installers) is flushed by the
   helper as soon as the session returns (RFC 4724 §4.2), so the window cannot
   keep those routes. Neighbors that do not set the key,
-  such as route-reflector clients, get End-of-RIB at once as before (RFC 4724
-  §4.2 has a helper waiting for it).
+  such as route-reflector clients, get no such window.
 - **What is held.** Only the End-of-RIB marker. Route announcements and
   withdrawals keep flowing, so replayed routes reach the helper fresh and
   always arrive before the released marker. Route refresh responses, operator
@@ -2976,23 +3064,23 @@ operator decision.
 
 **A helper that flaps during the hold.** The helper keeps the ended
 session's routes stale until End-of-RIB. While End-of-RIB toward it is held,
-by selection deferral or this grace window, rustbgpd withdraws an RTBH or
-host route deleted since then, but not one whose prefix still has another
-route, local or received from another peer, even if this peer's export
-policy denies it. The helper keeps that RTBH until an ordinary route for the
-prefix is advertised to it at the same key, or until End-of-RIB, whichever
-comes first. An RTBH controller that replaces a blackhole with an ordinary
-route at the same prefix should expect the RTBH to stay while that
-replacement is export-denied, held by selection deferral or an ORF gate, or
-advertised to an Add-Path receiver under a different path ID, and should keep
-`gr_eor_grace_time` short. End-of-RIB is released only when every hold on
-it has ended, and this window and selection deferral are not the only ones:
-for a family the new session negotiated Outbound Route Filtering for, the
-initial End-of-RIB also waits for the table the peer's first ROUTE-REFRESH
-unlocks, for up to 60 seconds after the session comes up, which can
-outlast both. Once released, the marker is still queued behind earlier
-updates to the peer. The end of this window is therefore not a withdrawal
-deadline, and prompt revocation of such an RTBH is not guaranteed. See
+by selection deferral, the wait for returning neighbors or this grace window,
+rustbgpd withdraws an RTBH or host route deleted since then, but not one whose
+prefix still has another route, local or received from another peer, even if
+this peer's export policy denies it. The helper keeps that RTBH until an
+ordinary route for the prefix is advertised to it at the same key, or until
+End-of-RIB, whichever comes first. An RTBH controller that replaces a
+blackhole with an ordinary route at the same prefix should expect the RTBH to
+stay while that replacement is export-denied, held by selection deferral or an
+ORF gate, or advertised to an Add-Path receiver under a different path ID, and
+should keep `gr_eor_grace_time` short. End-of-RIB is released only when every
+hold on it has ended, and those three are not the only ones: for a family the
+new session negotiated Outbound Route Filtering for, the initial End-of-RIB
+also waits for the table the peer's first ROUTE-REFRESH unlocks, for up to 60
+seconds after the session comes up, which can outlast them. Once released, the
+marker is still queued behind earlier updates to the peer. The end of this
+window is therefore not a withdrawal deadline, and prompt revocation of such
+an RTBH is not guaranteed. See
 [Known Issues](known-issues.md#open-issues) for the full scope.
 
 **Restart Time and helper limits.** `--check` rejects a window longer than
@@ -3016,8 +3104,8 @@ local RTBH unicast (`/32`, `/128` or standard BLACKHOLE `65535:666`) and
 FlowSpec rules are exempt. The grace window holds only the End-of-RIB
 marker. `MarkReplayComplete` and
 `gr_eor_replay_owners` release the grace window and never shorten selection
-deferral or other convergence and refresh holds. End-of-RIB leaves only when
-all applicable gates have released.
+deferral, the wait for returning neighbors or other convergence and refresh
+holds. End-of-RIB leaves only when all applicable gates have released.
 
 A reload stores a new `gr_eor_grace_time` for the next planned restart; it
 does not change a window already running. `gr_eor_replay_owners` is read once
@@ -5912,8 +6000,14 @@ routes in the kernel. This conservative rule avoids
 replacing or deleting FRR/BIRD routes in the same table and metric.
 If another writer changes a row while rustbgpd owns it, the next reconcile
 reports `owned_route_drifted`, releases ownership, and preserves the live
-kernel row. The unicast FIB never claims a route that uses a nexthop
-object (`nhid`), even when Linux also lists the gateway rustbgpd recorded.
+kernel row. Linux can leave a live route out of a dump while other routes are
+deleted. If a dump shows another route but not the recorded one, the daemon
+first reads up to two more times, half a second apart. If another writer
+deletes a wanted row, the next reconcile installs it again. While fast route
+changes put that off in a table with `max_routes` or `allowed_peer_groups`,
+status shows `rejected/route_churn_deferred`. The unicast FIB never claims a
+route that uses a nexthop object (`nhid`), even when Linux also lists the
+gateway rustbgpd recorded.
 
 Linux can keep multiple IPv4 routes with the same table, metric and prefix.
 Rustbgpd checks every such route against its recorded BGP next hops. When
@@ -5926,8 +6020,12 @@ the same request. These checks use the last kernel dump and do not serialize
 changes another writer makes to the same prefix between the dump and the write.
 
 **Shutdown and table retirement.** The daemon waits up to five seconds for
-the general FIB worker. A large table or a delayed kernel reply can leave
-routes forwarding after a clean stop. Once the drain starts, the warning
+the general FIB worker. It deletes the recorded rows that a kernel dump shows,
+and reads up to two more times if a recorded row is missing. A row that no
+dump shows stays in the owned state for the next start, and the warning below
+counts it. The daemon sends no delete for it, because the same request could
+remove another program's route. A large table or a delayed
+kernel reply can leave routes forwarding after a clean stop. Once the drain starts, the warning
 reports `remaining_owned_rows`: rows still owned at the cutoff, including
 any unconfirmed delete. This is not a fresh kernel count. If the worker
 has not entered the drain, the count is unavailable. With a readable

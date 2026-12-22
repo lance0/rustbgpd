@@ -8,6 +8,8 @@ use rustbgpd_wire::{
     MacAddress, MplsLabel, RtcNlri, VpnNlriEntry,
 };
 
+mod block_receiver;
+
 fn family_next_hop(family: PrefixLimitFamily) -> IpAddr {
     match family.afi_safi() {
         (_, Safi::FlowSpec) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),

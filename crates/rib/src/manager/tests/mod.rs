@@ -28,6 +28,69 @@ use crate::update::{
     EffectiveDistributionMode, PageSource, RibRowsPage, RouteQueryScope, route_query_key,
 };
 
+// The OPEN metadata and PeerUp in the order emitted by PeerSession.
+fn reconnect_registration(peer: PeerId, session_id: u64, up: RibUpdate) -> [RibUpdate; 9] {
+    let encoder = exportability::MockExactExportEncoder::accepting(1);
+    [
+        RibUpdate::SetPeerExportContext {
+            peer,
+            session_id,
+            local_role: None,
+        },
+        RibUpdate::SetPeerRsControl {
+            peer,
+            session_id,
+            rs_control_asn: None,
+        },
+        RibUpdate::SetPeerExportEncoder {
+            peer,
+            session_id,
+            encoder,
+        },
+        RibUpdate::SetPeerExportPolicyCounters {
+            peer,
+            session_id,
+            counters: crate::update::ExportPolicyCounters::default(),
+        },
+        RibUpdate::SetPeerGracefulRestartContext {
+            peer,
+            session_id,
+            peer_restart_state: false,
+            peer_gr_helper: false,
+            peer_restart_time: 120,
+            peer_gr_families: vec![],
+            peer_enhanced_refresh: true,
+            peer_llgr_families: vec![],
+            local_llgr_stale_time: 0,
+        },
+        RibUpdate::SetPeerPolicyContext {
+            peer,
+            session_id,
+            peer_group: None,
+        },
+        RibUpdate::SetPeerSourceContext {
+            peer,
+            session_id,
+            context: Arc::new(crate::update::PeerSourceContext {
+                dampening_admission: None,
+                peer_interface: None,
+                accepted_dynamic_range: None,
+                route_server_client: true,
+                exact_export_families: vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)],
+            }),
+        },
+        RibUpdate::SetPeerWithheldFamilies {
+            peer,
+            session_id,
+            families: vec![(
+                (Afi::Ipv6, Safi::Unicast),
+                crate::update::ExactExportErrorCode::MissingIpv6NextHop,
+            )],
+        },
+        up,
+    ]
+}
+
 /// Fill a live channel after the producer's capacity gate, at the existing
 /// encoder-snapshot seam before the commit reserves its channel slot.
 struct FillChannelOnSnapshot {
@@ -1910,7 +1973,9 @@ async fn llgr_gate_peer_up(
 }
 
 mod actor_turn;
+mod add_path_first_table;
 mod attr_intern;
+mod behind_client_oracle;
 mod bestpath_model;
 mod bgpls;
 mod bmp;
@@ -1925,6 +1990,7 @@ mod distribution_window;
 mod eor_deferral_accounting;
 mod eor_grace;
 mod eor_hold;
+mod eor_sources;
 mod events_metrics;
 mod evpn;
 mod evpn_clean_regroup;
@@ -1990,6 +2056,7 @@ mod owed_labeled_cursor;
 mod owed_row_cursor;
 mod owed_vpn_cursor;
 pub(in crate::manager) mod paced_selection_release;
+mod paged_jobs_together;
 mod paged_query;
 mod pcb_reload;
 mod peer_identity;
@@ -2039,6 +2106,7 @@ mod work_scaling;
 mod llgr_add_path_retention;
 
 mod advertised_gauge_after_hold;
+mod held_export_changes;
 
 /// How the actor's primary channel is closed. `BeginClose` is admitted before
 /// EOF, so the actor must process it and then exit.

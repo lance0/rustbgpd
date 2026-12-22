@@ -337,6 +337,7 @@ fn forced_refresh_still_captures_its_full_writer() {
     fleet.manager.handle_update(RibUpdate::RefreshPeerOutbound {
         peer: writer,
         reply,
+        done: None,
     });
     assert_missed_with_proof(&fleet, &[writer]);
     assert_eq!(

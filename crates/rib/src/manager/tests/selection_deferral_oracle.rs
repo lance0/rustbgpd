@@ -1144,6 +1144,7 @@ impl Harness {
                     self.manager.handle_update(RibUpdate::RefreshPeerOutbound {
                         peer: peer_v4(OBSERVER),
                         reply,
+                        done: None,
                     });
                     result.try_recv().unwrap().unwrap();
                 }
@@ -1430,10 +1431,15 @@ impl Harness {
         }
         self.late_races += 1;
         let past = gr.deadline + Duration::from_millis(1);
-        // Backpressure can coalesce the sweep with the refresh. With a
-        // ready writer a stale-only prefix must disappear first. A local
+        // Backpressure can coalesce the sweep with the refresh, and so can
+        // rows still owed after it ends: both wait for the same retry. With
+        // a ready writer a stale-only prefix must disappear first. A local
         // or already refreshed alternate can instead replace it in place.
-        if self.occupied.is_empty() && !self.manager.dirty_peers.contains(&peer_v4(OBSERVER)) {
+        let observer = peer_v4(OBSERVER);
+        if self.occupied.is_empty()
+            && !self.manager.dirty_peers.contains(&observer)
+            && self.manager.owing(observer).is_none()
+        {
             for (&key, &id) in &self.wire {
                 let index = self.injections[id].prefix;
                 if self.stale.contains(&key)
@@ -4481,6 +4487,50 @@ fn late_refresh_reannounces_an_expired_blackhole() {
     assert!((harness.source_expirations() - 1.0).abs() < f64::EPSILON);
 }
 
+/// A refused send leaves one row owed. The late sweep and refresh wait for
+/// the same retry, so the client may see only the fresh announcement.
+#[test]
+fn late_refresh_waits_for_an_owed_row() {
+    let config = Config {
+        grouped: false,
+        add_path: false,
+        per_client_best: false,
+        orf: false,
+        limit: false,
+        late: false,
+    };
+    let setup = [
+        Op::Receive {
+            prefix: 0,
+            path: 1,
+            preference: 0,
+            blackhole: false,
+        },
+        Op::Backpressure(true),
+        Op::Inject {
+            prefix: 1,
+            path: 0,
+            preference: 0,
+            blackhole: false,
+        },
+        Op::Backpressure(false),
+        Op::RestartPeer {
+            source: false,
+            restart: 1,
+            stale: 0,
+        },
+        Op::RestartPeer {
+            source: true,
+            restart: 1,
+            stale: 2,
+        },
+        Op::AdvancePastDeadlinesAndRefresh,
+    ];
+    if let Some(reason) = failure(config, &setup, &[]) {
+        panic!("{reason}");
+    }
+}
+
 /// A later race in the same case restarts the absent peer again once its
 /// first window has expired, so every race keeps its second GR deadline.
 /// Red proof: keeping the expired window's state skips the second restart,
@@ -5774,3 +5824,64 @@ mod lan3707;
 
 #[path = "selection_deferral_oracle/proofless_receipt.rs"]
 mod proofless_receipt;
+
+/// A group replaces a deleted local RTBH before the hold while the client's
+/// writer is full. The hold keeps the replacement back, so the client must
+/// still get the withdrawal, and the replacement at the release.
+#[test]
+fn rtbh_replaced_behind_a_full_writer_leaves_the_wire_inside_the_hold() {
+    let mut failed = Vec::new();
+    // A host route, and an aggregate exempt by its BLACKHOLE community.
+    for (prefix, blackhole) in [(1, false), (2, true)] {
+        let inject = Op::Inject {
+            prefix,
+            path: 2,
+            preference: 0,
+            blackhole,
+        };
+        let receive = Op::Receive {
+            prefix,
+            path: 0,
+            preference: 0,
+            blackhole: false,
+        };
+        let full = Op::Backpressure(true);
+        let delete = Op::Delete { prefix, path: 2 };
+        // The replacement is learned before the RTBH or after its deletion.
+        let histories = [
+            [
+                receive.clone(),
+                inject.clone(),
+                full.clone(),
+                delete.clone(),
+            ],
+            [inject, full, delete, receive],
+        ];
+        for (history, ops) in histories.iter().enumerate() {
+            for (grouped, per_client_best) in [(false, false), (true, false), (true, true)] {
+                for refused in [false, true] {
+                    let config = Config {
+                        grouped,
+                        ..refusal_config(per_client_best, false)
+                    };
+                    let mut setup = Vec::new();
+                    if refused {
+                        // The limit stays, so the full writer has no proof.
+                        setup.push(Op::RefuseProof {
+                            required: false,
+                            cause: RefusalCause::PeerLimit,
+                        });
+                    }
+                    setup.extend_from_slice(ops);
+                    if let Some(reason) = failure(config, &setup, &[]) {
+                        failed.push(format!(
+                            "prefix {prefix}, history {history}, grouped {grouped}, \
+                             per-client-best {per_client_best}, refused {refused}: {reason}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}

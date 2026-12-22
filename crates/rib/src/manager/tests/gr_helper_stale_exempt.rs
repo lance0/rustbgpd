@@ -149,7 +149,7 @@ fn register_with(
     (tx, rx, occupied)
 }
 
-fn inject_rtbh(manager: &mut RibManager, prefix: Ipv4Prefix) {
+pub(super) fn inject_rtbh(manager: &mut RibManager, prefix: Ipv4Prefix) {
     inject_with_communities(manager, prefix, vec![rustbgpd_wire::COMMUNITY_BLACKHOLE]);
 }
 
@@ -346,7 +346,7 @@ fn assert_withheld_and_kept_withdraw_once(
     apply(rx, peer_rib, Some(kept_key));
     let carried = &manager.helper_stale_exempt[&observer].keys;
     assert!(
-        !carried.contains(&kept_key) && carried.contains(&withheld_key),
+        !carried.contains(&kept_key.into()) && carried.contains(&withheld_key.into()),
         "{label}: carry={carried:?}"
     );
 
@@ -705,6 +705,63 @@ fn add_path_change_across_the_flap_keeps_the_live_rtbh() {
     assert!(announced);
 }
 
+/// End-of-RIB waits for a neighbor that has not returned, with no selection
+/// hold and no replay grace window: an RTBH deleted while the helper is
+/// away, or whose queued withdrawal is lost with its session, still leaves
+/// it inside that wait, and nothing is carried once the wait is over.
+#[tokio::test(start_paused = true)]
+async fn deleted_rtbh_leaves_a_returning_helper_inside_the_source_wait() {
+    for (grouped, unread) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("grouped {grouped}, unread {unread}");
+        let start = tokio::time::Instant::now();
+        let deadline = start + Duration::from_secs(120);
+        let (_tx, rx) = mpsc::channel(16);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+            .with_eor_source_wait(
+                [SelectionDeferralWaiterConfig {
+                    peer: peer_v4(WAITER).into(),
+                    families: vec![FAMILY],
+                }],
+                start,
+                deadline,
+            );
+        let (_old_tx, mut old_rx, _) = register(&mut manager, 82, grouped, false);
+        let mut rib = PeerRib::new();
+        let rtbh = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 2), 32);
+        let kept = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 3), 32);
+        inject_rtbh(&mut manager, rtbh);
+        inject_rtbh(&mut manager, kept);
+        assert_eq!(apply(&mut old_rx, &mut rib, None), 0, "{case}");
+        assert_eq!(rib.len(), 2);
+        if unread {
+            delete(&mut manager, rtbh);
+        }
+        clean_end(&mut manager, 82);
+        drop(old_rx);
+        for stale in rib.values_mut() {
+            *stale = true;
+        }
+        if !unread {
+            delete(&mut manager, rtbh);
+        }
+        let (_new_tx, mut new_rx, _) = register(&mut manager, 182, grouped, false);
+        let kept_key = (Prefix::V4(kept), 0);
+        let mut markers = 0;
+        for _ in 0..4 {
+            manager.resync_dirty_peers_bounded();
+            markers += apply(&mut new_rx, &mut rib, Some(kept_key));
+        }
+        assert_eq!(markers, 0, "{case}: End-of-RIB waits");
+        assert_eq!(rib, PeerRib::from([(kept_key, false)]), "{case}");
+
+        manager.expire_eor_sources(deadline);
+        manager.resync_dirty_peers_bounded();
+        assert_eq!(apply(&mut new_rx, &mut rib, Some(kept_key)), 1, "{case}");
+        assert!(manager.helper_stale_exempt.is_empty(), "{case}");
+        assert!(manager.hold_exempt_withdrawn.is_empty(), "{case}");
+    }
+}
+
 /// The peer's permit-all Address Prefix ORF, which lifts the initial gate.
 fn permit_all_orf(manager: &mut RibManager, session_id: u64) {
     use rustbgpd_wire::{AddressPrefixOrf, OrfAction, OrfMatch, WhenToRefresh};
@@ -870,7 +927,7 @@ fn assert_helper_keeps_its_stale_ordinary_row_under_a_dropped_rtbh(grouped: bool
         manager
             .helper_stale_exempt
             .get(&peer_v4(OBSERVER))
-            .is_some_and(|carried| carried.keys.contains(&key)),
+            .is_some_and(|carried| carried.keys.contains(&key.into())),
         "the queued RTBH's key is carried"
     );
     delete(&mut manager, prefix);
@@ -1087,7 +1144,7 @@ fn orf_gate_holds_back_only_its_own_family() {
         manager
             .helper_stale_exempt
             .get(&observer)
-            .is_some_and(|carried| carried.keys.contains(&(Prefix::V4(v4), 0))),
+            .is_some_and(|carried| carried.keys.contains(&(Prefix::V4(v4), 0).into())),
         "the gated family's key waits in the carried set"
     );
 }
@@ -1254,7 +1311,7 @@ fn settled_waiting_key() -> (
         manager
             .helper_stale_exempt
             .get(&peer_v4(OBSERVER))
-            .is_some_and(|carried| carried.settled && carried.keys.contains(&key)),
+            .is_some_and(|carried| carried.settled && carried.keys.contains(&key.into())),
         "the key waits in a settled set"
     );
     assert_eq!(
@@ -1320,7 +1377,7 @@ fn departure_leaves_unsettled_helper_rows_for_the_retry() {
     let carried = manager.helper_stale_exempt.get_mut(&peer).unwrap();
     for n in 0..257 {
         let key = (Prefix::V4(host(7, n)), 0);
-        assert!(carried.keys.insert(key));
+        assert!(carried.keys.insert(key.into()));
         assert!(rib.insert(key, true).is_none());
     }
     manager.start_source_departure(
@@ -1435,7 +1492,7 @@ fn spent_credit_keeps_the_carried_set_unwalked() {
     assert!(
         manager.helper_stale_exempt[&observer]
             .keys
-            .contains(&(Prefix::V4(rtbh), 0)),
+            .contains(&(Prefix::V4(rtbh), 0).into()),
         "the whole set is kept"
     );
     drop(charge);
@@ -1630,7 +1687,7 @@ fn carry_collection_checkpoints_every_provenance_entry() {
 fn bounded_insert_skips_duplicates_before_the_limit() {
     let key = |index: usize| {
         let [a, b, c, d] = u32::try_from(index).unwrap().to_be_bytes();
-        (
+        super::ExemptKey::Unicast(
             Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(a, b, c, d), 32)),
             0,
         )
@@ -2055,7 +2112,7 @@ fn pre_hold_flap_into_deferred_registration(grouped: bool, deleted: PreHoldDelet
                 manager
                     .hold_exempt_withdrawn
                     .get(&super::super::HoldWithdrawOwner::Peer(observer))
-                    .is_some_and(|ledger| ledger.contains(&(Prefix::V4(rtbh), 0))),
+                    .is_some_and(|ledger| ledger.contains(&(Prefix::V4(rtbh), 0).into())),
                 "the queued withdrawal is in the ledger"
             );
             inject_rtbh(&mut manager, rtbh);
@@ -2466,7 +2523,7 @@ fn dormant_family_keys_retire_once_its_end_of_rib_is_sent() {
         manager
             .helper_stale_exempt
             .get(&observer)
-            .is_some_and(|carried| carried.keys.contains(&key)),
+            .is_some_and(|carried| carried.keys.contains(&key.into())),
         "the IPv4 key is carried"
     );
     for stale in rib.values_mut() {
@@ -2508,7 +2565,7 @@ fn dormant_family_keys_retire_once_its_end_of_rib_is_sent() {
         !manager
             .helper_stale_exempt
             .get(&observer)
-            .is_some_and(|carried| carried.keys.contains(&key)),
+            .is_some_and(|carried| carried.keys.contains(&key.into())),
         "the IPv4 key retires"
     );
     assert!(manager.selection_deferred(V6), "still inside the IPv6 hold");
@@ -2548,7 +2605,7 @@ fn orf_gated_family_waits_then_withdraws_once_its_hold_arms() {
         manager
             .helper_stale_exempt
             .get(&observer)
-            .is_some_and(|carried| carried.settled && carried.keys.contains(&key))
+            .is_some_and(|carried| carried.settled && carried.keys.contains(&key.into()))
     };
     assert!(
         waiting(&manager),
@@ -2640,7 +2697,7 @@ fn queued_unheld_end_of_rib_keeps_the_carry_for_the_hold() {
         manager
             .helper_stale_exempt
             .get(&observer)
-            .is_some_and(|carried| carried.keys.contains(&key)),
+            .is_some_and(|carried| carried.keys.contains(&key.into())),
         "the key waits: the End-of-RIB is queued, not sent"
     );
     let _waiter = connect(&mut manager, WAITER, 64, true, false);
@@ -2705,7 +2762,7 @@ fn settled_carry_retires_its_family_once_its_end_of_rib_goes_out() {
         manager
             .helper_stale_exempt
             .get(&observer)
-            .is_some_and(|carried| carried.settled && carried.keys.contains(&key)),
+            .is_some_and(|carried| carried.settled && carried.keys.contains(&key.into())),
         "the key waits in a settled set: its prefix still has a candidate"
     );
     manager.expire_eor_grace(deadline);
@@ -2739,7 +2796,7 @@ fn settled_carry_retires_its_family_once_its_end_of_rib_goes_out() {
         !manager
             .helper_stale_exempt
             .get(&observer)
-            .is_some_and(|carried| carried.keys.contains(&key)),
+            .is_some_and(|carried| carried.keys.contains(&key.into())),
         "the obsolete IPv4 key retires"
     );
 }
@@ -2923,24 +2980,50 @@ fn unrelated_updates_do_not_walk_the_owners_under_a_hold() {
     );
 }
 
-/// The carried-family shortcut reads only the first and last keys, which
-/// holds while `Prefix` orders every IPv4 prefix before every IPv6 one.
-/// A reordered or added variant fails here.
+/// Listing the carried families steps from one to the next, which holds while
+/// each family's keys are contiguous and [`super::ExemptKey::past`] sorts
+/// between two of them. A reordered or added variant fails here.
 #[test]
-fn carried_keys_sort_ipv4_before_ipv6() {
+fn carried_keys_are_grouped_by_family() {
     const V6: (Afi, Safi) = (Afi::Ipv6, Safi::Unicast);
     let last_v4 = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::BROADCAST, 32));
     let first_v6 = Prefix::V6(Ipv6Prefix::new("::".parse().unwrap(), 0));
     assert!(last_v4 < first_v6);
-    let keys = std::collections::BTreeSet::from([
-        (first_v6, 0),
-        (Prefix::V4(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0)), 3),
-        (last_v4, 7),
-    ]);
-    assert_eq!(
-        super::peer_lifecycle::carried_families(&keys).collect::<Vec<_>>(),
-        [FAMILY, V6]
-    );
+    // Two keys a family, in family order.
+    let mut keys = vec![
+        (Prefix::V4(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0)), 3).into(),
+        (last_v4, 7).into(),
+        (first_v6, 0).into(),
+        (first_v6, 1).into(),
+    ];
+    for family in 0..4 {
+        for rd in [None, Some(rustbgpd_wire::RouteDistinguisher([0xff; 8]))] {
+            let rule = make_flowspec_route(SOURCE).rule;
+            keys.push(super::ExemptKey::FlowSpec(
+                family,
+                Arc::new((rd, rule)),
+                rd.is_some(),
+            ));
+        }
+    }
+    assert!(keys.is_sorted());
+    let families = [vec![FAMILY, V6], super::EXEMPT_FLOWSPEC.to_vec()].concat();
+    // Every subset of families is listed once each, in order.
+    for subset in 0..1_u32 << families.len() {
+        let present = |index: usize| subset & (1 << index) != 0;
+        let carried = (0..keys.len())
+            .filter(|index| present(index / 2))
+            .map(|index| keys[index].clone())
+            .collect();
+        let expected: Vec<_> = (0..families.len())
+            .filter(|&index| present(index))
+            .map(|index| families[index])
+            .collect();
+        assert_eq!(
+            super::peer_lifecycle::carried_families(&carried).collect::<Vec<_>>(),
+            expected
+        );
+    }
 }
 
 /// A grace window ends while a selection gate can still hold every peer's
@@ -4037,4 +4120,7 @@ fn second_session_loss_keeps_the_stale_blackhole_withdrawal_for_the_third() {
 }
 
 mod carry_cap;
+mod displaced_rtbh;
+mod flowspec;
 mod held_policy_move;
+mod unread_replacement;

@@ -51,7 +51,7 @@ finishes the unit it is in, and one unit can be a whole table.
 | BGP Role `route_server_client`, `customer` or `peer`, which can withhold a route | Table build and initial table together in **one turn**; not measured | As plain; not measured | Resync **one turn**; not measured | As plain; not measured | As plain if nothing is OTC-blocked; not measured | As plain; not measured | As plain. Role shape not measured |
 | Route-server per-client best | Cold policy-free eBGP unicast group build, with no role or with `route_server` or `provider`, and initial table **paced**; with export policy, initial table **one turn** | Window; per-client ranking not measured | Policy-free eBGP: as plain. With export policy: resync **one turn**. Not measured | One turn per request, never shared | Shared cohort **one turn**; other members **paced** by command; not measured | **paced** between batches, as plain; a crowded prefix alone | Selection **paced** above 1,024 unicast slots, otherwise one turn. Large fanout uses narrow key pages |
 | Kept private: ORF, ORR, conditional advertisement, peer-context policy, slow-peer isolation | Initial table **one turn** per receiver; not measured | Window; work grows with receivers | **paced** row cursor; fallback resync one turn | One turn per request | Members **paced** by command, a whole-table resync each; not measured | **paced** row cursor | Large fanout **paced**. Private single-best measured |
-| Add-Path send | As kept private; not measured | As kept private | As kept private; not measured with several paths | One turn per request | As kept private | As kept private; not measured with several paths | Large fanout uses narrow key pages. Not measured |
+| Add-Path send | Initial unicast table **paced** from 10,000 routes; with an outbound prefix limit, as kept private. Not measured | As kept private | As kept private; not measured with several paths | One turn per request | As kept private | As kept private; not measured with several paths | Large fanout uses narrow key pages. Not measured |
 | Dual-stack (IPv4 and IPv6 unicast) | As its row above; one table holds both families | As its row above | As above, per family | Per family | As its row above | Each family released separately | Selection as its row above; separate unicast pages per AFI |
 | Unicast plus EVPN or VPN | Table build and initial table together in **one turn**; not measured | EVPN fanout in **bounded turns**; later input waits for it | EVPN and private VPN **paced** cursor; grouped VPN: member resync one turn | One turn; RT change walks the group VPN table | Members **paced** by command; not measured | Unicast as plain; VPN and EVPN selection one turn, private rows by cursor | Large unicast fanout **paced**. EVPN and VPN selection in teardown turn. Last member's group output **paced**, including VPN and per-client best paths, unless the group owns EVPN routes |
 | Labeled unicast | Initial table one turn; not measured | One message at a time; not measured | **paced** cursor per AFI; fallback resync one turn | One turn; not measured | Members **paced** by command; not measured | Selection one turn; rows by cursor; not timed | Labeled routes in teardown turn. Not measured |
@@ -95,7 +95,8 @@ How to read the rows:
 - Most row-cursor tests use single-path private receivers. An Add-Path
   receiver takes the same cursor, keyed by prefix; one that is sent every
   path of a prefix takes one prefix (VPN: one key) a step in the labeled
-  and VPN tests. No Add-Path cursor has been timed.
+  and VPN tests. The pages of its unicast initial table are the exception:
+  they hold up to 1,024 prefixes. No Add-Path cursor has been timed.
 - Rows combine. A dual-stack route-server client with export policy reads
   the export-policy row (and the per-client-best row if that is set), with
   the dual-stack row for what is per family.
@@ -110,6 +111,12 @@ What backs each **paced** and **bounded turns** mark:
   2,209 ms to 0.60 ms. The same receipt times the single-turn initial
   replay for that policy-free shape. The group-shareable export-policy row
   uses the work-count and synchronous-result tests described below.
+- *Comes up, Add-Path send.* `an_add_path_first_table_reads_one_page_per_step`
+  in [`tests/add_path_first_table.rs`](../../crates/rib/src/manager/tests/add_path_first_table.rs)
+  counts the candidate paths each step of the drain reads: at most one page of
+  1,024 prefixes, at 4,096 and 8,192 routes and with 8 and 32 clients joining
+  together. An actor poll runs steps until about 25 ms are spent, so it can
+  read several pages. Work counts, not timings.
 - *Steady state.* The read-gate test named under
   [Steady state](#steady-state) and the window thresholds. It bounds the
   input ahead of another peer's update, not the cost of one pass, so the
@@ -238,16 +245,17 @@ table, and hands updates to each session over a bounded channel.
     another session may be admitted ahead of them, one at each seam: between
     two queued messages, and between two key pages of a paced departure.
     `bgp_rib_inbound_overtake_total{seam}` counts them.
-  - **What it may pass:** other sessions' session-up, session-down and
-    unicast route messages, and the context a session stages before it
-    registers. It never passes a message of its own session, a route message
-    that carries one of its prefixes, the session-up or session-down of a
-    session that holds one of its prefixes or any BGP-LS route, or a context
-    change of a session that is already registered, such as a family that
-    becomes sendable and exports its table and End-of-RIB. BGP-LS counts
-    because optimal route reflection can rank every prefix by it. A session's own updates and every prefix's
-    updates therefore keep their arrival order; two sessions' updates for
-    different prefixes may not.
+  - **What it may pass:** another session's bring-up, teardown, unicast
+    route messages, IPv4 or IPv6 unicast End-of-RIB, and context staged
+    before registration. An UPDATE never passes its own session's messages
+    or an earlier UPDATE for any of its prefixes. It also waits behind a
+    session-up, session-down or End-of-RIB if that peer holds one of those
+    prefixes or any BGP-LS route. A context change on a registered session
+    also blocks it, for example when a family becomes sendable and exports
+    its table and End-of-RIB. BGP-LS counts
+    because optimal route reflection can rank every prefix by it. A session's
+    own updates and every prefix's updates therefore keep their arrival
+    order; two sessions' updates for different prefixes may not.
   - **A deleted neighbor's cleanup.** Deleting a neighbor queues its final
     cleanup behind its session-down. Such an UPDATE may pass that cleanup
     under the same rules as a session-down: not if the neighbor holds one of
@@ -258,15 +266,17 @@ table, and hands updates to each session over a bounded channel.
   - **Queued refresh requests.** At 10,000 or more unicast prefixes in the
     Loc-RIB, one such UPDATE may also pass other peers' queued IPv4 or IPv6
     unicast ROUTE-REFRESH requests, even for the same family. It may pass
-    independent route input with them, but not session changes. The next
-    turn goes to the queue head, which may answer a whole refresh cohort.
+    independent route input with them, but not session changes or End-of-RIB.
+    The next turn goes to the queue head, which may answer a whole refresh cohort.
     This exception does not apply between departure pages or below 10,000
     prefixes. An UPDATE with more than 16 rows still waits behind the requests.
-  - **What closes the lane:** End-of-RIB, other refresh messages, an ORF update, a policy
-    change, an injected route, a query, any other message kind, a due
+  - **What closes the lane:** End-of-RIB for any other family, other refresh
+    messages, an ORF update, a policy change, an injected route, a query,
+    any other message kind, a due
     stale-route or hold timer that is draining the input queued before its
-    deadline, and a first-group build. Behind any of these the queue is
-    strict arrival order.
+    deadline. During a first-group build the lane opens only for a single-best
+    join still scanning its unpublished table, without a waiting writer or
+    retained commands. The scan repairs changes before publication.
   - **Configurations that keep strict arrival order throughout:** a defined
     conditional advertisement, because one prefix then gates another's
     export; any configured outbound prefix limit, because unrelated prefixes
@@ -274,8 +284,9 @@ table, and hands updates to each session over a bounded channel.
     9117 FlowSpec validation, because a rule's feasibility depends on
     covering and more-specific unicast prefixes. The lane also stays closed
     while a planned restart's selection deferral may still hold a family,
-    and while more than 64 sessions' session-up or session-down messages are
-    queued at once.
+    from before it arms until release finishes. A unicast End-of-RIB can
+    remove stale routes without naming them, so the actor checks the sender's
+    received routes even when only one family is restarting.
   - **The trade:** the small UPDATEs served between queued departures each
     cost one distribution pass, so in a 50-member simultaneous flap on a
     700-member server the withdrawals reach surviving members later at the
@@ -287,9 +298,13 @@ table, and hands updates to each session over a bounded channel.
   - **Bounds:** after each such UPDATE the queue's head is admitted before
     the next one, so queued work always advances. A paced departure lets one
     pass per 16,384 receiver-keys of its own completed pages, as the first
-    work of an actor poll. The actor reads at most 1,024 messages ahead of
-    the channel and indexes at most 65,536 of their routes; a route message
-    that would cross that is held unindexed and nothing passes it.
+    work of an actor poll. Beyond the head, the actor reads at most 512 messages per
+    opportunity and parks up to 1,024 in all. That fits 113 nine-message
+    reconnects (including End-of-RIB) and the small UPDATE. Route hashes and
+    table lookups share a 32,768-operation budget per opportunity; checks
+    that do not fit wait for the next one. The actor indexes at most 65,536
+    parked routes. It holds a message that would cross that limit without
+    indexing it, and nothing passes it.
 - **Query, summary and readiness lanes.** Operator reads have their own
   lanes ([ADR-0132](../adr/0132-operator-read-path.md)). The readiness
   lane is also served at checkpoints inside long turns, so a liveness or
@@ -325,7 +340,7 @@ flowchart TD
     U -->|"small or quiet RIB"| J
     W --> J["Register"]
     J -->|"grouped"| E["Join update group"]
-    J -->|"private"| V["Own table, one turn"]
+    J -->|"private"| V["Own table: Add-Path send in pages at 10,000+ routes, others one turn"]
     E --> F["First member: build group table"]
     E -->|"later member or queued joiner"| T
     F --> N["Eligible single-best or policy-free per-client-best unicast: paced turns. Other shapes: in the replay turn"]
@@ -343,8 +358,9 @@ per-client best, first member of its group)
 is deferred on any large RIB, busy or quiet, and builds the group table
 in paced turns that run between queued input. A later member skips the
 build. Every session then gets its table, in pages if it takes the paged
-replay below and otherwise in one turn; for a first member
-that did not take the paced build, that is the same turn as the build.
+replay or the paged Add-Path table below and otherwise in one turn; for a
+first member that did not take the paced build, that is the same turn as the
+build.
 
 **Registration.** The transport sends `PeerUp` with the negotiated families
 and the session's outbound channel. `register_active_session` in
@@ -552,8 +568,8 @@ if needed. Any other session keeps its own Adj-RIB-Out.
   build and the replay together. Not measured for those shapes.
 
 **Initial table.** `send_initial_table` replays the group table (or, for a
-private receiver, walks the Loc-RIB). Unless the paged replay below
-applies, it commits the result in one turn:
+private receiver, walks the Loc-RIB). Unless the paged replay or the paged
+Add-Path table below applies, it commits the result in one turn:
 its own turn after a paced build, the registration turn otherwise. It is
 a whole-table operation: one per peer at a time, not charged against the
 receiver's row credit ([`outbound_credit.rs`](../../crates/rib/src/outbound_credit.rs)).
@@ -692,8 +708,34 @@ holds under [Restart](#restart)).
   and
   [`rs_cohort_work.rs`](../../crates/rib/src/manager/tests/first_group_build/rs_cohort_work.rs)
   count each poll's replay work.
-- Not measured: the paged initial table's turn length at one million routes
-  for a per-client-best member or a rejoining route-server cohort, and the
+- Paged Add-Path table: a client that is sent several paths per prefix
+  (Add-Path send for IPv4 or IPv6 unicast) keeps its own table. From 10,000
+  routes that table goes out in pages of up to 1,024 prefixes. An actor poll
+  sends pages for about 25 ms, then other peers' updates get a turn. The client
+  owes the table as a receiver that fell behind does
+  ([Receiver falls behind](#receiver-falls-behind)): each page is an ordinary
+  update charged to its row credit. Changes to the table wait in the shared
+  change log and follow the last page. End-of-RIB follows those. Other families go out in the registration turn.
+  Clients that join together are served in join order: the oldest one that
+  can take rows gets the next page. One that stops reading is passed over
+  until it reads again. Clients that owe other routes keep their turns.
+  A client that waits for its first page cannot fall behind the change log.
+  A ROUTE-REFRESH is answered after End-of-RIB. An export-policy change or
+  another resync of the client starts the pages over and sends its other
+  families at once. An operator's outbound refresh does the same and also sends
+  the rows of earlier pages again. The table goes out in one turn instead after
+  eight such restarts, after a resync of a client that got an outbound prefix
+  limit or has another family under a restart selection hold, when the client
+  falls behind the cap of the change log, or when inserts moved the Loc-RIB's
+  buckets under one pass of the scan 64 times. An unfinished outbound refresh is
+  part of that turn.
+  `bgp_rib_paced_fallback_total` counts each one. A client with an outbound
+  prefix limit, or one whose table waits for its ORF or for a restart
+  selection hold, still gets it in one turn. Tests:
+  [`add_path_first_table.rs`](../../crates/rib/src/manager/tests/add_path_first_table.rs).
+- Not measured: the paged Add-Path table, the paged initial table's turn
+  length at one million routes for a per-client-best member or a rejoining
+  route-server cohort, and the
   initial table at one million routes
   for any shape outside the paged replay.
 
@@ -980,6 +1022,26 @@ each such receiver's sent FlowSpec rules once, including VPN FlowSpec.
 A group member that lost its position but stayed clean can skip that
 check if its remaining record shows no FlowSpec changes pending.
 
+For a group member already resending unicast in pages, shutdown compares
+the keys admitted to its writer with the routes the member can still
+receive. It queues missing routes' withdrawals behind any page already
+queued, without waiting for that page or sending the rest of the table.
+This covers a withdrawal even before the first page of `refresh-out` or
+a graceful shutdown resend. Until the resend finishes its first pass,
+the RIB also checks whether each retained route still fits the writer's
+message limit. It withdraws a route that the shutdown community makes
+too large. The comparison walks the member's saved keys, including
+positions it no longer holds. No further resync pages start after the
+close flush, even if the writer returns credit.
+
+The RIB batches message-size checks but still walks each receiver's
+saved keys in one turn. With 400,000 IPv4 routes per receiver and 64
+attribute sets, a shared-host shutdown test before the first page took
+1.06 seconds for eight pending resends and 7.97 seconds for 63. In the
+latter case the daemon's five-second wait can expire before the RIB
+queues withdrawals for the last receivers. The refresher waits for up
+to eight completions at once, but a timeout leaves the resend running.
+
 The work in this turn grows with the sum of the sent tables checked,
 not the number of rules in the Loc-RIB. There is no row limit for
 FlowSpec. The 4,096-row limit below counts live routes, not hash buckets:
@@ -1040,6 +1102,35 @@ against what it holds.
   a lost admitted-key proof, an outbound prefix limit, a regroup that still
   owes withdrawals, or 64 paced replays already running. A reconcile that
   falls back after it starts counts once. A selection hold is not counted.
+
+**Graceful shutdown and `refresh-out`.** A graceful shutdown toggle or
+`rbgp neighbor PEER refresh-out` resends even unchanged routes. For a
+settled, writable unicast group member eligible for the paged resync
+above, the RIB first records the keys the member holds, then resends in
+pages. The first step can still walk the whole group table. Other peers'
+updates can run between pages. A route that no longer fits after adding
+the graceful shutdown community is withdrawn. There is no new End-of-RIB.
+A single-family resend scans the group's own slots, including holes, and
+tracks changes for that family. Recovery after a rewind or a group move
+can still scan the full Loc-RIB. Repeating unchanged pages does not
+restart an unrelated advertised-route listing.
+
+`refresh-out` acknowledges acceptance, not delivery. Even a healthy
+member counts as a pending resync while its paged resend runs.
+The toggle returns after the sessions acknowledge it. Its background
+refresher submits one request at a time. It waits for up to eight
+accepted replays at once, each for at most five seconds. When all eight
+waits are active, the next request waits for any one to finish. A full
+channel, session teardown or handoff to recovery ends a wait early.
+A timeout logs the neighbor without canceling the resend. Stalled replays
+still occupy RIB slots. Direct refreshes leave the last of 64 slots and
+room for one full receiver record for new sessions. When either would
+run out, the refresh uses the whole-table path and increments
+`bgp_rib_paced_fallback_total` for `grouped_resync` with reason
+`replay_cap` or `proof_budget`.
+
+A mixed-family session or one with an outbound prefix limit still uses the whole-table path.
+Peer ROUTE-REFRESH and `replay-out` are separate operations.
 
 Before an ordinary pass changes a group's unicast table, it records the
 previously admitted keys for clean members whose writers are full. For one
@@ -1477,6 +1568,10 @@ RT-Constrain release in one turn per family: the release recomputes the
 family's held routes and stages a group-owned VPN table in that turn
 (`recompute_released_selection_family` in
 [`selection_deferral.rs`](../../crates/rib/src/manager/selection_deferral.rs)).
+Each update group evaluates a VPN route once if its winner changed, or if the
+hold recorded it because the route or an export input changed. If the hold
+recorded more than its limit (1,000,000 routes or 64 MiB of keys across all
+families), each group evaluates the whole family.
 That turn still grows with receivers × rows for the pending resync of a
 dirty or forced receiver without an ORR vantage (the tick resyncs dirty and
 forced ORR receivers, one per tick), the candidate scan of an Add-Path, ORR
@@ -1543,8 +1638,9 @@ remains fails the registration over to the survivor
 [`peer_lifecycle.rs`](../../crates/rib/src/manager/peer_lifecycle.rs)).
 
 **Entry into graceful restart.** Entry marks the source's retained unicast
-routes stale in one turn, with a readiness checkpoint per table slot. A
-stale route only ranks lower than before, so two kinds of prefix keep their
+routes stale in one turn, with a readiness checkpoint per table slot. The
+same turn deletes routes that an earlier restart left stale, unless the ended
+session signaled a graceful end. A stale route only ranks lower than before, so two kinds of prefix keep their
 winner and what every receiver was sent. The RIB neither re-selects them nor
 stages them again:
 
@@ -1555,18 +1651,56 @@ stages them again:
   so one of them anywhere in the receiver set turns this rule off for every
   prefix.
 
-Every other retained prefix is re-selected and distributed in the same turn:
-the source's path wins but another path exists, or the source has several
-paths. So are routes that entry removes, such as ones still stale from an
-earlier restart. All retained unicast prefixes are re-selected while BMP
+Every other retained prefix is re-selected and distributed: the source's path
+wins but another path exists, or the source has several paths. So are the
+prefixes of routes that entry deleted. All retained unicast prefixes are re-selected while BMP
 Loc-RIB monitoring is on, which reports the winner's staleness, and while a
 selection hold is pending or active for any family. A family that goes
 straight to long-lived staleness (restart time zero) is selected once, when
 its routes are promoted. Other address families re-select every retained key.
 A prefix that is not re-selected sends no best-changed route event. The FIB
 still reads its candidates again, because a stale path can leave an
-equal-cost set. Tests:
-[`restart_entry.rs`](../../crates/rib/src/manager/tests/restart_entry.rs).
+equal-cost set. During an RPKI or ASPA validation walk, a prefix that is not
+re-selected gets its new verdict when the walk reaches it, as every other
+untouched prefix does.
+
+For a source with at most 1,024 physical unicast slots, all of this happens
+in the turn that marks the routes. A larger table is re-selected by the
+departure job described below, in pages of at most 1,024 paths, and each page
+is delivered before the next is selected. A page takes whole prefixes, so
+one with more paths than that has a page of its own. The prefixes that lost a route come
+first, then the source's table in prefix order. Routes that go straight to
+long-lived staleness take that state, and leave if tagged `NO_LLGR`, in their
+page. The same pages promote a table whose restart timer ends while the
+source is still away. What may run between two pages is listed under *What a
+live departure job holds*. In particular:
+
+- An UPDATE that shares a prefix with the source's table waits until the job
+  ends, also when the page of that prefix is past or keeps its result.
+  Later UPDATEs of the same peer wait behind it; independent ones of other
+  peers may pass it.
+- A new session of the source, its End-of-RIB and a second restart wait in
+  queue order. The restart and long-lived timers start in the first turn, and
+  one that falls due during the job runs after it.
+- The source's advertised-route tables are freed by the same job.
+- An outbound prefix limit does not turn the pages off. An UPDATE that runs
+  between two pages can take a client's last free slot before the page that
+  has a backup route for it, as it can when a session ends without a restart.
+  The client never exceeds its limit, and gets the backup when a slot frees.
+
+A larger table is still re-selected in one turn, and counted once in
+`bgp_rib_paced_fallback_total{job="source_departure"}`, when another job
+holds the slot (`slot_busy`), when a selection hold is pending or active for
+any family (`selection_release`), and as `ineligible_shape` in these cases:
+the source has routes of another family or in a unicast family that is not
+retained; conditional advertisement or FlowSpec validation is configured; a
+new session registers before the old one has ended; or the restart timer ends
+after the source has returned. The End-of-RIB sweep of routes that were not
+announced again also runs in one turn, as does the deletion of the earlier
+restart's routes. Tests:
+[`restart_entry.rs`](../../crates/rib/src/manager/tests/restart_entry.rs),
+[pages](../../crates/rib/src/manager/tests/restart_entry/pages.rs) and
+[events between pages](../../crates/rib/src/manager/tests/restart_entry/oracle/events.rs).
 
 **The teardown turn.** A `PeerDown` with no surviving session ends any
 GR or LLGR retention immediately, even if the peer reconnected but has not
@@ -1625,7 +1759,7 @@ delivers routes, frees private tables or does both.
 | Session changes, commands and other primary messages | Stay in queue order behind the job. A small UPDATE can pass the departing neighbor's own deletion cleanup |
 
 This hold has no fixed time limit, but the job cannot starve. Its detached
-tables cannot grow, and each private page except the last spends all 1,024
+or retained tables cannot grow, and each private page except the last spends all 1,024
 units. At a seam between pages, the job admits at most one independent UPDATE
 from the head of the queue and applies all of its route chunks. If the job
 has unicast keys, it first checks that UPDATE at 16 rows per poll. One small

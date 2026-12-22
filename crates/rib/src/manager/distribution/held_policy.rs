@@ -5,11 +5,24 @@ use super::{
     OutboundRouteUpdate, PacedFallbackCause, PeerId, Prefix, RibManager, Safi,
     UnicastDistributionResult, prefix_family, rs_control,
 };
-use crate::adj_rib_out::is_unicast_host;
+use crate::adj_rib_out::{LocalExportSource, is_unicast_host};
 use crate::manager::update_groups::{
-    BatchedMemberSupplement, BatchedTransitionInventory, admitted_recovery::Key,
+    BatchedMemberSupplement, BatchedTransitionInventory, GroupRibOut, admitted_recovery::Key,
 };
 use crate::update::{RouteQueryKey, route_query_key};
+
+/// The injected route behind a row the group sends `peer`, if there is one.
+fn announced_local_source(
+    group: &GroupRibOut,
+    peer: PeerId,
+    row: &crate::route::Route,
+    rs: Option<(u32, u32)>,
+) -> Option<LocalExportSource> {
+    (row.peer == LOCAL_PEER)
+        .then(|| group.adv_entry_for(peer, &row.prefix, row.path_id, rs))
+        .flatten()
+        .and_then(|entry| entry.local_source)
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(in crate::manager) enum HeldPolicyPage {
@@ -360,25 +373,42 @@ impl RibManager {
         if let Some(gid) = self.grouped_member_of(peer) {
             // The permit guarantees enqueue, not receipt. If the channel
             // dies first, the GR helper can still hold a withdrawn exemption.
-            if self.helper_stale_may_hold(peer)
-                && self
-                    .adj_ribs_out
-                    .get(&peer)
-                    .is_some_and(crate::adj_rib_out::AdjRibOut::has_local_export_sources)
-            {
-                for &key in updates.clone().flat_map(|u| &u.withdraw) {
-                    self.replacement_checkpoint(false);
-                    if self.adj_ribs_out[&peer]
-                        .local_export_source(&key.0, key.1)
-                        .is_some_and(|source| source.deferral_exempt)
-                    {
-                        self.record_hold_exempt_withdrawn(
-                            crate::manager::HoldWithdrawOwner::Peer(peer),
-                            [key],
-                            "family_commit",
-                        );
-                    }
+            // An earlier policy change can have denied the exemption without
+            // touching the client's own record, so the row announced now can
+            // be any other route, an ordinary injected one included.
+            let rs = self.rs_control_context(peer);
+            let group = &self.group_ribs[&gid];
+            let displaced: Vec<(Prefix, u32)> = match self.adj_ribs_out.get(&peer) {
+                Some(rib) if rib.has_local_export_sources() && self.helper_stale_may_hold(peer) => {
+                    updates
+                        .clone()
+                        .flat_map(|u| {
+                            u.withdraw.iter().copied().chain(
+                                u.announce
+                                    .iter()
+                                    .filter(|r| {
+                                        u.announce_source_exclusion != Some(r.peer)
+                                            && !announced_local_source(group, peer, r, rs)
+                                                .is_some_and(|s| s.deferral_exempt)
+                                    })
+                                    .map(|r| (r.prefix, r.path_id)),
+                            )
+                        })
+                        .inspect(|_| self.replacement_checkpoint(false))
+                        .filter(|key| {
+                            rib.local_export_source(&key.0, key.1)
+                                .is_some_and(|source| source.deferral_exempt)
+                        })
+                        .collect()
                 }
+                _ => Vec::new(),
+            };
+            if !displaced.is_empty() {
+                self.record_hold_exempt_withdrawn(
+                    crate::manager::HoldWithdrawOwner::Peer(peer),
+                    displaced,
+                    "family_commit",
+                );
             }
             let rs = self.rs_control_context(peer);
             let group = &self.group_ribs[&gid];
@@ -398,13 +428,7 @@ impl RibManager {
                         .iter()
                         .filter(|r| Some(r.peer) != update.announce_source_exclusion)
                     {
-                        let source = (r.peer == LOCAL_PEER)
-                            .then(|| {
-                                group
-                                    .adv_entry_for(peer, &r.prefix, r.path_id, rs)
-                                    .and_then(|e| e.local_source)
-                            })
-                            .flatten();
+                        let source = announced_local_source(group, peer, r, rs);
                         rib.set_local_export_source((r.prefix, r.path_id), source);
                     }
                 }
@@ -466,20 +490,12 @@ impl RibManager {
                     }
                     let slot = group.adv_entry_post_backstop_for(peer, &p, id, rs);
                     let keep = slot.is_some_and(|entry| {
-                        let (_, large) =
-                            group.source_control_for_route(entry.route, entry.source_attrs);
-                        let mut row = entry.route.clone();
-                        rs_control::rs_control_route_rewrite(&mut row, large, rs);
                         self.outbound_prefix_limits
                             .get(&peer)
                             .is_none_or(|l| l.admits_grouped(&p))
-                            && encoder.as_ref().is_none_or(|s| {
-                                s.probe_announcement(crate::update::ExactExportCandidate::Unicast {
-                                    route: &row,
-                                    next_hop_override: entry.nh,
-                                })
-                                .is_ok()
-                            })
+                            && encoder
+                                .as_deref()
+                                .is_none_or(|s| group.entry_fits_writer(entry, rs, s))
                     });
                     if !keep {
                         rows.withdraw.push((p, id));

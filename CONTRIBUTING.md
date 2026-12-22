@@ -110,6 +110,9 @@ The recipes intentionally expose their direct commands:
   (through `just gate-rib` and `just gate-contract`), both MRT snapshot
   allocation modes, and the root crate's `--all-features` and
   `--no-default-features` builds. The commands match `.github/workflows/ci.yml`.
+- If you change a rule in a function listed in a `formal/` action map,
+  update the model and its map in the same PR. Run the matching recipe
+  below and check that removing the rule produces the expected failure.
 - `just check-fsm` checks the [BGP session model](formal/fsm/README.md)
   with TLC and replays its transitions and actions through `rustbgpd-fsm`.
   This optional local check requires Java.
@@ -133,10 +136,17 @@ The recipes intentionally expose their direct commands:
   [EVPN port block model](formal/evpn-port-blocks/README.md) with TLC: which
   bridge ports the reconciler blocks, and which ones it opens again. It is
   also optional, requires Java and takes about two minutes.
+- `just check-inbound-order` checks the [RIB input queue](formal/inbound-order/README.md)
+  against strict arrival order, including restart pages and End-of-RIB.
+  This optional local check requires Java.
 - `just check-paced-work` checks the [paced RIB model](formal/paced-work/README.md)
   with TLC, including completion under sustained input. It requires Java.
 - `just check-reload-model` checks the [reload generation model](formal/reload/README.md)
   with TLC. It is also optional, requires Java and takes about two minutes.
+- `just check-fib-ownership` checks two
+  [models of who owns a kernel route](formal/fib-ownership/README.md) with
+  TLC: other programs' routes, crashes, lost replies and incomplete reads. It
+  is also optional, requires Java and takes a little more than a minute.
 - `just check-neighbor-run-state` checks the
   [model of when one neighbor may run](formal/neighbor-run-state/README.md)
   with TLC: enable and disable, prefix-limit stops, BFD and reload rollback.
@@ -154,6 +164,21 @@ The recipes intentionally expose their direct commands:
 - `just check-update-groups` checks the [update group model](formal/update-groups/README.md)
   with TLC: what each client has been sent when it falls behind, reconnects or
   changes groups. It is also optional, requires Java and takes about a minute.
+- `just check-owed-withdrawals` checks the
+  [withdrawal model](formal/owed-withdrawals/README.md) with TLC: what a slow
+  client keeps through a refresh, policy change or move between groups.
+  It is optional, requires Java and takes about a minute.
+- `just check-route-request` checks the [route request model](formal/route-request/README.md)
+  with TLC: RT-Constrain membership, prefix filters, withdrawals and the markers
+  that complete a table. It is optional, requires Java and takes about a minute.
+- `just check-restart-hold` checks the
+  [planned restart model](formal/restart-hold/README.md) with TLC: what slow
+  and returning clients keep while selection or End-of-RIB waits. It is
+  optional, requires Java and takes about a minute.
+- `just check-session-takeover` checks the
+  [model of session takeover](formal/session-takeover/README.md) with TLC:
+  collisions, early reconnects, range members and retained routes. It is also
+  optional, requires Java and takes a little more than a minute.
 - `just test-ignored` runs the `#[ignore]`d receipts that need no privileges,
   extra environment, or release build: the RIB sizing harnesses, the extended
   update-group fault corpus, the policy-set allocation receipts, the

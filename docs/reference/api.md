@@ -385,6 +385,10 @@ neighbor; the interface is empty for a numbered neighbor:
 | `TcpAoKeyState` | `peer_interface` (the owning neighbor's interface for a link-local key address) |
 | `BgpProtocolError`, `ResourceLimitError` (reserved `ErrorDetail` shapes, not populated today) | `peer_interface` |
 
+`OrrVantageStatusEntry.peers` is a list of peer strings rather than a
+`peer_address` field, so it carries the scope inside the string: a link-local
+peer appears as `fe80::1%eth0` and a numbered peer as its bare address.
+
 Route rows and route events report the interface recorded when the route was
 learned or the event was recorded, not the current neighbor inventory. The
 record lives in a per-process table of session contexts; if that table ever
@@ -1279,7 +1283,7 @@ added at runtime.
 | `AddDynamicNeighbor` | Add a `[[dynamic_neighbors]]` prefix range at runtime; persists the accepted change atomically before returning and rolls back runtime on persistence failure |
 | `DeleteDynamicNeighbor` | Remove a dynamic-neighbor range at runtime (stops future accepts; established peers drain on Idle; disabled members are released); waits for the atomic config-file update and rolls runtime back on persistence failure |
 | `ListDynamicNeighbors` | List configured dynamic-neighbor ranges (prefix, peer group, remote ASN, description) ordered by prefix; supports optional keyset pagination via `page_size` (0 = full list; values above 1000 clamp, trimmed to ~3 MiB) and signed `page_token` / `next_page_token` + `total_count` |
-| `SetGracefulShutdown` | RFC 8326 initiator toggle — attach the `GRACEFUL_SHUTDOWN` community to outbound updates for one peer (or all peers when `address` is empty) and clear with `clear = true`. Returns once the live sessions accepted the toggle; re-advertising already-sent routes with the change follows in the background, one peer at a time |
+| `SetGracefulShutdown` | RFC 8326 initiator toggle — attach the `GRACEFUL_SHUTDOWN` community to outbound updates for one peer (or all peers when `address` is empty) and clear with `clear = true`. Returns once the live sessions accepted the toggle. The background refresher submits one request at a time and waits for up to eight replays concurrently. |
 
 `ListNeighbors` and `GetNeighborState` expose `stale=true` when a peer's
 session-state observation is unavailable. The row remains in the inventory;
@@ -1631,9 +1635,10 @@ grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
   localhost:50051 rustbgpd.v1.NeighborService/RefreshOutbound
 ```
 
-`scheduled: true` means the RIB accepted the refresh pass; resulting updates
-were enqueued or retained for the ordinary dirty-retry path. It does not
-confirm writer drain or remote receipt.
+`scheduled: true` means the RIB accepted the refresh pass. For an eligible
+[unicast group member](rib-lifecycle.md#receiver-falls-behind), the RIB
+replies when it schedules the paged resend. Success does not confirm
+that the resend finished, the writer drained or the peer received it.
 Unknown peers return `NOT_FOUND`; managed peers without an active outbound RIB
 registration return `FAILED_PRECONDITION`.
 
@@ -2149,7 +2154,7 @@ route changes through `EventService.WatchEvents`.
 | `ListBestEvpnRoutes` | Bounded selected EVPN best pages with source/RD/MAC/ESI/VNI filters; scoped RR-only for Types 1–5, with all-types and Type 6 calls outside v1 |
 | `ListOrrTopologyNodes` | Scoped RR-only: bounded pages of RFC 9107 ORR topology nodes built from the BGP-LS Adj-RIB-In union |
 | `ListOrrTopologyLinks` | Scoped RR-only: bounded pages of RFC 9107 ORR topology links — IGP adjacencies, link addresses, and metrics (the SPF input) |
-| `ListOrrStatus` | RFC 9107 ORR per-vantage status — configured vantages, their resolved topology nodes, and the peers bound to them |
+| `ListOrrStatus` | RFC 9107 ORR per-vantage status — configured vantages, their resolved topology nodes, and the peers bound to them (link-local peers scoped as `fe80::1%eth0`) |
 | `ListBlackholeDiscards` | RFC 7999 BLACKHOLE kernel-discard install status when `[global] honor_blackhole = true` and `[global] install_blackhole_discard = true` |
 | `ListFibRoutes` | ADR-0061 general unicast Linux FIB route status for configured `[[fib_tables]]` |
 | `ListFibTables` | List the committed `[[fib_tables]]` and whether the FIB reconciler was started with an open command channel; `UNAVAILABLE` if that channel has closed. Served without querying the reconciler, so `runtime_available = true` is not a responsiveness guarantee (`sensitive_read`) |
@@ -3485,7 +3490,12 @@ family tokens. `rbgp topology nodes` and `rbgp topology links` walk every
 page and keep their JSON arrays. Both methods require `sensitive_read`.
 
 The whole-graph `ListTopologyNodes` and `ListTopologyLinks` have been removed.
-`ListOrrStatus` stays unpaged: configured vantages bound its size.
+`ListOrrStatus` stays unpaged: configured vantages bound its size. Its
+`vantages[].peers` lists each Established peer bound to the vantage, with a
+link-local neighbor scoped as `fe80::1%eth0` and a numbered neighbor as its
+bare address ([scoped neighbor identity](#scoped-neighbor-identity)).
+`rbgp orr` prints the same strings in its `Peers` column and in `--json`
+output.
 
 ### List BLACKHOLE discard status
 
@@ -3502,8 +3512,11 @@ Returns one row per currently observed best route carrying the RFC 7999
 `adopted_pending_reap`, `broad_prefix`, `not_ebgp`, `active_limit_exceeded`,
 `install_rate_limited`, `route_churn_deferred`, `foreign_route_exists`,
 `ownership_state_unavailable`, `receipt_write_failed`, `dump_failed`,
-`install_unknown`, `remove_unknown`, `kernel_unresponsive`, `remove_failed`,
-`reap_failed`, or the kernel install error string.
+`install_unknown`, `remove_unknown`, `remove_deferred`, `kernel_unresponsive`,
+`remove_failed`, `reap_failed`, or the kernel install error string.
+`remove_deferred` marks a withdrawn route, or an unclaimed one from a previous
+run, that the last kernel dump did not show; the daemon deletes it when a later
+dump does, or forgets it after five dumps without it.
 `receipt_write_failed` marks an install refused because the ownership receipt
 could not be written ahead of it; the next pass retries. Both limit reasons are retryable and may
 transition to installed when active capacity or a token becomes available.
@@ -4958,11 +4971,12 @@ local rule, leased or not
 While deferral holds the FlowSpec family, only local rules are selection
 candidates: a re-injected rule is selected and sent to Established peers at
 once, and a peer whose session comes up later gets it in its initial table.
-Rules received from peers wait for the deferral to release. So does the
-family's End-of-RIB, so a Graceful Restart helper keeps the stale rules from
-the previous session until then. When deferral releases, the ordinary FlowSpec
-best-path order chooses between a local rule and a received rule with the
-same key; a received rule that wins replaces the local one on the wire, and
+Rules received from peers wait for the deferral to release, except that a rule
+already advertised when the deferral started stays while its source has it and
+the peer may have it. The family's End-of-RIB also waits, so a Graceful Restart
+helper keeps the stale rules from the previous session until then. When
+deferral releases, the ordinary FlowSpec best-path order chooses between a
+local rule and a received rule with the same key; a received rule that wins replaces the local one on the wire, and
 the local rule then reads `selected: false` and `not_selected`.
 
 `DeleteFlowSpec` removes only a rule added through `AddFlowSpec`; it never

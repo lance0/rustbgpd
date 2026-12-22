@@ -933,6 +933,13 @@ pub trait ExactExportSnapshot: Any + Send + Sync {
     /// Monotonic generation of the immutable session export profile.
     fn generation(&self) -> u64;
 
+    /// Does a withdrawal carry a path ID even though the session withholds
+    /// announcements for this family? Such families have no `PeerUp` send
+    /// limit. Encoders that negotiate Add-Path for them must report it here.
+    fn withheld_family_add_path(&self, _family: (Afi, Safi)) -> bool {
+        false
+    }
+
     /// Resolve the primary next hop of a staged route for operator reads.
     /// `None` means no wire form is available; retain the staged value.
     fn unicast_wire_next_hop(
@@ -4704,8 +4711,11 @@ pub enum RibUpdate {
     RefreshPeerOutbound {
         /// The target peer.
         peer: PeerId,
-        /// Response channel for success/failure.
+        /// Acknowledges acceptance, not completion of a paged resend.
         reply: oneshot::Sender<Result<(), RibCommandError>>,
+        /// Optional pacing signal for the background refresher. Dropped
+        /// when the replay finishes, parks on a full queue or hands back.
+        done: Option<oneshot::Sender<()>>,
     },
     /// Peer sent us a ROUTE-REFRESH — re-advertise our Loc-RIB for this family.
     RouteRefreshRequest {

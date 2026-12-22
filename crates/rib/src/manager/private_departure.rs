@@ -36,7 +36,7 @@ enum Table {
 
 struct DepartingGroup {
     blocked: Option<hash_map::IntoIter<Prefix, Route>>,
-    withdrawn: BTreeSet<(Prefix, u32)>,
+    withdrawn: BTreeSet<super::ExemptKey>,
     table: OptionalGroupRetirement,
 }
 
@@ -92,7 +92,11 @@ impl PrivateTables {
         self.0.push_back(Table::Rejections(peer, keys.into_iter()));
     }
 
-    pub(super) fn add_group(&mut self, mut group: GroupRibOut, withdrawn: BTreeSet<(Prefix, u32)>) {
+    pub(super) fn add_group(
+        &mut self,
+        mut group: GroupRibOut,
+        withdrawn: BTreeSet<super::ExemptKey>,
+    ) {
         self.0.push_back(Table::Group(Box::new(DepartingGroup {
             blocked: group.take_ordinary_otc(),
             withdrawn,
