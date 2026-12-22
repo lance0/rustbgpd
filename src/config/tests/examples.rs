@@ -408,6 +408,11 @@ fn early_interop_auth_inventory_is_tier_wired() {
             Some(&GrpcRoleConfig::Operator),
             "{label} test-only principal must be an operator"
         );
+        assert_ne!(
+            uds.path.as_deref().map(Path::new).and_then(Path::parent),
+            Some(Path::new("/tmp")),
+            "{label}: the daemon refuses a socket directly in a shared directory"
+        );
         assert!(
             uds.token_file.is_none(),
             "{label} UDS needs no bearer token"

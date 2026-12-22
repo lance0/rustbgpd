@@ -362,13 +362,18 @@ struct RestoredPrimary {
 /// A resolved policy snapshot's walk owns the actor: what it has served at
 /// its seams, and the notifications it holds until it ends.
 pub(super) struct OwnedWalkEvents {
-    /// Notifications that would retire a dynamic peer, and the OPEN of a
+    /// Notifications that would retire a dynamic peer, the end of a session
+    /// task whose changed import the walk is rolling back, and the OPEN of a
     /// retained member's reconnect or collision candidate, whose verdict can
     /// move the member to another RIB identity. Removing a captured peer
-    /// mid-walk, or changing its identity, would make the walk's rollback
-    /// inexact, so they go back on the notification channel when the walk
-    /// ends.
+    /// mid-walk, replacing its session or changing its identity would make
+    /// the walk's rollback inexact, so they go back on the notification
+    /// channel when the walk ends.
     held: Vec<SessionNotification>,
+    /// Peers whose import policy the walk set out to change. Only the
+    /// session that ran the candidate can prove its rollback; a replacement
+    /// cannot (`rollback_session_owns`).
+    changed_imports: BTreeSet<PeerKey>,
     /// Scoped to this walk: only a successor installed with both restored
     /// chains can take over the acknowledging primary's session proof.
     restored_primaries: BTreeMap<PeerKey, RestoredPrimary>,
@@ -739,6 +744,11 @@ pub(crate) enum InternalCommand {
     SequentialCatalogDelete {
         input: SequentialDeleteInput,
         reply: oneshot::Sender<(OwnedCatalogMutationOutcome, usize)>,
+    },
+    /// The disabled neighbors whose session has not taken the stop yet, for
+    /// the receipt of a sequential SIGHUP.
+    PendingStops {
+        reply: oneshot::Sender<Vec<PeerKey>>,
     },
     /// ADR-0142 preflight of a SIGHUP candidate, before the reload route's
     /// first effect outside the peer manager. Acceptance holds the
@@ -1892,6 +1902,7 @@ impl PeerManager {
         }
         self.owned_walk = Some(OwnedWalkEvents {
             held: Vec::new(),
+            changed_imports: BTreeSet::new(),
             restored_primaries: BTreeMap::new(),
             served_at: tokio::time::Instant::now(),
             gap_max: Duration::ZERO,
@@ -1939,8 +1950,8 @@ impl PeerManager {
     }
 
     /// Whether the walk that owns the actor holds the end of `peer`'s
-    /// session task: the peer has no session and is retired when the walk
-    /// ends.
+    /// session task: the peer has no session, and is retired or given a new
+    /// one when the walk ends.
     pub(super) fn owned_walk_holds_task_exit(&self, peer: &PeerKey) -> bool {
         let Some(session) = self.peers.get(peer).map(ManagedPeer::session_id) else {
             return false;
@@ -1950,6 +1961,16 @@ impl PeerManager {
                 matches!(held, SessionNotification::TaskExited { session_id, .. } if *session_id == session)
             })
         })
+    }
+
+    /// Whether the walk that owns the actor is rolling back an import policy
+    /// change of `peer`.
+    pub(super) fn rolling_back_import_of(&self, peer: &PeerKey) -> bool {
+        self.operator_read_seam == OperatorReadSeam::Rollback
+            && self
+                .owned_walk
+                .as_ref()
+                .is_some_and(|walk| walk.changed_imports.contains(peer))
     }
 
     /// Count one session notification or lifecycle event handled while a
@@ -3392,7 +3413,11 @@ impl PeerManager {
                 self.finish_snapshot_stage();
                 self.sessions_before_commit = self.next_session_id;
                 self.reconcile_stale_dynamic_max_prefix_restarts();
+                // Members the transaction resets run the old import policy
+                // until then. One that ends first must still be claimed.
+                let until_reset = self.retention.claim_on_retirement.clone();
                 let result = boxed(|| self.commit_import_retention()).await;
+                self.retention.claim_on_retirement = until_reset;
                 let _ = reply.send(result.map_err(|failure| failure.code));
             }
             PeerManagerCommand::RuntimeConfigSnapshot { reply } => {
@@ -3445,13 +3470,19 @@ impl PeerManager {
                 purge_ranges,
                 reply,
             } => {
-                let outcome = self
+                let mut outcome = self
                     .bounce_dynamic_peers_for_ranges(
                         &ranges,
                         &purge_ranges,
                         self.sessions_before_commit,
                     )
                     .await;
+                // A member that ended after the commit never got the reset:
+                // withdraw what it left behind.
+                self.retention.claim_on_retirement.clear();
+                if let Err(unsettled) = boxed(|| self.settle_snapshot_imports()).await {
+                    outcome.not_withdrawn = unsettled;
+                }
                 let _ = reply.send(outcome);
             }
             PeerManagerCommand::StageFibTables { tables, reply } => {
@@ -4076,6 +4107,11 @@ impl PeerManager {
                         Some(InternalCommand::PreflightReloadGeneration { candidate, route, reply }) => {
                             let _ = reply.send(self.preflight_reload_generation(&candidate, route));
                         }
+                        Some(InternalCommand::PendingStops { reply }) => {
+                            let mut pending: Vec<_> = self.peers.keys().cloned().collect();
+                            pending.retain(|peer| self.peers.late_stop_pending(peer));
+                            let _ = reply.send(pending);
+                        }
                         Some(InternalCommand::SequentialCatalogDelete { input, reply }) => {
                             let result = boxed(|| self.sequential_catalog_delete(input)).await;
                             let _ = reply.send(result);
@@ -4133,7 +4169,7 @@ impl PeerManager {
                         self.metrics.record_policy_generation_loaded();
                             let result = boxed(|| self.settle_snapshot_imports()).await;
                             if let Some(ack) = ack {
-                                let _ = ack.send(result);
+                                let _ = ack.send(result.map_err(|failed| failed.join("; ")));
                             }
                         }
                         Some(InternalCommand::PlanAcceptedTransactionConfig {

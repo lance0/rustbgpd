@@ -768,7 +768,8 @@ impl std::fmt::Display for GrEorGraceReleaseReason {
     }
 }
 
-/// Inbound connection admission drop reasons (ADR-0120).
+/// Reasons an inbound connection was dropped, on accept (ADR-0120) or later
+/// as a collision candidate.
 ///
 /// Surfaces sharing this vocabulary:
 ///
@@ -805,18 +806,24 @@ pub enum InboundConnectionDropReason {
     /// BFD membership change was in progress, or the range's socket family
     /// is not open.
     BfdUnavailable,
+    /// The neighbor's existing session did not answer a state query in time
+    /// and may be Established, so it was kept: on accept, when the new
+    /// connection's OPEN was handled, or after the existing session reported
+    /// that it went idle.
+    SessionStateUnknown,
 }
 
 impl InboundConnectionDropReason {
     /// Every canonical inbound drop reason, for vocabulary walks in
     /// tests and docs.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Unconfigured,
         Self::RateLimited,
         Self::DynamicLimit,
         Self::NotificationBackoff,
         Self::RibCleanupPending,
         Self::BfdUnavailable,
+        Self::SessionStateUnknown,
     ];
 
     /// The canonical reason string shared by every surface.
@@ -829,6 +836,7 @@ impl InboundConnectionDropReason {
             Self::NotificationBackoff => "notification_backoff",
             Self::RibCleanupPending => "rib_cleanup_pending",
             Self::BfdUnavailable => "bfd_unavailable",
+            Self::SessionStateUnknown => "session_state_unknown",
         }
     }
 }

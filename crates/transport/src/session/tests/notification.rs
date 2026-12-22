@@ -944,7 +944,7 @@ async fn purge_reset_sends_administrative_reset_or_hard_reset_and_forces_peer_do
         assert_eq!(subcode, cease_subcode::ADMINISTRATIVE_RESET);
         assert_eq!(
             rustbgpd_wire::notification::decode_shutdown_communication(reason_data).unwrap(),
-            "path-attribute discard configuration changed"
+            "inbound route configuration changed"
         );
         assert!(matches!(rib_rx.try_recv(), Ok(RibUpdate::PeerDown { .. })));
         assert!(

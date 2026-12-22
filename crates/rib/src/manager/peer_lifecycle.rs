@@ -2663,7 +2663,9 @@ impl RibManager {
                     supersedes.and_then(|retired| self.record_retiring_supplier(peer, retired));
                 let original_rows = self.with_selection_readiness(|manager| {
                     // PeerUp carries no terminal cause. N alone cannot establish a graceful end.
-                    manager.mark_gr_retention_with_readiness(peer, &retained, false, inherit)
+                    manager.mark_gr_retention_with_readiness(
+                        peer, &retained, &llgr_only, false, inherit,
+                    )
                 });
                 self.settle_ended_session_retention(
                     peer,
