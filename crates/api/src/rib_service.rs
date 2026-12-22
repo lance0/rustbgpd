@@ -8292,7 +8292,10 @@ mod tests {
                             bgp_ls_id: None,
                             router_id_hex: "000000000001".to_string(),
                             reachable_nodes: 3,
-                            peers: vec!["192.0.2.1".parse().unwrap()],
+                            peers: vec![rustbgpd_rib::PeerEndpoint::new(
+                                "192.0.2.1".parse().unwrap(),
+                                None,
+                            )],
                         },
                         OrrVantageStatus {
                             vantage: "203.0.113.9".parse().unwrap(),
@@ -8302,7 +8305,10 @@ mod tests {
                             bgp_ls_id: None,
                             router_id_hex: String::new(),
                             reachable_nodes: 0,
-                            peers: vec!["192.0.2.2".parse().unwrap()],
+                            peers: vec![rustbgpd_rib::PeerEndpoint::new(
+                                "192.0.2.2".parse().unwrap(),
+                                None,
+                            )],
                         },
                     ],
                     topology_nodes: 4,
@@ -8353,6 +8359,94 @@ mod tests {
         assert_eq!(unresolved.node_key, "");
         assert_eq!(unresolved.reachable_nodes, 0);
         assert_eq!(unresolved.peers, ["192.0.2.2"]);
+    }
+
+    /// `ListOrrStatus` keeps the transport scope of each bound peer: two
+    /// link-local neighbors sharing an address on different interfaces stay
+    /// distinct across vantages, ordinary addresses remain bare, and peers
+    /// stay in address-then-interface order.
+    #[tokio::test]
+    async fn list_orr_status_reports_scoped_and_ordered_peers() {
+        use rustbgpd_rib::PeerEndpoint;
+
+        let (tx, rx) = mpsc::channel(16);
+        let manager = rustbgpd_rib::RibManager::new(
+            rx,
+            mpsc::channel(1).1,
+            None,
+            None,
+            rustbgpd_telemetry::BgpMetrics::new(),
+        );
+        let actor = tokio::spawn(manager.run());
+        let svc = RibService::new(tx.clone());
+
+        let vantage_a: IpAddr = "10.0.1.3".parse().unwrap();
+        let vantage_b: IpAddr = "203.0.113.9".parse().unwrap();
+        let peers = [
+            ("fe80::1", Some("eth1"), vantage_a),
+            ("fe80::1", Some("eth2"), vantage_b),
+            ("10.0.0.10", None, vantage_a),
+            ("fe80::1", Some("eth0"), vantage_a),
+            ("2001:db8::1", None, vantage_a),
+            ("10.0.0.2", None, vantage_a),
+        ];
+        let mut receivers = Vec::new();
+        for (addr, interface, vantage) in peers {
+            let peer = PeerId::allocate(PeerEndpoint::new(addr.parse().unwrap(), interface));
+            let (outbound_tx, outbound_rx) = mpsc::channel(16);
+            receivers.push(outbound_rx);
+            tx.send(RibUpdate::PeerUp {
+                supersedes: None,
+                peer,
+                session_id: 0,
+                peer_asn: 65000,
+                peer_router_id: Ipv4Addr::UNSPECIFIED,
+                outbound_tx,
+                export_policy: None,
+                sendable_families: vec![(Afi::Ipv4, rustbgpd_wire::Safi::Unicast)],
+                is_ebgp: false,
+                route_reflector_client: true,
+                orr_vantage: Some(vantage),
+                per_client_best: false,
+                interpret_rfc1997: true,
+                add_path_send_families: vec![],
+                negotiated_orf_recv: vec![],
+                negotiated_llgr_families: vec![],
+            })
+            .await
+            .unwrap();
+        }
+
+        let resp = svc
+            .list_orr_status(Request::new(proto::ListOrrStatusRequest {}))
+            .await
+            .expect("status query succeeds")
+            .into_inner();
+        assert_eq!(resp.vantages.len(), 2);
+        assert_eq!(resp.vantages[0].vantage, "10.0.1.3");
+        assert_eq!(
+            resp.vantages[0].peers,
+            [
+                "10.0.0.2",
+                "10.0.0.10",
+                "2001:db8::1",
+                "fe80::1%eth0",
+                "fe80::1%eth1",
+            ]
+        );
+        assert_eq!(resp.vantages[1].vantage, "203.0.113.9");
+        assert_eq!(resp.vantages[1].peers, ["fe80::1%eth2"]);
+        let again = svc
+            .list_orr_status(Request::new(proto::ListOrrStatusRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.vantages, again.vantages);
+
+        drop(receivers);
+        drop(svc);
+        drop(tx);
+        actor.await.unwrap();
     }
 
     #[tokio::test]

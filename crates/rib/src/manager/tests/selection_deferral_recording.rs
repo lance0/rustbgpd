@@ -773,10 +773,16 @@ fn release_destination_growth_is_bounded(recorder: Recorder) {
     let growth = release_growth::take();
     let bound = crate::fast_hash::SHARD_SPLIT_AT.max(count / crate::fast_hash::SHARDS);
     let destinations: Vec<_> = growth.keys().map(|&(_, destination)| destination).collect();
+    // A VPN release also collects the held keys it stages into update groups.
+    let key_sets = if matches!(recorder, Recorder::Vpn) {
+        2
+    } else {
+        1
+    };
     assert_eq!(
         destinations,
-        ["set", "staged"],
-        "{recorder:?}: both release destinations must be observed: {growth:?}"
+        ["set", "staged"].repeat(key_sets),
+        "{recorder:?}: every release destination must be observed: {growth:?}"
     );
     for (&(key, destination), &(inserts, largest)) in &growth {
         assert!(
