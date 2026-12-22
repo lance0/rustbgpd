@@ -21,6 +21,7 @@ use rustbgpd_api::health_probe::DaemonGate;
 use rustbgpd_api::owner_publication::{
     OWNER_PUBLICATION_TIMEOUT, dispatch_configured_owner_publication,
 };
+use rustbgpd_api::peer_types::ConfigPersistCommitOutcome;
 use rustbgpd_api::peer_types::ConfiguredOwnerPublicationOperation;
 #[cfg(test)]
 use rustbgpd_api::peer_types::ResolvedPeerPolicy;
@@ -29,7 +30,6 @@ use rustbgpd_api::peer_types::{
     PeerLifecycleError, PeerManagerCommand, PeerManagerNeighborConfig, PeerReconfigureError,
     RuntimeConfigTransactionPlanError, RuntimeConfigTransactionStatus,
 };
-use rustbgpd_api::peer_types::{ConfigPersistCommitOutcome, ConfigPersistError};
 use rustbgpd_api::proto;
 use rustbgpd_api::runtime_config_settlement::{
     OwnedRuntimeConfigOperation, OwnedRuntimeConfigRequestContext, RuntimeConfigOperationKind,
@@ -91,7 +91,7 @@ pub struct ConfigTransactionController {
     confirm_v3_launch: Option<crate::confirm_journal::v3::LaunchIdentity>,
     state_directory: Option<Arc<crate::PinnedRuntimeStateDirectory>>,
     v3_residue_cleanup_active: Arc<AtomicBool>,
-    /// Admits one [`Self::check_documents`] at a time.
+    /// Admits one check by [`Self::revertible_document`] at a time.
     document_check: Arc<Semaphore>,
     settlement: Option<(RuntimeConfigSettlementWatchdog, DaemonGate)>,
     #[cfg(test)]
@@ -171,6 +171,40 @@ struct ConfirmedTransactionRecord {
 struct AutoRevertWait {
     confirm_id: String,
     deadline: tokio::time::Instant,
+}
+
+/// What a revert does with the accepted config file.
+struct RevertCheck {
+    /// Why the accepted file is not restored, and the edits that are lost.
+    dropped: Option<(String, String)>,
+    /// Why the next start refuses the file that is restored.
+    invalid: Option<String>,
+}
+
+/// Validate both configs with the files that they name. An edit is dropped
+/// only if that helps: not if the running config fails for the same reason.
+fn check_revertible(accepted: &Config, running: &Config) -> RevertCheck {
+    let error = |config: &Config| config.validate().err().map(|error| error.to_string());
+    let accepted_error = error(accepted);
+    let running_error = accepted_error.as_ref().and_then(|_| error(running));
+    if accepted_error == running_error {
+        return RevertCheck {
+            dropped: None,
+            invalid: accepted_error,
+        };
+    }
+    let changes = crate::config::classify_config_transaction_v1(&crate::config::diff_config(
+        running, accepted,
+    ));
+    let edits = [
+        changes.restart_required_sections,
+        changes.supported_sections,
+        changes.unsupported_sections,
+    ];
+    RevertCheck {
+        dropped: accepted_error.map(|error| (error, edits.concat().join(", "))),
+        invalid: running_error,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1114,20 +1148,10 @@ impl ConfigTransactionController {
                     // accepted file still differs from what the Set asked for.
                     if response.status == i32::from(proto::ConfigTransactionPlanStatus::Noop)
                         && let Some((accepted, document, _)) = accepted_change
-                        && !self_
-                            .check_documents(&progress, move || {
-                                crate::config::classify_config_transaction_v1(
-                                    &crate::config::diff_config(accepted.config_ref(), &document),
-                                )
-                                .is_noop()
-                            })
-                            .await
-                            .map_err(|error| {
-                                OwnedGnmiSetError::Clean(GnmiSetError::Unavailable(format!(
-                                    "this Set could not be compared with the accepted config \
-                                     file: {error}; nothing was changed"
-                                )))
-                            })?
+                        && !crate::config::classify_config_transaction_v1(
+                            &crate::config::diff_config(accepted.config_ref(), &document),
+                        )
+                        .is_noop()
                     {
                         return Err(OwnedGnmiSetError::Clean(GnmiSetError::FailedPrecondition(
                             "this Set affects only settings in the config file that are not \
@@ -1197,70 +1221,57 @@ impl ConfigTransactionController {
         }
     }
 
-    /// Run a check that can read files named by a config. It runs off the
-    /// async workers, for at most ten seconds and half of the time left before
-    /// effects, so the caller can still act if the file system does not
-    /// answer. A check that hangs keeps its thread, so only one is admitted.
-    async fn check_documents<T: Send + 'static>(
-        &self,
-        progress: &RuntimeConfigMutationProgress,
-        check: impl FnOnce() -> T + Send + 'static,
-    ) -> Result<T, String> {
-        let permit = Arc::clone(&self.document_check)
-            .try_acquire_owned()
-            .map_err(|_| "an earlier check of the config files has not finished".to_string())?;
-        let check = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            check()
-        });
-        let limit = Duration::from_secs(10);
-        let limit = progress.pre_effect_deadline().map_or(limit, |deadline| {
-            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-            limit.min(left / 2)
-        });
-        match tokio::time::timeout(limit, check).await {
-            Ok(checked) => checked.map_err(|error| error.to_string()),
-            Err(_) => Err("the check of the config files did not finish in time".to_string()),
-        }
-    }
-
     /// The config file that a revert writes: the accepted one, or the running
-    /// config if the accepted one no longer validates or the config bridge
-    /// already `rejected` it. An edit that waits for a restart can name a file
-    /// that has disappeared since. Dropping the edit is better than a revert
-    /// that cannot run.
+    /// config if only the accepted one fails validation. An edit that waits for
+    /// a restart can name a file that has disappeared since, and the edit is
+    /// then dropped. The revert itself reads none of these files. A warning
+    /// says if the written file still names one that stops the next start.
+    ///
+    /// The check reads files, so it runs off the async workers, for at most ten
+    /// seconds and half of the time left before effects. If the file system
+    /// does not answer, the check keeps its thread, so only one is admitted.
     async fn revertible_document(
         &self,
         accepted: &Arc<AcceptedConfigSnapshot>,
         running: &Arc<AcceptedConfigSnapshot>,
         confirm_id: &str,
-        rejected: Option<String>,
         progress: &RuntimeConfigMutationProgress,
     ) -> Arc<AcceptedConfigSnapshot> {
-        if accepted.normalized_toml() == running.normalized_toml() {
-            return Arc::clone(accepted);
-        }
-        let (checked, against) = (Arc::clone(accepted), Arc::clone(running));
-        let known = rejected.clone();
-        let check = self.check_documents(progress, move || {
-            let error = known.or_else(|| {
-                let checked = checked.config_ref().validate();
-                checked.err().map(|error| error.to_string())
-            })?;
-            let changes = crate::config::classify_config_transaction_v1(
-                &crate::config::diff_config(against.config_ref(), checked.config_ref()),
-            );
-            let edits = [
-                changes.restart_required_sections,
-                changes.supported_sections,
-                changes.unsupported_sections,
-            ];
-            Some((error, edits.concat().join(", ")))
+        let unchanged = accepted.normalized_toml() == running.normalized_toml();
+        let limit = Duration::from_secs(10);
+        let limit = progress.pre_effect_deadline().map_or(limit, |deadline| {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            limit.min(left / 2)
         });
-        let (error, edits) = match check.await {
-            Ok(None) => return Arc::clone(accepted),
-            Ok(Some(invalid)) => invalid,
-            Err(error) => (rejected.unwrap_or(error), "unknown".to_string()),
+        let checked = match Arc::clone(&self.document_check).try_acquire_owned() {
+            Err(_) => Err("an earlier check of the config files has not finished".to_string()),
+            Ok(permit) => {
+                let (accepted, running) = (Arc::clone(accepted), Arc::clone(running));
+                let check = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    check_revertible(accepted.config_ref(), running.config_ref())
+                });
+                match tokio::time::timeout(limit, check).await {
+                    Ok(checked) => checked.map_err(|error| error.to_string()),
+                    Err(_) => {
+                        Err("the check of the config files did not finish in time".to_string())
+                    }
+                }
+            }
+        };
+        let RevertCheck { dropped, invalid } = checked.unwrap_or_else(|error| RevertCheck {
+            dropped: (!unchanged).then(|| (error.clone(), "unknown".to_string())),
+            invalid: Some(error),
+        });
+        if let Some(error) = invalid {
+            warn!(
+                confirm_id,
+                error,
+                "a revert of this transaction restores a config that could not be validated now; the daemon refuses to start with this config file while a file that it names is missing or invalid"
+            );
+        }
+        let Some((error, edits)) = dropped else {
+            return Arc::clone(accepted);
         };
         warn!(
             confirm_id,
@@ -1296,15 +1307,20 @@ impl ConfigTransactionController {
                 )
             })?
             .map_err(ConfigTransactionApplyError::Unavailable)?;
-        let prior_document = self
-            .revertible_document(
+        // Without a waiting edit there is nothing to drop, and the candidate's
+        // load reports a missing file.
+        let prior_document = if prior_document.normalized_toml() == prior_snapshot.normalized_toml()
+        {
+            prior_document
+        } else {
+            self.revertible_document(
                 &prior_document,
                 &prior_snapshot,
                 &confirmed.confirm_id,
-                None,
                 progress,
             )
-            .await;
+            .await
+        };
         if let Some(launch) = &self.confirm_v3_launch {
             let prior_bytes = prior_document.normalized_toml().len();
             if !launch.accepts_normalized_prior_length(prior_bytes) {
@@ -2339,56 +2355,28 @@ impl ConfigTransactionController {
                 "typed config transaction staging is unavailable".to_string(),
             )
         })?;
-        // The check here keeps a file system that does not answer away from
-        // the config bridge, which validates without a time limit.
-        let mut document = self
-            .revertible_document(accepted, prior, &pending.confirm_id, None, progress)
+        let document = self
+            .revertible_document(accepted, prior, &pending.confirm_id, progress)
             .await;
-        let result = loop {
-            let plan = self
-                .plan_preloaded_snapshot(Arc::clone(prior), None, None, true)
-                .await?;
-            // The rollback restores the chains the candidate replaced; it is
-            // not a forward edit, so it is not refused for a peer that lost
-            // Route Refresh inside the confirm window, and it is never unwound
-            // back to the candidate.
-            let result = apply_config_transaction_locked_with_preloaded(
-                &self.deps,
-                request.clone(),
-                Some(document.normalized_toml().to_string()),
-                Some(plan),
-                Some(peer_mgr_internal_tx),
-                progress,
-                true,
-                ImportPolicyInstall::Restore,
-            )
-            .await;
-            match result {
-                // A file can still disappear after the check. The bridge then
-                // rejects the document before any effect, and the running
-                // config takes its place, once.
-                Err(failure)
-                    if failure.document_rejected
-                        && document.normalized_toml() != prior.normalized_toml()
-                        && progress
-                            .pre_effect_deadline()
-                            .is_none_or(|deadline| tokio::time::Instant::now() < deadline) =>
-                {
-                    let rejected = Some(failure.error.to_string());
-                    document = self
-                        .revertible_document(
-                            accepted,
-                            prior,
-                            &pending.confirm_id,
-                            rejected,
-                            progress,
-                        )
-                        .await;
-                }
-                result => break result,
-            }
-        };
-        let (response, sessions) = result.map_err(ApplyFailure::into_apply_error)?;
+        let plan = self
+            .plan_preloaded_snapshot(Arc::clone(prior), None, None, true)
+            .await?;
+        // The rollback restores the chains the candidate replaced; it is
+        // not a forward edit, so it is not refused for a peer that lost
+        // Route Refresh inside the confirm window, and it is never unwound
+        // back to the candidate.
+        let (response, sessions) = apply_config_transaction_locked_with_preloaded(
+            &self.deps,
+            request,
+            Some(document.normalized_toml().to_string()),
+            Some(plan),
+            Some(peer_mgr_internal_tx),
+            progress,
+            true,
+            ImportPolicyInstall::Restore,
+        )
+        .await
+        .map_err(ApplyFailure::into_apply_error)?;
         if !sessions.reset_sessions.is_empty() {
             warn!(
                 confirm_id = %pending.confirm_id,
@@ -2653,9 +2641,6 @@ impl Drop for V3Reservation {
 struct ApplyFailure {
     error: ConfigTransactionApplyError,
     fence_reason: Option<RuntimeConfigFenceReason>,
-    /// The config bridge rejected the document at staging, so nothing was
-    /// written and no runtime change was made.
-    document_rejected: bool,
 }
 
 impl ApplyFailure {
@@ -2663,7 +2648,6 @@ impl ApplyFailure {
         Self {
             error,
             fence_reason: Some(fence_reason),
-            document_rejected: false,
         }
     }
 
@@ -2677,7 +2661,6 @@ impl ApplyFailure {
         Self {
             error: self.error.fully_compensated(),
             fence_reason: None,
-            document_rejected: false,
         }
     }
 
@@ -2701,7 +2684,6 @@ impl From<ConfigTransactionApplyError> for ApplyFailure {
         Self {
             error,
             fence_reason,
-            document_rejected: false,
         }
     }
 }
@@ -3060,7 +3042,6 @@ async fn apply_config_transaction_locked_with_preloaded(
     .map_err(|(error, fence_reason)| ApplyFailure {
         error: ConfigTransactionApplyError::Internal(error.to_string()),
         fence_reason,
-        document_rejected: false,
     })?;
     let committed = commit_apply_family(
         deps,
@@ -4573,10 +4554,9 @@ async fn stage_candidate_config(
         // The persister could not stage the write, or the bridge could not
         // derive the candidate from the accepted snapshot. Either way the
         // config file provably still holds the accepted config.
-        Ok(Err(error)) => Err(ApplyFailure {
-            document_rejected: matches!(error, ConfigPersistError::Rejected(_)),
-            ..ConfigTransactionApplyError::FailedPrecondition(error.to_string()).into()
-        }),
+        Ok(Err(error)) => {
+            Err(ConfigTransactionApplyError::FailedPrecondition(error.to_string()).into())
+        }
         // The bridge went away without answering. Publication needs a commit
         // the bridge can no longer relay, so the config file is untouched and
         // no runtime mutation has started — unlike the same loss after

@@ -10,6 +10,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 serde_json = "1"
+tempfile = "3"
 toml = "1"
 
 [dependencies.rustbgpctl]
@@ -19,6 +20,24 @@ path = ".."
 path = "../../.."
 default-features = false
 features = ["bench-internals"]
+
+[[bin]]
+name = "config_diff"
+path = "fuzz_targets/config_diff.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "config_load"
+path = "fuzz_targets/config_load.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "gnmi_path"
+path = "fuzz_targets/gnmi_path.rs"
+test = false
+doc = false
 
 [[bin]]
 name = "import_bird"
@@ -39,8 +58,20 @@ test = false
 doc = false
 
 [[bin]]
+name = "ribdiff_snapshot"
+path = "fuzz_targets/ribdiff_snapshot.rs"
+test = false
+doc = false
+
+[[bin]]
 name = "ribsnap_convert"
 path = "fuzz_targets/ribsnap_convert.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "state_file"
+path = "fuzz_targets/state_file.rs"
 test = false
 doc = false
 

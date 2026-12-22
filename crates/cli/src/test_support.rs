@@ -311,6 +311,10 @@ pub(crate) struct MockState {
     pub(crate) list_peer_groups_calls: AtomicUsize,
     pub(crate) list_rejected_routes_response: Mutex<Vec<server_proto::RejectedRoute>>,
     pub(crate) list_rejected_routes_page_size: Mutex<Option<usize>>,
+    // Every ListPrePolicyRoutes request; canned pages are served by request
+    // index.
+    pub(crate) pre_policy_requests: Mutex<Vec<server_proto::ListPrePolicyRoutesRequest>>,
+    pub(crate) pre_policy_pages: Mutex<Vec<server_proto::ListPrePolicyRoutesResponse>>,
     pub(crate) list_rejected_routes_evictions: Mutex<std::collections::VecDeque<Option<u64>>>,
     pub(crate) last_list_fib: Mutex<Option<server_proto::ListFibRoutesRequest>>,
     // Every ListBgpLsRibRoutes request, in order; canned pages are served by
@@ -3261,6 +3265,17 @@ impl rustbgpd_api::proto::policy_service_server::PolicyService for MockPolicySer
         }))
     }
 
+    async fn list_pre_policy_routes(
+        &self,
+        request: Request<server_proto::ListPrePolicyRoutesRequest>,
+    ) -> Result<Response<server_proto::ListPrePolicyRoutesResponse>, Status> {
+        let mut requests = self.state.pre_policy_requests.lock().await;
+        let pages = self.state.pre_policy_pages.lock().await;
+        let page = pages.get(requests.len()).cloned().unwrap_or_default();
+        requests.push(request.into_inner());
+        Ok(Response::new(page))
+    }
+
     async fn explain_import_policy(
         &self,
         request: Request<server_proto::ExplainImportPolicyRequest>,
@@ -3508,8 +3523,7 @@ impl rustbgpd_api::proto::policy_service_server::PolicyService for MockPolicySer
                 prefix: "198.18.0.0".to_string(),
                 prefix_length: 15,
                 peer: "10.0.0.9".to_string(),
-                installed_changes: vec![],
-                candidate_changes: vec![],
+                ..Default::default()
             }],
             attributes_changed_routes: vec![server_proto::ComparePolicyRoute {
                 prefix: "192.0.2.0".to_string(),
@@ -3517,6 +3531,7 @@ impl rustbgpd_api::proto::policy_service_server::PolicyService for MockPolicySer
                 peer: "10.0.0.9".to_string(),
                 installed_changes: vec!["local_pref unset -> 200".to_string()],
                 candidate_changes: vec!["local_pref unset -> 300".to_string()],
+                path_id: 7,
             }],
             ..Default::default()
         }))

@@ -1982,6 +1982,7 @@ mod conditional_advertisement;
 mod conditional_advertisement_export;
 mod cursor_presize;
 mod dataplane_paging;
+mod dataset_lookup;
 mod deferred_session_ingress;
 mod distribution_window;
 mod eor_deferral_accounting;

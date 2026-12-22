@@ -21,10 +21,8 @@ const NOT_MIRRORED: &[&str] = &[
     "bfd_runtime",
     "blackhole",
     "config_migration",
-    "config_history",
     "config_persister",
     "config_transaction_control",
-    "confirm_journal",
     "dampening_control",
     "evpn_ack",
     "evpn_auto_esi",
@@ -38,25 +36,27 @@ const NOT_MIRRORED: &[&str] = &[
     "evpn_runtime_converger",
     "evpn_segment",
     "evpn_svi",
-    "fib_runtime",
     "fib_table_control",
     "gnmi_set_bridge",
     // Host diagnostics are main/CLI consumers, outside config's lib closure.
     "host_ipv6",
     "host_ipv6_runtime",
-    "kernel_route_notify",
     "link_failover",
     "metrics_server",
     "peer_manager",
     "policy_admin",
     "ra_discovery",
     "reload",
-    "route_event_window",
     "runtime_probe",
     // Test-only; its users, the link monitors, are not mirrored either.
     "scripted_socket",
     "sd_notify",
 ];
+
+/// `lib.rs` modules with no `main.rs` counterpart: the entry points of the
+/// state-file fuzz targets, and a `blackhole` submodule they read without
+/// the rest of `blackhole`.
+const LIB_ONLY: &[&str] = &["blackhole_owned_state", "state_fuzz"];
 
 /// Collect file-backed `mod name;` declarations (any visibility, any cfg
 /// attributes). Inline `mod name { .. }` blocks are not mirror candidates.
@@ -86,15 +86,12 @@ fn lib_rs_mirrors_main_rs_modules() {
     let lib_mods = mod_declarations(&src.join("lib.rs"));
     let exceptions: BTreeSet<&str> = NOT_MIRRORED.iter().copied().collect();
 
-    // Every lib.rs module must exist in main.rs — the lib is a mirror, not
-    // an independent module tree.
-    let lib_only: Vec<_> = lib_mods
-        .iter()
-        .filter(|name| !main_mods.contains(*name))
-        .collect();
-    assert!(
-        lib_only.is_empty(),
-        "src/lib.rs declares modules absent from src/main.rs: {lib_only:?}"
+    // Every other lib.rs module must exist in main.rs — the lib is a mirror,
+    // not an independent module tree.
+    let lib_only: Vec<_> = lib_mods.difference(&main_mods).collect();
+    assert_eq!(
+        lib_only, LIB_ONLY,
+        "src/lib.rs modules absent from src/main.rs must be exactly LIB_ONLY"
     );
 
     // Every main.rs module must be mirrored in lib.rs or deliberately listed
