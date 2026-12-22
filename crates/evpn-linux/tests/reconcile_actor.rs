@@ -14030,39 +14030,205 @@ mod rekey_vrf;
 #[path = "reconcile_actor/l3_nhg_withdrawal.rs"]
 mod l3_nhg_withdrawal;
 
+fn spawn_l3_group_harness() -> Harness {
+    let h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_status());
+    h.handle.set_l3vxlan_ifindex(l3_vrf_id(), L3_IFINDEX);
+    h
+}
+
+async fn drain_reports_for(h: &mut Harness, seconds: u64) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
+    while let Ok(Some(_)) = tokio::time::timeout_at(deadline, h.report_rx.recv()).await {}
+}
+
 /// The kernel refuses the L3 FDB-NHG row of every router MAC. Each drift
 /// check writes once per router MAC in its own pass, however many are
 /// refused, and they install after the kernel accepts the rows.
 #[tokio::test(start_paused = true)]
 async fn refused_l3_nhg_rows_run_once_per_drift_check() {
-    async fn wait(h: &mut Harness, seconds: u64) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
-        while let Ok(Some(_)) = tokio::time::timeout_at(deadline, h.report_rx.recv()).await {}
-    }
     const CHECKS: u64 = 5;
     for router_macs in [1, 50] {
-        let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
-        h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_status());
-        h.handle.set_l3vxlan_ifindex(l3_vrf_id(), L3_IFINDEX);
+        let mut h = spawn_l3_group_harness();
         let rows = router_macs as usize;
         // The first write and each of its retries consume one refusal.
         h.handle.reject_l3_fdb_nhg_rows(6 * rows);
         let table = l3_r2_table(router_macs, 2, true);
         h.intent_tx.send(l3_intent(1, l3_ip_vrfs(), table)).unwrap();
-        wait(&mut h, 5).await;
+        drain_reports_for(&mut h, 5).await;
         let passes = h.handle.snapshot_dump_calls();
         let writes = h.handle.install_l3_fdb_nhg_row_calls();
-        wait(&mut h, CHECKS * 60).await;
+        drain_reports_for(&mut h, CHECKS * 60).await;
         assert_eq!(h.handle.snapshot_dump_calls() - passes, CHECKS);
         assert_eq!(
             h.handle.install_l3_fdb_nhg_row_calls() - writes,
             CHECKS * u64::from(router_macs)
         );
         assert!(h.handle.l3_vxlan_fdb().is_empty());
-        wait(&mut h, 60).await;
+        drain_reports_for(&mut h, 60).await;
         assert_eq!(h.handle.l3_vxlan_fdb().len(), rows);
         assert_eq!(h.handle.l3_routes().len(), 2 * rows);
         h.shutdown().await;
+    }
+}
+
+/// A drift check clears the refusals, but the rows cannot be written: another
+/// program holds the keys, or the VRF inventory is unreadable. The number of
+/// refused router MACs adds no passes, and the rows install once they can.
+#[tokio::test(start_paused = true)]
+async fn withheld_l3_nhg_rows_add_no_passes() {
+    for foreign in [true, false] {
+        let mut passes = Vec::new();
+        for router_macs in [1_u32, 50] {
+            let mut h = spawn_l3_group_harness();
+            h.handle.reject_l3_fdb_nhg_rows(1_000_000);
+            let table = l3_r2_table(router_macs, 1, true);
+            h.intent_tx.send(l3_intent(1, l3_ip_vrfs(), table)).unwrap();
+            drain_reports_for(&mut h, 5).await;
+            if foreign {
+                for k in 0..router_macs {
+                    let key = l3_r2_mac(k);
+                    h.handle
+                        .pre_load_l3_vxlan_fdb(L3_IFINDEX, key, ipa("10.9.9.9"), false);
+                }
+            } else {
+                h.handle.set_ip_vrf_probe_unknown(true);
+            }
+            drain_reports_for(&mut h, 60).await;
+            let before = h.handle.snapshot_dump_calls();
+            let writes = h.handle.install_l3_fdb_nhg_row_calls();
+            drain_reports_for(&mut h, 600).await;
+            passes.push(h.handle.snapshot_dump_calls() - before);
+            assert_eq!(h.handle.install_l3_fdb_nhg_row_calls(), writes);
+
+            h.handle.reject_l3_fdb_nhg_rows(0);
+            h.handle.set_ip_vrf_probe_unknown(false);
+            if foreign {
+                for k in 0..router_macs {
+                    let row = h.handle.force_remove_l3_vxlan_fdb(L3_IFINDEX, l3_r2_mac(k));
+                    assert!(row.is_some());
+                }
+            }
+            drain_reports_for(&mut h, 60).await;
+            assert_eq!(h.handle.l3_vxlan_fdb().len(), router_macs as usize);
+            assert_eq!(h.handle.l3_routes().len(), router_macs as usize);
+            h.shutdown().await;
+        }
+        if foreign {
+            assert_eq!(passes, [10, 10]);
+        } else {
+            // The unreadable inventory has its own single backoff timer.
+            assert!(passes[1] < 2 * passes[0], "passes: {passes:?}");
+        }
+    }
+}
+
+/// Two prefixes share a router MAC and both installs are refused. After each
+/// check the first prefix is refused again, so the second is skipped. That
+/// skip adds no passes, and both install at the check after the kernel accepts.
+#[tokio::test(start_paused = true)]
+async fn skipped_l3_nhg_row_of_a_shared_router_mac_adds_no_passes() {
+    const CHECKS: u64 = 5;
+    let mut h = spawn_l3_group_harness();
+    h.handle.reject_l3_fdb_nhg_rows(1_000_000);
+    let both = l3_r2_table(1, 2, true);
+    let (_, later) = both.iter().last().unwrap();
+    let mut only_later = RemoteIpPrefixTable::new();
+    only_later.insert_resolved(l3_vrf_id(), later.clone());
+    h.intent_tx
+        .send(l3_intent(1, l3_ip_vrfs(), only_later))
+        .unwrap();
+    drain_reports_for(&mut h, 5).await;
+    assert_eq!(h.handle.install_l3_fdb_nhg_row_calls(), 1);
+    h.intent_tx.send(l3_intent(2, l3_ip_vrfs(), both)).unwrap();
+    drain_reports_for(&mut h, 5).await;
+    assert_eq!(h.handle.install_l3_fdb_nhg_row_calls(), 2);
+
+    let passes = h.handle.snapshot_dump_calls();
+    drain_reports_for(&mut h, CHECKS * 60).await;
+    assert_eq!(h.handle.snapshot_dump_calls() - passes, CHECKS);
+    // One write per check: the second prefix is skipped each time.
+    assert_eq!(h.handle.install_l3_fdb_nhg_row_calls(), 2 + CHECKS);
+    assert!(h.handle.l3_vxlan_fdb().is_empty());
+
+    h.handle.reject_l3_fdb_nhg_rows(0);
+    drain_reports_for(&mut h, 60).await;
+    assert_eq!(h.handle.snapshot_dump_calls() - passes, CHECKS + 1);
+    assert_eq!(h.handle.l3_vxlan_fdb().len(), 1);
+    assert_eq!(h.handle.l3_routes().len(), 2);
+    h.shutdown().await;
+}
+
+/// The first refusal of an L3 row warns, also when an earlier attempt failed
+/// for another reason. Repeats after each check log at debug, and the write
+/// that lands reports the recovery.
+#[tokio::test(start_paused = true)]
+async fn first_l3_nhg_refusal_warns_once() {
+    for transient_first in [false, true] {
+        let (capture, _guards) = capture_logs("op");
+        let mut h = spawn_l3_group_harness();
+        if transient_first {
+            h.handle.inject_l3_fdb_lookup_failure();
+        }
+        // The first write and two retries consume one refusal each.
+        h.handle.reject_l3_fdb_nhg_rows(3);
+        h.intent_tx
+            .send(l3_intent(1, l3_ip_vrfs(), l3_r2_table(1, 1, true)))
+            .unwrap();
+        drain_reports_for(&mut h, 200).await;
+        assert_eq!(h.handle.l3_vxlan_fdb().len(), 1);
+        h.shutdown().await;
+        let lines = capture.lines.lock().unwrap();
+        let count = |level, text: &str| {
+            lines
+                .iter()
+                .filter(|(l, line)| {
+                    *l == level && line.contains("InstallL3FdbNhg") && line.contains(text)
+                })
+                .count()
+        };
+        assert_eq!(count(tracing::Level::WARN, "failed permanently"), 1);
+        assert_eq!(count(tracing::Level::DEBUG, "still refused"), 2);
+        assert_eq!(count(tracing::Level::INFO, "recovered after"), 1);
+    }
+}
+
+/// A refusal that a check cleared, but that has not run again, is forgotten
+/// with its prefix or VRF. The same row refused later warns like a new one.
+#[tokio::test(start_paused = true)]
+async fn withdrawn_l3_nhg_refusal_warns_again() {
+    for keep_vrf in [true, false] {
+        let (capture, _guards) = capture_logs("op");
+        let mut h = spawn_l3_group_harness();
+        h.handle.reject_l3_fdb_nhg_rows(1_000_000);
+        let wanted = |generation| l3_intent(generation, l3_ip_vrfs(), l3_r2_table(1, 1, true));
+        h.intent_tx.send(wanted(1)).unwrap();
+        drain_reports_for(&mut h, 5).await;
+        // Another program's row withholds the write that the check allows.
+        h.handle
+            .pre_load_l3_vxlan_fdb(L3_IFINDEX, l3_r2_mac(0), ipa("10.9.9.9"), false);
+        drain_reports_for(&mut h, 60).await;
+        let vrfs = if keep_vrf {
+            l3_ip_vrfs()
+        } else {
+            IpVrfTable::new()
+        };
+        h.intent_tx
+            .send(l3_intent(2, vrfs, RemoteIpPrefixTable::new()))
+            .unwrap();
+        drain_reports_for(&mut h, 5).await;
+        let row = h.handle.force_remove_l3_vxlan_fdb(L3_IFINDEX, l3_r2_mac(0));
+        assert!(row.is_some());
+        h.intent_tx.send(wanted(3)).unwrap();
+        drain_reports_for(&mut h, 5).await;
+        h.shutdown().await;
+        let lines = capture.lines.lock().unwrap();
+        let warned = lines.iter().filter(|(level, line)| {
+            *level == tracing::Level::WARN
+                && line.contains("InstallL3FdbNhg")
+                && line.contains("failed permanently")
+        });
+        assert_eq!(warned.count(), 2, "keep_vrf: {keep_vrf}");
     }
 }
 
