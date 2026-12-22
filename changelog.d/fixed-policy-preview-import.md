@@ -10,3 +10,7 @@
   same address can be told apart. The MCP tools `rbgp_test_policy`,
   `rbgp_get_policy_stats`, `rbgp_list_route_events` and
   `rbgp_list_session_events` name it too.
+- `rbgp policy test` now resolves `prepend as self` to the daemon's ASN. It
+  reported every route such a term matched as rejected. `rbgp policy test`
+  and `rbgp policy compare` now refuse an export candidate that uses
+  `prepend as peer`, as configuration does.

@@ -707,8 +707,8 @@ impl PolicyService {
         result
     }
 
-    /// Attach the daemon's local ASN, which `ComparePolicy` stamps into
-    /// candidate members as configuration resolution does.
+    /// Attach the daemon's local ASN, which policy dry runs stamp into
+    /// candidates as configuration resolution does.
     #[must_use]
     pub fn with_local_asn(mut self, asn: u32) -> Self {
         self.local_asn = Some(asn);
@@ -1909,7 +1909,7 @@ impl proto::policy_service_server::PolicyService for PolicyService {
                     .map(Ok)
             })
             .await?;
-        let chain = match compiled {
+        let mut chain = match compiled {
             Ok(chain) => chain,
             Err(diagnostics) => {
                 return Ok(Response::new(proto::TestPolicyResponse {
@@ -1919,6 +1919,7 @@ impl proto::policy_service_server::PolicyService for PolicyService {
                 }));
             }
         };
+        attach_candidate(&mut chain, import, self.local_asn)?;
         let deadline = self.dry_run_deadline_from_now();
 
         // Start the version-fenced route walk before reading peer context.
@@ -2113,6 +2114,9 @@ impl proto::policy_service_server::PolicyService for PolicyService {
                 }));
             }
         };
+        for chain in &mut compiled {
+            attach_candidate(chain, direction == "import", self.local_asn)?;
+        }
         let deadline = self.dry_run_deadline_from_now();
         let mut charge =
             |policy: &rustbgpd_policy::ir::CompiledPolicy| charge_chain_budget(&mut budget, policy);
@@ -2159,12 +2163,6 @@ impl proto::policy_service_server::PolicyService for PolicyService {
             }
             (installed.chain, None)
         };
-        let local_asn = self
-            .local_asn
-            .or_else(|| installed.as_ref().and_then(|chain| chain.local_asn));
-        for chain in &mut compiled {
-            chain.local_asn = local_asn;
-        }
         let candidate = if req.replace_member.is_empty() {
             let members: Vec<_> = req
                 .policies
@@ -2763,6 +2761,26 @@ fn compile_candidate(
                 "policy {base:?} probes an unbound candidate dataset: {missing}"
             ))
         })
+}
+
+/// Attach a compiled candidate to a direction as configuration resolution
+/// does: `prepend as self` gets the daemon's ASN, and `prepend as peer` is
+/// refused on export, where the receiver rejects it as a loop.
+fn attach_candidate(
+    chain: &mut rustbgpd_policy::ir::CompiledChain,
+    import: bool,
+    local_asn: Option<u32>,
+) -> Result<(), Status> {
+    if !import && let Some((policy, term)) = chain.peer_prepend_action() {
+        return Err(Status::invalid_argument(format!(
+            "policy {:?} (term {:?}) uses `prepend as peer`, which is import-only; \
+             use `prepend as self` or a literal ASN on export",
+            policy.unwrap_or("<unnamed>"),
+            term.unwrap_or("<unnamed>"),
+        )));
+    }
+    chain.local_asn = local_asn;
+    Ok(())
 }
 
 async fn query_test_policy_page(
@@ -6515,6 +6533,74 @@ policy p {
             "{}",
             status.message()
         );
+    }
+
+    /// `prepend as self` resolves to the daemon's ASN, as it does once the
+    /// policy is attached.
+    #[tokio::test]
+    async fn test_policy_resolves_prepend_as_self() {
+        for direction in ["import", "export"] {
+            let svc = test_policy_service(vec![test_route("192.0.2.0", 24)])
+                .with_local_asn(COMPARE_LOCAL_ASN);
+            let response = PolicyServiceRpc::test_policy(
+                &svc,
+                Request::new(proto::TestPolicyRequest {
+                    rpol_source: "policy p { term t { prepend as self 1; accept } }".to_string(),
+                    policy: "p".to_string(),
+                    direction: direction.to_string(),
+                    show_changes: 1,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            assert_eq!(
+                (response.accepted, response.rejected, response.modified),
+                (1, 0, 1),
+                "{direction}"
+            );
+            assert_eq!(
+                response.diffs[0].changes,
+                [format!("as_path prepend {COMPARE_LOCAL_ASN} x1")]
+            );
+        }
+    }
+
+    /// Configuration refuses `prepend as peer` on an export chain, so neither
+    /// dry run previews one. Import keeps it.
+    #[tokio::test]
+    async fn dry_runs_refuse_prepend_as_peer_on_export() {
+        let source = "policy p { term t { prepend as peer 1; accept } }";
+        let test = |direction: &str| {
+            let svc = test_policy_service(vec![test_route("192.0.2.0", 24)]);
+            let request = proto::TestPolicyRequest {
+                rpol_source: source.to_string(),
+                policy: "p".to_string(),
+                direction: direction.to_string(),
+                peer: COMPARE_PEER.to_string(),
+                ..Default::default()
+            };
+            async move { PolicyServiceRpc::test_policy(&svc, Request::new(request)).await }
+        };
+        assert!(test("import").await.unwrap().into_inner().compiled);
+        let tested = test("export").await.map(|_| ()).unwrap_err();
+        let compared = run_compare(
+            vec![test_route("192.0.2.0", 24)],
+            None,
+            compare_request(source, &["p"], ""),
+        )
+        .await
+        .map(|_| ())
+        .unwrap_err();
+        for status in [tested, compared] {
+            assert_eq!(status.code(), tonic::Code::InvalidArgument);
+            assert!(
+                status.message().contains("`prepend as peer`"),
+                "{}",
+                status.message()
+            );
+        }
     }
 
     /// A candidate source that references a dataset compiles per the

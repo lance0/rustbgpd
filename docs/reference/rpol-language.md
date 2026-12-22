@@ -2535,8 +2535,11 @@ Changes (up to 2):
   active GR/LLGR window until re-sync/EOR. Rejected routes are not
   stored there, so the dry run shows candidate rejections or modifications
   among retained post-policy routes, but not which routes it would newly
-  admit. If an earlier policy rewrote a prefix or origin attribute, the
-  candidate sees that stored value rather than the original received value.
+  admit. The candidate sees the values the installed import policy stored,
+  not the ones the neighbor sent, so where that policy changes an attribute
+  the candidate tests, the result can differ from a real import. With
+  `retain_pre_policy`, [`rbgp policy compare --direction import`](#comparing-a-candidate-with-the-installed-export-chain)
+  evaluates the received routes instead.
   Inspect currently rejected routes with
   `rbgp rib received PEER --rejected`, which keeps only the most recent
   rejections per peer (`[policy.reject_retention]`).
@@ -2546,7 +2549,8 @@ Changes (up to 2):
   write counts as a change.
 - `--direction export` evaluates Loc-RIB best routes, with `--neighbor`
   setting the peer context guards see (`peer.address`, `peer.asn`,
-  `peer.group`).
+  `peer.group`). A policy that uses `prepend as peer` is refused, as it is
+  when attached to an export chain; `policy compare` refuses it too.
 - `--family ipv4_unicast|ipv6_unicast` filters the snapshot; V1 scope
   is IPv4/IPv6 unicast routes (other families are not walked).
 - `--limit N` caps how many routes are evaluated (`N` ≥ 1; `--limit 0` is
