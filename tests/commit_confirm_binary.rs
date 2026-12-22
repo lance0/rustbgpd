@@ -350,6 +350,20 @@ impl Lab {
         assert!(!self.locator_path.exists(), "{context}: locator remains");
     }
 
+    /// Wait for this many history rows. A start records its row in the
+    /// background, after it begins to serve.
+    fn history_with(&self, rows: usize) -> serde_json::Value {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let history = rbgp_json(&self.grpc_addr, &["--json", "config", "history"]);
+            if history["entries"].as_array().map(Vec::len) == Some(rows) {
+                return history;
+            }
+            assert!(Instant::now() < deadline, "not {rows} rows: {history}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     fn assert_no_v3_residue_eventually(&self, context: &str) {
         let raw_tombstone = self
             .raw_path
@@ -497,9 +511,8 @@ impl Lab {
 }
 
 fn metadata_history(lab: &Lab, expected_rows: usize) -> Vec<serde_json::Value> {
-    let history = rbgp_json(&lab.grpc_addr, &["--json", "config", "history"]);
+    let history = lab.history_with(expected_rows);
     let entries = history["entries"].as_array().expect("history entries");
-    assert_eq!(entries.len(), expected_rows, "{history}");
     for (index, entry) in entries.iter().enumerate() {
         assert_eq!(entry["index"], index);
         assert_eq!(entry["provenance_status"], "metadata_only");
@@ -676,24 +689,12 @@ fn sigkill_in_confirm_window_boots_previous_config_and_saves_candidate_aside() {
         "saved-aside file must hold the unconfirmed candidate:\n{saved_aside}"
     );
     lab.assert_no_v3_authority("boot revert must consume v3 authority");
-    // Boot records asynchronously after binding the RPC listener.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let history = rbgp_json(&lab.grpc_addr, &["--json", "config", "history"]);
-        if history["entries"].as_array().unwrap().len() == 3 {
-            assert_eq!(history["entries"][0]["principal"], "");
-            assert_eq!(
-                history["entries"][1]["principal"],
-                "rustbgpd://operator/commit-confirm-test"
-            );
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "boot revert not recorded: {history}"
-        );
-        thread::sleep(Duration::from_millis(50));
-    }
+    let history = lab.history_with(3);
+    assert_eq!(history["entries"][0]["principal"], "");
+    assert_eq!(
+        history["entries"][1]["principal"],
+        "rustbgpd://operator/commit-confirm-test"
+    );
     lab.assert_no_v3_residue_eventually("boot revert must clean v3 residue");
     let stderr = daemon.stderr();
     assert!(
@@ -1150,26 +1151,14 @@ fn a_new_config_that_names_a_missing_or_invalid_file_changes_nothing() {
     // afterwards does not.
     std::fs::write(&lab.config_path, &with_listener).unwrap();
     let history = || rbgp_json(&lab.grpc_addr, &["--json", "config", "history"]);
-    // A start records its row in the background, after it begins to serve.
-    let wait_for_rows = |count: usize| {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            let rows = history();
-            if rows["entries"].as_array().map(Vec::len) == Some(count) {
-                return rows;
-            }
-            assert!(Instant::now() < deadline, "not {count} rows: {rows}");
-            thread::sleep(Duration::from_millis(20));
-        }
-    };
     let mut first = lab.spawn("first.stderr.log");
-    wait_for_rows(1);
+    lab.history_with(1);
     first.child.kill().unwrap();
     first.child.wait().unwrap();
     std::fs::write(&lab.config_path, &original).unwrap();
     let daemon = lab.spawn("second.stderr.log");
     let effective = lab.effective();
-    let rows = wait_for_rows(2);
+    let rows = lab.history_with(2);
 
     let candidate = lab.dir.join("names-a-file.toml");
     std::fs::write(
