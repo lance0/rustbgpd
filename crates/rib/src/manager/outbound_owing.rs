@@ -2550,7 +2550,7 @@ impl RibManager {
     /// The client whose first table goes on: the oldest join that can take
     /// rows. The later ones wait, so the tables finish in join order, and a
     /// client that stops reading holds no other back.
-    fn next_first_table(&self) -> Option<PeerId> {
+    pub(super) fn next_first_table(&self) -> Option<PeerId> {
         self.loc_rib
             .first_tables()
             .filter(|&(_, peer)| self.owing_has_room(peer) && self.first_table_runnable(peer))
@@ -2570,7 +2570,7 @@ impl RibManager {
 
     /// Owe `peer` the keys of the next page of its first table, once it was
     /// sent the last. Returns whether a page was read.
-    fn take_first_table_page(&mut self, peer: PeerId) -> bool {
+    pub(super) fn take_first_table_page(&mut self, peer: PeerId) -> bool {
         // Growth moves buckets a few times. Compaction could go on moving them,
         // and later joins wait behind this one: use the scan's shared budget.
         if self.loc_rib.first_table_rewinds(peer)
@@ -2686,7 +2686,7 @@ impl RibManager {
 
     /// One peer's turn in [`Self::drain_owing_bounded`]; returns whether it
     /// made progress.
-    fn owing_peer_step(&mut self, peer: PeerId) -> bool {
+    pub(super) fn owing_peer_step(&mut self, peer: PeerId) -> bool {
         self.fence_owing(peer);
         if self.owing(peer).is_none() {
             self.owing_peers.remove(&peer);

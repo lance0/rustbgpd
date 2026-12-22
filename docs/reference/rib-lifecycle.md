@@ -723,7 +723,8 @@ holds under [Restart](#restart)).
   A ROUTE-REFRESH is answered after End-of-RIB. An export-policy change or
   another resync of the client starts the pages over and sends its other
   families at once. An operator's outbound refresh does the same and also sends
-  the rows of earlier pages again. A unicast
+  the rows of earlier pages again. A page follows each of these resyncs, so
+  changes that arrive ahead of every page do not hold the table back. A unicast
   family that becomes sendable meanwhile, such as IPv6 when a reload adds its
   next hop, joins the pages. The table goes out in one turn instead after eight
   such restarts, after a resync of a client that got an outbound prefix limit,

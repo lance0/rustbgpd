@@ -1751,3 +1751,35 @@ fn a_family_unlocked_behind_its_orf_gate_ends_the_pages() {
     client.finish(3, |_, _| {});
     assert_eq!(client.rows.len(), TABLE * (LIMIT as usize + 1));
 }
+
+/// A topology change ahead of every tick makes a client with optimal route
+/// reflection dirty each time. A page follows each resync, so the restarts
+/// count: the ninth sends the table in one turn.
+#[test]
+fn topology_changes_ahead_of_every_tick_do_not_hold_the_table_back() {
+    use super::orr::{ORR_FEED, a_x_link, feed_update};
+    use crate::orr::fixtures::{A, X, square_topology};
+
+    let vantage = IpAddr::V4(Ipv4Addr::new(10, 0, A, X));
+    for capacity in [1, 4096] {
+        let (_tx, rx) = mpsc::channel(1);
+        let mut manager = seeded(rx, TABLE);
+        register_test_peer(&mut manager, peer_v4(ORR_FEED), 0);
+        manager.handle_update(feed_update(square_topology(ORR_FEED), vec![]));
+        let mut client = Slots::join(manager, capacity, &[], Some(vantage));
+        let peer = client.peer;
+        client.finish(2, |manager, tick| {
+            let metric = if tick % 2 == 0 { 1 } else { 100 };
+            manager.handle_update(feed_update(vec![a_x_link(metric)], vec![]));
+            assert!(manager.dirty_peers.contains(&peer));
+        });
+        assert_eq!(client.markers, [V6, V4]);
+        assert_paced_fallbacks(
+            &client.manager.metrics,
+            &[
+                ("initial_replay", "already_dirty", 8.0),
+                ("initial_replay", "lag", 1.0),
+            ],
+        );
+    }
+}

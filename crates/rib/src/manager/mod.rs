@@ -5678,6 +5678,14 @@ impl RibManager {
             self.force_outbound_peers.extend(withheld_force);
             #[cfg(feature = "bench-internals")]
             self.bench_group_capture_progress(None);
+            // A client that is made dirty again ahead of every tick never
+            // reaches the drain above. Each resync that leaves its first
+            // table to the pages is followed by one, so the restarts count
+            // and end in one turn.
+            if self.next_first_table() == Some(last) {
+                self.take_first_table_page(last);
+                self.owing_peer_step(last);
+            }
             // An evicted receiver's resync is a whole table whatever the
             // poll budget says: it is the tick's last unit, so the actor
             // loop takes queued input before the next receiver's. Refused
