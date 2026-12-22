@@ -8,6 +8,7 @@ CONSTANTS
     Clients,    \* names of clients; a client's own route has its name
     Start,      \* clients that are up and in step at the start
     Sources,    \* clients that advertise routes
+    Plain,      \* clients that a changed route reaches as it was
     Helpers,    \* clients that keep our routes over a restart, until End-of-RIB
     Events,     \* what may happen, see Next
     Budget,     \* how many events
@@ -38,8 +39,12 @@ Src(row) == IF \E c \in Clients : row \in {c, Changed(c)}
 Rows(g, best) == [p \in Prefixes |-> Export(g, p, best[p])]
 Blank == [p \in Prefixes |-> No]
 Keys(rows) == {p \in Prefixes : rows[p] # No}
-\* A table without the client's own routes.
-View(c, rows) == [p \in Prefixes |-> IF Src(rows[p]) = c THEN No ELSE rows[p]]
+\* How a row reaches a client. Two rows can differ only in a next hop that the
+\* client's session would write anyway.
+Wire(c, row) == IF c \in Plain /\ \E r \in Outside \cup Clients : row = Changed(r)
+                THEN CHOOSE r \in Outside \cup Clients : row = Changed(r) ELSE row
+\* A table as the client gets it, without its own routes.
+View(c, rows) == [p \in Prefixes |-> IF Src(rows[p]) = c THEN No ELSE Wire(c, rows[p])]
 \* The first map where it has a row, otherwise the second.
 Over(a, b) == [p \in Prefixes |-> IF a[p] # No THEN a[p] ELSE b[p]]
 Only(rows, keys) == [p \in Prefixes |-> IF p \in keys THEN rows[p] ELSE No]
@@ -151,7 +156,9 @@ Pass(S, best, homes, lose) ==
                 !.tomb = [g \in Groups |-> @[g] \cup (Keys(S.tab[g]) \ Keys(table[g]))],
                 !.cl = [c \in Clients |-> to[c].cl], !.net = [c \in Clients |-> to[c].net]])
 
-NoMove == [on |-> FALSE, who |-> {}, from |-> "g", to |-> "h", m |-> Diff(Blank, Blank), rows |-> Blank]
+Silent == [c \in Clients |-> {}]
+NoMove == [on |-> FALSE, who |-> {}, from |-> "g", to |-> "h", m |-> Diff(Blank, Blank),
+           rows |-> Blank, needs |-> Silent]
 Pair(S) == IF S.move.on /\ Rule("freeze-pair") THEN {S.move.from, S.move.to} ELSE {}
 Everywhere == Groups \cup {"solo"}
 Losses == IF Lossy THEN BOOLEAN ELSE {FALSE}
@@ -354,12 +361,19 @@ MoveTogether(who, from, to) ==
                         THEN Put(c, @[c], For(c, m, old), View(c, new), TRUE) ELSE @[c]]])
     /\ Seen("MoveTogether")
 
-\* A clean move compares the two tables first and commits later.
+\* A clean move compares the two tables first and commits later. A client gets
+\* only the rows that reach it in a new form. Clients that write routes alike
+\* share one comparison, but each leaves out its own routes.
+Needs(c, old, m) == {p \in Keys(View(c, m.ann)) : Wire(c, old[p]) # Wire(c, m.ann[p])}
 Prepare(who, from, to) ==
     /\ who # {} /\ who \subseteq Members(s, from) /\ ~s.move.on
     /\ \A c \in who : s.cl[c] = Fresh(from)
-    /\ s' = [s EXCEPT !.move = [on |-> TRUE, who |-> who, from |-> from, to |-> to,
-                                m |-> Diff(s.tab[from], Table(s, to)), rows |-> Table(s, to)]]
+    /\ LET m == Diff(s.tab[from], Table(s, to))
+           first == CHOOSE c \in who : TRUE
+       IN s' = [s EXCEPT !.move = [on |-> TRUE, who |-> who, from |-> from, to |-> to,
+            m |-> m, rows |-> Table(s, to),
+            needs |-> [c \in Clients |-> IF c \notin who THEN {}
+                        ELSE Needs(IF Rule("own-comparison") THEN c ELSE first, s.tab[from], m)]]]
     /\ Seen("Prepare")
 
 \* The two groups then get the changes that they waited for.
@@ -367,14 +381,16 @@ Resume(S, lose) == [Pass(S, S.best, {S.move.from, S.move.to}, lose) EXCEPT !.mov
 
 \* Some of the clients, if one of the others is about to leave.
 Commit(who) ==
+    LET shared(c) == [For(c, s.move.m, s.tab[s.move.from]) EXCEPT !.ann = Only(@, s.move.needs[c])]
+    IN
     /\ s.move.on /\ who # {} /\ who \subseteq s.move.who
-    /\ \A c \in who : Room(s.net[c])
+    /\ \A c \in who : Empty(shared(c)) \/ Room(s.net[c])
     /\ \E lose \in Losses :
         s' = Resume([s EXCEPT
             !.tab[s.move.to] = s.move.rows,
             !.cl = [c \in Clients |-> IF c \in who THEN Fresh(s.move.to) ELSE @[c]],
             !.net = [c \in Clients |-> IF c \in who
-                THEN Put(c, @[c], For(c, s.move.m, s.tab[s.move.from]), View(c, s.move.rows), TRUE)
+                THEN Put(c, @[c], shared(c), View(c, s.move.rows), TRUE)
                 ELSE @[c]]], lose)
     /\ Seen("Commit")
 
