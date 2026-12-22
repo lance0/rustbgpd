@@ -885,12 +885,10 @@ fn past_a_client_that_does_not_read(channel: usize) {
     assert_paced_fallbacks(&manager.metrics, &[]);
 }
 
-/// A client that stops reading while the table keeps replacing its prefixes
-/// falls off the change log. The tick then resyncs it, and counts why.
-#[test]
-fn a_stopped_reader_falls_back_once_the_change_log_passes_it() {
-    let mut rig = Rig::paged();
-    let spent = crate::OutboundCharge::new(
+/// Stop reading while the table keeps replacing its prefixes, until the client
+/// falls off the change log.
+fn fall_off_the_change_log(rig: &mut Rig) {
+    let _spent = crate::OutboundCharge::new(
         &rig.manager.outbound_credit_handle(rig.peer),
         rig.manager.outbound_row_credit(),
     );
@@ -902,9 +900,39 @@ fn a_stopped_reader_falls_back_once_the_change_log_passes_it() {
         next += REGISTRATION_PAGE_SIZE;
     }
     assert!(!rig.open());
-    drop(spent);
+}
+
+/// A client that stops reading falls off the change log. The tick then resyncs
+/// it, and counts why.
+#[test]
+fn a_stopped_reader_falls_back_once_the_change_log_passes_it() {
+    let mut rig = Rig::paged();
+    fall_off_the_change_log(&mut rig);
     rig.finish();
     assert_paced_fallbacks(&rig.manager.metrics, &[("owed_rows", "owed_row_cap", 1.0)]);
+    rig.assert_as_one_turn(LIMIT);
+}
+
+/// A client that waits for its first page needs nothing from the change log:
+/// its pages read the table as it is by then. It keeps its paged table.
+#[test]
+fn the_change_log_does_not_pass_a_client_that_waits_for_its_turn() {
+    let mut rig = Rig::paged();
+    let (outbound_tx, mut output) = mpsc::channel(4096);
+    rig.manager
+        .handle_update(add_path_peer_up(2, LIMIT, outbound_tx));
+    let waits = rig.manager.loc_rib.first_tables().map(|(_, peer)| peer);
+    let waits = waits.max_by_key(|&peer| peer != rig.peer).unwrap();
+    fall_off_the_change_log(&mut rig);
+    rig.finish();
+    assert_paced_fallbacks(&rig.manager.metrics, &[("owed_rows", "owed_row_cap", 1.0)]);
+    let mut rows = HashSet::new();
+    while let Ok(update) = output.try_recv() {
+        assert!(update.unicast_withdrawals().next().is_none());
+        rows.extend(update.announce.iter().map(|route| route.prefix));
+    }
+    assert_eq!(rows.len(), TABLE);
+    assert!(rig.manager.owing(waits).is_none());
     rig.assert_as_one_turn(LIMIT);
 }
 

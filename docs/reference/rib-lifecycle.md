@@ -714,6 +714,7 @@ holds under [Restart](#restart)).
   Clients that join together are served in join order: the oldest one that
   can take rows gets the next page. One that stops reading is passed over
   until it reads again. Clients that owe other routes keep their turns.
+  A client that waits for its first page cannot fall behind the change log.
   A ROUTE-REFRESH is answered after End-of-RIB. An export-policy change, an
   operator's outbound refresh or another resync of the client sends the rest
   of the table in one turn. So does falling behind the cap of the change log,

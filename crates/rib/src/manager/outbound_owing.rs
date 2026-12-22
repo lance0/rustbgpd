@@ -2475,6 +2475,16 @@ impl RibManager {
             .map(|(_, peer)| peer)
     }
 
+    /// Whether `peer` waits for the first page of its first table and holds
+    /// nothing. The scan reads whatever the change log has for it by then.
+    fn first_table_waits(&self, peer: PeerId) -> bool {
+        self.loc_rib.first_table_unread(peer)
+            && self
+                .adj_ribs_out
+                .get(&peer)
+                .is_none_or(crate::adj_rib_out::AdjRibOut::is_empty)
+    }
+
     /// Owe `peer` the keys of the next page of its first table, once it was
     /// sent the last. Returns whether a page was read.
     fn take_first_table_page(&mut self, peer: PeerId) -> bool {
@@ -2497,11 +2507,7 @@ impl RibManager {
         {
             return false;
         }
-        let starts = self.loc_rib.first_table_unread(peer)
-            && self
-                .adj_ribs_out
-                .get(&peer)
-                .is_none_or(crate::adj_rib_out::AdjRibOut::is_empty);
+        let starts = self.first_table_waits(peer);
         let Some(mut keys) = self.loc_rib.take_first_table_page(peer) else {
             return false;
         };
@@ -3482,6 +3488,15 @@ impl RibManager {
             drop(self.take_owing(peer));
             self.loc_rib.stop_first_table_scan(peer);
             self.drop_gone_dirty_peer(peer);
+            return;
+        }
+        if family.is_unicast()
+            && self.first_table_waits(peer)
+            && let Some(mut owing) = self.take_owing(peer)
+        {
+            let index = family.unicast_index();
+            owing.start_cursor(index, self.owed_rows[index].head());
+            self.put_owing(peer, owing);
             return;
         }
         // A regrouped receiver must capture its group's table on the recovery tick.
