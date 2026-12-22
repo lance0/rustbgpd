@@ -3322,20 +3322,31 @@ impl PeerManager {
             "peer-group configuration change",
         );
         let mut signals = Vec::with_capacity(matched.len());
-        // The import policy each range gives its members, compiled once.
-        let mut next_imports = std::collections::HashMap::new();
+        // Whether the next import policy differs, decided once for each range
+        // and installed policy: the comparison can compile both.
+        let mut compared = Vec::new();
         for (peer_key, range) in &matched {
             let managed = &self.peers[peer_key];
-            let next_import = next_imports
-                .entry((range.addr, range.prefix_len, managed.rfc8212_external))
-                .or_insert_with(|| {
-                    self.resolve_next_accept(peer_key, managed)
-                        .map(|next| next.import_policy)
+            let same = |(seen, installed, _): &&(_, &Option<_>, bool)| {
+                *seen == (range.addr, range.prefix_len, managed.rfc8212_external)
+                    && **installed == managed.import_policy
+            };
+            let import_changes = if let Some((.., changes)) = compared.iter().find(same) {
+                *changes
+            } else {
+                let next = self.resolve_next_accept(peer_key, managed);
+                let changes = next.is_none_or(|mut next| {
+                    let installed = managed.import_policy.as_ref();
+                    retain_installed_policy(installed, &mut next.import_policy);
+                    next.import_policy != managed.import_policy
                 });
-            let import_changes = next_import.clone().is_none_or(|mut next| {
-                retain_installed_policy(managed.import_policy.as_ref(), &mut next);
-                next != managed.import_policy
-            });
+                compared.push((
+                    (range.addr, range.prefix_len, managed.rfc8212_external),
+                    &managed.import_policy,
+                    changes,
+                ));
+                changes
+            };
             // Retention would keep routes the next import policy may reject.
             let purge_routes = import_changes
                 || purge_ranges.contains(&(

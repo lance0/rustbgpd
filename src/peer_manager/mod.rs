@@ -3459,8 +3459,8 @@ impl PeerManager {
                 // A member that ended after the commit never got the reset:
                 // withdraw what it left behind.
                 self.retention.claim_on_retirement.clear();
-                if let Err(error) = boxed(|| self.settle_snapshot_imports()).await {
-                    outcome.failures.push(error);
+                if let Err(unsettled) = boxed(|| self.settle_snapshot_imports()).await {
+                    outcome.not_withdrawn = unsettled;
                 }
                 let _ = reply.send(outcome);
             }
@@ -4143,7 +4143,7 @@ impl PeerManager {
                         self.metrics.record_policy_generation_loaded();
                             let result = boxed(|| self.settle_snapshot_imports()).await;
                             if let Some(ack) = ack {
-                                let _ = ack.send(result);
+                                let _ = ack.send(result.map_err(|failed| failed.join("; ")));
                             }
                         }
                         Some(InternalCommand::PlanAcceptedTransactionConfig {
