@@ -56,7 +56,7 @@ Eligible reads may run between outbound slices and inside owned work, once they 
 | Class | Model caller | Variants |
 |---|---|---|
 | Eligible, cancelable | `read` | `QueryState`, `QueryImportPolicyTermHits`, `ExplainImportPolicy`, `ListRejectedRoutes`, `ListPrePolicyRoutes` |
-| Eligible, sends a frame | `refresh` | `SendRouteRefresh` |
+| Eligible, may send a frame | `refresh` | `SendRouteRefresh` |
 | Barrier, cancelable | `snapshot` | `ConfirmDownImport`, `QueryWarmCheckpointState` |
 | Barrier with its own wait | `replay` | `ReplayOutbound` |
 | Barrier, close | `stop` | `Stop`, `StopForReconnect`, `BfdDown`, `Shutdown`, `ShutdownForReplacement`, `PurgeReset`, `AdministrativeReset`, `CollisionDump`, `ResetTcpAoAfterFailedMutation`, `ResetEvpnRecoverySession` |
@@ -66,7 +66,9 @@ Eligible reads may run between outbound slices and inside owned work, once they 
 | Barrier, mutation | `change` | `Start`, `StartInbound`, `RevalidateImport`, `UpdateImportPolicy`, `PurgeImportRetention`, `EndRetainedThrough`, `UpdateExportPolicy`, `UpdateRuntimeConfig`, `UpdateGracefulShutdown`, `ActivateMaxPrefixMetrics`, `ClaimCollisionPromotion`, `ApplyTcpAoAddOnly`, `ApplyTcpAoSelection`, `CommitTcpAoSelection`, `ApplyTcpAoDelete` |
 | Barrier, TCP-AO check | `change` | `PreflightTcpAoAddOnly`, `PreflightTcpAoSelection`, `ObserveTcpAoSelection`, `PreflightTcpAoDelete` |
 
-Four mutations can end the session as a side effect: `UpdateRuntimeConfig` when it lowers a prefix limit below the current count, and the three `ApplyTcpAo*` commands when the kernel leaves a key change half applied. They count as mutations, so owned work does not stop for them.
+`refresh` models the frame that `SendRouteRefresh` can send. When `answer_route_refresh` can replay retained input instead, it queues that work without sending the frame. The command still has the same place in the queue.
+
+Five mutations can end the session as a side effect. `UpdateRuntimeConfig` can lower a prefix limit below the current count. `UpdateImportPolicy` can install limits with the policy, acknowledge the change and then stop the session when it enforces the limits. The three `ApplyTcpAo*` commands can leave a key change half applied in the kernel. These are mutations, so owned work does not stop for them.
 
 ## Action map
 
