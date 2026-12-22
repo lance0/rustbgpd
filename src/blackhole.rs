@@ -1311,10 +1311,11 @@ where
 /// installed.
 ///
 /// Only candidates that could be installed are written ahead: as many as
-/// the active cap still allows, and no more than the receipt can hold, in
-/// admission order. The rest are refused as `active_limit_exceeded` and
-/// retried next pass, which is also when a slot freed by a failed install
-/// is used.
+/// the active cap still allows, and no more than the receipt can hold.
+/// Missing discards that are still wanted come first, then admission order. A
+/// prefix that the receipt names already needs no more room in it. The rest
+/// are refused as `active_limit_exceeded` and retried next pass, which is also
+/// when a slot freed by a failed install is used.
 #[expect(
     clippy::too_many_lines,
     reason = "write-ahead bound, admission, shutdown cancellation and install outcomes stay in one ordered pass"
@@ -1323,7 +1324,7 @@ async fn install_eligible<F>(
     fib: &mut F,
     metrics: &BgpMetrics,
     state: &mut ReconcilerState,
-    mut eligible: Vec<Candidate>,
+    mut candidates: Vec<Candidate>,
     statuses: &mut Vec<BlackholeStatus>,
     current_rejected: &mut HashSet<RejectedBlackhole>,
     shutdown: &CancellationToken,
@@ -1331,22 +1332,30 @@ async fn install_eligible<F>(
 where
     F: BlackholeFib,
 {
-    let receipt_room = owned_state::MAX_PREFIXES.saturating_sub(state.ownership.prefixes.len());
-    let ahead = state
+    // A missing wanted row may still be in the kernel. It gets its own slot back
+    // before a new row can take it.
+    candidates.sort_by_key(|candidate| !state.missed.contains_key(&candidate.prefix));
+    let mut receipt_room = owned_state::MAX_PREFIXES.saturating_sub(state.ownership.prefixes.len());
+    let headroom = state
         .limits
         .headroom(state.active_count())
-        .unwrap_or(usize::MAX)
-        .min(receipt_room)
-        .min(eligible.len());
-    for candidate in eligible.split_off(ahead) {
-        reject_for_limit(
-            state,
-            metrics,
-            statuses,
-            current_rejected,
-            &candidate,
-            "active_limit_exceeded",
-        );
+        .unwrap_or(usize::MAX);
+    let mut eligible = Vec::new();
+    for candidate in candidates {
+        let new_receipt = usize::from(!state.ownership.prefixes.contains(&candidate.prefix));
+        if eligible.len() < headroom && new_receipt <= receipt_room {
+            receipt_room -= new_receipt;
+            eligible.push(candidate);
+        } else {
+            reject_for_limit(
+                state,
+                metrics,
+                statuses,
+                current_rejected,
+                &candidate,
+                "active_limit_exceeded",
+            );
+        }
     }
     if eligible.is_empty() {
         return false;
@@ -1806,9 +1815,12 @@ async fn reap_or_report_adopted<F>(
             adoption.pending.remove(&prefix);
             continue;
         }
-        // Never reap a desired prefix, or a row that the dump did not show.
-        if desired.contains(&prefix) || presences.get(&prefix) != Some(&KernelRoutePresence::Marker)
-        {
+        if desired.contains(&prefix) {
+            continue;
+        }
+        // The row can still be there, so say that it waits for a later dump.
+        if presences.get(&prefix) != Some(&KernelRoutePresence::Marker) {
+            upsert_blackhole_status(statuses, adopted_failure_status(prefix, "remove_deferred"));
             continue;
         }
         if !reapable {
@@ -2024,7 +2036,8 @@ async fn drain_owned_until<F>(
             break;
         }
         if dumps < SHUTDOWN_DUMPS {
-            tokio::time::sleep(SHUTDOWN_DUMP_PAUSE).await;
+            let next = tokio::time::Instant::now() + SHUTDOWN_DUMP_PAUSE;
+            tokio::time::sleep_until(next.min(deadline)).await;
         }
     }
     metrics.set_blackhole_discard_active(state.active_count());
@@ -7062,6 +7075,93 @@ pub(super) mod tests {
         assert_eq!(state.ownership.prefixes.len(), owned_state::MAX_PREFIXES);
     }
 
+    /// A full receipt refuses only prefixes that it does not name yet. A
+    /// wanted discard that vanished from the kernel is installed again.
+    #[tokio::test]
+    async fn full_receipt_still_repairs_a_missing_discard() {
+        let (new, vanished) = (v4_host(1), v4_host(2));
+        let filler = (1..owned_state::MAX_PREFIXES).map(|i| {
+            let i = u32::try_from(i).unwrap();
+            Prefix::V4(Ipv4Prefix::new(Ipv4Addr::from(0x0a00_0000 + i), 32))
+        });
+        let mut state = ReconcilerState::new(
+            enabled(),
+            deferred_adoption().reap_after,
+            OwnershipState::ephemeral(filler.chain([vanished])),
+        );
+        state.adoption.swept = true;
+        assert_eq!(state.ownership.prefixes.len(), owned_state::MAX_PREFIXES);
+        let mut fib = FakeFib::default();
+
+        let statuses = pass(&mut state, &mut fib, blackholed(&[new, vanished])).await;
+        assert_eq!(fib.installed, [vanished].into());
+        assert_eq!(
+            reason_of(&statuses, vanished),
+            (BlackholeState::Installed, "installed")
+        );
+        assert_eq!(
+            reason_of(&statuses, new),
+            (BlackholeState::Rejected, "active_limit_exceeded")
+        );
+        assert_eq!(state.ownership.prefixes.len(), owned_state::MAX_PREFIXES);
+    }
+
+    /// A discard left by the previous run stays visible while the dumps leave
+    /// it out, and is deleted by the first dump that shows it.
+    #[tokio::test(start_paused = true)]
+    async fn unclaimed_leftover_that_a_dump_leaves_out_is_reported() {
+        let prefix = v4_host(1);
+        let mut state = state_with_receipt([prefix]);
+        let mut fib = FakeFib::default();
+        fib.installed.insert(prefix);
+        fib.omit_dumps.insert(prefix, 2);
+        tokio::time::advance(state.adoption.reap_after - tokio::time::Instant::now()).await;
+        for _ in 0..2 {
+            let statuses = pass(&mut state, &mut fib, Vec::new()).await;
+            assert_eq!(
+                reason_of(&statuses, prefix),
+                (BlackholeState::Failed, "remove_deferred")
+            );
+            assert_eq!(fib.remove_calls, []);
+        }
+        pass(&mut state, &mut fib, Vec::new()).await;
+        assert_eq!(fib.remove_calls, [prefix]);
+        assert!(state.ownership.prefixes.is_empty());
+    }
+
+    /// The pause between two shutdown dumps ends with the cleanup deadline.
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_dump_pause_ends_at_the_deadline() {
+        let prefix = v4_host(1);
+        let mut state = state_with_receipt([]);
+        let mut fib = FakeFib::default();
+        pass(&mut state, &mut fib, blackholed(&[prefix])).await;
+        fib.omit_dumps.insert(prefix, 1);
+        let deadline = tokio::time::Instant::now() + SHUTDOWN_DUMP_PAUSE / 5;
+        drain_owned_until(&mut fib, &BgpMetrics::new(), &mut state, deadline).await;
+        assert!(tokio::time::Instant::now() <= deadline + Duration::from_millis(1));
+        assert_eq!(state.ownership.prefixes, [prefix].into());
+    }
+
+    /// A dump leaves out the discard that fills the cap while another prefix waits.
+    /// The missing one gets its slot back, or the kernel would hold two.
+    #[tokio::test(start_paused = true)]
+    async fn skipped_row_keeps_its_slot_under_the_cap() {
+        for (old, new) in [(1, 2), (2, 1)] {
+            let (old, new) = (v4_host(old), v4_host(new));
+            let mut fib = FakeFib::default();
+            let mut state = ReconcilerState::new(
+                capped(1),
+                tokio::time::Instant::now() + Duration::from_hours(1),
+                OwnershipState::ephemeral([]),
+            );
+            pass_with(capped(1), &mut state, &mut fib, blackholed(&[old])).await;
+            fib.omit_dumps.insert(old, 1);
+            pass_with(capped(1), &mut state, &mut fib, blackholed(&[old, new])).await;
+            assert_eq!(fib.installed, [old].into());
+        }
+    }
+
     /// While the receipt cannot be written ahead, new installs are refused
     /// and retried; the first successful write restores them.
     #[tokio::test]
@@ -7996,8 +8096,8 @@ pub(super) mod tests {
             !owned_rows.contains("blackhole"),
             "owned IPv4 discard stranded at shutdown: {owned_rows}"
         );
-        assert!(state.owned.is_empty());
-        assert!(state.ownership.prefixes.is_empty());
+        // No read showed the first discard, so its receipt stays.
+        assert_eq!(state.ownership.prefixes, [foreign].into());
     }
 
     #[cfg(target_os = "linux")]
@@ -8081,7 +8181,7 @@ pub(super) mod tests {
             "2048",
         ]);
         pass(&mut state, &mut fib, Vec::new()).await;
-        assert!(!state.owned.contains_key(&v6_prefix));
+        assert!(state.missed.contains_key(&v6_prefix));
         let v6_rows = ip_cmd(&["-6", "route", "show", "table", "main", v6_text]);
         assert!(
             v6_rows
