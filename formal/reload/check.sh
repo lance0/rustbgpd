@@ -61,7 +61,9 @@ drop contents-after-sessions Paired
 reject former-order Paired 's/Dropped = {}/Dropped = {"continuing-unchanged", "retiring-gate", "both-gates", "rebind-keeps-gate", "gate-restored-last", "contents-after-sessions"}/' ''
 
 reject no-hold-for-live-settings Paired '' 's/^HotHolds == .*/HotHolds == {}/'
-reject rebind-not-deferred Paired '' 's/<<old.knob, old.shape>> # <<c.knob, c.shape>> ->/FALSE ->/'
+reject rebind-not-deferred Paired '' 's/<<sess\[s\].knob, sess\[s\].shape>> # <<c.knob, c.shape>> ->/FALSE ->/'
+reject waiting-port-misjudged Paired 's/{a, b}/{a}/;/^SYMMETRY/d;s/MaxGen = 1/MaxGen = 2/' \
+    's/<<sess\[s\].knob, sess\[s\].shape>> # <<c.knob, c.shape>> ->/<<old.knob, old.shape>> # <<c.knob, c.shape>> ->/'
 reject dynamic-not-deferred Paired '' '/^Plan(/i\NoDefer == FALSE
 s/\[\] Deferred(s, c, hotGroup) ->/[] NoDefer ->/'
 reject hold-ends-on-reconnect Paired '' "/^Reconnect(s)/,/^\$/{s/up = TRUE\\]/&  \\/\\\\ holds' = holds \\\\ {s}/;s/gate, holds, swap/gate, swap/}"

@@ -65,7 +65,7 @@ Plan(s, old, c, hotGroup) ==
     ELSE
         CASE ~sess[s].live -> "none"
           [] s \notin c.roster -> "rebind"
-          [] <<old.knob, old.shape>> # <<c.knob, c.shape>> -> "rebind"
+          [] <<sess[s].knob, sess[s].shape>> # <<c.knob, c.shape>> -> "rebind"
           [] OTHER -> "keep"
 With(p) == {s \in Sess : plan[s] \in p}
 \* A session that ends, or waits to reconnect, keeps its old chains.
@@ -78,7 +78,7 @@ Retires == {"remove", "replace", "defer", "rebind"}
 Moves(s, c) ==
     \/ sess[s].chain # c.chain \/ sess[s].dat # Dat(s, Now)
     \/ sess[s].knob # Set(s, c, "knob")
-    \/ Gated(s) /\ Now.gate # c.gate
+    \/ Gated(s) /\ gate[s] # {<<c.gate, G(s, Now)[2]>>}
 InPlace(c, p) ==
     /\ c.data # Now.data
     /\ Rule("continuing-unchanged") =>
@@ -116,8 +116,6 @@ Init ==
 
 Begin ==
     /\ pc = "idle" /\ tries < MaxGen
-    \* The owner loop runs a due port reconcile before its next command.
-    /\ \A s \in Sess : ~Pending(s)
     /\ \E chain \in Versions("chain"), dat \in Versions("data"), gat \in Versions("gate"),
           knob \in Versions("knob"), shape \in Versions("shape"),
           roster \in Rosters(Now), groupPolicy \in BOOLEAN :
@@ -337,10 +335,11 @@ Paired == \A s \in Sess : CanSend(s) => \E i \in 1..Len(cfgs) : Matches(s, cfgs[
 
 \* A session that may already have sent a route sees no gate beyond the two
 \* configurations' own, so a route both advertise is not withdrawn on the way.
+\* A port still waiting for its rebind starts from the gate it kept.
 \* A session this generation started has sent nothing yet.
 NoFlap == pc # "idle" => \A s \in Sess :
     CanSend(s) /\ Gated(s) /\ Old(s).live /\ sess[s].shape = Old(s).shape =>
-        gate[s] \subseteq {G(s, Now), G(s, Next1)}
+        gate[s] \subseteq before[2][s] \cup {G(s, Now), G(s, Next1)}
 
 \* A rolled-back generation leaves every session on what it ran before.
 RolledBack == pc = "release" /\ outcome = "undone" =>

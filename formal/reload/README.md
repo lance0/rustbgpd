@@ -6,18 +6,18 @@ Use Java (tested with OpenJDK 21), Bash and GNU coreutils. The recipe downloads 
 
 ## What is checked
 
-Each session runs one tuple: export chain, the dataset contents its chain and its gate read, the gate itself, the export settings a live session can take, and the settings that need a new session. A session's chain, its gate, both or neither may read the dataset. Every part of a configuration may stay, change or return to an earlier version. Sessions are static, dynamic or interface-only. They may drop and reconnect at any step.
+Each session runs one tuple: export chain, the dataset contents its chain and its gate read, the gate itself, the export settings a live session can take, and the settings that need a new session. A session's chain, its gate, both or neither may read the dataset. Every part of a configuration may stay, change or return to an earlier version. Sessions are static, dynamic or interface-only. They may drop and reconnect at any step, and a second reload may start while a port still waits for its rebind.
 
 | Invariant | Meaning |
 |---|---|
 | `Paired` | A session that can send runs entirely one configuration, old or new. A route change, a publication or a resync can run the exporter at any time, so this must hold in every state. An additional gate is allowed because it only suppresses routes. |
-| `NoFlap` | A session that may already have sent routes sees no gate beyond those of the two configurations. A route that both advertise is not withdrawn on the way. |
+| `NoFlap` | A session that may already have sent routes sees no gate beyond those of the two configurations and the one it already had. A route that both advertise is not withdrawn on the way. |
 | `RolledBack` | A failed generation leaves every session and gate on what it had before. |
 | `Applied` | An applied generation reaches every static and bound session, and only the new gate remains. Dynamic members may keep the old tuple until they reconnect. |
 | `HoldReleased` | No export hold outlives its generation. A fail-stop keeps it, because the daemon exits. |
 | `Progress` | An unfinished generation always has a next step. |
 
-TLC explores two sessions through one reload (5,071,765 distinct states, up to swapping the two) and one session through two reloads (5,478,250). The recipe fails if any action is never taken. These are the only bounds; there is no trace-length cutoff.
+TLC explores two sessions through one reload (5,071,765 distinct states, up to swapping the two) and one session through two reloads (7,404,698). The recipe fails if any action is never taken. These are the only bounds; there is no trace-length cutoff.
 
 The recipe then removes one rule at a time, through `Dropped` or by editing a temporary copy. It checks only the named invariant, and TLC must report it and exit with status 12, so a parse error, a timeout or another violation fails the run.
 
@@ -34,6 +34,7 @@ The recipe then removes one rule at a time, through `Dropped` or by editing a te
 | All of the above except the frozen copy and the closing order, which is how reloads used to run | `Paired` |
 | Hold covers sessions taking new settings in place | `Paired` |
 | A port awaiting rebind keeps its chains | `Paired` |
+| A second reload judges a waiting port by the settings its session runs | `Paired` |
 | A dynamic member awaiting reconnect keeps its chains | `Paired` |
 | Hold survives a reconnect | `Paired` |
 | Hold covers the rollback | `Paired` |
@@ -52,7 +53,7 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 
 | Model action | Implementation |
 |---|---|
-| `Begin`, `Plan` | `plan_reload_peer_actions` in `src/config/mod.rs`; `resolve_reload_generation` in `src/peer_manager/generation.rs`; `dynamic_policy_deferred` in `src/peer_manager/inbound.rs`; `peer_group_hot_cohort` in `src/peer_manager/policy.rs` |
+| `Begin`, `Plan` | `plan_reload_peer_actions` in `src/config/mod.rs`; `resolve_reload_generation` in `src/peer_manager/generation.rs`; `binding_needs_replacement` in `src/peer_manager/unnumbered.rs`; `dynamic_policy_deferred` in `src/peer_manager/inbound.rs`; `peer_group_hot_cohort` in `src/peer_manager/policy.rs` |
 | `InPlace` | `dataset_change_needs_new_handles` in `src/peer_manager/generation.rs`; `PreparedDatasetGeneration::rebind` in `src/config/mod.rs` |
 | `Reject` | early returns of `apply_reload_generation_inner` and `apply_resolved_generation` in `src/peer_manager/generation.rs` |
 | `TakeHold`, `Release` | `hot_export_holds` in `src/peer_manager/lifecycle.rs`; `set_export_reload_holds` in `src/peer_manager/generation.rs`; `export_reload_held` in `crates/rib/src/manager/outbound_credit.rs` |
@@ -80,5 +81,4 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 - Batching of the policy walk. Sessions take their chains one at a time in any order, which allows every batch order.
 - Several datasets changing in one reload. `Reload` gives contents one version that changes in a single step; see the known counterexample above.
 - A closing gate install that fails and is retried later. The code keeps both gates until the retry; the model closes them before the generation ends.
-- A second reload while a port rebind is still waiting for a retry. The owner loop runs a due reconcile before its next command, and the model assumes it finishes.
 - Time, and progress under a RIB that never replies.
