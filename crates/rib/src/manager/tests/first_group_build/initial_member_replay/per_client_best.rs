@@ -6,6 +6,7 @@
 use rustbgpd_policy::{Policy, PolicyAction, PolicyChain};
 
 mod cohort;
+mod owed_withdrawal;
 
 use super::*;
 use crate::manager::tests::lifecycle::test_session_routes_received;
