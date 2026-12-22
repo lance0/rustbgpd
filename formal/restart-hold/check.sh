@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Run from the workspace root.
+set -euo pipefail
+model=formal/restart-hold/RestartHold
+# shellcheck source=formal/tlc.sh
+source formal/tlc.sh
+
+for focus in unicast flow both; do
+    echo "Restart hold: $focus"
+    sed "s/Focus = .*/Focus = \"$focus\"/" "$model.cfg" >"$work/$module.cfg"
+    check_model 180s 2
+done
+
+# Lose the withdrawal for a writer that missed the pre-hold replacement.
+reject full-writer RemovedGone 's/Omit = "none"/Omit = "owed"/'
+# Keep only unicast across a GR flap.
+reject missing-rule RemovedGone 's/Focus = "unicast"/Focus = "flow"/;s/Omit = "none"/Omit = "flow-carry"/'
+# Keep outright removals, but forget an unread replacement of either kind.
+for focus in unicast flow; do
+    reject "unread-$focus" RemovedGone \
+        "s/Focus = \"unicast\"/Focus = \"$focus\"/;s/Omit = \"none\"/Omit = \"replacement\"/"
+done
+# Protect a departed source just because its winner is frozen, or remove a
+# learned replacement that the client actually read and the source still offers.
+reject frozen-winner RemovedGone 's/Omit = "none"/Omit = "live-check"/'
+reject read-rule LearnedKept 's/Focus = "unicast"/Focus = "flow"/;s/Omit = "none"/Omit = "protect"/'
+# Drop a learned rule because its source sent it again inside the hold.
+reject sent-again LearnedKept 's/Focus = "unicast"/Focus = "flow"/;s/Omit = "none"/Omit = "sent-again"/'
+# A stale carry must not withdraw a rule injected again while disconnected.
+reject reinjected InjectedKept 's/IF IsLocal(r.local\[k\]) THEN r.local\[k\]/IF IsLocal(r.local[k]) THEN IF k \\in p.carry THEN "absent" ELSE r.local[k]/'

@@ -1,0 +1,620 @@
+//! An export input that changes while a family's selection is held.
+//!
+//! A hold can start after clients already have routes. The change must then
+//! reach them at the release even though no winner changed. Each case ends by
+//! comparing every client with one that joins after the release. That client
+//! is private on purpose: a grouped one would adopt the table under test.
+
+use rustbgpd_policy::datasets::{DatasetBindings, DatasetData, DatasetHandle, DatasetKind};
+use rustbgpd_policy::rpol::RpolFile;
+use rustbgpd_policy::sets::{AsnSet, SetStore};
+
+use super::*;
+use crate::update::DatasetSwap;
+
+const SOURCE: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
+const WAITER: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 9);
+const FRESH: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 99);
+/// Origin AS and route target of each of the source's two rows.
+const ROWS: [(u32, u16); 2] = [(65_101, 101), (65_102, 102)];
+/// More keys than any case touches.
+const LEDGER: usize = 100;
+const RTC: (Afi, Safi) = (Afi::Ipv4, Safi::RtConstrain);
+
+const FAMILIES: [(Afi, Safi); 6] = [
+    (Afi::Ipv4, Safi::Unicast),
+    (Afi::Ipv4, Safi::MplsVpn),
+    (Afi::Ipv4, Safi::LabeledUnicast),
+    (Afi::L2Vpn, Safi::Evpn),
+    (Afi::Ipv4, Safi::FlowSpec),
+    (Afi::BgpLs, Safi::BgpLs),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Change {
+    /// The dataset denies the first row; `bounded` names the swap.
+    Dataset { bounded: bool },
+    /// The retained source reconnects with the other client role.
+    ClientRole { to: bool },
+    /// Each client's export policy starts or stops denying the first row.
+    Policy { deny: bool },
+    /// Each client swaps its interest from the first row to the second.
+    RouteTargets,
+}
+
+/// A client and the table its updates have left it with.
+struct Client {
+    peer: PeerId,
+    rx: mpsc::Receiver<OutboundRouteUpdate>,
+    table: BTreeMap<String, String>,
+}
+
+impl Client {
+    fn read(&mut self) {
+        fn put(
+            table: &mut BTreeMap<String, String>,
+            key: impl std::fmt::Debug,
+            attributes: &AttrSet,
+        ) {
+            table.insert(format!("{key:?}"), format!("{attributes:?}"));
+        }
+        fn gone<K: std::fmt::Debug>(
+            table: &mut BTreeMap<String, String>,
+            keys: impl IntoIterator<Item = K>,
+        ) {
+            for key in keys {
+                table.remove(&format!("{key:?}"));
+            }
+        }
+        let table = &mut self.table;
+        while let Ok(update) = self.rx.try_recv() {
+            gone(table, &update.withdraw);
+            gone(table, update.shared_withdraw.iter());
+            gone(table, &update.vpn_withdraw);
+            gone(table, &update.labeled_withdraw);
+            gone(table, &update.evpn_withdraw);
+            gone(table, &update.flowspec_withdraw);
+            gone(table, &update.bgpls_withdraw);
+            for route in update.announce.iter() {
+                if update.announce_source_exclusion != Some(route.peer) {
+                    put(table, (route.prefix, route.path_id), &route.attributes);
+                }
+            }
+            for route in update.vpn_announce.iter() {
+                put(table, route.key(), &route.attributes);
+            }
+            for route in &update.labeled_announce {
+                put(table, route.key(), &route.attributes);
+            }
+            for route in update.evpn_announce.iter() {
+                put(table, route.key(), &route.attributes);
+            }
+            for route in &update.flowspec_announce {
+                put(table, route.selection_key(), &route.attributes);
+            }
+            for route in &update.bgpls_announce {
+                put(table, route.key(), &route.attributes);
+            }
+        }
+    }
+}
+
+fn tagged(attributes: &mut Arc<AttrSet>, (origin_as, target): (u32, u16)) {
+    AttrSet::edit(attributes, |attrs| {
+        attrs.push(PathAttribute::AsPath(AsPath {
+            segments: vec![AsPathSegment::AsSequence(vec![origin_as])],
+        }));
+        attrs.push(PathAttribute::ExtendedCommunities(vec![rt(target)]));
+    });
+}
+
+/// The source's two rows of `family`.
+fn send_rows(manager: &mut RibManager, family: (Afi, Safi), preference: u32) {
+    fn rows<R>(make: impl Fn(u8) -> R, attributes: impl Fn(&mut R) -> &mut Arc<AttrSet>) -> Vec<R> {
+        (1..)
+            .zip(ROWS)
+            .map(|(octet, row)| {
+                let mut route = make(octet);
+                tagged(attributes(&mut route), row);
+                route
+            })
+            .collect()
+    }
+    let peer = peer_v4(SOURCE);
+    let mut update = (vec![], vec![], vec![]);
+    let other = match family.1 {
+        Safi::Unicast => {
+            update.0 = rows(
+                |octet| {
+                    let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, octet, 0), 24);
+                    let mut route = make_route(prefix, SOURCE);
+                    route.origin_type = crate::route::RouteOrigin::Ibgp;
+                    route.peer_router_id = SOURCE;
+                    route
+                },
+                |route| &mut route.attributes,
+            );
+            None
+        }
+        Safi::FlowSpec => {
+            update.1 = rows(
+                |octet| {
+                    let mut route = make_flowspec_route(SOURCE);
+                    let prefix = Ipv4Prefix::new(Ipv4Addr::new(192, 0, octet, 0), 24);
+                    route.rule.components =
+                        vec![rustbgpd_wire::FlowSpecComponent::DestinationPrefix(
+                            rustbgpd_wire::FlowSpecPrefix::V4(prefix),
+                        )];
+                    route.origin_type = crate::route::RouteOrigin::Ibgp;
+                    route.peer_router_id = SOURCE;
+                    route
+                },
+                |route| &mut route.attributes,
+            );
+            None
+        }
+        Safi::Evpn => {
+            update.2 = rows(
+                |octet| make_evpn_imet(SOURCE, u32::from(octet)),
+                |route| &mut route.attributes,
+            );
+            None
+        }
+        Safi::MplsVpn => Some(RibUpdate::VpnRoutesReceived {
+            peer,
+            session_id: 1,
+            announced: rows(
+                |octet| make_vpn_rib_route(SOURCE, octet, 100, preference),
+                |route| &mut route.attributes,
+            ),
+            withdrawn: vec![],
+        }),
+        Safi::LabeledUnicast => Some(RibUpdate::LabeledRoutesReceived {
+            peer,
+            session_id: 1,
+            announced: rows(
+                |octet| make_labeled_rib_route(SOURCE, octet, 100, preference),
+                |route| &mut route.attributes,
+            ),
+            withdrawn: vec![],
+        }),
+        Safi::BgpLs => Some(RibUpdate::BgpLsRoutesReceived {
+            peer,
+            session_id: 1,
+            announced: rows(
+                |octet| make_bgpls_route(SOURCE, octet, preference),
+                |route| &mut route.attributes,
+            ),
+            withdrawn: vec![],
+        }),
+        _ => unreachable!(),
+    };
+    let (announced, flowspec_announced, evpn_announced) = update;
+    manager.handle_update(other.unwrap_or(RibUpdate::RoutesReceived {
+        peer,
+        session_id: 1,
+        announced,
+        withdrawn: vec![],
+        flowspec_announced,
+        flowspec_withdrawn: vec![],
+        evpn_announced,
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    }));
+    drain_route_chunks(manager);
+}
+
+fn dataset(name: &str, denied: &[u32]) -> Arc<DatasetHandle> {
+    Arc::new(DatasetHandle::new(
+        name,
+        DatasetKind::Asn,
+        DatasetData::Asn(AsnSet::new(denied.iter().copied())),
+    ))
+}
+
+/// Rejects the origin ASes `denied` lists.
+fn policy(denied: &Arc<DatasetHandle>) -> PolicyChain {
+    let name = denied.name();
+    let mut bindings = DatasetBindings::new();
+    bindings.insert(Arc::clone(denied));
+    let compiled = RpolFile::parse(&format!(
+        "dataset asn-set {name}\n\
+         policy p {{ term t {{ if route.origin-as in {name} {{ reject }} accept }} }}"
+    ))
+    .unwrap()
+    .compile_policy_bound("p", &[], &mut SetStore::new(), &bindings)
+    .unwrap()
+    .unwrap();
+    PolicyChain::from_named(vec![rustbgpd_policy::NamedPolicy::from_rpol(
+        "p".to_string(),
+        Arc::new(compiled),
+    )])
+}
+
+struct Case {
+    manager: RibManager,
+    family: (Afi, Safi),
+    sendable: Vec<(Afi, Safi)>,
+    clients: Vec<Client>,
+    /// The source and waiter sessions, kept up.
+    others: Vec<Client>,
+}
+
+impl Case {
+    fn up(
+        &mut self,
+        addr: Ipv4Addr,
+        session_id: u64,
+        route_reflector_client: bool,
+        export_policy: Option<PolicyChain>,
+    ) -> Client {
+        let peer = peer_v4(addr);
+        let (outbound_tx, rx) = mpsc::channel(4096);
+        self.manager
+            .handle_update(RibUpdate::SetPeerGracefulRestartContext {
+                peer,
+                session_id,
+                peer_restart_state: false,
+                peer_gr_helper: true,
+                peer_restart_time: 120,
+                peer_gr_families: vec![self.family],
+                peer_enhanced_refresh: false,
+                peer_llgr_families: vec![],
+                local_llgr_stale_time: 0,
+            });
+        self.manager.handle_update(RibUpdate::PeerUp {
+            peer,
+            session_id,
+            supersedes: std::num::NonZeroU64::new(session_id - 1),
+            peer_router_id: addr,
+            peer_asn: 65_000,
+            outbound_tx,
+            export_policy,
+            sendable_families: self.sendable.clone(),
+            is_ebgp: false,
+            route_reflector_client,
+            orr_vantage: None,
+            per_client_best: false,
+            interpret_rfc1997: true,
+            add_path_send_families: vec![],
+            negotiated_orf_recv: vec![],
+            negotiated_llgr_families: vec![],
+        });
+        Client {
+            peer,
+            rx,
+            table: BTreeMap::new(),
+        }
+    }
+
+    fn end_of_rib(&mut self, peer: PeerId, (afi, safi): (Afi, Safi)) {
+        self.manager.handle_update(RibUpdate::EndOfRib {
+            peer,
+            session_id: 1,
+            afi,
+            safi,
+        });
+    }
+
+    /// `peer`'s only interest becomes route target `add`.
+    fn interest(&mut self, peer: PeerId, add: u16, remove: Option<u16>) {
+        let IpAddr::V4(addr) = peer.addr() else {
+            unreachable!()
+        };
+        self.manager.handle_update(RibUpdate::RtcRoutesReceived {
+            peer,
+            session_id: 1,
+            announced: vec![make_rtc_rib_route(addr, add, 100)],
+            withdrawn: remove
+                .map(|target| make_rtc_rib_route(addr, target, 100).key())
+                .into_iter()
+                .collect(),
+        });
+    }
+
+    /// Every session reads between ticks: unread updates keep their credit,
+    /// and a private client is sent nothing more until it has some.
+    fn settle(&mut self) {
+        drain_unicast_release(&mut self.manager);
+        for _ in 0..64 {
+            for client in self.clients.iter_mut().chain(&mut self.others) {
+                client.read();
+            }
+            if !self.manager.resync_tick_pending() {
+                return;
+            }
+            self.manager.resync_dirty_peers_bounded();
+        }
+        panic!("the resync ticks do not finish");
+    }
+
+    fn tables(&self) -> Vec<BTreeMap<String, String>> {
+        self.clients.iter().map(|c| c.table.clone()).collect()
+    }
+
+    /// Export evaluations the clients' shared group has made.
+    fn evaluations(&self) -> u64 {
+        let gid = self.manager.grouped_member_of(self.clients[0].peer);
+        let chain = self.manager.group_ribs[&gid.unwrap()].export_chain.as_ref();
+        chain
+            .unwrap()
+            .term_hit_rows()
+            .iter()
+            .map(|row| row.hits)
+            .sum()
+    }
+
+    /// The source's session drops and its rows are retained as stale.
+    fn retain_source(&mut self) {
+        self.manager.handle_update(RibUpdate::PeerGracefulRestart {
+            session_id: 1,
+            peer: peer_v4(SOURCE),
+            restart_time: 120,
+            stale_routes_time: 360,
+            gr_families: vec![self.family],
+            peer_notification_gr: false,
+            peer_llgr_capable: false,
+            peer_llgr_families: vec![],
+            llgr_stale_time: 0,
+        });
+    }
+
+    /// Hold the family, remembering at most `ledger` of the keys it touches.
+    fn hold(&mut self, ledger: usize) {
+        self.manager
+            .set_deferred_selection_limits_for_test(ledger, usize::MAX);
+        let waiter = self.up(WAITER, 1, false, None);
+        self.others.push(waiter);
+        assert!(self.manager.selection_deferred(self.family));
+    }
+
+    fn release(&mut self) {
+        self.end_of_rib(peer_v4(WAITER), self.family);
+        self.settle();
+        assert!(!self.manager.selection_deferred(self.family));
+    }
+
+    /// Deny the first row by a refresh of the dataset every client's policy
+    /// reads.
+    fn refresh(&mut self, handle: &Arc<DatasetHandle>, bounded: bool) {
+        let prior = handle.pin();
+        let denied = DatasetData::Asn(AsnSet::new([ROWS[0].0]));
+        assert!(handle.refresh(denied).is_some());
+        let (reply, mut result) = oneshot::channel();
+        self.manager
+            .handle_update(RibUpdate::ReevaluatePeerExportPolicies {
+                peers: self.clients.iter().map(|c| c.peer).collect(),
+                swaps: bounded.then(|| {
+                    vec![DatasetSwap {
+                        handle: Arc::clone(handle),
+                        prior,
+                    }]
+                }),
+                reply,
+            });
+        result.try_recv().unwrap().unwrap();
+    }
+
+    fn apply(&mut self, change: Change, handle: &Arc<DatasetHandle>, after: &PolicyChain) {
+        let peers: Vec<_> = self.clients.iter().map(|c| c.peer).collect();
+        match change {
+            Change::Dataset { bounded } => self.refresh(handle, bounded),
+            Change::ClientRole { to } => {
+                let source = self.up(SOURCE, 2, to, None);
+                self.others.push(source);
+            }
+            Change::Policy { .. } => {
+                for peer in peers {
+                    let (reply, mut result) = oneshot::channel();
+                    self.manager
+                        .handle_update(RibUpdate::ReplacePeerExportPolicy {
+                            peer,
+                            expected_registration: None,
+                            export_policy: Some(after.clone()),
+                            reply,
+                        });
+                    result.try_recv().unwrap().unwrap();
+                }
+            }
+            Change::RouteTargets => {
+                for peer in peers {
+                    self.interest(peer, ROWS[1].1, Some(ROWS[0].1));
+                }
+            }
+        }
+    }
+}
+
+/// `clients` clients that already have the source's rows of `family`.
+fn case(
+    family: (Afi, Safi),
+    change: Change,
+    grouped: bool,
+    clients: u8,
+    before: &PolicyChain,
+) -> Case {
+    let (_tx, rx) = mpsc::channel(1);
+    let mut manager = RibManager::new(
+        rx,
+        dummy_query_rx(),
+        None,
+        Some(Ipv4Addr::new(10, 0, 0, 254)),
+        BgpMetrics::new(),
+    )
+    .with_selection_deferral(crate::SelectionDeferralConfig {
+        timeout: Duration::from_hours(1),
+        waiters: vec![crate::SelectionDeferralWaiterConfig {
+            peer: peer_v4(WAITER).into(),
+            families: vec![family],
+        }],
+    });
+    manager.test_force_ungrouped = !grouped;
+    let mut sendable = vec![family];
+    if change == Change::RouteTargets {
+        sendable.push(RTC);
+    }
+    let mut case = Case {
+        manager,
+        family,
+        sendable,
+        clients: vec![],
+        others: vec![],
+    };
+    let source = case.up(SOURCE, 1, change != Change::ClientRole { to: true }, None);
+    case.others.push(source);
+    send_rows(&mut case.manager, family, 100);
+    for last in 0..clients {
+        let addr = Ipv4Addr::new(10, 0, 1, last);
+        let client = case.up(addr, 1, false, Some(before.clone()));
+        if change == Change::RouteTargets {
+            case.interest(client.peer, ROWS[0].1, None);
+            case.end_of_rib(client.peer, RTC);
+        }
+        case.clients.push(client);
+    }
+    case.settle();
+    if matches!(family.1, Safi::Unicast | Safi::MplsVpn) {
+        let gid = case.manager.grouped_member_of(case.clients[0].peer);
+        assert_eq!(gid.is_some(), grouped);
+        for client in &case.clients {
+            assert_eq!(case.manager.grouped_member_of(client.peer), gid);
+        }
+    }
+    let rows = match change {
+        Change::ClientRole { to: true } => 0,
+        Change::Policy { deny: false } | Change::RouteTargets => 1,
+        _ => 2,
+    };
+    let tables = case.tables();
+    assert!(
+        tables.iter().all(|table| table.len() == rows),
+        "{family:?} {change:?} grouped={grouped}: {tables:?}"
+    );
+    case
+}
+
+/// What is wrong with the clients' tables after `change`, if anything. `hold`
+/// is the ledger limit of the hold it happens in; a limit of 0 overflows.
+fn check(
+    family: (Afi, Safi),
+    change: Change,
+    grouped: bool,
+    hold: Option<usize>,
+) -> Result<(), String> {
+    let label = format!("{family:?} {change:?} grouped={grouped} hold={hold:?}");
+    let handle = dataset("denied", &[]);
+    let (open, denying) = (policy(&handle), policy(&dataset("blocked", &[ROWS[0].0])));
+    let (before, after) = match change {
+        Change::Policy { deny: false } => (&denying, &open),
+        Change::Policy { deny: true } => (&open, &denying),
+        _ => (&open, &open),
+    };
+    let mut case = case(family, change, grouped, 2, before);
+    if matches!(change, Change::ClientRole { .. }) {
+        // Before the hold: a row that turns stale inside it is a new winner.
+        case.retain_source();
+        case.settle();
+    }
+    if let Some(ledger) = hold {
+        case.hold(ledger);
+    }
+    let initial = case.tables();
+    case.apply(change, &handle, after);
+    case.settle();
+    if hold.is_some() {
+        // A FlowSpec rule that may no longer be sent does not wait.
+        if family.1 != Safi::FlowSpec && case.tables() != initial {
+            return Err(format!("{label}: sent during the hold"));
+        }
+        case.release();
+    }
+
+    case.manager.test_force_ungrouped = true;
+    let fresh = case.up(FRESH, 1, false, Some(after.clone()));
+    let peer = fresh.peer;
+    case.clients.push(fresh);
+    if change == Change::RouteTargets {
+        case.interest(peer, ROWS[1].1, None);
+        case.end_of_rib(peer, RTC);
+    }
+    assert_eq!(case.manager.grouped_member_of(peer), None, "{label}");
+    case.settle();
+    let rows = match change {
+        Change::ClientRole { to: false } => 0,
+        Change::ClientRole { to: true } | Change::Policy { deny: false } => 2,
+        _ => 1,
+    };
+    let mut tables = case.tables();
+    let fresh = tables.pop().unwrap();
+    assert_eq!(fresh.len(), rows, "{label}: {fresh:?}");
+    tables
+        .iter()
+        .all(|table| *table == fresh)
+        .then_some(())
+        .ok_or_else(|| {
+            let has: Vec<_> = tables.iter().map(BTreeMap::len).collect();
+            format!("{label}: clients have {has:?} rows, a fresh one {rows}")
+        })
+}
+
+#[test]
+fn an_export_change_during_a_hold_reaches_every_client_at_the_release() {
+    let changes = [
+        Change::Dataset { bounded: true },
+        Change::Dataset { bounded: false },
+        Change::ClientRole { to: false },
+        Change::ClientRole { to: true },
+        Change::Policy { deny: true },
+        Change::Policy { deny: false },
+        Change::RouteTargets,
+    ];
+    let mut wrong = Vec::new();
+    for family in FAMILIES {
+        for change in changes {
+            if change == Change::RouteTargets && !matches!(family.1, Safi::MplsVpn | Safi::Evpn) {
+                continue;
+            }
+            for grouped in [true, false] {
+                for hold in [None, Some(LEDGER), Some(0)] {
+                    wrong.extend(check(family, change, grouped, hold).err());
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// A release evaluates a VPN key once for a group, whatever its size: when
+/// the winner changed, when an export input changed, and when both did. A key
+/// nothing touched during the hold is not evaluated.
+#[test]
+fn a_vpn_release_evaluates_each_touched_key_once_for_a_group() {
+    let family = (Afi::Ipv4, Safi::MplsVpn);
+    let change = Change::Dataset { bounded: true };
+    for clients in [1, 8, 32] {
+        for (refreshed, reannounced, evaluated) in [
+            (false, false, 0),
+            (true, false, 2),
+            (false, true, 2),
+            (true, true, 2),
+        ] {
+            let handle = dataset("denied", &[]);
+            let mut case = case(family, change, true, clients, &policy(&handle));
+            case.hold(LEDGER);
+            if refreshed {
+                case.refresh(&handle, true);
+            }
+            if reannounced {
+                send_rows(&mut case.manager, family, 200);
+            }
+            case.settle();
+            let before = case.evaluations();
+            case.release();
+            assert_eq!(
+                case.evaluations() - before,
+                evaluated,
+                "{clients} clients, refreshed={refreshed} reannounced={reannounced}"
+            );
+        }
+    }
+}

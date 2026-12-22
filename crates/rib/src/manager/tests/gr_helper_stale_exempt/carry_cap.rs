@@ -214,3 +214,27 @@ fn paced_group_helper_carry_cap_and_per_family_end_of_rib() {
         assert!(stale.is_empty());
     }
 }
+
+/// A second flap adds its keys to an earlier carry, not beyond the limit.
+#[test]
+fn a_second_flap_keeps_a_full_carry_at_the_limit() {
+    let mut manager = manager_with_dormant_waiter();
+    let peer = peer_v4(OBSERVER);
+    for (session_id, keys) in [(82, 0..CAP - 1), (182, CAP - 2..CAP + 1)] {
+        let _session = register(&mut manager, session_id, false, true);
+        manager.hold_exempt_withdrawn.insert(
+            super::super::HoldWithdrawOwner::Peer(peer),
+            keys.map(|index| padding(index).into()).collect(),
+        );
+        clean_end(&mut manager, session_id);
+    }
+    let carried = &manager.helper_stale_exempt[&peer].keys;
+    assert!(
+        carried
+            .iter()
+            .cloned()
+            .eq((0..CAP).map(|index| padding(index).into())),
+        "one new key fits, {} carried",
+        carried.len()
+    );
+}

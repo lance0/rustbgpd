@@ -1568,6 +1568,10 @@ RT-Constrain release in one turn per family: the release recomputes the
 family's held routes and stages a group-owned VPN table in that turn
 (`recompute_released_selection_family` in
 [`selection_deferral.rs`](../../crates/rib/src/manager/selection_deferral.rs)).
+Each update group evaluates a VPN route once if its winner changed, or if the
+hold recorded it because the route or an export input changed. If the hold
+recorded more than its limit (1,000,000 routes or 64 MiB of keys across all
+families), each group evaluates the whole family.
 That turn still grows with receivers × rows for the pending resync of a
 dirty or forced receiver without an ORR vantage (the tick resyncs dirty and
 forced ORR receivers, one per tick), the candidate scan of an Add-Path, ORR
