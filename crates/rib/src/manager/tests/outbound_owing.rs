@@ -828,6 +828,23 @@ fn route_prefix(index: u32) -> Prefix {
 /// withdrawals stay owed and are lost with the session.
 #[test]
 fn begin_close_flushes_owed_withdrawals() {
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Wake, Waker};
+
+    // The reply wakes the waiter inside the turn. Sampling only after
+    // handle_update returns would miss an acknowledgement before the flush.
+    struct AtReply {
+        writer: mpsc::Sender<OutboundRouteUpdate>,
+        queued: AtomicUsize,
+    }
+    impl Wake for AtReply {
+        fn wake(self: Arc<Self>) {
+            let queued = self.writer.max_capacity() - self.writer.capacity();
+            self.queued.store(queued, Ordering::Relaxed);
+        }
+    }
+
     let mut manager = manager(1 << 20);
     let mut source = up(&mut manager, peer_v4(SOURCE), evpn_sendable());
     let peer = peer_v4(Ipv4Addr::new(10, 0, 9, 1));
@@ -851,8 +868,29 @@ fn begin_close_flushes_owed_withdrawals() {
     send_all(&mut source);
     assert_eq!(owed(&manager, peer, EVPN), 25);
     assert!(held(&mut rx).is_empty(), "spent credit queues nothing");
-    manager.handle_update(RibUpdate::test_begin_close());
+    let at_reply = Arc::new(AtReply {
+        writer: manager.outbound_peers[&peer].clone(),
+        queued: AtomicUsize::new(usize::MAX),
+    });
+    let waker = Waker::from(Arc::clone(&at_reply));
+    let (reply, mut done) = oneshot::channel();
+    assert!(
+        Pin::new(&mut done)
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    manager.handle_update(RibUpdate::BeginClose { reply });
+    done.try_recv().unwrap();
     let queued = held(&mut rx);
+    assert_eq!(
+        at_reply.queued.load(Ordering::Relaxed),
+        queued.len(),
+        "reply came before the flush"
+    );
+    let (reply, mut again) = oneshot::channel();
+    manager.handle_update(RibUpdate::BeginClose { reply });
+    again.try_recv().unwrap();
+    assert!(held(&mut rx).is_empty(), "second close repeated the flush");
     let withdrawn: usize = queued.iter().map(|update| update.evpn_withdraw.len()).sum();
     let announced: usize = queued.iter().map(|update| update.evpn_announce.len()).sum();
     assert_eq!((withdrawn, announced), (20, 0));

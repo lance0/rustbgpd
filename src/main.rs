@@ -11276,6 +11276,9 @@ mod tests {
         let ordered_stages = [
             find("_evpn_apply_fence_guard = evpn_apply_fence"),
             find(
+                "begin_rib_outbound_close(&rib_tx, RIB_BEGIN_CLOSE_DEADLINE, &stop_waiting).await",
+            ),
+            find(
                 "if let Some(handle) = evpn_originator_handle {\n        info!(\"draining EVPN originator\");\n        handle.shutdown().await;",
             ),
             find(
