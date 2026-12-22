@@ -343,7 +343,7 @@ impl ValidationRetention {
             // The open window ends under this rule, in pages. Which routes
             // it already re-sent is not carried over: the family is partial,
             // and enabling the setting asks for a whole refresh.
-            self.sweeps[family_index(afi)].open();
+            self.open_window(afi);
             free_off_task(stale.len(), stale);
         }
         if rule == RetentionRule::ValidationDependent {
@@ -617,10 +617,15 @@ impl ValidationRetention {
             return Ok(());
         }
         let generation = self.generation;
-        let unchanged = self.family(&key).get(&key).is_some_and(|held| {
+        // A dead route is not one to replace: the peer's announcement is new.
+        let live = self.routes[family]
+            .get(&key)
+            .filter(|held| !self.sweeps[family].is_dead(held));
+        let replaced = live.is_some();
+        let unchanged = live.is_some_and(|held| {
             Arc::ptr_eq(&held.attrs, &attrs) && held.reach == reach && held.verdict == verdict
         });
-        let replaced = self.remove(&key);
+        self.remove(&key);
         let accepted = verdict == RetainedVerdict::Accepted;
         match self.rule {
             RetentionRule::ValidationDependent
@@ -771,14 +776,24 @@ impl ValidationRetention {
         groups
     }
 
+    /// Number the window that opens for a family under [`RetentionRule::All`].
+    /// Out of numbers, the family starts over empty: the peer is re-sending
+    /// it, which also answers for any queued re-evaluation.
+    fn open_window(&mut self, afi: Afi) {
+        let family = family_index(afi);
+        if self.sweeps[family].window == u32::MAX {
+            self.overflow_family(afi);
+            self.coverage[family] = Coverage::Missing;
+        }
+        self.sweeps[family].open();
+    }
+
     /// Open an RFC 7313 window for one unicast AFI. On an incomplete store
     /// the window starts rebuilding that family. An overflowed family is
     /// empty, so under [`RetentionRule::All`] it refills, or overflows again.
     pub(super) fn begin_refresh(&mut self, afi: Afi) {
-        if self.rule == RetentionRule::All && self.sweeps[family_index(afi)].window == u32::MAX {
-            // Out of window numbers. This window refills the family, so drop
-            // it and start over.
-            self.overflow_family(afi);
+        if self.rule == RetentionRule::All {
+            self.open_window(afi);
         }
         let coverage = &mut self.coverage[family_index(afi)];
         match *coverage {
@@ -789,7 +804,6 @@ impl ValidationRetention {
             Coverage::Refilling | Coverage::Complete => {}
         }
         if self.rule == RetentionRule::All {
-            self.sweeps[family_index(afi)].open();
             return;
         }
         let stale: HashSet<_> = self.routes[family_index(afi)].keys().copied().collect();
@@ -1245,6 +1259,11 @@ impl PeerSession {
         if self.validation_retention.is_none() {
             self.refresh_unicast_after_overflow(&queued);
         }
+        if let Some(store) = self.validation_retention.as_mut().filter(|_| retain) {
+            // The RPKI rule may have kept the store, but readers see the
+            // setting start over.
+            store.epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
+        }
         if !retain || self.fsm.state() != SessionState::Established {
             return;
         }
@@ -1527,6 +1546,72 @@ mod tests {
         assert_eq!(store.gap(Afi::Ipv4), None);
         assert_eq!(store.held(Afi::Ipv4), 1);
         assert!(store.retained(&(a, 0)).is_some());
+    }
+
+    /// The same start-over when an open window changes hands: the peer opened
+    /// it under the validation rule, after the numbers ran out.
+    #[test]
+    fn taking_over_an_open_window_respects_the_last_window_number() {
+        let mut store = store(&[v4([192, 0, 2, 0], 24)]);
+        store.sweeps[0].window = u32::MAX;
+        store.sweeps[0].ended = u32::MAX;
+        store.begin_refresh(Afi::Ipv4);
+        store.set_rule(RetentionRule::All, true).unwrap();
+        assert!(store.gap(Afi::Ipv4).is_some());
+        store.end_refresh(Afi::Ipv4, &[Afi::Ipv4], false);
+        assert_eq!(store.len(), (0, 0));
+        assert!(store.gap(Afi::Ipv4).is_some(), "started late");
+        store.begin_refresh(Afi::Ipv4);
+        store.end_refresh(Afi::Ipv4, &[Afi::Ipv4], false);
+        assert_eq!(store.gap(Afi::Ipv4), None);
+    }
+
+    /// A dead route the peer announces again is a new route: it needs room,
+    /// where the replacement of a live one does not. Each path counts.
+    ///
+    /// Mutant: a route still in the map taken for a replacement.
+    #[test]
+    fn a_revived_route_needs_room_under_the_ceiling() {
+        let put = |store: &mut ValidationRetention, path_id, verdict| {
+            let attrs = store.intern(AttrSet::new(Vec::new()));
+            store.insert(
+                (v4([192, 0, 2, 0], 24), path_id),
+                attrs,
+                RetainedReach::Body,
+                verdict,
+                ReceivedAt::now(),
+            )
+        };
+        let (accepted, denied) = (RetainedVerdict::Accepted, RetainedVerdict::Denied);
+        let dead_pair = || {
+            let mut store = ValidationRetention::new(RetentionRule::All, true);
+            store.ceilings = [2; 2];
+            put(&mut store, 1, denied).unwrap();
+            put(&mut store, 2, accepted).unwrap();
+            store.begin_refresh(Afi::Ipv4);
+            store.end_refresh(Afi::Ipv4, &[Afi::Ipv4], false);
+            assert_eq!((store.held(Afi::Ipv4), store.len()), (0, (2, 1)));
+            store
+        };
+
+        let mut full = dead_pair();
+        put(&mut full, 3, accepted).unwrap();
+        put(&mut full, 4, accepted).unwrap();
+        put(&mut full, 4, denied).expect("a live route is replaced in place");
+        assert!(put(&mut full, 1, accepted).is_err(), "a third live path");
+        assert_eq!(full.gap(Afi::Ipv4), Some(PrePolicyGap::CeilingExceeded));
+
+        // With room, the revived route counts once and the sweep spares it.
+        let mut room = dead_pair();
+        put(&mut room, 1, accepted).unwrap();
+        assert_eq!((room.held(Afi::Ipv4), room.len()), (1, (2, 0)));
+        put(&mut room, 3, denied).unwrap();
+        assert_eq!((room.held(Afi::Ipv4), room.len()), (2, (3, 1)));
+        while room.sweeping() {
+            room.sweep_page(1);
+        }
+        assert_eq!((room.held(Afi::Ipv4), room.len()), (2, (2, 1)));
+        assert_eq!((room.gap(Afi::Ipv4), room.attrs.len()), (None, 1));
     }
 
     /// A route leaving takes its attribute set along unless a sibling uses it.

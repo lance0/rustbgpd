@@ -267,6 +267,20 @@ async fn a_version_moves_exactly_with_the_input() {
     assert_ne!(version(&mut f), empty, "two empty stores");
 }
 
+/// A listing cannot go on across the setting, also when the RPKI rule kept
+/// the store meanwhile.
+#[tokio::test]
+async fn the_setting_turned_off_and_on_is_another_store() {
+    let mut f = retaining(|config| config.local_revalidation = true).await;
+    f.announce(VALID).await;
+    let before = f.session.validation_retention.as_ref().unwrap().version();
+    f.session.set_retain_pre_policy(false);
+    assert_eq!(f.retained(VALID), Some(true), "kept for RPKI");
+    f.session.set_retain_pre_policy(true);
+    let after = f.session.validation_retention.as_ref().unwrap().version();
+    assert_ne!(after.0, before.0);
+}
+
 /// Every reason a family is incomplete, and the action that fixes it.
 #[tokio::test]
 async fn each_gap_names_its_action() {

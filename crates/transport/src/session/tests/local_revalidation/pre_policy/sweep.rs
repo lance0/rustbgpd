@@ -174,6 +174,26 @@ async fn dead_routes_do_not_count_against_the_ceiling() {
     assert_eq!(f.retained(VALID), Some(true));
 }
 
+/// The reviewed sequence, through UPDATEs: two routes end, two others fill the
+/// limit, and one of the first comes back before the sweep.
+#[tokio::test]
+async fn a_route_returning_mid_sweep_cannot_pass_a_full_table() {
+    let mut f = retaining(|config| {
+        config.max_prefix_action = MaxPrefixAction::Warning;
+        config.max_prefixes_received_ipv4 = Some(2);
+    })
+    .await;
+    f.announce(VALID).await;
+    f.announce(OTHER).await;
+    f.session.begin_refresh_accounting(V4.0, V4.1);
+    f.session.end_refresh_accounting(V4.0, V4.1);
+    f.announce([203, 0, 113, 0]).await;
+    f.announce([203, 0, 114, 0]).await;
+    assert_eq!(coverage(&f.session, Afi::Ipv4), Coverage::Complete);
+    f.announce(VALID).await;
+    assert_eq!(coverage(&f.session, Afi::Ipv4), Coverage::Overflowed);
+}
+
 /// Queued re-evaluation skips the dead routes and shares the turns, so
 /// neither waits for the other.
 #[tokio::test]
