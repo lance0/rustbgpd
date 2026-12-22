@@ -1,9 +1,12 @@
 ---- MODULE Reload ----
 \* One SIGHUP reload generation applied to live BGP sessions: hold, gates,
-\* policy chains, dataset contents, export settings, session replacement and
-\* rollback. README.md maps every action to the code and lists what is left out.
+\* import and export policy chains with inbound limits, dataset contents,
+\* export settings, session replacement and rollback. README.md maps every
+\* action to the code and lists what is left out.
 EXTENDS Integers, FiniteSets, Sequences, TLC
-CONSTANTS Sess, MaxGen, Dropped   \* Dropped: rules a check removes
+CONSTANTS Sess, MaxGen, Dropped, ImportCase
+    \* Dropped: rules a check removes; ImportCase enables the import policy
+    \* and inbound-limit versions and the session's import dataset reader.
 Rule(r) == r \notin Dropped
 
 \* Every value below is the version of one part of the configuration.
@@ -11,16 +14,17 @@ Rule(r) == r \notin Dropped
 \* advertisement definitions and attachment. knob: export settings a live
 \* session can take (private-AS removal, IPv6 next hop). shape: settings
 \* that need a new session (route-server control, hold time, binding).
-Dims == {"chain", "data", "gate", "knob", "shape"}
+\* imp: import policy. limit: inbound prefix limits and their action.
+Dims == {"chain", "data", "gate", "knob", "shape", "imp", "limit"}
 
 VARIABLES
     kind,    \* static, dynamic or iface (interface-only); other is a static
              \* neighbor outside the edited peer group. Fixed per session.
-    reads,   \* which of a session's chain and gate read the dataset; fixed
+    reads,   \* which of a session's chains and gate read the dataset; fixed
     cfgs,    \* committed configurations, plus the candidate while one applies
     tries,   \* generations started
     pc, todo, plan, outcome,
-    sess,    \* what each session runs; dat is the contents its chain reads
+    sess,    \* what each session runs; dat is the contents its chains read
     gate,    \* the gates attached per endpoint, each with the contents it reads
     holds,   \* endpoints whose outbound admission is closed
     swap,    \* changed contents go into the live handle, not a new one
@@ -33,22 +37,34 @@ Static(s) == kind[s] \in {"static", "other"}
 Gated(s) == kind[s] # "dynamic"
 
 \* What configuration c gives session s. Parts it does not use stay 0.
-Dat(s, c) == IF "chain" \in reads[s] THEN c.data ELSE 0
+Readers == {"chain", "imp"}
+ReadsData(s) == reads[s] \cap Readers # {}
+Dat(s, c) == IF ReadsData(s) THEN c.data ELSE 0
 Set(s, c, d) == IF kind[s] = "other" THEN 0 ELSE c[d]
 G(s, c) == <<c.gate, IF "gate" \in reads[s] THEN c.data ELSE 0>>
 Fresh(s, c) == [live |-> TRUE, up |-> FALSE, chain |-> c.chain, dat |-> Dat(s, c),
-                knob |-> Set(s, c, "knob"), shape |-> Set(s, c, "shape")]
-Absent == [live |-> FALSE, up |-> FALSE, chain |-> 0, dat |-> 0, knob |-> 0, shape |-> 0]
+                knob |-> Set(s, c, "knob"), shape |-> Set(s, c, "shape"),
+                imp |-> Set(s, c, "imp"), limit |-> Set(s, c, "limit")]
+Absent == [live |-> FALSE, up |-> FALSE, chain |-> 0, dat |-> 0, knob |-> 0, shape |-> 0,
+           imp |-> 0, limit |-> 0]
+Old(s) == before[1][s]
 \* A gate only suppresses routes, so an extra attached gate exposes none.
+\* The export pairing ignores import policy and limits, which have their own
+\* invariants below.
 Matches(s, c) ==
     /\ s \in c.roster
-    /\ [sess[s] EXCEPT !.up = FALSE] = Fresh(s, c)
+    /\ sess[s].live
+    /\ sess[s].chain = c.chain
+    /\ sess[s].dat = Dat(s, c)
+    /\ sess[s].knob = Set(s, c, "knob")
+    /\ sess[s].shape = Set(s, c, "shape")
     /\ Gated(s) => G(s, c) \in gate[s]
 
 ----
 \* Planning: plan_reload_peer_actions and resolve_reload_generation.
 
-Deferred(s, c, hotGroup) == sess[s].shape # c.shape \/ (~hotGroup /\ sess[s].knob # c.knob)
+Deferred(s, c, hotGroup) == sess[s].shape # c.shape
+    \/ (~hotGroup /\ (sess[s].knob # c.knob \/ sess[s].limit # c.limit))
 Plan(s, old, c, hotGroup) ==
     IF Static(s) THEN
         CASE s \notin old.roster /\ s \notin c.roster -> "none"
@@ -56,15 +72,18 @@ Plan(s, old, c, hotGroup) ==
           [] s \notin c.roster -> "remove"
           [] Set(s, old, "shape") # Set(s, c, "shape") -> "replace"
           [] Set(s, old, "knob") # Set(s, c, "knob") -> "hot"
+          [] Set(s, old, "limit") # Set(s, c, "limit") -> "hot"
           [] OTHER -> "keep"
     ELSE IF kind[s] = "dynamic" THEN
         CASE ~sess[s].live -> "none"
           [] Deferred(s, c, hotGroup) -> "defer"
           [] sess[s].knob # c.knob -> "hot"
+          [] sess[s].limit # c.limit -> "hot"
           [] OTHER -> "keep"
     ELSE
         CASE ~sess[s].live -> "none"
           [] s \notin c.roster -> "rebind"
+          [] sess[s].limit # c.limit -> "rebind"
           [] <<sess[s].knob, sess[s].shape>> # <<c.knob, c.shape>> -> "rebind"
           [] OTHER -> "keep"
 With(p) == {s \in Sess : plan[s] \in p}
@@ -79,17 +98,35 @@ Moves(s, c) ==
     \/ sess[s].chain # c.chain \/ sess[s].dat # Dat(s, Now)
     \/ sess[s].knob # Set(s, c, "knob")
     \/ Gated(s) /\ gate[s] # {<<c.gate, G(s, Now)[2]>>}
+\* A continuing import reader that changes its import chain or limits takes
+\* fresh handles whenever the contents change: the new chain and its limit
+\* install belong together, and old and new contents must not meet on one
+\* live handle. This is the first check in dataset_change_needs_new_handles.
 InPlace(c, p) ==
     /\ c.data # Now.data
     /\ Rule("continuing-unchanged") =>
         ~\E s \in Sess : p[s] \in {"keep", "hot"} /\ reads[s] # {} /\ Moves(s, c)
+    /\ Rule("import-limits") =>
+        ~\E s \in Sess :
+            /\ p[s] \in {"keep", "hot"} /\ "imp" \in reads[s]
+            /\ (sess[s].imp # Set(s, c, "imp") \/ sess[s].limit # Set(s, c, "limit"))
     /\ Rule("retiring-gate") => ~\E s \in Sess : p[s] \in Retires /\ "gate" \in reads[s]
 
 External == Now.gate # Next1.gate \/ Now.data # Next1.data
 HotHolds == {s \in With({"hot"}) : External \/ sess[s].chain # Next1.chain}
 Holds == HotHolds \cup (IF External THEN With({"replace"}) ELSE {})
+\* An import policy install pairs its limits in the same policy step when
+\* the import chain changes, including a fresh handle for new contents.
+ImportPairInstall(s, x) ==
+    x.imp # Set(s, Next1, "imp")
+    \/ (~swap /\ "imp" \in reads[s] /\ x.dat # Dat(s, Next1))
+\* A hot session that took its import policy in the policy step keeps the
+\* candidate limits in the hot prior until the policy restore takes both.
+PairedStep(s) == plan[s] \in {"keep", "hot"} /\ ImportPairInstall(s, Old(s))
 TakesChain(s) == plan[s] \in {"keep", "hot"}
-    /\ (sess[s].chain # Next1.chain \/ (~swap /\ sess[s].dat # Dat(s, Next1)))
+    /\ (sess[s].chain # Next1.chain
+        \/ ImportPairInstall(s, sess[s])
+        \/ (~swap /\ sess[s].dat # Dat(s, Next1)))
 
 ----
 \* A run of configurations. Every part may stay, change or return to an
@@ -97,14 +134,16 @@ TakesChain(s) == plan[s] \in {"keep", "hot"}
 Rosters(c) == IF tries = 0 THEN SUBSET Sess ELSE {c.roster}
 Versions(d) == {cfgs[i][d] : i \in 1..Len(cfgs)} \cup {tries + 1}
 Pending(s) == kind[s] = "iface" /\ sess[s].live
-    /\ (s \notin Now.roster \/ sess[s].knob # Now.knob \/ sess[s].shape # Now.shape)
+    /\ (s \notin Now.roster \/ sess[s].knob # Now.knob \/ sess[s].limit # Now.limit
+        \/ sess[s].shape # Now.shape)
 Config0(r) == [d \in Dims \cup {"roster"} |-> IF d = "roster" THEN r ELSE 0]
 
 Init ==
     \* A neighbor outside the edited group only matters beside another one.
     /\ kind \in [Sess -> {"static", "dynamic", "iface"} \cup
                         (IF Cardinality(Sess) > 1 THEN {"other"} ELSE {})]
-    /\ reads \in [Sess -> SUBSET {"chain", "gate"}]
+    /\ reads \in [Sess -> SUBSET (IF ImportCase THEN {"chain", "gate", "imp"}
+                                  ELSE {"chain", "gate"})]
     /\ \A s \in Sess : ~Gated(s) => "gate" \notin reads[s]
     /\ \E r \in SUBSET Sess :
         /\ \A s \in Sess : ~Static(s) => s \in r
@@ -118,9 +157,11 @@ Begin ==
     /\ pc = "idle" /\ tries < MaxGen
     /\ \E chain \in Versions("chain"), dat \in Versions("data"), gat \in Versions("gate"),
           knob \in Versions("knob"), shape \in Versions("shape"),
+          imp \in (IF ImportCase THEN Versions("imp") ELSE {Now.imp}),
+          limit \in (IF ImportCase THEN Versions("limit") ELSE {Now.limit}),
           roster \in Rosters(Now), groupPolicy \in BOOLEAN :
         LET c == [chain |-> chain, data |-> dat, gate |-> gat, knob |-> knob,
-                  shape |-> shape, roster |-> roster]
+                  shape |-> shape, imp |-> imp, limit |-> limit, roster |-> roster]
             hotGroup == shape = Now.shape /\ (knob # Now.knob \/ groupPolicy)
         IN /\ c # Now
            \* Dynamic members have no record to remove. Ports added by a
@@ -163,16 +204,21 @@ OpenGate ==
 
 InstallChain(s) ==
     /\ pc = "chain" /\ s \in todo
-    /\ sess' = [sess EXCEPT ![s].chain = Next1.chain, ![s].dat = IF swap THEN @ ELSE Dat(s, Next1)]
+    /\ sess' = [sess EXCEPT
+           ![s].chain = Next1.chain,
+           ![s].dat = IF swap THEN @ ELSE Dat(s, Next1),
+           ![s].imp = Set(s, Next1, "imp"),
+           ![s].limit = IF Rule("paired-install") /\ ImportPairInstall(s, sess[s])
+                        THEN Set(s, Next1, "limit") ELSE @]
     /\ todo' = todo \ {s}
     /\ UNCHANGED <<kind, reads, cfgs, tries, pc, plan, outcome, gate, holds, swap, before>>
 
 \* One store that every reader of the live handle sees. A retiring session's
-\* chain holds its own copy of the old contents.
+\* chains hold their own copy of the old contents.
 Frozen == IF Rule("frozen-copy") THEN With(Retires) ELSE {}
 Move(from, to) ==
     /\ sess' = [s \in Sess |->
-        IF sess[s].live /\ s \notin Frozen /\ "chain" \in reads[s] /\ sess[s].dat = from
+        IF sess[s].live /\ s \notin Frozen /\ ReadsData(s) /\ sess[s].dat = from
         THEN [sess[s] EXCEPT !.dat = to] ELSE sess[s]]
     /\ gate' = [s \in Sess |->
         {IF "gate" \in reads[s] /\ g[2] = from THEN <<g[1], to>> ELSE g : g \in gate[s]}]
@@ -187,7 +233,8 @@ Take(phase, s) ==
     /\ pc = phase /\ s \in todo
     /\ todo' = todo \ {s}
     /\ UNCHANGED <<kind, reads, cfgs, tries, pc, plan, outcome, gate, holds, swap, before>>
-HotUpdate(s) == Take("hot", s) /\ sess' = [sess EXCEPT ![s].knob = Next1.knob]
+HotUpdate(s) == Take("hot", s)
+    /\ sess' = [sess EXCEPT ![s].knob = Next1.knob, ![s].limit = Set(s, Next1, "limit")]
 RemovePeer(s) == Take("remove", s) /\ sess' = [sess EXCEPT ![s] = Absent]
 ReplacePeer(s) == Take("replace", s) /\ sess' = [sess EXCEPT ![s] = Fresh(s, Next1)]
 AddPeer(s) == Take("add", s) /\ sess' = [sess EXCEPT ![s] = Fresh(s, Next1)]
@@ -224,15 +271,15 @@ CloseEarly ==
 \* unwind_reload_generation. A failed policy walk restores its own chains; a
 \* failed replacement restores its own batch first.
 
-Old(s) == before[1][s]
 Unwinding == {"undoBatch", "undoAdd", "undoRemove", "undoReplace", "undoHot", "undoChain"}
 Undone(phase) == {s \in Sess :
     CASE phase = "undoAdd" -> plan[s] = "add" /\ sess[s].live
       [] phase = "undoRemove" -> plan[s] = "remove" /\ ~sess[s].live
       [] phase \in {"undoBatch", "undoReplace"} -> plan[s] = "replace" /\ sess[s].shape # Old(s).shape
-      [] phase = "undoHot" -> plan[s] = "hot" /\ sess[s].knob # Old(s).knob
+      [] phase = "undoHot" -> plan[s] = "hot" /\ (sess[s].knob # Old(s).knob \/ (~PairedStep(s) /\ sess[s].limit # Old(s).limit))
       [] phase = "undoChain" -> sess[s].live /\ Old(s).live
-            /\ <<sess[s].chain, sess[s].dat>> # <<Old(s).chain, Old(s).dat>>
+            /\ <<sess[s].chain, sess[s].dat, sess[s].imp, sess[s].limit>>
+               # <<Old(s).chain, Old(s).dat, Old(s).imp, Old(s).limit>>
       [] OTHER -> FALSE}
 To(phase) == pc' = phase /\ todo' = Undone(phase)
 
@@ -259,8 +306,12 @@ UndoSession(s) ==
     /\ sess' = [sess EXCEPT ![s] =
         CASE pc = "undoAdd" -> Absent
           [] pc \in {"undoRemove", "undoReplace", "undoBatch"} -> [Old(s) EXCEPT !.up = FALSE]
-          [] pc = "undoHot" -> [@ EXCEPT !.knob = Old(s).knob]
-          [] pc = "undoChain" -> [@ EXCEPT !.chain = Old(s).chain, !.dat = Old(s).dat]]
+          [] pc = "undoHot" -> [@ EXCEPT !.knob = Old(s).knob,
+                !.limit = IF PairedStep(s) /\ Rule("copy-import-limits")
+                          THEN @ ELSE Old(s).limit]
+          [] pc = "undoChain" -> [@ EXCEPT !.chain = Old(s).chain, !.dat = Old(s).dat,
+                !.imp = Old(s).imp,
+                !.limit = IF Rule("import-rollback") THEN Old(s).limit ELSE @]]
     /\ todo' = todo \ {s}
     /\ UNCHANGED <<kind, reads, cfgs, tries, pc, plan, outcome, gate, holds, swap, before>>
 
@@ -346,10 +397,21 @@ CanSend(s) == sess[s].live /\ sess[s].up /\ s \notin holds
 \* any state, so a session that can send must already run one configuration.
 Paired == \A s \in Sess : CanSend(s) => \E i \in 1..Len(cfgs) : Matches(s, cfgs[i])
 
-\* Holds and gates do not cover what a session accepts, so a policy and the
-\* contents it reads must belong together even while its export is held.
+\* Holds and gates do not cover what a session accepts, so an export policy
+\* and the contents it reads must belong together even while its export is
+\* held.
 Loaded == \A s \in Sess : sess[s].live /\ sess[s].up /\ "chain" \in reads[s] =>
     \E i \in 1..Len(cfgs) : <<sess[s].chain, sess[s].dat>> = <<cfgs[i].chain, cfgs[i].data>>
+
+\* An import policy and its inbound limits install and roll back as a pair,
+\* and an import reader's dataset contents belong to that same configuration.
+ImportConfig(s, i) ==
+    /\ sess[s].imp = Set(s, cfgs[i], "imp")
+    /\ sess[s].limit = Set(s, cfgs[i], "limit")
+ImportPaired == \A s \in Sess : sess[s].live =>
+    \E i \in 1..Len(cfgs) : ImportConfig(s, i)
+ImportLoaded == \A s \in Sess : sess[s].live /\ "imp" \in reads[s] =>
+    \E i \in 1..Len(cfgs) : ImportConfig(s, i) /\ sess[s].dat = cfgs[i].data
 
 \* A session that may already have sent a route sees no gate beyond the two
 \* configurations' own, so a route both advertise is not withdrawn on the way.
@@ -367,7 +429,10 @@ RolledBack == pc = "release" /\ outcome = "undone" =>
 \* An applied generation reaches every session it did not leave to reconnect.
 Applied == pc = "idle" => \A s \in Sess : Gated(s) /\ ~Pending(s) =>
     /\ sess[s].live <=> s \in Now.roster
-    /\ sess[s].live => Matches(s, Now) /\ gate[s] = {G(s, Now)}
+    /\ sess[s].live =>
+        (Matches(s, Now) /\ gate[s] = {G(s, Now)}
+         /\ sess[s].imp = Set(s, Now, "imp")
+         /\ sess[s].limit = Set(s, Now, "limit"))
 
 \* No hold outlives a generation, and an unfinished one can always step on.
 HoldReleased == pc = "idle" => holds = {}

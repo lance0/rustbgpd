@@ -6,19 +6,21 @@ Use Java (tested with OpenJDK 21), Bash and GNU coreutils. The recipe downloads 
 
 ## What is checked
 
-Each session runs one tuple: export chain, the dataset contents its chain and its gate read, the gate itself, the export settings a live session can take, and the settings that need a new session. A session's chain, its gate, both or neither may read the dataset. Every part of a configuration may stay, change or return to an earlier version. Sessions are static, dynamic or interface-only. They may drop and reconnect at any step, and a second reload may start while a port still waits for its rebind. In a rollback, any session may fail to return.
+Each session runs one tuple: export chain, import chain, inbound prefix limits, the dataset contents its chains and its gate read, the gate itself, the export settings a live session can take, and the settings that need a new session. A session's export chain, import chain, gate, all or none may read the dataset. Every part of a configuration may stay, change or return to an earlier version. Sessions are static, dynamic or interface-only. They may drop and reconnect at any step, and a second reload may start while a port still waits for its rebind. In a rollback, any session may fail to return.
 
 | Invariant | Meaning |
 |---|---|
 | `Paired` | A session that can send runs entirely one configuration, old or new. A route change, a publication or a resync can run the exporter at any time, so this must hold in every state. An additional gate is allowed because it only suppresses routes. |
-| `Loaded` | A running session's policy reads contents of the configuration that the policy comes from. Holds and gates do not matter here, because they do not cover what a session accepts. |
+| `Loaded` | A running session's export policy reads contents of the configuration that the policy comes from. Holds and gates do not matter here, because they do not cover what a session accepts. |
+| `ImportPaired` | A live session's import policy and inbound limits belong to one configuration. They install together in the policy step, survive the later hot-settings undo together, and roll back together. |
+| `ImportLoaded` | A live session whose import policy reads the dataset reads contents of the configuration that its import policy and limits come from. Holds and gates do not matter here. |
 | `NoFlap` | A session that may already have sent routes sees no gate beyond those of the two configurations and the one it already had. A route that both advertise is not withdrawn on the way. |
 | `RolledBack` | A failed generation leaves every session and gate on what it had before. |
-| `Applied` | An applied generation reaches every static and bound session, and only the new gate remains. Dynamic members may keep the old tuple until they reconnect. |
+| `Applied` | An applied generation reaches every static and bound session, including import policy and limits, and only the new gate remains. Dynamic members may keep the old tuple until they reconnect. |
 | `HoldReleased` | No export hold outlives its generation. A fail-stop, or a rollback that left a session behind, keeps it, because the daemon exits. |
 | `Progress` | An unfinished generation always has a next step. |
 
-TLC explores two sessions through one reload (6,090,967 distinct states, up to swapping the two) and one session through two reloads (7,880,868). The recipe fails if any action is never taken. Only the first reload adds or removes neighbors; the second keeps the set of the configuration in place. There are no other bounds and no trace-length cutoff.
+TLC explores two sessions through one reload (6,090,967 distinct states, up to swapping the two) and one session through two reloads (7,880,868). It also runs a one-session, one-reload import case (`ImportCase = TRUE`) that lets import policy and inbound limits vary; the other runs pin both to 0. The recipe fails if any action is never taken. Only the first reload adds or removes neighbors; the second keeps the set of the configuration in place. There are no other bounds and no trace-length cutoff.
 
 The recipe then removes one rule at a time, through `Dropped` or by editing a temporary copy. It checks only the named invariant, and TLC must report it and exit with status 12, so a parse error, a timeout or another violation fails the run. One session is enough to find every one of these faults, so these runs use that bound.
 
@@ -40,10 +42,20 @@ The recipe then removes one rule at a time, through `Dropped` or by editing a te
 | A dynamic member awaiting reconnect keeps its chains | `Paired` |
 | Hold survives a reconnect | `Paired` |
 | Hold covers the rollback | `Paired` |
+| Changed contents and changed limits on an import reader use fresh handles | `ImportLoaded` |
+| Import policy installs with its limits | `ImportPaired` |
+| Rollback restores import policy and limits together | `ImportPaired`, `RolledBack` |
+| Hot-settings undo keeps the candidate limits until the policy restore | `ImportPaired` |
 | Rollback restores live settings | `RolledBack` |
 | Additions are applied | `Applied` |
 | Hold is released at the end | `HoldReleased` |
 | Rollback continues past the added sessions | `Progress` |
+
+These import faults use the one-session `ImportCase = TRUE` configuration,
+because the default run fixes the import and limit versions to 0. The paired
+install rule also covers an import chain that changes only its dataset handle
+with the limits; the fresh-handle rule covers a limit change with unchanged
+policy text.
 
 ## Datasets that change together
 
@@ -75,20 +87,20 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 | Model action | Implementation |
 |---|---|
 | `Begin`, `Plan` | `plan_reload_peer_actions` in `src/config/mod.rs`; `resolve_reload_generation` in `src/peer_manager/generation.rs`; `binding_needs_replacement` in `src/peer_manager/unnumbered.rs`; `dynamic_policy_deferred` in `src/peer_manager/inbound.rs`; `peer_group_hot_cohort` in `src/peer_manager/policy.rs` |
-| `InPlace` | `dataset_change_needs_new_handles` in `src/peer_manager/generation.rs`; `PreparedDatasetGeneration::rebind` in `src/config/mod.rs` |
+| `InPlace` | `dataset_change_needs_new_handles` in `src/peer_manager/generation.rs`, including its import-limits check; `PreparedDatasetGeneration::rebind` in `src/config/mod.rs` |
 | `Reject` | early returns of `apply_reload_generation_inner` and `apply_resolved_generation` in `src/peer_manager/generation.rs` |
 | `TakeHold`, `Release` | `hot_export_holds` in `src/peer_manager/lifecycle.rs`; `set_export_reload_holds` in `src/peer_manager/generation.rs`; `export_reload_held` in `crates/rib/src/manager/outbound_credit.rs` |
 | `OpenGate` | `conditional_set_with_bindings`, `pair_gates` and `install_conditional_advertisements` in `src/peer_manager/conditional.rs` |
-| `InstallChain` | `apply_resolved_policy_snapshot_nested` in `src/peer_manager/policy.rs` |
-| `Frozen` | `retirement_copy` in `crates/policy/src/datasets.rs` |
+| `InstallChain` | `apply_resolved_policy_snapshot_nested` in `src/peer_manager/policy.rs`; `update_import_policy_via` with `ImportLimitPair::for_install` in `src/peer_manager/lifecycle.rs` and `src/peer_manager/policy.rs` |
+| `Frozen` | `retirement_copy` in `crates/policy/src/datasets.rs`; retirement pins for both chains in `resolve_reload_generation` in `src/peer_manager/generation.rs` |
 | `Publish` | `PreparedDatasetGeneration::publish` and `StagedDatasetCommit::commit` in `src/config/mod.rs` |
-| `HotUpdate` | `hot_update_peer_in_place_owned_inner` in `src/peer_manager/lifecycle.rs` |
+| `HotUpdate` | `hot_update_peer_in_place_owned_inner` in `src/peer_manager/lifecycle.rs`; `copy_import_limits` hot-prior order in `apply_resolved_generation` in `src/peer_manager/generation.rs` |
 | `RemovePeer` | `detach_peer_for_delete` and `delete_detached_peers` in `src/peer_manager/lifecycle.rs` |
 | `ReplacePeer` | `apply_peer_reshape_snapshot_classified` in `src/peer_manager/lifecycle.rs` |
 | `AddPeer` | `add_peer` in `src/peer_manager/lifecycle.rs` |
 | `Advance`, `Commit` | step order in `apply_resolved_generation` |
 | `CloseGate` | `reconcile_conditional_advertisements` after a commit and `restore_conditional_advertisements` after a rollback, both in `src/peer_manager/conditional.rs` |
-| `Fail`, `UndoSession`, `UndoFails`, `UndoContents`, `UndoAdvance` | `fail_reload_generation` and `unwind_reload_generation` in `src/peer_manager/generation.rs`; `restore_resolved_policies` in `src/peer_manager/policy.rs`; `DatasetRollback::restore` in `src/config/mod.rs`; `restore_peer_reshape_priors` in `src/peer_manager/lifecycle.rs` |
+| `Fail`, `UndoSession`, `UndoFails`, `UndoContents`, `UndoAdvance` | `fail_reload_generation` and `unwind_reload_generation` in `src/peer_manager/generation.rs`; `restore_resolved_policies` in `src/peer_manager/policy.rs`; `paired_import_limits` and `ImportLimitPair::for_install` in `src/peer_manager/lifecycle.rs`, `src/peer_manager/generation.rs` and `src/peer_manager/policy.rs`; `DatasetRollback::restore` in `src/config/mod.rs`; `restore_peer_reshape_priors` in `src/peer_manager/lifecycle.rs` |
 | `FailStop` | `ReloadGenerationOutcome::CompensationAmbiguous` |
 | `Down`, `Reconnect`, `Accept` | session events outside the generation; for a crashed session task, `handle_session_task_exit` in `src/peer_manager/notifications.rs`, which may delay `Reconnect` until a rollback ends |
 | `Rebind` | `run_due_reconciles` in `src/peer_manager/mod.rs`; `reconcile_unnumbered` and `install_binding_gate` in `src/peer_manager/unnumbered.rs` |
@@ -99,8 +111,8 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 
 ## Left out
 
-- Routes, policy verdicts and wire bytes. A mixed tuple is reported even when it would export the same routes.
-- What an import policy does to routes already accepted. `Loaded` checks its contents, but the model has one chain per session.
+- Routes, policy verdicts and wire bytes. A mixed tuple or import pair is reported even when it would export the same routes or admit the same prefixes.
+- What an import policy or inbound limit does to routes already accepted. `ImportLoaded` checks that the import chain, its limits and the contents it reads belong together, not which route they admit.
 - Catalog edits, config transactions and peer group changes, which use the same gate-then-chain order.
 - Condition observation and settle time of conditional advertisements. The gate is one versioned value plus the contents that its `advertise_policy` or `condition_policy` reads. After contents change in place, the code keeps a condition's last decision until it observes the condition again and `settle_time` passes; the model applies the new contents at once.
 - Batching of the policy walk. Sessions take their chains one at a time in any order, which allows every batch order.
