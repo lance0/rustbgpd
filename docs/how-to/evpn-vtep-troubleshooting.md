@@ -273,7 +273,8 @@ these causes:
 If an Ethernet Segment port was non-DF or drained when rustbgpd was killed,
 Linux keeps its bridge-port flood flags. If the segment or port binding was
 removed before restart, rustbgpd no longer manages that port and cannot tell
-who set its flags. A clean stop restores flooding. This is separate from a
+who set its flags. A clean stop restores flooding, but only on ports that are
+still in the bridge where rustbgpd suppressed them. This is separate from a
 missing zero-MAC VXLAN flood row.
 
 Inspect the affected access port with `bridge -d link show dev "$port"`.

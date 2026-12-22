@@ -1437,8 +1437,48 @@ async fn check_vlan_bum() {
             }
         }
     }
+    // The suppressed port ce20 moves to a bridge that the daemon does not
+    // manage, where another program keeps its flooding off. In one batch,
+    // because the link events start a pass at once.
+    let mut batch = Command::new("ip")
+        .args(["-batch", "-"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(
+        batch.stdin.as_mut().unwrap(),
+        b"link set ce20 master foreign\n\
+          link set ce20 type bridge_slave flood off mcast_flood off bcast_flood off\n",
+    )
+    .unwrap();
+    assert!(batch.wait_with_output().unwrap().status.success());
+    let ce20_is_left_alone = || {
+        let out = Command::new("bridge")
+            .args(["-d", "link", "show", "dev", "ce20"])
+            .output()
+            .unwrap();
+        let out = String::from_utf8(out.stdout).unwrap();
+        for state in [
+            "master foreign",
+            " flood off",
+            "mcast_flood off",
+            "bcast_flood off",
+        ] {
+            assert!(out.contains(state), "{state}: {out}");
+        }
+    };
+    intent.generation = 7;
+    Arc::make_mut(&mut intent.bum_enforcement)
+        .insert(esi, vni(100), DfRole::NonDf, "brvlan".into())
+        .port = Some("ce".into());
+    actor.intents.send(Arc::new(intent)).unwrap();
+    wait_for_generation(&mut actor.reports, 7).await;
+    check_flood("10", "cex", "suppress");
+    ce20_is_left_alone();
+    // A stop restores only the port that is still in its bridge.
     actor.stop().await;
-    check_flood("20", "ce20x", "allow");
+    check_flood("10", "cex", "allow");
+    ce20_is_left_alone();
 }
 
 #[tokio::test]

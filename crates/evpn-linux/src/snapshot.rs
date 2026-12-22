@@ -458,6 +458,8 @@ pub struct KernelBridgePortVlanInfo {
 pub struct KernelBridgePortInfo {
     /// Kernel ifindex of the port.
     pub ifindex: u32,
+    /// Kernel ifindex of its bridge (`IFLA_MASTER`).
+    pub bridge: u32,
     /// Observed `IFLA_BRPORT_STATE` scalar (`BR_STATE_*`: 0 disabled,
     /// 1 listening, 2 learning, 3 forwarding, 4 blocking). `None`
     /// when the kernel dump did not report port state.
@@ -1296,8 +1298,8 @@ impl KernelSnapshot {
         self.link_names.contains_key(name)
     }
 
-    /// Add (or overwrite) one named bridge port. Used by the Linux
-    /// dump and by tests staging AC-gate state.
+    /// Add (or overwrite) one named bridge port. Used by tests staging
+    /// AC-gate state.
     pub fn insert_bridge_port(&mut self, name: &str, ifindex: u32, state: Option<u8>) {
         self.insert_bridge_port_with_flags(
             name,
@@ -1308,7 +1310,7 @@ impl KernelSnapshot {
     }
 
     /// Record a non-VXLAN bridge port with its observed port state and BUM
-    /// flood flags.
+    /// flood flags, for tests that need no particular bridge.
     pub fn insert_bridge_port_with_flags(
         &mut self,
         name: &str,
@@ -1320,6 +1322,7 @@ impl KernelSnapshot {
             name.to_string(),
             KernelBridgePortInfo {
                 ifindex,
+                bridge: 0,
                 state,
                 flood_flags,
             },
