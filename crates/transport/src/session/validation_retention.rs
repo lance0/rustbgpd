@@ -75,6 +75,7 @@ pub(super) type RetainedTimes = HashMap<RetainedKey, ReceivedAt>;
 /// when it is not kept.
 pub(super) type EvaluatedRoute = (RetainedKey, Option<(RetainedReach, RetainedVerdict)>);
 
+type Routes = BTreeMap<RetainedKey, RetainedRoute>;
 type ReplayKeys = Vec<(RetainedKey, ReceivedAt)>;
 type ReplayGroup = (RetainedReach, Arc<AttrSet>, ReplayKeys);
 
@@ -152,12 +153,12 @@ pub(super) struct ValidationRetention {
     rule: RetentionRule,
     /// Per-family state, indexed by [`family_index`].
     coverage: [Coverage; 2],
-    routes: BTreeMap<RetainedKey, RetainedRoute>,
-    /// Retained identities per family.
-    held: [usize; 2],
-    /// [`RetentionRule::All`] bound on `held`, refreshed by each UPDATE.
+    /// Per-family input, indexed by [`family_index`].
+    routes: [Routes; 2],
+    /// [`RetentionRule::All`] bound on `routes`, refreshed by each UPDATE.
     ceilings: [usize; 2],
-    rejected: usize,
+    /// Retained rejects per family.
+    rejected: [usize; 2],
     /// [`RetentionRule::ValidationDependent`] bound on `rejected`.
     reject_limit: usize,
     attrs: AttrInternTable,
@@ -183,10 +184,9 @@ impl ValidationRetention {
         Self {
             rule,
             coverage: [coverage; 2],
-            routes: BTreeMap::new(),
-            held: [0; 2],
+            routes: Default::default(),
             ceilings: [PRE_POLICY_CEILING; 2],
-            rejected: 0,
+            rejected: [0; 2],
             reject_limit: VALIDATION_REJECT_LIMIT,
             attrs: AttrInternTable::new(),
             removals_since_gc: 0,
@@ -239,27 +239,18 @@ impl ValidationRetention {
             };
         }
         if rule == RetentionRule::ValidationDependent {
-            self.routes
-                .retain(|_, route| route.verdict != RetainedVerdict::Denied);
-            self.recount();
-            if self.rejected > self.reject_limit {
+            for (routes, rejected) in self.routes.iter_mut().zip(&mut self.rejected) {
+                let before = routes.len();
+                routes.retain(|_, route| route.verdict != RetainedVerdict::Denied);
+                *rejected -= before - routes.len();
+            }
+            self.attrs.gc();
+            self.removals_since_gc = 0;
+            if self.len().1 > self.reject_limit {
                 return Err(self.overflow_all());
             }
         }
         Ok(())
-    }
-
-    /// Recompute the counters and drop unused attribute sets after a bulk
-    /// removal.
-    fn recount(&mut self) {
-        self.held = [0; 2];
-        self.rejected = 0;
-        for (key, route) in &self.routes {
-            self.held[family_index(prefix_afi(key.0))] += 1;
-            self.rejected += usize::from(route.verdict != RetainedVerdict::Accepted);
-        }
-        self.attrs.gc();
-        self.removals_since_gc = 0;
     }
 
     fn overflow_all(&mut self) -> RetentionOverflow {
@@ -275,15 +266,21 @@ impl ValidationRetention {
 
     /// Drop one family's input and queued work.
     fn overflow_family(&mut self, afi: Afi) -> RetentionOverflow {
-        // Derived `Prefix` order puts every IPv4 key before every IPv6 key.
-        let first_v6 = (Prefix::V6(Ipv6Prefix::new(Ipv6Addr::UNSPECIFIED, 0)), 0);
-        let v6 = self.routes.split_off(&first_v6);
-        if afi == Afi::Ipv4 {
-            self.routes = v6;
-        }
-        self.recount();
-        self.coverage[family_index(afi)] = Coverage::Overflowed;
-        self.refresh_stale.remove(&afi);
+        let family = family_index(afi);
+        self.coverage[family] = Coverage::Overflowed;
+        self.rejected[family] = 0;
+        self.removals_since_gc = 0;
+        let routes = std::mem::take(&mut self.routes[family]);
+        // The intern table goes too, or the family's attribute sets would
+        // outlive it. The other family's routes keep the sets they hold.
+        free_off_task(
+            routes.len(),
+            (
+                routes,
+                std::mem::take(&mut self.attrs),
+                self.refresh_stale.remove(&afi),
+            ),
+        );
         let queued = self.pending.len();
         self.pending.retain(|key| prefix_afi(key.0) != afi);
         self.queued.retain(|key| prefix_afi(key.0) != afi);
@@ -310,13 +307,16 @@ impl ValidationRetention {
 
     /// Retained identities, and how many of them are rejects.
     pub(super) fn len(&self) -> (usize, usize) {
-        (self.routes.len(), self.rejected)
+        (
+            self.routes.iter().map(Routes::len).sum(),
+            self.rejected.iter().sum(),
+        )
     }
 
     /// `Some(accepted)` for a retained identity.
     #[cfg(test)]
     pub(super) fn retained(&self, key: &RetainedKey) -> Option<bool> {
-        self.routes
+        self.family(key)
             .get(key)
             .map(|route| route.verdict == RetainedVerdict::Accepted)
     }
@@ -324,7 +324,7 @@ impl ValidationRetention {
     /// The attributes kept for a retained identity.
     #[cfg(test)]
     pub(super) fn retained_attrs(&self, key: &RetainedKey) -> Option<&Arc<AttrSet>> {
-        self.routes.get(key).map(|route| &route.attrs)
+        self.family(key).get(key).map(|route| &route.attrs)
     }
 
     #[cfg(test)]
@@ -342,6 +342,10 @@ impl ValidationRetention {
         *self = Self::new(self.rule, true);
     }
 
+    fn family(&self, key: &RetainedKey) -> &Routes {
+        &self.routes[family_index(prefix_afi(key.0))]
+    }
+
     /// Share one allocation per distinct attribute set.
     pub(super) fn intern(&mut self, mut attrs: Arc<AttrSet>) -> Arc<AttrSet> {
         self.attrs.intern(&mut attrs);
@@ -354,18 +358,18 @@ impl ValidationRetention {
         for stale in self.refresh_stale.values_mut() {
             stale.remove(key);
         }
-        let Some(route) = self.routes.remove(key) else {
+        let family = family_index(prefix_afi(key.0));
+        let Some(route) = self.routes[family].remove(key) else {
             return false;
         };
         if route.verdict != RetainedVerdict::Accepted {
-            self.rejected -= 1;
+            self.rejected[family] -= 1;
         }
-        self.held[family_index(prefix_afi(key.0))] -= 1;
         self.removals_since_gc += 1;
         // Amortized: sweep once removals since the last sweep outnumber
         // retained routes. Each removal leaves at most one dead interned
         // set, so dead sets stay proportional to the live store.
-        if self.removals_since_gc > self.routes.len() {
+        if self.removals_since_gc > self.len().0 {
             self.attrs.gc();
             self.removals_since_gc = 0;
         }
@@ -407,20 +411,21 @@ impl ValidationRetention {
         let accepted = verdict == RetainedVerdict::Accepted;
         match self.rule {
             RetentionRule::ValidationDependent
-                if !accepted && self.rejected >= self.reject_limit =>
+                if !accepted && self.len().1 >= self.reject_limit =>
             {
                 return Err(self.overflow_all());
             }
-            RetentionRule::All if !replaced && self.held[family] >= self.ceilings[family] => {
+            RetentionRule::All
+                if !replaced && self.routes[family].len() >= self.ceilings[family] =>
+            {
                 return Err(self.overflow_family(afi));
             }
             _ => {}
         }
         if !accepted {
-            self.rejected += 1;
+            self.rejected[family] += 1;
         }
-        self.held[family] += 1;
-        self.routes.insert(
+        self.routes[family].insert(
             key,
             RetainedRoute {
                 attrs,
@@ -455,7 +460,7 @@ impl ValidationRetention {
                 })
             }
         };
-        self.routes
+        self.routes[family_index(prefix_afi(covering))]
             .range((covering, 0)..=(last, u32::MAX))
             .map(|(key, _)| key)
     }
@@ -477,6 +482,7 @@ impl ValidationRetention {
                 let mut hits: HashMap<*const AttrSet, bool> = HashMap::new();
                 self.routes
                     .iter()
+                    .flatten()
                     .filter(|(_, route)| {
                         *hits.entry(Arc::as_ptr(&route.attrs)).or_insert_with(|| {
                             route.attrs.iter().any(|attr| match attr {
@@ -491,7 +497,7 @@ impl ValidationRetention {
                     .collect()
             }
             ValidationDelta::Rpki(None) | ValidationDelta::Aspa(None) => {
-                self.routes.keys().copied().collect()
+                self.routes.iter().flat_map(Routes::keys).copied().collect()
             }
         };
         let mut queued = 0;
@@ -524,7 +530,7 @@ impl ValidationRetention {
                 .refresh_stale
                 .values()
                 .any(|stale| stale.contains(&key));
-            let Some(route) = self.routes.get(&key).filter(|_| !awaiting_refresh) else {
+            let Some(route) = self.family(&key).get(&key).filter(|_| !awaiting_refresh) else {
                 continue;
             };
             match index.entry((Arc::as_ptr(&route.attrs), route.reach)) {
@@ -556,12 +562,7 @@ impl ValidationRetention {
             }
             Coverage::Refilling | Coverage::Complete => {}
         }
-        let stale = self
-            .routes
-            .keys()
-            .filter(|(prefix, _)| prefix_afi(*prefix) == afi)
-            .copied()
-            .collect();
+        let stale = self.routes[family_index(afi)].keys().copied().collect();
         self.refresh_stale.insert(afi, stale);
     }
 
@@ -603,6 +604,34 @@ impl ValidationRetention {
     #[cfg(test)]
     pub(super) fn awaiting_refresh(&self, key: &RetainedKey) -> bool {
         self.refresh_stale.values().any(|stale| stale.contains(key))
+    }
+}
+
+/// Every way to drop a store ends here: a session reset or end, the setting
+/// turned off, and an overflow of the whole store.
+impl Drop for ValidationRetention {
+    fn drop(&mut self) {
+        free_off_task(
+            self.len().0,
+            (
+                std::mem::take(&mut self.routes),
+                std::mem::take(&mut self.attrs),
+                std::mem::take(&mut self.refresh_stale),
+                std::mem::take(&mut self.pending),
+                std::mem::take(&mut self.queued),
+            ),
+        );
+    }
+}
+
+/// Free retained input holding `routes` routes. A full table takes longer
+/// than a session may stall, so more than one replay chunk goes to the
+/// blocking pool.
+fn free_off_task(routes: usize, input: impl Send + 'static) {
+    if routes > REPLAY_CHUNK
+        && let Ok(runtime) = tokio::runtime::Handle::try_current()
+    {
+        drop(runtime.spawn_blocking(move || drop(input)));
     }
 }
 
@@ -1199,10 +1228,10 @@ mod tests {
                 )
                 .unwrap();
             assert!(
-                store.attrs.len() <= store.routes.len() + 1,
+                store.attrs.len() <= store.len().0 + 1,
                 "dead attribute sets accumulate: {} interned for {} routes",
                 store.attrs.len(),
-                store.routes.len()
+                store.len().0
             );
         }
     }
@@ -1228,5 +1257,46 @@ mod tests {
             store.has_pending(),
             "one chunk pops at most REPLAY_CHUNK identities"
         );
+    }
+
+    /// Mutant: freeing on the session task, which takes over 100 ms for a
+    /// million routes.
+    #[test]
+    fn a_large_store_is_freed_on_the_blocking_pool() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            // Hold the only blocking thread, so freeing there cannot start.
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let blocked = tokio::task::spawn_blocking(move || held.recv());
+            let large = |octet: u8| {
+                let prefixes: Vec<_> = (0..=REPLAY_CHUNK)
+                    .map(|i| {
+                        let [_, _, high, low] = u32::try_from(i).unwrap().to_be_bytes();
+                        v4([octet, high, low, 0], 24)
+                    })
+                    .collect();
+                let store = store(&prefixes);
+                let attrs = Arc::downgrade(store.retained_attrs(&(prefixes[0], 0)).unwrap());
+                (store, attrs)
+            };
+            let (dropped, dropped_attrs) = large(10);
+            drop(dropped);
+            let (mut cleared, cleared_attrs) = large(11);
+            cleared.clear();
+            assert_eq!(cleared.len(), (0, 0));
+            let (mut overflowed, overflowed_attrs) = large(12);
+            overflowed.overflow_family(Afi::Ipv4);
+            assert_eq!(overflowed.len(), (0, 0));
+            let freed = [dropped_attrs, cleared_attrs, overflowed_attrs];
+            assert!(freed.iter().all(|attrs| attrs.strong_count() > 0));
+            release.send(()).unwrap();
+            blocked.await.unwrap().unwrap();
+            // The pool runs in order, so this ends after all three.
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            assert!(freed.iter().all(|attrs| attrs.strong_count() == 0));
+        });
     }
 }
