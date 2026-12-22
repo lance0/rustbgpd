@@ -18,7 +18,7 @@ Each session runs one tuple: export chain, the dataset contents its chain and it
 | `HoldReleased` | No export hold outlives its generation. A fail-stop, or a rollback that left a session behind, keeps it, because the daemon exits. |
 | `Progress` | An unfinished generation always has a next step. |
 
-TLC explores two sessions through one reload (6,090,967 distinct states, up to swapping the two) and one session through two reloads (7,880,868). The recipe fails if any action is never taken. These are the only bounds; there is no trace-length cutoff.
+TLC explores two sessions through one reload (6,090,967 distinct states, up to swapping the two) and one session through two reloads (7,880,868). The recipe fails if any action is never taken. Only the first reload adds or removes neighbors; the second keeps the set of the configuration in place. There are no other bounds and no trace-length cutoff.
 
 The recipe then removes one rule at a time, through `Dropped` or by editing a temporary copy. It checks only the named invariant, and TLC must report it and exit with status 12, so a parse error, a timeout or another violation fails the run. One session is enough to find every one of these faults, so these runs use that bound.
 
