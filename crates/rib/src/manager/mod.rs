@@ -10187,7 +10187,8 @@ impl RibManager {
                 || self.initial_member_replays.runnable();
             let handoff = self.slow_handoff_runnable();
             if registering || handoff {
-                if registration_primary_due && self.drain_ready_updates().await {
+                let boost = self.pcb_burst_due();
+                if !boost && registration_primary_due && self.drain_ready_updates().await {
                     primary_run.clear();
                     registration_primary_due = false;
                     continue;
@@ -10202,7 +10203,9 @@ impl RibManager {
                 registration_primary_due = true;
                 // Share this slot, not its page budget. A joining client
                 // must not wait for another peer's private table to retire.
-                if handoff && (!registering || handoff_due) {
+                if boost {
+                    self.advance_first_group_build();
+                } else if handoff && (!registering || handoff_due) {
                     // Finish the admitted distribution window before changing
                     // membership. Don't admit another batch ahead of this page.
                     if self.traced_route_chunk() {
