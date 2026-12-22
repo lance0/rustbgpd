@@ -154,21 +154,20 @@ pub fn verify_detailed(
 /// - `Invalid` — at least one hop has a proven non-provider relationship
 /// - `Unknown` — verification incomplete due to missing ASPA records
 ///
-/// # Equivalence to the §5.4 bounds-checker form
+/// # Equivalence to the ramp procedure of §5.4 and §5.5
 ///
-/// The spec describes the algorithm in §5.4 as a bounds-check that
-/// computes `max_up_ramp` (treating `NoAttestation` as optimistic-pass)
-/// and `min_up_ramp` (strict) walking from origin toward neighbor. For
-/// *upstream* verification (§5.5 with `max_down_ramp = min_down_ramp =
-/// 0`) the bounds form collapses into the pairwise walk here, because:
+/// Section 5.4 defines `max_up_ramp` as the first position, counted from 1
+/// at the origin, whose pair with the next AS is `NotProviderPlus`, and
+/// `min_up_ramp` as the first whose pair is `NotProviderPlus` or
+/// `NoAttestation`. Without such a pair, the ramp is the path length N. For
+/// an upstream path, §5.5 sets both down-ramps to 0, so its steps 4 to 6
+/// become the pairwise walk here:
 ///
-/// - "any pair `NotProviderPlus`" ⇔ "`max_up_ramp > 0`" — `max_up_ramp`
-///   stops walking at the first confirmed-bad edge from origin, so it
-///   reaches 0 iff no such edge exists.
-/// - "any pair `NoAttestation` and no pair `NotProviderPlus`" ⇔
-///   "`min_up_ramp > 0` and `max_up_ramp == 0`" — `min_up_ramp` stops
-///   at any non-`ProviderPlus`.
-/// - "every pair `ProviderPlus`" ⇔ "`min_up_ramp == 0`".
+/// - `max_up_ramp` is less than N, "Invalid" ⇔ some pair is
+///   `NotProviderPlus`.
+/// - otherwise `min_up_ramp` is less than N, "Unknown" ⇔ no pair is
+///   `NotProviderPlus` and some pair is `NoAttestation`.
+/// - otherwise "Valid" ⇔ every pair is `ProviderPlus`.
 ///
 /// This equivalence is empirically verified by the
 /// `spike_bounds_equivalence_on_synthetic_corpus` test in this

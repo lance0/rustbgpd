@@ -144,9 +144,9 @@ pub struct BumPortFlagPlan {
 
 /// Resolve a slice of [`BumEnforcementStatus`] rows into the flat
 /// list of `(ifindex, flags)` actions the Linux dataplane pushes to
-/// the kernel. Skips rows whose readiness is not `Ready` — the
-/// orchestrator already logs those at warn level and they are reported
-/// back to operators via the `DataplaneReport` surface.
+/// the kernel. A VLAN row can still have dedicated ports when a trunk
+/// refuses suppression. Refused ports get an explicit allow, including
+/// on the first pass after a crash.
 ///
 /// Deduplicates per ifindex on a "most-restrictive wins" basis. If
 /// the same CE-facing port appears under both an `Allow` row and a
@@ -169,13 +169,18 @@ pub fn compute_flag_plan(
 
     let mut by_ifindex: BTreeMap<u32, BumPortFlags> = BTreeMap::new();
     for row in rows {
-        if row.readiness != BumEnforcementReadiness::Ready {
+        let vlans = snapshot.bum_vlans.get(&row.bridge);
+        if let Some(vlans) = vlans {
+            if vlans.stale || row.vxlan_ifindex.is_none() {
+                continue;
+            }
+        } else if row.readiness != BumEnforcementReadiness::Ready {
             continue;
         }
         if !snapshot.link_dump_incomplete
             && let Some(link) = snapshot.links.get(&row.bridge)
         {
-            for &ifindex in &link.ce_port_ifindexes {
+            for &ifindex in vlans.map_or(&link.ce_port_ifindexes, |v| &v.ports) {
                 by_ifindex
                     .entry(ifindex)
                     .or_insert(BumPortFlags::allow_all());
