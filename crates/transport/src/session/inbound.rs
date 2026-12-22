@@ -4909,6 +4909,13 @@ impl PeerSession {
                     *retain = None;
                 }
             }
+            // Local replay only replaces live rows. Charging each synthetic
+            // attribute group would multiply a replay turn by a sweep page.
+            if replay_received_at.is_none()
+                && let Some(store) = self.validation_retention.as_mut()
+            {
+                store.sweep_before_update(&retention_evaluated);
+            }
             self.update_validation_retention(
                 retention_forget,
                 retention_evaluated,
