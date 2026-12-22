@@ -2443,9 +2443,9 @@ or finite.
   previously reused for this cause. The data field is empty: RFC 9384
   defines no reason string for the subcode, so the RFC 9003 shutdown
   communication is neither attached on send nor extracted on receipt.
-- **When the daemon sends it.** An Up→Down failure tears down BGP, as
-  does the end of a remote administrative permit while BFD remains Down.
-  A repeated Down report for an unchanged session is not a new failure.
+- **When the daemon sends it.** An Up→Down failure tears down BGP. A
+  repeated Down report for an unchanged session is not a new failure, and
+  neither is an Up packet that arrives after the peer's AdminDown.
   In strict mode, a timeout from Init also tears down BGP, even if BFD
   never reached Up. Switching a live strict neighbor to another configured
   BFD profile can send the same Cease: the replacement BFD session starts
