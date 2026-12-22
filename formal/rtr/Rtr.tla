@@ -290,8 +290,11 @@ LoseUpdate ==
 
 (***************************************************************************)
 (* Time passes only when no client or cache has something to do now. The   *)
-(* manager may fall behind by any amount. Data may expire if the cache was *)
-(* of no use to the client for a whole tick since the last End of Data.    *)
+(* refresh or retry timer starts once the message sent before it is in the *)
+(* manager's queue; expiry and the version 2 probe do not wait for that.   *)
+(* The manager may fall behind by any amount. Data may expire if the cache *)
+(* was of no use to the client for a whole tick since the last End of      *)
+(* Data.                                                                   *)
 (***************************************************************************)
 Useless(c) ==
     LET k == cache[c]
@@ -307,7 +310,8 @@ Older(q) == [i \in 1..Len(q) |-> [q[i] EXCEPT !.exp = Down(@)]]
 Tick ==
     /\ \A c \in Caches : ~Busy(c) /\ (out[c] = <<>> \/ Len(queue) = QueueCap)
     /\ Lag \/ (queue = <<>> /\ \A c \in Caches : ~Overdue(c))
-    /\ client' = [c \in Caches |-> [client[c] EXCEPT !.timer = Down(@), !.exp = Down(@), !.rep = Down(@),
+    /\ client' = [c \in Caches |-> [client[c] EXCEPT !.timer = IF out[c] = <<>> THEN Down(@) ELSE @,
+                                    !.exp = Down(@), !.rep = Down(@),
                                     !.excuse = @ \/ (client[c].exp # Off /\ Useless(c))]]
     /\ mgr' = [c \in Caches |-> [mgr[c] EXCEPT !.exp = Down(@)]]
     /\ queue' = Older(queue)
@@ -375,7 +379,10 @@ FatalFlushes == \A c \in Caches : client[c].fatal =>
 Union == pub = Merged(mgr)
 
 \* Once events stop, each cache's latest table is in use at the best version
-\* it speaks, for good.
-Settles == \A c \in Caches : <>[](mgr[c].held =
-    View(c, cache[c].sid, cache[c].ser, IF cache[c].proto = "v2" THEN 2 ELSE 1))
+\* it speaks, for good. Two tables can hold the same records, so the session,
+\* serial and version must be right too.
+Settles == \A c \in Caches :
+    LET best == IF cache[c].proto = "v2" THEN 2 ELSE 1
+    IN  <>[](/\ mgr[c].at = <<cache[c].sid, cache[c].ser, best>>
+             /\ mgr[c].held = View(c, cache[c].sid, cache[c].ser, best))
 =============================================================================
