@@ -2,6 +2,7 @@ use super::*;
 use rustbgpd_rib::AttrSet;
 
 mod clean_reload;
+mod clean_reload_random;
 
 #[tokio::test]
 async fn process_update_accepts_ipv4_mp_link_local_for_scoped_unnumbered_peer() {
