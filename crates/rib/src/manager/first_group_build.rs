@@ -767,6 +767,14 @@ impl RibManager {
             })
     }
 
+    /// Attach after the source or cancelled destination has claimed its slot.
+    pub(super) fn retire_action_payload(&mut self, rows: Vec<crate::route::Route>) {
+        self.optional_destination_retirement
+            .get_or_insert_default()
+            .inventories
+            .push(OptionalInventoryRetirement::unsent(rows));
+    }
+
     /// Charge all retained structures to the same physical page. Completing
     /// this page only releases the slot; another turn starts the next build.
     pub(super) fn advance_optional_destination_retirement(&mut self) -> usize {
