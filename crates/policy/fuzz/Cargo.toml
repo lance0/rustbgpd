@@ -9,6 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = { version = "0.4", features = ["arbitrary-derive"] }
+tempfile = "3"
 
 [dependencies.rustbgpd-policy]
 path = ".."
@@ -39,5 +40,17 @@ doc = false
 [[bin]]
 name = "explain_walk"
 path = "fuzz_targets/explain_walk.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "rpol_format"
+path = "fuzz_targets/rpol_format.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "rpol_graph"
+path = "fuzz_targets/rpol_graph.rs"
 test = false
 doc = false

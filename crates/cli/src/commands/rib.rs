@@ -16,9 +16,10 @@ use crate::proto::{
     ExplainAdvertisedRouteRequest, ExplainBestPathRequest, ExplainBestPathResponse,
     ExplainDecision, ExportGateVerdict, FibRouteState, LabeledRouteEntry,
     ListBgpLsRibRoutesRequest, ListBlackholeDiscardsRequest, ListFibRoutesRequest,
-    ListFibRoutesResponse, ListLabeledRibRoutesRequest, ListRejectedRoutesRequest,
-    ListRejectedRoutesResponse, ListRoutesRequest, ListRtcRibRoutesRequest,
-    ListVpnRibRoutesRequest, LookupBestPathRequest, Route, RtcRouteEntry, VpnRouteEntry,
+    ListFibRoutesResponse, ListLabeledRibRoutesRequest, ListPrePolicyRoutesRequest,
+    ListPrePolicyRoutesResponse, ListRejectedRoutesRequest, ListRejectedRoutesResponse,
+    ListRoutesRequest, ListRtcRibRoutesRequest, ListVpnRibRoutesRequest, LookupBestPathRequest,
+    Route, RtcRouteEntry, VpnRouteEntry,
 };
 use serde::Serialize;
 use serde::ser::{SerializeMap, SerializeSeq, Serializer};
@@ -2886,6 +2887,210 @@ fn print_rejected_routes(resp: &ListRejectedRoutesResponse, json: bool) -> Resul
         outln!("{notice}")?;
     }
     Ok(())
+}
+
+/// List the routes a neighbor's session keeps from before import policy:
+/// `rbgp rib received <peer> --pre-policy`. Text output is written page by
+/// page, so a full table is never held here.
+pub async fn pre_policy(
+    connection: Connection,
+    address: &str,
+    family: Option<i32>,
+    limit: Option<u32>,
+    json: bool,
+) -> Result<(), CliError> {
+    let mut client = connection.policy_listing_client();
+    let mut seen_tokens = HashSet::new();
+    let mut request = ListPrePolicyRoutesRequest {
+        peer_address: address.to_string(),
+        afi_safi: family.unwrap_or_default(),
+        ..Default::default()
+    };
+    let mut shown = 0_u32;
+    let mut routes = Vec::new();
+    let mut families: Vec<crate::proto::PrePolicyFamily> = Vec::new();
+    let last = loop {
+        let left = limit.map_or(ROUTE_PAGE_SIZE, |limit| limit - shown);
+        request.page_size = left.min(ROUTE_PAGE_SIZE);
+        let mut page = read_rpc(
+            "ListPrePolicyRoutes",
+            client.list_pre_policy_routes(request.clone()),
+        )
+        .await?
+        .into_inner();
+        check_page_token(&mut seen_tokens, &page.next_page_token)?;
+        scope_address(&mut page.peer_address, &page.peer_interface);
+        // The rows are complete only if every page they came from was.
+        for family in &mut page.families {
+            let gap = |earlier: &&crate::proto::PrePolicyFamily| {
+                earlier.afi_safi == family.afi_safi && !earlier.complete
+            };
+            if family.complete
+                && let Some(earlier) = families.iter().find(gap)
+            {
+                family.clone_from(earlier);
+            }
+        }
+        families.clone_from(&page.families);
+        let rows = std::mem::take(&mut page.routes);
+        if json {
+            shown += u32::try_from(rows.len()).unwrap_or(u32::MAX);
+            routes.extend(rows);
+        } else {
+            let mut stdout = std::io::stdout().lock();
+            if shown == 0 && !rows.is_empty() {
+                write_pre_policy_header(&mut stdout)?;
+            }
+            shown += u32::try_from(rows.len()).unwrap_or(u32::MAX);
+            write_pre_policy_rows(&mut stdout, &rows)?;
+        }
+        if page.next_page_token.is_empty() || limit.is_some_and(|limit| shown >= limit) {
+            break page;
+        }
+        request.page_token.clone_from(&page.next_page_token);
+    };
+    if json {
+        return output::print_json_pretty(&pre_policy_to_json(&last, &routes));
+    }
+    for line in pre_policy_summary(&last, shown) {
+        outln!("{line}")?;
+    }
+    Ok(())
+}
+
+fn write_pre_policy_header(writer: &mut dyn Write) -> std::io::Result<()> {
+    writeln!(
+        writer,
+        "{:<22} {:<8} {:<9} {:<18} {:<10} {:<10} AS Path",
+        "Prefix", "PathId", "Import", "Next Hop", "RPKI", "ASPA"
+    )?;
+    writeln!(writer, "{}", "-".repeat(100))
+}
+
+fn write_pre_policy_rows(
+    writer: &mut dyn Write,
+    rows: &[crate::proto::PrePolicyRoute],
+) -> std::io::Result<()> {
+    for row in rows {
+        let Some(route) = &row.route else { continue };
+        let as_path: Vec<_> = route.as_path.iter().map(ToString::to_string).collect();
+        writeln!(
+            writer,
+            "{:<22} {:<8} {:<9} {:<18} {:<10} {:<10} {}",
+            format!("{}/{}", route.prefix, route.prefix_length),
+            route.path_id,
+            if row.accepted { "accepted" } else { "rejected" },
+            route.next_hop,
+            route.validation_state,
+            route.aspa_state,
+            as_path.join(" "),
+        )?;
+    }
+    writer.flush()
+}
+
+/// What a text listing ends with: whether the rows above are all there is.
+fn pre_policy_summary(page: &ListPrePolicyRoutesResponse, shown: u32) -> Vec<String> {
+    let peer = &page.peer_address;
+    if !page.retention_enabled {
+        return vec![format!(
+            "Pre-policy routes are not kept for {peer} (retain_pre_policy is off)"
+        )];
+    }
+    if !page.session_established {
+        return vec![format!("The session with {peer} is not established")];
+    }
+    let mut lines = Vec::new();
+    if shown == 0 {
+        lines.push(format!("No pre-policy routes for {peer}"));
+    } else if !page.next_page_token.is_empty() {
+        lines.push(format!("{shown} routes shown; more follow"));
+    }
+    for family in &page.families {
+        let name = output::format_family(family.afi_safi);
+        lines.push(if family.complete {
+            let pending = if family.end_of_rib_received {
+                ""
+            } else {
+                " received so far (no End-of-RIB yet)"
+            };
+            format!("{name}: complete, {} routes{pending}", family.routes)
+        } else {
+            format!(
+                "WARNING: {name}: incomplete, {} routes: {}",
+                family.routes, family.detail
+            )
+        });
+    }
+    lines
+}
+
+#[derive(Serialize)]
+struct JsonPrePolicyFamily<'a> {
+    family: &'static str,
+    complete: bool,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    reason: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    action: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    detail: &'a str,
+    routes: u64,
+    ceiling: u64,
+    end_of_rib_received: bool,
+}
+
+#[derive(Serialize)]
+struct JsonPrePolicyRoute<'a> {
+    accepted: bool,
+    #[serde(flatten)]
+    route: JsonRouteRef<'a>,
+}
+
+#[derive(Serialize)]
+struct JsonPrePolicyRoutes<'a> {
+    peer_address: &'a str,
+    retention_enabled: bool,
+    session_established: bool,
+    families: Vec<JsonPrePolicyFamily<'a>>,
+    routes: Vec<JsonPrePolicyRoute<'a>>,
+    /// `--limit` stopped the listing before its end.
+    truncated: bool,
+}
+
+fn pre_policy_to_json<'a>(
+    last: &'a ListPrePolicyRoutesResponse,
+    routes: &'a [crate::proto::PrePolicyRoute],
+) -> JsonPrePolicyRoutes<'a> {
+    JsonPrePolicyRoutes {
+        peer_address: &last.peer_address,
+        retention_enabled: last.retention_enabled,
+        session_established: last.session_established,
+        families: last
+            .families
+            .iter()
+            .map(|family| JsonPrePolicyFamily {
+                family: output::format_family(family.afi_safi),
+                complete: family.complete,
+                reason: &family.reason,
+                action: &family.action,
+                detail: &family.detail,
+                routes: family.routes,
+                ceiling: family.ceiling,
+                end_of_rib_received: family.end_of_rib_received,
+            })
+            .collect(),
+        routes: routes
+            .iter()
+            .filter_map(|row| {
+                Some(JsonPrePolicyRoute {
+                    accepted: row.accepted,
+                    route: JsonRouteRef(row.route.as_ref()?),
+                })
+            })
+            .collect(),
+        truncated: !last.next_page_token.is_empty(),
+    }
 }
 
 pub async fn advertised(

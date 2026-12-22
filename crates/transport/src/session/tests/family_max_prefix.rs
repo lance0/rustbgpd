@@ -715,6 +715,7 @@ async fn runtime_family_limit_lowering_enforces_and_removal_drops_series() {
             gr_peer_restart_time_max: session.config.gr_peer_restart_time_max,
             local_ipv6_nexthop: session.config.local_ipv6_nexthop,
             remove_private_as: session.config.remove_private_as,
+            retain_pre_policy: session.config.retain_pre_policy,
         }
     };
 

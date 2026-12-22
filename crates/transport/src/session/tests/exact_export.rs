@@ -756,6 +756,7 @@ async fn export_profile_generation_changes_once_per_wire_runtime_mutation() {
                         gr_peer_restart_time_max: 333,
                         local_ipv6_nexthop,
                         remove_private_as,
+                        retain_pre_policy: false,
                     }),
                     reply,
                 })
