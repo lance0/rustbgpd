@@ -317,7 +317,7 @@ is never dropped. The common path follows
    fence EVPN runtime applies out of teardown.
 3. Ask the RIB to send the withdrawals its clients are still owed, waiting up
    to five seconds for the RIB to accept the request. The RIB makes one attempt
-   per client and does not wait for a full channel;
+   per client and family and does not wait for a full channel;
    [Receiver falls behind](../reference/rib-lifecycle.md#receiver-falls-behind)
    lists the withdrawals this flush does not cover.
 4. Ask the local-MAC, SVI-MAC, L3, and segment originators to drain, waiting up

@@ -1438,6 +1438,25 @@ impl OwingDrain {
     }
 }
 
+/// Rows of a cursor `family` in `sent`, from maintained counts.
+fn sent_rows(sent: &crate::adj_rib_out::AdjRibOut, family: OwedFamily) -> usize {
+    let lens = sent.family_lens();
+    match family {
+        OwedFamily::IPV4_UNICAST => lens.unicast[0],
+        OwedFamily::IPV6_UNICAST => lens.unicast[1],
+        OwedFamily::IPV4_LABELED => lens.labeled[0],
+        OwedFamily::IPV6_LABELED => lens.labeled[1],
+        OwedFamily::VPNV4 => lens.vpn[0],
+        OwedFamily::VPNV6 => lens.vpn[1],
+        OwedFamily::EVPN => sent.evpn_len(),
+        OwedFamily::IPV4_FLOWSPEC => lens.flowspec[0],
+        OwedFamily::IPV6_FLOWSPEC => lens.flowspec[1],
+        OwedFamily::VPNV4_FLOWSPEC => lens.flowspec_vpn[0],
+        OwedFamily::VPNV6_FLOWSPEC => lens.flowspec_vpn[1],
+        _ => 0,
+    }
+}
+
 /// Stage `keys` toward one peer within `budget` rows: all at once when
 /// unbounded, else one complete key at a time, stopping after the first key
 /// whose rows bring the total to the budget. `stage` stages a key set and
@@ -3769,75 +3788,80 @@ impl RibManager {
     /// the resync tick will not rebuild it, so compare the rows it was sent
     /// with current state. A withdrawal can only be owed for one of those.
     /// All its `FlowSpec` rules are read, since a rule kept across a restart
-    /// still filters traffic. Any other table is read only up to
+    /// still filters traffic. Any other family is read only up to
     /// [`OWED_ROWS_SLACK`] rows, so a full table never holds up shutdown.
-    /// During a unicast release a missing winner is no reason to withdraw, so
-    /// unicast is left out; the drain itself skips a family under a hold.
+    /// Each family has its own envelope, `FlowSpec` first: one that is refused,
+    /// as under a selection hold, stops no other. During a unicast release a
+    /// missing winner is no reason to withdraw: the pass skips the unicast
+    /// envelope because a receiver evicted outside a group is dirty.
     fn evicted_close_flush(&mut self, peer: PeerId) {
-        let Some(sent) = self.adj_ribs_out.get(&peer) else {
+        if self.outbound_channel_gone(peer) {
+            self.drop_gone_dirty_peer(peer);
             return;
-        };
-        let mut drain = OwingDrain::new(peer, OwedFamily::IPV4_FLOWSPEC, usize::MAX);
-        drain.close = true;
-        let checkpoint = || self.replacement_checkpoint(false);
-        drain.flowspec.extend(
-            sent.iter_flowspec()
-                .inspect(|_| checkpoint())
-                .map(crate::route::FlowSpecRoute::selection_key),
-        );
-        let readable = |family: OwedFamily| {
-            self.owing_family_in_scope(peer, family)
-                && !(family.is_unicast() && self.release_resync_waits(peer))
-        };
-        let read = |rows: usize, families: [OwedFamily; 2]| {
-            let bounded = rows <= OWED_ROWS_SLACK;
-            if !bounded {
-                debug!(%peer, family = ?families[0], rows, "sent rows not compared at close: owed withdrawals may be unsent");
+        }
+        let mut families = OwedFamily::CURSORS;
+        families.sort_by_key(|family| !family.is_flowspec());
+        for family in families {
+            let Some(sent) = self.adj_ribs_out.get(&peer) else {
+                return;
+            };
+            let rows = sent_rows(sent, family);
+            if rows == 0 || !self.owing_family_in_scope(peer, family) {
+                continue;
             }
-            families.map(|family| bounded && readable(family))
-        };
-        let [v4, v6] = read(sent.len(), OwedFamily::UNICAST);
-        if v4 || v6 {
-            drain.unicast.extend(
+            if rows > OWED_ROWS_SLACK && !family.is_flowspec() {
+                debug!(%peer, ?family, rows, "sent rows not compared at close: owed withdrawals may be unsent");
+                continue;
+            }
+            // No envelope can be admitted: count one refusal, compare nothing.
+            if self.outbound_channel_full(peer) {
+                let _ = self.outbound_commit_failed(peer, OutboundCommitFailure::WriterUnavailable);
+                return;
+            }
+            let mut drain = OwingDrain::new(peer, family, usize::MAX);
+            drain.close = true;
+            self.add_sent_keys(&mut drain, sent);
+            // Announcements it left out are still part of the lost debt, and a
+            // refused envelope changes nothing: neither is recorded again.
+            self.distribute_owing_drain(&mut drain);
+        }
+    }
+
+    /// Add every key of `drain`'s family that `sent` holds.
+    fn add_sent_keys(&self, drain: &mut OwingDrain, sent: &crate::adj_rib_out::AdjRibOut) {
+        let family = drain.family;
+        let checkpoint = || self.replacement_checkpoint(false);
+        match family {
+            OwedFamily::IPV4_UNICAST | OwedFamily::IPV6_UNICAST => drain.unicast.extend(
                 sent.iter()
                     .inspect(|_| checkpoint())
                     .map(|route| route.prefix)
-                    .filter(|prefix| [v4, v6][afi_index(prefix)]),
-            );
-        }
-        let [v4, v6] = read(
-            sent.labeled_len(),
-            [OwedFamily::IPV4_LABELED, OwedFamily::IPV6_LABELED],
-        );
-        if v4 || v6 {
-            drain.labeled.extend(
+                    .filter(|prefix| OwedFamily::unicast_of(prefix) == family),
+            ),
+            OwedFamily::IPV4_LABELED | OwedFamily::IPV6_LABELED => drain.labeled.extend(
                 sent.iter_labeled()
                     .inspect(|_| checkpoint())
                     .map(|route| route.nlri.key())
-                    .filter(|prefix| [v4, v6][afi_index(prefix)]),
-            );
-        }
-        let [v4, v6] = read(sent.vpn_len(), [OwedFamily::VPNV4, OwedFamily::VPNV6]);
-        if v4 || v6 {
-            drain.vpn.extend(
+                    .filter(|prefix| OwedFamily::labeled_of(prefix) == family),
+            ),
+            OwedFamily::VPNV4 | OwedFamily::VPNV6 => drain.vpn.extend(
                 sent.iter_vpn()
                     .inspect(|_| checkpoint())
                     .map(|route| route.nlri.key())
-                    .filter(|key| {
-                        [v4, v6][usize::from(OwedFamily::vpn_of(key) == OwedFamily::VPNV6)]
-                    }),
-            );
-        }
-        if read(sent.evpn_len(), [OwedFamily::EVPN; 2])[0] {
-            drain.evpn.extend(
+                    .filter(|key| OwedFamily::vpn_of(key) == family),
+            ),
+            OwedFamily::EVPN => drain.evpn.extend(
                 sent.iter_evpn()
                     .inspect(|_| checkpoint())
                     .map(crate::route::EvpnRibRoute::key),
-            );
+            ),
+            _ => drain.flowspec.extend(
+                sent.iter_flowspec()
+                    .inspect(|_| checkpoint())
+                    .filter(|route| family.afi_safis() == [route.family()])
+                    .map(crate::route::FlowSpecRoute::selection_key),
+            ),
         }
-        // Announcements it left out are still part of the lost debt, and a
-        // refused envelope changes nothing: neither is recorded again.
-        self.distribute_owing_drain(&mut drain);
     }
 
     /// Owed state toward `peer` for tests and the oracles: every key and

@@ -343,11 +343,17 @@ fn begin_close_inside_a_selection_hold_withdraws_only_flowspec() {
 }
 
 /// A unicast release still publishing its batches: a unicast row without a
-/// winner may only be waiting for its batch and stays, while the same
-/// receiver's `FlowSpec` withdrawals go.
+/// winner may only be waiting for its batch and stays, while the receiver's
+/// withdrawals of any other family go.
 #[test]
-fn begin_close_during_a_unicast_release_withdraws_only_flowspec() {
-    for (family, expected) in [(V4, BTreeSet::new()), (FLOWSPEC[0], both(FLOWSPEC[0]))] {
+fn begin_close_during_a_unicast_release_withdraws_all_but_unicast() {
+    for (family, expected) in [
+        (V4, BTreeSet::new()),
+        (FLOWSPEC[0], both(FLOWSPEC[0])),
+        (L4, both(L4)),
+        (P4, both(P4)),
+        (EVPN, both(EVPN)),
+    ] {
         let (mut manager, mut receivers) = stalled(grouping(false), family, 1, 10);
         evict(&mut manager, family, &mut receivers);
         manager.release_readiness_count = Some(manager.loc_rib.len());
@@ -368,6 +374,12 @@ fn begin_close_toward_a_full_or_closed_channel_changes_nothing_sent() {
         let (mut manager, mut receivers) = stalled(grouping(grouped), family, 2, 10);
         evict(&mut manager, family, &mut receivers);
         let mut gone = receivers.pop().unwrap();
+        // Full as well: a session that is gone is not one more refusal.
+        let gone_sender = manager.outbound_peers[&gone.peer].clone();
+        let _gone_permits: Vec<_> = gone_sender
+            .try_reserve_many(gone_sender.capacity())
+            .unwrap()
+            .collect();
         gone.rx.close();
         let peer = receivers[0].peer;
         let sender = manager.outbound_peers[&peer].clone();
@@ -418,4 +430,142 @@ fn begin_close_reads_each_evicted_members_rules_once() {
             "{receivers} evicted members"
         );
     }
+}
+
+/// One ungrouped receiver that was sent keys `0..5` of `rotated` and of
+/// `other`, owes a withdrawal of each, and was evicted from `rotated`.
+fn evicted_owing_two(
+    mut manager: RibManager,
+    rotated: (Afi, Safi),
+    other: (Afi, Safi),
+) -> (RibManager, Vec<Stalled>) {
+    manager.test_force_ungrouped = true;
+    let mut families = vec![rotated, other];
+    if !families.contains(&V4) {
+        families.push(V4);
+    }
+    std::mem::forget(up(&mut manager, peer_v4(SOURCE), families.clone()));
+    let peer = peer_v4(Ipv4Addr::new(10, 0, 61, 1));
+    let mut rx = up(&mut manager, peer, families);
+    for family in [rotated, other] {
+        change(&mut manager, family, 0..5, [], 0);
+        let mut rows = sent(&send_all(&mut rx)).0.len();
+        // A refused tail drains as credit returns.
+        while rows < 5 && manager.resync_tick_pending() {
+            manager.resync_dirty_peers_bounded();
+            rows += sent(&send_all(&mut rx)).0.len();
+        }
+        assert_eq!(rows, 5, "{family:?}");
+    }
+    let credit = manager.outbound_credit_handle(peer);
+    let charge = OutboundCharge::new(&credit, manager.outbound_row_credit());
+    for family in [other, rotated] {
+        change(&mut manager, family, [], [0], 0);
+    }
+    let mut receivers = vec![Stalled {
+        peer,
+        rx,
+        _charge: charge,
+    }];
+    evict(&mut manager, rotated, &mut receivers);
+    (manager, receivers)
+}
+
+/// A selection hold refuses the envelope of the family `on_hold`; the
+/// withdrawals of `free` still go.
+fn assert_hold_blocks_one_family(free: (Afi, Safi), on_hold: (Afi, Safi)) {
+    let case = format!("{free:?} free, {on_hold:?} on hold");
+    let manager = deferral_manager(vec![on_hold], CREDIT);
+    let (mut manager, mut receivers) = evicted_owing_two(manager, free, on_hold);
+    let waiter = Ipv4Addr::new(192, 0, 2, 83);
+    std::mem::forget(connect_families(&mut manager, waiter, vec![on_hold], true));
+    assert!(manager.selection_deferred(on_hold), "{case}");
+    let withdrawn = close_withdraws(&mut manager, &mut receivers);
+    assert_eq!(withdrawn, both(free), "{case}");
+}
+
+#[test]
+fn begin_close_withdraws_flowspec_while_another_family_is_on_hold() {
+    assert_hold_blocks_one_family(FLOWSPEC[0], L4);
+    assert_hold_blocks_one_family(FLOWSPEC[0], EVPN);
+    assert_hold_blocks_one_family(FLOWSPEC[3], P4);
+}
+
+#[test]
+fn begin_close_withdraws_ipv6_unicast_while_ipv4_is_on_hold() {
+    assert_hold_blocks_one_family(V6, V4);
+}
+
+#[test]
+fn begin_close_withdraws_ipv6_labeled_and_vpn_while_ipv4_is_on_hold() {
+    assert_hold_blocks_one_family(L6, L4);
+    assert_hold_blocks_one_family(P6, P4);
+}
+
+/// The same release with withdrawals of two families owed: sending the
+/// first envelope does not open unicast to the flush.
+#[test]
+fn begin_close_during_a_unicast_release_keeps_unicast_behind_another_family() {
+    for family in [FLOWSPEC[0], L4] {
+        let (mut manager, mut receivers) = evicted_owing_two(manager(CREDIT), family, V4);
+        manager.release_readiness_count = Some(manager.loc_rib.len());
+        manager.set_owed_release_open(V4, true);
+        let withdrawn = close_withdraws(&mut manager, &mut receivers);
+        assert_eq!(withdrawn, both(family), "{family:?}");
+        assert!(manager.dirty_peers.contains(&receivers[0].peer));
+    }
+}
+
+fn route_drops(manager: &RibManager) -> f64 {
+    counter_metric_value(&manager.metrics, "bgp_outbound_route_drops_total", &[])
+}
+
+/// Rows whose withdrawals cannot be sent are not compared. The slots a
+/// channel has left go to `FlowSpec` first, and the refusal is counted.
+#[test]
+fn begin_close_compares_no_rows_a_channel_has_no_room_for() {
+    let rules = FLOWSPEC[0];
+    for (room, families, rows) in [
+        (0, vec![], 0),
+        (1, vec![rules], 5),
+        (2, vec![rules, L4], 10),
+    ] {
+        let (mut manager, mut receivers) = evicted_owing_two(manager(CREDIT), L4, rules);
+        let sender = manager.outbound_peers[&receivers[0].peer].clone();
+        let permits: Vec<_> = sender
+            .try_reserve_many(sender.capacity() - room)
+            .unwrap()
+            .collect();
+        let (read, drops) = (rows_read(&manager), route_drops(&manager));
+        let withdrawn = close_withdraws(&mut manager, &mut receivers);
+        let mut expected = BTreeSet::new();
+        for family in families {
+            expected.insert(name(family, 0));
+            if family == L4 {
+                expected.insert(name(family, 1));
+            }
+        }
+        assert_eq!(withdrawn, expected, "{room} slots");
+        assert_eq!(rows_read(&manager) - read, rows, "{room} slots");
+        let refused = if room < 2 { 1.0 } else { 0.0 };
+        assert!((route_drops(&manager) - drops - refused).abs() < f64::EPSILON);
+        drop(permits);
+    }
+}
+
+/// A reload hold admits no envelope, so no row is compared under one.
+#[test]
+fn begin_close_under_a_reload_hold_compares_no_rows() {
+    let family = FLOWSPEC[0];
+    let (mut manager, mut receivers) = stalled(grouping(true), family, 1, 10);
+    evict(&mut manager, family, &mut receivers);
+    let endpoint = receivers[0].peer.endpoint().unwrap();
+    let (reply, _done) = tokio::sync::oneshot::channel();
+    manager.handle_update(RibUpdate::SetExportReloadHolds {
+        peers: BTreeSet::from([endpoint]),
+        reply,
+    });
+    let read = rows_read(&manager);
+    assert_eq!(close_withdraws(&mut manager, &mut receivers), [].into());
+    assert_eq!(rows_read(&manager), read);
 }
