@@ -208,7 +208,7 @@ jobs:
             [ -d "fuzz/seeds/$t" ] && seeds+=("fuzz/seeds/$t")
             cargo fuzz run "$t" "fuzz/corpus/$t" "${seeds[@]}" -- -max_total_time=120 -max_len=65535
           done
-      - name: Fuzz rbgp snapshot adapters and config importers (2 minutes per target)
+      - name: Fuzz rbgp adapters, importers, daemon config, startup state, and snapshots (2 minutes per target)
         run: |
           cd crates/cli
           targets=$(cargo fuzz list)
@@ -220,7 +220,7 @@ jobs:
             echo "required CLI fuzz target ribsnap_convert is missing" >&2
             exit 1
           fi
-          for required in import_bird import_frr import_gobgp; do
+          for required in config_diff config_load gnmi_path import_bird import_frr import_gobgp ribdiff_snapshot state_file; do
             if ! grep -Fxq "$required" <<<"$targets"; then
               echo "required CLI fuzz target $required is missing" >&2
               exit 1

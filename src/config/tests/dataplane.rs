@@ -485,6 +485,30 @@ metric = {metric}
 }
 
 #[test]
+fn fib_tables_reordering_is_not_a_change() {
+    let row = |name: &str, table_id: u32, metric: u32| {
+        format!("[[fib_tables]]\nname = \"{name}\"\ntable_id = {table_id}\nmetric = {metric}\n")
+    };
+    let old = parse(&format!(
+        "{}{}{}",
+        valid_toml(),
+        row("edge", 1000, 200),
+        row("core", 2000, 300)
+    ))
+    .unwrap();
+    let new = parse(&format!(
+        "{}{}{}",
+        valid_toml(),
+        row("core", 2000, 300),
+        row("edge", 1000, 200)
+    ))
+    .unwrap();
+    let diff = diff_config(&old, &new);
+    assert!(!diff.fib_tables_changed);
+    assert!(!diff.has_any_changes());
+}
+
+#[test]
 fn fib_tables_diff_from_empty_marks_restart_required() {
     // 0→N: no tables at startup means the reconciler was never spawned, so
     // SIGHUP cannot hot-start it — `src/reload.rs` rejects this as

@@ -36,7 +36,7 @@ struct Receipt {
 }
 
 /// Descriptor-relative authority for exact daemon-owned BLACKHOLE prefixes.
-pub(super) struct OwnedStateStore {
+pub(crate) struct OwnedStateStore {
     directory: Arc<PinnedRuntimeStateDirectory>,
     pub(super) fault: FaultPoint,
     /// Publication attempts, so tests can count receipt writes per pass.
@@ -224,7 +224,7 @@ impl OwnershipState {
 }
 
 impl OwnedStateStore {
-    pub(super) fn load(
+    pub(crate) fn load(
         directory: Arc<PinnedRuntimeStateDirectory>,
     ) -> Result<(Self, BTreeSet<Prefix>), String> {
         let store = Self {
@@ -358,7 +358,7 @@ impl OwnedStateStore {
         })
     }
 
-    pub(super) fn read(&self) -> Result<Option<BTreeSet<Prefix>>, String> {
+    pub(crate) fn read(&self) -> Result<Option<BTreeSet<Prefix>>, String> {
         let fd = match openat(
             &self.directory.file,
             FILE_NAME,
@@ -397,7 +397,7 @@ fn validate_metadata(file: &File, label: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn encode(prefixes: &BTreeSet<Prefix>) -> Result<Vec<u8>, String> {
+pub(crate) fn encode(prefixes: &BTreeSet<Prefix>) -> Result<Vec<u8>, String> {
     if prefixes.len() > MAX_PREFIXES {
         return Err(format!("ownership receipt exceeds {MAX_PREFIXES} prefixes"));
     }
@@ -408,7 +408,7 @@ fn encode(prefixes: &BTreeSet<Prefix>) -> Result<Vec<u8>, String> {
     .map_err(|error| error.to_string())
 }
 
-fn decode(bytes: &[u8]) -> Result<BTreeSet<Prefix>, String> {
+pub(crate) fn decode(bytes: &[u8]) -> Result<BTreeSet<Prefix>, String> {
     let receipt: Receipt = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
     if receipt.schema != SCHEMA {
         return Err("unsupported BLACKHOLE ownership receipt schema".to_string());
