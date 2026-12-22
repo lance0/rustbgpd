@@ -1,0 +1,1093 @@
+//! An Add-Path client's first table is sent in pages: no step of the drain
+//! reads more than one page of prefixes, however large the table and however
+//! many clients join together. In production an actor poll runs steps until
+//! about 25 ms are spent. These tests set that budget to zero, so that a poll
+//! is one step.
+
+use std::future::{Future, poll_fn};
+use std::task::Poll;
+
+use super::lifecycle::{test_peer_up, test_routes_received};
+use super::*;
+use crate::loc_rib::REGISTRATION_PAGE_SIZE;
+
+const V4: (Afi, Safi) = (Afi::Ipv4, Safi::Unicast);
+/// Paths of each prefix, one from each source.
+const SOURCES: u8 = 3;
+/// Paths of each prefix a client accepts.
+const LIMIT: u32 = 2;
+
+fn prefix(index: usize) -> Ipv4Prefix {
+    let index = u32::try_from(index).unwrap();
+    Ipv4Prefix::new(Ipv4Addr::from(0x1400_0000 + (index << 8)), 24)
+}
+
+/// A manager holding `routes` prefixes with [`SOURCES`] paths each. One actor
+/// poll runs one step, so the counts do not depend on the host.
+fn seeded(rx: mpsc::Receiver<RibUpdate>, routes: usize) -> RibManager {
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    manager.initial_dump_defer_min_routes = 1;
+    manager.initial_member_replays.min_routes = Some(1);
+    for source in 1..=SOURCES {
+        let address = Ipv4Addr::new(10, 0, 0, source);
+        let announced = (0..routes)
+            .map(|index| make_route(prefix(index), address))
+            .collect();
+        register_test_peer(&mut manager, peer_v4(address), 0);
+        manager.handle_update(test_routes_received(peer_v4(address), announced));
+        drain_route_chunks(&mut manager);
+    }
+    assert_eq!(manager.loc_rib.len(), routes);
+    manager.flush_poll_budget = Duration::ZERO;
+    manager
+}
+
+fn add_path_peer_up(
+    client: u8,
+    limit: u32,
+    outbound_tx: mpsc::Sender<OutboundRouteUpdate>,
+) -> RibUpdate {
+    let peer = peer_v4(Ipv4Addr::new(10, 0, 1, client));
+    let mut registration = test_peer_up(peer, 1, outbound_tx);
+    let RibUpdate::PeerUp {
+        add_path_send_families,
+        ..
+    } = &mut registration
+    else {
+        unreachable!()
+    };
+    *add_path_send_families = add_path_limits([V4], limit);
+    registration
+}
+
+/// The paths a client holds, and the markers it was sent.
+#[derive(Default)]
+struct Client {
+    rows: HashSet<(Prefix, u32)>,
+    markers: usize,
+}
+
+impl Client {
+    fn receive(&mut self, update: &OutboundRouteUpdate) {
+        assert!(update.withdraw.is_empty() && update.shared_withdraw.is_empty());
+        for route in update.announce.iter() {
+            assert_eq!(self.markers, 0, "a path after End-of-RIB");
+            assert!(self.rows.insert((route.prefix, route.path_id)));
+        }
+        self.markers += update.end_of_rib.len();
+    }
+}
+
+/// Join `clients` at once. Every client receives its exact table, then one
+/// End-of-RIB, and no part of it falls back to another path. Returns the most
+/// candidate paths one step read, and how many tables' worth of paths were
+/// read by the time half the clients had theirs.
+async fn join_at_once(routes: usize, clients: u8) -> (usize, f64) {
+    let (tx, rx) = mpsc::channel(usize::from(clients));
+    let manager = seeded(rx, routes);
+    let metrics = manager.metrics.clone();
+    let mut receivers = Vec::new();
+    for client in 0..clients {
+        let (outbound_tx, outbound_rx) = mpsc::channel(4096);
+        tx.try_send(add_path_peer_up(client, LIMIT, outbound_tx))
+            .unwrap();
+        receivers.push((outbound_rx, Client::default()));
+    }
+    let read = || {
+        super::super::slice_timing::group_work()
+            .get("first_pcb_gathered")
+            .copied()
+            .unwrap_or(0)
+    };
+    let started = read();
+    let mut peak = 0;
+    let mut finished = Vec::new();
+    let mut actor = Box::pin(manager.run_actor());
+    let joined = poll_fn(|context| {
+        let before = read();
+        assert!(actor.as_mut().poll(context).is_pending());
+        peak = peak.max(read() - before);
+        for (receiver, client) in &mut receivers {
+            while let Ok(update) = receiver.try_recv() {
+                client.receive(&update);
+                if !update.end_of_rib.is_empty() {
+                    finished.push(read() - started);
+                }
+            }
+        }
+        if finished.len() == usize::from(clients) {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    });
+    tokio::time::timeout(Duration::from_mins(10), joined)
+        .await
+        .expect("every client finishes its first table");
+    for (_, client) in &receivers {
+        assert_eq!(client.markers, 1);
+        assert_eq!(client.rows.len(), routes * LIMIT as usize);
+        let prefixes: HashSet<_> = client.rows.iter().map(|(prefix, _)| *prefix).collect();
+        assert_eq!(prefixes.len(), routes);
+    }
+    assert_paced_fallbacks(&metrics, &[]);
+    // Every client's table was read once: the counter counts.
+    assert_eq!(
+        read() - started,
+        usize::from(clients) * routes * usize::from(SOURCES)
+    );
+    #[expect(clippy::cast_precision_loss, reason = "small test counts")]
+    let median_tables =
+        finished[usize::from(clients) / 2 - 1] as f64 / (routes * usize::from(SOURCES)) as f64;
+    (peak, median_tables)
+}
+
+/// No step reads more than one page, however large the table and however many
+/// clients join. The tables go out in join order: half the clients have
+/// theirs after half the work, as when each goes out in one turn.
+#[tokio::test(start_paused = true)]
+async fn an_add_path_first_table_reads_one_page_per_step() {
+    let page = REGISTRATION_PAGE_SIZE * usize::from(SOURCES);
+    let mut joins = Vec::new();
+    for (pages, clients) in [(4, 8), (4, 32), (8, 8)] {
+        let routes = pages * REGISTRATION_PAGE_SIZE;
+        let (peak, tables) = join_at_once(routes, clients).await;
+        joins.push((routes, clients, peak, tables));
+    }
+    assert!(
+        joins
+            .iter()
+            .all(|&(_, clients, peak, tables)| peak <= page && tables <= f64::from(clients) / 2.0),
+        "(routes, clients, most paths in a step, tables read by the median finish), \
+         at most {page} paths a step and in join order: {joins:?}"
+    );
+}
+
+/// What a client's session holds and what was refused toward it.
+#[derive(Debug, PartialEq, Eq)]
+struct Records {
+    held: BTreeSet<(Prefix, u32, PeerId)>,
+    denied: BTreeSet<(Prefix, PeerId, u32)>,
+    otc_blocked: BTreeSet<(Prefix, u32)>,
+    otc_unsent: usize,
+    unexportable: usize,
+    otc_reported: BTreeMap<(Prefix, u32), usize>,
+}
+
+fn records(manager: &RibManager, peer: PeerId, sent: &[OutboundRouteUpdate]) -> Records {
+    let mut otc_reported = BTreeMap::new();
+    for route in sent.iter().flat_map(|update| &update.otc_blocked) {
+        *otc_reported
+            .entry((route.prefix, route.path_id))
+            .or_default() += 1;
+    }
+    Records {
+        held: manager
+            .adj_ribs_out
+            .get(&peer)
+            .map_or_else(BTreeSet::new, |out| {
+                out.iter()
+                    .map(|route| (route.prefix, route.path_id, route.peer))
+                    .collect()
+            }),
+        denied: manager
+            .policy_filtered_routes
+            .get(&peer)
+            .into_iter()
+            .flat_map(BTreeMap::values)
+            .flat_map(|bucket| match bucket {
+                crate::manager::PolicyFilteredBucket::One(key) => vec![*key],
+                crate::manager::PolicyFilteredBucket::Many(keys) => keys.iter().copied().collect(),
+            })
+            .map(|key| (key.prefix, key.source_peer, key.path_id))
+            .collect(),
+        otc_blocked: manager
+            .peer_otc_blocked
+            .get(&peer)
+            .into_iter()
+            .flatten()
+            .flat_map(|(prefix, paths)| paths.iter().map(|path| (*prefix, *path)))
+            .collect(),
+        otc_unsent: manager
+            .pending_otc_blocked
+            .get(&peer)
+            .map_or(0, HashMap::len),
+        unexportable: manager.peer_unexportable.get(&peer).map_or(0, HashSet::len),
+        otc_reported,
+    }
+}
+
+/// Announce the prefixes `indices` from every source: a third of them only
+/// with OTC, and a third with OTC on the first source's path. `turn` moves
+/// which third is which.
+fn announce_with_otc(
+    manager: &mut RibManager,
+    indices: &(impl Iterator<Item = usize> + Clone),
+    turn: usize,
+) {
+    for source in 1..=SOURCES {
+        let address = Ipv4Addr::new(10, 0, 0, source);
+        register_test_peer(manager, peer_v4(address), 0);
+        let announced = indices
+            .clone()
+            .map(|index| {
+                let mut route = make_route(prefix(index), address);
+                let kind = (index + turn) % 3;
+                if kind == 0 || (kind == 1 && source == 1) {
+                    AttrSet::edit(&mut route.attributes, |attrs| {
+                        attrs.push(PathAttribute::OnlyToCustomer(64_512));
+                    });
+                }
+                route
+            })
+            .collect();
+        manager.handle_update(test_routes_received(peer_v4(address), announced));
+        drain_route_chunks(manager);
+    }
+}
+
+/// Move which paths carry OTC on every seventh prefix, and withdraw every
+/// path of every eleventh.
+fn change_with_otc(manager: &mut RibManager, routes: usize) {
+    announce_with_otc(manager, &(0..routes).step_by(7), 1);
+    for source in 1..=SOURCES {
+        let mut update = test_routes_received(peer_v4(Ipv4Addr::new(10, 0, 0, source)), Vec::new());
+        let RibUpdate::RoutesReceived { withdrawn, .. } = &mut update else {
+            unreachable!()
+        };
+        *withdrawn = (0..routes)
+            .step_by(11)
+            .map(|index| (Prefix::V4(prefix(index)), 0))
+            .collect();
+        manager.handle_update(update);
+        drain_route_chunks(manager);
+    }
+}
+
+/// How [`joined`] sends the client its table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Join {
+    OneTurn,
+    Paged,
+}
+
+/// The records of a client whose policy and role refuse paths. The table
+/// changes before the join, or for a paged one behind its first page.
+fn joined(limit: u32, deny_all: bool, changes: bool, join: Join) -> Records {
+    const ROUTES: usize = 2 * REGISTRATION_PAGE_SIZE + 77;
+    let (_tx, rx) = mpsc::channel(1);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    manager.initial_member_replays.min_routes = Some(match join {
+        Join::OneTurn => usize::MAX,
+        Join::Paged => 1,
+    });
+    let peer = peer_v4(Ipv4Addr::new(10, 0, 1, 1));
+    let (outbound_tx, mut outbound_rx) = mpsc::channel(8192);
+    announce_with_otc(&mut manager, &(0..ROUTES), 0);
+    if changes && join == Join::OneTurn {
+        change_with_otc(&mut manager, ROUTES);
+    }
+    manager.handle_update(RibUpdate::SetPeerExportContext {
+        peer,
+        session_id: 1,
+        local_role: Some(rustbgpd_wire::BgpRole::Customer),
+    });
+    let mut registration = add_path_peer_up(1, limit, outbound_tx);
+    let RibUpdate::PeerUp { export_policy, .. } = &mut registration else {
+        unreachable!()
+    };
+    let mut policy = deny_prefixes_chain(
+        &(0..ROUTES)
+            .step_by(77)
+            .map(|index| Prefix::V4(prefix(index)))
+            .collect::<Vec<_>>(),
+    );
+    if deny_all {
+        policy = rustbgpd_policy::PolicyChain::new(vec![rustbgpd_policy::Policy {
+            entries: Vec::new(),
+            default_action: rustbgpd_policy::PolicyAction::Deny,
+        }]);
+    }
+    *export_policy = Some(policy);
+    manager.handle_update(registration);
+    assert_eq!(
+        manager.loc_rib.first_table_open(peer),
+        join == Join::Paged,
+        "{join:?}"
+    );
+    if join == Join::Paged {
+        manager.flush_poll_budget = Duration::ZERO;
+        manager.drain_owing_bounded(std::time::Instant::now());
+        assert!(manager.loc_rib.first_table_open(peer));
+        if changes {
+            change_with_otc(&mut manager, ROUTES);
+        }
+        while manager.owing(peer).is_some() {
+            manager.drain_owing_bounded(std::time::Instant::now());
+        }
+        assert_paced_fallbacks(&manager.metrics, &[]);
+    }
+    let sent: Vec<_> = std::iter::from_fn(|| outbound_rx.try_recv().ok()).collect();
+    records(&manager, peer, &sent)
+}
+
+/// The pages of a first table record the paths that policy or the client's
+/// role refuses exactly as one turn does.
+#[test]
+fn a_paged_table_records_denials_and_otc_blocks_as_one_turn_does() {
+    for limit in [1, LIMIT, u32::MAX] {
+        for deny_all in [false, true] {
+            let whole = joined(limit, deny_all, false, Join::OneTurn);
+            assert!(!whole.denied.is_empty());
+            assert_eq!(whole.otc_reported.is_empty(), deny_all);
+            assert_eq!(
+                joined(limit, deny_all, false, Join::Paged),
+                whole,
+                "limit {limit}, deny all {deny_all}"
+            );
+        }
+    }
+}
+
+/// So does one whose rows change, move their OTC mark or leave between its
+/// pages.
+#[test]
+fn a_paged_table_records_changes_between_its_pages() {
+    for limit in [1, LIMIT, u32::MAX] {
+        let whole = joined(limit, false, true, Join::OneTurn);
+        let mut paged = joined(limit, false, true, Join::Paged);
+        // The pages also report the blocks a change superseded.
+        for key in whole.otc_reported.keys() {
+            assert!(paged.otc_reported.contains_key(key), "{key:?}");
+        }
+        paged.otc_reported.clone_from(&whole.otc_reported);
+        assert_eq!(paged, whole, "limit {limit}");
+    }
+}
+
+/// A path the client's role blocks can leave while its other paths stay as
+/// they are. The next block is then a new one, and is reported.
+#[test]
+fn an_otc_block_ends_when_its_path_leaves() {
+    let (_tx, rx) = mpsc::channel(1);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let peer = peer_v4(Ipv4Addr::new(10, 0, 1, 1));
+    let (outbound_tx, mut output) = mpsc::channel(64);
+    manager.handle_update(RibUpdate::SetPeerExportContext {
+        peer,
+        session_id: 1,
+        local_role: Some(rustbgpd_wire::BgpRole::Customer),
+    });
+    manager.handle_update(add_path_peer_up(1, u32::MAX, outbound_tx));
+    // Prefix 1 has OTC on the first source's path only.
+    announce_with_otc(&mut manager, &std::iter::once(1), 0);
+    let mut blocks = |manager: &RibManager| {
+        let sent: Vec<_> = std::iter::from_fn(|| output.try_recv().ok()).collect();
+        let records = records(manager, peer, &sent);
+        (records.otc_blocked.len(), records.otc_reported.len())
+    };
+    assert_eq!(blocks(&manager), (1, 1));
+    withdraw(&mut manager, 1, std::iter::once(1));
+    assert_eq!(blocks(&manager), (0, 0));
+    announce_with_otc(&mut manager, &std::iter::once(1), 0);
+    assert_eq!(blocks(&manager), (1, 1));
+}
+
+/// The source and attributes of each path a client holds.
+type Rows = BTreeMap<(Prefix, u32), (PeerId, Arc<[PathAttribute]>)>;
+
+/// A manager and one client of it.
+struct Rig {
+    manager: RibManager,
+    peer: PeerId,
+    output: mpsc::Receiver<OutboundRouteUpdate>,
+    rows: Rows,
+    /// End-of-RIB markers received, apart from those of refresh answers.
+    markers: usize,
+    policy: Option<PolicyChain>,
+}
+
+const TABLE: usize = 4 * REGISTRATION_PAGE_SIZE;
+
+impl Rig {
+    /// `min_routes` above the table's size sends it in one turn.
+    fn join(min_routes: usize, limit: u32) -> Self {
+        let (_tx, rx) = mpsc::channel(1);
+        let mut manager = seeded(rx, TABLE);
+        manager.initial_member_replays.min_routes = Some(min_routes);
+        let mut rig = Self {
+            manager,
+            peer: peer_v4(Ipv4Addr::new(10, 0, 1, 1)),
+            output: mpsc::channel(1).1,
+            rows: BTreeMap::new(),
+            markers: 0,
+            policy: None,
+        };
+        rig.connect(1, limit);
+        rig
+    }
+
+    /// A client that has the first page of its table.
+    fn paged() -> Self {
+        let mut rig = Self::join(1, LIMIT);
+        assert!(rig.open());
+        rig.tick();
+        assert!(rig.open());
+        assert!(!rig.rows.is_empty() && rig.rows.len() < TABLE);
+        rig
+    }
+
+    fn open(&self) -> bool {
+        self.manager.loc_rib.first_table_open(self.peer)
+    }
+
+    fn connect(&mut self, session: u64, limit: u32) {
+        let (outbound_tx, output) = mpsc::channel(4096);
+        let mut registration = add_path_peer_up(1, limit, outbound_tx);
+        let RibUpdate::PeerUp {
+            session_id,
+            export_policy,
+            ..
+        } = &mut registration
+        else {
+            unreachable!()
+        };
+        *session_id = session;
+        export_policy.clone_from(&self.policy);
+        self.manager.handle_update(registration);
+        (self.output, self.rows, self.markers) = (output, BTreeMap::new(), 0);
+        self.read();
+    }
+
+    /// Receive everything queued.
+    fn read(&mut self) {
+        while let Ok(update) = self.output.try_recv() {
+            for key in update.unicast_withdrawals() {
+                assert!(self.rows.remove(key).is_some(), "{key:?} was not held");
+            }
+            for route in update.announce.iter() {
+                self.rows.insert(
+                    (route.prefix, route.path_id),
+                    (route.peer, route.attributes.iter().cloned().collect()),
+                );
+            }
+            // The answer to a route refresh carries its own.
+            if update.refresh_markers.is_empty() {
+                self.markers += update.end_of_rib.len();
+            }
+        }
+    }
+
+    fn tick(&mut self) {
+        self.manager.resync_dirty_peers_bounded();
+        self.read();
+    }
+
+    /// Tick until the client owes nothing. A tick may take many steps: the
+    /// log of an uncapped client drains a prefix at a time.
+    fn finish(&mut self) {
+        self.manager.flush_poll_budget = Duration::from_secs(1);
+        for _ in 0..2_000 {
+            if self.manager.owing(self.peer).is_none()
+                && self.manager.source_departure.is_none()
+                && !self.manager.resync_tick_pending()
+            {
+                assert!(!self.open());
+                return;
+            }
+            // A source's departure takes turns with the drain.
+            for _ in 0..8 {
+                if self.manager.source_departure.is_some() {
+                    self.manager.advance_source_departure();
+                }
+            }
+            self.tick();
+        }
+        panic!("the table does not finish");
+    }
+
+    /// The client got one End-of-RIB and holds what one turn would send it
+    /// now. A path keeps the ID it was first sent with, so IDs can differ.
+    fn assert_as_one_turn(&mut self, limit: u32) {
+        let held = |rows: &Rows| {
+            let mut held: Vec<_> = rows
+                .iter()
+                .map(|((prefix, _), (source, attributes))| (*prefix, *source, attributes.clone()))
+                .collect();
+            held.sort_by_key(|(prefix, source, _)| (*prefix, *source));
+            held
+        };
+        assert_eq!(self.markers, 1, "one End-of-RIB");
+        let rows = held(&self.rows);
+        self.manager.initial_member_replays.min_routes = Some(usize::MAX);
+        self.manager.handle_update(RibUpdate::PeerDown {
+            peer: self.peer,
+            session_id: 1,
+        });
+        self.connect(9, limit);
+        assert!(!self.open());
+        let one_turn = held(&self.rows);
+        assert!(
+            rows == one_turn,
+            "{} rows, one turn sends {}",
+            rows.len(),
+            one_turn.len()
+        );
+    }
+
+    /// Announce `indices` from one source with new attributes.
+    fn change(&mut self, source: u8, indices: impl Iterator<Item = usize>, med: u32) {
+        let address = Ipv4Addr::new(10, 0, 0, source);
+        let announced = indices
+            .map(|index| {
+                let mut route = make_route(prefix(index), address);
+                AttrSet::edit(&mut route.attributes, |attrs| {
+                    attrs.push(PathAttribute::Med(med));
+                });
+                route
+            })
+            .collect();
+        self.manager
+            .handle_update(test_routes_received(peer_v4(address), announced));
+        drain_route_chunks(&mut self.manager);
+    }
+
+    fn withdraw(&mut self, source: u8, indices: impl Iterator<Item = usize>) {
+        withdraw(&mut self.manager, source, indices);
+    }
+}
+
+fn withdraw(manager: &mut RibManager, source: u8, indices: impl Iterator<Item = usize>) {
+    let mut update = test_routes_received(peer_v4(Ipv4Addr::new(10, 0, 0, source)), Vec::new());
+    let RibUpdate::RoutesReceived { withdrawn, .. } = &mut update else {
+        unreachable!()
+    };
+    *withdrawn = indices
+        .map(|index| (Prefix::V4(prefix(index)), 0))
+        .collect();
+    manager.handle_update(update);
+    drain_route_chunks(manager);
+}
+
+/// Changes behind the scan and ahead of it, growth that moves the buckets it
+/// has read, and a source that leaves all keep the table paged and exact.
+#[test]
+fn a_paged_table_takes_changes_between_its_pages() {
+    for limit in [1, LIMIT, u32::MAX] {
+        let mut rig = Rig::join(1, limit);
+        for step in 0..3 {
+            rig.tick();
+            rig.change(2, (step..TABLE).step_by(5), 7);
+            rig.withdraw(1, (step..TABLE).step_by(9));
+            assert!(rig.open());
+        }
+        // Past the map's load factor, so its buckets move.
+        rig.change(3, TABLE..4 * TABLE, 3);
+        rig.manager.handle_update(RibUpdate::PeerDown {
+            peer: peer_v4(Ipv4Addr::new(10, 0, 0, 2)),
+            session_id: 0,
+        });
+        drain_route_chunks(&mut rig.manager);
+        assert!(rig.open());
+        assert_eq!(rig.markers, 0);
+        rig.finish();
+        assert_paced_fallbacks(&rig.manager.metrics, &[]);
+        rig.assert_as_one_turn(limit);
+    }
+}
+
+/// Steady changes to the table do not hold its End-of-RIB back.
+#[test]
+fn a_paged_table_ends_under_steady_changes() {
+    let mut rig = Rig::paged();
+    let mut ticks = 0;
+    while rig.markers == 0 {
+        ticks += 1;
+        assert!(ticks < 60, "End-of-RIB starved");
+        rig.change(2, (0..TABLE).step_by(4), ticks);
+        rig.tick();
+    }
+    rig.finish();
+    assert_paced_fallbacks(&rig.manager.metrics, &[]);
+    rig.assert_as_one_turn(LIMIT);
+}
+
+/// An export-policy reload and an operator's refresh send the rest of the
+/// table in one turn, and count why.
+#[test]
+fn a_resync_ends_a_paged_table_with_its_cause() {
+    let mut rig = Rig::paged();
+    let denied: Vec<_> = (0..TABLE)
+        .step_by(3)
+        .map(|index| Prefix::V4(prefix(index)))
+        .collect();
+    let (reply, mut result) = oneshot::channel();
+    rig.manager
+        .handle_update(RibUpdate::ReplacePeerExportPolicy {
+            peer: rig.peer,
+            expected_registration: None,
+            export_policy: Some(deny_prefixes_chain(&denied)),
+            reply,
+        });
+    result.try_recv().unwrap().unwrap();
+    rig.read();
+    rig.finish();
+    assert_eq!(rig.markers, 1);
+    assert_eq!(rig.rows.len(), (TABLE - denied.len()) * LIMIT as usize);
+    let denied: HashSet<_> = denied.into_iter().collect();
+    assert!(rig.rows.keys().all(|(prefix, _)| !denied.contains(prefix)));
+    assert_paced_fallbacks(
+        &rig.manager.metrics,
+        &[("initial_replay", "already_dirty", 1.0)],
+    );
+
+    let mut rig = Rig::paged();
+    let (reply, mut result) = oneshot::channel();
+    rig.manager.handle_update(RibUpdate::RefreshPeerOutbound {
+        peer: rig.peer,
+        reply,
+        done: None,
+    });
+    result.try_recv().unwrap().unwrap();
+    rig.read();
+    rig.finish();
+    assert_paced_fallbacks(
+        &rig.manager.metrics,
+        &[("initial_replay", "forced_resync", 1.0)],
+    );
+    rig.assert_as_one_turn(LIMIT);
+}
+
+/// A restart selection hold of a family the client is not sent leaves its
+/// table alone: a resync during the hold ends it like any other.
+#[test]
+fn a_hold_of_another_family_leaves_the_table_alone() {
+    const V6: (Afi, Safi) = (Afi::Ipv6, Safi::Unicast);
+    let waiter = peer_v4(Ipv4Addr::new(192, 0, 2, 83));
+    let mut rig = Rig::join(usize::MAX, LIMIT);
+    rig.manager.handle_update(RibUpdate::PeerDown {
+        peer: rig.peer,
+        session_id: 1,
+    });
+    rig.manager = rig
+        .manager
+        .with_selection_deferral(SelectionDeferralConfig {
+            timeout: Duration::from_secs(60),
+            waiters: vec![SelectionDeferralWaiterConfig {
+                peer: waiter.into(),
+                families: vec![V6],
+            }],
+        });
+    rig.manager.initial_member_replays.min_routes = Some(1);
+    rig.connect(1, LIMIT);
+    rig.tick();
+    assert!(rig.open());
+    rig.manager
+        .handle_update(RibUpdate::SetPeerGracefulRestartContext {
+            peer: waiter,
+            session_id: 1,
+            peer_restart_state: false,
+            peer_gr_helper: true,
+            peer_restart_time: 120,
+            peer_gr_families: vec![V6],
+            peer_enhanced_refresh: true,
+            peer_llgr_families: vec![],
+            local_llgr_stale_time: 0,
+        });
+    let (outbound_tx, _output) = mpsc::channel(64);
+    let mut registration = test_peer_up(waiter, 1, outbound_tx);
+    let RibUpdate::PeerUp {
+        sendable_families, ..
+    } = &mut registration
+    else {
+        unreachable!()
+    };
+    *sendable_families = vec![V6];
+    rig.manager.handle_update(registration);
+    assert!(rig.manager.selection_deferred(V6));
+    rig.manager.mark_outbound_dirty(rig.peer);
+    rig.finish();
+    assert_paced_fallbacks(
+        &rig.manager.metrics,
+        &[("initial_replay", "already_dirty", 1.0)],
+    );
+    rig.assert_as_one_turn(LIMIT);
+}
+
+/// Inserts that keep moving the Loc-RIB's buckets start the scan's shard over.
+/// Once that spent the scan's budget the table goes out in one turn, and the
+/// clients behind it get theirs.
+#[test]
+fn a_table_whose_buckets_keep_moving_ends_in_one_turn() {
+    use crate::manager::first_group_build::BEHIND_TURNS_BEFORE_SEAL;
+    let mut rig = Rig::paged();
+    let (outbound_tx, mut behind) = mpsc::channel(4096);
+    rig.manager
+        .handle_update(add_path_peer_up(2, LIMIT, outbound_tx));
+    let peer = rig.peer;
+    let rewinds = |rig: &mut Rig, count| rig.manager.loc_rib.set_first_table_rewinds(peer, count);
+    rewinds(&mut rig, BEHIND_TURNS_BEFORE_SEAL - 1);
+    rig.tick();
+    assert!(rig.open());
+    for _ in 0..4 {
+        rewinds(&mut rig, BEHIND_TURNS_BEFORE_SEAL);
+        rig.tick();
+        if !rig.open() {
+            break;
+        }
+    }
+    assert!(!rig.open(), "the scan goes on");
+    rig.finish();
+    assert_paced_fallbacks(&rig.manager.metrics, &[("initial_replay", "lag", 1.0)]);
+    let sent: Vec<_> = std::iter::from_fn(|| behind.try_recv().ok()).collect();
+    let rows: usize = sent.iter().map(|update| update.announce.len()).sum();
+    assert_eq!(rows, TABLE * LIMIT as usize);
+    rig.assert_as_one_turn(LIMIT);
+}
+
+/// A client that leaves or reconnects takes its scan with it. The new
+/// session gets a whole table of its own.
+#[test]
+fn a_paged_table_ends_with_its_session() {
+    let mut rig = Rig::paged();
+    rig.manager.handle_update(RibUpdate::PeerDown {
+        peer: rig.peer,
+        session_id: 1,
+    });
+    assert_eq!(rig.manager.loc_rib.first_tables().count(), 0);
+
+    let mut rig = Rig::paged();
+    // A replacement session, before the old one ends.
+    rig.connect(2, LIMIT);
+    assert!(rig.manager.loc_rib.first_table_unread(rig.peer));
+    rig.finish();
+    assert_eq!(rig.rows.len(), TABLE * LIMIT as usize);
+    assert_eq!(rig.markers, 1);
+    assert_paced_fallbacks(&rig.manager.metrics, &[]);
+}
+
+/// A route refresh behind a paged table is answered after its End-of-RIB.
+#[test]
+fn a_refresh_waits_for_the_paged_table() {
+    let mut rig = Rig::paged();
+    rig.manager.handle_update(RibUpdate::RouteRefreshRequest {
+        peer: rig.peer,
+        session_id: 1,
+        afi: Afi::Ipv4,
+        safi: Safi::Unicast,
+        queued: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+    });
+    assert!(rig.open());
+    assert!(rig.output.is_empty(), "answered in one turn");
+    let mut order = Vec::new();
+    let mut ticks = 0;
+    while order.last() != Some(&"refresh") {
+        ticks += 1;
+        assert!(ticks < 100, "the refresh is not answered");
+        while let Ok(update) = rig.output.try_recv() {
+            if !update.end_of_rib.is_empty() {
+                order.push("end-of-rib");
+            }
+            if !update.refresh_markers.is_empty() {
+                order.push("refresh");
+            }
+        }
+        rig.manager.resync_dirty_peers_bounded();
+    }
+    assert_eq!(order[0], "end-of-rib");
+    assert_paced_fallbacks(&rig.manager.metrics, &[]);
+}
+
+/// Shutdown amid the table withdraws what left and sends no End-of-RIB.
+#[test]
+fn shutdown_amid_a_paged_table_withdraws_and_sends_no_marker() {
+    let mut rig = Rig::paged();
+    let gone = (0..TABLE)
+        .find(|&index| rig.rows.contains_key(&(Prefix::V4(prefix(index)), 1)))
+        .unwrap();
+    for source in 1..=SOURCES {
+        rig.withdraw(source, std::iter::once(gone));
+    }
+    rig.manager.owing_close_flush();
+    rig.read();
+    assert_eq!(rig.markers, 0, "the table was not finished");
+    assert!(rig.rows.keys().all(|(p, _)| *p != Prefix::V4(prefix(gone))));
+}
+
+/// The oldest join is served first. While it does not read, its credit or its
+/// channel is spent and the next one is served. Neither holds back another
+/// client's owed withdrawal.
+#[test]
+fn first_tables_go_out_in_join_order_past_a_client_that_does_not_read() {
+    past_a_client_that_does_not_read(4096);
+    past_a_client_that_does_not_read(2);
+}
+
+fn past_a_client_that_does_not_read(channel: usize) {
+    const CREDIT: usize = 3 * REGISTRATION_PAGE_SIZE;
+    let (_tx, rx) = mpsc::channel(1);
+    let mut manager = seeded(rx, TABLE).with_outbound_row_credit(CREDIT);
+    let peer = |client| peer_v4(Ipv4Addr::new(10, 0, 1, client));
+    let join = |manager: &mut RibManager, client, channel| {
+        let (outbound_tx, output) = mpsc::channel(channel);
+        manager.handle_update(add_path_peer_up(client, LIMIT, outbound_tx));
+        output
+    };
+    // The highest address, so its turn comes behind the scanning clients.
+    let mut settled = join(&mut manager, 9, 4096);
+    while manager.owing(peer(9)).is_some() {
+        manager.resync_dirty_peers_bounded();
+        while settled.try_recv().is_ok() {}
+    }
+    // Joined in an order that is not address order.
+    let mut first = join(&mut manager, 7, channel);
+    let mut second = join(&mut manager, 5, 4096);
+    let mut third = join(&mut manager, 3, 4096);
+    let spent = crate::OutboundCharge::new(&manager.outbound_credit_handle(peer(9)), CREDIT);
+    withdraw(&mut manager, 1, std::iter::once(0));
+    assert!(settled.try_recv().is_err());
+    drop(spent);
+
+    // The first client never reads. Both others do.
+    let mut order = Vec::new();
+    let mut withdrawn_after = None;
+    for tick in 0..200 {
+        manager.resync_dirty_peers_bounded();
+        if settled.try_recv().is_ok() {
+            withdrawn_after.get_or_insert(tick);
+        }
+        for (client, output) in [(5, &mut second), (3, &mut third)] {
+            while let Ok(update) = output.try_recv() {
+                if !update.end_of_rib.is_empty() {
+                    order.push(client);
+                }
+            }
+        }
+        if order.len() == 2 {
+            break;
+        }
+    }
+    assert_eq!(order, [5, 3], "in join order");
+    assert!(withdrawn_after.unwrap() <= 8, "{withdrawn_after:?}");
+    assert!(manager.loc_rib.first_table_open(peer(7)));
+    assert!(!first.is_empty(), "it was served before it stalled");
+    // It reads again, and its table goes on.
+    let mut rows = 0;
+    while manager.owing(peer(7)).is_some() {
+        while let Ok(update) = first.try_recv() {
+            rows += update.announce.len();
+        }
+        manager.resync_dirty_peers_bounded();
+    }
+    while let Ok(update) = first.try_recv() {
+        rows += update.announce.len();
+    }
+    assert!(rows >= TABLE * LIMIT as usize);
+    assert_paced_fallbacks(&manager.metrics, &[]);
+}
+
+/// Stop reading while the table keeps replacing its prefixes, until the client
+/// falls off the change log.
+fn fall_off_the_change_log(rig: &mut Rig) {
+    let _spent = crate::OutboundCharge::new(
+        &rig.manager.outbound_credit_handle(rig.peer),
+        rig.manager.outbound_row_credit(),
+    );
+    let mut next = TABLE;
+    while !rig.manager.owed_row_evicted.contains(&rig.peer) {
+        assert!(next < 40 * TABLE, "the log keeps growing");
+        rig.change(1, next..next + REGISTRATION_PAGE_SIZE, 1);
+        rig.withdraw(1, next..next + REGISTRATION_PAGE_SIZE);
+        next += REGISTRATION_PAGE_SIZE;
+    }
+    assert!(!rig.open());
+}
+
+/// A client that stops reading falls off the change log. The tick then resyncs
+/// it, and counts why.
+#[test]
+fn a_stopped_reader_falls_back_once_the_change_log_passes_it() {
+    let mut rig = Rig::paged();
+    fall_off_the_change_log(&mut rig);
+    rig.finish();
+    assert_paced_fallbacks(&rig.manager.metrics, &[("owed_rows", "owed_row_cap", 1.0)]);
+    rig.assert_as_one_turn(LIMIT);
+}
+
+/// A client that waits for its first page needs nothing from the change log:
+/// its pages read the table as it is by then. It keeps its paged table.
+#[test]
+fn the_change_log_does_not_pass_a_client_that_waits_for_its_turn() {
+    let mut rig = Rig::paged();
+    let (outbound_tx, mut output) = mpsc::channel(4096);
+    rig.manager
+        .handle_update(add_path_peer_up(2, LIMIT, outbound_tx));
+    let waits = rig.manager.loc_rib.first_tables().map(|(_, peer)| peer);
+    let waits = waits.max_by_key(|&peer| peer != rig.peer).unwrap();
+    fall_off_the_change_log(&mut rig);
+    rig.finish();
+    assert_paced_fallbacks(&rig.manager.metrics, &[("owed_rows", "owed_row_cap", 1.0)]);
+    let mut rows = HashSet::new();
+    while let Ok(update) = output.try_recv() {
+        assert!(update.unicast_withdrawals().next().is_none());
+        rows.extend(update.announce.iter().map(|route| route.prefix));
+    }
+    assert_eq!(rows.len(), TABLE);
+    assert!(rig.manager.owing(waits).is_none());
+    rig.assert_as_one_turn(LIMIT);
+}
+
+/// Without an Add-Path cap a page still goes out in one or two updates.
+#[test]
+fn an_uncapped_table_is_not_sent_a_prefix_at_a_time() {
+    let mut rig = Rig::join(1, u32::MAX);
+    assert!(
+        rig.open() && rig.rows.is_empty(),
+        "nothing went out at once"
+    );
+    let (mut updates, mut rows, mut markers) = (0, 0, 0);
+    while rig.manager.owing(rig.peer).is_some() {
+        rig.manager.resync_dirty_peers_bounded();
+        while let Ok(update) = rig.output.try_recv() {
+            updates += 1;
+            rows += update.announce.len();
+            markers += update.end_of_rib.len();
+        }
+    }
+    assert_eq!((rows, markers), (TABLE * usize::from(SOURCES), 1));
+    let pages = 2 * TABLE / REGISTRATION_PAGE_SIZE;
+    assert!(updates <= 2 * pages + 2, "{updates} updates");
+}
+
+/// Both unicast families page from one scan, each with its own End-of-RIB.
+/// A client with one of them is sent only that one.
+#[test]
+fn a_dual_stack_table_is_paged_for_both_families() {
+    const V6: (Afi, Safi) = (Afi::Ipv6, Safi::Unicast);
+    for families in [vec![V4], vec![V6], vec![V4, V6]] {
+        let (_tx, rx) = mpsc::channel(1);
+        let mut manager = seeded(rx, TABLE);
+        let source = Ipv4Addr::new(10, 0, 0, 1);
+        let announced = (0..TABLE)
+            .map(|index| {
+                let mut route = make_route(prefix(index), source);
+                let index = u128::try_from(index).unwrap();
+                route.prefix = Prefix::V6(rustbgpd_wire::Ipv6Prefix::new(
+                    std::net::Ipv6Addr::from((0x2001_0db8 << 96) | (index << 80)),
+                    48,
+                ));
+                route.next_hop = "2001:db8::1".parse().unwrap();
+                route
+            })
+            .collect();
+        manager.handle_update(test_routes_received(peer_v4(source), announced));
+        drain_route_chunks(&mut manager);
+
+        let (outbound_tx, mut output) = mpsc::channel(4096);
+        let mut registration = add_path_peer_up(1, LIMIT, outbound_tx);
+        let RibUpdate::PeerUp {
+            sendable_families,
+            add_path_send_families,
+            ..
+        } = &mut registration
+        else {
+            unreachable!()
+        };
+        sendable_families.clone_from(&families);
+        *add_path_send_families = add_path_limits(families.clone(), LIMIT);
+        manager.handle_update(registration);
+        let peer = peer_v4(Ipv4Addr::new(10, 0, 1, 1));
+        assert!(manager.loc_rib.first_table_open(peer));
+        let mut rows = [0, 0];
+        let mut markers = Vec::new();
+        while manager.owing(peer).is_some() {
+            manager.resync_dirty_peers_bounded();
+            while let Ok(update) = output.try_recv() {
+                for route in update.announce.iter() {
+                    rows[usize::from(matches!(route.prefix, Prefix::V6(_)))] += 1;
+                }
+                markers.extend(update.end_of_rib.iter().copied());
+            }
+        }
+        // One source has the IPv6 rows, three the IPv4 ones.
+        let expected = [
+            usize::from(families.contains(&V4)) * TABLE * LIMIT as usize,
+            usize::from(families.contains(&V6)) * TABLE,
+        ];
+        assert_eq!(rows, expected, "{families:?}");
+        assert_eq!(markers.len(), families.len());
+        assert!(families.iter().all(|family| markers.contains(family)));
+        assert_paced_fallbacks(&manager.metrics, &[]);
+    }
+}
+
+/// Random changes, refreshes, reloads and source restarts between the pages
+/// leave the client with what one turn would send it.
+#[test]
+fn random_events_between_pages_leave_an_exact_table() {
+    for seed in 1..=8_u64 {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut next = |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            usize::try_from(state >> 33).unwrap() % bound
+        };
+        let limit = [1, LIMIT, u32::MAX][next(3)];
+        let mut rig = Rig::join(1, limit);
+        assert!(rig.open());
+        for med in 0..12 {
+            let source = u8::try_from(1 + next(usize::from(SOURCES))).unwrap();
+            let start = next(2 * TABLE);
+            let indices = (start..start + next(TABLE)).step_by(1 + next(9));
+            match next(12) {
+                0..=3 => rig.change(source, indices, med),
+                4..=6 => rig.withdraw(source, indices),
+                7 => {
+                    let source = peer_v4(Ipv4Addr::new(10, 0, 0, source));
+                    rig.manager.handle_update(RibUpdate::PeerDown {
+                        peer: source,
+                        session_id: 0,
+                    });
+                    drain_source_departure(&mut rig.manager);
+                    register_test_peer(&mut rig.manager, source, 0);
+                }
+                8 => rig.manager.handle_update(RibUpdate::RouteRefreshRequest {
+                    peer: rig.peer,
+                    session_id: 1,
+                    afi: Afi::Ipv4,
+                    safi: Safi::Unicast,
+                    queued: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                }),
+                9 => {
+                    let (reply, _) = oneshot::channel();
+                    rig.manager.handle_update(RibUpdate::RefreshPeerOutbound {
+                        peer: rig.peer,
+                        reply,
+                        done: None,
+                    });
+                }
+                10 => {
+                    let denied: Vec<_> = indices.map(|i| Prefix::V4(prefix(i))).collect();
+                    rig.policy = Some(deny_prefixes_chain(&denied));
+                    let (reply, _) = oneshot::channel();
+                    rig.manager
+                        .handle_update(RibUpdate::ReplacePeerExportPolicy {
+                            peer: rig.peer,
+                            expected_registration: None,
+                            export_policy: rig.policy.clone(),
+                            reply,
+                        });
+                }
+                _ => {}
+            }
+            rig.read();
+            for _ in 0..next(3) {
+                rig.tick();
+            }
+        }
+        rig.finish();
+        println!("seed {seed}, limit {limit}");
+        rig.assert_as_one_turn(limit);
+    }
+}
