@@ -274,10 +274,11 @@ async fn barrier_update_settles_window_before_it_applies() {
         o.peer_up(B, false, true, None, 64).await;
         o.peer_up(C, false, true, None, 64).await;
         o.drain_peer_available(C).await;
-        // A small UPDATE may pass another session's end unless that session
-        // holds one of its prefixes, so behind the session end B announces a
-        // prefix A holds. Behind every other barrier any prefix keeps FIFO.
-        let behind = if label == "peer_down" {
+        // A small UPDATE may pass another session's end or unicast
+        // End-of-RIB unless that session holds one of its prefixes, so behind
+        // those B announces a better route for a prefix A holds. Behind every
+        // other barrier any prefix keeps FIFO.
+        let behind = if matches!(label, "end_of_rib" | "peer_down") {
             pfx(1, 0)
         } else {
             pfx(3, 0)
@@ -286,7 +287,7 @@ async fn barrier_update_settles_window_before_it_applies() {
             routes(A, vec![ibgp_route(pfx(1, 0), A, 100, vec![])], vec![]),
             routes(A, vec![ibgp_route(pfx(2, 0), A, 100, vec![])], vec![]),
             barrier(),
-            routes(B, vec![ibgp_route(behind, B, 100, vec![])], vec![]),
+            routes(B, vec![ibgp_route(behind, B, 200, vec![])], vec![]),
         ])
         .await;
         let messages = o.drain_peer_available(C).await;

@@ -68,8 +68,8 @@ Functions are in `crates/rib/src/manager/`.
 | `PeerDown`, `Teardown`, `AbortRetention` | `peer_lifecycle.rs`: `handle_peer_down`, `peer_down_teardown_inner`, `abort_retention` |
 | `Phases` | `graceful_restart.rs`: `reset_retention_phases`; `../update.rs`: `retention_phases` |
 | `MarkStale` | `graceful_restart.rs`: `mark_gr_retention_with_readiness` |
-| `Settle` | `graceful_restart.rs`: `settle_ended_session_retention` |
-| `EnterLlgr` | `graceful_restart.rs`: `enter_llgr_phase_with_readiness` |
+| `Settle` | `graceful_restart.rs`: `settle_ended_session_retention`, `arm_llgr_deadlines` |
+| `EnterLlgr` | `graceful_restart.rs`: `enter_llgr_phase_with_readiness`; for a large table `start_paged_retention` (`source_departure.rs`) and `retention_page` |
 | `GrTimer` | `graceful_restart.rs`: `sweep_gr_stale` |
 | `Llst`, `SweepLlgr` | `graceful_restart.rs`: `sweep_llgr_stale`, `sweep_llgr_stale_with_readiness` |
 | `FinishExpiry`, `ReleaseIfDeparted` | `graceful_restart.rs`: `finish_llgr_expiry`, `release_peer_state_if_departed` |
