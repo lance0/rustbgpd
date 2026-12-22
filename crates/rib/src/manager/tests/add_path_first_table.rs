@@ -1283,6 +1283,29 @@ fn a_restarted_table_reports_each_denial_once() {
     rig.assert_as_one_turn(LIMIT);
 }
 
+/// A client that waits for its first page needs nothing from the change log:
+/// its pages read the table as it is by then. It keeps its paged table.
+#[test]
+fn the_change_log_does_not_pass_a_client_that_waits_for_its_turn() {
+    let mut rig = Rig::paged();
+    let (outbound_tx, mut output) = mpsc::channel(4096);
+    rig.manager
+        .handle_update(add_path_peer_up(2, LIMIT, outbound_tx));
+    let waits = rig.manager.loc_rib.first_tables().map(|(_, peer)| peer);
+    let waits = waits.max_by_key(|&peer| peer != rig.peer).unwrap();
+    fall_off_the_change_log(&mut rig);
+    rig.finish();
+    assert_paced_fallbacks(&rig.manager.metrics, &[("owed_rows", "owed_row_cap", 1.0)]);
+    let mut rows = HashSet::new();
+    while let Ok(update) = output.try_recv() {
+        assert!(update.unicast_withdrawals().next().is_none());
+        rows.extend(update.announce.iter().map(|route| route.prefix));
+    }
+    assert_eq!(rows.len(), TABLE);
+    assert!(rig.manager.owing(waits).is_none());
+    rig.assert_as_one_turn(LIMIT);
+}
+
 /// Without an Add-Path cap a page still goes out in one or two updates.
 #[test]
 fn an_uncapped_table_is_not_sent_a_prefix_at_a_time() {
