@@ -5774,3 +5774,64 @@ mod lan3707;
 
 #[path = "selection_deferral_oracle/proofless_receipt.rs"]
 mod proofless_receipt;
+
+/// A group replaces a deleted local RTBH before the hold while the client's
+/// writer is full. The hold keeps the replacement back, so the client must
+/// still get the withdrawal, and the replacement at the release.
+#[test]
+fn rtbh_replaced_behind_a_full_writer_leaves_the_wire_inside_the_hold() {
+    let mut failed = Vec::new();
+    // A host route, and an aggregate exempt by its BLACKHOLE community.
+    for (prefix, blackhole) in [(1, false), (2, true)] {
+        let inject = Op::Inject {
+            prefix,
+            path: 2,
+            preference: 0,
+            blackhole,
+        };
+        let receive = Op::Receive {
+            prefix,
+            path: 0,
+            preference: 0,
+            blackhole: false,
+        };
+        let full = Op::Backpressure(true);
+        let delete = Op::Delete { prefix, path: 2 };
+        // The replacement is learned before the RTBH or after its deletion.
+        let histories = [
+            [
+                receive.clone(),
+                inject.clone(),
+                full.clone(),
+                delete.clone(),
+            ],
+            [inject, full, delete, receive],
+        ];
+        for (history, ops) in histories.iter().enumerate() {
+            for (grouped, per_client_best) in [(false, false), (true, false), (true, true)] {
+                for refused in [false, true] {
+                    let config = Config {
+                        grouped,
+                        ..refusal_config(per_client_best, false)
+                    };
+                    let mut setup = Vec::new();
+                    if refused {
+                        // The limit stays, so the full writer has no proof.
+                        setup.push(Op::RefuseProof {
+                            required: false,
+                            cause: RefusalCause::PeerLimit,
+                        });
+                    }
+                    setup.extend_from_slice(ops);
+                    if let Some(reason) = failure(config, &setup, &[]) {
+                        failed.push(format!(
+                            "prefix {prefix}, history {history}, grouped {grouped}, \
+                             per-client-best {per_client_best}, refused {refused}: {reason}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
