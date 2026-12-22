@@ -9807,6 +9807,8 @@ impl PeerManager {
                 )
                 .await
             else {
+                // No stop is left pending here: a group definition cannot
+                // carry `admin_down`, so this edit never disables a member.
                 applied.push((prior, latch));
                 self.drain_operator_queries(OperatorReadAdmission::Served)
                     .await;

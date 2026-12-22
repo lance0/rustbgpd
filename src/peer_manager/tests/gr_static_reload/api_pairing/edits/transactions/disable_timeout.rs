@@ -807,29 +807,7 @@ async fn breach_during_an_undone_restart_interval_promises_no_restart() {
 #[tokio::test]
 async fn reload_receipt_omits_a_stop_taken_before_it_settles() {
     let mut d = dialing_with_restart(1).await;
-    let mut slots = Vec::new();
-    for _ in 0..d.commands.max_capacity() {
-        slots.push(d.commands.clone().reserve_owned().await.unwrap());
-    }
-    let source = d.commands.clone();
-    let (next_session, mut edits) = mpsc::channel(8);
-    let task = tokio::spawn(async move {
-        while let Some(command) = edits.recv().await {
-            if let PeerCommand::UpdateRuntimeConfig { reply, .. } = command {
-                slots.clear();
-                while PeerHandle::query_state_with(source.clone(), Duration::from_secs(1))
-                    .await
-                    .is_none_or(|state| state.fsm_state != SessionState::Idle)
-                {
-                    tokio::task::yield_now().await;
-                }
-                reply.send(Ok(false)).unwrap();
-            }
-        }
-        Ok(())
-    });
-    let handle = PeerHandle::from_parts(next_session, task);
-    insert_test_managed_peer(&mut d.mgr, LAST, handle, false);
+    hold_stop(&mut d, LAST, true).await;
 
     let mut next = admin_down(d.mgr.current_config.clone());
     next.neighbors.all_mut().last().unwrap().max_prefixes = Some(1_000);
@@ -844,4 +822,93 @@ async fn reload_receipt_omits_a_stop_taken_before_it_settles() {
     assert_eq!(receipt.stops_pending, []);
     assert!(ends(&mut d.session).await);
     d.rib_task.abort();
+}
+
+/// Hold every command slot of the disabled session. With `taken`, free them
+/// when the reload edits `next`, so the stop is taken before that edit ends.
+async fn hold_stop(d: &mut Dialing, next: IpAddr, taken: bool) {
+    let mut slots = Vec::new();
+    for _ in 0..d.commands.max_capacity() {
+        slots.push(d.commands.clone().reserve_owned().await.unwrap());
+    }
+    let (next_session, mut edits) = mpsc::channel(8);
+    let task = tokio::spawn(async move {
+        while let Some(command) = edits.recv().await {
+            if let PeerCommand::UpdateRuntimeConfig { reply, .. } = command {
+                if taken {
+                    // The late stop is first in line, and its task runs
+                    // before the manager sees this reply.
+                    slots.clear();
+                    tokio::task::yield_now().await;
+                }
+                reply.send(Ok(false)).unwrap();
+            }
+        }
+        Ok(())
+    });
+    let handle = PeerHandle::from_parts(next_session, task);
+    insert_test_managed_peer(&mut d.mgr, next, handle, false);
+}
+
+/// A password edit beside the disable selects the sequential route. Its
+/// receipt lists the disabled neighbor exactly when the stop is still in line
+/// at the end.
+#[tokio::test]
+async fn sequential_reload_receipt_lists_only_a_stop_still_in_line() {
+    use crate::reload;
+
+    let mut listed = Vec::new();
+    for taken in [false, true] {
+        let mut d = dialing_with_restart(1).await;
+        hold_stop(&mut d, REMOVED, taken).await;
+        let runtime = d.mgr.current_config.clone();
+        let mut next = admin_down(runtime.clone());
+        for neighbor in next.neighbors.all_mut() {
+            if neighbor.address == REMOVED.to_string() {
+                neighbor.max_prefixes = Some(1_000);
+            } else if neighbor.address == LAST.to_string() {
+                neighbor.md5_password = Some("new-secret".into());
+            }
+        }
+        let (peers, rx) = mpsc::channel(16);
+        let (internal, internal_rx) = mpsc::channel(4);
+        d.mgr.rx = rx;
+        d.mgr.internal_rx = Some(internal_rx);
+        let manager = tokio::spawn(d.mgr.run());
+        let trace = reload::SighupReloadTraceHandle::default();
+        let outcome = Box::pin(reload::reload_config_with_tcp_ao_recorded(
+            reload::SighupReloadPlan {
+                baseline_runtime: runtime,
+                desired: crate::config::AcceptedConfigSnapshot::from_config_for_test(next),
+                honor_redrive: reload::HonorRedrive::default(),
+                running_cluster_id: None,
+            },
+            None,
+            None,
+            &peers,
+            Some(&internal),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(Arc::clone(&trace)),
+        ))
+        .await;
+        let reload::SighupReloadOutcome::Acknowledged(authority) = outcome else {
+            panic!("{outcome:?}");
+        };
+        let complete = matches!(authority.completion, reload::SighupCompletion::Complete);
+        assert!(complete, "{:?}", authority.completion);
+        let trace = trace.lock().unwrap().clone();
+        assert_eq!(trace.route, Some("sequential"));
+        let unapplied: Vec<_> = (trace.planned.difference(&trace.applied))
+            .map(|effect| (effect.bucket, effect.target.clone()))
+            .collect();
+        listed.push((taken, unapplied));
+        manager.abort();
+        d.rib_task.abort();
+    }
+    let stop = vec![("neighbors.stop", SOURCE.to_string())];
+    assert_eq!(listed, [(false, stop), (true, vec![])], "taken, unapplied");
 }
