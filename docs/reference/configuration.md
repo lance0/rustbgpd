@@ -4468,7 +4468,8 @@ read by an `advertise_policy` re-evaluates the attached neighbors' exports;
 one read by a `condition_policy` re-observes the condition under
 `settle_time`. The exception is a reload that also changes the policy,
 conditional advertisements or export settings of a neighbor that reads a
-changed dataset: every condition whose `condition_policy` or
+changed dataset, or that removes or replaces a neighbor whose conditional
+advertisement reads one: every condition whose `condition_policy` or
 `advertise_policy` reads any dataset changed in that reload is then evaluated
 at once, on every neighbor, and a `settle_time` already running for it ends.
 To keep the delay, change the datasets and the policy in two separate reloads.

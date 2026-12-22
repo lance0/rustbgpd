@@ -852,10 +852,11 @@ resolved.
   successful steps is not implemented. Generation-class or dataset changes
   mixed with `[[dynamic_neighbors]]`, EVPN runtime tables, `[[fib_tables]]`,
   or `honor_graceful_shutdown` / `honor_blackhole` are rejected before any
-  effect. So is a TCP-AO or listener MD5/GTSM candidate that also changes a
-  config-file-only peer-group field, a conditional advertisement, an
-  interface-only neighbor or `[policy.route_flap_dampening]`, or that changes
-  both policy and export settings, even on different peers. See
+  effect. So is a TCP-AO or listener MD5/GTSM candidate that also changes
+  dataset contents or bindings, a BFD attachment, a config-file-only
+  peer-group field, a conditional advertisement, an interface-only neighbor or
+  `[policy.route_flap_dampening]`, or that changes both policy and export
+  settings, even on different peers. See
   [SIGHUP reload routes](reload-matrix.md#sighup-reload-routes).
 - **Injected routes support multiple paths via path_id.** `InjectionService`
   supports multiple injected routes per prefix using explicit `path_id`.
