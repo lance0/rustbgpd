@@ -8509,13 +8509,17 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         let mut unknown: BTreeSet<_> = undecided.iter().map(|&(_, vni)| vni).collect();
         if snapshot.link_dump_incomplete {
             // The list can lack a port unnoticed, unless the segment acts only
-            // on the port that it names.
+            // on the port that it names. It can also lack the VLAN for which
+            // that port's flags were enforced, so they must be right as well.
             unknown.extend(rows.iter().filter_map(|row| {
                 let entry = intent.bum_enforcement.get(row.esi, row.vni)?;
                 let port = entry.port.as_ref();
                 let port = port.and_then(|name| snapshot.bridge_ports.get(name));
                 let own = port.is_some_and(|port| row.ce_port_ifindexes == [port.ifindex]);
-                (!own).then_some(row.vni)
+                let desired = crate::BumPortFlags::for_action(row.action);
+                let settled =
+                    |&p: &u32| self.bum_port_settled(p, desired, true, snapshot, names, applied);
+                (!own || !row.ce_port_ifindexes.iter().all(settled)).then_some(row.vni)
             }));
         }
         failures.retain(|vni, _| unknown.contains(vni));
@@ -8570,11 +8574,12 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         self.state.vlan_bum_failures = failures;
     }
 
-    /// Whether `port` has the `desired` flood flags. The first write of a plan
-    /// counts at once, because the flags in `snapshot` are older. A port seen
-    /// flooding again does not count until a later pass sees it suppressed,
-    /// not even if this pass wrote its flags: another program may keep
-    /// turning flooding on. Other observed flags are the operator's choice
+    /// Whether `port` has the `desired` flood flags. A complete list that shows
+    /// them is proof, also if the kernel refused to set them and somebody else
+    /// did. The first write of a plan counts at once, because the flags in
+    /// `snapshot` are older. A port seen flooding again does not count until a
+    /// later pass sees it suppressed, not even if this pass wrote its flags:
+    /// another program may keep turning flooding on. Other observed flags are the operator's choice
     /// where they are not `enforced`, see [`Self::bum_ports_to_rewrite`].
     fn bum_port_settled(
         &self,
@@ -8586,16 +8591,18 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         applied: &[AppliedOp],
     ) -> bool {
         let state = &self.state;
-        if state.bum_unconfirmed.contains(&port) || state.last_bum_plan.get(&port) != Some(&desired)
-        {
+        if state.bum_unconfirmed.contains(&port) {
             return false;
         }
-        let changed = enforced
-            && names.get(&port).is_some_and(|name| {
-                snapshot.bridge_ports[*name]
-                    .flood_flags
-                    .contradicts(desired)
-            });
+        let name = names.get(&port);
+        let observed = name.map(|name| snapshot.bridge_ports[*name].flood_flags);
+        if !snapshot.link_dump_incomplete && observed.is_some_and(|flags| flags.matches(desired)) {
+            return true;
+        }
+        if state.last_bum_plan.get(&port) != Some(&desired) {
+            return false;
+        }
+        let changed = enforced && observed.is_some_and(|flags| flags.contradicts(desired));
         let written = DataplaneOpKind::SetBumPortFlags { ifindex: port };
         !changed
             || !state.bum_rewrite_counts.contains_key(&port)
@@ -19128,6 +19135,84 @@ mod accepted_probe_tests {
         f.pass(true).await;
         f.handle.set_link_dump_incomplete(true);
         f.pass(true).await;
+    }
+
+    /// The kernel refuses suppression for good, and then an operator turns
+    /// flooding off. The instance follows the flags that the kernel shows.
+    #[tokio::test(start_paused = true)]
+    async fn vlan_bum_refused_port_is_ready_while_its_flags_are_right() {
+        use crate::bum_filter::ObservedBumPortFlags;
+        let mut f = VlanBumFixture::new(false);
+        let show = |f: &VlanBumFixture, flags: ObservedBumPortFlags| {
+            let forwarding = Some(crate::ac_gate::BR_STATE_FORWARDING);
+            f.handle
+                .set_bridge_port_with_flags("ce", 7, forwarding, flags);
+        };
+        let [off, on] = [
+            crate::BumPortFlags::suppress_all(),
+            crate::BumPortFlags::allow_all(),
+        ]
+        .map(ObservedBumPortFlags::from_flags);
+        show(&f, on);
+        f.handle
+            .inject_failure_permission_denied(Some(DataplaneOp::SetBumPortFlags {
+                ifindex: 7,
+                flags: crate::BumPortFlags::suppress_all(),
+            }));
+        f.pass(false).await;
+        let writes = f.handle.apply_count();
+        let partly = ObservedBumPortFlags {
+            broadcast_flood: None,
+            ..off
+        };
+        for (flags, ready) in [
+            (on, false),
+            (partly, false),
+            (off, true),
+            (off, true),
+            (on, false),
+        ] {
+            show(&f, flags);
+            f.pass(ready).await;
+        }
+        assert_eq!(f.handle.apply_count(), writes, "given up");
+    }
+
+    /// Another program stops the floods of VLAN 20, which must forward, and the
+    /// kernel refuses the repair. A list without VLAN 10, which must not, does
+    /// not hide that the trunk is still blocked.
+    #[tokio::test(start_paused = true)]
+    async fn vlan_bum_blocked_trunk_stays_not_ready_without_its_other_vlan() {
+        use crate::bum_filter::ObservedBumPortFlags;
+        let mut f = VlanBumFixture::new(true);
+        f.vlans(7, &[10, 20]);
+        f.segment(2, 200, rustbgpd_evpn::DfRole::Df, "ce");
+        let state = |report: DataplaneReport| {
+            let row = &report.instance_status[1];
+            assert_eq!(row.vni, vni(200));
+            row.state
+        };
+        assert_eq!(state(f.run().await), InstanceState::Ready);
+        f.handle.set_bridge_port_with_flags(
+            "ce",
+            7,
+            Some(crate::ac_gate::BR_STATE_FORWARDING),
+            ObservedBumPortFlags::from_flags(crate::BumPortFlags::suppress_all()),
+        );
+        f.handle
+            .inject_failure_permission_denied(Some(DataplaneOp::SetBumPortFlags {
+                ifindex: 7,
+                flags: crate::BumPortFlags::allow_all(),
+            }));
+        assert_eq!(state(f.run().await), InstanceState::NotReady);
+        let mut vlans = f.handle.kernel_snapshot().bum_vlans["br100"].clone();
+        vlans.targets.remove(&100);
+        f.handle
+            .set_vlan_bum_fixture("br100", vlans, VlanBumFixture::mac());
+        f.handle.set_link_dump_incomplete(true);
+        for _ in 0..2 {
+            assert_eq!(state(f.run().await), InstanceState::NotReady);
+        }
     }
 
     /// The vote of VLAN 20 on one port of a segment may be hidden. A failed
