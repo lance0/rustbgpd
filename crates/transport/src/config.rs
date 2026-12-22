@@ -1068,7 +1068,7 @@ pub struct TransportConfig {
     /// unlimited path count allows at least 2,097,152 routes. A kept route
     /// costs about 210 bytes besides its attributes, so an unlimited family
     /// can reach about 420 MiB per session; set a received-prefix limit.
-    /// Not reachable from the configuration file yet.
+    /// Operator knob: `[[neighbors]] retain_pre_policy`.
     pub retain_pre_policy: bool,
     /// Emit RFC 8671 post-policy Adj-RIB-Out BMP route monitoring for
     /// every outbound UPDATE. Set when at least one BMP collector
