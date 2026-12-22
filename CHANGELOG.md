@@ -107,6 +107,11 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the test requirement with the accepted policy files. `rbgp config effective`
   resolves the imports after one reload, and `rbgp config diff` no longer
   reports the same edit again.
+- A gNMI `Set`, and the abort, timeout or startup revert of a confirmed config
+  transaction, no longer remove an edit that waits for a restart from the config
+  file. They rewrote the file from the running config, so an accepted edit such
+  as `[global] worker_threads` disappeared without a warning and the next
+  restart did not apply it.
 - Replacing a dynamic range no longer gives the new neighbor an old
   graceful-shutdown request or pending policy refresh. The accepting prefix,
   peer group and configured ASN must all match. A configuration transaction
@@ -482,6 +487,16 @@ may choose different paths during the upgrade.
   (6/9) follows the enclosed cause. A short envelope, prefix limit, resource
   error or unknown cause still counts as an error (300-second cap). Neither
   cap shortens the configured base before jitter.
+- If an edit in the config file waits for a restart (`rbgp config last-reload`
+  lists it), some operations now answer differently. After a gNMI `Set`,
+  `rbgp config rollback 1` is refused as restart-required until the restart;
+  before, it worked and lost the edit. A `Set` that affects only settings that
+  are not running yet returns `FAILED_PRECONDITION`; before, it reported success
+  and left the file as it was. `rbgp config apply` and `rbgp config rollback`
+  still write exactly the document that you supply or select, so restart first
+  to keep the edit. An aborted or expired confirmed transaction drops the edit,
+  with a warning, if a file that it names is missing. See
+  [Runtime changes rewrite the config file](docs/reference/operations.md#runtime-changes-rewrite-the-config-file).
 
 #### CLI and API consumers
 
