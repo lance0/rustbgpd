@@ -12,6 +12,7 @@ use super::*;
 use crate::loc_rib::REGISTRATION_PAGE_SIZE;
 
 const V4: (Afi, Safi) = (Afi::Ipv4, Safi::Unicast);
+const V6: (Afi, Safi) = (Afi::Ipv6, Safi::Unicast);
 /// Paths of each prefix, one from each source.
 const SOURCES: u8 = 3;
 /// Paths of each prefix a client accepts.
@@ -1387,29 +1388,33 @@ fn an_uncapped_table_is_not_sent_a_prefix_at_a_time() {
     assert!(updates <= 2 * pages + 2, "{updates} updates");
 }
 
+/// [`TABLE`] IPv6 routes from the first source.
+fn announce_ipv6(manager: &mut RibManager) {
+    let source = Ipv4Addr::new(10, 0, 0, 1);
+    let announced = (0..TABLE)
+        .map(|index| {
+            let mut route = make_route(prefix(index), source);
+            let index = u128::try_from(index).unwrap();
+            route.prefix = Prefix::V6(rustbgpd_wire::Ipv6Prefix::new(
+                std::net::Ipv6Addr::from((0x2001_0db8 << 96) | (index << 80)),
+                48,
+            ));
+            route.next_hop = "2001:db8::1".parse().unwrap();
+            route
+        })
+        .collect();
+    manager.handle_update(test_routes_received(peer_v4(source), announced));
+    drain_route_chunks(manager);
+}
+
 /// Both unicast families page from one scan, each with its own End-of-RIB.
 /// A client with one of them is sent only that one.
 #[test]
 fn a_dual_stack_table_is_paged_for_both_families() {
-    const V6: (Afi, Safi) = (Afi::Ipv6, Safi::Unicast);
     for families in [vec![V4], vec![V6], vec![V4, V6]] {
         let (_tx, rx) = mpsc::channel(1);
         let mut manager = seeded(rx, TABLE);
-        let source = Ipv4Addr::new(10, 0, 0, 1);
-        let announced = (0..TABLE)
-            .map(|index| {
-                let mut route = make_route(prefix(index), source);
-                let index = u128::try_from(index).unwrap();
-                route.prefix = Prefix::V6(rustbgpd_wire::Ipv6Prefix::new(
-                    std::net::Ipv6Addr::from((0x2001_0db8 << 96) | (index << 80)),
-                    48,
-                ));
-                route.next_hop = "2001:db8::1".parse().unwrap();
-                route
-            })
-            .collect();
-        manager.handle_update(test_routes_received(peer_v4(source), announced));
-        drain_route_chunks(&mut manager);
+        announce_ipv6(&mut manager);
 
         let (outbound_tx, mut output) = mpsc::channel(4096);
         let mut registration = add_path_peer_up(1, LIMIT, outbound_tx);
@@ -1502,38 +1507,46 @@ fn random_events_between_pages_leave_an_exact_table() {
     }
 }
 
-/// A client whose queue holds one message. It is sent IPv4 unicast with
-/// Add-Path and `other`; IPv6 unicast was negotiated but is withheld.
-struct OneSlot {
+/// A client that is sent IPv4 unicast with Add-Path and maybe other families.
+/// IPv6 unicast was negotiated but is withheld.
+struct Slots {
     manager: RibManager,
     peer: PeerId,
     output: mpsc::Receiver<OutboundRouteUpdate>,
     rows: HashSet<(Prefix, u32)>,
-    /// Messages that carry routes of `other`.
+    /// IPv6 rows due before an IPv6 End-of-RIB.
+    ipv6: usize,
+    /// Messages that carry routes of other families.
     others: usize,
     markers: Vec<(Afi, Safi)>,
 }
 
-impl OneSlot {
-    fn join(mut manager: RibManager, other: (Afi, Safi)) -> Self {
+impl Slots {
+    /// Join through a queue of `capacity` messages.
+    fn join(
+        mut manager: RibManager,
+        capacity: usize,
+        others: &[(Afi, Safi)],
+        vantage: Option<IpAddr>,
+    ) -> Self {
         let peer = peer_v4(Ipv4Addr::new(10, 0, 1, 1));
-        let (outbound_tx, output) = mpsc::channel(1);
+        let (outbound_tx, output) = mpsc::channel(capacity);
         manager.handle_update(RibUpdate::SetPeerWithheldFamilies {
             peer,
             session_id: 1,
-            families: vec![(
-                (Afi::Ipv6, Safi::Unicast),
-                crate::update::ExactExportErrorCode::MissingIpv6NextHop,
-            )],
+            families: vec![(V6, crate::update::ExactExportErrorCode::MissingIpv6NextHop)],
         });
         let mut registration = add_path_peer_up(1, LIMIT, outbound_tx);
         let RibUpdate::PeerUp {
-            sendable_families, ..
+            sendable_families,
+            orr_vantage,
+            ..
         } = &mut registration
         else {
             unreachable!()
         };
-        *sendable_families = vec![V4, other];
+        *sendable_families = [&[V4], others].concat();
+        *orr_vantage = vantage;
         manager.handle_update(registration);
         assert!(manager.loc_rib.first_table_open(peer));
         Self {
@@ -1541,6 +1554,7 @@ impl OneSlot {
             peer,
             output,
             rows: HashSet::new(),
+            ipv6: 0,
             others: 0,
             markers: Vec::new(),
         }
@@ -1556,30 +1570,47 @@ impl OneSlot {
                     || !update.vpn_announce.is_empty()
                     || !update.evpn_announce.is_empty(),
             );
-            if update.end_of_rib.contains(&V4) {
-                assert_eq!(self.rows.len(), TABLE * LIMIT as usize, "End-of-RIB early");
+            let ipv6 = |row: &&(Prefix, u32)| matches!(row.0, Prefix::V6(_));
+            let ipv6 = self.rows.iter().filter(ipv6).count();
+            for &family in &update.end_of_rib {
+                let (rows, due) = match family {
+                    V4 => (self.rows.len() - ipv6, TABLE * LIMIT as usize),
+                    V6 => (ipv6, self.ipv6),
+                    _ => (0, 0),
+                };
+                assert_eq!(rows, due, "rows ahead of the End-of-RIB of {family:?}");
+                self.markers.push(family);
             }
-            self.markers.extend(update.end_of_rib.iter().copied());
         }
     }
 
-    /// Resync ticks until each family got its End-of-RIB, with `event` ahead
-    /// of each.
-    fn finish(&mut self, mut event: impl FnMut(&mut RibManager, u32)) {
+    /// A reload gives the session an IPv6 next hop.
+    fn unlock_ipv6(&mut self) {
+        self.ipv6 = TABLE;
+        self.manager.handle_update(RibUpdate::PeerFamilySendable {
+            peer: self.peer,
+            session_id: 1,
+            family: V6,
+            add_path_send_limit: Some(LIMIT),
+        });
+    }
+
+    /// Resync ticks until the client got `markers` End-of-RIB, with `event`
+    /// ahead of each.
+    fn finish(&mut self, markers: usize, mut event: impl FnMut(&mut RibManager, u32)) {
         for tick in 1..=60 {
+            if self.markers.len() == markers {
+                return;
+            }
             event(&mut self.manager, tick);
             self.read();
             self.manager.resync_dirty_peers_bounded();
             self.read();
-            if self.markers.len() == 3 {
-                assert_eq!(self.markers[1..], [(Afi::Ipv6, Safi::Unicast), V4]);
-                assert_paced_fallbacks(&self.manager.metrics, &[]);
-                return;
-            }
         }
         panic!(
-            "no table after 60 ticks: {} rows, {} messages of the other family, dirty {}",
+            "after 60 ticks: {} rows, End-of-RIB {:?}, {} messages of other families, dirty {}",
             self.rows.len(),
+            self.markers,
             self.others,
             self.manager.dirty_peers.contains(&self.peer),
         );
@@ -1626,15 +1657,17 @@ fn change_other(manager: &mut RibManager, family: (Afi, Safi), change: u32) {
 /// End-of-RIB of the withheld IPv6 family goes along with it: refused on its
 /// own, it would make the client dirty again, and each tick would send the
 /// other family once more instead of a page. The End-of-RIB of IPv4 waits for
-/// its rows (`OneSlot::read`).
+/// its rows ([`Slots::read`]).
 #[test]
 fn a_resync_through_one_slot_makes_way_for_the_pages() {
     const FLOWSPEC: (Afi, Safi) = (Afi::Ipv4, Safi::FlowSpec);
     let (_tx, rx) = mpsc::channel(1);
     let mut manager = seeded(rx, TABLE);
     change_other(&mut manager, FLOWSPEC, 0);
-    let mut client = OneSlot::join(manager, FLOWSPEC);
-    client.finish(|_, _| {});
+    let mut client = Slots::join(manager, 1, &[FLOWSPEC], None);
+    client.finish(3, |_, _| {});
+    assert_eq!(client.markers, [FLOWSPEC, V6, V4]);
+    assert_paced_fallbacks(&client.manager.metrics, &[]);
 }
 
 /// Changes of another family that the writer refuses are owed as keys. They
@@ -1647,11 +1680,74 @@ fn refused_changes_of_another_family_leave_the_pages_their_turn() {
         (Afi::L2Vpn, Safi::Evpn),
     ] {
         let (_tx, rx) = mpsc::channel(1);
-        let mut client = OneSlot::join(seeded(rx, TABLE), other);
-        client.finish(|manager, tick| {
+        let mut client = Slots::join(seeded(rx, TABLE), 1, &[other], None);
+        client.finish(3, |manager, tick| {
             for change in [2 * tick, 2 * tick + 1] {
                 change_other(manager, other, change);
             }
         });
+        assert_eq!(client.markers, [other, V6, V4]);
+        assert_paced_fallbacks(&client.manager.metrics, &[]);
     }
+}
+
+/// A family that becomes sendable ahead of, amid or behind the pages is sent
+/// whole, and its End-of-RIB follows its rows ([`Slots::read`]).
+#[test]
+fn a_family_unlocked_amid_the_table_joins_it() {
+    for capacity in [1, 4096] {
+        for ticks in [0, 1, 3, 60] {
+            let (_tx, rx) = mpsc::channel(1);
+            let mut manager = seeded(rx, TABLE);
+            announce_ipv6(&mut manager);
+            let mut client = Slots::join(manager, capacity, &[], None);
+            client.read();
+            for _ in 0..ticks {
+                client.manager.resync_dirty_peers_bounded();
+                client.read();
+            }
+            let open = client.manager.loc_rib.first_table_open(client.peer);
+            assert_eq!(open, ticks < 60);
+            client.unlock_ipv6();
+            assert_eq!(
+                client.manager.loc_rib.first_table_open(client.peer),
+                open,
+                "the pages go on"
+            );
+            client.finish(3, |_, _| {});
+            assert_eq!(client.rows.len(), TABLE * (LIMIT as usize + 1));
+            assert_eq!(client.markers[0], V6);
+            assert!(client.markers[1..].contains(&V4) && client.markers[1..].contains(&V6));
+            assert!(client.manager.owing(client.peer).is_none());
+        }
+    }
+}
+
+/// A family whose table waits for the client's ORF does not hold the pages of
+/// the others back: they go out in one turn, as on a join.
+#[test]
+fn a_family_unlocked_behind_its_orf_gate_ends_the_pages() {
+    let (_tx, rx) = mpsc::channel(1);
+    let mut manager = seeded(rx, TABLE);
+    announce_ipv6(&mut manager);
+    let mut client = Slots::join(manager, 4096, &[], None);
+    client.read();
+    client.manager.resync_dirty_peers_bounded();
+    let gated = client.manager.peer_orf_pending.entry(client.peer);
+    gated.or_default().insert(V6);
+    client.unlock_ipv6();
+    client.finish(2, |_, _| {});
+    assert_eq!(client.markers, [V6, V4]);
+    assert_eq!(client.rows.len(), TABLE * LIMIT as usize);
+    client
+        .manager
+        .handle_update(RibUpdate::RouteRefreshRequest {
+            peer: client.peer,
+            session_id: 1,
+            afi: V6.0,
+            safi: V6.1,
+            queued: Arc::default(),
+        });
+    client.finish(3, |_, _| {});
+    assert_eq!(client.rows.len(), TABLE * (LIMIT as usize + 1));
 }
