@@ -112,3 +112,68 @@ async fn losing_a_source_over_the_repair_cap_keeps_the_founder_without_stale_row
         &[],
     );
 }
+
+/// Shutdown while a member's unicast table is still being replayed: a
+/// `FlowSpec` withdrawal its evicted cursor owed is sent all the same.
+#[tokio::test(start_paused = true)]
+async fn close_mid_replay_withdraws_a_rule_an_evicted_member_is_owed() {
+    use crate::outbound_credit::OutboundCharge;
+    let rules = (Afi::Ipv4, Safi::FlowSpec);
+    let (mut m, _tx, _expected) = replay_fixture();
+    // Only a member joining an existing group replays with FlowSpec negotiated.
+    let _sibling = join(&mut m, receiver(2), 7, &[FAMILY, rules]);
+    finish(&mut m);
+    let peer = receiver(1);
+    let mut rx = join(&mut m, peer, 7, &[FAMILY, rules]);
+    drop(first_page(&mut m, &mut rx));
+    assert!(m.is_initial_member_replay(peer));
+    let rule = |index: u32| {
+        let mut route = crate::test_support::make_flowspec_route(SOURCE);
+        route.peer = peer_v4(SOURCE);
+        route.rule.components = vec![rustbgpd_wire::FlowSpecComponent::DestinationPrefix(
+            rustbgpd_wire::FlowSpecPrefix::V4(Ipv4Prefix::new(
+                Ipv4Addr::from(0x0a00_0000 + index),
+                32,
+            )),
+        )];
+        route
+    };
+    let change = |m: &mut RibManager, announce: &[u32], withdraw: &[u32]| {
+        let mut update = test_routes_received(peer_v4(SOURCE), Vec::new());
+        if let RibUpdate::RoutesReceived {
+            flowspec_announced,
+            flowspec_withdrawn,
+            ..
+        } = &mut update
+        {
+            flowspec_announced.extend(announce.iter().map(|&index| rule(index)));
+            flowspec_withdrawn.extend(withdraw.iter().map(|&index| rule(index).selection_key()));
+        }
+        m.handle_update(update);
+        drain_route_chunks(m);
+    };
+    change(&mut m, &[0], &[]);
+    let held: usize = std::iter::from_fn(|| rx.try_recv().ok())
+        .map(|update| update.flowspec_announce.len())
+        .sum();
+    assert_eq!(held, 1, "the rule passes the replay");
+    let credit = m.outbound_credit_handle(peer);
+    let _charge = OutboundCharge::new(&credit, m.outbound_row_credit());
+    change(&mut m, &[], &[0]);
+    for round in 0..400u32 {
+        let base = 1_000 + round * 64;
+        let fresh: Vec<_> = (base..base + 64).collect();
+        change(&mut m, &fresh, &[]);
+        change(&mut m, &[], &fresh);
+        if m.owed_row_evicted.contains(&peer) {
+            break;
+        }
+    }
+    assert!(m.owed_row_evicted.contains(&peer));
+    assert!(m.is_initial_member_replay(peer), "still replaying");
+    m.handle_update(RibUpdate::BeginClose);
+    let withdrawn: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+        .flat_map(|update| update.flowspec_withdraw.clone())
+        .collect();
+    assert_eq!(withdrawn, [rule(0).selection_key()]);
+}

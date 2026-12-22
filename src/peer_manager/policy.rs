@@ -35,7 +35,7 @@ use crate::policy_admin::{
 };
 
 use super::ManagedPeerState;
-use super::conditional::ConditionalRequestError;
+use super::conditional::{ConditionalReplyWait, ConditionalRequestError};
 use super::retained_dynamic::{ImportEdit, ImportRetry};
 use super::{
     CLEAN_STATE_QUERY_WINDOW, OperatorReadAdmission, PEER_POLICY_UPDATE_TIMEOUT,
@@ -8408,7 +8408,7 @@ impl PeerManager {
         // Nothing precedes the install, so one that never reached the RIB is
         // a clean rejection; an unacknowledged one may have committed.
         let conditional_prior = self
-            .install_conditional_advertisements_for(next_config)
+            .install_conditional_advertisements_for(next_config, ConditionalReplyWait::Owned)
             .await
             .map_err(|error| match error {
                 ConditionalRequestError::NotDispatched(message) => {
@@ -8429,10 +8429,15 @@ impl PeerManager {
             .await
         {
             Ok(applied) => Ok(applied),
+            Err(failure) if failure.kind == PolicySnapshotFailureKind::CompensationAmbiguous => {
+                self.conditional_reconcile_fenced = true;
+                Err(failure)
+            }
             Err(failure) => {
                 if let Some(prior) = conditional_prior
                     && let Err(error) = self.restore_conditional_advertisements(prior).await
                 {
+                    self.conditional_reconcile_fenced = true;
                     return Err(PolicySnapshotFailure::ambiguous_code(
                         failure.code,
                         format!(
@@ -9430,6 +9435,64 @@ impl PeerManager {
                 .await;
         }
 
+        // Install before the first live policy edit or delete/re-add. A
+        // replacement can register before the reshape returns.
+        let prior = match self
+            .install_conditional_advertisements_for(Some(&next_config), ConditionalReplyWait::Owned)
+            .await
+        {
+            Ok(prior) => prior,
+            Err(ConditionalRequestError::NotDispatched(message)) => {
+                return PolicySnapshotFailure::rejected_code(
+                    RuntimeConfigPolicyFailureCode::RibApplyRejected,
+                    message,
+                )
+                .into_owned_outcome();
+            }
+            Err(ConditionalRequestError::Unacknowledged(message)) => {
+                return OwnedCatalogMutationOutcome::CompensationAmbiguous(
+                    CatalogMutationError::internal(message),
+                );
+            }
+        };
+        let outcome = Box::pin(self.reshape_group_members(
+            event,
+            next_config,
+            affected_peers,
+            listener_converged,
+            purge_dynamic_group,
+        ))
+        .await;
+        match outcome {
+            OwnedCatalogMutationOutcome::Success => {}
+            OwnedCatalogMutationOutcome::CompensationAmbiguous(_) => {
+                self.conditional_reconcile_fenced = true;
+            }
+            OwnedCatalogMutationOutcome::RejectedNoEffect(_)
+            | OwnedCatalogMutationOutcome::FullyCompensated(_) => {
+                if let Some(prior) = prior
+                    && let Err(error) = self.restore_conditional_advertisements(prior).await
+                {
+                    self.conditional_reconcile_fenced = true;
+                    return OwnedCatalogMutationOutcome::CompensationAmbiguous(
+                        CatalogMutationError::internal(format!(
+                            "{outcome:?}; restoring conditional advertisements: {error}"
+                        )),
+                    );
+                }
+            }
+        }
+        outcome
+    }
+
+    async fn reshape_group_members(
+        &mut self,
+        event: ConfigEvent,
+        next_config: Config,
+        affected_peers: Vec<PeerKey>,
+        listener_converged: bool,
+        purge_dynamic_group: Option<String>,
+    ) -> OwnedCatalogMutationOutcome {
         // Interface-only bindings adopt membership through the port owner,
         // preserving their safety state across its rebind.
         let mut seen = BTreeSet::new();
@@ -9474,7 +9537,7 @@ impl PeerManager {
             Err(failure) => return failure.into_owned_outcome(),
         };
         let reshaped = match self
-            .apply_peer_reshape_snapshot_classified(targets, None, &mut None, listener_converged)
+            .apply_peer_reshape_snapshot_classified(targets, None, listener_converged)
             .await
         {
             PeerReshapeSnapshotOutcome::Success(priors) => Ok(priors),

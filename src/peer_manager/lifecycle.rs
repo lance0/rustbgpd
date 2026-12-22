@@ -1614,11 +1614,14 @@ impl PeerManager {
         let advertise_graceful_shutdown = config.restore_graceful_shutdown;
         #[cfg(test)]
         if let Some(observations) = &mut self.dataset_generations_at_peer_construction {
-            for handle in self.current_config.policy.dataset_bindings.handles() {
+            let compiled = import_policy
+                .iter()
+                .map(rustbgpd_policy::PolicyChain::compiled);
+            for slot in compiled.flat_map(rustbgpd_policy::ir::CompiledChain::referenced_datasets) {
                 observations.push((
                     peer_key.clone(),
-                    handle.name().to_string(),
-                    handle.pin().generation,
+                    slot.name.to_string(),
+                    slot.handle.pin().generation,
                 ));
             }
         }
@@ -1871,7 +1874,7 @@ impl PeerManager {
             ));
         }
         let mut effect = ReconfigurePeerFailureEffect::NoEffect;
-        self.reconfigure_peer_classified(config, &mut effect, None, &mut None)
+        self.reconfigure_peer_classified(config, &mut effect, None)
             .await
             .map_err(|error| match effect {
                 ReconfigurePeerFailureEffect::NoEffect => PeerReconfigureError::NoEffect(error),
@@ -1889,7 +1892,7 @@ impl PeerManager {
         config: PeerManagerNeighborConfig,
     ) -> Result<PeerManagerNeighborConfig, PeerLifecycleError> {
         let mut effect = ReconfigurePeerFailureEffect::NoEffect;
-        self.reconfigure_peer_classified(config, &mut effect, None, &mut None)
+        self.reconfigure_peer_classified(config, &mut effect, None)
             .await
     }
 
@@ -1928,7 +1931,6 @@ impl PeerManager {
         mut config: PeerManagerNeighborConfig,
         effect: &mut ReconfigurePeerFailureEffect,
         rollback_config: Option<&crate::config::Config>,
-        dataset_prior: &mut Option<crate::config::DatasetRollback>,
     ) -> Result<PeerManagerNeighborConfig, PeerLifecycleError> {
         let peer = PeerKey::new(config.address, config.interface.clone());
         #[cfg(any(test, debug_assertions))]
@@ -1975,9 +1977,6 @@ impl PeerManager {
             )
             .await?;
         if let Err(add_error) = self.add_peer_with_admin_state(config, false, enabled).await {
-            if let Some(prior) = dataset_prior.take() {
-                prior.restore();
-            }
             return match self
                 .restore_reconfigured_peer(
                     peer.clone(),
@@ -2008,9 +2007,6 @@ impl PeerManager {
             .apply_reconfigured_peer_state(peer.clone(), graceful_shutdown)
             .await
         {
-            if let Some(prior) = dataset_prior.take() {
-                prior.restore();
-            }
             return match self
                 .restore_reconfigured_peer(
                     peer.clone(),
@@ -2541,7 +2537,7 @@ impl PeerManager {
         targets: Vec<PeerManagerNeighborConfig>,
     ) -> Result<Vec<PeerManagerNeighborConfig>, PeerReconfigureError> {
         match self
-            .apply_peer_reshape_snapshot_classified(targets, None, &mut None, false)
+            .apply_peer_reshape_snapshot_classified(targets, None, false)
             .await
         {
             PeerReshapeSnapshotOutcome::Success(priors) => Ok(priors),
@@ -2563,14 +2559,12 @@ impl PeerManager {
         &mut self,
         targets: Vec<PeerManagerNeighborConfig>,
         rollback_config: Option<&crate::config::Config>,
-        dataset_prior: &mut Option<crate::config::DatasetRollback>,
         listener_converged: bool,
     ) -> PeerReshapeSnapshotOutcome {
         let batch = self.peers.begin_batch();
         let result = Box::pin(self.apply_peer_reshape_snapshot_unbatched(
             targets,
             rollback_config,
-            dataset_prior,
             listener_converged,
         ))
         .await;
@@ -2582,7 +2576,6 @@ impl PeerManager {
         &mut self,
         targets: Vec<PeerManagerNeighborConfig>,
         rollback_config: Option<&crate::config::Config>,
-        dataset_prior: &mut Option<crate::config::DatasetRollback>,
         listener_converged: bool,
     ) -> PeerReshapeSnapshotOutcome {
         let mut seen = BTreeSet::new();
@@ -2646,7 +2639,7 @@ impl PeerManager {
             let peer = PeerKey::new(target.address, target.interface.clone());
             let mut effect = ReconfigurePeerFailureEffect::NoEffect;
             match self
-                .reconfigure_peer_classified(target, &mut effect, rollback_config, dataset_prior)
+                .reconfigure_peer_classified(target, &mut effect, rollback_config)
                 .await
             {
                 Ok(previous) => {
@@ -2656,11 +2649,6 @@ impl PeerManager {
                 }
                 Err(error) => {
                     let had_prior_effects = !priors.is_empty();
-                    // Prior session construction must observe prior dataset
-                    // contents, including recovery owned by this inner batch.
-                    if let Some(prior) = dataset_prior.take() {
-                        prior.restore();
-                    }
                     let undo_reads = if matches!(
                         effect,
                         ReconfigurePeerFailureEffect::CompensationAmbiguous

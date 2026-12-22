@@ -855,7 +855,10 @@ What happens:
    failure restores them from memory, the reload reports a clean rejection,
    the candidate file stays on
    disk for correction, and an identical retry re-derives the same plan.
-   Dataset contents move through the stable live handles; an added or
+   Dataset contents normally move in place through the live handles; when a
+   session that reads them also changes its own policy, conditional
+   advertisements or export settings, they arrive with the reinstalled chains
+   instead ([reload matrix](reload-matrix.md#sighup-reload-routes)). An added or
    removed binding rides in the candidate config, so a route-server member
    join or leave with its own datasets applies on SIGHUP and a late failure
    restores the prior binding set with the prior config. A newly declared
@@ -1035,8 +1038,11 @@ generation numbers for both publication and compensation, settles policy
 changes, then publishes the prepared batch without yielding. A changed dataset
 advances from `g` to `g + 1`; compensation restores its prior contents as
 `g + 2`, so generations never move backward. Content-equal reloads do not
-advance the dataset generation. Evaluation still pins each dataset separately;
-this does not provide an atomic snapshot across multiple datasets.
+advance the dataset generation. Each policy evaluation reads the changed
+datasets as one set, never a mix of old and new contents. Peers do not all
+switch at the same moment; see
+[refresh and observability](rpol-language.md#refresh-failure-and-observability)
+for what counts as a separate evaluation.
 
 The generation refreshes the union of peers whose old or candidate chains
 reference changed datasets, including dynamic peers. Export recomputation

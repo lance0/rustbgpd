@@ -5050,7 +5050,7 @@ async fn dynamic_bfd_socket_preflight(
 async fn reload_generation_route(
     progress: &mut SighupMutationProgress<'_>,
     current: &Config,
-    new_config: Config,
+    mut new_config: Config,
     desired_snapshot: Arc<AcceptedConfigSnapshot>,
     dialout_targets: Vec<DialoutTarget>,
     peer_mgr_internal_tx: Option<&mpsc::Sender<InternalCommand>>,
@@ -5173,6 +5173,10 @@ async fn reload_generation_route(
     match reply_rx.await {
         Ok(ReloadGenerationOutcome::Applied(receipt)) => {
             progress.record_applied("generation.apply", "[config]");
+            // The next reload stages dataset contents against the running handles.
+            if let Some(datasets) = receipt.datasets.clone() {
+                new_config.policy.dataset_bindings = datasets;
+            }
             if let Some((rib_tx, txn)) = effects.limits
                 && let Err(error) = step_result(dispatch_limit_finish(rib_tx, txn, true).await)
             {
@@ -9711,6 +9715,8 @@ hold_time = 90
         /// Refuse the ADR-0142 preflight that precedes the generation.
         PreflightRejected(&'static str),
         Applied,
+        /// Bind changed dataset contents in new handles instead of publishing.
+        AppliedWithNewHandles,
         RejectedNoEffect(&'static str),
         FullyCompensated(&'static str),
         CompensationAmbiguous(&'static str),
@@ -9755,9 +9761,9 @@ hold_time = 90
                     tags.lock().unwrap().push(internal_tag(&command));
                 }
                 let InternalCommand::ApplyReloadGeneration {
-                    candidate,
+                    mut candidate,
                     actions,
-                    datasets,
+                    mut datasets,
                     reply,
                     ..
                 } = command
@@ -9767,11 +9773,16 @@ hold_time = 90
                 let count = |kind: config::ReloadPeerActionKind| {
                     actions.iter().filter(|action| action.kind == kind).count()
                 };
-                let outcome = match script.pop_front().unwrap_or(GenerationReply::Applied) {
+                let next = script.pop_front().unwrap_or(GenerationReply::Applied);
+                let bound = matches!(next, GenerationReply::AppliedWithNewHandles).then(|| {
+                    datasets.rebind(&mut candidate);
+                    candidate.policy.dataset_bindings.clone()
+                });
+                let outcome = match next {
                     GenerationReply::PreflightRejected(_) => {
                         panic!("a preflight refusal scripted for a generation")
                     }
-                    GenerationReply::Applied => {
+                    GenerationReply::Applied | GenerationReply::AppliedWithNewHandles => {
                         drop(datasets.publish());
                         Some(ReloadGenerationOutcome::Applied(ReloadGenerationReceipt {
                             policy_updated: 0,
@@ -9779,6 +9790,7 @@ hold_time = 90
                             replaced: count(config::ReloadPeerActionKind::Replace),
                             added: count(config::ReloadPeerActionKind::Add),
                             removed: count(config::ReloadPeerActionKind::Remove),
+                            datasets: bound,
                         }))
                     }
                     GenerationReply::RejectedNoEffect(error) => {
@@ -16016,6 +16028,32 @@ import_policy_chain = ["origin-guard"]
             &live,
             returned.policy.dataset_bindings.get("customers").unwrap()
         ));
+
+        // A generation that binds the contents in a new handle leaves the
+        // old one alone, and the runtime config adopts the one it runs.
+        std::fs::write(dir.path().join("datasets/customers.list"), "64501\n").unwrap();
+        let script = vec![GenerationReply::AppliedWithNewHandles];
+        let (internal_tx, generation) = spawn_generation_mock(script, None);
+        let returned = reload_config_generation(
+            config_path.to_str().unwrap(),
+            &returned,
+            initial.global.telemetry.grpc_tcp.as_ref(),
+            initial.global.telemetry.grpc_uds.as_ref(),
+            &peer_mgr_tx,
+            &internal_tx,
+            None,
+            None,
+        )
+        .await
+        .expect("a dataset reload with a new handle succeeds");
+        drop(internal_tx);
+        let calls = generation.await.unwrap();
+        assert_eq!(live.pin().generation, 2);
+        let adopted = returned.policy.dataset_bindings.get("customers").unwrap();
+        assert_eq!(adopted.pin().generation, 3);
+        assert_eq!(adopted.pin().data.records(), 1);
+        let ran = &calls[0].candidate.policy.dataset_bindings;
+        assert!(Arc::ptr_eq(adopted, ran.get("customers").unwrap()));
     }
 
     #[tokio::test]

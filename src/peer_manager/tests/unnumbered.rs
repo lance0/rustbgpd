@@ -4446,7 +4446,7 @@ async fn a_binding_between_plan_and_stage_refuses_the_static_add() {
         .await
         .unwrap();
     // Mutation-red: without the recheck the stage installs the candidate.
-    let Err(error) = stage_rx.await.unwrap() else {
+    let Err(ConfigTransactionApplyError::InvalidArgument(error)) = stage_rx.await.unwrap() else {
         panic!("the stage installed a duplicate address");
     };
     assert!(error.contains("bmp_identity_conflict"), "{error}");
@@ -6169,6 +6169,141 @@ async fn a_retirement_in_the_loops_reconcile_removes_its_gate_in_the_same_step()
         attached(&installed.try_recv().unwrap()).is_empty(),
         "the retired gate is removed in the same step"
     );
+}
+
+/// A SIGHUP that detaches the gate and changes a bind-time setting leaves the
+/// old session bound until the port reconcile: its gate must stay with it.
+#[tokio::test]
+async fn a_rebinding_gated_neighbor_keeps_its_gate_until_its_session_is_torn_down() {
+    let mut h = harness_with(&["swp1"], &[("swp1", 7, true)], "", CONDITIONAL, None);
+    h.mgr.current_config = config_with(&format!(
+        "{}{CONDITIONAL}",
+        port_stanza(
+            "swp1",
+            "conditional_advertisements = [\"backup\"]\nroute_server_client = true\nrs_control_communities = false\n"
+        ),
+    ));
+    let mut installed = conditional_rib(&mut h, Arc::default()).await;
+    h.bind("swp1", Some(endpoint(2, 7))).await;
+    assert_eq!(
+        attached(&installed.try_recv().unwrap()),
+        [IpAddr::V6(ll(2))]
+    );
+    let candidate = config_with(&format!(
+        "{}{CONDITIONAL}",
+        port_stanza(
+            "swp1",
+            "route_server_client = true\nrs_control_communities = true\n"
+        ),
+    ));
+    let session = h.mgr.peers[&swp1_key(2)].session_id();
+    let actions =
+        crate::config::plan_reload_peer_actions(&h.mgr.current_config, &candidate).unwrap();
+    let outcome = Box::pin(h.mgr.apply_reload_generation(
+        candidate,
+        actions,
+        crate::config::PreparedDatasetGeneration::default(),
+    ))
+    .await;
+    assert!(
+        matches!(
+            outcome,
+            crate::peer_manager::generation::ReloadGenerationOutcome::Applied(_)
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(h.mgr.peers[&swp1_key(2)].session_id(), session);
+    assert!(
+        !h.mgr.peers[&swp1_key(2)]
+            .transport_config
+            .rs_control_communities
+    );
+    // A delayed port reconcile must not let the closing install detach
+    // the old session's gate, even after the policy snapshot committed.
+    h.mgr.reconcile_conditional_advertisements().await;
+    assert_eq!(
+        attached(&h.mgr.conditional_advertisements),
+        [IpAddr::V6(ll(2))]
+    );
+    while let Ok(set) = installed.try_recv() {
+        assert_eq!(attached(&set), [IpAddr::V6(ll(2))], "gate kept");
+    }
+    h.mgr.run_due_reconciles().await;
+    assert_ne!(h.mgr.peers[&swp1_key(2)].session_id(), session);
+    assert!(
+        h.mgr.peers[&swp1_key(2)]
+            .transport_config
+            .rs_control_communities
+    );
+    assert_eq!(
+        attached(&h.mgr.conditional_advertisements),
+        Vec::<IpAddr>::new()
+    );
+}
+
+/// A second reload compares a port that still awaits its rebind with the
+/// settings its session runs, not with those of the reload before. Its chain
+/// and gate then stay together until the rebind, or change together when the
+/// second reload returns to the running settings.
+#[tokio::test]
+async fn a_second_reload_keeps_a_waiting_ports_chain_and_gate_together() {
+    let config = |chain: &str, control: bool, gate: &str| {
+        config_with(&format!(
+            "{}{CONDITIONAL}",
+            port_stanza(
+                "swp1",
+                &format!(
+                    "export_policy_chain = [\"{chain}\"]\nroute_server_client = true\n\
+                     rs_control_communities = {control}\n\
+                     conditional_advertisements = [{gate}]\n"
+                ),
+            ),
+        ))
+    };
+    for returns in [false, true] {
+        let mut h = harness_with(&["swp1"], &[("swp1", 7, true)], "", CONDITIONAL, None);
+        h.mgr.current_config = config("backup-routes", false, "");
+        let _installed = conditional_rib(&mut h, Arc::default()).await;
+        h.bind("swp1", Some(endpoint(2, 7))).await;
+        let session = h.mgr.peers[&swp1_key(2)].session_id();
+        let denied = h.mgr.peers[&swp1_key(2)].export_policy.clone();
+        for candidate in [
+            config("backup-routes", true, "\"backup\""),
+            config("transit-a", !returns, "\"backup\""),
+        ] {
+            let actions =
+                crate::config::plan_reload_peer_actions(&h.mgr.current_config, &candidate).unwrap();
+            let outcome = Box::pin(h.mgr.apply_reload_generation(
+                candidate,
+                actions,
+                crate::config::PreparedDatasetGeneration::default(),
+            ))
+            .await;
+            assert!(
+                matches!(
+                    outcome,
+                    crate::peer_manager::generation::ReloadGenerationOutcome::Applied(_)
+                ),
+                "{outcome:?}"
+            );
+        }
+        let peer = &h.mgr.peers[&swp1_key(2)];
+        assert_eq!(peer.session_id(), session, "the rebind still waits");
+        assert_eq!(peer.export_policy != denied, returns, "chain");
+        assert_eq!(
+            !attached(&h.mgr.conditional_advertisements).is_empty(),
+            returns,
+            "gate"
+        );
+        h.mgr.run_due_reconciles().await;
+        let peer = &h.mgr.peers[&swp1_key(2)];
+        assert_eq!(peer.session_id() == session, returns, "rebound");
+        assert_ne!(peer.export_policy, denied);
+        assert_eq!(
+            attached(&h.mgr.conditional_advertisements),
+            [IpAddr::V6(ll(2))]
+        );
+    }
 }
 
 /// A SIGHUP that removes a bound, gated interface-only neighbor keeps its
@@ -9340,4 +9475,38 @@ async fn unbound_recreated_interface_clears_stale_gtsm_selector() {
     let _ = f.tx.send(PeerManagerCommand::Shutdown).await;
     let _ = tokio::time::timeout(Duration::from_secs(2), mgr_task).await;
     listener_task.abort();
+}
+
+/// After a failed live undo the gates stay as installed until fail-stop. An
+/// inbound connection that binds another port must not reinstall the set.
+#[tokio::test]
+async fn a_fenced_manager_binds_no_inbound_neighbor() {
+    let mut h = harness_with(
+        &["swp1", "swp2"],
+        &[("swp1", 7, true), ("swp2", 8, true)],
+        "conditional_advertisements = [\"backup\"]\n",
+        CONDITIONAL,
+        None,
+    );
+    let _installed = conditional_rib(&mut h, Arc::default()).await;
+    h.bind("swp1", Some(endpoint(2, 7))).await;
+    let mut candidate = h.mgr.current_config.clone();
+    for gate in candidate.policy.conditional_advertisements.values_mut() {
+        gate.condition_prefixes[0].prefix = "198.18.0.0/15".into();
+    }
+    let token = h
+        .mgr
+        .stage_transaction_config(candidate, crate::peer_manager::TransactionConfigScope::Full)
+        .await
+        .unwrap();
+    let paired = h.mgr.conditional_advertisements.clone();
+    assert!(paired.definitions.iter().any(|d| d.retiring));
+    h.mgr
+        .restore_transaction_config(token.after_live_restore(false))
+        .await
+        .unwrap();
+    assert!(h.mgr.conditional_reconcile_fenced);
+    let _client = inbound(&mut h, 9, 8).await;
+    assert_eq!(h.peers_at(ll(9)), []);
+    assert_eq!(h.mgr.conditional_advertisements, paired);
 }

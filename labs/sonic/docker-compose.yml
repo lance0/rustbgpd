@@ -1,0 +1,13 @@
+services:
+  sonic:
+    build: .
+    devices:
+      - /dev/kvm
+    mem_limit: 7g
+    stop_grace_period: 1s
+    volumes:
+      - ${SONIC_VS_IMAGE:-/dev/null}:/sonic-vs.img.gz:ro
+      - disk:/disk
+
+volumes:
+  disk:

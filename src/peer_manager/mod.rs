@@ -13,6 +13,7 @@ use rustbgpd_api::peer_types::{
     PeerManagerReadinessQuery, PeerReconcileAuthority, PolicyEvent, RuntimeConfigDiff,
     RuntimeConfigDiffError, RuntimeConfigTransactionPlanError, SessionEvent, SessionLifecycleEvent,
 };
+use rustbgpd_api::server::ConfigTransactionApplyError;
 use rustbgpd_bmp::BmpEvent;
 use rustbgpd_fsm::PeerConfig;
 use rustbgpd_policy::PolicyChain;
@@ -127,6 +128,9 @@ mod unnumbered {
         }
         pub(super) fn unnumbered_binding_endpoints(&self) -> Vec<(IpAddr, String)> {
             Vec::new()
+        }
+        pub(super) fn binding_needs_replacement(&self, _: &str, _: &crate::config::Config) -> bool {
+            false
         }
         pub(super) fn unnumbered_stopped(&self, _: &PeerKey) -> bool {
             false
@@ -619,18 +623,35 @@ impl OperatorReadAdmission {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum TransactionConfigScope {
     Full,
+    /// Reinstall the pre-confirm snapshot on abort, cancellation or timeout.
+    FullRestore,
     FibTablesOnly,
 }
 
 /// Opaque proof of the exact live config displaced by a transaction stage.
 #[derive(Debug)]
 pub(crate) struct TransactionConfigRollbackToken {
-    previous: Box<Config>,
+    previous: Arc<Config>,
+    live_restore_failed: bool,
 }
 
 impl TransactionConfigRollbackToken {
+    #[cfg(test)]
     pub(crate) fn capture(previous: Box<Config>) -> Self {
-        Self { previous }
+        Self {
+            previous: previous.into(),
+            live_restore_failed: false,
+        }
+    }
+
+    pub(crate) fn after_live_restore(mut self, restored: bool) -> Self {
+        self.live_restore_failed = !restored;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_restore_failed(&self) -> bool {
+        self.live_restore_failed
     }
 
     pub(crate) fn previous(&self) -> &Config {
@@ -775,7 +796,7 @@ pub(crate) enum InternalCommand {
     StageTransactionConfig {
         candidate: Box<Config>,
         scope: TransactionConfigScope,
-        reply: oneshot::Sender<Result<TransactionConfigRollbackToken, String>>,
+        reply: oneshot::Sender<Result<TransactionConfigRollbackToken, ConfigTransactionApplyError>>,
     },
     /// Restore the exact source-attached snapshot returned by
     /// [`InternalCommand::StageTransactionConfig`].
@@ -1115,12 +1136,20 @@ pub struct PeerManager {
     /// conclusive acknowledgement: the RIB may hold it, the cached set may
     /// not, so the next install is sent even if it equals the cache.
     conditional_install_uncertain: bool,
+    /// An owned mutation could not establish which chains are live. Neither
+    /// a gate retry nor a port rebind may prune the pair before fail-stop.
+    /// Unlike a lost *retry* acknowledgement, this is not recoverable here.
+    conditional_reconcile_fenced: bool,
     local_forwarding_state: Arc<crate::forwarding_state::ForwardingState>,
     /// True between typed transaction staging and the controller's
     /// persist/rollback completion signal. Dynamic inbound accepts are refused
     /// in this window so candidate-only ranges cannot create live peers before
     /// the candidate is durable.
     config_snapshot_staged: bool,
+    /// The first displaced snapshot and gate capture survive a superseding
+    /// stage. Its candidate was never the live sessions' rollback target.
+    staged_snapshot_prior: Option<Arc<Config>>,
+    staged_conditional_prior: Option<Box<conditional::ConditionalAdvertisementPrior>>,
     /// Installed policy-route metric reachability before a successful staged
     /// config transaction. Consumed only by commit; restore/replacement clear
     /// it without retiring series.
@@ -2465,6 +2494,8 @@ impl PeerManager {
             policy_events_tx,
             policy_event_history: VecDeque::new(),
             config_snapshot_staged: false,
+            staged_snapshot_prior: None,
+            staged_conditional_prior: None,
             staged_policy_routes_prior: None,
             pending_import_retention: BTreeSet::new(),
             outstanding_import_retention: BTreeSet::new(),
@@ -2503,6 +2534,7 @@ impl PeerManager {
             conditional_reconcile_pending: false,
             conditional_reconcile_retry: None,
             conditional_install_uncertain: false,
+            conditional_reconcile_fenced: false,
             diagnostics: watch::Sender::new(Self::diagnostic_settings(&current_config)),
             current_config,
             bfd_coupling: None,
@@ -3324,7 +3356,7 @@ impl PeerManager {
                 if let Some(prior) = self.staged_policy_routes_prior.take() {
                     self.reap_retired_policy_routes(&prior);
                 }
-                self.config_snapshot_staged = false;
+                self.finish_snapshot_stage();
                 self.reconcile_stale_dynamic_max_prefix_restarts();
                 let result = boxed(|| self.commit_import_retention()).await;
                 let _ = reply.send(result.map_err(|failure| failure.code));
@@ -3780,12 +3812,92 @@ impl PeerManager {
     /// reconcile, which then runs in the same step: the loop may otherwise
     /// wait with nothing due to wake it, leaving the retired gate installed.
     async fn run_due_reconciles(&mut self) {
+        if self.conditional_reconcile_fenced {
+            return;
+        }
         if self.unnumbered_reconcile_due() {
             self.reconcile_unnumbered().await;
         }
-        if self.conditional_reconcile_pending {
+        if self.conditional_reconcile_pending && !self.config_snapshot_staged {
             self.reconcile_conditional_advertisements().await;
         }
+    }
+
+    fn finish_snapshot_stage(&mut self) {
+        self.config_snapshot_staged = false;
+        self.staged_snapshot_prior = None;
+        self.staged_conditional_prior = None;
+    }
+
+    async fn stage_transaction_config(
+        &mut self,
+        staged: Config,
+        scope: TransactionConfigScope,
+    ) -> Result<TransactionConfigRollbackToken, ConfigTransactionApplyError> {
+        use conditional::{ConditionalReplyWait, ConditionalRequestError};
+        if scope != TransactionConfigScope::FibTablesOnly {
+            // A confirmed revert is already owed. Its one-shot timer won't
+            // retry a refused install; the settlement owner bounds this wait.
+            let wait = if scope == TransactionConfigScope::FullRestore {
+                ConditionalReplyWait::UntilAdmitted
+            } else {
+                ConditionalReplyWait::Owned
+            };
+            let prior = self.install_conditional_advertisements_for(Some(&staged), wait).await
+                .map_err(|error| match error {
+                    ConditionalRequestError::NotDispatched(message) =>
+                        ConfigTransactionApplyError::Unavailable(message),
+                    ConditionalRequestError::Unacknowledged(message) =>
+                        ConfigTransactionApplyError::RecoveryRequired {
+                            reason: rustbgpd_api::runtime_config_settlement::RuntimeConfigFenceReason::AcknowledgementLost,
+                            message,
+                        },
+                })?;
+            if self.staged_conditional_prior.is_none() {
+                self.staged_conditional_prior = prior.map(Box::new);
+            }
+        }
+        self.discard_pending_import_retention();
+        self.clear_rollback_marks();
+        let previous = self.replace_current_config(staged);
+        let previous = Arc::clone(
+            self.staged_snapshot_prior
+                .get_or_insert_with(|| Arc::new(previous)),
+        );
+        self.claim_retained_dynamic_imports(&previous, retained_dynamic::ImportEdit::Snapshot);
+        self.dynamic_ranges = Self::parse_dynamic_ranges(&self.current_config);
+        self.retention.admission_dirty = true;
+        self.config_snapshot_staged = true;
+        self.metrics.record_policy_generation_loaded();
+        Ok(TransactionConfigRollbackToken {
+            previous,
+            live_restore_failed: false,
+        })
+    }
+
+    async fn restore_transaction_config(
+        &mut self,
+        rollback: TransactionConfigRollbackToken,
+    ) -> Result<(), String> {
+        let prior = self.staged_conditional_prior.take();
+        self.finish_snapshot_stage();
+        self.replace_current_config(Arc::unwrap_or_clone(rollback.previous));
+        self.dynamic_ranges = Self::parse_dynamic_ranges(&self.current_config);
+        self.retention.admission_dirty = true;
+        self.dynamic_neighbor_limit = self.current_config.effective_dynamic_neighbor_limit();
+        self.metrics
+            .set_dynamic_neighbor_capacity(self.dynamic_peer_count, self.dynamic_neighbor_limit);
+        self.metrics.record_policy_generation_loaded();
+        let imports = self.rollback_import_retention().await;
+        if rollback.live_restore_failed || imports.is_err() {
+            self.conditional_reconcile_fenced = true;
+        } else if let Some(prior) = prior
+            && let Err(error) = self.restore_conditional_advertisements(*prior).await
+        {
+            self.conditional_reconcile_fenced = true;
+            return Err(format!("restoring conditional advertisements: {error}"));
+        }
+        imports
     }
 
     /// Run the `PeerManager` event loop until shutdown or channel close.
@@ -3849,7 +3961,10 @@ impl PeerManager {
             let link_check_retry_at = self.link_check.retry_at;
             let bfd_scope_retry_at = self.bfd_scope_deadline();
             let max_prefix_restart_deadline = self.max_prefix_restart_wake();
-            let conditional_retry_at = self.conditional_reconcile_retry.map(|(at, _)| at);
+            let conditional_retry_at = self
+                .conditional_reconcile_retry
+                .filter(|_| !self.conditional_reconcile_fenced && !self.config_snapshot_staged)
+                .map(|(at, _)| at);
             let unnumbered_retry_at = self.unnumbered_retry_at();
             if self.retention.admission_dirty && !self.config_snapshot_staged {
                 self.release_unadmitted_idle_dynamic().await;
@@ -3937,7 +4052,7 @@ impl PeerManager {
                             // earlier policy command to collect them.
                             self.discard_pending_import_retention();
                             self.clear_rollback_marks();
-                            self.config_snapshot_staged = false;
+                            self.finish_snapshot_stage();
                             self.staged_policy_routes_prior = None;
                             self.adopt_sighup_catalog(*config, deletions);
                             self.local_forwarding_state.publish_fib(&self.current_config.fib_tables);
@@ -4040,19 +4155,13 @@ impl PeerManager {
                             scope,
                             reply,
                         }) => {
-                            self.staged_policy_routes_prior = None;
-                            // A new stage supersedes any earlier staged
-                            // transaction that never reached a commit.
-                            self.discard_pending_import_retention();
-                            self.clear_rollback_marks();
-                            let policy_routes_prior =
-                                self.installed_policy_routes_reachability();
-                            let result = match scope {
+                            let policy_routes_prior = self.installed_policy_routes_reachability();
+                            let validated = match scope {
                                 // ADR-0142: discovery may have bound an endpoint since
                                 // the plan. Recheck in this owner turn, before the
                                 // candidate is installed; once it is staged, binding
                                 // waits for the commit or rollback.
-                                TransactionConfigScope::Full => self
+                                TransactionConfigScope::Full | TransactionConfigScope::FullRestore => self
                                     .unnumbered_preflight(&candidate)
                                     .and_then(|()| {
                                         bfd::dynamic_range_bfd_unchanged(&self.current_config, &candidate)
@@ -4069,42 +4178,28 @@ impl PeerManager {
                                         .map_err(|error| error.to_string())
                                         .map(|()| staged)
                                 }
+                            };
+                            let result = match validated {
+                                Ok(staged) => boxed(|| self.stage_transaction_config(staged, scope)).await,
+                                Err(error) => Err(ConfigTransactionApplyError::InvalidArgument(error)),
+                            };
+                            if result.is_ok() && self.staged_policy_routes_prior.is_none() {
+                                self.staged_policy_routes_prior = Some(policy_routes_prior);
                             }
-                            .map(|staged| {
-                                    let previous = self.replace_current_config(staged);
-                                    self.claim_retained_dynamic_imports(&previous, retained_dynamic::ImportEdit::Snapshot);
-                                    self.dynamic_ranges =
-                                        Self::parse_dynamic_ranges(&self.current_config);
-                                    self.retention.admission_dirty = true;
-                                    self.config_snapshot_staged = true;
-                                    self.staged_policy_routes_prior = Some(policy_routes_prior);
-                                    self.metrics.record_policy_generation_loaded();
-                                    TransactionConfigRollbackToken::capture(
-                                        Box::new(previous),
-                                    )
-                                });
-                            let _ = reply.send(result);
+                            if let Err(Ok(rollback)) = reply.send(result) {
+                                // No live operation could start without the token.
+                                self.staged_policy_routes_prior = None;
+                                if let Err(error) = boxed(|| self.restore_transaction_config(rollback)).await {
+                                    error!(%error, "failed to unwind an abandoned config stage");
+                                }
+                            }
                         }
                         Some(InternalCommand::RestoreTransactionConfig {
                             rollback,
                             reply,
                         }) => {
-                            self.replace_current_config(*rollback.previous);
-                            self.dynamic_ranges = Self::parse_dynamic_ranges(&self.current_config);
-                            self.retention.admission_dirty = true;
-                            self.dynamic_neighbor_limit =
-                                self.current_config.effective_dynamic_neighbor_limit();
-                            self.metrics.set_dynamic_neighbor_capacity(
-                                self.dynamic_peer_count,
-                                self.dynamic_neighbor_limit,
-                            );
-                            self.config_snapshot_staged = false;
                             self.staged_policy_routes_prior = None;
-                            // Withdraw only retained routes the ended
-                            // session could have accepted under the
-                            // discarded policy; other forward claims drop.
-                            let result = boxed(|| self.rollback_import_retention()).await;
-                            self.metrics.record_policy_generation_loaded();
+                            let result = boxed(|| self.restore_transaction_config(rollback)).await;
                             let _ = reply.send(result);
                         }
                         None => {}

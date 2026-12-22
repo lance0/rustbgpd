@@ -2,6 +2,9 @@
 use super::*;
 use serde_json::{Value, json};
 
+mod dataset_set;
+mod dataset_work;
+
 async fn apply_native(
     internal: &mpsc::Sender<InternalCommand>,
     operation_id: Option<u64>,
@@ -57,19 +60,28 @@ async fn relay_policy_batches(
 async fn register_inventory(
     harness: &mut GenerationHarness,
 ) -> Vec<mpsc::Receiver<rustbgpd_rib::OutboundRouteUpdate>> {
+    register_inventory_with_roster(harness).await.0
+}
+
+async fn register_inventory_with_roster(
+    harness: &mut GenerationHarness,
+) -> (
+    Vec<mpsc::Receiver<rustbgpd_rib::OutboundRouteUpdate>>,
+    rustbgpd_rib::export_roster::ExportRosterReader,
+) {
     harness.rib.abort();
     let (tx, rx) = mpsc::channel(64);
     harness.mgr.rib_tx = tx.clone();
-    harness.rib = tokio::spawn(
-        rustbgpd_rib::RibManager::new(
-            rx,
-            mpsc::channel(1).1,
-            None,
-            None,
-            harness.mgr.metrics.clone(),
-        )
-        .run(),
-    );
+    let rib = rustbgpd_rib::RibManager::new(
+        rx,
+        mpsc::channel(1).1,
+        None,
+        None,
+        harness.mgr.metrics.clone(),
+    )
+    .with_conditional_advertisements(harness.mgr.conditional_advertisements.clone());
+    let exports = rib.export_roster();
+    harness.rib = tokio::spawn(rib.run());
     let mut receivers = Vec::new();
     for (key, managed) in &harness.mgr.peers {
         let peer = harness.mgr.rib_peer_of(key);
@@ -91,7 +103,7 @@ async fn register_inventory(
             .unwrap();
         receivers.push(receiver);
     }
-    receivers
+    (receivers, exports)
 }
 
 /// Both edits retag every route. Thus inventory announces count actual rows
@@ -861,7 +873,6 @@ async fn dynamic_reshape_pins_both_chains_through_later_hot_and_dataset_reloads(
     let fixture = RsFixture::new();
     write_dynamic_reshape(&fixture, 90, 120, "198.51.100.0/24", RUNNING);
     let initial = fixture.load();
-    let live = initial.policy.dataset_bindings.get("primary").unwrap();
     let mut harness = GenerationHarness::new(&initial);
     let peer = harness.add_dynamic("10.9.0.2", "members", true);
     let _writers = register_inventory(&mut harness).await;
@@ -905,6 +916,8 @@ async fn dynamic_reshape_pins_both_chains_through_later_hot_and_dataset_reloads(
             matches!(outcome, ReloadGenerationOutcome::Applied(_)),
             "{outcome:?}"
         );
+        let running = &harness.mgr.current_config.policy.dataset_bindings;
+        let live = Arc::clone(running.get("primary").unwrap());
         let managed = &harness.mgr.peers[&peer];
         assert_eq!(managed.transport_config.peer.hold_time, 90);
         assert_eq!(managed.transport_config.gr_peer_restart_time_max, cap);
@@ -920,7 +933,7 @@ async fn dynamic_reshape_pins_both_chains_through_later_hot_and_dataset_reloads(
         for chain in [import.compiled(), export_chain.as_ref()] {
             assert_eq!(chain.evaluate(&route).action, expected);
             assert_eq!(
-                Arc::ptr_eq(&chain.datasets[0].handle, live),
+                Arc::ptr_eq(&chain.datasets[0].handle, &live),
                 live_binding,
                 "only an installed candidate follows the live binding"
             );
@@ -931,7 +944,7 @@ async fn dynamic_reshape_pins_both_chains_through_later_hot_and_dataset_reloads(
             .lock()
             .unwrap()
             .iter()
-            .any(|(kind, peers)| *kind == "reevaluate" && peers.contains(&peer.address));
+            .any(|(_, peers)| peers.contains(&peer.address));
         if !live_binding && let Some(prior) = &frozen {
             assert!(Arc::ptr_eq(handle, prior), "reuse the frozen handle");
             assert_eq!(counters(), before, "no reinstall or import refresh");
@@ -943,7 +956,7 @@ async fn dynamic_reshape_pins_both_chains_through_later_hot_and_dataset_reloads(
                     .zip(before)
                     .all(|(now, old)| now > old)
             );
-            assert!(refreshed, "the swap reached a live reader");
+            assert!(refreshed, "the change reached a live reader");
             frozen = (!live_binding).then(|| Arc::clone(handle));
         }
     }

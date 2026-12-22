@@ -166,10 +166,24 @@ fn manager_with_rib_for(
     mpsc::Sender<RibUpdate>,
     tokio::task::JoinHandle<()>,
 ) {
+    let (mgr, rib_tx, rib_task, _) = manager_with_rib_and_roster_for(config);
+    (mgr, rib_tx, rib_task)
+}
+
+/// [`manager_with_rib_for`] with the export counters `GetPolicyStats` reads.
+fn manager_with_rib_and_roster_for(
+    config: Config,
+) -> (
+    PeerManager,
+    mpsc::Sender<RibUpdate>,
+    tokio::task::JoinHandle<()>,
+    rustbgpd_rib::export_roster::ExportRosterReader,
+) {
     let (rib_tx, rib_rx) = mpsc::channel(64);
     let (_query_tx, query_rx) = mpsc::channel(4);
     let rib = RibManager::new(rib_rx, query_rx, None, None, BgpMetrics::new())
         .with_conditional_advertisements(config.conditional_advertisement_set().unwrap());
+    let exports = rib.export_roster();
     let rib_task = tokio::spawn(rib.run());
     let (_tx, rx) = mpsc::channel(16);
     let mgr = PeerManager::new_with_config(
@@ -189,7 +203,7 @@ fn manager_with_rib_for(
         None,
         config,
     );
-    (mgr, rib_tx, rib_task)
+    (mgr, rib_tx, rib_task, exports)
 }
 
 /// The source's OPEN: graceful restart for IPv4 unicast with the N bit, a

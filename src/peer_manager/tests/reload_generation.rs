@@ -439,6 +439,8 @@ impl GenerationHarness {
             .unwrap();
         let peer_key = PeerKey::new(address.parse().unwrap(), Some(interface.to_owned()));
         self.install(&peer_key, resolved);
+        #[cfg(target_os = "linux")]
+        self.mgr.record_bound_port(interface, &peer_key);
         peer_key
     }
 
@@ -1584,7 +1586,14 @@ async fn assert_generation_operator_read_boundaries(
     dataset: bool,
 ) {
     let fixture = if dataset {
-        dataset_generation_fixture()
+        let fixture = dataset_generation_fixture();
+        // The hot member reads no dataset, so its export settings can change
+        // beside contents that are published in place.
+        let toml = std::fs::read_to_string(&fixture.config_path).unwrap();
+        let chain = "hold_time = 180\nexport_policy_chain = [\"members-out\"]";
+        assert!(toml.contains(chain));
+        std::fs::write(&fixture.config_path, toml.replace(chain, "hold_time = 180")).unwrap();
+        fixture
     } else {
         RsFixture::new()
     };
@@ -2766,9 +2775,20 @@ async fn refused_limit_after_policy_effects_unwinds_or_fences() {
         let fixture = dataset_generation_fixture();
         std::fs::write(
             fixture.dir.path().join("members.rpol"),
-            format!("{DATASET_RPOL}\npolicy other-out {{ term all {{ set med 20; accept }} }}"),
+            format!(
+                "{DATASET_RPOL}\npolicy plain-out {{ term all {{ set med 10; accept }} }}\n\
+                 policy other-out {{ term all {{ set med 20; accept }} }}"
+            ),
         )
         .unwrap();
+        // The bystander reads no dataset, so the contents change in place.
+        let toml = std::fs::read_to_string(&fixture.config_path)
+            .unwrap()
+            .replace(
+                "hold_time = 180\nexport_policy_chain = [\"members-out\"]",
+                "hold_time = 180\nexport_policy_chain = [\"plain-out\"]",
+            );
+        std::fs::write(&fixture.config_path, &toml).unwrap();
         let prior = fixture.load();
         let live = Arc::clone(prior.policy.dataset_bindings.get("members").unwrap());
         let mut harness = GenerationHarness::new(&prior);
@@ -2782,13 +2802,9 @@ async fn refused_limit_after_policy_effects_unwinds_or_fences() {
                 .store(1, Ordering::SeqCst);
         }
         // Only the bystander's chain and the group's limit move.
-        let toml = std::fs::read_to_string(&fixture.config_path).unwrap();
         let edited = toml
             .replace("max_prefixes = 1000", "max_prefixes = 2000")
-            .replace(
-                "hold_time = 180\nexport_policy_chain = [\"members-out\"]",
-                "hold_time = 180\nexport_policy_chain = [\"other-out\"]",
-            );
+            .replace("plain-out", "other-out");
         std::fs::write(&fixture.config_path, edited).unwrap();
         let (candidate, prepared) = prepare_dataset_candidate(&fixture, &prior);
         let actions = plan_reload_peer_actions(&prior, &candidate).unwrap();
@@ -4691,53 +4707,79 @@ async fn dataset_generation_refreshes_without_reinstalling_equal_chains() {
 
 #[tokio::test]
 async fn dataset_generation_known_refresh_rejection_restores_contents_and_prior_error() {
-    let fixture = dataset_generation_fixture();
-    let prior = fixture.load();
-    let live = Arc::clone(prior.policy.dataset_bindings.get("members").unwrap());
-    live.record_error("prior loader failure".to_string());
-    let mut harness = GenerationHarness::new(&prior);
-    harness.counters[&"10.0.0.2".parse::<IpAddr>().unwrap()]
-        .refresh_failures
-        .lock()
-        .unwrap()
-        .push_back(rustbgpd_transport::PeerCommandError::SendFailed(
-            "injected writer rejection".to_string(),
-        ));
-    let (candidate, prepared) = prepare_dataset_candidate(&fixture, &prior);
-    std::fs::write(
-        fixture.dir.path().join("members.list"),
-        "invalid file after preparation",
-    )
-    .unwrap();
-    let outcome = Box::pin(
-        harness
-            .mgr
-            .apply_reload_generation(candidate, Vec::new(), prepared),
-    )
-    .await;
-    assert!(
-        matches!(outcome, ReloadGenerationOutcome::FullyCompensated(_)),
-        "{outcome:?}"
-    );
-    assert_eq!(live.pin().generation, 3);
-    assert_eq!(live.pin().data.records(), 1);
-    assert_eq!(
-        live.status().last_error.as_deref(),
-        Some("prior loader failure")
-    );
-    // The forward pass stopped at the first import failure. Compensation
-    // still refreshes the second peer from the complete captured union.
-    assert!(
-        harness.counters[&"2001:db8::3".parse::<IpAddr>().unwrap()]
-            .route_refreshes
-            .load(Ordering::SeqCst)
-            > 0
-    );
-    for managed in harness.mgr.peers.values() {
-        assert!(!managed.pending_refresh);
-        assert!(!managed.pending_export_apply);
+    for detach in [false, true] {
+        let fixture = dataset_generation_fixture();
+        let toml = std::fs::read_to_string(&fixture.config_path)
+            .unwrap()
+            .replace("remote_asn = 65002", "remote_asn = 65012");
+        if detach {
+            // The file already contains the fixture's UDS authorization.
+            std::fs::write(&fixture.config_path, attach_backup_toml(&toml)).unwrap();
+        } else {
+            std::fs::write(&fixture.config_path, &toml).unwrap();
+        }
+        let prior = fixture.load();
+        std::fs::write(&fixture.config_path, toml).unwrap();
+        let live = Arc::clone(prior.policy.dataset_bindings.get("members").unwrap());
+        live.record_error("prior loader failure".to_string());
+        let mut harness = GenerationHarness::new(&prior);
+        let (log, relay) = relay_conditional_to_real_rib(&mut harness);
+        harness.counters[&"10.0.0.2".parse::<IpAddr>().unwrap()]
+            .refresh_failures
+            .lock()
+            .unwrap()
+            .push_back(rustbgpd_transport::PeerCommandError::SendFailed(
+                "injected writer rejection".to_string(),
+            ));
+        let (candidate, prepared) = prepare_dataset_candidate(&fixture, &prior);
+        std::fs::write(
+            fixture.dir.path().join("members.list"),
+            "invalid file after preparation",
+        )
+        .unwrap();
+        let outcome = Box::pin(harness.mgr.apply_reload_generation(
+            candidate,
+            Vec::new(),
+            prepared,
+        ))
+        .await;
+        assert!(
+            matches!(outcome, ReloadGenerationOutcome::FullyCompensated(_)),
+            "{outcome:?}"
+        );
+        // In place the contents are published and restored. Beside a gate change
+        // the live handle is never touched.
+        assert_eq!(live.pin().generation, if detach { 1 } else { 3 });
+        assert_eq!(live.pin().data.records(), 1);
+        assert_eq!(
+            live.status().last_error.as_deref(),
+            Some("prior loader failure")
+        );
+        let installs: &[&str] = if detach {
+            &["install [10.0.0.2]", "restore"]
+        } else {
+            &[]
+        };
+        assert_eq!(conditional_log(&log), installs);
+        assert_eq!(
+            harness.mgr.conditional_advertisements,
+            prior.conditional_advertisement_set().unwrap()
+        );
+        // The forward pass stopped at the first import failure. Compensation
+        // still refreshes the second peer from the complete captured union.
+        assert!(
+            harness.counters[&"2001:db8::3".parse::<IpAddr>().unwrap()]
+                .route_refreshes
+                .load(Ordering::SeqCst)
+                > 0
+        );
+        for managed in harness.mgr.peers.values() {
+            assert!(!managed.pending_refresh);
+            assert!(!managed.pending_export_apply);
+        }
+        harness.shutdown().await;
+        relay.abort();
     }
-    harness.shutdown().await;
 }
 
 #[tokio::test]
@@ -5474,9 +5516,9 @@ async fn dataset_generation_late_reshape_compensates_fresh_clean_down_session() 
             .unwrap(),
         &vec![
             (key("10.0.0.2".parse().unwrap()), "members".to_string(), 2),
-            (key("10.0.0.2".parse().unwrap()), "members".to_string(), 3),
+            (key("10.0.0.2".parse().unwrap()), "members".to_string(), 1),
         ],
-        "the inner prior-session construction must see restored contents"
+        "the recreated session reads the prior contents before they are republished"
     );
     assert_eq!(live.pin().data.records(), 1);
     assert_ne!(
@@ -5534,8 +5576,12 @@ async fn dataset_generation_unknown_state_rejects_before_publish_and_fences_afte
     }
 }
 
+/// The contents change on their own, but a kept session's chain changes from
+/// reading the dataset to not reading it. The old chain keeps the old
+/// contents until it is replaced, so nothing is published or re-evaluated in
+/// either direction, and the captured chains return to the live handle.
 #[tokio::test]
-async fn dataset_generation_restores_old_only_dependency_after_chain_change() {
+async fn dataset_generation_rolls_back_new_handles_without_republishing() {
     let fixture = dataset_generation_fixture();
     let prior = fixture.load();
     let live = Arc::clone(prior.policy.dataset_bindings.get("members").unwrap());
@@ -5564,31 +5610,32 @@ async fn dataset_generation_restores_old_only_dependency_after_chain_change() {
         matches!(outcome, ReloadGenerationOutcome::FullyCompensated(_)),
         "{outcome:?}"
     );
-    assert_eq!(live.pin().generation, 3);
-    let bystander = "10.0.0.9".parse::<IpAddr>().unwrap();
-    assert_eq!(
-        exports
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|peers| peers.contains(&bystander))
-            .count(),
-        2,
-        "the old-only export dependency is refreshed both forward and during restoration"
-    );
-    assert!(
-        harness.mgr.peers[&key(bystander)]
-            .export_policy
-            .as_ref()
-            .unwrap()
-            .references_dataset("members")
-    );
+    assert_eq!((live.pin().generation, live.pin().data.records()), (1, 1));
+    assert!(exports.lock().unwrap().is_empty());
+    for managed in harness.mgr.peers.values() {
+        let chain = managed.export_policy.as_ref().unwrap();
+        let slot = chain.compiled().referenced_datasets().next().unwrap();
+        assert!(Arc::ptr_eq(&slot.handle, &live));
+        assert!(!managed.pending_refresh && !managed.pending_export_apply);
+    }
+    assert!(Arc::ptr_eq(
+        harness
+            .mgr
+            .current_config
+            .policy
+            .dataset_bindings
+            .get("members")
+            .unwrap(),
+        &live
+    ));
     harness.shutdown().await;
     relay.await.unwrap();
 }
 
+/// Chains that start reading the dataset in the reload that changes it are
+/// installed with the new contents; the prior handle is never written.
 #[tokio::test]
-async fn dataset_generation_refreshes_candidate_only_dependencies() {
+async fn dataset_generation_installs_new_readers_with_the_new_contents() {
     let fixture = dataset_generation_fixture();
     let rpol_path = fixture.dir.path().join("members.rpol");
     let referencing_policy = std::fs::read_to_string(&rpol_path).unwrap();
@@ -5598,6 +5645,7 @@ async fn dataset_generation_refreshes_candidate_only_dependencies() {
     )
     .unwrap();
     let prior = fixture.load();
+    let old = Arc::clone(prior.policy.dataset_bindings.get("members").unwrap());
     let mut harness = GenerationHarness::new(&prior);
     let (exports, relay) = intercept_dataset_rib(&mut harness, 0);
     std::fs::write(&rpol_path, referencing_policy).unwrap();
@@ -5608,27 +5656,103 @@ async fn dataset_generation_refreshes_candidate_only_dependencies() {
             .apply_reload_generation(candidate, Vec::new(), prepared),
     )
     .await;
+    let ReloadGenerationOutcome::Applied(receipt) = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(receipt.policy_updated, 3);
+    let bound = receipt.datasets.expect("the reload bound a new handle");
+    let next = bound.get("members").unwrap();
+    assert_eq!((next.pin().generation, next.pin().data.records()), (2, 2));
+    assert_eq!((old.pin().generation, old.pin().data.records()), (1, 1));
     assert!(
-        matches!(outcome, ReloadGenerationOutcome::Applied(_)),
-        "{outcome:?}"
-    );
-    let calls = exports.lock().unwrap().clone();
-    assert_eq!(calls.len(), 1);
-    assert_eq!(
-        calls[0].len(),
-        3,
-        "all candidate-only export dependencies are recomputed"
+        exports.lock().unwrap().is_empty(),
+        "installing the chains is the only export work"
     );
     for managed in harness.mgr.peers.values() {
-        assert!(!managed.pending_refresh);
-        assert!(!managed.pending_export_apply);
+        let export = managed.export_policy.as_ref().unwrap();
+        let slot = export.compiled().referenced_datasets().next().unwrap();
+        assert!(Arc::ptr_eq(&slot.handle, next));
+        assert!(!managed.pending_refresh && !managed.pending_export_apply);
     }
     harness.shutdown().await;
     relay.await.unwrap();
 }
 
+/// A member added before a later failure runs the live handle, and a replaced
+/// one is rebuilt on a copy of the prior contents. Both are settled before
+/// the contents return, so neither runs its policy on the other contents.
 #[tokio::test]
-async fn dataset_generation_single_replacement_failure_restores_data_before_construction() {
+async fn dataset_generation_restores_contents_after_its_sessions() {
+    let fixture = dataset_generation_fixture();
+    let prior = fixture.load();
+    let live = Arc::clone(prior.policy.dataset_bindings.get("members").unwrap());
+    let mut harness = GenerationHarness::new(&prior);
+    harness.mgr.dataset_generations_at_peer_construction = Some(Vec::new());
+    let (exports, relay) = intercept_dataset_rib(&mut harness, 0);
+    let (mut candidate, prepared) = prepare_dataset_candidate(&fixture, &prior);
+    let replaced = "10.0.0.2".parse::<IpAddr>().unwrap();
+    candidate
+        .neighbors
+        .iter_mut()
+        .find(|neighbor| neighbor.address == "10.0.0.2")
+        .unwrap()
+        .hold_time = Some(60);
+    let mut added = candidate.neighbors[0].clone();
+    added.address = "10.0.0.50".into();
+    added.hold_time = None;
+    candidate.neighbors.push(added);
+    harness.mgr.fail_next_peer_start = true;
+    let actions = plan_reload_peer_actions(&prior, &candidate).unwrap();
+    let outcome = Box::pin(
+        harness
+            .mgr
+            .apply_reload_generation(candidate, actions, prepared),
+    )
+    .await;
+    assert!(
+        matches!(outcome, ReloadGenerationOutcome::FullyCompensated(_)),
+        "{outcome:?}"
+    );
+    assert_eq!((live.pin().generation, live.pin().data.records()), (3, 1));
+    let seen = harness.mgr.dataset_generations_at_peer_construction.take();
+    let seen = seen.unwrap();
+    let rebuilt = (key(replaced), "members".to_string(), 1);
+    assert_eq!(
+        seen.last(),
+        Some(&rebuilt),
+        "the rebuilt session starts on the prior contents: {seen:?}"
+    );
+    assert!(
+        seen[..seen.len() - 1]
+            .iter()
+            .all(|(_, _, generation)| *generation == 2)
+    );
+    let managed = &harness.mgr.peers[&key(replaced)];
+    for chain in [&managed.import_policy, &managed.export_policy] {
+        let compiled = chain.as_ref().unwrap().compiled();
+        let slot = compiled.referenced_datasets().next().unwrap();
+        assert!(
+            Arc::ptr_eq(&slot.handle, &live),
+            "the copy is retired again"
+        );
+    }
+    // The rebuilt session is down, so its export is settled on its own.
+    let mut refreshed = exports.lock().unwrap().clone();
+    let forward = refreshed.remove(0);
+    let mut restored = refreshed.concat();
+    restored.sort_unstable();
+    assert_eq!(forward.len(), 3);
+    assert!(forward.iter().all(|peer| restored.contains(peer)));
+    assert_eq!(harness.mgr.current_config, prior);
+    harness.shutdown().await;
+    relay.await.unwrap();
+}
+
+/// A replacement whose add fails is rebuilt on its captured chains, which the
+/// generation pinned to the prior contents. The inner recovery publishes
+/// nothing: the contents return when the whole generation unwinds.
+#[tokio::test]
+async fn dataset_generation_single_replacement_failure_rebuilds_on_prior_contents() {
     let fixture = dataset_generation_fixture();
     let prior = fixture.load();
     let live = Arc::clone(prior.policy.dataset_bindings.get("members").unwrap());
@@ -5642,10 +5766,16 @@ async fn dataset_generation_single_replacement_failure_restores_data_before_cons
     original.import_policy = harness.mgr.peers[&key("10.0.0.2".parse().unwrap())]
         .import_policy
         .clone();
+    // The pin the generation installs on a session it will replace.
+    let body = original.import_policy.as_mut().unwrap().policies[0]
+        .rpol
+        .as_mut()
+        .unwrap();
+    Arc::make_mut(body).datasets[0].handle = Arc::new(live.retirement_copy());
     harness.mgr.add_peer(original, false).await.unwrap();
     harness.mgr.disable_peer(peer.clone(), None).await.unwrap();
     let (candidate, prepared) = prepare_dataset_candidate(&fixture, &prior);
-    let mut dataset_prior = Some(prepared.publish());
+    let _published = prepared.publish();
     harness.mgr.replace_current_config(candidate);
     harness.mgr.dataset_generations_at_peer_construction = Some(Vec::new());
     let mut replacement = make_config(addr, 65002);
@@ -5654,12 +5784,7 @@ async fn dataset_generation_single_replacement_failure_restores_data_before_cons
     // deleted: this synthetic interface cannot resolve through the OS.
     let outcome = harness
         .mgr
-        .apply_peer_reshape_snapshot_classified(
-            vec![replacement],
-            Some(&prior),
-            &mut dataset_prior,
-            false,
-        )
+        .apply_peer_reshape_snapshot_classified(vec![replacement], Some(&prior), false)
         .await;
     assert!(
         matches!(
@@ -5668,19 +5793,15 @@ async fn dataset_generation_single_replacement_failure_restores_data_before_cons
         ),
         "replacement add failure must restore the prior peer"
     );
-    assert!(
-        dataset_prior.is_none(),
-        "inner recovery consumed the receipt exactly once"
-    );
-    assert_eq!(live.pin().generation, 3);
+    assert_eq!(live.pin().generation, 2);
     assert_eq!(
         harness
             .mgr
             .dataset_generations_at_peer_construction
             .as_ref()
             .unwrap(),
-        &vec![(peer, "members".to_string(), 3)],
-        "the restoring session is constructed only after old data is published"
+        &vec![(peer, "members".to_string(), 1)],
+        "the restoring session never reads the failed generation's contents"
     );
     harness.shutdown().await;
 }
@@ -5888,6 +6009,7 @@ fn relay_conditional_sets_to_real_rib(
                         RibUpdate::ReplacePeerExportPolicy { .. }
                             | RibUpdate::ReplacePeerExportPolicies { .. }
                             | RibUpdate::ReplacePeerExportPoliciesAuthoritatively { .. }
+                            | RibUpdate::RestorePeerExportPoliciesAuthoritatively { .. }
                     ) {
                         log.lock().unwrap().push("chains".to_string());
                     }
@@ -6054,6 +6176,277 @@ fn group_attachment(fixture: &RsFixture, list: &str) -> Config {
     fixture.load()
 }
 
+fn transaction_gate(fixture: &RsFixture, name: &str) -> Config {
+    group_attachment(
+        fixture,
+        &format!("conditional_advertisements = [\"{name}\"]\n"),
+    )
+}
+
+async fn commit_gate_stage(mgr: &mut PeerManager) {
+    let (reply, rx) = oneshot::channel();
+    let _ = Box::pin(mgr.dispatch_command(PeerManagerCommand::CommitConfigSnapshotStage { reply }))
+        .await;
+    rx.await.unwrap().unwrap();
+    mgr.run_due_reconciles().await;
+}
+
+#[tokio::test]
+async fn transaction_gate_commit_revert_and_superseding_abort_keep_the_original_capture() {
+    let fixture = RsFixture::new();
+    let original = transaction_gate(&fixture, "backup");
+    let candidate = transaction_gate(&fixture, "core");
+    let mut h = GenerationHarness::new(&original);
+    let (log, _, relay) = relay_conditional_sets_to_real_rib(&mut h);
+    let full = TransactionConfigScope::Full;
+    for scope in [full, TransactionConfigScope::FibTablesOnly] {
+        h.mgr
+            .stage_transaction_config(original.clone(), scope)
+            .await
+            .unwrap();
+        commit_gate_stage(&mut h.mgr).await;
+        assert!(conditional_log(&log).is_empty(), "unchanged gate");
+    }
+    let first = h
+        .mgr
+        .stage_transaction_config(candidate.clone(), full)
+        .await
+        .unwrap();
+    h.mgr.run_due_reconciles().await;
+    let paired = h.mgr.conditional_advertisements.clone();
+    assert!(paired.attachments.values().all(|names| names.len() == 2));
+    assert!(
+        paired
+            .definitions
+            .iter()
+            .any(|d| d.retiring && d.name.starts_with("backup"))
+    );
+    let second = h
+        .mgr
+        .stage_transaction_config(group_attachment(&fixture, ""), full)
+        .await
+        .unwrap();
+    drop(first);
+    h.mgr.run_due_reconciles().await;
+    assert_eq!(second.previous(), &original);
+    let held = &h.mgr.conditional_advertisements;
+    assert_eq!(held.attachments.len(), 2);
+    for names in held.attachments.values() {
+        assert_eq!(names.len(), 1);
+        assert!(
+            names[0].starts_with("backup"),
+            "original, not superseded: {names:?}"
+        );
+    }
+    h.mgr.restore_transaction_config(second).await.unwrap();
+    h.mgr.run_due_reconciles().await;
+    assert_eq!(
+        h.mgr.conditional_advertisements,
+        original.conditional_advertisement_set().unwrap()
+    );
+    assert_eq!(conditional_log(&log).last().unwrap(), "restore");
+
+    // A committed candidate is alone in the confirmation window. Revert
+    // stages in reverse, this time freezing core rather than backup.
+    for (next, frozen) in [(&candidate, "backup"), (&original, "core")] {
+        h.mgr
+            .stage_transaction_config(next.clone(), full)
+            .await
+            .unwrap();
+        h.mgr.run_due_reconciles().await;
+        assert!(
+            h.mgr
+                .conditional_advertisements
+                .definitions
+                .iter()
+                .any(|d| d.retiring && d.name.starts_with(frozen))
+        );
+        commit_gate_stage(&mut h.mgr).await;
+        assert_eq!(
+            h.mgr.conditional_advertisements,
+            next.conditional_advertisement_set().unwrap()
+        );
+    }
+    h.shutdown().await;
+    relay.abort();
+}
+
+#[tokio::test]
+async fn transaction_gate_failed_live_undo_keeps_the_pair_but_reload_can_supersede_a_stage() {
+    for undo_failed in [false, true] {
+        let fixture = RsFixture::new();
+        let original = transaction_gate(&fixture, "backup");
+        let candidate = transaction_gate(&fixture, "core");
+        let mut h = GenerationHarness::new(&original);
+        let (_log, relay) = relay_conditional_to_real_rib(&mut h);
+        let token = h
+            .mgr
+            .stage_transaction_config(candidate.clone(), TransactionConfigScope::Full)
+            .await
+            .unwrap();
+        let paired = h.mgr.conditional_advertisements.clone();
+        if undo_failed {
+            h.mgr
+                .restore_transaction_config(token.after_live_restore(false))
+                .await
+                .unwrap();
+            h.mgr.run_due_reconciles().await;
+            assert_eq!(h.mgr.conditional_advertisements, paired);
+            assert!(h.mgr.conditional_reconcile_fenced);
+        } else {
+            let outcome = h.apply(&candidate).await;
+            assert!(
+                matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+                "{outcome:?}"
+            );
+            h.mgr.run_due_reconciles().await;
+            assert_eq!(
+                h.mgr.conditional_advertisements,
+                candidate.conditional_advertisement_set().unwrap()
+            );
+        }
+        h.shutdown().await;
+        relay.abort();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn transaction_gate_admission_refusal_is_clean_and_only_ack_loss_fences() {
+    for admitted in [false, true] {
+        let fixture = RsFixture::new();
+        let original = transaction_gate(&fixture, "backup");
+        let mut h = GenerationHarness::new(&original);
+        let (tx, mut rx) = mpsc::channel(1);
+        h.mgr.rib_tx = tx;
+        if !admitted {
+            rx.close();
+        }
+        let install = h.mgr.stage_transaction_config(
+            transaction_gate(&fixture, "core"),
+            TransactionConfigScope::Full,
+        );
+        let (result, ()) = tokio::join!(install, async {
+            if admitted {
+                let command = rx.recv().await.unwrap();
+                tokio::time::advance(RIB_REPLY_TIMEOUT * 2).await;
+                drop(command);
+            }
+        });
+        if admitted {
+            assert!(matches!(
+                result,
+                Err(ConfigTransactionApplyError::RecoveryRequired { .. })
+            ));
+        } else {
+            assert!(matches!(
+                result,
+                Err(ConfigTransactionApplyError::Unavailable(_))
+            ));
+        }
+        assert_eq!(h.mgr.conditional_reconcile_fenced, admitted);
+        assert_eq!(h.mgr.current_config, original);
+        h.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn transaction_gate_undelivered_token_unwinds_before_another_stage() {
+    let fixture = RsFixture::new();
+    let original = transaction_gate(&fixture, "backup");
+    let mut h = GenerationHarness::new(&original);
+    let (log, relay) = relay_conditional_to_real_rib(&mut h);
+    let (tx, rx) = mpsc::channel(4);
+    let (internal, commands) = mpsc::channel(4);
+    h.mgr.rx = rx;
+    h.mgr.internal_rx = Some(commands);
+    let actor = tokio::spawn(h.mgr.run());
+    let (reply, abandoned) = oneshot::channel();
+    drop(abandoned);
+    internal
+        .send(InternalCommand::StageTransactionConfig {
+            candidate: Box::new(transaction_gate(&fixture, "core")),
+            scope: TransactionConfigScope::Full,
+            reply,
+        })
+        .await
+        .unwrap();
+    let (reply, staged) = oneshot::channel();
+    internal
+        .send(InternalCommand::StageTransactionConfig {
+            candidate: Box::new(original),
+            scope: TransactionConfigScope::Full,
+            reply,
+        })
+        .await
+        .unwrap();
+    staged.await.unwrap().unwrap();
+    assert_eq!(
+        conditional_log(&log),
+        ["install [10.0.0.2, 2001:db8::3]", "restore"]
+    );
+    tx.send(PeerManagerCommand::Shutdown).await.unwrap();
+    actor.await.unwrap();
+    relay.abort();
+}
+
+#[tokio::test]
+async fn transaction_gate_membership_installs_before_reshape_and_restores_on_refusal() {
+    for attach in [true, false] {
+        let fixture = RsFixture::new();
+        let prior = transaction_gate(&fixture, "backup");
+        let mut h = GenerationHarness::new(&prior);
+        let (log, sets, relay) = relay_conditional_sets_to_real_rib(&mut h);
+        let address = if attach { "10.0.0.9" } else { "10.0.0.2" }
+            .parse()
+            .unwrap();
+        let event = if attach {
+            ConfigEvent::SetNeighborPeerGroup {
+                address,
+                interface: None,
+                peer_group: "members".into(),
+                ack: None,
+            }
+        } else {
+            ConfigEvent::ClearNeighborPeerGroup {
+                address,
+                interface: None,
+                ack: None,
+            }
+        };
+        h.mgr.inject_reconfigure_failures.insert(key(address), 0);
+        let outcome = Box::pin(
+            h.mgr
+                .apply_peer_group_change_owned(event, vec![key(address)]),
+        )
+        .await;
+        assert!(
+            matches!(
+                outcome,
+                OwnedCatalogMutationOutcome::RejectedNoEffect(_)
+                    | OwnedCatalogMutationOutcome::FullyCompensated(_)
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            conditional_log(&log).last().map(String::as_str),
+            Some("restore"),
+            "{outcome:?}"
+        );
+        {
+            let sets = sets.lock().unwrap();
+            let names = &sets[0].attachments[&key(address).rib_endpoint()];
+            assert_eq!(names.len(), 1);
+            assert_eq!(names[0].as_ref() == "backup", attach);
+        }
+        assert_eq!(
+            h.mgr.conditional_advertisements,
+            prior.conditional_advertisement_set().unwrap()
+        );
+        h.shutdown().await;
+        relay.abort();
+    }
+}
+
 fn installed_attachments(harness: &GenerationHarness) -> Vec<(String, Vec<String>)> {
     harness
         .mgr
@@ -6069,9 +6462,145 @@ fn installed_attachments(harness: &GenerationHarness) -> Vec<(String, Vec<String
         .collect()
 }
 
+// Detach while changing the chain. A later refusal must leave the prior
+// gate in force until every surviving session has its old chain back.
+#[tokio::test]
+async fn paired_gate_survives_chain_undo_at_each_late_refusal() {
+    for failure in ["hot update", "session replace", "add"] {
+        let fixture = RsFixture::new();
+        let prior = group_attachment(&fixture, "conditional_advertisements = [\"backup\"]\n");
+        let mut harness = GenerationHarness::new(&prior);
+        let installed = harness.mgr.conditional_advertisements.clone();
+        let (log, sets, relay) = relay_conditional_sets_to_real_rib(&mut harness);
+        std::fs::write(fixture.dir.path().join("members.rpol"), RS_RPOL_MED_20).unwrap();
+        let mut next = fixture
+            .base_toml()
+            .replace("max_prefixes = 1000", "max_prefixes = 2000");
+        match failure {
+            "hot update" => {
+                harness
+                    .mgr
+                    .inject_hot_update_refusals
+                    .insert(key("2001:db8::3".parse().unwrap()));
+            }
+            "session replace" => {
+                next = next.replace("remote_asn = 65009", "remote_asn = 65019");
+                harness
+                    .mgr
+                    .inject_reconfigure_failures
+                    .insert(key("10.0.0.9".parse().unwrap()), 0);
+            }
+            _ => {
+                next.push_str("\n[[neighbors]]\naddress = \"10.0.0.90\"\nremote_asn = 65090\n");
+                harness.mgr.fail_next_peer_start = true;
+            }
+        }
+        fixture.write_toml(&next);
+        let outcome = harness.apply(&fixture.load()).await;
+        assert!(
+            matches!(&outcome, ReloadGenerationOutcome::FullyCompensated(error)
+            if error.contains(failure)),
+            "{failure}: {outcome:?}"
+        );
+        assert_eq!(
+            attachment_semantics(&sets.lock().unwrap()[0]),
+            ["10.0.0.2=absent retiring", "2001:db8::3=absent retiring"]
+        );
+        assert_eq!(harness.export_med("10.0.0.2"), Some(10));
+        assert_eq!(harness.export_installs("10.0.0.2"), 2);
+        assert_eq!(harness.mgr.conditional_advertisements, installed);
+        let order = log.lock().unwrap().clone();
+        assert_eq!(order.last().unwrap(), "restore", "{order:?}");
+        harness.shutdown().await;
+        relay.abort();
+    }
+}
+
+// An unwind that cannot put one chain back keeps both gates, but it
+// also restored `current_config`, which asks for a reconcile. The owner loop
+// runs that reconcile before the fail-stop.
+#[tokio::test]
+async fn failed_unwind_keeps_both_gates_through_the_next_loop_turn() {
+    let fixture = RsFixture::new();
+    let prior = group_attachment(&fixture, "conditional_advertisements = [\"backup\"]\n");
+    let mut harness = GenerationHarness::new(&prior);
+    let (log, relay) = relay_conditional_to_real_rib(&mut harness);
+    std::fs::write(fixture.dir.path().join("members.rpol"), RS_RPOL_MED_20).unwrap();
+    let mut next = fixture.base_toml();
+    next.push_str("\n[[neighbors]]\naddress = \"10.0.0.90\"\nremote_asn = 65090\n");
+    harness.mgr.fail_next_peer_start = true;
+    harness.counters[&"10.0.0.2".parse::<IpAddr>().unwrap()]
+        .drop_exports_after
+        .store(1, Ordering::SeqCst);
+    fixture.write_toml(&next);
+    let outcome = harness.apply(&fixture.load()).await;
+    assert!(
+        matches!(outcome, ReloadGenerationOutcome::CompensationAmbiguous(_)),
+        "{outcome:?}"
+    );
+    let paired = harness.mgr.conditional_advertisements.clone();
+    assert!(paired.definitions.iter().any(|d| d.retiring));
+    assert!(!conditional_log(&log).iter().any(|entry| entry == "restore"));
+    harness.mgr.run_due_reconciles().await;
+    assert_eq!(harness.mgr.conditional_advertisements, paired);
+    harness.shutdown().await;
+    relay.abort();
+}
+
+// One session installs the edit, answers late and loses its undo. The
+// snapshot cannot prove the old chain is back, regardless of walk order.
+#[tokio::test(start_paused = true)]
+async fn ambiguous_catalog_undo_does_not_restore_the_old_gate_alone() {
+    let fixture = RsFixture::new();
+    fixture.write_toml(&fixture.base_toml().replace(
+        "[peer_groups.members]",
+        "[policy.conditional_advertisements.backup]\nadvertise_policy = \"members-out\"\n\
+         advertise_if = \"absent\"\ncondition_prefixes = [\"0.0.0.0/0\"]\n\n\
+         [peer_groups.members]\nconditional_advertisements = [\"backup\"]",
+    ));
+    let prior = fixture.load();
+    let mut harness = GenerationHarness::new(&prior);
+    let (log, relay) = relay_conditional_to_real_rib(&mut harness);
+    std::fs::write(fixture.dir.path().join("members.rpol"), RS_RPOL_MED_20).unwrap();
+    let first = "10.0.0.2".parse::<IpAddr>().unwrap();
+    harness.counters[&first]
+        .drop_exports_after
+        .store(1, Ordering::SeqCst);
+    harness.counters[&first]
+        .late_export_acks
+        .store(1, Ordering::SeqCst);
+    let result = Box::pin(
+        harness
+            .mgr
+            .sync_rpol_policies_owned(fixture.load().policy.rpol_snapshot()),
+    )
+    .await;
+    assert!(
+        matches!(
+            result,
+            OwnedCatalogMutationOutcome::CompensationAmbiguous(_)
+        ),
+        "{result:?}"
+    );
+    assert_eq!(harness.export_installs("10.0.0.2"), 1);
+    harness.mgr.conditional_reconcile_pending = true;
+    harness.mgr.run_due_reconciles().await;
+    assert_eq!(conditional_log(&log), ["install [10.0.0.2, 2001:db8::3]"]);
+    assert!(
+        harness
+            .mgr
+            .conditional_advertisements
+            .definitions
+            .iter()
+            .any(|d| d.retiring)
+    );
+    harness.shutdown().await;
+    relay.abort();
+}
+
 /// ADR-0137 peer-group inheritance through reload: attaching, changing, and
-/// detaching at the group each commit one install that carries every
-/// inheriting static member, with no session action.
+/// detaching at the group settle every inheriting static member without
+/// replacing a session.
 #[tokio::test]
 async fn generation_installs_peer_group_attachment_changes() {
     let fixture = RsFixture::new();
@@ -6109,16 +6638,10 @@ async fn generation_installs_peer_group_attachment_changes() {
             matches!(outcome, ReloadGenerationOutcome::Applied(_)),
             "{label}: {outcome:?}"
         );
+        harness.mgr.run_due_reconciles().await;
         assert_eq!(installed_attachments(&harness), expected, "{label}");
     }
-    assert_eq!(
-        conditional_log(&log),
-        [
-            "install [10.0.0.2, 2001:db8::3]",
-            "install [10.0.0.2, 2001:db8::3]",
-            "install []"
-        ]
-    );
+    assert_eq!(conditional_log(&log).last().unwrap(), "install []");
     harness.shutdown().await;
     relay.abort();
 }
@@ -6381,9 +6904,8 @@ fn edit_backup_to_present(toml: &str) -> String {
 /// ADR-0137: a generation that removes one of two neighbors sharing a
 /// definition and edits that definition gives the remaining neighbor the
 /// edit at the config swap, and the removed neighbor, until its session is
-/// torn down, a retiring copy of the installed definition that suppresses
-/// what it controls. No session is ever gated by a definition its own
-/// configuration does not give it.
+/// torn down, a copy of the installed definition. Only the continuing
+/// neighbor sees both definitions during the transition.
 #[tokio::test]
 async fn generation_shared_edit_gates_the_remaining_neighbor_by_its_candidate_definition() {
     let fixture = RsFixture::new();
@@ -6421,7 +6943,11 @@ async fn generation_shared_edit_gates_the_remaining_neighbor_by_its_candidate_de
     for semantics in &during {
         assert_eq!(
             semantics,
-            &["10.0.0.2=absent retiring", "10.0.0.9=present"],
+            &[
+                "10.0.0.2=absent retiring",
+                "10.0.0.9=present",
+                "10.0.0.9=absent retiring"
+            ],
             "{during:?}"
         );
     }
@@ -7059,8 +7585,9 @@ async fn changed_definition_with_swapped_condition_dataset_applies_against_candi
         matches!(outcome, ReloadGenerationOutcome::Applied(_)),
         "{outcome:?}"
     );
-    assert_eq!(conditional_log(&log), ["install [10.0.0.2]", "reobserve"]);
-    // Both requests were acknowledged, so the RIB has already applied them.
+    // The definition reads the new contents from its install on.
+    assert_eq!(conditional_log(&log), ["install [10.0.0.2]"]);
+    // The request was acknowledged, so the RIB has already applied it.
     assert_eq!(condition_state(&metrics).as_deref(), Some("absent"));
     assert_eq!(
         condition_permitted(&metrics),
@@ -7078,10 +7605,8 @@ async fn changed_definition_with_swapped_condition_dataset_applies_against_candi
 /// condition prefix in `primary`, so `backup` suppresses. Candidate:
 /// advertise-if-present with the prefix dropped from `primary`. Under the
 /// prior contents the edited definition would advertise; under the
-/// candidate contents it suppresses. The gate must read suppress both when
-/// the re-observation reaches the RIB (between the install and the
-/// re-observation, where the policy phase and the dataset refresh can
-/// resync attached peers) and after commit.
+/// candidate contents it suppresses. The gate must read suppress throughout
+/// the generation, whose steps can resync attached peers, and after commit.
 #[tokio::test]
 async fn changed_definition_is_not_applied_against_the_prior_condition_dataset() {
     let fixture = RsFixture::new();
@@ -7099,21 +7624,16 @@ async fn changed_definition_is_not_applied_against_the_prior_condition_dataset()
     .await
     .expect("advertise-if-absent suppresses while primary-up matches");
 
-    // Sample the gate when the re-observation arrives: the install has been
-    // acknowledged, and nothing has evaluated the candidate contents yet.
-    let at_reobserve = Arc::new(Mutex::new(None));
+    // Sample the gate before every command the generation sends.
+    let samples = Arc::new(Mutex::new(Vec::new()));
     let (tx, mut rx) = mpsc::channel::<RibUpdate>(64);
     let relay_tx = std::mem::replace(&mut harness.mgr.rib_tx, tx);
-    let slot = Arc::clone(&at_reobserve);
+    let sink = Arc::clone(&samples);
     let sample_metrics = metrics.clone();
     let interposer = tokio::spawn(async move {
         while let Some(command) = rx.recv().await {
-            if matches!(
-                command,
-                RibUpdate::ReobserveConditionalAdvertisements { .. }
-            ) {
-                *slot.lock().unwrap() = Some(condition_permitted(&sample_metrics));
-            }
+            let permitted = condition_permitted(&sample_metrics);
+            sink.lock().unwrap().push(permitted);
             if relay_tx.send(command).await.is_err() {
                 break;
             }
@@ -7138,11 +7658,12 @@ async fn changed_definition_is_not_applied_against_the_prior_condition_dataset()
         matches!(outcome, ReloadGenerationOutcome::Applied(_)),
         "{outcome:?}"
     );
-    assert_eq!(conditional_log(&log), ["install [10.0.0.2]", "reobserve"]);
-    assert_eq!(
-        *at_reobserve.lock().unwrap(),
-        Some(Some(false)),
-        "the install must not advertise on the prior dataset's contents"
+    assert_eq!(conditional_log(&log), ["install [10.0.0.2]"]);
+    let samples = samples.lock().unwrap().clone();
+    assert_ne!(samples, []);
+    assert!(
+        samples.iter().all(|permitted| *permitted == Some(false)),
+        "the gate must not advertise on the prior dataset's contents: {samples:?}"
     );
     assert_eq!(condition_state(&metrics).as_deref(), Some("absent"));
     assert_eq!(condition_permitted(&metrics), Some(false));
@@ -8930,6 +9451,133 @@ async fn failed_generation_restores_a_replaced_members_restart_countdown() {
     harness.shutdown().await;
 }
 
+/// Contents went in place and one replaced member's rollback fails, so its
+/// session keeps the candidate chain until the daemon exits. The contents
+/// stay with it: beside the prior ones it would accept a prefix that both
+/// configurations deny. The member that did return keeps the prior contents.
+#[tokio::test]
+async fn a_failed_session_rollback_keeps_the_contents_its_chain_was_loaded_with() {
+    const RPOL: &str = "dataset prefix-set primary
+policy outside { term listed { if route.prefix in primary { reject } } term rest { accept } }
+policy inside { term listed { if route.prefix in primary { accept } } term rest { reject } }";
+    let fixture = RsFixture::new();
+    std::fs::write(fixture.dir.path().join("members.rpol"), RPOL).unwrap();
+    let write = |list: &str, chain: &str, added: &str| {
+        std::fs::write(fixture.dir.path().join("primary.list"), list).unwrap();
+        let toml = fixture
+            .base_toml()
+            .replace("export_policy_chain = [\"members-out\"]\n", "")
+            .replace(
+                "[peer_groups.members]\n",
+                &format!(
+                    "[policy.datasets.primary]\npath = \"primary.list\"\n\
+                     [peer_groups.members]\nimport_policy_chain = [\"{chain}\"]\n"
+                ),
+            )
+            .replace(
+                "hold_time = 180\n",
+                "hold_time = 180\nimport_policy_chain = [\"outside\"]\n",
+            );
+        fixture.write_toml(&format!("{toml}{added}"));
+    };
+    write("203.0.113.0/24", "outside", "");
+    let prior = fixture.load();
+    let live = Arc::clone(prior.policy.dataset_bindings.get("primary").unwrap());
+    let prior_contents = live.pin().data.clone();
+    let mut harness = GenerationHarness::new(&prior);
+    let [failed, restored, kept] =
+        ["10.0.0.2", "2001:db8::3", "10.0.0.9"].map(|peer| key(peer.parse().unwrap()));
+    // Disabled members are replaced without a start, so the start that fails
+    // is the added neighbor's.
+    for peer in [&failed, &restored] {
+        harness.mgr.peers.get_mut(peer).unwrap().enabled = false;
+    }
+    harness.mgr.fail_next_peer_start = true;
+    // Its replacement succeeds and putting it back does not.
+    harness
+        .mgr
+        .inject_reconfigure_failures
+        .insert(failed.clone(), 1);
+    write(
+        "198.51.100.0/24",
+        "inside",
+        "[[neighbors]]\naddress = \"10.0.0.50\"\nremote_asn = 65050\n",
+    );
+    let toml = std::fs::read_to_string(&fixture.config_path).unwrap();
+    std::fs::write(
+        &fixture.config_path,
+        toml.replace("hold_time = 90", "hold_time = 60"),
+    )
+    .unwrap();
+    let (candidate, actions, datasets) = prepare_condition_dataset_candidate(&fixture, &prior);
+    let outcome = Box::pin(
+        harness
+            .mgr
+            .apply_reload_generation(candidate, actions, datasets),
+    )
+    .await;
+    let ReloadGenerationOutcome::CompensationAmbiguous(error) = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(error.contains("add 10.0.0.50"), "{error}");
+    assert!(error.contains("10.0.0.2"), "{error}");
+    assert!(!error.contains("2001:db8::3"), "{error}");
+
+    let mut route = sample_route();
+    route.prefix = Some(rustbgpd_wire::Prefix::V4(rustbgpd_wire::Ipv4Prefix::new(
+        Ipv4Addr::new(203, 0, 113, 0),
+        24,
+    )));
+    // Only the member whose policy did not change may accept the prefix.
+    let action = |harness: &GenerationHarness, peer: &PeerKey| {
+        let import = harness.mgr.peers[peer].import_policy.as_ref().unwrap();
+        import.compiled().evaluate(&route).action
+    };
+    assert_eq!(live.pin().generation, 2, "published once, never restored");
+    assert_eq!(action(&harness, &failed), PolicyAction::Deny);
+    assert_eq!(action(&harness, &restored), PolicyAction::Deny);
+    assert_eq!(action(&harness, &kept), PolicyAction::Permit);
+    assert!(harness.mgr.conditional_reconcile_fenced);
+    // What restoring them would have allowed.
+    let _ = live.refresh(prior_contents);
+    assert_eq!(action(&harness, &failed), PolicyAction::Permit);
+    harness.shutdown().await;
+}
+
+/// The same without a dataset: the session left on the candidate's settings
+/// keeps the candidate policy too, and so do the sessions still running it.
+#[tokio::test]
+async fn a_failed_session_rollback_keeps_the_candidate_policy() {
+    let fixture = RsFixture::new();
+    let prior = fixture.load();
+    let mut harness = GenerationHarness::new(&prior);
+    let failed = key("10.0.0.2".parse().unwrap());
+    let restored = key("2001:db8::3".parse().unwrap());
+    for peer in [&failed, &restored] {
+        harness.mgr.peers.get_mut(peer).unwrap().enabled = false;
+    }
+    harness.mgr.fail_next_peer_start = true;
+    harness
+        .mgr
+        .inject_reconfigure_failures
+        .insert(failed.clone(), 1);
+    fixture.compound_candidate();
+    let toml = std::fs::read_to_string(&fixture.config_path).unwrap();
+    let added = "[[neighbors]]\naddress = \"10.0.0.50\"\nremote_asn = 65050\n";
+    std::fs::write(&fixture.config_path, format!("{toml}{added}")).unwrap();
+    let outcome = harness.apply(&fixture.load()).await;
+    assert!(
+        matches!(outcome, ReloadGenerationOutcome::CompensationAmbiguous(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(harness.mgr.peers[&failed].remote_asn, 65012);
+    assert_eq!(harness.export_med("10.0.0.2"), Some(20));
+    assert_eq!(harness.export_med("10.0.0.9"), Some(20));
+    assert_eq!(harness.mgr.peers[&restored].hold_time, Some(90));
+    assert_eq!(harness.export_med("2001:db8::3"), Some(10));
+    harness.shutdown().await;
+}
+
 /// A failed generation that cleared a latched member's `admin_down` in place
 /// replays the member's prior: the key comes back, and the max-prefix latch
 /// (generation and deadline) and the crash record are as they were.
@@ -10118,5 +10766,202 @@ async fn sequential_definition_changes_refresh_a_referencing_peer_once() {
                 "a non-referencing peer {peer} must not be probed"
             );
         }
+    }
+}
+
+/// A commit-confirmed revert (abort or timer) stages the prior config. A RIB
+/// queue that stays full past the admission timer must delay it, not refuse
+/// it: the timer is one-shot, so a refusal leaves the candidate running.
+#[tokio::test(start_paused = true)]
+async fn transaction_gate_only_confirmed_revert_waits_for_a_busy_rib() {
+    let fixture = RsFixture::new();
+    let original = transaction_gate(&fixture, "backup");
+    let candidate = transaction_gate(&fixture, "core");
+    let mut h = GenerationHarness::new(&original);
+    let (_log, relay) = relay_conditional_to_real_rib(&mut h);
+    let full = TransactionConfigScope::Full;
+    h.mgr
+        .stage_transaction_config(candidate, full)
+        .await
+        .unwrap();
+    commit_gate_stage(&mut h.mgr).await;
+    let (tx, mut rx) = mpsc::channel::<RibUpdate>(1);
+    let (reply, _) = oneshot::channel();
+    tx.try_send(RibUpdate::QueryConditionalAdvertisements { reply })
+        .unwrap();
+    let relay_tx = std::mem::replace(&mut h.mgr.rib_tx, tx);
+    let drain = tokio::spawn(async move {
+        // Hold the queue past both the fresh and the revert admission windows.
+        tokio::time::sleep(RIB_REPLY_TIMEOUT * 2 + Duration::from_secs(1)).await;
+        while let Some(command) = rx.recv().await {
+            relay_tx.send(command).await.unwrap();
+        }
+    });
+    let fresh = h.mgr.stage_transaction_config(original.clone(), full).await;
+    assert!(
+        matches!(fresh, Err(ConfigTransactionApplyError::Unavailable(_))),
+        "{fresh:?}"
+    );
+    assert!(!h.mgr.config_snapshot_staged);
+    assert!(!h.mgr.conditional_reconcile_fenced);
+    h.mgr
+        .stage_transaction_config(original.clone(), TransactionConfigScope::FullRestore)
+        .await
+        .unwrap();
+    assert!(
+        h.mgr
+            .conditional_advertisements
+            .definitions
+            .iter()
+            .any(|d| d.retiring && d.name.starts_with("core"))
+    );
+    commit_gate_stage(&mut h.mgr).await;
+    assert_eq!(
+        h.mgr.conditional_advertisements,
+        original.conditional_advertisement_set().unwrap()
+    );
+    h.shutdown().await;
+    drain.abort();
+    relay.abort();
+}
+
+/// Stage A, stage B, then each way either token can settle.
+#[tokio::test]
+async fn transaction_gate_superseded_stage_settlement_matrix() {
+    for case in [
+        "commit B",
+        "restore B",
+        "late restore A",
+        "late commit A, restore B",
+        "A then B restore",
+    ] {
+        let fixture = RsFixture::new();
+        let original = transaction_gate(&fixture, "backup");
+        // Both candidates edit the same definition under the same name.
+        let edit = |prefix: &str| {
+            let toml = std::fs::read_to_string(&fixture.config_path).unwrap();
+            std::fs::write(&fixture.config_path, toml.replacen("0.0.0.0/0", prefix, 1)).unwrap();
+            let next = fixture.load();
+            std::fs::write(&fixture.config_path, toml).unwrap();
+            assert_ne!(next, original);
+            next
+        };
+        let (a, b) = (edit("192.0.2.0/24"), edit("198.51.100.0/24"));
+        let mut h = GenerationHarness::new(&original);
+        let (_log, relay) = relay_conditional_to_real_rib(&mut h);
+        let full = TransactionConfigScope::Full;
+        let first = h.mgr.stage_transaction_config(a, full).await.unwrap();
+        let second = h
+            .mgr
+            .stage_transaction_config(b.clone(), full)
+            .await
+            .unwrap();
+        let held = &h.mgr.conditional_advertisements;
+        let old = original.conditional_advertisement_set().unwrap();
+        assert_eq!(
+            held.definitions.iter().filter(|d| d.retiring).count(),
+            1,
+            "{case}"
+        );
+        let frozen = held.definitions.iter().find(|d| d.retiring).unwrap();
+        let was = old
+            .definitions
+            .iter()
+            .find(|d| &*d.name == "backup")
+            .unwrap();
+        assert_eq!(frozen.condition_prefixes, was.condition_prefixes, "{case}");
+        for names in held.attachments.values() {
+            assert_eq!(names.len(), 2, "{case}: {names:?}");
+        }
+        let expected = match case {
+            "commit B" => {
+                commit_gate_stage(&mut h.mgr).await;
+                &b
+            }
+            "restore B" => {
+                h.mgr.restore_transaction_config(second).await.unwrap();
+                &original
+            }
+            "late restore A" => {
+                h.mgr.restore_transaction_config(first).await.unwrap();
+                &original
+            }
+            "late commit A, restore B" => {
+                commit_gate_stage(&mut h.mgr).await;
+                h.mgr.restore_transaction_config(second).await.unwrap();
+                &original
+            }
+            _ => {
+                h.mgr.restore_transaction_config(first).await.unwrap();
+                h.mgr.restore_transaction_config(second).await.unwrap();
+                &original
+            }
+        };
+        h.mgr.run_due_reconciles().await;
+        assert_eq!(&h.mgr.current_config, expected, "{case}");
+        assert_eq!(
+            h.mgr.conditional_advertisements,
+            expected.conditional_advertisement_set().unwrap(),
+            "{case}"
+        );
+        assert!(!h.mgr.config_snapshot_staged, "{case}");
+        assert!(h.mgr.staged_snapshot_prior.is_none(), "{case}");
+        assert!(h.mgr.staged_conditional_prior.is_none(), "{case}");
+        h.shutdown().await;
+        relay.abort();
+    }
+}
+
+/// A successful membership change closes its pair; one that touches no gate
+/// sends the RIB no conditional request.
+#[tokio::test]
+async fn transaction_gate_membership_change_closes_its_pair_and_skips_ungated_installs() {
+    for gated in [true, false] {
+        let fixture = RsFixture::new();
+        let prior = if gated {
+            transaction_gate(&fixture, "backup")
+        } else {
+            group_attachment(&fixture, "")
+        };
+        let mut h = GenerationHarness::new(&prior);
+        let (log, relay) = relay_conditional_to_real_rib(&mut h);
+        let address: IpAddr = "10.0.0.2".parse().unwrap();
+        let event = ConfigEvent::ClearNeighborPeerGroup {
+            address,
+            interface: None,
+            ack: None,
+        };
+        let outcome = Box::pin(
+            h.mgr
+                .apply_peer_group_change_owned(event, vec![key(address)]),
+        )
+        .await;
+        assert!(
+            matches!(outcome, OwnedCatalogMutationOutcome::Success),
+            "{outcome:?}"
+        );
+        let paired = h
+            .mgr
+            .conditional_advertisements
+            .definitions
+            .iter()
+            .any(|d| d.retiring);
+        assert_eq!(paired, gated);
+        h.mgr.run_due_reconciles().await;
+        assert_eq!(
+            h.mgr.conditional_advertisements,
+            h.mgr
+                .current_config
+                .conditional_advertisement_set()
+                .unwrap()
+        );
+        assert_eq!(
+            conditional_log(&log).len(),
+            if gated { 2 } else { 0 },
+            "{:?}",
+            conditional_log(&log)
+        );
+        h.shutdown().await;
+        relay.abort();
     }
 }

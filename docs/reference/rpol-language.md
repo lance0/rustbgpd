@@ -527,8 +527,14 @@ semantics:
 - **Content-equal re-reads are no-ops** — no generation bump, no peer
   refresh (the same content-equality discipline chain reinstalls use,
   so a SIGHUP with nothing changed touches nothing).
-- **Changed content swaps atomically** and bumps the generation, then
-  refreshes only the referencing peers. On the export side, when every
+- **Changed datasets switch together** for each policy evaluation, including
+  when a failed reload restores the prior contents. Import and export are
+  separate evaluations, as are different routes in one UPDATE. For one export,
+  each conditional advertisement attached to the neighbor and the export chain
+  are also evaluated separately. If the switch lands between them, a route that
+  both configurations hold back can be sent briefly; the refresh after the
+  reload withdraws it. Each changed dataset advances its generation and only
+  peers that reference it need a refresh. On the export side, when every
   referencing receiver probes the dataset only with `route.prefix in` or
   `route.origin-as in` and sends only IPv4/IPv6 unicast and VPNv4/VPNv6,
   the RIB re-evaluates only the routes whose prefix (a VPN route's inner
