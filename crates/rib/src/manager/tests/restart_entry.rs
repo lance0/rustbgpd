@@ -12,7 +12,9 @@ use super::*;
 use crate::manager::slice_timing::group_work;
 use rustbgpd_rpki::{VrpEntry, VrpTable};
 
+mod limits;
 mod oracle;
+mod pages;
 
 const SOURCE: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 1);
 const OTHER: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 2);
@@ -110,6 +112,13 @@ fn rows(source: Ipv4Addr, count: u32, preference: u32) -> Vec<Route> {
         .collect()
 }
 
+fn tagged(mut route: Route, community: u32) -> Route {
+    let mut attributes: Vec<_> = route.attributes.iter().cloned().collect();
+    attributes.push(PathAttribute::Communities(vec![community]));
+    route.attributes = AttrSet::new(attributes);
+    route
+}
+
 /// Prefixes re-selected and rows staged by `work`.
 fn entry_work(work: impl FnOnce()) -> [usize; 2] {
     let staged = || group_work().get("group_staged_key").copied().unwrap_or(0);
@@ -144,6 +153,7 @@ fn unchanged_rows_cost_no_selection_and_no_staging() {
 
                 let work = entry_work(|| {
                     manager.handle_update(restart(SOURCE, 1, 120, 360));
+                    drain_source_departure(&mut manager);
                 });
                 measured.push((other_wins, count, clients, work));
 
@@ -186,6 +196,7 @@ async fn direct_long_lived_stale_selects_each_row_once() {
         }
         let [selected, _] = entry_work(|| {
             manager.handle_update(llgr_end(SOURCE));
+            drain_source_departure(&mut manager);
         });
         let source = peer_v4(SOURCE);
         let deadline = manager
@@ -204,6 +215,13 @@ async fn direct_long_lived_stale_selects_each_row_once() {
             manager.loc_rib.iter().filter(promoted).count(),
             if contested { 0 } else { kept }
         );
+        // The removed row has left the gauges too.
+        let label = source.to_string();
+        let gauge = |name, labels: &[_]| gauge_metric_value(&manager.metrics, name, labels);
+        let stored = [("peer", label.as_str()), ("family", "ipv4_unicast")];
+        let expected = f64::from(count - 1);
+        assert!((gauge("bgp_rib_prefixes", &stored) - expected).abs() < 0.5);
+        assert!((gauge("bgp_gr_stale_routes", &stored[..1]) - expected).abs() < 0.5);
         let mut table: Vec<_> = manager.loc_rib.iter().map(seen).collect();
         table.extend(manager.ribs[&source].iter().map(seen));
         table.sort();
@@ -436,6 +454,7 @@ fn an_entry_between_validation_pages_ends_with_every_verdict() {
                 assert!(manager.validation_walk.is_some(), "the walk is still open");
                 let [selected, _] = entry_work(|| {
                     manager.handle_update(restart(SOURCE, 1, 120, 360));
+                    drain_source_departure(&mut manager);
                 });
                 while manager.advance_validation_walk() {}
                 let mut table: Vec<_> = manager.loc_rib.iter().map(seen).collect();
