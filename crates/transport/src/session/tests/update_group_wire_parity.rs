@@ -789,23 +789,17 @@ fn be16(bytes: &[u8]) -> usize {
     usize::from(u16::from_be_bytes([bytes[0], bytes[1]]))
 }
 
-fn split_nlri(mut bytes: &[u8]) -> Vec<&[u8]> {
-    let mut rows = Vec::new();
-    while !bytes.is_empty() {
-        let (row, rest) = bytes.split_at(1 + usize::from(bytes[0]).div_ceil(8));
-        rows.push(row);
-        bytes = rest;
-    }
-    rows
-}
-
 fn family_nlri(family: Family, mut bytes: &[u8]) -> Vec<&[u8]> {
-    if family != (25, 70) {
-        return split_nlri(bytes);
-    }
     let mut routes = Vec::new();
     while !bytes.is_empty() {
-        let (route, rest) = bytes.split_at(2 + usize::from(bytes[1]));
+        let len = match family {
+            (25, 70) => 2 + usize::from(bytes[1]),
+            (16388, 72) => 4 + be16(&bytes[2..]),
+            (_, 133 | 134) if bytes[0] < 240 => 1 + usize::from(bytes[0]),
+            (_, 133 | 134) => 2 + (be16(bytes) & 0x0fff),
+            _ => 1 + usize::from(bytes[0]).div_ceil(8),
+        };
+        let (route, rest) = bytes.split_at(len);
         routes.push(route);
         bytes = rest;
     }
@@ -910,7 +904,7 @@ fn decode_updates(
             }
             attrs = rest;
         }
-        for nlri in split_nlri(withdrawn) {
+        for nlri in family_nlri((1, 1), withdrawn) {
             trace.withdraw((1, 1), nlri);
             record((1, 1), WireStep::Withdraw, nlri);
         }
@@ -936,7 +930,7 @@ fn decode_updates(
             }
         }
         let attrs = (plain, Vec::new());
-        for nlri in split_nlri(body_nlri) {
+        for nlri in family_nlri((1, 1), body_nlri) {
             trace.announce((1, 1), nlri, &attrs);
             record((1, 1), WireStep::Announce, nlri);
         }

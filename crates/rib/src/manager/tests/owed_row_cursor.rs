@@ -2688,7 +2688,11 @@ fn an_operator_refresh_of_an_evicted_receiver_is_built_by_the_tick() {
     receivers[1].write();
     let builds = manager.adj_rib_out_commit_stats.resync_builds;
     let (reply, mut answer) = oneshot::channel();
-    manager.handle_update(RibUpdate::RefreshPeerOutbound { peer, reply });
+    manager.handle_update(RibUpdate::RefreshPeerOutbound {
+        peer,
+        reply,
+        done: None,
+    });
     assert!(matches!(answer.try_recv(), Ok(Ok(()))));
     assert_eq!(manager.adj_rib_out_commit_stats.resync_builds, builds);
     assert_eq!(sent(&mut receivers[1]), [], "built in the command's turn");
@@ -2717,7 +2721,11 @@ fn an_operator_refresh_mid_walk_resyncs_and_drops_the_cursor() {
     assert_eq!(receivers[0].wire.table.len(), STEP);
     let builds = manager.adj_rib_out_commit_stats.resync_builds;
     let (reply, mut answer) = oneshot::channel();
-    manager.handle_update(RibUpdate::RefreshPeerOutbound { peer, reply });
+    manager.handle_update(RibUpdate::RefreshPeerOutbound {
+        peer,
+        reply,
+        done: None,
+    });
     assert!(matches!(answer.try_recv(), Ok(Ok(()))));
     assert_eq!(manager.adj_rib_out_commit_stats.resync_builds - builds, 1);
     assert!(!manager.owes(peer, V4), "the resync covered the family");

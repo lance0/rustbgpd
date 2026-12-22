@@ -31,6 +31,7 @@ fn refresh(m: &mut RibManager) {
     m.handle_update(RibUpdate::RefreshPeerOutbound {
         peer: receiver(1),
         reply,
+        done: None,
     });
     accepted.try_recv().unwrap().unwrap();
 }

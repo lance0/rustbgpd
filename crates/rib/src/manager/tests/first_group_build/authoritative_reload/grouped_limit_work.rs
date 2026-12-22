@@ -580,10 +580,8 @@ fn complete_preparation(
         reply,
     });
     assert!(manager.pending_destination_prestage.is_some());
-    for _ in 0..128 {
-        if manager.pending_destination_prestage.is_none() {
-            break;
-        }
+    // Discovery can yield after a single row even with Tokio time paused.
+    while manager.pending_destination_prestage.is_some() {
         manager.advance_destination_prestage();
     }
     response.try_recv().unwrap().expect("destination staged");
@@ -790,7 +788,12 @@ async fn deferred_clean_terminal(
 
 // Replacing a completed preparation can leave its inventory retiring while the
 // next table is staged. Let normal actor scheduling advance both owners.
-async fn replace_preparation(fleet: &mut Fleet, target: &PolicyChain, preparation: u64) -> usize {
+async fn replace_preparation(
+    fleet: &mut Fleet,
+    target: &PolicyChain,
+    preparation: u64,
+    resync_first: bool,
+) -> usize {
     let (tx, rx) = mpsc::channel(1);
     fleet.manager.rx = rx;
     let (reply, response) = oneshot::channel();
@@ -803,10 +806,14 @@ async fn replace_preparation(fleet: &mut Fleet, target: &PolicyChain, preparatio
     .unwrap();
     let manager = std::mem::replace(&mut fleet.manager, fixture(0).0);
     let wait = async move {
+        // Poll the actor first so it arms the dirty timer before we move time.
+        if resync_first {
+            tokio::time::advance(crate::manager::DIRTY_RESYNC_INTERVAL).await;
+        }
         response.await.unwrap().expect("destination staged");
         drop(tx);
     };
-    let (manager, ()) = tokio::join!(Box::pin(manager.run_actor()), wait);
+    let (manager, ()) = tokio::join!(biased; Box::pin(manager.run_actor()), wait);
     fleet.manager = manager;
     let gid = fleet
         .manager
@@ -835,8 +842,7 @@ fn drain_owner_pages(manager: &mut RibManager) {
     assert!(pages > 1, "fixture must retire more than one page");
 }
 
-#[tokio::test]
-async fn scoped_clean_settlement_distinguishes_adoption_replacement_and_departure() {
+async fn adopt_replacement(resync_first: bool) {
     let target = community_chain(NEW);
     let mut fleet = prepared_owner_fleet();
     let gid = complete_preparation(&mut fleet.manager, receiver(1), &target, Some(10));
@@ -848,7 +854,7 @@ async fn scoped_clean_settlement_distinguishes_adoption_replacement_and_departur
     assert_eq!(first, 10);
 
     // A later Prepare of exactly the same destination reuses its group ID.
-    let same = Box::pin(replace_preparation(&mut fleet, &target, 11)).await;
+    let same = Box::pin(replace_preparation(&mut fleet, &target, 11, resync_first)).await;
     assert_eq!(same, gid);
     let second = Box::pin(deferred_clean_terminal(&mut fleet, &target, 11, false))
         .await
@@ -863,19 +869,34 @@ async fn scoped_clean_settlement_distinguishes_adoption_replacement_and_departur
     );
     assert_eq!(fleet.manager.prestaged_inventory.is_some(), had_inventory);
     let before = events("synchronous_group_builds");
-    one_paced(&mut fleet.manager, receiver(1), &target, false);
+    let peer = receiver(1);
+    assert_eq!(fleet.manager.outbound_operation_live(peer), resync_first);
+    one_paced(&mut fleet.manager, peer, &target, false);
     settle_prepared(&mut fleet.manager, &target, second);
     assert_eq!(events("synchronous_group_builds"), before);
-    assert_eq!(fleet.manager.grouped_member_of(receiver(1)), Some(gid));
+    assert_eq!(fleet.manager.grouped_member_of(peer), Some(gid));
     assert_eq!(fleet.manager.group_ribs[&gid].members.len(), 1);
+    assert_eq!(fleet.manager.export_policy_for(peer), Some(&target));
     fleet.read();
+    if resync_first {
+        // The old table held the whole-table latch through the paced apply.
+        // Reading it releases the latch; only the retry can send the new table.
+        assert_eq!(fleet.wire[0], expected_table(&fleet.manager, OLD));
+        assert!(fleet.manager.dirty_peers.contains(&peer));
+        drain_resync_ticks(&mut fleet.manager);
+        fleet.read();
+    }
+    assert!(!fleet.manager.dirty_peers.contains(&peer));
     assert_eq!(fleet.wire[0].len(), 2048);
-    assert!(
-        fleet.wire[0]
-            .values()
-            .all(|(_, _, tags)| tags.contains(&NEW))
-    );
+    assert_eq!(fleet.wire[0], expected_table(&fleet.manager, NEW));
+}
 
+#[tokio::test(start_paused = true)]
+async fn scoped_clean_settlement_distinguishes_adoption_replacement_and_departure() {
+    Box::pin(adopt_replacement(false)).await;
+    Box::pin(adopt_replacement(true)).await;
+
+    let target = community_chain(NEW);
     let mut gone = prepared_owner_fleet();
     let gid = complete_preparation(&mut gone.manager, receiver(1), &target, Some(20));
     let batch = Box::pin(deferred_clean_terminal(&mut gone, &target, 20, false))
@@ -896,7 +917,7 @@ async fn scoped_clean_settlement_distinguishes_adoption_replacement_and_departur
     drain_owner_pages(&mut gone.manager);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn dropped_clean_reply_retires_only_its_matching_completed_preparation() {
     let prepared = community_chain(NEW);
     for matches in [false, true] {

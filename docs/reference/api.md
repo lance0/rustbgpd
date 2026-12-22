@@ -1279,7 +1279,7 @@ added at runtime.
 | `AddDynamicNeighbor` | Add a `[[dynamic_neighbors]]` prefix range at runtime; persists the accepted change atomically before returning and rolls back runtime on persistence failure |
 | `DeleteDynamicNeighbor` | Remove a dynamic-neighbor range at runtime (stops future accepts; established peers drain on Idle; disabled members are released); waits for the atomic config-file update and rolls runtime back on persistence failure |
 | `ListDynamicNeighbors` | List configured dynamic-neighbor ranges (prefix, peer group, remote ASN, description) ordered by prefix; supports optional keyset pagination via `page_size` (0 = full list; values above 1000 clamp, trimmed to ~3 MiB) and signed `page_token` / `next_page_token` + `total_count` |
-| `SetGracefulShutdown` | RFC 8326 initiator toggle — attach the `GRACEFUL_SHUTDOWN` community to outbound updates for one peer (or all peers when `address` is empty) and clear with `clear = true`. Returns once the live sessions accepted the toggle; re-advertising already-sent routes with the change follows in the background, one peer at a time |
+| `SetGracefulShutdown` | RFC 8326 initiator toggle — attach the `GRACEFUL_SHUTDOWN` community to outbound updates for one peer (or all peers when `address` is empty) and clear with `clear = true`. Returns once the live sessions accepted the toggle. The background refresher submits one request at a time and waits for up to eight replays concurrently. |
 
 `ListNeighbors` and `GetNeighborState` expose `stale=true` when a peer's
 session-state observation is unavailable. The row remains in the inventory;
@@ -1631,9 +1631,10 @@ grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
   localhost:50051 rustbgpd.v1.NeighborService/RefreshOutbound
 ```
 
-`scheduled: true` means the RIB accepted the refresh pass; resulting updates
-were enqueued or retained for the ordinary dirty-retry path. It does not
-confirm writer drain or remote receipt.
+`scheduled: true` means the RIB accepted the refresh pass. For an eligible
+[unicast group member](rib-lifecycle.md#receiver-falls-behind), the RIB
+replies when it schedules the paged resend. Success does not confirm
+that the resend finished, the writer drained or the peer received it.
 Unknown peers return `NOT_FOUND`; managed peers without an active outbound RIB
 registration return `FAILED_PRECONDITION`.
 

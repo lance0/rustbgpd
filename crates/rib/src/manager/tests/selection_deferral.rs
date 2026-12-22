@@ -2022,6 +2022,7 @@ async fn collision_failback_withholds_eor_until_survivor_refresh_converges() {
     tx.send(RibUpdate::RefreshPeerOutbound {
         peer: observer,
         reply,
+        done: None,
     })
     .await
     .unwrap();

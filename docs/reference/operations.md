@@ -5007,6 +5007,12 @@ exportable routes through the live export path
 the session. Useful when a peer is suspected of having missed or dropped
 advertisements and you want to reconverge it without a flap.
 
+While a large unicast resend runs in pages, a ROUTE-REFRESH request from
+that peer waits for the resend to finish. This also applies to a resend
+after a graceful shutdown toggle. As during a paged initial table, the
+RIB can refuse `replay-out` even when the writer has room. Retry
+`replay-out` after the resend; the peer need not repeat its request.
+
 ### Replay outbound unicast with a completion boundary
 
 ```bash
@@ -5991,12 +5997,14 @@ that times out keeps its setting and is reported as a failure; run the command
 again to apply it now, otherwise the neighbor gets it when its session is set
 up again. The re-emission of routes already in `AdjRibOut`, which puts the
 change on the wire without waiting for an unrelated RIB event, follows in the
-background: one peer at a time, each after the RIB finished the previous one,
-so the peers' own route updates are not held behind every replay. A reload or
+background. The refresher waits for the RIB to accept each request before
+submitting the next. It waits for up to eight replays at once. After five
+seconds it logs the peer and frees that wait slot without canceling the
+replay. A reload or
 `SetPeerGroup` that changes `remove_private_as` or `local_ipv6_nexthop` queues
 its peers' re-emission on the same queue once each session accepts the new
 value. Each time that queue empties the daemon logs `forced outbound refreshes
-complete` with `refreshed`, `skipped` (peers not Established) and `failed`
+accepted` with `refreshed` (accepted), `skipped` (peers not Established) and `failed`
 counts; a failed refresh also logs a warning naming the peer. Receiver-side
 verification is still required to prove delivery.
 

@@ -602,6 +602,15 @@ async fn full_channel_withdrawal_is_not_repeated_after_the_refresh() {
 
 #[tokio::test]
 async fn operator_replay_neither_preempts_initial_pages_nor_spends_the_peer_request() {
+    Box::pin(replay_and_refresh(false)).await;
+}
+
+#[tokio::test]
+async fn forced_pages_defer_peer_refresh_and_allow_operator_replay_on_retry() {
+    Box::pin(replay_and_refresh(true)).await;
+}
+
+async fn replay_and_refresh(forced: bool) {
     use crate::session::replay::{ReplayProgress, poll_completion};
     let (mut run, mut m) = Run::unstarted(true);
     let afi = Afi::Ipv4;
@@ -609,7 +618,24 @@ async fn operator_replay_neither_preempts_initial_pages_nor_spends_the_peer_requ
     seed(&mut m, afi, C, 0..LARGE);
     connect(&mut run, A, 1, afi, true, OLD).await;
     m.bench_drain_primary_updates();
-    first_page(&mut run, &mut m).await;
+    if forced {
+        settle(&mut run, &mut m).await;
+        Capture::read(&mut run.receivers[0])
+            .await
+            .check(afi, &[(Announce, 0..LARGE), EOR]);
+        let (reply, mut accepted) = oneshot::channel();
+        run.send(RibUpdate::RefreshPeerOutbound {
+            peer,
+            reply,
+            done: None,
+        })
+        .await;
+        m.bench_drain_primary_updates();
+        accepted.try_recv().unwrap().unwrap();
+        assert_eq!(m.bench_refresh_job(peer, afi), Some("resync"));
+    } else {
+        first_page(&mut run, &mut m).await;
+    }
     let r = &mut run.receivers[0];
     request(r, afi).await;
     m.bench_drain_primary_updates();
@@ -630,7 +656,8 @@ async fn operator_replay_neither_preempts_initial_pages_nor_spends_the_peer_requ
         if live {
             assert!(result.try_recv().unwrap().is_err());
             assert!(r.session.outbound_rx.is_empty());
-            // Stop at completion of the initial replay, before retrying
+            assert!(!token.is_valid());
+            // Stop at completion of the paged replay, before retrying
             // the waiting Normal. Leave capacity for the operator's table.
             for turn in 0..256 {
                 assert!(m.bench_step_refresh_work());
@@ -638,7 +665,7 @@ async fn operator_replay_neither_preempts_initial_pages_nor_spends_the_peer_requ
                 if m.bench_refresh_job(peer, afi).is_none() {
                     break;
                 }
-                assert!(turn < 255, "initial replay did not finish in 256 turns");
+                assert!(turn < 255, "paged replay did not finish in 256 turns");
             }
         } else {
             result.try_recv().unwrap().unwrap();
@@ -656,18 +683,14 @@ async fn operator_replay_neither_preempts_initial_pages_nor_spends_the_peer_requ
         assert!(m.bench_refresh_owed(peer, afi));
     }
     settle(&mut run, &mut m).await;
-    Capture::read(&mut run.receivers[0]).await.check(
-        afi,
-        &[
-            (Announce, 0..LARGE),
-            EOR,
-            (Announce, 0..LARGE),
-            EOR,
-            BORR,
-            (Announce, 0..LARGE),
-            EORR,
-        ],
-    );
+    let mut expected = vec![(Announce, 0..LARGE)];
+    if !forced {
+        expected.push(EOR);
+    }
+    expected.extend([(Announce, 0..LARGE), EOR, BORR, (Announce, 0..LARGE), EORR]);
+    Capture::read(&mut run.receivers[0])
+        .await
+        .check(afi, &expected);
 }
 
 #[tokio::test]
