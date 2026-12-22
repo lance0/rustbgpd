@@ -22,6 +22,7 @@ async fn terminal_gr_expiry_bounds_selection_through_receiver_withdrawals() {
                 assert_initial(rx, Shape::Grouped, rows);
             }
             manager.handle_update(super::super::timer_cutoffs::restart(SOURCE, 0, 2, 60));
+            drain_source_departure(&mut manager);
             // Stale marking is a separate event; expiry starts with every
             // receiver still advertising the source's retained routes.
             for rx in &mut receivers {
@@ -227,6 +228,7 @@ async fn deleted_retained_source_keeps_handle_until_withdrawals_before_release_a
     };
     *peer = old;
     m.handle_update(restart);
+    drain_source_departure(&mut m);
     assert!(m.retention_owner.contains_key(&old));
     while observer.try_recv().is_ok() {}
     m.handle_update(RibUpdate::PeerDeleted {
@@ -339,6 +341,7 @@ fn gr_source_with_observer(
     seed(manager, Shape::Grouped, rows);
     assert_initial(&mut observer, Shape::Grouped, rows);
     manager.handle_update(super::super::timer_cutoffs::restart(SOURCE, 0, 2, 60));
+    drain_source_departure(manager);
     while observer.try_recv().is_ok() {}
     observer
 }
@@ -399,6 +402,7 @@ async fn gr_terminal_purge_pages_with_an_outbound_prefix_limit() {
     register_test_peer(&mut m, peer_v4(SOURCE), 0);
     seed(&mut m, Shape::Grouped, PAGED_ROWS);
     m.handle_update(super::super::timer_cutoffs::restart(SOURCE, 0, 2, 60));
+    drain_source_departure(&mut m);
     assert!(m.gr_peers.contains_key(&peer_v4(SOURCE)));
     prepare(
         &mut m,
@@ -655,9 +659,11 @@ fn gr_llgr_source_with_observer(
         *llgr_stale_time = 10;
     }
     manager.handle_update(restart);
+    drain_source_departure(manager);
     assert_eq!(manager.current_session_id(peer_v4(SOURCE)), None);
     while observer_rx.try_recv().is_ok() {}
     manager.sweep_gr_stale(peer_v4(SOURCE));
+    drain_source_departure(manager);
     assert!(manager.llgr_peers.contains_key(&peer_v4(SOURCE)));
     // Promotion may re-send a prefix more than once with different
     // attributes; what matters is that every retained prefix stays on the
@@ -780,6 +786,7 @@ fn second_restart(m: &mut RibManager, refresh: bool) {
         *session_id = 1;
     }
     m.handle_update(second);
+    drain_source_departure(m);
     let family = (Afi::Ipv4, Safi::Unicast);
     assert_eq!(m.ribs[&p].gr_stale_family_len(family), usize::from(refresh));
     assert_eq!(
@@ -901,6 +908,7 @@ async fn paged_rebind_names_the_old_endpoint_until_the_last_withdrawal() {
     };
     *peer = p;
     m.handle_update(restart);
+    drain_source_departure(&mut m);
     while observer.try_recv().is_ok() {}
 
     m.handle_update(RibUpdate::RebindPeer {
@@ -972,6 +980,7 @@ async fn events_queued_mid_gr_expiry_apply_after_the_last_withdrawal() {
             assert_initial(rx, Shape::Grouped, rows);
         }
         m.handle_update(super::super::timer_cutoffs::restart(SOURCE, 0, 2, 60));
+        drain_source_departure(&mut m);
         for rx in &mut receivers {
             while rx.try_recv().is_ok() {}
         }
@@ -1104,7 +1113,9 @@ fn alternate_expiry(rows: u32) -> (bool, [KeyEvents; 2]) {
     // GR-stale ranks below fresh. Retaining the alternates too keeps the
     // departing source best (address tie-break) until its own expiry.
     m.handle_update(super::super::timer_cutoffs::restart(OTHER, 0, 2, 600));
+    drain_source_departure(&mut m);
     m.handle_update(super::super::timer_cutoffs::restart(SOURCE, 0, 2, 60));
+    drain_source_departure(&mut m);
     // Initial advertisements and stale marking are not part of the expiry.
     let mut before = [KeyEvents::new(), KeyEvents::new()];
     for (rx, events) in [&mut single, &mut add_path].into_iter().zip(&mut before) {

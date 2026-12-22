@@ -688,7 +688,8 @@ impl ParkedPrimaries {
         self.tail_pending = false;
         // A candidate blocks later ones until it is admitted, so one that
         // must wait for the departure is not chosen.
-        let commutes = departure.is_none_or(|work| work.independent(&tail.update, tail.shape));
+        let commutes =
+            departure.is_none_or(|work| work.independent(ribs, &tail.update, tail.shape));
         let (passes, lookups) = self.ahead.passes(&tail.update, tail.shape, ribs);
         *work += resets + lookups;
         if departure.is_some() {
@@ -709,8 +710,9 @@ impl ParkedPrimaries {
     /// from a session with nothing parked arrives behind it. Nothing is read
     /// while the head is itself a small UPDATE, which is not worth passing.
     /// `live` says whether a session is registered now; `departure` is the
-    /// running one, whose table is no longer in `ribs`. On small tables a
-    /// refresh stops the search before we hash any routes on its account.
+    /// running one, whose table leaves `ribs` unless a restart keeps it. On
+    /// small tables a refresh stops the search before we hash any routes on
+    /// its account.
     pub(super) fn read_ahead(
         &mut self,
         rx: &mut mpsc::Receiver<RibUpdate>,
@@ -720,7 +722,7 @@ impl ParkedPrimaries {
         live: &impl Fn(PeerId, u64) -> bool,
     ) -> usize {
         self.peek(rx);
-        if self.entries.is_empty() || self.small_head(departure) {
+        if self.entries.is_empty() || self.small_head(ribs, departure) {
             return 0;
         }
         // A previously admitted owner can return a head while a candidate
@@ -785,10 +787,14 @@ impl ParkedPrimaries {
     /// is not worth passing: it costs what the candidate costs. One that must
     /// wait for the departure, or that is parked behind the head, is passed
     /// like any other route message, when its session and prefixes differ.
-    fn small_head(&self, departure: Option<&SourceDeparture>) -> bool {
+    fn small_head(
+        &self,
+        ribs: &HashMap<PeerId, AdjRibIn>,
+        departure: Option<&SourceDeparture>,
+    ) -> bool {
         self.entries.front().is_some_and(|head| {
             small_routes(&head.update, head.shape)
-                && departure.is_none_or(|work| work.independent(&head.update, head.shape))
+                && departure.is_none_or(|work| work.independent(ribs, &head.update, head.shape))
         })
     }
 
@@ -806,10 +812,11 @@ impl ParkedPrimaries {
     /// when it is the head itself, or the head is as cheap.
     pub(super) fn candidate(
         &self,
+        ribs: &HashMap<PeerId, AdjRibIn>,
         departure: Option<&SourceDeparture>,
     ) -> Option<(&RibUpdate, RouteInput)> {
         self.candidate_at()
-            .filter(|_| !self.small_head(departure))
+            .filter(|_| !self.small_head(ribs, departure))
             .map(|at| (&self.entries[at].update, self.entries[at].shape))
     }
 
