@@ -837,6 +837,47 @@ async fn caught_up_client_without_the_family_gets_no_flowspec_withdrawal() {
     assert!(manager.helper_stale_exempt.is_empty());
 }
 
+/// A scoped IPv4 session without Extended Next Hop cannot encode even
+/// withdrawals. Keep the key for a capable reconnect inside the same hold.
+#[test]
+fn withheld_ipv4_withdrawal_waits_for_a_capable_session() {
+    const V6: (Afi, Safi) = (Afi::Ipv6, Safi::Unicast);
+    let mut manager = holding_manager(FAMILY);
+    let (_old_tx, mut old_rx, _) =
+        connect_with(&mut manager, SESSION, &[FAMILY], false, true, None);
+    let _waiter = connect_waiter_for(&mut manager, WAITER, &[FAMILY]);
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 12), 32);
+    let key = (Prefix::V4(prefix), 0);
+    let mut rib = PeerRib::new();
+    inject_rtbh(&mut manager, prefix);
+    apply(&mut old_rx, &mut rib, None);
+    assert!(rib.contains_key(&key));
+    end_session(&mut manager, FAMILY);
+    delete(&mut manager, prefix);
+
+    manager.handle_update(RibUpdate::SetPeerWithheldFamilies {
+        peer: peer_v4(OBSERVER),
+        session_id: SESSION + 1,
+        families: vec![(
+            FAMILY,
+            crate::ExactExportErrorCode::Ipv4RequiresExtendedNextHop,
+        )],
+    });
+    let (_blocked_tx, mut blocked, _) =
+        connect_with(&mut manager, SESSION + 1, &[V6], false, true, None);
+    for _ in 0..4 {
+        manager.resync_dirty_peers_bounded();
+        assert_eq!(apply(&mut blocked, &mut rib, Some(key)), 0);
+    }
+    assert!(!manager.resync_tick_pending());
+    end_session_id(&mut manager, SESSION + 1, FAMILY);
+    let (_new_tx, mut new_rx, _) =
+        connect_with(&mut manager, SESSION + 2, &[FAMILY], false, true, None);
+    manager.resync_dirty_peers_bounded();
+    assert_eq!(count_withdrawals(&mut new_rx, &mut rib, key), (1, 0));
+    assert!(manager.selection_deferred(FAMILY));
+}
+
 /// A family that is negotiated but withheld from export, as IPv6 without a
 /// usable next hop, still takes withdrawals.
 #[test]
