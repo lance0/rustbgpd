@@ -92,6 +92,225 @@ async fn no_turn_of_a_refresh_visits_more_than_one_page() {
     }
 }
 
+/// Drive the whole session boundary with both owners populated. Count the
+/// separate max-prefix snapshot and its removals, not just retention pages.
+#[tokio::test]
+async fn refresh_marker_work_with_both_stores_populated() {
+    let mut work = Vec::new();
+    for routes in [100_000, 400_000] {
+        for all in [false, true] {
+            let mut f = retaining(|config| {
+                config.local_revalidation = true;
+                config.retain_pre_policy = all;
+            })
+            .await;
+            fill(&mut f.session, Afi::Ipv4, 0..routes);
+            for index in 0..routes {
+                f.session.remember_known_path(nth(Afi::Ipv4, index).0, 0);
+            }
+            assert_eq!(store(&f).held(V4.0), routes);
+            let known = f.session.known_prefix_count();
+            assert_eq!(known, routes);
+            REFRESH_VISITS.set(0);
+            f.session.begin_refresh_accounting(V4.0, V4.1);
+            let open = REFRESH_VISITS.replace(0);
+            let copied = f.session.refresh_accounting_stale_count(V4).unwrap();
+            let before = store(&f).len().0;
+            f.session.end_refresh_accounting(V4.0, V4.1);
+            let close = before - store(&f).len().0;
+            let removed = known - f.session.known_prefix_count();
+            assert_eq!(store(&f).held(V4.0), 0);
+            assert_eq!(f.session.known_prefix_count(), 0);
+            let mut peak = 0;
+            let mut pages = 0;
+            while f.session.retention_sweeping() {
+                REFRESH_VISITS.set(0);
+                let before = store(&f).len().0;
+                f.session.advance_retention(false).await;
+                peak = peak
+                    .max(REFRESH_VISITS.get())
+                    .max(before - store(&f).len().0);
+                pages += 1;
+                assert!(pages <= routes.div_ceil(REPLAY_CHUNK));
+            }
+            eprintln!(
+                "{routes} all={all}: retention={open}/{close}, prefix={copied}/{removed}, \
+                 total={}/{}, pages={pages}, peak={peak}",
+                open + copied,
+                close + removed
+            );
+            work.push((open, close, pages, peak, routes));
+        }
+    }
+    for (open, close, pages, peak, routes) in work {
+        assert_eq!((open, close), (0, 0), "{routes} retained routes");
+        assert_eq!(pages, routes.div_ceil(REPLAY_CHUNK));
+        assert_eq!(peak, REPLAY_CHUNK);
+    }
+}
+
+/// A full reject budget must become available before the first sweep turn.
+#[tokio::test]
+async fn an_empty_refresh_releases_the_full_reject_budget_at_close() {
+    let mut f = retaining(|config| {
+        config.local_revalidation = true;
+        config.retain_pre_policy = false;
+    })
+    .await;
+    let store = f.session.validation_retention.as_mut().unwrap();
+    let attrs = store.intern(rustbgpd_rib::AttrSet::new(Vec::new()));
+    let reject = |store: &mut ValidationRetention, index| {
+        store.insert(
+            nth(Afi::Ipv4, index),
+            Arc::clone(&attrs),
+            RetainedReach::Body,
+            RetainedVerdict::DeniedByValidation,
+            rustbgpd_rib::route::ReceivedAt::now(),
+        )
+    };
+    for index in 0..VALIDATION_REJECT_LIMIT {
+        reject(store, index).unwrap();
+    }
+    store.begin_refresh(Afi::Ipv4);
+    store.end_refresh(Afi::Ipv4, &[Afi::Ipv4], false);
+    reject(store, VALIDATION_REJECT_LIMIT).expect("the peer retired every previous reject");
+    assert!(store.is_complete());
+    assert_eq!(store.len().1, 1);
+    assert!(store.sweeping());
+    while store.sweeping() {
+        store.sweep_page(REPLAY_CHUNK);
+    }
+    assert_eq!(store.len(), (1, 1));
+}
+
+/// No run-loop sweep turn between messages, and each one adds to both
+/// families. Each table is disjoint, first growing above the previous keys and
+/// then below them. A single fixed page per UPDATE would fall behind the
+/// extended messages.
+///
+/// Mutant: sweeping only one family before an UPDATE.
+#[tokio::test]
+async fn back_to_back_updates_bound_expired_rows_without_idle_turns() {
+    const LARGE: usize = 2_500;
+    const ROWS: usize = 1 + 4 * LARGE;
+    for all in [false, true] {
+        let mut f = retaining(|config| {
+            config.local_revalidation = true;
+            config.retain_pre_policy = all;
+        })
+        .await;
+        let mut negotiated = negotiated_session(65002, false);
+        negotiated.peer_extended_message = true;
+        negotiated.negotiated_families = vec![V4, V6];
+        install_test_negotiated_session(&mut f.session, negotiated);
+        let mut peak = [0; 2];
+        for table in (0..8).chain((8..16).rev()) {
+            let mut start = table * ROWS;
+            for count in [1, LARGE, LARGE, LARGE, LARGE] {
+                let body: Vec<_> = (start..start + count)
+                    .map(|i| {
+                        let (Prefix::V4(prefix), path_id) = nth(V4.0, i) else {
+                            unreachable!()
+                        };
+                        Ipv4NlriEntry { prefix, path_id }
+                    })
+                    .collect();
+                let mp = (start..start + count)
+                    .map(|i| {
+                        let (prefix, path_id) = nth(V6.0, i);
+                        NlriEntry { path_id, prefix }
+                    })
+                    .collect();
+                let update = UpdateMessage::build(
+                    &body,
+                    &[],
+                    &[
+                        PathAttribute::Origin(Origin::Igp),
+                        PathAttribute::AsPath(AsPath {
+                            segments: vec![AsPathSegment::AsSequence(vec![65002])],
+                        }),
+                        PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 2)),
+                        v6_reach(mp),
+                    ],
+                    true,
+                    false,
+                    Ipv4UnicastMode::Body,
+                );
+                REFRESH_VISITS.set(0);
+                f.session.process_update(update).await;
+                let visits = REFRESH_VISITS.get();
+                let high = &mut peak[usize::from(count == LARGE)];
+                *high = (*high).max(visits);
+                assert_eq!(f.rib_routes().0.len(), 2 * count);
+                start += count;
+                for family in [V4, V6] {
+                    assert_eq!(store(&f).held(family.0), start - table * ROWS);
+                    assert!(store(&f).family_rows(family.0) <= 2 * ROWS);
+                }
+            }
+            for family in [V4, V6] {
+                f.session.begin_refresh_accounting(family.0, family.1);
+                f.session.end_refresh_accounting(family.0, family.1);
+                assert_eq!(store(&f).held(family.0), 0);
+                let rows = store(&f).family_rows(family.0);
+                assert_eq!(rows, ROWS, "only the last table remains");
+            }
+        }
+        assert_eq!(peak, [2 * 3, 2 * 3 * LARGE], "three visits per route");
+    }
+}
+
+/// One socket read can hold many small UPDATEs, all handled before the session
+/// gets back to its commands and timers. They sweep in proportion to the routes
+/// they add; whole pages are for the turns in between.
+///
+/// Mutant: a minimum of one page per UPDATE.
+#[tokio::test]
+async fn small_updates_in_one_read_sweep_three_rows_per_route() {
+    const UPDATES: usize = 32;
+    for (afi, safi) in [V4, V6] {
+        let mut f = retaining(|_| {}).await;
+        fill(&mut f.session, afi, 0..8 * REPLAY_CHUNK);
+        f.session.begin_refresh_accounting(afi, safi);
+        f.session.end_refresh_accounting(afi, safi);
+        for index in 0..UPDATES {
+            let route = nth(afi, 8 * REPLAY_CHUNK + index);
+            let update = model_announce(route, Announcement::default(), false);
+            let bytes = rustbgpd_wire::encode_message(&Message::Update(update)).unwrap();
+            f.session.read_buf.buf.extend_from_slice(&bytes);
+        }
+        REFRESH_VISITS.set(0);
+        f.session.process_read_buffer().await;
+        assert!(f.session.read_buf.buf.is_empty(), "one call takes them all");
+        assert_eq!(store(&f).held(afi), UPDATES);
+        assert_eq!(REFRESH_VISITS.get(), 3 * UPDATES, "{afi:?}");
+    }
+}
+
+/// A socket read can deliver many copies of one route before the session
+/// gets back to its command queue. Only the first grows the store.
+#[tokio::test]
+async fn replacements_do_not_sweep() {
+    let mut f = mid_sweep(4, |_| {}).await;
+    REFRESH_VISITS.set(0);
+    for _ in 0..16 {
+        f.announce(VALID).await;
+    }
+    assert_eq!(REFRESH_VISITS.get(), 3);
+    assert_eq!(store(&f).len().0, 3 * REPLAY_CHUNK - 3 + 1);
+    assert_eq!(store(&f).held(V4.0), 1);
+    // A route returning from the unswept tail, on the other hand, is new.
+    let revived = nth(V4.0, 4 * REPLAY_CHUNK - 1);
+    REFRESH_VISITS.set(0);
+    f.session
+        .process_update(model_announce(revived, Announcement::default(), false))
+        .await;
+    assert_eq!(REFRESH_VISITS.get(), 3);
+    assert_eq!(store(&f).held(V4.0), 2);
+    f.finish_sweep().await;
+    assert_eq!(store(&f).retained(&revived), Some(true));
+}
+
 /// A peer that keeps opening and ending windows adds work behind the cursor,
 /// never in front of it, and one family's work does not hide the other's.
 ///
@@ -137,7 +356,12 @@ async fn a_new_window_during_a_sweep_adds_to_it() {
     assert_eq!(store(&f).gap(Afi::Ipv4), Some(PrePolicyGap::Refreshing));
     assert_eq!(store(&f).held(Afi::Ipv4), 2, "the ended routes stay ended");
     f.session.advance_retention(false).await;
-    assert_eq!(store(&f).len().0, REPLAY_CHUNK + 2, "the sweep goes on");
+    // Two new routes, each of which swept three rows, and one page.
+    assert_eq!(
+        store(&f).len().0,
+        REPLAY_CHUNK - 2 * 3 + 2,
+        "the sweep goes on"
+    );
     f.announce(VALID).await;
     f.session.end_refresh_accounting(V4.0, V4.1);
     assert_eq!(store(&f).held(Afi::Ipv4), 1);
@@ -270,15 +494,16 @@ async fn switching_rules_keeps_a_refresh_exact() {
     assert_eq!(f.retained(VALID), Some(true));
     assert_eq!(f.retained(OTHER), None);
 
-    // On, inside a window that opened with the setting off. What the peer
-    // re-sent before the change is asked for again, not trusted.
+    // Enabling full retention requires another refresh, but must not lose
+    // the routes already confirmed in this window.
     f.session.begin_refresh_accounting(V4.0, V4.1);
+    f.announce(VALID).await;
     f.session.set_retain_pre_policy(true);
     assert_eq!(f.next_refresh_request().await, Some(Afi::Ipv4));
     f.announce(OTHER).await;
     f.session.end_refresh_accounting(V4.0, V4.1);
     f.finish_sweep().await;
-    assert_eq!(f.retained(VALID), None);
+    assert_eq!(f.retained(VALID), Some(true));
     assert_eq!(f.retained(OTHER), Some(true));
     assert_eq!(
         coverage(&f.session, Afi::Ipv4),
