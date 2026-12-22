@@ -2291,6 +2291,16 @@ async fn neighbor_policy_reads_with_a_stale_scope_are_not_found() {
         )
         .await;
         assert_eq!(response.await.unwrap().is_some(), managed, "{key}");
+
+        let (reply, response) = oneshot::channel();
+        let _ = Box::pin(
+            mgr.dispatch_command(PeerManagerCommand::GetPrePolicyReader {
+                peer: key.clone(),
+                reply,
+            }),
+        )
+        .await;
+        assert_eq!(response.await.unwrap().is_some(), managed, "{key}");
     }
 }
 
