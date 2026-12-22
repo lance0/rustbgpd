@@ -252,9 +252,9 @@ table, and hands updates to each session over a bounded channel.
     session that holds one of its prefixes or any BGP-LS route, or a context
     change of a session that is already registered, such as a family that
     becomes sendable and exports its table and End-of-RIB. BGP-LS counts
-    because optimal route reflection can rank every prefix by it. A session's own updates and every prefix's
-    updates therefore keep their arrival order; two sessions' updates for
-    different prefixes may not.
+    because optimal route reflection can rank every prefix by it. A session's
+    own updates and every prefix's updates therefore keep their arrival
+    order; two sessions' updates for different prefixes may not.
   - **A deleted neighbor's cleanup.** Deleting a neighbor queues its final
     cleanup behind its session-down. Such an UPDATE may pass that cleanup
     under the same rules as a session-down: not if the neighbor holds one of
@@ -272,8 +272,9 @@ table, and hands updates to each session over a bounded channel.
   - **What closes the lane:** End-of-RIB, other refresh messages, an ORF update, a policy
     change, an injected route, a query, any other message kind, a due
     stale-route or hold timer that is draining the input queued before its
-    deadline, and a first-group build. Behind any of these the queue is
-    strict arrival order.
+    deadline. During a first-group build the lane opens only for a single-best
+    join still scanning its unpublished table, without a waiting writer or
+    retained commands. The scan repairs changes before publication.
   - **Configurations that keep strict arrival order throughout:** a defined
     conditional advertisement, because one prefix then gates another's
     export; any configured outbound prefix limit, because unrelated prefixes
@@ -281,8 +282,10 @@ table, and hands updates to each session over a bounded channel.
     9117 FlowSpec validation, because a rule's feasibility depends on
     covering and more-specific unicast prefixes. The lane also stays closed
     while a planned restart's selection deferral may still hold a family,
-    and while more than 64 sessions' session-up or session-down messages are
-    queued at once.
+    and while more than 64 of the peers with a queued session-up,
+    session-down or cleanup have received routes in the RIB. A peer without
+    any, such as a client that reconnects after its routes were withdrawn,
+    does not count. Its own UPDATEs still wait for its setup.
   - **The trade:** the small UPDATEs served between queued departures each
     cost one distribution pass, so in a 50-member simultaneous flap on a
     700-member server the withdrawals reach surviving members later at the

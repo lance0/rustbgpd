@@ -118,6 +118,10 @@ check-bfd:
 check-update-groups:
     bash formal/update-groups/check.sh
 
+# Check how one connection to a neighbor takes over from another in TLC.
+check-session-takeover:
+    bash formal/session-takeover/check.sh
+
 # Check the pinned developer tooling versions.
 check-devtools:
     python3 scripts/check_developer_tooling.py --self-test

@@ -1902,6 +1902,42 @@ impl PeerManager {
         }
     }
 
+    /// End a primary that was read as Idle, unless its own dial has established
+    /// since: RFC 4271 §6.8 keeps that session, and `true` is returned. One that
+    /// does not answer in time may be Established, so it is kept too, as in
+    /// [`Self::retire_primary_for_promotion`].
+    async fn keep_primary_established_since_idle(&mut self, peer_key: &PeerKey) -> bool {
+        let Some(primary) = self.peers.get(peer_key) else {
+            return false;
+        };
+        let commands = primary.handle().commands_sender();
+        let dumped = self
+            .await_session_sweep(PeerHandle::collision_dump_unless_established_with(
+                commands,
+                PEER_LIFECYCLE_COMMAND_TIMEOUT,
+            ))
+            .await;
+        match dumped {
+            Ok(false) => {
+                info!(peer = %peer_key.address, "primary established before its replacement, dropping inbound");
+                true
+            }
+            Ok(true)
+            | Err(
+                rustbgpd_transport::PeerCommandError::SessionExited
+                | rustbgpd_transport::PeerCommandError::ReplyDropped,
+            ) => false,
+            Err(error) => {
+                warn!(peer = %peer_key.address, %error, "primary did not confirm it can be replaced, dropping inbound");
+                true
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one replacement, from its last refusal to the start of the new session"
+    )]
     pub(super) async fn replace_with_inbound(
         &mut self,
         peer_key: PeerKey,
@@ -1930,6 +1966,9 @@ impl PeerManager {
         } else {
             None
         };
+        if Box::pin(self.keep_primary_established_since_idle(&peer_key)).await {
+            return;
+        }
         let replacement = {
             let Some(managed) = self.peers.get(&peer_key) else {
                 return;
