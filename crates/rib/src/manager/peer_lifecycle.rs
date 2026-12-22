@@ -2130,6 +2130,20 @@ impl RibManager {
         self.release_helper_retirement.is_some()
     }
 
+    /// Whether a returned helper's record waits for a recheck it can take.
+    pub(super) fn helper_recheck_due(&self) -> bool {
+        self.helper_stale_exempt.iter().any(|(&peer, carried)| {
+            self.replacement_checkpoint(false);
+            self.helper_stale_needs_rescan(peer, carried) && self.helper_stale_exempt_runnable(peer)
+        })
+    }
+
+    /// The last page ran out before the rechecks did. The rotation cursor
+    /// alone can outlive them: a page can end exactly at the last key.
+    pub(super) fn helper_page_due(&self) -> bool {
+        self.helper_retry_after.is_some() && self.helper_recheck_due()
+    }
+
     pub(super) fn advance_release_helper_retirement(&mut self) {
         use std::ops::Bound::{Excluded, Unbounded};
         let mut budget = self

@@ -5389,11 +5389,7 @@ impl RibManager {
             self.dirty_unit_due(peer)
         }) || self.next_late_release_join().is_some()
             || !self.pending_inbound_refresh.is_empty()
-            || self.helper_stale_exempt.iter().any(|(&peer, carried)| {
-                self.replacement_checkpoint(false);
-                self.helper_stale_needs_rescan(peer, carried)
-                    && self.helper_stale_exempt_runnable(peer)
-            })
+            || self.helper_recheck_due()
             || self.outbound_limit_recovery_runnable()
             || self.deferred_refresh_pending()
             || self.owed_eviction_pending()
@@ -5497,7 +5493,7 @@ impl RibManager {
         tick.backlog = self.with_resync_readiness(|manager| {
             manager.resync_dirty_peers_with_readiness(include_markers, &mut tick.owed_cut)
         }) || replay_woke
-            || self.helper_retry_after.is_some();
+            || self.helper_page_due();
         tick
     }
 
@@ -9804,7 +9800,7 @@ impl RibManager {
                     let interval = if self.owing_runnable()
                         || self.initial_member_replays.parked()
                         || self.orr_resync_runnable()
-                        || self.helper_retry_after.is_some()
+                        || self.helper_page_due()
                     {
                         DIRTY_RESYNC_BACKLOG_INTERVAL
                     } else {
@@ -9817,7 +9813,7 @@ impl RibManager {
                 } else if resync_armed
                     && (self.owing_runnable()
                         || self.orr_resync_runnable()
-                        || self.helper_retry_after.is_some())
+                        || self.helper_page_due())
                 {
                     let soon = tokio::time::Instant::now() + DIRTY_RESYNC_BACKLOG_INTERVAL;
                     if resync_sleep.deadline() > soon {
