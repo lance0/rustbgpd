@@ -308,7 +308,7 @@ impl PeerSession {
     }
 
     /// Ask live import's own resolution for each family.
-    fn pre_policy_next_hop_self(&self) -> PrePolicyNextHopSelf {
+    pub(super) fn pre_policy_next_hop_self(&self) -> PrePolicyNextHopSelf {
         let mut local_addr = LazyLocalAddr::default();
         let mut resolve = |unspecified: IpAddr, prefix| {
             resolve_import_nexthop(

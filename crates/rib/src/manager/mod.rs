@@ -573,6 +573,15 @@ impl UnicastPrefixPeers {
         }
     }
 
+    /// Whether `peer` alone announces `prefix`. An announcer not yet pruned
+    /// answers `false`.
+    fn only_announcer(&self, prefix: &Prefix, peer: PeerId) -> bool {
+        matches!(
+            self.prefixes.get(prefix),
+            Some(PrefixAnnouncers::Inline(epoch)) if self.epoch_peers.get(epoch) == Some(&peer)
+        )
+    }
+
     fn epochs(&self, prefix: &Prefix) -> impl Iterator<Item = AdjRibInEpoch> + '_ {
         let slice: &[AdjRibInEpoch] = match self.prefixes.get(prefix) {
             None => &[],
@@ -1352,6 +1361,10 @@ pub struct RibManager {
     /// A check the actor loop runs after every turn (tests only).
     #[cfg(test)]
     actor_turn_check: Option<fn(&RibManager)>,
+    /// Re-select and distribute every retained unicast key at GR entry, as
+    /// the reference for an entry that skips unchanged ones.
+    #[cfg(test)]
+    full_restart_entry: bool,
     #[cfg(test)]
     marker_retry_test_hook: Option<Arc<dyn Fn(&'static str) + Send + Sync>>,
     #[cfg(test)]
@@ -3790,6 +3803,8 @@ impl RibManager {
             #[cfg(test)]
             actor_turn_check: None,
             #[cfg(test)]
+            full_restart_entry: false,
+            #[cfg(test)]
             marker_retry_test_hook: None,
             #[cfg(test)]
             test_replay_slots_after_accept: None,
@@ -6108,16 +6123,15 @@ impl RibManager {
                 .is_some_and(|records| records.iter().any(|r| r.session_id == session_id))
         };
         let large_table = self.loc_rib.len() >= INITIAL_DUMP_DEFER_MIN_ROUTES;
-        let keep = if self
-            .parked
-            .read_ahead(&mut self.rx, &self.ribs, large_table, &live)
-            == 0
-        {
+        let departure = self.source_departure.as_deref();
+        let parked = &mut self.parked;
+        let read = parked.read_ahead(&mut self.rx, &self.ribs, large_table, departure, &live);
+        let keep = if read == 0 {
             Overtake::Keep
         } else {
             Overtake::Read
         };
-        let Some((candidate, shape)) = self.parked.candidate() else {
+        let Some((candidate, shape)) = self.parked.candidate(departure) else {
             return keep;
         };
         // Only the ordinary alternating seams can pass a refresh. On a

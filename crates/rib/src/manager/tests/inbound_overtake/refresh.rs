@@ -204,7 +204,7 @@ async fn a_returned_request_still_fences_a_cached_candidate_on_departure() {
     tx.try_send(rows(OTHER, TABLE, 1)).unwrap();
     let departure = RibInboundOvertakeSeam::Departure;
     assert!(matches!(m.take_overtake(departure), Overtake::Keep));
-    assert!(m.parked.candidate().is_some());
+    assert!(m.parked.candidate(None).is_some());
     let held = m.parked.take_classified().unwrap();
     m.parked.put_classified(held);
     assert!(matches!(m.take_overtake(departure), Overtake::Keep));

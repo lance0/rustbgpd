@@ -2526,19 +2526,28 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
 ) -> SighupReloadOutcome {
     // The settle path awaits a listener restore, which makes the whole reload
     // future large; keep it boxed so every caller's stack frame stays small.
-    let outcome = Box::pin(reload_config_with_tcp_ao_recorded_inner(
-        plan,
-        live_grpc_tcp,
-        live_grpc_uds,
-        peer_mgr_tx,
-        peer_mgr_internal_tx,
-        rib_tx,
-        fib_cmd_tx,
-        evpn_runtime_apply,
-        tcp_ao_listener,
-        operation,
-        trace,
-    ))
+    let outcome = Box::pin(async {
+        let outcome = Box::pin(reload_config_with_tcp_ao_recorded_inner(
+            plan,
+            live_grpc_tcp,
+            live_grpc_uds,
+            peer_mgr_tx,
+            peer_mgr_internal_tx,
+            rib_tx,
+            fib_cmd_tx,
+            evpn_runtime_apply,
+            tcp_ao_listener,
+            operation,
+            trace.clone(),
+        ))
+        .await;
+        if let (SighupReloadOutcome::Acknowledged(_), Some(trace), Some(tx)) =
+            (&outcome, &trace, peer_mgr_internal_tx)
+        {
+            recheck_pending_stops(trace, tx).await;
+        }
+        outcome
+    })
     .await;
     if let SighupReloadOutcome::Acknowledged(authority) = &outcome {
         for handle in authority.runtime.policy.dataset_bindings.handles() {
@@ -2546,6 +2555,34 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
         }
     }
     outcome
+}
+
+/// Later sequential steps can outlast a stop that found no room at first.
+/// Drop each one its session has taken since, as the generation does before
+/// it replies. Without an answer the receipt keeps them all.
+async fn recheck_pending_stops(
+    trace: &SighupReloadTraceHandle,
+    tx: &mpsc::Sender<InternalCommand>,
+) {
+    let recorded = {
+        let trace = trace.lock().expect("SIGHUP trace poisoned");
+        trace.route == Some("sequential")
+            && (trace.planned.iter()).any(|effect| effect.bucket == "neighbors.stop")
+    };
+    let (reply, pending) = oneshot::channel();
+    if !recorded
+        || tx
+            .send(InternalCommand::PendingStops { reply })
+            .await
+            .is_err()
+    {
+        return;
+    }
+    if let Ok(pending) = pending.await {
+        let pending: BTreeSet<_> = pending.iter().map(ToString::to_string).collect();
+        (trace.lock().expect("SIGHUP trace poisoned").planned)
+            .retain(|effect| effect.bucket != "neighbors.stop" || pending.contains(&effect.target));
+    }
 }
 
 #[expect(

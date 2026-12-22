@@ -221,7 +221,8 @@ model inferring it:
   so the dry run cannot discover routes a candidate would newly admit. Export
   evaluates Loc-RIB best routes. Candidate datasets are supplied as inline
   contents; no daemon-side candidate file is read. Changed and rejected route
-  samples are each capped at 100; compile diagnostics are returned as a result.
+  samples are each capped at 100, and `samples_truncated` reports samples cut
+  to bound the response; compile diagnostics are returned as a result.
 - `rbgp_explain_import` outcomes `cache_disabled`, `no_session`, and `evicted`
   mean the question could not be answered. They are not rejections.
 - `rbgp_explain_evpn_route` returns a `received_note`. EVPN import rejection

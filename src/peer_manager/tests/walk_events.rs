@@ -6,7 +6,7 @@
 //! has injected an event or checked one was served, so the order is a
 //! handshake: the walk cannot pass a command the stub has not answered.
 
-use super::session_crash::accept_and_establish;
+use super::session_crash::{accept_and_establish, crash_count_for};
 use super::*;
 
 use rustbgpd_api::peer_types::ResolvedPeerPolicy;
@@ -3159,4 +3159,184 @@ async fn an_owed_start_goes_to_the_replacement_at_once() {
             .unwrap_or_else(|_| panic!("relaxed={relaxed}: the replacement is started"))
             .unwrap();
     }
+}
+
+/// Where a member's session task ends in an import-changing rollback of more
+/// than one restore batch.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ExitAt {
+    FirstBatchHeld,
+    BetweenBatches,
+    LaterBatchHeld,
+}
+
+/// A static member's session task ends after its restore step: its prior
+/// chains are acknowledged and its Route Refresh is sent. The walk holds the
+/// exit, so the rollback settles on the session it restored, and the
+/// replacement starts on the prior chains.
+///
+/// LOAD-BEARING: replaced at the seam between two batches, the member's
+/// successor cannot prove the changed import and the rollback is ambiguous.
+#[tokio::test(start_paused = true)]
+async fn static_task_exit_after_its_refresh_keeps_an_import_rollback_exact() {
+    for at in [
+        ExitAt::FirstBatchHeld,
+        ExitAt::BetweenBatches,
+        ExitAt::LaterBatchHeld,
+    ] {
+        for panics in [false, true] {
+            static_task_exit_in_import_rollback(at, panics).await;
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one scenario holds the exiting session, the scripted RIB and the settled member"
+)]
+async fn static_task_exit_in_import_rollback(at: ExitAt, panics: bool) {
+    let case = format!("{at:?}, panics: {panics}");
+    let Lab {
+        mut mgr,
+        mut rib_rx,
+        ..
+    } = lab(0);
+    let member = IpAddr::V4(Ipv4Addr::new(10, 42, 0, 1));
+    let (crash, crashed) = oneshot::channel();
+    let exited = Arc::new(AtomicBool::new(false));
+    let exit = SessionTaskExitNotice::new(
+        Some(mgr.session_notify_tx.clone()),
+        SessionIdentity::primary(1),
+        member,
+    );
+    let mut crash_on_command = Some((exit, crashed, Arc::clone(&exited)));
+    let prior = Some(distinct_deny_policy_chain(7));
+    let mut peers = Vec::new();
+    let mut sessions = Vec::new();
+    // More members on one prior chain than one restore batch takes.
+    for last in 1..=102 {
+        let addr = IpAddr::V4(Ipv4Addr::new(10, 42, 0, last));
+        let counters = Arc::new(SessionCounters::default());
+        let session = walk_session(addr, Arc::clone(&counters), crash_on_command.take());
+        insert_test_managed_peer(&mut mgr, addr, session, false);
+        let managed = mgr.peers.get_mut(&key(addr)).unwrap();
+        managed.import_policy.clone_from(&prior);
+        managed.export_policy.clone_from(&prior);
+        peers.push(addr);
+        sessions.push(counters);
+    }
+    mgr.next_session_id = 1000;
+    let injected = task_exited(&mgr, member);
+    let notices = mgr.session_notify_tx.clone();
+    let counters = Arc::clone(&sessions[0]);
+    let rib = tokio::spawn(async move {
+        let mut trigger = Some((crash, injected));
+        let mut batches = 0;
+        while let Some(update) = rib_rx.recv().await {
+            match update {
+                RibUpdate::ReplacePeerExportPolicies { reply, .. } => {
+                    reply.send(Err("refuse forward cohort".into())).unwrap();
+                }
+                RibUpdate::RestorePeerExportPolicies {
+                    reply,
+                    replacements,
+                    ..
+                } => {
+                    batches += 1;
+                    let receipts = replacements
+                        .iter()
+                        .rev()
+                        .map(|replacement| PeerExportPolicyRestoreReceipt::Restored {
+                            peer: replacement.peer,
+                            original_matched: false,
+                        })
+                        .collect();
+                    let mut reply = Some((reply, receipts));
+                    let mut answer = || {
+                        let (reply, receipts) = reply.take().unwrap();
+                        reply
+                            .send(Ok(rustbgpd_rib::ExportPolicyRestoreOutcome::Committed(
+                                receipts,
+                            )))
+                            .unwrap();
+                    };
+                    let held = match at {
+                        ExitAt::FirstBatchHeld | ExitAt::BetweenBatches => 1,
+                        ExitAt::LaterBatchHeld => 2,
+                    };
+                    if batches == held {
+                        // The walk is in its restore wait: every session step
+                        // and Route Refresh of the rollback has settled.
+                        assert!(reaches(&counters.refreshes, 1).await, "{at:?}");
+                        tokio::time::sleep(Duration::from_millis(26)).await;
+                        if at == ExitAt::BetweenBatches {
+                            answer();
+                        }
+                        let (crash, injected) = trigger.take().unwrap();
+                        if panics {
+                            crash.send(()).unwrap();
+                            set(&exited).await;
+                        } else {
+                            notices.send(injected).unwrap();
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        if at == ExitAt::BetweenBatches {
+                            continue;
+                        }
+                    }
+                    answer();
+                }
+                update => answer(update),
+            }
+        }
+        batches
+    });
+    let targets = peers
+        .iter()
+        .map(|&address| ResolvedPeerPolicy {
+            address,
+            interface: None,
+            import_policy: if address == member {
+                Some(deny_policy_chain())
+            } else {
+                prior.clone()
+            },
+            export_policy: Some(deny_policy_chain()),
+        })
+        .collect();
+    let failure = mgr
+        .apply_resolved_policy_snapshot_classified(targets, true)
+        .await
+        .expect_err("the forward cohort is refused");
+    assert_eq!(
+        failure.kind,
+        PolicySnapshotFailureKind::FullyCompensated,
+        "{case}: {} ({})",
+        failure.message(),
+        failure.code.as_str()
+    );
+    let managed = &mgr.peers[&key(member)];
+    assert_eq!(managed.session_id(), 1, "{case}: replaced mid-rollback");
+    assert_eq!(sessions[0].refreshes.load(Ordering::SeqCst), 1, "{case}");
+    assert_eq!(
+        *sessions[0].chains.lock().unwrap(),
+        (prior.clone(), prior.clone())
+    );
+
+    let held = mgr
+        .session_notify_rx
+        .try_recv()
+        .expect("the held notification is back on the channel");
+    mgr.handle_session_notification(held).await;
+    let managed = &mgr.peers[&key(member)];
+    assert_eq!(managed.session_id(), 1000, "{case}: replaced after it");
+    assert_eq!(managed.import_policy, prior, "{case}");
+    assert_eq!(managed.export_policy, prior, "{case}");
+    assert!(
+        !managed.pending_refresh && !managed.pending_export_apply,
+        "{case}: the new session owes nothing"
+    );
+    assert_eq!(crash_count_for(&mgr, "10.42.0.1", ""), Some(1.0), "{case}");
+    drop(mgr);
+    assert_eq!(rib.await.unwrap(), 2, "{case}: one command per batch");
 }

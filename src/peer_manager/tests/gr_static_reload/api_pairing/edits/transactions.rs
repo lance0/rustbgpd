@@ -1,7 +1,7 @@
 //! Config transactions through the real controller, peer-manager run loop, RIB
 //! and session, with only the config file replaced.
 use super::*;
-use crate::config_transaction_control::ConfigTransactionController;
+use crate::config_transaction_control::{ConfigTransactionController, with_save};
 use crate::fib_table_control::FibTableControlDeps;
 use rustbgpd_api::peer_types::{
     ConfigEvent, ConfigPersistAck, ConfigPersistCommitOutcome, PeerInfo,
@@ -105,7 +105,7 @@ impl Daemon {
     }
 
     /// Abort a pending transaction. A refused abort stages no file.
-    async fn abort(
+    pub(super) async fn abort(
         &mut self,
         confirm_id: &str,
     ) -> Result<proto::AbortConfigTransactionResponse, ConfigTransactionApplyError> {
@@ -114,11 +114,7 @@ impl Daemon {
         };
         let abort = self.controller.clone().abort(request);
         let save = persist(&mut self.persist, async { true });
-        tokio::pin!(abort, save);
-        tokio::select! {
-            aborted = &mut abort => aborted,
-            () = &mut save => abort.await,
-        }
+        with_save(abort, save).await
     }
 
     /// Apply `next`. `before_publish` runs after every runtime change and
@@ -134,7 +130,9 @@ impl Daemon {
             .await
     }
 
-    /// [`Self::apply`], with the confirmation timeout in seconds.
+    /// [`Self::apply`], with the confirmation timeout in seconds. A session
+    /// that changes between the plan and the apply makes the plan stale: plan
+    /// again, as a client does.
     async fn apply_for<F: Future<Output = bool>>(
         &mut self,
         next: &Config,
@@ -143,17 +141,28 @@ impl Daemon {
         before_publish: F,
     ) -> Result<proto::ConfigTransactionApplyResponse, ConfigTransactionApplyError> {
         let candidate_toml = crate::config::persisted_config_document(next).unwrap();
-        let request = proto::ApplyConfigTransactionRequest {
-            expected_runtime_snapshot_token: self.token(&candidate_toml).await,
-            candidate_toml,
-            confirm_id: confirm_id.to_owned(),
-            confirm_timeout_seconds,
-            ..Default::default()
-        };
-        let apply = self.controller.clone().apply(request);
-        let save = persist(&mut self.persist, before_publish);
-        let (result, ()) = tokio::join!(apply, save);
-        result
+        tokio::pin!(before_publish);
+        for _ in 0..10 {
+            let request = proto::ApplyConfigTransactionRequest {
+                expected_runtime_snapshot_token: self.token(&candidate_toml).await,
+                candidate_toml: candidate_toml.clone(),
+                confirm_id: confirm_id.to_owned(),
+                confirm_timeout_seconds,
+                ..Default::default()
+            };
+            let apply = self.controller.clone().apply(request);
+            let save = persist(&mut self.persist, before_publish.as_mut());
+            let result = with_save(apply, save).await;
+            let stale = matches!(
+                &result,
+                Err(ConfigTransactionApplyError::FailedPrecondition(message))
+                    if message.starts_with("runtime config snapshot changed")
+            );
+            if !stale {
+                return result;
+            }
+        }
+        panic!("every plan was stale when it was applied");
     }
 
     async fn commit(&mut self, next: &Config) {

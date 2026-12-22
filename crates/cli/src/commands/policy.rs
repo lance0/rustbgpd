@@ -14,7 +14,7 @@ use std::io::Read;
 
 use serde::Serialize;
 
-use crate::commands::neighbor::{bare_ip_rpc_address, scope_address};
+use crate::commands::neighbor::{bare_ip_rpc_address, scope_address, scoped_address};
 use crate::commands::policy_input::{JsonPolicyDefinition, load_json};
 use crate::connection::{
     Connection, READ_RPC_TIMEOUT, SETTLED_MUTATION_RPC_TIMEOUT, mutation_rpc, read_rpc,
@@ -1290,6 +1290,8 @@ struct JsonTest<'a> {
     diffs: Vec<JsonDiff<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     rejected_routes: Option<Vec<JsonRejectedRoute<'a>>>,
+    /// Samples were cut to bound the response; the counts are complete.
+    samples_truncated: bool,
 }
 
 fn test_to_json<'a>(resp: &'a proto::TestPolicyResponse, opts: &TestOptions<'a>) -> JsonTest<'a> {
@@ -1329,6 +1331,7 @@ fn test_to_json<'a>(resp: &'a proto::TestPolicyResponse, opts: &TestOptions<'a>)
                 })
                 .collect()
         }),
+        samples_truncated: resp.samples_truncated,
     }
 }
 
@@ -1411,6 +1414,9 @@ pub async fn test(
         resp.rejected,
         resp.modified
     )?;
+    if resp.samples_truncated {
+        outln!("  note: {SAMPLES_TRUNCATED_NOTE}")?;
+    }
     if !resp.term_hits.is_empty() {
         outln!("Term hits:")?;
         for t in &resp.term_hits {
@@ -1470,7 +1476,7 @@ pub struct CompareOptions<'a> {
 #[derive(Serialize)]
 struct JsonCompareRoute<'a> {
     prefix: String,
-    peer: &'a str,
+    peer: String,
     path_id: u32,
     installed_changes: &'a [String],
     candidate_changes: &'a [String],
@@ -1505,7 +1511,7 @@ fn compare_routes_to_json(routes: &[proto::ComparePolicyRoute]) -> Vec<JsonCompa
         .iter()
         .map(|route| JsonCompareRoute {
             prefix: format!("{}/{}", route.prefix, route.prefix_length),
-            peer: &route.peer,
+            peer: scoped_address(&route.peer, &route.peer_interface),
             path_id: route.path_id,
             installed_changes: &route.installed_changes,
             candidate_changes: &route.candidate_changes,
@@ -1541,6 +1547,9 @@ fn compare_to_json<'a>(
     }
 }
 
+const SAMPLES_TRUNCATED_NOTE: &str =
+    "samples cut to bound the response size; the counts are complete";
+
 /// What the counts and samples of a comparison do not cover.
 fn compare_notes(resp: &proto::ComparePolicyResponse) -> Vec<String> {
     let mut notes: Vec<_> = resp
@@ -1554,7 +1563,7 @@ fn compare_notes(resp: &proto::ComparePolicyResponse) -> Vec<String> {
         })
         .collect();
     if resp.samples_truncated {
-        notes.push("samples cut to bound the response size; the counts are complete".to_string());
+        notes.push(SAMPLES_TRUNCATED_NOTE.to_string());
     }
     notes
 }
@@ -1567,7 +1576,9 @@ fn compare_sample_line(route: &proto::ComparePolicyRoute) -> String {
     };
     format!(
         "{}/{}{path} (from {})",
-        route.prefix, route.prefix_length, route.peer
+        route.prefix,
+        route.prefix_length,
+        scoped_address(&route.peer, &route.peer_interface)
     )
 }
 
@@ -3044,6 +3055,7 @@ mod tests {
                     "communities + 65001:7".into(),
                 ],
             }],
+            samples_truncated: true,
             ..Default::default()
         };
         // Request filters/bounds are not response fields; only file/policy/direction
@@ -3056,7 +3068,8 @@ mod tests {
                 "accepted": 101, "rejected": 23, "modified": 7,
                 "term_hits": [{"term": "accept-customer", "hits": u64::MAX}, {"term": "deny-rest", "hits": 23}],
                 "diffs": [{"prefix": "2001:db8::/48", "peer": "192.0.2.9",
-                    "changes": ["local_pref 100 -> 200", "communities + 65001:7"]}]
+                    "changes": ["local_pref 100 -> 200", "communities + 65001:7"]}],
+                "samples_truncated": true
             })
         );
         opts.show_rejected = 2;
@@ -3083,12 +3096,13 @@ mod tests {
         response.modified = 0;
         response.term_hits.clear();
         response.diffs.clear();
+        response.samples_truncated = false;
         assert_eq!(
             serde_json::to_value(test_to_json(&response, &opts)).unwrap(),
             serde_json::json!({
                 "file": "edge.rpol", "policy": "edge-in(200)", "direction": "import",
                 "compiled": false, "routes_evaluated": 0, "accepted": 0, "rejected": 0,
-                "modified": 0, "term_hits": [], "diffs": []
+                "modified": 0, "term_hits": [], "diffs": [], "samples_truncated": false
             })
         );
     }
@@ -3513,7 +3527,17 @@ mod tests {
                 installed_changes: vec!["local_pref unset -> 200".to_string()],
                 candidate_changes: vec!["local_pref unset -> 300".to_string()],
                 path_id: 7,
+                peer_interface: String::new(),
             }],
+            newly_accepted_routes: ["eth0", "eth1"]
+                .map(|interface| proto::ComparePolicyRoute {
+                    prefix: "203.0.113.0".to_string(),
+                    prefix_length: 24,
+                    peer: "fe80::9".to_string(),
+                    peer_interface: interface.to_string(),
+                    ..Default::default()
+                })
+                .into(),
             samples_truncated: true,
             families_without_end_of_rib: vec![crate::proto::AddressFamily::Ipv4Unicast as i32],
             ..Default::default()
@@ -3525,6 +3549,10 @@ mod tests {
         assert_eq!(
             compare_sample_line(&resp.attributes_changed_routes[0]),
             "192.0.2.0/24 path-id 7 (from 10.0.0.9)"
+        );
+        assert_eq!(
+            compare_sample_line(&resp.newly_accepted_routes[1]),
+            "203.0.113.0/24 (from fe80::9%eth1)"
         );
         assert_eq!(
             compare_notes(&resp),
@@ -3556,6 +3584,9 @@ mod tests {
             "local_pref unset -> 300"
         );
         assert_eq!(json["installed_chain"][1], "client-x");
+        assert_eq!(json["newly_accepted_routes"][0]["peer"], "fe80::9%eth0");
+        assert_eq!(json["newly_accepted_routes"][1]["peer"], "fe80::9%eth1");
+        assert_eq!(json["newly_rejected_routes"][0]["peer"], "10.0.0.9");
         assert_eq!(json["attributes_changed_routes"][0]["path_id"], 7);
         assert_eq!(json["samples_truncated"], true);
         assert_eq!(json["families_without_end_of_rib"][0], "ipv4_unicast");

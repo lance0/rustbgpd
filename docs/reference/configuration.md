@@ -157,7 +157,9 @@ boolean: epoch-less omission becomes `config_epoch = 1` plus
 operator file does not rewrite its bytes.
 
 A supported config transaction with a real non-posture mutation atomically materializes the exact unchanged
-effective posture (legacy omission becomes epoch 1 plus explicit false; epoch-2 omission becomes epoch 2 plus explicit true). Posture-only, effective-value, or partial materialization changes are rejected.
+effective posture (legacy omission becomes epoch 1 plus explicit false; epoch-2 omission becomes epoch 2 plus explicit true). Effective-value and partial materialization changes are rejected.
+A file whose only difference from the running config is that materialized pair,
+such as the file rustbgpd itself saved, plans as `noop`.
 Boot, SIGHUP, and general diff candidates remain source-preserving; targeted CRUD is unchanged.
 
 Linux operators can make the representation change explicitly, offline and in
@@ -676,12 +678,14 @@ Adj-RIB-In afterwards depends on negotiated Route Refresh, so a fleet-wide
 transition must not hide inside a SIGHUP. A reload that changes the field logs
 an `ERROR`, keeps the running value at the startup value, and reports the
 candidate as restart-required; `rustbgpd --diff` and the v1 runtime
-configuration transaction name representation-only epoch/presence changes as
+configuration transaction name partial epoch/presence changes as
 well as `[global].ebgp_requires_policy`, rather than only the `[global]`
 section. The v1 transaction rejects such a candidate outright instead of
 persisting or partly adopting it. A runtime mutation rewrites the file with the
-explicit effective epoch and boolean; reloading that unedited file keeps the
-running tuple and logs nothing, because the effective posture did not change.
+explicit effective epoch and boolean. The effective posture did not change, so
+reloading that unedited file keeps the running tuple and logs nothing,
+`rbgp config plan` reports no changes, and `rustbgpd --diff` and
+`rbgp config diff` print the tuple transition as information only.
 
 ---
 
@@ -4006,9 +4010,11 @@ Drops are counted in
 drop sites and are recorded even while the limiter is disabled, and
 `notification_backoff` counts the NOTIFICATION reconnect-backoff hold, and
 `rib_cleanup_pending` counts connections refused while a deleted neighbor's
-RIB cleanup waits for RIB mailbox room, and `bfd_unavailable` counts
+RIB cleanup waits for RIB mailbox room, `bfd_unavailable` counts
 dynamic-range connections refused because their BFD session could not be
-registered without waiting. See
+registered without waiting, and `session_state_unknown` counts connections
+dropped because the neighbor's existing session did not answer a state query
+in time. See
 `docs/reference/operations.md` for the metric reference.
 
 ---
@@ -5981,6 +5987,13 @@ A recovery worker may finish an interrupted change to or from an empty table
 list, then exit. It accepts no live changes. SIGHUP logs the restart requirement
 and leaves the runtime unchanged. If you delete all tables at runtime instead,
 the reconciler stays idle and accepts new tables without a restart.
+
+**Settle a pending commit-confirm before you upgrade from a release that
+accepted `metric = 0`.** If the retained prior config still holds `metric = 0`,
+the upgraded daemon stops at startup with "v3 commit-confirm boot authority is
+invalid or unavailable" and changes nothing on disk: start the previous release
+to recover the prior and end the transaction, set a nonzero metric, then upgrade
+again.
 
 **gRPC / CLI runtime CRUD** (same lifecycle rules as SIGHUP): `RibService`
 exposes `SetFibTable` (create-or-replace by name — the request carries the full

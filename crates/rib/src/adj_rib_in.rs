@@ -1404,6 +1404,12 @@ impl AdjRibIn {
             })
     }
 
+    /// Whether no unicast prefix holds a second (Add-Path) path.
+    pub(crate) fn has_one_path_per_unicast_prefix(&self) -> bool {
+        self.routes.len()
+            == self.prefix_index.family_len(Afi::Ipv4) + self.prefix_index.family_len(Afi::Ipv6)
+    }
+
     /// Every allocated unicast slot, vacancies included, so a checkpointed
     /// walk can yield between holes of a sparse table.
     pub(crate) fn iter_slots(&self) -> impl Iterator<Item = Option<&Route>> {
