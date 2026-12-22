@@ -174,10 +174,18 @@ impl Daemon {
     }
 
     async fn drain(peers: mpsc::Sender<PeerManagerCommand>) {
+        Self::set_drain(peers, true).await;
+    }
+
+    async fn undrain(peers: mpsc::Sender<PeerManagerCommand>) {
+        Self::set_drain(peers, false).await;
+    }
+
+    async fn set_drain(peers: mpsc::Sender<PeerManagerCommand>, enabled: bool) {
         let (reply, done) = oneshot::channel();
         let command = PeerManagerCommand::SetGracefulShutdown {
             peer: Some(key(SOURCE)),
-            enabled: true,
+            enabled,
             reply,
         };
         peers.send(command).await.unwrap();
@@ -460,17 +468,16 @@ peer_group = "edge"
 }
 
 /// An edit is rolled back because its file could not be replaced. An operator
-/// command answered in between is not part of the edit.
-async fn operator_command_then_rollback<F: Future<Output = ()>>(
+/// command answered in between is not part of the edit. `before` runs ahead of
+/// the edit.
+async fn operator_command_then_rollback<B: Future<Output = ()>, F: Future<Output = ()>>(
     config: fn(u16) -> Config,
-    disabled: bool,
+    before: impl FnOnce(mpsc::Sender<PeerManagerCommand>) -> B,
     command: impl FnOnce(mpsc::Sender<PeerManagerCommand>) -> F,
 ) -> PeerInfo {
     let (f, _socket) = Box::pin(client(&config(90))).await;
     let mut daemon = run(f);
-    if disabled {
-        Daemon::disable(daemon.peers.clone()).await;
-    }
+    before(daemon.peers.clone()).await;
     let operator = command(daemon.peers.clone());
     let failed = daemon
         .apply(&config(45), "", async {
@@ -485,17 +492,28 @@ async fn operator_command_then_rollback<F: Future<Output = ()>>(
     info
 }
 
+async fn nothing(_: mpsc::Sender<PeerManagerCommand>) {}
+
+/// Drained, or no longer drained, while the edit was applying.
 #[tokio::test]
-async fn rolled_back_neighbor_edit_keeps_an_operator_drain() {
-    let info = operator_command_then_rollback(static_config, false, Daemon::drain);
-    assert!(Box::pin(info).await.graceful_shutdown_advertise_intent);
+async fn rolled_back_edit_keeps_an_operator_drain_or_its_end() {
+    let mut drained = Vec::new();
+    for config in [static_config, group_config] {
+        let info = operator_command_then_rollback(config, nothing, Daemon::drain);
+        drained.push(Box::pin(info).await.graceful_shutdown_advertise_intent);
+        let info = operator_command_then_rollback(config, Daemon::drain, Daemon::undrain);
+        drained.push(Box::pin(info).await.graceful_shutdown_advertise_intent);
+        let info = operator_command_then_rollback(config, Daemon::drain, nothing);
+        drained.push(Box::pin(info).await.graceful_shutdown_advertise_intent);
+    }
+    assert_eq!(drained, [true, false, true, true, false, true]);
 }
 
 #[tokio::test]
 async fn rolled_back_edit_keeps_an_operator_disable() {
     let mut enabled = Vec::new();
     for config in [static_config, group_config] {
-        let info = operator_command_then_rollback(config, false, Daemon::disable);
+        let info = operator_command_then_rollback(config, nothing, Daemon::disable);
         enabled.push(Box::pin(info).await.enabled);
     }
     assert_eq!(enabled, [false, false], "neighbor edit, group edit");
@@ -505,7 +523,7 @@ async fn rolled_back_edit_keeps_an_operator_disable() {
 async fn rolled_back_edit_keeps_an_operator_enable() {
     let mut enabled = Vec::new();
     for config in [static_config, group_config] {
-        let info = operator_command_then_rollback(config, true, Daemon::enable);
+        let info = operator_command_then_rollback(config, Daemon::disable, Daemon::enable);
         enabled.push(Box::pin(info).await.enabled);
     }
     assert_eq!(enabled, [true, true], "neighbor edit, group edit");
@@ -516,10 +534,10 @@ async fn rolled_back_edit_keeps_an_operator_enable() {
 #[tokio::test]
 async fn rolled_back_edit_restores_the_admin_state_before_it() {
     for config in [static_config, group_config] {
-        for disabled in [false, true] {
-            let info = operator_command_then_rollback(config, disabled, |_| async {});
-            assert_eq!(Box::pin(info).await.enabled, !disabled);
-        }
+        let info = operator_command_then_rollback(config, nothing, nothing);
+        assert!(Box::pin(info).await.enabled);
+        let info = operator_command_then_rollback(config, Daemon::disable, nothing);
+        assert!(!Box::pin(info).await.enabled);
     }
 }
 

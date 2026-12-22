@@ -404,6 +404,10 @@ async fn fill_rib_mailbox(
 /// A manager whose `edge` group carries a conditional advertisement that
 /// withholds everything (its condition route is absent), with no neighbor.
 fn gated_group() -> Config {
+    gated_group_with("")
+}
+
+fn gated_group_with(more: &str) -> Config {
     load_test_config(&format!(
         r#"{BASE}
 [policy.conditional_advertisements.backup]
@@ -415,7 +419,7 @@ settle_time = 0
 families = ["ipv4_unicast", "ipv6_unicast"]
 export_policy_chain = ["permit-all"]
 conditional_advertisements = ["backup"]
-"#
+{more}"#
     ))
 }
 
@@ -529,24 +533,104 @@ async fn an_add_whose_gate_cannot_be_queued_is_refused_whole() {
     rib_task.abort();
 }
 
-/// An add that fails after its gate was installed removes the gate.
+/// Relay to the RIB, noting each gate install and restore. `lose_restore`
+/// drops the restore instead of relaying it.
+fn log_gates(
+    mgr: &mut PeerManager,
+    lose_restore: bool,
+) -> Arc<std::sync::Mutex<Vec<&'static str>>> {
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (tx, mut rx) = mpsc::channel(8);
+    let rib = std::mem::replace(&mut mgr.rib_tx, tx);
+    let gates = Arc::clone(&log);
+    tokio::spawn(async move {
+        while let Some(command) = rx.recv().await {
+            match &command {
+                RibUpdate::InstallConditionalAdvertisements { .. } => {
+                    gates.lock().unwrap().push("install");
+                }
+                RibUpdate::RestoreConditionalAdvertisements { .. } => {
+                    gates.lock().unwrap().push("restore");
+                    if lose_restore {
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            rib.send(command).await.unwrap();
+        }
+    });
+    log
+}
+
+/// An add that fails after its gate was installed takes the gate back before
+/// it reports: a later connection from the address must not find it.
 #[tokio::test]
-async fn a_failed_add_removes_its_gate() {
+async fn a_failed_add_takes_its_gate_back() {
     let (mut mgr, _rib_tx, rib_task) = manager_with_rib_for(gated_group());
     let config = mgr.current_config.clone();
     let gates = mgr.conditional_advertisements.clone();
+    let log = log_gates(&mut mgr, false);
     mgr.fail_next_peer_start = true;
 
     let outcome = Box::pin(add_to_gated_group(&mut mgr)).await;
     assert!(
-        !matches!(outcome, OwnedNeighborMutationOutcome::Success),
+        matches!(outcome, OwnedNeighborMutationOutcome::FullyCompensated(_)),
         "{outcome:?}"
     );
-    assert_ne!(mgr.conditional_advertisements, gates, "the gate went first");
-    mgr.run_due_reconciles().await;
     assert!(mgr.peers.is_empty());
     assert_eq!(mgr.current_config, config);
     assert_eq!(mgr.conditional_advertisements, gates);
+    mgr.run_due_reconciles().await;
+    assert_eq!(*log.lock().unwrap(), ["install", "restore"]);
+    rib_task.abort();
+}
+
+#[tokio::test]
+async fn a_failed_add_that_cannot_take_its_gate_back_is_ambiguous() {
+    let (mut mgr, _rib_tx, rib_task) = manager_with_rib_for(gated_group());
+    log_gates(&mut mgr, true);
+    mgr.fail_next_peer_start = true;
+
+    let outcome = Box::pin(add_to_gated_group(&mut mgr)).await;
+    assert!(
+        matches!(
+            outcome,
+            OwnedNeighborMutationOutcome::CompensationAmbiguous(_)
+        ),
+        "{outcome:?}"
+    );
+    assert!(mgr.conditional_reconcile_fenced);
+    rib_task.abort();
+}
+
+/// A gate belongs to a configured neighbor. One left installed at an address
+/// where a range has since accepted a member is removed, not kept for it.
+#[tokio::test]
+async fn a_range_member_does_not_keep_a_gate_left_at_its_address() {
+    let range = format!(
+        "[peer_groups.plain]\nfamilies = [\"ipv4_unicast\", \"ipv6_unicast\"]\n\
+         [[dynamic_neighbors]]\nprefix = \"127.0.0.0/24\"\n\
+         remote_asn = {SOURCE_ASN}\npeer_group = \"plain\"\n"
+    );
+    let gated = gated_group_with(&format!(
+        "{range}[[neighbors]]\naddress = \"{SOURCE}\"\nremote_asn = {SOURCE_ASN}\n\
+         peer_group = \"edge\"\n"
+    ));
+    let (mut mgr, _rib_tx, rib_task) = manager_with_rib_for(gated_group_with(&range));
+    mgr.install_conditional_advertisements_for(
+        Some(&gated),
+        crate::peer_manager::conditional::ConditionalReplyWait::Owned,
+    )
+    .await
+    .unwrap();
+    assert_eq!(mgr.conditional_advertisements.attachments.len(), 1);
+    let _client = Box::pin(establish_source_with(&mut mgr, dual_stack_open())).await;
+    assert!(mgr.peers[&key(SOURCE)].is_dynamic);
+
+    mgr.conditional_reconcile_pending = true;
+    mgr.run_due_reconciles().await;
+    assert!(mgr.conditional_advertisements.attachments.is_empty());
     rib_task.abort();
 }
 

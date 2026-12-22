@@ -301,8 +301,9 @@ that rebuild sessions still require fresh scope resolution during planning.
   transaction that deletes a disabled neighbor and is then aborted, or times
   out, adds it back enabled unless `admin_down` is set
   ([Operations](operations.md#config-diff-dry-run-reload)).
-- A runtime `enable` or `disable` that lands while a transaction is applying
-  is kept if that transaction fails and rolls its neighbor changes back.
+- A runtime `enable`, `disable`, or start or end of a graceful-shutdown drain
+  that lands while a transaction is applying is kept if that transaction fails
+  and rolls its neighbor changes back.
 
 | Field | Class | Notes |
 |---|---|---|

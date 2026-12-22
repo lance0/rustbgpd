@@ -18,7 +18,9 @@ use tracing::{error, info, warn};
 use crate::policy_admin::apply_config_event;
 
 use super::ManagedPeerState;
-use super::conditional::{ConditionalReplyWait, ConditionalRequestError};
+use super::conditional::{
+    ConditionalAdvertisementPrior, ConditionalReplyWait, ConditionalRequestError,
+};
 use super::{
     ManagedPeer, OperatorReadAdmission, PEER_LIFECYCLE_COMMAND_TIMEOUT, PEER_POLICY_UPDATE_TIMEOUT,
     PeerManager, PeerShutdownOutcome,
@@ -1247,16 +1249,17 @@ impl PeerManager {
 
     /// Install `next_config`'s conditional advertisements ahead of the session
     /// of `peer`, which it adds: the RIB may export as soon as that is up
-    /// (ADR-0137). A create that fails later marks the reconcile that removes
-    /// them.
+    /// (ADR-0137). A create that fails later restores the returned install.
     async fn install_created_peer_gates(
         &mut self,
         peer: &PeerKey,
         next_config: &crate::config::Config,
-    ) -> Result<(), (PeerLifecycleError, RuntimeCreatePeerFailureEffect)> {
+    ) -> Result<
+        Option<ConditionalAdvertisementPrior>,
+        (PeerLifecycleError, RuntimeCreatePeerFailureEffect),
+    > {
         self.install_conditional_advertisements_for(Some(next_config), ConditionalReplyWait::Owned)
             .await
-            .map(drop)
             .map_err(|error| match error {
                 ConditionalRequestError::NotDispatched(error) => (
                     PeerLifecycleError::Precondition(format!(
@@ -1269,6 +1272,30 @@ impl PeerManager {
                     RuntimeCreatePeerFailureEffect::CompensationAmbiguous,
                 ),
             })
+    }
+
+    /// Take back the gates of a create that failed with `failure`, before it
+    /// reports: a range may next accept a member at the same address, and the
+    /// RIB finds gates by address.
+    async fn undo_created_peer_gates(
+        &mut self,
+        prior: Option<ConditionalAdvertisementPrior>,
+        failure: (PeerLifecycleError, RuntimeCreatePeerFailureEffect),
+    ) -> (PeerLifecycleError, RuntimeCreatePeerFailureEffect) {
+        let Some(prior) = prior else {
+            return failure;
+        };
+        let Err(restore) = self.restore_conditional_advertisements(prior).await else {
+            return failure;
+        };
+        self.conditional_reconcile_fenced = true;
+        (
+            PeerLifecycleError::Internal(format!(
+                "{}; restoring conditional advertisements: {restore}",
+                failure.0
+            )),
+            RuntimeCreatePeerFailureEffect::CompensationAmbiguous,
+        )
     }
 
     pub(super) async fn runtime_create_peer_classified(
@@ -1349,12 +1376,15 @@ impl PeerManager {
             PeerLifecycleError::Precondition(error)
         })?;
 
-        if let Err((error, effect)) = self.install_created_peer_gates(&peer, &next_config).await {
-            if let Some(slot) = &mut failure_effect {
-                **slot = effect;
+        let prior_gates = match self.install_created_peer_gates(&peer, &next_config).await {
+            Ok(prior) => prior,
+            Err((error, effect)) => {
+                if let Some(slot) = &mut failure_effect {
+                    **slot = effect;
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
+        };
         let (previous_config, bfd) = self.install_current_config(next_config);
         let failure = match bfd {
             // Without its member a strict neighbor would start ungated:
@@ -1377,25 +1407,22 @@ impl PeerManager {
                 )),
             },
         };
-        if let Some((error, effect)) = failure {
-            // Restoring the snapshot removes any member it added, except
-            // under a fenced coupling: that outcome stays ambiguous.
-            self.replace_current_config(previous_config);
-            if let Some(slot) = &mut failure_effect {
-                **slot = effect;
-            }
-            return Err(error);
+        let failure = match failure {
+            Some(failure) => Some(failure),
+            None => (self.add_peer(config, false).await.err())
+                .map(|error| (error, RuntimeCreatePeerFailureEffect::FullyCompensated)),
+        };
+        let Some(failure) = failure else {
+            return Ok(());
+        };
+        // Restoring the snapshot removes any member it added, except
+        // under a fenced coupling: that outcome stays ambiguous.
+        self.replace_current_config(previous_config);
+        let (error, effect) = self.undo_created_peer_gates(prior_gates, failure).await;
+        if let Some(slot) = &mut failure_effect {
+            **slot = effect;
         }
-        match self.add_peer(config, false).await {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                self.replace_current_config(previous_config);
-                if let Some(effect) = &mut failure_effect {
-                    **effect = RuntimeCreatePeerFailureEffect::FullyCompensated;
-                }
-                Err(error)
-            }
-        }
+        Err(error)
     }
 
     pub(super) async fn add_peer_with_admin_state(
@@ -2003,6 +2030,9 @@ impl PeerManager {
                 )
             })
             .ok_or_else(|| PeerLifecycleError::NotFound(peer.clone()))?;
+        // No config change drains a neighbor or ends its drain, so the live
+        // state wins over the one a replayed prior captured.
+        config.restore_graceful_shutdown = graceful_shutdown;
 
         let mut previous = self
             .delete_peer_for_reconfigure(
