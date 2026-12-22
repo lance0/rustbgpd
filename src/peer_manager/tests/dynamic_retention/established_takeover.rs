@@ -267,7 +267,25 @@ async fn wait_back_to_idle(mgr: &mut PeerManager, target: u64) {
 }
 
 /// Start an Established-takeover reconnect candidate and answer its OPEN.
+/// Use `offer_takeover` for an OPEN that the manager must refuse.
+/// When the old session answers the state query for that OPEN too late, the
+/// manager drops the candidate; connect again then, as a peer does.
 pub(super) async fn start_takeover(mgr: &mut PeerManager, open: OpenMessage) -> (TcpStream, u64) {
+    let old = mgr.peers[&key(MEMBER)].session_id();
+    loop {
+        let started = tokio::time::Instant::now();
+        let (new, candidate) = offer_takeover(mgr, open.clone()).await;
+        let dropped = mgr
+            .peers
+            .get(&key(MEMBER))
+            .is_some_and(|member| member.session_id() == old && member.pending_inbound.is_none());
+        if !dropped || started.elapsed() < super::super::super::PEER_QUERY_TIMEOUT {
+            return (new, candidate);
+        }
+    }
+}
+
+async fn offer_takeover(mgr: &mut PeerManager, open: OpenMessage) -> (TcpStream, u64) {
     let mut new = accept_at(mgr, MEMBER).await;
     let candidate = mgr.peers[&key(MEMBER)]
         .pending_inbound
@@ -728,7 +746,7 @@ async fn takeover_without_gr_and_with_different_router_id_matches_static() {
     until_retention(&rib_tx, peer, |installed, _| installed == 1).await;
 
     // OPEN without GR (higher router ID 10.0.0.99) -> dropped, old kept.
-    let (mut no_gr, _) = start_takeover(
+    let (mut no_gr, _) = offer_takeover(
         &mut mgr,
         plain_open(MEMBER_ASN, Ipv4Addr::new(10, 0, 0, 99)),
     )
@@ -1226,7 +1244,7 @@ async fn takeover_is_bounded_by_the_accept_rate_limit() {
 
     // The second accept is inside the burst; without Graceful Restart in its
     // OPEN the candidate is closed and the old session stays.
-    start_takeover(&mut mgr, plain_open(MEMBER_ASN, Ipv4Addr::new(10, 0, 0, 2))).await;
+    offer_takeover(&mut mgr, plain_open(MEMBER_ASN, Ipv4Addr::new(10, 0, 0, 2))).await;
 
     let mut second = accept_at(&mut mgr, MEMBER).await;
     assert!(mgr.peers[&key(MEMBER)].pending_inbound.is_none());
