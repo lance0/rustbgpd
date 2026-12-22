@@ -289,6 +289,7 @@ async fn a_transaction_leaves_a_member_accepted_after_its_commit_alone() {
         let command = PeerManagerCommand::BounceDynamicRangePeers {
             ranges: vec![range],
             purge_ranges: Vec::new(),
+            groups: vec!["edge".into()],
             reply,
         };
         let _ = Box::pin(mgr.dispatch_command(command)).await;
@@ -482,7 +483,8 @@ async fn a_member_whose_as_is_unknown_is_reset_only_if_every_as_is_accepted() {
             .bounce_dynamic_peers_for_ranges(&ranges, &[], u64::MAX)
             .await;
         assert_eq!(outcome.signaled, usize::from(!external_only), "{outcome:?}");
-        assert_eq!(outcome.kept.len(), usize::from(external_only));
+        let kept = mgr.members_left_running(|group| group == "edge");
+        assert_eq!(kept.len(), usize::from(external_only), "{kept:?}");
         rib_task.abort();
     }
 }

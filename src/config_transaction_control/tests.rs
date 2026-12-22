@@ -2153,6 +2153,7 @@ async fn fake_snapshot_peer_manager_recording_bounces_and_purges(
                 ranges,
                 purge_ranges,
                 reply,
+                ..
             } => {
                 let signaled = ranges.len();
                 bounce_calls.lock().await.push(ranges);
@@ -2708,6 +2709,10 @@ async fn fake_live_policy_peer_manager(
                             reset_sessions: Vec::new(),
                         }),
                 );
+            }
+            PeerManagerCommand::BounceDynamicRangePeers { ranges, reply, .. } => {
+                assert!(ranges.is_empty(), "a policy change resets no member");
+                let _ = reply.send(DynamicPeerBounceOutcome::default());
             }
             _ => panic!("unexpected peer-manager command in live-policy transaction test"),
         }

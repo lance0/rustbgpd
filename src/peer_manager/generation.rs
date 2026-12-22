@@ -49,6 +49,9 @@ pub(crate) struct ReloadGenerationReceipt {
     /// Peers this generation disabled whose sessions have not taken the stop
     /// yet.
     pub(crate) stops_pending: Vec<PeerKey>,
+    /// Dynamic members left on their old settings or policy, as
+    /// [`PeerManager::members_left_running`] names them.
+    pub(crate) left_running: Vec<String>,
     /// The dataset handles the generation runs, when it bound changed
     /// contents to new ones instead of publishing them in place.
     pub(crate) datasets: Option<rustbgpd_policy::datasets::DatasetBindings>,
@@ -63,6 +66,9 @@ impl std::fmt::Display for ReloadGenerationReceipt {
         )?;
         if !self.stops_pending.is_empty() {
             write!(formatter, " stops_pending={}", self.stops_pending.len())?;
+        }
+        if !self.left_running.is_empty() {
+            write!(formatter, " left_running={}", self.left_running.len())?;
         }
         Ok(())
     }
@@ -618,6 +624,7 @@ impl PeerManager {
             added: resolved.add.len(),
             removed: resolved.remove.len(),
             stops_pending: Vec::new(),
+            left_running: Vec::new(),
             datasets: (changed_datasets.is_empty() && !loaded_datasets.is_empty())
                 .then(|| candidate.policy.dataset_bindings.clone()),
         };
@@ -967,6 +974,9 @@ impl PeerManager {
             self.sync_dynamic_max_prefix_restart_for_group(name);
         }
         self.reconcile_stale_dynamic_max_prefix_restarts();
+        receipt.left_running = self.members_left_running(|name| {
+            crate::config::dynamic_group_changed(&prior_config, &self.current_config, name)
+        });
         for name in loaded_datasets {
             self.metrics.record_policy_dataset_loaded(name);
         }

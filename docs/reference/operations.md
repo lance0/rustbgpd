@@ -1310,7 +1310,11 @@ For `known_partial`, applied identities come from acknowledged reload operations
 and unapplied identities are planned operations that failed or were not reached.
 A `complete` reload can list `neighbors.stop <peer>` there: the reload disabled
 that neighbor, but its session had not taken the stop yet
-([Administrative state](reload-matrix.md#administrative-state)).
+([Administrative state](reload-matrix.md#administrative-state)). It can also
+list `neighbors.left_running <peer> (<what it kept>)`: a dynamic neighbor that no
+range would accept into its peer group again keeps its old policy, session
+settings or both
+([Which dynamic members are reset](reload-matrix.md#which-dynamic-members-are-reset)).
 One aggregate generation apply is one operation; startup-pinned fields and
 no-ops are absent. Each list retains
 at most 32 identities and reports total and omitted counts. Recovery-fenced

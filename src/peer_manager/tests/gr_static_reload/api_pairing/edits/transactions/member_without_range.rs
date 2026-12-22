@@ -1,68 +1,78 @@
-//! A live dynamic member whose peer group no range uses any more, across a
-//! confirmed transaction that is aborted or runs into its timeout.
+//! A live dynamic member whose peer group no range uses any more. A change to
+//! the group leaves it running and names it with what it kept.
 use super::*;
+use crate::config::{PreparedDatasetGeneration, plan_reload_peer_actions};
+use crate::peer_manager::generation::ReloadGenerationOutcome;
 
-/// The routes sent once the member's policy had time to move.
-async fn settled(daemon: &Daemon) -> usize {
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    daemon.sent().await
+/// Whether `text` names the member with exactly what it kept, or not at all.
+fn names(text: &str, kept: Option<&str>) -> bool {
+    match kept {
+        Some(kept) => text.contains(&format!(
+            "1 live dynamic session(s) left running: 127.0.0.7 ({kept}). "
+        )),
+        None => !text.contains("127.0.0.7"),
+    }
 }
 
-/// Commit `edit` beside the member and roll it back. A commit that changes
-/// what the member's group gives it says so: the member runs it, the reply
-/// names the member, or the transaction is refused and names it. The rollback
-/// is never refused, and the member then runs what it ran before the commit.
-async fn commit_then_roll_back(
+type Edit = fn(&mut Config);
+
+/// An edit beside a member, and what the member kept in the end: once it is
+/// committed, and once it is rolled back.
+struct Case {
     member: Member,
-    edit: fn(&mut Config),
-    concerns_member: bool,
-    expires: bool,
-) {
-    let (mut daemon, _socket, before) = Box::pin(member_beside_static(member, None)).await;
+    edit: Edit,
+    committed: Option<&'static str>,
+    rolled_back: Option<&'static str>,
+}
+
+/// Commit the edit and roll it back. The rollback is never refused, and
+/// neither step moves the member's policy. The reply and the recorded outcome
+/// name the member if the step changed what its group gives it and it does
+/// not run that.
+async fn commit_then_roll_back(case: Case, expires: bool) {
+    let (mut daemon, _socket, before) = Box::pin(member_beside_static(case.member, None)).await;
     daemon.sends(2, &"before the edit").await;
     let mut next = before.clone();
-    edit(&mut next);
-    let plan = daemon.plan(&next).await;
-    if concerns_member && plan.status == RuntimeConfigTransactionStatus::Rejected {
-        assert!(format!("{plan:?}").contains("127.0.0.7"), "{plan:?}");
-        daemon.stop();
-        return;
-    }
+    (case.edit)(&mut next);
     let timeout = if expires { 3 } else { 60 };
     let applied = daemon.apply_for(&next, "undo", timeout, async { true });
     let reply = applied.await.unwrap().human_text;
-    let committed = settled(&daemon).await;
+    assert!(names(&reply, case.committed), "{reply}");
+    assert_eq!(settled(&daemon).await, 2, "after the commit");
     if expires {
         let revert = persist(&mut daemon.persist, async { true });
         let revert = tokio::time::timeout(Duration::from_secs(10), revert).await;
         revert.expect("the timeout rolls the transaction back");
     } else {
-        daemon
+        let reply = daemon
             .abort("undo")
             .await
             .expect("the abort is not refused");
+        assert!(names(&reply.human_text, case.rolled_back), "{reply:?}");
     }
-    let mut status = RuntimeConfigTransactionStatus::Rejected;
+    let status = daemon.controller.status_fn();
+    let mut text = String::new();
     for _ in 0..200 {
-        status = daemon.plan(&before).await.status;
-        if status == RuntimeConfigTransactionStatus::Noop {
+        let request = proto::GetConfigTransactionStatusRequest::default();
+        let recorded = status(request).await.unwrap();
+        text = recorded.human_text;
+        let state = recorded.confirmation.unwrap().status();
+        if state != proto::ConfigTransactionConfirmationStatus::Pending {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(status, RuntimeConfigTransactionStatus::Noop);
-    let after = settled(&daemon).await;
-    assert_eq!(
-        after, 2,
-        "routes sent: {committed} committed, {after} after"
-    );
-    let named = reply.contains("127.0.0.7");
-    if concerns_member {
-        assert!(named || committed == 0, "the commit is silent: {reply}");
-    } else {
-        assert!(!named && committed == 2, "{committed} routes: {reply}");
-    }
+    assert!(names(&text, case.rolled_back), "{text}");
+    let plan = daemon.plan(&before).await;
+    assert_eq!(plan.status, RuntimeConfigTransactionStatus::Noop);
+    assert_eq!(settled(&daemon).await, 2, "after the rollback");
     daemon.stop();
+}
+
+/// The routes sent once the member's policy had time to move.
+async fn settled(daemon: &Daemon) -> usize {
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    daemon.sent().await
 }
 
 fn deny_member(config: &mut Config) {
@@ -92,60 +102,134 @@ fn deny_static_neighbor(config: &mut Config) {
     (config.policy.definitions).insert("other-out".into(), deny_all);
 }
 
-#[tokio::test]
-async fn abort_restores_a_member_after_a_policy_edit() {
-    Box::pin(commit_then_roll_back(
-        Member::Settled,
-        deny_member,
-        true,
-        false,
-    ))
-    .await;
+fn policy_edit() -> Case {
+    Case {
+        member: Member::Settled,
+        edit: deny_member,
+        committed: Some("policy"),
+        // It runs what the restored config says.
+        rolled_back: None,
+    }
+}
+
+fn session_change_waits_again() -> Case {
+    Case {
+        member: Member::Deferred,
+        edit: take_back_hold_time_and_deny_member,
+        committed: Some("policy"),
+        rolled_back: Some("session settings"),
+    }
+}
+
+fn session_edit() -> Case {
+    Case {
+        member: Member::Stale,
+        edit: change_both_hold_times_and_deny_member,
+        committed: Some("policy and session settings"),
+        rolled_back: Some("policy"),
+    }
+}
+
+/// The member is behind its group already, which this edit does not touch.
+fn unrelated_edit() -> Case {
+    Case {
+        member: Member::Stale,
+        edit: deny_static_neighbor,
+        committed: None,
+        rolled_back: None,
+    }
 }
 
 #[tokio::test]
-async fn timeout_restores_a_member_after_a_policy_edit() {
-    Box::pin(commit_then_roll_back(
-        Member::Settled,
-        deny_member,
-        true,
-        true,
-    ))
-    .await;
+async fn abort_leaves_a_member_after_a_policy_edit() {
+    Box::pin(commit_then_roll_back(policy_edit(), false)).await;
 }
 
 #[tokio::test]
-async fn abort_restores_a_member_whose_session_change_waits_again() {
-    let edit = take_back_hold_time_and_deny_member;
-    Box::pin(commit_then_roll_back(Member::Deferred, edit, true, false)).await;
+async fn timeout_leaves_a_member_after_a_policy_edit() {
+    Box::pin(commit_then_roll_back(policy_edit(), true)).await;
 }
 
 #[tokio::test]
-async fn timeout_restores_a_member_whose_session_change_waits_again() {
-    let edit = take_back_hold_time_and_deny_member;
-    Box::pin(commit_then_roll_back(Member::Deferred, edit, true, true)).await;
+async fn abort_leaves_a_member_whose_session_change_waits_again() {
+    Box::pin(commit_then_roll_back(session_change_waits_again(), false)).await;
 }
 
 #[tokio::test]
-async fn abort_of_an_accepted_session_edit_is_not_refused_as_mixed() {
-    let edit = change_both_hold_times_and_deny_member;
-    Box::pin(commit_then_roll_back(Member::Stale, edit, true, false)).await;
+async fn timeout_leaves_a_member_whose_session_change_waits_again() {
+    Box::pin(commit_then_roll_back(session_change_waits_again(), true)).await;
 }
 
 #[tokio::test]
-async fn timeout_of_an_accepted_session_edit_is_not_refused_as_mixed() {
-    let edit = change_both_hold_times_and_deny_member;
-    Box::pin(commit_then_roll_back(Member::Stale, edit, true, true)).await;
+async fn abort_leaves_a_member_beside_a_session_edit() {
+    Box::pin(commit_then_roll_back(session_edit(), false)).await;
 }
 
 #[tokio::test]
-async fn an_unrelated_edit_and_its_abort_leave_the_members_policy_alone() {
-    let edit = deny_static_neighbor;
-    Box::pin(commit_then_roll_back(Member::Stale, edit, false, false)).await;
+async fn timeout_leaves_a_member_beside_a_session_edit() {
+    Box::pin(commit_then_roll_back(session_edit(), true)).await;
 }
 
 #[tokio::test]
-async fn an_unrelated_edit_and_its_timeout_leave_the_members_policy_alone() {
-    let edit = deny_static_neighbor;
-    Box::pin(commit_then_roll_back(Member::Stale, edit, false, true)).await;
+async fn abort_leaves_a_member_beside_an_unrelated_edit() {
+    Box::pin(commit_then_roll_back(unrelated_edit(), false)).await;
+}
+
+#[tokio::test]
+async fn timeout_leaves_a_member_beside_an_unrelated_edit() {
+    Box::pin(commit_then_roll_back(unrelated_edit(), true)).await;
+}
+
+/// A reload gives the member a new policy, unless its session settings move
+/// too. The receipt then names it, once.
+#[tokio::test]
+async fn a_reload_names_a_member_it_leaves_on_its_old_settings() {
+    let deny_all = "[policy.definitions.deny-all]\ndefault_action = \"deny\"\n";
+    let config = range_config_with("permit-all", deny_all);
+    let (mut f, _socket) = Box::pin(range_client(config)).await;
+    f.mgr.delete_dynamic_range("127.0.0.0/24").unwrap();
+    let ran = f.mgr.peers[&key(SOURCE)].export_policy.clone();
+    let steps: [(Edit, &[&str]); 4] = [
+        (deny_member, &[]),
+        (
+            |config| {
+                let edge = config.peer_groups.get_mut("edge").unwrap();
+                edge.hold_time = Some(45);
+                edge.export_policy_chain = vec!["permit-all".into()];
+            },
+            &["127.0.0.7 (policy and session settings)"],
+        ),
+        (
+            |config| {
+                let edge = config.peer_groups["edge"].clone();
+                config.peer_groups.insert("unrelated".into(), edge);
+            },
+            &[],
+        ),
+        (
+            |config| {
+                config.peer_groups.remove("edge");
+            },
+            &["127.0.0.7 (policy and session settings)"],
+        ),
+    ];
+    let mut denied = None;
+    for (step, (edit, left)) in steps.into_iter().enumerate() {
+        let mut next = f.mgr.current_config.clone();
+        edit(&mut next);
+        let actions = plan_reload_peer_actions(&f.mgr.current_config, &next).unwrap();
+        let datasets = PreparedDatasetGeneration::default();
+        let reload = f.mgr.apply_reload_generation(next, actions, datasets);
+        let ReloadGenerationOutcome::Applied(receipt) = Box::pin(reload).await else {
+            panic!("step {step}: the reload applies");
+        };
+        assert_eq!(receipt.left_running, left, "step {step}");
+        let counted = receipt.to_string().contains(" left_running=1");
+        assert_eq!(counted, !left.is_empty(), "step {step}: {receipt}");
+        // Only the first step moves its policy.
+        let runs = f.mgr.peers[&key(SOURCE)].export_policy.clone();
+        assert_eq!(*denied.get_or_insert(runs.clone()), runs, "step {step}");
+        assert_ne!(runs, ran, "step {step}");
+    }
+    f.rib_task.abort();
 }

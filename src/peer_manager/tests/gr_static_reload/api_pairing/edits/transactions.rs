@@ -440,7 +440,9 @@ async fn abort_every_edit(range: Option<&str>) {
             let aborted = daemon.abort("undo").await;
             assert!(aborted.is_ok(), "{context}: {aborted:?}");
             assert_eq!(daemon.plan(&before).await.status, Status::Noop, "{context}");
-            // An edit that reached a stale member leaves it settled.
+            // After an abort the member runs what the restored config says,
+            // not an older policy it ran before: an edit that reached a stale
+            // member leaves it settled.
             let settled = reached && member == Member::Stale;
             daemon.sends(if settled { 1 } else { 2 }, &context).await;
             if settled {

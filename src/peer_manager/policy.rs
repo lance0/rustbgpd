@@ -8656,7 +8656,7 @@ impl PeerManager {
             )
     }
 
-    fn synthetic_policy_neighbor(
+    pub(super) fn synthetic_policy_neighbor(
         address: IpAddr,
         managed: &ManagedPeerState,
     ) -> crate::config::Neighbor {
@@ -9627,6 +9627,7 @@ impl PeerManager {
         }
         if let ConfigEvent::SetPeerGroup { name, .. } = &event {
             self.sync_dynamic_max_prefix_restart_for_group(name);
+            self.members_left_running(|group| group == name);
         }
         self.reconcile_stale_dynamic_max_prefix_restarts();
         // The two sets are disjoint: the reshape skips both kinds of member

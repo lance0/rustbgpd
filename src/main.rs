@@ -5072,10 +5072,15 @@ fn safe_sighup_target(bucket: &str, raw: &str, trace: &SighupReloadTrace) -> Str
     ) {
         return raw.to_string();
     }
+    // `<peer> (<what it kept>)`, which the daemon writes itself.
+    let words: &[u8] = match bucket {
+        "neighbors.left_running" => b" ()",
+        _ => b"",
+    };
     if raw.len() <= 128
-        && raw
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"._:-%[]".contains(&byte))
+        && raw.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || b"._:-%[]".contains(&byte) || words.contains(&byte)
+        })
     {
         raw.to_string()
     } else {

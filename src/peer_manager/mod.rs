@@ -3443,15 +3443,17 @@ impl PeerManager {
             PeerManagerCommand::BounceDynamicRangePeers {
                 ranges,
                 purge_ranges,
+                groups,
                 reply,
             } => {
-                let outcome = self
+                let mut outcome = self
                     .bounce_dynamic_peers_for_ranges(
                         &ranges,
                         &purge_ranges,
                         self.sessions_before_commit,
                     )
                     .await;
+                outcome.kept = self.members_left_running(|name| groups.iter().any(|g| g == name));
                 let _ = reply.send(outcome);
             }
             PeerManagerCommand::StageFibTables { tables, reply } => {

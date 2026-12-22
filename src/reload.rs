@@ -738,12 +738,13 @@ impl<'a> SighupMutationProgress<'a> {
         }
     }
 
-    /// Report a disabled neighbor whose session has not taken the stop yet: a
-    /// planned effect the receipt lists as unapplied.
-    fn record_pending_stop(&self, peer: &rustbgpd_api::peer_types::PeerKey) {
+    /// Report a planned effect that a session has not taken, for the receipt
+    /// to list as unapplied: the stop of a disabled neighbor, or the new
+    /// settings of a dynamic member that was left up.
+    fn record_unapplied(&self, bucket: &'static str, target: impl Into<String>) {
         if let Some(trace) = &self.trace {
             let mut trace = trace.lock().expect("SIGHUP trace poisoned");
-            trace.plan("neighbors.stop", peer.to_string());
+            trace.plan(bucket, target);
         }
     }
 
@@ -1634,7 +1635,7 @@ async fn hot_peer_step(
         ReloadDispatch::Replied(OwnedHotUpdatePeerOutcome::Success { stop_pending }) => {
             progress.mark_accepted_effect();
             if stop_pending {
-                progress.record_pending_stop(&peer);
+                progress.record_unapplied("neighbors.stop", peer.to_string());
             }
             Ok(())
         }
@@ -5204,7 +5205,10 @@ async fn reload_generation_route(
         Ok(ReloadGenerationOutcome::Applied(receipt)) => {
             progress.record_applied("generation.apply", "[config]");
             for peer in &receipt.stops_pending {
-                progress.record_pending_stop(peer);
+                progress.record_unapplied("neighbors.stop", peer.to_string());
+            }
+            for member in &receipt.left_running {
+                progress.record_unapplied("neighbors.left_running", member);
             }
             // The next reload stages dataset contents against the running handles.
             if let Some(datasets) = receipt.datasets.clone() {
@@ -9750,7 +9754,8 @@ hold_time = 90
         Applied,
         /// Bind changed dataset contents in new handles instead of publishing.
         AppliedWithNewHandles,
-        /// Every hot-updated peer is disabled with its stop still in line.
+        /// Every hot-updated peer is disabled with its stop still in line, and
+        /// a dynamic member keeps what it runs.
         AppliedStopsPending,
         RejectedNoEffect(&'static str),
         FullyCompensated(&'static str),
@@ -9829,6 +9834,10 @@ hold_time = 90
                                         && action.kind == config::ReloadPeerActionKind::HotUpdate
                                 })
                                 .map(|action| action.key.clone())
+                                .collect(),
+                            left_running: matches!(next, GenerationReply::AppliedStopsPending)
+                                .then(|| "10.0.0.9 (policy and session settings)".to_owned())
+                                .into_iter()
                                 .collect(),
                             policy_updated: 0,
                             hot_updated: count(config::ReloadPeerActionKind::HotUpdate),
@@ -10305,7 +10314,7 @@ hold_time = 90
     }
 
     /// The reload is complete, and its record names the disabled neighbor
-    /// whose session has not stopped yet.
+    /// whose session has not stopped yet and the member left running.
     #[tokio::test]
     async fn complete_generation_record_names_a_stop_in_line() {
         let initial = load_config_from_toml("stop-pending-prior", baseline_toml());
@@ -10343,7 +10352,12 @@ hold_time = 90
             .iter()
             .map(|effect| (effect.bucket.as_str(), effect.target.as_str()))
             .collect();
-        assert_eq!(unapplied, [("neighbors.stop", "10.0.0.2")]);
+        let left = "10.0.0.9 (policy and session settings)";
+        let want = [
+            ("neighbors.left_running", left),
+            ("neighbors.stop", "10.0.0.2"),
+        ];
+        assert_eq!(unapplied, want);
         std::fs::remove_file(path).unwrap();
     }
 
