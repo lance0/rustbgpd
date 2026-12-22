@@ -55,7 +55,7 @@ those.
 | FIB / dataplane: unicast Linux FIB install, ECMP, weighted multipath, BLACKHOLE discard | Shipped | Opt-in `[[fib_tables]]` (ADR-0061/0066/0068) |
 | Security: TCP MD5, GTSM, TCP-AO keyrings + live successor install/selection/deprecated-key deletion, native gRPC mTLS + tier authz | Shipped | TCP-AO BIRD-interop incl. observation-gated live rotation, deletion, and process-crash recovery from every durable phase config (M43); ADR-0062/0064 |
 | RPKI origin validation (6811 + 8210) | Partial | VRP table and policy match shipped; RTR epoch/reconnect-retention/identity/transaction-bound corrections shipped; M84 multi-cache RTR/ASPA epoch conformance lab shipped; per-cache RTR session visibility (`bgp_rpki_cache_connected`, `RpkiCacheDisconnected` alert, `rbgp doctor` session check) added |
-| ASPA verification | Partial | Role-aware verification and policy match shipped; RTR v2 replacement/withdrawal semantics shipped; M84 RTR/ASPA epoch conformance lab shipped; `rbgp rpki aspa` provider lookup and `rbgp rpki verify-path` added |
+| ASPA verification | Partial | Role-aware verification and policy match shipped; RTR v2 replacement/withdrawal semantics shipped; M84 RTR/ASPA epoch conformance lab shipped; `rbgp rpki aspa` provider lookup and `rbgp rpki verify-path` added; Valid and Unknown rank equally before `LOCAL_PREF` ([ADR-0148](../adr/0148-aspa-preference-parity.md)), explain output names the failing hop when the current ASPA table proves it, and `rs-config-render` renders ARouteServer ASPA verification from RTR (v0.89.0) |
 | Policy: prefix lists, named chains, actions, community/AS_PATH/validation match | Shipped | GoBGP-style chain evaluation; opt-in RFC 8212 explicit-policy enforcement (`ebgp_requires_policy`, ADR-0112) and per-peer outbound prefix limits (ADR-0113) shipped in v0.61.0 |
 | Policy: `.rpol` typed compiled language (ADR-0096) | Shipped | Named sets, `u32` parameters, in-language tests (`rbgp policy check`), live-RIB dry run (`rbgp policy test`), per-term explain traces + live hit counters (`rbgp policy stats`); M80 FRR route-map parity receipt |
 | BFD async + RFC 5882 coupling | Partial | M51 receipt revalidated green on current main by #1093 (`8b8f76e8`); receive-work budgeting and remote-AdminDown coupling corrections shipped; RFC 5883 multihop shipped with the M108 routed-loopback FRR receipt; authentication remains demand/interoperability gated by ADR-0117 |
@@ -331,6 +331,21 @@ for graceful shutdown of held families. A [one-hour run on the exact release
 build](../soaks/soak-rs-flagship-24h-2026-12-20.md#one-hour-release-build-run)
 then passed the same 22 gates, with 6 reloads and 2 trips; it is too short to
 judge memory growth.
+
+v0.89.0 (2026-12-22) adds separate BGP-LS and BGP-LS VPN limits,
+renders ASPA verification for ARouteServer users and explains which hop makes
+a path ASPA-invalid. ASPA Valid and Unknown paths now tie before `LOCAL_PREF`.
+A reload no longer briefly sends a route that both the old and the new
+configuration deny, and repeated graceful restarts keep or drop retained
+routes the same way whichever session arrives first. Strict BFD also holds
+unfinished handshakes. gNMI reports stale sessions as unknown, and FlowSpec
+listings show any-bit matches. The host-network container recipe now runs the
+daemon as uid 999. Before restarting, read the
+[upgrade notes](../../CHANGELOG.md) for Linux FIB metrics, that container
+recipe and the local gRPC socket permissions. The release needs
+`rustbgpd-wire` 0.30.1 and `rustbgpd-rpki` 0.12.1. The 24-hour route-server
+soak receipt is pending.
+
 Under the [release checklist](release-checklist.md#flagship-operating-proof), a
 qualifying 24-hour management-load soak on the selected candidate is what a
 flagship operating claim requires; a release may ship without one when this
@@ -369,9 +384,12 @@ remain visible without automatically blocking a release whose agreed gates pass.
   700-client × 400,400-route mixed run is now measured: shared cohort work cuts
   median completion p50 116.185x and median completion maximum 149.261x, while
   full-fleet delivery gaps regress 2.070x / 2.899x. The shared-cohort speedup
-  applies to permit-set-preserving (attribute-only) reloads. A small,
-  unchanged set of single-best export denials can stay on that path; any other
-  denial takes the authoritative fallback. Member resync
+  was measured on permit-set-preserving (attribute-only) reloads. A small set
+  of single-best export denials can stay on that path, including up to 1,024
+  prefixes in total that switch between permitted and denied when no moving
+  client has an outbound prefix limit; larger changes take the authoritative
+  fallback (see [RIB lifecycle](../reference/rib-lifecycle.md#policy-or-config-change)).
+  Member resync
   and the post-commit flush are now chunked (#935: commit/flush at most eight
   members per actor poll, dirty resync at most eight peers per tick); post-fix
   the reload `/readyz` peak at the 500-client × 1M shape fell from 1.6–2.4 s
@@ -1484,17 +1502,14 @@ gobmp/pmacct already terminate it into Kafka), and BGPsec.
   config (add-only, selection/deprecation `awaiting_peer`, and delete) and
   requires a fresh exact authenticated inventory plus route/session recovery;
   it does not claim persistence across a container or host reboot.
-- **Dataplane-aware readiness.** The shipped `/readyz` (and the bounded
-  `GetHealth`) probe scopes readiness to the **control-plane core** — PeerManager
-  + RIB responsiveness within a 200 ms deadline — and deliberately excludes the
-  dataplane actors (FIB / EVPN). So a wedged `fib_runtime` does
-  not fail `/readyz`: routes are no longer reaching the kernel even though the
-  RIB stays responsive. A future `/readyz?detailed=true` or a separate
-  `/dp-readyz` could surface per-dataplane-actor liveness for orchestrators that
-  want the stricter gate. Demand-shaped / v2 — the control-plane gate is the
-  right default (most readiness consumers want "is the BGP control plane up",
-  and folding a slow or optional dataplane actor into the default gate risks
-  flapping pods), so the stricter probe should be opt-in, not a redefinition.
+- ~~**Dataplane-aware readiness.**~~ **Shipped (v0.74.0; opt-in alpha).**
+  `/readyz` and the bounded `GetHealth` stay scoped to the **control-plane
+  core** (PeerManager and RIB responsiveness within a 200 ms deadline) and
+  deliberately exclude the dataplane actors, so a slow or optional dataplane
+  worker does not flap the default gate. `dataplane_readiness = true` under
+  `[global.telemetry]` adds a separate `/dp-readyz` probe that reports
+  progress of the configured FIB and EVPN workers, not forwarding or
+  convergence. See [HTTP probes](../reference/operations.md#http-probes).
 - ~~**Optimal Route Reflection (RFC 9107).**~~ **Shipped 2026-07-02**
   (ADR-0095, M76) — see
 ["Recently shipped" in the roadmap history](roadmap-history.md#recently-shipped-2026-07-0103-condensed--details-in-changelogadrs). The remaining ORR

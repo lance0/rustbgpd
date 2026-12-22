@@ -624,7 +624,7 @@ async fn versioned_json_wraps_existing_documents() {
             if matches!(command.first().copied(), Some("neighbor" | "summary")) {
                 ("2", "2.0")
             } else {
-                ("1", "1.6")
+                ("1", "1.7")
             };
         let mut args = vec!["--json"];
         args.extend_from_slice(command);

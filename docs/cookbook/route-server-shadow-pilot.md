@@ -432,14 +432,20 @@ measured shape. The receipts are dated same-host runs, not universal
 claims; each links its full method, configs, and raw artifacts:
 
 - At **700 route-server clients × 400,400 IPv4 routes** (the
+  [v0.84.0 cross-daemon receipt](../perf/cross-daemon-v0840-2026-11.md#memory),
+  two runs, measured 2026-11-22): rustbgpd's process-tree RSS settled at
+  **378 / 375 MiB** after the S2 reload leg and 402 / 396 MiB after the S3
+  flapstorm, with peak samples of 510 / 498 and 458 / 462 MiB. BIRD 3.3.3 had
+  the lower peak sample at both legs (414 / 420 and 347 / 372 MiB) and the
+  lower settled RSS at S3 (347 / 372 MiB).
+- The earlier dated run at the same shape (the
   [v0.74.0 cross-daemon receipt](../perf/cross-daemon-v0740-2026-10.md#memory-matrix-shapes),
   three runs, measured 2026-10-03 to 2026-10-04): rustbgpd's process-tree RSS
   settled at **369–373 MiB** after the S2 reload leg and 375–376 MiB after
   the S3 flapstorm, with peak samples of 511–544 MiB. BIRD 3.3.2 had the lower
   peak sample at both shapes (332–414 MiB); settled RSS was lower for
-  rustbgpd at S2 and mixed at S3. BIRD 3.3.3, released 2026-10-01, is not
-  yet re-measured at this shape.
-- The earlier dated run at the same shape (the July 2026 same-host
+  rustbgpd at S2 and mixed at S3.
+- An older dated run at the same shape (the July 2026 same-host
   matrix, v0.61.0 exact-tag refresh, runs A/B): settled RSS **412 / 410 MiB** after the reload leg, peak
   590 / 577 MiB. In the same runs BIRD 3.3.1 settled at 425 / 417 MiB
   and kept a clear advantage on that run's flapstorm leg (337 / 292 vs
@@ -632,10 +638,10 @@ around this pilot, consistent with [`SUPPORT.md`](../../SUPPORT.md)):
   best-effort attention from the maintainer, not a contract.
 - Performance receipts establish only their named fixtures, versions,
   and environments. The losses are part of the record: in the
-  [v0.74.0 cross-daemon receipt](../perf/cross-daemon-v0740-2026-10.md)
-  that reports rustbgpd's wins, OpenBGPD holds a smaller S2 reload stall,
-  and BIRD holds the lower peak RSS sample at both matrix shapes, with
-  flapstorm settled memory mixed.
+  [v0.84.0 cross-daemon receipt](../perf/cross-daemon-v0840-2026-11.md)
+  that reports rustbgpd's wins, OpenBGPD delivers the first re-announced
+  route sooner after a member flap, and BIRD holds the lower peak RSS sample
+  at both matrix shapes and the lower settled RSS after the flapstorm.
 - BIRD and OpenBGPD have well over a decade of documented IXP
   production behind them; rustbgpd does not. That gap is the reason
   this pilot is shaped to be zero-risk rather than an argument to
