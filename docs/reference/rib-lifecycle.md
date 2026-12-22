@@ -884,8 +884,9 @@ the difference, FlowSpec first
 (`begin_close_withdraws_flowspec_owed_to_an_evicted_group_member` in
 [`tests/outbound_owing/close_eviction.rs`](../../crates/rib/src/manager/tests/outbound_owing/close_eviction.rs)).
 The work grows with evicted receivers × the rows each was sent. FlowSpec is
-always compared in full. Nothing is compared for a receiver whose channel is
-closed or full. These withdrawals are not sent, and the receiver drops the
+always compared in full. For an evicted receiver nothing is compared once
+its channel is closed or full, and a refused family is not tried again.
+These withdrawals are not sent, and the receiver drops the
 routes when its session closes, or keeps them as stale if it negotiated
 graceful restart:
 
@@ -896,9 +897,11 @@ graceful restart:
 - any family's, for a receiver with an EVPN recovery reset pending;
 - any family's, for a receiver marked dirty without an eviction, which only
   the resync tick repairs;
-- a family's other than FlowSpec, for an evicted receiver that was sent more
-  than 4,096 rows of it;
-- a family's other than FlowSpec, while a selection hold covers that family;
+- unicast, labeled unicast, VPN or EVPN, for an evicted receiver that was
+  sent more than 4,096 rows of that table (IPv4 and IPv6 counted together),
+  except the owed keys a group member kept when it was evicted;
+- a family's other than FlowSpec, while a selection hold covers that family.
+  The withdrawal of a local blackhole route is exempt and still goes out;
 - unicast, for an evicted receiver, while a unicast release is still
   publishing;
 - BGP-LS and RT-Constrain, for a receiver evicted outside a group.

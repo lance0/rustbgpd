@@ -432,12 +432,23 @@ fn begin_close_reads_each_evicted_members_rules_once() {
     }
 }
 
-/// One ungrouped receiver that was sent keys `0..5` of `rotated` and of
-/// `other`, owes a withdrawal of each, and was evicted from `rotated`.
+/// [`evicted_holding`] five rows of each family.
 fn evicted_owing_two(
+    manager: RibManager,
+    rotated: (Afi, Safi),
+    other: (Afi, Safi),
+) -> (RibManager, Vec<Stalled>) {
+    evicted_holding(manager, rotated, other, 5)
+}
+
+/// One ungrouped receiver that was sent keys `0..5` of `rotated` and
+/// `0..held` of `other`, owes a withdrawal of each, and was evicted from
+/// `rotated`.
+fn evicted_holding(
     mut manager: RibManager,
     rotated: (Afi, Safi),
     other: (Afi, Safi),
+    held: u16,
 ) -> (RibManager, Vec<Stalled>) {
     manager.test_force_ungrouped = true;
     let mut families = vec![rotated, other];
@@ -447,15 +458,18 @@ fn evicted_owing_two(
     std::mem::forget(up(&mut manager, peer_v4(SOURCE), families.clone()));
     let peer = peer_v4(Ipv4Addr::new(10, 0, 61, 1));
     let mut rx = up(&mut manager, peer, families);
-    for family in [rotated, other] {
-        change(&mut manager, family, 0..5, [], 0);
+    for (family, held) in [(rotated, 5), (other, held)] {
+        for start in (0..held).step_by(CHUNK_ROWS) {
+            let end = held.min(start + u16::try_from(CHUNK_ROWS).unwrap());
+            change(&mut manager, family, start..end, [], 0);
+        }
         let mut rows = sent(&send_all(&mut rx)).0.len();
         // A refused tail drains as credit returns.
-        while rows < 5 && manager.resync_tick_pending() {
+        while rows < usize::from(held) && manager.resync_tick_pending() {
             manager.resync_dirty_peers_bounded();
             rows += sent(&send_all(&mut rx)).0.len();
         }
-        assert_eq!(rows, 5, "{family:?}");
+        assert_eq!(rows, usize::from(held), "{family:?}");
     }
     let credit = manager.outbound_credit_handle(peer);
     let charge = OutboundCharge::new(&credit, manager.outbound_row_credit());
@@ -516,39 +530,67 @@ fn begin_close_during_a_unicast_release_keeps_unicast_behind_another_family() {
     }
 }
 
-fn route_drops(manager: &RibManager) -> f64 {
-    counter_metric_value(&manager.metrics, "bgp_outbound_route_drops_total", &[])
+/// Every refused envelope counted so far, whatever the peer and reason.
+fn refusals(manager: &RibManager) -> f64 {
+    manager
+        .metrics
+        .registry()
+        .gather()
+        .iter()
+        .filter(|family| {
+            [
+                "bgp_outbound_route_drops_total",
+                "bgp_outbound_commit_refusals_total",
+            ]
+            .contains(&family.name())
+        })
+        .map(|family| {
+            let series = family.get_metric().iter();
+            series
+                .map(|metric| metric.get_counter().get_value())
+                .sum::<f64>()
+        })
+        .sum()
 }
 
-/// Rows whose withdrawals cannot be sent are not compared. The slots a
-/// channel has left go to `FlowSpec` first, and the refusal is counted.
+/// Rows whose withdrawals cannot be sent are not compared, and a table is not
+/// walked with no slot left. The slots a channel has go to `FlowSpec` first,
+/// and the refusal is counted once.
 #[test]
 fn begin_close_compares_no_rows_a_channel_has_no_room_for() {
     let rules = FLOWSPEC[0];
-    for (room, families, rows) in [
-        (0, vec![], 0),
-        (1, vec![rules], 5),
-        (2, vec![rules, L4], 10),
+    let vpn_rules = FLOWSPEC[3];
+    for (rotated, other, room, families, walked, compared) in [
+        (L4, rules, 0, vec![], 0, 0),
+        (L4, rules, 1, vec![rules], 5, 5),
+        (L4, rules, 2, vec![rules, L4], 10, 10),
+        // One walk serves both families; the second finds no slot.
+        (vpn_rules, rules, 1, vec![rules], 10, 5),
     ] {
-        let (mut manager, mut receivers) = evicted_owing_two(manager(CREDIT), L4, rules);
+        let case = format!("{rotated:?} {other:?} {room} slots");
+        let (mut manager, mut receivers) = evicted_owing_two(manager(CREDIT), rotated, other);
         let sender = manager.outbound_peers[&receivers[0].peer].clone();
         let permits: Vec<_> = sender
             .try_reserve_many(sender.capacity() - room)
             .unwrap()
             .collect();
-        let (read, drops) = (rows_read(&manager), route_drops(&manager));
-        let withdrawn = close_withdraws(&mut manager, &mut receivers);
+        let (read, before) = (rows_read(&manager), refusals(&manager));
+        let (rows, withdrawn) = close_walk(&mut manager, &mut receivers);
         let mut expected = BTreeSet::new();
         for family in families {
             expected.insert(name(family, 0));
-            if family == L4 {
+            if family == rotated {
                 expected.insert(name(family, 1));
             }
         }
-        assert_eq!(withdrawn, expected, "{room} slots");
-        assert_eq!(rows_read(&manager) - read, rows, "{room} slots");
+        assert_eq!(withdrawn, expected, "{case}");
+        assert_eq!(rows, walked, "{case}");
+        assert_eq!(rows_read(&manager) - read, compared, "{case}");
         let refused = if room < 2 { 1.0 } else { 0.0 };
-        assert!((route_drops(&manager) - drops - refused).abs() < f64::EPSILON);
+        assert!(
+            (refusals(&manager) - before - refused).abs() < f64::EPSILON,
+            "{case}"
+        );
         drop(permits);
     }
 }
@@ -568,4 +610,88 @@ fn begin_close_under_a_reload_hold_compares_no_rows() {
     let read = rows_read(&manager);
     assert_eq!(close_withdraws(&mut manager, &mut receivers), [].into());
     assert_eq!(rows_read(&manager), read);
+}
+
+/// Rows of the sent tables `BeginClose` walks, and what it withdraws.
+fn close_walk(manager: &mut RibManager, receivers: &mut [Stalled]) -> (usize, BTreeSet<String>) {
+    let (withdrawn, work) =
+        crate::manager::tests::grouped_move_work::measured(|| close_withdraws(manager, receivers));
+    (work.total("close rows walked"), withdrawn)
+}
+
+/// The families of one table share its walk: each row is read once.
+#[test]
+fn begin_close_walks_a_table_once_for_all_its_families() {
+    for (rotated, other) in [
+        (FLOWSPEC[0], FLOWSPEC[3]),
+        (FLOWSPEC[1], FLOWSPEC[2]),
+        (V6, V4),
+        (L6, L4),
+        (P6, P4),
+    ] {
+        let (mut manager, mut receivers) = evicted_owing_two(manager(CREDIT), rotated, other);
+        let (walked, withdrawn) = close_walk(&mut manager, &mut receivers);
+        let mut expected = both(rotated);
+        expected.insert(name(other, 0));
+        assert_eq!(withdrawn, expected, "{rotated:?} {other:?}");
+        assert_eq!(walked, 10, "{rotated:?} {other:?}");
+    }
+}
+
+/// The limit covers the rows walked, not the rows of one family: a few
+/// `IPv6` rows do not make the flush walk a large `IPv4` table.
+#[test]
+fn begin_close_walks_no_large_table_for_its_small_family() {
+    for (small, large) in [(V6, V4), (L6, L4), (P6, P4)] {
+        let (mut manager, mut receivers) = evicted_holding(manager(1 << 14), small, large, 4_092);
+        let (walked, withdrawn) = close_walk(&mut manager, &mut receivers);
+        assert_eq!(walked, 0, "{small:?} beside {large:?}");
+        assert_eq!(withdrawn, [].into(), "{small:?} beside {large:?}");
+    }
+}
+
+/// A group member keeps its keyed debt when it is evicted. The flush does not
+/// try those keys again after a refusal, so the refusal counts once.
+#[test]
+fn begin_close_tries_a_refused_group_member_once() {
+    for on_hold in [false, true] {
+        let mut manager = deferral_manager(vec![L4], CREDIT);
+        manager.test_force_ungrouped = false;
+        let (mut manager, mut receivers) = stalled(manager, L4, 1, 10);
+        evict(&mut manager, L4, &mut receivers);
+        let peer = receivers[0].peer;
+        assert!(manager.grouped_member_of(peer).is_some());
+        assert_ne!(manager.owed_key_count(peer, OwedFamily::IPV4_LABELED), 0);
+        let sender = manager.outbound_peers[&peer].clone();
+        let mut permits = Vec::new();
+        if on_hold {
+            let waiter = Ipv4Addr::new(192, 0, 2, 83);
+            std::mem::forget(connect_families(&mut manager, waiter, vec![L4], true));
+            assert!(manager.selection_deferred(L4));
+        } else {
+            permits.extend(sender.try_reserve_many(sender.capacity()).unwrap());
+        }
+        let (read, before) = (rows_read(&manager), refusals(&manager));
+        assert_eq!(close_withdraws(&mut manager, &mut receivers), [].into());
+        let counted = refusals(&manager) - before;
+        assert!(
+            (counted - 1.0).abs() < f64::EPSILON,
+            "on_hold={on_hold}: {counted}"
+        );
+        assert_eq!(rows_read(&manager) - read, if on_hold { 10 } else { 0 });
+    }
+}
+
+/// Above the limit nothing is compared, but the keys a group member kept are
+/// still tried.
+#[test]
+fn begin_close_sends_the_kept_keys_of_a_large_group_table() {
+    let mut manager = manager(1 << 14);
+    manager.test_force_ungrouped = false;
+    let (mut manager, mut receivers) = stalled(manager, L4, 1, 4_097);
+    change(&mut manager, L4, CHANGED..4_097, [], 8);
+    evict(&mut manager, L4, &mut receivers);
+    let (walked, withdrawn) = close_walk(&mut manager, &mut receivers);
+    assert_eq!(walked, 0);
+    assert_eq!(withdrawn, BTreeSet::from([name(L4, 0)]));
 }

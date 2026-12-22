@@ -6,4 +6,5 @@
   across a restart could keep applying a withdrawn rule. It tries once: a
   client whose outbound channel is full, or whose session closes first, can
   still miss them. The same attempt covers unicast, labeled unicast, VPN and
-  EVPN withdrawals for a client sent at most 4,096 routes of that family.
+  EVPN withdrawals for a client sent at most 4,096 routes of that kind, IPv4
+  and IPv6 counted together.
