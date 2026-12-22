@@ -2189,7 +2189,7 @@ impl RibManager {
                     || self.helper_stale_exempt.get(&peer).is_some_and(|carried| {
                         carried
                             .keys
-                            .range((*prefix, 0)..=(*prefix, u32::MAX))
+                            .range(super::peer_lifecycle::prefix_keys(*prefix))
                             .next()
                             .is_some()
                     })
