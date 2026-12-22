@@ -853,6 +853,65 @@ async fn limit_inside_a_departure_keeps_end_of_rib_behind_its_withdrawals() {
     assert!(table.0.is_empty());
 }
 
+/// The awaited neighbor drops after the limit with a table that is turned
+/// stale in pages: End-of-RIB follows the last page, and the routes kept for
+/// the helper are freed in pages of their own.
+#[tokio::test(start_paused = true)]
+async fn source_lost_after_the_limit_ends_the_wait_behind_its_paged_restart() {
+    const ROWS: u32 = 2_500;
+    let page = crate::outbound_credit::CHUNK_ROWS;
+    let start = Instant::now();
+    let mut manager = cold().with_eor_source_wait([source(X, &[V4])], start, start + MARKER);
+    manager.retention_page_rows = 16;
+    let _x = up(&mut manager, X, 1, open(&[V4]));
+    let octets: Vec<u8> = (0..=255).collect();
+    feed(&mut manager, X, 1, &octets, &[]);
+    let mut helper = up(&mut manager, HELPER, 1, helper_only());
+    let mut table = Table::stale(&octets);
+    assert_eq!(table.read(&mut helper, &octets), 0);
+    let owner = crate::manager::HoldWithdrawOwner::Peer(HELPER);
+    let host = |index| Ipv4Prefix::new(Ipv4Addr::from(0x0a02_0000 + index), 32);
+    manager.record_hold_exempt_withdrawn(
+        owner,
+        (0..ROWS).map(|index| (Prefix::V4(host(index)), 0)),
+        "helper_stale_exempt",
+    );
+    after(&mut manager, LIMIT).await;
+
+    manager.handle_update(RibUpdate::PeerGracefulRestart {
+        peer: X,
+        session_id: 1,
+        restart_time: 120,
+        stale_routes_time: 360,
+        peer_notification_gr: false,
+        gr_families: vec![(V4.0, V4.1)],
+        peer_llgr_capable: false,
+        peer_llgr_families: vec![],
+        llgr_stale_time: 0,
+    });
+    assert!(manager.paging_retention());
+    assert!(!manager.eor_sources_awaited(None));
+    while manager.source_departure.is_some() {
+        manager.settle_eor_now(HELPER);
+        assert_eq!(table.read(&mut helper, &octets), 0, "before its last page");
+        manager.advance_source_departure();
+    }
+    tick(&mut manager);
+    assert_eq!(table.read(&mut helper, &octets), 1);
+    let kept = |manager: &RibManager| {
+        let ledger = manager.hold_exempt_withdrawn.get(&owner);
+        ledger.map_or(0, std::collections::BTreeSet::len)
+    };
+    let mut left = kept(&manager);
+    assert!(usize::try_from(ROWS).unwrap() - left <= page);
+    while manager.unicast_release_runnable() {
+        manager.advance_unicast_release();
+        assert!(left - kept(&manager) <= page);
+        left = kept(&manager);
+    }
+    assert_eq!(left, 0);
+}
+
 /// A hold on IPv4 End-of-RIB ends while the helper is still dirty for IPv6
 /// alone, whose selection gate is closed: its IPv4 table was sent, so the
 /// marker leaves now and not with IPv6.
