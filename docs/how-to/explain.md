@@ -375,7 +375,7 @@ comparison to look at next.
 | Surface | What it answers |
 |---------|-----------------|
 | `rbgp policy test <file> --policy <p> --direction <d>` | Read-only dry run of a *candidate* policy against the live RIB: accepted/rejected/modified counts, term hits, per-attribute before/after diffs ([rpol-language.md](../reference/rpol-language.md)) |
-| `rbgp policy compare <file> --neighbor <addr> --policy <p> [--replace <member>]` | Read-only comparison of a candidate export chain with the chain installed for one peer: newly rejected, newly accepted and attribute-changed routes, with exact counts and capped samples ([rpol-language.md](../reference/rpol-language.md#comparing-a-candidate-with-the-installed-export-chain)) |
+| `rbgp policy compare <file> --neighbor <addr> --policy <p> [--replace <member>]` | Read-only comparison of a candidate chain with the chain installed for one peer (export; `--direction import` needs routes kept from before import policy): newly rejected, newly accepted and attribute-changed routes, with exact counts and capped samples ([rpol-language.md](../reference/rpol-language.md#comparing-a-candidate-with-the-installed-export-chain)) |
 | `rbgp policy check <file>` | Offline parse/typecheck plus the file's in-language `test` blocks — no daemon needed |
 | `rbgp policy stats --direction import\|export\|both` (alias `counters`) | Live per-term hit counters: which policy terms actually fire |
 | `rbgp config diff <candidate>` / `rbgp config plan <candidate>` | What a config change would touch, each field annotated hot-applied / session reset / restart required ([OPERATIONS.md](../reference/operations.md#config-diff-dry-run-reload)) |

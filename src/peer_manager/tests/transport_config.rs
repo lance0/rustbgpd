@@ -312,6 +312,7 @@ fn build_transport_config_reflects_every_transport_field() {
         next_hop_ownership_strict_peer: true,
         interpret_rfc1997: false,
         accept_origin_validation_state: true,
+        retain_pre_policy: true,
         rs_control_communities: true,
         remove_private_as: rustbgpd_transport::RemovePrivateAs::All,
         discard_path_attributes: std::sync::Arc::from([4, 8]),
@@ -378,6 +379,7 @@ fn build_transport_config_reflects_every_transport_field() {
         fast_external_failover,
         interpret_rfc1997,
         accept_origin_validation_state,
+        retain_pre_policy,
         rs_control_communities,
         remove_private_as,
         add_path_receive,
@@ -519,6 +521,7 @@ fn build_transport_config_reflects_every_transport_field() {
         t.accept_origin_validation_state, *accept_origin_validation_state,
         "accept_origin_validation_state"
     );
+    assert_eq!(t.retain_pre_policy, *retain_pre_policy, "retain_pre_policy");
     // RFC 7947 control communities: fixture value (true) differs from the
     // TransportConfig::new default (false) — a dropped assignment fails
     // here rather than shipping silently.
@@ -641,7 +644,8 @@ fn build_transport_config_carries_tcp_ao_key() {
 
 /// Two-path transport-construction parity. Sessions are built from two
 /// independent paths: `Config::resolve_neighbor` (snapshot-sync gRPC peer
-/// adds spawn directly from `resolved.transport_config`) and
+/// adds spawn from `resolved.transport_config`, with the manager's running
+/// cluster id) and
 /// `PeerManager::build_transport_config` (startup + reconcile). Fields have
 /// drifted between them before — the ADR-0073 explain knobs, and
 /// `cluster_id` (a gRPC-added iBGP RR client ran without `CLUSTER_LIST`
@@ -677,9 +681,12 @@ async fn resolved_transport_config_matches_build_transport_config() {
     // ASN/router-id/cluster-id), as the runtime-add path does.
     let mut config = mgr.current_config.clone();
     *config.neighbors = vec![neighbor.clone()];
-    let resolved = config
+    let mut resolved = config
         .resolve_neighbor(&neighbor)
         .expect("neighbor resolves");
+    assert_eq!(resolved.transport_config.cluster_id, None);
+    // As the runtime-add path does before it spawns the session.
+    resolved.transport_config.cluster_id = mgr.cluster_id;
 
     let pm_cfg = PeerManager::peer_manager_config_from_resolved(resolved.clone(), false);
     let rebuilt = mgr.build_transport_config(&pm_cfg);

@@ -1312,10 +1312,15 @@ impl PeerManager {
     }
 
     pub(super) fn recheck_bfd_permission(&mut self, peer: IpAddr) {
-        self.cancel_bfd_retry(peer, Some(BfdIntent::Start));
+        let superseded_start = self.cancel_bfd_retry(peer, Some(BfdIntent::Start));
         self.publish_bfd_scope(peer, None);
         if let Some(c) = self.bfd_coupling.as_mut() {
-            c.held_down.entry(peer).or_insert(BfdHold::Recheck);
+            let hold = c.held_down.entry(peer).or_insert(BfdHold::Recheck);
+            // BFD had already lifted this hold. The session can still have an
+            // earlier `Start` in its queue, so the next Down must reach it.
+            if superseded_start {
+                *hold = BfdHold::Recheck;
+            }
         }
     }
 

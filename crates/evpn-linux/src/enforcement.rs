@@ -6,9 +6,11 @@
 //! exactly which bridge / VXLAN / CE-facing ports would be targeted
 //! before we choose the concrete Linux primitive.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use rustbgpd_evpn::{
     BumEnforcementEntry, BumEnforcementReadiness, BumEnforcementStatus, BumEnforcementTable,
-    BumForwardingAction,
+    BumForwardingAction, EthernetSegmentIdentifier, EvpnInstanceId,
 };
 
 use crate::snapshot::{KernelLinkInfo, KernelSnapshot};
@@ -23,13 +25,17 @@ fn row_ports<'a>(
     snapshot: &KernelSnapshot,
     bridge: &KernelLinkInfo,
 ) -> Result<Vec<u32>, &'a str> {
+    let ports = snapshot
+        .bum_vlans
+        .get(&entry.bridge)
+        .map_or(&bridge.ce_port_ifindexes, |v| &v.ports);
     let Some(name) = &entry.port else {
-        return Ok(bridge.ce_port_ifindexes.clone());
+        return Ok(ports.clone());
     };
     match snapshot.bridge_ports.get(name) {
-        Some(port) if bridge.ce_port_ifindexes.contains(&port.ifindex) => Ok(vec![port.ifindex]),
+        Some(port) if ports.contains(&port.ifindex) => Ok(vec![port.ifindex]),
         None if snapshot.link_dump_incomplete && !snapshot.link_name_exists(name) => Err(name),
-        _ => Ok(bridge.ce_port_ifindexes.clone()),
+        _ => Ok(ports.clone()),
     }
 }
 
@@ -43,7 +49,22 @@ fn enforced_ports<'a>(
     bridge: &KernelLinkInfo,
 ) -> Result<Vec<u32>, &'a str> {
     let mut ports = row_ports(entry, snapshot, bridge)?;
-    if entry.drained {
+    if let Some(vlans) = snapshot.bum_vlans.get(&entry.bridge) {
+        // A drained row gives way in the same per-port vote as an
+        // elected non-DF. Only a VLAN carried on this port can veto it.
+        ports.retain(|port| {
+            vlans
+                .targets
+                .get(&entry.vni.as_u32())
+                .is_some_and(|&(vid, _)| {
+                    bridge.port_vlan_inventory.iter().any(|p| {
+                        p.ifindex == *port
+                            && !p.is_vxlan
+                            && crate::snapshot::vlan_rows_contain(&p.vlans, vid)
+                    })
+                })
+        });
+    } else if entry.drained {
         for other in intent.iter().filter(|other| {
             other.esi != entry.esi
                 && other.bridge == entry.bridge
@@ -56,6 +77,29 @@ fn enforced_ports<'a>(
     Ok(ports)
 }
 
+/// The ports that must be suppressed but whose suppression an interrupted
+/// link dump prevents. The link that it lacks can be the port itself, the port
+/// of another segment on the bridge, or the bridge. A segment without its own
+/// port is listed by its bridge.
+pub(crate) fn hidden_blocked_ports(
+    intent: &BumEnforcementTable,
+    snapshot: &KernelSnapshot,
+    undecided: &BTreeSet<SegmentService>,
+) -> BTreeSet<String> {
+    intent
+        .iter()
+        .filter(|entry| entry.action == BumForwardingAction::Suppress)
+        .filter(|entry| match snapshot.links.get(&entry.bridge) {
+            Some(_) if snapshot.bum_vlans.contains_key(&entry.bridge) => {
+                snapshot.link_dump_incomplete && undecided.contains(&(entry.esi, entry.vni))
+            }
+            Some(bridge) => enforced_ports(intent, entry, snapshot, bridge).is_err(),
+            None => snapshot.link_dump_incomplete && !snapshot.link_name_exists(&entry.bridge),
+        })
+        .map(|entry| entry.port.as_ref().unwrap_or(&entry.bridge).clone())
+        .collect()
+}
+
 /// Resolve desired BUM-enforcement rows against the current kernel
 /// link inventory.
 #[must_use]
@@ -63,9 +107,35 @@ pub fn build_bum_enforcement_status(
     intent: &BumEnforcementTable,
     snapshot: &KernelSnapshot,
 ) -> Vec<BumEnforcementStatus> {
-    intent
+    resolve_bum_enforcement(intent, snapshot).rows
+}
+
+/// One service of one segment.
+pub(crate) type SegmentService = (EthernetSegmentIdentifier, EvpnInstanceId);
+
+#[derive(Default)]
+pub(crate) struct BumResolution {
+    pub rows: Vec<BumEnforcementStatus>,
+    /// Ports that must flood although a VLAN on them wants suppression.
+    pub refused: BTreeSet<u32>,
+    /// Services on VLAN-aware bridges that want suppression on such a port.
+    pub flooding: BTreeSet<SegmentService>,
+    /// Services on VLAN-aware bridges whose ports or votes the lists of this
+    /// pass may not show, or whose bridge they lack. Their ports are left as
+    /// they are. One that is known to flood is also in `flooding`.
+    pub undecided: BTreeSet<SegmentService>,
+    pub extra_vlans: BTreeSet<(u32, u16)>,
+}
+
+pub(crate) fn resolve_bum_enforcement(
+    intent: &BumEnforcementTable,
+    snapshot: &KernelSnapshot,
+) -> BumResolution {
+    let mut votes = BTreeMap::<u32, Vec<usize>>::new();
+    let rows: Vec<_> = intent
         .iter()
-        .map(|entry| {
+        .enumerate()
+        .map(|(index, entry)| {
             let Some(link) = snapshot.links.get(&entry.bridge) else {
                 return BumEnforcementStatus {
                     esi: entry.esi,
@@ -81,9 +151,22 @@ pub fn build_bum_enforcement_status(
                 };
             };
 
-            let vxlan_ifindex = link.vxlan.as_ref().map(|v| v.ifindex);
-            let ports = enforced_ports(intent, entry, snapshot, link);
-            let readiness = if link.vxlan.is_none() {
+            let vlans = snapshot.bum_vlans.get(&entry.bridge);
+            let vxlan_ifindex = if let Some(vlans) = vlans {
+                vlans
+                    .targets
+                    .get(&entry.vni.as_u32())
+                    .map(|&(_, port)| port)
+            } else {
+                link.vxlan.as_ref().map(|v| v.ifindex)
+            };
+            let mut ports = enforced_ports(intent, entry, snapshot, link);
+            let readiness = if vlans.is_some_and(|v| v.stale) {
+                ports = Ok(Vec::new());
+                BumEnforcementReadiness::NotReady {
+                    reason: format!("bridge {} VLAN inventory incomplete", entry.bridge),
+                }
+            } else if vxlan_ifindex.is_none() {
                 BumEnforcementReadiness::NotReady {
                     reason: format!(
                         "bridge {} has no unique VXLAN port for VNI {}",
@@ -91,7 +174,7 @@ pub fn build_bum_enforcement_status(
                         entry.vni.as_u32()
                     ),
                 }
-            } else if link.ce_port_ifindexes.is_empty() {
+            } else if vlans.is_none() && link.ce_port_ifindexes.is_empty() {
                 BumEnforcementReadiness::NotReady {
                     reason: format!("bridge {} has no CE-facing ports", entry.bridge),
                 }
@@ -101,6 +184,13 @@ pub fn build_bum_enforcement_status(
                         "interrupted link dump does not show {name}, which may be a port of \
                          bridge {}",
                         entry.bridge
+                    ),
+                }
+            } else if vlans.is_some() && ports.as_ref().is_ok_and(Vec::is_empty) {
+                BumEnforcementReadiness::NotReady {
+                    reason: format!(
+                        "bridge {} has no matching CE port for VNI {}",
+                        entry.bridge, entry.vni
                     ),
                 }
             } else if ports.as_ref().is_ok_and(Vec::is_empty) {
@@ -114,6 +204,12 @@ pub fn build_bum_enforcement_status(
                 BumEnforcementReadiness::Ready
             };
 
+            let ce_port_ifindexes = ports.unwrap_or_default();
+            if vlans.is_some() {
+                for &port in &ce_port_ifindexes {
+                    votes.entry(port).or_default().push(index);
+                }
+            }
             BumEnforcementStatus {
                 esi: entry.esi,
                 vni: entry.vni,
@@ -121,11 +217,119 @@ pub fn build_bum_enforcement_status(
                 action: entry.action,
                 bridge: entry.bridge.clone(),
                 vxlan_ifindex,
-                ce_port_ifindexes: ports.unwrap_or_default(),
+                ce_port_ifindexes,
                 readiness,
             }
         })
+        .collect();
+    let mut result = BumResolution {
+        undecided: undecided_services(&rows, snapshot),
+        rows,
+        ..Default::default()
+    };
+    for (port, indices) in votes {
+        result.check_port(intent, snapshot, port, &indices);
+    }
+    result
+}
+
+/// Rows on VLAN-aware or missing bridges that are not ready while an old VLAN
+/// row or a missing link can be the reason.
+fn undecided_services(
+    rows: &[BumEnforcementStatus],
+    snapshot: &KernelSnapshot,
+) -> BTreeSet<SegmentService> {
+    rows.iter()
+        .filter(|row| row.readiness != BumEnforcementReadiness::Ready)
+        .filter(|row| match snapshot.bum_vlans.get(&row.bridge) {
+            Some(vlans) => vlans.stale || snapshot.link_dump_incomplete,
+            // The list can lack the bridge itself.
+            None => snapshot.link_dump_incomplete && !snapshot.link_name_exists(&row.bridge),
+        })
+        .map(|row| (row.esi, row.vni))
         .collect()
+}
+
+impl BumResolution {
+    fn check_port(
+        &mut self,
+        intent: &BumEnforcementTable,
+        snapshot: &KernelSnapshot,
+        port: u32,
+        indices: &[usize],
+    ) {
+        let first = &self.rows[indices[0]];
+        let bridge = &snapshot.links[&first.bridge];
+        let vlans = &snapshot.bum_vlans[&first.bridge];
+        let mut suppress = BTreeSet::new();
+        let mut bound = true;
+        let mut forward = None;
+        for &i in indices {
+            let row = &self.rows[i];
+            let vid = vlans.targets[&row.vni.as_u32()].0;
+            if row.action == BumForwardingAction::Allow {
+                forward = Some(vid);
+            } else {
+                suppress.insert(vid);
+                bound &= intent
+                    .get(row.esi, row.vni)
+                    .and_then(|e| e.port.as_ref())
+                    .and_then(|name| snapshot.bridge_ports.get(name))
+                    .is_some_and(|p| p.ifindex == port);
+            }
+        }
+        if suppress.is_empty() {
+            return;
+        }
+        // An incomplete link list can hide the vote of a VLAN, but not undo one.
+        let undecided = snapshot.link_dump_incomplete && forward.is_none();
+        let mut known = !undecided;
+        let reason = if let Some(members) = crate::snapshot::peer_sync_vlan_members(bridge, port) {
+            // Configured VLANs without a vote on this port must still
+            // forward. A bound AC also owns its non-EVPN VLANs (often 1).
+            let conflict = forward.or_else(|| {
+                // One without an instance first: its need is certain.
+                let needs = members.difference(&suppress).copied();
+                needs
+                    .filter(|vid| !bound || vlans.configured.contains(vid))
+                    .min_by_key(|vid| vlans.configured.contains(vid))
+            });
+            let Some(vid) = conflict else {
+                self.extra_vlans.extend(
+                    members
+                        .difference(&vlans.configured)
+                        .map(|&vid| (port, vid)),
+                );
+                return;
+            };
+            // A VLAN without an instance has no vote that could be hidden.
+            known |= !vlans.configured.contains(&vid);
+            format!("VLAN {vid} needs flooding; flood flags are port-wide")
+        } else {
+            "VLAN membership is ambiguous".into()
+        };
+        if !undecided {
+            self.refused.insert(port);
+        }
+        // The rows that forward get what they want.
+        for &i in indices {
+            let row = &mut self.rows[i];
+            if row.action == BumForwardingAction::Allow {
+                continue;
+            }
+            if undecided {
+                self.undecided.insert((row.esi, row.vni));
+            }
+            if known {
+                self.flooding.insert((row.esi, row.vni));
+            }
+            // Keep any safe dedicated ports even on a partially refused row.
+            row.ce_port_ifindexes.retain(|&p| p != port);
+            row.readiness = BumEnforcementReadiness::NotReady {
+                reason: format!("bridge {} CE port {port}: {reason}", row.bridge),
+            };
+        }
+    }
 }
 
 #[cfg(test)]
@@ -174,6 +378,54 @@ mod tests {
         assert_eq!(rows[0].vxlan_ifindex, Some(200));
         assert_eq!(rows[0].ce_port_ifindexes, vec![10, 11]);
         assert_eq!(rows[0].readiness, BumEnforcementReadiness::Ready);
+    }
+
+    /// Only an incomplete dump hides ports. A drained row is not applied while
+    /// the port of a forwarder is hidden, and no row is while its bridge is.
+    #[test]
+    fn hidden_blocked_ports_are_those_whose_suppression_is_not_applied() {
+        let bridge = || KernelLinkInfo {
+            bridge_name: "br100".to_string(),
+            ce_port_ifindexes: vec![10],
+            ..KernelLinkInfo::default()
+        };
+        let non_df = DfRole::NonDf;
+        for (segments, bridge_shown, incomplete, expected) in [
+            (vec![("eth2", non_df, false)], true, true, vec![]),
+            (vec![("eth3", non_df, false)], true, true, vec!["eth3"]),
+            (vec![("eth3", non_df, false)], true, false, vec![]),
+            (vec![("eth3", DfRole::Df, false)], true, true, vec![]),
+            (
+                vec![("eth2", non_df, true), ("eth3", DfRole::Df, false)],
+                true,
+                true,
+                vec!["eth2"],
+            ),
+            (vec![("eth2", non_df, false)], false, true, vec!["eth2"]),
+            (vec![("eth2", non_df, false)], false, false, vec![]),
+            (vec![("", non_df, false)], true, true, vec![]),
+            (vec![("", non_df, false)], false, true, vec!["br100"]),
+        ] {
+            let mut table = BumEnforcementTable::new();
+            for (seed, &(port, role, drained)) in (1..).zip(&segments) {
+                let row = table.insert(esi(seed), vni(100), role, "br100".to_string());
+                row.port = Some(port.to_string()).filter(|port| !port.is_empty());
+                row.drained = drained;
+            }
+            let mut snapshot = KernelSnapshot::new();
+            snapshot.link_dump_incomplete = incomplete;
+            snapshot.insert_bridge_port("eth2", 10, None);
+            snapshot.insert_link_name("eth2");
+            if bridge_shown {
+                snapshot.insert_link(bridge());
+            }
+            let hidden = hidden_blocked_ports(&table, &snapshot, &BTreeSet::new());
+            assert_eq!(
+                hidden.into_iter().collect::<Vec<_>>(),
+                expected,
+                "{segments:?} bridge_shown={bridge_shown} incomplete={incomplete}"
+            );
+        }
     }
 
     #[test]
