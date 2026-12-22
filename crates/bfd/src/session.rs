@@ -1052,4 +1052,22 @@ mod tests {
             "recovered Up packets carry no stale diagnostic"
         );
     }
+
+    #[test]
+    fn accessors_report_configured_and_learned_discriminator_and_interval() {
+        let mut config = cfg();
+        config.local_discriminator = 0x0000_00A5;
+        let (mut s, _) = Session::new(config).expect("non-zero discriminator");
+        assert_eq!(s.local_discriminator(), 0x0000_00A5);
+        assert_eq!(
+            s.remote_min_rx_interval_us(),
+            1,
+            "RFC 5880 §6.8.1 starts RemoteMinRxInterval at 1 us"
+        );
+
+        let mut packet = peer(SessionState::Down, 0);
+        packet.required_min_rx_interval = 123_456;
+        let _ = s.handle(Event::PacketReceived(packet));
+        assert_eq!(s.remote_min_rx_interval_us(), 123_456);
+    }
 }
