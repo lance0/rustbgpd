@@ -2390,6 +2390,9 @@ message ComparePolicyRoute {
   repeated string candidate_changes = 5;
   // Path ID the source peer sent; 0 without Add-Path.
   uint32 path_id = 6;
+  // Interface of the scoped (IPv6 link-local) neighbor named by peer; empty
+  // for a numbered neighbor.
+  string peer_interface = 7;
 }
 
 message ComparePolicyResponse {
@@ -2659,7 +2662,9 @@ message TestPolicyResponse {
   uint64 routes_evaluated = 3;
   uint64 accepted = 4;
   uint64 rejected = 5;
-  // Accepted routes whose attributes the policy changed.
+  // Accepted routes whose attributes or next hop the policy changed. For
+  // import, next-hop self is the address the source neighbor's session
+  // installs; without an Established session it counts as a change.
   uint64 modified = 6;
   repeated TestPolicyTermHits term_hits = 7;
   // Up to request.show_changes samples, in canonical
@@ -2668,6 +2673,9 @@ message TestPolicyResponse {
   // Up to request.show_rejected samples from currently retained,
   // post-policy routes, in the same canonical order as diffs.
   repeated TestPolicyRejectedRoute rejected_routes = 9;
+  // Diffs and rejected routes both stop where they would make the response
+  // too large. The counts always cover every evaluated route.
+  bool samples_truncated = 10;
 }
 
 // ---------------------------------------------------------------------------

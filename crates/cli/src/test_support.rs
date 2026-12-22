@@ -3532,6 +3532,7 @@ impl rustbgpd_api::proto::policy_service_server::PolicyService for MockPolicySer
                 installed_changes: vec!["local_pref unset -> 200".to_string()],
                 candidate_changes: vec!["local_pref unset -> 300".to_string()],
                 path_id: 7,
+                peer_interface: String::new(),
             }],
             ..Default::default()
         }))
