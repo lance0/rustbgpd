@@ -1764,6 +1764,7 @@ impl PeerManager {
                 config.gr_peer_restart_time_max,
                 config.local_ipv6_nexthop,
                 config.remove_private_as,
+                config.retain_pre_policy,
                 // The knobs the manager already runs for this neighbor.
                 false,
                 PEER_POLICY_UPDATE_TIMEOUT,

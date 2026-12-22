@@ -5634,6 +5634,13 @@ impl RibManager {
         if self.service_initial_member_replay() {
             return;
         }
+        self.walk_pending_registrations(false);
+    }
+
+    /// The registration queue's walk. With `input_waits` it takes only the
+    /// first client whose published table goes out in pages. A build keeps its
+    /// own busy turns, and a table sent in one turn would hold that input.
+    fn walk_pending_registrations(&mut self, input_waits: bool) {
         self.retire_abandoned_destination_prestage();
         // Only a walk that ends with every entry waiting records the wait.
         self.set_registration_slot_wait(false);
@@ -5652,6 +5659,10 @@ impl RibManager {
             if !waiting {
                 self.pending_initial_registrations.remove(index);
                 self.note_replay_slot_wait(peer, None);
+                continue;
+            }
+            if input_waits && !self.joins_in_pages(peer) {
+                index += 1;
                 continue;
             }
             // A replacement session or a changed export policy must retire its
@@ -5686,7 +5697,7 @@ impl RibManager {
             self.complete_deferred_registration(peer);
             return;
         }
-        self.set_registration_slot_wait(slot_waits);
+        self.set_registration_slot_wait(slot_waits && !input_waits);
         self.retire_unclaimed_founder_groups();
         if self.first_group_build.is_some() {
             self.advance_first_group_build();
@@ -10181,13 +10192,15 @@ impl RibManager {
             prestage_primary_since = None;
 
             // Private construction alternates with queued primary work. Ordinary
-            // registrations retain their existing priority behind queued imports.
+            // registrations stay behind queued imports, except that a client
+            // whose table goes out in pages joins after a bounded wait.
             let registering = self.first_group_build.is_some()
                 || self.registration_runnable()
                 || self.initial_member_replays.runnable();
             let handoff = self.slow_handoff_runnable();
             if registering || handoff {
-                if registration_primary_due && self.drain_ready_updates().await {
+                let boost = self.pcb_burst_due();
+                if !boost && registration_primary_due && self.drain_ready_updates().await {
                     primary_run.clear();
                     registration_primary_due = false;
                     continue;
@@ -10202,7 +10215,9 @@ impl RibManager {
                 registration_primary_due = true;
                 // Share this slot, not its page budget. A joining client
                 // must not wait for another peer's private table to retire.
-                if handoff && (!registering || handoff_due) {
+                if boost {
+                    self.advance_first_group_build();
+                } else if handoff && (!registering || handoff_due) {
                     // Finish the admitted distribution window before changing
                     // membership. Don't admit another batch ahead of this page.
                     if self.traced_route_chunk() {
