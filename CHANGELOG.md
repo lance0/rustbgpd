@@ -11,6 +11,610 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.89.0] — 2026-12-22
+
+### Security
+
+- An API candidate cannot import a protected credential as policy source
+  after someone renames the file. If an import points outside an allowed
+  directory or at a protected file, rustbgpd looks for the same relative
+  name under the remaining allowed roots. An unchanged reload no longer
+  grants access to a previously missing root that later appeared on disk.
+  An unreadable credential with a known file identity no longer blocks
+  unrelated imports. Imports from disk resolve as before.
+- `rbgp config import` no longer includes BIRD `define` values or secrets
+  from BIRD and FRR directives in its reports, including FRR `tacacs-server`
+  and `radius-server` keys and `snmp-server` communities. It flags
+  untranslated FRR key chains and omits values from GoBGP type errors.
+
+### Added
+
+- `max_prefixes_linkstate` and `max_prefixes_linkstate_vpn` limit accepted
+  BGP-LS and BGP-LS VPN objects separately, on a neighbor or peer group. Both
+  default to unlimited. `rbgp doctor` names the missing key for each family.
+- `rs-config-render` renders ARouteServer ASPA verification (1.25 and later)
+  when `cfg.rpki_aspas.source` is `rtr`. Client import policies reject or tag
+  ASPA-invalid routes, and exports drop them except for authorized blackhole
+  requests. Pass `--rtr-cache`. The renderer refuses a JSON or unset ASPA
+  source, `aspa_supported_by_target: false`, a client that enables ASPA while
+  the general switch is off, a "not performed" community, and
+  `tag_and_reject` together with ASPA import rejection.
+- `rbgp rib --prefix P --explain`, `ExplainBestPath` and `LookupBestPath` name
+  the customer and the excluded provider on an accepted ASPA-invalid path when
+  the current ASPA table proves the failing hop.
+- Release archives include the BIRD, FRR and GoBGP snapshot adapters in
+  `share/ribsnap/`. Debian and RPM packages install them under
+  `/usr/share/rustbgpd/ribsnap/`. Run them with Python 3 to prepare inputs
+  for `rbgp diff advertised` without a source checkout.
+- Release archives and packages also include the gRPC schema
+  (`share/proto/rustbgpd.proto`, or `/usr/share/rustbgpd/proto/` from a
+  package), starter files for a route server and a route reflector, and the
+  host-network container unit.
+
+### Changed
+
+- Export policy reloads repair routes that changed during preparation in
+  pages, so the RIB can answer reads without publishing a partial policy.
+  Some reloads avoid rebuilding the same export table twice. This includes
+  up to 1,024 new permits and denials combined for a single-best unicast
+  group without outbound prefix limits. Renaming a policy counts evaluations
+  under the new name without repeating denial events or sending updates.
+- The RIB repeats fewer export checks when clients in one update group have
+  different export settings. A reload that keeps the same routes allowed can
+  reuse results for up to 128 settings per route form, and other grouped
+  updates for up to eight per form. Before, the limit was eight per group.
+- Reloads use less memory when clients share export settings.
+  In a [full-table replay with four monitors](https://github.com/lance0/rustbgpd/pull/4563),
+  peak memory fell at the cost of longer worst-case RIB polls.
+- After a topology change, Optimal Route Reflection rebuilds the outbound
+  table for one affected client at a time, including after restart deferral.
+  Each client's End-of-RIB follows its routes.
+- Bursts of BGP connections and dynamic disconnects require less processing.
+  Growing advertised tables require less copying. Reconnecting EVPN and VPN
+  peers requires fewer repeated UPDATE size checks.
+- `rustbgpd-rpki` 0.12.1 and `rustbgpd-wire` 0.30.1 are compatible patch
+  releases; `rustbgpd-fsm` stays at 0.17.0. The RPKI crate carries the RTR
+  fixes below. The wire crate adds `is_valid_ipv4_nexthop` and prints FlowSpec
+  rules in the notation API and CLI listings use: `, ` between OR terms, ` & `
+  between AND terms, and `/match` or `/any` on every bitmask. The daemon's
+  FlowSpec debug logs, missing-rule errors and malformed UPDATE messages use
+  the same text.
+
+### Fixed
+
+#### Policy and reloads
+
+- A client waiting for its first table now gets the current export policy
+  after a dataset refresh. Since 0.85.0, a successful refresh could still
+  leave a newly denied route in that table or omit a newly allowed one.
+- A reload, rollback or live edit no longer makes a neighbor briefly accept or
+  receive a route that both the old and the new configuration deny. This could
+  happen when one change touched export policy together with conditional
+  advertisements, a dataset or route-server control settings, when it changed
+  several datasets that one policy reads, or while a neighbor waited to be
+  replaced or to reconnect. With `remove_private_as` or `local_ipv6_nexthop`,
+  the first UPDATE could also carry a private AS or a removed next hop.
+- When a reload changes datasets and also changes the policy, conditional
+  advertisements or export settings of a neighbor that reads one of them,
+  rustbgpd installs the policies that read any changed dataset again and
+  rebuilds their update-group tables. Policy counters continue when the rules
+  did not change. Every condition that reads a dataset changed in that reload,
+  including an unrelated neighbor's, takes effect at once, and a `settle_time`
+  already running for it ends early. To keep the delay, change the datasets
+  and the policy in two separate reloads. Other dataset changes are still
+  applied in place.
+- A sequential reload keeps `.rpol` import roots, the graph size limit and
+  the test requirement with the accepted policy files. `rbgp config effective`
+  resolves the imports after one reload, and `rbgp config diff` no longer
+  reports the same edit again.
+- A gNMI `Set`, and the abort, timeout or startup revert of a confirmed config
+  transaction, no longer remove an edit that waits for a restart from the config
+  file. They rewrote the file from the running config, so an accepted edit such
+  as `[global] worker_threads` disappeared without a warning and the next
+  restart did not apply it.
+- Replacing a dynamic range no longer gives the new neighbor an old
+  graceful-shutdown request or pending policy refresh. The accepting prefix,
+  peer group and configured ASN must all match. A configuration transaction
+  that changes a dynamic group's route-reflector role now also resets members
+  of a range that starts at the router ID.
+- Live dynamic neighbors no longer keep an old policy after one of these
+  edits reports success:
+  - a peer-group edit that takes back a session change that was waiting for a
+    reconnect, when a policy edit had skipped them in the meantime;
+  - a peer-group edit with a new policy and a session setting that does not
+    change theirs, such as writing out the default `hold_time`;
+  - a configuration transaction that changes their group's policy after their
+    `[[dynamic_neighbors]]` range was narrowed, replaced or removed, while
+    another range still uses the group.
+
+  A neighbor whose session settings wait for a reconnect still keeps its
+  policy until then. The policy event for a peer-group edit now also counts
+  the live dynamic neighbors that took the new policy.
+
+#### Graceful restart
+
+- If a new session replaced the old one while only the long-lived stale timer
+  still held a peer's routes, rustbgpd cleared the peer's whole table. It now
+  keeps the stale routes until End-of-RIB or the original timer, in every
+  family the new session still lists for LLGR.
+- When a peer restarts again before an earlier restart has finished, its
+  retained routes are handled the same way whether the new session arrives
+  before or after the old one ends. A family missing from the new Long-Lived
+  Graceful Restart (LLGR) capability loses its LLGR-stale routes at once, also
+  on later reconnects. A family missing only from the Graceful Restart (GR)
+  capability loses its GR-stale routes and keeps its LLGR-stale ones until
+  End-of-RIB or their original timer. A route refreshed after LLGR began is no
+  longer withdrawn when the new session lists its family for GR only.
+- `bgp_gr_active_peers` no longer stays at 1 when a returning peer has dropped
+  the last retained family. It reads 1 until the GR or LLGR wait of every
+  family has ended, which can be after the last stale route is gone. An
+  earlier LLGR timer keeps running if the peer now offers zero stale time.
+  `bgp_rib_prefixes` counts retained paths on reconnect and drops stale
+  paths removed at End-of-RIB.
+- A peer that reconnects under graceful restart is no longer refused while
+  its old session is busy with an outbound replay. The replay then ends with
+  `FAILED_PRECONDITION`; repeat `rbgp neighbor PEER replay-out` afterward.
+- A peer that reconnects with a different route-reflector client role gets
+  its new role applied to retained routes in every family. Non-clients could
+  receive a route meant for clients only or miss an eligible one.
+
+#### Route distribution
+
+- A new single-best client can make progress while a large peer leaves or
+  its graceful-restart timer expires. If repeated refreshes overflow the
+  repair log a fourth time, the daemon builds and sends the table in one turn
+  at a route-batch boundary. Other peers and reads can wait for that turn.
+  Clients that negotiate unicast and VPN FlowSpec can also join in pages while
+  the RIB holds no FlowSpec rules.
+- During a client's initial replay, routes that change behind it are now sent
+  in batches instead of one per turn, which shortens the wait for End-of-RIB.
+  Repeated changes to one prefix, an outbound prefix limit or a steady stream
+  of changes can still prolong this phase.
+- A slow receiver that has used up its send credit and is catching up on
+  unicast, labeled unicast, VPN, EVPN or FlowSpec now gets End-of-RIB after
+  its first table; continuous changes no longer hold back that marker. On
+  a slow dual-stack session, a busy IPv6 backlog no longer delays the IPv4
+  End-of-RIB and withdrawals. Ordinary FlowSpec catch-up processes up to 1,024
+  rules per step within the receiver's send credit. Refresh, replay and
+  updates before a synchronization marker can still cover a whole family at
+  once.
+- Readiness probes are answered while the RIB copies outstanding unicast,
+  labeled unicast, VPN, EVPN or FlowSpec changes for a route refresh, or
+  unicast changes for `rbgp neighbor PEER replay-out`. Other UPDATEs still
+  wait for that copy.
+- When many peers answer a route refresh at once, a small UPDATE from another
+  peer no longer waits behind all their replies.
+- At shutdown, rustbgpd now also tries to send the withdrawals owed to a
+  client that had fallen too far behind in unicast, labeled unicast, VPN or
+  EVPN, and any FlowSpec withdrawals that were dropped along with them. A
+  client that keeps routes across a restart could otherwise keep a withdrawn
+  route or rule. It tries once. A client can still miss withdrawals if its
+  queue is full, if its session closes first, or if it was sent more than
+  4,096 routes of one of the four types, counting IPv4 and IPv6 together.
+- Reloading or rolling back export policy no longer resets the reported age
+  of an unfinished outbound resync, including
+  `bgp_rib_outbound_dirty_oldest_seconds`.
+- Unicast Add-Path keeps a surviving path's outbound ID when another path
+  from the same peer leaves, changes rank or fails encoding. Best-path and
+  advertised-route explanations no longer claim a rejected path was sent.
+- When a renumbered neighbor's old and new identities both hold a route for
+  the same prefix, best-path selection now always picks the same one.
+- An export `set_next_hop` to a specific IPv6 address no longer sends the
+  previous router's link-local address with it.
+- A reflector keeps advertising its own RT-Constrain default even if a peer
+  advertises one with higher `LOCAL_PREF`. For local-AS memberships sent to
+  iBGP clients it uses its own `ORIGINATOR_ID` and a local next hop. Instead
+  of a loopback or IPv6 link-local next hop, it uses `local_ipv6_nexthop`
+  on IPv6 sessions if configured, otherwise the IPv4 router ID.
+
+#### BFD and link monitoring
+
+- Strict BFD now blocks new BGP connections and closes unfinished handshakes
+  unless BFD is Up or the peer reports `AdminDown`. This includes the time
+  after the peer ends its BFD shutdown and enters `Init` or reports `Down`. A
+  primary handshake in `OpenSent` or `OpenConfirm` closes with Cease/BFD Down
+  (6/10). An established session stays up while BFD starts again, but a BFD
+  timeout still tears it down, even if another BFD handshake has begun. Routes
+  retained by graceful restart stay while a reconnect waits for BFD, until a
+  BFD failure or the original timer ends them.
+- A strict neighbor on an IPv6 link-local address no longer connects over a
+  new interface index with permission from the old one.
+- Removing BFD from a neighbor now normally repeats `AdminDown` for about the
+  peer's detection time, so one lost packet no longer looks like a failure.
+  It is still sent only once if the peer asks for no packets, if the session
+  is already down, or when the daemon shuts down.
+- After one detection time without packets, BFD resumes slow transmission even
+  if the peer had asked for no packets or a very long interval.
+- Disabling a neighbor drains BFD even when stopping BGP fails. Changing
+  profiles while disabling clears the old hold. A delayed registration on
+  one interface can no longer stop BGP on another with the same address.
+  A full UDP send buffer no longer stalls other sessions' timers or reloads.
+- Fast external failover no longer closes healthy sessions when an interface
+  leaves a bridge or while interfaces change too fast to read a complete
+  list. After a burst of changes overruns the kernel socket, the link monitor
+  no longer keeps outdated interface state.
+
+#### Linux dataplane
+
+- A Linux unicast table over `max_routes` no longer adds routes or replaces
+  installed ones, even when another table rejects the same prefix. It still
+  withdraws routes that stop being eligible and restores installed routes
+  missing from the kernel.
+- The unicast FIB no longer claims, replaces or deletes a route that uses a
+  nexthop object (`nhid`) when it finds one in the kernel table. A route that
+  another program installs between that check and the write can still be
+  replaced. The FIB also finds its own IPv4 route when a static route shares
+  the table, metric and prefix, whatever their order in the kernel.
+- Narrowing a table's address families no longer hides routes still awaiting
+  withdrawal or deletes a foreign replacement. If the withdrawal itself
+  fails, the daemon now exits; read the upgrade notes before such an edit.
+- After a restart, rustbgpd also finishes an interrupted runtime table change
+  that was to or from an empty table list, or that another table change
+  followed. Removing all tables offline after any other change still leaves
+  their routes in the kernel. If you added a table beside another at runtime
+  and restart without it, rustbgpd can still withdraw that table's routes.
+- Shutdown withdraws FIB and BLACKHOLE routes even while the RIB is busy or a
+  kernel route dump was interrupted. They could stay installed until the next
+  start.
+- Before deleting a BLACKHOLE route, rustbgpd now checks that the kernel
+  still shows the expected discard, and leaves a foreign replacement alone. If
+  the dump fails, routes awaiting withdrawal show `failed/dump_failed` until
+  the next successful check, and an unconfirmed install stays visible as
+  `failed/install_unknown`. A missing or changed ownership file stops the
+  withdrawal before the kernel is touched. Shutdown keeps its five-second
+  budget. A route can still change between the check and deletion.
+- After a bridge with a VXLAN device is deleted and recreated, EVPN removes
+  the flood entries of VTEPs withdrawn in the meantime and repeats failed
+  remote-MAC changes. Broadcast and unknown-unicast traffic could keep going
+  to the old VTEP until a restart. A replacement bridge port that reuses an
+  interface index is programmed again after an earlier permanent failure.
+- A port that leaves its bridge no longer counts as an EVPN carrier loss,
+  which could drain an Ethernet Segment and withdraw its routes.
+- An Ethernet Segment port on a VTEP that is not the designated forwarder no
+  longer keeps flooding after it quickly leaves its bridge and joins again.
+  Linux turns flooding on at every join, so the CE could receive broadcast,
+  unknown-unicast and multicast frames twice. The daemon now turns flooding
+  off again.
+- EVPN waits at most two seconds for each kernel reply to an L3 or nexthop
+  write. An L3 route, neighbor or Router MAC write with an unknown result
+  pauses all EVPN L3 programming; L2 continues. After two dump intervals the
+  optional `/dp-readyz` probe returns HTTP 503. A lost nexthop reply no longer
+  lets another nexthop overwrite the new one.
+
+#### RPKI and ASPA
+
+- When a replacement RTR cache rejects v2 with a v1 Unsupported Protocol
+  Version error (code 4), rustbgpd retries in v1 and keeps the previous data
+  until End of Data or expiry. An unanswered hourly v2 probe no longer stops
+  a working v1 cache from refreshing.
+- An IPv4 or IPv6 Prefix message of the wrong length is now fatal: rustbgpd
+  drops that cache's data and asks for a full table. Data that expired before
+  it could be applied, or that arrived after the transaction deadline, is no
+  longer used. RPKI refreshes can release old validation data sooner.
+- Advertised route listings show the source's current RPKI and ASPA states
+  after a cache update, even when no UPDATE is sent. If the source is gone,
+  they keep the last advertised state. Single-best listings can still show the
+  local winner's states when a client received a different path from that peer.
+- With `local_revalidation`, routes keep their original receive time after an
+  RPKI or ASPA update, so route ages and MRT `originated_time` stay correct.
+
+#### Monitoring, API and CLI
+
+- `/readyz` and `GetHealth` no longer report success if shutdown or a
+  recovery fence intervenes. `GetHealth` names the actor whose reply it
+  first observed after the 200 ms deadline.
+- A BMP collector that closes an idle connection is reconnected without
+  waiting for the next BGP update. A collector still receiving its Loc-RIB
+  bootstrap at shutdown now gets the Loc-RIB Peer Down.
+- `rbgp events watch --backfill N` no longer loses live events outside the
+  last `N` matches. BFD watches accept `--neighbor`, and `policy_filtered`
+  accepts `--prefix` and `--family`. A first dataplane watcher no longer
+  misses a lasting change before the first poll.
+- `rbgp diff snapshot from-bmp --neighbor` checks the selected peers' route
+  counts without rejecting the capture over an unselected peer's statistics.
+- An eBGP FlowSpec rule covered by a locally injected unicast route now
+  reports `local_covering_unicast` instead of `originator_mismatch`.
+- Removing the RPM package no longer leaves empty rustbgpd directories.
+
+### Documentation
+
+- The Docker guides explain when directly connected eBGP routers and IPv6
+  peers need [host networking](docs/how-to/deployment.md#host-networking-and-privileged-bgp-ports).
+- The [EVPN reference](docs/reference/configuration.md#evpn_ip_vrfs)
+  clarifies when to restart: if rustbgpd started without an IP-VRF,
+  restart it with the first one configured. Later additions apply live.
+- The quickstart and migration guides cover port selection, BIRD 2 channel
+  names, observer limits, `per_client_best` checks and cutover rollback.
+  The policy reference shows compressed and full IPv6 literals.
+- The DDoS example shows the `operator` role required for remote injection
+  and how to monitor inbound and outbound updates with BMP. Grant this role
+  only to a trusted controller: it also permits administrative operations.
+- New guides cover
+  [moving GoBGP gRPC clients](docs/how-to/migrate-gobgp-grpc-clients.md) to
+  rustbgpd and
+  [injecting routes beside FRR on a SONiC switch](docs/cookbook/sonic-sidecar.md).
+  The SONiC setup was tested on one virtual switch build, not on hardware.
+- The RIB lifecycle reference explains when changes to existing routes can
+  delay a client's first table and End-of-RIB, and how changed denials add
+  work per client. The FlowSpec notes separate refused rates from received
+  ones and include the Route Distinguisher in VPN rule keys.
+
+### Upgrade notes
+
+#### Before restarting
+
+**Linux unicast FIB: migrating `metric = 0`**
+
+1. Change every `metric = 0` in `[[fib_tables]]` to a value from `1` to
+   `4294967295`. Config loads and `SetFibTable` now reject zero.
+2. Save a separate copy of `fib-owned.json`. Leave the original in place.
+   The daemon tries to save mismatched records in `fib-owned.json.stale`,
+   but a failed copy only logs a warning.
+3. Restart rustbgpd. It keeps ownership for unchanged tables but leaves
+   old metric-zero routes in the kernel, even after an interrupted change.
+4. To find leftovers, stop rustbgpd again and pause other route writers.
+   Substitute your table ID. Look for IPv4 routes with no metric shown
+   and IPv6 routes with metric `1024`.
+
+   ```sh
+   ip -4 route show table 1000 proto bgp
+   ip -6 route show table 1000 proto bgp
+   ```
+
+5. Delete only routes you can identify as old rustbgpd installs. The BGP
+   tag alone does not prove ownership. Substitute the actual prefix,
+   gateway, device and table in these single-next-hop examples.
+   **The IPv4 command can delete a route with any metric. Do not run it
+   if another route matches those selectors.**
+
+   ```sh
+   ip -4 route del 192.0.2.0/24 via 198.51.100.1 dev eth0 table 1000 proto bgp
+   ip -6 route del 2001:db8:1::/48 via fe80::1 dev eth0 table 1000 proto bgp metric 1024
+   ```
+
+   Start rustbgpd again and resume the other writers.
+
+**Host-network container run as root**
+
+The host-network container now runs the daemon as uid/gid 999. If you use the
+earlier root recipe, make these changes before you start the new image.
+Bridge-mode containers and other installs are not affected.
+
+1. Stop the service. Move `/etc/rustbgpd/rustbgpd-container.env` to
+   `/etc/default/rustbgpd-container` (`root:root`, mode 0644), remove the old
+   file and set `RUSTBGPD_IMAGE` to the new release.
+2. Give the host config and state directories to uid/gid 999. If the
+   environment file sets `RUSTBGPD_CONFIG_DIR` or `RUSTBGPD_STATE_DIR`, use
+   those directories instead of the defaults shown here. A state directory
+   left as root-owned `0700` stops the daemon from starting.
+
+   ```sh
+   sudo chown -R 999:999 /etc/rustbgpd /var/lib/rustbgpd
+   ```
+
+3. Install the new unit from `share/systemd/rustbgpd-container.service` in the
+   release archive, or from `examples/systemd/` in the release tag. The v0.88.0
+   archive has no unit file. If you had added `NET_ADMIN` or `NET_RAW`, add it
+   to the new unit's `--cap-add` options and all three `setpriv` capability
+   lists.
+4. Run `sudo systemctl daemon-reload` and start the service.
+
+For a plain `docker run`, change the ownership and use the new `setpriv`
+command. The
+[deployment guide](docs/how-to/deployment.md#host-networking-and-privileged-bgp-ports)
+has every command. Going back to v0.88.0 needs root ownership, the previous
+unit file and any capabilities you had added; the guide has those steps too.
+
+**ASPA: Valid and Unknown paths now tie**
+
+ASPA Valid and Unknown now tie before `LOCAL_PREF`. A Valid eBGP path no
+longer overrides a higher `LOCAL_PREF` on an Unknown path. Invalid still ranks
+below both. Before rolling out, review exits, advertised routes and ECMP
+groups where Valid and Unknown paths compete. Routers on different versions
+may choose different paths during the upgrade.
+
+**Other upgrade checks**
+
+- Run `rustbgpd --check` on the target host as the daemon user. On Linux
+  it exits 1 for an unsafe local gRPC socket directory or ancestor,
+  regardless of owner. Use `chmod go-w` on private directories. Ownership
+  mismatches and inaccessible paths produce notes. The check also rejects
+  trailing slashes, a final `.`, any `..` component and overlong socket names.
+- The Compose starter and labs copy the test token to a daemon-owned `0600`
+  file. On Linux, `--check --strict` also accepts systemd's `LoadCredential=`
+  pattern: a root-owned `0440` file with an ACL granting only the daemon
+  user additional read access. World-readable secrets still trigger warnings.
+- Use one MRT writer per directory. With a 255-byte filename limit, keep
+  `file_prefix` to 220 bytes for plain dumps or 217 for gzip. A dump whose
+  file name already exists now fails and keeps the existing file instead of
+  replacing it.
+- On IPv4 sessions with Extended Next Hop, IPv4 unicast now uses the local
+  IPv4 address for ordinary eBGP rewrites, next-hop self and injected self
+  routes, even when `local_ipv6_nexthop` is set. If that address is not a
+  valid BGP next hop (for example loopback), the configured IPv6 next hop is
+  still used. If a peer relies on the previous IPv6 next hop, set that address
+  explicitly with `set_next_hop` in export policy before upgrading. IPv6
+  transport, unnumbered sessions, reflected next hops and transparent
+  route-server exports are unchanged.
+- `rs-config-render` now sets `[rpki] local_revalidation = true` when any
+  member rejects ASPA-invalid routes on import. Applying that change requires
+  a restart. Budget memory for the retained input of every peer whose import
+  policy depends on RPKI or ASPA validation, in exchange for fewer route
+  refresh requests when a cache changes.
+
+#### Configuration and recovery
+
+- SIGHUP now rejects a TCP-AO rotation or a listener MD5 or GTSM edit that is
+  combined with both a policy change and an export setting change, even on
+  different peers. This includes changing a dynamic group's policy chain while
+  enabling `route_server_client`, and moving `remove_private_as` from a group
+  to its members while editing policy. Check with `rustbgpd --diff`. Split
+  the edit into two reloads: authentication first, then policy and export
+  settings together.
+- Upgrade `rustbgpd` before adding `max_prefixes_linkstate` or
+  `max_prefixes_linkstate_vpn` to a neighbor or peer group, even if a newer
+  `rbgp doctor` recommends them. Remove both keys before downgrading.
+  Older daemons reject configurations containing either key.
+  With `max_prefix_action = "block"`, use these limits rather than the
+  forbidden aggregate `max_prefixes`. Allow `linkstate` and `linkstate_vpn`
+  in `InboundPrefixLimitState.family` and on `bgp_max_prefix_*` metrics.
+- Reloads apply `[policy.explain]` and `[policy.reject_retention]` at the
+  next BGP establishment. Reset the neighbor to apply them now.
+- A transaction rollback now withdraws retained routes from dynamic peers
+  that could have used the discarded import policy. Peers already down
+  before the change keep their routes and timers.
+- EVPN now also reverses a manual `bridge link set ... flood on` on an
+  Ethernet Segment port that must not flood because the VTEP is not the
+  designated forwarder. Remove scripts that rely on it.
+- Before you remove an address family from `[[fib_tables]]`, check
+  `rbgp rib fib` and `bgp_fib_kernel_failures_total` and fix failed
+  withdrawals. If rustbgpd cannot withdraw a route of the removed family, it
+  puts the previous tables back, readiness fails and the daemon exits 70 five
+  seconds later, which ends every BGP session. Make the edit when a restart
+  is acceptable. v0.88.0 accepted the edit and could leave the route in the
+  kernel. Removing a whole table already worked this way.
+- A failed withdrawal during the transaction rollback above has the same
+  result. Both report `known_divergence` and block configuration changes, and
+  the API request may end without a reply. Fix the cause before you restart
+  and follow the [recovery procedure](docs/how-to/settlement-watchdog.md).
+- Check reconnect alerts and log parsers. The debug field `tcp_loss_failures`
+  is now `outbound_only_failures`. A received reset or configuration change
+  (Cease 6/4 or 6/6) clears both retry counts. Shutdown and deconfiguration
+  (6/2, 6/3) clear prior errors and allow inbound connections immediately.
+  Rejection (6/5) preserves earlier errors without adding one. These last
+  three causes slow outbound retries up to 60 seconds. Collision and BFD
+  Down (6/7, 6/10) use the base wait without changing the counts. Hard Reset
+  (6/9) follows the enclosed cause. A short envelope, prefix limit, resource
+  error or unknown cause still counts as an error (300-second cap). Neither
+  cap shortens the configured base before jitter.
+- If an edit in the config file waits for a restart (`rbgp config last-reload`
+  lists it), some operations now answer differently. After a gNMI `Set`,
+  `rbgp config rollback 1` is refused as restart-required until the restart;
+  before, it worked and lost the edit. A `Set` that affects only settings that
+  are not running yet returns `FAILED_PRECONDITION`; before, it reported success
+  and left the file as it was. `rbgp config apply` and `rbgp config rollback`
+  still write exactly the document that you supply or select, so restart first
+  to keep the edit. An aborted or expired confirmed transaction drops the edit,
+  with a warning, if a file that it names is missing. See
+  [Runtime changes rewrite the config file](docs/reference/operations.md#runtime-changes-rewrite-the-config-file).
+
+#### CLI and API consumers
+
+- `rbgp doctor` compares the configured BGP endpoints with startup binds
+  in `GetGlobal.bound_listeners`, also in `system/global.json` in support
+  bundles. A missing explicit bind fails the check (exit 2). A missing
+  wildcard family warns. With an older daemon, a successful TCP probe
+  only proves something answers on the port.
+- Doctor now trusts the daemon's administrative state over old events.
+  It reports holds even on stale reads, without a placeholder session
+  state. On fresh reads it warns about missing EVPN limits on enabled
+  iBGP peers and reflector clients, and any MD5 peer in `Connect` (check
+  `TcpExtTCPMD5Failure`). It also flags config timestamp changes just
+  after a daemon write.
+- Bad Peer AS and duplicate router ID logs and neighbor errors include the
+  received and expected values. The NOTIFICATION bytes are unchanged.
+  Configuration errors suggest `route_server_client` for `route_server`
+  and show how to loop over a set used with `route.as-path contains`.
+- `rbgp config import` can now exit 2 on more inputs. Review its report
+  before using the generated file. BIRD `block`, `warn` and `disable` and
+  FRR `warning-only` map to the closest `max_prefix_action`. Conflicting
+  actions across active families produce `shutdown` and a warning. Check
+  [limit and timer differences](docs/cookbook/route-server-migration.md#the-mechanical-first-step-bird-frr-and-gobgp)
+  before cutover.
+- An imported neighbor without a hold time gets rustbgpd's 90 seconds, not
+  BIRD's 240 or FRR's 180. Set `hold_time` if the old value matters.
+  Keepalives are always a third of the negotiated hold time.
+- For BIRD, multicast channels no longer become unicast. Ports other than 179,
+  `local` addresses on a neighbor and extra limit options are not carried
+  over; each gives a warning and exit 2.
+- For FRR, the importer keeps a neighbor's own remote AS or address family
+  when it conflicts with the peer group, but FRR itself may use the group's.
+  Compare the result with the running FRR configuration.
+  `neighbor PEER timers connect` is reported as not translated instead of
+  being read as a hold time: check `hold_time` in configurations imported by
+  an older `rbgp`. If
+  `no bgp default ipv4-unicast` leaves a neighbor with no family, the importer
+  now warns, because rustbgpd would turn on its default families: set
+  `families` or remove the neighbor.
+- For GoBGP, a neighbor's family list replaces the group's. The report lists
+  what you must carry over by hand: `enabled = false` on a family, limit
+  thresholds, Add-Path, GR and LLGR, per-family policy, extra timer sections,
+  keepalives without a hold time, misplaced fields, and zero limits that would
+  inherit a group limit.
+- `TestPolicy` and `rbgp policy test` now count and show only effective
+  attribute and next-hop changes. `rbgp policy stats` reports a failed
+  SIGHUP dataset read or parse (up to 512 bytes). The old snapshot stays
+  active. An accepted reload clears the error even if the data is unchanged.
+- `-j --json-version 1` documents now report `format_version` 1.7, because
+  best-path explanations gained the ASPA hop fields. Check the major version,
+  not an exact `1.6`. Neighbor and FlowSpec documents stay at 2.0.
+- `rbgp doctor` and `GetValidationPolicyPosture` report iBGP sessions as
+  `NOT_APPLICABLE` for ASPA instead of counting them as missing a policy.
+  A fleet with only iBGP sessions stays yellow for ASPA.
+- `ListBgpLsRibRoutes` and `rbgp rib bgpls --json` return an empty
+  `route_distinguisher` for SAFI 71, shown as `-` in text. A zero BGP-LS
+  VPN distinguisher still occupies eight bytes.
+- Controllers that parse `FlowSpecComponent.value` and scripts that read
+  `rbgp flowspec` text or JSON (`components` or `component_details`) must
+  accept `/any` on any-bit masks, for example `0x0012/any` instead of
+  `0x0012` for SYN or ACK. Re-read old listings. Older daemons reject
+  `/any`; stripping it changes the rule. Bare masks and `/match` still
+  require all masked bits on input. Listings spell out `/any` or `/match`.
+- `ListFibRoutes` and `rbgp rib fib` show at most 128 examples per table
+  and reason for peer and next-hop filter rejections. Use `sampling` for
+  totals. Text output can include `Sampling:` without `--limit` and omits
+  `max_routes` when JSON reports zero. `bgp_fib_routes_rejected_total`
+  counts each filter rejection once, even on a second lookup. It still
+  counts only sampled rows for `route_limit_exceeded`.
+
+#### Streams, logs and metrics
+
+- The daemon now accepts 64 concurrent `WatchEvents` calls across all gRPC
+  listeners. One client can use all 64 slots. Additional watches that reach
+  the handler return `RESOURCE_EXHAUSTED`. Share watches where possible.
+  At the HTTP/2 limit of 128 streams per connection across all services,
+  calls can wait or hit their deadline without receiving `RESOURCE_EXHAUSTED`.
+  Use a separate connection for ordinary calls if you keep many streams open.
+  When the gRPC server stops or restarts, it releases watch slots and reports
+  `UNAVAILABLE`. `rbgp watch` exits nonzero. Reconnect and check retained
+  history for missed events where available.
+- Filtered and unfiltered watchers can receive `StreamLagged` for missed
+  FIB or BFD events. `bgp_event_stream_lagged_total` counts shared losses
+  once before fan-out plus each subscriber's losses (`service="watch_events"`,
+  source `dataplane_route` or `bfd`). It can rise with no watchers.
+- gNMI no longer reports an unknown session as `IDLE`. A stale neighbor's
+  `session-state`, `established-transitions` and negotiated `peer-as` are
+  unknown. `Get` (including wildcards), `ONCE` and `POLL` return
+  `UNAVAILABLE` if they need one of those values. Initial `ON_CHANGE`
+  does the same for `session-state`, the only leaf it supports.
+  `SAMPLE` and heartbeats omit unknown leaves without deleting them or
+  interrupting other neighbors. A configured numeric `peer-as` stays readable.
+  `established-transitions` now counts entries into Established, so it is
+  one higher while the session is up.
+- gNMI `POLL` and `STREAM` subscriptions now end with `UNAVAILABLE` when
+  their listener shuts down or restarts, so clients must reconnect. A
+  `Subscribe` call that has not sent a request yet counts toward the limit of
+  64 subscriptions and must send its first one within a minute.
+- Remove unexpected keys on `global`, `neighbors` and `messages` from gNMI
+  requests. Send only one `SubscriptionList` per `STREAM`. Violations return
+  `INVALID_ARGUMENT`. Closing only the sending side still works.
+- gNMI dial-out allows ten seconds to connect, sends HTTP/2 pings every
+  six minutes and reconnects after 600 seconds without progress on a
+  nonempty queue.
+  `gnmi_dialout_connected` waits for Publish headers or a
+  data handoff observed on a 250 ms tick. A refusal before then no longer raises
+  `gnmi_dialout_resync_total`. `gnmi_dialout_queue_depth` includes terminal
+  errors. Match `session ended` instead of `subscription ended` in retry
+  logs. `code` and `error` now use `Some(...)` or `None`. Consecutive
+  connection failures warn once, then log at debug level; sending data
+  can reset both warning suppression and retry backoff.
+- `bfd_transmit_drops_total` counts failed or blocked UDP sends. The BFD
+  missing-socket warning now includes `multihop`. BLACKHOLE cleanup logs
+  include `context` when rustbgpd gives up ownership without deleting a route.
+- Allow `job="grouped_distribution"` and `cause="probe_cache_cap"` on
+  `bgp_rib_paced_fallback_total`. Hitting the cache limit means rustbgpd
+  has to repeat an export check, not that it dropped a route.
+
 ## [0.88.0] — 2026-12-20
 
 ### Added

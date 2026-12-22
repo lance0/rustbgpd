@@ -3,7 +3,7 @@
 This changelog covers the independently versioned `rustbgpd-rpki` crate.
 Daemon and workspace changes remain in the repository-level `CHANGELOG.md`.
 
-## 0.12.1 - 2026-12-20
+## 0.12.1 - 2026-12-22
 
 - If an hourly v2 probe fails while v1 data is still valid, `RtrClient`
   returns to v1 and waits another hour before trying v2 again.
@@ -15,6 +15,11 @@ Daemon and workspace changes remain in the repository-level `CHANGELOG.md`.
   size is now fatal corrupt data: `RtrClient` flushes that cache's held data
   and serial state and resynchronizes with a Reset Query, instead of keeping
   the previous table.
+- `VrpManager` no longer publishes a full table or serial update that expired
+  before it was applied. It removes that cache's data and asks for a full
+  table instead.
+- `RtrClient` now returns `RtrError::TransactionTimeout` when a response
+  finishes after the transaction deadline, instead of publishing it.
 
 ## 0.12.0 - 2026-12-20
 

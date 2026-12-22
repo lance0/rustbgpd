@@ -2346,12 +2346,13 @@ community-member  := community | COMMUNITY-PATTERN   # `65000:*`, `65000:1..9:*`
 asn-set-def       := "asn-set" IDENT "{" [asn-member ("," asn-member)*] "}"
 asn-member        := INT | ASN-RANGE | "PRIVATE_AS"   # `64500`, `64496..64511`
 as-path-set-def   := "as-path-set" IDENT "{" [STRING ("," STRING)*] "}"   # contextual; AS-path regexes
-fn-def      := "fn" IDENT "(" [param ("," param)*] ")" "->" "u32"
+fn-def      := "fn" IDENT "(" [fn-param ("," fn-param)*] ")" "->" "u32"
                "{" fn-let* value "}"               # contextual `fn`
+fn-param    := IDENT ":" "u32"
 fn-let      := "let" IDENT "=" value [";"]
 policy-def  := "policy" IDENT ["(" param ("," param)* ")"] "{" [default-decl] term* "}"
 default-decl := "default-action" ("accept" | "reject") [";"]   # contextual; before all terms
-param       := IDENT ":" "u32"
+param       := IDENT ":" ("u32" | "prefix-set" | "community-set" | "asn-set" | "community" | "ip")
 term        := "term" IDENT "{" stmt* "}"
 stmt        := if-stmt | let-stmt | for-stmt | call-stmt | action [";"]
 call-stmt   := "apply" IDENT ["(" call-arg ("," call-arg)* ")"] [";"]
@@ -2359,22 +2360,27 @@ call-arg    := INT | IDENT | community | IP          # checked against the param
 let-stmt    := "let" IDENT "=" value [";"]        # contextual `let`
 for-stmt    := "for" IDENT "in" for-source "{" stmt* "}"   # contextual `for`
 for-source  := "route" "." ("communities" | "as-path") | IDENT   # IDENT: asn-set
-if-stmt     := "if" expr "{" body-stmt* "}" ["else" "{" body-stmt* "}"]
-body-stmt   := let-stmt | call-stmt | action [";"]
-action      := "accept" | "reject"
+if-stmt     := "if" expr "{" body-stmt* "}" ("else" "if" expr "{" body-stmt* "}")*
+               ["else" "{" body-stmt* "}"]
+body-stmt   := if-stmt | let-stmt | call-stmt | action [";"]   # `if` nests at most four levels
+action      := "accept" | "done" | "reject"       # contextual `done`
              | "break" | "continue"               # loop bodies only
              | "set" ("local-pref" | "med") value
-             | "set" "next-hop" (IP | "self")
+             | "set" "next-hop" (IP | "self" | IDENT)     # IDENT: `ip` parameter
              | ("add" | "remove") ("community" | "large-community" | "ext-community") community
-             | ("add" | "remove") "community" IDENT      # binding-valued
+             | ("add" | "remove") "community" IDENT      # `community` parameter or binding
+             | "remove" ("community" | "ext-community") "*"
+             | "remove" "large-community" ("*:*:*" | INT ":*:*")   # one token, no spaces
              | "remove" community-kw ["not"] "in" IDENT     # IDENT: community-set; contextual `not`
-             | "prepend" "as" (u32arg | "self" | "peer" | "origin" | "path-first") INT
+             | "remove" "any-community" "in" IDENT          # IDENT: community-set
+             | "prepend" "as" (u32arg | "self" | "peer" | "origin" | "path-first") u32arg
 expr        := and ("||" and)*
 and         := unary ("&&" unary)*
-unary       := "!" unary | "(" expr ")" | "apply" "(" IDENT ["(" u32arg,* ")"] ")" | predicate
+unary       := "!" unary | "(" expr ")" | "apply" "(" IDENT ["(" call-arg,* ")"] ")" | predicate
              | IDENT [arith-tail] ("=="|"!="|">="|"<=") value     # binding/parameter LHS
              | IDENT "in" IDENT            # binding vs asn-set / community-set
-predicate   := field (("=="|"!="|">="|"<=") (rhs | value) | "in" IDENT | "has" community
+predicate   := field (("=="|"!="|">="|"<=") (rhs | value) | "in" IDENT
+             | "has" (community | IDENT)            # IDENT: `community` parameter
              | "matches" STRING | "contains" u32arg)
              | field arith-tail ("=="|"!="|">="|"<=") value    # LHS arithmetic
              | "exists" field                                  # contextual `exists`
@@ -2389,11 +2395,14 @@ u32arg      := INT | IDENT          # parameter reference
 test-def    := "test" IDENT "{" dataset-override* route-block [peer-block] expect+ "}"
 dataset-override := "dataset" IDENT "{" [member ("," member)*] "}"   # content for a declared dataset
 expect      := "expect" (call | "chain" "[" call ("," call)* "]") "=="   # contextual `chain`
-               (("accept"|"reject") ["with" assertion,*] | "error" [IDENT])   # IDENT: error kind
-call        := IDENT ["(" INT,* ")"]
+               (("accept"|"reject") ["with" ["only"] assertion,*] | "error" [IDENT])   # IDENT: error kind
+call        := IDENT ["(" call-arg,* ")"]
 assertion   := ("local-pref" | "med") INT | "next-hop" (IP | "self")
              | "prepend" "as" INT INT | "prepend" STRING   # STRING: ASNs, leftmost first
              | ["removes" | "without"] community-kw COMMUNITY   # contextual `removes`/`without`
+             | "not" "removed" community-kw COMMUNITY       # contextual `not`/`removed`
+             | "removes" ("community" | "ext-community") "*"
+             | "removes" "large-community" ("*:*:*" | INT ":*:*")
              | "without" ("local-pref" | "med" | "next-hop" | "prepend")
 community-kw := "community" | "large-community" | "ext-community"
 ```

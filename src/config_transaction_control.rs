@@ -15,13 +15,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use tokio::sync::{Mutex, mpsc, oneshot, watch};
+use tokio::sync::{Mutex, Semaphore, mpsc, oneshot, watch};
 
 use rustbgpd_api::health_probe::DaemonGate;
 use rustbgpd_api::owner_publication::{
     OWNER_PUBLICATION_TIMEOUT, dispatch_configured_owner_publication,
 };
-use rustbgpd_api::peer_types::ConfigPersistCommitOutcome;
 use rustbgpd_api::peer_types::ConfiguredOwnerPublicationOperation;
 #[cfg(test)]
 use rustbgpd_api::peer_types::ResolvedPeerPolicy;
@@ -30,6 +29,7 @@ use rustbgpd_api::peer_types::{
     PeerLifecycleError, PeerManagerCommand, PeerManagerNeighborConfig, PeerReconfigureError,
     RuntimeConfigTransactionPlanError, RuntimeConfigTransactionStatus,
 };
+use rustbgpd_api::peer_types::{ConfigPersistCommitOutcome, ConfigPersistError};
 use rustbgpd_api::proto;
 use rustbgpd_api::runtime_config_settlement::{
     OwnedRuntimeConfigOperation, OwnedRuntimeConfigRequestContext, RuntimeConfigOperationKind,
@@ -91,6 +91,8 @@ pub struct ConfigTransactionController {
     confirm_v3_launch: Option<crate::confirm_journal::v3::LaunchIdentity>,
     state_directory: Option<Arc<crate::PinnedRuntimeStateDirectory>>,
     v3_residue_cleanup_active: Arc<AtomicBool>,
+    /// Admits one [`Self::check_documents`] at a time.
+    document_check: Arc<Semaphore>,
     settlement: Option<(RuntimeConfigSettlementWatchdog, DaemonGate)>,
     #[cfg(test)]
     v3_residue_cleanup_spawn_fail: Arc<AtomicBool>,
@@ -136,11 +138,17 @@ struct PendingConfirmedTransaction {
     /// cleared once the revert owns the coordinator or the deadline is reset,
     /// and leaves with the pending entry on confirm/abort/replacement.
     auto_revert_overdue_warnings: u32,
-    /// The exact immutable pre-transaction object retained by disk-backed
-    /// authority and reused by live abort/timeout planning.
+    /// The config that ran before the transaction, restored live by abort
+    /// and timeout.
     prior_snapshot: Arc<AcceptedConfigSnapshot>,
+    /// The accepted config file before the transaction, written back by
+    /// abort, timeout and boot revert if it still validates. It differs from
+    /// `prior_snapshot` when a reload accepted an edit that waits for a
+    /// restart.
+    prior_document: Arc<AcceptedConfigSnapshot>,
     /// Disk-backed v3 authority. The raw object owns the prior bytes; live
-    /// rollback reuses `prior_snapshot` and retains no duplicate full String.
+    /// rollback reuses the snapshots above and retains no duplicate full
+    /// String.
     v3_files: Option<Arc<crate::confirm_journal::v3::PendingFiles>>,
 }
 
@@ -440,6 +448,7 @@ impl ConfigTransactionController {
             confirm_v3_launch: None,
             state_directory: None,
             v3_residue_cleanup_active: Arc::new(AtomicBool::new(false)),
+            document_check: Arc::new(Semaphore::new(1)),
             settlement: None,
             v3_residue_cleanup_spawn_fail: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
@@ -462,6 +471,7 @@ impl ConfigTransactionController {
             confirm_v3_launch: None,
             state_directory: None,
             v3_residue_cleanup_active: Arc::new(AtomicBool::new(false)),
+            document_check: Arc::new(Semaphore::new(1)),
             settlement: None,
             #[cfg(test)]
             v3_residue_cleanup_spawn_fail: Arc::new(AtomicBool::new(false)),
@@ -612,7 +622,7 @@ impl ConfigTransactionController {
         if let Some(confirmed) = confirmed {
             self.begin_confirmed_apply(&confirmed.confirm_id).await?;
             let result = self
-                .apply_confirmed_locked(request, confirmed.clone(), preloaded, progress, true)
+                .apply_confirmed_locked(request, None, confirmed.clone(), preloaded, progress, true)
                 .await;
             if !matches!(
                 result,
@@ -636,6 +646,7 @@ impl ConfigTransactionController {
             apply_config_transaction_locked_with_preloaded(
                 &self.deps,
                 request,
+                None,
                 Some(preloaded),
                 Some(peer_mgr_internal_tx),
                 progress,
@@ -646,7 +657,7 @@ impl ConfigTransactionController {
             .map(|(response, _)| response)
             .map_err(ApplyFailure::into_apply_error)
         } else {
-            self.apply_locked(request, None, progress, true).await
+            self.apply_locked(request, None, None, progress, true).await
         }
     }
 
@@ -661,7 +672,12 @@ impl ConfigTransactionController {
         transaction_config_snapshot_accepted(&self.deps.peer_mgr_tx, &accepted).await
     }
 
-    async fn accepted_prior_snapshot(&self) -> Result<Arc<AcceptedConfigSnapshot>, String> {
+    /// The accepted config file, and the running config under the same source
+    /// provenance. A reload keeps an edit that waits for a restart in the
+    /// first only.
+    async fn accepted_prior_snapshot(
+        &self,
+    ) -> Result<(Arc<AcceptedConfigSnapshot>, Arc<AcceptedConfigSnapshot>), String> {
         if let Some(accepted_rx) = &self.accepted_rx {
             // Bind provenance before awaiting the peer-manager snapshot.  A
             // concurrent SIGHUP may advance the watch channel while that reply
@@ -670,12 +686,16 @@ impl ConfigTransactionController {
             let accepted = accepted_rx.borrow().clone();
             let runtime =
                 transaction_config_snapshot_accepted(&self.deps.peer_mgr_tx, &accepted).await?;
-            return accepted.derive_config(runtime);
+            let runtime = accepted.derive_config(runtime)?;
+            return Ok((accepted, runtime));
         }
         #[cfg(test)]
-        return Ok(AcceptedConfigSnapshot::from_config_for_test(
-            self.accepted_runtime_snapshot().await?,
-        ));
+        {
+            let runtime = AcceptedConfigSnapshot::from_config_for_test(
+                self.accepted_runtime_snapshot().await?,
+            );
+            Ok((Arc::clone(&runtime), runtime))
+        }
         #[cfg(not(test))]
         Err("accepted-config authority unavailable".to_string())
     }
@@ -827,7 +847,9 @@ impl ConfigTransactionController {
                 principal: context.request_context().principal().cloned(),
             };
             let Some((watchdog, daemon_gate)) = self.settlement.clone() else {
-                let result = self.apply_locked(request, confirmed, &progress, true).await;
+                let result = self
+                    .apply_locked(request, None, confirmed, &progress, true)
+                    .await;
                 drop(context);
                 return result;
             };
@@ -861,7 +883,9 @@ impl ConfigTransactionController {
                 ));
             }
             progress.operation = Some(operation.clone());
-            let result = self.apply_locked(request, confirmed, &progress, true).await;
+            let result = self
+                .apply_locked(request, None, confirmed, &progress, true)
+                .await;
             if let Err(ConfigTransactionApplyError::RecoveryRequired { reason, .. }) = &result {
                 let _ = operation.fence_recovery(*reason);
                 std::future::pending::<()>().await;
@@ -984,6 +1008,42 @@ impl ConfigTransactionController {
                     let mut candidate =
                         gnmi_set_bridge::apply_transaction_to_config(current, &transaction)
                             .map_err(OwnedGnmiSetError::Clean)?;
+                    // The file gets the same change on top of its accepted
+                    // text, so an edit that waits for a restart stays in it.
+                    // A failed reload can leave other policy sources in that
+                    // text than the running config has; a Set stays refused
+                    // until a reload settles them.
+                    let accepted = self_.accepted_rx.as_ref().map(|rx| rx.borrow().clone());
+                    let accepted_change = accepted
+                        .map(|accepted| {
+                            accepted
+                                .require_same_external_roster(&candidate)
+                                .map_err(GnmiSetError::FailedPrecondition)?;
+                            let mut document = gnmi_set_bridge::apply_transaction_to_config(
+                                accepted.config(),
+                                &transaction,
+                            )
+                            .map_err(|error| match error {
+                                GnmiSetError::Internal(_) => error,
+                                error => GnmiSetError::FailedPrecondition(format!(
+                                    "this Set conflicts with the accepted config file, which \
+                                     differs from the running config: {error}; nothing was \
+                                     changed. `rbgp config last-reload` lists the settings that \
+                                     are not running yet"
+                                )),
+                            })?;
+                            let text =
+                                crate::config::persisted_config_document_bounded(&mut document)
+                                    .map_err(|error| {
+                                        GnmiSetError::Internal(format!(
+                                            "failed to serialize gNMI Set config document: {error}"
+                                        ))
+                                    })?;
+                            Ok((accepted, document, text))
+                        })
+                        .transpose()
+                        .map_err(OwnedGnmiSetError::Clean)?;
+                    let document = accepted_change.as_ref().map(|(_, _, text)| text.clone());
                     let candidate_toml = crate::config::raw_config_document_bounded(&mut candidate)
                         .map_err(|error| {
                             GnmiSetError::Internal(format!(
@@ -1016,7 +1076,7 @@ impl ConfigTransactionController {
                         .map_err(apply_error_to_owned_gnmi_set_error)?;
                     let response = if confirmed.is_some() {
                         self_
-                            .apply_locked(request, confirmed, &progress, false)
+                            .apply_locked(request, document, confirmed, &progress, false)
                             .await
                             .map_err(apply_error_to_owned_gnmi_set_error)?
                     } else {
@@ -1033,6 +1093,7 @@ impl ConfigTransactionController {
                         apply_config_transaction_locked(
                             &self_.deps,
                             request,
+                            document,
                             Some(peer_mgr_internal_tx),
                             &progress,
                             false,
@@ -1048,6 +1109,34 @@ impl ConfigTransactionController {
                             )),
                         })?
                     };
+                    // The executor writes nothing when the running config
+                    // stays as it is. Success would then be wrong if the
+                    // accepted file still differs from what the Set asked for.
+                    if response.status == i32::from(proto::ConfigTransactionPlanStatus::Noop)
+                        && let Some((accepted, document, _)) = accepted_change
+                        && !self_
+                            .check_documents(&progress, move || {
+                                crate::config::classify_config_transaction_v1(
+                                    &crate::config::diff_config(accepted.config_ref(), &document),
+                                )
+                                .is_noop()
+                            })
+                            .await
+                            .map_err(|error| {
+                                OwnedGnmiSetError::Clean(GnmiSetError::Unavailable(format!(
+                                    "this Set could not be compared with the accepted config \
+                                     file: {error}; nothing was changed"
+                                )))
+                            })?
+                    {
+                        return Err(OwnedGnmiSetError::Clean(GnmiSetError::FailedPrecondition(
+                            "this Set affects only settings in the config file that are not \
+                             running yet; nothing was changed. Edit the file and reload \
+                             (SIGHUP), or restart the daemon first and retry. `rbgp config \
+                             last-reload` lists these settings"
+                                .to_string(),
+                        )));
+                    }
                     gnmi_set_outcome_from_apply_response(response).map_err(OwnedGnmiSetError::Clean)
                 },
             )
@@ -1065,6 +1154,7 @@ impl ConfigTransactionController {
     async fn apply_locked(
         &self,
         request: proto::ApplyConfigTransactionRequest,
+        document: Option<String>,
         confirmed: Option<ConfirmedApplyMode>,
         progress: &RuntimeConfigMutationProgress,
         verify_external_inputs: bool,
@@ -1074,6 +1164,7 @@ impl ConfigTransactionController {
             let result = self
                 .apply_confirmed_locked(
                     request,
+                    document,
                     confirmed.clone(),
                     None,
                     progress,
@@ -1096,6 +1187,7 @@ impl ConfigTransactionController {
             apply_config_transaction_locked(
                 &self.deps,
                 request,
+                document,
                 self.peer_mgr_internal_tx.as_ref(),
                 progress,
                 verify_external_inputs,
@@ -1105,6 +1197,80 @@ impl ConfigTransactionController {
         }
     }
 
+    /// Run a check that can read files named by a config. It runs off the
+    /// async workers, for at most ten seconds and half of the time left before
+    /// effects, so the caller can still act if the file system does not
+    /// answer. A check that hangs keeps its thread, so only one is admitted.
+    async fn check_documents<T: Send + 'static>(
+        &self,
+        progress: &RuntimeConfigMutationProgress,
+        check: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, String> {
+        let permit = Arc::clone(&self.document_check)
+            .try_acquire_owned()
+            .map_err(|_| "an earlier check of the config files has not finished".to_string())?;
+        let check = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            check()
+        });
+        let limit = Duration::from_secs(10);
+        let limit = progress.pre_effect_deadline().map_or(limit, |deadline| {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            limit.min(left / 2)
+        });
+        match tokio::time::timeout(limit, check).await {
+            Ok(checked) => checked.map_err(|error| error.to_string()),
+            Err(_) => Err("the check of the config files did not finish in time".to_string()),
+        }
+    }
+
+    /// The config file that a revert writes: the accepted one, or the running
+    /// config if the accepted one no longer validates or the config bridge
+    /// already `rejected` it. An edit that waits for a restart can name a file
+    /// that has disappeared since. Dropping the edit is better than a revert
+    /// that cannot run.
+    async fn revertible_document(
+        &self,
+        accepted: &Arc<AcceptedConfigSnapshot>,
+        running: &Arc<AcceptedConfigSnapshot>,
+        confirm_id: &str,
+        rejected: Option<String>,
+        progress: &RuntimeConfigMutationProgress,
+    ) -> Arc<AcceptedConfigSnapshot> {
+        if accepted.normalized_toml() == running.normalized_toml() {
+            return Arc::clone(accepted);
+        }
+        let (checked, against) = (Arc::clone(accepted), Arc::clone(running));
+        let known = rejected.clone();
+        let check = self.check_documents(progress, move || {
+            let error = known.or_else(|| {
+                let checked = checked.config_ref().validate();
+                checked.err().map(|error| error.to_string())
+            })?;
+            let changes = crate::config::classify_config_transaction_v1(
+                &crate::config::diff_config(against.config_ref(), checked.config_ref()),
+            );
+            let edits = [
+                changes.restart_required_sections,
+                changes.supported_sections,
+                changes.unsupported_sections,
+            ];
+            Some((error, edits.concat().join(", ")))
+        });
+        let (error, edits) = match check.await {
+            Ok(None) => return Arc::clone(accepted),
+            Ok(Some(invalid)) => invalid,
+            Err(error) => (rejected.unwrap_or(error), "unknown".to_string()),
+        };
+        warn!(
+            confirm_id,
+            error,
+            dropped_edits = edits,
+            "the accepted config file no longer validates; a revert of this transaction writes the running config and drops these edits from the file"
+        );
+        Arc::clone(running)
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "confirmed apply keeps one auditable publication-to-pending-state sequence"
@@ -1112,12 +1278,13 @@ impl ConfigTransactionController {
     async fn apply_confirmed_locked(
         &self,
         request: proto::ApplyConfigTransactionRequest,
+        document: Option<String>,
         confirmed: ConfirmedApplyMode,
         preloaded: Option<PlannedTransactionConfig>,
         progress: &RuntimeConfigMutationProgress,
         verify_external_inputs: bool,
     ) -> Result<proto::ConfigTransactionApplyResponse, ConfigTransactionApplyError> {
-        let prior_snapshot = before_pre_effect_deadline(
+        let (prior_document, prior_snapshot) = before_pre_effect_deadline(
             progress.pre_effect_deadline(),
             self.accepted_prior_snapshot(),
         )
@@ -1129,8 +1296,17 @@ impl ConfigTransactionController {
                 )
             })?
             .map_err(ConfigTransactionApplyError::Unavailable)?;
+        let prior_document = self
+            .revertible_document(
+                &prior_document,
+                &prior_snapshot,
+                &confirmed.confirm_id,
+                None,
+                progress,
+            )
+            .await;
         if let Some(launch) = &self.confirm_v3_launch {
-            let prior_bytes = prior_snapshot.normalized_toml().len();
+            let prior_bytes = prior_document.normalized_toml().len();
             if !launch.accepts_normalized_prior_length(prior_bytes) {
                 return Err(ConfigTransactionApplyError::FailedPrecondition(format!(
                     "refusing confirmed apply: current accepted normalized config is {prior_bytes} bytes, exceeding the v3 commit-confirm prior limit of {} bytes; apply the candidate without confirmation or reduce the canonical config size",
@@ -1184,7 +1360,7 @@ impl ConfigTransactionController {
                 pending_dir,
                 &confirmed.confirm_id,
                 authority_deadline_unix_seconds,
-                &prior_snapshot,
+                &prior_document,
             ) {
                 Ok(files) => Some(Arc::new(files)),
                 Err(error) => {
@@ -1229,6 +1405,7 @@ impl ConfigTransactionController {
         let mut response = match apply_config_transaction_locked_with_preloaded(
             &self.deps,
             request,
+            document,
             preloaded,
             self.peer_mgr_internal_tx.as_ref(),
             progress,
@@ -1306,6 +1483,7 @@ impl ConfigTransactionController {
             rollback_failed: None,
             auto_revert_overdue_warnings: 0,
             prior_snapshot,
+            prior_document,
             v3_files,
         };
         let confirmation = pending_confirmation_proto(
@@ -2155,28 +2333,61 @@ impl ConfigTransactionController {
             confirm_timeout_seconds: 0,
         };
         let prior = &pending.prior_snapshot;
-        let plan = self
-            .plan_preloaded_snapshot(Arc::clone(prior), None, None, true)
-            .await?;
+        let accepted = &pending.prior_document;
         let peer_mgr_internal_tx = self.peer_mgr_internal_tx.as_ref().ok_or_else(|| {
             ConfigTransactionApplyError::Unavailable(
                 "typed config transaction staging is unavailable".to_string(),
             )
         })?;
-        // The rollback restores the chains the candidate replaced; it is
-        // not a forward edit, so it is not refused for a peer that lost
-        // Route Refresh inside the confirm window, and it is never unwound
-        // back to the candidate.
-        let result = apply_config_transaction_locked_with_preloaded(
-            &self.deps,
-            request,
-            Some(plan),
-            Some(peer_mgr_internal_tx),
-            progress,
-            true,
-            ImportPolicyInstall::Restore,
-        )
-        .await;
+        // The check here keeps a file system that does not answer away from
+        // the config bridge, which validates without a time limit.
+        let mut document = self
+            .revertible_document(accepted, prior, &pending.confirm_id, None, progress)
+            .await;
+        let result = loop {
+            let plan = self
+                .plan_preloaded_snapshot(Arc::clone(prior), None, None, true)
+                .await?;
+            // The rollback restores the chains the candidate replaced; it is
+            // not a forward edit, so it is not refused for a peer that lost
+            // Route Refresh inside the confirm window, and it is never unwound
+            // back to the candidate.
+            let result = apply_config_transaction_locked_with_preloaded(
+                &self.deps,
+                request.clone(),
+                Some(document.normalized_toml().to_string()),
+                Some(plan),
+                Some(peer_mgr_internal_tx),
+                progress,
+                true,
+                ImportPolicyInstall::Restore,
+            )
+            .await;
+            match result {
+                // A file can still disappear after the check. The bridge then
+                // rejects the document before any effect, and the running
+                // config takes its place, once.
+                Err(failure)
+                    if failure.document_rejected
+                        && document.normalized_toml() != prior.normalized_toml()
+                        && progress
+                            .pre_effect_deadline()
+                            .is_none_or(|deadline| tokio::time::Instant::now() < deadline) =>
+                {
+                    let rejected = Some(failure.error.to_string());
+                    document = self
+                        .revertible_document(
+                            accepted,
+                            prior,
+                            &pending.confirm_id,
+                            rejected,
+                            progress,
+                        )
+                        .await;
+                }
+                result => break result,
+            }
+        };
         let (response, reset_sessions) = result.map_err(ApplyFailure::into_apply_error)?;
         if !reset_sessions.is_empty() {
             warn!(
@@ -2441,6 +2652,9 @@ impl Drop for V3Reservation {
 struct ApplyFailure {
     error: ConfigTransactionApplyError,
     fence_reason: Option<RuntimeConfigFenceReason>,
+    /// The config bridge rejected the document at staging, so nothing was
+    /// written and no runtime change was made.
+    document_rejected: bool,
 }
 
 impl ApplyFailure {
@@ -2448,6 +2662,7 @@ impl ApplyFailure {
         Self {
             error,
             fence_reason: Some(fence_reason),
+            document_rejected: false,
         }
     }
 
@@ -2461,6 +2676,7 @@ impl ApplyFailure {
         Self {
             error: self.error.fully_compensated(),
             fence_reason: None,
+            document_rejected: false,
         }
     }
 
@@ -2484,6 +2700,7 @@ impl From<ConfigTransactionApplyError> for ApplyFailure {
         Self {
             error,
             fence_reason,
+            document_rejected: false,
         }
     }
 }
@@ -2600,6 +2817,7 @@ async fn apply_config_transaction(
             &deps,
             request,
             None,
+            None,
             &RuntimeConfigMutationProgress::default(),
             true,
         )
@@ -2626,6 +2844,7 @@ async fn apply_config_transaction_with_internal(
         apply_config_transaction_locked(
             &deps,
             request,
+            None,
             Some(&peer_mgr_internal_tx),
             &RuntimeConfigMutationProgress::default(),
             true,
@@ -2645,6 +2864,7 @@ async fn apply_config_transaction_with_internal(
 async fn apply_config_transaction_locked(
     deps: &FibTableControlDeps,
     request: proto::ApplyConfigTransactionRequest,
+    document: Option<String>,
     peer_mgr_internal_tx: Option<&mpsc::Sender<InternalCommand>>,
     progress: &RuntimeConfigMutationProgress,
     verify_external_inputs: bool,
@@ -2652,6 +2872,7 @@ async fn apply_config_transaction_locked(
     apply_config_transaction_locked_with_preloaded(
         deps,
         request,
+        document,
         None,
         peer_mgr_internal_tx,
         progress,
@@ -2665,14 +2886,18 @@ async fn apply_config_transaction_locked(
 /// Apply a config transaction. `install` is `Restore` only for the rollback
 /// of a pending commit-confirmed transaction; it reaches the live-policy
 /// family, which restores the prior chains instead of applying a forward
-/// edit. Returns the response and the sessions a restore reset.
+/// edit. `document` is the config file to write when it differs from the
+/// candidate to run: an edit that waits for a restart is in the file only.
+/// Returns the response and the sessions a restore reset.
 #[expect(
+    clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "planning, typed-candidate verification, and family dispatch share one transaction boundary"
 )]
 async fn apply_config_transaction_locked_with_preloaded(
     deps: &FibTableControlDeps,
     request: proto::ApplyConfigTransactionRequest,
+    document: Option<String>,
     preloaded: Option<PlannedTransactionConfig>,
     peer_mgr_internal_tx: Option<&mpsc::Sender<InternalCommand>>,
     progress: &RuntimeConfigMutationProgress,
@@ -2828,13 +3053,14 @@ async fn apply_config_transaction_locked_with_preloaded(
     .map_err(|(error, fence_reason)| ApplyFailure {
         error: ConfigTransactionApplyError::Internal(error.to_string()),
         fence_reason,
+        document_rejected: false,
     })?;
     let committed = commit_apply_family(
         deps,
         peer_mgr_internal_tx,
         &config_tx,
         family,
-        committed_candidate_toml,
+        document.unwrap_or(committed_candidate_toml),
         candidate,
         plan.supported_sections,
         post_commit_runtime_snapshot_token,
@@ -4311,9 +4537,10 @@ async fn stage_candidate_config(
         // The persister could not stage the write, or the bridge could not
         // derive the candidate from the accepted snapshot. Either way the
         // config file provably still holds the accepted config.
-        Ok(Err(error)) => {
-            Err(ConfigTransactionApplyError::FailedPrecondition(error.to_string()).into())
-        }
+        Ok(Err(error)) => Err(ApplyFailure {
+            document_rejected: matches!(error, ConfigPersistError::Rejected(_)),
+            ..ConfigTransactionApplyError::FailedPrecondition(error.to_string()).into()
+        }),
         // The bridge went away without answering. Publication needs a commit
         // the bridge can no longer relay, so the config file is untouched and
         // no runtime mutation has started — unlike the same loss after

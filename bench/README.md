@@ -29,7 +29,7 @@ An offline test or a reduced smoke does not replace a measured run.
 
 | Harness | Measures and launch | Quick check | CI coverage |
 | --- | --- | --- | --- |
-| [evpn-load](evpn-load/README.md) | EVPN peer generators and Type 2 fanout over real sessions; `python3 bench/evpn-load/fanout.py` | Fanout: `--receivers 2 --routes 40 --churn-seconds 2` in the documented container | Crate built/tested through `--workspace`; no `fanout.py` run or `test_fanout.py` invocation |
+| [evpn-load](evpn-load/README.md) | EVPN peer generators and Type 2 fanout over real sessions; `python3 bench/evpn-load/fanout.py` | Fanout: `--receivers 2 --routes 40 --churn-seconds 2` in the documented container | Crate built/tested through `--workspace` and `test_fanout.py`; no `fanout.py` run |
 | [netns-calibration](netns-calibration/README.md) | Pinned-kernel VM boundary and raw neighbour-event timing; `bench/netns-calibration/run-vm.sh` | `bash bench/tests/test-netns-calibration-vm.sh`; `raw_bridge_skew.py --plan PROFILE` previews a campaign | Offline parser/runner tests and shell checks; no VM boot |
 | [rrharness](scale/rrharness/README.md) | RIB-manager flood, churn, late join and recovery CPU/memory; `just bench-rrharness MODE ...` or `just bench-compare-rrharness BASE HEAD` | Small `flood 4 100 2 OUTPUT` shape; `recovery-memory` supports `--correctness-only` | Crate built/tested; comparator/control checks; no timed campaign |
 | [rrtransport](scale/rrtransport/README.md) | Real-transport RR correctness and 1,000-peer × 100,000-route receipt; `just bench-rrtransport OUTPUT`. Outbound-credit cells (exhaustion, unaffected peer, paused-reader memory, lag probes, bytes per row): `run-credit-cells.sh`, `credit_bars.py` | `just bench-rrtransport-smoke`; runner `--real-smoke OUTPUT`; credit cells `--reduced` | Crate built/tested, both real-TCP smokes and receipt tests, reduced credit-exhaustion runs and analyzer self-tests; no scale run |
@@ -431,7 +431,9 @@ result). Guard test: `bench/tests/test_verify_mrt_growth_campaign.py`.
 coverage unless CI already invokes its native smoke contract. Criterion
 benchmark bodies run exactly once through `cargo test --bench` (no measurement), while
 `route_paging` and `dataplane_prefix_paging` run bounded multi-page fixtures
-through their custom CLIs, and `gr_end_of_rib` runs its bounded self-test. The other four custom harnesses retain their
+through their custom CLIs, `gr_end_of_rib` runs its bounded self-test, and
+`addpath_selection_rescan` runs every cell once. The other two custom
+harnesses (`snapshot_allocation` and `selection_deferral_release`) keep their
 separate CI smoke invocations. The target list comes from `cargo metadata`, so
 new bench targets are covered automatically.
 
@@ -567,8 +569,10 @@ Verdict labels are:
   signal.
 - `missing`: no usable baseline pair was found for that row.
 
-Run this mode against the latest release tag (`--base "$(git describe --tags
---abbrev=0)"`) to catch accumulated regressions without failing on noisy
+Run this mode against the latest release tag
+(`--base "$(git tag --list 'v*' --sort=-v:refname | head -n1)"`; a release tag
+is not always an ancestor of `HEAD`, so `git describe` can name an older one)
+to catch accumulated regressions without failing on noisy
 single-row movement; a single-commit delta usually sits inside the host's
 noise floor.
 
