@@ -2578,6 +2578,26 @@ async fn unchanged_enable_keeps_a_full_mailbox_start_held_until_fresh_ack() {
     assert!(matches!(commands.try_recv(), Ok(PeerCommand::Start)));
 }
 
+/// BFD permitted the peer, failed and permitted it again while the session's
+/// queue was full. An enable then replaces the second `Start`, so the first
+/// one is still in the queue when BFD fails again and must be undone.
+#[tokio::test]
+async fn enable_does_not_hide_a_bfd_down_the_session_never_got() {
+    let peer: IpAddr = "10.0.0.2".parse().unwrap();
+    let (tx, mut commands) = mpsc::channel(1);
+    let handle = PeerHandle::from_parts(tx, tokio::spawn(std::future::pending()));
+    let (mut mgr, _desired) = coupled_mgr(peer, true, handle);
+    mgr.mark_bfd_withheld(peer);
+    for change in [up(peer), down(peer), up(peer)] {
+        mgr.handle_bfd_state_change(change).await;
+    }
+    mgr.enable_peer(key(peer)).await.unwrap();
+    assert!(matches!(commands.try_recv(), Ok(PeerCommand::Start)));
+    mgr.handle_bfd_state_change(down(peer)).await;
+    assert!(mgr.bfd_withholding(&peer));
+    assert!(matches!(commands.try_recv(), Ok(PeerCommand::BfdDown)));
+}
+
 #[tokio::test]
 async fn strict_inbound_needs_permission_on_the_arrival_scope() {
     // The transport can see a new snapshot before the manager selects its
