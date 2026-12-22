@@ -218,7 +218,8 @@ impl RibManager {
     ///   not `routes_equal` to the baseline, withdraw baseline keys the
     ///   member no longer retains;
     /// - force-only (RFC 8326 `GShut` refresh): re-announce everything,
-    ///   bypassing the equality diff, withdraw nothing.
+    ///   bypassing the equality diff, withdraw nothing. A forced member
+    ///   that is also dirty still gets the plain-dirty withdrawals.
     ///
     /// `rs_control` is `(rs_asn, member_asn)` for an
     /// `rs_control_communities` member (LAN-474): table entries whose
@@ -232,8 +233,7 @@ impl RibManager {
     /// regroup one-shot diff compares wire state to wire state.
     #[expect(
         clippy::too_many_arguments,
-        clippy::too_many_lines,
-        reason = "resync assembly keeps pending withdrawals and test work counts at the actual accesses"
+        reason = "the resync assembly takes the member's full pending-withdraw context"
     )]
     pub(in crate::manager) fn assemble_group_resync(
         group: &GroupRibOut,
@@ -272,10 +272,12 @@ impl RibManager {
             let Some(entry) =
                 group.adv_entry_for(member, &staged.prefix, staged.path_id, rs_control)
             else {
-                // Add a candidate; the admitted proof below decides whether
-                // this receiver actually needs a withdrawal.
-                if !is_force
-                    && (is_dirty || baseline.is_some_and(|base| base.contains_key(&key)))
+                // A dirty member may still hold a key that stays in the
+                // shared table: no tombstone records the missed withdrawal,
+                // so a forced refresh owes it too. The admitted proof below
+                // decides whether this receiver actually needs it. Keys of
+                // a regroup baseline are added below.
+                if is_dirty
                     && group
                         .adv_entry(member, &staged.prefix, staged.path_id)
                         .is_some()
