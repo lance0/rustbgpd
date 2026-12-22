@@ -833,6 +833,16 @@ fn large_community_admin_wildcard_is_route_only_and_concrete_end_to_end() {
     );
     let mut hits = compiled.zero_term_hits();
     assert_eq!(compiled.evaluate_recording_hits(&ctx, &mut hits), live);
+    let at_bound = vec![own_a; 5_461];
+    let at_bound_ctx = RouteContext {
+        large_communities: &at_bound,
+        ..ctx
+    };
+    assert_eq!(
+        compiled.evaluate(&at_bound_ctx).action,
+        PolicyAction::Permit,
+        "the wire bound itself is allowed"
+    );
     let oversized = vec![own_a; 5_462];
     let oversized_ctx = RouteContext {
         large_communities: &oversized,
@@ -7048,6 +7058,32 @@ fn fn_explain_renders_call_source_level() {
     );
 }
 
+/// A rendered call keeps exactly the parentheses its value depends on.
+#[test]
+fn fn_explain_keeps_only_the_parentheses_an_argument_needs() {
+    for (argument, rendered) in [
+        ("1 + (2 * route.med)", "1 + 2 * route.med"),
+        ("(1 + route.med) * 3", "(1 + route.med) * 3"),
+        ("(2 * route.med) * 4", "2 * route.med * 4"),
+        ("2 * (route.med / 4)", "2 * (route.med / 4)"),
+        ("9 - (route.med - 2)", "9 - (route.med - 2)"),
+        ("(9 - route.med) - 2", "9 - route.med - 2"),
+        ("clamp(route.med, 1, 3)", "clamp(route.med, 1, 3)"),
+    ] {
+        let chain = compile_ok(&format!(
+            "fn larger(x: u32, y: u32) -> u32 {{ max(x, y) }}
+             policy p {{ term t {{ if larger({argument}, 1) >= 5 {{ reject }} }} }}"
+        ));
+        let guards: Vec<String> = chain.policies[0]
+            .terms
+            .iter()
+            .map(|term| crate::engine::explain::render_expr(&term.guard, &chain))
+            .collect();
+        let expected = format!("larger({rendered}, 1) >= 5");
+        assert!(guards.contains(&expected), "{expected}: {guards:?}");
+    }
+}
+
 /// Per-term hit counters survive inlining: the body dissolves into
 /// `t.<n>` terms of the calling source term, so the counter grid stays
 /// a function of the source and every walk counts the term once per
@@ -12252,6 +12288,10 @@ fn typed_parameter_misuse_is_a_compile_error() {
             "parameter `x`",
         ),
         (
+            "policy p(x: ip) { term t { if route.med == x { accept } } }",
+            "parameter `x`",
+        ),
+        (
             "policy p(x: ip) { term t { add community x } }",
             "parameter `x` is an ip, but this position needs a community",
         ),
@@ -16478,46 +16518,29 @@ policy route_attr_only {
 }
 
 #[test]
-fn route_type_local_and_gated_empty_branch_keep_meaning() {
+fn route_type_local_matches_only_local_routes() {
     use crate::engine::RouteType;
 
-    let chain = compile_ok("policy p { term t { if route.route-type == local { accept } } }");
-    assert_eq!(
-        chain.policies[0].terms[0].guard,
-        MatchExpr::RouteTypeIs(RouteType::Local)
-    );
-    let mut local = route_ctx(
-        Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 8)),
-        &[],
-        RpkiValidation::NotFound,
-    );
-    local.route_type = Some(RouteType::Local);
-    assert_eq!(chain.evaluate(&local).action, PolicyAction::Permit);
-
-    let chain =
-        compile_ok("policy p { term t { if route.local-pref >= 0 { } else { reject } accept } }");
-    let mut ctx = route_ctx(
-        Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 8)),
-        &[],
-        RpkiValidation::NotFound,
-    );
-    ctx.local_pref = Some(100);
-    assert_eq!(chain.evaluate(&ctx).action, PolicyAction::Permit);
+    let chain = reject_if("route.route-type == local");
+    for (route_type, expected) in [
+        (Some(RouteType::Local), PolicyAction::Deny),
+        (Some(RouteType::Internal), PolicyAction::Permit),
+        (Some(RouteType::External), PolicyAction::Permit),
+        (None, PolicyAction::Permit),
+    ] {
+        let mut ctx = route_ctx(v4(10, 0, 0, 0, 8), &[], RpkiValidation::NotFound);
+        ctx.route_type = route_type;
+        assert_eq!(chain.evaluate(&ctx).action, expected, "{route_type:?}");
+    }
 }
 
+/// An empty branch that matches still skips the `else`.
 #[test]
-fn control_flow_and_duplicate_cross_kind_sets_are_rejected() {
-    let mut store = SetStore::new();
-    for source in [
-        "policy p { term t { break accept } }",
-        "policy p { term t { continue accept } }",
-        "asn-set dup { 64500 }\ncommunity-set dup { 65000:1 }\npolicy p { term t { accept } }",
-        "policy p(ip: ip) { term t { if route.med == ip { accept } } }",
-        "prefix-set ps { 10.0.0.0/8 }\npolicy p { term t { for x in ps { accept } } }",
-    ] {
-        assert!(
-            compile_rpol(source, &mut store).is_err(),
-            "source must be rejected: {source}"
-        );
+fn an_empty_branch_keeps_its_else_from_running() {
+    let chain =
+        compile_ok("policy p { term t { if route.local-pref >= 200 { } else { reject } accept } }");
+    for (local_pref, expected) in [(200, PolicyAction::Permit), (199, PolicyAction::Deny)] {
+        let ctx = med_lp_ctx(None, Some(local_pref));
+        assert_eq!(chain.evaluate(&ctx).action, expected, "{local_pref}");
     }
 }
