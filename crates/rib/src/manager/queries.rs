@@ -3317,6 +3317,7 @@ impl RibManager {
             _ => (None, "no retained accepted candidates; absence does not establish whether a peer sent the route".to_string()),
         };
         crate::update::ExplainEvpnRoute {
+            peer_scope: crate::PeerScope::capture(),
             key,
             received_from,
             received: received.cloned(),

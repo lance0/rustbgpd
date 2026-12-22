@@ -318,3 +318,125 @@ async fn evpn_advertised_keeps_source_peer_bare_while_received_restores_scope() 
         "received control should keep scoped address: {recv_row}"
     );
 }
+
+/// Two neighbors on one link-local address: every EVPN view names each row's
+/// own source, and explain names its source and destination neighbors.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn evpn_views_name_the_interface_of_each_neighbor() {
+    let server = test_support::spawn_mock_server(None).await;
+    let route = |address: &str, interface: &str| proto::EvpnRouteEntry {
+        route_type: 3,
+        rd: "65000:100".into(),
+        next_hop: "192.0.2.10".into(),
+        peer_address: address.into(),
+        peer_interface: interface.into(),
+        ..Default::default()
+    };
+    let routes = vec![
+        route("fe80::1", "eth0"),
+        route("fe80::1", "eth1"),
+        route("192.0.2.1", ""),
+    ];
+    let sources = ["fe80::1%eth0", "fe80::1%eth1", "192.0.2.1"];
+    *server.state.list_evpn_page_response.lock().await = proto::ListBestEvpnRoutesResponse {
+        routes: routes.clone(),
+        ..Default::default()
+    };
+    *server.state.list_peer_evpn_response.lock().await = proto::ListPeerEvpnRoutesResponse {
+        routes,
+        ..Default::default()
+    };
+    for args in [
+        vec!["evpn"],
+        vec!["evpn", "best"],
+        vec!["evpn", "advertised", "fe80::1%eth9"],
+        vec!["evpn", "received", "fe80::1%eth9"],
+    ] {
+        let output = run(&server.addr, &[&["--json"], &args[..]].concat());
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let rows = if value.is_array() {
+            &value
+        } else {
+            &value["routes"]
+        };
+        let seen: Vec<_> = rows.as_array().unwrap().iter().collect();
+        assert_eq!(seen.len(), sources.len(), "{args:?}: {value}");
+        for (row, source) in seen.into_iter().zip(sources) {
+            assert_eq!(row["peer_address"], source, "{args:?}");
+        }
+        let output = run(&server.addr, &args);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        for source in sources {
+            assert!(
+                text.lines()
+                    .any(|line| line.ends_with(&format!(" from {source}"))),
+                "{args:?} {source}: {text}"
+            );
+        }
+    }
+
+    *server.state.explain_evpn_response.lock().await = proto::ExplainEvpnRouteResponse {
+        received_from: "fe80::1".into(),
+        received_from_interface: "eth1".into(),
+        received: Some(route("fe80::1", "eth1")),
+        best: Some(route("fe80::1", "eth0")),
+        selection_best: Some(route("fe80::1", "eth0")),
+        compared: Some(route("fe80::1", "eth1")),
+        export: Some(proto::ExplainEvpnExport {
+            peer_address: "fe80::1".into(),
+            peer_interface: "eth2".into(),
+            staged: Some(route("fe80::1", "eth0")),
+            advertised: Some(route("fe80::1", "eth1")),
+            ..Default::default()
+        }),
+        srv6_argument: Some(proto::ExplainSrv6Argument {
+            scope: "received".into(),
+            scope_peer: "fe80::1".into(),
+            scope_peer_interface: "eth1".into(),
+            companion: Some(route("fe80::1", "eth1")),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    // Unscoped request values: the interfaces come from the reply alone.
+    let args = [
+        "evpn",
+        "explain",
+        "imet",
+        "--rd",
+        "65000:100",
+        "--originator-ip",
+        "192.0.2.3",
+        "--received-from",
+        "fe80::1",
+    ];
+    let output = run(&server.addr, &[&["--json"], &args[..]].concat());
+    assert!(output.status.success(), "{output:?}");
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    for (pointer, expected) in [
+        ("/received_from", "fe80::1%eth1"),
+        ("/received/peer_address", "fe80::1%eth1"),
+        ("/best/peer_address", "fe80::1%eth0"),
+        ("/selection_best/peer_address", "fe80::1%eth0"),
+        ("/compared/peer_address", "fe80::1%eth1"),
+        ("/export/peer_address", "fe80::1%eth2"),
+        ("/export/staged/peer_address", "fe80::1%eth0"),
+        ("/export/advertised/peer_address", "fe80::1%eth1"),
+        ("/srv6_argument/scope_peer", "fe80::1%eth1"),
+        ("/srv6_argument/companion/peer_address", "fe80::1%eth1"),
+    ] {
+        assert_eq!(value.pointer(pointer).unwrap(), expected, "{pointer}");
+    }
+    let output = run(&server.addr, &args);
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    for expected in [
+        "Retained accepted source fe80::1%eth1",
+        "Current export to fe80::1%eth2",
+        "peer=fe80::1%eth1",
+    ] {
+        assert!(text.contains(expected), "{expected}: {text}");
+    }
+}

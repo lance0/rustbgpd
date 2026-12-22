@@ -1,4 +1,6 @@
-use crate::commands::neighbor::{bare_ip_rpc_address, restore_matching_scoped_address};
+use crate::commands::neighbor::{
+    bare_ip_rpc_address, restore_matching_scoped_address, scope_address,
+};
 use crate::commands::rib::{ROUTE_PAGE_SIZE, check_page_token};
 use crate::connection::{Connection, MUTATION_RPC_TIMEOUT, mutation_rpc, read_rpc};
 use crate::error::CliError;
@@ -52,9 +54,7 @@ pub async fn list_best_page(
     let mut response = read_rpc("ListBestEvpnRoutes", client.list_best_evpn_routes(request))
         .await?
         .into_inner();
-    for route in &mut response.routes {
-        restore_matching_scoped_address(peer.as_deref(), &mut route.peer_address);
-    }
+    scope_routes(&mut response.routes, peer.as_deref());
     if json {
         output::print_json_pretty(&serde_json::json!({
             "view": "best", "neighbor": peer, "routes": routes_to_json(&response.routes),
@@ -104,11 +104,22 @@ pub async fn list(
         }
         request.page_token = page.next_page_token;
     }
-    for route in &mut routes {
-        restore_matching_scoped_address(peer.as_deref(), &mut route.peer_address);
-    }
+    scope_routes(&mut routes, peer.as_deref());
 
     print_routes(&routes, json)
+}
+
+/// Render each row's source neighbor in scoped form. An older daemon reports
+/// no interface; there only `source`, the neighbor the rows were requested
+/// from, can name one.
+fn scope_routes<'a>(
+    routes: impl IntoIterator<Item = &'a mut crate::proto::EvpnRouteEntry>,
+    source: Option<&str>,
+) {
+    for route in routes {
+        scope_address(&mut route.peer_address, &route.peer_interface);
+        restore_matching_scoped_address(source, &mut route.peer_address);
+    }
 }
 
 fn routes_to_json(routes: &[crate::proto::EvpnRouteEntry]) -> Vec<serde_json::Value> {
@@ -282,11 +293,7 @@ pub async fn list_peer(
         ));
     }
     let mut response = response.into_inner();
-    if received {
-        for route in &mut response.routes {
-            restore_matching_scoped_address(Some(&peer), &mut route.peer_address);
-        }
-    }
+    scope_routes(&mut response.routes, received.then_some(peer.as_str()));
     if json {
         output::print_json_pretty(&peer_page_to_json(&response, &peer, received))?;
     } else {
@@ -614,12 +621,20 @@ pub async fn explain(
         )
         .into());
     }
+    scope_address(
+        &mut response.received_from,
+        &response.received_from_interface,
+    );
     restore_matching_scoped_address(Some(&received_from), &mut response.received_from);
-    if let Some(route) = &mut response.received {
-        restore_matching_scoped_address(Some(&received_from), &mut route.peer_address);
-    }
+    scope_routes(&mut response.received, Some(&received_from));
+    scope_routes(&mut response.best, None);
+    scope_routes(&mut response.selection_best, None);
+    scope_routes(&mut response.compared, None);
     if let Some(export) = &mut response.export {
+        scope_address(&mut export.peer_address, &export.peer_interface);
         restore_matching_scoped_address(Some(&advertised_to), &mut export.peer_address);
+        scope_routes(&mut export.staged, None);
+        scope_routes(&mut export.advertised, None);
     }
     if let Some(argument) = &mut response.srv6_argument {
         let scope_peer = match argument.scope.as_str() {
@@ -627,12 +642,12 @@ pub async fn explain(
             "advertised" => &advertised_to,
             _ => "",
         };
+        scope_address(&mut argument.scope_peer, &argument.scope_peer_interface);
         restore_matching_scoped_address(Some(scope_peer), &mut argument.scope_peer);
-        if argument.scope == "received"
-            && let Some(companion) = &mut argument.companion
-        {
-            restore_matching_scoped_address(Some(&received_from), &mut companion.peer_address);
-        }
+        scope_routes(
+            &mut argument.companion,
+            (argument.scope == "received").then_some(received_from.as_str()),
+        );
     }
     if json {
         return output::print_json_pretty(&explain_to_json(&response));
@@ -2346,6 +2361,7 @@ mod tests {
                 route: None,
             }),
             received_from: "received-from".into(),
+            received_from_interface: String::new(),
             received: Some(route("received")),
             best: Some(route("best")),
             selection_best: Some(route("selection")),
@@ -2358,6 +2374,7 @@ mod tests {
             selection_deferred: true,
             export: Some(crate::proto::ExplainEvpnExport {
                 peer_address: "destination".into(),
+                peer_interface: String::new(),
                 decision: crate::proto::ExplainDecision::Deny as i32,
                 reasons: vec![crate::proto::ExplainReason {
                     code: "deny-code".into(),
@@ -2877,6 +2894,8 @@ mod tests {
                 label2: 200,
                 next_hop: "198.51.100.1".into(),
                 peer_address: "198.51.100.2".into(),
+                // Rendered as part of `peer_address`, not as its own key.
+                peer_interface: "eth0".into(),
                 as_path: vec![65001, 65002],
                 communities: vec![(65000 << 16) | 100, rustbgpd_wire::COMMUNITY_NO_EXPORT],
                 extended_communities: vec![0x0002_fde8_0000_0064, u64::MAX],
