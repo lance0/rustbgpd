@@ -2,7 +2,7 @@
 
 Run `just check-config-transaction` from the repository root to check the [transaction model](Transaction.tla). It asks one question: whatever fails during a config transaction, a commit-confirm, or the start that recovers from one, do the running configuration, the config file and the last answer to the client still agree? This is a local check, not a CI gate.
 
-Use Java (tested with OpenJDK 21), Bash and GNU coreutils. The recipe downloads TLA+ tools 1.7.4 once and verifies the pinned SHA-256, or uses `TLA2TOOLS_JAR` offline with the same check. Two TLC runs go at a time, each with four workers, a 2 GiB heap and a 300-second timeout. The whole recipe takes about two minutes on a machine with eight free cores.
+Use Java (tested with OpenJDK 21), Bash and GNU coreutils. The recipe downloads TLA+ tools 1.7.4 once and verifies the pinned SHA-256, or uses `TLA2TOOLS_JAR` offline with the same check. Two TLC runs go at a time, each with four workers, a 2 GiB heap and a 300-second timeout. The whole recipe takes a few minutes on a machine with eight free cores.
 
 ## What is checked
 
@@ -10,10 +10,12 @@ A configuration has two parts: one that can change at run time and one that only
 
 The process can be killed at any step, also during a start. Power can fail at any step too, and then each directory keeps some prefix of its unsynced renames and unlinks.
 
+When a reload accepts a waiting edit, the accepted file can differ from the running configuration in its restart part. A confirmed transaction checks whether that accepted file still validates against the files it names. The model gives the waiting edit one outcome per edit: valid, invalid for a reason that differs from the running configuration's error, invalid for the same reason as running, or a check that does not finish. A different error or an unfinished check lets the journal and a restore use the running configuration instead; matching errors keep the accepted document. The check's time limit and its one-at-a-time permit are part of the unfinished-check outcome; files named by a config are not modelled. The outcome is chosen by an `Edit` only while no transaction is in flight, and stays through the confirm window, so a second check whose outcome changes during that window is not modelled.
+
 | Invariant | Meaning |
 |---|---|
 | `Agrees` | When nothing is in progress, no change is half applied, and an unedited file is the accepted one with the same live part as the running configuration. The restart part may wait in the file. |
-| `Allowed` | The file is one that the answers so far permit. After success it is what the client asked for, including an edit that waits for a restart. After an abort, a timeout or a restart without confirmation it is the file from before. If the daemon stopped before it answered, the old or the new file is allowed, never a mix. |
+| `Allowed` | The file is one that the answers so far permit. After success it is what the client asked for, including an edit that waits for a restart. After an abort, a timeout or a restart without confirmation it is the file from before, except that an invalid waiting edit whose error differs from the running configuration, or whose check did not finish, is replaced by the running configuration; matching errors keep the accepted file. If the daemon stopped before it answered, the old or the new file is allowed, never a mix. |
 | `Refused` | After "nothing changed", the running configuration, the file and the locator are what they were. |
 | `Undoable` | A transaction that waits for confirmation has a locator and a journal that hold its prior file. |
 | `Starts` | A start never finds a locator without its journal, or no config file. |
@@ -21,7 +23,7 @@ The process can be killed at any step, also during a start. Power can fail at an
 
 An outcome that cannot be known gets no answer: the model goes to `fenced` and the process exits. Answering anyway breaks `Agrees` or `Allowed`, as the table below shows.
 
-TLC explores three requests, two failures and one edit (283,102 distinct states), and four requests, two failures and two edits (9,805,441). The recipe fails if any action is never taken. There is no trace-length cutoff.
+TLC explores three requests, two failures and one edit (283,102 distinct states), and four requests, two failures and two edits (9,805,441). A smaller run with one failure and `PendingChecks = TRUE` exercises the four validation outcomes for a waiting edit. The recipe fails if any action is never taken. There is no trace-length cutoff.
 
 The recipe then removes one rule at a time and checks only the named invariant. TLC must report it and exit with status 12, so a parse error, a timeout or another violation fails the run.
 
@@ -37,13 +39,16 @@ The recipe then removes one rule at a time and checks only the named invariant. 
 | `fence-unlink`: a confirm that cannot remove the locator is not reported as done | `Allowed` |
 | `unread-edit`: a write refuses to replace an edit that the daemon has not read | `Allowed` |
 | `set-on-file`: `Set` changes the accepted file, not the running configuration | `Allowed` |
-| `prior-is-file`: the journal holds the accepted file, not the running configuration | `Allowed` |
+| `prior-is-file`: the journal holds the accepted file when no fallback applies, not the running configuration | `Allowed` |
+| `fallback-invalid`: an edit that fails differently from running is replaced by running | `Allowed` |
+| `fallback-unclear`: a check that does not finish is replaced by running | `Allowed` |
+| `matching-keeps-accepted`: matching errors keep the accepted document | `Allowed` |
 | `sync-file`: the file is durable before success is reported | `Allowed` |
 | `sync-unlink`: the removal of the locator is durable before the answer | `Allowed` |
 | `boot-revert`: a start undoes an unconfirmed transaction | `Allowed` |
 | `own-copy`: each recovery saves the candidate under its own name | `Kept` |
 
-The daemon has broken five of these rules in the past: `set-on-file` and `prior-is-file` (an edit that waited for a restart was lost from the file), `unread-edit`, `own-copy` and `sync-before-tidy`. The last one was found with this model.
+The daemon has broken five of these rules in the past: `set-on-file` and `prior-is-file` (an edit that waited for a restart was lost from the file), `unread-edit`, `own-copy` and `sync-before-tidy`. The last one was found with this model. `prior-is-file` still catches accidental loss of a valid waiting edit; the three fallback rules separate the intended fallback to running from that loss.
 
 ## Action map
 
@@ -54,9 +59,9 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 | `Apply` | `apply_with_context`, `apply_locked` |
 | `Set` | `apply_gnmi_set_with_context`; `apply_transaction_to_config` in `src/gnmi_set_bridge.rs` |
 | `Crud` | `run_config_bridge_accepted` in `src/reload.rs`; `persist` in `src/config_persister.rs` |
-| `Confirmed` | `apply_confirmed_locked`, `accepted_prior_snapshot` |
+| `Confirmed` | `apply_confirmed_locked`, `accepted_prior_snapshot`, `revertible_document`, `check_revertible` |
 | `Confirm` | `confirm_locked` |
-| `Abort`, `Timeout` | `abort_locked`, `auto_revert`, `rollback_pending_locked` |
+| `Abort`, `Timeout` | `abort_locked`, `auto_revert`, `rollback_pending_locked`, `revertible_document` |
 | `Reload`, `Adopt`, `AdoptUnclear` | the SIGHUP path in `src/reload.rs`; `replace_ack` in `src/config_persister.rs` |
 | `Tidy`, `WriteJournal`, `SyncJournal`, `WriteLocator`, `SyncLocator`, `JournalFails`, `LocatorUnclear` | `LaunchIdentity::publish_with` and `Entry::publish_with` in `src/confirm_journal/v3.rs` |
 | `Stage`, `StageFails` | `stage_candidate_config`; `stage` in `src/config_persister.rs` |
@@ -67,10 +72,10 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 | `DropLocator`, `SyncDrop`, `DropUnclear` | `cleanup_uncommitted_authority` |
 | `Refuse`, `Done` | the answers of the functions above; `mark_pending_rollback_failed` |
 | `Exit` | `RuntimeConfigFenceReason`; the [settlement contract](../../docs/how-to/settlement-watchdog.md) |
-| `Boot`, `Restore`, `SyncRestore`, `Clear`, `SyncClear` | `boot_revert_check_io_with` in `src/confirm_journal/v3.rs` |
+| `Boot`, `Restore`, `SyncRestore`, `Clear`, `SyncClear` | `boot_revert_check_io_with` in `src/confirm_journal/v3.rs`; boot restores the journaled prior, which `revertible_document` chose when the transaction started |
 | `Save`, `SyncSave` | `save_candidate_aside` in `src/confirm_journal/v3.rs` |
 | `Load` | `main` in `src/main.rs` |
-| `Edit`, `Crash` | the operator, the kernel |
+| `Edit`, `Crash` | the operator, the kernel; `Edit` also selects the validation outcome when `PendingChecks` is on |
 
 ## Left out
 
@@ -83,3 +88,4 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 - The raw prior and its metadata are one journal step. The code writes and syncs them in turn, and only the locator makes them count.
 - Changes that arrive together. One coordinator serializes transactions, targeted calls and reloads, and the model takes that as given.
 - History entries, a second daemon on the same file, and time. A timeout may happen at any moment while a transaction waits.
+- A validation outcome that changes between the check when a confirmed transaction starts and the check at abort or timeout, and the files named by a config apart from the four outcomes. The model keeps one outcome for a waiting edit until the next edit; boot has only the journal and does not check again.

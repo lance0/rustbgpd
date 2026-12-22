@@ -4,13 +4,14 @@ use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::ops::Deref;
 
-use rustbgpd_wire::{Afi, Safi};
+use rustbgpd_wire::{Afi, Prefix, Safi};
 use tracing::info;
 
-use super::RibManager;
 use super::helpers::{LlgrPeerConfig, gauge_val, prefix_family};
 use super::initial_member_replay::{PacedFallbackCause, PacedJob};
-use crate::route::BgpLsFamily;
+use super::{RibManager, UnicastPrefixPeers};
+use crate::loc_rib::LocRib;
+use crate::route::{BgpLsFamily, Route};
 use crate::update::{GrRetentionFamilyState, GrRetentionPhase};
 
 fn extend_llgr_affected<K: Eq + Hash>(
@@ -32,6 +33,85 @@ fn extend_llgr_affected<K: Eq + Hash>(
         capacity,
         "LLGR affected-key transfer must not grow"
     );
+}
+
+/// The unicast prefixes that turning a source's routes stale may leave out
+/// of selection and distribution.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum RetentionSkip {
+    Nothing,
+    /// Prefixes with no path but this one.
+    OnlyPaths,
+    /// Also those another peer already wins.
+    OnlyPathsAndLosers,
+}
+
+impl RetentionSkip {
+    /// Whether `route`'s prefix keeps its winner and everything advertised.
+    /// An only path's stored winner then takes its staleness here.
+    fn keeps_result(
+        self,
+        loc_rib: &mut LocRib,
+        announcers: &UnicastPrefixPeers,
+        route: &Route,
+        one_path: bool,
+        peer: PeerId,
+    ) -> bool {
+        if self == Self::Nothing {
+            return false;
+        }
+        if one_path && announcers.only_announcer(&route.prefix, peer) {
+            loc_rib.copy_winner_staleness(route);
+            return true;
+        }
+        self == Self::OnlyPathsAndLosers
+            && loc_rib
+                .get(&route.prefix)
+                .is_some_and(|best| best.peer != peer)
+    }
+}
+
+/// The re-selection a source's retained unicast routes still owe. The
+/// departure job owns it, and no message or timer of the source runs
+/// meanwhile, so only the job's own promotion changes the source's table.
+pub(super) struct RetentionPages {
+    /// How many of the prefixes the mark removed rows from have had their
+    /// page.
+    removed_done: usize,
+    /// Prefixes the source left in a page: every path was tagged `NO_LLGR`.
+    /// Sorted, because the cursor moves in prefix order.
+    left: Vec<Prefix>,
+    /// The last prefix of the source's table that has had its page.
+    after: Option<Prefix>,
+    /// Families whose GR-stale routes enter the LLGR phase in their page.
+    promote: Vec<(Afi, Safi)>,
+    /// Every prefix has had its page. The last one may still be publishing.
+    pub(super) done: bool,
+}
+
+impl RetentionPages {
+    pub(super) fn new(promote: Vec<(Afi, Safi)>) -> Self {
+        Self {
+            removed_done: 0,
+            left: Vec::new(),
+            after: None,
+            promote,
+            done: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn left_capacity(&self) -> usize {
+        self.left.capacity()
+    }
+
+    pub(super) fn source_left_any(&self) -> bool {
+        !self.left.is_empty()
+    }
+
+    pub(super) fn source_left(&self, prefix: &Prefix) -> bool {
+        self.left.binary_search(prefix).is_ok()
+    }
 }
 
 /// A peer's configured End-of-RIB wait and the upper bound on routes that
@@ -403,6 +483,11 @@ impl RibManager {
         let inherit = self.record_retiring_supplier(peer, session_id);
         self.retention_owner.insert(peer, session_id);
         let retained: Vec<(Afi, Safi)> = gr_families.iter().chain(&llgr_only).copied().collect();
+        let large = self.needs_paged_retention(peer);
+        let refused = large
+            .then(|| self.paged_retention_refusal(peer, &retained))
+            .flatten();
+        let paged = large && refused.is_none();
 
         let original_rows = self.with_selection_readiness(|manager| {
             manager.mark_gr_retention_with_readiness(
@@ -411,6 +496,7 @@ impl RibManager {
                 &llgr_only,
                 peer_notification_gr,
                 inherit,
+                paged,
             )
         });
         // No RTC membership rebuild here even when routes were deleted:
@@ -422,7 +508,8 @@ impl RibManager {
 
         // Shared per-session outbound teardown (Adj-RIB-Out, export
         // policies/stats, ORF filter + gate, refresh state, ...). Peer
-        // identity maps survive — the peer is expected back under GR.
+        // identity maps survive — the peer is expected back under GR. A
+        // paged entry's job is live by now, so it also frees these tables.
         self.clear_outbound_peer_state(peer);
 
         let llgr_config = LlgrPeerConfig {
@@ -440,7 +527,9 @@ impl RibManager {
         );
 
         self.prune_stale_suppliers(peer);
-        self.note_gr_departure_if_rows_removed(peer, original_rows);
+        if !paged {
+            self.finish_unpaged_retention(peer, refused, original_rows);
+        }
         self.metrics.set_gr_active(&peer.label(), true);
         self.publish_gr_stale_routes(peer);
         self.settle_selection_sessions();
@@ -486,7 +575,12 @@ impl RibManager {
         }
         if !llgr_only.is_empty() {
             info!(%peer, families = ?llgr_only, "families with zero Restart Time enter the LLGR stale phase");
-            self.enter_llgr_phase(peer, llgr_only, &config, None);
+            if self.paging_retention() {
+                // The entry's pages promote them.
+                self.arm_llgr_deadlines(peer, llgr_only.to_vec(), &[], &config);
+            } else {
+                self.enter_llgr_phase(peer, llgr_only, &config, None);
+            }
         }
         self.llgr_peer_config.insert(peer, config);
     }
@@ -519,6 +613,9 @@ impl RibManager {
     /// and, when every receiver exports only winners, one another peer
     /// already wins. The caller promotes `llgr_only` families right after
     /// this mark, which re-selects their routes once with the final flags.
+    ///
+    /// With `paged` this marks the whole table and leaves the re-selection,
+    /// and the promotion, to the pages of a departure job.
     #[expect(
         clippy::too_many_lines,
         reason = "one GR-entry owner covers all seven family tables, selection and cleanup"
@@ -530,6 +627,7 @@ impl RibManager {
         llgr_only: &[(Afi, Safi)],
         retain_gr_stale: bool,
         inherit: Option<u32>,
+        paged: bool,
     ) -> usize {
         const EVPN: (Afi, Safi) = (Afi::L2Vpn, Safi::Evpn);
         // A second reset must not renew the End-of-RIB wait for previously
@@ -558,7 +656,12 @@ impl RibManager {
             .ribs
             .get(&peer)
             .map_or([0; 7], crate::adj_rib_in::AdjRibIn::family_table_lengths);
-        let mut affected = HashSet::with_capacity(bounds[0]);
+        let mut affected = HashSet::with_capacity(if paged {
+            // Only rows already stale can leave.
+            usize::try_from(self.retained_stale_count(peer)).unwrap_or(bounds[0])
+        } else {
+            bounds[0]
+        });
         inventory();
         let mut fs_affected = HashSet::with_capacity(bounds[1]);
         inventory();
@@ -758,42 +861,35 @@ impl RibManager {
             }
         }
 
-        // BMP Loc-RIB monitoring reports each winner's staleness. A
-        // selection hold freezes the stored winner, and its release
-        // re-selects only the keys recorded here.
-        let may_skip = self.bmp_tx.is_none()
-            && self
-                .selection_deferral
-                .as_ref()
-                .is_none_or(|deferral| !deferral.may_hold());
-        #[cfg(test)]
-        let may_skip = may_skip && !self.full_restart_entry;
-        let only_winners = may_skip && self.receivers_export_only_winners();
+        if paged {
+            self.publish_unicast_rib_prefixes(peer);
+            self.stamp_received_write(peer);
+            self.start_paged_retention(peer, affected, llgr_only.to_vec());
+            return bounds.into_iter().sum();
+        }
+
+        let skip = self.retention_skip();
         let mut skipped = false;
         if let Some(rib) = self.ribs.get(&peer) {
             let one_path_each = rib.has_one_path_per_unicast_prefix();
             for route in rib.iter_slots().inspect(|_| inventory()).flatten() {
                 let prefix = &route.prefix;
-                if may_skip {
-                    let promoted_next =
-                        route.is_stale && llgr_only.contains(&prefix_family(prefix));
-                    let only_path = !promoted_next
-                        && self.unicast_prefix_peers.only_announcer(prefix, peer)
-                        && (one_path_each || rib.iter_prefix(prefix).nth(1).is_none());
-                    if only_path {
-                        self.loc_rib.copy_winner_staleness(route);
-                    }
-                    let not_winner = only_winners
-                        && self
-                            .loc_rib
-                            .get(prefix)
-                            .is_some_and(|best| best.peer != peer);
-                    if promoted_next || only_path || not_winner {
-                        skipped = true;
-                        continue;
-                    }
+                let promoted_next = skip != RetentionSkip::Nothing
+                    && route.is_stale
+                    && llgr_only.contains(&prefix_family(prefix));
+                if promoted_next
+                    || skip.keeps_result(
+                        &mut self.loc_rib,
+                        &self.unicast_prefix_peers,
+                        route,
+                        one_path_each || rib.iter_prefix(prefix).nth(1).is_none(),
+                        peer,
+                    )
+                {
+                    skipped = true;
+                } else {
+                    affected.insert(*prefix);
                 }
-                affected.insert(*prefix);
             }
             for route in rib.iter_flowspec().inspect(|_| inventory()) {
                 if retained.contains(&route.family()) {
@@ -911,18 +1007,213 @@ impl RibManager {
         bounds.into_iter().sum()
     }
 
-    pub(super) fn note_gr_departure_if_rows_removed(&self, peer: PeerId, original: usize) {
-        let remaining = self
+    /// Finish a restart entry that ran in one turn. Count it under the reason
+    /// its large table was refused, or because it also removed rows. Removed
+    /// rows can end a client's refusal, which no later turn has to look for.
+    pub(super) fn finish_unpaged_retention(
+        &mut self,
+        peer: PeerId,
+        refused: Option<PacedFallbackCause>,
+        original_rows: usize,
+    ) {
+        let left: usize = self
             .ribs
             .get(&peer)
             .map_or(0, |rib| rib.family_table_lengths().into_iter().sum());
-        if remaining < original {
-            self.note_paced_fallback(
-                PacedJob::SourceDeparture,
-                PacedFallbackCause::IneligibleShape,
+        let removed = left < original_rows;
+        if let Some(cause) =
+            refused.or_else(|| removed.then_some(PacedFallbackCause::IneligibleShape))
+        {
+            self.note_paced_fallback(PacedJob::SourceDeparture, cause, peer);
+        }
+        if removed {
+            self.prune_exact_export_rejections();
+        }
+    }
+
+    /// BMP Loc-RIB monitoring reports each winner's staleness. A selection
+    /// hold freezes the stored winner, and its release re-selects only the
+    /// keys recorded during it.
+    fn retention_skip(&self) -> RetentionSkip {
+        #[cfg(test)]
+        if self.full_restart_entry {
+            return RetentionSkip::Nothing;
+        }
+        if self.bmp_tx.is_some()
+            || self
+                .selection_deferral
+                .as_ref()
+                .is_some_and(super::selection_deferral::SelectionDeferral::may_hold)
+        {
+            RetentionSkip::Nothing
+        } else if self.receivers_export_only_winners() {
+            RetentionSkip::OnlyPathsAndLosers
+        } else {
+            RetentionSkip::OnlyPaths
+        }
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(clippy::unused_self, reason = "tests shrink the page")
+    )]
+    fn retention_page_rows(&self) -> usize {
+        #[cfg(test)]
+        return self.retention_page_rows;
+        #[cfg(not(test))]
+        super::ROUTES_RECEIVED_CHUNK_SIZE
+    }
+
+    /// Whether `peer`'s unicast table is too large to re-select in one turn
+    /// when its routes turn stale.
+    pub(super) fn needs_paged_retention(&self, peer: PeerId) -> bool {
+        #[cfg(test)]
+        if self.full_restart_entry {
+            return false;
+        }
+        self.ribs
+            .get(&peer)
+            .is_some_and(|rib| rib.needs_paged_unicast_retirement(self.retention_page_rows()))
+    }
+
+    /// Why the pages cannot re-select `peer`'s retained `families`. The rows
+    /// of any other family leave in the turn that marks the rest.
+    fn paged_retention_refusal(
+        &self,
+        peer: PeerId,
+        families: &[(Afi, Safi)],
+    ) -> Option<PacedFallbackCause> {
+        let rib = self.ribs.get(&peer)?;
+        self.detached_input_refusal(rib).or_else(|| {
+            [Afi::Ipv4, Afi::Ipv6]
+                .into_iter()
+                .zip(rib.unicast_lens())
+                .any(|(afi, rows)| rows != 0 && !families.contains(&(afi, Safi::Unicast)))
+                .then_some(PacedFallbackCause::IneligibleShape)
+        })
+    }
+
+    /// Take one page of whole prefixes, promote those that enter the LLGR
+    /// phase, and return the ones to re-select. `removed` lists, in order,
+    /// the prefixes the mark removed rows from.
+    pub(super) fn retention_page(
+        &mut self,
+        peer: PeerId,
+        work: &mut RetentionPages,
+        removed: &[Prefix],
+        visit: &mut impl FnMut(),
+    ) -> HashSet<Prefix> {
+        let rows = self.retention_page_rows();
+        let mut taken = 0;
+        // Selection reads a prefix whole, so the first one is taken at any
+        // size.
+        let mut fits = |paths: usize| {
+            let fits = taken == 0 || taken + paths <= rows;
+            taken += if fits { paths } else { 0 };
+            fits
+        };
+        let skip = self.retention_skip();
+        let mut affected = HashSet::new();
+        let Some(rib) = self.ribs.get_mut(&peer) else {
+            work.done = true;
+            return affected;
+        };
+        // Another path of the source may remain where the mark removed one.
+        while let Some(&prefix) = removed.get(work.removed_done) {
+            visit();
+            if !fits(rib.prefix_path_count(&prefix).max(1)) {
+                return affected;
+            }
+            work.removed_done += 1;
+            if work.promote.contains(&prefix_family(&prefix)) {
+                rib.promote_prefix_to_llgr_stale(&prefix, &mut self.attr_intern, visit);
+            }
+            affected.insert(prefix);
+        }
+        let mut page = Vec::new();
+        work.done = true;
+        for (prefix, paths, _) in rib.iter_prefix_groups_after(work.after) {
+            visit();
+            if !fits(paths) {
+                work.done = false;
+                break;
+            }
+            page.push(prefix);
+        }
+        work.after = page.last().copied().or(work.after);
+        let mut skipped = false;
+        for prefix in page {
+            visit();
+            if removed.binary_search(&prefix).is_ok() {
+                continue;
+            }
+            if work.promote.contains(&prefix_family(&prefix))
+                && rib.promote_prefix_to_llgr_stale(&prefix, &mut self.attr_intern, visit)
+            {
+                if !rib.has_departing_prefix(&prefix) {
+                    if work.left.is_empty() {
+                        // Reserve once so no later page moves these entries.
+                        work.left.reserve_exact(rib.unicast_prefix_count() + 1);
+                    }
+                    work.left.push(prefix);
+                }
+                affected.insert(prefix);
+                continue;
+            }
+            let mut paths = rib.iter_prefix(&prefix);
+            let Some(route) = paths.next() else {
+                continue;
+            };
+            if skip.keeps_result(
+                &mut self.loc_rib,
+                &self.unicast_prefix_peers,
+                route,
+                paths.next().is_none(),
                 peer,
+            ) {
+                skipped = true;
+            } else {
+                affected.insert(prefix);
+            }
+        }
+        if skipped {
+            // Distribution wakes the FIB for any other key. A stale route
+            // leaves the equal-cost set of a fresh winner.
+            self.fib_candidate_changes_tx
+                .send_modify(|generation| *generation = generation.wrapping_add(1));
+        }
+        affected
+    }
+
+    /// The last page of a paged retention change has reached every receiver.
+    pub(super) fn finish_paged_retention(&mut self, peer: PeerId) {
+        // Promotion removes the routes tagged NO_LLGR.
+        self.prune_stale_suppliers(peer);
+        self.publish_unicast_rib_prefixes(peer);
+        self.publish_gr_stale_routes(peer);
+    }
+
+    fn publish_unicast_rib_prefixes(&self, peer: PeerId) {
+        if let Some(label) = Self::owned_label(peer)
+            && let Some(rib) = self.ribs.get(&peer)
+        {
+            crate::manager::helpers::set_rib_prefixes(
+                &self.metrics,
+                &label,
+                crate::manager::helpers::UNICAST_FAMILIES,
+                rib.unicast_lens(),
             );
         }
+    }
+
+    /// Whether the session `peer` retains routes from has no successor yet.
+    fn retained_source_absent(&self, peer: PeerId) -> bool {
+        self.retention_owner.contains_key(&peer)
+            && !self.outbound_peers.contains_key(&peer)
+            // PeerUp installs its live record before deferring the writer.
+            // A stale entry in the registration FIFO has no session to install.
+            && self.live_sessions.get(&peer).is_none_or(Vec::is_empty)
+            && !self.staged_peer_session_present(peer)
     }
 
     /// Sweep stale routes for a peer whose GR timer has expired.
@@ -965,14 +1256,35 @@ impl RibManager {
         if let Some(llgr_config) = llgr_config {
             info!(%peer, "GR timer expired — promoting to LLGR stale phase");
 
-            let retained = self.retained_stale_count(peer);
-            self.enter_llgr_phase(peer, &gr_families, &llgr_config, page_topology);
-            if self.retained_stale_count(peer) < retained {
-                self.note_paced_fallback(
-                    PacedJob::SourceDeparture,
-                    PacedFallbackCause::IneligibleShape,
-                    peer,
-                );
+            let promoted = llgr_config.promoted_families(&gr_families);
+            // With nothing to promote the retention ends here, in one turn.
+            let large = !promoted.is_empty() && self.needs_paged_retention(peer);
+            let mut refused = if !large {
+                None
+            } else if self.retained_source_absent(peer) {
+                self.paged_retention_refusal(peer, &promoted)
+            } else {
+                // The job's receivers leave out its source.
+                Some(PacedFallbackCause::IneligibleShape)
+            };
+            if large && refused.is_none() {
+                self.with_selection_readiness(|manager| {
+                    manager.retire_page_topology(page_topology);
+                    manager.stamp_received_write(peer);
+                    manager.start_paged_retention(peer, HashSet::new(), promoted.clone());
+                });
+                self.arm_llgr_deadlines(peer, promoted, &[], &llgr_config);
+            } else {
+                let retained = self.retained_stale_count(peer);
+                self.enter_llgr_phase(peer, &gr_families, &llgr_config, page_topology);
+                // Promotion alone ends no prefix.
+                if self.retained_stale_count(peer) < retained {
+                    refused.get_or_insert(PacedFallbackCause::IneligibleShape);
+                    self.prune_exact_export_rejections();
+                }
+            }
+            if let Some(cause) = refused {
+                self.note_paced_fallback(PacedJob::SourceDeparture, cause, peer);
             }
             // A zero LLST can leave no family to promote. Only an actual
             // deadline (including one from an earlier restart) keeps LLGR alive.
@@ -1265,25 +1577,12 @@ impl RibManager {
         let mut cleanup =
             || super::replacement_readiness_checkpoint_at(&readiness, "llgr_intern_cleanup", false);
         checkpoint();
-        // Only promote families that are in the LLGR capability with a
-        // non-zero Long-Lived Stale Time; purge the rest. A zero LLST means
-        // no LLGR period for the family (RFC 9494 §4.2), so its routes end
-        // with the GR phase instead of being promoted and swept at once.
-        let llgr_family_set: HashSet<(Afi, Safi)> = llgr_config
-            .peer_llgr_families
-            .iter()
-            .filter(|f| f.stale_time > 0)
-            .map(|f| (f.afi, f.safi))
-            .collect();
-        let llgr_families: Vec<(Afi, Safi)> = families
-            .iter()
-            .copied()
-            .filter(|f| llgr_family_set.contains(f))
-            .collect();
+        // Purge the families that are not promoted.
+        let llgr_families = llgr_config.promoted_families(families);
         let non_llgr_families: Vec<(Afi, Safi)> = families
             .iter()
             .copied()
-            .filter(|f| !llgr_family_set.contains(f))
+            .filter(|family| !llgr_families.contains(family))
             .collect();
 
         // Only GR-stale identities in this transition can become affected.
@@ -1503,6 +1802,25 @@ impl RibManager {
                 .set_rib_prefixes(peer_label, "l2vpn_evpn", gauge_val(evpn_len));
         }
 
+        self.arm_llgr_deadlines(peer, llgr_families, &non_llgr_families, llgr_config);
+        super::retire_hash_set(&mut affected, &mut checkpoint);
+        super::retire_hash_set(&mut fs_affected, &mut checkpoint);
+        super::retire_hash_set(&mut evpn_affected, &mut checkpoint);
+        super::retire_hash_set(&mut bgpls_affected, &mut checkpoint);
+        super::retire_hash_set(&mut vpn_affected, &mut checkpoint);
+        super::retire_hash_set(&mut labeled_affected, &mut checkpoint);
+        super::retire_hash_set(&mut rtc_affected, &mut checkpoint);
+    }
+
+    /// Start the LLGR stale time of the promoted `llgr_families`.
+    /// `non_llgr_families` left GR in the same transition without one.
+    fn arm_llgr_deadlines(
+        &mut self,
+        peer: PeerId,
+        llgr_families: Vec<(Afi, Safi)>,
+        non_llgr_families: &[(Afi, Safi)],
+        llgr_config: &LlgrPeerConfig,
+    ) {
         // Set the LLGR timer per family (RFC 9494 §4.3: stale time is
         // negotiated per AFI/SAFI): min(local config, the peer's
         // advertised stale time for that family). `or_insert` is the
@@ -1532,19 +1850,13 @@ impl RibManager {
         let mut awaiting = llgr_families;
         awaiting.extend(
             non_llgr_families
-                .into_iter()
+                .iter()
+                .copied()
                 .filter(|&(afi, safi)| self.llgr_stale_deadlines.contains_key(&(peer, afi, safi))),
         );
         if !awaiting.is_empty() {
             self.llgr_peers.entry(peer).or_default().extend(awaiting);
         }
-        super::retire_hash_set(&mut affected, &mut checkpoint);
-        super::retire_hash_set(&mut fs_affected, &mut checkpoint);
-        super::retire_hash_set(&mut evpn_affected, &mut checkpoint);
-        super::retire_hash_set(&mut bgpls_affected, &mut checkpoint);
-        super::retire_hash_set(&mut vpn_affected, &mut checkpoint);
-        super::retire_hash_set(&mut labeled_affected, &mut checkpoint);
-        super::retire_hash_set(&mut rtc_affected, &mut checkpoint);
     }
 
     /// Resume the same drained cutoff, never a new snapshot of the FIFO.
@@ -1956,24 +2268,23 @@ impl RibManager {
         families: &[(Afi, Safi)],
         include_llgr: bool,
     ) -> bool {
-        self.retention_owner.contains_key(&peer)
+        self.retained_source_absent(peer)
             && self.can_detach_reset_input(peer)
-            // PeerUp installs its live record before deferring the writer.
-            // A stale entry in the registration FIFO has no session to install.
-            && self.live_sessions.get(&peer).is_none_or(Vec::is_empty)
-            && !self.staged_peer_session_present(peer)
             && self.ribs.get(&peer).is_some_and(|rib| {
-                [Afi::Ipv4, Afi::Ipv6].into_iter().zip(rib.unicast_lens()).all(|(afi, n)| {
-                    if n == 0 {
-                        return true;
-                    }
-                    let family = (afi, Safi::Unicast);
-                    let mut retained = rib.gr_stale_family_len(family);
-                    if include_llgr {
-                        retained += rib.retained_family_len(family, true);
-                    }
-                    families.contains(&family) && retained == n
-                })
+                [Afi::Ipv4, Afi::Ipv6]
+                    .into_iter()
+                    .zip(rib.unicast_lens())
+                    .all(|(afi, n)| {
+                        if n == 0 {
+                            return true;
+                        }
+                        let family = (afi, Safi::Unicast);
+                        let mut retained = rib.gr_stale_family_len(family);
+                        if include_llgr {
+                            retained += rib.retained_family_len(family, true);
+                        }
+                        families.contains(&family) && retained == n
+                    })
             })
     }
 

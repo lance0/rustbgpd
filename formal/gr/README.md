@@ -10,12 +10,19 @@ One peer, two families, two paths per family. Each path is absent, fresh, GR-sta
 
 Each reconnect picks any OPEN: any set of GR families, a zero or positive Restart Time, each family unlisted or listed for LLGR with a zero or positive stale time, and LLGR enabled or disabled locally. There is no limit on the number of reconnects. Timers expire in any order. The recipe fails if any action is never reached.
 
+The GR capability can list no families while LLGR lists only A with time
+zero. If A already has LLGR-stale paths, the rejoin keeps them. A GR timer
+firing before End-of-RIB neither promotes new paths for A nor replaces its
+original LLST. End-of-RIB and that original deadline can each end the wait.
+A second disconnect with this OPEN starts no new retention.
+
 ## Invariants
 
 | Invariant | Meaning |
 |---|---|
 | `OmittedGone` | After `PeerUp`, a family omitted from GR has no GR-stale path and a family omitted from LLGR has no LLGR-stale path |
 | `ListedRetained` | `PeerUp` keeps the stale paths whose own capability still lists the family |
+| `OriginalDeadline` | At GR expiry a zero listing neither arms a timer nor changes the existing LLGR-stale paths or deadline membership |
 | `StaleBounded` | Every stale path has a running timer of its kind; none remains after that timer or End-of-RIB |
 | `RefreshedKept` | End-of-RIB and timers never remove a fresh path; a graceful end or a replacement keeps the paths the ending session refreshed in the families it retains |
 | `WaitersMatch` | A GR timer runs exactly while GR waiters exist; every GR-stale path has a GR waiter; every LLGR waiter has an LLST; an end leaves no LLST for a family it withdrew |
@@ -35,6 +42,8 @@ The recipe edits temporary copies of the model and checks only the named invaria
 | Shipped: a later reconnect did not remove LLGR-stale paths of a family it omitted | `OmittedGone` |
 | Shipped: omission from GR alone also removed LLGR-stale paths | `ListedRetained` |
 | Shipped: with a zero stale time, GR expiry left the peer in LLGR with nothing to wait for | `WaitersMatch` |
+| Discard zero-time tuples when GR lists no family and LLGR has no positive time | `ListedRetained` |
+| Replace an existing LLST on a zero listing, or promote GR-stale paths on that listing | `OriginalDeadline` |
 | Shipped: the last End-of-RIB cleared the gauges while an earlier LLST still ran | `GaugesMatch` |
 | Shipped: an LLST that ran out while the peer was down left GR-stale paths | `StaleBounded` |
 | Shipped: an LLST that ran out during a replay could be started again | `Released` |
@@ -68,11 +77,11 @@ Functions are in `crates/rib/src/manager/`.
 | `PeerDown`, `Teardown`, `AbortRetention` | `peer_lifecycle.rs`: `handle_peer_down`, `peer_down_teardown_inner`, `abort_retention` |
 | `Phases` | `graceful_restart.rs`: `reset_retention_phases`; `../update.rs`: `retention_phases` |
 | `MarkStale` | `graceful_restart.rs`: `mark_gr_retention_with_readiness` |
-| `Settle` | `graceful_restart.rs`: `settle_ended_session_retention` |
-| `EnterLlgr` | `graceful_restart.rs`: `enter_llgr_phase_with_readiness` |
+| `Settle` | `graceful_restart.rs`: `settle_ended_session_retention`, `arm_llgr_deadlines` |
+| `EnterLlgr`, `Arm` | `graceful_restart.rs`: `enter_llgr_phase_with_readiness`, `arm_llgr_deadlines`; for a large table `start_paged_retention` (`source_departure.rs`) and `retention_page` |
 | `GrTimer` | `graceful_restart.rs`: `sweep_gr_stale` |
 | `Llst`, `SweepLlgr` | `graceful_restart.rs`: `sweep_llgr_stale`, `sweep_llgr_stale_with_readiness` |
 | `FinishExpiry`, `ReleaseIfDeparted` | `graceful_restart.rs`: `finish_llgr_expiry`, `release_peer_state_if_departed` |
 | `EndOfRib`, `Resolve` | `route_refresh.rs`: `handle_end_of_rib`, `remove_unrefreshed_stale_family_with`, `resolve_end_of_rib_with_readiness` |
 | `Announce`, `Withdraw`, `PublishIfMoved` | `mod.rs`: `handle_update`; `graceful_restart.rs`: `republish_gr_stale_routes_if_moved` |
-| `Opens` | `crates/fsm/src/negotiation.rs`; `crates/transport/src/session/fsm.rs`: `SetPeerGracefulRestartContext` |
+| `Opens`, `Listed` | `crates/fsm/src/negotiation.rs`: `validate_open` preserves the negotiated tuples; `crates/transport/src/session/fsm.rs`: `SetPeerGracefulRestartContext` |

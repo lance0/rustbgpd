@@ -15,6 +15,14 @@ reject gr-omission ListedRetained 's/keep == (grOmitted .*/keep == {}/'
 # After a zero stale time the peer stayed in LLGR with nothing to wait for.
 reject zero-llst WaitersMatch \
     's/THEN FinishExpiry(EnterLlgr/THEN Publish(EnterLlgr/; s/IF waiting = {} THEN b ELSE/IF FALSE THEN b ELSE/'
+# An empty GR family list does not erase an all-zero LLGR listing.
+reject strip-zero ListedRetained \
+    's/tuples == Listed(o)/tuples == IF o.gr = {} \/\\ Long(o.llgr) = {} THEN {} ELSE Listed(o)/'
+# Replacing a running timer is wrong even when the set of timers is unchanged.
+reject restart-zero OriginalDeadline \
+    's/^Arm(r, F, cfg) == \(.*\)/Arm(r, F, cfg) == (\1) \\cup {f \\in F \\cap r.llst : cfg[f] = "zero"}/'
+reject promote-zero OriginalDeadline \
+    's/promoted == F \\cap Long(cfg)/promoted == F \\cap {f \\in Fam : cfg[f] \\in {"long","zero"}}/'
 # The last End-of-RIB cleared the gauges while an earlier LLST still ran.
 reject eor-gauge GaugesMatch 's/ELSE IF Retaining(d) THEN d/ELSE IF Retaining(d) \/\\ ~(gr \/\\ d.grw = Absent) THEN d/'
 # An LLST that ran out during an interrupted replay left its GR-stale paths,
