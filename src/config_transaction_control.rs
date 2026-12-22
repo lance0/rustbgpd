@@ -1009,7 +1009,7 @@ impl ConfigTransactionController {
                     // text than the running config has; a Set stays refused
                     // until a reload settles them.
                     let accepted = self_.accepted_rx.as_ref().map(|rx| rx.borrow().clone());
-                    let document = accepted
+                    let accepted_change = accepted
                         .map(|accepted| {
                             accepted
                                 .require_same_external_roster(&candidate)
@@ -1018,15 +1018,18 @@ impl ConfigTransactionController {
                                 accepted.config(),
                                 &transaction,
                             )?;
-                            crate::config::persisted_config_document_bounded(&mut document)
-                                .map_err(|error| {
-                                    GnmiSetError::Internal(format!(
-                                        "failed to serialize gNMI Set config document: {error}"
-                                    ))
-                                })
+                            let text =
+                                crate::config::persisted_config_document_bounded(&mut document)
+                                    .map_err(|error| {
+                                        GnmiSetError::Internal(format!(
+                                            "failed to serialize gNMI Set config document: {error}"
+                                        ))
+                                    })?;
+                            Ok((accepted, document, text))
                         })
                         .transpose()
                         .map_err(OwnedGnmiSetError::Clean)?;
+                    let document = accepted_change.as_ref().map(|(_, _, text)| text.clone());
                     let candidate_toml = crate::config::raw_config_document_bounded(&mut candidate)
                         .map_err(|error| {
                             GnmiSetError::Internal(format!(
@@ -1092,6 +1095,24 @@ impl ConfigTransactionController {
                             )),
                         })?
                     };
+                    // The executor writes nothing when the running config
+                    // stays as it is. Success would then be wrong if the
+                    // accepted file still differs from what the Set asked for.
+                    if response.status == i32::from(proto::ConfigTransactionPlanStatus::Noop)
+                        && let Some((accepted, document, _)) = &accepted_change
+                        && !crate::config::classify_config_transaction_v1(
+                            &crate::config::diff_config(accepted.config_ref(), document),
+                        )
+                        .is_noop()
+                    {
+                        return Err(OwnedGnmiSetError::Clean(GnmiSetError::FailedPrecondition(
+                            "the running config already matches this Set, but the accepted config \
+                             file does not, because it holds an edit that is not running; nothing \
+                             was applied. Run `rbgp config last-reload` to see the edit, then \
+                             reload (SIGHUP) or restart the daemon and retry"
+                                .to_string(),
+                        )));
+                    }
                     gnmi_set_outcome_from_apply_response(response).map_err(OwnedGnmiSetError::Clean)
                 },
             )

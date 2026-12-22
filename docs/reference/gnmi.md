@@ -254,6 +254,13 @@ restart. This also holds for a confirmed Set that is canceled or times out. If
 the operations are not valid against the accepted file, the Set is refused and
 nothing changes.
 
+A Set is also refused with `FAILED_PRECONDITION` if the running config already
+matches it but the accepted file does not. This happens when the Set touches an
+edit that is not running: one that waits for a restart, or one that a partly
+applied reload left only in the file. `rbgp config last-reload` shows the edit.
+Reload or restart the daemon, then retry. A Set that would change neither still
+succeeds.
+
 ### `Set` commit-confirmed workflow
 
 The gNMI `Commit` extension maps onto the same ADR-0076 commit-confirmed

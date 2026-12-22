@@ -369,7 +369,15 @@ revert, and the running config, which the live rollback plans and applies. A
 gNMI `Set` applies its operations to both: the running result is planned and
 applied, and the accepted result is written. After either, the edit is still in
 the file and in the accepted config, and it still waits for a restart. A boot
-revert is itself that restart, so the daemon then runs with the edit.
+revert is itself that restart, so the daemon then runs with the edit. The
+written file follows the row order of the accepted file, not that of the running
+config, which a reload can change.
+
+A `Set` can leave the running config as it is and still change the accepted
+result, for example when it deletes a neighbor that a partly applied reload left
+only in the file. A transaction without a running change writes nothing, so this
+`Set` is refused with `FAILED_PRECONDITION` instead of reporting success. The
+comparison is the planner's own, so formatting and row order do not count.
 
 A native `ApplyConfigTransaction` or a history rollback still writes the document
 that the caller supplied or selected. The journal format is unchanged.

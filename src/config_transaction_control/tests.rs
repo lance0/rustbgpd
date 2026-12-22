@@ -9675,6 +9675,93 @@ async fn gnmi_set_changes_the_accepted_file_and_the_running_config_separately() 
     }
 }
 
+/// A Set that changes nothing that runs is refused if the accepted file would
+/// change, and succeeds if neither would.
+#[tokio::test]
+async fn gnmi_set_without_a_running_change_is_refused_if_the_file_would_change() {
+    use rustbgpd_api::server::{GnmiSetOperation, GnmiSetTransaction};
+
+    let delete = |address: &str| {
+        let mut path = gnmi_neighbor_config_path(address, "peer-as");
+        path.elem.truncate(path.elem.len() - 2);
+        GnmiSetOperation::Delete(path)
+    };
+    let second = "[[neighbors]]\naddress = \"10.0.0.9\"\nremote_asn = 65009\n";
+    let waiting = "[[fib_tables]]\nname = \"waiting\"\ntable_id = 1000\nmetric = 100\n";
+    let recreate = || {
+        let mut operations = vec![delete("10.0.0.2")];
+        operations.extend(gnmi_set_add_neighbor("10.0.0.2", 65002).operations);
+        operations
+    };
+    let cases = [
+        (
+            "neighbor only in the file",
+            "",
+            second,
+            vec![delete("10.0.0.9")],
+            true,
+        ),
+        ("nothing differs", "", "", vec![delete("10.0.0.9")], false),
+        (
+            "another edit waits",
+            "",
+            waiting,
+            vec![delete("10.0.0.9")],
+            false,
+        ),
+        ("only the order changes", second, second, recreate(), false),
+    ];
+    for (case, running, accepted, operations, refused) in cases {
+        for confirmed in [false, true] {
+            let running_toml = base_toml(running);
+            let accepted =
+                Config::load_toml_with_diagnostics(&base_toml(accepted), "accepted").unwrap();
+            let (_accepted_tx, accepted_rx) =
+                watch::channel(AcceptedConfigSnapshot::from_config_for_test(accepted));
+            let snapshot_toml = Arc::new(Mutex::new(running_toml.clone()));
+            let noop = || plan(RuntimeConfigTransactionStatus::Noop, Vec::new());
+            let (peer_tx, peer_rx) = mpsc::channel(8);
+            tokio::spawn(fake_snapshot_peer_manager(
+                peer_rx,
+                noop(),
+                snapshot_toml.clone(),
+                Arc::new(Mutex::new(Vec::new())),
+            ));
+            let (config_tx, mut config_rx) = mpsc::channel(8);
+            let controller = with_test_preloaded_plan(
+                ConfigTransactionController::new_accepted(
+                    deps_value(None, peer_tx, Some(config_tx), Vec::new()),
+                    BgpMetrics::new(),
+                    accepted_rx,
+                ),
+                noop(),
+                snapshot_toml.clone(),
+            );
+
+            let mut transaction = GnmiSetTransaction {
+                operations: operations.clone(),
+                ..gnmi_set_add_neighbor("10.0.0.9", 65009)
+            };
+            if confirmed {
+                transaction.commit_action =
+                    gnmi_set_add_neighbor_confirmed("10.0.0.9", 65009, "noop", 60).commit_action;
+            }
+            let result = controller.apply_gnmi_set(transaction).await.map(|_| ());
+            if refused {
+                assert!(
+                    matches!(&result, Err(GnmiSetError::FailedPrecondition(message))
+                        if message.contains("nothing was applied")),
+                    "{case}, confirmed {confirmed}: {result:?}"
+                );
+            } else {
+                assert!(result.is_ok(), "{case}, confirmed {confirmed}: {result:?}");
+            }
+            assert!(config_rx.try_recv().is_err(), "{case}: nothing is written");
+            assert_eq!(*snapshot_toml.lock().await, running_toml, "{case}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn gnmi_set_hook_commits_peer_group_catalog_through_transactions() {
     let previous_toml = base_toml("");

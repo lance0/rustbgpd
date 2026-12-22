@@ -761,9 +761,21 @@ impl Lab {
     /// Edit a restart-required field in the config file and reload: the
     /// daemon accepts the file and keeps running the old value.
     fn accept_edit_that_waits_for_a_restart(&self, daemon: &Daemon) {
-        let edited = std::fs::read_to_string(&self.config_path)
-            .unwrap()
-            .replace("listen_port = 0", "listen_port = 0\nworker_threads = 3");
+        self.edit_and_reload(
+            daemon,
+            "listen_port = 0",
+            "listen_port = 0\nworker_threads = 3",
+            "[global].worker_threads",
+        );
+        self.assert_edit_waits("after the reload");
+    }
+
+    /// Replace `from` in the config file and reload until `config
+    /// last-reload` mentions `reported`.
+    fn edit_and_reload(&self, daemon: &Daemon, from: &str, to: &str, reported: &str) {
+        let before = std::fs::read_to_string(&self.config_path).unwrap();
+        let edited = before.replace(from, to);
+        assert_ne!(edited, before);
         std::fs::write(&self.config_path, edited).unwrap();
         nix::sys::signal::kill(
             nix::unistd::Pid::from_raw(daemon.child.id().cast_signed()),
@@ -773,7 +785,7 @@ impl Lab {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let output = rbgp(&self.grpc_addr, &["--json", "config", "last-reload"]);
-            if String::from_utf8_lossy(&output.stdout).contains("[global].worker_threads") {
+            if String::from_utf8_lossy(&output.stdout).contains(reported) {
                 break;
             }
             assert!(
@@ -782,7 +794,6 @@ impl Lab {
             );
             thread::sleep(Duration::from_millis(50));
         }
-        self.assert_edit_waits("after the reload");
     }
 
     /// The edit is in the file and in the accepted config that history
@@ -855,12 +866,24 @@ impl Lab {
         restarted
     }
 
-    /// One gNMI Set over the daemon's Unix socket.
+    /// One gNMI Set over the daemon's Unix socket that must succeed.
     fn gnmi_set(
         &self,
         neighbor: Option<&str>,
         commit: Option<(&str, rustbgpd_api::gnmi_ext::commit::Action)>,
     ) {
+        self.try_gnmi_set(false, neighbor, commit)
+            .expect("gNMI Set must succeed");
+    }
+
+    /// Set the neighbor's `peer-as`, after deleting the neighbor if
+    /// `recreate`.
+    fn try_gnmi_set(
+        &self,
+        recreate: bool,
+        neighbor: Option<&str>,
+        commit: Option<(&str, rustbgpd_api::gnmi_ext::commit::Action)>,
+    ) -> Result<(), tonic::Status> {
         use rustbgpd_api::{gnmi, gnmi_ext};
 
         let elem = |name: &str, key: &[(&str, &str)]| gnmi::PathElem {
@@ -870,22 +893,29 @@ impl Lab {
                 .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
                 .collect(),
         };
+        let path = |address: &str, leaf: &[&str]| gnmi::Path {
+            elem: [
+                elem("network-instances", &[]),
+                elem("network-instance", &[("name", "DEFAULT")]),
+                elem("protocols", &[]),
+                elem("protocol", &[("identifier", "BGP"), ("name", "BGP")]),
+                elem("bgp", &[]),
+                elem("neighbors", &[]),
+                elem("neighbor", &[("neighbor-address", address)]),
+            ]
+            .into_iter()
+            .chain(leaf.iter().map(|name| elem(name, &[])))
+            .collect(),
+            ..Default::default()
+        };
+        let delete = neighbor
+            .filter(|_| recreate)
+            .map(|address| path(address, &[]))
+            .into_iter()
+            .collect();
         let update = neighbor
             .map(|address| gnmi::Update {
-                path: Some(gnmi::Path {
-                    elem: vec![
-                        elem("network-instances", &[]),
-                        elem("network-instance", &[("name", "DEFAULT")]),
-                        elem("protocols", &[]),
-                        elem("protocol", &[("identifier", "BGP"), ("name", "BGP")]),
-                        elem("bgp", &[]),
-                        elem("neighbors", &[]),
-                        elem("neighbor", &[("neighbor-address", address)]),
-                        elem("config", &[]),
-                        elem("peer-as", &[]),
-                    ],
-                    ..Default::default()
-                }),
+                path: Some(path(address, &["config", "peer-as"])),
                 val: Some(gnmi::TypedValue {
                     value: Some(gnmi::typed_value::Value::UintVal(65010)),
                 }),
@@ -916,13 +946,14 @@ impl Lab {
                     .unwrap();
                 gnmi::g_nmi_client::GNmiClient::new(channel)
                     .set(gnmi::SetRequest {
+                        delete,
                         update,
                         extension,
                         ..Default::default()
                     })
                     .await
-                    .expect("gNMI Set must succeed");
-            });
+                    .map(|_| ())
+            })
     }
 }
 
@@ -1004,7 +1035,44 @@ fn gnmi_set_keeps_a_file_edit_that_waits_for_a_restart() {
     }
     let neighbors = lab.effective()["neighbors"].clone();
     assert_eq!(neighbors.as_array().map(Vec::len), Some(2), "{neighbors}");
+
+    // The same Set again changes nothing and still succeeds.
+    let file = std::fs::read(&lab.config_path).unwrap();
+    lab.gnmi_set(Some("203.0.113.1"), None);
+    assert_eq!(std::fs::read(&lab.config_path).unwrap(), file);
     lab.restart_takes_only_the_edit(daemon);
+}
+
+/// The running neighbor has no `tcp_mss` until a restart. A Set that deletes
+/// and recreates the neighbor changes nothing that runs, but it would remove
+/// the edit from the file.
+#[test]
+fn gnmi_set_is_refused_when_it_would_change_only_the_file() {
+    let temp = tempfile::tempdir().expect("failed to create temp dir");
+    let lab = lab(temp.path());
+    let daemon = lab.spawn("daemon.stderr.log");
+    lab.gnmi_set(Some("203.0.113.1"), None);
+    // Nothing waits yet, so the same request succeeds.
+    lab.try_gnmi_set(true, Some("203.0.113.1"), None).unwrap();
+    lab.edit_and_reload(
+        &daemon,
+        "remote_asn = 65010",
+        "remote_asn = 65010\ntcp_mss = 1400",
+        "tcp_mss",
+    );
+    let running = lab.effective();
+    assert_eq!(running["neighbors"][0].get("tcp_mss"), None, "{running}");
+    let file = std::fs::read(&lab.config_path).unwrap();
+
+    // This Set changes neither the running config nor the file.
+    lab.gnmi_set(Some("203.0.113.1"), None);
+    let error = lab
+        .try_gnmi_set(true, Some("203.0.113.1"), None)
+        .expect_err("the file would keep a field that the Set removes");
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error}");
+    assert!(error.message().contains("nothing was applied"), "{error}");
+    assert_eq!(std::fs::read(&lab.config_path).unwrap(), file);
+    assert_eq!(lab.effective(), running);
 }
 
 #[test]
