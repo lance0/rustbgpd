@@ -9451,6 +9451,133 @@ async fn failed_generation_restores_a_replaced_members_restart_countdown() {
     harness.shutdown().await;
 }
 
+/// Contents went in place and one replaced member's rollback fails, so its
+/// session keeps the candidate chain until the daemon exits. The contents
+/// stay with it: beside the prior ones it would accept a prefix that both
+/// configurations deny. The member that did return keeps the prior contents.
+#[tokio::test]
+async fn a_failed_session_rollback_keeps_the_contents_its_chain_was_loaded_with() {
+    const RPOL: &str = "dataset prefix-set primary
+policy outside { term listed { if route.prefix in primary { reject } } term rest { accept } }
+policy inside { term listed { if route.prefix in primary { accept } } term rest { reject } }";
+    let fixture = RsFixture::new();
+    std::fs::write(fixture.dir.path().join("members.rpol"), RPOL).unwrap();
+    let write = |list: &str, chain: &str, added: &str| {
+        std::fs::write(fixture.dir.path().join("primary.list"), list).unwrap();
+        let toml = fixture
+            .base_toml()
+            .replace("export_policy_chain = [\"members-out\"]\n", "")
+            .replace(
+                "[peer_groups.members]\n",
+                &format!(
+                    "[policy.datasets.primary]\npath = \"primary.list\"\n\
+                     [peer_groups.members]\nimport_policy_chain = [\"{chain}\"]\n"
+                ),
+            )
+            .replace(
+                "hold_time = 180\n",
+                "hold_time = 180\nimport_policy_chain = [\"outside\"]\n",
+            );
+        fixture.write_toml(&format!("{toml}{added}"));
+    };
+    write("203.0.113.0/24", "outside", "");
+    let prior = fixture.load();
+    let live = Arc::clone(prior.policy.dataset_bindings.get("primary").unwrap());
+    let prior_contents = live.pin().data.clone();
+    let mut harness = GenerationHarness::new(&prior);
+    let [failed, restored, kept] =
+        ["10.0.0.2", "2001:db8::3", "10.0.0.9"].map(|peer| key(peer.parse().unwrap()));
+    // Disabled members are replaced without a start, so the start that fails
+    // is the added neighbor's.
+    for peer in [&failed, &restored] {
+        harness.mgr.peers.get_mut(peer).unwrap().enabled = false;
+    }
+    harness.mgr.fail_next_peer_start = true;
+    // Its replacement succeeds and putting it back does not.
+    harness
+        .mgr
+        .inject_reconfigure_failures
+        .insert(failed.clone(), 1);
+    write(
+        "198.51.100.0/24",
+        "inside",
+        "[[neighbors]]\naddress = \"10.0.0.50\"\nremote_asn = 65050\n",
+    );
+    let toml = std::fs::read_to_string(&fixture.config_path).unwrap();
+    std::fs::write(
+        &fixture.config_path,
+        toml.replace("hold_time = 90", "hold_time = 60"),
+    )
+    .unwrap();
+    let (candidate, actions, datasets) = prepare_condition_dataset_candidate(&fixture, &prior);
+    let outcome = Box::pin(
+        harness
+            .mgr
+            .apply_reload_generation(candidate, actions, datasets),
+    )
+    .await;
+    let ReloadGenerationOutcome::CompensationAmbiguous(error) = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(error.contains("add 10.0.0.50"), "{error}");
+    assert!(error.contains("10.0.0.2"), "{error}");
+    assert!(!error.contains("2001:db8::3"), "{error}");
+
+    let mut route = sample_route();
+    route.prefix = Some(rustbgpd_wire::Prefix::V4(rustbgpd_wire::Ipv4Prefix::new(
+        Ipv4Addr::new(203, 0, 113, 0),
+        24,
+    )));
+    // Only the member whose policy did not change may accept the prefix.
+    let action = |harness: &GenerationHarness, peer: &PeerKey| {
+        let import = harness.mgr.peers[peer].import_policy.as_ref().unwrap();
+        import.compiled().evaluate(&route).action
+    };
+    assert_eq!(live.pin().generation, 2, "published once, never restored");
+    assert_eq!(action(&harness, &failed), PolicyAction::Deny);
+    assert_eq!(action(&harness, &restored), PolicyAction::Deny);
+    assert_eq!(action(&harness, &kept), PolicyAction::Permit);
+    assert!(harness.mgr.conditional_reconcile_fenced);
+    // What restoring them would have allowed.
+    let _ = live.refresh(prior_contents);
+    assert_eq!(action(&harness, &failed), PolicyAction::Permit);
+    harness.shutdown().await;
+}
+
+/// The same without a dataset: the session left on the candidate's settings
+/// keeps the candidate policy too, and so do the sessions still running it.
+#[tokio::test]
+async fn a_failed_session_rollback_keeps_the_candidate_policy() {
+    let fixture = RsFixture::new();
+    let prior = fixture.load();
+    let mut harness = GenerationHarness::new(&prior);
+    let failed = key("10.0.0.2".parse().unwrap());
+    let restored = key("2001:db8::3".parse().unwrap());
+    for peer in [&failed, &restored] {
+        harness.mgr.peers.get_mut(peer).unwrap().enabled = false;
+    }
+    harness.mgr.fail_next_peer_start = true;
+    harness
+        .mgr
+        .inject_reconfigure_failures
+        .insert(failed.clone(), 1);
+    fixture.compound_candidate();
+    let toml = std::fs::read_to_string(&fixture.config_path).unwrap();
+    let added = "[[neighbors]]\naddress = \"10.0.0.50\"\nremote_asn = 65050\n";
+    std::fs::write(&fixture.config_path, format!("{toml}{added}")).unwrap();
+    let outcome = harness.apply(&fixture.load()).await;
+    assert!(
+        matches!(outcome, ReloadGenerationOutcome::CompensationAmbiguous(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(harness.mgr.peers[&failed].remote_asn, 65012);
+    assert_eq!(harness.export_med("10.0.0.2"), Some(20));
+    assert_eq!(harness.export_med("10.0.0.9"), Some(20));
+    assert_eq!(harness.mgr.peers[&restored].hold_time, Some(90));
+    assert_eq!(harness.export_med("2001:db8::3"), Some(10));
+    harness.shutdown().await;
+}
+
 /// A failed generation that cleared a latched member's `admin_down` in place
 /// replays the member's prior: the key comes back, and the max-prefix latch
 /// (generation and deadline) and the crash record are as they were.

@@ -190,6 +190,50 @@ time and avoid overlapping local networks. `down` removes its containers,
 network, and temporary captures; repeating it is safe. This is a focused
 collector exercise, without a Prometheus or Grafana installation.
 
+## SONiC: an RTBH route that needs a discard route
+
+This lab boots a SONiC virtual switch in a VM and runs the released rustbgpd
+container on it, next to the switch's own FRR. The switch's FRR receives a
+blackhole route over a local iBGP session and programs it into SONiC's
+`APPL_DB`. It is a virtual switch: it shows what SONiC would program, not what
+hardware forwards.
+
+Besides the quickstart prerequisites it needs `/dev/kvm`, about 7 GiB of memory,
+20 GiB of disk, and a `sonic-vs.img.gz` file. The
+[cookbook page](../cookbook/sonic-sidecar.md#run-the-lab) names the tested build
+and where to download it.
+
+```bash
+SONIC_VS_IMAGE=/path/to/sonic-vs.img.gz just lab sonic up
+just lab sonic verify
+just lab sonic break
+just lab sonic explain
+```
+
+`up` unpacks and boots the image, loads the rustbgpd image into the switch,
+adds two entries to the switch's configuration, starts the container under
+systemd, and injects `203.0.113.7/32` with next hop `192.0.2.1`. Expect a few
+minutes for the first run. `verify` checks that the session is `Established`
+and that `APPL_DB` holds a blackhole route for the prefix.
+
+`break` removes the discard route for `192.0.2.1` from the switch. The BGP
+session and the injected route stay as they were, but `verify` now fails.
+`explain` follows the prefix through each stage: `bgpd` still has a valid route,
+`zebra` resolves its next hop through the default route on the management port,
+and `APPL_DB` has no entry. Traffic for the prefix is no longer discarded.
+
+Restore the discard route and clean up:
+
+```bash
+SONIC_VS_IMAGE=/path/to/sonic-vs.img.gz just lab sonic up
+just lab sonic verify
+just lab sonic down
+```
+
+The lab uses the dedicated Compose project `rustbgpd-lab-sonic`, with no
+published host ports. The VM's network is inside its container. `down` removes
+the container, its network and the unpacked disk; repeating it is safe.
+
 For complete deployment scenarios, use the [cookbook](../cookbook/README.md).
 The [interop receipts](../receipts.md) describe the separate protocol validation
 labs and their measured evidence.
