@@ -1002,4 +1002,13 @@ mod tests {
         let decoded = decode_message(&mut encoded.freeze(), MAX_MESSAGE_LEN).unwrap();
         assert_eq!(decoded, Message::Open(open));
     }
+
+    #[test]
+    fn open_my_as_accepts_u16_max_without_as_trans() {
+        let mut cfg = test_config();
+        cfg.local_asn = u32::from(u16::MAX);
+        assert_eq!(cfg.open_my_as(), u16::MAX);
+        cfg.local_asn = u32::from(u16::MAX) + 1;
+        assert_eq!(cfg.open_my_as(), AS_TRANS);
+    }
 }

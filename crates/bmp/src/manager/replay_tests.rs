@@ -534,3 +534,31 @@ async fn same_address_neighbors_keep_their_own_peer_up_and_replay() {
     );
     assert_eq!(bootstrap_rx.await.unwrap().messages, [first_cached]);
 }
+
+#[tokio::test]
+async fn reset_rejects_a_different_valid_replay() {
+    let (mut manager, mut receivers) = manager(&[(outbound_filter(), BmpVersion::V3)]);
+    manager.handle_event(&peer_up()).await;
+    receivers[0].try_recv().unwrap();
+    let (replay, enrolled) = BmpReplay::new(Duration::from_secs(5));
+    begin(&mut manager, &replay).await;
+    assert!(enrolled.await.unwrap());
+
+    let (other, _other_enrolled) = BmpReplay::new(Duration::from_secs(5));
+    assert!(!reset(&mut manager, &other).await);
+    assert!(receivers[0].try_recv().is_err());
+}
+
+#[tokio::test]
+async fn reset_rejects_a_canceled_replay() {
+    let (mut manager, mut receivers) = manager(&[(outbound_filter(), BmpVersion::V3)]);
+    manager.handle_event(&peer_up()).await;
+    receivers[0].try_recv().unwrap();
+    let (replay, enrolled) = BmpReplay::new(Duration::from_secs(5));
+    begin(&mut manager, &replay).await;
+    assert!(enrolled.await.unwrap());
+
+    replay.cancel();
+    assert!(!reset(&mut manager, &replay).await);
+    assert!(receivers[0].try_recv().is_err());
+}
