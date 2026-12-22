@@ -32,6 +32,9 @@ import urllib.request
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
+COMPILER_NAMES_PATH = HERE.parent / "rrtransport/compiler-names.txt"
+COMPILER_NAMES = tuple(line.strip() for line in COMPILER_NAMES_PATH.read_text().splitlines() if line.strip())
+COMPILER_PATTERN = "|".join(re.escape(name) for name in COMPILER_NAMES)
 SPEC = importlib.util.spec_from_file_location(
     "recovery_mass_dirty", HERE.parent / "reloadstall/recovery_mass_dirty.py")
 COMMON = importlib.util.module_from_spec(SPEC)
@@ -145,7 +148,7 @@ def watch_compilers(correctness):
         return
 
     def sample():
-        result = subprocess.run(["pgrep", "-lx", "cargo|rustc|rustdoc|clippy-driver"],
+        result = subprocess.run(["pgrep", "-lx", COMPILER_PATTERN],
                                 capture_output=True, text=True, timeout=5)
         if result.returncode == 0:
             raise ValueError(f"compiler observed during timed cell: {result.stdout.splitlines()[0]}")

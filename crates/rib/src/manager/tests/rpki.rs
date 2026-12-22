@@ -2935,27 +2935,24 @@ fn advertised_route_validation_state_two_candidates_case(grouped: bool) {
     assert_eq!(best_validation, RpkiValidation::Valid);
     assert_eq!(best_aspa, AspaValidation::Valid);
     assert!(outbound_rx.is_empty(), "verdict-only change sent an UPDATE");
+    AdjRibIn::take_path_visits();
     let rows = advertised(&mut manager, None);
     if grouped {
+        // Only stale flags need a sibling scan for an ordinary winner.
+        assert_eq!(AdjRibIn::take_path_visits(), 2);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].validation_state, best_validation);
         assert_eq!(rows[0].aspa_state, best_aspa);
     } else {
         assert_eq!(rows.len(), 2);
-        assert!(
-            rows.iter().any(|route| {
-                route.validation_state == RpkiValidation::Valid
-                    && route.aspa_state == AspaValidation::Valid
-            }),
-            "the valid Add-Path candidate stayed stale: {rows:?}"
-        );
-        assert!(
-            rows.iter().any(|route| {
-                route.validation_state == RpkiValidation::Invalid
-                    && route.aspa_state == AspaValidation::Invalid
-            }),
-            "the invalid Add-Path candidate stayed stale: {rows:?}"
-        );
+        for row in &rows {
+            let expected = match row.as_path().unwrap().origin_asn() {
+                Some(65001) => (RpkiValidation::Valid, AspaValidation::Valid),
+                Some(65004) => (RpkiValidation::Invalid, AspaValidation::Invalid),
+                other => panic!("unexpected origin: {other:?}"),
+            };
+            assert_eq!((row.validation_state, row.aspa_state), expected);
+        }
     }
     let valid_filter: RouteQueryFilter = Box::new(|route| {
         route.validation_state == RpkiValidation::Valid && route.aspa_state == AspaValidation::Valid

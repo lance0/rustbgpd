@@ -28,7 +28,14 @@ from pathlib import Path
 BAND_MS = (-220.0, 0.0)
 EXTERNAL_LIMIT_MS = 2000.0
 MIN_IN_BAND_PAIRS = 6
-COMPILERS = ('cargo', 'rustc', 'rustdoc', 'clippy-driver')
+COMPILER_NAMES_PATH = Path(__file__).resolve().parent.parent / 'rrtransport/compiler-names.txt'
+
+
+def load_compiler_names(path=COMPILER_NAMES_PATH):
+    return frozenset(line.strip() for line in Path(path).read_text().splitlines() if line.strip())
+
+
+COMPILERS = load_compiler_names()
 
 
 def wall(timestamp):
@@ -206,15 +213,21 @@ def proc_ticks(pid):
     return int(fields[11]) + int(fields[12])
 
 
+def compiler_processes(compilers=COMPILERS, proc=Path('/proc')):
+    found = []
+    for entry in Path(proc).iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            if (entry / 'comm').read_text().strip() in compilers:
+                found.append(entry.name)
+        except OSError:
+            pass
+    return found
+
+
 def compiler_count():
-    count = 0
-    for p in os.listdir('/proc'):
-        if p.isdigit():
-            try:
-                count += Path(f'/proc/{p}/comm').read_text().strip() in COMPILERS
-            except OSError:
-                pass
-    return count
+    return len(compiler_processes())
 
 
 def siblings(cpu):
