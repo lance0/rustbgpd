@@ -13443,6 +13443,36 @@ impl RibManager {
             .collect()
     }
 
+    /// The keys `keep` holds back whose row at `peer` is still an exempt local
+    /// route. The group replaced it while this writer was full, and a held
+    /// announcement cannot, so it is owed a withdrawal, as at a private
+    /// writer. The release announces the replacement.
+    fn replaced_exempt_rows(
+        &self,
+        peer: PeerId,
+        announce: &[crate::route::Route],
+        keep: &[bool],
+    ) -> Vec<(Prefix, u32)> {
+        let Some(rib) = self
+            .adj_ribs_out
+            .get(&peer)
+            .filter(|rib| rib.has_local_export_sources())
+        else {
+            return Vec::new();
+        };
+        announce
+            .iter()
+            .zip(keep)
+            .filter(|(_, keep)| !**keep)
+            .map(|(route, _)| (route.prefix, route.path_id))
+            .filter(|(prefix, path_id)| {
+                self.replacement_checkpoint(false);
+                rib.local_export_source(prefix, *path_id)
+                    .is_some_and(|source| source.deferral_exempt)
+            })
+            .collect()
+    }
+
     /// Partial recovery exports local RTBH while ordinary admitted rows stay frozen.
     fn filter_deferred_unicast_recovery(
         &mut self,
@@ -13473,6 +13503,13 @@ impl RibManager {
             .collect();
         let mut partial = keep.iter().any(|keep| !keep);
         if partial {
+            let replaced = self.replaced_exempt_rows(peer, &batch.unicast.announce, &keep);
+            if !replaced.is_empty() {
+                if let Some(shared) = batch.shared_withdraw.take() {
+                    batch.withdraw = shared.to_vec();
+                }
+                batch.withdraw.extend(replaced);
+            }
             batch
                 .unicast
                 .retain_keep(&keep, &mut || self.replacement_checkpoint(false));
