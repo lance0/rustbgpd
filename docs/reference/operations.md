@@ -2398,7 +2398,9 @@ before the next episode.
 The RIB splits large jobs into bounded turns. `bgp_rib_paced_fallback_total{job,cause}`
 counts each decision to decline a paced path, restart a job from the beginning,
 finish a prefix over budget, or hand remaining work to recovery. The successor
-can itself run in pages.
+can itself run in pages. For `per_client_best_build`, `lag` also counts a build
+that fell behind and took priority over incoming updates. That build can
+still finish. It counts `lag` at most once.
 A cohort handoff counts once regardless of the number of members or routes.
 The `paced job fallback` debug event includes the job, cause and, for a
 peer-specific decision, the peer. [RIB lifecycle matrix](rib-lifecycle.md)

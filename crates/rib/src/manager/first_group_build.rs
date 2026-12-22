@@ -1397,9 +1397,6 @@ impl RibManager {
         }
         if let Some(pcb) = &mut job.pcb {
             pcb.set_contention(keeps_waiting, &mut job.behind_turns);
-            if !keeps_waiting {
-                return false;
-            }
         }
         if keeps_waiting && job.behind(&self.loc_rib, rejoin || job.other_destination_waits) {
             job.behind_turns = job.behind_turns.saturating_add(1);

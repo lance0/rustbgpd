@@ -727,21 +727,26 @@ fn lagging_founder(
     mpsc::Receiver<OutboundRouteUpdate>,
 ) {
     let (mut m, tx, _) = fixture(0);
-    seed(&mut m, keys, 1_024);
-    let rx = register(&mut m, 1, CLIENT_ASN);
+    let rx = lag_founder(&mut m, keys);
+    (m, tx, rx)
+}
+
+fn lag_founder(m: &mut RibManager, keys: u16) -> mpsc::Receiver<OutboundRouteUpdate> {
+    seed(m, keys, 1_024);
+    let rx = register(m, 1, CLIENT_ASN);
     m.advance_first_group_build();
     assert!(m.loc_rib.registration_discovery_finished());
     let rows = (0..u16::try_from(crate::loc_rib::REGISTRATION_REPAIR_LIMIT).unwrap())
         .map(|i| route(prefixes(i + keys)[0], SOURCE, 200))
         .collect();
     m.handle_update(test_routes_received(peer_v4(SOURCE), rows));
-    drain_route_chunks(&mut m);
+    drain_route_chunks(m);
     for _ in 0..SEAL_BUDGET {
         assert!(!m.pcb_burst_due());
         m.advance_first_group_build();
     }
     assert!(m.pcb_burst_due());
-    (m, tx, rx)
+    rx
 }
 
 #[tokio::test(start_paused = true)]
@@ -874,6 +879,61 @@ fn twice_discarded_rank_is_still_paged_during_priority() {
     assert!(delivered_rows(&mut rx).contains(&(prefix, peer_v4(OTHER))));
 }
 
+// Priority starts at a batch boundary. Otherwise an UPDATE the RIB has
+// already taken could wait undistributed for the whole pause.
+#[test]
+fn an_open_route_batch_finishes_before_priority_starts() {
+    let (mut m, _tx, _rx) = lagging_founder(8);
+    let rows = (8..2_056)
+        .map(|i| route(prefixes(i)[0], SOURCE, 201))
+        .collect();
+    m.handle_update(test_routes_received(peer_v4(SOURCE), rows));
+    assert!(!m.pending_route_batches.is_empty());
+    assert!(!m.pcb_burst_due());
+    drain_route_chunks(&mut m);
+    assert!(m.pcb_burst_due());
+}
+
+// The turn count bounds the pause only if every such turn goes to the build.
+// Another member's replay would hold input without spending the budget.
+#[tokio::test(start_paused = true)]
+async fn another_replay_does_not_run_on_priority_turns() {
+    use std::task::{Context, Waker};
+
+    let (mut m, tx, _) = fixture(0);
+    let plain = |m: &mut RibManager, n| {
+        let (sender, rx) = mpsc::channel(64);
+        m.handle_update(test_peer_up(receiver(n), 1, sender));
+        rx
+    };
+    let _sibling = plain(&mut m, 2);
+    let _founder = lag_founder(&mut m, 8);
+    m.initial_member_replays.min_routes = Some(1);
+    let mut joiner = plain(&mut m, 3);
+    assert!(m.initial_member_replays.runnable());
+    assert!(m.pcb_burst_due());
+    let row = route(prefixes(8)[0], OTHER, 300);
+    tx.try_send(test_routes_received(peer_v4(OTHER), vec![row]))
+        .unwrap();
+    let mut actor = Box::pin(m.run_actor());
+    let mut poll = || {
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(actor.as_mut().poll(&mut cx).is_pending());
+    };
+    for turn in 0..PAGE {
+        poll();
+        assert!(joiner.try_recv().is_err(), "replayed at {turn}");
+        assert_ne!(tx.capacity(), tx.max_capacity());
+    }
+    // Both resume with normal turns.
+    let replayed = (0..PAGE).any(|_| {
+        poll();
+        joiner.try_recv().is_ok()
+    });
+    assert!(replayed);
+    assert_eq!(tx.capacity(), tx.max_capacity());
+}
+
 #[test]
 fn cancelled_burst_releases_intake_before_retirement_finishes() {
     let (mut m, _tx, _rx) = lagging_founder(8);
@@ -894,14 +954,16 @@ fn two_alternating_repairs_cannot_starve_a_queued_rejoin() {
     }
 }
 
-fn queued_rejoin_after(prior: usize) {
+/// A founder whose destination a recovering member also needs, once the
+/// running handoff ends. Keeps the receivers alive.
+fn founder_ahead_of_rejoin() -> (RibManager, Vec<mpsc::Receiver<OutboundRouteUpdate>>) {
     let (mut m, _tx, _) = fixture(0);
-    let _client = register(&mut m, 1, CLIENT_ASN);
-    let _siblings = [2, 3].map(|n| {
+    let mut receivers = vec![register(&mut m, 1, CLIENT_ASN)];
+    for n in [2, 3] {
         let (sender, rx) = mpsc::channel(32);
         m.handle_update(test_peer_up(receiver(n), 1, sender));
-        rx
-    });
+        receivers.push(rx);
+    }
     seed(&mut m, 2, 128);
     // Cross the minimum handoff size with ordinary single-path prefixes.
     let rows = (2..1026)
@@ -919,38 +981,37 @@ fn queued_rejoin_after(prior: usize) {
     m.handle_update(slow(2, true));
     assert!(m.slow_handoff.is_some());
     m.handle_update(slow(1, false));
-    let _founder = register(&mut m, 4, CLIENT_ASN);
+    receivers.push(register(&mut m, 4, CLIENT_ASN));
     assert!(m.first_group_build.is_some());
-    // Change B while A ranks and vice versa. Never invalidate the active
-    // rank or fill even one page of the repair queue.
-    let mut next = 0;
-    let mut changes = 0;
-    let mut churn = |m: &mut RibManager| {
-        let prefix = prefixes(next)[0];
+    (m, receivers)
+}
+
+/// Change B while A ranks and vice versa. Never invalidate the active
+/// rank or fill even one page of the repair queue.
+#[derive(Default)]
+struct Alternating {
+    next: u16,
+    changes: u32,
+}
+
+impl Alternating {
+    fn turn(&mut self, m: &mut RibManager) {
+        let prefix = prefixes(self.next)[0];
         if !m.loc_rib.registration_candidate_queued(&prefix) {
-            let losing = route(prefix, OTHER, 101 + (changes / 2) % 2);
+            let losing = route(prefix, OTHER, 101 + (self.changes / 2) % 2);
             m.handle_update(test_routes_received(peer_v4(OTHER), vec![losing]));
             drain_route_chunks(m);
-            changes += 1;
+            self.changes += 1;
         }
         let queued = m.loc_rib.registration_candidate_queued(&prefix);
         m.advance_first_group_build();
         if queued && !m.loc_rib.registration_candidate_queued(&prefix) {
-            next ^= 1;
+            self.next ^= 1;
         }
-    };
-    // Let the rejoin reach the head before lag, just before priority,
-    // or while priority is active. It must get its own full budget.
-    for _ in 0..512 {
-        if m.pcb_burst_due() || m.first_group_behind_turns().map(usize::from) == Some(prior) {
-            break;
-        }
-        churn(&mut m);
     }
-    assert_eq!(m.pcb_burst_due(), prior == SEAL_BUDGET);
-    if prior < SEAL_BUDGET {
-        assert_eq!(m.first_group_behind_turns().map(usize::from), Some(prior));
-    }
+}
+
+fn finish_handoff(m: &mut RibManager) {
     for _ in 0..32 {
         if m.slow_handoff.is_none() {
             break;
@@ -958,15 +1019,33 @@ fn queued_rejoin_after(prior: usize) {
         m.advance_slow_handoff();
     }
     assert!(!m.slow_handoff_runnable());
+}
+
+fn queued_rejoin_after(prior: usize) {
+    let (mut m, _receivers) = founder_ahead_of_rejoin();
+    let mut churn = Alternating::default();
+    // Let the rejoin reach the head before lag, just before priority,
+    // or while priority is active. It must get its own full budget.
+    for _ in 0..512 {
+        if m.pcb_burst_due() || m.first_group_behind_turns().map(usize::from) == Some(prior) {
+            break;
+        }
+        churn.turn(&mut m);
+    }
+    assert_eq!(m.pcb_burst_due(), prior == SEAL_BUDGET);
+    if prior < SEAL_BUDGET {
+        assert_eq!(m.first_group_behind_turns().map(usize::from), Some(prior));
+    }
+    finish_handoff(&mut m);
     for turn in 0..512 {
         if m.slow_handoff_runnable() {
             assert!(turn >= SEAL_BUDGET);
             break;
         }
         assert!(!m.pcb_burst_due());
-        churn(&mut m);
+        churn.turn(&mut m);
     }
-    assert!(changes > 2);
+    assert!(churn.changes > 2);
     assert!(
         m.slow_handoff_runnable(),
         "the recovery still waits after 512 turns"
@@ -978,6 +1057,43 @@ fn queued_rejoin_after(prior: usize) {
     );
     m.advance_slow_handoff();
     assert!(m.grouped_member_of(receiver(1)).is_some());
+}
+
+// A rejoin that leaves must not cost the founder its own lag allowance, nor
+// leave it the rest of an interrupted burst.
+#[test]
+fn departed_rejoin_restores_the_founders_priority() {
+    for interrupts_burst in [false, true] {
+        let (mut m, _receivers) = founder_ahead_of_rejoin();
+        let mut churn = Alternating::default();
+        for _ in 0..512 {
+            if !interrupts_burst || m.pcb_burst_due() {
+                break;
+            }
+            churn.turn(&mut m);
+        }
+        assert_eq!(m.pcb_burst_due(), interrupts_burst);
+        finish_handoff(&mut m);
+        for _ in 0..SEAL_BUDGET / 4 {
+            churn.turn(&mut m);
+            assert!(!m.pcb_burst_due());
+        }
+        m.handle_update(RibUpdate::PeerDown {
+            peer: receiver(1),
+            session_id: 1,
+        });
+        while m.source_departure.is_some() {
+            m.poll_source_departure_turn();
+        }
+        let mut turns = 0;
+        while !m.pcb_burst_due() {
+            churn.turn(&mut m);
+            turns += 1;
+            assert!(turns <= 2 * PAGE, "no priority after the rejoin left");
+        }
+        let normal = if interrupts_burst { PAGE } else { SEAL_BUDGET };
+        assert!(turns >= normal, "priority after {turns} turns");
+    }
 }
 
 // A founder disconnect while a crowded prefix is partly ranked retires its

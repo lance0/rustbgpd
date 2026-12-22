@@ -494,7 +494,9 @@ if needed. Any other session keeps its own Adj-RIB-Out.
       deliver the first table and End-of-RIB while two prefixes with 128
       or 1,024 paths each keep changing. More work can outlast the burst.
       If it does, the RIB gives queued updates the next turn and resumes
-      normal sharing for at least 1,024 build turns before another burst.
+      normal sharing for at least 1,024 build turns before that build
+      gets another burst. A first member of another group starts its own
+      build, which can take a burst after its own 64 turns.
       This bounds the pause, not the time to join under arbitrary churn.
 
     Once the changes slow enough for the RIB to catch up, the clients
