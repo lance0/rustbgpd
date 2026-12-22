@@ -719,7 +719,7 @@ impl ResidueCleanupStall {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Locator {
+pub(crate) struct Locator {
     version: u32,
     confirm_id: String,
     metadata_path: LosslessPath,
@@ -732,7 +732,7 @@ struct Locator {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Metadata {
+pub(crate) struct Metadata {
     version: u32,
     confirm_id: String,
     deadline_unix_seconds: u64,
@@ -748,7 +748,7 @@ struct Metadata {
     manifest: Manifest,
 }
 
-fn encode_locator(value: &Locator) -> io::Result<Vec<u8>> {
+pub(crate) fn encode_locator(value: &Locator) -> io::Result<Vec<u8>> {
     validate_locator(value)?;
     let mut bytes = serde_json::to_vec(value).map_err(invalid)?;
     bytes.push(b'\n');
@@ -756,7 +756,7 @@ fn encode_locator(value: &Locator) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn decode_locator(bytes: &[u8]) -> io::Result<Locator> {
+pub(crate) fn decode_locator(bytes: &[u8]) -> io::Result<Locator> {
     enforce_cap("locator", bytes.len(), MAX_LOCATOR_BYTES)?;
     if !bytes.starts_with(b"{\"version\":3,") {
         return Err(invalid("locator is not canonical v3"));
@@ -783,7 +783,7 @@ fn validate_locator(value: &Locator) -> io::Result<()> {
     Ok(())
 }
 
-fn encode_metadata(value: &Metadata) -> io::Result<Vec<u8>> {
+pub(crate) fn encode_metadata(value: &Metadata) -> io::Result<Vec<u8>> {
     validate_metadata(value)?;
     let mut bytes = serde_json::to_vec(value).map_err(invalid)?;
     bytes.push(b'\n');
@@ -791,7 +791,7 @@ fn encode_metadata(value: &Metadata) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn decode_metadata(bytes: &[u8]) -> io::Result<Metadata> {
+pub(crate) fn decode_metadata(bytes: &[u8]) -> io::Result<Metadata> {
     enforce_cap("metadata", bytes.len(), MAX_METADATA_BYTES)?;
     if !bytes.starts_with(b"{\"version\":3,") {
         return Err(invalid("metadata is not canonical v3"));

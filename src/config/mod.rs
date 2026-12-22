@@ -66,6 +66,14 @@ pub(crate) use restart_fields::{
 pub use schema::*;
 pub(crate) use validation::{effective_prefix, effective_prefix_str};
 
+/// Map entries in sorted name order so validation diagnostics and
+/// persistence-side checks do not depend on `HashMap` seed order.
+fn sorted_by_name<V>(map: &HashMap<String, V>) -> Vec<(&String, &V)> {
+    let mut entries: Vec<(&String, &V)> = map.iter().collect();
+    entries.sort_unstable_by(|left, right| left.0.cmp(right.0));
+    entries
+}
+
 /// Normalize the raw optional representation used by config inheritance.
 /// An explicit empty set clears inheritance and is therefore effective-empty,
 /// exactly like an omitted peer-group value once the group itself is resolved.
@@ -1030,7 +1038,7 @@ impl Config {
         // deduped by owning file (entries share `Arc<RpolFile>`).
         let mut declared: HashMap<String, (DatasetKind, String)> = HashMap::new();
         let mut seen_files: Vec<*const rustbgpd_policy::rpol::RpolFile> = Vec::new();
-        for entry in self.policy.rpol.policies.values() {
+        for (_, entry) in sorted_by_name(&self.policy.rpol.policies) {
             let ptr = Arc::as_ptr(&entry.file);
             if seen_files.contains(&ptr) {
                 continue;
@@ -1055,7 +1063,7 @@ impl Config {
         }
 
         // Both directions of declaration ↔ binding coverage.
-        for (name, (_, owner)) in &declared {
+        for (name, (_, owner)) in sorted_by_name(&declared) {
             if !self.policy.datasets.contains_key(name) {
                 return Err(ConfigError::InvalidPolicyEntry {
                     reason: format!(
@@ -1064,7 +1072,7 @@ impl Config {
                 });
             }
         }
-        for name in self.policy.datasets.keys() {
+        for (name, _) in sorted_by_name(&self.policy.datasets) {
             if !declared.contains_key(name) {
                 return Err(ConfigError::InvalidPolicyEntry {
                     reason: format!(
@@ -4163,9 +4171,7 @@ pub(crate) fn persisted_config_document(config: &Config) -> Result<String, toml:
 /// Render the exact persisted document while bounding statement-serialization
 /// memory and retaining just one header-bearing String. Reject a normalized
 /// document that cannot be read back under the primary config file limit.
-pub(crate) fn persisted_config_document_bounded(
-    config: &mut Config,
-) -> Result<String, toml::ser::Error> {
+pub fn persisted_config_document_bounded(config: &mut Config) -> Result<String, toml::ser::Error> {
     let (document, _) = canonical::render_document_bounded(config)?;
     if document.len() as u64 > MAX_CONFIG_FILE_BYTES {
         return Err(<toml::ser::Error as serde::ser::Error>::custom(format!(
@@ -6345,15 +6351,15 @@ pub fn diff_config_with(
         gnmi_dialout_changed: old.gnmi_dialout != new.gnmi_dialout,
         mrt_changed: !mrt_changes.is_empty(),
         mrt_changes,
-        evpn_instances_changed: old.evpn_instances != new.evpn_instances,
-        evpn_ip_vrfs_changed: old.evpn_ip_vrfs != new.evpn_ip_vrfs,
+        evpn_instances_changed: evpn_instances_changed(old, new),
+        evpn_ip_vrfs_changed: evpn_ip_vrfs_changed(old, new),
         ethernet_segments_changed: old.ethernet_segments != new.ethernet_segments,
         evpn_core_isolation_changed: old.evpn_core_isolation != new.evpn_core_isolation,
         managed_netdevs_changed: old.managed_netdevs != new.managed_netdevs,
         security_grpc_changed: old.security != new.security,
         inbound_admission_changed: old.inbound_admission != new.inbound_admission,
         flowspec_changed: old.flowspec != new.flowspec,
-        fib_tables_changed: old.fib_tables != new.fib_tables,
+        fib_tables_changed: fib_tables_changed(old, new),
         fib_tables_requires_restart: old.fib_tables.is_empty() && !new.fib_tables.is_empty(),
         dynamic_neighbors_changed: old.dynamic_neighbors != new.dynamic_neighbors,
         dynamic_neighbors_reload_applied_changed,
@@ -6419,8 +6425,7 @@ pub(crate) fn pin_managed_netdevs(candidate: &mut Config, running: &Config) -> b
 /// or omit a device, but cannot change which bridges the kernel worker owns.
 pub(crate) fn managed_svd_binding_changes(live: &Config, candidate: &Config) -> Vec<String> {
     let mut changes = Vec::new();
-    if live.managed_netdevs.svd_vxlans.is_empty() || live.evpn_instances == candidate.evpn_instances
-    {
+    if live.managed_netdevs.svd_vxlans.is_empty() || !evpn_instances_changed(live, candidate) {
         return changes;
     }
     for svd in &live.managed_netdevs.svd_vxlans {
@@ -6443,9 +6448,41 @@ pub(crate) fn managed_svd_binding_changes(live: &Config, candidate: &Config) -> 
     changes
 }
 
-fn evpn_runtime_config_changed(old: &Config, new: &Config) -> bool {
-    old.evpn_instances != new.evpn_instances
-        || old.evpn_ip_vrfs != new.evpn_ip_vrfs
+fn same_rows<T: PartialEq, K: Ord>(old: &[T], new: &[T], key: impl Fn(&T) -> K) -> bool {
+    if old.len() != new.len() {
+        return false;
+    }
+    let mut old_sorted: Vec<&T> = old.iter().collect();
+    let mut new_sorted: Vec<&T> = new.iter().collect();
+    old_sorted.sort_by_cached_key(|row| key(*row));
+    new_sorted.sort_by_cached_key(|row| key(*row));
+    old_sorted == new_sorted
+}
+
+/// Whether the `[[fib_tables]]` rows differ. Their order means nothing.
+pub(crate) fn fib_tables_changed(old: &Config, new: &Config) -> bool {
+    !same_rows(&old.fib_tables, &new.fib_tables, |row| {
+        (row.table_id, row.metric, row.name.clone())
+    })
+}
+
+/// Whether the `[[evpn_instances]]` rows differ. Their order means nothing.
+pub(crate) fn evpn_instances_changed(old: &Config, new: &Config) -> bool {
+    !same_rows(&old.evpn_instances, &new.evpn_instances, |row| {
+        (row.vni, row.rd.clone())
+    })
+}
+
+/// Whether the `[[evpn_ip_vrfs]]` rows differ. Their order means nothing.
+pub(crate) fn evpn_ip_vrfs_changed(old: &Config, new: &Config) -> bool {
+    !same_rows(&old.evpn_ip_vrfs, &new.evpn_ip_vrfs, |row| {
+        (row.vni, row.name.clone())
+    })
+}
+
+pub(crate) fn evpn_runtime_config_changed(old: &Config, new: &Config) -> bool {
+    evpn_instances_changed(old, new)
+        || evpn_ip_vrfs_changed(old, new)
         || old.ethernet_segments != new.ethernet_segments
         || old.evpn_core_isolation != new.evpn_core_isolation
 }
