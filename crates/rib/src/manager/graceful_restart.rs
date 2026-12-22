@@ -100,6 +100,11 @@ impl RetentionPages {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn left_capacity(&self) -> usize {
+        self.left.capacity()
+    }
+
     pub(super) fn source_left(&self, prefix: &Prefix) -> bool {
         self.left.binary_search(prefix).is_ok()
     }
@@ -1117,7 +1122,7 @@ impl RibManager {
         // Another path of the source may remain where the mark removed one.
         while let Some(&prefix) = removed.get(work.removed_done) {
             visit();
-            if !fits(rib.iter_prefix(&prefix).count().max(1)) {
+            if !fits(rib.prefix_path_count(&prefix).max(1)) {
                 return affected;
             }
             work.removed_done += 1;
@@ -1147,6 +1152,10 @@ impl RibManager {
                 && rib.promote_prefix_to_llgr_stale(&prefix, &mut self.attr_intern, visit)
             {
                 if !rib.has_departing_prefix(&prefix) {
+                    if work.left.is_empty() {
+                        // Reserve once so no later page moves these entries.
+                        work.left.reserve_exact(rib.unicast_prefix_count() + 1);
+                    }
                     work.left.push(prefix);
                 }
                 affected.insert(prefix);
@@ -1249,7 +1258,8 @@ impl RibManager {
             info!(%peer, "GR timer expired — promoting to LLGR stale phase");
 
             let promoted = llgr_config.promoted_families(&gr_families);
-            let large = self.needs_paged_retention(peer);
+            // With nothing to promote the retention ends here, in one turn.
+            let large = !promoted.is_empty() && self.needs_paged_retention(peer);
             let mut refused = if !large {
                 None
             } else if self.retained_source_absent(peer) {
@@ -1268,6 +1278,7 @@ impl RibManager {
             } else {
                 let retained = self.retained_stale_count(peer);
                 self.enter_llgr_phase(peer, &gr_families, &llgr_config, page_topology);
+                self.prune_exact_export_rejections();
                 if self.retained_stale_count(peer) < retained {
                     refused.get_or_insert(PacedFallbackCause::IneligibleShape);
                 }

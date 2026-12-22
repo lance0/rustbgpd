@@ -1018,6 +1018,13 @@ impl RibManager {
         self.poll_source_departure_unit(true)
     }
 
+    pub(super) fn left_prefix_capacity(&self) -> usize {
+        self.source_departure
+            .as_ref()
+            .and_then(|work| work.retention.as_ref())
+            .map_or(0, |pages| pages.left_capacity())
+    }
+
     pub(super) fn retired_source_prefixes(&self) -> usize {
         self.source_departure
             .as_ref()
