@@ -160,7 +160,7 @@ The pack ships these alert names:
 `BgpPeerOutboundUnregistered` warns when an Established peer address has no
 update-group series for five continuous minutes. Values `0` and `-1` both mean
 registered. The hold is an investigation policy: queued imports can defer
-registration without a fixed maximum, and the warning is not proof of lost
+some registrations without a fixed maximum, and the warning is not proof of lost
 registration. Matching preserves `instance` and `peer`; same-address scoped
 siblings share RIB membership and cannot be diagnosed independently by this
 signal. See [delayed outbound registration](../reference/operations.md#delayed-outbound-registration)

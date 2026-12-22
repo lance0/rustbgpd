@@ -235,6 +235,9 @@ pub(super) struct InitialMemberReplays {
     ready: VecDeque<PeerId>,
     blocked: VecDeque<PeerId>,
     registration_due: bool,
+    // Busy registration turns since one last walked the queue for a paged
+    // join. The count is the queue's: a client that leaves does not reset it.
+    pub(super) registration_behind_turns: u16,
     // The registration queue length when its every entry last waited for a
     // replay slot. A replay's end, or a queue change, makes it runnable.
     slot_wait: Option<usize>,
@@ -434,6 +437,12 @@ impl RibManager {
             .pending_group_admitted
             .initial_replay_room(peer, rows, shared, |p| self.is_initial_member_replay(p));
         (room != ReplayRoom::Never).then_some(room)
+    }
+
+    /// Whether `peer`'s waiting registration joins a published table that it
+    /// can send in pages, so completing it costs one bounded turn.
+    pub(super) fn joins_in_pages(&self, peer: PeerId) -> bool {
+        self.pending_replay_rows(peer).1.is_some() && self.paced_replay_room(peer).is_some()
     }
 
     /// The cohort `peer` would join in published group `gid`. A registration
