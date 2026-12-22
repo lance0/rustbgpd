@@ -7,4 +7,5 @@
   the new `samples_truncated` field say so, and the counts stay complete.
   `rbgp policy compare` now names the interface of a link-local source
   neighbor (`ComparePolicyRoute.peer_interface`), so two neighbors with the
-  same address can be told apart.
+  same address can be told apart. The MCP `rbgp_test_policy` samples name it
+  too.

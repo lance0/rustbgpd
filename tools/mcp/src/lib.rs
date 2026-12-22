@@ -1555,30 +1555,7 @@ impl RustbgpdMcp {
                 }),
             )
             .await?;
-        Ok(Json(TestPolicyResult {
-            compiled: response.compiled,
-            diagnostics: response.diagnostics,
-            routes_evaluated: response.routes_evaluated,
-            accepted: response.accepted,
-            rejected: response.rejected,
-            modified: response.modified,
-            term_hits: response.term_hits.into_iter().map(|term| PolicyHitLine {
-                term: term.term,
-                hits: term.hits,
-            }).collect(),
-            diffs: response.diffs.into_iter().map(|diff| PolicyDiffLine {
-                prefix: format!("{}/{}", diff.prefix, diff.prefix_length),
-                peer: diff.peer,
-                changes: diff.changes,
-            }).collect(),
-            rejected_routes: response.rejected_routes.into_iter().map(|route| PolicyRejectedLine {
-                prefix: format!("{}/{}", route.prefix, route.prefix_length),
-                peer: route.peer,
-            }).collect(),
-            samples_truncated: response.samples_truncated,
-            evaluated_limit: limit,
-            scope_note: "Import evaluates only retained post-policy Adj-RIB-In; routes previously rejected are absent, so a candidate that would newly admit them cannot be measured here. Export evaluates Loc-RIB best routes. Counts cover at most evaluated_limit routes.".into(),
-        }))
+        Ok(Json(test_policy_result(response, limit)))
     }
 
     /// Explain one exact EVPN route: selection story plus current export.
@@ -1906,6 +1883,33 @@ fn stopped_at_gate(gates: &[GateStep]) -> Option<String> {
         .iter()
         .find(|step| step.verdict == "stop")
         .map(|step| step.gate.clone())
+}
+
+fn test_policy_result(response: proto::TestPolicyResponse, limit: u32) -> TestPolicyResult {
+    TestPolicyResult {
+        compiled: response.compiled,
+        diagnostics: response.diagnostics,
+        routes_evaluated: response.routes_evaluated,
+        accepted: response.accepted,
+        rejected: response.rejected,
+        modified: response.modified,
+        term_hits: response.term_hits.into_iter().map(|term| PolicyHitLine {
+            term: term.term,
+            hits: term.hits,
+        }).collect(),
+        diffs: response.diffs.into_iter().map(|diff| PolicyDiffLine {
+            prefix: format!("{}/{}", diff.prefix, diff.prefix_length),
+            peer: scoped_peer_address(&diff.peer, &diff.peer_interface),
+            changes: diff.changes,
+        }).collect(),
+        rejected_routes: response.rejected_routes.into_iter().map(|route| PolicyRejectedLine {
+            prefix: format!("{}/{}", route.prefix, route.prefix_length),
+            peer: scoped_peer_address(&route.peer, &route.peer_interface),
+        }).collect(),
+        samples_truncated: response.samples_truncated,
+        evaluated_limit: limit,
+        scope_note: "Import evaluates only retained post-policy Adj-RIB-In; routes previously rejected are absent, so a candidate that would newly admit them cannot be measured here. Export evaluates Loc-RIB best routes. Counts cover at most evaluated_limit routes.".into(),
+    }
 }
 
 fn explain_export_result(response: proto::ExplainAdvertisedRouteResponse) -> ExplainExportResult {
@@ -2288,6 +2292,26 @@ mod tests {
         assert_eq!(best.peer_address, "fe80::1%eth2");
         assert_eq!(best.best_peer_address, "fe80::1%eth0");
         assert_eq!(best.candidates[0].peer_address, "fe80::1%eth1");
+        let dry_run = test_policy_result(
+            proto::TestPolicyResponse {
+                diffs: vec![proto::TestPolicyDiff {
+                    peer: "fe80::1".into(),
+                    peer_interface: "eth0".into(),
+                    ..Default::default()
+                }],
+                rejected_routes: vec![proto::TestPolicyRejectedRoute {
+                    peer: "fe80::1".into(),
+                    peer_interface: "eth1".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            1,
+        );
+        assert_eq!(
+            [&dry_run.diffs[0].peer, &dry_run.rejected_routes[0].peer],
+            ["fe80::1%eth0", "fe80::1%eth1"]
+        );
         for (peer, interface, expected) in [
             ("fe80::1", "eth0", "fe80::1%eth0"),
             ("fe80::1", "eth1", "fe80::1%eth1"),
