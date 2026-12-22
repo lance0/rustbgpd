@@ -281,6 +281,7 @@ fn retain_current_failures_for_plan(
     failures: &mut BTreeMap<CurrentFailureKey, CurrentFailure>,
     plan: &Plan,
     bum_rewrite: &RetrySchedule<u32>,
+    link_dump_incomplete: bool,
 ) {
     let planned: BTreeMap<_, _> = plan
         .ops
@@ -289,8 +290,23 @@ fn retain_current_failures_for_plan(
         .collect();
     failures.retain(|key, failure| {
         // A failed rewrite of a flooding port has no op while it waits.
-        matches!(key, CurrentFailureKey::Bum(ifindex) if bum_rewrite.next_due_for(*ifindex).is_some())
-            || planned.get(key).is_some_and(|op| *op == &failure.op)
+        if matches!(key, CurrentFailureKey::Bum(ifindex) if bum_rewrite.next_due_for(*ifindex).is_some())
+        {
+            return true;
+        }
+        match planned.get(key) {
+            Some(op) => *op == &failure.op,
+            // An incomplete link list can hide the port or device.
+            None => {
+                link_dump_incomplete
+                    && matches!(
+                        key,
+                        CurrentFailureKey::Bum(_)
+                            | CurrentFailureKey::AcGate(_)
+                            | CurrentFailureKey::Managed(_)
+                    )
+            }
+        }
     });
 }
 
@@ -689,10 +705,10 @@ mod current_failure_tests {
             ops: vec![remove, add],
             ..Default::default()
         };
-        retain_current_failures_for_plan(&mut failures, &plan, &RetrySchedule::new());
+        retain_current_failures_for_plan(&mut failures, &plan, &RetrySchedule::new(), false);
         assert_eq!(failures.len(), 2);
         plan.ops.remove(0);
-        retain_current_failures_for_plan(&mut failures, &plan, &RetrySchedule::new());
+        retain_current_failures_for_plan(&mut failures, &plan, &RetrySchedule::new(), false);
         assert_eq!(failures.len(), 1);
         assert!(failures.contains_key(&current_failure_key(&plan.ops[0])));
     }
@@ -2282,11 +2298,12 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             .values()
             .map(|port| port.ifindex)
             .collect();
-        // A read can skip a live row, so only another row at the key or a
-        // missing port ends our claim. Every removal checks the row again.
+        // A read can skip a live row, so only another row at the key or a port
+        // that a complete list lacks ends our claim. Every removal checks the
+        // row again.
         let still_ours = |key: &_, port: u32| match snapshot.local_fdb.get(key) {
             Some((current, row)) => *current == port && row.is_extern_learned(),
-            None => ports.contains(&port),
+            None => snapshot.link_dump_incomplete || ports.contains(&port),
         };
         self.state.owned.retain_peer_sync(still_ours);
         if self
@@ -2675,9 +2692,6 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 &snapshot,
             )
         };
-        if snapshot.link_dump_incomplete && !self.state.ac_gate_unconfirmed.is_empty() {
-            self.state.ac_gate_retry.defer_due(self.state.now_ms());
-        }
         if self.config.apply_bum_enforcement {
             for change in ac_resolution.ops.iter().chain(ac_restore.iter()) {
                 if snapshot.link_dump_incomplete
@@ -2866,7 +2880,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
 
         if snapshot.link_dump_incomplete {
             // Retries that this pass did not plan must not spin the timer.
-            self.state.bum_retry.defer_due(self.state.now_ms());
+            let now_ms = self.state.now_ms();
+            self.state.bum_retry.defer_due(now_ms);
+            self.state.ac_gate_retry.defer_due(now_ms);
+            self.state.managed_retry.defer_due(now_ms);
         }
 
         // Update the last-applied BUM plan **per port**:
@@ -3962,6 +3979,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             &mut self.state.current_apply_failures,
             plan,
             &self.state.bum_rewrite,
+            snapshot.link_dump_incomplete,
         );
 
         // Prune retry entries whose op left the plan (withdrawn or
@@ -4015,19 +4033,19 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         self.state
             .flood_retry
             .retain(|key| planned_flood.contains(key));
-        // An incomplete link list can hide a port that is still there.
-        self.state.bum_retry.retain(|key| {
-            snapshot.link_dump_incomplete
-                || planned_bum.contains(key)
-                || self.state.bum_unconfirmed.contains(key)
-        });
-        self.state.ac_gate_retry.retain(|key| {
-            planned_ac_gate.contains(key) || self.state.ac_gate_unconfirmed.contains_key(key)
-        });
         self.state.nhg_retry.retain(|key| planned_nhg.contains(key));
-        self.state
-            .managed_retry
-            .retain(|key| planned_managed.contains(key));
+        // An incomplete link list can hide a port or device that is still there.
+        if !snapshot.link_dump_incomplete {
+            self.state.bum_retry.retain(|key| {
+                planned_bum.contains(key) || self.state.bum_unconfirmed.contains(key)
+            });
+            self.state.ac_gate_retry.retain(|key| {
+                planned_ac_gate.contains(key) || self.state.ac_gate_unconfirmed.contains_key(key)
+            });
+            self.state
+                .managed_retry
+                .retain(|key| planned_managed.contains(key));
+        }
 
         // The sort is stable and all operations of one MAC share a retry
         // entry, so a Remove stays directly before its Add. Only the FDB part
@@ -6388,7 +6406,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         unconfirmed.retain(|&(vni, _, mac)| mac != ZERO_MAC || !missing_target_vnis.contains(&vni));
         // A detached device can keep its SELF rows. The link inventory
         // includes unattached devices; any SVD may still carry this VNI.
-        if !missing_target_vnis.is_empty() && !self.state.surrendered_pairs.is_empty() {
+        if !snapshot.link_dump_incomplete
+            && !missing_target_vnis.is_empty()
+            && !self.state.surrendered_pairs.is_empty()
+        {
             let mut gone = missing_target_vnis;
             for link in snapshot.vxlans.values() {
                 if link.collect_metadata || link.has_no_fixed_vni() {
@@ -8204,13 +8225,14 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     /// exists in the kernel and is not desired (i.e. the orphan-reap
     /// Remove could still be emitted). Everything else — withdrawn
     /// intent, links deleted out of band — is pruned so a later
-    /// same-shape re-add is retried without a daemon restart.
+    /// same-shape re-add is retried without a daemon restart. An incomplete
+    /// link list prunes nothing, because it can hide the link or its parent.
     fn prune_stale_managed_permanent_failures(
         &mut self,
         managed: &ManagedNetdevTable,
         snapshot: &KernelSnapshot,
     ) {
-        if self.state.managed_permanent_failures.is_empty() {
+        if self.state.managed_permanent_failures.is_empty() || snapshot.link_dump_incomplete {
             return;
         }
 
@@ -19266,38 +19288,191 @@ mod accepted_probe_tests {
         }
     }
 
+    /// An actor that must block `eth2`: its flooding, or the whole port.
+    fn blocking_actor(
+        whole_port: bool,
+    ) -> (
+        ReconcileActor<crate::in_memory::InMemoryDataplane>,
+        crate::in_memory::InMemoryHandle,
+        DataplaneOp,
+    ) {
+        let dp = crate::in_memory::InMemoryDataplane::new();
+        let handle = dp.handle();
+        let (intent, op) = if whole_port {
+            let op = DataplaneOp::SetAcPortState {
+                ifindex: 10,
+                blocked: true,
+            };
+            let blocked = rustbgpd_evpn::AcGateState::Blocked;
+            (ac_intent_for_port("eth2", blocked), op)
+        } else {
+            let role = rustbgpd_evpn::DfRole::NonDf;
+            (bum_intent_for_bridge("br100", role), suppress_eth2())
+        };
+        let (actor, _intent_tx) = port_test_actor(dp, intent);
+        (actor, handle, op)
+    }
+
     /// Incomplete lists show and hide a port whose write keeps failing. The
     /// writes must not come faster than for a port that is always visible, and
     /// the deadline of the hidden port must not spin the timer.
     #[tokio::test(start_paused = true)]
     async fn port_that_incomplete_lists_hide_keeps_its_backoff() {
-        for hidden_every in [2, 3] {
-            let (mut actor, handle) = confirmed_bum_port(rustbgpd_evpn::DfRole::NonDf).await;
-            show_port(&handle, None);
-            actor.reconcile_once_for_test().await;
+        for (whole_port, hidden_every) in [(false, 2), (false, 3), (true, 2), (true, 3)] {
+            let (mut actor, handle, op) = blocking_actor(whole_port);
             for _ in 0..1000 {
-                handle.inject_failure_other(Some(suppress_eth2()), "transient netlink error");
+                handle.inject_failure_other(Some(op.clone()), "transient netlink error");
             }
-            let before = handle.apply_count();
             for pass in 0..1000 {
                 let visible = pass % hidden_every != 1;
                 show_port(&handle, visible.then_some("eth2"));
                 handle.set_link_dump_incomplete(!visible || pass % 4 == 0);
                 actor.reconcile_once_for_test().await;
-                let due = actor.state.bum_retry.earliest_due().unwrap();
+                let retry = if whole_port {
+                    &actor.state.ac_gate_retry
+                } else {
+                    &actor.state.bum_retry
+                };
+                let due = retry.earliest_due().expect("no deadline");
                 assert!(due > actor.state.now_ms(), "the timer would spin");
                 tokio::time::advance(Duration::from_millis(10)).await;
             }
             // Doubling from 100 ms to the 5 s limit, for ten seconds.
-            let writes = handle.apply_count() - before;
-            assert!((3..=8).contains(&writes), "{writes}");
+            let writes = handle.apply_count();
+            assert!((3..=8).contains(&writes), "{op:?}: {writes}");
 
             handle.clear_injected_failures();
             handle.set_link_dump_incomplete(false);
             show_port(&handle, Some("eth2"));
             tokio::time::advance(Duration::from_secs(10)).await;
             actor.reconcile_once_for_test().await;
-            assert!(eth2_is_suppressed(&handle));
+            if whole_port {
+                assert_eq!(handle.ac_port_states().get(&10), Some(&true));
+            } else {
+                assert!(eth2_is_suppressed(&handle));
+            }
+        }
+    }
+
+    /// An incomplete list that hides a port does not end its reported failure.
+    /// The next complete list without the port does.
+    #[tokio::test(start_paused = true)]
+    async fn failure_of_a_hidden_port_stays_reported_until_a_complete_list() {
+        for whole_port in [false, true] {
+            for permanent in [false, true] {
+                let case = format!("whole port: {whole_port}, permanent: {permanent}");
+                let (mut actor, handle, op) = blocking_actor(whole_port);
+                show_port(&handle, Some("eth2"));
+                if permanent {
+                    handle.inject_failure_permission_denied(Some(op));
+                } else {
+                    handle.inject_failure_other(Some(op), "transient netlink error");
+                }
+                actor.reconcile_once_for_test().await;
+                assert_eq!(actor.state.current_apply_failures.len(), 1, "{case}");
+
+                show_port(&handle, None);
+                handle.set_link_dump_incomplete(true);
+                for _ in 0..3 {
+                    tokio::time::advance(Duration::from_secs(10)).await;
+                    actor.reconcile_once_for_test().await;
+                    assert_eq!(actor.state.current_apply_failures.len(), 1, "{case}");
+                }
+                handle.set_link_dump_incomplete(false);
+                actor.reconcile_once_for_test().await;
+                assert!(actor.state.current_apply_failures.is_empty(), "{case}");
+                assert!(actor.state.bum_retry.is_empty(), "{case}");
+                assert!(actor.state.ac_gate_retry.is_empty(), "{case}");
+                assert_eq!(handle.apply_count(), 1, "{case}");
+            }
+        }
+    }
+
+    /// The same for the removal of a managed device: an incomplete list that
+    /// hides the device ends neither the failure nor the backoff.
+    #[tokio::test(start_paused = true)]
+    async fn failed_removal_of_a_hidden_managed_device_is_not_forgotten() {
+        for permanent in [false, true] {
+            let dp = crate::in_memory::InMemoryDataplane::new();
+            let handle = dp.handle();
+            let stamp = "rustbgpd:bridge:leaf-1:br100".to_string();
+            let mut links = port_test_bridge_links("br100", Vec::new());
+            let link = links.get_mut("br100").unwrap();
+            link.vxlan = None;
+            link.altnames.push(stamp.clone());
+            handle.set_links(links);
+            let mut intent = DataplaneIntent::empty();
+            intent.managed_netdevs = Arc::new(ManagedNetdevTable::from_bridge_map(
+                "leaf-1".into(),
+                BTreeMap::new(),
+            ));
+            let (mut actor, _intent_tx) = port_test_actor(dp, intent);
+            let remove = DataplaneOp::RemoveManagedBridge {
+                name: "br100".into(),
+                ownership_stamp: stamp,
+            };
+            if permanent {
+                handle.inject_failure_permission_denied(Some(remove));
+            } else {
+                handle.inject_failure_other(Some(remove), "transient netlink error");
+            }
+            actor.reconcile_once_for_test().await;
+            assert_eq!(handle.apply_count(), 1);
+
+            let hide = |snapshot: &mut KernelSnapshot| {
+                snapshot.links.clear();
+                snapshot.link_names = Arc::default();
+            };
+            handle.set_link_dump_incomplete(true);
+            handle.edit_next_dump(hide);
+            actor.reconcile_once_for_test().await;
+            assert_eq!(actor.state.current_apply_failures.len(), 1, "{permanent}");
+            let due = actor.state.managed_retry.earliest_due();
+            assert_eq!(due.is_none(), permanent);
+            actor.reconcile_once_for_test().await;
+            assert_eq!(handle.apply_count(), 1, "permanent: {permanent}");
+
+            // A deadline that passes while the device is hidden moves on.
+            tokio::time::advance(Duration::from_secs(10)).await;
+            handle.edit_next_dump(hide);
+            actor.reconcile_once_for_test().await;
+            let due = actor.state.managed_retry.earliest_due();
+            assert!(due.is_none_or(|due| due > actor.state.now_ms()));
+
+            handle.set_link_dump_incomplete(false);
+            handle.edit_next_dump(hide);
+            actor.reconcile_once_for_test().await;
+            assert!(actor.state.current_apply_failures.is_empty());
+            assert!(actor.state.managed_retry.is_empty());
+            assert!(actor.state.managed_permanent_failures.is_empty());
+        }
+    }
+
+    /// Another program's row on a VXLAN device stays off limits until a
+    /// complete list lacks the device.
+    #[tokio::test]
+    async fn surrendered_row_outlives_a_list_that_hides_its_device() {
+        let vni = EvpnInstanceId::new(100).unwrap();
+        let mut table = EvpnInstanceTable::new();
+        table.insert(instance(100, "br100")).unwrap();
+        let dp = crate::in_memory::InMemoryDataplane::new();
+        let handle = dp.handle();
+        let (mut actor, _intent_tx) = port_test_actor(dp, DataplaneIntent::empty());
+        let key = (vni, None, MacAddress::new([2; 6]));
+        actor.state.surrendered_pairs.insert(key);
+        handle.set_remote_fdb_lookup_missing_vni(vni, true);
+        for incomplete in [true, false] {
+            let mut snapshot = KernelSnapshot::new();
+            snapshot.link_dump_incomplete = incomplete;
+            actor
+                .confirm_skipped_remote_fdb(
+                    &mut snapshot,
+                    &RemoteMacTable::new(),
+                    &table,
+                    &InstanceProbes::new(),
+                )
+                .await;
+            assert_eq!(actor.state.surrendered_pairs.contains(&key), incomplete);
         }
     }
 

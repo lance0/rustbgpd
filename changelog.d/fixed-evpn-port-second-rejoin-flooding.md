@@ -5,3 +5,9 @@
   daemon's write, Linux answered as if it could not turn flooding off, and the
   daemon did not try again. It now gives up only after three refused writes in
   a row. This also applies to the first write after a start.
+- An incomplete kernel link list no longer counts as proof that an Ethernet
+  Segment port or a managed device is gone. The failure of a port or device
+  that such a list hides stays in `evpn_current_apply_failures` and
+  `rbgp evpn diagnose`, and its retry keeps the backoff. A synchronized MAC
+  that is withdrawn while its port is hidden is now removed once the port is
+  visible again, instead of staying in the kernel.

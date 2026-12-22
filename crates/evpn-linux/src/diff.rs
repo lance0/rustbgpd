@@ -468,8 +468,16 @@ fn peer_sync_pass(
     deletes: &mut Vec<DataplaneOp>,
 ) {
     let target = |vni, mac| peer_sync_target(desired, snapshot, probes, instances, vni, mac);
+    // An incomplete link list can hide a port that is still there.
+    let hidden = |ifindex| {
+        snapshot.link_dump_incomplete
+            && !snapshot
+                .bridge_ports
+                .values()
+                .any(|port| port.ifindex == ifindex)
+    };
     for (&(vni, vlan, mac), &ifindex) in &owned.peer_sync {
-        if target(vni, mac) != Some((vlan, ifindex)) {
+        if target(vni, mac) != Some((vlan, ifindex)) && !hidden(ifindex) {
             deletes.push(DataplaneOp::RemovePeerSyncFdb {
                 vni,
                 mac,
