@@ -4716,7 +4716,7 @@ mod tests {
         handle.await.unwrap();
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn cancel_dump_removes_and_aborts_the_active_dump() {
         let (_event_tx, event_rx) = mpsc::channel(1);
         let (_control_tx, control_rx) = mpsc::channel(1);
@@ -4732,7 +4732,11 @@ mod tests {
             )],
             BgpMetrics::new(),
         );
-        let task = tokio::spawn(std::future::pending::<()>());
+        let (ended_tx, ended_rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _ended = ended_tx;
+            std::future::pending::<()>().await;
+        });
         mgr.active_dumps.insert(
             0,
             ActiveDump {
@@ -4743,6 +4747,11 @@ mod tests {
         );
         mgr.cancel_dump(0);
         assert!(mgr.active_dumps.is_empty());
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            let _ = ended_rx.await;
+        })
+        .await
+        .expect("cancelled dump task did not stop");
     }
 
     #[test]

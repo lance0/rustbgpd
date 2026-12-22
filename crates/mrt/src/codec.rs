@@ -4742,6 +4742,14 @@ mod tests {
 
     #[test]
     fn streaming_live_unicast_groups_same_prefix_and_uses_current_time() {
+        let wall = || {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            u32::try_from(now).unwrap()
+        };
+        let before = wall();
         let collector = Ipv4Addr::new(1, 2, 3, 4);
         let peers = [
             make_peer("192.0.2.1".parse().unwrap(), 65_001),
@@ -4756,24 +4764,16 @@ mod tests {
         let mut bytes = Vec::new();
         encoder.write_peer_index(&mut bytes).unwrap();
         encoder.write_unicast(&routes, &mut bytes).unwrap();
+        let after = wall();
         let rows: Vec<_> = crate::reader::SnapshotReader::new(&bytes)
             .unwrap()
             .map(Result::unwrap)
             .collect();
         assert_eq!(rows.len(), 2);
-        let wall = |after: bool| {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs();
-            u32::try_from(now + u64::from(after)).unwrap()
-        };
-        let before = wall(false);
-        let after = wall(true);
         for row in rows {
             assert!(
-                row.originated_time >= before.saturating_sub(2),
-                "{} not near {before}",
+                row.originated_time >= before,
+                "{} < {before}",
                 row.originated_time
             );
             assert!(

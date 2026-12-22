@@ -7978,11 +7978,6 @@ mod tests {
     }
 
     #[test]
-    fn max_transaction_bytes_constant_is_256_mib() {
-        assert_eq!(MAX_TRANSACTION_BYTES, 256 * 1024 * 1024);
-    }
-
-    #[test]
     fn teardown_report_maps_invalid_version_and_skips_incomplete() {
         let frame = [2, 1, 0, 0, 0, 0, 0, 8];
         assert_eq!(

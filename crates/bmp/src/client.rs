@@ -2049,6 +2049,15 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert_eq!(attempts.load(Ordering::SeqCst), 4);
+        tokio::time::advance(Duration::from_secs(4)).await;
+        for _ in 0..2 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            5,
+            "fifth attempt must wait the capped four seconds"
+        );
         shutdown_tx.send(true).unwrap();
         tokio::task::yield_now().await;
         assert!(handle.is_finished());
