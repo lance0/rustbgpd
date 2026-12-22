@@ -2631,7 +2631,8 @@ exact, unlike `policy test --direction import`:
 - It never reports a result over part of the input. When a compared family is
   incomplete it fails with `FAILED_PRECONDITION` and names the reason and the
   one command that completes it. `rbgp rib received PEER --pre-policy` shows
-  the same per-family state. `--family` leaves the other family out.
+  the same per-family state. `--family` leaves the other family out. A route
+  refresh makes its family incomplete until it ends.
 - The baseline is the chain the session runs now. After an import chain change
   that the peer's routes were not yet re-evaluated for, the Adj-RIB-In can
   still hold the older chain's results.

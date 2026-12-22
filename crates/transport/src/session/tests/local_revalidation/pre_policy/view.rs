@@ -272,6 +272,26 @@ async fn each_gap_names_its_action() {
     }
 }
 
+/// A refresh in progress leaves a complete family holding routes the peer may
+/// have stopped announcing, so nobody may read it as everything.
+#[tokio::test]
+async fn a_refresh_of_a_complete_family_is_a_gap_until_it_ends() {
+    let mut f = retaining(|_| {}).await;
+    f.announce(VALID).await;
+    f.announce(OTHER).await;
+    assert_eq!(state(&mut f, Afi::Ipv4), None);
+    f.session.begin_refresh_accounting(V4.0, V4.1);
+    f.announce(VALID).await;
+    let waiting = |gap| Some((gap, PrePolicyAction::Wait));
+    assert_eq!(state(&mut f, Afi::Ipv4), waiting(PrePolicyGap::Refreshing));
+    assert_eq!(state(&mut f, Afi::Ipv6), None);
+    f.session.end_refresh_accounting(V4.0, V4.1);
+    assert_eq!(state(&mut f, Afi::Ipv4), waiting(PrePolicyGap::Sweeping));
+    f.finish_sweep().await;
+    assert_eq!(state(&mut f, Afi::Ipv4), None);
+    assert_eq!(keys(&page(&mut f, None, None, 9)).len(), 1);
+}
+
 /// Until End-of-RIB, the RIB still holds routes of the connection before a
 /// graceful restart that this session never received.
 #[tokio::test]

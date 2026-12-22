@@ -1939,13 +1939,16 @@ Each entry of `families` has `complete`. An incomplete family also has a
 |---|---|
 | `started_late` | Retention was turned on after routes may have arrived |
 | `refreshing` | The peer is re-sending the family; wait |
+| `sweeping` | A refresh ended and the routes the peer did not re-send are being removed; wait |
 | `refresh_timed_out` | The last route refresh did not finish before its deadline |
 | `limit_withheld` | A prefix or path limit withheld a route; raise that limit first |
 | `ceiling_exceeded` | The peer sent more routes than are kept, so the family's routes were dropped |
 | `graceful_restart` | The RIB still holds routes from before the peer's graceful restart; wait |
 
-The action is `wait` for the two marked above. Otherwise it is `route_refresh` when the peer supports enhanced route refresh
-(RFC 7313), which marks where the refresh ends. Other peers need
+The action is `wait` where the table says so. Otherwise it is `route_refresh`
+when the peer supports enhanced route refresh (RFC 7313), which marks where the
+refresh ends. A complete family is incomplete again while a refresh runs, and
+its listing can then still show routes the peer no longer announces. Other peers need
 `session_reset`. When retention is turned on for a peer in graceful restart
 before its End-of-RIB, the family stays incomplete until a later refresh:
 End-of-RIB alone does not complete it. A complete family without

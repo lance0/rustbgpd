@@ -34,6 +34,9 @@ pub enum PrePolicyGap {
     StartedLate,
     /// The peer is re-sending the family.
     Refreshing,
+    /// A refresh ended and the routes the peer did not re-send are being
+    /// removed.
+    Sweeping,
     /// The last refresh did not finish before its deadline.
     RefreshTimedOut,
     /// A prefix or path limit withheld a route import policy was given.
@@ -52,6 +55,7 @@ impl PrePolicyGap {
         match self {
             Self::StartedLate => "started_late",
             Self::Refreshing => "refreshing",
+            Self::Sweeping => "sweeping",
             Self::RefreshTimedOut => "refresh_timed_out",
             Self::LimitWithheld => "limit_withheld",
             Self::CeilingExceeded => "ceiling_exceeded",
@@ -67,7 +71,7 @@ pub enum PrePolicyAction {
     RouteRefresh,
     /// Reset the session: the peer cannot mark where a refresh ends.
     SessionReset,
-    /// Nothing: the peer is still sending.
+    /// Nothing: it completes on its own.
     Wait,
 }
 
@@ -283,9 +287,9 @@ impl PeerSession {
                     afi,
                     gap: gap.map(|gap| {
                         let action = match gap {
-                            PrePolicyGap::Refreshing | PrePolicyGap::GracefulRestart => {
-                                PrePolicyAction::Wait
-                            }
+                            PrePolicyGap::Refreshing
+                            | PrePolicyGap::Sweeping
+                            | PrePolicyGap::GracefulRestart => PrePolicyAction::Wait,
                             _ if self.refresh_completes_retention() => {
                                 PrePolicyAction::RouteRefresh
                             }

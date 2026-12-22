@@ -2274,9 +2274,10 @@ message PrePolicyFamily {
   // The routes kept are all routes import policy was given that the peer
   // still announces on this session.
   bool complete = 2;
-  // Why the family is incomplete: started_late, refreshing,
+  // Why the family is incomplete: started_late, refreshing, sweeping,
   // refresh_timed_out, limit_withheld, ceiling_exceeded, graceful_restart.
-  // Empty when complete.
+  // Empty when complete. While refreshing or sweeping, a listing can still
+  // show routes the peer no longer announces.
   string reason = 3;
   // What completes it: route_refresh, session_reset or wait. Empty when
   // complete.

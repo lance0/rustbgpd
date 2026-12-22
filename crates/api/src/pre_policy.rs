@@ -77,6 +77,11 @@ pub(crate) fn gap_detail(peer: &PeerKey, family: &PrePolicyFamily) -> Option<Str
             "retention started after the session came up, so earlier routes are missing".to_string()
         }
         PrePolicyGap::Refreshing => "the neighbor is re-sending its routes".to_string(),
+        PrePolicyGap::Sweeping => {
+            "a route refresh ended, and the routes the neighbor did not send again are being \
+             removed"
+                .to_string()
+        }
         PrePolicyGap::RefreshTimedOut => {
             "the last route refresh did not finish before its deadline".to_string()
         }
@@ -101,6 +106,9 @@ pub(crate) fn gap_detail(peer: &PeerKey, family: &PrePolicyFamily) -> Option<Str
             "reset the session, because the neighbor cannot mark the end of a route refresh: \
              rbgp neighbor {peer} reset"
         ),
+        PrePolicyAction::Wait if gap == PrePolicyGap::Sweeping => {
+            "wait until that is done".to_string()
+        }
         PrePolicyAction::Wait => "wait until the neighbor has sent all its routes".to_string(),
     };
     Some(format!("{reason}; {action}"))
@@ -663,7 +671,14 @@ policy member { term rest { set local-pref 200; accept } }
         let late = |page: &mut PrePolicyPage| {
             page.families[1].gap = Some((PrePolicyGap::StartedLate, PrePolicyAction::RouteRefresh));
         };
-        let refusals: [(fn(&mut PrePolicyPage), _, _); 5] = [
+        let refusals: [(fn(&mut PrePolicyPage), _, _); 6] = [
+            (
+                |page| {
+                    page.families[0].gap = Some((PrePolicyGap::Sweeping, PrePolicyAction::Wait));
+                },
+                any,
+                "did not send again are being removed; wait until that is done",
+            ),
             (|page| page.enabled = false, any, "off"),
             (|page| page.established = false, any, "not established"),
             (late, any, "refresh-in --family ipv6_unicast"),

@@ -3764,6 +3764,7 @@ impl PeerSession {
         reason = "the run loop keeps every select! arm and its state wiring in one place"
     )]
     async fn run_loop(&mut self) -> Result<(), TransportError> {
+        let mut retention_ran = false;
         loop {
             self.run_due_link_check().await;
             // Owned output/replay work finished before returning here. The
@@ -3825,6 +3826,10 @@ impl PeerSession {
                 && !replay_waiting
                 && self.pending_outbound.is_none();
             let revalidating = self.revalidation_pending() && !input_parked;
+            let sweeping = self.retention_sweeping();
+            // Whatever is ready runs between two units of retention work; with
+            // nothing ready, the worker thread serves other tasks.
+            let after_retention = std::mem::take(&mut retention_ran);
             // Destructure to split borrows for tokio::select!
             let Self {
                 read_half,
@@ -3855,9 +3860,15 @@ impl PeerSession {
             } = self;
 
             tokio::select! {
-                // RFC 9324: one bounded chunk of queued local re-evaluation.
-                () = std::future::ready(()), if revalidating => {
-                    self.advance_revalidation().await;
+                // One bounded chunk of queued local re-evaluation (RFC 9324),
+                // or one page of the sweep after a route refresh.
+                () = async {
+                    if after_retention {
+                        tokio::task::yield_now().await;
+                    }
+                }, if revalidating || sweeping => {
+                    retention_ran = true;
+                    self.advance_retention(revalidating).await;
                 }
 
                 // TCP read — only when connected and past the Idle bootstrap

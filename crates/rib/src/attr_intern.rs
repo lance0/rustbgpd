@@ -83,6 +83,20 @@ impl AttrInternTable {
             .map(|(existing, ())| Arc::clone(existing))
     }
 
+    /// Drop the entry for `attrs` if only the table and the caller still hold
+    /// it. Constant time, for an owner that lets go of one route at a time and
+    /// cannot afford a whole-table [`Self::gc`].
+    pub fn release(&mut self, attrs: &Arc<AttrSet>) {
+        if Arc::strong_count(attrs) == 2
+            && self
+                .set
+                .get_key_value(attrs)
+                .is_some_and(|(held, ())| Arc::ptr_eq(held, attrs))
+        {
+            self.set.remove(attrs);
+        }
+    }
+
     /// Drop entries whose only remaining reference is the table itself
     /// (`strong_count == 1`): no route in any RIB, Loc-RIB clone, or
     /// in-flight export still uses them.
@@ -196,6 +210,25 @@ mod tests {
         table.intern(&mut b);
         assert!(!Arc::ptr_eq(&a, &b));
         assert_eq!(table.len(), 2);
+    }
+
+    #[test]
+    fn release_drops_an_entry_with_its_last_holder() {
+        let mut table = AttrInternTable::new();
+        let mut a = attrs(1);
+        table.intern(&mut a);
+        let sibling = Arc::clone(&a);
+        table.release(&a);
+        assert_eq!(table.len(), 1, "another holder remains");
+        drop(sibling);
+        // Two references to equal content that is not the table's allocation.
+        let foreign = attrs(1);
+        let other = Arc::clone(&foreign);
+        table.release(&foreign);
+        assert_eq!(table.len(), 1);
+        drop(other);
+        table.release(&a);
+        assert!(table.is_empty());
     }
 
     #[test]

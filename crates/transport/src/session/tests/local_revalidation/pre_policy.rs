@@ -9,6 +9,7 @@ use crate::config::MaxPrefixAction;
 use crate::session::pre_policy::PrePolicyGap;
 use crate::session::validation_retention::{Coverage, VALIDATION_REJECT_LIMIT};
 
+mod sweep;
 mod view;
 
 const V4: (Afi, Safi) = (Afi::Ipv4, Safi::Unicast);
@@ -74,6 +75,14 @@ impl Fixture {
             self.announce(route).await;
         }
         self.session.end_refresh_accounting(V4.0, V4.1);
+        self.finish_sweep().await;
+    }
+
+    /// Run every page of a refresh sweep, as the run loop would.
+    async fn finish_sweep(&mut self) {
+        while self.session.retention_sweeping() {
+            self.session.advance_retention(false).await;
+        }
     }
 
     async fn next_refresh_request(&mut self) -> Option<Afi> {
@@ -283,6 +292,7 @@ async fn a_timeout_keeps_a_complete_family_equal_to_the_adj_rib_in() {
     f.session.elapse_refresh_windows_for_test();
     f.session.expire_refresh_accounting_windows().unwrap();
     assert_eq!(coverage(&f.session, Afi::Ipv4), Coverage::Complete);
+    f.finish_sweep().await;
     assert_eq!(f.retained(VALID), Some(true));
     assert_eq!(f.retained(OTHER), None);
     assert_eq!(f.session.known_unicast_v4, 1, "swept there too");
@@ -716,14 +726,15 @@ fn ceiling(session: &PeerSession, family: usize) -> usize {
         .map_or(usize::MAX, |bound| bound as usize * paths)
 }
 
-/// Every retained identity of a family: its MED and whether policy accepted it.
+/// Every retained identity of a family the peer still announces: its MED and
+/// whether policy accepted it.
 fn stored(session: &PeerSession, family: usize) -> BTreeMap<Key, (u32, bool)> {
     let store = session.validation_retention.as_ref().unwrap();
     let mut found = BTreeMap::new();
     for index in 0..PREFIXES {
         for path_id in 0..4 {
             let key = (model_prefix(family, index), path_id);
-            let Some(accepted) = store.retained(&key) else {
+            let Some(accepted) = store.retained(&key).filter(|_| !store.is_dead(&key)) else {
                 continue;
             };
             let attrs = store.retained_attrs(&key).unwrap();
@@ -739,7 +750,7 @@ fn stored(session: &PeerSession, family: usize) -> BTreeMap<Key, (u32, bool)> {
 
 /// Random announcements, replacements, withdrawals, routes stopped before
 /// policy, Add-Path siblings, refresh windows (finished, timed out,
-/// restarted), session resets, live limit changes, live toggles and full
+/// restarted) with their sweeps still running, session resets, live limit changes, live toggles and full
 /// replays, checked after every step against a reference that only remembers
 /// what the peer currently announces.
 ///
@@ -756,6 +767,7 @@ async fn random_input_matches_a_reference_and_complete_means_exact() {
     let mut seen = HashMap::new();
     let mut replays = 0;
     let mut dropped_denials = 0;
+    let mut sweeping = 0;
     let shapes = [Limits::None, Limits::Ceiling, Limits::Block, Limits::Live]
         .into_iter()
         .flat_map(|limits| [(limits, false), (limits, true)])
@@ -808,6 +820,12 @@ async fn random_input_matches_a_reference_and_complete_means_exact() {
             let op = rng.below(100);
             let context = format!("seed {seed} {limits:?} step {step} op {op} {key:?} {route:?}");
             f.rib_routes();
+            // A sweep in small pages, so every event also lands inside one.
+            if rng.below(2) == 0
+                && let Some(store) = f.session.validation_retention.as_mut()
+            {
+                store.sweep_page(1 + rng.below(3) as usize);
+            }
             match op {
                 0..=45 => {
                     let feeding = enabled
@@ -968,6 +986,17 @@ async fn random_input_matches_a_reference_and_complete_means_exact() {
                         "{context}: {key:?} uses the validation rule's budget"
                     );
                 }
+                let store = f.session.validation_retention.as_ref().unwrap();
+                let afi = [Afi::Ipv4, Afi::Ipv6][family];
+                assert_eq!(store.held(afi), kept.len(), "{context}: dead routes count");
+                // One rule for readers: only a family holding exactly what the
+                // peer announces, in no window and no sweep, has no gap.
+                let dead = store.rows(Some(afi), None).count() - kept.len();
+                if enabled {
+                    let settled = reference.whole && reference.window.is_none() && dead == 0;
+                    assert_eq!(store.gap(afi).is_none(), settled, "{context}: gap");
+                    sweeping += u32::from(dead > 0);
+                }
                 if enabled {
                     *seen.entry(discriminant(&state)).or_default() += 1;
                     assert_eq!(
@@ -1016,6 +1045,7 @@ async fn random_input_matches_a_reference_and_complete_means_exact() {
             "{state:?} was hardly exercised: {seen:?}"
         );
     }
+    assert!(sweeping > 1000, "only {sweeping} steps inside a sweep");
     assert!(replays > 50, "only {replays} replays ran");
     assert!(dropped_denials > 50, "only {dropped_denials} denials left");
 }

@@ -1,0 +1,310 @@
+//! The sweep after a refresh window runs in pages between other work.
+
+use super::*;
+use crate::session::pre_policy::{PrePolicyAction, PrePolicyGap, PrePolicyPage};
+use crate::session::validation_retention::{
+    REFRESH_VISITS, REPLAY_CHUNK, RetainedReach, RetainedVerdict, ValidationRetention,
+};
+
+/// The `index`th identity of a family, in key order.
+fn nth(afi: Afi, index: usize) -> Key {
+    let index = u32::try_from(index).unwrap();
+    let prefix = if afi == Afi::Ipv4 {
+        Prefix::V4(Ipv4Prefix::new(Ipv4Addr::from(0x1000_0000 + index), 32))
+    } else {
+        let addr = std::net::Ipv6Addr::from((0x2001_0db8_u128 << 96) + u128::from(index));
+        Prefix::V6(rustbgpd_wire::Ipv6Prefix::new(addr, 128))
+    };
+    (prefix, 0)
+}
+
+/// The peer announces these identities, straight into the store.
+fn fill(session: &mut PeerSession, afi: Afi, identities: std::ops::Range<usize>) {
+    let store = session.validation_retention.as_mut().unwrap();
+    let attrs = store.intern(rustbgpd_rib::AttrSet::new(Vec::new()));
+    for index in identities {
+        store
+            .insert(
+                nth(afi, index),
+                Arc::clone(&attrs),
+                RetainedReach::Body,
+                RetainedVerdict::Accepted,
+                rustbgpd_rib::route::ReceivedAt::now(),
+            )
+            .unwrap();
+    }
+}
+
+fn store(f: &Fixture) -> &ValidationRetention {
+    f.session.validation_retention.as_ref().unwrap()
+}
+
+/// Mid-sweep: `pages` pages of dead IPv4 routes, the first of them removed.
+async fn mid_sweep(pages: usize, configure: impl FnOnce(&mut TransportConfig)) -> Fixture {
+    let mut f = retaining(configure).await;
+    fill(&mut f.session, Afi::Ipv4, 0..pages * REPLAY_CHUNK);
+    f.session.begin_refresh_accounting(V4.0, V4.1);
+    f.session.end_refresh_accounting(V4.0, V4.1);
+    f.session.advance_retention(false).await;
+    assert_eq!(store(&f).len().0, (pages - 1) * REPLAY_CHUNK);
+    assert_eq!(store(&f).gap(Afi::Ipv4), Some(PrePolicyGap::Sweeping));
+    assert_eq!(store(&f).held(Afi::Ipv4), 0, "none is announced");
+    f
+}
+
+/// Opening a window visits no route, ending it visits none, and each turn
+/// after that visits one page, for any table and any share of it re-sent.
+///
+/// Mutant: marking or sweeping the whole family in the turn of its marker.
+#[tokio::test]
+async fn no_turn_of_a_refresh_visits_more_than_one_page() {
+    for routes in [10_000_usize, 100_000] {
+        for resent in [0, routes - 1] {
+            let mut f = retaining(|_| {}).await;
+            fill(&mut f.session, Afi::Ipv4, 0..routes);
+            REFRESH_VISITS.set(0);
+            f.session.begin_refresh_accounting(V4.0, V4.1);
+            fill(&mut f.session, Afi::Ipv4, 0..resent);
+            f.session.end_refresh_accounting(V4.0, V4.1);
+            assert_eq!(REFRESH_VISITS.get(), 0, "{routes} routes");
+            let mut turns = 0;
+            while f.session.retention_sweeping() {
+                REFRESH_VISITS.set(0);
+                let before = store(&f).len().0;
+                f.session.advance_retention(false).await;
+                assert!(REFRESH_VISITS.get() <= REPLAY_CHUNK, "{routes} routes");
+                assert!(before - store(&f).len().0 <= REPLAY_CHUNK);
+                turns += 1;
+            }
+            assert_eq!(turns, routes.div_ceil(REPLAY_CHUNK));
+            assert_eq!(store(&f).len().0, resent);
+            assert_eq!(store(&f).gap(Afi::Ipv4), None);
+        }
+    }
+}
+
+/// A peer that keeps opening and ending windows adds work behind the cursor,
+/// never in front of it, and one family's work does not hide the other's.
+///
+/// Mutants: a sweep that restarts at each `EoRR`; one that finishes IPv4
+/// first.
+#[tokio::test]
+async fn repeated_refreshes_do_not_starve_a_sweep() {
+    let pages = 4;
+    let mut f = retaining(|_| {}).await;
+    fill(&mut f.session, Afi::Ipv4, 0..pages * REPLAY_CHUNK);
+    let last = nth(Afi::Ipv4, pages * REPLAY_CHUNK - 1);
+    for _ in 0..=pages {
+        f.session.begin_refresh_accounting(V4.0, V4.1);
+        fill(&mut f.session, Afi::Ipv4, 0..REPLAY_CHUNK);
+        f.session.end_refresh_accounting(V4.0, V4.1);
+        f.session.advance_retention(false).await;
+    }
+    assert_eq!(store(&f).retained(&last), None);
+
+    let mut f = retaining(|_| {}).await;
+    fill(&mut f.session, Afi::Ipv6, 0..1);
+    f.session.begin_refresh_accounting(V6.0, V6.1);
+    f.session.end_refresh_accounting(V6.0, V6.1);
+    for round in 0..2 {
+        let first = round * 2 * REPLAY_CHUNK;
+        fill(&mut f.session, Afi::Ipv4, first..first + 2 * REPLAY_CHUNK);
+        f.session.begin_refresh_accounting(V4.0, V4.1);
+        f.session.end_refresh_accounting(V4.0, V4.1);
+        f.session.advance_retention(false).await;
+    }
+    assert_eq!(store(&f).gap(Afi::Ipv4), Some(PrePolicyGap::Sweeping));
+    assert_eq!(store(&f).gap(Afi::Ipv6), None);
+}
+
+/// A second window neither revives the routes the first one ended nor ends
+/// the ones that arrived in it.
+#[tokio::test]
+async fn a_new_window_during_a_sweep_adds_to_it() {
+    let mut f = mid_sweep(3, |_| {}).await;
+    f.announce(VALID).await;
+    f.announce(OTHER).await;
+    f.session.begin_refresh_accounting(V4.0, V4.1);
+    assert_eq!(store(&f).gap(Afi::Ipv4), Some(PrePolicyGap::Refreshing));
+    assert_eq!(store(&f).held(Afi::Ipv4), 2, "the ended routes stay ended");
+    f.session.advance_retention(false).await;
+    assert_eq!(store(&f).len().0, REPLAY_CHUNK + 2, "the sweep goes on");
+    f.announce(VALID).await;
+    f.session.end_refresh_accounting(V4.0, V4.1);
+    assert_eq!(store(&f).held(Afi::Ipv4), 1);
+    f.finish_sweep().await;
+    assert_eq!(store(&f).gap(Afi::Ipv4), None);
+    assert_eq!(store(&f).len().0, 1);
+    assert_eq!(f.retained(VALID), Some(true));
+}
+
+/// The peer's own word on an identity wins over the sweep.
+#[tokio::test]
+async fn a_withdrawal_or_announcement_settles_its_route_during_a_sweep() {
+    let mut f = mid_sweep(2, |_| {}).await;
+    let [withdrawn, announced] = [2, 1].map(|back| nth(Afi::Ipv4, 2 * REPLAY_CHUNK - back));
+    f.session
+        .process_update(model_withdraw(withdrawn, false))
+        .await;
+    assert_eq!(store(&f).retained(&withdrawn), None);
+    assert_eq!(store(&f).held(Afi::Ipv4), 0);
+    let route = Announcement::default();
+    f.session
+        .process_update(model_announce(announced, route, false))
+        .await;
+    assert_eq!(store(&f).held(Afi::Ipv4), 1);
+    f.finish_sweep().await;
+    assert_eq!(store(&f).retained(&announced), Some(true));
+    assert_eq!(store(&f).len().0, 1);
+}
+
+/// Routes waiting to be removed take no room from what the peer sends now.
+#[tokio::test]
+async fn dead_routes_do_not_count_against_the_ceiling() {
+    let limit = u32::try_from(2 * REPLAY_CHUNK).unwrap();
+    let mut f = mid_sweep(2, |config| {
+        config.max_prefix_action = MaxPrefixAction::Warning;
+        config.max_prefixes_received_ipv4 = Some(limit);
+    })
+    .await;
+    // At the ceiling, were the dead routes counted.
+    fill(&mut f.session, Afi::Ipv4, 0..REPLAY_CHUNK);
+    f.announce(VALID).await;
+    assert_eq!(coverage(&f.session, Afi::Ipv4), Coverage::Complete);
+    assert_eq!(f.retained(VALID), Some(true));
+}
+
+/// Queued re-evaluation skips the dead routes and shares the turns, so
+/// neither waits for the other.
+#[tokio::test]
+async fn re_evaluation_and_a_sweep_take_turns() {
+    let mut f = mid_sweep(4, |_| {}).await;
+    f.announce(VALID).await;
+    f.rib_routes();
+    assert!(matches!(
+        f.session.revalidate_import(&ValidationDelta::Rpki(None)),
+        ImportRevalidation::Local { .. }
+    ));
+    let mut removed = Vec::new();
+    while f.session.retention_sweeping() {
+        let before = store(&f).len().0;
+        let replayable = f.session.revalidation_pending();
+        f.session.advance_retention(replayable).await;
+        removed.push(before > store(&f).len().0);
+    }
+    assert_eq!(removed[..4], [false, true, false, true]);
+    while f.session.revalidation_pending() {
+        f.session.advance_retention(true).await;
+    }
+    let (announced, _) = f.rib_routes();
+    assert_eq!(announced, vec![Prefix::V4(prefix(VALID))]);
+}
+
+/// The store belongs to the session, so the sweep ends with either.
+#[tokio::test]
+async fn a_session_reset_or_the_setting_turned_off_ends_a_sweep() {
+    let mut f = mid_sweep(2, |_| {}).await;
+    f.session
+        .drive_fsm(Event::ManualStop { reason: None })
+        .await;
+    assert!(!f.session.retention_sweeping());
+    assert_eq!(store(&f).len().0, 0);
+
+    let mut f = mid_sweep(2, |_| {}).await;
+    f.session.install_import_policy(None);
+    f.session.set_retain_pre_policy(false);
+    assert!(f.session.validation_retention.is_none());
+    assert!(!f.session.retention_sweeping());
+}
+
+/// A sweep, or a window still open, goes on under the other rule. No route the
+/// peer dropped survives, and none counts against the reject budget.
+#[tokio::test]
+async fn switching_rules_keeps_a_refresh_exact() {
+    let validating = |config: &mut TransportConfig| config.local_revalidation = true;
+    let mut f = mid_sweep(3, validating).await;
+    f.announce(VALID).await;
+    f.session.set_retain_pre_policy(false);
+    assert!(store(&f).is_complete());
+    f.finish_sweep().await;
+    assert_eq!(store(&f).len(), (1, 0));
+
+    // Off, inside a window that opened with the setting on.
+    let mut f = retaining(validating).await;
+    f.announce(VALID).await;
+    f.announce(OTHER).await;
+    f.session.begin_refresh_accounting(V4.0, V4.1);
+    f.announce(VALID).await;
+    f.session.set_retain_pre_policy(false);
+    f.session.end_refresh_accounting(V4.0, V4.1);
+    f.finish_sweep().await;
+    assert_eq!(f.retained(VALID), Some(true));
+    assert_eq!(f.retained(OTHER), None);
+
+    // On, inside a window that opened with the setting off. What the peer
+    // re-sent before the change is asked for again, not trusted.
+    f.session.begin_refresh_accounting(V4.0, V4.1);
+    f.session.set_retain_pre_policy(true);
+    assert_eq!(f.next_refresh_request().await, Some(Afi::Ipv4));
+    f.announce(OTHER).await;
+    f.session.end_refresh_accounting(V4.0, V4.1);
+    f.finish_sweep().await;
+    assert_eq!(f.retained(VALID), None);
+    assert_eq!(f.retained(OTHER), Some(true));
+    assert_eq!(
+        coverage(&f.session, Afi::Ipv4),
+        Coverage::Partial(PrePolicyGap::StartedLate)
+    );
+}
+
+/// The real run loop: commands are answered while the sweep runs, and a peer
+/// that never stops sending does not keep it from finishing.
+#[tokio::test]
+async fn the_run_loop_sweeps_between_commands_and_input() {
+    use tokio::io::AsyncWriteExt;
+    let mut f = retaining(|_| {}).await;
+    fill(&mut f.session, Afi::Ipv4, 0..8 * REPLAY_CHUNK);
+    f.session.begin_refresh_accounting(V4.0, V4.1);
+    f.session.end_refresh_accounting(V4.0, V4.1);
+    let (cmd_tx, cmd_rx) = mpsc::channel(8);
+    f.session.commands = cmd_rx;
+    let Fixture {
+        mut session,
+        mut rib_rx,
+        validation: _validation,
+        server,
+    } = f;
+    let (_replies, mut to_session) = server.into_split();
+    let peer = tokio::spawn(async move {
+        let update = announce_from(VALID, vec![65002]);
+        let bytes = rustbgpd_wire::encode_message(&Message::Update(update)).unwrap();
+        while to_session.write_all(&bytes).await.is_ok() {}
+    });
+    let rib = tokio::spawn(async move { while rib_rx.recv().await.is_some() {} });
+    let run = session.run();
+    let steps = tokio::time::timeout(Duration::from_secs(30), async {
+        let mut during = 0;
+        loop {
+            let (reply, answer) = oneshot::channel::<PrePolicyPage>();
+            let list = PeerCommand::ListPrePolicyRoutes {
+                afi: Some(Afi::Ipv4),
+                after: None,
+                page_size: 1,
+                reply,
+            };
+            cmd_tx.send(list).await.unwrap();
+            match answer.await.unwrap().families[0].gap {
+                Some((PrePolicyGap::Sweeping, PrePolicyAction::Wait)) => during += 1,
+                None => break during,
+                other => panic!("unexpected gap {other:?}"),
+            }
+        }
+    });
+    let during = tokio::select! {
+        result = run => panic!("run() ended during the sweep: {result:?}"),
+        during = steps => during.expect("a busy peer must not starve the sweep"),
+    };
+    assert!(during > 0, "a command is answered before the sweep ends");
+    peer.abort();
+    rib.abort();
+}
