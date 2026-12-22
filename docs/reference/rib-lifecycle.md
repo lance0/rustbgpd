@@ -721,8 +721,9 @@ holds under [Restart](#restart)).
   the rows of earlier pages again. The table goes out in one turn instead after
   eight such restarts, after a resync of a client that got an outbound prefix
   limit or has another family under a restart selection hold, when the client
-  falls behind the cap of the change log, or when inserts started the scan over
-  64 times. An unfinished outbound refresh is part of that turn.
+  falls behind the cap of the change log, or when inserts moved the Loc-RIB's
+  buckets under one pass of the scan 64 times. An unfinished outbound refresh is
+  part of that turn.
   `bgp_rib_paced_fallback_total` counts each one. A client with an outbound
   prefix limit, or one whose table waits for its ORF or for a restart
   selection hold, still gets it in one turn. Tests:

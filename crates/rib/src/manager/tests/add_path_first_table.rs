@@ -411,6 +411,8 @@ struct Rig {
     answers: usize,
     /// Rows an operator's refresh has still to send again.
     unsent: HashSet<(Prefix, u32)>,
+    /// Rows received although the client held them as they were.
+    repeated: usize,
     policy: Option<PolicyChain>,
     families: Vec<(Afi, Safi)>,
 }
@@ -431,6 +433,7 @@ impl Rig {
             markers: 0,
             answers: 0,
             unsent: HashSet::new(),
+            repeated: 0,
             policy: None,
             families: vec![V4],
         };
@@ -535,10 +538,9 @@ impl Rig {
                 if self.answers == 0 {
                     self.unsent.remove(&(route.prefix, route.path_id));
                 }
-                self.rows.insert(
-                    (route.prefix, route.path_id),
-                    (route.peer, route.attributes.iter().cloned().collect()),
-                );
+                let row = (route.peer, route.attributes.iter().cloned().collect());
+                let held = self.rows.insert((route.prefix, route.path_id), row.clone());
+                self.repeated += usize::from(held == Some(row));
             }
             // The answer to a route refresh carries its own.
             if update.refresh_markers.is_empty() {
@@ -768,14 +770,19 @@ fn a_resync_restarts_a_paged_table() {
     rig.assert_as_one_turn(LIMIT);
 }
 
-/// A resync before the first page starts nothing over.
+/// A resync before the first page starts nothing over. The client holds no
+/// row to send again, so a change amid the pages goes out once.
 #[test]
 fn a_resync_ahead_of_the_first_page_changes_nothing() {
     let mut rig = Rig::join(1, LIMIT);
     rig.reload(&[1, 2, 3]);
     rig.refresh();
     assert!(rig.manager.loc_rib.first_table_unread(rig.peer));
+    rig.tick();
+    rig.change(1, 0..TABLE, 7);
+    assert!(rig.open());
     rig.finish();
+    assert_eq!(rig.repeated, 0, "rows sent twice");
     assert_paced_fallbacks(&rig.manager.metrics, &[]);
     rig.assert_as_one_turn(LIMIT);
 }

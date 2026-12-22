@@ -1596,11 +1596,13 @@ impl RibManager {
         // Resyncs that arrive faster than the pages end in one turn, as they
         // do for a grouped member's replay.
         let limit = super::initial_member_replay::MAX_REARMS;
+        // Before its first page the client holds nothing to send again.
+        let resend = force && !self.first_table_waits(peer);
         let Some(read) = self.loc_rib.restart_first_table(peer, limit) else {
             self.end_first_table(peer, PacedFallbackCause::Lag);
             return false;
         };
-        if force && let Some(mut owing) = self.take_owing(peer) {
+        if resend && let Some(mut owing) = self.take_owing(peer) {
             // Until each family's walk ends: a route can leave ahead of the
             // scan and come back as it was behind it.
             let [ipv4, ipv6] = OwedFamily::UNICAST.map(OwedFamily::bit);
