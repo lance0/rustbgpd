@@ -133,3 +133,27 @@ bring-up. Operators who want the family converged under the gate make the
 edit after the restart window closes (after the largest `gr_restart_time`
 among planned-restart neighbors). The text above is kept as the original
 decision.
+
+## Update (2026-12-22)
+
+End-of-RIB now waits for configured neighbors that have not returned. The
+[startup selection amendment](0141-injection-owner-lease.md#amendment-wait-for-re-established-gr-peers-2026-10-27)
+made the gate in Decision item 6 ignore a roster peer without a session, so a
+helper that reconnected first got End-of-RIB before the source of its routes
+was back and removed them (RFC 4724 §4.2). In a route-reflector lab with
+FRR 10.7.1 and GoBGP 4.11.0 helpers and 400,000 routes, a source that returned
+one second late left the helpers without its routes for 1.2 to 3.0 seconds.
+
+After a marker-backed startup, End-of-RIB for a family toward helpers is held
+until each GR-enabled static or interface-only neighbor without
+`admin_down` has sent its own End-of-RIB, or is excluded as in item 6.
+A neighbor without a session is waited for until 30 seconds after process
+start, one with a session until the marker deadline. Selection, route payloads
+and withdrawals are not held, nor is End-of-RIB toward a peer with Restart
+State or for RT-Constrain. The 30 seconds are fixed, not a setting.
+
+The accepted cost: when a configured neighbor does not return, a route that
+was withdrawn during the outage, or that export policy now denies, stays at
+the helpers for up to 30 seconds after the start instead of about one. Waiting
+in the selection gate instead was rejected, because one absent neighbor would
+again delay every route of the family.

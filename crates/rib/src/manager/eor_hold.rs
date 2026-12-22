@@ -18,8 +18,8 @@
 //! The obligation stores the reasons nothing else owns: the ORF table hold,
 //! the RT-Constrain membership hold and a refused send. The other reasons
 //! are read from their owners (the selection gate, the grace window, the
-//! EVPN feed, the resync flags and the owed keys) each time, so no copy of
-//! them can go stale. Their owners call `release_eor_hold` when they clear;
+//! awaited route sources, the EVPN feed, the resync flags and the owed keys)
+//! each time, so no copy can go stale. Owners call `release_eor_hold` on clear;
 //! a test build checks after every actor turn that no marker was left ready
 //! but unsent (`assert_eor_settled`).
 
@@ -47,6 +47,9 @@ pub(super) enum EorHold {
     RtMembership,
     /// The planned-restart grace window covers the family toward a helper.
     Grace,
+    /// After a planned restart, a configured neighbor that may resend the
+    /// family's routes is not back or has not sent its End-of-RIB yet.
+    RouteSources,
     /// RFC 5291 §6: the marker follows the table the peer's first
     /// ROUTE-REFRESH unlocks.
     OrfTable,
@@ -60,17 +63,19 @@ pub(super) enum EorHold {
     /// The family owes keys that must be absorbed ahead of the marker.
     OwedKeys,
     /// A source departure still owns changes in this family, or this marker
-    /// is queued for its bounded release after the departure.
+    /// is queued for its bounded release after the departure or after the
+    /// family's last awaited route source.
     SourceDeparture,
     /// The writer refused the marker; the next offer is a resync or a tick.
     Writer,
 }
 
 impl EorHold {
-    pub(super) const ALL: [Self; 10] = [
+    pub(super) const ALL: [Self; 11] = [
         Self::Selection,
         Self::RtMembership,
         Self::Grace,
+        Self::RouteSources,
         Self::OrfTable,
         Self::InitialReplay,
         Self::EvpnFeed,
@@ -99,6 +104,7 @@ impl HoldSet {
         EorHold::Selection.bit()
             | EorHold::RtMembership.bit()
             | EorHold::Grace.bit()
+            | EorHold::RouteSources.bit()
             | EorHold::SourceDeparture.bit(),
     );
     /// The reasons an admitted resync envelope satisfies for the markers it
@@ -215,7 +221,8 @@ pub(super) struct EorObligations {
     /// Peers whose ordinary marker debt is runnable.
     /// Debt and hold ownership stay in their original records.
     retry: BTreeSet<PeerId>,
-    /// Markers whose peer was visited while departure owned its family.
+    /// Markers whose peer was visited while departure owned its family, and
+    /// those of a family that no longer waits for a route source.
     /// The terminal and subsequent marker ticks release a bounded page each.
     departure_waiters: BTreeMap<PeerId, smallvec::SmallVec<[(Afi, Safi); 2]>>,
     /// Last peer served from [`Self::departure_waiters`], for cyclic rotation.
@@ -297,6 +304,23 @@ impl EorObligations {
                 peers,
                 resynced,
             });
+        }
+    }
+
+    /// Queue every owed marker of `families` for the paged marker ticks. A
+    /// marker another reason still holds leaves with that reason instead.
+    pub(super) fn queue_released_markers(&mut self, families: &[(Afi, Safi)]) {
+        for (&peer, owed) in &self.owed {
+            for (family, _) in owed {
+                #[cfg(test)]
+                super::slice_timing::checkpoint(Some("released_marker_queue"));
+                if families.contains(family) {
+                    let queued = self.departure_waiters.entry(peer).or_default();
+                    if !queued.contains(family) {
+                        queued.push(*family);
+                    }
+                }
+            }
         }
     }
 
@@ -444,6 +468,7 @@ impl RibManager {
                 self.eor.rt_membership_held(peer) && Self::rtc_gated_family(family)
             }
             EorHold::Grace => self.eor_grace_held(peer, family),
+            EorHold::RouteSources => self.eor_sources_held(peer, family),
             EorHold::OrfTable | EorHold::Writer => self.eor.stored(peer, family).contains(hold),
             EorHold::InitialReplay => self.is_initial_member_replay(peer),
             EorHold::EvpnFeed => {
@@ -452,15 +477,11 @@ impl RibManager {
                         || self.has_private_evpn_handoff(peer))
                     && !self.evpn_feed_is_current(peer)
             }
-            // A force bit kept only for a family a selection gate still
-            // defers is not a pending resync: the forced pass already ran
-            // for everything else (`selection_partial_caught_up`), and the
-            // gate's release runs the rest.
-            EorHold::Resync => {
-                self.dirty_peers.contains(&peer)
-                    || (self.force_outbound_peers.contains(&peer)
-                        && !self.selection_partial_caught_up(peer))
-            }
+            // A dirty mark or force bit kept only for a family a selection
+            // gate still defers is not a pending resync: the pass already
+            // ran for everything else (`selection_partial_caught_up`), and
+            // the gate's release runs the rest.
+            EorHold::Resync => self.resync_pending(peer),
             EorHold::OwedKeys => self.owes_before_marker(peer, family),
         }
     }
@@ -691,6 +712,7 @@ impl RibManager {
             EorHold::Selection
             | EorHold::SourceDeparture
             | EorHold::Grace
+            | EorHold::RouteSources
             | EorHold::InitialReplay
             | EorHold::EvpnFeed
             | EorHold::Resync
@@ -881,11 +903,7 @@ impl RibManager {
         missing_group_rows_admitted: bool,
     ) {
         let caught_up = self.selection_partial_caught_up(peer);
-        let offer = if caught_up {
-            Offer::Table
-        } else {
-            Offer::Release
-        };
+        let offer = Offer::Release;
         // A refused terminal behind a held member's newly admitted rows
         // captures its exact group baseline for the corrective resync.
         let retry_marker_only = caught_up || !missing_group_rows_admitted;
@@ -1110,14 +1128,7 @@ impl RibManager {
             } else {
                 Offer::Retry
             };
-            // A sibling gate can keep a dirty peer parked after its table
-            // was admitted. Any new missed delta invalidates that receipt.
-            let covered = if self.selection_partial_caught_up(peer) {
-                HoldSet::EMPTY.with(EorHold::Resync)
-            } else {
-                HoldSet::EMPTY
-            };
-            return self.eor_free_for(peer, family, offer, covered);
+            return self.eor_free_for(peer, family, offer, HoldSet::EMPTY);
         }
         self.eor_retry_ready(peer, family)
     }
@@ -1206,8 +1217,8 @@ impl RibManager {
         // Between two turns of the same waiter every other peer is served at
         // most once, so a waiter waits at most ceil(connected_clients / 8)
         // finished departures (`RESYNC_PEERS_PER_TICK` = 8). No waiter can
-        // return during this call because `refresh_eor_retry` only inserts
-        // while `source_departure` is `Some`.
+        // return during this call: `refresh_eor_retry` only inserts while
+        // `source_departure` is `Some`; no `queue_released_markers` runs here.
         let mut spent = 0;
         while spent < budget {
             let after = self
