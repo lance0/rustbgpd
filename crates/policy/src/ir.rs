@@ -2175,4 +2175,407 @@ mod validation_posture_tests {
             ValidationDisposition::Unknown
         );
     }
+
+    #[test]
+    fn ir_helper_queries_and_renderers_cover_exact_edges() {
+        use crate::datasets::{DatasetData, DatasetHandle, DatasetKind};
+        use crate::sets::AsnSet;
+
+        for (reference, expected) in [
+            (CommunitySetRef::Set(SetId(3)), Some(SetId(3))),
+            (CommunitySetRef::Dataset(DatasetId(1)), None),
+        ] {
+            assert_eq!(reference.source_set(), expected);
+        }
+
+        let attributes = CommunityAttributes {
+            standard: true,
+            extended: true,
+            large: true,
+        };
+        assert_eq!(
+            attributes.render(),
+            "remove community *; remove ext-community *; remove large-community *:*:*"
+        );
+        assert_eq!(
+            CommunityAttributes {
+                standard: false,
+                extended: false,
+                large: false,
+            }
+            .render(),
+            ""
+        );
+
+        let slot = DatasetSlot {
+            name: "asns".into(),
+            kind: DatasetKind::Asn,
+            handle: Arc::new(DatasetHandle::new(
+                "asns",
+                DatasetKind::Asn,
+                DatasetData::Asn(AsnSet::new([64500])),
+            )),
+        };
+        let mut chain = CompiledChain::empty();
+        chain.datasets.push(slot);
+        let names: Vec<_> = chain
+            .referenced_datasets()
+            .map(|slot| slot.name.to_string())
+            .collect();
+        assert_eq!(names, ["asns"]);
+
+        let mut reach = CompiledChain::empty();
+        reach.policies.push(CompiledPolicy {
+            name: Some(Arc::from("loop")),
+            terms: vec![Term {
+                name: Some("outer".to_string()),
+                guard: MatchExpr::True,
+                action: TermAction::ForEach(Box::new(ForEachNode {
+                    source: LoopSource::Communities,
+                    slot: 0,
+                    var: "c".into(),
+                    body: vec![Term {
+                        name: None,
+                        guard: MatchExpr::True,
+                        action: TermAction::Permit(RouteModifications {
+                            set_next_hop: Some(crate::engine::NextHopAction::Self_),
+                            ..RouteModifications::default()
+                        }),
+                    }],
+                })),
+            }],
+            default_action: PolicyAction::Deny,
+            source: PolicySource::Rpol,
+            prepend_bound: 0,
+            static_loop_iterations: 0,
+        });
+        assert_eq!(
+            reach.set_next_hop_reaching(RouteFamily::Ipv4Unicast),
+            Some((Some("loop"), Some("outer")))
+        );
+
+        assert!(guard_matches_family(
+            &MatchExpr::And(vec![
+                MatchExpr::True,
+                MatchExpr::FamilyIs(RouteFamily::Ipv4Unicast)
+            ]),
+            RouteFamily::Ipv4Unicast
+        ));
+        let mut visits = 0;
+        assert!(consume_visit(&mut visits, 1));
+        assert!(!consume_visit(&mut visits, 1));
+        assert_eq!(visits, 1);
+
+        let mut deny_first = CompiledChain::empty();
+        deny_first.policies.push(policy(
+            vec![(MatchExpr::True, TermAction::Deny)],
+            PolicyAction::Permit,
+        ));
+        deny_first.policies.push(policy(
+            vec![(
+                MatchExpr::True,
+                TermAction::Permit(RouteModifications::default()),
+            )],
+            PolicyAction::Deny,
+        ));
+        assert_eq!(
+            deny_first.invalid_validation_disposition(ValidationDimension::Rpki, &mut 0, 100),
+            ValidationDisposition::Enforced
+        );
+    }
+
+    #[test]
+    fn validation_truth_tables_preserve_faults_and_budget_edges() {
+        let all = TRUTH_FALSE | TRUTH_TRUE | TRUTH_FAULT;
+        let mut visits = 0;
+        assert_eq!(
+            guard_truth(
+                &MatchExpr::ValueCmp(Box::new(ValueCmpNode {
+                    op: ValueCmpOp::Eq,
+                    lhs: ValueExpr::Const(1),
+                    rhs: ValueExpr::Const(1),
+                })),
+                ValidationDimension::Rpki,
+                &mut visits,
+                100
+            ),
+            all
+        );
+        let mut visits = 0;
+        assert_eq!(
+            guard_truth(
+                &MatchExpr::AspaIs(AspaValidation::Invalid),
+                ValidationDimension::Aspa,
+                &mut visits,
+                100
+            ),
+            TRUTH_TRUE
+        );
+        let mut visits = 0;
+        assert_eq!(
+            guard_truth(
+                &MatchExpr::AspaIs(AspaValidation::Valid),
+                ValidationDimension::Aspa,
+                &mut visits,
+                100
+            ),
+            TRUTH_FALSE
+        );
+        let mut visits = 0;
+        assert_eq!(
+            guard_truth(
+                &MatchExpr::AspaIs(AspaValidation::Invalid),
+                ValidationDimension::Rpki,
+                &mut visits,
+                100
+            ),
+            TRUTH_FALSE | TRUTH_TRUE
+        );
+        let mut visits = 0;
+        assert_eq!(
+            guard_truth(
+                &MatchExpr::RpkiIs(RpkiValidation::Invalid),
+                ValidationDimension::Rpki,
+                &mut visits,
+                100
+            ),
+            TRUTH_TRUE
+        );
+        let mut visits = 0;
+        assert_eq!(
+            guard_truth(
+                &MatchExpr::RpkiIs(RpkiValidation::Valid),
+                ValidationDimension::Rpki,
+                &mut visits,
+                100
+            ),
+            TRUTH_FALSE
+        );
+        let mut visits = 0;
+        assert_eq!(
+            guard_truth(
+                &MatchExpr::RpkiIs(RpkiValidation::Invalid),
+                ValidationDimension::Aspa,
+                &mut visits,
+                100
+            ),
+            TRUTH_FALSE | TRUTH_TRUE
+        );
+        let mut visits = 0;
+        assert_eq!(
+            guard_truth(
+                &MatchExpr::Not(Box::new(MatchExpr::True)),
+                ValidationDimension::Rpki,
+                &mut visits,
+                100
+            ),
+            TRUTH_FALSE
+        );
+        let mut visits = 0;
+        assert_eq!(
+            guard_truth(
+                &MatchExpr::Not(Box::new(MatchExpr::Not(Box::new(MatchExpr::True)))),
+                ValidationDimension::Rpki,
+                &mut visits,
+                100
+            ),
+            TRUTH_TRUE
+        );
+        let mut visits = 0;
+        assert_eq!(
+            guard_truth(
+                &MatchExpr::Not(Box::new(MatchExpr::ValueCmp(Box::new(ValueCmpNode {
+                    op: ValueCmpOp::Eq,
+                    lhs: ValueExpr::Const(1),
+                    rhs: ValueExpr::Const(1),
+                })))),
+                ValidationDimension::Rpki,
+                &mut visits,
+                100
+            ),
+            all
+        );
+        let mut visits = 0;
+        assert_eq!(
+            guard_truth(
+                &MatchExpr::And(vec![
+                    MatchExpr::True,
+                    MatchExpr::Not(Box::new(MatchExpr::True)),
+                ]),
+                ValidationDimension::Rpki,
+                &mut visits,
+                100
+            ),
+            TRUTH_FALSE
+        );
+        let mut visits = 0;
+        assert_eq!(
+            guard_truth(
+                &MatchExpr::And(vec![
+                    MatchExpr::ValueCmp(Box::new(ValueCmpNode {
+                        op: ValueCmpOp::Eq,
+                        lhs: ValueExpr::Const(1),
+                        rhs: ValueExpr::Const(1),
+                    })),
+                    MatchExpr::True,
+                ]),
+                ValidationDimension::Rpki,
+                &mut visits,
+                100
+            ),
+            all
+        );
+        let mut visits = 0;
+        assert_eq!(
+            guard_truth(
+                &MatchExpr::Or(vec![
+                    MatchExpr::ValueCmp(Box::new(ValueCmpNode {
+                        op: ValueCmpOp::Eq,
+                        lhs: ValueExpr::Const(1),
+                        rhs: ValueExpr::Const(1),
+                    })),
+                    MatchExpr::Not(Box::new(MatchExpr::True)),
+                ]),
+                ValidationDimension::Rpki,
+                &mut visits,
+                100
+            ),
+            all
+        );
+        let mut visits = 0;
+        assert_eq!(
+            guard_truth(
+                &MatchExpr::And(vec![
+                    MatchExpr::Not(Box::new(MatchExpr::True)),
+                    MatchExpr::True,
+                ]),
+                ValidationDimension::Rpki,
+                &mut visits,
+                100
+            ),
+            TRUTH_FALSE
+        );
+        assert_eq!(visits, 3);
+        let mut visits = 0;
+        assert_eq!(
+            guard_truth(
+                &MatchExpr::Or(vec![
+                    MatchExpr::True,
+                    MatchExpr::Not(Box::new(MatchExpr::True)),
+                ]),
+                ValidationDimension::Rpki,
+                &mut visits,
+                100
+            ),
+            TRUTH_TRUE
+        );
+        assert_eq!(visits, 2);
+        let mut visits = 0;
+        assert_eq!(
+            guard_truth(
+                &MatchExpr::CommunityContains(CommunityMatch::Standard { value: 1 }),
+                ValidationDimension::Rpki,
+                &mut visits,
+                100
+            ),
+            TRUTH_FALSE | TRUTH_TRUE
+        );
+        let mut visits = 0;
+        assert_eq!(
+            guard_truth(&MatchExpr::True, ValidationDimension::Rpki, &mut visits, 0),
+            TRUTH_FAULT
+        );
+    }
+
+    #[test]
+    fn validation_outcomes_reject_computed_modifications_and_fault_budgets() {
+        let computed_local_pref = RouteModifications {
+            set_local_pref_computed: Some(Arc::new(ValueExpr::Const(100))),
+            ..RouteModifications::default()
+        };
+        let computed_med = RouteModifications {
+            set_med_computed: Some(Arc::new(ValueExpr::Const(10))),
+            ..RouteModifications::default()
+        };
+        let computed_prepend = RouteModifications {
+            as_path_prepend: vec![crate::engine::AsPathPrepend {
+                asn: crate::engine::PrependAsn::Computed(crate::engine::PrependAs::PathFirst),
+                count: 1,
+            }],
+            ..RouteModifications::default()
+        };
+        assert!(clean_modifications(&RouteModifications::default()));
+        assert!(!clean_modifications(&computed_local_pref));
+        assert!(!clean_modifications(&computed_med));
+        assert!(!clean_modifications(&computed_prepend));
+
+        for action in [
+            TermAction::Permit(computed_local_pref.clone()),
+            TermAction::Done(computed_local_pref.clone()),
+            TermAction::Continue(computed_med.clone()),
+            TermAction::Continue(computed_prepend.clone()),
+        ] {
+            let candidate = policy(vec![(MatchExpr::True, action)], PolicyAction::Deny);
+            let mut visits = 0;
+            assert!(
+                policy_outcomes(&candidate, ValidationDimension::Rpki, &mut visits, 100)
+                    & OUTCOME_FAULT
+                    != 0
+            );
+        }
+        for action in [
+            TermAction::Permit(RouteModifications::default()),
+            TermAction::Done(RouteModifications::default()),
+            TermAction::Continue(RouteModifications::default()),
+        ] {
+            let candidate = policy(vec![(MatchExpr::True, action)], PolicyAction::Deny);
+            let mut visits = 0;
+            let outcomes = policy_outcomes(&candidate, ValidationDimension::Rpki, &mut visits, 100);
+            assert_ne!(outcomes & OUTCOME_FAULT, OUTCOME_FAULT);
+            assert!(outcomes & (OUTCOME_PERMIT | OUTCOME_DENY) != 0);
+        }
+
+        let value_cmp = MatchExpr::ValueCmp(Box::new(ValueCmpNode {
+            op: ValueCmpOp::Eq,
+            lhs: ValueExpr::Const(1),
+            rhs: ValueExpr::Const(1),
+        }));
+        let fault_policy = policy(vec![(value_cmp, TermAction::Deny)], PolicyAction::Deny);
+        let mut visits = 0;
+        assert!(
+            policy_outcomes(&fault_policy, ValidationDimension::Rpki, &mut visits, 100)
+                & OUTCOME_FAULT
+                != 0
+        );
+        let permit_policy = policy(
+            vec![(
+                MatchExpr::True,
+                TermAction::Permit(RouteModifications::default()),
+            )],
+            PolicyAction::Deny,
+        );
+        let mut visits = 0;
+        assert_eq!(
+            policy_outcomes(&permit_policy, ValidationDimension::Rpki, &mut visits, 2)
+                & OUTCOME_FAULT,
+            OUTCOME_FAULT
+        );
+        let continue_policy = policy(
+            vec![(
+                MatchExpr::True,
+                TermAction::Continue(RouteModifications::default()),
+            )],
+            PolicyAction::Deny,
+        );
+        let mut visits = 0;
+        assert_eq!(
+            policy_outcomes(
+                &continue_policy,
+                ValidationDimension::Rpki,
+                &mut visits,
+                100
+            ),
+            OUTCOME_DENY
+        );
+    }
 }
