@@ -1453,6 +1453,66 @@ fn l2_nhg_intent(generation: u64, desired: bool) -> Arc<DataplaneIntent> {
     })
 }
 
+#[tokio::test]
+async fn l2_missing_nhg_repair_restores_mac() {
+    if !netns_gate() {
+        return;
+    }
+    if !is_inner() {
+        let ns = NetnsFixture::create("lost-group");
+        setup_l2_topology(&ns);
+        run_inner(&ns, "l2_missing_nhg_repair_restores_mac");
+        return;
+    }
+    let (tx, mut reports, shutdown, join) = spawn_reconcile_actor_with(ReconcileActorConfig {
+        periodic_dump: Duration::from_secs(2),
+        ..ReconcileActorConfig::for_tests()
+    })
+    .await;
+    tx.send(l2_nhg_intent(1, true)).unwrap();
+    let first = wait_for_report_generation(&mut reports, 1).await;
+    assert!(first.failed.is_empty(), "{:?}", first.failed);
+    let mac = mac_str(l2_mac());
+    let before = l2_self_row(&mac).expect("initial VXLAN row");
+    let id = before
+        .split_once("nhid ")
+        .unwrap()
+        .1
+        .split_whitespace()
+        .next()
+        .unwrap();
+    run(
+        "bridge",
+        &["fdb", "del", &mac, "dev", "vxlan100", "self", "nhid", id],
+    );
+    run("bridge", &["fdb", "del", &mac, "dev", "vxlan100", "master"]);
+    run("ip", &["nexthop", "del", "id", id]);
+    assert!(l2_self_row(&mac).is_none());
+    tx.send(l2_nhg_intent(2, true)).unwrap();
+    // Linux may install the bridge leg before rejecting the VXLAN
+    // write. A restored group alone is not a forwarding entry.
+    let mut rejected = false;
+    let mut repaired = false;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let report = reports.recv().await.unwrap();
+            rejected |= report
+                .failed
+                .iter()
+                .any(|failure| failure.retry_in_ms == 0 && failure.error.contains("os error 22"));
+            repaired |= report.fdb_nhg_drift_counters.groups_replaced > 0;
+            if repaired && has_tokens(&l2_self_row(&mac), &format!("nhid {id} extern_learn")) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("periodic repair must restore the VXLAN row");
+    assert!(rejected, "missing group did not reject the FDB write");
+    shutdown.cancel();
+    join.await.unwrap();
+}
+
 fn foreign_nhid_line() -> String {
     // `ip nexthop show id <id>` prints one line for the object or
     // nothing when it is absent.

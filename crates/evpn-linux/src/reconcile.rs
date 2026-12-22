@@ -122,6 +122,19 @@ struct ManagedNetdevOpKey {
 }
 
 #[derive(Debug)]
+struct FdbFailure {
+    op: DataplaneOp,
+    /// Only a rejected write naming this ID can depend on its recreation.
+    rejected_group: Option<u32>,
+}
+
+impl std::borrow::Borrow<DataplaneOp> for FdbFailure {
+    fn borrow(&self) -> &DataplaneOp {
+        &self.op
+    }
+}
+
+#[derive(Debug)]
 struct ManagedFailure {
     op: DataplaneOp,
     blocker: Option<crate::snapshot::LinkIdentity>,
@@ -1050,7 +1063,7 @@ struct ActorState {
     /// unrelated `RemoteMacTable` change for *other* keys does not
     /// clear suppression on the failed key, which is what
     /// generation-wide clearing would do.
-    permanent_failures: BTreeMap<(EvpnInstanceId, MacAddress), DataplaneOp>,
+    permanent_failures: BTreeMap<(EvpnInstanceId, MacAddress), FdbFailure>,
     /// Retry schedule for Gate 8b BUM port-flag ops, keyed by
     /// CE-port ifindex. Independent from the FDB schedule so the
     /// two op shapes never collide on the key space.
@@ -4530,9 +4543,17 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                                 }
                                 _ => {
                                     self.state.retry.record_success(fdb_key_for_failed);
-                                    self.state
-                                        .permanent_failures
-                                        .insert(fdb_key_for_failed, op.clone());
+                                    let rejected_group = match &err {
+                                        DataplaneError::FdbGroupRejected(id, _) => Some(*id),
+                                        _ => None,
+                                    };
+                                    self.state.permanent_failures.insert(
+                                        fdb_key_for_failed,
+                                        FdbFailure {
+                                            op: op.clone(),
+                                            rejected_group,
+                                        },
+                                    );
                                 }
                             }
                             // The slow retry of a refused port write is not
@@ -4807,9 +4828,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     async fn cleanup_unreferenced_adoptions(&mut self, snapshot: &KernelSnapshot) -> bool {
         // (1) Suppression gate.
         let any_fdb_nhg_perm_failure = !self.state.nhg_permanent_failures.is_empty()
-            || self.state.permanent_failures.values().any(|op| {
+            || self.state.permanent_failures.values().any(|failure| {
                 matches!(
-                    op,
+                    failure.op,
                     DataplaneOp::InstallFdbNhg { .. }
                         | DataplaneOp::UpdateFdbNhgMembers { .. }
                         | DataplaneOp::RemoveFdbNhg { .. }
@@ -5299,6 +5320,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         }
 
         // (2) Missing or member-set-drifted groups — re-add (REPLACE).
+        let mut recreated = BTreeSet::new();
         for (key, g_id, members) in &tracked_groups {
             self.state.progress.checkpoint();
             // Resolve expected kernel-side member IDs through the
@@ -5329,6 +5351,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             {
                 Ok(()) => {
                     self.state.fdb_nhg_drift_since_report.groups_replaced += 1;
+                    if !actual_by_id.contains_key(g_id) {
+                        recreated.insert(*g_id);
+                    }
                     tracing::info!(
                         id = *g_id,
                         ?key,
@@ -5344,6 +5369,31 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 ),
             }
         }
+
+        // One pass over failures, including joining MACs with no group
+        // reference yet. A present ID rules out a missing dependency;
+        // a failed re-add leaves the blocker for the next drift read.
+        // Never replay a saved write: the next plan checks intent and
+        // ownership again, including a bridge leg left by a failed pair.
+        self.state.permanent_failures.retain(|_, failure| {
+            let Some(id) = failure.rejected_group else {
+                return true;
+            };
+            let DataplaneOp::InstallFdbNhg { group_key, .. } = &failure.op else {
+                return true;
+            };
+            if actual_by_id.contains_key(&id)
+                || self
+                    .state
+                    .groups
+                    .group(group_key)
+                    .is_none_or(|group| group.id != id)
+            {
+                failure.rejected_group = None;
+                return true;
+            }
+            !recreated.contains(&id)
+        });
 
         // (3) Stale tagged FDB rows from a prior daemon — collect
         //     for `remove_leftover_fdb` any FDB row whose `nh_id` is
@@ -13241,7 +13291,7 @@ fn op_waits_for_vxlan_target(op: &DataplaneOp) -> bool {
 fn forget_resolved_vxlan_target_failures(
     waiting: &mut BTreeSet<EvpnInstanceId>,
     flood_failures: &mut BTreeMap<(EvpnInstanceId, IpAddr), DataplaneOp>,
-    mac_failures: &mut BTreeMap<(EvpnInstanceId, MacAddress), DataplaneOp>,
+    mac_failures: &mut BTreeMap<(EvpnInstanceId, MacAddress), FdbFailure>,
     probes: &InstanceProbes,
 ) -> usize {
     let with_failures: BTreeSet<EvpnInstanceId> = flood_failures
@@ -23059,39 +23109,26 @@ mod accepted_probe_tests {
         let dst: IpAddr = "10.0.0.2".parse().unwrap();
         let mac = MacAddress::new([2, 0, 0, 0, 0, 1]);
         let flood_op = DataplaneOp::AddFloodFdb { vni: v100, dst };
-        let mac_op = DataplaneOp::AddRemoteFdb {
-            vni: v100,
-            mac,
-            vlan: None,
-            dst,
-        };
         let v300 = EvpnInstanceId::new(300).unwrap();
         let mut flood = BTreeMap::from([
             ((v100, dst), flood_op.clone()),
             ((v200, dst), DataplaneOp::AddFloodFdb { vni: v200, dst }),
             ((v300, dst), DataplaneOp::AddFloodFdb { vni: v300, dst }),
         ]);
-        let mut macs = BTreeMap::from([
-            ((v100, mac), mac_op.clone()),
+        let mut macs = BTreeMap::from([v100, v200, v300].map(|vni| {
             (
-                (v200, mac),
-                DataplaneOp::AddRemoteFdb {
-                    vni: v200,
-                    mac,
-                    vlan: None,
-                    dst,
+                (vni, mac),
+                FdbFailure {
+                    op: DataplaneOp::AddRemoteFdb {
+                        vni,
+                        mac,
+                        vlan: None,
+                        dst,
+                    },
+                    rejected_group: None,
                 },
-            ),
-            (
-                (v300, mac),
-                DataplaneOp::AddRemoteFdb {
-                    vni: v300,
-                    mac,
-                    vlan: None,
-                    dst,
-                },
-            ),
-        ]);
+            )
+        }));
         let v400 = EvpnInstanceId::new(400).unwrap();
         let mut waiting = BTreeSet::from([v100, v200, v300, v400]);
         let mut current = InstanceProbes::new();

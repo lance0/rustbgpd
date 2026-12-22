@@ -1,5 +1,5 @@
-//! Lost kernel replies to nexthop-group FDB row writes. The next
-//! snapshot decides what the write did before any ownership changes.
+//! Rejected and unanswered nexthop-group FDB row writes. A new
+//! snapshot decides whether a write landed or lost its dependency.
 
 use super::*;
 
@@ -78,6 +78,112 @@ async fn publish(
         .send(intent(generation, instances(), macs))
         .unwrap();
     wait_for_generation(h, generation).await
+}
+
+/// The kernel loses a group and its VXLAN rows. One bridge row survives;
+/// another MAC needs the whole pair and a third joins before the drift read.
+#[tokio::test(start_paused = true)]
+async fn recreated_group_unblocks_all_missing_mac_rows() {
+    let mut h = spawn();
+    let v = vni(100);
+    assert!(publish(&mut h, 1, grouped(&[1, 2])).await.failed.is_empty());
+    let id = h.handle.kernel_fdb_nh_id(v, mac(1)).unwrap();
+    h.handle.force_remove_fdb(v, None, mac(1));
+    h.handle.pre_load_fdb(
+        v,
+        KernelFdbEntry {
+            nh_id: None,
+            ..other_group_row(2)
+        },
+    );
+    h.handle.force_remove_nexthop_op(id).unwrap();
+
+    let wanted = grouped(&[1, 2, 3]);
+    let failed = publish(&mut h, 2, wanted.clone()).await.failed;
+    assert_eq!(failed.len(), 3, "{failed:?}");
+    assert!(failed.iter().all(|f| f.retry_in_ms == 0));
+    assert!(publish(&mut h, 3, wanted.clone()).await.failed.is_empty());
+    let drift = next_periodic_report(&mut h).await;
+    assert_eq!(drift.fdb_nhg_drift_counters.groups_replaced, 1);
+    assert!(h.handle.nexthop_ops().contains_key(&id));
+    // No further intent is needed.
+    assert!(next_periodic_report(&mut h).await.failed.is_empty());
+    for m in 1..=3 {
+        assert_eq!(h.handle.kernel_fdb_nh_id(v, mac(m)), Some(id), "MAC {m}");
+    }
+    let snapshot = h.handle.kernel_snapshot();
+    assert!(snapshot.find_fdb(v, mac(2)).unwrap().is_repaired_self());
+    h.shutdown().await;
+}
+
+/// A failed group repair must neither spend the retry nor unblock the
+/// row early. Permission failures on the same segment stay suppressed.
+#[tokio::test(start_paused = true)]
+async fn recreated_group_retries_only_dependent_writes_once() {
+    let mut h = spawn();
+    let v = vni(100);
+    let wanted = grouped(&[1, 2, 3]);
+    publish(&mut h, 1, wanted.clone()).await;
+    let id = h.handle.kernel_fdb_nh_id(v, mac(1)).unwrap();
+    for m in 1..=3 {
+        h.handle.force_remove_fdb(v, None, mac(m));
+    }
+    h.handle.force_remove_nexthop_op(id).unwrap();
+    h.handle
+        .inject_failure_permission_denied(Some(install(1, false)));
+    let failed = publish(&mut h, 2, wanted.clone()).await.failed;
+    assert_eq!(failed.len(), 3);
+    assert!(failed.iter().any(|f| f.error.contains("permission denied")));
+
+    h.handle.inject_add_nexthop_group_failure();
+    let missed = next_periodic_report(&mut h).await;
+    assert!(!h.handle.nexthop_ops().contains_key(&id));
+    assert!(missed.failed.is_empty());
+    let repaired = next_periodic_report(&mut h).await;
+    assert!(repaired.failed.is_empty());
+    assert_eq!(repaired.fdb_nhg_drift_counters.groups_replaced, 1);
+
+    // The first retry for MAC 2 is rejected too. Any further attempt
+    // would succeed, making an unbounded retry visible in the FDB.
+    h.handle
+        .inject_failure_kernel_too_old(Some(install(2, false)));
+    let retry = publish(&mut h, 3, wanted).await;
+    assert_eq!(retry.failed.len(), 1, "{:?}", retry.failed);
+    assert_eq!(retry.failed[0].retry_in_ms, 0);
+    for _ in 0..2 {
+        assert!(next_periodic_report(&mut h).await.failed.is_empty());
+    }
+    assert_eq!(h.handle.kernel_fdb_nh_id(v, mac(1)), None);
+    assert_eq!(h.handle.kernel_fdb_nh_id(v, mac(2)), None);
+    assert_eq!(h.handle.kernel_fdb_nh_id(v, mac(3)), Some(id));
+    h.shutdown().await;
+}
+
+/// A member-set correction is not evidence that the ID was missing.
+/// Once a read saw that ID, a later deletion is unrelated too.
+#[tokio::test(start_paused = true)]
+async fn member_repair_does_not_rearm_a_rejected_mac() {
+    let mut h = spawn();
+    let v = vni(100);
+    let (id, members) = install_and_settle_multihomed(&mut h).await;
+    h.handle.force_remove_fdb(v, None, mac(1));
+    let group = h.handle.force_remove_nexthop_op(id).unwrap();
+    let failed = publish(&mut h, 2, grouped(&[1])).await.failed;
+    assert_eq!(failed.len(), 1);
+    h.handle.pre_load_nexthop_op(group);
+    h.handle
+        .force_set_group_members(id, vec![members[0]])
+        .unwrap();
+    for delete_group in [false, true] {
+        if delete_group {
+            h.handle.force_remove_nexthop_op(id).unwrap();
+        }
+        let repair = next_periodic_report(&mut h).await;
+        assert_eq!(repair.fdb_nhg_drift_counters.groups_replaced, 1);
+        assert!(next_periodic_report(&mut h).await.failed.is_empty());
+        assert_eq!(h.handle.kernel_fdb_nh_id(v, mac(1)), None);
+    }
+    h.shutdown().await;
 }
 
 /// Publish while the kernel leaves this MAC's live row out of the next

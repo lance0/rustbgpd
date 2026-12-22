@@ -78,6 +78,7 @@ const NUD_NOARP_PERMANENT: u16 = 0x40 | 0x80;
 /// - [`DataplaneError::InvalidArgument`] if the L2VXLAN port for `vni` has
 ///   learning enabled (CVE guard) or if the cache has no entry for
 ///   the VNI.
+/// - [`DataplaneError::FdbGroupRejected`] on `EINVAL` from the row write.
 /// - [`DataplaneError::LinkNotFound`] / `Other` per the kernel-side
 ///   classification on netlink failure.
 /// - [`DataplaneError::Unconfirmed`] if no reply arrived before the write
@@ -95,7 +96,12 @@ pub(crate) async fn apply_install_fdb_nhg_row(
     super::fdb::guard_foreign_fdb(fdb_request, cache, &target, vni, mac, vlan).await?;
 
     let msg = build_fdb_nhg_message(target.ifindex, mac, vlan, nh_id, target.source_vni);
-    fdb_request.write_neighbour(FdbWrite::Replace, msg).await
+    fdb_request
+        .write_neighbour(FdbWrite::Replace, msg)
+        .await
+        .map_err(|err| {
+            super::fdb::target_write_error(crate::dataplane::SelfTarget::Group(nh_id), err)
+        })
 }
 
 /// Build the `RTM_NEWNEIGH` message for an FDB-NHG row: the

@@ -1502,10 +1502,14 @@ pub(crate) async fn apply_remote_self(
             fdb_request
                 .write_neighbour_with(FdbWrite::Add, msg, |err| self_create_error(vni, mac, err))
                 .await
+                .map_err(|err| target_write_error(to, err))
         }
         SelfLegAction::Replace(to) => {
             let msg = build_self_message(&target, mac, vlan, to);
-            fdb_request.write_neighbour(FdbWrite::Replace, msg).await
+            fdb_request
+                .write_neighbour(FdbWrite::Replace, msg)
+                .await
+                .map_err(|err| target_write_error(to, err))
         }
         SelfLegAction::Delete(from) => {
             let dst = match from {
@@ -1522,6 +1526,17 @@ pub(crate) async fn apply_remote_self(
             );
             fdb_request.write_neighbour(FdbWrite::Delete, msg).await
         }
+    }
+}
+
+/// Only the final write names the group. A failed guard, conversion
+/// delete or nexthop operation must not re-arm a MAC on group repair.
+pub(super) fn target_write_error(to: SelfTarget, err: DataplaneError) -> DataplaneError {
+    match (to, err) {
+        (SelfTarget::Group(id), DataplaneError::InvalidArgument(detail)) => {
+            DataplaneError::FdbGroupRejected(id, detail)
+        }
+        (_, err) => err,
     }
 }
 
