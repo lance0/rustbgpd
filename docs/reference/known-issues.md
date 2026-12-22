@@ -382,6 +382,11 @@ resolved.
   `rbgp rib --prefix P advertised PEER --explain` shows what rustbgpd now
   advertises for the prefix, or why it is held; the helper's own stale-route
   view shows whether it still holds the RTBH.
+  FRR with `soft-reconfiguration inbound` on the session ignores the
+  withdrawal: after a session loss it accepts one only for a prefix received
+  again on the new session (seen with FRR 10.7.1). Such a helper keeps the
+  deleted unicast route until End-of-RIB. FlowSpec rules are not affected,
+  because FRR drops them when the session goes down.
 
 ## Resolved
 

@@ -630,6 +630,126 @@ async fn cold_reconnect_burst_admits_an_unrelated_update_before_publication() {
     );
 }
 
+/// The 512-message read budget costs one dispatch for a second seam.
+/// Queued routes and a retained GR table cost different probes.
+#[tokio::test]
+async fn cold_reconnect_markers_do_not_delay_an_unrelated_update() {
+    use crate::manager::tests::inbound_overtake::overtakes;
+    // (clients, setup messages, retained tables, queued rows per peer, dispatches)
+    for (clients, setup, retained, own, dispatches) in [
+        (32, 0, 0, 0, 0),
+        (65, 0, 0, 0, 0),
+        (100, 0, 0, 0, 0),
+        (32, 8, 0, 0, 0),
+        (65, 8, 0, 0, 1),
+        (100, 8, 0, 0, 1),
+        (100, 8, 0, 4, 1),
+        (100, 8, 64, 0, 1),
+        (100, 8, 65, 0, 1),
+        (100, 8, 100, 0, 1),
+        // 256 full setups exceed the 1,024-message window. Keep only
+        // the GR context, PeerUp and marker for this many retained tables.
+        (256, 2, 256, 0, 1),
+    ] {
+        let (ahead, manager) = Box::pin(marker_burst(clients, setup, retained, own)).await;
+        let passed = overtakes(&manager);
+        eprintln!(
+            "{clients} clients, {setup} setup, {retained} retained, {own} queued: {ahead} dispatches, {passed:?}"
+        );
+        assert_eq!(ahead, dispatches);
+        assert_eq!(passed, [("drain".to_owned(), 1.0)]);
+    }
+}
+
+async fn marker_burst(clients: u16, setup: usize, retained: u16, own: u16) -> (usize, RibManager) {
+    use crate::manager::tests::lifecycle::{session_peer_up, test_session_routes_received};
+
+    let address = |index: u16| Ipv4Addr::from(u32::from(MEMBER(2)) + u32::from(index));
+    let (mut manager, _, expected) = fixture(4096);
+    for index in 0..retained {
+        let peer = peer_v4(address(index));
+        register_test_peer(&mut manager, peer, 0);
+        manager.handle_update(test_routes_received(
+            peer,
+            vec![route(prefixes(0)[0], address(index), 50)],
+        ));
+        drain_route_chunks(&mut manager);
+        manager.handle_update(gr_with_llgr(peer, 120, DUAL.to_vec(), vec![], 0));
+        assert_eq!(manager.ribs[&peer].len(), 1);
+    }
+    let (tx, rx) = mpsc::channel(1024);
+    manager.rx = rx;
+    manager.initial_dump_defer_min_routes = 0;
+    manager.initial_member_replays.min_routes = Some(1);
+    if setup == 0 {
+        for index in 0..clients {
+            register_test_peer(&mut manager, peer_v4(address(index)), 1);
+        }
+    }
+    let _founder = join(&mut manager, receiver(1), 1, &DUAL);
+    assert!(manager.first_group_build.is_some());
+
+    let mut writers = Vec::new();
+    for index in 0..clients {
+        let peer = peer_v4(address(index));
+        if setup != 0 {
+            let (out, rx) = mpsc::channel(64);
+            writers.push(rx);
+            let up = session_peer_up(peer, 1, out, DUAL.to_vec());
+            for message in reconnect_registration(peer, 1, up) {
+                if matches!(message, RibUpdate::SetPeerWithheldFamilies { .. }) {
+                    continue;
+                }
+                if setup == 8
+                    || matches!(
+                        message,
+                        RibUpdate::SetPeerGracefulRestartContext { .. } | RibUpdate::PeerUp { .. }
+                    )
+                {
+                    tx.try_send(message).unwrap();
+                }
+            }
+        }
+        if own > 0 {
+            let routes = (1..=own)
+                .map(|at| route(prefixes(at)[0], address(index), 50))
+                .collect();
+            tx.try_send(test_session_routes_received(peer, 1, routes))
+                .unwrap();
+        }
+        tx.try_send(RibUpdate::EndOfRib {
+            peer,
+            session_id: 1,
+            afi: Afi::Ipv4,
+            safi: Safi::Unicast,
+        })
+        .unwrap();
+    }
+    tx.try_send(test_routes_received(
+        peer_v4(OTHER),
+        vec![route(prefixes(u16::MAX)[0], OTHER, 190)],
+    ))
+    .unwrap();
+    let (reply, count) = oneshot::channel();
+    tx.try_send(RibUpdate::QueryLocRibCount { reply }).unwrap();
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&log);
+    manager.test_primary_update_hook = Some(Arc::new(move |update| {
+        seen.lock().unwrap().push(update.session_peer());
+    }));
+    let actor = tokio::spawn(manager.run_actor());
+    assert_eq!(count.await.unwrap(), expected.len() + 1);
+    drop(tx);
+    let manager = actor.await.unwrap();
+    let ahead = log
+        .lock()
+        .unwrap()
+        .iter()
+        .position(|peer| *peer == Some(peer_v4(OTHER)))
+        .unwrap();
+    (ahead, manager)
+}
+
 /// A writer claiming the founder keeps its FIFO and reads nothing ahead.
 #[tokio::test]
 async fn a_first_group_writer_keeps_the_overtake_lane_closed() {

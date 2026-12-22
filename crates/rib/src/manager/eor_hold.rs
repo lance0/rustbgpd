@@ -801,6 +801,8 @@ impl RibManager {
         self.eor
             .families(peer)
             .inspect(|_| self.replacement_checkpoint(false))
+            // A resync leaves an open first table to its pages.
+            .filter(|family| family.1 != Safi::Unicast || !self.loc_rib.first_table_open(peer))
             .filter(|&family| {
                 !self.eor_held_by(peer, family, HoldSet::ALL.minus(HoldSet::RESYNC_SATISFIES))
             })
