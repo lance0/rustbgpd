@@ -8,13 +8,14 @@ EXTENDS Naturals, Sequences, FiniteSets, TLC
 CONSTANTS PE,      \* 1..N, in originator address order
           Vni,     \* 0..M, the member VNIs
           Cfgs,    \* the segment configurations an operator may choose
-          Fuel     \* the number of outside changes in one run
+          Fuel,    \* the number of outside changes in one run
+          Layout   \* "shared": the VNIs share one VLAN-aware trunk port per edge
 VARIABLES s,       \* the segment actor of each edge
           want,    \* the published configuration, drain and link binding
           link,    \* the attachment circuit has carrier
           adv,     \* the edge's own routes in its RIB
           view,    \* view[q][p]: the Type 4 route of p that q holds
-          kern,    \* whether the kernel floods each VNI toward the segment
+          kern,    \* whether the kernel floods each VNI toward the segment (a shared trunk's entries agree)
           known,   \* the flags the reconciler last wrote, or "unknown"
           fuel
 vars == <<s, want, link, adv, view, kern, known, fuel>>
@@ -23,6 +24,7 @@ Mod == [alg |-> "mod", pref |-> 0, dp |-> FALSE]
 High(p, d) == [alg |-> "high", pref |-> p, dp |-> d]
 MixedCfgs == {Mod, High(1, FALSE), High(2, TRUE)}
 PreemptCfgs == {High(1, TRUE), High(2, TRUE)}
+TrunkCfgs == {Mod, High(1, FALSE)}
 
 None == [alg |-> "none", pref |-> 0, dp |-> FALSE]
 NoRoutes == [t4 |-> None, ead |-> FALSE, evi |-> {}]
@@ -215,7 +217,19 @@ Sweep(p) ==
 
 ----------------------------------------------------------------------------
 \* The kernel. A drained segment has no roles, and its rows suppress.
-Target(p, v) == IF s[p].roles[v] = "df" THEN "flood" ELSE "drop"
+\* Linux flood flags cover a whole bridge port: every VLAN on a shared
+\* VLAN-aware trunk shares one flag. A forwarding vote (a DF role on any
+\* VLAN of the port) keeps the port flooding; otherwise the port drops.
+Shared == Layout = "shared"
+PortOf(v) == IF Shared THEN 0 ELSE v
+Target(p, v) == IF s[p].roles[v] = "df" \/ (Shared /\ "df" \in {s[p].roles[w] : w \in Vni})
+                THEN "flood" ELSE "drop"
+\* A non-DF row whose shared trunk another VLAN keeps flooding is vetoed:
+\* its suppression is not applied and it reports NotReady.
+Vetoed(p, v) ==
+    Shared /\ s[p].roles[v] # "df"
+    /\ (\E w \in Vni : PortOf(w) = PortOf(v) /\ s[p].roles[w] = "df")
+RowReady(p, v) == ~Vetoed(p, v)
 Behind(p) == s[p].pc # "down" /\ \E v \in Vni : known[p][v] # Target(p, v)
 Program(p) ==
     /\ Behind(p)
@@ -305,7 +319,8 @@ Warm ==
     \E c \in [PE -> Cfgs] :
         LET seen == [p \in PE |-> [cfg |-> c[p], drained |-> FALSE, bind |-> FALSE]]
             flags == [p \in PE |-> [v \in Vni |->
-                         IF Winner(c, v) = p THEN "flood" ELSE "drop"]]
+                         IF (\E w \in Vni : PortOf(w) = PortOf(v) /\ Winner(c, w) = p)
+                         THEN "flood" ELSE "drop"]]
         IN /\ want = seen
            /\ s = [p \in PE |-> [Stopped EXCEPT
                   !.pc = "idle", !.seen = seen[p], !.op = Admin(c[p]), !.es = TRUE,
@@ -334,17 +349,33 @@ Forwards(p, v) == link[p] /\ kern[p][v] = "flood"
 Forwarders(v) == {p \in Live : Forwards(p, v)}
 
 NoBlackHole == Quiet /\ Eligible # {} => \A v \in Vni : Forwarders(v) # {}
-OneForwarder == Quiet => \A v \in Vni : Cardinality(Forwarders(v)) <= 1
-\* Two edges overlap only while one still has work to do, or while they do not
-\* hold the same candidates. The protocol allows that and nothing more.
+\* A non-DF VLAN on a shared trunk floods anyway when another VLAN on the
+\* same port is DF; that vetoed flood is the only allowed extra forwarder.
+OneForwarder ==
+    Quiet => \A v \in Vni : Cardinality({p \in Forwarders(v) : ~Vetoed(p, v)}) <= 1
+\* Two edges overlap only while one still has work to do, while they do not
+\* hold the same candidates, or where a shared trunk vetoes a suppression.
 OverlapNeedsDifference ==
     \A p, q \in PE :
         /\ p # q /\ Ready(p) /\ Ready(q) /\ {p, q} \subseteq Eligible
         /\ Candidates(s[p], p) = Candidates(s[q], q)
-        => \A v \in Vni : ~(Forwards(p, v) /\ Forwards(q, v))
+        => \A v \in Vni :
+            ~(Forwards(p, v) /\ Forwards(q, v)) \/ Vetoed(p, v) \/ Vetoed(q, v)
+\* Flood flags follow the port votes of the roles: a port floods exactly
+\* when at least one of its VLANs has the DF role.
 KernelMatches ==
     \A p \in PE : Ready(p) /\ link[p] =>
-        \A v \in Vni : (kern[p][v] = "flood") = (s[p].roles[v] = "df")
+        \A v \in Vni :
+            (kern[p][v] = "flood") =
+                (IF Shared THEN \E w \in Vni : PortOf(w) = PortOf(v) /\ s[p].roles[w] = "df"
+                 ELSE s[p].roles[v] = "df")
+\* A row reports Ready exactly when the kernel carries out its role's request:
+\* a DF floods, an unconflicted non-DF suppresses, and a vetoed non-DF on a
+\* shared trunk is NotReady. A dedicated port has no other VLAN to veto it.
+HonestReady ==
+    \A p \in PE : Ready(p) /\ link[p] =>
+        \A v \in Vni :
+            RowReady(p, v) = ((kern[p][v] = "flood") = (s[p].roles[v] = "df"))
 \* Once the actor has handled the last change, its roles follow from the
 \* candidates it holds now, without help from the periodic sweep.
 RoleFresh ==
