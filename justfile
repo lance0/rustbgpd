@@ -90,6 +90,10 @@ check-paced-work:
 check-reload-model:
     bash formal/reload/check.sh
 
+# Check two BFD ends on a lossy path, and what they report, in TLC.
+check-bfd:
+    bash formal/bfd/check.sh
+
 # Check the pinned developer tooling versions.
 check-devtools:
     python3 scripts/check_developer_tooling.py --self-test

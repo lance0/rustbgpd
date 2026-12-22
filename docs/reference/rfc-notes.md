@@ -2450,6 +2450,8 @@ or finite.
   Down and must permit BGP again. If remote AdminDown ends and BFD enters
   Init, a BGP handshake closes with this Cease but an already established
   BGP session stays up.
+- The [TLA+ BFD model](../../formal/bfd/README.md) checks what two ends of
+  a session report under loss, timer changes, restarts and shutdowns.
 - **Handshake states, not just Established.** BFD Down in OpenSent or
   OpenConfirm also sends the typed Cease, and uniquely among failed
   handshakes it emits `SessionDown` so the shared transport teardown path
