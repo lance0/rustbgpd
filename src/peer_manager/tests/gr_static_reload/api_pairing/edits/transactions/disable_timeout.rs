@@ -730,6 +730,78 @@ async fn breach_during_an_undone_admin_down_keeps_the_automatic_restart() {
     d.rib_task.abort();
 }
 
+/// An undone reload had started a neighbor that was disabled before it. The
+/// neighbor breached its limit meanwhile, and must not restart by itself.
+#[tokio::test]
+async fn breach_during_an_undone_enable_leaves_no_restart_behind() {
+    for rebuilt in [false, true] {
+        let mut d = dialing_with_restart(1).await;
+        d.mgr.current_config = admin_down(d.mgr.current_config.clone());
+        set_admin_down(&mut d.mgr, true).await.unwrap();
+        assert!(ends(&mut d.session).await);
+        if rebuilt {
+            let peer = key(SOURCE);
+            let mut next = PeerManager::removed_peer_config(&peer, &d.mgr.peers[&peer]);
+            next.restore_admin_enabled = None;
+            next.admin_down = None;
+            let prior = d.mgr.reconfigure_peer(next).await.unwrap();
+            assert!(d.mgr.peers[&peer].enabled);
+            d.mgr.handle_session_notification(breach(&d.mgr)).await;
+            d.mgr
+                .restore_peer_reshape_priors(
+                    vec![prior],
+                    None,
+                    crate::peer_manager::OperatorReadAdmission::Served,
+                )
+                .await
+                .unwrap();
+        } else {
+            let notice = breach(&d.mgr);
+            d.mgr.session_notify_tx.send(notice).unwrap();
+            d.mgr.inject_reconfigure_failures.insert(key(LAST), 0);
+            undone_reload(&mut d.mgr, |next| {
+                next.neighbors.all_mut().next().unwrap().admin_down = None;
+                next.neighbors
+                    .retain(|neighbor| neighbor.address != REMOVED.to_string());
+                next.neighbors.all_mut().last().unwrap().hold_time = Some(45);
+            })
+            .await;
+        }
+        assert!(d.mgr.max_prefix_latches.contains_key(&key(SOURCE)));
+        serve_restarts(&mut d.mgr).await;
+        assert!(!d.mgr.peers[&key(SOURCE)].enabled, "rebuilt: {rebuilt}");
+        d.rib_task.abort();
+    }
+}
+
+/// Only the undone reload configured an automatic restart, so the rejection
+/// must not promise one.
+#[tokio::test]
+async fn breach_during_an_undone_restart_interval_promises_no_restart() {
+    let mut d = dialing_with_restart(1).await;
+    let peer = key(SOURCE);
+    let source = d.mgr.peers.get_mut(&peer).unwrap();
+    source.max_prefix_restart_seconds = None;
+    let before = d.mgr.enabled_before_change();
+    let mut next = PeerManager::removed_peer_config(&peer, &d.mgr.peers[&peer]);
+    next.restore_admin_enabled = None;
+    next.max_prefix_restart_seconds = Some(30);
+    let prior = d.mgr.reconfigure_peer(next).await.unwrap();
+    d.mgr.handle_session_notification(breach(&d.mgr)).await;
+    let served = crate::peer_manager::OperatorReadAdmission::Served;
+    let undone = d.mgr.restore_peer_reshape_priors(vec![prior], None, served);
+    undone.await.unwrap();
+    let mut message = String::new();
+    Box::pin(d.mgr.finish_limit_rollback(before, Some(&mut message))).await;
+    assert!(
+        message.contains("127.0.0.7 stopped by its prefix limit")
+            && !message.contains("timed restart"),
+        "{message}"
+    );
+    assert_eq!(d.mgr.max_prefix_restart_wake(), None);
+    d.rib_task.abort();
+}
+
 /// The stop leaves its place in line while the reload still edits the next
 /// neighbor, so the receipt does not list it.
 #[tokio::test]

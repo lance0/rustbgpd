@@ -9806,10 +9806,10 @@ impl PeerManager {
                     reason: "failed peer-group member may have applied part of its update",
                 }
             };
-            let total = applied.len();
-            let mut failures = Vec::new();
+            let (total, mut failures) = (applied.len(), Vec::new());
             for (prior, latch) in applied.into_iter().rev() {
                 let restored = PeerKey::new(prior.address, prior.interface.clone());
+                let disabled = prior.restore_admin_enabled == Some(false);
                 let step_reads = if failures.is_empty() {
                     undo_reads
                 } else {
@@ -9828,7 +9828,7 @@ impl PeerManager {
                     .await
                 {
                     Ok(_) => {
-                        self.restore_max_prefix_latch(&restored, latch);
+                        self.restore_max_prefix_latch(&restored, latch, disabled);
                         self.drain_operator_queries(step_reads).await;
                     }
                     Err(restore_error) => failures.push(format!("{restored}: {restore_error}")),

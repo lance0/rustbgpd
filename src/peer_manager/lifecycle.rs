@@ -774,16 +774,19 @@ impl PeerManager {
     /// A replayed rollback prior (`replay`) only puts back the countdown state
     /// it `carried`, and only while the latch still has the generation the
     /// replacement it undoes left: an enable, a disable or a new incident in
-    /// between wins, and a replay never cancels. Any other replacement cancels
-    /// the old incident's countdown, which the replacement must not inherit.
+    /// between wins. Any other replacement cancels the old incident's
+    /// countdown, which the replacement must not inherit. So does a prior that
+    /// carried none and restores the peer to disabled: the countdown is from
+    /// an incident since then and would start the peer again. `replay` is the
+    /// admin state a replay restored.
     fn replace_max_prefix_restart(
         &mut self,
         peer: &PeerKey,
         previous: &mut PeerManagerNeighborConfig,
-        replay: bool,
+        replay: Option<bool>,
         carried: Option<Box<RestoreMaxPrefixCountdown>>,
     ) {
-        if replay {
+        if replay == Some(true) || carried.is_some() {
             if let Some(carried) = carried
                 && let Some(latch) = self
                     .max_prefix_latches
@@ -847,17 +850,22 @@ impl PeerManager {
     /// a kept one would restart at now + prior instead of the original
     /// deadline. The update and its restore run in one actor operation, so
     /// no restart wake can have consumed the captured countdown in between.
-    /// A latch the update cleared (an enable) is not resurrected.
+    /// A latch the update cleared (an enable) is not resurrected. A latch of
+    /// a peer the restore `disabled` that was not there before keeps no
+    /// countdown, which would start that peer again.
     pub(super) fn restore_max_prefix_latch(
         &mut self,
         peer: &PeerKey,
         captured: Option<super::MaxPrefixLatch>,
+        disabled: bool,
     ) {
-        if let Some(captured) = captured
-            && let Some(latch) = self.max_prefix_latches.get_mut(peer)
-        {
-            *latch = captured;
-            self.recompute_next_max_prefix_restart_deadline();
+        if let Some(captured) = captured {
+            if let Some(latch) = self.max_prefix_latches.get_mut(peer) {
+                *latch = captured;
+                self.recompute_next_max_prefix_restart_deadline();
+            }
+        } else if disabled {
+            self.invalidate_max_prefix_restart(peer);
         }
     }
 
@@ -1008,7 +1016,8 @@ impl PeerManager {
         let mut due = Vec::new();
         for peer in enabled {
             // The change can have disabled the peer before its breach was
-            // handled, which arms no restart. That disable is undone.
+            // handled, which arms no restart. That disable is undone. Only
+            // the undone settings can have armed one without an interval.
             let restart_seconds = (self.peers.get(&peer))
                 .and_then(|managed| managed.max_prefix_restart_seconds)
                 .map(|seconds| std::time::Duration::from_secs(seconds.into()));
@@ -1016,9 +1025,9 @@ impl PeerManager {
                 .max_prefix_latches
                 .get_mut(&peer)
                 .expect("only latched peers are kept");
-            if latch.deadline.is_none() {
-                latch.deadline = restart_seconds.map(|delay| tokio::time::Instant::now() + delay);
-            }
+            latch.deadline = restart_seconds.map(|delay| {
+                (latch.deadline).unwrap_or_else(|| tokio::time::Instant::now() + delay)
+            });
             if let Some(watch) = watches.get(&peer).filter(|watch| watch.candidate_only)
                 && latch.source_session_id == watch.session_id
                 && self.peers.get(&peer).map(ManagedPeer::session_id) == Some(watch.session_id)
@@ -2384,12 +2393,14 @@ impl PeerManager {
         // replacement took effect or its restore is uncertain; a failure with
         // no effect or a full compensation leaves the countdown as it was. A
         // replayed rollback prior (only those carry `restore_admin_enabled`)
-        // puts back the countdown its replacement canceled and cancels none.
+        // puts back the countdown its replacement canceled.
         let carried = config.restore_max_prefix_countdown.take();
-        let replay = config.restore_admin_enabled.is_some();
-        if replay && let Some(enabled) = self.staged_operator_admin.get(&peer) {
+        if config.restore_admin_enabled.is_some()
+            && let Some(enabled) = self.staged_operator_admin.get(&peer)
+        {
             config.restore_admin_enabled = Some(*enabled);
         }
+        let replay = config.restore_admin_enabled;
         let (was_enabled, graceful_shutdown, enabled) = self
             .peers
             .get(&peer)
