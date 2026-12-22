@@ -21,11 +21,12 @@
 //! produces a desired view:
 //!
 //! ```text
-//! want = match (state, bridge_mac) {
-//!     (Ready, Some(mac)) => Some(mac),       // canonical happy path
-//!     _                  => None,            // NotReady / Unbound / no MAC
-//! }
+//! want = bridge_mac
 //! ```
+//!
+//! The dataplane reports a MAC only while the bridge and VXLAN binding works.
+//! The state is not consulted: an instance that is `NotReady` only because a
+//! CE port floods against its role still routes, and keeps its SVI MAC.
 //!
 //! And the transition matrix is:
 //!
@@ -69,9 +70,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rustbgpd_evpn::{
-    DataplaneReport, EvpnInstance, EvpnInstanceId, EvpnInstanceTable, InstanceState, MacAddress,
-};
+use rustbgpd_evpn::{DataplaneReport, EvpnInstance, EvpnInstanceId, EvpnInstanceTable, MacAddress};
 use rustbgpd_rib::RibUpdate;
 use rustbgpd_telemetry::BgpMetrics;
 use rustbgpd_wire::EvpnRouteKey;
@@ -288,10 +287,7 @@ async fn apply_report(
             continue;
         }
 
-        let want: Option<MacAddress> = match (status.state, status.bridge_mac) {
-            (InstanceState::Ready, Some(mac)) => Some(mac),
-            _ => None,
-        };
+        let want = status.bridge_mac;
         let current = originated.get(&status.vni).copied();
 
         match (current, want) {
@@ -501,7 +497,7 @@ async fn drain_to_withdraws(originated: &mut OriginatedSet, runtime: &SviRuntime
 mod tests {
     use super::*;
     use rustbgpd_evpn::{
-        DataplaneReport, EvpnInstance, EvpnInstanceTable, InstanceDataplaneStatus,
+        DataplaneReport, EvpnInstance, EvpnInstanceTable, InstanceDataplaneStatus, InstanceState,
     };
     use rustbgpd_rib::route::EvpnRibRoute;
 
@@ -847,6 +843,14 @@ mod tests {
             &runtime,
         )
         .await;
+        // Flooding against the role is no reason to withdraw the gateway.
+        apply_report(
+            &report_with(100, InstanceState::NotReady, Some(mac)),
+            &mut originated,
+            &runtime,
+        )
+        .await;
+        assert!(withdraws.lock().await.is_empty());
         apply_report(
             &report_with(100, InstanceState::NotReady, None),
             &mut originated,

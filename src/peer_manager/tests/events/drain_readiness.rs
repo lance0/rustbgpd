@@ -217,7 +217,7 @@ async fn serves_readiness_during_limits_edit() {
     })
     .await;
     assert!(
-        matches!(result, OwnedHotUpdatePeerOutcome::Success),
+        matches!(result, OwnedHotUpdatePeerOutcome::Success { .. }),
         "{result:?}"
     );
 }

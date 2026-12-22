@@ -1,0 +1,3 @@
+{"record":"header","schema":"rbgp-ribsnap/1","source":"fuzz-v1","generation":1}
+{"record":"route","peer":"192.0.2.1","peer_asn":64512,"prefix":"198.51.100.0/24","extended_communities":[842127122628617]}
+{"record":"trailer","routes":1}

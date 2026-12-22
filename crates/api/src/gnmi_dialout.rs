@@ -255,6 +255,21 @@ pub fn build_subscription_list(
     Ok(list)
 }
 
+/// Run the check that dial-in `Subscribe` applies to a STREAM subscription
+/// list. Only the `gnmi_path` fuzz target calls this, to compare it with
+/// [`build_subscription_list`].
+///
+/// # Errors
+/// Returns the validator's human-readable refusal message.
+#[doc(hidden)]
+pub fn validate_dial_in_stream_subscription_list(
+    list: &gnmi::SubscriptionList,
+) -> Result<(), String> {
+    validate_stream_subscription_list(list)
+        .map(|_| ())
+        .map_err(|status| status.message().to_string())
+}
+
 /// Build the endpoint URI for a collector `host:port` address.
 #[must_use]
 pub fn endpoint_uri(address: &str, tls: bool) -> String {

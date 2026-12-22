@@ -53,12 +53,14 @@ mod link_failover;
 mod metrics_server;
 #[cfg(target_os = "linux")]
 use rustbgpd_evpn_linux::linux::netlink_request;
+mod gr_restart_marker;
 mod peer_manager;
 mod policy_admin;
 mod ra_discovery;
 mod reload;
 mod route_event_window;
 mod runtime_probe;
+mod runtime_state;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../crates/evpn-linux/src/linux/scripted_socket.rs"]
 mod scripted_socket;
@@ -69,9 +71,8 @@ mod test_support;
 use rustbgpd_rib::PeerId;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Write as _};
 use std::net::Ipv4Addr;
-use std::os::unix::fs::DirBuilderExt as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{self, ExitCode};
@@ -92,7 +93,9 @@ use rustbgpd_transport::{
     BgpListener, ListenerSocketOptions, TcpAoAlgorithm, TcpAoConfig as TransportTcpAoConfig,
     TcpAoKeyring, TcpAoListenerKey, TcpAoListenerOwnerKind,
 };
-use serde::{Deserialize, Serialize};
+#[cfg(test)]
+use serde::Deserialize;
+use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::{Id, JoinError, JoinHandle, JoinSet};
@@ -107,12 +110,24 @@ use crate::config::{
     ttl_security_listener_policy_for_dynamic_range, ttl_security_listener_policy_for_neighbor,
 };
 use crate::config_persister::{ConfigMutation, ConfigPersister};
+#[cfg(test)]
+use crate::gr_restart_marker::validate_gr_restart_marker;
+pub(crate) use crate::gr_restart_marker::{
+    GR_RESTART_MARKER_FILE, GR_RESTART_MARKER_V1, GR_RESTART_MARKER_V2, GR_RESTART_MARKER_V3,
+    GrRestartClockDomain, GrRestartMarker, ValidGrRestartMarker, canonical_boot_id,
+    encode_gr_restart_marker, read_gr_restart_marker_file, valid_checkpoint_generation,
+};
 use crate::peer_manager::PeerManager;
 use crate::reload::{
     ReloadStepError, SighupAuthority, SighupEffect, SighupReloadError, SighupReloadOutcome,
     SighupReloadPlan, SighupReloadTrace, SighupReloadTraceHandle, finalize_sighup_authority,
     reload_config_with_tcp_ao_recorded, run_config_bridge_accepted,
     runtime_config_snapshot_accepted,
+};
+#[cfg(test)]
+pub(crate) use crate::runtime_state::WARM_BUNDLE_DIRECTORY;
+pub(crate) use crate::runtime_state::{
+    PinnedRuntimeStateDirectory, open_state_child_directory, verify_mrt_output_dir_ancestors,
 };
 use rustbgpd_api::health_probe::DaemonGate;
 use rustbgpd_api::owner_publication::{
@@ -134,13 +149,6 @@ use rustbgpd_api::server::{
 };
 use rustbgpd_wire::{Afi, Safi};
 
-const GR_RESTART_MARKER_V1: u8 = 1;
-const GR_RESTART_MARKER_V2: u8 = 2;
-const GR_RESTART_MARKER_V3: u8 = 3;
-const GR_RESTART_MARKER_FILE: &str = "gr-restart.toml";
-const WARM_BUNDLE_DIRECTORY: &str = "warm-bundle-v1";
-const MAX_GR_RESTART_MARKER_BYTES: u64 = 4096;
-const MAX_CHECKPOINT_GENERATION_BYTES: usize = 128;
 const WARM_CHECKPOINT_DEADLINE: Duration = Duration::from_secs(30);
 /// Aggregate bound for every BMP collector client to drain and terminate.
 const BMP_CLIENT_SHUTDOWN_DEADLINE: Duration = Duration::from_secs(2);
@@ -300,27 +308,6 @@ fn update_evpn_ip_vrf_route_metrics(
     });
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct GrRestartMarker {
-    version: u8,
-    expires_at_unix: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    checkpoint_generation: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    boot_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    time_namespace_dev: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    time_namespace_ino: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    boottime_offset_secs: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    boottime_offset_nanos: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    expires_at_boottime_ms: Option<i64>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct GrRestartClockSample {
     boot_id: String,
@@ -329,30 +316,6 @@ struct GrRestartClockSample {
     boottime_offset_secs: i64,
     boottime_offset_nanos: u32,
     boottime_ms: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct GrRestartClockDomain {
-    boot_id: String,
-    time_namespace_dev: u64,
-    time_namespace_ino: u64,
-    boottime_offset_secs: i64,
-    boottime_offset_nanos: u32,
-    expires_at_boottime_ms: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ValidGrRestartMarker {
-    version: u8,
-    expires_at: SystemTime,
-    /// Present for generation-bound marker v2 or v3. Checkpoint publication
-    /// records this binding, but startup has no cache load or route-serving
-    /// behavior.
-    checkpoint_generation: Option<String>,
-    clock_domain: Option<GrRestartClockDomain>,
-    /// SHA-256 of the exact bounded bytes read from the pinned marker entry.
-    /// `None` only for values validated directly in unit tests before storage.
-    storage_sha256: Option<[u8; 32]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -447,279 +410,6 @@ struct WarmCheckpointPlan {
     add_path_receive: Vec<rustbgpd_mrt::codec::MrtAddPathReceiveProfile>,
 }
 
-/// Owner-verified runtime-state directory pinned for the daemon lifetime.
-/// Marker and bundle publication are both descriptor-relative beneath this
-/// authority, so replacing a pathname or planting a final symlink cannot
-/// redirect shutdown state.
-#[derive(Debug)]
-pub(crate) struct PinnedRuntimeStateDirectory {
-    file: File,
-    display_path: PathBuf,
-    real_path: PathBuf,
-}
-
-impl PinnedRuntimeStateDirectory {
-    fn prepare(path: &Path) -> Result<Self, String> {
-        use nix::fcntl::{OFlag, open};
-        use nix::sys::stat::Mode;
-        use nix::unistd::geteuid;
-
-        // `dir/` and `dir/.` name the same entry as `dir`, but O_NOFOLLOW
-        // would judge their final `.` and follow a symlink at `dir`. Pin the
-        // spelling without them, so a symlinked directory is refused however
-        // it is written. A final `..` cannot be judged that way at all.
-        let Some(normalized) = rustbgpd_api::credential_file::runtime_state_dir_path(path) else {
-            return Err(format!(
-                "runtime-state directory {} must name a directory, not end in `..`",
-                path.display()
-            ));
-        };
-        let path = normalized.as_path();
-        match std::fs::symlink_metadata(path) {
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let mut builder = std::fs::DirBuilder::new();
-                builder.recursive(true).mode(0o700);
-                builder.create(path).map_err(|error| {
-                    format!(
-                        "failed to create runtime-state directory {}: {error}",
-                        path.display()
-                    )
-                })?;
-            }
-            Err(error) => {
-                return Err(format!(
-                    "failed to inspect runtime-state directory {}: {error}",
-                    path.display()
-                ));
-            }
-        }
-        let fd = open(
-            path,
-            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW,
-            Mode::empty(),
-        )
-        .map_err(|error| {
-            format!(
-                "failed to pin runtime-state directory {}: {}",
-                path.display(),
-                std::io::Error::from_raw_os_error(error as i32)
-            )
-        })?;
-        let file = File::from(fd);
-        let metadata = file.metadata().map_err(|error| {
-            format!(
-                "failed to validate runtime-state directory {}: {error}",
-                path.display()
-            )
-        })?;
-        if !rustbgpd_api::credential_file::runtime_state_dir_accepted(&metadata, geteuid().as_raw())
-        {
-            return Err(format!(
-                "runtime-state directory {} has unsafe type, owner, or mode (is_dir={}, uid={}, expected_uid={}, mode={:o}); {}",
-                path.display(),
-                metadata.is_dir(),
-                metadata.uid(),
-                geteuid().as_raw(),
-                metadata.mode() & 0o7777,
-                if metadata.is_dir()
-                    && metadata.uid() == geteuid().as_raw()
-                    && metadata.mode() & 0o1000 == 0
-                {
-                    "for a private directory, run chmod go-w on it"
-                } else {
-                    "use a private directory owned by the daemon user"
-                }
-            ));
-        }
-        verify_runtime_state_ancestors(
-            "runtime-state directory",
-            path,
-            &file,
-            geteuid().as_raw(),
-            nix::unistd::getegid().as_raw(),
-        )?;
-        let real_path = std::fs::canonicalize(path).map_err(|error| error.to_string())?;
-        let resolved = std::fs::metadata(&real_path).map_err(|error| error.to_string())?;
-        if (metadata.dev(), metadata.ino()) != (resolved.dev(), resolved.ino()) {
-            return Err(
-                "runtime-state directory changed while resolving its durable identity".to_string(),
-            );
-        }
-        Ok(Self {
-            file,
-            display_path: path.to_path_buf(),
-            real_path,
-        })
-    }
-
-    fn prepare_warm_bundle(&self) -> Result<WarmBundleDirectory, String> {
-        use nix::errno::Errno;
-        use nix::sys::stat::{Mode, mkdirat};
-
-        match mkdirat(
-            &self.file,
-            WARM_BUNDLE_DIRECTORY,
-            Mode::from_bits_truncate(0o700),
-        ) {
-            Ok(()) | Err(Errno::EEXIST) => {}
-            Err(error) => {
-                return Err(format!(
-                    "failed to create warm checkpoint directory {}: {}",
-                    self.display_path.join(WARM_BUNDLE_DIRECTORY).display(),
-                    std::io::Error::from_raw_os_error(error as i32)
-                ));
-            }
-        }
-        WarmBundleDirectory::open_at(&self.file, &self.display_path, WARM_BUNDLE_DIRECTORY)
-            .map_err(|error| error.to_string())
-    }
-}
-
-/// Open a direct child through its retained parent; final symlinks are refused.
-fn open_state_child_directory(
-    parent: &File,
-    name: &std::ffi::OsStr,
-    create: bool,
-) -> std::io::Result<File> {
-    use nix::fcntl::{OFlag, openat};
-    use nix::sys::stat::{Mode, mkdirat};
-    if create {
-        match mkdirat(parent, name, Mode::from_bits_truncate(0o700)) {
-            Ok(()) | Err(nix::errno::Errno::EEXIST) => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    let directory = File::from(
-        openat(
-            parent,
-            name,
-            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW,
-            Mode::empty(),
-        )
-        .map_err(std::io::Error::from)?,
-    );
-    let metadata = directory.metadata()?;
-    if !metadata.is_dir() || metadata.uid() != nix::unistd::geteuid().as_raw() {
-        return Err(std::io::Error::other(
-            "unsafe runtime-state child directory owner or type",
-        ));
-    }
-    Ok(directory)
-}
-
-/// Refuse a runtime-state directory reachable through a directory another
-/// user could rewrite. Runtime writers use the retained descriptor; this
-/// check also keeps durable recovery paths beneath trusted ancestors.
-/// Every directory traversed is checked, sshd `StrictModes` style: those
-/// along the path as written, and those physically above `pinned`, the
-/// descriptor already opened for it. Walking `..` from the descriptor rather
-/// than resolving the path again keeps the proof on the directory actually
-/// used, even if a symlink in the path is swapped after the open. Each must
-/// be owned by root or the daemon user, and must not be world-writable, or
-/// writable by a group other than the daemon's, unless it has the sticky bit
-/// (as `/tmp` does). The daemon's own group is trusted as it is for
-/// credential files, so a `umask 002` user-private group stays usable.
-fn verify_runtime_state_ancestors(
-    role: &str,
-    path: &Path,
-    pinned: &File,
-    daemon_user: u32,
-    daemon_group: u32,
-) -> Result<(), String> {
-    use nix::fcntl::{OFlag, openat};
-    use nix::sys::stat::Mode;
-
-    let check = |metadata: &std::fs::Metadata, ancestor: &dyn std::fmt::Display| {
-        let mode = metadata.mode();
-        let foreign_owner = metadata.uid() != 0 && metadata.uid() != daemon_user;
-        let shared_writable = (mode & 0o002 != 0
-            || (mode & 0o020 != 0 && metadata.gid() != daemon_group))
-            && mode & 0o1000 == 0;
-        if foreign_owner || shared_writable {
-            return Err(format!(
-                "{role} {} is reachable through {ancestor} (uid={}, mode={:o}), which a \
-                 user other than root or the daemon user could replace; it must be owned by root \
-                 or the daemon user and not writable by others unless sticky; {}",
-                path.display(),
-                metadata.uid(),
-                mode & 0o7777,
-                if foreign_owner {
-                    "correct the owner or choose another directory"
-                } else {
-                    "for a private directory, run chmod go-w on it"
-                }
-            ));
-        }
-        Ok(())
-    };
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map_err(|error| format!("failed to resolve the current directory: {error}"))?
-            .join(path)
-    };
-    // `ancestors()` of the directory itself start with the directory; skip
-    // it, as the caller already holds it to the stricter owner-only rule.
-    for ancestor in absolute.ancestors().skip(1) {
-        let metadata = std::fs::metadata(ancestor).map_err(|error| {
-            format!(
-                "failed to inspect {} above {role} {}: {error}",
-                ancestor.display(),
-                path.display()
-            )
-        })?;
-        check(&metadata, &ancestor.display())?;
-    }
-    let inspect_error = |error: std::io::Error| {
-        format!(
-            "failed to inspect the directories above {role} {}: {error}",
-            path.display()
-        )
-    };
-    let mut current = pinned.try_clone().map_err(inspect_error)?;
-    let mut current_metadata = current.metadata().map_err(inspect_error)?;
-    for level in 1_u32.. {
-        // O_PATH needs only search permission, as the path walk above does.
-        let parent = openat(
-            &current,
-            "..",
-            OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
-            Mode::empty(),
-        )
-        .map(File::from)
-        .map_err(|errno| inspect_error(errno.into()))?;
-        let metadata = parent.metadata().map_err(inspect_error)?;
-        // Only the root is its own parent.
-        if (metadata.dev(), metadata.ino()) == (current_metadata.dev(), current_metadata.ino()) {
-            break;
-        }
-        check(
-            &metadata,
-            &format_args!("the directory {level} level(s) above the opened directory"),
-        )?;
-        current = parent;
-        current_metadata = metadata;
-    }
-    Ok(())
-}
-
-/// Hold the MRT output directory's ancestors to the runtime-state rule, so
-/// no user other than root or the daemon user can swap the directory that
-/// retention deletes from. `pinned` is the descriptor the dump is published
-/// and pruned through.
-fn verify_mrt_output_dir_ancestors(path: &Path, pinned: &File) -> std::io::Result<()> {
-    verify_runtime_state_ancestors(
-        "MRT output_dir",
-        path,
-        pinned,
-        nix::unistd::geteuid().as_raw(),
-        nix::unistd::getegid().as_raw(),
-    )
-    .map_err(|error| std::io::Error::new(std::io::ErrorKind::PermissionDenied, error))
-}
-
 fn stream_plan_runtime_state_authority(
     directory: Option<&PinnedRuntimeStateDirectory>,
 ) -> Option<Arc<File>> {
@@ -763,47 +453,7 @@ impl GrRestartMarkerStore {
     }
 
     fn read_locked(&self) -> Result<Option<ValidGrRestartMarker>, String> {
-        use nix::errno::Errno;
-        use nix::fcntl::{OFlag, openat};
-        use nix::sys::stat::Mode;
-        use nix::unistd::geteuid;
-
-        let fd = match openat(
-            &self.directory.file,
-            GR_RESTART_MARKER_FILE,
-            OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW,
-            Mode::empty(),
-        ) {
-            Ok(fd) => fd,
-            Err(Errno::ENOENT) => return Ok(None),
-            Err(error) => return Err(error.to_string()),
-        };
-        let file = File::from(fd);
-        let metadata = file.metadata().map_err(|error| error.to_string())?;
-        if !metadata.is_file()
-            || metadata.uid() != geteuid().as_raw()
-            || metadata.mode() & 0o022 != 0
-        {
-            return Err("restart marker has unsafe type, owner, or mode".to_string());
-        }
-        if metadata.len() > MAX_GR_RESTART_MARKER_BYTES {
-            return Err(format!(
-                "restart marker exceeds the {MAX_GR_RESTART_MARKER_BYTES}-byte cap"
-            ));
-        }
-        let mut content = String::new();
-        file.take(MAX_GR_RESTART_MARKER_BYTES.saturating_add(1))
-            .read_to_string(&mut content)
-            .map_err(|error| error.to_string())?;
-        if u64::try_from(content.len()).unwrap_or(u64::MAX) > MAX_GR_RESTART_MARKER_BYTES {
-            return Err(format!(
-                "restart marker exceeds the {MAX_GR_RESTART_MARKER_BYTES}-byte cap"
-            ));
-        }
-        let marker: GrRestartMarker = toml::from_str(&content).map_err(|e| e.to_string())?;
-        let mut validated = validate_gr_restart_marker(marker)?;
-        validated.storage_sha256 = Some(Sha256::digest(content.as_bytes()).into());
-        Ok(Some(validated))
+        read_gr_restart_marker_file(&self.directory)
     }
 
     fn write_selected(
@@ -868,8 +518,7 @@ impl GrRestartMarkerStore {
             checkpoint_generation,
             clock_sample,
         );
-        let encoded =
-            toml::to_string(&marker).map_err(|error| std::io::Error::other(error.to_string()))?;
+        let encoded = encode_gr_restart_marker(&marker).map_err(std::io::Error::other)?;
         let sequence = MARKER_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let temp_name = format!(
             ".{GR_RESTART_MARKER_FILE}.tmp.{}.{}",
@@ -1626,16 +1275,6 @@ fn build_gr_restart_marker(
     }
 }
 
-fn canonical_boot_id(value: &str) -> Result<String, String> {
-    let parsed =
-        uuid::Uuid::parse_str(value).map_err(|error| format!("invalid boot ID: {error}"))?;
-    let canonical = parsed.hyphenated().to_string();
-    if value != canonical {
-        return Err("boot ID is not canonical lowercase hyphenated UUID text".to_string());
-    }
-    Ok(canonical)
-}
-
 fn parse_boottime_offset(content: &str) -> Result<(i64, u32), String> {
     let mut boottime = None;
     for line in content.lines() {
@@ -1705,113 +1344,6 @@ fn sample_gr_restart_clock() -> Result<GrRestartClockSample, String> {
         boottime_offset_secs,
         boottime_offset_nanos,
         boottime_ms,
-    })
-}
-
-fn valid_checkpoint_generation(generation: &str) -> bool {
-    !generation.is_empty()
-        && generation.len() <= MAX_CHECKPOINT_GENERATION_BYTES
-        && !generation.chars().any(char::is_control)
-}
-
-fn validate_gr_restart_marker(marker: GrRestartMarker) -> Result<ValidGrRestartMarker, String> {
-    let clock_fields = [
-        marker.boot_id.is_some(),
-        marker.time_namespace_dev.is_some(),
-        marker.time_namespace_ino.is_some(),
-        marker.boottime_offset_secs.is_some(),
-        marker.boottime_offset_nanos.is_some(),
-        marker.expires_at_boottime_ms.is_some(),
-    ];
-    let has_any_clock_field = clock_fields.iter().any(|present| *present);
-    let has_all_clock_fields = clock_fields.iter().all(|present| *present);
-    match marker.version {
-        GR_RESTART_MARKER_V1 if marker.checkpoint_generation.is_none() && !has_any_clock_field => {}
-        GR_RESTART_MARKER_V1 => {
-            return Err(
-                "restart marker v1 must not carry a checkpoint generation or v3 clock fields"
-                    .to_string(),
-            );
-        }
-        GR_RESTART_MARKER_V2 if !has_any_clock_field => {
-            let generation = marker
-                .checkpoint_generation
-                .as_deref()
-                .ok_or_else(|| "restart marker v2 is missing checkpoint_generation".to_string())?;
-            if !valid_checkpoint_generation(generation) {
-                return Err("restart marker v2 has an invalid checkpoint_generation".to_string());
-            }
-        }
-        GR_RESTART_MARKER_V2 => {
-            return Err("restart marker v2 must not carry v3 clock fields".to_string());
-        }
-        GR_RESTART_MARKER_V3 if !has_all_clock_fields => {
-            return Err("restart marker v3 requires all clock-domain fields".to_string());
-        }
-        GR_RESTART_MARKER_V3 => {
-            if marker
-                .checkpoint_generation
-                .as_deref()
-                .is_some_and(|generation| !valid_checkpoint_generation(generation))
-            {
-                return Err("restart marker v3 has an invalid checkpoint_generation".to_string());
-            }
-        }
-        version => {
-            return Err(format!(
-                "unsupported marker version {version} (expected {GR_RESTART_MARKER_V1}, {GR_RESTART_MARKER_V2}, or {GR_RESTART_MARKER_V3})"
-            ));
-        }
-    }
-    let expires_at = UNIX_EPOCH
-        .checked_add(Duration::from_secs(marker.expires_at_unix))
-        .ok_or_else(|| "marker expiry overflows system clock".to_string())?;
-    let clock_domain = if marker.version == GR_RESTART_MARKER_V3 {
-        let boot_id = marker.boot_id.expect("v3 field presence checked");
-        canonical_boot_id(&boot_id)?;
-        let time_namespace_dev = u64::try_from(
-            marker
-                .time_namespace_dev
-                .expect("v3 field presence checked"),
-        )
-        .map_err(|_| "restart marker v3 time namespace device must be nonnegative")?;
-        let time_namespace_ino = u64::try_from(
-            marker
-                .time_namespace_ino
-                .expect("v3 field presence checked"),
-        )
-        .map_err(|_| "restart marker v3 time namespace inode must be nonnegative")?;
-        let boottime_offset_nanos = marker
-            .boottime_offset_nanos
-            .expect("v3 field presence checked");
-        let expires_at_boottime_ms = u64::try_from(
-            marker
-                .expires_at_boottime_ms
-                .expect("v3 field presence checked"),
-        )
-        .map_err(|_| "restart marker v3 boottime expiry must be nonnegative")?;
-        if boottime_offset_nanos >= 1_000_000_000 {
-            return Err("restart marker v3 has invalid boottime offset nanoseconds".to_string());
-        }
-        Some(GrRestartClockDomain {
-            boot_id,
-            time_namespace_dev,
-            time_namespace_ino,
-            boottime_offset_secs: marker
-                .boottime_offset_secs
-                .expect("v3 field presence checked"),
-            boottime_offset_nanos,
-            expires_at_boottime_ms,
-        })
-    } else {
-        None
-    };
-    Ok(ValidGrRestartMarker {
-        version: marker.version,
-        expires_at,
-        checkpoint_generation: marker.checkpoint_generation,
-        clock_domain,
-        storage_sha256: None,
     })
 }
 
@@ -7550,6 +7082,7 @@ async fn run<T>(
             fast_external_failover: transport_config.fast_external_failover,
             interpret_rfc1997: transport_config.interpret_rfc1997,
             accept_origin_validation_state: transport_config.accept_origin_validation_state,
+            retain_pre_policy: transport_config.retain_pre_policy,
             rs_control_communities: transport_config.rs_control_communities,
             remove_private_as: transport_config.remove_private_as,
             discard_path_attributes: transport_config.discard_path_attributes.clone(),
@@ -14821,6 +14354,7 @@ peer_group = "plain"
                     next_hop_ownership: None,
                     interpret_rfc1997: None,
                     accept_origin_validation_state: None,
+                    retain_pre_policy: None,
                     rs_control_communities: None,
                     role: None,
                     strict_role: None,
@@ -14896,6 +14430,7 @@ peer_group = "plain"
                     next_hop_ownership: None,
                     interpret_rfc1997: None,
                     accept_origin_validation_state: None,
+                    retain_pre_policy: None,
                     rs_control_communities: None,
                     role: None,
                     strict_role: None,
@@ -14971,6 +14506,7 @@ peer_group = "plain"
                     next_hop_ownership: None,
                     interpret_rfc1997: None,
                     accept_origin_validation_state: None,
+                    retain_pre_policy: None,
                     rs_control_communities: None,
                     role: None,
                     strict_role: None,

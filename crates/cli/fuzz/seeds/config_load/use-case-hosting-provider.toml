@@ -1,0 +1,41 @@
+[global]
+asn = 65100
+router_id = "10.255.0.1"
+listen_port = 1179           # non-standard port (edge routers own 179)
+ebgp_requires_policy = false
+
+[global.telemetry]
+prometheus_addr = "127.0.0.1:9179"
+log_format = "json"
+
+# Local provisioning uses the implicit owner-only UDS and local-operator principal.
+
+# Uncomment this complete recipe for authenticated remote provisioning.
+# use-case-remote-tcp:begin
+# [global.telemetry.grpc_tcp]
+# enabled = true
+# address = "127.0.0.1:50051"
+# token_file = "/etc/rustbgpd/grpc-token"
+# principal = "provisioning-system"
+# [security.grpc.roles]
+# provisioning-system = "operator"
+# use-case-remote-tcp:end
+
+# RPKI validation: marks each route's origin validation state (route.rpki).
+# It rejects nothing by itself; enforce it with an import or export policy.
+[rpki]
+[[rpki.cache_servers]]
+address = "127.0.0.1:3323"
+
+# iBGP to edge routers
+[[neighbors]]
+address = "10.255.0.2"
+remote_asn = 65100             # iBGP (same ASN)
+description = "edge-router-1"
+families = ["ipv4_unicast", "ipv6_unicast"]
+
+[[neighbors]]
+address = "10.255.0.3"
+remote_asn = 65100
+description = "edge-router-2"
+families = ["ipv4_unicast", "ipv6_unicast"]

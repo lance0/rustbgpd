@@ -1,0 +1,6 @@
+# leading comment
+policy p {
+    term t { # term comment
+        if route.med == 7 { accept } # trailing comment
+    }
+}

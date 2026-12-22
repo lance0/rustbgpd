@@ -131,8 +131,8 @@ pub struct BfdStateChange {
     /// An actual disable→re-enable advances the revision and restarts BFD at
     /// the new revision, so a strict peer waits for a fresh handshake.
     ///
-    /// `Some(old)` is carried even when `old == state`: the remote flipping
-    /// into or out of `AdminDown` is a coupling-relevant transition without a
+    /// `Some(old)` is carried even when `old == state`: the remote going
+    /// into `AdminDown` is a coupling-relevant transition without a
     /// local state change (RFC 5882 §4.1/§4.2).
     pub previous: Option<rustbgpd_bfd::SessionState>,
 }
@@ -152,28 +152,23 @@ impl BfdStateChange {
     /// any real transition into `Down`/`AdminDown`, including a session that
     /// never reached `Up` (e.g. an `Init` handshake timeout). Non-strict mode
     /// follows RFC 5882 §4.2's "transitions from Up to Down": an `Init`→`Down`
-    /// handshake timeout is not a teardown. A real `Down`→`Down` ending the
-    /// remote administrative permit also restores coupling (§4.1). A level
-    /// ack (`previous == None`) never tears BGP down.
+    /// handshake timeout is not a teardown. A level ack (`previous == None`)
+    /// never tears BGP down.
     #[must_use]
     pub fn is_genuine_down(&self, strict: bool) -> bool {
         matches!(
             self.state,
             rustbgpd_bfd::SessionState::Down | rustbgpd_bfd::SessionState::AdminDown
         ) && !self.remote_admin_down
-            && self.previous.is_some_and(|previous| {
-                strict
-                    || previous == rustbgpd_bfd::SessionState::Up
-                    || (previous == self.state && previous == rustbgpd_bfd::SessionState::Down)
-            })
+            && self
+                .previous
+                .is_some_and(|previous| strict || previous == rustbgpd_bfd::SessionState::Up)
     }
 }
 
 /// A retry may pass through Init without restoring BGP's permit. Keep the
 /// origin of an undelivered loss until `Up`, remote `AdminDown` or a new
 /// revision resolves it, and deliver it as the pending change's edge.
-/// Composing arbitrary edges instead would turn Down→Init→Down into a
-/// spurious Down→Down administrative-cause change.
 struct PendingBfdChange {
     latest: BfdStateChange,
     loss_from: Option<rustbgpd_bfd::SessionState>,
@@ -841,9 +836,10 @@ fn random_discriminator() -> u32 {
 
 /// Whether a received packet changed the operator-visible BFD snapshot.
 ///
-/// Remote `AdminDown` assertion and clear can both be cause-only Down→Down
-/// changes, so comparing the local RFC 5880 state alone would leave the status
-/// watch stale even though the BGP coupling observed the new cause.
+/// A remote `AdminDown` that arrives while the session is already `Down`
+/// changes only the cause, so comparing the local RFC 5880 state alone would
+/// leave the status watch stale even though the BGP coupling observed the new
+/// cause.
 #[cfg(any(test, target_os = "linux"))]
 fn operator_status_changed(
     before_state: rustbgpd_bfd::SessionState,
@@ -1961,7 +1957,7 @@ mod linux {
                             remote_admin_down = entry.session.remote_admin_down();
                         }
                         // `old == new` is a coupling-level re-report (the remote
-                        // flipped into/out of AdminDown while the local state
+                        // went into AdminDown while the local state
                         // stayed put, RFC 5882 §4.1/§4.2): it goes only to the
                         // coupling channel — the operator event stream and the
                         // up/down metrics describe real transitions.
@@ -2863,6 +2859,32 @@ mod linux {
                 }
             })
             .await;
+        }
+
+        #[test]
+        fn an_overtaken_up_does_not_turn_a_peers_shutdown_into_a_failure() {
+            let metrics = rustbgpd_telemetry::BgpMetrics::new();
+            let (status_tx, _status_rx) = tokio::sync::watch::channel(Vec::new());
+            let peer: IpAddr = "10.0.0.2".parse().unwrap();
+            let mut actor =
+                socketless_actor(vec![reload_params("10.0.0.2", 1)], &metrics, &status_tx);
+            let (tx, mut changes) = super::super::state_change_channel();
+            actor.state_change_tx = tx;
+            drive_session_up(&mut actor, peer, &metrics, &status_tx);
+            assert!(changes.try_recv().expect("Up").permits_bgp());
+
+            let ours = actor.sessions[&peer].local_discriminator;
+            for state in [SessionState::AdminDown, SessionState::Up] {
+                let packet = peer_packet(peer, ours, state, 300_000, 3);
+                actor.on_packet(packet, &metrics, &status_tx);
+                if let Some(change) = changes.try_recv() {
+                    assert!(change.permits_bgp(), "after {state:?}: {change:?}");
+                    assert!(
+                        !change.is_genuine_down(false),
+                        "after {state:?}: {change:?}"
+                    );
+                }
+            }
         }
 
         #[tokio::test(start_paused = true)]
@@ -6054,17 +6076,6 @@ bfd = {{ profile = "p" }}
             // second failure for a non-strict peer.
             tx.send(change(Some(Init), Down));
             assert!(!rx.try_recv().unwrap().is_genuine_down(false));
-        }
-
-        #[test]
-        fn a_bfd_remote_administrative_permit_ending_while_down_tears_down_bgp() {
-            let (tx, mut rx) = state_change_channel();
-            let mut administrative = change(Some(SessionState::Down), SessionState::Down);
-            administrative.remote_admin_down = true;
-            tx.send(administrative);
-            assert!(rx.try_recv().unwrap().permits_bgp());
-            tx.send(change(Some(SessionState::Down), SessionState::Down));
-            assert!(rx.try_recv().unwrap().is_genuine_down(false));
         }
 
         #[tokio::test]

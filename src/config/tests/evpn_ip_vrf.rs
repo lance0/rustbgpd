@@ -29,6 +29,37 @@ table_id = 5000
 }
 
 #[test]
+fn evpn_ip_vrf_reordering_is_not_a_change() {
+    let row = |name: &str, vni: u32, table_id: u32| {
+        format!(
+            "[[evpn_ip_vrfs]]\nname = \"{name}\"\nvni = {vni}\nrd = \"65000:{vni}\"\n\
+             route_targets = [\"65000:{vni}\"]\nlocal_vtep_ip = \"10.0.0.100\"\n\
+             router_mac = \"02:00:00:00:00:01\"\nvrf_device = \"vrf-{name}\"\n\
+             l3vxlan_device = \"vni{vni}\"\ntable_id = {table_id}\n"
+        )
+    };
+    let old = parse(&evpn_toml_with(&format!(
+        "{}{}",
+        row("blue", 5000, 5000),
+        row("green", 6000, 6000)
+    )))
+    .unwrap();
+    let new = parse(&evpn_toml_with(&format!(
+        "{}{}",
+        row("green", 6000, 6000),
+        row("blue", 5000, 5000)
+    )))
+    .unwrap();
+    let diff = diff_config(&old, &new);
+    assert!(!diff.evpn_ip_vrfs_changed);
+    assert_eq!(
+        diff.evpn_runtime_change_class,
+        EvpnRuntimeChangeClass::Unchanged
+    );
+    assert!(!diff.has_any_changes());
+}
+
+#[test]
 fn evpn_ip_vrf_identity_redefine_diff_marks_restart_required() {
     let old_toml = evpn_toml_with(
         r#"

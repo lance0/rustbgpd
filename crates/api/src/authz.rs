@@ -478,6 +478,12 @@ pub const METHODS: &[GrpcMethodAuthz] = &[
     ),
     method(
         "rustbgpd.v1.PolicyService",
+        "ListPrePolicyRoutes",
+        "/rustbgpd.v1.PolicyService/ListPrePolicyRoutes",
+        AuthTier::SensitiveRead,
+    ),
+    method(
+        "rustbgpd.v1.PolicyService",
         "TestPolicy",
         "/rustbgpd.v1.PolicyService/TestPolicy",
         AuthTier::SensitiveRead,
@@ -1021,7 +1027,7 @@ mod tests {
     const STABLE_SURFACE_JSON: &str =
         include_str!("../../../docs/reference/v1-stable-surface.json");
     const READ_TOTAL: &str = "| `read` | 1 | 0.8% |";
-    const SENSITIVE_TOTAL: &str = "| `sensitive_read` | 74 | 56.1% |";
+    const SENSITIVE_TOTAL: &str = "| `sensitive_read` | 75 | 56.4% |";
     const AUTHZ_SOURCE_PATH: &str = "crates/api/src/authz.rs";
     const PRIMARY_PROTO_PATH: &str = "proto/rustbgpd.proto";
     const ADDITIONAL_PROTO_PATHS: &[&str] =
@@ -1261,7 +1267,7 @@ mod tests {
             .collect::<BTreeSet<_>>();
 
         assert_eq!(matrix_methods, proto_methods);
-        assert_eq!(METHODS.len(), 132);
+        assert_eq!(METHODS.len(), 133);
     }
 
     #[test]
@@ -1318,7 +1324,7 @@ mod tests {
     #[test]
     fn method_matrix_tier_counts_match_inventory() {
         assert_eq!(method_count_by_tier(AuthTier::Read), 1);
-        assert_eq!(method_count_by_tier(AuthTier::SensitiveRead), 74);
+        assert_eq!(method_count_by_tier(AuthTier::SensitiveRead), 75);
         assert_eq!(method_count_by_tier(AuthTier::Mutating), 22);
         assert_eq!(method_count_by_tier(AuthTier::OperatorOnly), 35);
     }
@@ -1539,7 +1545,7 @@ mod tests {
 
     #[test]
     fn markdown_totals_rejects_stale_percentage() {
-        let stale = INVENTORY_MD.replace(SENSITIVE_TOTAL, "| `sensitive_read` | 74 | 57.0% |");
+        let stale = INVENTORY_MD.replace(SENSITIVE_TOTAL, "| `sensitive_read` | 75 | 57.0% |");
         assert_eq!(
             verify_markdown_totals(&stale, &fixture_totals(), METHODS.len()),
             Err("percentage mismatch")
