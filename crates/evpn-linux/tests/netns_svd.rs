@@ -1368,7 +1368,8 @@ async fn check_vlan_bum() {
         assert_eq!(report.instance_status.len(), 2);
         assert_eq!(report.bum_enforcement.len(), 2);
         for row in &report.instance_status {
-            if matches!(generation, 1 | 3) {
+            // VLAN 20 forwards there, so only VLAN 10 is at fault.
+            if matches!(generation, 1 | 3) && row.vni == vni(100) {
                 assert_eq!(row.state, InstanceState::NotReady);
                 assert!(row.message.as_ref().unwrap().contains("port-wide"));
             } else {
@@ -1378,7 +1379,7 @@ async fn check_vlan_bum() {
         for row in &report.bum_enforcement {
             assert_eq!(
                 row.readiness == BumEnforcementReadiness::Ready,
-                !matches!(generation, 1 | 3),
+                !matches!(generation, 1 | 3) || row.vni == vni(200),
                 "{row:?}"
             );
         }

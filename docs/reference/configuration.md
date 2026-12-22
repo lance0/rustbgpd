@@ -6361,8 +6361,9 @@ VLAN, including single-homed ports.
 Linux sets broadcast, unknown-unicast and multicast flood flags for the
 **whole port**. If VLAN 10 needs suppression but VLAN 20 on the same port
 needs flooding, rustbgpd enables flooding for both. A configured instance
-without a segment on that port also needs flooding. The affected segment
-rows report `NotReady` and the CE can receive duplicates on VLAN 10.
+without a segment on that port also needs flooding. The segment row for
+VLAN 10 reports `NotReady` and the CE can receive duplicates there. VLAN 20
+works as elected and is not affected.
 Use separate ports or elect the same forwarder for all VLANs on the trunk.
 
 On a bound port, a VLAN without an EVPN instance (often VLAN 1) does not
@@ -6372,9 +6373,12 @@ prevents suppression.
 
 A refused or unconfirmed action makes the affected instance `NotReady`
 and withdraws its SVI MAC. This does not remove known-unicast FDB rows.
+It lasts as long as the conflict. An instance whose VLAN is on no CE port
+has nothing to suppress and stays `Ready`.
 A confirmed single-active block already stops all frames, so the instance
 keeps its SVI MAC. Observe-only mode also leaves instance readiness alone.
-An incomplete read preserves the last enforcement verdict and flags.
+If a read of the kernel's lists is incomplete, a port whose action it does
+not settle keeps its flags and the instance its state until a later read.
 
 ### FRR all-active ES peers
 

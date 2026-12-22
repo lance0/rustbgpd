@@ -938,6 +938,9 @@ enum InventoryRead {
     /// Not a failed read: the last one left routes out whose state is
     /// still open, so another one must follow.
     SkippedRoutes,
+    /// Likewise: the last lists did not settle what a port on a VLAN-aware
+    /// bridge must do with BUM frames.
+    BumPorts,
 }
 
 /// A route is withdrawn when this many complete reads in a row leave it
@@ -947,6 +950,8 @@ const MAX_MISSED_READS: u8 = 3;
 /// blocked before the daemon warns, and the least time between two warnings.
 const HIDDEN_PORT_PASSES: u32 = 3;
 const HIDDEN_PORT_WARN_INTERVAL: Duration = Duration::from_mins(10);
+/// Rewrites of one port in a row before the daemon warns that it keeps flooding.
+const BUM_REWRITES_BEFORE_WARNING: u32 = 3;
 /// Refused writes in a row after which a port counts as unable to suppress BUM
 /// flooding. The kernel also refuses a port that has just left its bridge. For
 /// that to use up three attempts, the port must leave within a few milliseconds
@@ -2488,6 +2493,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         let crate::enforcement::BumResolution {
             rows: mut bum_enforcement,
             refused,
+            flooding,
+            undecided,
             extra_vlans,
         } = crate::enforcement::resolve_bum_enforcement(&intent.bum_enforcement, &snapshot);
         if self.config.apply_bum_enforcement && !snapshot.link_dump_incomplete {
@@ -2509,9 +2516,16 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         self.settle_unconfirmed_ports(&snapshot, &new_bum_plan, &ac_resolution);
         if self.config.apply_bum_enforcement {
             self.warn_about_hidden_ports(
-                hidden_blocked_ports(&intent.bum_enforcement, &snapshot),
+                hidden_blocked_ports(&intent.bum_enforcement, &snapshot, &undecided),
                 snapshot.link_dump_incomplete,
             );
+            let now_ms = self.state.now_ms();
+            let retry = &mut self.state.inventory_retry;
+            if undecided.is_empty() {
+                retry.record_success(InventoryRead::BumPorts);
+            } else {
+                retry.record_failure(InventoryRead::BumPorts, now_ms);
+            }
         }
 
         let port_names: BTreeMap<u32, &str> = snapshot
@@ -3054,6 +3068,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             &snapshot,
             &port_names,
             &applied,
+            (&flooding, &undecided),
             &mut bum_enforcement,
         );
 
@@ -8486,54 +8501,45 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         last.retain(|id, _| current.contains_key(id));
     }
 
+    /// Update which VLAN-aware instances flood, or lose, BUM frames against
+    /// their role. An `undecided` instance keeps its last verdict. One without
+    /// a port that carries its VLAN has nothing to suppress.
     fn record_vlan_bum(
         &mut self,
         intent: &DataplaneIntent,
         snapshot: &KernelSnapshot,
         names: &BTreeMap<u32, &str>,
         applied: &[AppliedOp],
+        (flooding, undecided): (&BTreeSet<EvpnInstanceId>, &BTreeSet<EvpnInstanceId>),
         rows: &mut [rustbgpd_evpn::BumEnforcementStatus],
     ) {
         use rustbgpd_evpn::BumEnforcementReadiness::{NotReady, Ready};
-        if !self.config.apply_bum_enforcement || snapshot.link_dump_incomplete {
+        if !self.config.apply_bum_enforcement {
             return;
         }
-        self.state.vlan_bum_failures.retain(|&vni, _| {
-            intent
-                .instances
-                .get(vni)
-                .and_then(|i| i.bridge.as_ref())
-                .and_then(|name| snapshot.bum_vlans.get(name))
-                .is_some_and(|v| v.stale)
-        });
+        let mut failures = std::mem::take(&mut self.state.vlan_bum_failures);
+        failures.retain(|vni, _| undecided.contains(vni));
         for row in rows {
             if intent
                 .instances
                 .get(row.vni)
                 .is_none_or(|i| i.bridge_vlan.is_none())
-                || snapshot.bum_vlans.get(&row.bridge).is_some_and(|v| v.stale)
+                || undecided.contains(&row.vni)
             {
                 continue;
             }
             let desired = crate::BumPortFlags::for_action(row.action);
             if row.readiness == Ready
-                && row.ce_port_ifindexes.iter().any(|port| {
-                    self.state.bum_unconfirmed.contains(port)
-                        || self.state.last_bum_plan.get(port) != Some(&desired)
-                        || (desired == crate::BumPortFlags::suppress_all()
-                            && names.get(port).is_some_and(|name| {
-                                snapshot.bridge_ports[*name]
-                                    .flood_flags
-                                    .contradicts(desired)
-                            })
-                            && !applied.iter().any(|op| {
-                                op.kind == DataplaneOpKind::SetBumPortFlags { ifindex: *port }
-                            }))
-                })
+                && row
+                    .ce_port_ifindexes
+                    .iter()
+                    .any(|&port| !self.bum_port_settled(port, desired, snapshot, names, applied))
             {
                 row.readiness = NotReady {
                     reason: "BUM flood flag change not confirmed".into(),
                 };
+            } else if !flooding.contains(&row.vni) {
+                continue;
             }
             let NotReady { reason } = &row.readiness else {
                 continue;
@@ -8558,7 +8564,45 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             {
                 continue;
             }
-            self.state.vlan_bum_failures.insert(row.vni, reason.clone());
+            failures.insert(row.vni, reason.clone());
+        }
+        self.state.vlan_bum_failures = failures;
+    }
+
+    /// Whether `port` has the `desired` flood flags. A suppressed port that
+    /// floods again gets the first rewrites within a second and counts as
+    /// settled meanwhile. If it keeps flooding, it does not, not even in the
+    /// passes that write: the instance would come and go.
+    fn bum_port_settled(
+        &self,
+        port: u32,
+        desired: crate::BumPortFlags,
+        snapshot: &KernelSnapshot,
+        names: &BTreeMap<u32, &str>,
+        applied: &[AppliedOp],
+    ) -> bool {
+        let state = &self.state;
+        if state.bum_unconfirmed.contains(&port) || state.last_bum_plan.get(&port) != Some(&desired)
+        {
+            return false;
+        }
+        let floods = desired == crate::BumPortFlags::suppress_all()
+            && names.get(&port).is_some_and(|name| {
+                snapshot.bridge_ports[*name]
+                    .flood_flags
+                    .contradicts(desired)
+            });
+        if !floods || snapshot.link_dump_incomplete {
+            return true;
+        }
+        match state.bum_rewrite_counts.get(&port) {
+            Some(&rewrites) => {
+                rewrites <= BUM_REWRITES_BEFORE_WARNING
+                    && !state.bum_permanent_failures.contains_key(&port)
+            }
+            None => applied
+                .iter()
+                .any(|op| op.kind == DataplaneOpKind::SetBumPortFlags { ifindex: port }),
         }
     }
 
@@ -8976,7 +9020,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         interface = name,
                         "suppressed bridge port floods again; writing its BUM flood flags again"
                     ),
-                    3 => tracing::warn!(
+                    BUM_REWRITES_BEFORE_WARNING => tracing::warn!(
                         interface = name,
                         "bridge port keeps flooding after repeated BUM flood-flag writes; \
                          another program may be changing its flags"
@@ -18899,6 +18943,238 @@ mod accepted_probe_tests {
             port.flood_flags
                 .matches(crate::BumPortFlags::suppress_all())
         );
+    }
+
+    impl VlanBumFixture {
+        fn segment(&self, seed: u8, id: u32, role: rustbgpd_evpn::DfRole, port: &str) {
+            self.intent.send_modify(|intent| {
+                Arc::make_mut(&mut Arc::make_mut(intent).bum_enforcement)
+                    .insert(
+                        rustbgpd_evpn::EthernetSegmentIdentifier::new([seed; 10]),
+                        vni(id),
+                        role,
+                        "br100".into(),
+                    )
+                    .port = Some(port.into());
+            });
+        }
+
+        async fn run(&mut self) -> DataplaneReport {
+            self.actor.reconcile_once_for_test().await;
+            self.reports.recv().await.unwrap()
+        }
+
+        fn floods(&self, port: &str) -> bool {
+            self.handle.kernel_snapshot().bridge_ports[port]
+                .flood_flags
+                .matches(crate::BumPortFlags::allow_all())
+        }
+
+        fn vlans(&self, port: u32, vids: &[u16]) {
+            let mut links = self.handle.kernel_snapshot().links;
+            let link = links.get_mut("br100").unwrap();
+            for row in &mut link.port_vlan_inventory {
+                if row.ifindex == port {
+                    row.vlans = vids
+                        .iter()
+                        .map(|&vid| crate::snapshot::KernelBridgeVlanInfo {
+                            vid,
+                            flags: crate::snapshot::KernelBridgeVlanFlags::default(),
+                        })
+                        .collect();
+                }
+            }
+            self.handle.set_links(links);
+        }
+    }
+
+    /// The state of one instance. Its SVI MAC must follow it.
+    fn state_of(report: &DataplaneReport, id: u32) -> InstanceState {
+        let mut rows = report.instance_status.iter();
+        let row = rows.find(|row| row.vni == vni(id)).unwrap();
+        let ready = row.state == InstanceState::Ready;
+        assert_eq!(row.bridge_mac.is_some(), ready, "{row:?}");
+        row.state
+    }
+
+    /// Only the service that floods against its role is at fault. The forwarder
+    /// on the same trunk gets what it wants and keeps its SVI MAC.
+    #[tokio::test(start_paused = true)]
+    async fn vlan_bum_forwarder_on_a_split_trunk_stays_ready() {
+        let mut f = VlanBumFixture::new(true);
+        for incomplete in [false, true, false] {
+            f.handle.set_link_dump_incomplete(incomplete);
+            f.segment(1, 200, rustbgpd_evpn::DfRole::Df, "ce");
+            let report = f.run().await;
+            assert_eq!(state_of(&report, 100), InstanceState::NotReady);
+            assert_eq!(state_of(&report, 200), InstanceState::Ready);
+            assert!(f.floods("ce"));
+        }
+        // The vote changes, also while links keep changing.
+        for incomplete in [false, true] {
+            f.handle.set_link_dump_incomplete(incomplete);
+            for (role, ready) in [
+                (rustbgpd_evpn::DfRole::NonDf, true),
+                (rustbgpd_evpn::DfRole::Df, false),
+            ] {
+                f.segment(1, 200, role, "ce");
+                f.pass(ready).await;
+                assert_eq!(f.floods("ce"), !ready);
+            }
+        }
+    }
+
+    /// A port that leaves the VLAN, or a VLAN without any CE port, has nothing
+    /// to suppress. The port goes back to flooding for its other VLANs.
+    #[tokio::test(start_paused = true)]
+    async fn vlan_bum_service_without_a_port_stays_ready() {
+        for role in [rustbgpd_evpn::DfRole::Df, rustbgpd_evpn::DfRole::NonDf] {
+            let mut f = VlanBumFixture::new(false);
+            f.segment(1, 100, role, "ce");
+            f.pass(true).await;
+            f.vlans(7, &[1]);
+            f.pass(true).await;
+            assert!(f.floods("ce"));
+            f.vlans(8, &[]);
+            f.pass(true).await;
+        }
+    }
+
+    /// Links that keep changing must not delay an election: a new forwarder
+    /// that stays suppressed loses frames.
+    #[tokio::test(start_paused = true)]
+    async fn vlan_bum_role_change_applies_on_an_incomplete_link_list() {
+        use rustbgpd_evpn::DfRole::{Df, NonDf};
+        let mut f = VlanBumFixture::new(false);
+        f.pass(true).await;
+        f.handle.set_link_dump_incomplete(true);
+        for (role, floods) in [(Df, true), (NonDf, false), (Df, true)] {
+            f.segment(1, 100, role, "ce");
+            f.pass(true).await;
+            assert_eq!(f.floods("ce"), floods);
+        }
+        assert_eq!(f.actor.state.inventory_retry.earliest_due(), None);
+    }
+
+    /// The list lacks the VXLAN port of VLAN 20, so its vote is unknown. The
+    /// trunk stays as it is, the warning names it, and another pass follows.
+    #[tokio::test(start_paused = true)]
+    async fn vlan_bum_hidden_vote_leaves_the_trunk_alone() {
+        use rustbgpd_evpn::DfRole::{Df, NonDf};
+        let mut f = VlanBumFixture::new(true);
+        f.segment(1, 200, NonDf, "ce");
+        f.pass(true).await;
+        let shown = f.handle.kernel_snapshot().bum_vlans["br100"].clone();
+        let mut hidden = shown.clone();
+        hidden.targets.remove(&200);
+        f.handle
+            .set_vlan_bum_fixture("br100", hidden, VlanBumFixture::mac());
+        f.handle.set_link_dump_incomplete(true);
+        f.segment(1, 200, Df, "ce");
+        f.pass(true).await;
+        assert!(!f.floods("ce"));
+        assert!(f.actor.state.hidden_ports.passes.contains_key("ce"));
+        let state = &f.actor.state;
+        assert!(state.inventory_retry.earliest_due().unwrap() > state.now_ms());
+        // The vote of VLAN 10 settles it, whatever VLAN 20 wants.
+        f.segment(1, 100, Df, "ce");
+        f.pass(true).await;
+        assert!(f.floods("ce"));
+        f.handle
+            .set_vlan_bum_fixture("br100", shown, VlanBumFixture::mac());
+        f.handle.set_link_dump_incomplete(false);
+        f.pass(true).await;
+        assert_eq!(f.actor.state.inventory_retry.earliest_due(), None);
+    }
+
+    /// An old VLAN row holds the ports of its bridge for one pass, not until
+    /// the periodic one.
+    #[tokio::test(start_paused = true)]
+    async fn vlan_bum_held_role_change_follows_soon() {
+        let mut f = VlanBumFixture::new(false);
+        f.pass(true).await;
+        f.stale(true);
+        f.segment(1, 100, rustbgpd_evpn::DfRole::Df, "ce");
+        f.pass(true).await;
+        assert!(!f.floods("ce"));
+        f.stale(false);
+        f.actor.config.skip_initial_dump = true;
+        let _ = f.actor.intent_rx.borrow_and_update();
+        let handle = f.handle.clone();
+        let task = tokio::spawn(f.actor.run());
+        tokio::time::timeout(Duration::from_secs(1), f.reports.recv())
+            .await
+            .expect("a pass soon after the held one")
+            .unwrap();
+        assert!(
+            handle.kernel_snapshot().bridge_ports["ce"]
+                .flood_flags
+                .matches(crate::BumPortFlags::allow_all())
+        );
+        task.abort();
+    }
+
+    /// Another program keeps turning flooding on. The instance goes down once
+    /// instead of coming back with every rewrite. One rejoin changes nothing.
+    #[tokio::test(start_paused = true)]
+    async fn vlan_bum_flags_that_do_not_hold_do_not_flap_the_instance() {
+        let mut f = VlanBumFixture::new(false);
+        f.pass(true).await;
+        let mut changes = 0;
+        let mut before = InstanceState::Ready;
+        for _ in 0..100 {
+            f.handle.set_bridge_port_with_flags(
+                "ce",
+                7,
+                Some(3),
+                crate::bum_filter::ObservedBumPortFlags::from_flags(
+                    crate::BumPortFlags::allow_all(),
+                ),
+            );
+            let state = state_of(&f.run().await, 100);
+            changes += usize::from(state != before);
+            before = state;
+            tokio::time::advance(Duration::from_millis(200)).await;
+        }
+        assert_eq!((before, changes), (InstanceState::NotReady, 1));
+        tokio::time::advance(Duration::from_secs(10)).await;
+        f.run().await;
+        f.pass(true).await;
+    }
+
+    /// A port that can't suppress keeps its instance down until the role or
+    /// the instance goes. No verdict outlives them.
+    #[tokio::test(start_paused = true)]
+    async fn vlan_bum_refused_port_recovers_with_its_role() {
+        let mut f = VlanBumFixture::new(false);
+        for _ in 0..3 {
+            f.handle
+                .inject_failure_kernel_too_old(Some(DataplaneOp::SetBumPortFlags {
+                    ifindex: 7,
+                    flags: crate::BumPortFlags::suppress_all(),
+                }));
+            f.pass(false).await;
+            tokio::time::advance(Duration::from_secs(10)).await;
+        }
+        f.pass(false).await;
+        f.intent.send_modify(|intent| {
+            Arc::make_mut(intent).instances = Arc::new(table([
+                instance(200, "br100").with_bridge_vlan(Some(BridgeVlan::new(20).unwrap()))
+            ]));
+        });
+        f.run().await;
+        assert!(f.actor.state.vlan_bum_failures.is_empty());
+        f.intent.send_modify(|intent| {
+            Arc::make_mut(intent).instances = Arc::new(table([100, 200].map(|id| {
+                instance(id, "br100").with_bridge_vlan(Some(BridgeVlan::new(id / 10).unwrap()))
+            })));
+        });
+        f.pass(false).await;
+        f.segment(1, 100, rustbgpd_evpn::DfRole::Df, "ce");
+        f.pass(true).await;
+        f.segment(1, 100, rustbgpd_evpn::DfRole::NonDf, "ce");
+        f.pass(true).await;
+        assert!(!f.floods("ce"));
     }
 
     /// Refusing an explicit allow follows the same rule: once the VLANs agree

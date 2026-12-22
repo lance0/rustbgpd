@@ -171,7 +171,7 @@ pub fn compute_flag_plan(
     for row in rows {
         let vlans = snapshot.bum_vlans.get(&row.bridge);
         if let Some(vlans) = vlans {
-            if snapshot.link_dump_incomplete || vlans.stale || row.vxlan_ifindex.is_none() {
+            if vlans.stale || row.vxlan_ifindex.is_none() {
                 continue;
             }
         } else if row.readiness != BumEnforcementReadiness::Ready {

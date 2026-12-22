@@ -446,7 +446,8 @@ pub struct BumEnforcementStatus {
     /// VXLAN port resolved for this VNI, even if a CE port cannot
     /// enforce the requested action.
     pub vxlan_ifindex: Option<u32>,
-    /// CE-facing ports where the row applies, excluding refused trunks.
+    /// CE-facing ports where the row applies. A trunk that must flood for
+    /// another VLAN is left out of a row that suppresses.
     pub ce_port_ifindexes: Vec<u32>,
     /// Whether the row can be enforced on all its intended ports.
     pub readiness: BumEnforcementReadiness,

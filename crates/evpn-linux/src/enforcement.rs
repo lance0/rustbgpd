@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rustbgpd_evpn::{
     BumEnforcementEntry, BumEnforcementReadiness, BumEnforcementStatus, BumEnforcementTable,
-    BumForwardingAction,
+    BumForwardingAction, EvpnInstanceId,
 };
 
 use crate::snapshot::{KernelLinkInfo, KernelSnapshot};
@@ -84,11 +84,15 @@ fn enforced_ports<'a>(
 pub(crate) fn hidden_blocked_ports(
     intent: &BumEnforcementTable,
     snapshot: &KernelSnapshot,
+    undecided: &BTreeSet<EvpnInstanceId>,
 ) -> BTreeSet<String> {
     intent
         .iter()
         .filter(|entry| entry.action == BumForwardingAction::Suppress)
         .filter(|entry| match snapshot.links.get(&entry.bridge) {
+            Some(_) if snapshot.bum_vlans.contains_key(&entry.bridge) => {
+                snapshot.link_dump_incomplete && undecided.contains(&entry.vni)
+            }
             Some(bridge) => enforced_ports(intent, entry, snapshot, bridge).is_err(),
             None => snapshot.link_dump_incomplete && !snapshot.link_name_exists(&entry.bridge),
         })
@@ -109,7 +113,13 @@ pub fn build_bum_enforcement_status(
 #[derive(Default)]
 pub(crate) struct BumResolution {
     pub rows: Vec<BumEnforcementStatus>,
+    /// Ports that must flood although a VLAN on them wants suppression.
     pub refused: BTreeSet<u32>,
+    /// Services on VLAN-aware bridges that want suppression on such a port.
+    pub flooding: BTreeSet<EvpnInstanceId>,
+    /// Services on VLAN-aware bridges whose ports or votes the lists of this
+    /// pass may not show. Their ports are left as they are.
+    pub undecided: BTreeSet<EvpnInstanceId>,
     pub extra_vlans: BTreeSet<(u32, u16)>,
 }
 
@@ -118,7 +128,7 @@ pub(crate) fn resolve_bum_enforcement(
     snapshot: &KernelSnapshot,
 ) -> BumResolution {
     let mut votes = BTreeMap::<u32, Vec<usize>>::new();
-    let rows = intent
+    let rows: Vec<_> = intent
         .iter()
         .enumerate()
         .map(|(index, entry)| {
@@ -147,7 +157,7 @@ pub(crate) fn resolve_bum_enforcement(
                 link.vxlan.as_ref().map(|v| v.ifindex)
             };
             let mut ports = enforced_ports(intent, entry, snapshot, link);
-            let readiness = if vlans.is_some_and(|v| v.stale || snapshot.link_dump_incomplete) {
+            let readiness = if vlans.is_some_and(|v| v.stale) {
                 ports = Ok(Vec::new());
                 BumEnforcementReadiness::NotReady {
                     reason: format!("bridge {} VLAN inventory incomplete", entry.bridge),
@@ -209,6 +219,7 @@ pub(crate) fn resolve_bum_enforcement(
         })
         .collect();
     let mut result = BumResolution {
+        undecided: undecided_services(&rows, snapshot),
         rows,
         ..Default::default()
     };
@@ -216,6 +227,22 @@ pub(crate) fn resolve_bum_enforcement(
         result.check_port(intent, snapshot, port, &indices);
     }
     result
+}
+
+/// Rows on VLAN-aware bridges that are not ready while an old VLAN row or a
+/// missing link can be the reason.
+fn undecided_services(
+    rows: &[BumEnforcementStatus],
+    snapshot: &KernelSnapshot,
+) -> BTreeSet<EvpnInstanceId> {
+    rows.iter()
+        .filter(|row| row.readiness != BumEnforcementReadiness::Ready)
+        .filter(|row| {
+            let vlans = snapshot.bum_vlans.get(&row.bridge);
+            vlans.is_some_and(|vlans| vlans.stale || snapshot.link_dump_incomplete)
+        })
+        .map(|row| row.vni)
+        .collect()
 }
 
 impl BumResolution {
@@ -249,6 +276,8 @@ impl BumResolution {
         if suppress.is_empty() {
             return;
         }
+        // An incomplete link list can hide the vote of a VLAN, but not undo one.
+        let undecided = snapshot.link_dump_incomplete && forward.is_none();
         let reason = if let Some(members) = crate::snapshot::peer_sync_vlan_members(bridge, port) {
             // Configured VLANs without a vote on this port must still
             // forward. A bound AC also owns its non-EVPN VLANs (often 1).
@@ -269,9 +298,21 @@ impl BumResolution {
         } else {
             "VLAN membership is ambiguous".into()
         };
-        self.refused.insert(port);
+        if !undecided {
+            self.refused.insert(port);
+        }
+        // The rows that forward get what they want.
         for &i in indices {
             let row = &mut self.rows[i];
+            if row.action == BumForwardingAction::Allow {
+                continue;
+            }
+            let services = if undecided {
+                &mut self.undecided
+            } else {
+                &mut self.flooding
+            };
+            services.insert(row.vni);
             // Keep any safe dedicated ports even on a partially refused row.
             row.ce_port_ifindexes.retain(|&p| p != port);
             row.readiness = BumEnforcementReadiness::NotReady {
@@ -368,7 +409,7 @@ mod tests {
             if bridge_shown {
                 snapshot.insert_link(bridge());
             }
-            let hidden = hidden_blocked_ports(&table, &snapshot);
+            let hidden = hidden_blocked_ports(&table, &snapshot, &BTreeSet::new());
             assert_eq!(
                 hidden.into_iter().collect::<Vec<_>>(),
                 expected,
