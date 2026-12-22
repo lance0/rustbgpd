@@ -2565,7 +2565,7 @@ impl PeerManager {
     /// Snapshot adoption owns only the range edits it just published.
     /// An earlier partial honor step has its own receipt and re-drive;
     /// retrying it here would turn a known partial into a restart.
-    pub(super) async fn settle_snapshot_imports(&mut self) -> Result<(), String> {
+    pub(super) async fn settle_snapshot_imports(&mut self) -> Result<(), Vec<String>> {
         let mut failures = Vec::new();
         self.settle_retained_imports(&mut LazyRibBudget::default(), &mut failures)
             .await;
@@ -2575,8 +2575,7 @@ impl PeerManager {
         Err(failures
             .into_iter()
             .map(|(peer, reason)| format!("{peer}: {reason}"))
-            .collect::<Vec<_>>()
-            .join("; "))
+            .collect())
     }
 
     /// Take only this step's claims. Reversing the knob cancels a refusal,
