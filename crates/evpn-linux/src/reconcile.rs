@@ -1093,6 +1093,8 @@ struct ActorState {
     /// Same fingerprint-equality semantics as the BUM map: a new
     /// desired state for the same ifindex clears the suppression.
     ac_gate_permanent_failures: BTreeMap<u32, DataplaneOp>,
+    /// When refused port writes were last let through once more.
+    last_port_refusal_retry: Option<Instant>,
     /// AC ports whose last `SetAcPortState` returned `Unconfirmed`. Port
     /// identity lives in `last_ac_gate_managed`, which keeps them as blocked.
     ac_gate_unconfirmed: BTreeSet<u32>,
@@ -1477,6 +1479,7 @@ impl ActorState {
             hidden_ports: HiddenPorts::default(),
             ac_gate_retry: RetrySchedule::new(),
             ac_gate_permanent_failures: BTreeMap::new(),
+            last_port_refusal_retry: None,
             ac_gate_unconfirmed: BTreeSet::new(),
             last_drain_ports: PortDrainOutcome::Clean,
             last_ac_gate_managed: BTreeMap::new(),
@@ -2569,7 +2572,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             );
             let now_ms = self.state.now_ms();
             let retry = &mut self.state.inventory_retry;
-            if undecided.is_empty() {
+            // Only a complete list ends a reported failure, so read again soon.
+            let kept = snapshot.link_dump_incomplete && !self.state.vlan_bum_failures.is_empty();
+            if undecided.is_empty() && !kept {
                 retry.record_success(InventoryRead::BumPorts);
             } else {
                 retry.record_failure(InventoryRead::BumPorts, now_ms);
@@ -2759,6 +2764,21 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     | DataplaneOp::RemoveManagedVlanUpper { .. }
             )
         });
+        // The kernel may take now what it refused for good before: a port that
+        // left and rejoined its bridge between two link lists looks the same.
+        // So a refused port write runs once more every `periodic_dump`.
+        if !snapshot.link_dump_incomplete
+            && drift_check_due(
+                self.state.last_port_refusal_retry,
+                pass_started,
+                self.config.periodic_dump,
+                from_periodic_tick,
+            )
+        {
+            self.state.last_port_refusal_retry = Some(pass_started);
+            self.state.bum_permanent_failures.clear();
+            self.state.ac_gate_permanent_failures.clear();
+        }
         let (applied, failed) = self
             .apply_plan(
                 &plan,
@@ -4374,7 +4394,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     };
                     self.state.current_failure_sequence =
                         self.state.current_failure_sequence.saturating_add(1);
-                    self.state.current_apply_failures.insert(
+                    let previous = self.state.current_apply_failures.insert(
                         current_failure_key(op),
                         CurrentFailure {
                             op: op.clone(),
@@ -4520,6 +4540,18 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                                         .permanent_failures
                                         .insert(fdb_key_for_failed, op.clone());
                                 }
+                            }
+                            // The slow retry of a refused port write is not
+                            // a new failure.
+                            if matches!(
+                                op,
+                                DataplaneOp::SetBumPortFlags { .. }
+                                    | DataplaneOp::SetAcPortState { .. }
+                            ) && previous.is_some_and(|previous| {
+                                previous.class == FailureClass::Permanent && previous.op == *op
+                            }) {
+                                tracing::debug!(?op, error = %err, "port write is still refused");
+                                continue;
                             }
                             failed.push(FailedOp {
                                 vni: fdb_key_for_failed.0,
@@ -8490,19 +8522,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         let mut failures = std::mem::take(&mut self.state.vlan_bum_failures);
         let mut unknown: BTreeSet<_> = undecided.iter().map(|&(_, vni)| vni).collect();
         if snapshot.link_dump_incomplete {
-            // The list can lack a port unnoticed, unless the segment acts only
-            // on the port that it names. It can also lack the VLAN for which
-            // that port's flags were enforced, so they must be right as well.
-            unknown.extend(rows.iter().filter_map(|row| {
-                let entry = intent.bum_enforcement.get(row.esi, row.vni)?;
-                let port = entry.port.as_ref();
-                let port = port.and_then(|name| snapshot.bridge_ports.get(name));
-                let own = port.is_some_and(|port| row.ce_port_ifindexes == [port.ifindex]);
-                let desired = crate::BumPortFlags::for_action(row.action);
-                let settled =
-                    |&p: &u32| self.bum_port_settled(p, desired, true, snapshot, names, applied);
-                (!own || !row.ce_port_ifindexes.iter().all(settled)).then_some(row.vni)
-            }));
+            // The list can lack a port or VLAN unnoticed, so it ends no failure.
+            unknown.extend(rows.iter().map(|row| row.vni));
         }
         failures.retain(|vni, _| unknown.contains(vni));
         for row in rows {
@@ -8558,11 +8579,13 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
 
     /// Whether `port` has the `desired` flood flags. A complete list that shows
     /// them is proof, also if the kernel refused to set them and somebody else
-    /// did. The first write of a plan counts at once, because the flags in
+    /// did. An incomplete list starts a failure only if it shows a wrong flag.
+    /// The first write of a plan counts at once, because the flags in
     /// `snapshot` are older. A port seen flooding again does not count until a
     /// later pass sees it suppressed, not even if this pass wrote its flags:
-    /// another program may keep turning flooding on. Other observed flags are the operator's choice
-    /// where they are not `enforced`, see [`Self::bum_ports_to_rewrite`].
+    /// another program may keep turning flooding on. Other observed flags are
+    /// the operator's choice where they are not `enforced`, see
+    /// [`Self::bum_ports_to_rewrite`].
     fn bum_port_settled(
         &self,
         port: u32,
@@ -8573,20 +8596,23 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         applied: &[AppliedOp],
     ) -> bool {
         let state = &self.state;
+        let name = names.get(&port);
+        let observed = name.map(|name| snapshot.bridge_ports[*name].flood_flags);
+        let wrong = observed.is_some_and(|flags| flags.contradicts(desired));
+        if snapshot.link_dump_incomplete && !wrong {
+            return true;
+        }
         if state.bum_unconfirmed.contains(&port) {
             return false;
         }
-        let name = names.get(&port);
-        let observed = name.map(|name| snapshot.bridge_ports[*name].flood_flags);
         if !snapshot.link_dump_incomplete && observed.is_some_and(|flags| flags.matches(desired)) {
             return true;
         }
         if state.last_bum_plan.get(&port) != Some(&desired) {
             return false;
         }
-        let changed = enforced && observed.is_some_and(|flags| flags.contradicts(desired));
         let written = DataplaneOpKind::SetBumPortFlags { ifindex: port };
-        !changed
+        !(enforced && wrong)
             || !state.bum_rewrite_counts.contains_key(&port)
                 && applied.iter().any(|op| op.kind == written)
     }
@@ -18943,7 +18969,8 @@ mod accepted_probe_tests {
             assert_eq!(state_of(&report, 200), InstanceState::Ready);
             assert!(f.floods("ce"));
         }
-        // The vote changes, also while links keep changing.
+        // The vote changes, also while links keep changing. The port follows at
+        // once, but only a complete list ends the failure.
         for incomplete in [false, true] {
             f.handle.set_link_dump_incomplete(incomplete);
             for (role, ready) in [
@@ -18951,8 +18978,14 @@ mod accepted_probe_tests {
                 (rustbgpd_evpn::DfRole::Df, false),
             ] {
                 f.segment(1, 200, role, "ce");
-                f.pass(ready).await;
+                f.pass(ready && !incomplete).await;
                 assert_eq!(f.floods("ce"), !ready);
+                let state = &f.actor.state;
+                assert_eq!(
+                    state.inventory_retry.earliest_due().is_some(),
+                    incomplete,
+                    "the next read must come soon"
+                );
             }
         }
     }
@@ -19104,14 +19137,24 @@ mod accepted_probe_tests {
             broadcast_flood: None,
             ..off
         };
-        for (flags, ready) in [
-            (on, false),
-            (partly, false),
-            (off, true),
-            (off, true),
-            (on, false),
+        // An incomplete list neither ends nor starts a failure, unless it
+        // shows a wrong flag.
+        let missing = ObservedBumPortFlags::default();
+        for (flags, incomplete, ready) in [
+            (on, false, false),
+            (partly, false, false),
+            (off, true, false),
+            (off, false, true),
+            (off, true, true),
+            (missing, true, true),
+            (off, false, true),
+            (on, true, false),
+            (off, true, false),
+            (off, false, true),
+            (on, false, false),
         ] {
             show(&f, flags);
+            f.handle.set_link_dump_incomplete(incomplete);
             f.pass(ready).await;
         }
         assert_eq!(f.handle.apply_count(), writes, "given up");
@@ -19152,6 +19195,11 @@ mod accepted_probe_tests {
         for _ in 0..2 {
             assert_eq!(state(f.run().await), InstanceState::NotReady);
         }
+        // Nor does one that lacks the flags as well.
+        let missing = ObservedBumPortFlags::default();
+        f.handle
+            .set_bridge_port_with_flags("ce", 7, Some(3), missing);
+        assert_eq!(state(f.run().await), InstanceState::NotReady);
     }
 
     /// The vote of VLAN 20 on one port of a segment may be hidden. A failed
@@ -19170,6 +19218,10 @@ mod accepted_probe_tests {
             f.vlans(8, &[10]);
             f.unbind();
             f.handle.set_link_dump_incomplete(true);
+            let flags = crate::BumPortFlags::allow_all();
+            let flags = crate::bum_filter::ObservedBumPortFlags::from_flags(flags);
+            f.handle
+                .set_bridge_port_with_flags("host", 8, Some(3), flags);
             if reason == Some("not confirmed") {
                 f.handle.inject_failure_other(
                     Some(DataplaneOp::SetBumPortFlags {
@@ -20197,18 +20249,18 @@ mod accepted_probe_tests {
         assert_eq!(handle.apply_count(), 2);
     }
 
-    /// Permissions do not come back on their own: one attempt, one warning.
+    /// Permissions rarely come back on their own: one attempt a minute.
     #[tokio::test(start_paused = true)]
-    async fn rewrite_without_permission_is_not_repeated() {
+    async fn rewrite_without_permission_is_repeated_once_a_minute() {
         let (mut actor, handle) = confirmed_bum_port(rustbgpd_evpn::DfRole::NonDf).await;
         report_flooding(&handle);
         for _ in 0..20 {
             handle.inject_failure_permission_denied(Some(suppress_eth2()));
         }
         let before = handle.apply_count();
-        for _ in 0..20 {
+        for pass in 0..20 {
             actor.reconcile_once_for_test().await;
-            assert_eq!(handle.apply_count(), before + 1);
+            assert_eq!(handle.apply_count(), before + 1 + pass / 6);
             assert!(actor.state.bum_permanent_failures.contains_key(&10));
             assert_eq!(actor.state.current_apply_failures.len(), 1);
             assert_eq!(actor.state.bum_rewrite.earliest_due(), None);
@@ -20237,8 +20289,8 @@ mod accepted_probe_tests {
         }
     }
 
-    /// The number of writes while the kernel refuses suppression for good. The
-    /// passes are frequent enough to see each deadline.
+    /// The number of writes in 15 seconds while the kernel refuses suppression
+    /// for good. The passes are frequent enough to see each deadline.
     async fn refused_writes(
         actor: &mut ReconcileActor<crate::in_memory::InMemoryDataplane>,
         handle: &crate::in_memory::InMemoryHandle,
@@ -20247,7 +20299,7 @@ mod accepted_probe_tests {
         for _ in 0..50 {
             handle.inject_failure_kernel_too_old(Some(suppress_eth2()));
         }
-        for _ in 0..600 {
+        for _ in 0..300 {
             actor.reconcile_once_for_test().await;
             tokio::time::advance(Duration::from_millis(50)).await;
         }
@@ -20297,6 +20349,15 @@ mod accepted_probe_tests {
             assert_eq!(actor.state.current_apply_failures.len(), 1, "{before:?}");
             assert!(actor.state.bum_retry.is_empty() && actor.state.bum_rewrite.is_empty());
             let permanent = |line: &&String| line.contains("dataplane op failed permanently");
+            // From now on there is one quiet write a minute.
+            let writes = handle.apply_count();
+            for _ in 0..30 {
+                tokio::time::advance(Duration::from_secs(10)).await;
+                handle.inject_failure_kernel_too_old(Some(suppress_eth2()));
+                actor.reconcile_once_for_test().await;
+                assert!(!actor.state.current_apply_failures.is_empty());
+            }
+            assert_eq!(handle.apply_count() - writes, 5, "{before:?}");
             let logged = warns.lock().unwrap().iter().filter(permanent).count();
             assert_eq!(logged, 1, "{before:?}");
         }
@@ -20552,6 +20613,34 @@ mod accepted_probe_tests {
             assert!(eth2_is_blocked(&handle, whole_port), "{case}");
             assert_eq!(handle.apply_count(), writes + 1, "{case}");
             assert!(actor.state.current_apply_failures.is_empty(), "{case}");
+        }
+    }
+
+    /// The kernel refuses for good to block `eth2`. Then the port joins a
+    /// bridge anew, in ways that no complete link list shows: it leaves and
+    /// rejoins its bridge between two passes, or an incomplete list is the
+    /// first to show it in a recreated bridge. The daemon must try again.
+    #[tokio::test(start_paused = true)]
+    async fn refused_block_is_tried_again_after_an_unseen_rejoin() {
+        for whole_port in [false, true] {
+            for bridge in [5, 9] {
+                let case = format!("whole port: {whole_port}, now in bridge {bridge}");
+                let (mut actor, handle, op, _intent) = blocking_actor(whole_port);
+                show_port(&handle, Some("eth2"));
+                handle.set_bridge_port_bridge("eth2", 5);
+                handle.inject_failure_permission_denied(Some(op));
+                actor.reconcile_once_for_test().await;
+                assert!(!eth2_is_blocked(&handle, whole_port), "{case}");
+                show_port(&handle, Some("eth2"));
+                handle.set_bridge_port_bridge("eth2", bridge);
+                handle.set_link_dump_incomplete(bridge == 9);
+                actor.reconcile_once_for_test().await;
+                handle.set_link_dump_incomplete(false);
+                tokio::time::advance(actor.config.periodic_dump).await;
+                actor.reconcile_once_for_test().await;
+                assert!(eth2_is_blocked(&handle, whole_port), "{case}");
+                assert!(actor.state.current_apply_failures.is_empty(), "{case}");
+            }
         }
     }
 

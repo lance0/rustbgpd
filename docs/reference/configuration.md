@@ -6395,8 +6395,8 @@ prevents suppression.
 A refused or unconfirmed action makes the affected instance `NotReady` for as
 long as the conflict lasts. `rbgp evpn instances` shows it as `not-ready` with
 a reason that starts with `BUM:`. If Linux refuses the flags for good, the
-daemon stops writing them. You can then set them by hand: the instance becomes
-`Ready` on the next complete read of the link list. An instance without a
+daemon tries again only once a minute. You can also set them by hand: the
+instance becomes `Ready` on the next complete read of the link list. An instance without a
 segment has no action and stays `Ready`: if it loses flooded frames on a shared
 trunk, check `evpn_current_apply_failures{kind="bum_port"}` for a failed write
 that should have enabled flooding. The bridge itself still works, so the
@@ -6405,8 +6405,8 @@ An instance whose VLAN is on no CE port has nothing to suppress and stays
 `Ready`. So does one whose port is confirmed blocked by a single-active
 segment, and observe-only mode never changes instance readiness.
 If a read of the kernel's lists is incomplete, a port whose action it does
-not settle keeps its flags. Until a later read, the instance keeps an earlier
-failure, and still reports a new one on the ports that the read shows.
+not settle keeps its flags. Such a read never ends an earlier failure of the
+instance. It starts a new one only if it shows a port with a wrong flag.
 
 ### FRR all-active ES peers
 

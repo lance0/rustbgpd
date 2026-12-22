@@ -3,8 +3,9 @@
 - A non-DF Ethernet Segment port that leaves its bridge twice in quick
   succession no longer keeps flooding. If the second leave fell within the
   daemon's write, Linux answered as if it could not turn flooding off, and the
-  daemon did not try again. It now gives up only after three refused writes in
-  a row. This also applies to the first write after a start.
+  daemon did not try again. It now counts the port as unable to do so only after
+  three refused writes in a row. This also applies to the first write after a
+  start.
 - A refused write to block a port no longer outlives a change of role. If Linux
   refused it for good and the port then became forwarding again without a new
   write, the daemon never tried to block the port again and did not report it.
