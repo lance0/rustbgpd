@@ -491,3 +491,130 @@ async fn action_only_one_member_probe_refusal_falls_back_before_commit_for_every
         "the refused destination must have gained no members"
     );
 }
+
+/// The caller gave up before a refused cohort of more than one page. The
+/// actor then retires the kept destination beside the unsent payload: the
+/// retirement owner must keep both, and release each one in pages.
+#[tokio::test]
+async fn action_only_refusal_with_a_closed_reply_retires_payload_and_table_in_pages() {
+    const ROWS: u32 = 2 * 1024 + 1;
+    let old = action_policy(&[], false);
+    let new = action_policy(&[], true);
+    let (mut manager, peers, mut writers) = direct_clean_transition_fixture(&old, 3, 0, None, None);
+    for first in (0..ROWS).step_by(1024) {
+        churn_fixture_source(
+            &mut manager,
+            (first..(first + 1024).min(ROWS))
+                .map(|index| make_route_with_lp(policy_row(index), OVERLAP_SOURCE, 100))
+                .collect(),
+            vec![],
+        );
+    }
+    for writer in &mut writers {
+        while writer.try_recv().is_ok() {}
+    }
+    let batch_id = NonZeroU64::new(4114).unwrap();
+    let (source, destination) = prestage_destination(&mut manager, peers[0], &new, Some(batch_id));
+    manager.peer_export_encoders.insert(
+        peers[1],
+        Arc::new(CohortExactEncoder {
+            owner: 2,
+            profile: 99,
+            max_len: 1,
+            generation: AtomicUsize::new(0),
+            advance_generation: false,
+            probes: Arc::default(),
+            reuses: Arc::default(),
+        }),
+    );
+    let (reply, closed) = oneshot::channel();
+    drop(closed);
+    manager.handle_update(RibUpdate::ReplacePeerExportPolicies {
+        preparation: Some(CohortPreparation::Initial(batch_id)),
+        replacements: batch_replacements(&peers, &new),
+        reply,
+    });
+    let pages = |work: &BTreeMap<&'static str, usize>| {
+        work.get("optional_retirement_pages").copied().unwrap_or(0)
+    };
+    let before = pages(&crate::manager::slice_timing::group_work());
+    let manager = run_clean_to_completion(manager).await;
+    let retired = pages(&crate::manager::slice_timing::group_work()) - before;
+    // The payload's rows and the table's slots each cost their own page.
+    let rows = usize::try_from(ROWS).unwrap();
+    assert!(
+        retired >= 2 * rows / crate::loc_rib::REGISTRATION_PAGE_SIZE,
+        "payload and table must both be retired in pages, not {retired}"
+    );
+    assert!(manager.prepared_destination.is_none());
+    assert!(manager.prepared_clean_batch.is_none());
+    assert!(!manager.group_ribs.contains_key(&destination));
+    assert!(manager.first_group_slot_available());
+    for (peer, writer) in peers.iter().zip(&mut writers) {
+        assert!(writer.try_recv().is_err());
+        assert_eq!(manager.grouped_member_of(*peer), Some(source));
+    }
+}
+
+/// A member whose next hops do not change needs no writer slot to move, even
+/// when its queue is full. Its next change is owed against the new table.
+#[test]
+fn action_only_silent_member_with_a_full_writer_moves_and_owes_its_next_change() {
+    let old = action_policy(&[], false);
+    let new = action_policy(&[], true);
+    let (mut manager, peers, mut writers) = direct_clean_transition_fixture(&old, 3, 0, None, None);
+    for (i, peer) in peers.iter().enumerate() {
+        manager.peer_export_encoders.insert(
+            *peer,
+            Arc::new(ActionEncoder(u64::try_from(i + 1).unwrap())),
+        );
+    }
+    let mut views = vec![WireView::new(); peers.len()];
+    churn_fixture_source(
+        &mut manager,
+        [0, 2, 3]
+            .map(|index| make_route_with_lp(policy_row(index), OVERLAP_SOURCE, 100))
+            .to_vec(),
+        vec![],
+    );
+    for (writer, view) in writers.iter_mut().zip(&mut views) {
+        apply_wire_updates(writer, view);
+    }
+    let full = manager.outbound_peers[&peers[1]].clone();
+    let mut permits = Vec::new();
+    while let Ok(permit) = full.clone().try_reserve_owned() {
+        permits.push(permit);
+    }
+    let mut reply = start_clean_transition(&mut manager, &peers, &new);
+    while manager.pending_clean_policy_transition.is_some() {
+        step_parked_transition(&mut manager);
+    }
+    assert_eq!(
+        reply.try_recv().unwrap().unwrap(),
+        ExportPolicyCohortOutcome::Committed
+    );
+    drop(permits);
+    for writer in &mut writers {
+        assert!(writer.try_recv().is_err(), "a silent member gets nothing");
+    }
+    let mut permits = Vec::new();
+    while let Ok(permit) = full.clone().try_reserve_owned() {
+        permits.push(permit);
+    }
+    churn_fixture_source(
+        &mut manager,
+        vec![make_route_with_lp(policy_row(0), OVERLAP_SOURCE, 200)],
+        vec![Prefix::V4(policy_row(2))],
+    );
+    assert!(manager.dirty_peers.contains(&peers[1]));
+    drop(permits);
+    while manager.resync_dirty_peers_bounded() {}
+    for (writer, view) in writers.iter_mut().zip(&mut views) {
+        apply_wire_updates(writer, view);
+        assert_eq!(view.len(), 2);
+        assert_eq!(
+            view[&(Prefix::V4(policy_row(0)), 0)],
+            (Some(NextHopAction::Self_), 200)
+        );
+    }
+}

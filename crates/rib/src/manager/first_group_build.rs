@@ -1026,17 +1026,17 @@ impl RibManager {
         gid: usize,
         rejected: Option<Box<RejectedBatchedInventory>>,
     ) {
-        debug_assert!(
-            self.first_group_build.is_none() && !self.optional_destination_retirement_active()
-        );
+        debug_assert!(self.first_group_build.is_none());
         let inventory = self
             .take_destination_inventory_retirement(gid)
             .unwrap_or_default();
         let table = self.detach_memberless_destination(gid, rejected);
-        self.optional_destination_retirement = Some(Box::new(OptionalDestinationRetirement {
-            inventories: smallvec![inventory],
-            detached: smallvec![table],
-        }));
+        // A refused clean transition can leave its unsent payload here before
+        // its closed reply releases the prepared table. Keep both.
+        let owner = self.optional_destination_retirement.get_or_insert_default();
+        debug_assert!(owner.detached.is_empty());
+        owner.inventories.push(inventory);
+        owner.detached.push(table);
     }
 
     /// A writer can defer its only mover. Give the complete table back to
