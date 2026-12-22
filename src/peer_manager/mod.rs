@@ -987,6 +987,8 @@ pub struct PeerManager {
     /// config reconciliation until explicit enable or one configured restart
     /// attempt reaches its deadline; a failed attempt remains latched down.
     max_prefix_latches: HashMap<PeerKey, MaxPrefixLatch>,
+    /// Tightened shutdown limits, only for the duration of a hot cohort.
+    limit_rollback: BTreeMap<PeerKey, lifecycle::LimitRollback>,
     /// Session-task crashes per neighbor, owned by the manager for the same
     /// reason: they outlive each session, and a latched entry keeps the
     /// neighbor disabled until explicit enable.
@@ -1170,6 +1172,9 @@ pub struct PeerManager {
     /// applies never open one; honor fan-outs consult it so they cannot drain
     /// a transaction they run inside.
     import_retention_scope: Option<policy::ImportRetentionScope>,
+    /// Only during an owned edit: limits moving with a chain, not separately
+    /// in the later runtime-config step.
+    paired_import_limits: BTreeMap<PeerKey, lifecycle::ImportLimitPair>,
     /// How often an edit waited for room in the RIB's queue.
     #[cfg(test)]
     rib_room_checks: usize,
@@ -2445,6 +2450,7 @@ impl PeerManager {
             deferred_rib: DeferredRibUpdates::default(),
             dampening_control_failed: false,
             max_prefix_latches: HashMap::new(),
+            limit_rollback: BTreeMap::new(),
             session_crashes: HashMap::new(),
             bmp_excluded: BTreeSet::new(),
             next_max_prefix_restart_deadline: None,
@@ -2500,6 +2506,7 @@ impl PeerManager {
             pending_import_retention: BTreeSet::new(),
             outstanding_import_retention: BTreeSet::new(),
             import_retention_scope: None,
+            paired_import_limits: BTreeMap::new(),
             #[cfg(test)]
             rib_room_checks: 0,
             dynamic_ranges: Self::parse_dynamic_ranges(&current_config),

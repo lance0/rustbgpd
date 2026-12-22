@@ -6,6 +6,7 @@
 use super::*;
 
 mod prefix_filters;
+mod rolled_back_limit;
 
 use crate::config::{PreparedDatasetGeneration, plan_reload_peer_actions};
 use crate::peer_manager::PeerManagerOperatorQuery;
@@ -688,7 +689,11 @@ async fn a_per_peer_walk_is_undone_over_a_full_mailbox() {
 
 /// Stop the real session's commands at the first one `at` names.
 fn stop_at(mgr: &mut PeerManager, at: fn(&PeerCommand) -> bool) -> Gate {
-    let real = mgr.peers[&key(SOURCE)].handle().commands_sender();
+    stop_peer_at(mgr, SOURCE, at)
+}
+
+fn stop_peer_at(mgr: &mut PeerManager, address: IpAddr, at: fn(&PeerCommand) -> bool) -> Gate {
+    let real = mgr.peers[&key(address)].handle().commands_sender();
     let (relay, mut commands) = mpsc::channel(8);
     let (arrived, reached) = oneshot::channel();
     let (release, released) = oneshot::channel::<()>();
@@ -707,9 +712,9 @@ fn stop_at(mgr: &mut PeerManager, at: fn(&PeerCommand) -> bool) -> Gate {
         }
         Ok(())
     });
-    let session = mgr.peers[&key(SOURCE)].session_id();
+    let session = mgr.peers[&key(address)].session_id();
     let _real = mgr.peers.replace_handle(
-        &key(SOURCE),
+        &key(address),
         PeerHandle::from_parts(relay, relayed),
         session,
     );
@@ -782,10 +787,10 @@ async fn a_group_edit_applies_when_routes_become_held_after_its_import_step() {
     .await;
 }
 
-/// One neighbor edit changes a policy and a limit. Routes the session has to
-/// hold between the two steps must not leave the edit half applied.
+/// Held routes after the joint import and limit install must not prevent
+/// the remaining runtime settings from taking effect.
 #[tokio::test]
-async fn a_limit_applies_when_routes_become_held_after_the_policy_step() {
+async fn a_timer_applies_when_routes_become_held_after_the_policy_and_limit() {
     let mut front = Box::pin(Front::new(plain())).await;
     let metrics = front.metrics();
     let gate = stop_at(&mut front.f.mgr, |command| {
@@ -794,6 +799,8 @@ async fn a_limit_applies_when_routes_become_held_after_the_policy_step() {
     let mut config = plain();
     config.import_policy = Some(deny_policy_chain());
     config.max_prefixes = Some(5_000);
+    config.gr_stale_routes_time += 1;
+    let stale_time = config.gr_stale_routes_time;
     let outcome = Box::pin(with_the_first_session_busy(
         (&front.mailbox, &mut front.source, &metrics),
         gate,
@@ -810,9 +817,10 @@ async fn a_limit_applies_when_routes_become_held_after_the_policy_step() {
     assert_eq!(front.left(class).await, applied, "{outcome:?}");
     let managed = &front.f.mgr.peers[&key(SOURCE)];
     assert_eq!(managed.max_prefixes, Some(5_000));
+    assert_eq!(managed.transport_config.gr_stale_routes_time, stale_time);
 }
 
-/// A reload applies a neighbor's policies and its limits in separate steps.
+/// A reload applies a neighbor's export policy and its limits in separate steps.
 /// Routes the session has to hold between the two must not undo the reload once
 /// the session took its policy; a limit that is its first step is still refused.
 async fn a_generation_limit_when_routes_become_held_before_it(policy: bool) {

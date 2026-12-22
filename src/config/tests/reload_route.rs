@@ -672,11 +672,40 @@ fn sequential_export_pairing_checks_raw_edits_even_on_different_peers() {
     }
     let live = policy.replace("max_prefixes = 1000", "max_prefixes = 900");
     assert!(matches!(route(&live), SighupReloadRoute::Sequential { .. }));
+    let import = live.replace(
+        "[policy.definitions.members-in]\ndefault_action = \"permit\"",
+        "[policy.definitions.members-in]\ndefault_action = \"deny\"",
+    );
+    let SighupReloadRoute::Rejected { reasons } = route(&import) else {
+        panic!("an import change cannot precede its new limit");
+    };
+    assert!(
+        reasons
+            .iter()
+            .any(|reason| reason.contains("inbound prefix limits"))
+    );
     let timer = policy.replace("hold_time = 90", "hold_time = 60");
     assert!(matches!(
         route(&timer),
         SighupReloadRoute::Sequential { .. }
     ));
+}
+
+#[test]
+fn sequential_auth_edit_can_add_or_remove_a_neighbor_with_import_limits() {
+    let prior = rs(RS_TOML);
+    let auth = RS_TOML.replace("hold_time = 180", "hold_time = 180\nttl_security = true");
+    let with_peer = rs(&format!(
+        "{auth}\n[[neighbors]]\naddress = \"10.0.0.77\"\nremote_asn = 65077\n\
+         import_policy_chain = [\"members-in\"]\nmax_prefixes = 10"
+    ));
+    for (from, to) in [(&prior, &with_peer), (&with_peer, &prior)] {
+        let route = diff_config(from, to).sighup_route;
+        assert!(
+            matches!(route, SighupReloadRoute::Sequential { .. }),
+            "{route:?}"
+        );
+    }
 }
 
 #[test]
@@ -729,6 +758,33 @@ fn sequential_export_pairing_rejects_dynamic_chain_attachment_with_rs_mode() {
     ));
 }
 
+fn check_sequential_export_edit(
+    prior: &Config,
+    name: &str,
+    edit: fn(&mut Config),
+    other: fn(&mut Config),
+) {
+    let mut next = prior.clone();
+    edit(&mut next);
+    assert_eq!(
+        sequential_policy_conflict(prior, &next),
+        None,
+        "{name} alone"
+    );
+    other(&mut next);
+    let expected = Some("export settings");
+    assert_eq!(
+        sequential_policy_conflict(prior, &next),
+        expected,
+        "{name} paired"
+    );
+    assert_eq!(
+        sequential_policy_conflict(&next, prior),
+        expected,
+        "{name} undone"
+    );
+}
+
 /// Every compared field counts on its own side of the pair, on a group and on
 /// a neighbor, and so does each way a record can appear, move or go away.
 #[test]
@@ -776,14 +832,7 @@ fn sequential_export_conflict_covers_every_field_and_record_change() {
     let set_setting: Edit = |config| {
         config.neighbors[1].remove_private_as = Some("all".into());
     };
-    let check = |prior: &Config, name: &str, edit: Edit, other: Edit| {
-        let mut next = prior.clone();
-        edit(&mut next);
-        assert!(!sequential_export_conflict(prior, &next), "{name} alone");
-        other(&mut next);
-        assert!(sequential_export_conflict(prior, &next), "{name} paired");
-        assert!(sequential_export_conflict(&next, prior), "{name} undone");
-    };
+    let check = check_sequential_export_edit;
     let prior = rs(RS_TOML);
     for (name, group, neighbor) in settings {
         check(&prior, name, group, set_policy);

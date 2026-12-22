@@ -12568,6 +12568,8 @@ struct SegmentAddDrainProbe {
     observations: std::sync::Mutex<Vec<(bool, bool)>>,
     calls: std::sync::atomic::AtomicUsize,
     fail_at_call: Option<usize>,
+    /// Report the next converge as a known divergence.
+    diverge: std::sync::atomic::AtomicBool,
 }
 
 impl DaemonEvpnRuntimeConverger for SegmentAddDrainProbe {
@@ -12580,8 +12582,18 @@ impl DaemonEvpnRuntimeConverger for SegmentAddDrainProbe {
         Box::pin(async move {
             let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
             if self.fail_at_call == Some(call) {
+                // Let the other actors see what the apply published so far.
+                tokio::time::sleep(Duration::from_secs(1)).await;
                 return Err(DaemonEvpnRuntimeConvergeError::failed(
                     "injected multi-step failure",
+                ));
+            }
+            if self
+                .diverge
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(DaemonEvpnRuntimeConvergeError::KnownDivergence(
+                    rustbgpd_evpn::EvpnRuntimeConvergeError::new("injected divergence"),
                 ));
             }
             let adds_target = candidate
@@ -12600,7 +12612,14 @@ impl DaemonEvpnRuntimeConverger for SegmentAddDrainProbe {
                     self.actor_drained.borrow().contains(&self.target),
                 ));
             }
-            self.inner.converge(current, candidate, plan).await
+            self.inner.converge(current, candidate, plan).await?;
+            if adds_target {
+                // Give the link coordinator time: it must not undrain the
+                // segment before the commit.
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                assert!(self.actor_drained.borrow().contains(&self.target));
+            }
+            Ok(())
         })
     }
 
@@ -12635,8 +12654,13 @@ impl DaemonEvpnRuntimeConverger for SegmentAddDrainProbe {
 
 struct SegmentAddDrainRig {
     apply: EvpnRuntimeReloadApply,
+    lock: Arc<tokio::sync::Mutex<()>>,
     drain: crate::evpn_es_drain::EvpnEsDrainState,
     converger: Arc<SegmentAddDrainProbe>,
+    /// What the link coordinator sees.
+    bindings: watch::Receiver<crate::evpn_es_link_drain::EsLinkBindings>,
+    /// What the segment actor sees.
+    segment_bindings: watch::Receiver<crate::evpn_es_link_drain::EsLinkBindings>,
     shutdown: tokio_util::sync::CancellationToken,
     _task: tokio::task::JoinHandle<()>,
     /// Keeps the control's instance/segment receivers alive so the segment
@@ -12644,7 +12668,7 @@ struct SegmentAddDrainRig {
     _probe: evpn_segment::EvpnSegmentControlProbe,
     /// Keeps the injected carrier feed live; dropping it makes the link
     /// coordinator fail closed and drain every bound segment.
-    _carrier_tx: tokio::sync::watch::Sender<Arc<BTreeMap<String, bool>>>,
+    carrier_tx: tokio::sync::watch::Sender<Arc<BTreeMap<String, bool>>>,
 }
 
 /// Run a link coordinator with segment A's carrier up and B's down over
@@ -12682,15 +12706,18 @@ fn segment_add_drain_rig(
         observations: std::sync::Mutex::new(Vec::new()),
         calls: std::sync::atomic::AtomicUsize::new(0),
         fail_at_call,
+        diverge: std::sync::atomic::AtomicBool::new(false),
     });
     let bindings = running.resolve_es_link_bindings(&none).unwrap();
     let (bindings_tx, bindings_rx) = tokio::sync::watch::channel(Arc::new(bindings));
+    let (segment_tx, segment_bindings) = watch::channel(bindings_rx.borrow().clone());
     let apply = EvpnRuntimeReloadApply::new(
         coordinator.clone(),
         lock.clone(),
         converger.clone(),
         committed.clone(),
     )
+    .with_segment_link_bindings_publisher(segment_tx)
     .with_es_link_bindings_publisher(Arc::new(bindings_tx));
     if advance_to_running {
         coordinator
@@ -12712,10 +12739,10 @@ fn segment_add_drain_rig(
     ])));
     let shutdown = tokio_util::sync::CancellationToken::new();
     let task = crate::evpn_es_link_drain::spawn(
-        bindings_rx,
+        bindings_rx.clone(),
         CarrierFeed::Injected(carrier_rx),
         EsLinkDrainDeps {
-            apply_lock: lock,
+            apply_lock: lock.clone(),
             coordinator,
             drain_state: drain.clone(),
             segment: Some(probe.control.clone()),
@@ -12726,12 +12753,15 @@ fn segment_add_drain_rig(
     );
     SegmentAddDrainRig {
         apply,
+        lock,
         drain,
         converger,
+        bindings: bindings_rx,
+        segment_bindings,
         shutdown,
         _task: task,
         _probe: probe,
-        _carrier_tx: carrier_tx,
+        carrier_tx,
     }
 }
 
@@ -12798,6 +12828,196 @@ async fn repair_multi_step_add_keeps_the_later_segment_link_drained() {
     );
     tokio::time::sleep(Duration::from_secs(3600)).await;
     assert_later_segment_stayed_drained(&rig);
+    rig.shutdown.cancel();
+}
+
+/// The link coordinator probes an added segment whose link is up right after
+/// the commit, also if an earlier attempt failed and withdrew the binding.
+#[tokio::test(start_paused = true)]
+async fn added_segment_with_its_link_up_is_undrained_after_the_commit() {
+    for fail_at_call in [None, Some(1)] {
+        let baseline = load_runtime_test_config(&two_segment_toml(100, false), "baseline");
+        let candidate = load_runtime_test_config(&two_segment_toml(100, true), "candidate");
+        let rig = segment_add_drain_rig(&baseline, &baseline, false, fail_at_call);
+        rig.carrier_tx.send_modify(|carrier| {
+            Arc::make_mut(carrier).insert("bond1".to_string(), true);
+        });
+        if fail_at_call.is_some() {
+            rig.apply
+                .apply_config(&candidate)
+                .await
+                .expect_err("the first converge fails");
+            assert!(!rig.bindings.borrow().contains_key(&two_segment_esi_b()));
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+        rig.apply.apply_config(&candidate).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(rig.converger.observations.lock().unwrap().len(), 1);
+        assert!(rig.bindings.borrow().contains_key(&two_segment_esi_b()));
+        assert!(
+            rig.drain.reasons_for(two_segment_esi_b()).is_empty(),
+            "fail_at_call={fail_at_call:?}"
+        );
+        rig.shutdown.cancel();
+    }
+}
+
+/// The link of an added segment goes down while its change converges. The
+/// link coordinator must not release the seeded drain on the older state.
+#[tokio::test(start_paused = true)]
+async fn link_lost_during_the_converge_keeps_the_added_segment_drained() {
+    let baseline = load_runtime_test_config(&two_segment_toml(100, false), "baseline");
+    let candidate = load_runtime_test_config(&two_segment_toml(100, true), "candidate");
+    let rig = segment_add_drain_rig(&baseline, &baseline, false, None);
+    let set_bond1 = |up| {
+        rig.carrier_tx.send_modify(|carrier| {
+            Arc::make_mut(carrier).insert("bond1".to_string(), up);
+        });
+    };
+    set_bond1(true);
+    let apply = rig.apply.clone();
+    let applying = tokio::spawn(async move { apply.apply_config(&candidate).await });
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    set_bond1(false);
+    // The lock is fair: whoever queued during the converge goes first.
+    for _ in 0..3 {
+        let guard = rig.lock.lock().await;
+        assert_eq!(
+            rig.drain.reasons_for(two_segment_esi_b()),
+            BTreeSet::from([crate::evpn_es_drain::EsDrainReason::Link])
+        );
+        drop(guard);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    applying.await.unwrap().unwrap();
+    rig.shutdown.cancel();
+}
+
+/// An `auto-lacp` segment left with its LACP partner. A change that would
+/// put another segment on the same bond fails. The first segment's return
+/// still waits for the recovery hold-off.
+#[tokio::test(start_paused = true)]
+async fn failed_add_on_a_bond_keeps_the_departed_segments_holdoff() {
+    let auto = load_runtime_test_config(l2vni_auto_lacp_es_runtime_candidate_toml(), "baseline");
+    let fixed = l2vni_auto_lacp_es_runtime_candidate_toml()
+        .replace("\"auto-lacp\"", "\"00:00:00:00:00:00:00:00:00:02\"");
+    let fixed = load_runtime_test_config(&fixed, "candidate");
+    let rig = segment_add_drain_rig(&auto, &auto, false, Some(3));
+    let apply = rig
+        .apply
+        .clone()
+        .with_auto_lacp_esis(crate::config::AutoLacpEsis::default());
+    let esi = drain_rig_esi(0xaa);
+    let ready = || BTreeMap::from([("bond0".to_string(), esi)]);
+
+    for round in [ready(), BTreeMap::new()] {
+        apply
+            .publish_auto_lacp_round(round, false)
+            .await
+            .result
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(rig.drain.reasons_for(esi).is_empty());
+    }
+    apply
+        .apply_config(&fixed)
+        .await
+        .expect_err("the third converge fails");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    apply
+        .publish_auto_lacp_round(ready(), false)
+        .await
+        .result
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(29)).await;
+    assert_eq!(
+        rig.drain.reasons_for(esi),
+        BTreeSet::from([crate::evpn_es_drain::EsDrainReason::Link])
+    );
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(rig.drain.reasons_for(esi).is_empty());
+    rig.shutdown.cancel();
+}
+
+/// A decomposed change deletes segment B in its first step, and the second
+/// fails. The link coordinator must stop watching B's interface, and the
+/// segment actor must not apply it to a later B.
+#[tokio::test(start_paused = true)]
+async fn failed_step_after_a_committed_delete_retracts_the_deleted_binding() {
+    let baseline = load_runtime_test_config(&two_segment_toml(100, true), "baseline");
+    let candidate = load_runtime_test_config(&two_segment_toml(200, false), "candidate");
+    let rig = segment_add_drain_rig(&baseline, &baseline, false, Some(2));
+    rig.apply
+        .apply_config(&candidate)
+        .await
+        .expect_err("the second step fails");
+    for bindings in [&rig.bindings, &rig.segment_bindings] {
+        let bound: Vec<_> = bindings.borrow().keys().copied().collect();
+        assert_eq!(bound, [two_segment_esi_a()]);
+    }
+    rig.shutdown.cancel();
+}
+
+/// Link-drained segment A is replaced by segment B: A's deletion commits and
+/// B's addition fails. A then returns without an interface, so nothing would
+/// ever release a `Link` reason left over from its first life.
+#[tokio::test(start_paused = true)]
+async fn failed_replacement_does_not_leave_the_deleted_segment_link_drained() {
+    let esi_a = two_segment_esi_a();
+    let both = two_segment_toml(100, true);
+    let (head, segments) = both.split_once("[[ethernet_segments]]").unwrap();
+    let (_, segment_b) = segments.split_once("[[ethernet_segments]]").unwrap();
+    let only_b = format!("{head}[[ethernet_segments]]{segment_b}");
+    let only_a = two_segment_toml(100, false);
+    let baseline = load_runtime_test_config(&only_a, "baseline");
+    let replaced = load_runtime_test_config(&only_b, "replaced");
+    let unbound =
+        load_runtime_test_config(&only_a.replace("interface = \"bond0\"\n", ""), "unbound");
+    let rig = segment_add_drain_rig(&baseline, &baseline, false, Some(2));
+    rig.carrier_tx.send_modify(|carrier| {
+        Arc::make_mut(carrier).insert("bond0".to_string(), false);
+    });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        rig.drain.reasons_for(esi_a),
+        BTreeSet::from([crate::evpn_es_drain::EsDrainReason::Link])
+    );
+
+    rig.apply
+        .apply_config(&replaced)
+        .await
+        .expect_err("the add step fails");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    rig.apply.apply_config(&unbound).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(3600)).await;
+    assert!(rig.drain.reasons_for(esi_a).is_empty());
+    assert!(!rig.converger.actor_drained.borrow().contains(&esi_a));
+    rig.shutdown.cancel();
+}
+
+/// A divergent apply left uncommitted segment B running. A later failure
+/// without effect must keep B link-drained and its interface known.
+#[tokio::test(start_paused = true)]
+async fn failure_after_a_divergence_keeps_the_uncommitted_segment_drained() {
+    let esi_b = two_segment_esi_b();
+    let baseline = load_runtime_test_config(&two_segment_toml(100, false), "baseline");
+    let divergent = load_runtime_test_config(&two_segment_toml(100, true), "divergent");
+    let candidate = load_runtime_test_config(&two_segment_toml(200, false), "candidate");
+    let rig = segment_add_drain_rig(&baseline, &baseline, false, Some(2));
+    rig.converger
+        .diverge
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    for config in [&divergent, &candidate] {
+        rig.apply.apply_config(config).await.expect_err("fails");
+        assert!(
+            rig.drain
+                .reasons_for(esi_b)
+                .contains(&crate::evpn_es_drain::EsDrainReason::Link)
+        );
+        assert!(rig.segment_bindings.borrow().contains_key(&esi_b));
+        assert!(!rig.bindings.borrow().contains_key(&esi_b));
+    }
     rig.shutdown.cancel();
 }
 

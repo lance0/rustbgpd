@@ -981,9 +981,17 @@ against what it holds.
   falls back after it starts counts once. A selection hold is not counted.
 
 Before an ordinary pass changes a group's unicast table, it records the
-previously admitted keys for clean members whose writers are full. Eligible
-members of the same group share two table walks. Each member's mask excludes
-its own routes and any rows suppressed toward it by route-server controls.
+previously admitted keys for clean members whose writers are full. For one
+eligible member without route-server controls, the RIB can mark all keys
+in the group's recovery index and subtract that member's own routes. Building
+the first index still visits the whole table. A later member can reuse it
+without a table walk while another proof holds it and no keys have changed.
+If the member's input no longer proves every exclusion, the RIB checks the
+old table instead.
+
+Two or more eligible members of the same group share two table walks.
+Each mask excludes the member's own routes and any rows suppressed toward
+it by route-server controls.
 Per-client-best groups, VPN rows, members with an outbound prefix limit or
 exact export rejections, and members needing a separate baseline can still
 require an individual capture. With 8 or 32 eligible members, the test
