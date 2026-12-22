@@ -14,9 +14,9 @@
 //! - it is unicast-only route input of at most [`OVERTAKE_ROWS`] rows;
 //! - nothing from its own session is ahead, so per-session order holds;
 //! - everything ahead is on the passable allowlist ([`classify`]): another
-//!   session's `PeerUp`, `PeerDown`, a deleted neighbor's final cleanup
-//!   (`PeerDeleted`, `ReleasePeer`), unicast-only route input, or session
-//!   context staged for a session that has not registered. Any other kind
+//!   session's `PeerUp`, `PeerDown`, unicast End-of-RIB, a deleted neighbor's
+//!   final cleanup (`PeerDeleted`, `ReleasePeer`), unicast-only route input,
+//!   or context staged for a session that has not registered. Any other kind
 //!   is a barrier, and a new kind is a barrier until it is listed. Context
 //!   of a live session is a barrier too: it changes what later exports see
 //!   without resyncing earlier ones, or resends a table;
@@ -25,8 +25,8 @@
 //!   original request and its coalescing flag stay parked until dispatch;
 //! - none of its prefixes appears in a route message ahead, so cross-source
 //!   order on a shared prefix holds;
-//! - no `PeerUp`, `PeerDown` or cleanup ahead belongs to a peer whose Adj-RIB-In
-//!   holds one of its prefixes. Such a message resets that table, which can
+//! - no reset ahead belongs to a peer whose Adj-RIB-In holds one of its
+//!   prefixes. Even a partial reset (the stale sweep at End-of-RIB) can
 //!   withdraw the winning path for the prefix without naming it, and a
 //!   receiver would then see a different UPDATE sequence. The table must hold
 //!   no BGP-LS routes either: they can rank any prefix for a client with
@@ -95,11 +95,10 @@ const _: () = assert!(
         && crate::ingest_budget::FLEET_INGEST_ROUTES <= INSPECT_WORK_PER_SEAM
         && crate::ingest_budget::FLEET_INGEST_ROUTES <= PARK_ROW_LIMIT
 );
-/// Peers with a parked reset and a table that a candidate is checked
-/// against, at [`OVERTAKE_ROWS`] lookups each. An UPDATE behind more of them
-/// is not a candidate. A reset of a peer without a table, such as a client
-/// that reconnects after its routes were withdrawn, does not count.
-pub(super) const RESET_SESSIONS_LIMIT: usize = 64;
+
+// The last message may need to probe every preceding peer plus a running
+// departure. Even that reservation must fit a fresh seam.
+const _: () = assert!(PARK_LIMIT - 1 + PARK_LIMIT * OVERTAKE_ROWS <= INSPECT_WORK_PER_SEAM);
 
 /// What a parked message is to the messages behind it.
 enum Parked<'a> {
@@ -109,8 +108,7 @@ enum Parked<'a> {
         announced: &'a [Route],
         withdrawn: &'a [(Prefix, u32)],
     },
-    /// Session bring-up or teardown, or a deleted neighbor's final cleanup:
-    /// it resets the peer's Adj-RIB-In, and the rest names only that peer.
+    /// May remove routes from this peer's Adj-RIB-In without naming them.
     Reset(PeerId),
     /// Session context, naming the session it belongs to.
     Context(PeerId, u64),
@@ -133,7 +131,15 @@ fn classify(update: &RibUpdate, shape: RouteInput) -> Parked<'_> {
         RibUpdate::PeerUp { peer, .. }
         | RibUpdate::PeerDown { peer, .. }
         | RibUpdate::PeerDeleted { peer, .. }
-        | RibUpdate::ReleasePeer { peer } => Parked::Reset(*peer),
+        | RibUpdate::ReleasePeer { peer }
+        // The lane is closed while any selection gate can arm or release.
+        // Otherwise unicast End-of-RIB can sweep only this peer's stale paths.
+        | RibUpdate::EndOfRib {
+            peer,
+            afi: rustbgpd_wire::Afi::Ipv4 | rustbgpd_wire::Afi::Ipv6,
+            safi: rustbgpd_wire::Safi::Unicast,
+            ..
+        } => Parked::Reset(*peer),
         RibUpdate::RouteRefreshRequest {
             peer,
             afi: rustbgpd_wire::Afi::Ipv4 | rustbgpd_wire::Afi::Ipv6,
@@ -233,7 +239,7 @@ fn route_rows(update: &RibUpdate, shape: RouteInput) -> usize {
 struct Ahead {
     /// Counted session and route messages, by session.
     sessions: FastMap<PeerId, usize>,
-    /// Counted `PeerUp`, `PeerDown` and cleanup messages, by session.
+    /// Counted resets, including unicast End-of-RIB, by peer.
     resets: FastMap<PeerId, usize>,
     /// Refreshes can mix with independent route input, not with the
     /// bring-up/teardown lane. Both still count against their own session.
@@ -304,7 +310,7 @@ impl Ahead {
         true
     }
 
-    /// The tables the parked resets will clear. A peer without one has
+    /// The tables the parked resets may change. A peer without one has
     /// nothing to check: routes that would give it one are parked ahead and
     /// indexed, or are its own behind the reset.
     fn tables<'a>(
@@ -388,10 +394,9 @@ impl Ahead {
     }
 
     /// Whether `update`, which [`Self::could_pass`], shares no prefix with a
-    /// route message ahead or with the table of a session whose `PeerUp` or
-    /// `PeerDown` is ahead, and that table holds no BGP-LS routes; and the
-    /// table lookups spent deciding. Every
-    /// route message ahead must be hashed.
+    /// route message ahead or with the table of a peer with a parked reset,
+    /// and that table holds no BGP-LS routes. Charge prefix probes only for
+    /// tables visited. Every route message ahead must be hashed.
     fn passes(
         &self,
         update: &RibUpdate,
@@ -411,16 +416,15 @@ impl Ahead {
         {
             return (false, 0);
         }
+        let mut probes = 0;
         let held = self.tables(ribs).any(|rib| {
+            probes += announced.len() + withdrawn.len();
             // Optimal route reflection ranks every prefix by BGP-LS.
             rib.bgpls_len() > 0
                 || prefixes(announced, withdrawn)
                     .any(|prefix| rib.iter_prefix(&prefix).next().is_some())
         });
-        (
-            !held,
-            self.tables(ribs).count() * (announced.len() + withdrawn.len()),
-        )
+        (!held, probes)
     }
 }
 
@@ -639,15 +643,6 @@ impl ParkedPrimaries {
         work: &mut usize,
     ) -> bool {
         self.count_parked(1, live);
-        // One lookup per peer with a parked reset, charged below once the
-        // rows ahead are hashed: those may need a whole seam.
-        let resets = self.ahead.resets.len();
-        let tables = self.ahead.tables(ribs).count();
-        if tables > RESET_SESSIONS_LIMIT {
-            *work += resets;
-            self.tail_pending = false;
-            return true;
-        }
         let ahead = self.entries.len() - 1;
         // The rows not hashed yet are a returned head's and the newest ones.
         for at in (0..ahead.min(1)).chain((1..ahead).rev()) {
@@ -682,11 +677,12 @@ impl ParkedPrimaries {
             self.tail_pending = false;
             return true;
         };
-        // Worst case: every row of the tail against every table to be reset
-        // and the departure.
-        let tables = tables + usize::from(departure.is_some());
+        // Reserve before the first lookup. Each distinct reset peer may
+        // have a table, even if most reconnecting peers have none.
+        let resets = self.ahead.resets.len();
+        let tables = resets + usize::from(departure.is_some());
         let probes = resets + tables * route_rows(&tail.update, tail.shape);
-        if *work > 0 && *work + probes > INSPECT_WORK_PER_SEAM {
+        if *work + probes > INSPECT_WORK_PER_SEAM {
             return false;
         }
         self.tail_pending = false;
