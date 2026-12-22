@@ -1684,19 +1684,9 @@ impl PeerSession {
                     // peer must carry false here.
                     let peer_enhanced_refresh =
                         neg.peer_route_refresh && neg.peer_enhanced_route_refresh;
-                    // A zero time still lists the family for export and for
-                    // a running LLGR timer on rejoin (RFC 9494 §§4.2–4.3).
-                    // Only the next retention period uses the eligibility flag.
-                    let negotiated_llgr_families = neg
-                        .peer_llgr_families
-                        .iter()
-                        .map(|f| (f.afi, f.safi))
-                        .collect();
-                    let peer_llgr_families = if neg.peer_llgr_capable {
-                        neg.peer_llgr_families.clone()
-                    } else {
-                        Vec::new()
-                    };
+                    // Rejoin checks the actual tuples, even those with a zero
+                    // time that cannot start another retention period (§4.2).
+                    let peer_llgr_families = neg.peer_llgr_families.clone();
                     self.negotiated = Some(negotiated);
                     // Sync with the manager's latest stored desired state so a
                     // reconnect (TCP flap or disable/enable) within this task
@@ -1858,7 +1848,7 @@ impl PeerSession {
                             .as_ref()
                             .map(|n| n.negotiated_orf_recv.clone())
                             .unwrap_or_default(),
-                        negotiated_llgr_families,
+                        negotiated_llgr_families: export_profile.peer_llgr_families.to_vec(),
                     };
                     let registration = rustbgpd_rib::update::ExportRegistration::new(
                         self.rib_peer(),

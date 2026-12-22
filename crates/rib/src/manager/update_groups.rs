@@ -232,8 +232,8 @@ pub(super) struct GroupKey {
     /// classifier keeps VPN/RTC per-client-best combinations on the
     /// per-peer fallback with the existing `per_client_best` reason.
     per_client_best: bool,
-    /// Exact set of families the peer advertised LLGR for (RFC 9494
-    /// export-restriction input), sorted raw `(afi, safi)` values.
+    /// Families eligible for LLGR-stale export (RFC 9494 §4.3),
+    /// sorted raw `(afi, safi)` values.
     llgr_families: Vec<(u16, u8)>,
 }
 

@@ -603,11 +603,23 @@ fn fresh_route_to_non_llgr_ibgp_peer_unmodified() {
     );
 }
 
+fn offer_llgr(negotiated: &mut NegotiatedSession) {
+    negotiated.peer_capabilities = vec![
+        Capability::GracefulRestart {
+            restart_state: false,
+            notification: false,
+            restart_time: 120,
+            families: vec![],
+        },
+        Capability::LongLivedGracefulRestart(negotiated.peer_llgr_families.clone()),
+    ];
+}
+
 #[test]
 fn llgr_peer_keeps_llgr_stale_community() {
     for (remote_asn, capable, afi, local_prefs, no_export) in [
         (65001, true, Afi::Ipv4, vec![100], false),
-        (65001, true, Afi::Ipv6, vec![0], true),
+        (65001, true, Afi::Ipv6, vec![100], false),
         (65001, false, Afi::Ipv4, vec![0], true),
         (65002, true, Afi::Ipv4, vec![], false),
     ] {
@@ -621,6 +633,7 @@ fn llgr_peer_keeps_llgr_stale_community() {
                 stale_time: 3600,
                 forwarding_preserved: false,
             });
+            offer_llgr(&mut negotiated);
         }
         session.negotiated = Some(Arc::new(negotiated));
         let mut route = make_route(100);
@@ -1462,6 +1475,7 @@ fn llgr_stale_flag_llgr_capable_peers_keep_llgr_stale_without_no_export_or_lp0()
             stale_time: 3600,
         },
     ];
+    offer_llgr(&mut negotiated);
     internal_session.negotiated = Some(Arc::new(negotiated));
     let route = make_ibgp_llgr_route(
         Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24)),
@@ -1502,6 +1516,7 @@ fn llgr_stale_flag_llgr_capable_peers_keep_llgr_stale_without_no_export_or_lp0()
         forwarding_preserved: false,
         stale_time: 3600,
     }];
+    offer_llgr(&mut negotiated);
     external_session.negotiated = Some(Arc::new(negotiated));
     let attrs = external_session.prepare_outbound_attributes(
         &route,

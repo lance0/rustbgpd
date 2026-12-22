@@ -66,7 +66,7 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
 - The `NO_EXPORT` gate deliberately outranks RFC 9494 LLGR export eligibility:
   a route RECEIVED already carrying `NO_EXPORT` (the upstream §4.6 stale form
   is `LLGR_STALE` + `NO_EXPORT`) is suppressed toward eBGP peers in honor mode
-  even where the peer advertised the LLGR capability for the family. RFC 1997
+  even where the peer advertised the LLGR capability. RFC 1997
   is a MUST; LLGR eligibility only makes a stale route *deliverable*, it does
   not override the community's egress restriction.
 - The same predicate covers single-best plus Add-Path for unicast, VPN, and
@@ -1668,9 +1668,10 @@ Hard Reset encapsulates the original Cease reason and its data, preventing
 the helper from retaining rustbgpd's routes after protective teardown.
 An LLGR capability without any GR capability is ignored.
 
-A zero Long-Lived Stale Time does not remove a family from the capability.
-The peer can receive `LLGR_STALE` routes for that family (§4.3), without
-the `NO_EXPORT` and zero `LOCAL_PREF` applied to non-LLGR iBGP peers (§4.6).
+Export depends on the neighbor's capabilities, not its retention timers.
+A peer that sent both GR and LLGR can receive `LLGR_STALE` routes in any
+negotiated family (§4.3), even with no LLGR tuples (§3.1), without the
+`NO_EXPORT` and zero `LOCAL_PREF` applied to non-LLGR iBGP peers (§4.6).
 On reconnect, listing the family with a zero time leaves its original
 LLGR timer running until synchronization or expiry (§4.2).
 

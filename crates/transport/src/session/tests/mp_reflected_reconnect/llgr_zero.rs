@@ -11,6 +11,7 @@ const IP: Family = (Afi::Ipv4, Safi::Unicast);
 enum Offer {
     NoLlgr,
     NoGr,
+    Empty,
     Omitted,
     Positive,
     ZeroWithPositiveSibling,
@@ -63,13 +64,13 @@ async fn connect(
     };
     let other = if family == VPN { IP } else { VPN };
     let tuples = match offer {
-        Offer::NoLlgr => vec![],
+        Offer::NoLlgr | Offer::Empty => vec![],
         Offer::NoGr | Offer::Positive => vec![tuple(family, 600)],
         Offer::Omitted => vec![tuple(other, 600)],
         Offer::ZeroWithPositiveSibling => vec![tuple(family, 0), tuple(other, 600)],
         Offer::AllZero => vec![tuple(family, 0), tuple(other, 0)],
     };
-    if !tuples.is_empty() {
+    if !matches!(offer, Offer::NoLlgr) {
         capabilities.push(Capability::LongLivedGracefulRestart(tuples));
     }
     let open = rustbgpd_wire::OpenMessage {
@@ -125,13 +126,15 @@ enum Change {
     Withdrawn,
 }
 
-const OFFERS: [(Offer, bool); 6] = [
-    (Offer::NoLlgr, false),
-    (Offer::NoGr, false),
-    (Offer::Omitted, false),
-    (Offer::Positive, true),
-    (Offer::ZeroWithPositiveSibling, true),
-    (Offer::AllZero, true),
+// OPEN, accepts other sources' stale routes, lists this family on rejoin.
+const OFFERS: [(Offer, bool, bool); 7] = [
+    (Offer::NoLlgr, false, false),
+    (Offer::NoGr, false, false),
+    (Offer::Empty, true, false),
+    (Offer::Omitted, true, false),
+    (Offer::Positive, true, true),
+    (Offer::ZeroWithPositiveSibling, true, true),
+    (Offer::AllZero, true, true),
 ];
 
 // One route in one family. The FIFO barrier separates the drop, PeerUp and
@@ -256,10 +259,10 @@ async fn zero_time_helper_receives_another_sources_stale_path() {
             } else {
                 Change::Withdrawn
             };
-            for (offer, listed) in OFFERS {
+            for (offer, accepts, _) in OFFERS {
                 let (tx, mut sink, actor) =
                     Box::pin(drop_source(family, asn, offer, Offer::Positive)).await;
-                let expected = if listed { Change::Stale } else { fallback };
+                let expected = if accepts { Change::Stale } else { fallback };
                 assert_eq!(
                     changes(&tx, &mut sink, family).await,
                     [expected],
@@ -274,7 +277,12 @@ async fn zero_time_helper_receives_another_sources_stale_path() {
 #[tokio::test]
 async fn zero_time_does_not_start_retention_on_drop() {
     for family in [VPN, IP] {
-        for offer in [Offer::AllZero, Offer::ZeroWithPositiveSibling, Offer::NoGr] {
+        for offer in [
+            Offer::Empty,
+            Offer::AllZero,
+            Offer::ZeroWithPositiveSibling,
+            Offer::NoGr,
+        ] {
             let (tx, mut sink, actor) =
                 Box::pin(drop_source(family, 65001, Offer::Positive, offer)).await;
             assert_eq!(
@@ -284,6 +292,20 @@ async fn zero_time_does_not_start_retention_on_drop() {
             );
             actor.abort();
         }
+    }
+}
+
+#[tokio::test]
+async fn second_drop_before_eor_with_both_times_zero_ends_retention() {
+    for family in [VPN, IP] {
+        let (tx, mut sink, actor) =
+            Box::pin(drop_source(family, 65001, Offer::Positive, Offer::Positive)).await;
+        assert_eq!(changes(&tx, &mut sink, family).await, [Change::Stale]);
+        let (mut source, _socket) = connect(&tx, 2, 2, 65001, family, Offer::AllZero).await;
+        assert_eq!(changes(&tx, &mut sink, family).await, []);
+        source.drive_fsm(Event::TcpConnectionFails).await;
+        assert_eq!(changes(&tx, &mut sink, family).await, [Change::Withdrawn]);
+        actor.abort();
     }
 }
 
@@ -313,7 +335,7 @@ async fn denied_replay_with_zero_llst_withdraws_the_retained_path_before_eor() {
 async fn listed_zero_on_rejoin_keeps_the_running_timer_until_eor() {
     for family in [VPN, IP] {
         for asn in [65001, 65002] {
-            for (offer, listed) in OFFERS {
+            for (offer, _, listed) in OFFERS {
                 let (tx, mut sink, actor) =
                     Box::pin(drop_source(family, asn, Offer::Positive, Offer::Positive)).await;
                 assert_eq!(changes(&tx, &mut sink, family).await, [Change::Stale]);

@@ -246,8 +246,7 @@ pub fn validate_open(
         })
         .collect();
     // Without a GR-listed family, retaining this peer's routes requires
-    // a positive LLST (§4.2). Keep zero-time tuples for re-establishment
-    // and for advertising other peers' LLGR-stale routes (§4.3).
+    // a positive LLST (§4.2). Keep zero-time tuples for re-establishment.
     let peer_llgr_capable = peer_llgr_capable
         && !peer_llgr_families.is_empty()
         && (peer_gr_capable || peer_llgr_families.iter().any(|f| f.stale_time > 0));

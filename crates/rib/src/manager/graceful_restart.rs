@@ -1604,13 +1604,17 @@ impl RibManager {
     /// LLST still identifies paths subject to RFC 9494 §4.2. After resolving
     /// omitted waiter families, sweep only LLGR paths for any remaining
     /// omissions. The new session has neither synchronized nor timed out.
-    pub(super) fn remove_unlisted_llgr_paths(&mut self, peer: PeerId, listed: &[(Afi, Safi)]) {
+    pub(super) fn remove_unlisted_llgr_paths(
+        &mut self,
+        peer: PeerId,
+        listed: impl Fn((Afi, Safi)) -> bool,
+    ) {
         let omitted: Vec<_> = self
             .llgr_stale_deadlines
             .for_peer(peer)
             .iter()
             .map(|&((_, afi, safi), _)| (afi, safi))
-            .filter(|family| !listed.contains(family))
+            .filter(|family| !listed(*family))
             .collect();
         if omitted.is_empty() {
             return;

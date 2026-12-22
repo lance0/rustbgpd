@@ -55,7 +55,7 @@ pub(crate) struct SessionExportProfile {
     extended_nexthop_vpnv4: bool,
     extended_nexthop_labeled_ipv4: bool,
     add_path_send_families: Arc<[(Afi, Safi)]>,
-    peer_llgr_families: Arc<[(Afi, Safi)]>,
+    pub(super) peer_llgr_families: Arc<[(Afi, Safi)]>,
     local_addr: Option<IpAddr>,
     scoped_link_local_peer: bool,
     link_local_next_hop: bool,
@@ -144,6 +144,24 @@ thread_local! {
     /// which is process-wide.
     pub(super) static IPV6_NEXT_HOP_FALLBACKS: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
+}
+
+/// RFC 9494 §§4.3, 4.5, 4.6: the capabilities identify a helper. Their
+/// tuples govern retention of its own paths, not receipt of stale paths.
+fn llgr_export_families(neg: &super::NegotiatedSession) -> &[(Afi, Safi)] {
+    use rustbgpd_wire::Capability;
+    let caps = &neg.peer_capabilities;
+    if caps
+        .iter()
+        .any(|c| matches!(c, Capability::LongLivedGracefulRestart(_)))
+        && caps
+            .iter()
+            .any(|c| matches!(c, Capability::GracefulRestart { .. }))
+    {
+        &neg.negotiated_families
+    } else {
+        &[]
+    }
 }
 
 impl SessionExportProfile {
@@ -285,13 +303,8 @@ impl SessionExportProfile {
             peer_llgr_families: Arc::from(
                 session
                     .negotiated
-                    .as_ref()
-                    .map(|neg| {
-                        neg.peer_llgr_families
-                            .iter()
-                            .map(|entry| (entry.afi, entry.safi))
-                            .collect::<Vec<_>>()
-                    })
+                    .as_deref()
+                    .map(llgr_export_families)
                     .unwrap_or_default(),
             ),
             local_addr,
