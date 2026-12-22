@@ -2264,7 +2264,7 @@ mod validation_posture_tests {
         let accept = TermAction::Permit(RouteModifications::default());
         let invalid = MatchExpr::And(vec![
             MatchExpr::True,
-            MatchExpr::RpkiIs(RpkiValidation::Invalid),
+            MatchExpr::Not(Box::new(MatchExpr::RpkiIs(RpkiValidation::Valid))),
         ]);
         let mut chain = CompiledChain::empty();
         chain.policies = vec![
