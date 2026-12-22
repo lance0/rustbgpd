@@ -161,6 +161,13 @@ The recipes intentionally expose their direct commands:
 - `just check-update-groups` checks the [update group model](formal/update-groups/README.md)
   with TLC: what each client has been sent when it falls behind, reconnects or
   changes groups. It is also optional, requires Java and takes about a minute.
+- `just check-owed-withdrawals` checks the
+  [withdrawal model](formal/owed-withdrawals/README.md) with TLC: what a slow
+  client keeps through a refresh, policy change or move between groups.
+  It is optional, requires Java and takes about a minute.
+- `just check-route-request` checks the [route request model](formal/route-request/README.md)
+  with TLC: RT-Constrain membership, prefix filters, withdrawals and the markers
+  that complete a table. It is optional, requires Java and takes about a minute.
 - `just check-session-takeover` checks the
   [model of session takeover](formal/session-takeover/README.md) with TLC:
   collisions, early reconnects, range members and retained routes. It is also
