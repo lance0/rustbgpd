@@ -591,9 +591,9 @@ pub(crate) struct FibKernelSnapshot {
     /// row and 1+ for its alias index. A positional DELROUTE cannot prove it
     /// selects such a row, so deletion treats it as a conflict.
     pub(crate) reordered_multipath: BTreeSet<(FibRouteKey, usize)>,
-    /// `(key, row)` for dumped BGP rows that used a nexthop object
-    /// (`RTA_NH_ID`). Linux `ip6_route_del` selects an earlier such row before
-    /// checking the inline gateway or interface, so it is a delete conflict.
+    /// `(key, row)` for routes using a nexthop object (`RTA_NH_ID`).
+    /// A compatibility dump can also show the same gateway as an inline
+    /// route, but rustbgpd only installs inline next hops.
     pub(crate) nexthop_object_rows: BTreeSet<(FibRouteKey, usize)>,
 }
 
@@ -605,13 +605,18 @@ impl FibKernelRoute {
 
 impl FibKernelSnapshot {
     pub(crate) fn contains_owned(&self, first: &FibKernelRoute, route: &FibRoute) -> bool {
-        first.matches(route)
+        let owned = |index, row: &FibKernelRoute| {
+            row.matches(route) && !self.nexthop_object_rows.contains(&(route.key, index))
+        };
+        owned(0, first)
             || self
                 .aliases
                 .get(&route.key)
-                .is_some_and(|rows| rows.iter().any(|row| row.matches(route)))
+                .is_some_and(|rows| rows.iter().enumerate().any(|(i, row)| owned(i + 1, row)))
     }
 
+    /// Unlike ownership, selector conflicts include nexthop objects:
+    /// Linux `ip6_route_del` can select one before checking the gateway.
     /// A delete can select an earlier overlapping BGP group. Also check
     /// later aliases: the dump projection omits details such as preferred
     /// source, so two exact matches cannot identify which one we installed.
