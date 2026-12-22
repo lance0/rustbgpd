@@ -22,14 +22,8 @@ const EMPTY: &[u8] = include_bytes!("../seeds/ribdiff_snapshot/empty.ndjson");
 const V1_MINIMAL: &[u8] = include_bytes!("../seeds/ribdiff_snapshot/v1-minimal.ndjson");
 const MANY_ROUTES: &[u8] = include_bytes!("../seeds/ribdiff_snapshot/many-routes.ndjson");
 
-fn retained_routes(
-    snapshot: &rustbgpctl::ribdiff_snapshot::SnapshotData,
-) -> usize {
-    snapshot
-        .peers
-        .values()
-        .map(|peer| peer.records.len())
-        .sum()
+fn retained_routes(snapshot: &rustbgpctl::ribdiff_snapshot::SnapshotData) -> usize {
+    snapshot.peers.values().map(|peer| peer.records.len()).sum()
 }
 
 fuzz_target!(|data: &[u8]| {
@@ -47,6 +41,10 @@ fuzz_target!(|data: &[u8]| {
         &[],
     );
     let Ok(snapshot) = unfiltered else {
+        assert!(
+            ![FROM_MRT, FROM_BMP, RR_FROM_BMP, BIRD_M83, EMPTY, V1_MINIMAL].contains(&data),
+            "the parser refused a valid seed"
+        );
         // A refusal under one filter set must still exercise the filtered path
         // without panicking.
         let _ = parse_snapshot(
@@ -60,16 +58,7 @@ fuzz_target!(|data: &[u8]| {
         );
         if data == MANY_ROUTES {
             assert!(
-                parse_snapshot(
-                    data,
-                    path,
-                    65,
-                    MAX_INPUT_BYTES,
-                    &[],
-                    &BTreeSet::new(),
-                    &[]
-                )
-                .is_ok(),
+                parse_snapshot(data, path, 65, MAX_INPUT_BYTES, &[], &BTreeSet::new(), &[]).is_ok(),
                 "the 65-route seed must parse when the cap is 65"
             );
         }
@@ -145,9 +134,10 @@ fuzz_target!(|data: &[u8]| {
         let filtered_retained = retained_routes(&filtered);
         assert!(filtered_retained <= retained);
         assert!(filtered.peers.values().all(|bucket| {
-            bucket.records.iter().all(|(_, _, route)| {
-                route.attrs.med.is_none() && route.attrs.unknown.is_empty()
-            })
+            bucket
+                .records
+                .iter()
+                .all(|(_, _, route)| route.attrs.med.is_none() && route.attrs.unknown.is_empty())
         }));
     }
 });
