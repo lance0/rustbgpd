@@ -89,6 +89,11 @@ pub use session::import_decision_cache::{
 // LAN-472: rejected-route retention types crossing into the api +
 // binary layers (PeerManagerCommand reply, PolicyService mapping).
 pub use session::rejected_routes::{RejectedRouteEntry, RejectedRoutesReply};
+// Pre-policy retention read types, for the same two layers.
+pub use session::pre_policy::{
+    PRE_POLICY_MAX_PAGE_SIZE, PrePolicyAction, PrePolicyFamily, PrePolicyGap, PrePolicyNextHopSelf,
+    PrePolicyPage, PrePolicyReader, PrePolicyRoute, PrePolicyVersion,
+};
 pub use session::{connect_authenticated, preflight_authenticated_dial};
 pub use socket_opts::{
     TcpAoInfoSnapshot, TcpAoKeyState, TcpAoSupport, clear_gtsm_v6, probe_tcp_ao_support, set_gtsm,

@@ -1169,6 +1169,7 @@ _arguments "${_arguments_options[@]}" : \
 '(--age)--count[Print only the number of matching received routes]' \
 '(--rejected)--age[Append the original route receive age]' \
 '(--count)--rejected[Show the retained rejected routes with their reject reasons instead of the accepted Adj-RIB-In (the looking-glass filtered-route view; \[policy.reject_retention\])]' \
+'(--count --age --rejected)--pre-policy[Show every unicast route import policy was given, accepted or rejected, with its received attributes (needs retain_pre_policy)]' \
 '-l[Show longer (more specific) prefixes matching --prefix]' \
 '--longer[Show longer (more specific) prefixes matching --prefix]' \
 '(--json-lines)-j[Output in JSON format]' \
@@ -1207,6 +1208,7 @@ _arguments "${_arguments_options[@]}" : \
 '(--age)--count[Print only the number of matching received routes]' \
 '(--rejected)--age[Append the original route receive age]' \
 '(--count)--rejected[Show the retained rejected routes with their reject reasons instead of the accepted Adj-RIB-In (the looking-glass filtered-route view; \[policy.reject_retention\])]' \
+'(--count --age --rejected)--pre-policy[Show every unicast route import policy was given, accepted or rejected, with its received attributes (needs retain_pre_policy)]' \
 '-l[Show longer (more specific) prefixes matching --prefix]' \
 '--longer[Show longer (more specific) prefixes matching --prefix]' \
 '(--json-lines)-j[Output in JSON format]' \
@@ -3700,7 +3702,8 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 '*--policy=[Candidate policy, a name or call form such as "customer-in(200)"; repeat in chain order to compare a whole candidate chain]:POLICIES:_default' \
 '--replace=[Installed chain member that the single --policy replaces; every other installed member stays in place]:MEMBER:_default' \
-'--neighbor=[Export target whose installed chain is the baseline]:NEIGHBOR:_default' \
+'--neighbor=[Neighbor whose installed chain is the baseline]:NEIGHBOR:_default' \
+'--direction=[Which of the neighbor'\''s chains to compare]:DIRECTION:(import export)' \
 '-a+[Address family filter (ipv4_unicast, ipv6_unicast)]:FAMILY:_default' \
 '--family=[Address family filter (ipv4_unicast, ipv6_unicast)]:FAMILY:_default' \
 '--limit=[Maximum routes to evaluate (default\: every route in the snapshot)]:LIMIT:_default' \
@@ -7294,7 +7297,7 @@ _rbgp__subcmd__help__subcmd__policy_commands() {
 'check:Check an \`.rpol\` policy file locally (parse, typecheck, tests)' \
 'fmt:Format \`.rpol\` files in the one canonical style' \
 'test:Dry-run a candidate \`.rpol\` policy against the live RIB' \
-'compare:Compare a candidate export chain with the one installed for a peer' \
+'compare:Compare a candidate chain with the one installed for a peer' \
 'get:Show one TOML policy definition by name' \
 'set:Set (create or replace) a policy from a JSON file' \
 'delete:Delete a policy by name' \
@@ -7875,7 +7878,7 @@ _rbgp__subcmd__policy_commands() {
 'check:Check an \`.rpol\` policy file locally (parse, typecheck, tests)' \
 'fmt:Format \`.rpol\` files in the one canonical style' \
 'test:Dry-run a candidate \`.rpol\` policy against the live RIB' \
-'compare:Compare a candidate export chain with the one installed for a peer' \
+'compare:Compare a candidate chain with the one installed for a peer' \
 'get:Show one TOML policy definition by name' \
 'set:Set (create or replace) a policy from a JSON file' \
 'delete:Delete a policy by name' \
@@ -8010,7 +8013,7 @@ _rbgp__subcmd__policy__subcmd__help_commands() {
 'check:Check an \`.rpol\` policy file locally (parse, typecheck, tests)' \
 'fmt:Format \`.rpol\` files in the one canonical style' \
 'test:Dry-run a candidate \`.rpol\` policy against the live RIB' \
-'compare:Compare a candidate export chain with the one installed for a peer' \
+'compare:Compare a candidate chain with the one installed for a peer' \
 'get:Show one TOML policy definition by name' \
 'set:Set (create or replace) a policy from a JSON file' \
 'delete:Delete a policy by name' \

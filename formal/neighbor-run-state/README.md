@@ -1,0 +1,114 @@
+# When one neighbor may run
+
+Run `just check-neighbor-run-state` from the repository root to check the [model](RunState.tla) of who decides whether one neighbor runs. This is a local check, not a CI gate.
+
+Use a JDK (tested with OpenJDK 21), Bash and GNU coreutils; curl is needed for the first run only. [`formal/tlc.sh`](../tlc.sh) downloads TLA+ tools 1.7.4 once and verifies the pinned SHA-256. For offline use set `TLA2TOOLS_JAR` to that jar. Two TLC runs share the machine at a time, each with four workers and a 1 GiB heap. The whole recipe takes about a minute.
+
+## What it covers
+
+One static neighbor, its session with a bounded command queue, and everything that starts or stops that session:
+
+- an operator's enable, disable, delete and add
+- `admin_down` in a reload, and the undo of a reload that fails later
+- the prefix-limit latch, its countdown and its one automatic restart
+- the late stop: a `Stop` that found no room and waits in line
+- strict and non-strict BFD, with their holds and retries
+- session crashes and the crash latch
+
+TLC checks the model. It does not run the Rust code. The recipe also checks that TLC takes every action. The table at the end was made by hand; nothing checks it, so it can go stale.
+
+| Property | Meaning |
+|---|---|
+| `Enabled` | The manager holds the neighbor enabled exactly when the last accepted decision was to run it and no latch holds it. |
+| `Runs` | Once the queue, the notices and BFD's reports are settled, an enabled neighbor runs and would dial again by itself, unless BFD holds it and is not up. |
+| `Gated` | Once they are settled, a neighbor with strict BFD does not dial while its BFD session is not up. |
+| `StaysStopped` | Once they are settled, a disabled neighbor is stopped. With `Enabled`, only an enable starts it again. |
+| `StopFirst` | No `Start` enters the queue while an earlier `Stop` waits for room. |
+| `Undone` | An undone reload leaves the neighbor as it was: present or not, enabled or not, with its settings, its latch and its countdown. |
+| `OneAttempt` | A countdown runs exactly while the one automatic attempt is owed: the neighbor was meant to run when it exceeded its limit, an interval was configured, and nothing has used or canceled the attempt. |
+| `Restarts` | A countdown ends. A late stop can defer the attempt, but not forever. |
+
+All but `Restarts` are invariants. `Restarts` is a temporal property and relies on the fairness stated in the module. The variable `g` records what should happen from the decisions alone; only the properties read it.
+
+`Undone` has four exceptions:
+
+- The neighbor also exceeded the limit from before the reload, or exceeded a limit twice during it.
+- It reached the crash latch.
+- Its queue had no room for the restart. The rejection then names it.
+- The session that exceeded the candidate's lower limit had itself started during the reload, because the reload rebuilt it or it crashed. rustbgpd names such a neighbor in the rejection and leaves it stopped. TLC finds this at once without the exception.
+
+## Bounds
+
+| Run | Queue | BFD | Reload |
+|---|---|---|---|
+| `two-slots` | 2 commands | none, non-strict | every kind |
+| `strict-bfd` | 1 command | strict | every kind |
+| `countdown-ends` (`Restarts`) | 1 command | none | in place |
+
+The real queue holds eight commands. A stop finds no room when the queue is full, whatever its size, and two slots are enough for another command to enter ahead of a waiting one. `strict-bfd` uses one slot to keep the recipe short; the same run with two slots has 4.8 million states and also passes, in about half a minute by itself.
+
+Two crashes set the crash latch instead of three (one in `countdown-ends`), and a latched neighbor does not crash again. At most two notices wait at a time. There is no limit on the number of commands, reloads or breaches, or on trace length.
+
+## Seeded defects
+
+Each run removes one rule or edits the model, and must fail with the named property alone.
+
+| Defect | Property |
+|---|---|
+| `late-stop` (shipped): a disable that finds no room drops its `Stop` | `StaysStopped` |
+| `start-after-late-stop`: an enable, or strict BFD's release after it, does not wait for the late stop | `StopFirst` |
+| `restart-after-late-stop`: the automatic restart does not wait for it, with and without strict BFD | `StopFirst` |
+| `rearm-after-undo`: the reload had disabled the neighbor when its breach was handled, so the undone reload loses the automatic restart | `OneAttempt` |
+| `restart-after-undo` (shipped): a neighbor stopped only by a limit that was undone stays stopped | `Undone` |
+| `restore-countdown`: the undo does not put back a countdown the reload canceled | `Undone` |
+| `disabled-has-no-countdown` (shipped): a breach during the reload leaves a countdown on a neighbor the undo disables again, in place or rebuilt | `OneAttempt` |
+| `undone-interval-kept`: only the undone reload had configured an interval, but its countdown stays | `OneAttempt` |
+| `no-restart-after-disable` (shipped): a breach reported after a disable arms a restart | `OneAttempt` |
+| `recheck-replaces-start` (shipped): an enable replaces a `Start` that BFD still owed the session, and the next BFD failure is not sent to the session | `Gated` |
+| `crash-latch-ends-countdown`: the countdown lifts a crash latch | `Enabled` |
+| `bfd-start-not-retried`: BFD's `Start` finds no room and is forgotten | `Runs` |
+| `late-stop-never-sent`: the waiting stop never gets its turn | `Restarts` |
+
+This model found `disabled-has-no-countdown`, `undone-interval-kept` and `recheck-replaces-start`. The second never restarted the neighbor, but the rejection announced a restart. Under `src/peer_manager/tests`, `disable_timeout.rs` has unit tests for the first two, the late stop and the lost restart, `bfd.rs` for the third, and `rolled_back_limit.rs` for the undone limit.
+
+## Action map
+
+| Model | Implementation |
+|---|---|
+| `Take` | `handle_remaining_command`, `manual_stop` in `session/commands.rs` |
+| `LateStop` | the task `disable_peer` spawns; `late_stop_pending` in `peer_table.rs` |
+| `Connect`, `Drop` | `drive_fsm` in `session/fsm.rs`; `stop_requested` in `session/mod.rs` |
+| `Breach` | the prefix-limit close in `session/mod.rs`, which sends `MaxPrefixExceeded` |
+| `Crash` | a session task that ends without a shutdown request (`TaskExited`) |
+| `BreachNotice` | `handle_one_session_notification`, `finish_notification_round` in `notifications.rs`; `install_max_prefix_latch` |
+| `CrashNotice` | `handle_session_task_exit`, `latch_crashed_peer` in `notifications.rs`; `keep_bfd_hold_across_replacement` |
+| `Enable`, `StartEnabled` | `enable_peer`, `start_enabled_peer` |
+| `DisableByOperator`, `Disable` | `disable_peer` |
+| `Delete`, `Detach` | `delete_peer`, `detach_prepared`, `delete_detached_peers`, `settle_peer_delete` |
+| `ReAdd`, `Add` | `add_peer_impl`, `add_peer_with_scope_admission` |
+| `Timer` | `handle_due_max_prefix_restarts`, `restart_max_prefix_peers` |
+| `BfdUp`, `BfdDown`, `BfdFail`, `BfdRevoke` | `BfdStateChange`, `is_genuine_down` in `src/bfd_runtime.rs` |
+| `SetBfd`, `Mark` | `set_bfd_peer_disabled`; `mark_bfd_withheld`, `recheck_bfd_permission` |
+| `BfdNotice`, `Release`, `HoldBgp`, `Send` | `handle_bfd_state_change`, `release_bgp_bfd_hold`, `hold_bgp_for_bfd`, `enqueue_bfd_command` |
+| `BfdRetry` | `retry_bfd_commands_of` |
+| `Begin` | `apply_reload_generation`, `enabled_before_change`, `capture_limit_rollback`, `prepare_bfd_reload` |
+| `ApplyLimit`, `UndoLimit` | `UpdateRuntimeConfig`, or the limits paired with an import policy install |
+| `ApplyHot`, `UndoHot` | `apply_hot_update`, `config_admin_enable`, `rearm_max_prefix_restart`, `restore_max_prefix_latch` |
+| `ApplyReplace`, `UndoReplace` | `reconfigure_peer_classified`, `replace_max_prefix_restart`, `restore_peer_reshape_priors` |
+| `ApplyRemove`, `UndoRemove` | steps 4 and the re-add in `unwind_reload_generation`; `install_deleted_incidents` |
+| `ApplyAdd`, `UndoAdd` | step 6 of `apply_resolved_generation`, and `unwind_reload_generation` |
+| `Commit`, `Abort` | `commit_bfd_reload_with_ack`, `abort_bfd_reload` in `bfd.rs` |
+| `Settle` | `finish_limit_rollback` |
+
+Session paths are relative to `crates/transport/src`. The BFD functions the manager calls are in `src/peer_manager/bfd.rs`, the reload steps in `generation.rs` beside it, and the rest in `lifecycle.rs`.
+
+## What the model leaves out
+
+- Real time. A send that waits up to 500 ms is one step: it succeeds in a state with room and can time out in one without. The model says that a countdown ends in one attempt, not when.
+- Failures that fence the daemon, such as an undo whose `Start` finds no room. The daemon exits, so the trace ends there. Whether every such failure is reported as one is not checked.
+- Routes and policies. A breach can happen whenever the session is up. A neighbor stopped because an import policy that was undone let in more routes counts as a genuine prefix-limit stop: rustbgpd names it in the rejection and does not restart it.
+- Other neighbors. A reload that changes only others can still fail and be undone.
+- Edits to a neighbor's BFD settings, link events and the BFD scope of link-local neighbors.
+- Dynamic and interface-only neighbors, inbound connections and collisions, dampening, and graceful restart.
+- Config transactions and peer-group edits. They share the primitives for one neighbor but have their own undo, and an operator can enable or disable a neighbor between their steps.
+- The rest of a reload. See the [reload generation model](../reload/README.md).

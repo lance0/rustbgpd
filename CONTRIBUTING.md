@@ -133,6 +133,10 @@ The recipes intentionally expose their direct commands:
   with TLC, including completion under sustained input. It requires Java.
 - `just check-reload-model` checks the [reload generation model](formal/reload/README.md)
   with TLC. It is also optional, requires Java and takes about two minutes.
+- `just check-neighbor-run-state` checks the
+  [model of when one neighbor may run](formal/neighbor-run-state/README.md)
+  with TLC: enable and disable, prefix-limit stops, BFD and reload rollback.
+  It is also optional, requires Java and takes about a minute.
 - `just check-config-transaction` checks the
   [config transaction model](formal/config-transaction/README.md) with TLC:
   commit-confirm, the restart journal and failures at any step. It is also

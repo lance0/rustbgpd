@@ -1131,6 +1131,72 @@ async fn takeover_is_refused_once_the_group_has_settings_for_the_next_session() 
     rib_task.abort();
 }
 
+/// A reload that changes only a set no policy uses keeps the member's
+/// installed chains. They differ from newly resolved ones in source, not in
+/// behavior, so the takeover stays available.
+#[tokio::test]
+async fn takeover_survives_a_reload_that_keeps_the_installed_policies() {
+    let dir = tempfile::tempdir().unwrap();
+    let load = |unused: &str| {
+        let policy = format!(
+            "prefix-set unused {{ {unused} }}\n\
+             policy members {{ term all {{ set med 10; accept }} }}"
+        );
+        std::fs::write(dir.path().join("members.rpol"), policy).unwrap();
+        let path = dir.path().join("config.toml");
+        let config = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[policy]
+rpol_files = ["members.rpol"]
+
+[peer_groups.ix-members]
+import_policy_chain = ["members"]
+export_policy_chain = ["members"]
+
+[[dynamic_neighbors]]
+prefix = "127.0.0.0/8"
+peer_group = "ix-members"
+remote_asn = 0
+"#;
+        std::fs::write(&path, config).unwrap();
+        crate::config::Config::load_with_diagnostics(path.to_str().unwrap()).unwrap()
+    };
+    let (mut mgr, _rib_tx, rib_task) = manager_with_rib();
+    mgr.current_config = load("192.0.2.0/24");
+    mgr.dynamic_ranges = PeerManager::parse_dynamic_ranges(&mgr.current_config);
+    let mut old = accept(&mut mgr).await;
+    establish_restarting(&mut mgr, &mut old).await;
+    let installed = mgr.peers[&key(MEMBER)].import_policy.clone();
+
+    let candidate = load("198.51.100.0/24");
+    let actions = crate::config::plan_reload_peer_actions(&mgr.current_config, &candidate).unwrap();
+    let outcome = Box::pin(mgr.apply_reload_generation(
+        candidate.clone(),
+        actions,
+        crate::config::PreparedDatasetGeneration::default(),
+    ))
+    .await;
+    assert!(
+        matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(mgr.current_config, candidate);
+    let member = &mgr.peers[&key(MEMBER)];
+    assert_eq!(member.import_policy, installed);
+
+    assert!(mgr.dynamic_takeover_admitted(&key(MEMBER)));
+    let (_new, session) = start_takeover(&mut mgr, restarting_open(MEMBER_ASN)).await;
+    assert_eq!(mgr.peers[&key(MEMBER)].session_id(), session);
+    rib_task.abort();
+}
+
 /// A member's reconnect while Established spends an accept token like any
 /// other dynamic accept (ADR-0120), so it cannot start candidate sessions
 /// faster than the limiter admits.

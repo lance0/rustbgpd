@@ -55,7 +55,7 @@ Eligible reads may run between outbound slices and inside owned work, once they 
 
 | Class | Model caller | Variants |
 |---|---|---|
-| Eligible, cancelable | `read` | `QueryState`, `QueryImportPolicyTermHits`, `ExplainImportPolicy`, `ListRejectedRoutes` |
+| Eligible, cancelable | `read` | `QueryState`, `QueryImportPolicyTermHits`, `ExplainImportPolicy`, `ListRejectedRoutes`, `ListPrePolicyRoutes` |
 | Eligible, sends a frame | `refresh` | `SendRouteRefresh` |
 | Barrier, cancelable | `snapshot` | `ConfirmDownImport`, `QueryWarmCheckpointState` |
 | Barrier with its own wait | `replay` | `ReplayOutbound` |

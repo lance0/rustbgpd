@@ -646,7 +646,8 @@ Every affected peer is checked before any peer is modified, and one
 unqualified peer rejects the whole edit:
 
 - an Established peer that never negotiated RFC 2918 Route Refresh is
-  rejected. Bounce the session (`rbgp neighbor <addr> disable --reason
+  rejected, unless [`retain_pre_policy`](#keep-pre-policy-routes-retain_pre_policy)
+  keeps all its routes. Bounce the session (`rbgp neighbor <addr> disable --reason
   "rfc8212 policy transition"` then `rbgp neighbor <addr> enable`) or let it
   reconnect — it relearns everything under the new chain — then reapply.
 - a peer that is down while the RIB still holds its graceful-restart or
@@ -1156,6 +1157,7 @@ complete atomic block. There is no probe or automatic legacy fallback.
 | `next_hop_ownership`   | string   | no       | --      | ADR-0107 pre-policy NEXT_HOP ownership enforcement for route-server clients (RFC 7948 §4.8). `"strict_peer"` accepts a unicast announcement only when its complete wire next-hop identity is the advertising session's own address; non-conforming announcements are rejected before import policy (fail-closed, treat-as-withdraw). Requires `route_server_client = true`; inherits from the peer-group (see below) |
 | `interpret_rfc1997`    | bool     | no       | (derived) | Honor RFC 1997 `NO_EXPORT`/`NO_EXPORT_SUBCONFED` at egress: routes received with either community are not advertised to this neighbor when it is eBGP. Default: `true` unless `route_server_client = true` (route servers pass communities through transparently and let members enforce them). Inherits from the peer-group; set explicitly to override either default (see below) |
 | `accept_origin_validation_state` | bool | no | `false` | Accept RFC 8097 Origin Validation State Extended Communities from external (eBGP) peers. Default `false` drops these communities from received routes before policy evaluation and before the route enters the RIB; other extended communities are preserved and route-server clients and iBGP peers keep them. Inherits from the peer-group (see below) |
+| `retain_pre_policy` | bool | no | `false` | Keep the IPv4 and IPv6 unicast routes this neighbor sends as import policy receives them, accepted or rejected. Import policy changes then run over the kept routes instead of asking the neighbor for a route refresh. Costs memory; set a received-prefix limit with it. Applied without a session reset. Outside the v1 inventory. Inherits from the peer-group (see [below](#keep-pre-policy-routes-retain_pre_policy)) |
 | `rs_control_communities` | bool   | no       | (derived) | Interpret RFC 7947 §2.3.2 / RFC 8195 route-server control communities set by this member: per-target announce suppression, announce-only overrides, and prepend toward a target, keyed on the *target* peer's ASN. Acted-on control communities are scrubbed from this session's outbound announcements. Default: `true` when `route_server_client = true`, `false` otherwise. Inherits from the peer-group; set explicitly to override either default (see below) |
 | `role`                 | string   | no       | --      | Local BGP Role for RFC 9234 route-leak protection: `"provider"`, `"route_server"`, `"route_server_client"`, `"customer"`, or `"peer"` (eBGP only; `"rs"` and `"rs-client"` are accepted aliases) |
 | `strict_role`          | bool     | no       | false   | Require the peer to advertise a compatible BGP Role capability; only valid when `role` is set |
@@ -1829,7 +1831,8 @@ makes no connection attempts, refuses inbound connections and reads 0 in
 Cease/Administrative Shutdown carrying `admin_down_reason` (inside a Cease /
 Hard Reset when the peer negotiated RFC 8538 Notification Graceful Restart),
 and clearing it enables the peer. The [reload matrix](reload-matrix.md#administrative-state)
-classifies both.
+classifies both, and says what the reload reports when a busy session has not
+taken the stop yet.
 
 The runtime `rbgp neighbor <addr> enable|disable` toggle stays transient (it
 is not persisted to the file). A reload acts only when the resolved
@@ -2082,8 +2085,9 @@ again:
   in `Init`, the session closes with Cease/BFD Down.
 
 A local operator disable or delete stops BGP through the normal neighbor
-lifecycle. Disabling a neighbor also drains BFD, even if the BGP stop
-command fails. The command still reports the failure. A disabled neighbor
+lifecycle. Disabling a neighbor also drains BFD, even if a busy BGP session
+has not taken the stop yet or the stop fails. The command reports either. A
+disabled neighbor
 retains no BFD hold across reload. On re-enable, strict mode waits for a
 fresh BFD handshake, unless the peer reports AdminDown.
 
@@ -3379,6 +3383,76 @@ every community in an attribute is removed, the attribute is omitted.
 Posture block, and `NeighborState.effective_posture` exposes it to API
 clients.
 
+#### Keep pre-policy routes (`retain_pre_policy`)
+
+```toml
+[[neighbors]]
+address = "192.0.2.1"
+remote_asn = 64501
+retain_pre_policy = true
+max_prefixes_received_ipv4_unicast = 200000
+max_prefixes_received_ipv6_unicast = 50000
+```
+
+With `retain_pre_policy = true` the session keeps every IPv4 and IPv6 unicast
+route given to import policy, whether policy accepted it or not. It is off by
+default and inherits from the peer group. While a family's kept routes are
+complete:
+
+- A change of the import policy, or of a dataset or RPKI or ASPA data it
+  matches on, runs over the kept routes, and no ROUTE-REFRESH is sent for the
+  family. The peer sends nothing again. The import policy of a peer without the
+  Route Refresh capability can then change while it stays connected, as long as
+  every negotiated family is IPv4 or IPv6 unicast.
+- `rbgp rib received PEER --pre-policy` lists what the peer sends.
+- `rbgp policy compare --direction import` compares a candidate import policy
+  with the installed one before it is applied.
+
+The work is done in batches between the session's other work, and the new
+policy reaches the last route when they are done. `rbgp neighbor PEER
+refresh-in` still asks the peer, and other address families always use Route
+Refresh.
+
+**When the kept routes are complete.** A family that is not complete is never
+used in place of the peer: a policy change asks for a route refresh as it does
+without the setting, and a peer that cannot do one refuses the change.
+
+| Situation | Complete again |
+|---|---|
+| The setting is on when the session starts | From the start |
+| Turned on for a connected peer with enhanced route refresh (RFC 7313) | When the route refresh that the daemon requests by itself has ended |
+| Turned on for a connected peer without it | After the session resets |
+| The peer's own refresh is running | When it ends |
+| A prefix or path limit withheld a route | After a later refresh in which nothing is withheld, or a session reset |
+| The peer sent more routes than are kept | The same |
+| A reload that turned the setting off failed and was rolled back | As when it is turned on for a connected peer |
+
+`rbgp rib received PEER --pre-policy` shows the state of each family with the
+reason and the command that completes it; see the
+[list of reasons](api.md#list-a-peers-pre-policy-routes).
+
+**Memory.** A kept route costs about 210 bytes besides its attributes, which
+the session keeps once per distinct set; 1.2 million routes from one peer added
+about 240 MiB in a test. Re-evaluating them makes no further copy. A family
+keeps at most as many routes as its received-prefix limit, or 2,097,152 without
+one (about 420 MiB); above that the family's kept routes are dropped, a warning
+is logged and the session goes on without them. If a re-evaluation of them had
+not finished, the daemon requests a route refresh instead, and resets the
+session of a peer that cannot do one: its remaining routes would otherwise stay
+as the previous policy left them.
+`bgp_import_retained_routes{peer}` counts live routes and is absent while the
+setting is off. After an enhanced refresh, expired routes can still occupy
+memory until the session frees them in batches. Including those routes, a
+family can hold up to twice its peak live route count.
+
+Turning the setting on or off by reload does not reset the session. Turning it
+off frees the kept routes, after any re-evaluation still under way. With
+`[rpki] local_revalidation` the session goes on keeping what
+[that setting](#local-re-evaluation-rfc-9324) needs.
+
+That switch checks every kept route once in a single session turn: about 10 ms
+for 400,000 routes and up to about 40 ms for a million.
+
 #### RFC 1997 `NO_EXPORT` egress enforcement (`interpret_rfc1997`)
 
 Routes received carrying `NO_EXPORT` (0xFFFFFF01) or `NO_EXPORT_SUBCONFED`
@@ -4149,7 +4223,12 @@ that cache, it checks only the affected routes described above. It checks
 all retained routes if there is no previous table or the list of changes
 is larger than the new table. In either case it works in batches.
 
-Each session keeps at most 65,536 retained rejects. A session that exceeds the
+When an enhanced refresh ends, routes the peer did not send again immediately
+stop counting toward the reject limit. The session frees their retained input
+in batches, including during incoming UPDATEs. Prefix-limit accounting still
+walks the session's routes at the start and end of a refresh.
+
+Each session keeps at most 65,536 live retained rejects. A session that exceeds the
 bound discards its retained input, logs a warning, and falls back to inbound
 Route Refresh for later changes until the session resets;
 `bgp_validation_import_refreshes_total{outcome="fallback_refresh"}` counts each
@@ -4166,7 +4245,8 @@ The retained input costs memory in proportion to the routes received from
 validation-dependent peers. RFC 9324 Section 4 requires this control to be
 global, so it is not available per neighbor. Like the rest of `[rpki]`,
 changing it requires a restart. IRR and other policy dataset swaps still use
-Route Refresh.
+Route Refresh, unless the neighbor keeps all its routes under
+[`retain_pre_policy`](#keep-pre-policy-routes-retain_pre_policy).
 
 Drop RPKI-invalid routes (recommended):
 
@@ -5919,6 +5999,13 @@ the committed table set, and reports whether the reconciler was started with an
 open command channel (it does not query the reconciler, so this is not a
 responsiveness check).
 
+If the accepted config file holds `[[fib_tables]]` changes that are not
+running in the reconciler — for example when a SIGHUP adopted the file but its
+FIB step was rejected — `SetFibTable` and `DeleteFibTable` refuse with
+`FAILED_PRECONDITION`, naming the differing tables, instead of overwriting the
+pending edit; nothing is applied or written. Retry SIGHUP to apply the
+accepted tables, or restart rustbgpd if the reconciler cannot apply them.
+
 **Config transactions** (ADR-0076): `ConfigService.PlanConfigTransaction` can
 validate a complete candidate TOML and return an optimistic runtime snapshot
 token; `ApplyConfigTransaction` commits one pure runtime family at a time:
@@ -5929,7 +6016,7 @@ impact for static neighbors and accepted dynamic peers. Peer-group/session
 reshape impact is also committable — for example a peer-group `hold_time` edit
 or a static neighbor peer-group reassignment that requires the affected
 sessions to be rebuilt. Static members are reconfigured in place with captured
-prior configs; live dynamic sessions accepted by an affected
+prior configs; live dynamic sessions covered by an affected
 `[[dynamic_neighbors]]` range are gracefully reset after persist and re-accept
 under the committed config on reconnect (ADR-0086). The apply path re-checks
 the token under the shared runtime-config coordinator, rejects mixed or
@@ -5937,8 +6024,9 @@ unsupported candidates without mutation, applies live runtime state when the
 family has one, persists the exact accepted candidate with an acknowledgement,
 and rolls runtime state back if apply or persistence fails. Live policy-chain
 impact uses Route Refresh to re-evaluate already-received routes, so every
-impacted Established peer must have negotiated Route Refresh or the transaction
-is rejected and rolled back. Dynamic-range peer-group reassignments and mixed
+impacted Established peer must have negotiated Route Refresh, or keep all its
+routes under [`retain_pre_policy`](#keep-pre-policy-routes-retain_pre_policy),
+or the transaction is rejected and rolled back. Dynamic-range peer-group reassignments and mixed
 policy/session effective-impact candidates remain rejected until dedicated
 executors exist.
 When either the running or candidate config references external `.rpol` graphs
@@ -6103,7 +6191,7 @@ duplicate_mac_detection = { action = "detect", window_seconds = 180, threshold =
 | `local_vtep_ip`       | string   | yes      | --      | Source IP for VXLAN encap on this VTEP |
 | `bridge`              | string   | no       | --      | Linux bridge name for kernel reconciliation. Omit for RR-only deployments. Without `bridge_vlan`, a `Ready` L2VNI requires a non-VLAN-aware bridge with exactly one VXLAN port carrying `nolearning`; with `bridge_vlan`, it requires a traditional `vlan_filtering=1` bridge whose matching VXLAN member carries the configured VLAN |
 | `bridge_vlan`         | u32      | no       | --      | Local Linux bridge VLAN selector (`1..=4094`) for ADR-0089 VLAN-aware bridge attribution. Valid only with `bridge`; this is **not** an EVPN Ethernet Tag (routes use `ethernet_tag`, `0` for `vlan_based` rows), and FDB writes plus AF_BRIDGE local-MAC observations for this instance are scoped with `NDA_VLAN` |
-| `advertise_svi_mac`   | bool     | no       | `false` | Originate a Type 2 route for the bridge's own MAC (RFC 9135 §6.1) when the instance has a Ready bridge report |
+| `advertise_svi_mac`   | bool     | no       | `false` | Originate a Type 2 route for the bridge's own MAC (RFC 9135 §6.1) while the bridge binding is ready |
 | `sticky_macs`         | string[] | no       | `[]`    | MAC addresses whose Type 2 routes carry the RFC 7432 §15.4 sticky bit when they are originated: MACs the local kernel learns, and the SVI MAC under `advertise_svi_mac`. This is not a static FDB and originates nothing by itself; a listed MAC that is never learned locally (and is not the SVI MAC) has no effect (ADR-0056) |
 | `ip_vrf`              | string   | no       | --      | Name of an `[[evpn_ip_vrfs]]` entry to link this L2VNI to (Gate 9 IRB binding) |
 | `apply_aliasing_ecmp` | bool     | no       | `true`  | Program ADR-0059 FDB nexthop groups for multi-homed Type 2 routes (aliasing-ECMP via `NDA_NH_ID` + `NHA_FDB`). Flip to `false` to roll this L2VNI back to single-dst FDB rows at the primary VTEP. Single-homed Type 2 entries are unaffected |
@@ -6156,8 +6244,8 @@ crossings, not to applying a configuration change.
   a collect-metadata / SVD VXLAN member whose VLAN tunnel mapping ties
   that VLAN to the instance VNI. Without `bridge_vlan`, a
   `vlan_filtering=1` bridge remains `NotReady`.
-- `advertise_svi_mac = true` is inert until the instance has a Ready
-  bridge report with a bridge MAC; configs without `bridge` are accepted
+- `advertise_svi_mac = true` is inert until the dataplane reports a working
+  bridge binding with a bridge MAC; configs without `bridge` are accepted
   but originate nothing. When `local_vtep_ip` changes, the daemon's own
   gateway and host MACs do not count as remote sites, even while the old
   routes are being withdrawn. A route injected through the API with a
@@ -6368,8 +6456,43 @@ originator_ip = "10.0.0.1"                     # source IP used for Type 1/4 ori
 | `df_dont_preempt` | bool   | no       | `false`       | RFC 9785 Don't-Preempt recovery. Only valid with `"highest-preference"` / `"lowest-preference"`. Startup and drain recovery wait three seconds for remote Type 4 routes, keeping the local role non-DF. Any recovery started within 30 seconds of daemon start (startup, drain, link, or a newly added segment) also waits until an L2VPN/EVPN session is established, every established one has sent End-of-RIB, and graceful-restart selection deferral no longer holds L2VPN/EVPN, at most until those 30 seconds pass. If the preferred remote PE advertises DP=1 and the local administrative preference would preempt it, advertise that remote preference with DP=0. Restore configured preference/DP on becoming the reference PE. Explicit DF configuration changes override inheritance. Mixed DP is allowed but cannot guarantee non-preemption; reference routes arriving after the wait can also allow preemption. |
 | `redundancy_mode` | string | no       | `"all-active"` | `"all-active"` sets the ESI Label extcomm Single-Active flag to 0 and allows receiver-side aliasing ECMP. `"single-active"` sets the flag to 1, suppresses all-active aliasing ECMP for remote single-active ES reachability, and enables the receive-side backup-path pre-install path from ADR-0083 |
 | `originator_ip` | string   | yes      | --            | Source IP carried in Type 1/4 origination. Usually equals a member VNI's `local_vtep_ip` |
-| `interface`     | string   | no       | --            | ADR-0085 attachment-circuit link binding: name of the local link whose carrier drives this ES's link drain. When set, carrier loss on the link drains the segment automatically, and a non-DF or drained segment suppresses BUM frames on this port alone if it is itself a port of the member VNI's bridge. Otherwise, every CE-facing port of that bridge is suppressed. Before changing `interface`, disconnect the CE from the old port: it floods again as soon as the change applies, and the CE could receive BUM frames twice ([ADR-0084](../adr/0084-evpn-ethernet-segment-drain.md#amendment-2026-12-21-a-drained-segment-suppresses-bum-frames)) |
+| `interface`     | string   | no       | --            | ADR-0085 attachment-circuit link binding: name of the local link whose carrier drives this ES's link drain. Carrier loss drains the segment automatically. If the link is a port of the member VNI's bridge, a non-DF or drained segment targets only that port for BUM suppression. Otherwise it targets all CE-facing ports carrying the service. [Shared trunks have limits](#bum-flooding-on-vlan-aware-bridges). Before changing `interface`, disconnect the CE from the old port: it floods again as soon as the change applies, and the CE could receive BUM frames twice ([ADR-0084](../adr/0084-evpn-ethernet-segment-drain.md#amendment-2026-12-21-a-drained-segment-suppresses-bum-frames)) |
 | `recovery_delay_seconds` | u64 | no     | `30`          | ADR-0085 hold-off (seconds, `0..=3600`) to wait after carrier returns before releasing the link drain. Only valid with `interface` — rejected without it. |
+
+### BUM flooding on VLAN-aware bridges
+
+With `apply_bum_enforcement = true`, rustbgpd resolves each `bridge_vlan`
+to its fixed-VNI VXLAN port or its tunnel mapping on a shared VXLAN device.
+The Ethernet Segment's `interface` limits suppression to that bridge port.
+Without a matching binding, the segment covers every CE port carrying the
+VLAN, including single-homed ports.
+
+Linux sets broadcast, unknown-unicast and multicast flood flags for the
+**whole port**. If VLAN 10 needs suppression but VLAN 20 on the same port
+needs flooding, rustbgpd enables flooding for both. A configured instance
+without a segment on that port also needs flooding. The segment row for
+VLAN 10 reports `NotReady` and the CE can receive duplicates there. VLAN 20
+works as elected and is not affected.
+Use separate ports or elect the same forwarder for all VLANs on the trunk.
+
+On a bound port, a VLAN without an EVPN instance (often VLAN 1) does not
+vote. It loses flooded frames too when the port is suppressed. The daemon
+warns when it first sees this combination. On an unbound port such a VLAN
+prevents suppression.
+
+A refused or unconfirmed action makes the affected instance `NotReady` for
+as long as the conflict lasts. `rbgp evpn instances` shows it as `not-ready`
+with a reason that starts with `BUM:`. An instance without a segment has no
+action and stays `Ready`: if it loses flooded frames on a shared trunk, check
+`evpn_current_apply_failures{kind="bum_port"}` for a failed write that should
+have enabled flooding. The bridge itself still works, so
+the instance keeps its SVI MAC route, its known-unicast FDB rows and its
+routing. An instance whose VLAN is on no CE port has nothing to suppress and
+stays `Ready`. So does one whose port is confirmed blocked by a single-active
+segment, and observe-only mode never changes instance readiness.
+If a read of the kernel's lists is incomplete, a port whose action it does
+not settle keeps its flags. Until a later read, the instance keeps an earlier
+failure, and still reports a new one on the ports that the read shows.
 
 ### FRR all-active ES peers
 

@@ -1868,7 +1868,7 @@ async fn drive(manager: &mut PeerManager, drive: Drive, peers: [IpAddr; 2]) -> R
                 false,
                 &mut super::super::policy::CleanStateQueryWindow::default(),
                 OperatorReadAdmission::Served,
-            ).await.map_err(|error| error.to_string())
+            ).await.map(drop).map_err(|error| error.to_string())
         }
         Drive::Ipv6UnlockPacing => {
             let peer = key(peers[0]);
@@ -1885,6 +1885,7 @@ async fn drive(manager: &mut PeerManager, drive: Drive, peers: [IpAddr; 2]) -> R
                     OperatorReadAdmission::Served,
                 )
                 .await
+                .map(drop)
                 .map_err(|error| error.to_string())
         }
         Drive::GracefulShutdown => manager
@@ -4382,7 +4383,7 @@ async fn readiness_ping_runs_while_commands_stay_queued() {
         let stranded = Arc::clone(&stranded);
         let dispatched = Arc::clone(&dispatched);
         let readiness_tx = readiness_tx.clone();
-        move |command| {
+        move |_, command| {
             if !matches!(command, PeerManagerCommand::Ping { .. }) {
                 return;
             }

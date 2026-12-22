@@ -1441,8 +1441,8 @@ deadline, the close is refused and the new connection is closed with Cease
 6/7; the peer retries. A `[[dynamic_neighbors]]` member gets the same takeover
 while its accepting range still admits it (matching prefix, peer group, remote
 AS and TCP-AO protection, outside a staged config transaction), a new accept
-would resolve to the settings the member already runs, and the source is
-within its `[inbound_admission]` rate. After a peer-group edit that applies on
+would resolve to the settings and policies the member already runs, and the
+source is within its `[inbound_admission]` rate. After a peer-group edit that applies on
 the next session, the reconnect is closed at accept instead; the old session
 ends on its own, and the next connection takes the new settings. The range and
 the settings are checked again when the reconnect's OPEN arrives. Closing the

@@ -2159,7 +2159,7 @@ async fn fake_snapshot_peer_manager_recording_bounces_and_purges(
                 purge_calls.lock().await.push(purge_ranges);
                 let _ = reply.send(DynamicPeerBounceOutcome {
                     signaled,
-                    failures: Vec::new(),
+                    ..Default::default()
                 });
             }
             _ => panic!("unexpected peer-manager command in snapshot transaction test"),
@@ -9748,48 +9748,22 @@ fn waiting_listener_toml(token: &std::path::Path) -> String {
     )
 }
 
-/// The file that a waiting edit names disappears after the revert has checked
-/// the accepted config and before the config bridge stages it.
+/// One check that hangs holds one thread. A later revert does not wait for it:
+/// it writes the running config, and it does not touch the named file.
 #[tokio::test]
-async fn revert_survives_a_file_that_disappears_between_check_and_staging() {
+async fn revert_does_not_wait_for_a_hung_check_of_the_config_files() {
     let dir = tempfile::tempdir().unwrap();
-    let token = dir.path().join("token");
-    let config_path = dir.path().join("config.toml");
-    std::fs::write(&config_path, waiting_listener_toml(&token)).unwrap();
-    let accepted = Arc::new(AcceptedConfigSnapshot::load(&config_path, None).unwrap());
-
-    let (event_tx, event_rx) = mpsc::channel(1);
-    let (_replace_tx, replace_rx) = mpsc::channel(1);
-    let (mutation_tx, mutation_rx) = mpsc::channel(4);
-    let (accepted_tx, accepted_rx) = watch::channel(Arc::clone(&accepted));
-    tokio::spawn(
-        crate::config_persister::ConfigPersister::new_accepted(
-            mutation_rx,
-            config_path.clone(),
-            accepted,
-            None,
-        )
-        .run(
-            crate::RuntimeConfigCoordinator::new()
-                .try_acquire()
-                .unwrap(),
-        ),
-    );
-    tokio::spawn(crate::reload::run_config_bridge_accepted(
-        event_rx,
-        replace_rx,
-        mutation_tx,
-        accepted_tx,
-    ));
-
+    let accepted_toml = waiting_listener_toml(&dir.path().join("token"));
+    let accepted = Config::load_toml_with_diagnostics(&accepted_toml, "accepted").unwrap();
+    let (_accepted_tx, accepted_rx) =
+        watch::channel(AcceptedConfigSnapshot::from_config_for_test(accepted));
     let dynamic_plan = || {
         plan(
             RuntimeConfigTransactionStatus::Committable,
             vec!["[[dynamic_neighbors]]".to_string()],
         )
     };
-    let running = base_toml("");
-    let snapshot_toml = Arc::new(Mutex::new(running.clone()));
+    let snapshot_toml = Arc::new(Mutex::new(base_toml("")));
     let (peer_tx, peer_rx) = mpsc::channel(8);
     tokio::spawn(fake_snapshot_peer_manager(
         peer_rx,
@@ -9797,254 +9771,96 @@ async fn revert_survives_a_file_that_disappears_between_check_and_staging() {
         snapshot_toml.clone(),
         Arc::new(Mutex::new(Vec::new())),
     ));
-    // The revert asks for the runtime snapshot after its check and before it
-    // stages. Holding that request there fixes the order.
-    let (proxy_tx, mut proxy_rx) = mpsc::channel(8);
-    let reverting = Arc::new(AtomicBool::new(false));
-    let armed = Arc::clone(&reverting);
-    let removed = token.clone();
+    let documents = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&documents);
+    let (config_tx, mut config_rx) = mpsc::channel(8);
     tokio::spawn(async move {
-        while let Some(command) = proxy_rx.recv().await {
-            if matches!(command, PeerManagerCommand::RuntimeConfigSnapshot { .. })
-                && armed.swap(false, Ordering::SeqCst)
-            {
-                std::fs::remove_file(&removed).unwrap();
-            }
-            if peer_tx.send(command).await.is_err() {
-                break;
+        while let Some(ConfigEvent::ConfigTransactionCommitted {
+            candidate_toml,
+            ack: Some(ConfigPersistAck::Staged { staged, commit }),
+            ..
+        }) = config_rx.recv().await
+        {
+            recorded.lock().await.push(candidate_toml);
+            let _ = staged.send(Ok(()));
+            if let Ok(reply) = commit.await {
+                let _ = reply.send(ConfigPersistCommitOutcome::PublishedDurable);
             }
         }
     });
-    let controller = with_test_preloaded_plan(
-        ConfigTransactionController::new_accepted(
-            deps_value(None, proxy_tx, Some(event_tx), Vec::new()),
-            BgpMetrics::new(),
-            accepted_rx,
-        ),
-        dynamic_plan(),
-        snapshot_toml.clone(),
-    );
-    controller
-        .clone()
-        .apply(confirmed_dynamic_request(
-            dynamic_candidate_toml(),
-            "deploy-1",
-            60,
-        ))
-        .await
-        .unwrap();
-    assert!(
-        std::fs::read_to_string(&config_path)
-            .unwrap()
-            .contains("192.0.2.0/24")
-    );
-
-    reverting.store(true, Ordering::SeqCst);
-    controller
-        .abort(proto::AbortConfigTransactionRequest {
-            confirm_id: "deploy-1".to_string(),
-        })
-        .await
-        .expect("the revert must not depend on the file");
-    assert!(!token.exists(), "the handshake must have run");
-    assert_snapshot_matches_config(&snapshot_toml.lock().await, &running);
-    assert_snapshot_matches_config(&std::fs::read_to_string(&config_path).unwrap(), &running);
-}
-
-/// A check that hangs holds one thread. Later checks fail at once instead of
-/// holding more, and a Set that needs one then changes nothing.
-#[tokio::test]
-async fn a_hung_document_check_admits_no_second_one() {
-    let accepted = Config::load_toml_with_diagnostics(
-        &base_toml("[[neighbors]]\naddress = \"10.0.0.9\"\nremote_asn = 65009\n"),
-        "accepted",
-    )
-    .unwrap();
-    let (_accepted_tx, accepted_rx) =
-        watch::channel(AcceptedConfigSnapshot::from_config_for_test(accepted));
-    let snapshot_toml = Arc::new(Mutex::new(base_toml("")));
-    let noop = || plan(RuntimeConfigTransactionStatus::Noop, Vec::new());
-    let (peer_tx, peer_rx) = mpsc::channel(8);
-    tokio::spawn(fake_snapshot_peer_manager(
-        peer_rx,
-        noop(),
-        snapshot_toml.clone(),
-        Arc::new(Mutex::new(Vec::new())),
-    ));
-    let (config_tx, mut config_rx) = mpsc::channel(8);
     let controller = with_test_preloaded_plan(
         ConfigTransactionController::new_accepted(
             deps_value(None, peer_tx, Some(config_tx), Vec::new()),
             BgpMetrics::new(),
             accepted_rx,
         ),
-        noop(),
-        snapshot_toml,
+        dynamic_plan(),
+        snapshot_toml.clone(),
     );
-    let delete = || {
-        let mut path = gnmi_neighbor_config_path("10.0.0.9", "peer-as");
-        path.elem.truncate(path.elem.len() - 2);
-        rustbgpd_api::server::GnmiSetTransaction {
-            operations: vec![rustbgpd_api::server::GnmiSetOperation::Delete(path)],
-            ..gnmi_set_add_neighbor("10.0.0.9", 65009)
-        }
-    };
-
-    let (release, hung) = std::sync::mpsc::channel::<()>();
-    let (started_tx, started) = oneshot::channel();
-    let owner = controller.clone();
-    let first = tokio::spawn(async move {
-        let progress = RuntimeConfigMutationProgress {
-            operation: None,
-            principal: None,
-        };
-        owner
-            .check_documents(&progress, move || {
-                let _ = started_tx.send(());
-                let _ = hung.recv();
-            })
-            .await
-    });
-    started.await.unwrap();
-    let result = controller
-        .clone()
-        .apply_gnmi_set(delete())
-        .await
-        .map(|_| ());
-    assert!(
-        matches!(&result, Err(GnmiSetError::Unavailable(message))
-            if message.contains("nothing was changed")),
-        "{result:?}"
-    );
-    drop(release);
-    first.await.unwrap().unwrap();
-    let result = controller.apply_gnmi_set(delete()).await.map(|_| ());
-    assert!(
-        matches!(&result, Err(GnmiSetError::FailedPrecondition(_))),
-        "{result:?}"
-    );
-    assert!(config_rx.try_recv().is_err());
-}
-
-/// Only a rejected document is replaced, and only once. Any other failure
-/// stands.
-#[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one table keeps the retried and the final failures side by side"
-)]
-async fn revert_stages_again_only_after_a_rejected_document() {
-    use rustbgpd_api::peer_types::CatalogMutationError;
-
-    let rejected = || {
-        Err(ConfigPersistError::Rejected(CatalogMutationError::invalid(
-            "missing file",
-        )))
-    };
-    let dir = tempfile::tempdir().unwrap();
-    let accepted_toml = waiting_listener_toml(&dir.path().join("token"));
-    for (case, answers, attempts, reverted) in [
-        (
-            "rejected once",
-            vec![Some(rejected()), Some(Ok(()))],
-            2,
-            true,
-        ),
-        (
-            "rejected twice",
-            vec![Some(rejected()), Some(rejected()), Some(Ok(()))],
-            2,
-            false,
-        ),
-        (
-            "write failure",
-            vec![
-                Some(Err(ConfigPersistError::Write("full".to_string()))),
-                Some(Ok(())),
-            ],
-            1,
-            false,
-        ),
-        ("lost answer", vec![None, Some(Ok(()))], 1, false),
-    ] {
-        let accepted = Config::load_toml_with_diagnostics(&accepted_toml, "accepted").unwrap();
-        let (_accepted_tx, accepted_rx) =
-            watch::channel(AcceptedConfigSnapshot::from_config_for_test(accepted));
-        let dynamic_plan = || {
-            plan(
-                RuntimeConfigTransactionStatus::Committable,
-                vec!["[[dynamic_neighbors]]".to_string()],
-            )
-        };
-        let snapshot_toml = Arc::new(Mutex::new(base_toml("")));
-        let (peer_tx, peer_rx) = mpsc::channel(8);
-        tokio::spawn(fake_snapshot_peer_manager(
-            peer_rx,
-            dynamic_plan(),
-            snapshot_toml.clone(),
-            Arc::new(Mutex::new(Vec::new())),
-        ));
-        let documents = Arc::new(Mutex::new(Vec::new()));
-        let recorded = Arc::clone(&documents);
-        let (config_tx, mut config_rx) = mpsc::channel(8);
-        tokio::spawn(async move {
-            // The first request is the confirmed apply.
-            let mut answers = VecDeque::from(answers);
-            answers.push_front(Some(Ok(())));
-            while let Some(ConfigEvent::ConfigTransactionCommitted {
-                candidate_toml,
-                ack: Some(ConfigPersistAck::Staged { staged, commit }),
-                ..
-            }) = config_rx.recv().await
-            {
-                recorded.lock().await.push(candidate_toml);
-                let Some(answer) = answers.pop_front().flatten() else {
-                    continue;
-                };
-                let accepted = answer.is_ok();
-                let _ = staged.send(answer);
-                if accepted && let Ok(reply) = commit.await {
-                    let _ = reply.send(ConfigPersistCommitOutcome::PublishedDurable);
-                }
-            }
-        });
-        let controller = with_test_preloaded_plan(
-            ConfigTransactionController::new_accepted(
-                deps_value(None, peer_tx, Some(config_tx), Vec::new()),
-                BgpMetrics::new(),
-                accepted_rx,
-            ),
-            dynamic_plan(),
-            snapshot_toml.clone(),
-        );
+    // With a free slot the waiting edit is kept, and with a taken one dropped.
+    for (id, hung) in [("free", false), ("hung", true)] {
         controller
             .clone()
-            .apply(confirmed_dynamic_request(
-                dynamic_candidate_toml(),
-                "deploy-1",
-                60,
-            ))
+            .apply(confirmed_dynamic_request(dynamic_candidate_toml(), id, 60))
             .await
             .unwrap();
-        let result = controller
+        let _hung_check = hung.then(|| {
+            Arc::clone(&controller.document_check)
+                .try_acquire_owned()
+                .unwrap()
+        });
+        controller
+            .clone()
             .abort(proto::AbortConfigTransactionRequest {
-                confirm_id: "deploy-1".to_string(),
+                confirm_id: id.to_string(),
             })
-            .await;
-        assert_eq!(result.is_ok(), reverted, "{case}: {result:?}");
-        let documents = documents.lock().await;
-        assert_eq!(documents.len(), 1 + attempts, "{case}");
-        assert!(documents[1].contains("token_file"), "{case}");
-        assert!(
-            attempts == 1 || !documents[2].contains("token_file"),
-            "{case}"
-        );
-        assert_eq!(
-            snapshot_toml.lock().await.contains("192.0.2.0/24"),
-            !reverted,
-            "{case}"
-        );
+            .await
+            .unwrap();
+        let document = documents.lock().await.pop().unwrap();
+        assert_eq!(document.contains("token_file"), !hung, "{id}: {document}");
+        assert!(!document.contains("192.0.2.0/24"), "{id}: {document}");
+        assert!(!snapshot_toml.lock().await.contains("192.0.2.0/24"), "{id}");
     }
+}
+
+/// A waiting edit is dropped only if the file that it names is the problem.
+#[test]
+fn a_revert_drops_the_waiting_edit_only_if_that_helps() {
+    let dir = tempfile::tempdir().unwrap();
+    let running_token = dir.path().join("running-token");
+    let waiting_token = dir.path().join("waiting-token");
+    let running = waiting_listener_toml(&running_token);
+    let unrelated = running.replace("[global]\n", "[global]\nworker_threads = 3\n");
+    let names_file = running.replace(
+        running_token.to_str().unwrap(),
+        waiting_token.to_str().unwrap(),
+    );
+    assert_ne!(unrelated, running);
+    let load = |toml: &str| Config::load_toml_with_diagnostics(toml, "test").unwrap();
+    std::fs::copy(&running_token, &waiting_token).unwrap();
+    let running = load(&running);
+    let unrelated = load(&unrelated);
+    let names_file = load(&names_file);
+
+    let nothing = check_revertible(&names_file, &running);
+    assert!(nothing.dropped.is_none() && nothing.invalid.is_none());
+
+    std::fs::remove_file(&waiting_token).unwrap();
+    let RevertCheck { dropped, invalid } = check_revertible(&names_file, &running);
+    let (error, edits) = dropped.expect("the edit names the missing file");
+    assert!(error.contains("waiting-token"), "{error}");
+    assert!(edits.contains("grpc_tcp"), "{edits}");
+    assert_eq!(invalid, None);
+
+    std::fs::remove_file(&running_token).unwrap();
+    for accepted in [&running, &unrelated] {
+        let RevertCheck { dropped, invalid } = check_revertible(accepted, &running);
+        assert_eq!(dropped, None, "dropping the edit does not help");
+        assert!(invalid.unwrap().contains("running-token"));
+    }
+    let RevertCheck { dropped, invalid } = check_revertible(&names_file, &running);
+    assert!(dropped.unwrap().0.contains("waiting-token"));
+    assert!(invalid.unwrap().contains("running-token"));
 }
 
 /// A Set that changes nothing that runs is refused if the accepted file would
