@@ -90,6 +90,10 @@ check-paced-work:
 check-reload-model:
     bash formal/reload/check.sh
 
+# Check config transactions and commit-confirm recovery across crashes in TLC.
+check-config-transaction:
+    bash formal/config-transaction/check.sh
+
 # Check the pinned developer tooling versions.
 check-devtools:
     python3 scripts/check_developer_tooling.py --self-test
