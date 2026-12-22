@@ -685,8 +685,11 @@ async fn repaired(path: Path, repair: Repair, gone: bool) {
         }
         Repair::OperatorRefresh => {
             let (reply, mut response) = oneshot::channel();
-            lab.manager
-                .handle_update(RibUpdate::RefreshPeerOutbound { peer, reply });
+            lab.manager.handle_update(RibUpdate::RefreshPeerOutbound {
+                peer,
+                reply,
+                done: None,
+            });
             println!("[repair] reply {:?}", response.try_recv());
         }
         Repair::FullWriter => {

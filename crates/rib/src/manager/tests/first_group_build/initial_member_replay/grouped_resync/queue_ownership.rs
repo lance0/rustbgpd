@@ -43,7 +43,11 @@ fn send(lagged: &mut Lagged, event: Event) {
             let (reply, mut response) = oneshot::channel();
             lagged
                 .manager
-                .handle_update(RibUpdate::RefreshPeerOutbound { peer, reply });
+                .handle_update(RibUpdate::RefreshPeerOutbound {
+                    peer,
+                    reply,
+                    done: None,
+                });
             response.try_recv().unwrap().unwrap();
         }
         Event::RouteRefresh => lagged

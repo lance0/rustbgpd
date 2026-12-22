@@ -111,9 +111,21 @@ pub(crate) struct RegistrationScan {
     displaced: Option<VecDeque<Option<Route>>>,
     queued: FastSet<Prefix>,
     overflow: bool,
+    // Clean single-family resends discover stable group slots, not Loc-RIB
+    // buckets. New rows beyond this fixed range arrive through repairs.
+    group_slots: Option<(Afi, std::ops::Range<usize>)>,
 }
 
 impl RegistrationScan {
+    fn accepts(&self, prefix: &Prefix) -> bool {
+        self.group_slots.as_ref().is_none_or(|(afi, _)| {
+            matches!(
+                (afi, prefix),
+                (Afi::Ipv4, Prefix::V4(_)) | (Afi::Ipv6, Prefix::V6(_))
+            )
+        })
+    }
+
     fn before_write(
         &mut self,
         routes: &ShardedMap<Prefix, (Route, SystemTime)>,
@@ -143,7 +155,7 @@ impl RegistrationScan {
     }
 
     pub(crate) fn record(&mut self, key: Prefix, previous: Option<&Route>) {
-        if self.overflow {
+        if self.overflow || !self.accepts(&key) {
             return;
         }
         if self.repairs.len() == REGISTRATION_REPAIR_LIMIT {
@@ -171,6 +183,8 @@ impl RegistrationScan {
     /// keys cannot fit, even if some already have a pending repair.
     fn record_changes(&mut self, changes: &HashSet<Prefix>) {
         debug_assert!(self.displaced.is_none());
+        // Keep a targeted dataset publication bounded even for a scoped
+        // scan: don't walk a whole changed set to count just one family.
         if changes.len() > REGISTRATION_REPAIR_LIMIT {
             self.overflow = true;
         }
@@ -187,6 +201,10 @@ impl RegistrationScan {
     /// Changes are arriving faster than alternate turns pick them up.
     fn behind(&self) -> bool {
         self.repairs.len() > REGISTRATION_REPAIR_LIMIT / 2
+    }
+
+    fn repair_turn(&self) -> bool {
+        self.discovery_finished || (self.repair_due && !self.repairs.is_empty()) || self.behind()
     }
 
     fn status(&self) -> RegistrationScanStatus {
@@ -644,9 +662,13 @@ impl LocRib {
         }
     }
 
-    pub(crate) fn start_member_replay_scan(&mut self, peer: PeerId) {
+    pub(crate) fn start_member_replay_scan(&mut self, peer: PeerId, group: Option<(Afi, usize)>) {
         let scans = self.registration_scans.get_or_insert_with(Box::default);
-        let previous = scans.members.insert(peer, RegistrationScan::default());
+        let scan = RegistrationScan {
+            group_slots: group.map(|(afi, slots)| (afi, 0..slots)),
+            ..RegistrationScan::default()
+        };
+        let previous = scans.members.insert(peer, scan);
         assert!(previous.is_none(), "replay already registered");
     }
 
@@ -695,12 +717,36 @@ impl LocRib {
         !scan.overflow
     }
 
-    pub(crate) fn take_member_replay_page(&mut self, peer: PeerId) -> RegistrationPage {
+    pub(crate) fn take_member_replay_page(
+        &mut self,
+        peer: PeerId,
+        table: &crate::adj_rib_out::AdjRibOut,
+    ) -> RegistrationPage {
         let scan = self
             .registration_scans
             .as_mut()
             .and_then(|scans| scans.members.get_mut(&peer))
             .expect("active replay");
+        if !scan.repair_turn()
+            && let Some((_, slots)) = &mut scan.group_slots
+        {
+            let visits = slots.len().min(REGISTRATION_PAGE_SIZE);
+            let keys = slots
+                .by_ref()
+                .take(visits)
+                .filter_map(|slot| table.unicast_slot(slot))
+                .filter(|route| !scan.queued.contains(&route.prefix))
+                .map(|route| route.prefix)
+                .collect();
+            scan.discovery_finished = slots.start == slots.end;
+            scan.repair_due = true;
+            return RegistrationPage {
+                keys,
+                bucket_visits: visits,
+                repairs: 0,
+                displaced: Vec::new(),
+            };
+        }
         Self::take_scan_page(&self.routes, scan, true, true)
     }
 
@@ -856,11 +902,7 @@ impl LocRib {
         // many keys as one route chunk can change, so a peer whose messages
         // span several chunks cannot fill the log. Discovery keeps the turns
         // on which the log is at most half full, at least one per message.
-        if scan.discovery_finished
-            || !discover
-            || (scan.repair_due && !scan.repairs.is_empty())
-            || scan.behind()
-        {
+        if !discover || scan.repair_turn() {
             scan.repair_due = false;
             let count = scan.repairs.len().min(REGISTRATION_PAGE_SIZE);
             page.keys.reserve_exact(count);

@@ -1332,9 +1332,13 @@ async fn confirmed_ipv6_unlock_probes_restored_table_once() {
     // The old unconditional refresh forced the same table through a second
     // encode even though Adj-RIB-Out already held its route.
     let (reply, response) = tokio::sync::oneshot::channel();
-    tx.send(RibUpdate::RefreshPeerOutbound { peer, reply })
-        .await
-        .unwrap();
+    tx.send(RibUpdate::RefreshPeerOutbound {
+        peer,
+        reply,
+        done: None,
+    })
+    .await
+    .unwrap();
     response.await.unwrap().unwrap();
     assert_eq!(
         encoder.probe_count(),
@@ -2600,6 +2604,7 @@ async fn grouped_vpn_force_rejection_withdraws_stale_route_once() {
     tx.send(RibUpdate::RefreshPeerOutbound {
         peer: target,
         reply,
+        done: None,
     })
     .await
     .unwrap();
