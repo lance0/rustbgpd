@@ -42,9 +42,6 @@ pub(super) struct OwnedStateStore {
     /// Publication attempts, so tests can count receipt writes per pass.
     #[cfg(test)]
     pub(super) writes: AtomicU64,
-    /// Fail this many coming publications at the write step, then succeed.
-    #[cfg(test)]
-    pub(super) fail_next_writes: AtomicU64,
 }
 
 /// The actor's BLACKHOLE ownership: the prefixes this daemon may have
@@ -55,8 +52,8 @@ pub(super) struct OwnedStateStore {
 /// Invariant: the receipt is a superset of the kernel rows the actor owns.
 /// Installs are written ahead (receipt, then kernel); removals are written
 /// behind (kernel, then receipt). A crash at any point leaves every owned
-/// row receipted, and restart adopts receipted marker rows and forgets
-/// receipted prefixes with no marker row.
+/// row receipted. A restart adopts receipted marker rows, and forgets a
+/// receipted prefix only after several dumps in a row show no marker row.
 #[derive(Default)]
 pub(super) struct OwnershipState {
     pub(super) store: Option<OwnedStateStore>,
@@ -232,8 +229,6 @@ impl OwnedStateStore {
             fault: FaultPoint::None,
             #[cfg(test)]
             writes: AtomicU64::new(0),
-            #[cfg(test)]
-            fail_next_writes: AtomicU64::new(0),
         };
         let prefixes = store.read()?.unwrap_or_default();
         Ok((store, prefixes))
@@ -296,14 +291,6 @@ impl OwnedStateStore {
         let mut renamed = false;
         let result = (|| -> Result<(), String> {
             fault.fail(FaultPoint::Write)?;
-            #[cfg(test)]
-            if self
-                .fail_next_writes
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
-                .is_ok()
-            {
-                return Err("injected one-shot ownership persistence failure".to_string());
-            }
             let fd = openat(
                 &self.directory.file,
                 temp_name,
