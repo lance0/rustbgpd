@@ -128,6 +128,8 @@ impl RibManager {
         // OLD before marking dirty so regroup recovery retains its withdrawals.
         let replaying =
             self.fall_back_initial_member_replay(peer, PacedFallbackCause::GroupChanged);
+        self.end_first_table(peer, PacedFallbackCause::GroupChanged);
+        self.pass_on_resend(peer);
         if self.drop_peer_owing(peer) || replaying {
             let marked = self.mark_outbound_dirty(peer);
             if marked && replaying {
@@ -396,9 +398,11 @@ impl RibManager {
                     // A member that leaves while dirty may have missed
                     // withdrawals; carry the group tombstones along as
                     // candidate withdrawals for the destination resync.
+                    // Rows RFC 7947 control hides from the member are
+                    // candidates too: they stay staged, so no tombstone
+                    // names them, and the destination may not hold them.
                     if let Some(g) = group
                         && g.dirty_members.contains(&peer)
-                        && (!g.tombstones.is_empty() || !g.vpn_tombstones.is_empty())
                     {
                         let mut extras = self
                             .pending_extra_withdraws
@@ -416,7 +420,16 @@ impl RibManager {
                                 .inspect(|_| self.replacement_checkpoint(false))
                                 .copied(),
                         );
-                        self.pending_extra_withdraws.insert(peer, extras);
+                        g.visit_suppressed_rows(
+                            peer,
+                            || self.replacement_checkpoint(false),
+                            |key| {
+                                extras.unicast.insert(key);
+                            },
+                        );
+                        if !extras.unicast.is_empty() || !extras.vpn.is_empty() {
+                            self.pending_extra_withdraws.insert(peer, extras);
+                        }
                     }
                     base
                 }
