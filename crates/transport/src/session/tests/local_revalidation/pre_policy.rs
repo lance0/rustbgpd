@@ -666,20 +666,7 @@ fn model_announce((prefix, path_id): Key, route: Announcement, add_path: bool) -
             if route.withdrawn {
                 attributes.push(v6_unreach(prefix, path_id));
             }
-            attributes.push(PathAttribute::MpReachNlri(Box::new(MpReachNlri {
-                afi: Afi::Ipv6,
-                safi: Safi::Unicast,
-                next_hop: "2001:db8::2".parse().unwrap(),
-                link_local_next_hop: None,
-                announced: vec![NlriEntry { path_id, prefix }],
-                flowspec_announced: vec![],
-                evpn_announced: vec![],
-                bgpls_announced: vec![],
-                labeled_announced: vec![],
-                vpn_announced: vec![],
-                rtc_announced: vec![],
-                vpn_flowspec_announced: vec![],
-            })));
+            attributes.push(v6_reach(vec![NlriEntry { path_id, prefix }]));
         }
     }
     UpdateMessage::build(
@@ -690,6 +677,23 @@ fn model_announce((prefix, path_id): Key, route: Announcement, add_path: bool) -
         add_path,
         Ipv4UnicastMode::Body,
     )
+}
+
+fn v6_reach(announced: Vec<NlriEntry>) -> PathAttribute {
+    PathAttribute::MpReachNlri(Box::new(MpReachNlri {
+        afi: Afi::Ipv6,
+        safi: Safi::Unicast,
+        next_hop: "2001:db8::2".parse().unwrap(),
+        link_local_next_hop: None,
+        announced,
+        flowspec_announced: vec![],
+        evpn_announced: vec![],
+        bgpls_announced: vec![],
+        labeled_announced: vec![],
+        vpn_announced: vec![],
+        rtc_announced: vec![],
+        vpn_flowspec_announced: vec![],
+    }))
 }
 
 fn v6_unreach(prefix: Prefix, path_id: u32) -> PathAttribute {

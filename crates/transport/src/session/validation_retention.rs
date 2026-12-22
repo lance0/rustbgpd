@@ -528,12 +528,15 @@ impl ValidationRetention {
     }
 
     /// Even if peer input wins every turn, a family holds at most twice its
-    /// peak live rows, including the dead rows awaiting reclamation.
+    /// peak live rows P, including the dead rows awaiting reclamation. Three
+    /// visits per addition are enough for that, so an UPDATE pays no more:
+    /// one socket read can hold many small ones.
     ///
-    /// Since the oldest remaining dead row expired, the cursor has not made
-    /// a lap. For A additions it visited at least 3A rows, at most the old
-    /// table plus A. Thus A <= half the old table; only rows live just before
-    /// that expiry and these additions can still be present.
+    /// By induction over the refreshes that ended: when the oldest remaining
+    /// dead row expired, the table, which may already have held dead rows, had
+    /// at most 2P. The cursor has not made a lap since. For A additions it
+    /// visited at least 3A rows, at most that table plus A, so A <= P. Only
+    /// rows live just before that expiry and these additions are still present.
     pub(super) fn sweep_before_update(&mut self, evaluated: &[EvaluatedRoute]) {
         if !self.sweeping() {
             return;
@@ -554,10 +557,7 @@ impl ValidationRetention {
             }
         }
         for (family, count) in counts.into_iter().enumerate() {
-            if count == 0 {
-                continue;
-            }
-            let mut budget = REPLAY_CHUNK.max(3 * count);
+            let mut budget = 3 * count;
             while budget > 0 && self.sweeps[family].dead > 0 {
                 // A short page wraps the cursor; spend the balance at the start.
                 budget -= self.sweep_family_page(family, budget.min(REPLAY_CHUNK));
@@ -1021,6 +1021,12 @@ impl ValidationRetention {
             // A family this session did not negotiate has no input to miss.
             self.coverage = [Coverage::Complete; 2];
         }
+    }
+
+    /// Rows one family occupies, dead ones included.
+    #[cfg(test)]
+    pub(super) fn family_rows(&self, afi: Afi) -> usize {
+        self.routes[family_index(afi)].len()
     }
 
     #[cfg(test)]

@@ -183,12 +183,15 @@ async fn an_empty_refresh_releases_the_full_reject_budget_at_close() {
     assert_eq!(store.len(), (1, 1));
 }
 
-/// No run-loop sweep turn between messages. Each table is disjoint, first
-/// growing above the previous keys and then below them. A single fixed page
-/// per UPDATE would fall behind the extended messages.
+/// No run-loop sweep turn between messages, and each one adds to both
+/// families. Each table is disjoint, first growing above the previous keys and
+/// then below them. A single fixed page per UPDATE would fall behind the
+/// extended messages.
+///
+/// Mutant: sweeping only one family before an UPDATE.
 #[tokio::test]
 async fn back_to_back_updates_bound_expired_rows_without_idle_turns() {
-    const LARGE: usize = 5_000;
+    const LARGE: usize = 2_500;
     const ROWS: usize = 1 + 4 * LARGE;
     for all in [false, true] {
         let mut f = retaining(|config| {
@@ -198,7 +201,7 @@ async fn back_to_back_updates_bound_expired_rows_without_idle_turns() {
         .await;
         let mut negotiated = negotiated_session(65002, false);
         negotiated.peer_extended_message = true;
-        negotiated.negotiated_families = vec![V4];
+        negotiated.negotiated_families = vec![V4, V6];
         install_test_negotiated_session(&mut f.session, negotiated);
         let mut peak = [0; 2];
         for table in (0..8).chain((8..16).rev()) {
@@ -212,6 +215,12 @@ async fn back_to_back_updates_bound_expired_rows_without_idle_turns() {
                         Ipv4NlriEntry { prefix, path_id }
                     })
                     .collect();
+                let mp = (start..start + count)
+                    .map(|i| {
+                        let (prefix, path_id) = nth(V6.0, i);
+                        NlriEntry { path_id, prefix }
+                    })
+                    .collect();
                 let update = UpdateMessage::build(
                     &body,
                     &[],
@@ -221,6 +230,7 @@ async fn back_to_back_updates_bound_expired_rows_without_idle_turns() {
                             segments: vec![AsPathSegment::AsSequence(vec![65002])],
                         }),
                         PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 2)),
+                        v6_reach(mp),
                     ],
                     true,
                     false,
@@ -231,32 +241,63 @@ async fn back_to_back_updates_bound_expired_rows_without_idle_turns() {
                 let visits = REFRESH_VISITS.get();
                 let high = &mut peak[usize::from(count == LARGE)];
                 *high = (*high).max(visits);
-                assert!(visits <= REPLAY_CHUNK.max(3 * count));
-                assert_eq!(f.rib_routes().0.len(), count);
+                assert_eq!(f.rib_routes().0.len(), 2 * count);
                 start += count;
-                assert_eq!(store(&f).held(V4.0), start - table * ROWS);
-                assert!(store(&f).len().0 <= 2 * ROWS);
+                for family in [V4, V6] {
+                    assert_eq!(store(&f).held(family.0), start - table * ROWS);
+                    assert!(store(&f).family_rows(family.0) <= 2 * ROWS);
+                }
             }
-            f.session.begin_refresh_accounting(V4.0, V4.1);
-            f.session.end_refresh_accounting(V4.0, V4.1);
-            assert_eq!(store(&f).held(V4.0), 0);
-            assert_eq!(store(&f).len().0, ROWS, "only the last table remains");
+            for family in [V4, V6] {
+                f.session.begin_refresh_accounting(family.0, family.1);
+                f.session.end_refresh_accounting(family.0, family.1);
+                assert_eq!(store(&f).held(family.0), 0);
+                let rows = store(&f).family_rows(family.0);
+                assert_eq!(rows, ROWS, "only the last table remains");
+            }
         }
-        assert_eq!(peak, [REPLAY_CHUNK, 3 * LARGE]);
+        assert_eq!(peak, [2 * 3, 2 * 3 * LARGE], "three visits per route");
+    }
+}
+
+/// One socket read can hold many small UPDATEs, all handled before the session
+/// gets back to its commands and timers. They sweep in proportion to the routes
+/// they add; whole pages are for the turns in between.
+///
+/// Mutant: a minimum of one page per UPDATE.
+#[tokio::test]
+async fn small_updates_in_one_read_sweep_three_rows_per_route() {
+    const UPDATES: usize = 32;
+    for (afi, safi) in [V4, V6] {
+        let mut f = retaining(|_| {}).await;
+        fill(&mut f.session, afi, 0..8 * REPLAY_CHUNK);
+        f.session.begin_refresh_accounting(afi, safi);
+        f.session.end_refresh_accounting(afi, safi);
+        for index in 0..UPDATES {
+            let route = nth(afi, 8 * REPLAY_CHUNK + index);
+            let update = model_announce(route, Announcement::default(), false);
+            let bytes = rustbgpd_wire::encode_message(&Message::Update(update)).unwrap();
+            f.session.read_buf.buf.extend_from_slice(&bytes);
+        }
+        REFRESH_VISITS.set(0);
+        f.session.process_read_buffer().await;
+        assert!(f.session.read_buf.buf.is_empty(), "one call takes them all");
+        assert_eq!(store(&f).held(afi), UPDATES);
+        assert_eq!(REFRESH_VISITS.get(), 3 * UPDATES, "{afi:?}");
     }
 }
 
 /// A socket read can deliver many copies of one route before the session
 /// gets back to its command queue. Only the first grows the store.
 #[tokio::test]
-async fn replacements_do_not_spend_a_page_per_frame() {
+async fn replacements_do_not_sweep() {
     let mut f = mid_sweep(4, |_| {}).await;
     REFRESH_VISITS.set(0);
     for _ in 0..16 {
         f.announce(VALID).await;
     }
-    assert_eq!(REFRESH_VISITS.get(), REPLAY_CHUNK);
-    assert_eq!(store(&f).len().0, 2 * REPLAY_CHUNK + 1);
+    assert_eq!(REFRESH_VISITS.get(), 3);
+    assert_eq!(store(&f).len().0, 3 * REPLAY_CHUNK - 3 + 1);
     assert_eq!(store(&f).held(V4.0), 1);
     // A route returning from the unswept tail, on the other hand, is new.
     let revived = nth(V4.0, 4 * REPLAY_CHUNK - 1);
@@ -264,7 +305,7 @@ async fn replacements_do_not_spend_a_page_per_frame() {
     f.session
         .process_update(model_announce(revived, Announcement::default(), false))
         .await;
-    assert_eq!(REFRESH_VISITS.get(), REPLAY_CHUNK);
+    assert_eq!(REFRESH_VISITS.get(), 3);
     assert_eq!(store(&f).held(V4.0), 2);
     f.finish_sweep().await;
     assert_eq!(store(&f).retained(&revived), Some(true));
@@ -308,15 +349,19 @@ async fn repeated_refreshes_do_not_starve_a_sweep() {
 /// the ones that arrived in it.
 #[tokio::test]
 async fn a_new_window_during_a_sweep_adds_to_it() {
-    // Leave work for the next window after both incoming UPDATEs pay a page.
-    let mut f = mid_sweep(5, |_| {}).await;
+    let mut f = mid_sweep(3, |_| {}).await;
     f.announce(VALID).await;
     f.announce(OTHER).await;
     f.session.begin_refresh_accounting(V4.0, V4.1);
     assert_eq!(store(&f).gap(Afi::Ipv4), Some(PrePolicyGap::Refreshing));
     assert_eq!(store(&f).held(Afi::Ipv4), 2, "the ended routes stay ended");
     f.session.advance_retention(false).await;
-    assert_eq!(store(&f).len().0, REPLAY_CHUNK + 2, "the sweep goes on");
+    // Two new routes, each of which swept three rows, and one page.
+    assert_eq!(
+        store(&f).len().0,
+        REPLAY_CHUNK - 2 * 3 + 2,
+        "the sweep goes on"
+    );
     f.announce(VALID).await;
     f.session.end_refresh_accounting(V4.0, V4.1);
     assert_eq!(store(&f).held(Afi::Ipv4), 1);
@@ -386,7 +431,7 @@ async fn a_route_returning_mid_sweep_cannot_pass_a_full_table() {
 /// neither waits for the other.
 #[tokio::test]
 async fn re_evaluation_and_a_sweep_take_turns() {
-    let mut f = mid_sweep(5, |_| {}).await;
+    let mut f = mid_sweep(4, |_| {}).await;
     f.announce(VALID).await;
     f.rib_routes();
     assert!(matches!(
