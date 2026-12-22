@@ -2711,12 +2711,9 @@ fn load_owned_state(config: &FibRuntimeConfig) -> FibOwnedState {
     // A file written during a runtime table change records both
     // generations, because the config file is published only after the
     // actor applies the change and a restart may boot either one. A table
-    // matching either generation keeps its rows. A table absent from the
-    // booted config becomes a withdraw candidate only when it is unique to
-    // one recorded generation (not shared across both, which distinguishes a
-    // live transition from a later offline table removal — ADR-0079) and has
-    // a non-zero metric (Linux IPv4 RTM_DELROUTE treats metric 0 as a wildcard
-    // matching any priority).
+    // matching either generation keeps its rows. Only a table unique to
+    // one generation can need withdrawal. Exclude metric zero: Linux IPv4
+    // RTM_DELROUTE treats it as a wildcard matching any priority.
     let persisted_keys: BTreeSet<FibTableKey> = persisted
         .tables
         .iter()
@@ -2728,7 +2725,11 @@ fn load_owned_state(config: &FibRuntimeConfig) -> FibOwnedState {
         .map(PersistedFibTableSignature::key)
         .collect();
     let generations = || persisted.tables.iter().chain(&persisted.transition_tables);
-    let changing = !persisted.transition_tables.is_empty() || persisted.transition_empty;
+    // If neither generation was empty, booting with no tables is an
+    // offline edit, not an interrupted transition to or from zero tables.
+    let changing = persisted.transition_empty
+        || (!persisted.transition_tables.is_empty()
+            && (config.enabled() || persisted.tables.is_empty()));
     let mut valid_tables: BTreeSet<FibTableKey> = BTreeSet::new();
     let mut withdraw_tables: BTreeMap<FibTableKey, &PersistedFibTableSignature> = BTreeMap::new();
     for signature in generations() {
@@ -6998,6 +6999,70 @@ metric = 200
 
     #[cfg(target_os = "linux")]
     #[tokio::test(start_paused = true)]
+    async fn restart_never_claims_a_nexthop_object_with_the_recorded_gateway() {
+        use netlink_packet_route::route::{RouteAttribute, RouteProtocol};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config();
+        cfg.owned_state_path = Some(dir.path().join("fib-owned.json"));
+        for (prefix, old, new) in [
+            (v4(24), ip("192.0.2.1"), ip("192.0.2.2")),
+            (v6(64), ip("2001:db8::1"), ip("2001:db8::2")),
+        ] {
+            let previous = fib_route(prefix, old);
+            let mut object = build_route_message(&previous).unwrap();
+            // Linux's compatibility dump includes both NH_ID and the gateway.
+            object.attributes.push(RouteAttribute::NhId(7));
+            let mut other = build_route_message(&fib_route(prefix, new)).unwrap();
+            other.header.protocol = RouteProtocol::Static;
+            let receipt = FibOwnedState {
+                routes: BTreeMap::from([(previous.key, previous.clone())]),
+                ..Default::default()
+            };
+
+            for rows in [&[&object][..], &[&object, &other], &[&other, &object]] {
+                let mut fib = FakeFib::default();
+                for &msg in rows {
+                    ingest_route_message(msg, &cfg.tables, &mut fib.kernel);
+                }
+                persist_owned_state(&cfg, &receipt, &metrics()).unwrap();
+                let mut owned = load_owned_state(&cfg);
+                let mut shutdown = owned.clone();
+                let desired = || rib_with_routes(vec![route(prefix, new)]);
+                for reason in ["owned_route_drifted", "foreign_route_exists"] {
+                    let statuses =
+                        reconcile_config_for_test(cfg.clone(), desired(), &mut fib, &mut owned)
+                            .await;
+                    assert_eq!(statuses.len(), 1);
+                    assert_eq!(statuses[0].reason, reason, "{prefix:?}: {rows:?}");
+                    assert!(load_owned_state(&cfg).routes.is_empty());
+                    assert!(fib.applied.is_empty(), "{:?}", fib.applied);
+                }
+
+                // A stop before the first reconcile must preserve the same row.
+                drain_owned(
+                    &cfg,
+                    &mut fib,
+                    &metrics(),
+                    &watch::channel(Arc::default()).0,
+                    &mut shutdown,
+                )
+                .await;
+                assert!(fib.applied.is_empty(), "{:?}", fib.applied);
+                assert!(shutdown.routes.is_empty());
+
+                let mut pending = FibOwnedState {
+                    in_flight: receipt.routes.clone(),
+                    ..Default::default()
+                };
+                assert!(resolve_in_flight(&mut pending, &fib.kernel));
+                assert!(pending.routes.is_empty(), "adopted foreign row: {rows:?}");
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
     async fn alias_order_controls_replace_but_not_ownership_or_drain() {
         use netlink_packet_route::route::RouteProtocol;
         let previous = fib_route(v4(24), ip("192.0.2.1"));
@@ -9114,6 +9179,40 @@ metric = 200
             "normal retired table must still be withdrawn: {:?}",
             fib.applied
         );
+    }
+
+    #[tokio::test]
+    async fn empty_startup_after_offline_removal_of_both_nonempty_generations_skips_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fib-owned.json");
+        let a = table("a", 1000, 200, &["ipv4_unicast"]);
+        let b = table("b", 1001, 200, &["ipv4_unicast"]);
+        let route_a = fib_route_in("a", 1000, 200, v4(24), ip("198.51.100.1"));
+        let route_b = fib_route_in("b", 1001, 200, v4(24), ip("198.51.100.2"));
+        // A completed [A] -> [A,B] still records A as the prior generation.
+        // B is unique to the new generation, but [] matches neither one.
+        let owned = FibOwnedState {
+            routes: BTreeMap::from([(route_a.key, route_a), (route_b.key, route_b)]),
+            transition_tables: vec![a.clone()],
+            ..Default::default()
+        };
+        write_owned_state(&path, &[a, b], &owned).unwrap();
+        let mut cfg = config_with(vec![]);
+        cfg.owned_state_path = Some(path.clone());
+        let (tx, _rx) = mpsc::channel(4);
+        let handle = spawn_with_connector(
+            cfg,
+            tx.clone(),
+            tx,
+            metrics(),
+            watch::channel(Arc::default()).0,
+            broadcast::channel(16).0,
+            CancellationToken::new(),
+            None,
+            |_| Ok::<_, std::io::Error>(FakeFib::default()),
+        );
+        assert!(handle.is_none(), "offline edits must not start a drain");
+        assert!(stale_owned_state_path(&path).exists());
     }
 
     #[tokio::test]
