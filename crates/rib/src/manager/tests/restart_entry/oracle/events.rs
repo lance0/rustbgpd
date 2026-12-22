@@ -209,6 +209,7 @@ impl Side {
                 self.send(RibUpdate::RefreshPeerOutbound {
                     peer: peer_v4(client(1)),
                     reply,
+                    done: None,
                 })
                 .await;
                 response.await.unwrap().unwrap();

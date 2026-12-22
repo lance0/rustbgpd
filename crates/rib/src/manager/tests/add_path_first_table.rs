@@ -676,6 +676,7 @@ impl Rig {
         self.manager.handle_update(RibUpdate::RefreshPeerOutbound {
             peer: self.peer,
             reply,
+            done: None,
         });
         result.try_recv().unwrap().unwrap();
         self.read();
@@ -855,7 +856,11 @@ fn a_resync_of_another_family_keeps_the_table_paged() {
     // Dirty, so that the resync may carry markers, and forced, so that it
     // sends the EVPN route again.
     let (reply, mut result) = oneshot::channel();
-    manager.handle_update(RibUpdate::RefreshPeerOutbound { peer, reply });
+    manager.handle_update(RibUpdate::RefreshPeerOutbound {
+        peer,
+        reply,
+        done: None,
+    });
     result.try_recv().unwrap().unwrap();
     let (rows, evpn, markers) = read(&mut manager);
     assert_eq!(evpn, 2);

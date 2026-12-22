@@ -362,13 +362,19 @@ async fn a_ready_refresh_answer_applies_its_first_chunk_before_yielding_for_opti
             attrs.push(PathAttribute::Communities(vec![0xFE4C_0012]));
         });
         permits.push(send_metered_answer(&tx, vec![marker.clone()], history));
-        let observations = observe_retirement_input(manager, &mut receivers, &marker, &permits);
-        let (last, _, marker_poll, emitted) = *observations.last().unwrap();
-        assert_eq!((last, emitted), (marker.prefix, Some(marker_poll)));
+        let mut observations = observe_retirement_input(manager, &mut receivers, &marker, &permits);
         assert_eq!(observations.len(), permits.len());
+        // An independent update may pass the answers and their End-of-RIB.
+        let at = observations
+            .iter()
+            .position(|(key, ..)| *key == marker.prefix)
+            .unwrap();
+        assert!(!strict_fifo || at == usize::from(answers));
+        let (_, _, marker_poll, emitted) = observations.remove(at);
+        assert_eq!(emitted, Some(marker_poll));
         let mut lag = Vec::new();
         for ((key, started, finished, emitted), (expected, budget)) in
-            observations[..usize::from(answers)].iter().zip(&permits)
+            observations.iter().zip(&permits)
         {
             assert_eq!(key, expected);
             assert_eq!(budget.unfinished(), 0);
