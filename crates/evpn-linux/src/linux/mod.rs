@@ -525,6 +525,41 @@ fn forward_observation_or_record_drop(
     }
 }
 
+/// Use the same fixed-VNI and tunnel bindings as local MAC attribution.
+/// A configured VLAN still needs flooding if it has no segment or target.
+fn snapshot_vlan_targets(cache: &links::LinkCache, snapshot: &mut KernelSnapshot) {
+    for (name, vid) in cache.local_mac_vlan_bindings.keys() {
+        let Some(bridge) = cache.bridges.get(name).filter(|b| b.vlan_filtering) else {
+            continue;
+        };
+        let vlans = snapshot.bum_vlans.entry(name.clone()).or_insert_with(|| {
+            // A bound port without any VLAN rows is still a port of this
+            // bridge. Never widen its segment to the other ports.
+            let mut ports = bridge.port_ifindexes.clone();
+            ports.sort_unstable();
+            ports.dedup();
+            let older = |port| cache.older_vlan_rows.contains(&port);
+            let stale = older(bridge.ifindex)
+                || ports.iter().copied().any(older)
+                || bridge.vxlan_ports.iter().any(|p| older(p.ifindex))
+                || bridge.svd_vxlan_ports.iter().any(|p| older(p.ifindex));
+            crate::snapshot::BumVlans {
+                ports,
+                stale,
+                ..Default::default()
+            }
+        });
+        vlans.configured.insert(*vid);
+    }
+    for (&(port, vid), &vni) in &cache.vxlan_port_vlan_to_vni {
+        if let Some((name, _)) = cache.configured_bridges.get(&vni)
+            && let Some(vlans) = snapshot.bum_vlans.get_mut(name)
+        {
+            vlans.targets.insert(vni, (vid, port));
+        }
+    }
+}
+
 impl Dataplane for LinuxDataplane {
     async fn probe(&mut self, instances: &EvpnInstanceTable) -> Result<InstanceProbes, ProbeError> {
         // Refresh the link cache before probing so probe() sees the
@@ -591,6 +626,7 @@ impl Dataplane for LinuxDataplane {
         snap.link_names = Arc::clone(&cache.all_link_names);
         snap.master_slaves = Arc::clone(&cache.master_slaves_by_name);
         snap.link_dump_incomplete = cache.link_dump_interrupted;
+        snapshot_vlan_targets(&cache, &mut snap);
         snap.vxlans = cache
             .vxlan_links
             .iter()
@@ -607,10 +643,8 @@ impl Dataplane for LinuxDataplane {
             .map(|(n, l)| (n.clone(), l.clone()))
             .collect();
         for (name, link) in &cache.bridges {
-            // Only surface bridges with exactly one VXLAN port so
-            // the diff loop's NotReady inference matches the probe
-            // pass. Bridges with 0 or 2+ VXLAN ports are reported
-            // NotReady by the probe and contribute zero ops anyway.
+            // The legacy binding needs one VXLAN. VLAN-aware bridges
+            // resolve each VNI separately.
             let vxlan = if link.vxlan_attach_count == 1 {
                 link.vxlan.clone()
             } else {
@@ -633,9 +667,7 @@ impl Dataplane for LinuxDataplane {
                 },
             );
         }
-        for (name, port) in &cache.bridge_ports_by_name {
-            snap.insert_bridge_port_with_flags(name, port.ifindex, port.state, port.flood_flags);
-        }
+        snap.bridge_ports.extend(cache.bridge_ports_by_name.clone());
         Ok(snap)
     }
 
@@ -2095,14 +2127,7 @@ mod port_write_deadline_tests {
                     },
                 );
             }
-            for (name, port) in &cache.bridge_ports_by_name {
-                snap.insert_bridge_port_with_flags(
-                    name,
-                    port.ifindex,
-                    port.state,
-                    port.flood_flags,
-                );
-            }
+            snap.bridge_ports.extend(cache.bridge_ports_by_name.clone());
             Ok(snap)
         }
 

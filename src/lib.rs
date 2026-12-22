@@ -7,6 +7,34 @@
 #[cfg(feature = "bench-internals")]
 #[doc(hidden)]
 pub mod config;
+#[cfg(all(feature = "bench-internals", not(test)))]
+#[doc(hidden)]
+pub mod state_fuzz;
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
+pub use rustbgpd_api::{gnmi, gnmi_dialout};
+
+#[cfg(all(feature = "bench-internals", not(test)))]
+mod runtime_state;
+#[cfg(all(feature = "bench-internals", not(test)))]
+pub(crate) use runtime_state::{PinnedRuntimeStateDirectory, open_state_child_directory};
+#[cfg(all(feature = "bench-internals", not(test)))]
+use rustbgpd_evpn_linux::linux::netlink_request;
+#[cfg(all(feature = "bench-internals", not(test)))]
+#[path = "blackhole/owned_state.rs"]
+mod blackhole_owned_state;
+#[cfg(all(feature = "bench-internals", not(test)))]
+mod config_history;
+#[cfg(all(feature = "bench-internals", not(test)))]
+mod confirm_journal;
+#[cfg(all(feature = "bench-internals", not(test)))]
+mod fib_runtime;
+#[cfg(all(feature = "bench-internals", not(test)))]
+mod gr_restart_marker;
+#[cfg(all(feature = "bench-internals", not(test)))]
+mod kernel_route_notify;
+#[cfg(all(feature = "bench-internals", not(test)))]
+mod route_event_window;
 
 #[cfg(feature = "bench-internals")]
 mod fib_common;

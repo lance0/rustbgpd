@@ -1,0 +1,31 @@
+asn-set transits { 174, 3356, 6939 }
+asn-set peers { 65010, 65020 }
+
+policy nested {
+    term t {
+        for a in transits {
+            for b in peers {
+                let first = a;
+                if first == 174 && b == 65020 { add community 65009:1 }
+                if b == 65020 { break }
+            }
+        }
+        accept
+    }
+}
+
+test nested-runs {
+    route { }
+    expect nested == accept
+}
+
+policy done {
+    term scan { for a in peers { if a == 65020 { set med a; done } } }
+}
+policy caller { term t { apply done; reject } }
+policy veto { term t { reject } }
+test nested-done {
+    route { prefix 192.0.2.0/24 }
+    expect caller == accept with med 65020
+    expect chain [caller, veto] == reject
+}
