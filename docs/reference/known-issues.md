@@ -306,6 +306,18 @@ resolved.
   move can still span its whole table. The [policy-move measurements](../perf/rib-pacing-waits-2026-12.md#policy-moves-with-limited-clients)
   do not qualify larger tables or fleets where every client has a limit.
 
+- **A link-local GR helper that reconnects without Extended Next Hop can
+  keep a deleted IPv4 blackhole until End-of-RIB.** On a scoped link-local
+  session, rustbgpd cannot send IPv4 withdrawals without that capability.
+  If the helper reconnects again with Extended Next Hop while selection
+  or replay grace still holds End-of-RIB, rustbgpd retries the withdrawal.
+  Otherwise the helper clears the stale route at IPv4 End-of-RIB.
+  IPv6 withdrawals still work without a local IPv6 next hop, including
+  when the helper negotiates Add-Path.
+  A helper that had Add-Path and reconnects without it can also keep the
+  deleted route until End-of-RIB, because the new session cannot name the
+  old path ID.
+
 - **A GR helper can keep a deleted RTBH whose prefix still has another
   route until End-of-RIB.** This applies after a planned restart, when a
   receiver that is a Graceful Restart helper flaps while End-of-RIB toward
@@ -316,7 +328,8 @@ resolved.
   our End-of-RIB. rustbgpd carries the ended session's RTBH and host
   (deferral-exempt) keys to the next session and, while End-of-RIB toward
   the helper is held by selection deferral or the replay grace window,
-  withdraws each one that was deleted and whose prefix has no other route.
+  withdraws each one that was deleted and whose prefix has no other route
+  if the session can carry the withdrawal.
   It deliberately does not withdraw a deleted RTBH whose prefix still has
   another candidate: a local route, or one received from another peer.
   Queued updates are discarded when a session ends, so the RIB cannot
