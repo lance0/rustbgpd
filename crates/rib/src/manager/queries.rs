@@ -2623,9 +2623,15 @@ impl RibManager {
             (None, false) => self.explain_unicast_export(peer, prefix, source),
         };
         let mut explanation = explanation;
-        if rd.is_none()
-            && !labeled
-            && explanation.route_peer_interface.is_none()
+        if (rd.is_some() || labeled)
+            && let Some(route_peer) = explanation.route_peer
+        {
+            // These routes record no interface: name the source neighbor's.
+            explanation.route_peer_interface = explanation
+                .peer_scope
+                .endpoint(route_peer)
+                .and_then(|endpoint| endpoint.interface);
+        } else if explanation.route_peer_interface.is_none()
             && let (Some(route_peer), Some(path_id)) =
                 (explanation.route_peer, explanation.route_path_id)
         {
@@ -3317,6 +3323,7 @@ impl RibManager {
             _ => (None, "no retained accepted candidates; absence does not establish whether a peer sent the route".to_string()),
         };
         crate::update::ExplainEvpnRoute {
+            peer_scope: crate::PeerScope::capture(),
             key,
             received_from,
             received: received.cloned(),

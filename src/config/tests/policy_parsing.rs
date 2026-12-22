@@ -1057,3 +1057,41 @@ fn match_evpn_route_type_range_bounds_parse() {
         );
     }
 }
+
+#[test]
+fn invalid_named_policy_diagnostic_is_deterministic() {
+    let source = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+prometheus_addr = "0.0.0.0:9179"
+log_format = "json"
+
+[policy.definitions.zeta]
+[[policy.definitions.zeta.statements]]
+action = "permit"
+prefix = "zeta-bad/8"
+
+[policy.definitions.alpha]
+[[policy.definitions.alpha.statements]]
+action = "permit"
+prefix = "alpha-bad/8"
+"#;
+    let mut first: Option<String> = None;
+    for _ in 0..64 {
+        let error = Config::load_toml_with_diagnostics(source, "config.toml")
+            .expect_err("both policy definitions are invalid");
+        assert!(
+            error.contains("alpha-bad/8"),
+            "expected the alphabetically first definition to report first: {error}"
+        );
+        if let Some(first) = &first {
+            assert_eq!(first, &error, "diagnostic depends on HashMap order");
+        } else {
+            first = Some(error);
+        }
+    }
+}

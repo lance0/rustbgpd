@@ -545,12 +545,12 @@ impl PeerManager {
             .dampening_admission
             .as_ref()
             .is_some_and(rustbgpd_rib::dampening::DampeningAdmission::is_blocked);
-        // A dynamic primary's exit retires the peer. A policy walk that owns
-        // the actor holds the whole notice, before the crash is counted.
+        // A dynamic primary's exit retires the peer, and a replacement cannot
+        // prove the rollback of an import its predecessor ran. A policy walk
+        // that owns the actor holds the whole notice, before the crash is
+        // counted.
         if !pending
-            && dynamic
-            && enabled
-            && !blocked
+            && ((dynamic && enabled && !blocked) || self.rolling_back_import_of(&peer_key))
             && self
                 .hold_for_owned_walk(SessionNotification::TaskExited {
                     session_id,

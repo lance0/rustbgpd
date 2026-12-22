@@ -247,15 +247,18 @@ pub async fn list(
         }
         request.page_token = page.next_page_token;
     }
-    // FlowSpec rows carry a bare source address; a received view's rows all
-    // come from the scoped peer that was selected.
-    for row in &mut resp.received_routes {
-        if let Some(route) = row.route.as_mut() {
-            crate::commands::neighbor::restore_matching_scoped_address(
-                received_peer.as_deref(),
-                &mut route.peer_address,
-            );
-        }
+    // `received_peer` is set only for a received view, whose rows all come
+    // from that neighbor.
+    let received = resp.received_routes.iter_mut();
+    for route in received
+        .filter_map(|row| row.route.as_mut())
+        .chain(&mut resp.routes)
+    {
+        crate::commands::neighbor::scope_row_source(
+            &mut route.peer_address,
+            &route.peer_interface,
+            received_peer.as_deref(),
+        );
     }
 
     if advertised_peer.is_some() && !resp.advertised_view {

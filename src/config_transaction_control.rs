@@ -3986,8 +3986,8 @@ fn peer_session_reshape_commit_message(commit: &PeerSessionReshapeCommit) -> Str
     message
 }
 
-/// One sentence for each kind of live dynamic session a reshape is not known
-/// to have reset. One that could not be signaled may already run the config
+/// One sentence for each kind of dynamic session a reshape is not known to have
+/// settled. One that could not be signaled may already run the config
 /// in force, if an earlier reset did not reach it either.
 fn not_reset(bounce: &DynamicPeerBounceOutcome) -> Vec<String> {
     let mut sentences = Vec::new();
@@ -4003,6 +4003,13 @@ fn not_reset(bounce: &DynamicPeerBounceOutcome) -> Vec<String> {
             "{} live dynamic session(s) left running: {}. No configured range would accept them into their peer group again, so they keep their running config until they end.",
             bounce.kept.len(),
             bounce.kept_names()
+        ));
+    }
+    if !bounce.not_withdrawn.is_empty() {
+        sentences.push(format!(
+            "The withdrawal of the routes of {} dynamic session(s) that ended before their reset could not be confirmed; the next config commit tries it again: {}",
+            bounce.not_withdrawn.len(),
+            bounce.not_withdrawn_list()
         ));
     }
     sentences
@@ -4116,8 +4123,6 @@ async fn send_bounce_dynamic_range_peers(
         return DynamicPeerBounceOutcome::default();
     }
     let unavailable = |ranges: &[DynamicRangeTarget]| DynamicPeerBounceOutcome {
-        signaled: 0,
-        kept: Vec::new(),
         failures: ranges
             .iter()
             .map(|range| {
@@ -4127,6 +4132,7 @@ async fn send_bounce_dynamic_range_peers(
                 )
             })
             .collect(),
+        ..Default::default()
     };
     let (reply_tx, reply_rx) = oneshot::channel();
     if peer_mgr_tx

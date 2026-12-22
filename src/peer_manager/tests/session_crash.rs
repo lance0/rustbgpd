@@ -78,7 +78,7 @@ fn crash_count(mgr: &PeerManager) -> Option<f64> {
     crash_count_for(mgr, "127.0.0.1", "")
 }
 
-fn crash_count_for(mgr: &PeerManager, peer: &str, interface: &str) -> Option<f64> {
+pub(super) fn crash_count_for(mgr: &PeerManager, peer: &str, interface: &str) -> Option<f64> {
     mgr.metrics
         .registry()
         .gather()

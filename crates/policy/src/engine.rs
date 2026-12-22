@@ -1661,6 +1661,13 @@ impl fmt::Debug for PolicyChain {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// Chains compiled on this thread, so tests can bound that work.
+    #[doc(hidden)]
+    pub static CHAIN_COMPILES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Attribution name of the reserved internal chain installed on an RFC 8212
 /// eBGP import direction with no explicit operator policy (ADR-0112).
 pub const RFC8212_MISSING_IMPORT_POLICY: &str = "rfc8212_missing_import_policy";
@@ -1829,8 +1836,11 @@ impl PolicyChain {
         // Behind a pointer so an uncompiled chain stays pointer-sized —
         // chains are embedded in config/session structs (and api event
         // enums) that mostly never evaluate routes themselves.
-        self.compiled
-            .get_or_init(|| Arc::new(crate::compile::compile_chain(self, &mut SetStore::new())))
+        self.compiled.get_or_init(|| {
+            #[cfg(any(test, feature = "test-support"))]
+            CHAIN_COMPILES.set(CHAIN_COMPILES.get() + 1);
+            Arc::new(crate::compile::compile_chain(self, &mut SetStore::new()))
+        })
     }
 
     /// A shallow evaluation handle onto an **installed** chain: shares
