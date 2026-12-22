@@ -92,9 +92,10 @@ fn numbered_routes(rows: usize, source: Ipv4Addr) -> Vec<Route> {
         .collect()
 }
 
-/// Per-item steps of a swap that drops route 0, or a /24 of 256 routes, from
-/// a list of `rows` routes, and the routes withdrawn from each member.
-fn swap_steps(rows: usize, range: bool) -> (usize, usize) {
+/// Per-item steps of a swap that drops the entry for route 0, or for a /24 of
+/// 256 routes, from a list of `listed` prefixes that covers all `rows`
+/// routes, and the routes withdrawn from each member.
+fn swap_steps(rows: usize, listed: usize, range: bool) -> (usize, usize) {
     let source = Ipv4Addr::new(198, 51, 100, 1);
     let mut manager = new_manager();
     register_test_peer(&mut manager, peer_v4(source), 0);
@@ -109,7 +110,11 @@ fn swap_steps(rows: usize, range: bool) -> (usize, usize) {
     } else {
         (PrefixSetEntry::exact(numbered(0)), 1)
     };
-    let kept = || (first_kept..rows).map(numbered).map(PrefixSetEntry::exact);
+    let kept = || {
+        (first_kept..listed)
+            .map(numbered)
+            .map(PrefixSetEntry::exact)
+    };
     let handle = Arc::new(DatasetHandle::new(
         "allowed",
         DatasetKind::Prefix,
@@ -146,15 +151,25 @@ fn swap_steps(rows: usize, range: bool) -> (usize, usize) {
 #[test]
 fn a_changed_entry_costs_the_routes_under_it_not_the_table() {
     for (range, routes) in [(false, 1), (true, 256)] {
-        let [small, large] = [8_000, 32_000].map(|rows| swap_steps(rows, range));
+        let [small, large] = [8_000, 32_000].map(|rows| swap_steps(rows, 32_000, range));
         eprintln!("range={range}: (steps, withdrawn) = {small:?} {large:?}");
         assert_eq!((small.1, large.1), (routes, routes));
-        // Hash iteration order moves a wide change by a few steps.
+        // Hash iteration order moves a wide change by about a step per route.
         assert!(
-            large.0 * 10 <= small.0 * 11,
+            large.0 <= small.0 + 5 * routes,
             "range={range}: steps grew with the table: {small:?} {large:?}"
         );
     }
+}
+
+/// Unchanged entries yield no prefix to look under, so only a step for each
+/// keeps a long list from running without a readiness checkpoint.
+#[test]
+fn every_compared_entry_is_one_step() {
+    let [small, large] = [8_000, 32_000].map(|listed| swap_steps(100, listed, false));
+    eprintln!("(steps, withdrawn) = {small:?} {large:?}");
+    assert_eq!((small.1, large.1), (1, 1));
+    assert_eq!(large.0 - small.0, 24_000);
 }
 
 /// A held selection keeps a best route whose last candidate has left. Only

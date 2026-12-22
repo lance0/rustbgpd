@@ -4720,8 +4720,8 @@ impl RibManager {
             changed.push((Arc::clone(&swap.prior), current));
         }
         let roots = self.dataset_lookup_roots(&changed);
-        // The lookups and walks below checkpoint once per root and per
-        // visited prefix, slot or route.
+        // Comparing the lists checkpoints once per entry; the lookups and
+        // walks below once per root and per visited prefix, slot or route.
         let differs = |prefix: Prefix, as_path: Option<&rustbgpd_wire::AsPath>| {
             let origin = as_path.and_then(rustbgpd_wire::AsPath::origin_asn);
             changed.iter().any(|(prior, current)| {
@@ -4814,7 +4814,13 @@ impl RibManager {
             else {
                 return None;
             };
-            roots.extend(prior.changed_roots(current).take(limit + 1));
+            roots.extend(
+                prior
+                    .changed_roots(current)
+                    .inspect(|_| self.replacement_checkpoint(false))
+                    .flatten()
+                    .take(limit + 1),
+            );
             if roots.len() > limit {
                 return None;
             }

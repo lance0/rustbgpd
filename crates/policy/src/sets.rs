@@ -513,23 +513,29 @@ impl PrefixSet {
         }
     }
 
-    /// A covering prefix of each member only one of the two sets holds. A
+    /// Compare the members of two sets, one item per distinct member: a
+    /// covering prefix of a member only one set holds, or `None` for a member
+    /// both hold, so a caller can account for a long unchanged stretch. A
     /// candidate [`matches`](Self::matches) answers differently for lies
-    /// under at least one of them; the reverse does not hold.
-    pub fn changed_roots<'a>(&'a self, next: &'a Self) -> impl Iterator<Item = Prefix> + 'a {
+    /// under at least one of the prefixes; the reverse does not hold.
+    pub fn changed_roots<'a>(
+        &'a self,
+        next: &'a Self,
+    ) -> impl Iterator<Item = Option<Prefix>> + 'a {
         // Both member lists are sorted by key without duplicates.
         let (mut old, mut new) = (self.entries.as_slice(), next.entries.as_slice());
         std::iter::from_fn(move || {
-            loop {
-                let order = match (old.first(), new.first()) {
-                    (Some(old), Some(new)) => old.key().cmp(&new.key()),
-                    (Some(_), None) => Ordering::Less,
-                    (None, _) => Ordering::Greater,
-                };
-                match order {
-                    Ordering::Less => return old.split_off_first().map(PrefixSetEntry::root),
-                    Ordering::Greater => return new.split_off_first().map(PrefixSetEntry::root),
-                    Ordering::Equal => (old, new) = (&old[1..], &new[1..]),
+            let order = match (old.first(), new.first()) {
+                (Some(old), Some(new)) => old.key().cmp(&new.key()),
+                (Some(_), None) => Ordering::Less,
+                (None, _) => Ordering::Greater,
+            };
+            match order {
+                Ordering::Less => old.split_off_first().map(|entry| Some(entry.root())),
+                Ordering::Greater => new.split_off_first().map(|entry| Some(entry.root())),
+                Ordering::Equal => {
+                    (old, new) = (&old[1..], &new[1..]);
+                    Some(None)
                 }
             }
         })
