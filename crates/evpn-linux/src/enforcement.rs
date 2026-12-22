@@ -36,7 +36,11 @@ pub fn build_bum_enforcement_status(
             };
 
             let vxlan_ifindex = link.vxlan.as_ref().map(|v| v.ifindex);
-            let ce_port_ifindexes = link.ce_port_ifindexes.clone();
+            let mut ce_port_ifindexes = link.ce_port_ifindexes.clone();
+            if let Some(port) = &entry.port {
+                let bound = snapshot.bridge_ports.get(port).map(|port| port.ifindex);
+                ce_port_ifindexes.retain(|&ifindex| Some(ifindex) == bound);
+            }
             let readiness = if link.vxlan.is_none() {
                 BumEnforcementReadiness::NotReady {
                     reason: format!(
@@ -47,7 +51,12 @@ pub fn build_bum_enforcement_status(
                 }
             } else if ce_port_ifindexes.is_empty() {
                 BumEnforcementReadiness::NotReady {
-                    reason: format!("bridge {} has no CE-facing ports", entry.bridge),
+                    reason: match &entry.port {
+                        Some(port) => {
+                            format!("{port} is not a CE-facing port of bridge {}", entry.bridge)
+                        }
+                        None => format!("bridge {} has no CE-facing ports", entry.bridge),
+                    },
                 }
             } else {
                 BumEnforcementReadiness::Ready
@@ -137,6 +146,55 @@ mod tests {
         let rows = build_bum_enforcement_status(&table, &snapshot);
         assert_eq!(rows[0].action, BumForwardingAction::Allow);
         assert_eq!(rows[0].readiness, BumEnforcementReadiness::Ready);
+    }
+
+    /// A drain suppresses the port of its segment and no other port of the
+    /// bridge. A binding that names no port of the bridge changes nothing.
+    #[test]
+    fn drained_row_covers_the_bound_port_alone() {
+        let mut snapshot = KernelSnapshot::new();
+        snapshot.insert_link(KernelLinkInfo {
+            bridge_name: "br100".to_string(),
+            vxlan: Some(KernelVxlanInfo {
+                ifindex: 200,
+                up: true,
+                vni: 100,
+                local_ip: ip("10.0.0.1"),
+                learning_disabled: Some(true),
+            }),
+            ce_port_ifindexes: vec![10, 11],
+            ..KernelLinkInfo::default()
+        });
+        snapshot.insert_bridge_port("bond0", 10, Some(3));
+        snapshot.insert_bridge_port("eth1", 11, Some(3));
+        // A port of another bridge.
+        snapshot.insert_bridge_port("eth2", 12, Some(3));
+        for (interface, ports) in [
+            (Some("bond0"), vec![10]),
+            (Some("eth2"), vec![]),
+            (Some("gone"), vec![]),
+            (None, vec![10, 11]),
+        ] {
+            let mut table = BumEnforcementTable::new();
+            table.insert_drained(
+                esi(1),
+                vni(100),
+                "br100".to_string(),
+                interface.map(str::to_string),
+            );
+            let rows = build_bum_enforcement_status(&table, &snapshot);
+            let suppressed: Vec<_> = crate::compute_flag_plan(&rows)
+                .into_iter()
+                .filter(|plan| plan.flags == crate::BumPortFlags::suppress_all())
+                .map(|plan| plan.ifindex)
+                .collect();
+            assert_eq!(suppressed, ports, "{interface:?}");
+            assert_eq!(
+                rows[0].readiness == BumEnforcementReadiness::Ready,
+                !ports.is_empty(),
+                "{interface:?}"
+            );
+        }
     }
 
     #[test]

@@ -151,6 +151,9 @@ pub struct BumEnforcementEntry {
     /// dataplane resolves this into VXLAN + CE-facing port identity
     /// at reconcile time.
     pub bridge: String,
+    /// The only port the row covers, by kernel link name. `None` covers
+    /// every CE-facing port of [`Self::bridge`].
+    pub port: Option<String>,
 }
 
 /// Desired whole-port attachment-circuit gate for one single-active
@@ -261,8 +264,26 @@ impl BumEnforcementTable {
                 role,
                 action: BumForwardingAction::from_df_role(role),
                 bridge,
+                port: None,
             },
         );
+    }
+
+    /// Insert the row of a drained segment, which is never the designated
+    /// forwarder. With an `interface` binding it covers that port alone: a
+    /// drain, or the lost link behind it, can last for days, and the other
+    /// ports of the bridge must keep receiving BUM frames.
+    pub fn insert_drained(
+        &mut self,
+        esi: EthernetSegmentIdentifier,
+        vni: EvpnInstanceId,
+        bridge: String,
+        interface: Option<String>,
+    ) {
+        self.insert(esi, vni, DfRole::NonDf, bridge);
+        if let Some(entry) = self.entries.get_mut(&BumEnforcementKey { esi, vni }) {
+            entry.port = interface;
+        }
     }
 
     /// Number of rows.

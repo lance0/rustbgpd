@@ -195,6 +195,35 @@ daemon coordinator and pushed to both origination actors, exposed via
   place) remains open in the ROADMAP, deferred to the ES↔interface
   binding design.
 
+## Amendment (2026-12-21): a drained segment suppresses BUM frames
+
+Decision 1 withdraws the routes of a drained segment and ends its part in the
+election, but it does not say what happens to BUM frames. The segment had no
+enforcement rows while drained, so the dataplane restored flooding on its
+port. The drained PE keeps its Type 3 route, because that route belongs to the
+VNI and not to the segment, so remote PEs still send it BUM frames. On an
+all-active segment whose port was up, the CE then received each frame from the
+drained PE and again from the new DF.
+
+A drained segment is now non-DF for every member VNI
+([RFC 8584 §2.1](https://www.rfc-editor.org/rfc/rfc8584#section-2.1)), for each
+drain reason and through the recovery delay:
+
+- With an `interface`, the drain suppresses BUM frames on that port alone. The
+  other CE-facing ports of the bridge flood, because a lost link can last for
+  days and must not cut BUM frames to single-homed hosts. If the name is not a
+  CE-facing port of the member's bridge, the drain suppresses nothing.
+- Without an `interface`, the drain suppresses BUM frames on every CE-facing
+  port of the bridge, as an elected non-DF does.
+- A drained single-active segment with an `interface` also keeps its port
+  blocked, as before.
+- If a drained and a forwarding segment share a port, suppression wins.
+- Suppression ends when the segment is elected DF again after the last drain
+  reason and the DF wait. A daemon that starts with the link down writes it
+  again, whatever flags the port still has.
+
+`apply_bum_enforcement = false` still leaves all ports alone.
+
 ## References
 
 - RFC 7432 §8.2 (mass withdrawal), §8.5 (DF election membership),

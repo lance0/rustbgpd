@@ -73,6 +73,10 @@
 # `interface` binding for the port handle; unbound segments remain
 # BUM-flood-only.
 #
+# BUM flood flags on the same port: a drained PE is not the forwarder
+# (RFC 8584 §2.1), so its AC port must suppress all three flood classes
+# from the drain, through the hold-off, until it wins an election again.
+#
 # Usage:
 #   docker build --target dev -t rustbgpd:dev .
 #   containerlab deploy -t tests/interop/m67-evpn-link-drain-failover.clab.yml
@@ -147,6 +151,22 @@ OPERATOR_TOKEN_FILE="/etc/rustbgpd/grpc-operator.token"
 # ---------------------------------------------------------------------------
 # Shared helpers live in test-lib.sh; M67-specific assertions stay below.
 # ---------------------------------------------------------------------------
+
+# The three flood flags of a PE's AC bridge port must all become $2
+# (on|off) within 15 seconds. $1 = container, $3 = label.
+assert_ac_flood() {
+    local container=$1 want=$2 label=$3 flags=""
+    for _ in $(seq 1 30); do
+        flags=$(docker exec "$container" bridge -d link show dev "$AC_IF" 2>/dev/null \
+            | grep -oE '\b(flood|mcast_flood|bcast_flood) (on|off)' | sort | tr '\n' ' ') || true
+        if [ "$flags" = "bcast_flood $want flood $want mcast_flood $want " ]; then
+            ok "$label (flooding $want)"
+            return
+        fi
+        sleep 0.5
+    done
+    fail "$label (want flooding $want, got '$flags')"
+}
 
 # Assert all four pe1 route classes are ABSENT from the vtep RIB
 # right now. $1 = phase label.
@@ -290,6 +310,9 @@ log "[phase 1] single-active AC gate: the non-DF blocks its whole AC port, the D
 assert_ac_gate "$PE2" disabled "pe2 (NonDF) AC port blocked"
 assert_ac_gate "$PE1" forwarding "pe1 (DF) AC port forwarding"
 
+assert_ac_flood "$PE1" on "pe1 (DF) AC port floods BUM"
+assert_ac_flood "$PE2" off "pe2 (NonDF) AC port suppresses BUM"
+
 log "[phase 1] vtep RIB: segment route classes from both PEs"
 for peer in "$PE1_IP" "$PE2_IP"; do
     got=$(wait_vtep_routes_at_least 4 "$peer" "true" 1 90) \
@@ -401,6 +424,9 @@ if [ "${drained_df:-_}" = "0" ]; then
 else
     fail "pe1 df gauge is '$drained_df' after the link drain (want 0)"
 fi
+
+log "[phase 2] a drained PE is not the forwarder: its AC port must suppress BUM"
+assert_ac_flood "$PE1" off "pe1 (link-drained) AC port suppresses BUM"
 
 log "[phase 2] vtep RIB: pe1's four route classes withdraw (RFC 7432 §8.2 shape), pe2's stay"
 assert_pe1_routes_withdraw "post-AC-failure"
@@ -517,6 +543,16 @@ else
     fail "recovery hold-off broken: gauge read '${gauge:-?}' at ${elapsed}ms, before up+${HOLD_SAMPLE_WINDOW_MS}ms (samples=$hold_samples)"
     docker exec "$PE1" tail -40 /var/log/rustbgpd.log >&2 || true
 fi
+# The carrier is back and the link reason still holds: no flooding yet.
+flood_mid=$(docker exec "$PE1" bridge -d link show dev "$AC_IF" 2>/dev/null \
+    | grep -cE '\bflood off mcast_flood off\b.*\bbcast_flood off\b') || true
+if [ $(( $(now_ms) - up_ms )) -ge $(( RECOVERY_DELAY_SECS * 1000 - 500 )) ]; then
+    log "  SKIP mid-hold-off flood check: runner latency ate the window"
+elif [ "$flood_mid" = "1" ]; then
+    ok "pe1 AC port still suppresses BUM during the hold-off"
+else
+    fail "pe1 AC port floods BUM during the hold-off"
+fi
 # The mid-hold-off route check is only meaningful while the hold-off
 # is still pending: on a loaded runner the sampling loop plus the RIB
 # queries can overrun the ${RECOVERY_DELAY_SECS}s hold-off itself, at
@@ -564,6 +600,7 @@ fi
 log "[phase 3] single-active AC gate re-engages after the revert: demoted pe2 blocks, recovered pe1 forwards"
 assert_ac_gate "$PE2" disabled "pe2 (demoted NonDF) AC port re-blocked"
 assert_ac_gate "$PE1" forwarding "pe1 (re-elected DF) AC port forwarding"
+assert_ac_flood "$PE1" on "pe1 (re-elected DF) AC port floods BUM again"
 
 log "[phase 3] CE maintenance-exit broadcast (pe1's AC re-learn stimulus, M66 pattern)"
 ce_recovery_broadcast
@@ -690,6 +727,8 @@ got=$(wait_vtep_routes_gone 4 "$PE1_IP" "true" 90) \
     && ok "pe1 Type 4 withdrawn under the operator drain" \
     || fail "pe1 Type 4 still present under the operator drain ($got)"
 
+assert_ac_flood "$PE1" off "pe1 (operator-drained) AC port suppresses BUM"
+
 log "[phase 5] cable work during the maintenance window: link down, then up (hold-off cycles behind the operator reason)"
 pe1_ac_down
 if wait_drain_gauge "$PE1" link 1 15; then
@@ -725,6 +764,7 @@ if wait_for_role "$PE1" df 1 90; then
 else
     fail "pe1 did not re-win DF after maintenance"
 fi
+assert_ac_flood "$PE1" on "pe1 AC port floods BUM after maintenance"
 ce_recovery_broadcast
 got=$(wait_vtep_routes_at_least 2 "$PE1_IP" ".mac == \"${CE_MAC}\"" 1 120) \
     && ok "pe1 Type 2 for $CE_MAC present after maintenance ($got)" \

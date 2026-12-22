@@ -1255,8 +1255,7 @@ async fn drain(
 /// Type 4 — most-specific NLRI shape down, the shutdown convention)
 /// without dropping its `SegmentState`. Clears the per-VNI role
 /// tracking so a later re-origination re-runs election from a clean
-/// slate (the EAD-per-EVI re-emit rides the role-transition diff) and
-/// the BUM enforcement table stops carrying rows for the ES.
+/// slate. Members without a role keep suppressed BUM enforcement rows.
 async fn drain_segment_state(
     runtime: &SegmentRuntime,
     state: &mut SegmentState,
@@ -1661,6 +1660,19 @@ fn publish_bum_enforcement_snapshot(
         return;
     };
     let mut table = build_bum_enforcement_table(&runtime.instances, by_esi);
+    // RFC 8584 §2.1: a segment that is down is not the forwarder. Without a
+    // row the dataplane would restore flooding, while the drained PE still
+    // receives BUM frames through its Type 3 route.
+    for (&esi, state) in by_esi {
+        for &vni in &state.config.member_vnis {
+            if !state.last_roles.contains_key(&vni)
+                && let Some(bridge) = runtime.instances.get(vni).and_then(|i| i.bridge.clone())
+            {
+                let binding = runtime.es_link_bindings.get(&esi);
+                table.insert_drained(esi, vni, bridge, binding.map(|b| b.interface.clone()));
+            }
+        }
+    }
     populate_ac_gates(
         &mut table,
         &runtime.es_link_bindings,
@@ -7847,5 +7859,138 @@ mod tests {
 
         assert!(pending.is_empty(), "stale injects dropped");
         assert_eq!(rib.inject_count(), 3, "no re-inject under stale fields");
+    }
+
+    /// Answer every request of the actor for `time`. `injected` then holds
+    /// the routes that are advertised.
+    async fn answer_for(actor: &mut DfWaitActor, time: Duration, routes: &[EvpnRibRoute]) {
+        let _ = tokio::time::timeout(time, async {
+            loop {
+                let update = actor.rib_rx.recv().await.unwrap();
+                answer(actor, update, routes);
+            }
+        })
+        .await;
+    }
+
+    fn answer(actor: &mut DfWaitActor, update: RibUpdate, routes: &[EvpnRibRoute]) {
+        match update {
+            RibUpdate::SubscribeEvpnRouteEvents { reply } => {
+                reply.send(actor.events.subscribe()).unwrap();
+            }
+            RibUpdate::QueryEvpnSessionsSynced { reply } => {
+                SyncReply(reply).send(true).unwrap();
+            }
+            RibUpdate::QueryEvpnRoutes { reply, .. } => {
+                reply.send(routes.to_vec()).unwrap();
+            }
+            RibUpdate::InjectEvpn { route, reply, .. } => {
+                actor.injected.push(route.key());
+                reply.send(Ok(())).unwrap();
+            }
+            RibUpdate::WithdrawEvpn { key, reply, .. } => {
+                actor.injected.retain(|owned| *owned != key);
+                reply.send(Ok(())).unwrap();
+            }
+            _ => panic!("unexpected segment actor RIB operation"),
+        }
+    }
+
+    fn preferred_remote() -> EvpnRibRoute {
+        let mut attrs = attrs_with_es_import_rt(esi(1));
+        attrs.push(PathAttribute::ExtendedCommunities(vec![
+            ExtendedCommunity::df_election(
+                DfAlgorithm::HighestPreference.algorithm_id(),
+                0,
+                Some(200),
+            ),
+        ]));
+        type_4_es_route(esi(1), "10.0.0.2", attrs)
+    }
+
+    /// What the dataplane does with the actor's table on bridge br101, which
+    /// has the segment's port es0 (10) and a port of another host (11).
+    fn flood_plan(actor: &DfWaitActor) -> Vec<rustbgpd_evpn_linux::BumPortFlagPlan> {
+        use rustbgpd_evpn_linux::{
+            KernelLinkInfo, KernelSnapshot, build_bum_enforcement_status, compute_flag_plan,
+            snapshot::KernelVxlanInfo,
+        };
+        let mut kernel = KernelSnapshot::new();
+        kernel.insert_link(KernelLinkInfo {
+            bridge_name: "br101".to_string(),
+            vxlan: Some(KernelVxlanInfo {
+                ifindex: 200,
+                up: true,
+                vni: 101,
+                local_ip: ipa("10.0.0.1"),
+                learning_disabled: Some(true),
+            }),
+            ce_port_ifindexes: vec![10, 11],
+            ..KernelLinkInfo::default()
+        });
+        kernel.insert_bridge_port("es0", 10, Some(3));
+        kernel.insert_bridge_port("eth1", 11, Some(3));
+        compute_flag_plan(&build_bum_enforcement_status(&actor.bum.borrow(), &kernel))
+    }
+
+    /// RFC 8584 §2.1: an edge whose segment is down is not the forwarder. A
+    /// drained edge still receives BUM frames through its Type 3 route, so its
+    /// segment port must stay suppressed until an election after the undrain.
+    #[tokio::test(start_paused = true)]
+    async fn drained_segment_keeps_bum_suppressed() {
+        use rustbgpd_evpn_linux::{BumPortFlagPlan, BumPortFlags, diff_flag_plans};
+        let port = |ifindex, flags| BumPortFlagPlan { ifindex, flags };
+        let suppress = BumPortFlags::suppress_all();
+        let allow = BumPortFlags::allow_all();
+        for mode in [RedundancyMode::AllActive, RedundancyMode::SingleActive] {
+            for (remote, elected) in [(vec![preferred_remote()], suppress), (vec![], allow)] {
+                let mut actor = DfWaitActor::new(DfAlgorithm::HighestPreference);
+                let control = actor.handle.runtime_control();
+                let mut segments = control.segments_tx.borrow().as_ref().clone();
+                segments[0].redundancy_mode = mode;
+                assert!(control.replace_segments(Arc::new(segments)));
+                answer_for(&mut actor, Duration::from_secs(40), &remote).await;
+                let before = flood_plan(&actor);
+                assert_eq!(before, [port(10, elected), port(11, elected)]);
+
+                assert!(control.replace_drained_esis(drained_set(&[esi(1)])));
+                answer_for(&mut actor, Duration::from_secs(40), &remote).await;
+                assert!(actor.injected.is_empty(), "the drain withdrew every route");
+                let drained = flood_plan(&actor);
+                assert_eq!(drained, [port(10, suppress)], "{mode:?}");
+                assert!(
+                    !diff_flag_plans(&before, &drained).contains(&port(10, allow)),
+                    "the drained edge starts to flood toward the CE"
+                );
+
+                assert!(control.replace_drained_esis(drained_set(&[])));
+                answer_for(&mut actor, Duration::from_secs(1), &remote).await;
+                assert_eq!(flood_plan(&actor)[0], port(10, suppress), "DF wait");
+                answer_for(&mut actor, Duration::from_secs(40), &remote).await;
+                assert_eq!(flood_plan(&actor), before, "the election decides again");
+                actor.finish().await;
+            }
+        }
+    }
+
+    /// A daemon that starts with the link down, or in its recovery delay,
+    /// writes the suppression again. The port may still carry the flags of the
+    /// forwarder role from before the restart.
+    #[tokio::test(start_paused = true)]
+    async fn segment_drained_at_startup_suppresses_bum() {
+        use rustbgpd_evpn_linux::{BumPortFlagPlan, BumPortFlags, diff_flag_plans};
+        let mut actor = DfWaitActor::new(DfAlgorithm::DefaultModulo);
+        let control = actor.handle.runtime_control();
+        assert!(control.replace_drained_esis(drained_set(&[esi(1)])));
+        answer_for(&mut actor, Duration::from_secs(40), &[]).await;
+        assert!(actor.injected.is_empty(), "no route while drained");
+        assert_eq!(
+            diff_flag_plans(&[], &flood_plan(&actor)),
+            [BumPortFlagPlan {
+                ifindex: 10,
+                flags: BumPortFlags::suppress_all(),
+            }]
+        );
+        actor.finish().await;
     }
 }
