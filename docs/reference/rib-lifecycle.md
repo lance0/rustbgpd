@@ -558,9 +558,11 @@ holds under [Restart](#restart)).
   lagging member.
   End-of-RIB follows the last page, at a route-batch
   boundary. A plain single-best member receives queued changes in order.
-  If it spends eight consecutive writer turns on those changes, new changes
+  Once it has spent eight writer turns on those changes, new changes
   use the scan's key repairs. The existing queue drains first, then the
   member resumes discovery and receives the current rows for repaired keys.
+  A page that sends the last repair can also send End-of-RIB, so changes that
+  arrive between any two turns do not hold the marker back.
   A per-client-best member's slot also follows its runner-up, and
   a route-server client's slot follows its own RFC 7947 view of the
   candidates: suppression and the prepend and scrub rewrite. Both can change
