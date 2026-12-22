@@ -1611,14 +1611,16 @@ impl PeerManager {
                         },
                     )
                 };
+                // A session that ran on after its peer was disabled must not
+                // arm the restart: the disable stands.
                 let (pending, restart_seconds) =
                     self.peers
                         .get_mut(&peer_key)
                         .map_or((None, None), |managed| {
-                            managed.enabled = false;
+                            let was_enabled = std::mem::replace(&mut managed.enabled, false);
                             (
                                 managed.pending_inbound.take(),
-                                managed.max_prefix_restart_seconds,
+                                (managed.max_prefix_restart_seconds).filter(|_| was_enabled),
                             )
                         });
                 if self.peers.contains_key(&peer_key) {

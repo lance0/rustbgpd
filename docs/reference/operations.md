@@ -1308,6 +1308,9 @@ before it signals. `rbgp doctor` warns when the latest outcome is `rejected_no_e
 `known_partial`, or `task_failed`. A preflight rejection has no selected route.
 For `known_partial`, applied identities come from acknowledged reload operations,
 and unapplied identities are planned operations that failed or were not reached.
+A `complete` reload can list `neighbors.stop <peer>` there: the reload disabled
+that neighbor, but its session had not taken the stop yet
+([Administrative state](reload-matrix.md#administrative-state)).
 One aggregate generation apply is one operation; startup-pinned fields and
 no-ops are absent. Each list retains
 at most 32 identities and reports total and omitted counts. Recovery-fenced
@@ -2205,8 +2208,10 @@ administratively; the daemon starts it when nothing else withholds it (strict
 BFD, or an interface-only neighbor with no bound link-local address).
 `rbgp doctor` reports a crash latch, or a max-prefix latch with no armed
 restart, as a stuck peer that names the latch and the last error, rather than
-as administratively disabled. A hold reported by the daemon is shown even when
-the session read is stale.
+as administratively disabled. It warns when a disabled neighbor's session is
+still `Established` because it has not taken the stop yet, or does not answer
+the state read. A hold reported by the daemon is shown even when the session
+read is stale.
 
 Before an explicit enable, inspect the latch:
 
@@ -5195,6 +5200,15 @@ purged when the disable finds the session Idle or reconnecting. A config
 `admin_down`, the session-crash latch and the max-prefix latch disable the
 same way; a max-prefix breach already sends its own Cease as a Hard Reset
 under the N bit.
+
+A session that is too busy to take the stop within 500 ms stays up until it
+does. `disable` then exits 1 with `peer <addr> is disabled, but its session has
+not taken the stop yet`. The peer is disabled, and the stop stays queued, so
+repeating the command is not needed. Watch `rbgp neighbor <addr>` until its
+state leaves `Established (Admin)`; `rbgp doctor` warns until then. An `enable`
+in the meantime waits for the stop, so the session ends and then starts again.
+If the enable times out too, the peer stays disabled. Deleting the neighbor
+ends a session that never takes the stop.
 
 ### Reset a peer session
 
