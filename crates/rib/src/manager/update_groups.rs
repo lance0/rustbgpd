@@ -1791,6 +1791,28 @@ impl GroupRibOut {
         }
     }
 
+    /// Visit the staged rows RFC 7947 control hides from `member`, found
+    /// through the control index. None for a member without control.
+    fn visit_suppressed_rows(
+        &self,
+        member: PeerId,
+        checkpoint: impl FnMut(),
+        mut visit: impl FnMut((Prefix, u32)),
+    ) {
+        let Some(&rs_control) = self.rs_members.get(&member) else {
+            return;
+        };
+        self.visit_rs_member_keys(rs_control, checkpoint, |key| {
+            if self.adv_entry(member, &key.0, key.1).is_some()
+                && self
+                    .adv_entry_for(member, &key.0, key.1, Some(rs_control))
+                    .is_none()
+            {
+                visit(key);
+            }
+        });
+    }
+
     fn rs_posting_count(&self, (rs, member): (u32, u32)) -> usize {
         let named = |asn| self.rs_named.get(&asn).map_or(0, PolicyRows::len);
         self.rs_all.len() + named(member) + if rs == member { 0 } else { named(rs) }

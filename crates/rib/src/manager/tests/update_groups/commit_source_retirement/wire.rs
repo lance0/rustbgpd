@@ -362,38 +362,43 @@ async fn a_ready_refresh_answer_applies_its_first_chunk_before_yielding_for_opti
             attrs.push(PathAttribute::Communities(vec![0xFE4C_0012]));
         });
         permits.push(send_metered_answer(&tx, vec![marker.clone()], history));
-        let observations = observe_retirement_input(manager, &mut receivers, &marker, &permits);
-        let (last, _, marker_poll, emitted) = *observations.last().unwrap();
-        assert_eq!((last, emitted), (marker.prefix, Some(marker_poll)));
+        let mut observations = observe_retirement_input(manager, &mut receivers, &marker, &permits);
         assert_eq!(observations.len(), permits.len());
-        let mut lag = Vec::new();
+        // The marker's prefix is in no replying peer's table, so it may pass
+        // the queued replies and their End-of-RIBs. The replies keep their
+        // arrival order.
+        let place = (observations.iter())
+            .position(|(key, ..)| *key == marker.prefix)
+            .unwrap();
+        assert_eq!(place, if strict_fifo { usize::from(answers) } else { 0 });
+        let (_, _, marker_poll, emitted) = observations.remove(place);
+        assert_eq!(emitted, Some(marker_poll));
+        let mut polls = Vec::new();
         for ((key, started, finished, emitted), (expected, budget)) in
-            observations[..usize::from(answers)].iter().zip(&permits)
+            observations.iter().zip(&permits)
         {
             assert_eq!(key, expected);
             assert_eq!(budget.unfinished(), 0);
             assert_eq!(*emitted, (!unchanged).then_some(*finished));
-            lag.push(finished - started);
+            polls.push((*started, *finished));
         }
         eprintln!(
-            "post-commit replies={answers} strict_fifo={strict_fifo} wire_history={history} unchanged={unchanged} marker_poll={marker_poll} dispatch_to_settle={lag:?}"
+            "post-commit replies={answers} strict_fifo={strict_fifo} wire_history={history} unchanged={unchanged} marker_place={place} marker_poll={marker_poll} dispatch_and_settle={polls:?}"
         );
-        measured.push((answers, lag, marker_poll));
+        measured.push((answers, polls, marker_poll));
     }
     // With an unspent budget every reply settles in the first poll, so this
     // cannot tell whether an admission started its own chunk. The unit-level
     // `optional_retirement_keeps_query_seams_and_one_chunk_per_unit` and the
     // `retirement_chunk_start_*` cases pin that rule.
-    for (answers, lag, marker_poll) in measured {
+    for (answers, polls, marker_poll) in measured {
         assert_eq!(
-            lag,
-            vec![0; usize::from(answers)],
-            "each reply settles in the poll that dispatched it"
+            polls,
+            vec![(1, 1); usize::from(answers)],
+            "each reply settles in the poll that dispatched it, and the \
+             backlog drains within one unspent flush budget"
         );
-        assert_eq!(
-            marker_poll, 1,
-            "replies={answers}: the backlog drains within one unspent flush budget"
-        );
+        assert_eq!(marker_poll, 1, "replies={answers}");
     }
 }
 

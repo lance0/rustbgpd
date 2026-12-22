@@ -3465,7 +3465,11 @@ impl RibManager {
         if pace && self.start_initial_member_replay(peer) {
             return None;
         }
-        self.note_unpaced_initial_table(peer, unpaced);
+        // A private Add-Path client's unicast routes follow in pages. The turn
+        // still sends its other families.
+        if !self.start_first_table(peer) {
+            self.note_unpaced_initial_table(peer, unpaced);
+        }
         Some(pace)
     }
 
@@ -4276,6 +4280,8 @@ impl RibManager {
                 self.grouped_join_prefix_scope(peer, group, &mut || {
                     checkpoint_at("initial_inventory");
                 })
+            } else if self.loc_rib.first_table_open(peer) {
+                HashSet::new()
             } else {
                 let mut all_prefixes: HashSet<Prefix> = self
                     .loc_rib
