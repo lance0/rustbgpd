@@ -16760,10 +16760,23 @@ impl RibManager {
                         );
                         fs_announce.retain(|route| {
                             checkpoint();
-                            route.peer == LOCAL_PEER
+                            if route.peer == LOCAL_PEER
                                 || !self.selection_deferral.as_ref().is_some_and(|selection| {
                                     selection.selection_deferred(route.family())
                                 })
+                            {
+                                return true;
+                            }
+                            // A held learned rule cannot replace the injected
+                            // rule this peer still has: withdraw that one now.
+                            let key = route.selection_key();
+                            if rib_out
+                                .get_flowspec(&key)
+                                .is_some_and(|old| old.peer == LOCAL_PEER)
+                            {
+                                fs_withdraw.push(key);
+                            }
+                            false
                         });
                         if !resync {
                             // A drain sends what the peer lacks: a rule it
