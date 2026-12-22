@@ -5081,7 +5081,7 @@ fn close_flush_leaves_a_private_evpn_handoff_alone() {
         .recompute_evpn(route.key(), std::iter::empty());
     assert!(manager.loc_rib.get_evpn(&route.key()).is_none());
     manager.owed_row_evicted.insert(peer);
-    manager.handle_update(RibUpdate::BeginClose);
+    manager.handle_update(RibUpdate::test_begin_close());
     let sent = drain_all(&mut output);
     assert!(sent.iter().all(|update| update.evpn_withdraw.is_empty()));
 }

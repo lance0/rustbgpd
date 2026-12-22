@@ -3027,7 +3027,7 @@ fn run_loop_accepts_inbound_during_collision_burst_on_reduced_stack() {
                         false,
                     );
                     let notifications = mgr.session_notify_tx.clone();
-                    mgr.test_command_hook = Some(Arc::new(move |command| {
+                    mgr.test_command_hook = Some(Arc::new(move |_, command| {
                         if matches!(command, PeerManagerCommand::AcceptInbound { .. }) {
                             // Queue after selection so AcceptInbound owns the drain.
                             for (&peer_addr, candidate) in addrs.iter().zip(1001_u64..) {
@@ -3249,7 +3249,7 @@ fn nested_collision_on_half_stack(during_prepare: bool) {
                         rib.abort();
                         actor
                     } else {
-                        mgr.test_command_hook = Some(Arc::new(move |command| {
+                        mgr.test_command_hook = Some(Arc::new(move |_, command| {
                             if matches!(command, PeerManagerCommand::AcceptInbound { .. }) {
                                 queue();
                             }

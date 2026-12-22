@@ -1548,6 +1548,10 @@ impl PeerSession {
                 }
                 Action::SessionEstablished(legacy_negotiated) => {
                     self.adopt_diagnostic_settings();
+                    // A replaced session may have left its series behind.
+                    self.metrics
+                        .set_import_retained_routes(&self.peer_label, None);
+                    self.retained_routes_published = None;
                     // The new session takes over from any GR-retained one.
                     // During local restart the RIB may hold restored routes even
                     // without a predecessor session or a remote restart bit.
@@ -2102,7 +2106,9 @@ impl PeerSession {
                     // session starts complete and refills from its UPDATEs.
                     if let Some(retention) = self.validation_retention.as_mut() {
                         retention.clear();
+                        self.apply_configured_retention();
                     }
+                    self.publish_retained_routes();
                     // Reset framing limit for the next session (RFC 8654 §4:
                     // extended messages are per-session, not persistent).
                     self.read_buf

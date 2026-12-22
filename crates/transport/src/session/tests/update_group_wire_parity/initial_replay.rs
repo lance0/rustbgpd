@@ -373,6 +373,7 @@ async fn edit_received_page(
 
 async fn establish_member(
     tx: &mpsc::Sender<RibUpdate>,
+    role: Option<BgpRole>,
     paced: bool,
     policy: bool,
     changes: Changes,
@@ -385,6 +386,7 @@ async fn establish_member(
         families.push((Afi::Ipv4, Safi::MplsVpn));
     }
     config.peer.families.clone_from(&families);
+    config.peer.local_role = role;
     let (command_sender, commands) = mpsc::channel(1);
     let mut session = PeerSession::new(
         config,
@@ -418,6 +420,16 @@ async fn establish_member(
     if one_slot {
         (session.outbound_tx, session.outbound_rx) = mpsc::channel(1);
     }
+    let wire = open_member(&mut session, &families, false).await;
+    (session, wire, families.len(), command_sender)
+}
+
+/// Bring `session` up through its FSM and return the receiver's socket.
+async fn open_member(
+    session: &mut PeerSession,
+    families: &[(Afi, Safi)],
+    extended: bool,
+) -> TcpStream {
     let (client, wire) = connected_stream_pair().await;
     session.test_install_stream(client);
     session.drive_fsm(Event::ManualStart).await;
@@ -426,6 +438,9 @@ async fn establish_member(
         .map(|&(afi, safi)| Capability::MultiProtocol { afi, safi })
         .collect();
     capabilities.push(Capability::FourOctetAs { asn: 65010 });
+    if extended {
+        capabilities.push(Capability::ExtendedMessage);
+    }
     session
         .drive_fsm(Event::OpenReceived(rustbgpd_wire::OpenMessage {
             version: 4,
@@ -437,8 +452,7 @@ async fn establish_member(
         .await;
     session.drive_fsm(Event::KeepaliveReceived).await;
     assert_eq!(session.fsm.state(), SessionState::Established);
-
-    (session, wire, families.len(), command_sender)
+    wire
 }
 
 /// The paced candidate departs while this page's latch is held; the one-turn
@@ -497,7 +511,7 @@ async fn replay(paced: bool, policy: bool, changes: Changes) -> WireTrace {
     // The one-turn reference drains its dump before the departure.
     let one_slot = changes != Changes::None && (paced || changes != Changes::SourceDeparture);
     let (mut session, mut wire, family_count, _commands) =
-        establish_member(&tx, paced, policy, changes, one_slot).await;
+        establish_member(&tx, None, paced, policy, changes, one_slot).await;
     // Hold the first page's real operation latch across every change, even after its writer
     // has sent the routes and the loopback receiver has decoded them.
     let (frames, mut edits) = if changes == Changes::WithdrawThenReannounce {
@@ -657,3 +671,4 @@ async fn source_departure_mid_replay_matches_the_one_turn_table() {
 }
 
 mod lagged_recovery;
+mod role;

@@ -510,6 +510,10 @@ async fn permitted_primary() -> (
 }
 
 async fn expect_bfd_cease(stream: &mut TcpStream, buf: &mut BytesMut) {
+    expect_cease(stream, buf, 10).await;
+}
+
+async fn expect_cease(stream: &mut TcpStream, buf: &mut BytesMut, subcode: u8) {
     let notification = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             if let Message::Notification(n) = super::collision::read_bgp_message(stream, buf).await
@@ -519,8 +523,9 @@ async fn expect_bfd_cease(stream: &mut TcpStream, buf: &mut BytesMut) {
         }
     })
     .await
-    .expect("BFD Cease");
-    assert_eq!((notification.code.as_u8(), notification.subcode), (6, 10));
+    .expect("a Cease");
+    let sent = (notification.code.as_u8(), notification.subcode);
+    assert_eq!(sent, (6, subcode));
 }
 
 #[tokio::test]
@@ -743,7 +748,7 @@ async fn strict_reenable_after_detach_clears_a_blocked_release() {
 }
 
 #[tokio::test]
-async fn strict_reenable_after_disable_timeout_stops_only_a_surviving_session() {
+async fn strict_reenable_after_disable_stops_the_session_only_once() {
     use super::events::{establish_real_session, session_state_where};
     for blocked in [false, true] {
         let (mut mgr, listener, mut stream, _rib) = permitted_primary().await;
@@ -752,13 +757,11 @@ async fn strict_reenable_after_disable_timeout_stops_only_a_surviving_session() 
         if blocked {
             let queue = mgr.peers[&key(peer)].handle().commands_sender();
             let _slots = queue.reserve_many(queue.max_capacity()).await.unwrap();
-            let error = mgr.disable_peer(key(peer), None).await.unwrap_err();
-            assert!(error.to_string().contains("failed to stop peer"), "{error}");
+            mgr.disable_peer(key(peer), None).await.unwrap_err();
         } else {
             mgr.disable_peer(key(peer), None).await.unwrap();
         }
-        let before = session_state_where(&mgr, |_| true).await;
-        assert_eq!(before.fsm_state == SessionState::Established, blocked);
+        let before = session_state_where(&mgr, |s| s.fsm_state == SessionState::Idle).await;
         mgr.drain_ready_session_lifecycle_notifications();
         mgr.enable_peer(key(peer)).await.unwrap();
         let revision = mgr.bfd_coupling.as_ref().unwrap().configured[&peer].revision;
@@ -769,14 +772,11 @@ async fn strict_reenable_after_disable_timeout_stops_only_a_surviving_session() 
         let idle = session_state_where(&mgr, |_| true).await;
         assert_eq!(idle.fsm_state, SessionState::Idle);
         assert_eq!(idle.flap_count, 1);
-        if blocked {
-            expect_bfd_cease(&mut stream, &mut BytesMut::new()).await;
-        } else {
-            assert_eq!(idle.notifications_sent, before.notifications_sent);
-            assert_eq!(idle.last_error, before.last_error);
-            assert_eq!(idle.last_error_unix_ms, before.last_error_unix_ms);
-            assert!(mgr.session_lifecycle_rx.is_empty());
-        }
+        expect_cease(&mut stream, &mut BytesMut::new(), 2).await;
+        assert_eq!(idle.notifications_sent, before.notifications_sent);
+        assert_eq!(idle.last_error, before.last_error);
+        assert_eq!(idle.last_error_unix_ms, before.last_error_unix_ms);
+        assert!(mgr.session_lifecycle_rx.is_empty());
     }
 }
 
@@ -787,12 +787,11 @@ async fn strict_reenable_after_stop_timeout_blocks_redial_on_fresh_down_ack() {
     let (mut mgr, listener, mut stream, _rib) = permitted_primary().await;
     let peer = listener.local_addr().unwrap().ip();
     establish_real_session(&mgr, &mut stream).await;
-    // Disable drains BFD, but the full command queue keeps Stop out of
-    // the transport. Let that same established actor survive re-enable.
+    // The full command queue holds the disable's Stop back. The re-enable
+    // waits for it.
     let queue = mgr.peers[&key(peer)].handle().commands_sender();
     let slots = queue.reserve_many(queue.max_capacity()).await.unwrap();
-    let error = mgr.disable_peer(key(peer), None).await.unwrap_err();
-    assert!(error.to_string().contains("failed to stop peer"), "{error}");
+    mgr.disable_peer(key(peer), None).await.unwrap_err();
     drop(slots);
     mgr.drain_ready_session_lifecycle_notifications();
     mgr.enable_peer(key(peer)).await.unwrap();
@@ -801,12 +800,9 @@ async fn strict_reenable_after_stop_timeout_blocks_redial_on_fresh_down_ack() {
     down.revision = revision;
     mgr.handle_bfd_state_change(down).await;
     assert!(mgr.bfd_withholding(&peer));
-    let live = session_state_where(&mgr, |_| true).await;
-    assert_eq!(live.fsm_state, SessionState::Established);
 
     // No Init packet arrives. The real primary's first TCP retry is one
     // second before jitter. Observe the listener as well as the timer.
-    stream.shutdown().await.unwrap();
     let idle = session_state_where(&mgr, |s| s.fsm_state == SessionState::Idle).await;
     if let Ok(early) = tokio::time::timeout(Duration::from_secs(3), listener.accept()).await {
         let (mut next, _) = early.unwrap();
@@ -2582,6 +2578,26 @@ async fn unchanged_enable_keeps_a_full_mailbox_start_held_until_fresh_ack() {
     assert!(matches!(commands.try_recv(), Ok(PeerCommand::Start)));
 }
 
+/// BFD permitted the peer, failed and permitted it again while the session's
+/// queue was full. An enable then replaces the second `Start`, so the first
+/// one is still in the queue when BFD fails again and must be undone.
+#[tokio::test]
+async fn enable_does_not_hide_a_bfd_down_the_session_never_got() {
+    let peer: IpAddr = "10.0.0.2".parse().unwrap();
+    let (tx, mut commands) = mpsc::channel(1);
+    let handle = PeerHandle::from_parts(tx, tokio::spawn(std::future::pending()));
+    let (mut mgr, _desired) = coupled_mgr(peer, true, handle);
+    mgr.mark_bfd_withheld(peer);
+    for change in [up(peer), down(peer), up(peer)] {
+        mgr.handle_bfd_state_change(change).await;
+    }
+    mgr.enable_peer(key(peer)).await.unwrap();
+    assert!(matches!(commands.try_recv(), Ok(PeerCommand::Start)));
+    mgr.handle_bfd_state_change(down(peer)).await;
+    assert!(mgr.bfd_withholding(&peer));
+    assert!(matches!(commands.try_recv(), Ok(PeerCommand::BfdDown)));
+}
+
 #[tokio::test]
 async fn strict_inbound_needs_permission_on_the_arrival_scope() {
     // The transport can see a new snapshot before the manager selects its
@@ -3853,11 +3869,19 @@ async fn bfd_failed_disable_still_drains_and_requires_a_fresh_strict_up() {
             }
         }
         let error = disable.await.unwrap_err();
-        assert!(error.to_string().contains("failed to stop peer"), "{error}");
+        assert_eq!(
+            matches!(
+                error,
+                rustbgpd_api::peer_types::PeerLifecycleError::DeadlineExceeded(_)
+            ),
+            !closed,
+            "{error:?}"
+        );
         assert!(!mgr.peers[&key(peer)].enabled);
         assert!(!desired.borrow().sessions[0].enabled, "closed={closed}");
         if !closed {
-            assert!(matches!(rx.try_recv(), Ok(PeerCommand::CheckLinks)));
+            assert!(matches!(rx.recv().await, Some(PeerCommand::CheckLinks)));
+            assert!(matches!(rx.recv().await, Some(PeerCommand::Stop { .. })));
         }
 
         mgr.enable_peer(key(peer)).await.unwrap();

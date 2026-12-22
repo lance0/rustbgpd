@@ -32,7 +32,7 @@
 //!   required `bcast_flood` feature (upstream Linux 4.12). The errno
 //!   does not establish the kernel version or exact unsupported feature.
 //!   The kernel gives the same answer for a port that is in no bridge, so
-//!   the reconciler retries it if the port accepted these flags before.
+//!   the reconciler repeats a refused suppression a few times.
 //! - `EPERM` / `EACCES` → [`DataplaneError::PermissionDenied`].
 //! - `ENODEV` (ifindex stale) → [`DataplaneError::LinkNotFound`].
 //! - Other → [`DataplaneError::Other`] for the actor's backoff.

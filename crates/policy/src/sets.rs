@@ -8,6 +8,7 @@
 //! so a thousand-entry customer list costs one hash probe per route
 //! instead of a thousand-statement walk.
 
+use std::cmp::Ordering;
 use std::sync::Arc;
 
 use rustbgpd_wire::{ExtendedCommunity, Ipv4Prefix, Ipv6Prefix, LargeCommunity, Prefix};
@@ -182,6 +183,16 @@ impl PrefixSetEntry {
     #[inline]
     pub fn matches(&self, candidate: Prefix) -> bool {
         prefix_entry_matches(self.prefix, self.ge, self.le, candidate)
+    }
+
+    /// The prefix that covers everything this entry can match: the entry's
+    /// own, or shorter when `ge` reaches below the entry's length.
+    fn root(&self) -> Prefix {
+        let shorten = |len: u8| self.ge.map_or(len, |ge| ge.min(len));
+        match self.prefix {
+            Prefix::V4(p) => Prefix::V4(Ipv4Prefix::new(p.addr, shorten(p.len))),
+            Prefix::V6(p) => Prefix::V6(Ipv6Prefix::new(p.addr, shorten(p.len))),
+        }
     }
 
     /// Canonical ordering/interning key.
@@ -500,6 +511,34 @@ impl PrefixSet {
                 })
             }
         }
+    }
+
+    /// Compare the members of two sets, one item per distinct member: a
+    /// covering prefix of a member only one set holds, or `None` for a member
+    /// both hold, so a caller can account for a long unchanged stretch. A
+    /// candidate [`matches`](Self::matches) answers differently for lies
+    /// under at least one of the prefixes; the reverse does not hold.
+    pub fn changed_roots<'a>(
+        &'a self,
+        next: &'a Self,
+    ) -> impl Iterator<Item = Option<Prefix>> + 'a {
+        // Both member lists are sorted by key without duplicates.
+        let (mut old, mut new) = (self.entries.as_slice(), next.entries.as_slice());
+        std::iter::from_fn(move || {
+            let order = match (old.first(), new.first()) {
+                (Some(old), Some(new)) => old.key().cmp(&new.key()),
+                (Some(_), None) => Ordering::Less,
+                (None, _) => Ordering::Greater,
+            };
+            match order {
+                Ordering::Less => old.split_off_first().map(|entry| Some(entry.root())),
+                Ordering::Greater => new.split_off_first().map(|entry| Some(entry.root())),
+                Ordering::Equal => {
+                    (old, new) = (&old[1..], &new[1..]);
+                    Some(None)
+                }
+            }
+        })
     }
 
     /// The canonical (sorted, deduplicated) member list.

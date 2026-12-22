@@ -1061,6 +1061,15 @@ pub struct TransportConfig {
     /// the pre-policy unicast input of validation-dependent import decisions
     /// so a VRP or ASPA change is re-evaluated without Route Refresh.
     pub local_revalidation: bool,
+    /// Retain every IPv4/IPv6 unicast route given to import policy, accepted
+    /// or rejected, for this session. Each family keeps at most its
+    /// received-prefix limit, or 2,097,152 routes without one. With Add-Path
+    /// receive that limit is multiplied by the per-prefix path limit, and an
+    /// unlimited path count allows at least 2,097,152 routes. A kept route
+    /// costs about 210 bytes besides its attributes, so an unlimited family
+    /// can reach about 420 MiB per session; set a received-prefix limit.
+    /// Operator knob: `[[neighbors]] retain_pre_policy`.
+    pub retain_pre_policy: bool,
     /// Emit RFC 8671 post-policy Adj-RIB-Out BMP route monitoring for
     /// every outbound UPDATE. Set when at least one BMP collector
     /// monitors `rib_out_post`; kept off otherwise so the lossy BMP
@@ -1237,6 +1246,7 @@ impl TransportConfig {
             reject_retention_capacity:
                 crate::session::rejected_routes::DEFAULT_REJECT_RETENTION_CAPACITY,
             local_revalidation: false,
+            retain_pre_policy: false,
             bmp_rib_out: false,
             slow_peer_threshold_pct: DEFAULT_SLOW_PEER_THRESHOLD_PCT,
             slow_peer_duration: DEFAULT_SLOW_PEER_DURATION_SECS,
