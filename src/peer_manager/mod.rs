@@ -740,6 +740,11 @@ pub(crate) enum InternalCommand {
         input: SequentialDeleteInput,
         reply: oneshot::Sender<(OwnedCatalogMutationOutcome, usize)>,
     },
+    /// The disabled neighbors whose session has not taken the stop yet, for
+    /// the receipt of a sequential SIGHUP.
+    PendingStops {
+        reply: oneshot::Sender<Vec<PeerKey>>,
+    },
     /// ADR-0142 preflight of a SIGHUP candidate, before the reload route's
     /// first effect outside the peer manager. Acceptance holds the
     /// candidate's static link-local addresses closed to learned endpoints
@@ -4075,6 +4080,11 @@ impl PeerManager {
                     match internal {
                         Some(InternalCommand::PreflightReloadGeneration { candidate, route, reply }) => {
                             let _ = reply.send(self.preflight_reload_generation(&candidate, route));
+                        }
+                        Some(InternalCommand::PendingStops { reply }) => {
+                            let mut pending: Vec<_> = self.peers.keys().cloned().collect();
+                            pending.retain(|peer| self.peers.late_stop_pending(peer));
+                            let _ = reply.send(pending);
                         }
                         Some(InternalCommand::SequentialCatalogDelete { input, reply }) => {
                             let result = boxed(|| self.sequential_catalog_delete(input)).await;
