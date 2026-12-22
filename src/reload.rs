@@ -727,6 +727,15 @@ impl<'a> SighupMutationProgress<'a> {
         }
     }
 
+    /// Report a disabled neighbor whose session has not taken the stop yet: a
+    /// planned effect the receipt lists as unapplied.
+    fn record_pending_stop(&self, peer: &rustbgpd_api::peer_types::PeerKey) {
+        if let Some(trace) = &self.trace {
+            let mut trace = trace.lock().expect("SIGHUP trace poisoned");
+            trace.plan("neighbors.stop", peer.to_string());
+        }
+    }
+
     /// Record a step failure that leaves the reload running.
     fn record_partial(&mut self, failure: ReloadStepFailure) {
         match &mut self.completion {
@@ -1602,6 +1611,7 @@ async fn hot_peer_step(
     progress: &mut SighupMutationProgress<'_>,
     config: PeerManagerNeighborConfig,
 ) -> Result<(), OwnedStepFailure> {
+    let peer = rustbgpd_api::peer_types::PeerKey::new(config.address, config.interface.clone());
     match dispatch_actor_mutation_step(peer_mgr_tx, progress, |reply| {
         PeerManagerCommand::HotUpdatePeer { config, reply }
     })
@@ -1610,8 +1620,11 @@ async fn hot_peer_step(
         ReloadDispatch::NotAccepted(error) => Err(OwnedStepFailure::Partial(
             ReloadStepError::NotAccepted(error),
         )),
-        ReloadDispatch::Replied(OwnedHotUpdatePeerOutcome::Success) => {
+        ReloadDispatch::Replied(OwnedHotUpdatePeerOutcome::Success { stop_pending }) => {
             progress.mark_accepted_effect();
+            if stop_pending {
+                progress.record_pending_stop(&peer);
+            }
             Ok(())
         }
         ReloadDispatch::Replied(OwnedHotUpdatePeerOutcome::RejectedNoEffect(error)) => Err(
@@ -5192,6 +5205,9 @@ async fn reload_generation_route(
     match reply_rx.await {
         Ok(ReloadGenerationOutcome::Applied(receipt)) => {
             progress.record_applied("generation.apply", "[config]");
+            for peer in &receipt.stops_pending {
+                progress.record_pending_stop(peer);
+            }
             // The next reload stages dataset contents against the running handles.
             if let Some(datasets) = receipt.datasets.clone() {
                 new_config.policy.dataset_bindings = datasets;
@@ -9736,6 +9752,8 @@ hold_time = 90
         Applied,
         /// Bind changed dataset contents in new handles instead of publishing.
         AppliedWithNewHandles,
+        /// Every hot-updated peer is disabled with its stop still in line.
+        AppliedStopsPending,
         RejectedNoEffect(&'static str),
         FullyCompensated(&'static str),
         CompensationAmbiguous(&'static str),
@@ -9801,9 +9819,19 @@ hold_time = 90
                     GenerationReply::PreflightRejected(_) => {
                         panic!("a preflight refusal scripted for a generation")
                     }
-                    GenerationReply::Applied | GenerationReply::AppliedWithNewHandles => {
+                    GenerationReply::Applied
+                    | GenerationReply::AppliedWithNewHandles
+                    | GenerationReply::AppliedStopsPending => {
                         drop(datasets.publish());
                         Some(ReloadGenerationOutcome::Applied(ReloadGenerationReceipt {
+                            stops_pending: actions
+                                .iter()
+                                .filter(|action| {
+                                    matches!(next, GenerationReply::AppliedStopsPending)
+                                        && action.kind == config::ReloadPeerActionKind::HotUpdate
+                                })
+                                .map(|action| action.key.clone())
+                                .collect(),
                             policy_updated: 0,
                             hot_updated: count(config::ReloadPeerActionKind::HotUpdate),
                             replaced: count(config::ReloadPeerActionKind::Replace),
@@ -9994,7 +10022,9 @@ hold_time = 90
                             config.scope_id, None,
                             "comparison scope cannot leave hot projection"
                         );
-                        let _ = reply.send(OwnedHotUpdatePeerOutcome::Success);
+                        let _ = reply.send(OwnedHotUpdatePeerOutcome::Success {
+                            stop_pending: false,
+                        });
                     }
                     PeerManagerCommand::ReconcilePeers {
                         added,
@@ -10276,6 +10306,49 @@ hold_time = 90
         }
     }
 
+    /// The reload is complete, and its record names the disabled neighbor
+    /// whose session has not stopped yet.
+    #[tokio::test]
+    async fn complete_generation_record_names_a_stop_in_line() {
+        let initial = load_config_from_toml("stop-pending-prior", baseline_toml());
+        let path = unique_temp_path("stop-pending");
+        let down = baseline_toml().replace("hold_time = 90", "hold_time = 90\nadmin_down = true");
+        std::fs::write(&path, down).unwrap();
+        let (peer_mgr_tx, _peer_mgr_rx) = mpsc::channel(8);
+        let (internal_tx, generation) =
+            spawn_generation_mock(vec![GenerationReply::AppliedStopsPending], None);
+        let trace: SighupReloadTraceHandle = Arc::default();
+        let authority = reload_config_recorded_with_internal(
+            path.to_str().unwrap(),
+            &initial,
+            initial.global.telemetry.grpc_tcp.as_ref(),
+            initial.global.telemetry.grpc_uds.as_ref(),
+            &peer_mgr_tx,
+            Some(&internal_tx),
+            None,
+            None,
+            Some(Arc::clone(&trace)),
+            None,
+        )
+        .await
+        .expect("the reload is applied");
+        drop(internal_tx);
+        generation.await.unwrap();
+        let record = crate::last_sighup_record(
+            std::time::SystemTime::now(),
+            &Ok(Ok(authority)),
+            &trace.lock().unwrap(),
+        );
+        assert_eq!(record.outcome, "complete");
+        let unapplied: Vec<_> = record
+            .unapplied
+            .iter()
+            .map(|effect| (effect.bucket.as_str(), effect.target.as_str()))
+            .collect();
+        assert_eq!(unapplied, [("neighbors.stop", "10.0.0.2")]);
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[tokio::test]
     async fn scoped_hot_updates_keep_distinct_receipt_identities() {
         let scoped = |address: &str, interface: &str, description: &str| {
@@ -10309,7 +10382,7 @@ hold_time = 90
                 };
                 seen.push(config.interface.clone());
                 let outcome = if seen.len() == 1 {
-                    OwnedHotUpdatePeerOutcome::Success
+                    OwnedHotUpdatePeerOutcome::Success { stop_pending: true }
                 } else {
                     OwnedHotUpdatePeerOutcome::RejectedNoEffect(
                         rustbgpd_api::peer_types::PeerLifecycleError::Internal(
@@ -10351,6 +10424,9 @@ hold_time = 90
             panic!("expected one rejected hot update");
         };
         let trace = trace.lock().unwrap();
+        let mut owed = trace.planned.difference(&trace.applied);
+        let stop = owed.find(|effect| effect.bucket == "neighbors.stop");
+        assert!(stop.is_some_and(|stop| stop.target.ends_with(seen[0].as_deref().unwrap())));
         let planned: Vec<_> = trace
             .planned
             .iter()

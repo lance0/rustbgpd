@@ -1326,7 +1326,7 @@ async fn actor_hot_update_reaps_only_successful_policy_identity_changes() {
         .unwrap();
         let outcome = reply_rx.await.unwrap();
         assert_eq!(
-            matches!(outcome, OwnedHotUpdatePeerOutcome::Success),
+            matches!(outcome, OwnedHotUpdatePeerOutcome::Success { .. }),
             expect_success,
             "unexpected owned hot-update outcome: {outcome:?}"
         );

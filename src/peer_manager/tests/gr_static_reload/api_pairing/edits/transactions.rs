@@ -10,6 +10,7 @@ use rustbgpd_api::peer_types::{
 use rustbgpd_api::proto;
 use rustbgpd_api::server::ConfigTransactionApplyError;
 
+mod disable_timeout;
 mod range_members;
 
 /// A daemon with one Established client.

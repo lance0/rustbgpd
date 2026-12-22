@@ -5951,7 +5951,7 @@ peer_group = "edge"
     hot.description = "sequential description".into();
     assert!(matches!(
         harness.mgr.hot_update_peer_owned(hot).await,
-        rustbgpd_api::peer_types::OwnedHotUpdatePeerOutcome::Success,
+        rustbgpd_api::peer_types::OwnedHotUpdatePeerOutcome::Success { .. },
     ));
     assert_eq!(harness.mgr.peers[&peer].session_id(), session_id);
     assert_eq!(

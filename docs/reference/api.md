@@ -1264,7 +1264,7 @@ added at runtime.
 | `ListNeighbors` | List peers with session state and counters; supports optional keyset pagination via `page_size` (0 = full list; values above 1000 clamp, and responses trim to ~3 MiB while keeping at least one row) and signed `page_token` / `next_page_token` + `total_count` in canonical IP/interface order (`page_token` with `page_size = 0`, malformed, or foreign tokens return `INVALID_ARGUMENT`). Keyset paging has no snapshot generation or `ABORTED` path: stable keys appear once, while a row whose key changes mid-walk (such as an unnumbered neighbor that binds) can be missed. Check `rib_status` on each page, including the last ([Partial neighbor listing](#partial-neighbor-listing)) |
 | `GetNeighborState` | Get detailed state for a single peer |
 | `EnableNeighbor` | Re-enable a previously disabled peer. A disabled dynamic peer is removed, and its next connection creates it again |
-| `DisableNeighbor` | Administratively disable a peer (sends NOTIFICATION: Cease / Administrative Shutdown, inside a Cease / Hard Reset when the peer negotiated RFC 8538 Notification GR) |
+| `DisableNeighbor` | Administratively disable a peer (sends NOTIFICATION: Cease / Administrative Shutdown, inside a Cease / Hard Reset when the peer negotiated RFC 8538 Notification GR). `DEADLINE_EXCEEDED` with `peer <addr> is disabled, but its session has not taken the stop yet` means the peer is disabled and its session is still up: the session's command queue was full for 500 ms. The stop stays queued and ends the session once the session takes it, so there is no need to repeat the call. `GetNeighborState` shows when the state leaves `Established`. An `EnableNeighbor` sent meanwhile takes effect after the stop |
 | `SoftResetIn` | Request inbound route refresh (RFC 2918/7313) for one or more families. A peer that cannot refresh (not Established, Route Refresh not negotiated, or a family the request names was not negotiated) or a session that exited or closed its writer before anything was sent returns `FAILED_PRECONDITION`; a request that timed out or lost its reply returns `DEADLINE_EXCEEDED` (the refresh may or may not have been sent, and repeating it is safe); an unknown peer is `NOT_FOUND`; a bad family name is `INVALID_ARGUMENT`; other failures stay `INTERNAL`. With several families, a later refusal after an earlier family was accepted is `INTERNAL`, because delivery cannot be excluded. |
 | `RefreshOutbound` | Re-emit one peer's current exportable outbound inventory across all negotiated families, without resetting the session |
 | `ReplayOutbound` | Schedule one Established peer's negotiated IPv4/IPv6 unicast replay with terminal UPDATE EoRs; outside the v1 contract |
@@ -1359,7 +1359,8 @@ and which owner did:
 
 - `ENABLED`: not held down; the session connects or accepts as configured.
 - `OPERATOR_DISABLED`: a runtime `DisableNeighbor` (`rbgp neighbor <addr>
-  disable`). `EnableNeighbor` clears it.
+  disable`). `EnableNeighbor` clears it. `state` can still be `Established`
+  while a busy session has yet to take the stop.
 - `CONFIG_ADMIN_DOWN`: the neighbor's configured `admin_down`.
 - `MAX_PREFIX_LATCHED`: a max-prefix shutdown latch. `EnableNeighbor`, or the
   single automatic attempt that `max_prefix_restart_seconds` arms, clears it.
