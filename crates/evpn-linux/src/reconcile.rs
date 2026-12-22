@@ -18904,6 +18904,10 @@ mod accepted_probe_tests {
 
     struct WarnMessages {
         messages: Arc<std::sync::Mutex<Vec<String>>>,
+        /// With a single registered dispatcher, tracing-core asks only the
+        /// calling thread's default when it caches a callsite. A parallel test
+        /// without a subscriber could then turn a warning off for everyone.
+        _second: tracing::Dispatch,
     }
 
     impl WarnMessages {
@@ -18912,6 +18916,7 @@ mod accepted_probe_tests {
             (
                 Self {
                     messages: Arc::clone(&messages),
+                    _second: tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()),
                 },
                 messages,
             )
@@ -18952,6 +18957,18 @@ mod accepted_probe_tests {
         }
         fn enter(&self, _span: &tracing::span::Id) {}
         fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    #[test]
+    fn warn_messages_sees_a_callsite_first_hit_on_another_thread() {
+        fn hit() {
+            tracing::warn!("first hit without a subscriber");
+        }
+        let (sub, warns) = WarnMessages::new();
+        let dispatch = tracing::Dispatch::new(sub);
+        std::thread::spawn(hit).join().unwrap();
+        tracing::dispatcher::with_default(&dispatch, hit);
+        assert_eq!(warns.lock().unwrap().len(), 1);
     }
 
     #[tokio::test(start_paused = true)]
