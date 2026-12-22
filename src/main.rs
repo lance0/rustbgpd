@@ -6591,10 +6591,11 @@ async fn run<T>(
 
     // ADR-0085: resolved [[ethernet_segments]] interface bindings.
     // Initial value from the startup config; the reload apply
-    // republishes on every committed config advance. Two consumers:
-    // the link-drain coordinator (spawned further below) and the
-    // segment actor (bound-ness is the "locally attached" half of the
-    // decision 5 bias-eligibility condition).
+    // republishes on every committed config advance. The link-drain
+    // coordinator (spawned further below) sees committed bindings only.
+    // The segment actor (bound-ness is the "locally attached" half of the
+    // decision 5 bias-eligibility condition) has its own channel, which
+    // also carries the bindings of segments that an apply is adding.
     let initial_es_link_bindings = config
         .resolve_es_link_bindings(&evpn_auto_lacp_esis)
         .unwrap_or_else(|error| {
@@ -6605,6 +6606,8 @@ async fn run<T>(
     let (es_link_bindings_tx, es_link_bindings_rx) =
         watch::channel::<evpn_es_link_drain::EsLinkBindings>(Arc::new(initial_es_link_bindings));
     let es_link_bindings_tx = Arc::new(es_link_bindings_tx);
+    let (evpn_segment_link_bindings_tx, evpn_segment_link_bindings_rx) =
+        watch::channel(es_link_bindings_rx.borrow().clone());
 
     // EVPN Ethernet Segment orchestrator (Gate 8 multihoming
     // foundation — observable DF election, no enforcement). Its
@@ -6629,7 +6632,7 @@ async fn run<T>(
         evpn_dataplane_handle
             .as_ref()
             .map(evpn_dataplane::EvpnDataplaneHandle::same_esi_bias_sender),
-        Some(es_link_bindings_tx.subscribe()),
+        Some(evpn_segment_link_bindings_rx),
         metrics.clone(),
         evpn_segment_shutdown.clone(),
     );
@@ -6856,6 +6859,7 @@ async fn run<T>(
     .with_accepted_source(accepted_rx.clone())
     .with_metrics(metrics.clone())
     .with_es_link_bindings_publisher(es_link_bindings_tx.clone())
+    .with_segment_link_bindings_publisher(evpn_segment_link_bindings_tx)
     .with_core_isolation_publisher(Arc::new(core_isolation_tx))
     .with_forwarding_state(local_forwarding_state.clone())
     .with_auto_lacp_esis(evpn_auto_lacp_esis)

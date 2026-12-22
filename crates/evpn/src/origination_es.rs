@@ -328,6 +328,13 @@ impl LocalEadPerEviOriginator {
         self.by_vni.len()
     }
 
+    /// `true` when this originator currently has an outstanding route for
+    /// `vni`.
+    #[must_use]
+    pub fn is_advertising(&self, vni: EvpnInstanceId) -> bool {
+        self.by_vni.contains_key(&vni)
+    }
+
     /// React to a `(VNI, DfRole)` update from the orchestrator.
     ///
     /// Action surface:
