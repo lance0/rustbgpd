@@ -9324,6 +9324,37 @@ async fn peer_sync_adoption_waits_for_resolved_port() {
     assert_peer_sync_adoption_waits_for_target(false).await;
 }
 
+/// The MAC is withdrawn while an incomplete link list hides its port. The row
+/// stays ours, and goes once the port is visible again.
+#[tokio::test(start_paused = true)]
+async fn peer_sync_row_on_a_hidden_port_is_withdrawn_later() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    setup_peer_sync(&h);
+    h.intent_tx.send(peer_sync_intent(1)).unwrap();
+    wait_for_generation(&mut h, 1).await;
+    let key = (vni(100), None, mac(1));
+    assert!(h.handle.kernel_snapshot().local_fdb.contains_key(&key));
+
+    let withdrawn = |generation| {
+        let instances = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+        intent(generation, instances, RemoteMacTable::new())
+    };
+    h.handle.set_link_dump_incomplete(true);
+    h.handle.edit_next_dump(|snapshot| {
+        snapshot.bridge_ports.clear();
+        snapshot.local_fdb.clear();
+    });
+    h.intent_tx.send(withdrawn(2)).unwrap();
+    let hidden = wait_for_generation(&mut h, 2).await;
+    assert!(hidden.applied.is_empty(), "{:?}", hidden.applied);
+    assert!(h.handle.kernel_snapshot().local_fdb.contains_key(&key));
+
+    h.intent_tx.send(withdrawn(3)).unwrap();
+    wait_for_generation(&mut h, 3).await;
+    assert!(!h.handle.kernel_snapshot().local_fdb.contains_key(&key));
+    h.shutdown().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn peer_sync_legacy_pair_survives_startup_grace_and_drains() {
     let mut h = Harness::spawn(ReconcileActorConfig {

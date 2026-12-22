@@ -9,6 +9,7 @@ pub(crate) mod inbound;
 mod io;
 mod outbound;
 mod packing;
+pub mod pre_policy;
 mod refresh_accounting;
 pub mod rejected_routes;
 mod replay;
@@ -903,9 +904,12 @@ pub(crate) struct PeerSession {
     /// `[rpki] local_revalidation`: retain validation-dependent input for
     /// RFC 9324 local re-evaluation. Fixed for the daemon's lifetime.
     local_revalidation: bool,
-    /// RFC 9324 store; `Some` only while `local_revalidation` is on and the
-    /// import chain matches RPKI or ASPA state.
+    /// Retained import-policy input; `Some` only while `retain_pre_policy` is
+    /// on, or `local_revalidation` is and the import chain matches RPKI or
+    /// ASPA state.
     validation_retention: Option<validation_retention::ValidationRetention>,
+    /// `bgp_import_retained_routes` as this session last set it.
+    retained_routes_published: Option<usize>,
 }
 
 /// A joint import edit can lower the bound below the count *before* the
@@ -2811,9 +2815,12 @@ impl PeerSession {
         let import_needs_as_path_string =
             Self::import_chain_needs_as_path_string(import_policy.as_ref());
         let local_revalidation = config.local_revalidation;
-        let validation_retention = (local_revalidation
-            && Self::import_chain_needs_validation(import_policy.as_ref()))
-        .then(|| validation_retention::ValidationRetention::new(true));
+        let validation_retention = Self::retention_rule(
+            config.retain_pre_policy,
+            local_revalidation,
+            import_policy.as_ref(),
+        )
+        .map(|rule| validation_retention::ValidationRetention::new(rule, true));
         let (outbound_tx, outbound_rx) = mpsc::channel(OUTBOUND_BUFFER);
         let max_prefix_metric_lease = MaxPrefixMetricLease::new(
             metrics.clone(),
@@ -3061,6 +3068,7 @@ impl PeerSession {
             import_policy_counters: None,
             local_revalidation,
             validation_retention,
+            retained_routes_published: None,
         }
     }
 
@@ -3088,18 +3096,11 @@ impl PeerSession {
     /// directly would desynchronize the gate.
     pub(super) fn install_import_policy(&mut self, policy: Option<PolicyChain>) {
         self.import_needs_as_path_string = Self::import_chain_needs_as_path_string(policy.as_ref());
-        // Starting retention mid-session cannot see routes already received:
-        // the store stays incomplete (Route Refresh fallback) until an RFC
-        // 7313 window has rebuilt every unicast family, or the session resets.
-        let retain =
-            self.local_revalidation && Self::import_chain_needs_validation(policy.as_ref());
-        if !retain {
-            self.validation_retention = None;
-        } else if self.validation_retention.is_none() {
-            let complete = self.fsm.state() != SessionState::Established;
-            self.validation_retention =
-                Some(validation_retention::ValidationRetention::new(complete));
-        }
+        self.apply_retention_rule(Self::retention_rule(
+            self.config.retain_pre_policy,
+            self.local_revalidation,
+            policy.as_ref(),
+        ));
         self.import_policy = policy;
         // Every actual install, including a clear or equal reinstall, advances
         // the local generation before publication and command acknowledgement.
@@ -3879,6 +3880,7 @@ impl PeerSession {
         reason = "the run loop keeps every select! arm and its state wiring in one place"
     )]
     async fn run_loop(&mut self) -> Result<(), TransportError> {
+        let mut retention_ran = false;
         loop {
             self.run_due_link_check().await;
             // Owned output/replay work finished before returning here. The
@@ -3939,7 +3941,11 @@ impl PeerSession {
             let receive_outbound = self.fsm.state() == SessionState::Established
                 && !replay_waiting
                 && self.pending_outbound.is_none();
-            let revalidating = self.revalidation_pending() && !input_parked;
+            let (replaying, sweeping) = self.begin_retention_turn();
+            let revalidating = replaying && !input_parked;
+            // Whatever is ready runs between two units of retention work; with
+            // nothing ready, the worker thread serves other tasks.
+            let after_retention = std::mem::take(&mut retention_ran);
             // Destructure to split borrows for tokio::select!
             let Self {
                 read_half,
@@ -3971,9 +3977,15 @@ impl PeerSession {
             } = self;
 
             tokio::select! {
-                // RFC 9324: one bounded chunk of queued local re-evaluation.
-                () = std::future::ready(()), if revalidating => {
-                    self.advance_revalidation().await;
+                // One bounded chunk of queued local re-evaluation (RFC 9324),
+                // or one page of the sweep after a route refresh.
+                () = async {
+                    if after_retention {
+                        tokio::task::yield_now().await;
+                    }
+                }, if revalidating || sweeping => {
+                    retention_ran = true;
+                    self.advance_retention(revalidating).await;
                 }
 
                 // TCP read — only when connected and past the Idle bootstrap

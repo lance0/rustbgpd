@@ -751,12 +751,13 @@ static neighbors' or accepted dynamic peers' resolved import/export policy
 chains; the executor re-applies those chains to live sessions and rolls them
 back if apply or persistence fails.
 Because import-chain changes are re-evaluated with Route Refresh, every impacted
-Established peer must have negotiated Route Refresh or the transaction is
-rejected without committing the candidate.
+Established peer must have negotiated Route Refresh, or keep all its routes
+under [`retain_pre_policy`](configuration.md#keep-pre-policy-routes-retain_pre_policy), or
+the transaction is rejected without committing the candidate.
 Peer-group/session reshape transactions can also rebuild affected sessions
 (for example, a peer-group `hold_time` edit inherited by existing members):
 static neighbors are reconfigured in place with captured prior peer configs and
-rollback, and live dynamic sessions accepted by an affected
+rollback, and live dynamic sessions covered by an affected
 `[[dynamic_neighbors]]` range are gracefully reset after persist so they
 re-accept under the committed config on reconnect (ADR-0086). Mixed-family
 candidates, dynamic-range peer-group reassignments, mixed policy/session
@@ -928,7 +929,9 @@ What happens:
    skips that request during an edit or rollback. Reloads that require
    a confirmed state still stop if they cannot obtain one. A successful
    request means the session accepted it, not that the peer has finished
-   replaying its routes.
+   replaying its routes. A session that keeps all its routes under
+   [`retain_pre_policy`](configuration.md#keep-pre-policy-routes-retain_pre_policy)
+   accepts the request by re-evaluating those, and the peer is not asked.
 
    A session that missed its state query has 500 ms to accept the request,
    then one retry from two seconds of retry time that all peers of the
@@ -966,7 +969,10 @@ publication-failure compensation use these same admission points.
 context; their route pages retain their version fence, without a shared
 generation pin across peer context and routes. `ComparePolicy` reads the
 installed export chain in one RIB query before its first page, so a chain
-installed after the walk starts is not its baseline.
+installed after the walk starts is not its baseline. An import comparison asks
+the peer manager only for the session to read. The chain, the peer context and
+every page then come from that session, and a change to its routes or
+validation data ends the walk with `ABORTED`.
 
 When a reload's export-policy transition is rejected and rolled back, the peer
 manager serves session snapshots, import-statistics collections,
@@ -1069,7 +1075,7 @@ for what counts as a separate evaluation.
 The generation refreshes the union of peers whose old or candidate chains
 reference changed datasets, including dynamic peers. Export recomputation
 preserves installed chain instances and counters. Established import dependents
-must support Route Refresh. A positively down peer needs no import replay when
+must support Route Refresh or keep all their routes under `retain_pre_policy`. A positively down peer needs no import replay when
 the RIB confirms it retains no GR/LLGR routes; any remaining export registration
 is still recomputed. Unknown session state, lost acknowledgement, or unresolved
 required refresh work cannot produce a successful settlement. Import refresh
@@ -1302,6 +1308,9 @@ before it signals. `rbgp doctor` warns when the latest outcome is `rejected_no_e
 `known_partial`, or `task_failed`. A preflight rejection has no selected route.
 For `known_partial`, applied identities come from acknowledged reload operations,
 and unapplied identities are planned operations that failed or were not reached.
+A `complete` reload can list `neighbors.stop <peer>` there: the reload disabled
+that neighbor, but its session had not taken the stop yet
+([Administrative state](reload-matrix.md#administrative-state)).
 One aggregate generation apply is one operation; startup-pinned fields and
 no-ops are absent. Each list retains
 at most 32 identities and reports total and omitted counts. Recovery-fenced
@@ -1520,11 +1529,19 @@ and the abort, timeout or startup revert of a confirmed transaction. The
 running value does not change before the restart.
 
 If such an edit names a file, for example `token_file`, and that file is missing
-or invalid when a confirmed transaction starts, or at any point of its abort or
-timeout before the file is written, the revert still runs. It writes the running
-config, and a warning names the edits that it drops from the config file. If the
-file disappears in the confirm window and the daemon also restarts in it, the
-start is refused; put the file back and start the daemon again.
+or invalid when a confirmed transaction starts or when its abort or timeout
+begins, the revert still runs. It writes the running config, and a warning names
+the edits that it drops from the config file. If the file disappears in the
+confirm window and the daemon also restarts in it, the start is refused; put the
+file back and start the daemon again.
+
+A credential file that the running config itself names can also be missing at an
+abort or timeout. The revert then restores the previous config as it was. A
+warning names the file, because the daemon refuses to start with this config
+until the file is back. An edit that waits for a restart stays in the file. If
+that edit names a second missing file, the edit can stay too; the next start
+then names each file in turn. If the file system does not answer, the revert
+goes ahead after at most ten seconds and drops the waiting edit.
 
 `rbgp config apply` and `rbgp config rollback` are different: they write the
 document that you supply or select. A document that contains the waiting edit is
@@ -1552,8 +1569,20 @@ rename.
     [fences and exits 70](#runtime-config-settlement-fail-stop). The
     supervisor restarts it from the edited file.
 
-Either way, `rbgp doctor` reports `daemon.config_freshness.<pid>` yellow until a
-SIGHUP adopts the edit. After that, mutations write the file again.
+A persisted FIB-table mutation also refuses with `FAILED_PRECONDITION` while
+the accepted config file's `[[fib_tables]]` differ from the running FIB
+reconciler, for example after a SIGHUP adopted the file but its FIB step was
+rejected. The error names the differing tables; nothing is changed. Another
+SIGHUP retries the FIB step, or restart rustbgpd if it still cannot apply it.
+To undo the rejected edit, change the file's `[[fib_tables]]` back to the
+running tables and send SIGHUP.
+
+For an edit the daemon has not adopted, `rbgp doctor` reports
+`daemon.config_freshness.<pid>` yellow until a SIGHUP adopts the edit. After a
+partly applied reload that adopted the file but could not apply its
+`[[fib_tables]]` edit, `rbgp doctor` can report the config freshness green while
+`SetFibTable` and `DeleteFibTable` still refuse. Once no pending edit or
+FIB-table mismatch remains, mutations write the file again.
 If you replace the file just after a successful daemon rename, the marker
 still records the daemon's write. A different modification time on the
 replacement warns of a pending edit even if the save finished before the
@@ -2187,8 +2216,10 @@ administratively; the daemon starts it when nothing else withholds it (strict
 BFD, or an interface-only neighbor with no bound link-local address).
 `rbgp doctor` reports a crash latch, or a max-prefix latch with no armed
 restart, as a stuck peer that names the latch and the last error, rather than
-as administratively disabled. A hold reported by the daemon is shown even when
-the session read is stale.
+as administratively disabled. It warns when a disabled neighbor's session is
+still `Established` because it has not taken the stop yet, or does not answer
+the state read. A hold reported by the daemon is shown even when the session
+read is stale.
 
 Before an explicit enable, inspect the latch:
 
@@ -2444,7 +2475,9 @@ before the next episode.
 The RIB splits large jobs into bounded turns. `bgp_rib_paced_fallback_total{job,cause}`
 counts each decision to decline a paced path, restart a job from the beginning,
 finish a prefix over budget, or hand remaining work to recovery. The successor
-can itself run in pages.
+can itself run in pages. For `per_client_best_build`, `lag` also counts a build
+that fell behind and took priority over incoming updates. That build can
+still finish. It counts `lag` at most once.
 A cohort handoff counts once regardless of the number of members or routes.
 The `paced job fallback` debug event includes the job, cause and, for a
 peer-specific decision, the peer. [RIB lifecycle matrix](rib-lifecycle.md)
@@ -3056,6 +3089,7 @@ name it.
 | `bgp_inbound_connections_dropped_total{reason}` | Accept-path inbound connection drops by bounded reason: `unconfigured`, `rate_limited` (ADR-0120 `[inbound_admission]`), `dynamic_limit`, `notification_backoff` (a configured neighbor held by its escalated NOTIFICATION reconnect wait), `rib_cleanup_pending` (a deleted neighbor's RIB cleanup was waiting for RIB mailbox room), or `bfd_unavailable` (a BFD range's new session could not register its BFD session without waiting). All six series are exported at 0 from startup |
 | `bgp_bmp_identity_conflicts_total{outcome}` | Neighbors admitted at a link-local address another BMP-monitored neighbor holds: `refused` before the session starts, or `excluded` from BMP when every collector sets `on_identity_conflict = "exclude"`. Both series are exported at 0 from startup |
 | `bgp_bmp_identity_excluded_neighbors` | Neighbors whose sessions currently report nothing to BMP for an identity conflict |
+| `bgp_import_retained_routes{peer}` | IPv4 and IPv6 unicast routes the session keeps under [`retain_pre_policy`](configuration.md#keep-pre-policy-routes-retain_pre_policy), accepted or rejected by import policy. About 210 bytes each besides their attributes. 0 while the session is down or after a family passed its ceiling; absent while the setting is off, also when `[rpki] local_revalidation` keeps routes. |
 | `bgp_max_prefix_usage{peer,family,stage}` | Live session-actor max-prefix enforcement count. `family` is `aggregate`, `ipv4_unicast`, `ipv6_unicast`, or a non-unicast family (`l3vpn_ipv4_unicast`, `l3vpn_ipv6_unicast`, `ipv4_labeled_unicast`, `ipv6_labeled_unicast`, `l2vpn_evpn`, `ipv4_flowspec`, `ipv6_flowspec`, `rtc`, `linkstate`, `linkstate_vpn`); `stage` is `accepted` (after import policy) or `received` (before import policy, unicast only). Series are absent while the session is down, and the `received` and non-unicast family series are absent while their bound is unset |
 | `bgp_max_prefix_limit{peer,family,stage}` | Effective finite bound for the same family and stage; absent means unlimited, never zero |
 | `bgp_max_prefix_headroom{peer,family,stage}` | Saturating `limit - usage` for a finite bound; absent when unlimited or disconnected |
@@ -3092,7 +3126,7 @@ name it.
 | `bgp_rib_route_refresh_actor_duration_seconds{operation}` | Wall-clock RIB-actor time for accepted inbound Enhanced Route Refresh work. The closed `operation` label is `begin` (BoRR's full stale snapshot/count/gauge update), `eorr` (an active EoRR's complete stale sweep, recompute, distribution, and cleanup), or `timeout` (the same active finisher after expiry). Duplicate accepted BoRRs are counted; stale-session markers and EoRR/timeout markers without an active family are not. Uses the standard RIB actor duration buckets. |
 | `bgp_rib_outbound_registered_peers` | Global count of peers currently registered for outbound route distribution. It has no `peer` label and cannot identify an unregistered Established peer. Confirm a suspected gap with the peer's session state and `bgp_peer_update_group{peer}`: its series is absent when no outbound membership exists; absence can also persist while initial registration is deferred behind queued imports; there is no fixed maximum delay |
 | `bgp_rib_outbound_registration_pending_peers` | Established sessions the RIB holds a live-session record for but has not registered for outbound distribution: an initial registration deferred behind queued imports, or one that never completed. Counted from the session records rather than the deferral queue, so a registration lost from the queue stays counted. Unlabeled; sampled at most once per second. See [delayed outbound registration](#delayed-outbound-registration) |
-| `bgp_rib_outbound_registration_pending_oldest_seconds` | Age in whole seconds of the oldest wait counted above, 0 when none. A wait starts at the session's `PeerUp`, or at a collision failback onto a survivor whose earlier registration had completed, and ends when the registration completes or the session goes down. It keeps rising while the actor is otherwise idle. An investigation signal, not a readiness condition: legitimate import deferral has no fixed bound |
+| `bgp_rib_outbound_registration_pending_oldest_seconds` | Age in whole seconds of the oldest wait counted above, 0 when none. A wait starts at the session's `PeerUp`, or at a collision failback onto a survivor whose earlier registration had completed, and ends when the registration completes or the session goes down. It keeps rising while the actor is otherwise idle. An investigation signal, not a readiness condition: import deferral is bounded only for a client whose table goes out in pages |
 | `bgp_rib_outbound_registration_replaced_total{peer}` | `PeerUp` re-registrations that replaced a still-registered outbound sender for the same address — two sessions overlapped (collision window); the replacement resets the prior session's RIB state and keeps the superseded session live for failover; its `PeerDown` is matched by session identity. Also counts a replacement that registers before the retired session it names has ended; that session is not kept for failover |
 | `bgp_rib_stale_peer_down_ignored_total{peer}` | `PeerDown`/`PeerGracefulRestart` events discarded because their session id didn't match the registered session — a stale teardown from a superseded collision-loser session; the surviving session's state is untouched. Also counts a late `PeerDown`, delivered for an aborted session after its task ended, that finds no session registered while the peer's graceful-restart retention was created by a different session, and the same for any `PeerDown` from a session its replacement named as superseded |
 | `bgp_rib_stale_session_message_ignored_total{peer,kind}` | Session-scoped RIB messages discarded because they belong to a superseded session or a peer with no registered session. This includes route data and End-of-RIB or route-refresh begin/end/timeout markers from an unregistered peer whose routes are retained under Graceful Restart. A deferred `PeerUp` already owns ingress and remains accepted. `kind` labels: `routes`, `bgpls`, `vpn`, `labeled`, `rtc`, `eor`, `refresh`, `orf`, `policy_context`, `slow_peer`, `family_sendable`. These identify the combined unicast / FlowSpec / EVPN `RoutesReceived` envelope, the separate BGP-LS, VPN, labeled-unicast, and RT-Constrain route-message variants, End-of-RIB, route-refresh request / RFC 7313 BoRR/EoRR, RFC 5291 ORF push, peer-group policy identity, slow-peer state, and a family made sendable mid-session (IPv6 unicast unlocked by a reloaded `local_ipv6_nexthop`) respectively. The registered session's state is untouched |
@@ -3465,7 +3499,13 @@ drop that already recovered.
 Established sessions without `bgp_peer_update_group` membership for that
 `instance` and `peer` address. Any present value, including group `0` or the
 private-path sentinel `-1`, means registered. Queued imports take priority over
-initial outbound registration and can defer it without a fixed maximum delay.
+initial outbound registration. If a client's group table is ready and
+[goes out in pages](rib-lifecycle.md#session-comes-up), one such client joins
+for every 64 registration turns that find input queued. Other clients can
+still wait without a fixed maximum delay while imports never pause: those with
+Add-Path send, one of the BGP Roles `route_server_client`, `customer` or
+`peer`, an outbound prefix limit or another setting that sends the table in one
+turn.
 Five minutes is an investigation policy, not a guaranteed startup budget or
 proof that registration was lost. Inspect peer state and RIB backlog before
 attributing the absence to a fault; slow-peer and writer-queue signals can stay
@@ -3767,7 +3807,7 @@ The RPCs that deserve the most attention are:
 
 | Class | Examples | Guardrail |
 |-------|----------|-----------|
-| Large sensitive reads | `ListReceivedRoutes`, `ListBestRoutes`, `ListAdvertisedRoutes`, `ListFlowSpecRoutes`, `ComparePolicy`, `GetMetrics` | Prefer pagination or narrow filters, set client deadlines, and alert on sustained `sensitive_read` volume |
+| Large sensitive reads | `ListReceivedRoutes`, `ListBestRoutes`, `ListAdvertisedRoutes`, `ListPrePolicyRoutes`, `ListFlowSpecRoutes`, `ComparePolicy`, `GetMetrics` | Prefer pagination or narrow filters, set client deadlines, and alert on sustained `sensitive_read` volume |
 | Live streams | `EventService.WatchEvents` | Keep clients draining, reconnect after `stream_lagged`, and alert on subscriber count or lag spikes |
 | History queries | `ListRouteEvents`, `ListSessionEvents`, `ListPolicyEvents` | Histories are bounded and process-local; use explicit limits for dashboards |
 | Mutating calls | Neighbor, policy, peer-group, injection RPCs | Use listener `max_tier`, role enforcement, and audit alerts on `mutating` volume |
@@ -4157,7 +4197,7 @@ per-cache readiness metrics and RTR logs for those questions.
 | `evpn_ip_vrf_installed_routes{vrf}` | Our remote Type 5 routes in each IP-VRF kernel table. A route that the kernel has lost does not count until it is back |
 | `evpn_ip_vrf_remote_prefix_drops{vrf,reason}` | Current remote Type 5 projection drops by bounded IP-VRF/reason labels. Overlay-index reasons include `overlay_index_no_linked_l2vni`, `unresolved_overlay_index_gateway`, and `ambiguous_overlay_index_gateway`; `vrf="_unscoped"` means the drop happened before a configured IP-VRF could be selected. `non_zero_ethernet_tag` counts routes for a configured IP-VRF that carry a non-zero Ethernet Tag; Type 5 VLAN-aware bundle routes are not imported. |
 | `evpn_l2_remote_route_drops{vni,reason}` | Current remote Type 1 EAD-per-EVI, Type 2 and Type 3 IMET routes that select a local L2VNI but that the VTEP does not program, by local VNI and reason. A route selects an instance by VNI (the IMET PMSI label) and route target, or a VLAN-aware bundle member by route target and Ethernet Tag. `ethernet_tag_mismatch` means the route carries another Ethernet Tag than the instance (`0` for `vlan_based` rows). `vni_mismatch` means a bundle member's route target and Ethernet Tag select the route but its VNI differs (locally assigned VNIs are unsupported). `multihoming_unsupported` counts multi-homed Type 2 and EAD-per-EVI routes for a bundle member. The routes stay in Adj-RIB-In and are still reflected. `rbgp evpn instances` shows the same counts per instance. |
-| `evpn_current_apply_failures{vni,kind,class}` | Still-current Linux L2 apply failures, including operations suppressed after a permanent error and those waiting for transient backoff. `kind` is one of `fdb`, `flood`, `fdb_nhg`, `bum_port`, `ac_gate`, `managed_netdev`; `class` is `transient` or `permanent`. `vni="unscoped"` identifies bridge-port and managed-netdev operations without per-instance attribution. The actor removes a resolved or retired tuple; absent series mean zero. No MAC or interface name is a label. |
+| `evpn_current_apply_failures{vni,kind,class}` | Still-current Linux L2 apply failures, including operations suppressed after a permanent error and those waiting for transient backoff. `kind` is one of `fdb`, `flood`, `fdb_nhg`, `bum_port`, `ac_gate`, `managed_netdev`; `class` is `transient` or `permanent`. `vni="unscoped"` identifies bridge-port and managed-netdev operations without per-instance attribution. The actor removes a resolved or retired tuple; absent series mean zero. While the kernel link list is incomplete, a `bum_port`, `ac_gate` or `managed_netdev` failure stays until a complete list settles it. No MAC or interface name is a label. |
 | `evpn_foreign_replaces_blocked_total` | Installs or replaces withheld because an exact-key foreign kernel row already exists |
 | `evpn_foreign_deletes_skipped_total` | Deletes skipped after the live kernel row ceased to be rustbgpd-owned |
 | `evpn_foreign_owned_relinquished_total` | Owned keys released after another writer replaced the live kernel row |
@@ -5175,6 +5215,15 @@ purged when the disable finds the session Idle or reconnecting. A config
 same way; a max-prefix breach already sends its own Cease as a Hard Reset
 under the N bit.
 
+A session that is too busy to take the stop within 500 ms stays up until it
+does. `disable` then exits 1 with `peer <addr> is disabled, but its session has
+not taken the stop yet`. The peer is disabled, and the stop stays queued, so
+repeating the command is not needed. Watch `rbgp neighbor <addr>` until its
+state leaves `Established (Admin)`; `rbgp doctor` warns until then. An `enable`
+in the meantime waits for the stop, so the session ends and then starts again.
+If the enable times out too, the peer stays disabled. Deleting the neighbor
+ends a session that never takes the stop.
+
 ### Reset a peer session
 
 ```bash
@@ -5825,7 +5874,8 @@ rbgp peer-group detach 10.0.0.5
 ```
 
 `rbgp policy compare` reports the routes the candidate would newly reject,
-newly accept or send with different attributes; see
+newly accept or send with different attributes. `--direction import` compares
+an import chain, over routes kept from before import policy; see
 [comparing a candidate with the installed export chain](rpol-language.md#comparing-a-candidate-with-the-installed-export-chain).
 
 `--from-file` accepts JSON whose shape mirrors the proto message

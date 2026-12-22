@@ -94,6 +94,10 @@ check-paced-work:
 check-reload-model:
     bash formal/reload/check.sh
 
+# Check when one neighbor may run (enable, limits, BFD, reload rollback) in TLC.
+check-neighbor-run-state:
+    bash formal/neighbor-run-state/check.sh
+
 # Check config transactions and commit-confirm recovery across crashes in TLC.
 check-config-transaction:
     bash formal/config-transaction/check.sh
