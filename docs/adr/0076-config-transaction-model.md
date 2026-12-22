@@ -352,3 +352,24 @@ and reported `ABORT_FAILED`/`AUTO_REVERT_FAILED`. For the unattended
 auto-revert this is the outcome that actually reverts. A rollback that fails
 before any runtime effect, or whose publication fails after a complete
 restore, still leaves the transaction pending with the failed status.
+
+## Amendment (2026-12-21): the prior file and the prior running config are separate
+
+A SIGHUP can accept a file that holds a restart-required edit. The accepted
+config then has the new value while the running config keeps the old one. The
+transaction path recorded one prior snapshot, taken from the running config, and
+used it both for the live rollback and for the file. Abort, timeout auto-revert
+and the boot revert therefore wrote a file without the waiting edit. A gNMI
+`Set` built its candidate from the running config and wrote that candidate, with
+the same result.
+
+The two are now kept apart. A confirmed apply records the accepted config, which
+goes into the revert journal and is written back by abort, timeout and boot
+revert, and the running config, which the live rollback plans and applies. A
+gNMI `Set` applies its operations to both: the running result is planned and
+applied, and the accepted result is written. After either, the edit is still in
+the file and in the accepted config, and it still waits for a restart. A boot
+revert is itself that restart, so the daemon then runs with the edit.
+
+A native `ApplyConfigTransaction` or a history rollback still writes the document
+that the caller supplied or selected. The journal format is unchanged.

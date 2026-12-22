@@ -1487,6 +1487,18 @@ Keep the annotated config under version control and treat the daemon's file as
 generated output. A deployment that only ever edits the file and sends SIGHUP
 keeps its comments; SIGHUP alone never writes the file.
 
+**Edits that wait for a restart.** After a SIGHUP, the file can hold a
+[restart-required](reload-matrix.md) edit that the daemon accepted but does not
+run yet; `rbgp config last-reload` lists it. The rewritten file keeps that edit
+for the neighbor, dynamic-neighbor, policy and peer-group commands, gNMI `Set`,
+and the abort, timeout or startup revert of a confirmed transaction. The
+running value does not change before the restart.
+
+`rbgp config apply` and `rbgp config rollback` are different: they write the
+document that you supply or select. A document that contains the waiting edit is
+rejected as restart-required, and one without it removes the edit from the
+file. Restart the daemon first, so that the edit takes effect, and then apply.
+
 A persisted mutation never overwrites an edit the daemon has not adopted.
 Before it writes, the daemon checks that the file still holds the bytes it
 last read (at boot or SIGHUP) or wrote. The check runs when the mutation

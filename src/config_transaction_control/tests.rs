@@ -1149,9 +1149,11 @@ async fn accepted_prior_snapshot_keeps_one_provenance_generation_across_await() 
         accepted_rx,
     );
 
-    let snapshot = controller.accepted_prior_snapshot().await.unwrap();
-    assert_eq!(snapshot.source_sha256(), prior_source_sha256);
-    assert_ne!(snapshot.source_sha256(), replacement_source_sha256);
+    let (document, runtime) = controller.accepted_prior_snapshot().await.unwrap();
+    for snapshot in [document, runtime] {
+        assert_eq!(snapshot.source_sha256(), prior_source_sha256);
+        assert_ne!(snapshot.source_sha256(), replacement_source_sha256);
+    }
 }
 
 fn config_transaction_lifecycle_metric(
@@ -8760,6 +8762,7 @@ async fn peer_session_reshape_executor_cancellation_discards_stage() {
         apply_config_transaction_locked(
             &deps,
             request,
+            None,
             Some(&internal_tx),
             &RuntimeConfigMutationProgress::default(),
             true,
@@ -9589,6 +9592,87 @@ async fn gnmi_set_hook_commits_static_neighbor_add_through_transactions() {
     let persisted = persisted.lock().await;
     assert!(persisted.contains("10.0.0.3"));
     assert_eq!(*snapshot_toml.lock().await, *persisted);
+}
+
+/// The accepted file can differ from the running config after a reload. A Set
+/// adds its change to both and carries no other difference across.
+#[tokio::test]
+async fn gnmi_set_changes_the_accepted_file_and_the_running_config_separately() {
+    for other_sources in [false, true] {
+        let running_toml = base_toml("");
+        let mut accepted = Config::load_toml_with_diagnostics(
+            &base_toml("[[fib_tables]]\nname = \"waiting\"\ntable_id = 1000\nmetric = 100\n"),
+            "accepted",
+        )
+        .unwrap();
+        if other_sources {
+            accepted.policy.rpol_files = vec!["waiting.rpol".to_string()];
+        }
+        let (_accepted_tx, accepted_rx) =
+            watch::channel(AcceptedConfigSnapshot::from_config_for_test(accepted));
+        let snapshot_toml = Arc::new(Mutex::new(running_toml.clone()));
+        let peers = Arc::new(Mutex::new(Vec::new()));
+        let add_plan = || {
+            plan(
+                RuntimeConfigTransactionStatus::Committable,
+                vec!["[[neighbors]] add".to_string()],
+            )
+        };
+        let (peer_tx, peer_rx) = mpsc::channel(8);
+        tokio::spawn(fake_snapshot_peer_manager(
+            peer_rx,
+            add_plan(),
+            snapshot_toml.clone(),
+            peers.clone(),
+        ));
+        let written = Arc::new(Mutex::new(None));
+        let written_task = Arc::clone(&written);
+        let (config_tx, mut config_rx) = mpsc::channel(8);
+        tokio::spawn(async move {
+            if let Some(ConfigEvent::ConfigTransactionCommitted {
+                candidate_toml,
+                ack: Some(ack),
+                ..
+            }) = config_rx.recv().await
+            {
+                *written_task.lock().await = Some(candidate_toml);
+                ack.accept().await;
+            }
+        });
+        let controller = with_test_preloaded_plan(
+            ConfigTransactionController::new_accepted(
+                deps_value(None, peer_tx, Some(config_tx), Vec::new()),
+                BgpMetrics::new(),
+                accepted_rx,
+            ),
+            add_plan(),
+            snapshot_toml.clone(),
+        );
+
+        let result = controller
+            .apply_gnmi_set(gnmi_set_add_neighbor("10.0.0.3", 65003))
+            .await
+            .map(|_| ());
+
+        let running = snapshot_toml.lock().await.clone();
+        let written = written.lock().await.clone();
+        if other_sources {
+            assert!(
+                matches!(&result, Err(GnmiSetError::FailedPrecondition(message))
+                    if message.contains("policy-source inventory")),
+                "{result:?}"
+            );
+            assert_eq!(written, None);
+            assert_eq!(running, running_toml);
+            assert!(peers.lock().await.is_empty());
+        } else {
+            result.unwrap();
+            let written = written.expect("a committed Set must write the file");
+            assert!(written.contains("10.0.0.3") && written.contains("waiting"));
+            assert!(running.contains("10.0.0.3") && !running.contains("waiting"));
+            assert_eq!(peers.lock().await.len(), 1);
+        }
+    }
 }
 
 #[tokio::test]
@@ -12624,7 +12708,7 @@ async fn assert_confirmed_pre_effect_read_deadline(site: PreEffectRead, block_se
     let mut apply = tokio::spawn(async move {
         let _ = started_tx.send(());
         runner
-            .apply_locked(request, confirmed, &progress, true)
+            .apply_locked(request, None, confirmed, &progress, true)
             .await
     });
     started_rx.await.unwrap();

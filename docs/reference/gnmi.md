@@ -245,6 +245,15 @@ Transaction and validation behavior:
 - Dynamic-neighbor state paths and native-only fields such as range
   `description` or explicit `remote_asn` are not supported by OpenConfig Set.
 
+### `Set` and edits that wait for a restart
+
+If the config file holds a restart-required edit that the daemon accepted on
+SIGHUP but does not run yet, a Set applies its operations to both the running
+config and the accepted file. The edit stays in the file and still waits for the
+restart. This also holds for a confirmed Set that is canceled or times out. If
+the operations are not valid against the accepted file, the Set is refused and
+nothing changes.
+
 ### `Set` commit-confirmed workflow
 
 The gNMI `Commit` extension maps onto the same ADR-0076 commit-confirmed
