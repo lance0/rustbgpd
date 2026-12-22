@@ -3040,7 +3040,7 @@ fn a_hold_before_a_dirty_evicted_receivers_unit_loses_no_withdrawal() {
 /// - `absorb`: an operation that would absorb the family is refused as for
 ///   capacity; the debt and the eviction stay for the tick's unit.
 /// - `close`: the shutdown flush reads no list entry from the dead
-///   position.
+///   position, only the rows the member was sent.
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -3148,12 +3148,18 @@ fn a_waiting_evicted_member_meets_each_event() {
                     .iter()
                     .map(|receiver| manager.owed_key_count(receiver.peer, FAMILY))
                     .sum();
+                let evicted: usize = manager
+                    .owed_row_evicted
+                    .iter()
+                    .map(|peer| manager.adj_ribs_out[peer].evpn_len())
+                    .sum();
                 let read = manager.adj_rib_out_commit_stats.owed_drain_rows_read;
                 manager.owing_close_flush();
                 assert_eq!(
                     manager.adj_rib_out_commit_stats.owed_drain_rows_read - read,
-                    kept + 2,
-                    "{case}: each kept set and the live position's two keys"
+                    kept + 2 + evicted,
+                    "{case}: each kept set, the live position's two keys and \
+                     the rows each evicted member was sent"
                 );
                 waits(&manager);
             }
