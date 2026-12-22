@@ -439,6 +439,8 @@ impl GenerationHarness {
             .unwrap();
         let peer_key = PeerKey::new(address.parse().unwrap(), Some(interface.to_owned()));
         self.install(&peer_key, resolved);
+        #[cfg(target_os = "linux")]
+        self.mgr.record_bound_port(interface, &peer_key);
         peer_key
     }
 

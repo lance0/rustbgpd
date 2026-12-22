@@ -6241,6 +6241,71 @@ async fn a_rebinding_gated_neighbor_keeps_its_gate_until_its_session_is_torn_dow
     );
 }
 
+/// A second reload compares a port that still awaits its rebind with the
+/// settings its session runs, not with those of the reload before. Its chain
+/// and gate then stay together until the rebind, or change together when the
+/// second reload returns to the running settings.
+#[tokio::test]
+async fn a_second_reload_keeps_a_waiting_ports_chain_and_gate_together() {
+    let config = |chain: &str, control: bool, gate: &str| {
+        config_with(&format!(
+            "{}{CONDITIONAL}",
+            port_stanza(
+                "swp1",
+                &format!(
+                    "export_policy_chain = [\"{chain}\"]\nroute_server_client = true\n\
+                     rs_control_communities = {control}\n\
+                     conditional_advertisements = [{gate}]\n"
+                ),
+            ),
+        ))
+    };
+    for returns in [false, true] {
+        let mut h = harness_with(&["swp1"], &[("swp1", 7, true)], "", CONDITIONAL, None);
+        h.mgr.current_config = config("backup-routes", false, "");
+        let _installed = conditional_rib(&mut h, Arc::default()).await;
+        h.bind("swp1", Some(endpoint(2, 7))).await;
+        let session = h.mgr.peers[&swp1_key(2)].session_id();
+        let denied = h.mgr.peers[&swp1_key(2)].export_policy.clone();
+        for candidate in [
+            config("backup-routes", true, "\"backup\""),
+            config("transit-a", !returns, "\"backup\""),
+        ] {
+            let actions =
+                crate::config::plan_reload_peer_actions(&h.mgr.current_config, &candidate).unwrap();
+            let outcome = Box::pin(h.mgr.apply_reload_generation(
+                candidate,
+                actions,
+                crate::config::PreparedDatasetGeneration::default(),
+            ))
+            .await;
+            assert!(
+                matches!(
+                    outcome,
+                    crate::peer_manager::generation::ReloadGenerationOutcome::Applied(_)
+                ),
+                "{outcome:?}"
+            );
+        }
+        let peer = &h.mgr.peers[&swp1_key(2)];
+        assert_eq!(peer.session_id(), session, "the rebind still waits");
+        assert_eq!(peer.export_policy != denied, returns, "chain");
+        assert_eq!(
+            !attached(&h.mgr.conditional_advertisements).is_empty(),
+            returns,
+            "gate"
+        );
+        h.mgr.run_due_reconciles().await;
+        let peer = &h.mgr.peers[&swp1_key(2)];
+        assert_eq!(peer.session_id() == session, returns, "rebound");
+        assert_ne!(peer.export_policy, denied);
+        assert_eq!(
+            attached(&h.mgr.conditional_advertisements),
+            [IpAddr::V6(ll(2))]
+        );
+    }
+}
+
 /// A SIGHUP that removes a bound, gated interface-only neighbor keeps its
 /// gate installed until the port reconcile tears the session down, then
 /// prunes it. Dropping the gate at the generation's config swap would let

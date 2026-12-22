@@ -1165,18 +1165,13 @@ impl PeerManager {
             if settled && !needs_pin && !gated {
                 continue;
             }
-            // Keep chains and RS control paired until rebind or reconnect.
+            // Keep chains, gate and RS control paired until rebind or
+            // reconnect: `conditional_set_with_bindings` asks the same.
             let rebind = managed.transport_config.interface_only
                 && peer
                     .interface
                     .as_deref()
-                    .and_then(|interface| {
-                        self.current_config.neighbors.interface_only_on(interface)
-                    })
-                    .is_some_and(|prior| {
-                        self.current_config.bind_time_settings(prior)
-                            != candidate.bind_time_settings(&neighbor)
-                    });
+                    .is_some_and(|name| self.binding_needs_replacement(name, candidate));
             let hot = managed
                 .accepted_dynamic_range
                 .as_ref()
