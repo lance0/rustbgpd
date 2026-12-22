@@ -1,0 +1,10 @@
+name = "aspa"
+defaultTargets = ["Aspa", "vectors"]
+
+[[lean_lib]]
+name = "Aspa"
+globs = ["Aspa.+"]
+
+[[lean_exe]]
+name = "vectors"
+root = "Vectors"

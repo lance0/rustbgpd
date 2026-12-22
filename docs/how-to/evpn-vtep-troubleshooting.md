@@ -35,7 +35,11 @@ Expected signals:
 - `rbgp evpn instances` lists each configured VNI, its L2 dataplane
   `readiness=ready|not-ready|unbound|unknown`, and
   `originated-local-macs=N`. A `not-ready` row includes the readiness
-  probe reason. `remote-route-drops=[ethernet_tag_mismatch=N]` means remote
+  probe reason. A reason that starts with `BUM:` means that a CE port may
+  duplicate or lose flooded frames. Known unicast and the instance's routes
+  are not affected. See
+  [which VLANs share each CE port](../reference/configuration.md#bum-flooding-on-vlan-aware-bridges).
+  `remote-route-drops=[ethernet_tag_mismatch=N]` means remote
   Type 2, Type 3 or EAD-per-EVI routes for that VNI carry another Ethernet
   Tag and are not programmed; check that every PE uses the same tag for the
   broadcast domain. A VLAN-aware bundle member also shows
@@ -269,8 +273,14 @@ these causes:
 If an Ethernet Segment port was non-DF or drained when rustbgpd was killed,
 Linux keeps its bridge-port flood flags. If the segment or port binding was
 removed before restart, rustbgpd no longer manages that port and cannot tell
-who set its flags. A clean stop restores flooding. This is separate from a
+who set its flags. A clean stop restores flooding, but only on ports that are
+still in the bridge where rustbgpd suppressed them. This is separate from a
 missing zero-MAC VXLAN flood row.
+
+The same can happen without a crash if a port moves to another bridge at the
+moment when rustbgpd blocks it. If it moves between the last read of the link
+list and the write, the block lands on the port in its new bridge. rustbgpd no
+longer treats that port as its own and leaves the block there.
 
 Inspect the affected access port with `bridge -d link show dev "$port"`.
 If it has left EVPN management **and its intended policy allows all three
@@ -282,6 +292,39 @@ bridge -d link show dev "$port"
 ```
 
 Do not apply this to a port still suppressed by DF election or another controller.
+
+### Warning: `kernel link list stays incomplete`
+
+The daemon reads the kernel's link list to find the ports that must not
+flood. If links change during a read, the list can be incomplete, and the
+daemon reads it again. This warning means that three passes in a row got an
+incomplete list, and that the daemon therefore could not apply or check
+blocking on the ports in `ports`.
+
+Those ports are affected, but need not be the ones that the list lacks. The
+missing link can be the port itself, its bridge or, for a drained segment, the
+port of another segment on the same bridge. A segment without an `interface` is
+named by its bridge, and only if that bridge is missing.
+
+A port that the daemon blocked before normally stays blocked. A new port, or one
+that left its bridge and joined again, can send broadcast, unknown-unicast and
+multicast frames that the designated forwarder sends too. `rbgp evpn es list`
+shows the wanted state, so it can still say `bum=suppress`.
+
+1. Check a named port with `bridge -d link show dev "$port"`. `flood off`,
+   `mcast_flood off` and `bcast_flood off` mean that it is blocked.
+2. Find what keeps changing links, for example a container runtime or a
+   script that creates and deletes interfaces. `ip monitor link` shows the
+   changes.
+
+The warning repeats at most every ten minutes. `kernel link list is complete
+again` ends it. That line says nothing about the ports themselves: the daemon
+now works with the complete list, and a port that is not in its bridge is not
+blocked. If in doubt, check the port again.
+
+If the daemon can tell from the bridge VLAN list that a link was left out, it
+rejects the read instead. It then logs `EVPN inventory read failed` with the
+missing ifindex, and changes nothing until a read succeeds.
 
 ## Duplicate-MAC / mobility noise
 
@@ -605,9 +648,10 @@ value 1 is current).
    means RFC 8584 service carving elected this PE DF for some member
    VNIs and non-DF for others. The gate is per *port*, not per VLAN,
    so blocking would break the DF VNIs; the port stays forwarding
-   and only the per-VNI BUM flood flags enforce. The daemon logs a
-   structured warning when entering this state. Single-VNI ESes
-   never hit it.
+   and its flood flags also cover the whole port. Check for a `BUM:`
+   reason on the instance. A shared trunk with conflicting roles floods
+   on both VLANs. [Separate the ports or align the forwarders](../reference/configuration.md#bum-flooding-on-vlan-aware-bridges).
+   The daemon warns when entering this state.
 3. **`apply_bum_enforcement = false`** — observe-only posture; no
    port mutation at all.
 4. **Binding doesn't resolve** — the bound name must currently be a
@@ -640,7 +684,8 @@ value 1 is current).
    [configuration](../reference/configuration.md)). `rbgp evpn es list <esi>` shows
    `df-recovery=pending:<N>ms` meanwhile.
 4. A crash-stopped daemon can leave the port disabled (clean
-   shutdown restores forwarding; a kill cannot). The next daemon
+   shutdown restores forwarding if the port is still in its bridge; a kill
+   cannot). The next daemon
    start re-evaluates and re-opens it if this PE is DF, and a
    carrier flap re-enables it kernel-side regardless.
 

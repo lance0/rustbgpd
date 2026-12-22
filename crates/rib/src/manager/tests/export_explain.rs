@@ -2620,3 +2620,56 @@ fn add_path_explain_reports_exact_export_rejection_after_wire_empties() {
         },
     );
 }
+
+/// VPN and labeled explains name the interface of the source neighbor: two
+/// sources share one link-local address and each announces its own keys.
+#[tokio::test]
+async fn vpn_and_labeled_explains_name_the_source_interface() {
+    let (tx, rx) = mpsc::channel(64);
+    let cluster_id = Some(Ipv4Addr::new(10, 0, 0, 100));
+    let manager = RibManager::new(rx, dummy_query_rx(), None, cluster_id, BgpMetrics::new());
+    let handle = tokio::spawn(manager.run());
+
+    let target = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
+    let sources = ["eth0", "eth1"].map(|interface| {
+        PeerId::allocate(crate::PeerEndpoint::new(
+            "fe80::1".parse().unwrap(),
+            Some(interface),
+        ))
+    });
+    let mut outbound = Vec::new();
+    for peer in [target, sources[0], sources[1]] {
+        let families = [vpn_sendable(), labeled_sendable()].concat();
+        outbound
+            .push(explain_peer_up(&tx, peer, families, false, true, None, vec![], vec![]).await);
+    }
+    for (octet, peer) in (7..).zip(sources) {
+        let mut vpn = make_vpn_rib_route(Ipv4Addr::new(10, 0, 0, 1), octet, 100, 100);
+        vpn.peer = peer;
+        let rd = vpn.nlri.route_distinguisher;
+        tx.send(RibUpdate::VpnRoutesReceived {
+            session_id: 0,
+            peer,
+            announced: vec![vpn],
+            withdrawn: vec![],
+        })
+        .await
+        .unwrap();
+        let mut labeled = make_labeled_rib_route(Ipv4Addr::new(10, 0, 0, 1), octet, 200, 100);
+        labeled.peer = peer;
+        feed_labeled_routes(&tx, peer, vec![labeled]).await;
+
+        let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, octet, 0), 24));
+        for explain in [
+            query_explain_advertised_vpn_route(&tx, target, prefix, rd).await,
+            query_explain_advertised_labeled_route(&tx, target, prefix).await,
+        ] {
+            assert_eq!(explain.route_peer, Some(peer));
+            assert_eq!(explain.route_peer_interface, peer.interface());
+        }
+    }
+
+    drop(tx);
+    handle.await.unwrap();
+    assert!(sources.into_iter().all(PeerId::release));
+}

@@ -493,7 +493,11 @@ impl PeerManager {
     }
 
     /// The configured range that would accept a new connection from the
-    /// dynamic member `peer` into the peer group it is in now.
+    /// dynamic member `peer` into the peer group it is in now. The AS of a
+    /// member of an any-AS range is unknown (0) until its session's OPEN
+    /// notice is handled, which can be after it is Established. Only a range
+    /// that takes every AS is then sure to accept it, or an any-AS range if
+    /// the session itself already refuses the local AS.
     pub(super) fn readmitting_range(
         &self,
         peer: &PeerKey,
@@ -503,13 +507,13 @@ impl PeerManager {
         self.match_dynamic_range(peer.address)
             .filter(|range| {
                 range.peer_group == accepted.peer_group
-                    // 0: its OPEN has not named an AS yet, so none is refused.
-                    && (managed.remote_asn == 0
-                        || self.current_config.dynamic_range_accepts_asn(
-                            range.remote_asn,
-                            &range.peer_group,
-                            managed.remote_asn,
-                        ))
+                    && (self.current_config.dynamic_range_accepts_asn(
+                        range.remote_asn,
+                        &range.peer_group,
+                        managed.remote_asn,
+                    ) || (managed.remote_asn == 0
+                        && range.remote_asn == 0
+                        && managed.transport_config.peer.remote_asn_external))
             })
             .map(DynamicRange::accepted_attribution)
     }

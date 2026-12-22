@@ -155,6 +155,12 @@ async fn a_page_resolves_next_hop_self_as_live_import_does() {
             );
         }
         assert_eq!(page.next_hop_self.ipv6, local_ipv6_nexthop.map(IpAddr::V6));
+
+        // A dry run over installed routes reads it with the session's state.
+        let (reply, mut answer) = tokio::sync::oneshot::channel();
+        f.session.answer_state_query(reply);
+        let negotiated = answer.try_recv().unwrap().negotiated_session.unwrap();
+        assert_eq!(negotiated.import_next_hop_self, page.next_hop_self);
     }
 }
 

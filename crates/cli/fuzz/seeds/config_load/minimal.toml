@@ -1,0 +1,73 @@
+# Minimal rustbgpd configuration
+#
+# This is the smallest working config for a single eBGP peer.
+# gRPC defaults to a Unix domain socket at <runtime_state_dir>/grpc.sock.
+#
+# "Minimal" includes policy. An eBGP session with no policy is not a
+# smaller config, it is an unfiltered one, and leaving it out here would
+# only teach the shape that `rustbgpd --check` exists to flag. The two
+# chains below are the minimum: explicit, permit-all, and labeled.
+#
+# For local development, runtime_state_dir points to /tmp/rustbgpd so the
+# daemon's state needs no root access. Binding the BGP listener on port
+# 179 still requires privilege, and the daemon exits when the listener
+# cannot bind on either address family: run as root, grant the binary
+# CAP_NET_BIND_SERVICE (`sudo setcap cap_net_bind_service=+ep <binary>`),
+# or set listen_port to an unprivileged value (>= 1024) for lab use.
+# For production, use /var/lib/rustbgpd with the systemd unit
+# (examples/systemd/) which creates and owns that directory.
+
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+runtime_state_dir = "/tmp/rustbgpd"
+# RFC 8212: an eBGP neighbor with no explicit policy carries nothing in
+# that direction, so deleting a chain below fails closed instead of
+# silently reverting to permit-all. Startup-only — SIGHUP keeps the
+# running value, so changing it takes a daemon restart.
+ebgp_requires_policy = true
+
+[global.telemetry]
+prometheus_addr = "127.0.0.1:9179"
+log_format = "json"
+
+# Local gRPC uses the implicit owner-only socket at
+# /tmp/rustbgpd/grpc.sock. Filesystem ownership authenticates the implicit
+# local-operator identity at operator tier.
+
+# ==========================================================================
+# DELIBERATE DEVELOPMENT POSTURE: PERMIT ALL, BOTH DIRECTIONS.
+# NOT A PRODUCTION EDGE POLICY.
+# ==========================================================================
+# Accept every route the peer sends, re-advertise every route selected for
+# it, unchanged. Fine for a single peer on a dev box; wrong the moment this
+# config faces a network you do not own. Replace both chains with real
+# prefix / AS_PATH / community rules before then — see
+# `rustbgpd --init-config edge --stdout` for a filtered starting point.
+[policy.definitions.permit-all-import]
+default_action = "permit"
+
+[policy.definitions.permit-all-export]
+default_action = "permit"
+
+[policy]
+import_chain = ["permit-all-import"]
+export_chain = ["permit-all-export"]
+
+# Import-decision explain, on. `rbgp policy explain --direction import
+# --neighbor 10.0.0.2 --prefix <cidr>` then answers "what did import policy do to this route?"
+# — including for routes it denied, which never reach the RIB. It is
+# opt-in daemon-wide because the cache is per session and its cost
+# multiplies by peer count; with one peer that is a few MiB, so a
+# single-peer starter takes it. Written out rather than left to the
+# default so the posture is legible either way.
+[policy.explain]
+enabled = true
+
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+description = "upstream"
+hold_time = 90
+families = ["ipv4_unicast"]

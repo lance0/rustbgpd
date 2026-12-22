@@ -2085,6 +2085,8 @@ or finite.
   Transactions are bounded by deadline and record/byte budgets. The expire
   interval (§6) is enforced at all times, including during an in-flight query
   and a hung connect.
+- The [TLA+ RTR model](../../formal/rtr/README.md) checks version fallback,
+  resets, expiry and the merge of several caches.
 - ASPA over RTR v2 uses 8210bis replacement semantics: announce replaces
   the customer's provider set; withdraw removes the customer ASN.
 - Strict acceptance limits (8210bis-31): per-PDU length is capped at
@@ -2441,15 +2443,17 @@ or finite.
   previously reused for this cause. The data field is empty: RFC 9384
   defines no reason string for the subcode, so the RFC 9003 shutdown
   communication is neither attached on send nor extracted on receipt.
-- **When the daemon sends it.** An Up→Down failure tears down BGP, as
-  does the end of a remote administrative permit while BFD remains Down.
-  A repeated Down report for an unchanged session is not a new failure.
+- **When the daemon sends it.** An Up→Down failure tears down BGP. A
+  repeated Down report for an unchanged session is not a new failure, and
+  neither is an Up packet that arrives after the peer's AdminDown.
   In strict mode, a timeout from Init also tears down BGP, even if BFD
   never reached Up. Switching a live strict neighbor to another configured
   BFD profile can send the same Cease: the replacement BFD session starts
   Down and must permit BGP again. If remote AdminDown ends and BFD enters
   Init, a BGP handshake closes with this Cease but an already established
   BGP session stays up.
+- The [TLA+ BFD model](../../formal/bfd/README.md) checks what two ends of
+  a session report under loss, timer changes, restarts and shutdowns.
 - **Handshake states, not just Established.** BFD Down in OpenSent or
   OpenConfirm also sends the typed Cease, and uniquely among failed
   handshakes it emits `SessionDown` so the shared transport teardown path

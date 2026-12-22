@@ -1,0 +1,6 @@
+prefix-set hosts { 10.0.0.0/8 le 32, 2001:db8::/32 ge 128 }
+policy p(networks: prefix-set) {
+    term t { if route.next-hop in networks && peer.address in networks { accept } }
+    term rest { reject }
+}
+test peers { route { next-hop 10.0.0.3 } peer { address 2001:db8::1 } expect p(hosts) == accept }

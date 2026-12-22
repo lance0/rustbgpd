@@ -1274,3 +1274,73 @@ async fn family_advertised_pages_keep_source_peer_bare_while_received_and_best_r
         }
     }
 }
+
+/// Two neighbors on one link-local address: every view of every family names
+/// each row's own source, also where the queried neighbor has another scope.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn family_rows_name_the_interface_of_each_neighbor() {
+    // One row per neighbor, of any family's row type.
+    macro_rules! rows {
+        ($row:ident) => {
+            ["eth0", "eth1"].map(|interface| proto::$row {
+                peer_address: "fe80::1".into(),
+                peer_interface: interface.into(),
+                ..Default::default()
+            })
+        };
+    }
+    let server = test_support::spawn_mock_server(None).await;
+    *server.state.vpn_table.lock().await = rows!(VpnRouteEntry).into();
+    *server.state.labeled_table.lock().await = rows!(LabeledRouteEntry).into();
+    *server.state.rtc_table.lock().await = rows!(RtcRouteEntry).into();
+    let page = proto::ListBgpLsRibRoutesResponse {
+        routes: rows!(BgpLsRouteEntry).into(),
+        ..Default::default()
+    };
+    *server.state.bgpls_pages.lock().await = vec![page.clone(), page];
+    *server.state.list_flowspec_response.lock().await = proto::ListFlowSpecResponse {
+        routes: rows!(FlowSpecRouteEntry).into(),
+        received_routes: rows!(FlowSpecRouteEntry)
+            .map(|route| proto::ReceivedFlowSpecRouteEntry {
+                route: Some(route),
+                ..Default::default()
+            })
+            .into(),
+        received_view: true,
+        advertised_view: true,
+        ..Default::default()
+    };
+
+    let mut views = vec![
+        vec!["rib", "bgpls"],
+        vec!["flowspec"],
+        vec!["flowspec", "advertised", "fe80::1%eth9"],
+        vec!["flowspec", "received", "fe80::1%eth9"],
+    ];
+    for family in ["vpn", "labeled", "rtc"] {
+        views.extend([
+            vec!["rib", family],
+            vec!["rib", family, "--limit", "10"],
+            vec!["rib", family, "advertised", "fe80::1%eth9"],
+            vec!["rib", family, "received", "fe80::1%eth9"],
+        ]);
+    }
+    for args in views {
+        let output = run(&server.addr, &[&["--json"], &args[..]].concat());
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let rows = value.get("routes").unwrap_or(&value).as_array().unwrap();
+        let sources: Vec<_> = rows
+            .iter()
+            .map(|row| &row.get("route").unwrap_or(row)["peer_address"])
+            .collect();
+        assert_eq!(sources, ["fe80::1%eth0", "fe80::1%eth1"], "{args:?}");
+
+        let output = run(&server.addr, &args);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        for source in ["fe80::1%eth0", "fe80::1%eth1"] {
+            assert!(text.contains(source), "{args:?} {source}: {text}");
+        }
+    }
+}
