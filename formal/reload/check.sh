@@ -22,7 +22,7 @@ accept two-reloads 's/{a, b}/{a}/;/^SYMMETRY/d;s/MaxGen = 1/MaxGen = 2/'
 
 # Coverage counts every action of Next as new:generated.
 for action in Begin Reject TakeHold OpenGate InstallChain Publish HotUpdate RemovePeer \
-    ReplacePeer AddPeer Advance Commit CloseGate Fail UndoSession UndoContents UndoAdvance \
+    ReplacePeer AddPeer Advance Commit CloseGate Fail UndoSession UndoFails UndoContents UndoAdvance \
     Release FailStop Down Reconnect Accept Rebind; do
     grep -Eq "^<$action line .*>: [0-9]+:[1-9][0-9]*$" "$work/two-sessions.log" ||
         { echo "$action: never taken" >&2; exit 1; }
@@ -56,6 +56,9 @@ drop close-last Paired
 drop rebind-keeps-gate Paired
 drop gate-restored-last Paired
 drop contents-after-sessions Paired
+drop contents-after-sessions Loaded
+drop stop-when-stuck Loaded
+drop stop-when-stuck Paired
 # The order before these rules: one gate, installed first and restored first,
 # and contents always stored into the live handle.
 reject former-order Paired 's/Dropped = {}/Dropped = {"continuing-unchanged", "retiring-gate", "both-gates", "rebind-keeps-gate", "gate-restored-last", "contents-after-sessions"}/' ''

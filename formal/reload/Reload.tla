@@ -247,6 +247,13 @@ Fail ==
     /\ outcome' = "undone"
     /\ UNCHANGED <<kind, reads, cfgs, tries, plan, holds, swap, before>>
 
+\* A session that cannot be put back stays as it is. The generation is then
+\* ambiguous, and the daemon exits once the rollback has gone as far as it may.
+UndoFails(s) ==
+    /\ pc \in Unwinding /\ s \in todo
+    /\ outcome' = "stuck" /\ todo' = todo \ {s}
+    /\ UNCHANGED <<kind, reads, cfgs, tries, pc, plan, sess, gate, holds, swap, before>>
+
 UndoSession(s) ==
     /\ pc \in Unwinding /\ s \in todo
     /\ sess' = [sess EXCEPT ![s] =
@@ -258,7 +265,10 @@ UndoSession(s) ==
     /\ UNCHANGED <<kind, reads, cfgs, tries, pc, plan, outcome, gate, holds, swap, before>>
 
 \* Contents go back once no session of the failed generation is left, and
-\* before the captured chains, which read the live handle, return.
+\* before the captured chains, which read the live handle, return. If one is
+\* left, both stay with it on the candidate and the rollback stops.
+Stuck == outcome = "stuck"
+Fence == pc' = "fenced" /\ todo' = {}
 UndoContents ==
     /\ pc = "undoContents"
     /\ IF swap /\ Rule("contents-after-sessions") THEN Move(Next1.data, Now.data)
@@ -268,12 +278,14 @@ UndoContents ==
 
 UndoAdvance ==
     /\ pc \in Unwinding /\ todo = {}
-    /\ CASE pc = "undoBatch" -> To("undoAdd")
+    /\ CASE pc = "undoBatch" -> IF Stuck THEN Fence ELSE To("undoAdd")
          [] pc = "undoAdd" -> To("undoRemove")
          [] pc = "undoRemove" -> To("undoReplace")
-         [] pc = "undoReplace" -> pc' = "undoContents" /\ todo' = {}
+         [] pc = "undoReplace" ->
+                IF Stuck /\ Rule("stop-when-stuck") THEN Fence
+                ELSE pc' = "undoContents" /\ todo' = {}
          [] pc = "undoHot" -> To("undoChain")
-         [] pc = "undoChain" -> pc' = "close" /\ todo' = {}
+         [] pc = "undoChain" -> IF Stuck THEN Fence ELSE pc' = "close" /\ todo' = {}
     /\ UNCHANGED <<kind, reads, cfgs, tries, plan, outcome, sess, gate, holds, swap, before>>
 
 Release ==
@@ -284,7 +296,8 @@ Release ==
     /\ plan' = [s \in Sess |-> "none"] /\ before' = <<>> /\ swap' = FALSE
     /\ UNCHANGED <<kind, reads, tries, todo, outcome, sess, gate>>
 
-\* An unconfirmed step anywhere: the owner fences and the daemon exits.
+\* An unconfirmed step anywhere: the owner fences and the daemon exits. A
+\* rollback that left a session behind waits here with every hold and gate.
 FailStop ==
     /\ pc \notin {"idle", "stop"}
     /\ pc' = "stop" /\ todo' = {}
@@ -322,7 +335,7 @@ Forward == Reject \/ TakeHold \/ OpenGate \/ (\E s \in Sess : InstallChain(s)) \
     \/ (\E s \in Sess : HotUpdate(s)) \/ (\E s \in Sess : RemovePeer(s))
     \/ (\E s \in Sess : ReplacePeer(s)) \/ (\E s \in Sess : AddPeer(s))
     \/ Advance \/ Commit \/ CloseGate \/ Release
-Backward == Fail \/ (\E s \in Sess : UndoSession(s)) \/ UndoContents \/ UndoAdvance
+Backward == Fail \/ (\E s \in Sess : UndoSession(s) \/ UndoFails(s)) \/ UndoContents \/ UndoAdvance
 Next == Begin \/ Forward \/ Backward \/ CloseEarly \/ FailStop
     \/ \E s \in Sess : Down(s) \/ Reconnect(s) \/ Accept(s) \/ Rebind(s)
 
@@ -332,6 +345,11 @@ CanSend(s) == sess[s].live /\ sess[s].up /\ s \notin holds
 \* Any route change, dataset publication or resync can run the exporter in
 \* any state, so a session that can send must already run one configuration.
 Paired == \A s \in Sess : CanSend(s) => \E i \in 1..Len(cfgs) : Matches(s, cfgs[i])
+
+\* Holds and gates do not cover what a session accepts, so a policy and the
+\* contents it reads must belong together even while its export is held.
+Loaded == \A s \in Sess : sess[s].live /\ sess[s].up /\ "chain" \in reads[s] =>
+    \E i \in 1..Len(cfgs) : <<sess[s].chain, sess[s].dat>> = <<cfgs[i].chain, cfgs[i].data>>
 
 \* A session that may already have sent a route sees no gate beyond the two
 \* configurations' own, so a route both advertise is not withdrawn on the way.
@@ -353,6 +371,6 @@ Applied == pc = "idle" => \A s \in Sess : Gated(s) /\ ~Pending(s) =>
 
 \* No hold outlives a generation, and an unfinished one can always step on.
 HoldReleased == pc = "idle" => holds = {}
-Progress == pc \notin {"idle", "stop"} => ENABLED (Forward \/ Backward)
+Progress == pc \notin {"idle", "fenced", "stop"} => ENABLED (Forward \/ Backward)
 Symmetry == Permutations(Sess)
 ====

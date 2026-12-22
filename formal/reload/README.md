@@ -2,22 +2,23 @@
 
 Run `just check-reload-model` from the repository root to check the [reload model](Reload.tla). It asks one question: while a reload replaces export policy, dataset contents, conditional advertisements and session settings in separate steps, can a live session ever export under a mix of the old and new configuration? This is a local check, not a CI gate.
 
-Use Java (tested with OpenJDK 21), Bash and GNU coreutils. The recipe downloads TLA+ tools 1.7.4 once and verifies the pinned SHA-256, or uses `TLA2TOOLS_JAR` offline with the same check. Each TLC run has two workers, a 768 MiB heap and a 300-second timeout. The whole recipe takes about seven minutes.
+Use Java (tested with OpenJDK 21), Bash and GNU coreutils. The recipe downloads TLA+ tools 1.7.4 once and verifies the pinned SHA-256, or uses `TLA2TOOLS_JAR` offline with the same check. Each TLC run has two workers, a 768 MiB heap and a 300-second timeout. The whole recipe takes about ten minutes.
 
 ## What is checked
 
-Each session runs one tuple: export chain, the dataset contents its chain and its gate read, the gate itself, the export settings a live session can take, and the settings that need a new session. A session's chain, its gate, both or neither may read the dataset. Every part of a configuration may stay, change or return to an earlier version. Sessions are static, dynamic or interface-only. They may drop and reconnect at any step, and a second reload may start while a port still waits for its rebind.
+Each session runs one tuple: export chain, the dataset contents its chain and its gate read, the gate itself, the export settings a live session can take, and the settings that need a new session. A session's chain, its gate, both or neither may read the dataset. Every part of a configuration may stay, change or return to an earlier version. Sessions are static, dynamic or interface-only. They may drop and reconnect at any step, and a second reload may start while a port still waits for its rebind. In a rollback, any session may fail to return.
 
 | Invariant | Meaning |
 |---|---|
 | `Paired` | A session that can send runs entirely one configuration, old or new. A route change, a publication or a resync can run the exporter at any time, so this must hold in every state. An additional gate is allowed because it only suppresses routes. |
+| `Loaded` | A running session's policy reads contents of the configuration that the policy comes from. Holds and gates do not matter here, because they do not cover what a session accepts. |
 | `NoFlap` | A session that may already have sent routes sees no gate beyond those of the two configurations and the one it already had. A route that both advertise is not withdrawn on the way. |
 | `RolledBack` | A failed generation leaves every session and gate on what it had before. |
 | `Applied` | An applied generation reaches every static and bound session, and only the new gate remains. Dynamic members may keep the old tuple until they reconnect. |
-| `HoldReleased` | No export hold outlives its generation. A fail-stop keeps it, because the daemon exits. |
+| `HoldReleased` | No export hold outlives its generation. A fail-stop, or a rollback that left a session behind, keeps it, because the daemon exits. |
 | `Progress` | An unfinished generation always has a next step. |
 
-TLC explores two sessions through one reload (5,071,765 distinct states, up to swapping the two) and one session through two reloads (7,404,698). The recipe fails if any action is never taken. These are the only bounds; there is no trace-length cutoff.
+TLC explores two sessions through one reload (6,090,967 distinct states, up to swapping the two) and one session through two reloads (7,880,868). The recipe fails if any action is never taken. These are the only bounds; there is no trace-length cutoff.
 
 The recipe then removes one rule at a time, through `Dropped` or by editing a temporary copy. It checks only the named invariant, and TLC must report it and exit with status 12, so a parse error, a timeout or another violation fails the run.
 
@@ -30,7 +31,8 @@ The recipe then removes one rule at a time, through `Dropped` or by editing a te
 | The old gate is removed last | `Paired` |
 | A port awaiting rebind keeps its gate | `Paired` |
 | Rollback restores the gate last | `Paired` |
-| Rollback restores contents after the sessions | `Paired` |
+| Rollback restores contents after the sessions | `Paired`, `Loaded` |
+| Rollback stops before contents and policies when a session did not return | `Paired`, `Loaded` |
 | All of the above except the frozen copy and the closing order, which is how reloads used to run | `Paired` |
 | Hold covers sessions taking new settings in place | `Paired` |
 | A port awaiting rebind keeps its chains | `Paired` |
@@ -68,7 +70,7 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 | `AddPeer` | `add_peer` in `src/peer_manager/lifecycle.rs` |
 | `Advance`, `Commit` | step order in `apply_resolved_generation` |
 | `CloseGate` | `reconcile_conditional_advertisements` after a commit and `restore_conditional_advertisements` after a rollback, both in `src/peer_manager/conditional.rs` |
-| `Fail`, `UndoSession`, `UndoContents`, `UndoAdvance` | `fail_reload_generation` and `unwind_reload_generation` in `src/peer_manager/generation.rs`; `restore_resolved_policies` in `src/peer_manager/policy.rs`; `DatasetRollback::restore` in `src/config/mod.rs`; `restore_peer_reshape_priors` in `src/peer_manager/lifecycle.rs` |
+| `Fail`, `UndoSession`, `UndoFails`, `UndoContents`, `UndoAdvance` | `fail_reload_generation` and `unwind_reload_generation` in `src/peer_manager/generation.rs`; `restore_resolved_policies` in `src/peer_manager/policy.rs`; `DatasetRollback::restore` in `src/config/mod.rs`; `restore_peer_reshape_priors` in `src/peer_manager/lifecycle.rs` |
 | `FailStop` | `ReloadGenerationOutcome::CompensationAmbiguous` |
 | `Down`, `Reconnect`, `Accept` | session events outside the generation |
 | `Rebind` | `run_due_reconciles` in `src/peer_manager/mod.rs`; `reconcile_unnumbered` and `install_binding_gate` in `src/peer_manager/unnumbered.rs` |
@@ -76,7 +78,8 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 ## Left out
 
 - Routes, policy verdicts and wire bytes. A mixed tuple is reported even when it would export the same routes.
-- Import policy, and catalog edits, config transactions and peer group changes, which use the same gate-then-chain order.
+- What an import policy does to routes already accepted. `Loaded` checks its contents, but the model has one chain per session.
+- Catalog edits, config transactions and peer group changes, which use the same gate-then-chain order.
 - Condition observation and settle time of conditional advertisements. The gate is one versioned value plus the contents that its `advertise_policy` or `condition_policy` reads. After contents change in place, the code keeps a condition's last decision until it observes the condition again and `settle_time` passes; the model applies the new contents at once.
 - Batching of the policy walk. Sessions take their chains one at a time in any order, which allows every batch order.
 - Several datasets changing in one reload. `Reload` gives contents one version that changes in a single step; see the known counterexample above.
