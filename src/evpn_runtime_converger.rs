@@ -201,8 +201,8 @@ pub(crate) trait DaemonEvpnRuntimeConverger: Send + Sync {
     /// ADR-0085 fail-closed seed: hold the `Link` drain reason for newly
     /// added interface-bound segments before the converge publishes them,
     /// so no actor originates for them until the link coordinator's
-    /// first carrier probe, which runs only after the commit publishes
-    /// the bindings. Returns the prior reason map for
+    /// first carrier probe, which can change a drain only after the commit
+    /// releases the apply lock. Returns the prior reason map for
     /// [`Self::restore_link_drain`], or `None` when nothing changed.
     fn seed_link_drain(
         &self,
@@ -588,6 +588,35 @@ impl EvpnRuntimeReloadApply {
         self.converger.retain_drained_esis(&segments);
     }
 
+    /// Publish the bindings of segments that a converge is about to add. The
+    /// segment actor must not see such a segment without its `interface`: it
+    /// would suppress BUM frames on every port of the bridge. A new
+    /// incarnation makes the link coordinator probe the link again, even if
+    /// a failed change left a binding behind.
+    ///
+    /// Returns the bindings published before, or `None` without a change.
+    fn publish_added_link_bindings(
+        &self,
+        added: BTreeMap<rustbgpd_wire::EthernetSegmentIdentifier, crate::config::EsLinkBinding>,
+    ) -> Option<crate::evpn_es_link_drain::EsLinkBindings> {
+        let tx = self.es_link_bindings_tx.as_ref()?;
+        if added.is_empty() {
+            return None;
+        }
+        let mut bindings = tx.borrow().as_ref().clone();
+        for (esi, mut binding) in added {
+            binding.incarnation = self.next_link_binding_incarnation();
+            bindings.insert(esi, binding);
+        }
+        Some(tx.send_replace(Arc::new(bindings)))
+    }
+
+    fn next_link_binding_incarnation(&self) -> u64 {
+        self.link_binding_incarnation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1
+    }
+
     /// Re-resolve and republish the ADR-0085 interface bindings for a
     /// newly committed config. A binding-only edit plans as an EVPN
     /// runtime no-op (the bindings deliberately live outside the
@@ -616,11 +645,7 @@ impl EvpnRuntimeReloadApply {
                     // runtime, gets a new one.
                     for (esi, binding) in &mut bindings {
                         binding.incarnation = current.get(esi).map_or_else(
-                            || {
-                                self.link_binding_incarnation
-                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                                    + 1
-                            },
+                            || self.next_link_binding_incarnation(),
                             |published| published.incarnation,
                         );
                     }
@@ -972,15 +997,16 @@ impl EvpnRuntimeReloadApply {
             )));
         }
         let candidate = evpn_runtime_candidate_from_config(config, &self.auto_lacp_esis)?;
-        // ADR-0085 fail-closed: the link coordinator first probes a new
-        // binding only after the commit publishes it, so a newly added
-        // bound segment starts link-drained and originates nothing until
-        // that probe finds its link up. The set is also handed to the
-        // decomposed-step executor, which re-seeds it before every step: a
-        // step that touches segments GCs marks for segments its intermediate
-        // model does not contain, including one a later step adds.
-        let link_drain_added: BTreeSet<_> = if validate_only || self.es_link_bindings_tx.is_none() {
-            BTreeSet::new()
+        // ADR-0085 fail-closed: the link coordinator takes the apply lock to
+        // change a drain, so a newly added bound segment starts link-drained
+        // and originates nothing until the commit and a probe that finds its
+        // link up. The set is also handed to the decomposed-step executor,
+        // which re-seeds it before every step: a step that touches segments
+        // GCs marks for segments its intermediate model does not contain,
+        // including one a later step adds.
+        let added_bindings: BTreeMap<_, _> = if validate_only || self.es_link_bindings_tx.is_none()
+        {
+            BTreeMap::new()
         } else {
             let committed: BTreeSet<_> = self
                 .coordinator
@@ -994,15 +1020,17 @@ impl EvpnRuntimeReloadApply {
             config
                 .resolve_es_link_bindings(&self.auto_lacp_esis)
                 .map_err(|err| GrpcEvpnRuntimeApplyError::InvalidArgument(err.to_string()))?
-                .into_keys()
-                .filter(|esi| !committed.contains(esi))
+                .into_iter()
+                .filter(|(esi, _)| !committed.contains(esi))
                 .collect()
         };
+        let link_drain_added: BTreeSet<_> = added_bindings.keys().copied().collect();
         let seeded = if link_drain_added.is_empty() {
             None
         } else {
             self.converger.seed_link_drain(&link_drain_added)
         };
+        let prior_bindings = self.publish_added_link_bindings(added_bindings);
         let bindings_changed = {
             let committed = self
                 .committed_config
@@ -1067,43 +1095,28 @@ impl EvpnRuntimeReloadApply {
             }
             response
         });
-        // Undo the seed only when the apply provably left the committed
-        // model in place (a no-effect status). A converge that left
-        // candidate segments published (known divergence, or cut off once
-        // shutdown closed the segment slot) keeps it: undraining them would
-        // let a live actor originate an uncommitted segment.
-        if let Some(prior) = seeded
-            && matches!(
-                result,
-                Err(GrpcEvpnRuntimeApplyError::InvalidArgument(_)
-                    | GrpcEvpnRuntimeApplyError::FailedPrecondition(_))
-            )
-            && !self.converger.segment_closed_for_shutdown()
+        // Undo the seed and the bindings only when the apply provably left
+        // the committed model in place (a no-effect status). A converge that
+        // left candidate segments published (known divergence, or cut off
+        // once shutdown closed the segment slot) keeps both: undraining them
+        // would let a live actor originate an uncommitted segment, and
+        // without its binding the segment would suppress a whole bridge.
+        if matches!(
+            result,
+            Err(GrpcEvpnRuntimeApplyError::InvalidArgument(_)
+                | GrpcEvpnRuntimeApplyError::FailedPrecondition(_))
+        ) && !self.converger.segment_closed_for_shutdown()
         {
-            self.converger.restore_link_drain(prior);
-        }
-        // A failed apply can leave a committed segment deleted while the
-        // published binding map still holds it. Retract bindings for ESIs
-        // the coordinator no longer holds, so re-adding the segment gets a
-        // new incarnation and the link coordinator can undrain it.
-        if result.is_err()
-            && !validate_only
-            && let Some(tx) = self.es_link_bindings_tx.as_ref()
-        {
-            let live: BTreeSet<_> = self
-                .coordinator
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .model()
-                .ethernet_segments()
-                .iter()
-                .map(|segment| segment.esi)
-                .collect();
-            tx.send_if_modified(|current| {
-                let before = current.len();
-                Arc::make_mut(current).retain(|esi, _| live.contains(esi));
-                current.len() != before
-            });
+            if let Some(prior) = seeded {
+                self.converger.restore_link_drain(prior);
+            }
+            if let Some(prior) = prior_bindings
+                && let Some(tx) = self.es_link_bindings_tx.as_ref()
+            {
+                // Decomposed steps end with the adds, so no added segment
+                // was committed.
+                tx.send_replace(prior);
+            }
         }
         result
     }

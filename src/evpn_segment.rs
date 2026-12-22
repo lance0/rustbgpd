@@ -1298,10 +1298,9 @@ async fn drain_segment_state(
     }
 }
 
-/// The converger seeds Link drain before publishing a newly bound ES, then
-/// publishes its binding only after commit. The biased segment branch must
-/// observe that seed; a subsequent undrain must observe the committed binding
-/// before it originates. Apply transitions rather than assigning the set so
+/// The converger seeds Link drain and publishes the binding of a newly bound
+/// ES before the ES itself. The biased segment branch must observe both; a
+/// subsequent undrain must observe the committed binding before it originates. Apply transitions rather than assigning the set so
 /// an existing ES's pending drain still withdraws its owned routes.
 async fn refresh_segment_dependencies(
     runtime: &mut SegmentRuntime,
@@ -1322,8 +1321,8 @@ async fn refresh_segment_dependencies(
     loop {
         let (instances, segments, drained) = {
             // Freeze desired segments before reading their dependencies. The
-            // producer publishes instances and Link seeds before segments, and
-            // GCs removed drains afterwards. No watch guard crosses an await.
+            // producer publishes instances, Link seeds and new bindings before
+            // segments, and GCs removed drains afterwards. No watch guard crosses an await.
             let segments = desired_rx.1.borrow();
             let instances = desired_rx.0.borrow();
             // Committed bindings precede undrain. Non-consuming reads leave
@@ -2581,6 +2580,10 @@ mod tests {
     use rustbgpd_evpn::{EvpnInstance, EvpnInstanceTable};
     use rustbgpd_wire::{EthernetTagId, ExtendedCommunity};
 
+    use crate::evpn_runtime_converger::{
+        DaemonEvpnRuntimeConvergeError, DaemonEvpnRuntimeConvergeFuture,
+        DaemonEvpnRuntimeConverger, EvpnRuntimeActorConverger, EvpnRuntimeReloadApply,
+    };
     use crate::test_support::{
         RibReplyMode, ScriptedRib, assert_wire_vxlan_encapsulation, evpn_instance, ip as ipa, rd,
         vni,
@@ -6057,55 +6060,117 @@ mod tests {
         actor.finish().await;
     }
 
+    /// The real converger, but its return is held so the actor consumes the
+    /// candidate before the reload owner commits it, or takes `failure`.
+    struct HoldCommit {
+        inner: EvpnRuntimeActorConverger,
+        published: tokio::sync::Notify,
+        commit: tokio::sync::Notify,
+        failure: Option<DaemonEvpnRuntimeConvergeError>,
+    }
+
+    impl DaemonEvpnRuntimeConverger for HoldCommit {
+        fn converge<'a>(
+            &'a self,
+            current: &'a rustbgpd_evpn::EvpnRuntimeModel,
+            candidate: &'a rustbgpd_evpn::EvpnRuntimeCandidate,
+            plan: &'a rustbgpd_evpn::EvpnRuntimePlan,
+        ) -> DaemonEvpnRuntimeConvergeFuture<'a> {
+            Box::pin(async move {
+                self.inner.converge(current, candidate, plan).await?;
+                self.published.notify_one();
+                self.commit.notified().await;
+                match &self.failure {
+                    Some(failure) => Err(failure.clone()),
+                    None => Ok(()),
+                }
+            })
+        }
+
+        fn seed_link_drain(
+            &self,
+            esis: &BTreeSet<EthernetSegmentIdentifier>,
+        ) -> Option<Arc<crate::evpn_es_drain::EsDrainReasonMap>> {
+            self.inner.seed_link_drain(esis)
+        }
+
+        fn restore_link_drain(&self, prior: Arc<crate::evpn_es_drain::EsDrainReasonMap>) {
+            self.inner.restore_link_drain(prior);
+        }
+
+        fn retain_drained_esis(&self, segments: &[rustbgpd_evpn::EthernetSegment]) {
+            self.inner.retain_drained_esis(segments);
+        }
+    }
+
+    /// A reload owner over the real converger and `actor`, whose converge waits
+    /// for `commit`.
+    struct HeldApply {
+        apply: Arc<EvpnRuntimeReloadApply>,
+        held: Arc<HoldCommit>,
+        coordinator: Arc<std::sync::Mutex<rustbgpd_evpn::EvpnRuntimeCoordinator>>,
+        lock: Arc<tokio::sync::Mutex<()>>,
+        drain: crate::evpn_es_drain::EvpnEsDrainState,
+    }
+
+    impl HeldApply {
+        fn new(
+            actor: &DfWaitActor,
+            baseline: &crate::config::Config,
+            failure: Option<DaemonEvpnRuntimeConvergeError>,
+        ) -> Self {
+            let coordinator = Arc::new(std::sync::Mutex::new(
+                rustbgpd_evpn::EvpnRuntimeCoordinator::new(
+                    baseline.resolve_evpn_instances().unwrap(),
+                    baseline.resolve_evpn_ip_vrfs().unwrap(),
+                    baseline.resolve_ethernet_segments().unwrap(),
+                ),
+            ));
+            let lock = Arc::new(tokio::sync::Mutex::new(()));
+            let drain = crate::evpn_es_drain::EvpnEsDrainState::default();
+            let held = Arc::new(HoldCommit {
+                inner: EvpnRuntimeActorConverger::new(
+                    actor.rib_tx.clone(),
+                    Arc::new(tokio::sync::Mutex::new(
+                        crate::evpn_imet::EvpnImetController::new(),
+                    )),
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(actor.handle.runtime_control()),
+                    drain.clone(),
+                ),
+                published: tokio::sync::Notify::new(),
+                commit: tokio::sync::Notify::new(),
+                failure,
+            });
+            let apply = Arc::new(
+                EvpnRuntimeReloadApply::new(
+                    coordinator.clone(),
+                    lock.clone(),
+                    held.clone(),
+                    baseline.clone(),
+                )
+                .with_es_link_bindings_publisher(Arc::new(actor.bindings.clone())),
+            );
+            Self {
+                apply,
+                held,
+                coordinator,
+                lock,
+                drain,
+            }
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     #[expect(
         clippy::too_many_lines,
         reason = "one held commit verifies candidate publication, binding commit, undrain and removal ordering"
     )]
     async fn committed_binding_precedes_undrain_and_removal_gc_does_not_reoriginate() {
-        use crate::evpn_es_drain::{EsDrainReason, EvpnEsDrainState, apply_ethernet_segment_drain};
-        use crate::evpn_runtime_converger::{
-            DaemonEvpnRuntimeConvergeFuture, DaemonEvpnRuntimeConverger, EvpnRuntimeActorConverger,
-            EvpnRuntimeReloadApply,
-        };
-
-        // Run the real converger, but hold its return so the actor consumes
-        // candidate publication before the reload owner commits the binding.
-        struct HoldCommit {
-            inner: EvpnRuntimeActorConverger,
-            published: tokio::sync::Notify,
-            commit: tokio::sync::Notify,
-        }
-        impl DaemonEvpnRuntimeConverger for HoldCommit {
-            fn converge<'a>(
-                &'a self,
-                current: &'a rustbgpd_evpn::EvpnRuntimeModel,
-                candidate: &'a rustbgpd_evpn::EvpnRuntimeCandidate,
-                plan: &'a rustbgpd_evpn::EvpnRuntimePlan,
-            ) -> DaemonEvpnRuntimeConvergeFuture<'a> {
-                Box::pin(async move {
-                    self.inner.converge(current, candidate, plan).await?;
-                    self.published.notify_one();
-                    self.commit.notified().await;
-                    Ok(())
-                })
-            }
-
-            fn seed_link_drain(
-                &self,
-                esis: &BTreeSet<EthernetSegmentIdentifier>,
-            ) -> Option<Arc<crate::evpn_es_drain::EsDrainReasonMap>> {
-                self.inner.seed_link_drain(esis)
-            }
-
-            fn restore_link_drain(&self, prior: Arc<crate::evpn_es_drain::EsDrainReasonMap>) {
-                self.inner.restore_link_drain(prior);
-            }
-
-            fn retain_drained_esis(&self, segments: &[rustbgpd_evpn::EthernetSegment]) {
-                self.inner.retain_drained_esis(segments);
-            }
-        }
+        use crate::evpn_es_drain::{EsDrainReason, apply_ethernet_segment_drain};
 
         let mut baseline_toml = "[global]\nasn=65000\nrouter_id=\"10.0.0.1\"\nlisten_port=179\n\n[global.telemetry]\nlog_format=\"json\"\n".to_string();
         for member in [101, 103, 105] {
@@ -6149,41 +6214,14 @@ mod tests {
         let before_apply = actor.routes_reply().await;
         actor.assert_role(DfRole::Df);
 
-        let coordinator = Arc::new(std::sync::Mutex::new(
-            rustbgpd_evpn::EvpnRuntimeCoordinator::new(
-                baseline.resolve_evpn_instances().unwrap(),
-                baseline.resolve_evpn_ip_vrfs().unwrap(),
-                baseline.resolve_ethernet_segments().unwrap(),
-            ),
-        ));
-        let lock = Arc::new(tokio::sync::Mutex::new(()));
-        let drain = EvpnEsDrainState::default();
         let control = actor.handle.runtime_control();
-        let held = Arc::new(HoldCommit {
-            inner: EvpnRuntimeActorConverger::new(
-                actor.rib_tx.clone(),
-                Arc::new(tokio::sync::Mutex::new(
-                    crate::evpn_imet::EvpnImetController::new(),
-                )),
-                None,
-                None,
-                None,
-                None,
-                Some(control.clone()),
-                drain.clone(),
-            ),
-            published: tokio::sync::Notify::new(),
-            commit: tokio::sync::Notify::new(),
-        });
-        let apply = Arc::new(
-            EvpnRuntimeReloadApply::new(
-                coordinator.clone(),
-                lock.clone(),
-                held.clone(),
-                baseline.clone(),
-            )
-            .with_es_link_bindings_publisher(Arc::new(actor.bindings.clone())),
-        );
+        let HeldApply {
+            apply,
+            held,
+            coordinator,
+            lock,
+            drain,
+        } = HeldApply::new(&actor, &baseline, None);
         let apply_task = apply.clone();
         let applying = tokio::spawn(async move { apply_task.apply_config(&candidate).await });
         held.published.notified().await;
@@ -6191,9 +6229,10 @@ mod tests {
             drain.reasons_for(esi(2)),
             BTreeSet::from([EsDrainReason::Link])
         );
-        assert!(
-            !actor.bindings.borrow().contains_key(&esi(2)),
-            "binding is not committed yet"
+        assert_eq!(
+            actor.bindings.borrow()[&esi(2)].interface,
+            "es1",
+            "the binding precedes the segment"
         );
 
         // Both the seed and candidate are queued while the actor is held.
@@ -6319,7 +6358,6 @@ mod tests {
     )]
     async fn held_withdrawal_revalidates_prepared_undrain_before_origination() {
         use crate::evpn_es_drain::{EsDrainReason, EvpnEsDrainState, apply_ethernet_segment_drain};
-        use crate::evpn_runtime_converger::{EvpnRuntimeActorConverger, EvpnRuntimeReloadApply};
 
         // Each case holds X's actual withdrawal acknowledgement while Y is a
         // prepared undrain. Changes commit through the real reload/drain path.
@@ -6508,7 +6546,6 @@ mod tests {
     )]
     async fn held_replacement_withdrawal_revalidates_before_origination() {
         use crate::evpn_es_drain::{EsDrainReason, EvpnEsDrainState, apply_ethernet_segment_drain};
-        use crate::evpn_runtime_converger::{EvpnRuntimeActorConverger, EvpnRuntimeReloadApply};
 
         for change in ["delete", "replace", "redrain", "binding", "instances"] {
             let baseline = df_wait_reload_config(true, "es0", 101);
@@ -6664,7 +6701,6 @@ mod tests {
     )]
     async fn prepared_replacement_publishes_before_another_withdrawal() {
         use crate::evpn_es_drain::EvpnEsDrainState;
-        use crate::evpn_runtime_converger::{EvpnRuntimeActorConverger, EvpnRuntimeReloadApply};
 
         let baseline = df_wait_reload_config(true, "es0", 101);
         let mut actor = DfWaitActor::new(DfAlgorithm::HighestPreference);
@@ -7026,7 +7062,6 @@ mod tests {
     )]
     async fn retiring_live_non_df_keeps_old_ac_gate_until_withdrawals_settle() {
         use crate::evpn_es_drain::EvpnEsDrainState;
-        use crate::evpn_runtime_converger::{EvpnRuntimeActorConverger, EvpnRuntimeReloadApply};
 
         for replace in [false, true] {
             let baseline = df_wait_reload_config(true, "es0", 101);
@@ -8041,6 +8076,14 @@ mod tests {
     /// What the dataplane does with the actor's table on bridge br101, which
     /// has the segment's port es0 (10) and a port of a single-homed host (11).
     fn flood_plan(actor: &DfWaitActor) -> Vec<rustbgpd_evpn_linux::BumPortFlagPlan> {
+        flood_plan_on(actor, &[("es0", 10), ("eth1", 11)])
+    }
+
+    /// As [`flood_plan`], with these ports on br101.
+    fn flood_plan_on(
+        actor: &DfWaitActor,
+        ports: &[(&str, u32)],
+    ) -> Vec<rustbgpd_evpn_linux::BumPortFlagPlan> {
         use rustbgpd_evpn_linux::{
             KernelLinkInfo, KernelSnapshot, build_bum_enforcement_status, compute_flag_plan,
             snapshot::KernelVxlanInfo,
@@ -8055,11 +8098,12 @@ mod tests {
                 local_ip: ipa("10.0.0.1"),
                 learning_disabled: Some(true),
             }),
-            ce_port_ifindexes: vec![10, 11],
+            ce_port_ifindexes: ports.iter().map(|&(_, ifindex)| ifindex).collect(),
             ..KernelLinkInfo::default()
         });
-        kernel.insert_bridge_port("es0", 10, Some(3));
-        kernel.insert_bridge_port("eth1", 11, Some(3));
+        for &(name, ifindex) in ports {
+            kernel.insert_bridge_port(name, ifindex, Some(3));
+        }
         let rows = build_bum_enforcement_status(&actor.bum.borrow(), &kernel);
         compute_flag_plan(&rows, &kernel)
     }
@@ -8123,6 +8167,160 @@ mod tests {
             ]
             .map(|(ifindex, flags)| BumPortFlagPlan { ifindex, flags })
         );
+        actor.finish().await;
+    }
+
+    /// Segment 1 on es0, and more segments with these interfaces, if any. All
+    /// have a VNI on br101.
+    fn shared_bridge_config(more: &[Option<&str>]) -> crate::config::Config {
+        let mut text = "[global]\nasn=65000\nrouter_id=\"10.0.0.1\"\nlisten_port=179\n\n[global.telemetry]\nlog_format=\"json\"\n".to_string();
+        for member in [101, 103, 105] {
+            let bridge = if member == 103 { 101 } else { member };
+            writeln!(text,
+                "\n[[evpn_instances]]\nvni={member}\nrd=\"65000:{member}\"\nroute_targets=[\"65000:{member}\"]\nlocal_vtep_ip=\"10.0.0.1\"\nbridge=\"br{bridge}\"\nadvertise_svi_mac=false"
+            ).unwrap();
+        }
+        let interfaces = [Some("es0")].into_iter().chain(more.iter().copied());
+        for ((id, member), interface) in [(1, 101), (2, 103)].into_iter().zip(interfaces) {
+            writeln!(text,
+                "\n[[ethernet_segments]]\nesi=\"{}\"\nmember_vnis=[{member}]\noriginator_ip=\"10.0.0.1\"\ndf_preference=100\ndf_algorithm=\"highest-preference\"",
+                format_esi(esi(id))
+            ).unwrap();
+            if let Some(interface) = interface {
+                writeln!(text, "interface=\"{interface}\"").unwrap();
+            }
+        }
+        crate::config::Config::load_toml_with_diagnostics(
+            &crate::test_support::tier_authorized_uds_test_config(&text),
+            "shared-bridge",
+        )
+        .unwrap()
+    }
+
+    /// Ports of br101 that [`shared_bridge_config`] suppresses.
+    fn suppressed_on_shared_bridge(actor: &DfWaitActor) -> Vec<&'static str> {
+        let ports = [("es0", 10), ("eth1", 11), ("es1", 12), ("es2", 13)];
+        let plan = flood_plan_on(actor, &ports);
+        assert_eq!(plan.len(), ports.len());
+        ports
+            .iter()
+            .zip(plan)
+            .filter(|(_, port)| port.flags == rustbgpd_evpn_linux::BumPortFlags::suppress_all())
+            .map(|(&(name, _), _)| name)
+            .collect()
+    }
+
+    /// Segment 1 alone, elected forwarder.
+    async fn shared_bridge_forwarder() -> DfWaitActor {
+        let baseline = shared_bridge_config(&[]);
+        let mut actor = DfWaitActor::with_members(
+            DfAlgorithm::HighestPreference,
+            baseline.resolve_evpn_instances().unwrap(),
+            &[101],
+        );
+        let control = actor.handle.runtime_control();
+        assert!(control.replace_segments(Arc::new(baseline.resolve_ethernet_segments().unwrap())));
+        actor.bindings.send_replace(Arc::new(
+            baseline
+                .resolve_es_link_bindings(&crate::config::AutoLacpEsis::default())
+                .unwrap(),
+        ));
+        answer_for(&mut actor, Duration::from_secs(40), &[]).await;
+        assert_eq!(suppressed_on_shared_bridge(&actor), Vec::<&str>::new());
+        actor
+    }
+
+    /// A segment that is added with an `interface` suppresses that port alone
+    /// from its first row on, and also if the change then fails.
+    #[tokio::test(start_paused = true)]
+    async fn added_segment_never_suppresses_ports_outside_its_interface() {
+        let message = || rustbgpd_evpn::EvpnRuntimeConvergeError::new("injected");
+        for failure in [
+            None,
+            Some(DaemonEvpnRuntimeConvergeError::Failed(message())),
+            Some(DaemonEvpnRuntimeConvergeError::KnownDivergence(message())),
+        ] {
+            let mut actor = shared_bridge_forwarder().await;
+            let before = actor.bindings.borrow().clone();
+            let baseline = shared_bridge_config(&[]);
+            let rig = HeldApply::new(&actor, &baseline, failure.clone());
+            let apply = rig.apply.clone();
+            let applying = tokio::spawn(async move {
+                apply
+                    .apply_config(&shared_bridge_config(&[Some("es1")]))
+                    .await
+            });
+            rig.held.published.notified().await;
+            answer_for(&mut actor, Duration::from_secs(1), &[]).await;
+            assert_eq!(
+                suppressed_on_shared_bridge(&actor),
+                ["es1"],
+                "before the commit"
+            );
+
+            let undone = matches!(failure, Some(DaemonEvpnRuntimeConvergeError::Failed(_)));
+            if undone {
+                let segments = Arc::new(baseline.resolve_ethernet_segments().unwrap());
+                assert!(actor.handle.runtime_control().replace_segments(segments));
+            }
+            rig.held.commit.notify_one();
+            assert_eq!(applying.await.unwrap().is_err(), failure.is_some());
+            answer_for(&mut actor, Duration::from_secs(40), &[]).await;
+            if undone {
+                assert_eq!(suppressed_on_shared_bridge(&actor), Vec::<&str>::new());
+                assert_eq!(*actor.bindings.borrow(), before);
+            } else {
+                // Nothing undrained it, and after a divergence it may stay.
+                assert_eq!(suppressed_on_shared_bridge(&actor), ["es1"], "{failure:?}");
+            }
+            actor.finish().await;
+        }
+    }
+
+    /// Changing the `interface` moves the suppression of a drained segment.
+    /// Without one, it covers every port where no other segment forwards.
+    #[tokio::test(start_paused = true)]
+    async fn drained_segment_follows_a_changed_or_removed_interface() {
+        let mut actor = shared_bridge_forwarder().await;
+        let rig = HeldApply::new(&actor, &shared_bridge_config(&[]), None);
+        rig.held.commit.notify_one();
+        for (interface, suppressed) in [
+            (Some("es1"), vec!["es1"]),
+            (Some("es2"), vec!["es2"]),
+            (None, vec!["eth1", "es1", "es2"]),
+        ] {
+            rig.apply
+                .apply_config(&shared_bridge_config(&[interface]))
+                .await
+                .unwrap();
+            answer_for(&mut actor, Duration::from_secs(1), &[]).await;
+            assert_eq!(
+                suppressed_on_shared_bridge(&actor),
+                suppressed,
+                "{interface:?}"
+            );
+        }
+        actor.finish().await;
+    }
+
+    /// A segment that is added without an `interface` still suppresses every
+    /// port of the bridge until it is elected.
+    #[tokio::test(start_paused = true)]
+    async fn added_segment_without_an_interface_suppresses_the_bridge() {
+        let mut actor = shared_bridge_forwarder().await;
+        let rig = HeldApply::new(&actor, &shared_bridge_config(&[]), None);
+        rig.held.commit.notify_one();
+        rig.apply
+            .apply_config(&shared_bridge_config(&[None]))
+            .await
+            .unwrap();
+        answer_for(&mut actor, Duration::from_millis(1), &[]).await;
+        assert_eq!(
+            suppressed_on_shared_bridge(&actor),
+            ["es0", "eth1", "es1", "es2"]
+        );
+        answer_for(&mut actor, Duration::from_secs(40), &[]).await;
+        assert_eq!(suppressed_on_shared_bridge(&actor), Vec::<&str>::new());
         actor.finish().await;
     }
 
