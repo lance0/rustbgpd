@@ -5058,3 +5058,30 @@ fn owned_evpn_regroup_defers_complete_feed_only_while_operation_is_live() {
         }
     }
 }
+
+/// Shutdown toward an evicted receiver whose EVPN table is still being
+/// handed over from its group: the retained proof, not the private table,
+/// says what it was sent, so the close flush withdraws none of it.
+#[test]
+fn close_flush_leaves_a_private_evpn_handoff_alone() {
+    let (mut manager, peer, gid, mut output) = fixture();
+    let route = received(100);
+    admit_waiting_for_eor(&mut manager, peer, gid, &route);
+    output.try_recv().map(delivered).unwrap();
+    manager.hold_eor_for_rt_membership(peer, tokio::time::Instant::now() + Duration::from_secs(60));
+    manager.handle_update(RibUpdate::PeerSlowState {
+        peer,
+        session_id: 7,
+        slow: true,
+    });
+    assert!(manager.has_private_evpn_handoff(peer));
+    assert_eq!(manager.adj_ribs_out[&peer].evpn_len(), 1);
+    manager
+        .loc_rib
+        .recompute_evpn(route.key(), std::iter::empty());
+    assert!(manager.loc_rib.get_evpn(&route.key()).is_none());
+    manager.owed_row_evicted.insert(peer);
+    manager.handle_update(RibUpdate::BeginClose);
+    let sent = drain_all(&mut output);
+    assert!(sent.iter().all(|update| update.evpn_withdraw.is_empty()));
+}
