@@ -350,3 +350,212 @@ async fn evpn_replies_name_the_interface_of_link_local_neighbors() {
     actor.await.unwrap();
     assert!(peers[0].release() && peers[1].release());
 }
+
+/// Two neighbors on one link-local address, each announcing its own routes to
+/// a real RIB, and the service that lists them.
+struct SharedAddress {
+    tx: mpsc::Sender<RibUpdate>,
+    service: RibService,
+    actor: tokio::task::JoinHandle<()>,
+    peers: [PeerId; 2],
+    _outbound: Vec<mpsc::Receiver<rustbgpd_rib::OutboundRouteUpdate>>,
+}
+
+impl SharedAddress {
+    async fn new(announce: impl Fn(PeerId, u64) -> RibUpdate) -> Self {
+        let (tx, rx) = mpsc::channel(8);
+        let manager = rustbgpd_rib::RibManager::new(
+            rx,
+            mpsc::channel(1).1,
+            None,
+            None,
+            rustbgpd_telemetry::BgpMetrics::new(),
+        );
+        let actor = tokio::spawn(manager.run());
+        let peers = [neighbor("fe80::1", "eth0"), neighbor("fe80::1", "eth1")];
+        let mut outbound = Vec::new();
+        for (session_id, peer) in (0..).zip(peers) {
+            outbound.push(super::family_pages::register_peer(&tx, peer, session_id).await);
+            tx.send(announce(peer, session_id)).await.unwrap();
+        }
+        Self {
+            service: RibService::new(tx.clone()),
+            tx,
+            actor,
+            peers,
+            _outbound: outbound,
+        }
+    }
+
+    async fn finish(self, mut rows: Vec<(String, String)>) {
+        rows.sort();
+        assert_eq!(
+            rows,
+            ["eth0", "eth1"].map(|interface| ("fe80::1".to_string(), interface.to_string()))
+        );
+        drop((self.tx, self.service));
+        self.actor.await.unwrap();
+        assert!(self.peers.into_iter().all(PeerId::release));
+    }
+}
+
+const BEST: i32 = proto::FamilyRouteView::Best as i32;
+
+#[tokio::test]
+async fn vpn_rows_name_the_interface_of_link_local_neighbors() {
+    let route = non_unicast_routes("192.0.2.9".parse().unwrap()).2;
+    let shared = SharedAddress::new(|peer, session_id| {
+        let mut route = route.clone();
+        route.peer = peer;
+        route.nlri.route_distinguisher = format!("65000:{session_id}").parse().unwrap();
+        RibUpdate::VpnRoutesReceived {
+            peer,
+            session_id,
+            announced: vec![route],
+            withdrawn: vec![],
+        }
+    })
+    .await;
+    let request = proto::ListVpnRibRoutesRequest {
+        view: BEST,
+        ..Default::default()
+    };
+    let page = shared.service.list_vpn_rib_routes(Request::new(request));
+    let rows = page.await.unwrap().into_inner().routes.into_iter();
+    let rows = rows.map(|row| (row.peer_address, row.peer_interface));
+    shared.finish(rows.collect()).await;
+}
+
+#[tokio::test]
+async fn labeled_rows_name_the_interface_of_link_local_neighbors() {
+    let route = non_unicast_routes("192.0.2.9".parse().unwrap()).3;
+    let shared = SharedAddress::new(|peer, session_id| {
+        let mut route = route.clone();
+        route.peer = peer;
+        let prefix = format!("2001:db8:{session_id}::").parse().unwrap();
+        route.nlri.prefix = Prefix::V6(Ipv6Prefix::new(prefix, 64));
+        RibUpdate::LabeledRoutesReceived {
+            peer,
+            session_id,
+            announced: vec![route],
+            withdrawn: vec![],
+        }
+    })
+    .await;
+    let request = proto::ListLabeledRibRoutesRequest {
+        view: BEST,
+        ..Default::default()
+    };
+    let page = shared
+        .service
+        .list_labeled_rib_routes(Request::new(request));
+    let rows = page.await.unwrap().into_inner().routes.into_iter();
+    let rows = rows.map(|row| (row.peer_address, row.peer_interface));
+    shared.finish(rows.collect()).await;
+}
+
+#[tokio::test]
+async fn rtc_rows_name_the_interface_of_link_local_neighbors() {
+    let route = non_unicast_routes("192.0.2.9".parse().unwrap()).4;
+    let shared = SharedAddress::new(|peer, session_id| {
+        let mut route = route.clone();
+        route.peer = peer;
+        route.nlri.prefix_len = 96;
+        route.nlri.origin_as = 65001 + u32::try_from(session_id).unwrap();
+        RibUpdate::RtcRoutesReceived {
+            peer,
+            session_id,
+            announced: vec![route],
+            withdrawn: vec![],
+        }
+    })
+    .await;
+    let request = proto::ListRtcRibRoutesRequest {
+        view: BEST,
+        ..Default::default()
+    };
+    let page = shared.service.list_rtc_rib_routes(Request::new(request));
+    let rows = page.await.unwrap().into_inner().routes.into_iter();
+    // The RIB originates a default membership of its own.
+    let rows = rows.filter(|row| !row.is_default);
+    let rows = rows.map(|row| (row.peer_address, row.peer_interface));
+    shared.finish(rows.collect()).await;
+}
+
+#[tokio::test]
+async fn bgpls_rows_name_the_interface_of_link_local_neighbors() {
+    let routes = bgpls_test_routes("192.0.2.9".parse().unwrap());
+    let shared = SharedAddress::new(|peer, session_id| {
+        let mut route = routes[usize::try_from(session_id).unwrap()].clone();
+        route.peer = peer;
+        RibUpdate::BgpLsRoutesReceived {
+            peer,
+            session_id,
+            announced: vec![route],
+            withdrawn: vec![],
+        }
+    })
+    .await;
+    let request = proto::ListBgpLsRibRoutesRequest {
+        view: BEST,
+        ..Default::default()
+    };
+    let page = shared.service.list_bgp_ls_rib_routes(Request::new(request));
+    let rows = page.await.unwrap().into_inner().routes.into_iter();
+    let rows = rows.map(|row| (row.peer_address, row.peer_interface));
+    shared.finish(rows.collect()).await;
+}
+
+/// Selected rows, paged and in one whole reply, and received rows.
+#[tokio::test]
+async fn flowspec_rows_name_the_interface_of_link_local_neighbors() {
+    let route = flowspec_observation_route(vec![]);
+    let shared = SharedAddress::new(|peer, session_id| {
+        let mut route = route.clone();
+        route.peer = peer;
+        route.rule.components = vec![rustbgpd_wire::FlowSpecComponent::DestinationPrefix(
+            rustbgpd_wire::FlowSpecPrefix::V4(Ipv4Prefix::new(
+                Ipv4Addr::new(203, 0, 113, u8::try_from(session_id).unwrap()),
+                32,
+            )),
+        )];
+        RibUpdate::RoutesReceived {
+            session_id,
+            peer,
+            announced: vec![],
+            withdrawn: vec![],
+            flowspec_announced: vec![route],
+            flowspec_withdrawn: vec![],
+            evpn_announced: vec![],
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        }
+    })
+    .await;
+    let source = |row: proto::FlowSpecRouteEntry| (row.peer_address, row.peer_interface);
+    let mut selected = Vec::new();
+    for page_size in [0, 10] {
+        let request = proto::ListFlowSpecRequest {
+            page_size,
+            ..Default::default()
+        };
+        let page = shared.service.list_flow_spec_routes(Request::new(request));
+        let rows = page.await.unwrap().into_inner().routes;
+        selected.push(rows.into_iter().map(source).collect::<Vec<_>>());
+    }
+    for peer in shared.peers {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        let query = RibUpdate::QueryReceivedFlowSpecRoutes {
+            peer,
+            filter: None,
+            reply,
+        };
+        shared.tx.send(query).await.unwrap();
+        let rows = rx.await.unwrap();
+        let row = received_flowspec_route_to_proto_in(&rows[0], &PeerScope::capture());
+        let interface = peer.interface().unwrap().to_string();
+        assert_eq!(source(row.route.unwrap()), ("fe80::1".into(), interface));
+    }
+    assert_eq!(selected[0], selected[1]);
+    shared.finish(selected.remove(0)).await;
+}

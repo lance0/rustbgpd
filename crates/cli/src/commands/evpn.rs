@@ -1,5 +1,5 @@
 use crate::commands::neighbor::{
-    bare_ip_rpc_address, restore_matching_scoped_address, scope_address,
+    bare_ip_rpc_address, restore_matching_scoped_address, scope_address, scope_row_source,
 };
 use crate::commands::rib::{ROUTE_PAGE_SIZE, check_page_token};
 use crate::connection::{Connection, MUTATION_RPC_TIMEOUT, mutation_rpc, read_rpc};
@@ -117,8 +117,7 @@ fn scope_routes<'a>(
     source: Option<&str>,
 ) {
     for route in routes {
-        scope_address(&mut route.peer_address, &route.peer_interface);
-        restore_matching_scoped_address(source, &mut route.peer_address);
+        scope_row_source(&mut route.peer_address, &route.peer_interface, source);
     }
 }
 

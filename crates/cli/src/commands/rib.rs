@@ -1,6 +1,4 @@
-use crate::commands::neighbor::{
-    bare_ip_rpc_address, restore_matching_scoped_address, scope_address,
-};
+use crate::commands::neighbor::{bare_ip_rpc_address, scope_address, scope_row_source};
 use crate::connection::{Connection, MUTATION_RPC_TIMEOUT, mutation_rpc, read_rpc};
 use crate::error::CliError;
 use crate::output::{
@@ -2381,8 +2379,11 @@ pub async fn fib(
     .await?
     .into_inner();
     for route in &mut resp.routes {
-        scope_address(&mut route.peer_address, &route.peer_interface);
-        restore_matching_scoped_address(filters.peer.as_deref(), &mut route.peer_address);
+        scope_row_source(
+            &mut route.peer_address,
+            &route.peer_interface,
+            filters.peer.as_deref(),
+        );
     }
     print_fib_routes(&resp, json, include_fib_page_meta(&filters))
 }
@@ -2415,7 +2416,11 @@ pub async fn bgpls(
         request.page_token = page.next_page_token;
     }
     for route in &mut routes {
-        restore_matching_scoped_address(requested_peer.as_deref(), &mut route.peer_address);
+        scope_row_source(
+            &mut route.peer_address,
+            &route.peer_interface,
+            requested_peer.as_deref(),
+        );
     }
     print_bgpls_routes(&routes, json)
 }
@@ -2467,6 +2472,12 @@ fn family_page_peer(
     Ok(peer)
 }
 
+/// The requested neighbor when it is the source of the rows; an advertised
+/// view names the destination instead.
+fn family_page_source(view: i32, peer: Option<&str>) -> Option<&str> {
+    peer.filter(|_| view != crate::proto::FamilyRouteView::Advertised as i32)
+}
+
 pub async fn vpn_page(
     connection: Connection,
     mut request: crate::proto::ListVpnRibRoutesRequest,
@@ -2482,10 +2493,9 @@ pub async fn vpn_page(
     let mut response = read_rpc("ListVpnRibRoutes", client.list_vpn_rib_routes(request))
         .await?
         .into_inner();
-    if view != crate::proto::FamilyRouteView::Advertised as i32 {
-        for route in &mut response.routes {
-            restore_matching_scoped_address(peer.as_deref(), &mut route.peer_address);
-        }
+    let source = family_page_source(view, peer.as_deref());
+    for route in &mut response.routes {
+        scope_row_source(&mut route.peer_address, &route.peer_interface, source);
     }
     if json {
         output::print_json_pretty(&family_page_json(
@@ -2521,10 +2531,9 @@ pub async fn labeled_page(
     )
     .await?
     .into_inner();
-    if view != crate::proto::FamilyRouteView::Advertised as i32 {
-        for route in &mut response.routes {
-            restore_matching_scoped_address(peer.as_deref(), &mut route.peer_address);
-        }
+    let source = family_page_source(view, peer.as_deref());
+    for route in &mut response.routes {
+        scope_row_source(&mut route.peer_address, &route.peer_interface, source);
     }
     if json {
         output::print_json_pretty(&family_page_json(
@@ -2557,10 +2566,9 @@ pub async fn rtc_page(
     let mut response = read_rpc("ListRtcRibRoutes", client.list_rtc_rib_routes(request))
         .await?
         .into_inner();
-    if view != crate::proto::FamilyRouteView::Advertised as i32 {
-        for route in &mut response.routes {
-            restore_matching_scoped_address(peer.as_deref(), &mut route.peer_address);
-        }
+    let source = family_page_source(view, peer.as_deref());
+    for route in &mut response.routes {
+        scope_row_source(&mut route.peer_address, &route.peer_interface, source);
     }
     if json {
         output::print_json_pretty(&family_page_json(
@@ -2606,7 +2614,11 @@ pub async fn vpn(
         request.page_token = page.next_page_token;
     }
     for route in &mut routes {
-        restore_matching_scoped_address(requested_peer.as_deref(), &mut route.peer_address);
+        scope_row_source(
+            &mut route.peer_address,
+            &route.peer_interface,
+            requested_peer.as_deref(),
+        );
     }
     print_vpn_routes(&routes, json)
 }
@@ -2639,7 +2651,11 @@ pub async fn labeled(
         request.page_token = page.next_page_token;
     }
     for route in &mut routes {
-        restore_matching_scoped_address(requested_peer.as_deref(), &mut route.peer_address);
+        scope_row_source(
+            &mut route.peer_address,
+            &route.peer_interface,
+            requested_peer.as_deref(),
+        );
     }
     print_labeled_routes(&routes, json)
 }
@@ -2671,7 +2687,11 @@ pub async fn rtc(connection: Connection, peer: Option<String>, json: bool) -> Re
         request.page_token = page.next_page_token;
     }
     for route in &mut routes {
-        restore_matching_scoped_address(peer.as_deref(), &mut route.peer_address);
+        scope_row_source(
+            &mut route.peer_address,
+            &route.peer_interface,
+            peer.as_deref(),
+        );
     }
     print_rtc_routes(&routes, json)
 }
@@ -4493,6 +4513,7 @@ mod tests {
             prefix_len: 0,
             next_hop: "0.0.0.0".to_string(),
             peer_address: "0.0.0.0".to_string(),
+            peer_interface: String::new(),
             as_path: vec![],
             communities: vec![],
             stale: false,
@@ -4507,6 +4528,7 @@ mod tests {
             prefix_len: 96,
             next_hop: "192.0.2.1".to_string(),
             peer_address: "198.51.100.1".to_string(),
+            peer_interface: String::new(),
             as_path: vec![64512],
             communities: vec![],
             stale: false,
@@ -4923,6 +4945,7 @@ mod tests {
             descriptor: vec![2, 205],
             next_hop: "2001:db8::1".into(),
             peer_address: "fe80::2%eth0".into(),
+            peer_interface: String::new(),
             as_path: vec![65001, 65002],
             communities: vec![rustbgpd_wire::COMMUNITY_NO_EXPORT, (65001 << 16) | 7],
             extended_communities: vec![u64::MAX, 5],
@@ -4979,6 +5002,7 @@ mod tests {
             labels: vec![16000, 17000],
             next_hop: "2001:db8::1".into(),
             peer_address: "fe80::2%eth0".into(),
+            peer_interface: String::new(),
             as_path: vec![65001, 65002],
             communities: vec!["NO_EXPORT".into(), "65001:8".into()],
             extended_communities: vec!["RT:65001:9".into(), "SoO:65002:10".into()],
@@ -5032,6 +5056,7 @@ mod tests {
             labels: vec![16001, 17001],
             next_hop: "192.0.2.1".into(),
             peer_address: "192.0.2.2".into(),
+            peer_interface: String::new(),
             as_path: vec![65003, 65004],
             communities: vec!["65003:1".into(), "NO_ADVERTISE".into()],
             extended_communities: vec!["RT:65003:2".into()],
@@ -5074,6 +5099,7 @@ mod tests {
             prefix_len: 96,
             next_hop: "192.0.2.3".into(),
             peer_address: "192.0.2.4".into(),
+            peer_interface: String::new(),
             as_path: vec![65005, 65006],
             communities: vec!["65005:4".into()],
             stale: true,
