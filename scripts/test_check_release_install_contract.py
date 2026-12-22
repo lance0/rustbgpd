@@ -138,6 +138,12 @@ MUTATIONS = (
         "native config directory",
     ),
     (
+        "packaging/nfpm.yaml",
+        "  - dst: /usr/share/rustbgpd/proto\n    type: dir\n",
+        "",
+        "native packaged directories",
+    ),
+    (
         contract.SYSTEMD_TEMPLATE,
         "/var/lib/rustbgpd/%i/activation/current/config.toml",
         "/etc/rustbgpd/%i/config.toml",

@@ -39,6 +39,16 @@ MONITORING = (
         "/usr/share/doc/rustbgpd/monitoring/rustbgpd-alerts_test.yml",
     ),
 )
+PACKAGED_DIRECTORIES = (
+    "/usr/share/rustbgpd",
+    "/usr/share/rustbgpd/proto",
+    "/usr/share/rustbgpd/ribsnap",
+    "/usr/share/doc/rustbgpd",
+    "/usr/share/doc/rustbgpd/examples",
+    "/usr/share/doc/rustbgpd/examples/route-server",
+    "/usr/share/doc/rustbgpd/examples/route-reflector",
+    "/usr/share/doc/rustbgpd/monitoring",
+)
 PACKAGED_FILES = (
     (
         "proto/rustbgpd.proto",
@@ -763,6 +773,14 @@ def check(root: Path) -> list[str]:
         ):
             errors.append(
                 "native config directory: /etc/rustbgpd must be packaged as type dir 0750 rustbgpd:rustbgpd"
+            )
+        declared_directories = set(
+            re.findall(r"(?m)^  - dst: (/\S+)\n    type: dir$", nfpm)
+        )
+        missing_directories = set(PACKAGED_DIRECTORIES) - declared_directories
+        if missing_directories:
+            errors.append(
+                f"native packaged directories missing {sorted(missing_directories)!r}"
             )
 
         select_script(
