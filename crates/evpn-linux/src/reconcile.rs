@@ -921,6 +921,12 @@ const MAX_MISSED_READS: u8 = 3;
 /// blocked before the daemon warns, and the least time between two warnings.
 const HIDDEN_PORT_PASSES: u32 = 3;
 const HIDDEN_PORT_WARN_INTERVAL: Duration = Duration::from_mins(10);
+/// Refused writes in a row after which a port counts as unable to suppress BUM
+/// flooding. The kernel also refuses a port that has just left its bridge. For
+/// that to use up three attempts, the port must leave within a few milliseconds
+/// of each write, and be back in the next link list each time.
+const BUM_SUPPRESS_ATTEMPTS: u32 = 3;
+
 /// Missing routes one pass may ask the kernel about.
 const MAX_ROUTE_LOOKUPS: usize = 10_000;
 /// A pass asks about no further route after this much time. The last one
@@ -1028,10 +1034,10 @@ struct ActorState {
     /// Rewrites planned in a row for each port in `bum_rewrite`. Its own count
     /// also grows when a dump proves nothing.
     bum_rewrite_counts: BTreeMap<u32, u32>,
-    /// Ports, by link name and ifindex, on which the kernel accepted BUM
-    /// suppression. `last_bum_plan` forgets a port that is outside its bridge.
-    /// This keeps it until a complete dump lacks a link of that name.
-    bum_suppress_accepted: BTreeMap<String, u32>,
+    /// How often in a row the kernel refused suppression on a port that a
+    /// complete link list shows in its bridge (see [`BUM_SUPPRESS_ATTEMPTS`]).
+    /// Only ports that such a list shows and that must suppress are here.
+    bum_refusals: BTreeMap<u32, u32>,
     /// Ports that must be blocked and that an incomplete link list hides, with
     /// the number of passes in a row.
     hidden_ports: BTreeMap<String, u32>,
@@ -1427,7 +1433,7 @@ impl ActorState {
             bum_unconfirmed: BTreeSet::new(),
             bum_rewrite: RetrySchedule::new(),
             bum_rewrite_counts: BTreeMap::new(),
-            bum_suppress_accepted: BTreeMap::new(),
+            bum_refusals: BTreeMap::new(),
             hidden_ports: BTreeMap::new(),
             hidden_ports_warned: BTreeSet::new(),
             hidden_ports_warned_at: None,
@@ -2458,9 +2464,12 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // same ifindex must not inherit the old port's confirmed flags,
         // backoff, or permanent failure suppression.
         if !snapshot.link_dump_incomplete {
-            self.state
-                .bum_suppress_accepted
-                .retain(|name, _| snapshot.link_name_exists(name));
+            let suppress = crate::bum_filter::BumPortFlags::suppress_all();
+            self.state.bum_refusals.retain(|&ifindex, _| {
+                new_bum_plan
+                    .iter()
+                    .any(|plan| plan.ifindex == ifindex && plan.flags == suppress)
+            });
             for plan in &new_bum_plan {
                 let replaced = self
                     .state
@@ -2473,6 +2482,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     self.state.bum_unconfirmed.remove(&plan.ifindex);
                     self.state.bum_retry.record_success(plan.ifindex);
                     self.state.bum_permanent_failures.remove(&plan.ifindex);
+                    self.state.bum_refusals.remove(&plan.ifindex);
                     self.state
                         .current_apply_failures
                         .remove(&CurrentFailureKey::Bum(plan.ifindex));
@@ -2567,9 +2577,6 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             }
             true
         });
-        if snapshot.link_dump_incomplete && !self.state.bum_unconfirmed.is_empty() {
-            self.state.bum_retry.defer_due(self.state.now_ms());
-        }
         if snapshot.link_dump_incomplete {
             // An incomplete dump must never replace or remove an already
             // recorded port name, but a newly planned port observed in the
@@ -2851,6 +2858,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         )
         .await;
 
+        if snapshot.link_dump_incomplete {
+            // Retries that this pass did not plan must not spin the timer.
+            self.state.bum_retry.defer_due(self.state.now_ms());
+        }
+
         // Update the last-applied BUM plan **per port**:
         // - With `apply_bum_enforcement = false` no kernel mutation
         //   happens; record `new_bum_plan` directly as the
@@ -2900,15 +2912,6 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     self.state.bum_rewrite.record_failure(ifindex, now_ms);
                 }
             }
-            for (ifindex, flags) in &self.state.last_bum_plan {
-                if *flags == crate::bum_filter::BumPortFlags::suppress_all()
-                    && let Some(Some(name)) = self.state.last_bum_port_names.get(ifindex)
-                {
-                    self.state
-                        .bum_suppress_accepted
-                        .insert(name.clone(), *ifindex);
-                }
-            }
         } else {
             // Observe-only mode: record the would-have-applied plan
             // verbatim so repeated reports remain stable. Runtime
@@ -2919,8 +2922,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         }
         let last_bum_plan = &self.state.last_bum_plan;
         let bum_unconfirmed = &self.state.bum_unconfirmed;
+        let bum_refusals = &self.state.bum_refusals;
         self.state.last_bum_port_names.retain(|ifindex, _| {
-            last_bum_plan.contains_key(ifindex) || bum_unconfirmed.contains(ifindex)
+            last_bum_plan.contains_key(ifindex)
+                || bum_unconfirmed.contains(ifindex)
+                || bum_refusals.contains_key(ifindex)
         });
 
         // Advance the AC-gate management baseline. Change detection
@@ -4003,9 +4009,12 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         self.state
             .flood_retry
             .retain(|key| planned_flood.contains(key));
-        self.state
-            .bum_retry
-            .retain(|key| planned_bum.contains(key) || self.state.bum_unconfirmed.contains(key));
+        // An incomplete link list can hide a port that is still there.
+        self.state.bum_retry.retain(|key| {
+            snapshot.link_dump_incomplete
+                || planned_bum.contains(key)
+                || self.state.bum_unconfirmed.contains(key)
+        });
         self.state.ac_gate_retry.retain(|key| {
             planned_ac_gate.contains(key) || self.state.ac_gate_unconfirmed.contains_key(key)
         });
@@ -4289,23 +4298,22 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     if err.stops_fdb_pass() {
                         fdb_pass_stopped = true;
                     }
-                    // The kernel answers a write to a port outside a bridge
-                    // with EOPNOTSUPP, like one with an unsupported flag. If it
-                    // accepted flags on this port before, the port has left its
-                    // bridge and can come back.
-                    let left_bridge = matches!(
-                        op,
+                    let class = match op {
                         DataplaneOp::SetBumPortFlags { ifindex, flags }
-                            if self.state.last_bum_plan.get(ifindex) == Some(flags)
-                                || self.accepted_suppression_before(*ifindex)
-                    ) && matches!(
-                        err,
-                        DataplaneError::KernelTooOld { .. } | DataplaneError::LinkNotFound { .. }
-                    );
-                    let class = if left_bridge {
-                        FailureClass::Transient
-                    } else {
-                        err.class()
+                            if *flags == crate::bum_filter::BumPortFlags::suppress_all()
+                                && matches!(
+                                    err,
+                                    DataplaneError::KernelTooOld { .. }
+                                        | DataplaneError::LinkNotFound { .. }
+                                )
+                                && self.port_may_have_left_its_bridge(
+                                    *ifindex,
+                                    snapshot.link_dump_incomplete,
+                                ) =>
+                        {
+                            FailureClass::Transient
+                        }
+                        _ => err.class(),
                     };
                     self.state.current_failure_sequence =
                         self.state.current_failure_sequence.saturating_add(1);
@@ -8005,6 +8013,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 // (bridge port `IFLA_PROTINFO` rather than FDB).
                 // Clear the BUM-side retry schedule for the ifindex.
                 self.state.bum_retry.record_success(*ifindex);
+                self.state.bum_refusals.remove(ifindex);
             }
             DataplaneOp::SetAcPortState { ifindex, .. } => {
                 // Same bridge-port surface as BUM flags; no FDB
@@ -8742,13 +8751,18 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         state.hidden_ports_warned_at = Some(now);
     }
 
-    /// Whether the kernel accepted BUM suppression on the port that `ifindex`
-    /// names in this pass, also if the port left its bridge since then.
-    fn accepted_suppression_before(&self, ifindex: u32) -> bool {
-        matches!(
-            self.state.last_bum_port_names.get(&ifindex),
-            Some(Some(name)) if self.state.bum_suppress_accepted.get(name) == Some(&ifindex)
-        )
+    /// Whether a refused suppression write is worth another attempt. The kernel
+    /// answers a write to a port outside a bridge with `EOPNOTSUPP`, like one
+    /// with an unsupported flag, and one to a deleted link with `ENODEV`.
+    /// Refusals count only if a complete link list showed the port in its bridge
+    /// just before the write.
+    fn port_may_have_left_its_bridge(&mut self, ifindex: u32, incomplete: bool) -> bool {
+        if incomplete {
+            return true;
+        }
+        let refusals = self.state.bum_refusals.entry(ifindex).or_default();
+        *refusals += 1;
+        *refusals < BUM_SUPPRESS_ATTEMPTS
     }
 
     /// Confirmed suppressed ports that the kernel reports as flooding and
@@ -18717,14 +18731,22 @@ mod accepted_probe_tests {
             }
             handle.set_link_dump_incomplete(incomplete);
         };
-        let (log, _guard) = LogBuffer::capture();
+        let (sub, log) = WarnMessages::with_level(tracing::Level::INFO);
+        let _guard = tracing::subscriber::set_default(sub);
+        let lines = |text: &str| -> Vec<_> {
+            let log = log.lock().unwrap();
+            log.iter()
+                .filter(|line| line.contains(text))
+                .cloned()
+                .collect()
+        };
         let (mut actor, _intent_tx) = port_test_actor(dp, intent);
         let mut passes = async |count: u32| {
             for _ in 0..count {
                 actor.reconcile_once_for_test().await;
                 tokio::time::advance(Duration::from_secs(1)).await;
             }
-            (log.lines(WARNING).len(), log.lines(RECOVERED).len())
+            (lines(WARNING).len(), lines(RECOVERED).len())
         };
 
         // An incomplete list that shows the port starts the count again.
@@ -18735,8 +18757,7 @@ mod accepted_probe_tests {
         show(&[("eth3", 11)], true);
         assert_eq!(passes(2).await, (0, 0));
         assert_eq!(passes(1).await, (1, 0));
-        let line = log.lines(WARNING).remove(0);
-        assert!(line.contains("WARN"), "{line}");
+        let line = lines(WARNING).remove(0);
         assert!(line.contains("ports={\"eth2\"}"), "{line}");
 
         // Neither more passes nor a new episode warns again before the limit.
@@ -18812,41 +18833,6 @@ mod accepted_probe_tests {
                 crate::bum_filter::BumPortFlags::allow_all(),
             ),
         );
-    }
-
-    #[derive(Clone, Default)]
-    struct LogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl LogBuffer {
-        /// Capture the log lines of this thread until the guard is dropped.
-        fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
-            let buffer = Self::default();
-            let writer = buffer.clone();
-            let subscriber = tracing_subscriber::fmt()
-                .with_ansi(false)
-                .with_writer(move || writer.clone())
-                .finish();
-            (buffer, tracing::subscriber::set_default(subscriber))
-        }
-
-        fn lines(&self, text: &str) -> Vec<String> {
-            String::from_utf8(self.0.lock().unwrap().clone())
-                .unwrap()
-                .lines()
-                .filter(|line| line.contains(text))
-                .map(str::to_string)
-                .collect()
-        }
-    }
-
-    impl std::io::Write for LogBuffer {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().write(bytes)
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
     }
 
     /// One bridge with port `eth2`, after the first pass wrote its flags.
@@ -19104,84 +19090,210 @@ mod accepted_probe_tests {
         }
     }
 
-    /// The first write proves nothing about what the port supports.
-    #[tokio::test(start_paused = true)]
-    async fn unsupported_first_write_is_not_repeated() {
-        let dp = crate::in_memory::InMemoryDataplane::new();
-        let handle = dp.handle();
-        handle.set_links(port_test_bridge_links("br100", vec![10]));
-        report_flooding(&handle);
-        handle.inject_failure_kernel_too_old(Some(suppress_eth2()));
-        let (mut actor, _intent_tx) = port_test_actor(
-            dp,
-            bum_intent_for_bridge("br100", rustbgpd_evpn::DfRole::NonDf),
-        );
-        let (log, _guard) = LogBuffer::capture();
-        for _ in 0..3 {
-            actor.reconcile_once_for_test().await;
-            assert_eq!(handle.apply_count(), 1);
-            assert!(actor.state.bum_permanent_failures.contains_key(&10));
-            tokio::time::advance(Duration::from_secs(10)).await;
+    /// Links and flood flags of a kernel whose bridge `br100` has the port
+    /// `name` under ifindex 10, which floods, or no port at all.
+    fn show_port(handle: &crate::in_memory::InMemoryHandle, name: Option<&str>) {
+        let ports = name.map(|_| 10).into_iter().collect();
+        handle.set_links(port_test_bridge_links("br100", ports));
+        for gone in ["eth2", "eth9"] {
+            handle.remove_bridge_port(gone);
         }
-        assert_eq!(log.lines("dataplane op failed permanently").len(), 1);
-    }
-
-    /// A pass sees suppressed port `eth2` outside its bridge. It joins again
-    /// and leaves once more during the next write, so the kernel answers
-    /// `EOPNOTSUPP`. It is back before the next dump. The kernel accepted the
-    /// flags on this port before, so the write is repeated. Another port under
-    /// the same ifindex proves nothing.
-    #[tokio::test(start_paused = true)]
-    async fn port_that_leaves_its_bridge_twice_is_suppressed_again() {
-        // The links while no port is in the bridge, the port that joins, and
-        // whether the refused write is repeated.
-        for (outside, joining, repeated) in [
-            (vec!["br100", "eth2"], "eth2", true),
-            // `eth2` was created again under another ifindex.
-            (vec!["br100", "eth2", "eth9"], "eth9", false),
-            // `eth2` was deleted, and created again with the same ifindex.
-            (vec!["br100"], "eth2", false),
-        ] {
-            let case = format!("{outside:?} {joining}");
-            let (mut actor, handle) = confirmed_bum_port(rustbgpd_evpn::DfRole::NonDf).await;
-            assert!(eth2_is_suppressed(&handle), "{case}");
-
-            handle.set_links(port_test_bridge_links("br100", Vec::new()));
-            let mut names: BTreeSet<_> = outside.into_iter().map(str::to_string).collect();
-            handle.set_link_names(names.clone());
-            handle.remove_bridge_port("eth2");
-            actor.reconcile_once_for_test().await;
-            assert_eq!(actor.state.last_bum_plan, BTreeMap::new(), "{case}");
-
-            handle.set_links(port_test_bridge_links("br100", vec![10]));
-            names.insert(joining.to_string());
-            handle.set_link_names(names);
+        if let Some(name) = name {
             handle.set_bridge_port_with_flags(
-                joining,
+                name,
                 10,
                 Some(crate::ac_gate::BR_STATE_FORWARDING),
                 crate::bum_filter::ObservedBumPortFlags::from_flags(
                     crate::bum_filter::BumPortFlags::allow_all(),
                 ),
             );
-            handle.inject_failure_kernel_too_old(Some(suppress_eth2()));
-            actor.reconcile_once_for_test().await;
-            let attempts = handle.apply_count();
-            assert_eq!(attempts, 2, "{case}");
+        }
+    }
 
-            tokio::time::advance(Duration::from_secs(1)).await;
+    /// The number of writes while the kernel refuses suppression for good. The
+    /// passes are frequent enough to see each deadline.
+    async fn refused_writes(
+        actor: &mut ReconcileActor<crate::in_memory::InMemoryDataplane>,
+        handle: &crate::in_memory::InMemoryHandle,
+    ) -> usize {
+        let before = handle.apply_count();
+        for _ in 0..50 {
+            handle.inject_failure_kernel_too_old(Some(suppress_eth2()));
+        }
+        for _ in 0..600 {
             actor.reconcile_once_for_test().await;
-            assert_eq!(
-                handle.apply_count(),
-                attempts + usize::from(repeated),
-                "{case}"
-            );
-            assert_eq!(
-                actor.state.last_bum_plan.contains_key(&10),
-                repeated,
-                "{case}"
-            );
-            assert!(!repeated || eth2_is_suppressed(&handle), "{case}");
+            tokio::time::advance(Duration::from_millis(50)).await;
+        }
+        handle.clear_injected_failures();
+        handle.apply_count() - before
+    }
+
+    /// A port that really cannot suppress flooding is given up after three
+    /// writes and logged once, whether or not it accepted the flags before.
+    #[tokio::test(start_paused = true)]
+    async fn sustained_refusal_becomes_permanent_after_three_writes() {
+        #[derive(Clone, Copy, Debug)]
+        enum Before {
+            Nothing,
+            Accepted,
+            LeftBridge,
+        }
+        for before in [Before::Accepted, Before::LeftBridge, Before::Nothing] {
+            let dp = crate::in_memory::InMemoryDataplane::new();
+            let handle = dp.handle();
+            let intent = bum_intent_for_bridge("br100", rustbgpd_evpn::DfRole::NonDf);
+            let (mut actor, _intent_tx) = port_test_actor(dp, intent);
+            show_port(&handle, Some("eth2"));
+            if !matches!(before, Before::Nothing) {
+                actor.reconcile_once_for_test().await;
+                assert!(eth2_is_suppressed(&handle), "{before:?}");
+            }
+            if matches!(before, Before::LeftBridge) {
+                show_port(&handle, None);
+                handle.set_link_names(["br100", "eth2"].map(str::to_string).into());
+                actor.reconcile_once_for_test().await;
+            }
+            show_port(&handle, Some("eth2"));
+            let (sub, warns) = WarnMessages::new();
+            let _guard = tracing::subscriber::set_default(sub);
+            assert_eq!(refused_writes(&mut actor, &handle).await, 3, "{before:?}");
+            assert!(actor.state.bum_permanent_failures.contains_key(&10));
+            assert_eq!(actor.state.current_apply_failures.len(), 1, "{before:?}");
+            assert!(actor.state.bum_retry.is_empty() && actor.state.bum_rewrite.is_empty());
+            let permanent = |line: &&String| line.contains("dataplane op failed permanently");
+            let logged = warns.lock().unwrap().iter().filter(permanent).count();
+            assert_eq!(logged, 1, "{before:?}");
+        }
+    }
+
+    /// Only refusals in a row count, and refusals from an incomplete list do
+    /// not, because it need not show that the port is still in its bridge.
+    #[tokio::test(start_paused = true)]
+    async fn accepted_write_and_incomplete_list_do_not_use_up_the_attempts() {
+        for incomplete in [false, true] {
+            let (mut actor, handle) = confirmed_bum_port(rustbgpd_evpn::DfRole::NonDf).await;
+            for _ in 0..4 {
+                show_port(&handle, Some("eth2"));
+                for _ in 0..2 {
+                    if incomplete {
+                        // A write that an incomplete list still allows.
+                        actor.state.last_bum_plan.clear();
+                        handle.set_link_dump_incomplete(true);
+                    }
+                    handle.inject_failure_kernel_too_old(Some(suppress_eth2()));
+                    let before = handle.apply_count();
+                    actor.reconcile_once_for_test().await;
+                    assert_eq!(handle.apply_count(), before + 1, "{incomplete}");
+                    assert!(actor.state.bum_permanent_failures.is_empty());
+                    tokio::time::advance(Duration::from_secs(10)).await;
+                }
+                if !incomplete {
+                    actor.reconcile_once_for_test().await;
+                    assert!(eth2_is_suppressed(&handle));
+                    tokio::time::advance(Duration::from_secs(10)).await;
+                }
+            }
+        }
+    }
+
+    /// Only suppression is worth repeating: a port that joins again floods.
+    #[tokio::test(start_paused = true)]
+    async fn refused_restore_is_not_repeated() {
+        let (mut actor, handle) = confirmed_bum_port(rustbgpd_evpn::DfRole::NonDf).await;
+        let intent = Arc::new(bum_intent_for_bridge("br100", rustbgpd_evpn::DfRole::Df));
+        actor.intent_rx = tokio::sync::watch::channel(intent).1;
+        let before = handle.apply_count();
+        handle.inject_failure_kernel_too_old(None);
+        for _ in 0..3 {
+            actor.reconcile_once_for_test().await;
+            assert_eq!(handle.apply_count(), before + 1);
+            tokio::time::advance(Duration::from_secs(10)).await;
+        }
+    }
+
+    /// A pass sees suppressed port `eth2` outside its bridge. It joins again
+    /// and leaves once more during the next write, so the kernel answers
+    /// `EOPNOTSUPP`. It is back before the next dump.
+    #[tokio::test(start_paused = true)]
+    async fn port_that_leaves_its_bridge_twice_is_suppressed_again() {
+        let (mut actor, handle) = confirmed_bum_port(rustbgpd_evpn::DfRole::NonDf).await;
+        show_port(&handle, None);
+        actor.reconcile_once_for_test().await;
+        assert_eq!(actor.state.last_bum_plan, BTreeMap::new());
+
+        show_port(&handle, Some("eth2"));
+        handle.inject_failure_kernel_too_old(Some(suppress_eth2()));
+        actor.reconcile_once_for_test().await;
+        assert!(!eth2_is_suppressed(&handle));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        actor.reconcile_once_for_test().await;
+        assert!(eth2_is_suppressed(&handle));
+    }
+
+    /// `eth2` was refused two or three times. Another port then takes its
+    /// ifindex between two passes, or `eth2` returns after a pass that saw
+    /// it under another ifindex. The new port gets its own three attempts.
+    #[tokio::test(start_paused = true)]
+    async fn refusals_of_an_earlier_port_do_not_count_for_a_new_one() {
+        for refusals in [2, 3] {
+            for (accepted, joining) in [(true, "eth9"), (false, "eth9"), (true, "eth2")] {
+                let case = format!("{refusals} refusals, accepted: {accepted}, then {joining}");
+                let (mut actor, handle) = confirmed_bum_port(rustbgpd_evpn::DfRole::NonDf).await;
+                if !accepted {
+                    // A pass outside the bridge forgets the accepted write.
+                    show_port(&handle, None);
+                    actor.reconcile_once_for_test().await;
+                }
+                show_port(&handle, Some("eth2"));
+                for _ in 0..refusals {
+                    handle.inject_failure_kernel_too_old(Some(suppress_eth2()));
+                    actor.reconcile_once_for_test().await;
+                    tokio::time::advance(Duration::from_secs(10)).await;
+                }
+                if joining == "eth2" {
+                    // Now ifindex 20, and outside the bridge.
+                    show_port(&handle, None);
+                    handle.set_link_names(["br100", "eth2"].map(str::to_string).into());
+                    actor.reconcile_once_for_test().await;
+                }
+                show_port(&handle, Some(joining));
+                assert_eq!(refused_writes(&mut actor, &handle).await, 3, "{case}");
+            }
+        }
+    }
+
+    /// Incomplete lists show and hide a port whose write keeps failing. The
+    /// writes must not come faster than for a port that is always visible, and
+    /// the deadline of the hidden port must not spin the timer.
+    #[tokio::test(start_paused = true)]
+    async fn port_that_incomplete_lists_hide_keeps_its_backoff() {
+        for hidden_every in [2, 3] {
+            let (mut actor, handle) = confirmed_bum_port(rustbgpd_evpn::DfRole::NonDf).await;
+            show_port(&handle, None);
+            actor.reconcile_once_for_test().await;
+            for _ in 0..1000 {
+                handle.inject_failure_other(Some(suppress_eth2()), "transient netlink error");
+            }
+            let before = handle.apply_count();
+            for pass in 0..1000 {
+                let visible = pass % hidden_every != 1;
+                show_port(&handle, visible.then_some("eth2"));
+                handle.set_link_dump_incomplete(!visible || pass % 4 == 0);
+                actor.reconcile_once_for_test().await;
+                let due = actor.state.bum_retry.earliest_due().unwrap();
+                assert!(due > actor.state.now_ms(), "the timer would spin");
+                tokio::time::advance(Duration::from_millis(10)).await;
+            }
+            // Doubling from 100 ms to the 5 s limit, for ten seconds.
+            let writes = handle.apply_count() - before;
+            assert!((3..=8).contains(&writes), "{writes}");
+
+            handle.clear_injected_failures();
+            handle.set_link_dump_incomplete(false);
+            show_port(&handle, Some("eth2"));
+            tokio::time::advance(Duration::from_secs(10)).await;
+            actor.reconcile_once_for_test().await;
+            assert!(eth2_is_suppressed(&handle));
         }
     }
 
@@ -19630,6 +19742,8 @@ mod accepted_probe_tests {
 
     struct WarnMessages {
         messages: Arc<std::sync::Mutex<Vec<String>>>,
+        /// The least severe level to keep.
+        level: tracing::Level,
         /// With a single registered dispatcher, tracing-core asks only the
         /// calling thread's default when it caches a callsite. A parallel test
         /// without a subscriber could then turn a warning off for everyone.
@@ -19638,10 +19752,15 @@ mod accepted_probe_tests {
 
     impl WarnMessages {
         fn new() -> (Self, Arc<std::sync::Mutex<Vec<String>>>) {
+            Self::with_level(tracing::Level::WARN)
+        }
+
+        fn with_level(level: tracing::Level) -> (Self, Arc<std::sync::Mutex<Vec<String>>>) {
             let messages = Arc::new(std::sync::Mutex::new(Vec::new()));
             (
                 Self {
                     messages: Arc::clone(&messages),
+                    level,
                     _second: tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()),
                 },
                 messages,
@@ -19658,10 +19777,11 @@ mod accepted_probe_tests {
             }
         }
         fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-            if field.name() == "message" {
-                use std::fmt::Write as _;
-                let _ = write!(self.0, "{value:?}");
-            }
+            use std::fmt::Write as _;
+            let _ = match field.name() {
+                "message" => write!(self.0, "{value:?}"),
+                name => write!(self.0, " {name}={value:?}"),
+            };
         }
     }
 
@@ -19675,7 +19795,7 @@ mod accepted_probe_tests {
         fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
         fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
         fn event(&self, event: &tracing::Event<'_>) {
-            if *event.metadata().level() == tracing::Level::WARN {
+            if *event.metadata().level() <= self.level {
                 let mut visitor = MessageVisitor(String::new());
                 event.record(&mut visitor);
                 self.messages.lock().unwrap().push(visitor.0);
@@ -19974,10 +20094,7 @@ mod accepted_probe_tests {
         let mut intent = DataplaneIntent::empty();
         intent.bum_enforcement = Arc::new(bum);
         let (mut actor, _tx) = port_test_actor(dp, intent);
-        handle.inject_failure_link_not_found(DataplaneOp::SetBumPortFlags {
-            ifindex: 10,
-            flags: crate::bum_filter::BumPortFlags::suppress_all(),
-        });
+        handle.inject_failure_permission_denied(Some(suppress_eth2()));
         handle.inject_failure_link_not_found(DataplaneOp::SetAcPortState {
             ifindex: 10,
             blocked: true,
