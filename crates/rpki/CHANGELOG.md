@@ -3,6 +3,12 @@
 This changelog covers the independently versioned `rustbgpd-rpki` crate.
 Daemon and workspace changes remain in the repository-level `CHANGELOG.md`.
 
+## Unreleased
+
+- `RtrClient` logs escape RTR Error Report text to printable ASCII and cap
+  each logged value at 512 bytes with a `...` cut marker. The public
+  `RtrError::ServerError.text` value and its `Display` remain unchanged.
+
 ## 0.12.1 - 2026-12-22
 
 - If an hourly v2 probe fails while v1 data is still valid, `RtrClient`
