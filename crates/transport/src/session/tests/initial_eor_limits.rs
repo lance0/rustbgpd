@@ -866,7 +866,7 @@ async fn withheld_ipv6_withdrawal_names_the_helpers_actual_path() {
             .await
             .unwrap()
             .unwrap();
-        assert!(update.end_of_rib.is_empty());
+        assert_eq!(update.end_of_rib, []);
         peer.test_drain_outbound(update).await;
         let message = read_update(shape.name, &mut wire).await;
         let parsed = message.parse(true, true, UNICAST).unwrap();
