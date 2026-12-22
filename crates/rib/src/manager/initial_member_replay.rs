@@ -245,7 +245,13 @@ pub(super) struct InitialMemberReplays {
     next_scan: u32,
     ready: VecDeque<PeerId>,
     blocked: VecDeque<PeerId>,
-    registration_due: bool,
+    // Whether registration has the next turn: between route batches, and while
+    // one is open. Batches can open and close in step with these turns, so one
+    // alternation could give either side only the turns an open batch wastes.
+    registration_due: [bool; 2],
+    // Busy registration turns since one last walked the queue for a paged
+    // join. The count is the queue's: a client that leaves does not reset it.
+    pub(super) registration_behind_turns: u16,
     // The registration queue length when its every entry last waited for a
     // replay slot. A replay's end, or a queue change, makes it runnable.
     slot_wait: Option<usize>,
@@ -445,6 +451,12 @@ impl RibManager {
             .pending_group_admitted
             .initial_replay_room(peer, rows, shared, |p| self.is_initial_member_replay(p));
         (room != ReplayRoom::Never).then_some(room)
+    }
+
+    /// Whether `peer`'s waiting registration joins a published table that it
+    /// can send in pages, so completing it costs one bounded turn.
+    pub(super) fn joins_in_pages(&self, peer: PeerId) -> bool {
+        self.pending_replay_rows(peer).1.is_some() && self.paced_replay_room(peer).is_some()
     }
 
     /// The cohort `peer` would join in published group `gid`. A registration
@@ -835,16 +847,17 @@ impl RibManager {
     }
 
     pub(super) fn service_initial_member_replay(&mut self) -> bool {
-        if self.initial_member_replays.registration_due
+        let batch_open = usize::from(!self.pending_route_batches.is_empty());
+        if self.initial_member_replays.registration_due[batch_open]
             && (self.first_group_build.is_some() || self.registration_runnable())
         {
-            self.initial_member_replays.registration_due = false;
+            self.initial_member_replays.registration_due[batch_open] = false;
             return false;
         }
         let Some(peer) = self.initial_member_replays.ready.pop_front() else {
             return false;
         };
-        self.initial_member_replays.registration_due = true;
+        self.initial_member_replays.registration_due[batch_open] = true;
         self.advance_initial_member_replay(peer);
         true
     }
@@ -1398,8 +1411,9 @@ impl RibManager {
     fn advance_initial_member_replay(&mut self, peer: PeerId) {
         // The ingest owner publishes accumulated Loc-RIB changes to the group at
         // its window boundary. Never consume their repairs against the old table.
+        // Keep the place, so that a turn between batches comes to this member.
         if self.unicast_distribution_pending() {
-            self.initial_member_replays.ready.push_back(peer);
+            self.initial_member_replays.ready.push_front(peer);
             return;
         }
         let Some(job) = self.initial_member_replays.members.get(&peer) else {
@@ -1520,9 +1534,10 @@ impl RibManager {
         debug_assert!(!job.changes.unsent(), "a coalesced key outlived its repair");
         let job_gid = job.gid;
         let universe = job.universe;
-        // End-of-RIB waits for the rest of an UPDATE whose first chunks applied.
+        // End-of-RIB waits for the rest of an UPDATE whose first chunks applied,
+        // and goes out on this side's first turn after it.
         if !self.pending_route_batches.is_empty() {
-            self.initial_member_replays.ready.push_back(peer);
+            self.initial_member_replays.ready.push_front(peer);
             return true;
         }
         // What the member admitted outside its universe measures how far the

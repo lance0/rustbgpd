@@ -66,6 +66,14 @@ pub(crate) use restart_fields::{
 pub use schema::*;
 pub(crate) use validation::{effective_prefix, effective_prefix_str};
 
+/// Map entries in sorted name order so validation diagnostics and
+/// persistence-side checks do not depend on `HashMap` seed order.
+fn sorted_by_name<V>(map: &HashMap<String, V>) -> Vec<(&String, &V)> {
+    let mut entries: Vec<(&String, &V)> = map.iter().collect();
+    entries.sort_unstable_by(|left, right| left.0.cmp(right.0));
+    entries
+}
+
 /// Normalize the raw optional representation used by config inheritance.
 /// An explicit empty set clears inheritance and is therefore effective-empty,
 /// exactly like an omitted peer-group value once the group itself is resolved.
@@ -424,7 +432,7 @@ pub(crate) struct CandidateSourceLimits {
     /// config file (it can hold inline secrets) and its credential files.
     /// The packaged layout keeps them in the same directory as the policy.
     /// Canonical as of accept and kept across API commits
-    /// ([`Self::inherit`]); each load adds what `credential_files` resolve to
+    /// ([`Self::for_commit`]); each load adds what `credential_files` resolve to
     /// by then ([`Self::for_load`]). Nothing removes an entry before the next
     /// accepted reload.
     protected_files: Vec<PathBuf>,
@@ -474,22 +482,18 @@ impl CandidateSourceLimits {
         limits
     }
 
-    /// Carry what `accepted` resolved into limits rebuilt for an API commit
-    /// on top of it: its roots as they were, and every file it protected in
-    /// addition to those resolved now. A commit reloads no credential, so a
-    /// file the accepted config protected can still be the live one after
-    /// its symlink was rotated.
-    fn inherit(&mut self, accepted: &Self) {
-        self.configured_roots.clone_from(&accepted.configured_roots);
-        self.roots.clone_from(&accepted.roots);
-        self.root_files.clone_from(&accepted.root_files);
-        for file in &accepted.protected_files {
-            if !self.protected_files.contains(file) {
-                self.protected_files.push(file.clone());
-            }
+    /// The limits of an API commit on top of these: the same roots and
+    /// protected files, and the credential files that `config` names. A commit
+    /// reloads no credential, so a file the accepted config protected can still
+    /// be the live one after its symlink was rotated. No path is resolved: a
+    /// file system that does not answer must not stop the commit, and
+    /// [`Self::for_load`] resolves the credential paths for each load.
+    fn for_commit(&self, config: &Config) -> Self {
+        Self {
+            source_file_target: config.source_file_target.clone(),
+            credential_files: config.grpc_credential_files().map(str::to_string).collect(),
+            ..self.clone()
         }
-        self.protected_identities
-            .clone_from(&accepted.protected_identities);
     }
 
     /// Whether `dir` is, or lies under, a root accepted as a directory.
@@ -1030,7 +1034,7 @@ impl Config {
         // deduped by owning file (entries share `Arc<RpolFile>`).
         let mut declared: HashMap<String, (DatasetKind, String)> = HashMap::new();
         let mut seen_files: Vec<*const rustbgpd_policy::rpol::RpolFile> = Vec::new();
-        for entry in self.policy.rpol.policies.values() {
+        for (_, entry) in sorted_by_name(&self.policy.rpol.policies) {
             let ptr = Arc::as_ptr(&entry.file);
             if seen_files.contains(&ptr) {
                 continue;
@@ -1055,7 +1059,7 @@ impl Config {
         }
 
         // Both directions of declaration ↔ binding coverage.
-        for (name, (_, owner)) in &declared {
+        for (name, (_, owner)) in sorted_by_name(&declared) {
             if !self.policy.datasets.contains_key(name) {
                 return Err(ConfigError::InvalidPolicyEntry {
                     reason: format!(
@@ -1064,7 +1068,7 @@ impl Config {
                 });
             }
         }
-        for name in self.policy.datasets.keys() {
+        for (name, _) in sorted_by_name(&self.policy.datasets) {
             if !declared.contains_key(name) {
                 return Err(ConfigError::InvalidPolicyEntry {
                     reason: format!(
@@ -1450,7 +1454,11 @@ impl Config {
             .file_path
             .iter()
             .cloned()
-            .chain(self.grpc_credential_files().map(PathBuf::from))
+            .chain(self.grpc_credential_files().map(|path| {
+                #[cfg(test)]
+                credential_read_probe::hold(path);
+                PathBuf::from(path)
+            }))
             .filter_map(canonical)
             .chain(
                 self.source_file_target
@@ -2797,6 +2805,7 @@ fn config_field_impact(field: &str) -> Option<(ConfigFieldImpact, &'static str)>
         | "gr_stale_routes_time"
         | "local_ipv6_nexthop"
         | "remove_private_as"
+        | "retain_pre_policy"
         | "log_level"
         | "import_policy"
         | "export_policy"
@@ -3061,6 +3070,7 @@ pub fn describe_neighbor_changes(old: &Neighbor, new: &Neighbor) -> Vec<FieldCha
     cmp_field!(next_hop_ownership);
     cmp_field!(interpret_rfc1997);
     cmp_field!(accept_origin_validation_state);
+    cmp_field!(retain_pre_policy);
     cmp_field!(rs_control_communities);
     cmp_field!(role);
     cmp_field!(strict_role);
@@ -3219,6 +3229,7 @@ fn neighbor_runtime_equal(old: &Neighbor, new: &Neighbor) -> bool {
         && old.next_hop_ownership == new.next_hop_ownership
         && old.interpret_rfc1997 == new.interpret_rfc1997
         && old.accept_origin_validation_state == new.accept_origin_validation_state
+        && old.retain_pre_policy == new.retain_pre_policy
         && old.rs_control_communities == new.rs_control_communities
         && old.role == new.role
         && old.strict_role == new.strict_role
@@ -4163,9 +4174,7 @@ pub(crate) fn persisted_config_document(config: &Config) -> Result<String, toml:
 /// Render the exact persisted document while bounding statement-serialization
 /// memory and retaining just one header-bearing String. Reject a normalized
 /// document that cannot be read back under the primary config file limit.
-pub(crate) fn persisted_config_document_bounded(
-    config: &mut Config,
-) -> Result<String, toml::ser::Error> {
+pub fn persisted_config_document_bounded(config: &mut Config) -> Result<String, toml::ser::Error> {
     let (document, _) = canonical::render_document_bounded(config)?;
     if document.len() as u64 > MAX_CONFIG_FILE_BYTES {
         return Err(<toml::ser::Error as serde::ser::Error>::custom(format!(
@@ -4374,6 +4383,12 @@ impl Config {
                 neighbor
                     .accept_origin_validation_state
                     .or_else(|| group.and_then(|g| g.accept_origin_validation_state))
+                    .unwrap_or(false),
+            );
+            neighbor.retain_pre_policy = Some(
+                neighbor
+                    .retain_pre_policy
+                    .or_else(|| group.and_then(|g| g.retain_pre_policy))
                     .unwrap_or(false),
             );
             neighbor.rs_control_communities = Some(
@@ -4937,7 +4952,7 @@ pub(crate) struct ReloadPeerAction {
 /// at establishment, so they are neither a reshape nor a hot update. The
 /// hot-applied set is what the peer manager updates in place: the max-prefix
 /// family, the GR stale/restart timers, `local_ipv6_nexthop`,
-/// `remove_private_as`, the description, and the max-prefix restart
+/// `remove_private_as`, `retain_pre_policy`, the description, and the max-prefix restart
 /// hold-down. A peer-group reassignment is a reshape even when the resolved
 /// transport config is unchanged.
 fn resolved_session_change(
@@ -4985,6 +5000,7 @@ pub(crate) fn transport_session_change(
         rustbgpd_transport::handle::ImportLimits::from(next).apply(&mut probe);
         probe.local_ipv6_nexthop = next.local_ipv6_nexthop;
         probe.remove_private_as = next.remove_private_as;
+        probe.retain_pre_policy = next.retain_pre_policy;
     }
     probe.fast_external_failover = next.fast_external_failover;
     if probe != *next {
@@ -6207,8 +6223,11 @@ pub fn diff_config_with(
     }
     pin_managed_netdevs(&mut reload_new, old);
     // SIGHUP validates before the RFC 8212 posture pin; mirror that order so
-    // `--diff` refuses exactly what the reload refuses.
-    let reload_validation_error = reload_new.validate().err().map(|error| error.to_string());
+    // `--diff` refuses exactly what the reload refuses. Callers load `new` with
+    // full validation and no pin above changes a credential field, so the
+    // credential files are not read again: the peer manager compares on its own
+    // task, which must not wait for a file system.
+    let reload_validation_error = (reload_new.validate_structure().err()).map(|e| e.to_string());
     pin_rfc8212_posture_startup_only(&mut reload_new, old);
     let neighbor_diff = diff_neighbors(&old.neighbors, &reload_new.neighbors);
 
@@ -6345,15 +6364,15 @@ pub fn diff_config_with(
         gnmi_dialout_changed: old.gnmi_dialout != new.gnmi_dialout,
         mrt_changed: !mrt_changes.is_empty(),
         mrt_changes,
-        evpn_instances_changed: old.evpn_instances != new.evpn_instances,
-        evpn_ip_vrfs_changed: old.evpn_ip_vrfs != new.evpn_ip_vrfs,
+        evpn_instances_changed: evpn_instances_changed(old, new),
+        evpn_ip_vrfs_changed: evpn_ip_vrfs_changed(old, new),
         ethernet_segments_changed: old.ethernet_segments != new.ethernet_segments,
         evpn_core_isolation_changed: old.evpn_core_isolation != new.evpn_core_isolation,
         managed_netdevs_changed: old.managed_netdevs != new.managed_netdevs,
         security_grpc_changed: old.security != new.security,
         inbound_admission_changed: old.inbound_admission != new.inbound_admission,
         flowspec_changed: old.flowspec != new.flowspec,
-        fib_tables_changed: old.fib_tables != new.fib_tables,
+        fib_tables_changed: fib_tables_changed(old, new),
         fib_tables_requires_restart: old.fib_tables.is_empty() && !new.fib_tables.is_empty(),
         dynamic_neighbors_changed: old.dynamic_neighbors != new.dynamic_neighbors,
         dynamic_neighbors_reload_applied_changed,
@@ -6419,8 +6438,7 @@ pub(crate) fn pin_managed_netdevs(candidate: &mut Config, running: &Config) -> b
 /// or omit a device, but cannot change which bridges the kernel worker owns.
 pub(crate) fn managed_svd_binding_changes(live: &Config, candidate: &Config) -> Vec<String> {
     let mut changes = Vec::new();
-    if live.managed_netdevs.svd_vxlans.is_empty() || live.evpn_instances == candidate.evpn_instances
-    {
+    if live.managed_netdevs.svd_vxlans.is_empty() || !evpn_instances_changed(live, candidate) {
         return changes;
     }
     for svd in &live.managed_netdevs.svd_vxlans {
@@ -6443,9 +6461,41 @@ pub(crate) fn managed_svd_binding_changes(live: &Config, candidate: &Config) -> 
     changes
 }
 
-fn evpn_runtime_config_changed(old: &Config, new: &Config) -> bool {
-    old.evpn_instances != new.evpn_instances
-        || old.evpn_ip_vrfs != new.evpn_ip_vrfs
+fn same_rows<T: PartialEq, K: Ord>(old: &[T], new: &[T], key: impl Fn(&T) -> K) -> bool {
+    if old.len() != new.len() {
+        return false;
+    }
+    let mut old_sorted: Vec<&T> = old.iter().collect();
+    let mut new_sorted: Vec<&T> = new.iter().collect();
+    old_sorted.sort_by_cached_key(|row| key(*row));
+    new_sorted.sort_by_cached_key(|row| key(*row));
+    old_sorted == new_sorted
+}
+
+/// Whether the `[[fib_tables]]` rows differ. Their order means nothing.
+pub(crate) fn fib_tables_changed(old: &Config, new: &Config) -> bool {
+    !same_rows(&old.fib_tables, &new.fib_tables, |row| {
+        (row.table_id, row.metric, row.name.clone())
+    })
+}
+
+/// Whether the `[[evpn_instances]]` rows differ. Their order means nothing.
+pub(crate) fn evpn_instances_changed(old: &Config, new: &Config) -> bool {
+    !same_rows(&old.evpn_instances, &new.evpn_instances, |row| {
+        (row.vni, row.rd.clone())
+    })
+}
+
+/// Whether the `[[evpn_ip_vrfs]]` rows differ. Their order means nothing.
+pub(crate) fn evpn_ip_vrfs_changed(old: &Config, new: &Config) -> bool {
+    !same_rows(&old.evpn_ip_vrfs, &new.evpn_ip_vrfs, |row| {
+        (row.vni, row.name.clone())
+    })
+}
+
+pub(crate) fn evpn_runtime_config_changed(old: &Config, new: &Config) -> bool {
+    evpn_instances_changed(old, new)
+        || evpn_ip_vrfs_changed(old, new)
         || old.ethernet_segments != new.ethernet_segments
         || old.evpn_core_isolation != new.evpn_core_isolation
 }
@@ -6642,7 +6692,7 @@ fn configured_peer_group_tcp_mss(config: &Config) -> BTreeMap<String, u16> {
         .collect()
 }
 
-fn tcp_mss_restart_required_changed(old: &Config, new: &Config) -> bool {
+pub(crate) fn tcp_mss_restart_required_changed(old: &Config, new: &Config) -> bool {
     static_tcp_mss_changed(old, new) || unnumbered::interface_only_tcp_mss_changed(old, new)
 }
 
@@ -8007,6 +8057,7 @@ pub fn describe_peer_group_changes(
     cmp_field!(next_hop_ownership);
     cmp_field!(interpret_rfc1997);
     cmp_field!(accept_origin_validation_state);
+    cmp_field!(retain_pre_policy);
     cmp_field!(rs_control_communities);
     cmp_field!(role);
     cmp_field!(strict_role);
@@ -8079,6 +8130,7 @@ pub fn copy_peer_group_file_only_fields(target: &mut PeerGroupConfig, source: &P
         next_hop_ownership,
         interpret_rfc1997,
         accept_origin_validation_state,
+        retain_pre_policy,
         rs_control_communities,
         role,
         strict_role,
@@ -8149,6 +8201,7 @@ pub fn copy_peer_group_file_only_fields(target: &mut PeerGroupConfig, source: &P
     target.next_hop_ownership = next_hop_ownership;
     target.interpret_rfc1997 = interpret_rfc1997;
     target.accept_origin_validation_state = accept_origin_validation_state;
+    target.retain_pre_policy = retain_pre_policy;
     target.rs_control_communities = rs_control_communities;
     target.role = role;
     target.strict_role = strict_role;

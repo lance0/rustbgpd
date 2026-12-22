@@ -3895,6 +3895,7 @@ mod authoritative_order;
 mod authoritative_reload;
 mod authoritative_scope;
 mod initial_member_replay;
+mod join_wait;
 mod large_events;
 mod member_replay_work;
 mod pcb_work;

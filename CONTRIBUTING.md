@@ -116,6 +116,9 @@ The recipes intentionally expose their direct commands:
 - `just check-bestpath` checks the [best-path model](formal/bestpath/README.md)
   in Lean and replays its cases through `rustbgpd-rib`. This optional local
   check requires elan.
+- `just check-aspa` checks the [ASPA path verification model](formal/aspa/README.md)
+  in Lean and replays its cases through `rustbgpd-rpki`. This optional local
+  check requires elan.
 - `just check-wire` checks the [Lean contracts for wire rules](formal/wire/README.md)
   and compares `rustbgpd-wire` with their models. This optional local check
   requires Lean 4.
@@ -130,6 +133,23 @@ The recipes intentionally expose their direct commands:
   with TLC, including completion under sustained input. It requires Java.
 - `just check-reload-model` checks the [reload generation model](formal/reload/README.md)
   with TLC. It is also optional, requires Java and takes about two minutes.
+- `just check-neighbor-run-state` checks the
+  [model of when one neighbor may run](formal/neighbor-run-state/README.md)
+  with TLC: enable and disable, prefix-limit stops, BFD and reload rollback.
+  It is also optional, requires Java and takes about a minute.
+- `just check-config-transaction` checks the
+  [config transaction model](formal/config-transaction/README.md) with TLC:
+  commit-confirm, the restart journal and failures at any step. It is also
+  optional, requires Java and takes about two minutes.
+- `just check-rtr` checks the [RPKI-to-Router model](formal/rtr/README.md) with
+  TLC: version fallback, resets, expiry and the merge of several caches. It is
+  also optional, requires Java and takes about a minute.
+- `just check-bfd` checks the [BFD model](formal/bfd/README.md) with TLC: two
+  ends with timer changes, polls, restarts, shutdowns and lost packets. It is
+  also optional, requires Java and takes about a minute.
+- `just check-update-groups` checks the [update group model](formal/update-groups/README.md)
+  with TLC: what each client has been sent when it falls behind, reconnects or
+  changes groups. It is also optional, requires Java and takes about a minute.
 - `just test-ignored` runs the `#[ignore]`d receipts that need no privileges,
   extra environment, or release build: the RIB sizing harnesses, the extended
   update-group fault corpus, the policy-set allocation receipts, the

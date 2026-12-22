@@ -393,3 +393,31 @@ disappeared after the transaction began.
 
 A native `ApplyConfigTransaction` or a history rollback still writes the document
 that the caller supplied or selected. The journal format is unchanged.
+
+## Amendment (2026-12-22): a revert does not depend on credential files
+
+The files named by gRPC listeners and gNMI dial-out targets were read again when
+the peer manager compared two configs, and when the config bridge derived the
+document of a transaction. A missing file therefore made an abort or an
+automatic revert fail and left the unconfirmed change live, and a file system
+that did not answer stopped the peer manager.
+
+Full validation, which reads these files, now belongs to the load of a config,
+before the peer manager or the bridge gets it: startup, SIGHUP, `diff`, `plan`,
+`apply`, a gNMI `Set` and a history rollback. The comparison and the bridge
+validate only the structure. A gNMI `Set` and the single-object commands cannot
+change a credential field, so the accepted document that they extend is not read
+again either. The bridge does not look up credential paths either: a commit
+keeps the protected files of the accepted config, and each candidate load
+resolves the credential paths itself.
+
+A revert restores a config that ran before the transaction, so it goes ahead
+even if that config names a file that is missing now. The alternative is an
+unconfirmed change that stays live. The check at abort or timeout remains, off
+the async workers and with its time limit. It decides whether a waiting edit is
+dropped, as the previous amendment describes, and it logs a warning if the
+restored file will be refused at the next start. An edit is dropped only if the
+running config does not fail for the same reason. The bridge no longer rejects a
+document because of a file, so the second staging attempt of the previous
+amendment is removed. If a file disappears between the check and the write, the
+edit stays in the file and the next start refuses it.

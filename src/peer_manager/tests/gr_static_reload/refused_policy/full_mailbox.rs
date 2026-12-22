@@ -750,7 +750,7 @@ async fn an_export_applies_when_routes_become_held_after_the_import(group: bool)
             config.import_policy = Some(deny_policy_chain());
             config.export_policy = Some(deny_policy_chain());
             let outcome = mgr.hot_update_peer_owned(config).await;
-            let applied = matches!(outcome, OwnedHotUpdatePeerOutcome::Success);
+            let applied = matches!(outcome, OwnedHotUpdatePeerOutcome::Success { .. });
             (applied, format!("{outcome:?}"))
         }
     };

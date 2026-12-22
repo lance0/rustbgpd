@@ -1,4 +1,4 @@
-# rpol decision corpus: 293 programs, 2153 cases. Regenerate with
+# rpol decision corpus: 306 programs, 2163 cases. Regenerate with
 # RPOL_DECISION_GOLDEN_BLESS=1 cargo test -p rustbgpd-policy --lib corpus_decisions_are_pinned
 
 ## constructs (cases exercising each)
@@ -221,7 +221,7 @@ ir.guard.origin-as-in-set 53
 ir.guard.as-path-in-set 7
 ir.guard.peer-as-in-set 8
 ir.guard.local-pref 16
-ir.guard.med 162
+ir.guard.med 172
 ir.guard.next-hop-eq 13
 ir.guard.next-hop-eq-peer 12
 ir.guard.next-hop-ne 11
@@ -241,7 +241,7 @@ ir.guard.exists 12
 ir.guard.local-in-asn-set 39
 ir.guard.local-in-community-set 15
 ir.guard.in-dataset 10
-ir.guard.and 312
+ir.guard.and 322
 ir.guard.or 15
 ir.guard.not 91
 ir.value.const 329
@@ -327,6 +327,18 @@ bench/scale/matrix/artifacts-rung2/rustbgpd/scenario/ixp-rustbgpd/gen-a.rpol = b
 bench/scale/matrix/artifacts-rung2/rustbgpd/scenario/ixp-rustbgpd/gen-b.rpol = bench/scale/matrix/artifacts-rung1/rustbgpd/scenario/gen-b.rpol
 bench/scale/matrix/artifacts-rung2/rustbgpd/scenario/ixp-rustbgpd/member.rpol = bench/scale/matrix/artifacts-rung1/rustbgpd/scenario/gen-a.rpol
 bench/scale/matrix/artifacts-rung2/rustbgpd/scenario/member.rpol = bench/scale/matrix/artifacts-rung1/rustbgpd/scenario/gen-a.rpol
+crates/policy/fuzz/seeds/rpol_format/address-membership.rpol = crates/policy/fuzz/seeds/rpol_compile/address-membership.rpol
+crates/policy/fuzz/seeds/rpol_format/any-community-twins.rpol = crates/policy/fuzz/seeds/rpol_compile/any-community-twins.rpol
+crates/policy/fuzz/seeds/rpol_format/arithmetic.rpol = crates/policy/fuzz/seeds/rpol_compile/lan-299-arithmetic.rpol
+crates/policy/fuzz/seeds/rpol_format/builtins.rpol = crates/policy/fuzz/seeds/rpol_compile/lan-299-builtins.rpol
+crates/policy/fuzz/seeds/rpol_format/extended-literals.rpol = crates/policy/fuzz/seeds/rpol_compile/extended-literals.rpol
+crates/policy/fuzz/seeds/rpol_format/functions.rpol = crates/policy/fuzz/seeds/rpol_compile/lan-304-functions.rpol
+crates/policy/fuzz/seeds/rpol_format/let-bindings.rpol = crates/policy/fuzz/seeds/rpol_compile/lan-302-let-bindings.rpol
+crates/policy/fuzz/seeds/rpol_format/let-shadowing.rpol = crates/policy/fuzz/seeds/rpol_compile/lan-302-let-shadowing.rpol
+crates/policy/fuzz/seeds/rpol_format/loops.rpol = crates/policy/fuzz/seeds/rpol_compile/lan-303-loops.rpol
+crates/policy/fuzz/seeds/rpol_format/nested-loops.rpol = crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol
+crates/policy/fuzz/seeds/rpol_format/path-fields.rpol = crates/policy/fuzz/seeds/rpol_compile/path-fields.rpol
+crates/policy/fuzz/seeds/rpol_format/rustbgpd-m80-policy.rpol = crates/policy/fuzz/seeds/rpol_compile/rustbgpd-m80-policy.rpol
 docs/artifacts/soak/soak-rs-flagship-20260816T062037Z/scenario/member.rpol = docs/artifacts/soak/soak-rs-flagship-20260816T062037Z/scenario/gen-a.rpol
 docs/artifacts/soak/soak-rs-flagship-20260911T184544Z/scenario/gen-a.rpol = docs/artifacts/soak/soak-rs-flagship-20260816T062037Z/scenario/gen-a.rpol
 docs/artifacts/soak/soak-rs-flagship-20260911T184544Z/scenario/gen-b.rpol = docs/artifacts/soak/soak-rs-flagship-20260816T062037Z/scenario/gen-b.rpol
@@ -594,6 +606,7 @@ crates/policy/fuzz/seeds/rpol_compile/rustbgpd-m80-policy.rpol | customer-in(300
 crates/policy/fuzz/seeds/rpol_compile/rustbgpd-m80-policy.rpol | edge-out | row edge-out no-leak => #1 reject
 crates/policy/fuzz/seeds/rpol_compile/rustbgpd-m80-policy.rpol | edge-out | row edge-out tag-and-med => #2 accept with set med 50; add community 65001:777
 crates/policy/fuzz/seeds/rpol_compile/rustbgpd-m80-policy.rpol | src-default | row src-default baseline => #1 continue with set local-pref 100
+crates/policy/fuzz/seeds/rpol_format/comments.rpol | p | row p t => #1 accept
 crates/policy/tests/decision_corpus/actions.rpol | applied-literal-after-computed | row applied-literal-after-computed t => #4 accept
 crates/policy/tests/decision_corpus/actions.rpol | applied-literal-after-computed | row applied-literal-after-computed t.2 => #1 continue with set local-pref route.local-pref * 2; set med route.med + 5
 crates/policy/tests/decision_corpus/actions.rpol | applied-literal-after-computed | row applied-literal-after-computed t.3.1/pin-med:#enter => #2 let #return = 0
@@ -1311,6 +1324,16 @@ crates/policy/fuzz/seeds/rpol_compile/rustbgpd-m80-policy.rpol | edge-out | m07-
 crates/policy/fuzz/seeds/rpol_compile/rustbgpd-m80-policy.rpol | edge-out | m08-host-routes => permit with set med 50; add community 65001:777
 crates/policy/fuzz/seeds/rpol_compile/rustbgpd-m80-policy.rpol | edge-out | m09-evpn => permit with set med 50; add community 65001:777
 crates/policy/fuzz/seeds/rpol_compile/rustbgpd-m80-policy.rpol | edge-out | m10-v6-bogon => permit with set med 50; add community 65001:777
+crates/policy/fuzz/seeds/rpol_format/comments.rpol | p | m01-v4-transit => permit
+crates/policy/fuzz/seeds/rpol_format/comments.rpol | p | m02-v4-invalid-long => permit
+crates/policy/fuzz/seeds/rpol_format/comments.rpol | p | m03-v6-tagged => permit
+crates/policy/fuzz/seeds/rpol_format/comments.rpol | p | m04-bare => permit
+crates/policy/fuzz/seeds/rpol_format/comments.rpol | p | m05-internal => permit
+crates/policy/fuzz/seeds/rpol_format/comments.rpol | p | m06-local-as-set => permit
+crates/policy/fuzz/seeds/rpol_format/comments.rpol | p | m07-default => permit
+crates/policy/fuzz/seeds/rpol_format/comments.rpol | p | m08-host-routes => permit
+crates/policy/fuzz/seeds/rpol_format/comments.rpol | p | m09-evpn => permit
+crates/policy/fuzz/seeds/rpol_format/comments.rpol | p | m10-v6-bogon => permit
 crates/policy/tests/decision_corpus/actions.rpol | test nested-then | branches => permit with set med 1
 crates/policy/tests/decision_corpus/actions.rpol | test nested-else | branches => permit with set med 2
 crates/policy/tests/decision_corpus/actions.rpol | test outer-else | branches => permit with set med 3
