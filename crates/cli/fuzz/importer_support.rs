@@ -80,8 +80,11 @@ fn assert_frr_deactivated_families_absent(source: &str, config_toml: &str) {
             continue;
         }
         if text == "exit" {
-            in_bgp = false;
-            af = None;
+            if af.is_some() {
+                af = None;
+            } else {
+                in_bgp = false;
+            }
             continue;
         }
         if let Some(rest) = text.strip_prefix("address-family ") {
