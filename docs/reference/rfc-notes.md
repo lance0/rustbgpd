@@ -419,7 +419,8 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
   [RFC 4724 §4.2](#42--procedures-for-the-receiving-speaker).
   A session that was Idle when the inbound connection arrived but establishes
   before it is replaced is kept too, and the inbound connection is closed
-  without a NOTIFICATION.
+  without a NOTIFICATION. The same happens if that session does not confirm
+  within 500 ms that it can be replaced, since it may have established.
 - The [TLA+ takeover model](../../formal/session-takeover/README.md) checks
   how the manager replaces one session with another while both can still act.
 - If the configured session's state cannot be read within the peer-query

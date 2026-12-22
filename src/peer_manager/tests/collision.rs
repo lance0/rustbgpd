@@ -1976,6 +1976,34 @@ async fn primary_established_before_its_inbound_replacement_is_kept() {
     );
 }
 
+/// The primary answered Idle but is then busy past the reply deadline for its
+/// conditional end, as behind a shared encode, and may have established. It is
+/// kept, and the inbound connection is closed.
+#[tokio::test]
+async fn primary_too_busy_to_confirm_its_inbound_replacement_is_kept() {
+    let (mut mgr, _rib_tx, _rib_rx) = replacement_residual_manager(SessionState::Idle);
+    let peer_addr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let primary = Arc::new(FakePeerCounters::default());
+    primary.hold_retirement.store(true, Ordering::SeqCst);
+    let kept = mgr.peers[&key(peer_addr)].session_id();
+    let handle = fake_peer_handle(peer_addr, SessionState::Idle, None, primary.clone());
+    mgr.peers.replace_handle(&key(peer_addr), handle, kept);
+
+    let (server, mut client) = super::inbound_admission::localhost_inbound_stream().await;
+    mgr.handle_inbound(server, sock(peer_addr), None, None)
+        .await;
+
+    assert_eq!(mgr.peers[&key(peer_addr)].session_id(), kept);
+    assert_eq!(primary.shutdown.load(Ordering::SeqCst), 0);
+    let mut buf = [0; 1];
+    let read = tokio::time::timeout(Duration::from_secs(5), client.read(&mut buf)).await;
+    assert_eq!(
+        read.unwrap().unwrap(),
+        0,
+        "the inbound connection is closed"
+    );
+}
+
 /// The primary is busy past the manager's reply deadline for the dump. The
 /// manager keeps it and closes the candidate, and the timed-out dump must
 /// then never act: a primary that reads it later keeps running, so the
