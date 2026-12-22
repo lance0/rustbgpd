@@ -126,9 +126,9 @@ IPv4/IPv6 `Prefix` routes.
     agree: an IPv4 tenant prefix under an IPv6 VTEP is refused at
     origination and dropped at import. Both IPv6 receipts are single-homed;
     a multi-homed IPv6 underlay is untested here. Still ahead: Linux
-    softswitch local-bias split-horizon, true shared-VNI / non-zero Ethernet
-    Tag service,
-    managed netdev ergonomics, SMET service procedures, route types 7–11, PBB-EVPN,
+    softswitch local-bias split-horizon, multi-homed VLAN-aware bundle
+    members, locally assigned VNIs, Type 5 routes with a non-zero Ethernet
+    Tag, SMET service procedures, route types 7–11, PBB-EVPN,
     multicast EVPN, MPLS/SRv6 service
     encapsulation, and VPWS/E-Tree remain demand-shaped service-provider
     breadth, not part of the current VXLAN/Linux alpha lane. See
@@ -579,12 +579,25 @@ member individually.
 | ORIGIN | Yes | Yes | Yes | Yes | Yes |
 | MED | Yes | Yes | Yes | Yes | Yes |
 | eBGP over iBGP | Yes | Yes | Yes | Yes | Yes |
-| CLUSTER_LIST length | Yes | Yes | Yes | Yes | Yes |
-| ORIGINATOR_ID | Yes | Yes | Yes | Yes | Yes |
-| Stale route demotion (GR) | Yes | Yes | Yes | Yes | Yes |
-| RPKI preference | Yes | Yes | Yes | Yes | Yes |
-| AIGP | No | Yes | Yes | Yes | No |
-| Multipath/ECMP | Yes[^multipath] | Yes | Yes | Yes | Yes |
+| CLUSTER_LIST length | Yes | Yes | Yes | No[^gobgp-bestpath] | Yes |
+| ORIGINATOR_ID | Yes | Yes | Yes | No[^gobgp-bestpath] | Yes |
+| Stale route demotion | GR and LLGR | LLGR[^frr-stale] | LLGR | LLGR | No |
+| RPKI preference (built-in step)[^rpki-step] | Yes | No | No | No | No |
+| AIGP | No | Yes | Yes | No[^gobgp-bestpath] | No |
+| Multipath/ECMP | Yes[^multipath] | Yes | Yes | Yes | Add-Path send only[^openbgpd-ecmp] |
+
+[^gobgp-bestpath]: GoBGP v4.12.0 carries `CLUSTER_LIST`, `ORIGINATOR_ID` and
+    `AIGP` and uses the first two for reflection loop checks, but its [path
+    comparison](https://github.com/osrg/gobgp/blob/v4.12.0/internal/pkg/table/destination.go#L440-L540)
+    does not read them. The router-ID step compares the advertising peer's ID.
+    [^frr-stale]: FRR 10.7.1 ranks paths carrying `LLGR_STALE` last. An
+    ordinary graceful-restart stale path loses only at the final
+    neighbor-address tiebreak. [^rpki-step]: FRR 10.7.1, BIRD 3.3.3 and
+    2.19.3, GoBGP v4.12.0 and OpenBGPD 9.3 apply RPKI origin state through
+    policy, for example by rejecting Invalid routes or setting LOCAL_PREF.
+    [^openbgpd-ecmp]: OpenBGPD 9.3 identifies equal-cost paths and can send
+    them with `announce add-path send ecmp`; it installs only the best path in
+    the kernel routing table.
 
 [^multipath]: Classic unicast multipath/ECMP FIB install ships (ADR-0066):
     `[[fib_tables]].maximum_paths` selects N equal-cost BGP paths per prefix
