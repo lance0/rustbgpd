@@ -54,6 +54,14 @@ enum ActiveSessionRegistration {
     CollisionFailback,
 }
 
+/// How the current session handles one family's stale helper keys.
+#[derive(Clone, Copy)]
+enum HelperWithdrawal {
+    Retire,
+    WaitForReconnect,
+    Send { add_path: bool },
+}
+
 /// The source owner fences a successor until its last incumbent withdrawal.
 pub(super) enum AfterDeparture {
     Expiry,
@@ -1843,6 +1851,39 @@ impl RibManager {
         }
     }
 
+    fn helper_withdrawal_mode(
+        &self,
+        peer: PeerId,
+        family: (Afi, Safi),
+        snapshot: &dyn crate::update::ExactExportSnapshot,
+    ) -> HelperWithdrawal {
+        if self.helper_stale_family_retired(peer, family) {
+            return HelperWithdrawal::Retire;
+        }
+        // PeerUp lists Add-Path limits for announcements only. Withholding
+        // IPv6 for lack of a next hop does not change MP_UNREACH encoding.
+        if let Some((_, reason)) = self
+            .registered_withheld_families(peer)
+            .iter()
+            .find(|(withheld, _)| *withheld == family)
+        {
+            // Scoped IPv4 without Extended Next Hop has no withdrawal
+            // encoding. Keep the key until another session or its marker.
+            if *reason == crate::ExactExportErrorCode::Ipv4RequiresExtendedNextHop {
+                return HelperWithdrawal::WaitForReconnect;
+            }
+            return HelperWithdrawal::Send {
+                add_path: snapshot.withheld_family_add_path(family),
+            };
+        }
+        HelperWithdrawal::Send {
+            add_path: self
+                .peer_add_path_send_families
+                .get(&peer)
+                .is_some_and(|families| families.contains(&family)),
+        }
+    }
+
     fn flush_ready_helper_stale_exempt(&mut self, peers: &[PeerId], changed: &HashSet<Prefix>) {
         for &peer in peers {
             // An independent UPDATE can apply between departure batches.
@@ -1878,42 +1919,33 @@ impl RibManager {
             } else {
                 (carried.orf_blocked.clone(), carried.gate_blocked.clone())
             };
-            let add_path = self.peer_add_path_send_families.get(&peer);
-            // Keys follow the current session's Add-Path mode: without it,
-            // every path of the ended session is the prefix's one key. A key
-            // the session advertises is its own now. One whose prefix still
-            // has a route, or whose family an ORF gate holds, waits.
+            let snapshot = encoder.snapshot();
             // Each wire row with the carried keys it withdraws: without
             // Add-Path, every path of a prefix is its one row.
             let mut withdraw = std::collections::BTreeMap::<ExemptKey, Vec<ExemptKey>>::new();
             let mut done = Vec::new();
             let mut refreshed = Vec::new();
-            // Whether each family's keys retire depends only on the family.
-            let mut retired_families: Vec<((Afi, Safi), bool)> = Vec::new();
+            let mut modes = Vec::new();
             for key in candidates {
                 self.replacement_checkpoint_at("helper_stale_exempt", false);
                 let family = key.family();
-                // A key is withdrawn only while our End-of-RIB for its family
-                // is held (a selection gate, staged or not, or replay grace),
-                // and retires once that End-of-RIB can no longer be held or
-                // has gone out. A family whose End-of-RIB may still be held
-                // later keeps its keys until then.
-                let retired = if let Some(&(_, retired)) =
-                    retired_families.iter().find(|(seen, _)| *seen == family)
+                let mode = if let Some(&(_, mode)) = modes.iter().find(|(seen, _)| *seen == family)
                 {
-                    retired
+                    mode
                 } else {
-                    let retired = self.helper_stale_family_retired(peer, family);
-                    retired_families.push((family, retired));
-                    retired
+                    let mode = self.helper_withdrawal_mode(peer, family, snapshot.as_ref());
+                    modes.push((family, mode));
+                    mode
                 };
-                if retired {
-                    done.push(key);
-                    continue;
-                }
-                let keyed = add_path.is_some_and(|families| families.contains(&family));
-                let row = match key {
-                    ExemptKey::Unicast(prefix, _) if !keyed => ExemptKey::Unicast(prefix, 0),
+                let row = match (mode, &key) {
+                    (HelperWithdrawal::Retire, _) => {
+                        done.push(key);
+                        continue;
+                    }
+                    (HelperWithdrawal::WaitForReconnect, _) => continue,
+                    (HelperWithdrawal::Send { add_path: false }, ExemptKey::Unicast(prefix, _)) => {
+                        ExemptKey::Unicast(*prefix, 0)
+                    }
                     _ => key.clone(),
                 };
                 let Some(advertised) = self.advertises_exempt_row(peer, &row) else {
@@ -1941,7 +1973,6 @@ impl RibManager {
                     withdraw.entry(row).or_default().push(key);
                 }
             }
-            let snapshot = encoder.snapshot();
             if !refreshed.is_empty() {
                 self.record_hold_exempt_withdrawn(
                     super::HoldWithdrawOwner::Peer(peer),
@@ -2229,7 +2260,7 @@ impl RibManager {
 
     /// The later session did not negotiate `family`, so the helper drops its
     /// stale rows itself (RFC 4724 §4.2). A negotiated family this session
-    /// withholds from export still takes withdrawals.
+    /// withholds from export keeps its keys even if it cannot withdraw them.
     fn helper_stale_family_absent(&self, peer: PeerId, family: (Afi, Safi)) -> bool {
         self.helper_stale_session_replaced(peer)
             && self
