@@ -2483,16 +2483,15 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             .map(|(name, port)| (port.ifindex, name.as_str()))
             .collect();
         self.prune_missing_bridge_port_permanent_failures(&snapshot, &port_names);
+        self.forget_refusals_of_other_port_states(
+            &new_bum_plan,
+            &ac_resolution.managed,
+            snapshot.link_dump_incomplete,
+        );
         // On a complete dump, a port that replaced an earlier link under the
         // same ifindex must not inherit the old port's confirmed flags,
         // backoff, or permanent failure suppression.
         if !snapshot.link_dump_incomplete {
-            let suppress = crate::bum_filter::BumPortFlags::suppress_all();
-            self.state.bum_refusals.retain(|&ifindex, _| {
-                new_bum_plan
-                    .iter()
-                    .any(|plan| plan.ifindex == ifindex && plan.flags == suppress)
-            });
             for plan in &new_bum_plan {
                 let replaced = self
                     .state
@@ -2710,7 +2709,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             &intent.managed_netdevs,
             &snapshot,
         ));
-        self.prune_stale_managed_permanent_failures(&intent.managed_netdevs, &snapshot);
+        self.prune_stale_managed_permanent_failures(&plan, &snapshot);
 
         let attempted_managed_netdev_op = plan.ops.iter().any(|op| {
             matches!(
@@ -8138,6 +8137,42 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         }
     }
 
+    /// A refusal is about the state that the port had to take. Once the port
+    /// must take another one, forget it, whether or not that needs a write:
+    /// the refused state never took effect, so there may be nothing to undo.
+    /// A port without a plan goes back to flooding and forwarding, but an
+    /// incomplete link list can hide its plan.
+    fn forget_refusals_of_other_port_states(
+        &mut self,
+        bum_plan: &[crate::bum_filter::BumPortFlagPlan],
+        ac_managed: &BTreeMap<u32, crate::ac_gate::AcGateManagedPort>,
+        incomplete: bool,
+    ) {
+        use crate::bum_filter::BumPortFlags;
+        let flags: BTreeMap<u32, BumPortFlags> = bum_plan
+            .iter()
+            .map(|plan| (plan.ifindex, plan.flags))
+            .collect();
+        let flags = |ifindex: &u32| {
+            let unplanned = (!incomplete).then(BumPortFlags::allow_all);
+            flags.get(ifindex).copied().or(unplanned)
+        };
+        self.state.bum_refusals.retain(|ifindex, _| {
+            flags(ifindex).is_none_or(|flags| flags == BumPortFlags::suppress_all())
+        });
+        self.state.bum_permanent_failures.retain(|&ifindex, op| {
+            flags(&ifindex)
+                .is_none_or(|flags| *op == DataplaneOp::SetBumPortFlags { ifindex, flags })
+        });
+        self.state
+            .ac_gate_permanent_failures
+            .retain(|&ifindex, op| {
+                let port = ac_managed.get(&ifindex).map(|port| port.blocked);
+                port.or((!incomplete).then_some(false))
+                    .is_none_or(|blocked| *op == DataplaneOp::SetAcPortState { ifindex, blocked })
+            });
+    }
+
     fn prune_stale_fdb_permanent_failures(&mut self, desired: &RemoteMacTable) {
         let owned = &self.state.owned;
         self.state
@@ -8219,68 +8254,21 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         }
     }
 
-    /// LAN-290 counterpart for the managed-netdev suppression map. A
-    /// suppressed Create stays live while its name is still desired in
-    /// its class; a suppressed Remove stays live while the link still
-    /// exists in the kernel and is not desired (i.e. the orphan-reap
-    /// Remove could still be emitted). Everything else — withdrawn
-    /// intent, links deleted out of band — is pruned so a later
-    /// same-shape re-add is retried without a daemon restart. An incomplete
-    /// link list prunes nothing, because it can hide the link or its parent.
-    fn prune_stale_managed_permanent_failures(
-        &mut self,
-        managed: &ManagedNetdevTable,
-        snapshot: &KernelSnapshot,
-    ) {
-        if self.state.managed_permanent_failures.is_empty() || snapshot.link_dump_incomplete {
+    /// The counterpart for managed devices. A failed operation is planned again
+    /// in every pass that still wants it, so one that is missing from the plan
+    /// is over: withdrawn intent, or a link created or deleted out of band. It
+    /// is tried again if it comes back. An incomplete link list prunes nothing,
+    /// because it can hide the link or its parent.
+    fn prune_stale_managed_permanent_failures(&mut self, plan: &Plan, snapshot: &KernelSnapshot) {
+        if snapshot.link_dump_incomplete {
             return;
         }
-
-        let bridges: BTreeSet<&str> = managed.bridges().map(|n| n.name.as_str()).collect();
-        let vxlans: BTreeSet<&str> = managed.vxlans().map(|n| n.name.as_str()).collect();
-        let svd_vxlans: BTreeSet<&str> = managed.svd_vxlans().map(|n| n.name.as_str()).collect();
-        let vrfs: BTreeSet<&str> = managed.vrfs().map(|n| n.name.as_str()).collect();
-        let l3vxlans: BTreeSet<&str> = managed.l3vxlans().map(|n| n.name.as_str()).collect();
-        let vlan_uppers: BTreeSet<&str> = managed.vlan_uppers().map(|n| n.name.as_str()).collect();
-
         let before = self.state.managed_permanent_failures.len();
         self.state.managed_permanent_failures.retain(|_, failure| {
-            if let Some(blocker) = &failure.blocker
-                && managed_parent_blocker(&failure.op, snapshot) != Some(blocker)
-            {
-                return false;
-            }
-            match &failure.op {
-                DataplaneOp::CreateManagedBridge { name, .. } => bridges.contains(name.as_str()),
-                DataplaneOp::RemoveManagedBridge { name, .. } => {
-                    !bridges.contains(name.as_str()) && snapshot.links.contains_key(name)
-                }
-                DataplaneOp::CreateManagedVxlan { name, .. } => vxlans.contains(name.as_str()),
-                DataplaneOp::RemoveManagedVxlan { name, .. } => {
-                    !vxlans.contains(name.as_str()) && snapshot.vxlans.contains_key(name)
-                }
-                DataplaneOp::CreateManagedSvdVxlan { name, .. } => {
-                    svd_vxlans.contains(name.as_str())
-                }
-                DataplaneOp::RemoveManagedSvdVxlan { name, .. } => {
-                    !svd_vxlans.contains(name.as_str()) && snapshot.vxlans.contains_key(name)
-                }
-                DataplaneOp::CreateManagedVrf { name, .. } => vrfs.contains(name.as_str()),
-                DataplaneOp::RemoveManagedVrf { name, .. } => {
-                    !vrfs.contains(name.as_str()) && snapshot.vrfs.contains_key(name)
-                }
-                DataplaneOp::CreateManagedL3Vxlan { name, .. } => l3vxlans.contains(name.as_str()),
-                DataplaneOp::RemoveManagedL3Vxlan { name, .. } => {
-                    !l3vxlans.contains(name.as_str()) && snapshot.vxlans.contains_key(name)
-                }
-                DataplaneOp::CreateManagedVlanUpper { name, .. } => {
-                    vlan_uppers.contains(name.as_str())
-                }
-                DataplaneOp::RemoveManagedVlanUpper { name, .. } => {
-                    !vlan_uppers.contains(name.as_str()) && snapshot.vlan_uppers.contains_key(name)
-                }
-                _ => true,
-            }
+            plan.ops.contains(&failure.op)
+                && failure.blocker.as_ref().is_none_or(|blocker| {
+                    managed_parent_blocker(&failure.op, snapshot) == Some(blocker)
+                })
         });
         let removed = before.saturating_sub(self.state.managed_permanent_failures.len());
         if removed > 0 {
@@ -19094,6 +19082,145 @@ mod accepted_probe_tests {
             .with_subscriber(sub)
             .await;
         }
+    }
+
+    /// Publish `intent` and run one pass over it.
+    async fn pass_with(
+        actor: &mut ReconcileActor<crate::in_memory::InMemoryDataplane>,
+        intent: DataplaneIntent,
+    ) {
+        actor.intent_rx = tokio::sync::watch::channel(Arc::new(intent)).1;
+        actor.reconcile_once_for_test().await;
+        tokio::time::advance(Duration::from_secs(10)).await;
+    }
+
+    /// Refusals belong to the role that asked for them. The port floods again
+    /// by role without a write, because the refused flags never took effect,
+    /// and that change ends the count and the permanent failure all the same.
+    #[tokio::test(start_paused = true)]
+    async fn refused_suppression_starts_over_after_a_role_change_without_a_write() {
+        for (refusals, incomplete) in [(2, true), (2, false), (3, true), (3, false)] {
+            let case = format!("{refusals} refusals, incomplete: {incomplete}");
+            let (mut actor, handle) = confirmed_bum_port(rustbgpd_evpn::DfRole::Df).await;
+            let role = |role| bum_intent_for_bridge("br100", role);
+            for _ in 0..refusals {
+                handle.inject_failure_kernel_too_old(Some(suppress_eth2()));
+                pass_with(&mut actor, role(rustbgpd_evpn::DfRole::NonDf)).await;
+            }
+            let permanent = actor.state.bum_permanent_failures.contains_key(&10);
+            assert_eq!(permanent, refusals == 3, "{case}");
+
+            let writes = handle.apply_count();
+            handle.set_link_dump_incomplete(incomplete);
+            pass_with(&mut actor, role(rustbgpd_evpn::DfRole::Df)).await;
+            handle.set_link_dump_incomplete(false);
+            assert_eq!(handle.apply_count(), writes, "{case}");
+
+            handle.inject_failure_kernel_too_old(Some(suppress_eth2()));
+            pass_with(&mut actor, role(rustbgpd_evpn::DfRole::NonDf)).await;
+            assert_eq!(handle.apply_count(), writes + 1, "{case}");
+            pass_with(&mut actor, role(rustbgpd_evpn::DfRole::NonDf)).await;
+            assert!(eth2_is_suppressed(&handle), "{case}");
+        }
+    }
+
+    /// The same for the whole-port block.
+    #[tokio::test(start_paused = true)]
+    async fn refused_port_block_starts_over_after_a_state_change_without_a_write() {
+        use rustbgpd_evpn::AcGateState::{Blocked, Forwarding};
+        for incomplete in [false, true] {
+            let dp = crate::in_memory::InMemoryDataplane::new();
+            let handle = dp.handle();
+            handle.set_links(port_test_bridge_links("br100", vec![10]));
+            report_flooding(&handle);
+            let (mut actor, _intent_tx) = port_test_actor(dp, DataplaneIntent::empty());
+            let block = DataplaneOp::SetAcPortState {
+                ifindex: 10,
+                blocked: true,
+            };
+            handle.inject_failure_permission_denied(Some(block));
+            for _ in 0..2 {
+                pass_with(&mut actor, ac_intent_for_port("eth2", Blocked)).await;
+                assert_eq!(handle.apply_count(), 1, "{incomplete}");
+            }
+            handle.set_link_dump_incomplete(incomplete);
+            pass_with(&mut actor, ac_intent_for_port("eth2", Forwarding)).await;
+            handle.set_link_dump_incomplete(false);
+            assert_eq!(handle.apply_count(), 1, "{incomplete}");
+            pass_with(&mut actor, ac_intent_for_port("eth2", Blocked)).await;
+            assert_eq!(handle.apply_count(), 2, "{incomplete}");
+        }
+    }
+
+    /// An incomplete list that hides the port says nothing about its role.
+    #[tokio::test(start_paused = true)]
+    async fn refusal_for_a_hidden_port_is_kept() {
+        let block = DataplaneOp::SetAcPortState {
+            ifindex: 10,
+            blocked: true,
+        };
+        for (op, intent) in [
+            (
+                suppress_eth2(),
+                bum_intent_for_bridge("br100", rustbgpd_evpn::DfRole::NonDf),
+            ),
+            (
+                block,
+                ac_intent_for_port("eth2", rustbgpd_evpn::AcGateState::Blocked),
+            ),
+        ] {
+            let dp = crate::in_memory::InMemoryDataplane::new();
+            let handle = dp.handle();
+            show_port(&handle, Some("eth2"));
+            let (mut actor, _intent_tx) = port_test_actor(dp, intent);
+            for _ in 0..3 {
+                handle.inject_failure_kernel_too_old(Some(op.clone()));
+                actor.reconcile_once_for_test().await;
+                tokio::time::advance(Duration::from_secs(10)).await;
+            }
+            let writes = handle.apply_count();
+            handle.set_link_dump_incomplete(true);
+            handle.edit_next_dump(|snapshot| {
+                snapshot.links.clear();
+                snapshot.bridge_ports.clear();
+            });
+            actor.reconcile_once_for_test().await;
+            handle.set_link_dump_incomplete(false);
+            tokio::time::advance(Duration::from_secs(10)).await;
+            actor.reconcile_once_for_test().await;
+            assert_eq!(handle.apply_count(), writes, "{op:?}");
+        }
+    }
+
+    /// The same for a managed device that somebody else creates and removes
+    /// again after the daemon was refused.
+    #[tokio::test(start_paused = true)]
+    async fn refused_managed_device_starts_over_after_it_existed() {
+        let dp = crate::in_memory::InMemoryDataplane::new();
+        let handle = dp.handle();
+        let mut intent = DataplaneIntent::empty();
+        intent.managed_netdevs = Arc::new(ManagedNetdevTable::from_bridge_map(
+            "leaf-1".into(),
+            BTreeMap::from([("br100".into(), false)]),
+        ));
+        let (mut actor, _intent_tx) = port_test_actor(dp, intent);
+        handle.inject_failure_permission_denied(Some(DataplaneOp::CreateManagedBridge {
+            name: "br100".into(),
+            vlan_filtering: false,
+            ownership_stamp: "rustbgpd:bridge:leaf-1:br100".into(),
+        }));
+        for _ in 0..2 {
+            actor.reconcile_once_for_test().await;
+            assert_eq!(handle.apply_count(), 1);
+        }
+        handle.edit_next_dump(|snapshot| {
+            snapshot.links = port_test_bridge_links("br100", Vec::new());
+        });
+        actor.reconcile_once_for_test().await;
+        assert_eq!(handle.apply_count(), 1);
+        assert!(actor.state.current_apply_failures.is_empty());
+        actor.reconcile_once_for_test().await;
+        assert_eq!(handle.apply_count(), 2);
     }
 
     /// Permissions do not come back on their own: one attempt, one warning.
