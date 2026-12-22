@@ -149,6 +149,7 @@ async fn dataset_refresh_distinguishes_partial_delivery_from_lost_acknowledgemen
             .soft_reset_in_reporting_delivery(
                 key(peer),
                 vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)],
+                true,
             )
             .await
             .expect_err("scripted refresh failure");
@@ -157,6 +158,73 @@ async fn dataset_refresh_distinguishes_partial_delivery_from_lost_acknowledgemen
             failure.delivery_began,
             accepted_first || drop_reply || report_timeout
         );
+    }
+}
+
+/// A peer without Route Refresh whose session kept all of IPv6 but not all of
+/// IPv4: the family that cannot be re-evaluated does not cost the other one its
+/// re-evaluation, and the failure still names what was left out.
+#[tokio::test]
+async fn a_refused_family_does_not_stop_the_refresh_of_the_next() {
+    use rustbgpd_transport::PeerCommandError;
+    let ipv4 = (Afi::Ipv4, Safi::Unicast);
+    let ipv6 = (Afi::Ipv6, Safi::Unicast);
+    for (refused, ends, keeps_input) in [
+        (vec![ipv4], false, true),
+        (vec![ipv4, ipv6], false, true),
+        (vec![ipv4], true, true),
+        (vec![ipv4, ipv6], false, false),
+    ] {
+        let mut manager = test_peer_manager();
+        let peer: IpAddr = "10.0.0.9".parse().unwrap();
+        let (commands, mut receiver) = mpsc::channel(8);
+        let (asked, mut requests) = mpsc::unbounded_channel();
+        let scripted = refused.clone();
+        let session = tokio::spawn(async move {
+            while let Some(command) = receiver.recv().await {
+                if let PeerCommand::SendRouteRefresh {
+                    afi, safi, reply, ..
+                } = command
+                {
+                    asked.send((afi, safi)).unwrap();
+                    let _ = reply.send(if ends {
+                        Err(PeerCommandError::NotEstablished)
+                    } else if scripted.contains(&(afi, safi)) {
+                        Err(PeerCommandError::RouteRefreshUnsupported)
+                    } else {
+                        Ok(())
+                    });
+                }
+            }
+            Ok(())
+        });
+        insert_test_managed_peer(
+            &mut manager,
+            peer,
+            PeerHandle::from_parts(commands, session),
+            false,
+        );
+        let configured = &mut manager.peers.get_mut(&key(peer)).unwrap().transport_config;
+        configured.retain_pre_policy = keeps_input;
+        let failure = manager
+            .soft_reset_in_reporting_delivery(key(peer), vec![ipv4, ipv6], true)
+            .await
+            .expect_err("one family was refused");
+        let mut requested = Vec::new();
+        while let Ok(family) = requests.try_recv() {
+            requested.push(family);
+        }
+        if ends || !keeps_input {
+            assert_eq!(requested, vec![ipv4], "one answer stands for both");
+            continue;
+        }
+        assert_eq!(requested, vec![ipv4, ipv6]);
+        assert!(failure.refused && !failure.acknowledgement_lost);
+        assert_eq!(failure.delivery_began, refused.len() == 1);
+        let error = failure.error.to_string();
+        for (family, name) in [(ipv4, "Ipv4"), (ipv6, "Ipv6")] {
+            assert_eq!(error.contains(name), refused.contains(&family), "{error}");
+        }
     }
 }
 
@@ -2011,6 +2079,7 @@ async fn pending_refresh_re_arms_when_peer_still_not_established() {
                 rfc8212_external: false,
                 tcp_ao_protected: false,
                 accepted_dynamic_range: None,
+                next_dynamic_range: None,
                 pending_refresh: true,
                 pending_export_apply: false,
                 tcp_ao_rotation: TcpAoRotationStatus::default(),
@@ -2199,10 +2268,13 @@ async fn channel_full_disable_peer_returns_timeout_instead_of_wedging_manager() 
         result.is_err(),
         "full session command channel must surface as a failed disable, not a silent success"
     );
-    let err = format!("{}", result.unwrap_err());
+    let err = result.unwrap_err();
     assert!(
-        err.contains("timed out") && err.contains("stop"),
-        "error should preserve the channel-full stop timeout detail: {err}"
+        matches!(
+            err,
+            rustbgpd_api::peer_types::PeerLifecycleError::DeadlineExceeded(_)
+        ),
+        "the peer is disabled and its session has not stopped: {err:?}"
     );
     assert!(
         !mgr.peers
@@ -3004,7 +3076,9 @@ fn revalidating_peer_handle(
                     revalidate.fetch_add(1, Ordering::SeqCst);
                     let _ = reply.send(answer.clone());
                 }
-                PeerCommand::SendRouteRefresh { afi, safi, reply } => {
+                PeerCommand::SendRouteRefresh {
+                    afi, safi, reply, ..
+                } => {
                     route_refresh.lock().unwrap().push((afi, safi));
                     let _ = reply.send(Ok(()));
                 }
@@ -3119,7 +3193,9 @@ async fn local_revalidation_refreshes_a_peer_with_an_unfired_policy_refresh() {
                 | PeerCommand::UpdateExportPolicy { reply, .. } => {
                     let _ = reply.send(Ok(()));
                 }
-                PeerCommand::SendRouteRefresh { afi, safi, reply } => {
+                PeerCommand::SendRouteRefresh {
+                    afi, safi, reply, ..
+                } => {
                     // The policy-change refresh fails; later ones are sent.
                     if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
                         let _ = reply.send(Err(PeerCommandError::NotEstablished));

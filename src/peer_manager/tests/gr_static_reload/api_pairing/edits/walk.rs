@@ -176,7 +176,7 @@ enum Change {
     Confirmed,
 }
 
-struct Client {
+pub(super) struct Client {
     socket: TcpStream,
     buf: BytesMut,
     announced: BTreeSet<Ipv4Prefix>,
@@ -220,7 +220,7 @@ impl Client {
         self.socket.write_all(&encoded).await.is_ok()
     }
 
-    async fn connect(peers: &mpsc::Sender<PeerManagerCommand>) -> Option<Self> {
+    pub(super) async fn connect(peers: &mpsc::Sender<PeerManagerCommand>) -> Option<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let socket = TcpStream::connect(listener.local_addr().unwrap());
         let (socket, accepted) = tokio::join!(socket, listener.accept());
@@ -248,7 +248,7 @@ impl Client {
     }
 
     /// The whole table, or `None` once the session has ended.
-    async fn table(&mut self) -> Option<BTreeSet<Ipv4Prefix>> {
+    pub(super) async fn table(&mut self) -> Option<BTreeSet<Ipv4Prefix>> {
         let request = RouteRefreshMessage::new(Afi::Ipv4, Safi::Unicast);
         if !self.send(&Message::RouteRefresh(request)).await {
             return None;

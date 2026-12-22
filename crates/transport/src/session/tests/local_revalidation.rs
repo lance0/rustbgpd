@@ -7,6 +7,8 @@ use crate::{ImportRevalidation, ValidationDelta};
 use rustbgpd_rpki::{AspaRecord, AspaTable, ValidationSnapshot, VrpEntry, VrpTable};
 use tokio::sync::watch;
 
+mod pre_policy;
+
 const VALID: [u8; 4] = [192, 0, 2, 0];
 const INVALID: [u8; 4] = [198, 51, 100, 0];
 const OTHER: [u8; 4] = [203, 0, 113, 0];
@@ -455,6 +457,25 @@ async fn reject_bound_overflow_falls_back_to_route_refresh() {
     );
 }
 
+/// Without `retain_pre_policy` a peer that cannot refresh keeps its session and
+/// the last import result when the bound is passed.
+#[tokio::test]
+async fn reject_bound_overflow_never_resets_the_session() {
+    let mut f = fixture(vrps(vec![vrp(INVALID, 65099)]), deny_invalid(true)).await;
+    install_test_negotiated_session(&mut f.session, negotiated_session(65002, false));
+    f.session
+        .validation_retention
+        .as_mut()
+        .unwrap()
+        .set_reject_limit(0);
+    f.announce(VALID).await;
+    f.session.revalidate_import(&ValidationDelta::Rpki(None));
+    assert!(f.session.revalidation_pending());
+    f.announce(INVALID).await;
+    assert!(!f.session.begin_retention_turn().0);
+    assert_eq!(f.session.fsm.state(), SessionState::Established);
+}
+
 #[tokio::test]
 async fn session_reset_clears_retained_input() {
     let mut f = fixture(vrps(vec![vrp(INVALID, 65099)]), deny_invalid(true)).await;
@@ -484,8 +505,12 @@ async fn enhanced_refresh_window_sweeps_unreplayed_retained_input() {
     )
     .await;
     assert_eq!(f.rib_routes(), (vec![], vec![]));
-    // EoRR without a replay: the peer stopped announcing it.
+    // EoRR without a replay: even before reclamation it cannot come back.
     f.session.end_refresh_accounting(Afi::Ipv4, Safi::Unicast);
+    f.revalidate(vrps(vec![vrp(INVALID, 65002)]), ValidationDelta::Rpki(None))
+        .await;
+    assert_eq!(f.rib_routes(), (vec![], vec![]));
+    f.session.advance_retention(false).await;
     assert_eq!(f.retained(INVALID), None);
 }
 
@@ -679,6 +704,7 @@ async fn parked_validation_keeps_refresh_delivery(complete: bool) {
                 .send(PeerCommand::SendRouteRefresh {
                     afi: family.0,
                     safi: family.1,
+                    replay_retained: false,
                     reply,
                 })
                 .await

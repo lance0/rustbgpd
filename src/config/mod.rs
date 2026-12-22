@@ -44,14 +44,14 @@ use rustbgpd_wire::{
     LargeCommunity, MacAddress, Prefix, RouteDistinguisher, Safi,
 };
 
-#[cfg(test)]
-pub(crate) use resolution::POLICY_RESOLUTIONS;
 pub(crate) use resolution::UnpolicedEbgpBoundary;
 #[allow(
     unused_imports,
     reason = "preserve the crate::config helper path for sibling modules; the binary mirror has no local importer"
 )]
 pub(crate) use resolution::reserved_rfc8212_deny_chain;
+#[cfg(test)]
+pub(crate) use resolution::{CLUSTER_ID_NEIGHBOR_VISITS, POLICY_RESOLUTIONS};
 #[allow(
     unused_imports,
     reason = "preserve the public crate::config API for library consumers; the binary mirror cannot observe external use"
@@ -424,7 +424,7 @@ pub(crate) struct CandidateSourceLimits {
     /// config file (it can hold inline secrets) and its credential files.
     /// The packaged layout keeps them in the same directory as the policy.
     /// Canonical as of accept and kept across API commits
-    /// ([`Self::inherit`]); each load adds what `credential_files` resolve to
+    /// ([`Self::for_commit`]); each load adds what `credential_files` resolve to
     /// by then ([`Self::for_load`]). Nothing removes an entry before the next
     /// accepted reload.
     protected_files: Vec<PathBuf>,
@@ -474,22 +474,18 @@ impl CandidateSourceLimits {
         limits
     }
 
-    /// Carry what `accepted` resolved into limits rebuilt for an API commit
-    /// on top of it: its roots as they were, and every file it protected in
-    /// addition to those resolved now. A commit reloads no credential, so a
-    /// file the accepted config protected can still be the live one after
-    /// its symlink was rotated.
-    fn inherit(&mut self, accepted: &Self) {
-        self.configured_roots.clone_from(&accepted.configured_roots);
-        self.roots.clone_from(&accepted.roots);
-        self.root_files.clone_from(&accepted.root_files);
-        for file in &accepted.protected_files {
-            if !self.protected_files.contains(file) {
-                self.protected_files.push(file.clone());
-            }
+    /// The limits of an API commit on top of these: the same roots and
+    /// protected files, and the credential files that `config` names. A commit
+    /// reloads no credential, so a file the accepted config protected can still
+    /// be the live one after its symlink was rotated. No path is resolved: a
+    /// file system that does not answer must not stop the commit, and
+    /// [`Self::for_load`] resolves the credential paths for each load.
+    fn for_commit(&self, config: &Config) -> Self {
+        Self {
+            source_file_target: config.source_file_target.clone(),
+            credential_files: config.grpc_credential_files().map(str::to_string).collect(),
+            ..self.clone()
         }
-        self.protected_identities
-            .clone_from(&accepted.protected_identities);
     }
 
     /// Whether `dir` is, or lies under, a root accepted as a directory.
@@ -1450,7 +1446,11 @@ impl Config {
             .file_path
             .iter()
             .cloned()
-            .chain(self.grpc_credential_files().map(PathBuf::from))
+            .chain(self.grpc_credential_files().map(|path| {
+                #[cfg(test)]
+                credential_read_probe::hold(path);
+                PathBuf::from(path)
+            }))
             .filter_map(canonical)
             .chain(
                 self.source_file_target
@@ -2797,6 +2797,7 @@ fn config_field_impact(field: &str) -> Option<(ConfigFieldImpact, &'static str)>
         | "gr_stale_routes_time"
         | "local_ipv6_nexthop"
         | "remove_private_as"
+        | "retain_pre_policy"
         | "log_level"
         | "import_policy"
         | "export_policy"
@@ -3061,6 +3062,7 @@ pub fn describe_neighbor_changes(old: &Neighbor, new: &Neighbor) -> Vec<FieldCha
     cmp_field!(next_hop_ownership);
     cmp_field!(interpret_rfc1997);
     cmp_field!(accept_origin_validation_state);
+    cmp_field!(retain_pre_policy);
     cmp_field!(rs_control_communities);
     cmp_field!(role);
     cmp_field!(strict_role);
@@ -3219,6 +3221,7 @@ fn neighbor_runtime_equal(old: &Neighbor, new: &Neighbor) -> bool {
         && old.next_hop_ownership == new.next_hop_ownership
         && old.interpret_rfc1997 == new.interpret_rfc1997
         && old.accept_origin_validation_state == new.accept_origin_validation_state
+        && old.retain_pre_policy == new.retain_pre_policy
         && old.rs_control_communities == new.rs_control_communities
         && old.role == new.role
         && old.strict_role == new.strict_role
@@ -3733,7 +3736,7 @@ impl EffectiveNeighborImpact {
 }
 
 /// A static neighbor's identity: its address and, when scoped, interface.
-fn neighbor_key(neighbor: &Neighbor) -> (&str, Option<&str>) {
+pub(crate) fn neighbor_key(neighbor: &Neighbor) -> (&str, Option<&str>) {
     (neighbor.address.as_str(), neighbor.interface.as_deref())
 }
 
@@ -4376,6 +4379,12 @@ impl Config {
                     .or_else(|| group.and_then(|g| g.accept_origin_validation_state))
                     .unwrap_or(false),
             );
+            neighbor.retain_pre_policy = Some(
+                neighbor
+                    .retain_pre_policy
+                    .or_else(|| group.and_then(|g| g.retain_pre_policy))
+                    .unwrap_or(false),
+            );
             neighbor.rs_control_communities = Some(
                 neighbor
                     .rs_control_communities
@@ -4937,7 +4946,7 @@ pub(crate) struct ReloadPeerAction {
 /// at establishment, so they are neither a reshape nor a hot update. The
 /// hot-applied set is what the peer manager updates in place: the max-prefix
 /// family, the GR stale/restart timers, `local_ipv6_nexthop`,
-/// `remove_private_as`, the description, and the max-prefix restart
+/// `remove_private_as`, `retain_pre_policy`, the description, and the max-prefix restart
 /// hold-down. A peer-group reassignment is a reshape even when the resolved
 /// transport config is unchanged.
 fn resolved_session_change(
@@ -4985,6 +4994,7 @@ pub(crate) fn transport_session_change(
         rustbgpd_transport::handle::ImportLimits::from(next).apply(&mut probe);
         probe.local_ipv6_nexthop = next.local_ipv6_nexthop;
         probe.remove_private_as = next.remove_private_as;
+        probe.retain_pre_policy = next.retain_pre_policy;
     }
     probe.fast_external_failover = next.fast_external_failover;
     if probe != *next {
@@ -6207,8 +6217,11 @@ pub fn diff_config_with(
     }
     pin_managed_netdevs(&mut reload_new, old);
     // SIGHUP validates before the RFC 8212 posture pin; mirror that order so
-    // `--diff` refuses exactly what the reload refuses.
-    let reload_validation_error = reload_new.validate().err().map(|error| error.to_string());
+    // `--diff` refuses exactly what the reload refuses. Callers load `new` with
+    // full validation and no pin above changes a credential field, so the
+    // credential files are not read again: the peer manager compares on its own
+    // task, which must not wait for a file system.
+    let reload_validation_error = (reload_new.validate_structure().err()).map(|e| e.to_string());
     pin_rfc8212_posture_startup_only(&mut reload_new, old);
     let neighbor_diff = diff_neighbors(&old.neighbors, &reload_new.neighbors);
 
@@ -6642,7 +6655,7 @@ fn configured_peer_group_tcp_mss(config: &Config) -> BTreeMap<String, u16> {
         .collect()
 }
 
-fn tcp_mss_restart_required_changed(old: &Config, new: &Config) -> bool {
+pub(crate) fn tcp_mss_restart_required_changed(old: &Config, new: &Config) -> bool {
     static_tcp_mss_changed(old, new) || unnumbered::interface_only_tcp_mss_changed(old, new)
 }
 
@@ -7780,16 +7793,6 @@ fn attribute_rpol_term_changes(
     }
 }
 
-/// A copy of `transport` without the startup-fixed cluster id, for
-/// comparisons that must not report a reflection-mode change.
-fn transport_ignoring_cluster_id(
-    transport: &rustbgpd_transport::TransportConfig,
-) -> rustbgpd_transport::TransportConfig {
-    let mut transport = transport.clone();
-    transport.cluster_id = None;
-    transport
-}
-
 /// Surface `[[dynamic_neighbors]]` ranges whose resolved effective policy moves
 /// between `old` and `new`.
 ///
@@ -7861,11 +7864,8 @@ fn dynamic_range_effective_impact(
         prior_transport
             .local_forwarding_state
             .clone_from(&new_resolved.transport_config.local_forwarding_state);
-        // The cluster id is the startup-fixed reflection mode, not an
-        // inheritable session setting this comparison reports.
-        let transport_changed = old_vantage != new_vantage
-            || transport_ignoring_cluster_id(&prior_transport)
-                != transport_ignoring_cluster_id(&new_resolved.transport_config);
+        let transport_changed =
+            old_vantage != new_vantage || prior_transport != new_resolved.transport_config;
 
         let mut reasons: Vec<String> = Vec::new();
         if import_moved {
@@ -8020,6 +8020,7 @@ pub fn describe_peer_group_changes(
     cmp_field!(next_hop_ownership);
     cmp_field!(interpret_rfc1997);
     cmp_field!(accept_origin_validation_state);
+    cmp_field!(retain_pre_policy);
     cmp_field!(rs_control_communities);
     cmp_field!(role);
     cmp_field!(strict_role);
@@ -8092,6 +8093,7 @@ pub fn copy_peer_group_file_only_fields(target: &mut PeerGroupConfig, source: &P
         next_hop_ownership,
         interpret_rfc1997,
         accept_origin_validation_state,
+        retain_pre_policy,
         rs_control_communities,
         role,
         strict_role,
@@ -8162,6 +8164,7 @@ pub fn copy_peer_group_file_only_fields(target: &mut PeerGroupConfig, source: &P
     target.next_hop_ownership = next_hop_ownership;
     target.interpret_rfc1997 = interpret_rfc1997;
     target.accept_origin_validation_state = accept_origin_validation_state;
+    target.retain_pre_policy = retain_pre_policy;
     target.rs_control_communities = rs_control_communities;
     target.role = role;
     target.strict_role = strict_role;
