@@ -980,6 +980,14 @@ each such receiver's sent FlowSpec rules once, including VPN FlowSpec.
 A group member that lost its position but stayed clean can skip that
 check if its remaining record shows no FlowSpec changes pending.
 
+For a group member already resending unicast in pages, shutdown compares
+the keys admitted to its writer with the routes the member can still
+receive. It queues missing routes' withdrawals behind any page already
+queued, without waiting for that page or sending the rest of the table.
+This covers a withdrawal even before the first page of `refresh-out` or
+a graceful shutdown resend. The comparison walks the member's saved
+keys, including positions it no longer holds.
+
 The work in this turn grows with the sum of the sent tables checked,
 not the number of rules in the Loc-RIB. There is no row limit for
 FlowSpec. The 4,096-row limit below counts live routes, not hash buckets:

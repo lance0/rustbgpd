@@ -5003,6 +5003,12 @@ exportable routes through the live export path
 the session. Useful when a peer is suspected of having missed or dropped
 advertisements and you want to reconverge it without a flap.
 
+While a large unicast resend runs in pages, a ROUTE-REFRESH request from
+that peer waits for the resend to finish. This also applies to a resend
+after a graceful shutdown toggle. As during a paged initial table, the
+RIB can refuse `replay-out` even when the writer has room. Retry
+`replay-out` after the resend; the peer need not repeat its request.
+
 ### Replay outbound unicast with a completion boundary
 
 ```bash

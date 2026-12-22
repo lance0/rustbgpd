@@ -6,3 +6,6 @@
   can still take one pass over the table. `refresh-out` reports acceptance
   without waiting for delivery. The background refresher waits for up to
   eight replays at once, each for at most five seconds after acceptance.
+  A peer's ROUTE-REFRESH waits for the resend. If `replay-out` is refused
+  during the resend, retry it afterwards. On shutdown the daemon tries to
+  queue pending withdrawals without finishing the resend.

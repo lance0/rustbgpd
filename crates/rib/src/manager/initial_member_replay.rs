@@ -1754,6 +1754,66 @@ impl RibManager {
         }
     }
 
+    /// Shutdown cannot rely on the scan's repairs: before page one and
+    /// during a rewind no changes are recorded. Compare actual admission
+    /// with the current member slots, even if R1 has cleared `forced` and
+    /// R2 is still sweeping. Leave the scan and its pacing signal alone.
+    pub(super) fn flush_reconcile_withdrawals(&mut self, peer: PeerId) {
+        let job = &self.initial_member_replays.members[&peer];
+        if !job.resync
+            || !self.replay_writer_current(peer, job)
+            || self.grouped_member_of(peer) != Some(job.gid)
+        {
+            return;
+        }
+        let Some(group) = self
+            .group_ribs
+            .get(&job.gid)
+            .filter(|group| group.evpn_table_stamp == job.table_stamp)
+        else {
+            return;
+        };
+        let Some(admitted) = self.pending_group_admitted.get(&peer) else {
+            return;
+        };
+        let held = [Afi::Ipv4, Afi::Ipv6]
+            .map(|afi| self.selection_peer_convergence_held(peer, (afi, Safi::Unicast)));
+        let rs_control = self.rs_control_context(peer);
+        let mut withdraw = Vec::new();
+        let mut prior = FastSet::default();
+        for key in admitted.iter_with_checkpoint(|force| self.replacement_checkpoint(force)) {
+            if let ExactExportKey::Unicast(prefix, path_id) = key
+                && !held[usize::from(matches!(prefix, Prefix::V6(_)))]
+                && !group.member_retains(peer, &prefix, path_id, rs_control)
+            {
+                withdraw.push((prefix, path_id));
+                prior.insert(key);
+            }
+        }
+        // Ordinary withdrawal admission can queue behind a still-live page.
+        // Acquiring another operation latch here would refuse that writer.
+        if !withdraw.is_empty() {
+            self.commit_replay_withdrawals(peer, None, withdraw, prior);
+        }
+    }
+
+    fn commit_replay_withdrawals(
+        &mut self,
+        peer: PeerId,
+        slot: Option<crate::outbound_credit::OutboundSlot>,
+        withdraw: Vec<(Prefix, u32)>,
+        prior: FastSet<ExactExportKey>,
+    ) -> bool {
+        let batch = OutboundCommitBatch {
+            slot,
+            force_unicast_replay: true,
+            unicast_otc_prechecked: true,
+            withdraw,
+            ..OutboundCommitBatch::default()
+        };
+        self.commit_initial_member_batch(peer, batch, prior, None)
+    }
+
     /// R2: withdraw admitted keys whose current slot is gone, one page of
     /// proof positions at a time in key order. R1 visited every key the
     /// Loc-RIB holds; a key it dropped while the replay had lost track of
@@ -1805,17 +1865,10 @@ impl RibManager {
         }
         #[cfg(not(test))]
         let _ = (units, visited);
-        if !withdraw.is_empty() {
-            let batch = OutboundCommitBatch {
-                slot: operation.slot(),
-                force_unicast_replay: true,
-                unicast_otc_prechecked: true,
-                withdraw,
-                ..OutboundCommitBatch::default()
-            };
-            if !self.commit_initial_member_batch(peer, batch, prior, None) {
-                return;
-            }
+        if !withdraw.is_empty()
+            && !self.commit_replay_withdrawals(peer, operation.slot(), withdraw, prior)
+        {
+            return;
         }
         let replay = self
             .initial_member_replays

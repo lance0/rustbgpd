@@ -334,6 +334,85 @@ fn stalled_refreshes_only_force_one_turn_at_the_replay_cap() {
     assert!(!m.is_initial_member_replay(receiver(1)));
 }
 
+#[derive(Clone, Copy)]
+enum CloseAt {
+    Before,
+    Mid,
+    Sweep,
+}
+
+fn close_during_force(at: CloseAt) {
+    let (mut m, _tx, mut rx, expected) = settled(12);
+    m.initial_member_replays.min_routes = None;
+    let peer = receiver(1);
+    let _done = request(&mut m, peer);
+    // Keep the first envelope's latch live. There is room behind it.
+    let page = matches!(at, CloseAt::Mid).then(|| first_page(&mut m, &mut rx));
+    if matches!(at, CloseAt::Sweep) {
+        for _ in 0..128 {
+            m.advance_pending_initial_registration();
+            while rx.try_recv().is_ok() {}
+            m.wake_initial_member_replay();
+            if m.initial_member_replay_sweeping(peer) {
+                break;
+            }
+        }
+        assert!(m.initial_member_replay_sweeping(peer));
+    }
+    let mut keys = vec![prefixes(77)[1]];
+    if let Some(page) = &page {
+        keys[0] = page.announce[0].prefix;
+        keys.push(
+            *expected
+                .keys()
+                .find(|key| !page.announce.iter().any(|row| row.prefix == **key))
+                .unwrap(),
+        );
+    }
+    let mut update = test_routes_received(peer_v4(SOURCE), vec![]);
+    let RibUpdate::RoutesReceived { withdrawn, .. } = &mut update else {
+        unreachable!()
+    };
+    withdrawn.extend(keys.iter().map(|&key| (key, 0)));
+    m.handle_update(update);
+    drain_route_chunks(&mut m);
+    assert!(rx.is_empty());
+    assert!(m.is_initial_member_replay(peer));
+    let (reply, mut ack) = oneshot::channel();
+    m.handle_update(RibUpdate::BeginClose { reply });
+    ack.try_recv().unwrap();
+    assert!(
+        m.is_initial_member_replay(peer),
+        "close finished the resend"
+    );
+    let mut gone = Vec::new();
+    while let Ok(batch) = rx.try_recv() {
+        assert!(batch.announce.is_empty() && batch.end_of_rib.is_empty());
+        gone.extend(batch.unicast_withdrawals().copied());
+    }
+    keys.sort_unstable();
+    gone.sort_unstable();
+    assert_eq!(
+        gone,
+        keys.into_iter().map(|key| (key, 0)).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn begin_close_before_first_forced_page() {
+    close_during_force(CloseAt::Before);
+}
+
+#[test]
+fn begin_close_mid_forced_replay() {
+    close_during_force(CloseAt::Mid);
+}
+
+#[test]
+fn begin_close_during_forced_sweep() {
+    close_during_force(CloseAt::Sweep);
+}
+
 // A small forced resend must not change the ordinary shutdown guarantee.
 #[tokio::test(start_paused = true)]
 async fn below_threshold_close_after_a_missed_withdrawal() {
