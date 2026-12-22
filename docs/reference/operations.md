@@ -488,6 +488,15 @@ terminal outcome (lost persistence acknowledgement, post-persist finalization
 failure, or compound rollback failure) likewise retains the journal and blocks
 all config mutations until a restart boot-reverts.
 
+Abort and timer rollback restore configuration, not runtime state. A neighbor
+the transaction deleted comes back as the pre-commit snapshot configures it: a
+runtime `rbgp neighbor <addr> disable`, a graceful-shutdown drain and a
+max-prefix or session-crash latch it had before the delete are gone, so it
+starts a session. Set `admin_down = true` on a neighbor that must stay down:
+that setting is part of the snapshot and survives the abort. A neighbor the
+transaction only changed keeps its runtime enable or disable, unless the
+change was to `admin_down` itself.
+
 The timer rollback runs under the same runtime-config coordinator as every
 other config mutation, so it waits for the current owner (a long apply, a
 reload, or a runtime-config read) to finish. It never gives up that wait: the

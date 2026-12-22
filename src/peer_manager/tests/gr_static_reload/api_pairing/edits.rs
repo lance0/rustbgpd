@@ -2,8 +2,8 @@
 //! after an edit is what the configuration then in force sends.
 use super::*;
 use rustbgpd_api::peer_types::{
-    NamedPolicyDefinition, OwnedNeighborMutation, OwnedNeighborMutationOutcome,
-    PresenceAwareNeighborCreate, RemoteAsnMode,
+    NamedPolicyDefinition, OwnedNeighborMutation, OwnedNeighborMutationError,
+    OwnedNeighborMutationOutcome, PeerLifecycleError, PresenceAwareNeighborCreate, RemoteAsnMode,
 };
 
 mod transactions;
@@ -401,10 +401,10 @@ async fn fill_rib_mailbox(
     stalled
 }
 
-/// `AddNeighbor` for a neighbor whose group carries a conditional
-/// advertisement that withholds everything (its condition route is absent).
-async fn add_gated_neighbor(busy: bool) -> bool {
-    let config = load_test_config(&format!(
+/// A manager whose `edge` group carries a conditional advertisement that
+/// withholds everything (its condition route is absent), with no neighbor.
+fn gated_group() -> Config {
+    load_test_config(&format!(
         r#"{BASE}
 [policy.conditional_advertisements.backup]
 advertise_policy = "permit-all"
@@ -416,15 +416,10 @@ families = ["ipv4_unicast", "ipv6_unicast"]
 export_policy_chain = ["permit-all"]
 conditional_advertisements = ["backup"]
 "#
-    ));
-    let (mut mgr, rib_tx, rib_task) = manager_with_rib_for(config);
-    let updates = register_observer(&rib_tx).await;
-    let stall = hold_rib(&mut mgr);
-    let stalled = if busy {
-        Some(fill_rib_mailbox(&mgr, &stall).await)
-    } else {
-        None
-    };
+    ))
+}
+
+async fn add_to_gated_group(mgr: &mut PeerManager) -> OwnedNeighborMutationOutcome {
     let (reply, response) = oneshot::channel();
     let create = PresenceAwareNeighborCreate {
         address: Some(SOURCE),
@@ -453,13 +448,20 @@ conditional_advertisements = ["backup"]
         reply,
     };
     let _ = Box::pin(mgr.dispatch_command(command)).await;
-    let outcome = response.await.unwrap();
+    response.await.unwrap()
+}
+
+/// With the RIB answering, the gate is in place before the session.
+#[tokio::test]
+async fn an_added_neighbor_is_gated() {
+    let (mut mgr, rib_tx, rib_task) = manager_with_rib_for(gated_group());
+    let updates = register_observer(&rib_tx).await;
+    let outcome = Box::pin(add_to_gated_group(&mut mgr)).await;
     assert!(
         matches!(outcome, OwnedNeighborMutationOutcome::Success),
         "{outcome:?}"
     );
-    mgr.run_due_reconciles().await;
-    drop(stalled);
+    assert_eq!(mgr.conditional_advertisements.attachments.len(), 1);
 
     let (mut socket, _) = Box::pin(establish_source_with(&mut mgr, dual_stack_open())).await;
     let source_peer = mgr.rib_peer_of(&key(SOURCE));
@@ -489,11 +491,87 @@ conditional_advertisements = ["backup"]
     .await
     .is_ok();
     f.rib_task.abort();
-    sent
+    assert!(!sent, "the running configuration withholds this route");
 }
 
-/// Control: with the RIB answering, the gate is in place before the session.
+/// A gate the RIB cannot take refuses the add, and nothing is left behind.
 #[tokio::test]
-async fn an_added_neighbor_is_gated() {
-    assert!(!Box::pin(add_gated_neighbor(false)).await);
+async fn an_add_whose_gate_cannot_be_queued_is_refused_whole() {
+    let (mut mgr, _rib_tx, rib_task) = manager_with_rib_for(gated_group());
+    let config = mgr.current_config.clone();
+    let gates = mgr.conditional_advertisements.clone();
+    let stall = hold_rib(&mut mgr);
+    let stalled = fill_rib_mailbox(&mgr, &stall).await;
+
+    let outcome = Box::pin(add_to_gated_group(&mut mgr)).await;
+    assert!(
+        matches!(
+            outcome,
+            OwnedNeighborMutationOutcome::RejectedNoEffect(OwnedNeighborMutationError::Peer(
+                PeerLifecycleError::Precondition(_)
+            ))
+        ),
+        "{outcome:?}"
+    );
+    assert!(mgr.peers.is_empty());
+    assert_eq!(mgr.current_config, config);
+    assert_eq!(mgr.conditional_advertisements, gates);
+    assert!(!mgr.conditional_reconcile_pending);
+    assert!(!mgr.conditional_install_uncertain && !mgr.conditional_reconcile_fenced);
+
+    // The refusal is not sticky.
+    drop(stalled);
+    let outcome = Box::pin(add_to_gated_group(&mut mgr)).await;
+    assert!(
+        matches!(outcome, OwnedNeighborMutationOutcome::Success),
+        "{outcome:?}"
+    );
+    rib_task.abort();
+}
+
+/// An add that fails after its gate was installed removes the gate.
+#[tokio::test]
+async fn a_failed_add_removes_its_gate() {
+    let (mut mgr, _rib_tx, rib_task) = manager_with_rib_for(gated_group());
+    let config = mgr.current_config.clone();
+    let gates = mgr.conditional_advertisements.clone();
+    mgr.fail_next_peer_start = true;
+
+    let outcome = Box::pin(add_to_gated_group(&mut mgr)).await;
+    assert!(
+        !matches!(outcome, OwnedNeighborMutationOutcome::Success),
+        "{outcome:?}"
+    );
+    assert_ne!(mgr.conditional_advertisements, gates, "the gate went first");
+    mgr.run_due_reconciles().await;
+    assert!(mgr.peers.is_empty());
+    assert_eq!(mgr.current_config, config);
+    assert_eq!(mgr.conditional_advertisements, gates);
+    rib_task.abort();
+}
+
+/// A RIB that loses the acknowledgement may hold the gate: not a clean refusal.
+#[tokio::test]
+async fn an_add_whose_gate_is_unacknowledged_is_ambiguous() {
+    let (mut mgr, _rib_tx, rib_task) = manager_with_rib_for(gated_group());
+    let (rib_tx, mut rib_rx) = mpsc::channel(8);
+    mgr.rib_tx = rib_tx;
+    let rib = tokio::spawn(async move {
+        while let Some(command) = rib_rx.recv().await {
+            if matches!(command, RibUpdate::InstallConditionalAdvertisements { .. }) {
+                return;
+            }
+        }
+    });
+    let outcome = Box::pin(add_to_gated_group(&mut mgr)).await;
+    assert!(
+        matches!(
+            outcome,
+            OwnedNeighborMutationOutcome::CompensationAmbiguous(_)
+        ),
+        "{outcome:?}"
+    );
+    assert!(mgr.peers.is_empty());
+    rib.await.unwrap();
+    rib_task.abort();
 }

@@ -18,6 +18,7 @@ use tracing::{error, info, warn};
 use crate::policy_admin::apply_config_event;
 
 use super::ManagedPeerState;
+use super::conditional::{ConditionalReplyWait, ConditionalRequestError};
 use super::{
     ManagedPeer, OperatorReadAdmission, PEER_LIFECYCLE_COMMAND_TIMEOUT, PEER_POLICY_UPDATE_TIMEOUT,
     PeerManager, PeerShutdownOutcome,
@@ -1244,6 +1245,32 @@ impl PeerManager {
         }
     }
 
+    /// Install `next_config`'s conditional advertisements ahead of the session
+    /// of `peer`, which it adds: the RIB may export as soon as that is up
+    /// (ADR-0137). A create that fails later marks the reconcile that removes
+    /// them.
+    async fn install_created_peer_gates(
+        &mut self,
+        peer: &PeerKey,
+        next_config: &crate::config::Config,
+    ) -> Result<(), (PeerLifecycleError, RuntimeCreatePeerFailureEffect)> {
+        self.install_conditional_advertisements_for(Some(next_config), ConditionalReplyWait::Owned)
+            .await
+            .map(drop)
+            .map_err(|error| match error {
+                ConditionalRequestError::NotDispatched(error) => (
+                    PeerLifecycleError::Precondition(format!(
+                        "peer {peer} was not added and nothing changed: {error}"
+                    )),
+                    RuntimeCreatePeerFailureEffect::NoEffect,
+                ),
+                ConditionalRequestError::Unacknowledged(error) => (
+                    PeerLifecycleError::Internal(format!("adding peer {peer}: {error}")),
+                    RuntimeCreatePeerFailureEffect::CompensationAmbiguous,
+                ),
+            })
+    }
+
     pub(super) async fn runtime_create_peer_classified(
         &mut self,
         spec: Box<PresenceAwareNeighborCreate>,
@@ -1322,6 +1349,12 @@ impl PeerManager {
             PeerLifecycleError::Precondition(error)
         })?;
 
+        if let Err((error, effect)) = self.install_created_peer_gates(&peer, &next_config).await {
+            if let Some(slot) = &mut failure_effect {
+                **slot = effect;
+            }
+            return Err(error);
+        }
         let (previous_config, bfd) = self.install_current_config(next_config);
         let failure = match bfd {
             // Without its member a strict neighbor would start ungated:
@@ -1956,6 +1989,9 @@ impl PeerManager {
         // puts back the countdown its replacement canceled and cancels none.
         let carried = config.restore_max_prefix_countdown.take();
         let replay = config.restore_admin_enabled.is_some();
+        if replay && let Some(enabled) = self.staged_operator_admin.get(&peer) {
+            config.restore_admin_enabled = Some(*enabled);
+        }
         let (was_enabled, graceful_shutdown, enabled) = self
             .peers
             .get(&peer)
@@ -2718,11 +2754,11 @@ impl PeerManager {
         let candidate =
             rollback_config.map(|prior| Box::new(self.replace_current_config(prior.clone())));
         // Replays the captured prior configs in reverse of the apply order.
-        // `reconfigure_peer` re-reads the live enabled / graceful-shutdown state
-        // and re-applies it, so rollback preserves the peer's current admin and
-        // GShut state rather than resurrecting a stale transient toggle. A
-        // prior also carries the admin state captured before the reshape,
-        // which `config_admin_enable` restores exactly.
+        // `reconfigure_peer` re-reads the live graceful-shutdown state and
+        // re-applies it, so rollback preserves the peer's current GShut state
+        // rather than resurrecting a stale transient toggle. The admin state
+        // is the one captured before the reshape, unless an operator enabled
+        // or disabled the peer since.
         //
         // Best-effort: a failed restore does not stop the sweep — every prior
         // is still attempted, so one stuck member cannot strand the others in
@@ -4529,7 +4565,8 @@ fn hot_update_changes_policies(
 ///
 /// A replayed rollback prior ([`PeerManager::removed_peer_config`]) carries
 /// the admin state captured before the forward step and restores exactly that
-/// state, so compensation leaves an earlier runtime toggle intact.
+/// state, so compensation leaves an earlier runtime toggle intact. The peer
+/// manager replaces it when an operator toggled the peer after the capture.
 pub(super) fn config_admin_enable(
     managed: &ManagedPeerState,
     next: &PeerManagerNeighborConfig,
