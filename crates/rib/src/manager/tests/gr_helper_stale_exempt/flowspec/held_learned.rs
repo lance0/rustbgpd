@@ -427,14 +427,15 @@ fn a_later_session_replaces_the_record_of_an_earlier_one() {
         read(&mut first.1, &mut rules, family, &[]);
         assert_eq!(rules[&learned.selection_key()].0, crate::PeerId::LOCAL);
         end_session(&mut manager, family);
+        let only = std::slice::from_ref(&injected);
         let carried = |manager: &RibManager| {
             let keys = &manager.helper_stale_exempt[&client].keys;
             keys.iter().cloned().collect::<Vec<_>>()
         };
-        assert_eq!(carried(&manager), [injected.clone()], "{family:?}");
+        assert_eq!(carried(&manager), only, "{family:?}");
 
         let _second = connect(&mut manager, SESSION, family, false, true);
-        assert_eq!(carried(&manager), [injected.clone()], "{family:?}");
+        assert_eq!(carried(&manager), only, "{family:?}");
         manager.hold_exempt_withdrawn.insert(
             super::super::super::HoldWithdrawOwner::Peer(client),
             [injected.clone()].into(),
