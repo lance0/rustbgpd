@@ -7,6 +7,7 @@ mod fsm;
 pub mod import_decision_cache;
 pub(crate) mod inbound;
 mod io;
+pub mod offline;
 mod outbound;
 mod packing;
 pub mod pre_policy;
