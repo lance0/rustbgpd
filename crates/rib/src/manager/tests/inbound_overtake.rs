@@ -1698,6 +1698,31 @@ fn only_resets_of_peers_with_a_table_count_toward_the_probe_limit() {
     assert!(manager.parked.candidate().is_none());
 }
 
+/// UPDATEs that must wait stay unhashed at the tail. Reaching the last one
+/// does not visit the others again.
+#[test]
+fn hashing_waiting_updates_is_linear_in_the_messages_read() {
+    use crate::manager::parked_primaries::take_count_visits;
+    for waiting in [128, 511] {
+        let (tx, mut manager, _log) = fleet(1, 0);
+        tx.try_send(rows(source(0), 0, MEMBER_ROWS)).unwrap();
+        for index in 0..waiting {
+            // Each is from another peer and shares a prefix with the table.
+            let from = Ipv4Addr::from(0x0b00_0000 + index);
+            tx.try_send(rows(from, 0, 1)).unwrap();
+        }
+        take_count_visits();
+        manager
+            .parked
+            .read_ahead(&mut manager.rx, &manager.ribs, false, None, &|_, _| false);
+        assert!(manager.parked.candidate().is_none());
+        let read = manager.parked.len();
+        assert_eq!(read, usize::try_from(waiting).unwrap() + 1);
+        let visits = take_count_visits();
+        assert!(visits <= 3 * read, "{visits} entries visited for {read}");
+    }
+}
+
 /// The table probes of the final check are charged to the seam's budget
 /// before they run: 32,768 parked rows fill one seam, and the probes of a
 /// 16-row UPDATE against 64 parked session ends wait for the next.

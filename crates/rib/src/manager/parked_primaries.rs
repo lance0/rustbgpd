@@ -672,7 +672,9 @@ impl ParkedPrimaries {
             return true;
         }
         let ahead = self.entries.len() - 1;
-        for entry in self.entries.iter_mut().take(ahead) {
+        // The rows not hashed yet are a returned head's and the newest ones.
+        for at in (0..ahead.min(1)).chain((1..ahead).rev()) {
+            let entry = &mut self.entries[at];
             // A long run of refreshes needs no prefix checks. Once the
             // index covers every parked row, later candidates reuse it.
             if self.ahead.hashed_rows == self.ahead.parked_rows {
