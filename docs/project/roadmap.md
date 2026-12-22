@@ -344,7 +344,10 @@ daemon as uid 999. Before restarting, read the
 [upgrade notes](../../CHANGELOG.md) for Linux FIB metrics, that container
 recipe and the local gRPC socket permissions. The release needs
 `rustbgpd-wire` 0.30.1 and `rustbgpd-rpki` 0.12.1. The 24-hour route-server
-soak receipt is pending.
+soak receipt is pending. v0.89.1 (2026-12-22) is a patch release: after a
+planned Graceful Restart, a slow client no longer keeps a removed
+API-injected route until route selection ends. It is also the first 0.89
+container image.
 
 Under the [release checklist](release-checklist.md#flagship-operating-proof), a
 qualifying 24-hour management-load soak on the selected candidate is what a
