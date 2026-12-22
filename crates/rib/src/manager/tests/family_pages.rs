@@ -1874,6 +1874,51 @@ fn receive_unicast(manager: &mut RibManager, source: PeerId, announced: &[u8], w
     drain_route_chunks(manager);
 }
 
+#[test]
+fn a_unicast_replay_page_preserves_an_advertised_flowspec_walk() {
+    let (mut manager, source, destination, _out) = flowspec_page_fixture();
+    inject_flowspec(&mut manager, 100, None);
+    inject_flowspec(&mut manager, 101, None);
+    let routes = (0..2300)
+        .map(|i| {
+            make_route(
+                Ipv4Prefix::new(Ipv4Addr::from(0x0a00_0000_u32 + i), 32),
+                Ipv4Addr::new(192, 0, 2, 1),
+            )
+        })
+        .collect();
+    manager.handle_update(super::lifecycle::test_routes_received(source, routes));
+    drain_route_chunks(&mut manager);
+    let peer = peer_v4(Ipv4Addr::new(192, 0, 2, 4));
+    let (out, mut rx) = mpsc::channel(32);
+    manager.first_group_build_min_routes = usize::MAX;
+    manager.handle_update(super::lifecycle::test_peer_up(peer, 1, out));
+    while rx.try_recv().is_ok() {}
+    manager.initial_member_replays.min_routes = Some(1);
+    let (reply, mut accepted) = oneshot::channel();
+    manager.handle_update(RibUpdate::RefreshPeerOutbound {
+        peer,
+        reply,
+        done: None,
+    });
+    accepted.try_recv().unwrap().unwrap();
+    let scope = RouteQueryScope::Advertised { peer: destination };
+    let first = flowspec_page(&mut manager, scope, None, None, 1).unwrap();
+    assert!(first.has_more);
+    for _ in 0..32 {
+        manager.advance_pending_initial_registration();
+        if !rx.is_empty() {
+            break;
+        }
+    }
+    let page = rx.try_recv().unwrap();
+    assert!(!page.announce.is_empty() && manager.is_initial_member_replay(peer));
+    let after = Some(flowspec_query_key(&first.routes[0]));
+    let next = flowspec_page(&mut manager, scope, after, Some(first.version), 1).unwrap();
+    assert_eq!(next.routes[0].rule, flowspec_rule(LOCAL_PEER, 101).rule);
+    assert!(!next.has_more);
+}
+
 /// `FlowSpec` rule churn, as a `DDoS` controller injects it, leaves open
 /// unicast walks valid, and unicast churn leaves open `FlowSpec` walks
 /// valid: each family's pages are fenced by their own versions.

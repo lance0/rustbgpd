@@ -1072,8 +1072,19 @@ impl RibManager {
         #[cfg(not(test))]
         let reference = false;
         let threshold = self.initial_member_replay_min_routes();
+        // A clean force can use the scoped group walk instead of scanning an
+        // unrelated AFI. Count holes, diagnostics and tombstones in that walk.
+        let mut rows = self.loc_rib.len();
+        if entry == ReconcileEntry::Clean
+            && rows >= threshold
+            && let Some(group) = self.group_ribs.get(&gid)
+        {
+            rows = group.table.unicast_slot_count()
+                + group.diagnostic_prefix_bound()
+                + group.tombstones.len();
+        }
         // A small Loc-RIB can still owe a large admitted table's withdrawals.
-        let large_table = self.loc_rib.len() >= threshold
+        let large_table = rows >= threshold
             || self
                 .pending_group_admitted
                 .get(&peer)
@@ -1877,7 +1888,8 @@ impl RibManager {
             self.recover_initial_member_replay(peer, failure.into());
             return false;
         }
-        self.advance_advertised_pages();
+        // Replay batches carry only unicast, including catch-up and withdrawals.
+        self.advance_advertised_pages_except_flowspec();
         true
     }
 

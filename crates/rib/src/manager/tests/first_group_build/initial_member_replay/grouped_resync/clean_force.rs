@@ -23,6 +23,37 @@ fn settled(
     (manager, tx, rx, expected)
 }
 
+#[test]
+fn small_ipv6_force_skips_the_ipv4_table() {
+    let (mut manager, _tx, _) = fixture(1);
+    manager.first_group_build_min_routes = usize::MAX;
+    let ipv4 = (1..=16_384)
+        .map(|i| route(prefixes(i)[0], SOURCE, 100))
+        .collect();
+    manager.handle_update(test_routes_received(peer_v4(SOURCE), ipv4));
+    drain_route_chunks(&mut manager);
+    let peer = receiver(1);
+    let mut rx = join(&mut manager, peer, 1, &DUAL[1..]);
+    while rx.try_recv().is_ok() {}
+    manager.initial_member_replays.min_routes = None;
+    let before = work("initial_member_replay_visits");
+    let mut done = request(&mut manager, peer);
+    let mut sent = Vec::new();
+    for _ in 0..256 {
+        while let Ok(page) = rx.try_recv() {
+            sent.extend(page.announce.iter().map(|row| row.prefix));
+        }
+        if done.try_recv() == Err(TryRecvError::Closed) {
+            break;
+        }
+        manager.wake_initial_member_replay();
+        manager.advance_pending_initial_registration();
+    }
+    assert_eq!(sent, [prefixes(0)[1]]);
+    assert!(!manager.is_initial_member_replay(peer));
+    assert_eq!(work("initial_member_replay_visits") - before, 0);
+}
+
 #[tokio::test(start_paused = true)]
 async fn clean_force_bounds_each_actor_poll_from_8_to_32_pages() {
     let mut peak = 0;
