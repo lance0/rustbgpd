@@ -1431,10 +1431,15 @@ impl Harness {
         }
         self.late_races += 1;
         let past = gr.deadline + Duration::from_millis(1);
-        // Backpressure can coalesce the sweep with the refresh. With a
-        // ready writer a stale-only prefix must disappear first. A local
+        // Backpressure can coalesce the sweep with the refresh, and so can
+        // rows still owed after it ends: both wait for the same retry. With
+        // a ready writer a stale-only prefix must disappear first. A local
         // or already refreshed alternate can instead replace it in place.
-        if self.occupied.is_empty() && !self.manager.dirty_peers.contains(&peer_v4(OBSERVER)) {
+        let observer = peer_v4(OBSERVER);
+        if self.occupied.is_empty()
+            && !self.manager.dirty_peers.contains(&observer)
+            && self.manager.owing(observer).is_none()
+        {
             for (&key, &id) in &self.wire {
                 let index = self.injections[id].prefix;
                 if self.stale.contains(&key)
@@ -4480,6 +4485,50 @@ fn late_refresh_reannounces_an_expired_blackhole() {
     );
     assert!(harness.exempt_rows().contains_key(&0));
     assert!((harness.source_expirations() - 1.0).abs() < f64::EPSILON);
+}
+
+/// A refused send leaves one row owed. The late sweep and refresh wait for
+/// the same retry, so the client may see only the fresh announcement.
+#[test]
+fn late_refresh_waits_for_an_owed_row() {
+    let config = Config {
+        grouped: false,
+        add_path: false,
+        per_client_best: false,
+        orf: false,
+        limit: false,
+        late: false,
+    };
+    let setup = [
+        Op::Receive {
+            prefix: 0,
+            path: 1,
+            preference: 0,
+            blackhole: false,
+        },
+        Op::Backpressure(true),
+        Op::Inject {
+            prefix: 1,
+            path: 0,
+            preference: 0,
+            blackhole: false,
+        },
+        Op::Backpressure(false),
+        Op::RestartPeer {
+            source: false,
+            restart: 1,
+            stale: 0,
+        },
+        Op::RestartPeer {
+            source: true,
+            restart: 1,
+            stale: 2,
+        },
+        Op::AdvancePastDeadlinesAndRefresh,
+    ];
+    if let Some(reason) = failure(config, &setup, &[]) {
+        panic!("{reason}");
+    }
 }
 
 /// A later race in the same case restarts the absent peer again once its
