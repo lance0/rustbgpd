@@ -1945,6 +1945,37 @@ async fn collision_primary_established_during_resolution_keeps_primary() {
     );
 }
 
+/// An inbound connection finds the primary Idle, but the primary's own dial
+/// establishes before the manager replaces it. RFC 4271 section 6.8 keeps the
+/// Established session, so the inbound connection is closed instead.
+#[tokio::test]
+async fn primary_established_before_its_inbound_replacement_is_kept() {
+    let (mut mgr, _rib_tx, _rib_rx) = replacement_residual_manager(SessionState::Idle);
+    let peer_addr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let primary = Arc::new(FakePeerCounters::default());
+    primary
+        .established_before_dump
+        .store(true, Ordering::SeqCst);
+    let kept = mgr.peers[&key(peer_addr)].session_id();
+    let handle = fake_peer_handle(peer_addr, SessionState::Idle, None, primary.clone());
+    mgr.peers.replace_handle(&key(peer_addr), handle, kept);
+
+    let (server, mut client) = super::inbound_admission::localhost_inbound_stream().await;
+    mgr.handle_inbound(server, sock(peer_addr), None, None)
+        .await;
+
+    assert_eq!(primary.collision_dump.load(Ordering::SeqCst), 0);
+    assert_eq!(primary.shutdown.load(Ordering::SeqCst), 0);
+    assert_eq!(mgr.peers[&key(peer_addr)].session_id(), kept);
+    let mut buf = [0; 1];
+    let read = tokio::time::timeout(Duration::from_secs(5), client.read(&mut buf)).await;
+    assert_eq!(
+        read.unwrap().unwrap(),
+        0,
+        "the inbound connection is closed"
+    );
+}
+
 /// The primary is busy past the manager's reply deadline for the dump. The
 /// manager keeps it and closes the candidate, and the timed-out dump must
 /// then never act: a primary that reads it later keeps running, so the
