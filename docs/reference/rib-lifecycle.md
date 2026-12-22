@@ -1542,6 +1542,32 @@ remains fails the registration over to the survivor
 (`handle_peer_down` and `classify_session_teardown` in
 [`peer_lifecycle.rs`](../../crates/rib/src/manager/peer_lifecycle.rs)).
 
+**Entry into graceful restart.** Entry marks the source's retained unicast
+routes stale in one turn, with a readiness checkpoint per table slot. A
+stale route only ranks lower than before, so two kinds of prefix keep their
+winner and what every receiver was sent. The RIB neither re-selects them nor
+stages them again:
+
+- The source has the only path. The stored best route is marked stale where
+  it is.
+- Another peer's path already wins, and no receiver uses per-client best,
+  Add-Path send or ORR. Those receivers can be sent a path that did not win,
+  so one of them anywhere in the receiver set turns this rule off for every
+  prefix.
+
+Every other retained prefix is re-selected and distributed in the same turn:
+the source's path wins but another path exists, or the source has several
+paths. So are routes that entry removes, such as ones still stale from an
+earlier restart. All retained unicast prefixes are re-selected while BMP
+Loc-RIB monitoring is on, which reports the winner's staleness, and while a
+selection hold is pending or active for any family. A family that goes
+straight to long-lived staleness (restart time zero) is selected once, when
+its routes are promoted. Other address families re-select every retained key.
+A prefix that is not re-selected sends no best-changed route event. The FIB
+still reads its candidates again, because a stale path can leave an
+equal-cost set. Tests:
+[`restart_entry.rs`](../../crates/rib/src/manager/tests/restart_entry.rs).
+
 **The teardown turn.** A `PeerDown` with no surviving session ends any
 GR or LLGR retention immediately, even if the peer reconnected but has not
 sent End-of-RIB. A restart that leaves no family to retain follows the same

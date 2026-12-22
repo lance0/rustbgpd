@@ -77,7 +77,8 @@ async fn continuously_down_import_rollback_preserves_routes_and_incoming_refresh
     use super::super::collision::{peer_update, send_bgp_message};
     use crate::peer_manager::policy::PolicySnapshotFailureKind;
 
-    for owed in [false, true] {
+    let mut cases = vec![true, false];
+    while let Some(owed) = cases.pop() {
         let (mut mgr, rib, rib_task) = manager_with_rib();
         let mut config = make_dynamic_manager_config();
         config.policy.definitions.insert(
@@ -118,6 +119,7 @@ async fn continuously_down_import_rollback_preserves_routes_and_incoming_refresh
         let refusing = "192.0.2.3".parse().unwrap();
         let _ = install_import_recording_peer_at(&mut mgr, &key(refusing), false, 1, old.clone());
         let candidate = Some(deny_policy_chain());
+        let started = tokio::time::Instant::now();
         let failure = mgr
             .apply_resolved_policy_snapshot_classified(
                 vec![
@@ -133,6 +135,17 @@ async fn continuously_down_import_rollback_preserves_routes_and_incoming_refresh
             )
             .await
             .unwrap_err();
+        // Only a session that reports itself down in time proves that it
+        // stayed down. Without that proof the refresh stays owed: run the
+        // case again.
+        if started.elapsed() >= super::super::super::PEER_QUERY_TIMEOUT
+            && failure.kind == PolicySnapshotFailureKind::CompensationAmbiguous
+        {
+            assert!(mgr.peers[&key(MEMBER)].pending_refresh);
+            rib_task.abort();
+            cases.push(owed);
+            continue;
+        }
         assert_eq!(
             failure.kind,
             PolicySnapshotFailureKind::FullyCompensated,

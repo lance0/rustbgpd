@@ -1437,8 +1437,139 @@ async fn check_vlan_bum() {
             }
         }
     }
+    // The suppressed port ce20 moves to a bridge that the daemon does not
+    // manage, where another program keeps its flooding off. In one batch,
+    // because the link events start a pass at once.
+    let mut batch = Command::new("ip")
+        .args(["-batch", "-"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(
+        batch.stdin.as_mut().unwrap(),
+        b"link set ce20 master foreign\n\
+          link set ce20 type bridge_slave flood off mcast_flood off bcast_flood off\n",
+    )
+    .unwrap();
+    assert!(batch.wait_with_output().unwrap().status.success());
+    let ce20_is_left_alone = || {
+        let out = Command::new("bridge")
+            .args(["-d", "link", "show", "dev", "ce20"])
+            .output()
+            .unwrap();
+        let out = String::from_utf8(out.stdout).unwrap();
+        for state in [
+            "master foreign",
+            " flood off",
+            "mcast_flood off",
+            "bcast_flood off",
+        ] {
+            assert!(out.contains(state), "{state}: {out}");
+        }
+    };
+    intent.generation = 7;
+    Arc::make_mut(&mut intent.bum_enforcement)
+        .insert(esi, vni(100), DfRole::NonDf, "brvlan".into())
+        .port = Some("ce".into());
+    actor.intents.send(Arc::new(intent)).unwrap();
+    wait_for_generation(&mut actor.reports, 7).await;
+    check_flood("10", "cex", "suppress");
+    ce20_is_left_alone();
+    // A stop restores only the port that is still in its bridge.
     actor.stop().await;
-    check_flood("20", "ce20x", "allow");
+    check_flood("10", "cex", "allow");
+    ce20_is_left_alone();
+}
+
+/// A single-active segment blocks each port. Where the segment is removed, or
+/// the daemon stops, a port that is still in its bridge forwards again. One
+/// that has just moved to another bridge keeps the state that another program
+/// gave it there.
+#[tokio::test]
+async fn blocked_port_is_restored_only_in_its_bridge() {
+    const NAME: &str = "blocked_port_is_restored_only_in_its_bridge";
+    if !netns_gate() {
+        return;
+    }
+    if std::env::var("RUSTBGPD_NETNS_INNER").as_deref() == Ok(NAME) {
+        return check_blocked_ports().await;
+    }
+    let ns = NetnsFixture::create("svd-gate");
+    setup_fixed_vni_topology(&ns);
+    for line in ["link add foreign type bridge", "link set foreign up"] {
+        ns.exec("ip", &line.split(' ').collect::<Vec<_>>());
+    }
+    for port in ["ce1", "ce2", "ce3", "ce4"] {
+        for line in [
+            format!("link add {port} type veth peer name {port}x"),
+            format!("link set {port} master brvlan"),
+            format!("link set {port} up"),
+            format!("link set {port}x up"),
+        ] {
+            ns.exec("ip", &line.split(' ').collect::<Vec<_>>());
+        }
+    }
+    let status = Command::new("ip")
+        .args(["netns", "exec", &ns.name])
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", "--nocapture", NAME])
+        .env("RUSTBGPD_NETNS_INNER", NAME)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+async fn check_blocked_ports() {
+    let expect = |port: &str, state: &str| {
+        let out = run("bridge", &["-d", "link", "show", "dev", port]).stdout;
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains(state), "{port}, expected {state}: {out}");
+    };
+    // The actor runs on this thread, so it sees nothing before the next await.
+    let move_away = |port: &str| {
+        run("ip", &["link", "set", port, "master", "foreign"]);
+        expect(port, "master foreign state forwarding");
+        bridge(&format!("link set dev {port} state 0"));
+    };
+    let table = fixed_vni_table();
+    let mut cfg = ReconcileActorConfig::for_tests();
+    cfg.apply_bum_enforcement = true;
+    let mut actor = Actor::start_with(&table, cfg).await;
+    for (generation, blocked) in [(1, &["ce1", "ce2", "ce3", "ce4"][..]), (2, &["ce3", "ce4"])] {
+        let mut intent = DataplaneIntent {
+            generation,
+            instances: Arc::new(table.clone()),
+            ..DataplaneIntent::empty()
+        };
+        for port in blocked {
+            Arc::make_mut(&mut intent.bum_enforcement).set_ac_gate(
+                EthernetSegmentIdentifier::new([port.as_bytes()[2]; 10]),
+                (*port).to_string(),
+                rustbgpd_evpn::AcGateState::Blocked,
+            );
+        }
+        if generation == 2 {
+            move_away("ce1");
+        }
+        actor.intents.send(Arc::new(intent)).unwrap();
+        wait_for_generation(&mut actor.reports, generation).await;
+        for port in blocked {
+            expect(port, "master brvlan state disabled");
+        }
+        // The daemon's own writes can start further passes.
+        let quiet = Duration::from_millis(500);
+        while tokio::time::timeout(quiet, actor.reports.recv())
+            .await
+            .is_ok()
+        {}
+    }
+    expect("ce1", "master foreign state disabled");
+    expect("ce2", "master brvlan state forwarding");
+    move_away("ce3");
+    actor.stop().await;
+    expect("ce1", "master foreign state disabled");
+    expect("ce3", "master foreign state disabled");
+    expect("ce4", "master brvlan state forwarding");
 }
 
 #[tokio::test]

@@ -146,8 +146,16 @@ pub(crate) fn scope_address(address: &mut String, interface: &str) {
     }
 }
 
+/// Render a route row's source neighbor in its scoped form. A daemon that
+/// predates the row's interface field leaves `interface` empty; the scope of
+/// the `requested` neighbor the row matches then stands in.
+pub(super) fn scope_row_source(address: &mut String, interface: &str, requested: Option<&str>) {
+    scope_address(address, interface);
+    restore_matching_scoped_address(requested, address);
+}
+
 /// `address` in the scoped `fe80::1%eth0` form when `interface` is set.
-fn scoped_address(address: &str, interface: &str) -> String {
+pub(crate) fn scoped_address(address: &str, interface: &str) -> String {
     let mut address = address.to_string();
     scope_address(&mut address, interface);
     address
