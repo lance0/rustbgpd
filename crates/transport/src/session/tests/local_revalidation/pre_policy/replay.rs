@@ -580,4 +580,13 @@ async fn the_gauge_follows_the_setting() {
     f.announce(VALID).await;
     assert_eq!(f.retained(VALID), Some(true));
     is(&mut f.session, None);
+
+    // A replay under way keeps the store a little longer, but not the series.
+    let mut f = table(2, |_| {}).await;
+    f.install(deny(&[])).await.unwrap();
+    f.replay(V4).await.unwrap();
+    f.session.set_retain_pre_policy(false);
+    f.session.begin_retention_turn();
+    assert_eq!(store(&f).held(V4.0), 2 * REPLAY_CHUNK);
+    is(&mut f.session, None);
 }
