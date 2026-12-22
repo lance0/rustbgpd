@@ -1331,17 +1331,20 @@ fn emit_toml(
         if let Some(hold) = neighbor.hold_time {
             let _ = writeln!(out, "hold_time = {hold}");
         }
+        let group_ref = neighbor
+            .peer_group
+            .as_ref()
+            .and_then(|name| groups.iter().find(|g| &g.name == name));
         write_families(&mut out, &neighbor.families);
+        if neighbor_omits_ipv4(neighbor, group_ref) {
+            out.push_str("disable_ipv4_unicast = true\n");
+        }
         if let Some(limit) = &neighbor.ipv4_limit {
             let _ = writeln!(out, "max_prefixes_ipv4_unicast = {}", limit.limit);
         }
         if let Some(limit) = &neighbor.ipv6_limit {
             let _ = writeln!(out, "max_prefixes_ipv6_unicast = {}", limit.limit);
         }
-        let group_ref = neighbor
-            .peer_group
-            .as_ref()
-            .and_then(|name| groups.iter().find(|g| &g.name == name));
         let inherited_action = group_ref.and_then(|group| group.max_prefix_action);
         write_max_prefix_action(
             &mut out,
@@ -1354,6 +1357,17 @@ fn emit_toml(
         }
     }
     out
+}
+
+fn neighbor_omits_ipv4(neighbor: &Neighbor, group: Option<&Group>) -> bool {
+    let families: &[String] = if !neighbor.families.is_empty() {
+        &neighbor.families
+    } else if let Some(group) = group {
+        &group.families
+    } else {
+        &[]
+    };
+    !families.is_empty() && !families.iter().any(|family| family == "ipv4_unicast")
 }
 
 /// CLI entry: read, translate, write, report. Returns the process exit

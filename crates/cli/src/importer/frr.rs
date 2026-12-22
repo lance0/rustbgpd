@@ -6,6 +6,8 @@
 //! attachments) are reported for `.rpol` hand-translation, never
 //! guessed at.
 
+use std::collections::HashSet;
+
 use super::{
     FamilyLimit, GENERIC_GUIDANCE, Group, LimitNote, MaxPrefixAction, Model, Neighbor,
     RPOL_GUIDANCE, Skip,
@@ -52,6 +54,13 @@ enum Af {
     Unsupported,
 }
 
+struct ParseState {
+    default_ipv4: bool,
+    default_hold: Option<u16>,
+    deactivated_v4: HashSet<String>,
+    deactivated_v6: HashSet<String>,
+}
+
 #[must_use]
 #[expect(
     clippy::too_many_lines,
@@ -66,8 +75,12 @@ pub fn parse(input: &str) -> Model {
     let mut swallow_top = false;
     // FRR activates IPv4 unicast on every neighbor unless the config
     // says `no bgp default ipv4-unicast`.
-    let mut default_ipv4 = true;
-    let mut default_hold: Option<u16> = None;
+    let mut state = ParseState {
+        default_ipv4: true,
+        default_hold: None,
+        deactivated_v4: HashSet::new(),
+        deactivated_v6: HashSet::new(),
+    };
 
     for (idx, raw) in input.lines().enumerate() {
         let line = idx + 1;
@@ -118,14 +131,7 @@ pub fn parse(input: &str) -> Model {
             if af == Some(Af::Unsupported) {
                 continue; // body of an already-reported address family
             }
-            bgp_line(
-                &mut model,
-                line,
-                text,
-                af.as_ref(),
-                &mut default_ipv4,
-                &mut default_hold,
-            );
+            bgp_line(&mut model, line, text, af.as_ref(), &mut state);
             continue;
         }
 
@@ -195,13 +201,40 @@ pub fn parse(input: &str) -> Model {
         skip(&mut model, line, text.to_owned(), GENERIC_GUIDANCE);
     }
 
+    // Apply explicit deactivations after parsing so `no neighbor ... activate`
+    // works regardless of where the neighbor or group is declared.
+    for group in &mut model.groups {
+        if state.deactivated_v4.contains(&group.name) {
+            group.families.retain(|family| family != "ipv4_unicast");
+        }
+        if state.deactivated_v6.contains(&group.name) {
+            group.families.retain(|family| family != "ipv6_unicast");
+        }
+    }
+    for neighbor in &mut model.neighbors {
+        if state.deactivated_v4.contains(&neighbor.address) {
+            neighbor.families.retain(|family| family != "ipv4_unicast");
+            neighbor
+                .family_activation_lines
+                .retain(|(family, _)| family != "ipv4_unicast");
+        }
+        if state.deactivated_v6.contains(&neighbor.address) {
+            neighbor.families.retain(|family| family != "ipv6_unicast");
+            neighbor
+                .family_activation_lines
+                .retain(|(family, _)| family != "ipv6_unicast");
+        }
+    }
+
     // Post-pass: FRR's default IPv4-unicast activation is additive to
     // explicit AF activation and applies to peer groups as well as peers.
     // Also apply the `timers bgp` instance-default hold time to neighbors
     // without their own timers (group timers inherit at daemon level).
-    if default_ipv4 {
+    if state.default_ipv4 {
         for group in &mut model.groups {
-            if !group.families.iter().any(|family| family == "ipv4_unicast") {
+            if !state.deactivated_v4.contains(&group.name)
+                && !group.families.iter().any(|family| family == "ipv4_unicast")
+            {
                 group.families.push("ipv4_unicast".to_owned());
             }
         }
@@ -250,31 +283,44 @@ pub fn parse(input: &str) -> Model {
             .as_ref()
             .and_then(|name| groups.iter().find(|group| &group.name == name));
         let inherits_families = group.is_some_and(|g| !g.families.is_empty());
-        if default_ipv4
+        let group_deactivated_v4 = neighbor
+            .peer_group
+            .as_ref()
+            .is_some_and(|name| state.deactivated_v4.contains(name));
+        if state.default_ipv4
             && !neighbor
                 .families
                 .iter()
                 .any(|family| family == "ipv4_unicast")
             && (!neighbor.families.is_empty() || !inherits_families)
+            && !state.deactivated_v4.contains(&neighbor.address)
+            && !group_deactivated_v4
         {
             neighbor.families.push("ipv4_unicast".to_owned());
         }
         if neighbor.hold_time.is_none() && group.and_then(|g| g.hold_time).is_none() {
-            neighbor.hold_time = default_hold;
+            neighbor.hold_time = state.default_hold;
         }
-        if !default_ipv4
-            && neighbor.families.is_empty()
+        let ipv4_deactivated =
+            state.deactivated_v4.contains(&neighbor.address) || group_deactivated_v4;
+        if neighbor.families.is_empty()
             && !inherits_families
             && neighbor.address.parse::<std::net::IpAddr>().is_ok()
             && neighbor
                 .remote_asn
                 .or_else(|| group.and_then(|g| g.remote_asn))
                 .is_some()
+            && (!state.default_ipv4 || ipv4_deactivated)
         {
+            let cause = if state.default_ipv4 {
+                "`no neighbor ... activate`"
+            } else {
+                "`no bgp default ipv4-unicast`"
+            };
             model.warnings.push(format!(
-                "neighbor {}: `no bgp default ipv4-unicast` leaves no address family active in \
-                 FRR, but rustbgpd enables default families when `families` is omitted — activate \
-                 the intended families or remove the neighbor by hand",
+                "neighbor {}: {cause} leaves no address family active in FRR, but rustbgpd enables \
+                 default families when `families` is omitted — activate the intended families or \
+                 remove the neighbor by hand",
                 neighbor.address
             ));
         }
@@ -293,18 +339,11 @@ fn skip(model: &mut Model, line: usize, mut stanza: String, guidance: impl Into<
 
 /// One line inside `router bgp` (global part or a supported
 /// address-family block).
-fn bgp_line(
-    model: &mut Model,
-    line: usize,
-    text: &str,
-    af: Option<&Af>,
-    default_ipv4: &mut bool,
-    default_hold: &mut Option<u16>,
-) {
+fn bgp_line(model: &mut Model, line: usize, text: &str, af: Option<&Af>, state: &mut ParseState) {
     let words: Vec<&str> = text.split_whitespace().collect();
 
     if let Some(rest) = text.strip_prefix("neighbor ") {
-        neighbor_line(model, line, text, rest, af);
+        neighbor_line(model, line, text, rest, af, state);
         return;
     }
     match words.as_slice() {
@@ -312,12 +351,23 @@ fn bgp_line(
             model.router_id = Some((*id).to_owned());
             return;
         }
+        ["no", "neighbor", peer, "activate"] => match af {
+            Some(Af::V4) => {
+                deactivate_family(model, peer, "ipv4_unicast", &mut state.deactivated_v4);
+                return;
+            }
+            Some(Af::V6) => {
+                deactivate_family(model, peer, "ipv6_unicast", &mut state.deactivated_v6);
+                return;
+            }
+            _ => {}
+        },
         ["no", "bgp", "default", "ipv4-unicast"] => {
-            *default_ipv4 = false;
+            state.default_ipv4 = false;
             return;
         }
         ["bgp", "default", "ipv4-unicast"] => {
-            *default_ipv4 = true;
+            state.default_ipv4 = true;
             return;
         }
         // Behavior-neutral for rustbgpd: it has no eBGP policy gate.
@@ -325,7 +375,7 @@ fn bgp_line(
         ["timers", "bgp", keepalive, hold] => {
             if let Ok(hold) = hold.parse::<u16>() {
                 warn_keepalive(model, "instance default", keepalive, hold);
-                *default_hold = Some(hold);
+                state.default_hold = Some(hold);
                 return;
             }
         }
@@ -345,8 +395,37 @@ fn bgp_line(
     skip(model, line, text.to_owned(), GENERIC_GUIDANCE);
 }
 
+fn deactivate_family(
+    model: &mut Model,
+    peer: &str,
+    family: &str,
+    deactivated: &mut HashSet<String>,
+) {
+    deactivated.insert(peer.to_owned());
+    for group in &mut model.groups {
+        if group.name == peer {
+            group.families.retain(|candidate| candidate != family);
+        }
+    }
+    for neighbor in &mut model.neighbors {
+        if neighbor.address == peer {
+            neighbor.families.retain(|candidate| candidate != family);
+            neighbor
+                .family_activation_lines
+                .retain(|(candidate, _)| candidate != family);
+        }
+    }
+}
+
 /// `neighbor <peer> ...` — `<peer>` is an address or a peer-group name.
-fn neighbor_line(model: &mut Model, line: usize, text: &str, rest: &str, af: Option<&Af>) {
+fn neighbor_line(
+    model: &mut Model,
+    line: usize,
+    text: &str,
+    rest: &str,
+    af: Option<&Af>,
+    state: &mut ParseState,
+) {
     let mut words = rest.split_whitespace();
     let Some(peer) = words.next() else {
         skip(model, line, text.to_owned(), GENERIC_GUIDANCE);
@@ -416,8 +495,14 @@ fn neighbor_line(model: &mut Model, line: usize, text: &str, rest: &str, af: Opt
             entry(model, &peer, line).admin_down(Some(message.join(" ")));
         }
         ["activate"] => match af {
-            Some(Af::V4) => entry(model, &peer, line).family("ipv4_unicast", line),
-            Some(Af::V6) => entry(model, &peer, line).family("ipv6_unicast", line),
+            Some(Af::V4) => {
+                state.deactivated_v4.remove(&peer);
+                entry(model, &peer, line).family("ipv4_unicast", line);
+            }
+            Some(Af::V6) => {
+                state.deactivated_v6.remove(&peer);
+                entry(model, &peer, line).family("ipv6_unicast", line);
+            }
             _ => skip(model, line, text.to_owned(), GENERIC_GUIDANCE),
         },
         ["maximum-prefix", limit, rest @ ..] => {

@@ -2455,6 +2455,88 @@ fn frr_timers_connect_does_not_replace_hold_time() {
 }
 
 #[test]
+fn frr_ipv6_only_sets_disable_ipv4_unicast() {
+    let source = "router bgp 65000\n\
+                  bgp router-id 192.0.2.10\n\
+                  no bgp default ipv4-unicast\n\
+                  neighbor 2001:db8::1 remote-as 64501\n\
+                  address-family ipv6 unicast\n\
+                   neighbor 2001:db8::1 activate\n\
+                  exit-address-family\n!\n";
+    let imported =
+        import_source(SourceFormat::Frr, "frr-ipv6-only.conf", source).expect("translates");
+    let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid toml");
+    let n = &doc["neighbors"].as_array().expect("neighbors")[0];
+    assert_eq!(n["families"][0].as_str(), Some("ipv6_unicast"));
+    assert_eq!(n["families"].as_array().map(Vec::len), Some(1));
+    assert_eq!(n["disable_ipv4_unicast"].as_bool(), Some(true));
+    assert!(imported.report.warnings.is_empty());
+    assert_eq!(imported.report.exit_code, 0);
+}
+
+#[test]
+fn frr_no_neighbor_activate_removes_ipv4_family_and_disables_fallback() {
+    let source = "router bgp 65000\n\
+                  bgp router-id 192.0.2.10\n\
+                  neighbor 2001:db8::1 remote-as 64501\n\
+                  address-family ipv4 unicast\n\
+                   no neighbor 2001:db8::1 activate\n\
+                  exit-address-family\n\
+                  address-family ipv6 unicast\n\
+                   neighbor 2001:db8::1 activate\n\
+                  exit-address-family\n!\n";
+    let imported =
+        import_source(SourceFormat::Frr, "frr-no-ipv4-activate.conf", source).expect("translates");
+    let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid toml");
+    let n = &doc["neighbors"].as_array().expect("neighbors")[0];
+    assert_eq!(n["families"][0].as_str(), Some("ipv6_unicast"));
+    assert_eq!(n["families"].as_array().map(Vec::len), Some(1));
+    assert_eq!(n["disable_ipv4_unicast"].as_bool(), Some(true));
+    assert!(imported.report.warnings.is_empty());
+    assert_eq!(imported.report.exit_code, 0);
+}
+
+#[test]
+fn ipv6_only_sources_disable_implicit_ipv4_in_bird_and_gobgp() {
+    let bird = "router id 192.0.2.10;\n\
+                protocol bgp v6only {\n\
+                  local as 65000;\n\
+                  neighbor 2001:db8::1 as 65001;\n\
+                  ipv6;\n\
+                }\n";
+    let imported =
+        import_source(SourceFormat::Bird, "bird-ipv6-only.conf", bird).expect("translates");
+    let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid toml");
+    let n = &doc["neighbors"].as_array().expect("neighbors")[0];
+    assert_eq!(n["families"][0].as_str(), Some("ipv6_unicast"));
+    assert_eq!(n["families"].as_array().map(Vec::len), Some(1));
+    assert_eq!(n["disable_ipv4_unicast"].as_bool(), Some(true));
+    assert_eq!(imported.report.exit_code, 0);
+
+    let gobgp = r#"
+[global.config]
+as = 65000
+router-id = "192.0.2.10"
+
+[[neighbors]]
+[neighbors.config]
+neighbor-address = "2001:db8::1"
+peer-as = 65001
+[[neighbors.afi-safis]]
+[neighbors.afi-safis.config]
+afi-safi-name = "ipv6-unicast"
+"#;
+    let imported =
+        import_source(SourceFormat::Gobgp, "gobgp-ipv6-only.toml", gobgp).expect("translates");
+    let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid toml");
+    let n = &doc["neighbors"].as_array().expect("neighbors")[0];
+    assert_eq!(n["families"][0].as_str(), Some("ipv6_unicast"));
+    assert_eq!(n["families"].as_array().map(Vec::len), Some(1));
+    assert_eq!(n["disable_ipv4_unicast"].as_bool(), Some(true));
+    assert_eq!(imported.report.exit_code, 0);
+}
+
+#[test]
 fn bird_multicast_and_multiword_channels_are_skipped_not_unicast() {
     let source = "router id 192.0.2.1;\n\
                   protocol bgp foo {\n\
