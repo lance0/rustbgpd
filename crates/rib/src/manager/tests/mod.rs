@@ -2056,6 +2056,7 @@ mod owed_labeled_cursor;
 mod owed_row_cursor;
 mod owed_vpn_cursor;
 pub(in crate::manager) mod paced_selection_release;
+mod paged_jobs_together;
 mod paged_query;
 mod pcb_reload;
 mod peer_identity;
