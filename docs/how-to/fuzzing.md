@@ -8,7 +8,10 @@ seven fuzz crates, one per fuzzed workspace crate:
 
 - `crates/bfd/fuzz` — the BFD control-packet codec (`rustbgpd-bfd`)
 - `crates/cli/fuzz` — the `rbgp diff snapshot from-bmp` and `from-mrt`
-  capture adapters (`rustbgpctl`)
+  capture adapters and NDJSON snapshot parser, BIRD/FRR/GoBGP configuration
+  importers (`rustbgpctl`), plus the daemon's configuration loader, reload
+  diff/classification, gNMI dial-out path parser, and startup state-file
+  readers
 - `crates/wire/fuzz` — the BGP wire codec (`rustbgpd-wire`)
 - `crates/policy/fuzz` — the `.rpol` policy-language frontend
   (`rustbgpd-policy`)
@@ -43,11 +46,21 @@ reader behind `rbgp diff snapshot from-bmp` is fuzzed through `crates/cli/fuzz`.
 | `dataset_parse` | policy | operator-fed prefix, ASN, and community dataset text, including comments and malformed lines | returns a result, never panics/aborts/hangs |
 | `compile_chain` | policy | bounded valid mixed TOML and `.rpol` chains with indexed sets, regexes, and datasets | compilation returns and every recursively remapped ID resolves in the merged tables |
 | `explain_walk` | policy | bounded valid mixed TOML and `.rpol` chains plus owned route recipes | trace length is bounded by the walkable policies, Deny is terminal, and the trace verdict agrees with live evaluation |
+| `rpol_format` | policy | `.rpol` formatter over sources accepted by the policy compiler, including comment-rich policies | formatting succeeds, is idempotent, and leaves the compiled policy unchanged; comments and tokens are preserved by the formatter's own verification |
+| `rpol_graph` | policy | `.rpol` import graphs over small file sets: self-imports, cycles, missing files, `.`/`..` path segments, and root confinement | repeated loads return the same module graph or first error; no module or error source is outside the policy root; never panics or hangs; inputs are capped at 8,192 bytes |
 | `parse_rt` | evpn | Route Target `FromStr` over arbitrary UTF-8 | Display→FromStr lossless |
 | `snapshot_reader_drain` | mrt | arbitrary MRT framing plus arbitrary records after a valid empty peer-index table | reader construction and full iteration never panic |
 | `warm_bundle_manifest` | mrt | real owner-checked `manifest.json` load through JSON decoding, V1 structure, boot identity, freshness, and safe snapshot lookup/error handling | loader never panics |
 | `decode_rtr_pdu` | rpki | RFC 8210 / 8210bis PDU framing and all supported payloads | decoder never panics; campaign inputs are capped at 65,535 bytes |
 | `ribsnap_convert` | cli | the same in-memory conversion `rbgp diff snapshot from-mrt` and `from-bmp` run after reading the file: `TABLE_DUMP_V2` records and attributes; BMP framing, per-peer headers, Peer Up OPENs, statistics, and embedded UPDATE folding | each conversion returns a refusal or a snapshot, never panics; a snapshot's trailer counts its route records; inputs are capped at 65,536 bytes |
+| `ribdiff_snapshot` | cli | the `rbgp diff` NDJSON snapshot parser: header/trailer completeness, schema v1/v2 records, family/peer filters, and byte/route caps | arbitrary line streams return a complete snapshot or a refusal, never panic or exceed caps; filters cannot make a truncated snapshot complete; producer goldens keep their route counts; inputs are capped at 65,536 bytes |
+| `gnmi_path` | cli | the `[gnmi_dialout]` gNMI xpath parser and subscription construction, checked against the shared dial-in STREAM validator for SAMPLE and ON_CHANGE | arbitrary UTF-8 parses or refuses without panicking; accepted elements and key names are non-empty; dial-out construction and dial-in validation agree on every path; inputs are capped at 65,536 bytes |
+| `import_bird` | cli | BIRD configuration text through `import_source` and `detect_format` | repeated imports produce identical TOML, report text, and exit code; a clean import is accepted by the daemon config loader; never panics; inputs are capped at 65,536 bytes |
+| `import_frr` | cli | FRR configuration text through `import_source` and `detect_format`, including deactivated address families | repeated imports produce identical TOML, report text, and exit code; a clean import is accepted by the daemon config loader; a source-deactivated family is absent; never panics; inputs are capped at 65,536 bytes |
+| `import_gobgp` | cli | GoBGP configuration text through `import_source` and `detect_format` | repeated imports produce identical TOML, report text, and exit code; a clean import is accepted by the daemon config loader; never panics; inputs are capped at 65,536 bytes |
+| `config_load` | cli | daemon TOML configuration loading, diagnostics, validation, and canonical persistence/reload; external policy and credential paths are skipped | repeated loads are identical; accepted configs persist through the daemon renderer and reload to the canonical equivalent; inputs are capped at 65,536 bytes |
+| `config_diff` | cli | accepted configuration pairs through reload diff, SIGHUP and transaction classification; split by a `---` line, or one config for self-diff/order checks | self-diffs are empty; documented order-independent collections keep the same classification when reordered; never panics; inputs are capped at 65,536 bytes |
+| `state_file` | cli | daemon startup state files through the real readers: `fib-owned.json`, `blackhole-owned.json`, `gr-restart.toml`, and v3 commit-confirm locator/metadata (the first byte selects the surface) | malformed inputs are refused or quarantined exactly as documented; accepted state is deterministic and round-trips through the production writer/reader; never panics; inputs are capped at 65,536 bytes |
 
 "Round-trip" targets assert the promise the interop labs pin for specific
 bytes (M73 BGP-LS byte fidelity, M74 VPN preserve-verbatim) over the whole
@@ -129,9 +142,9 @@ availability does not change the result of the completed test campaign.
 
 `.github/workflows/fuzz.yml` runs nightly (04:00 UTC) and on manual
 dispatch: every target in all seven fuzz crates for 120 seconds each, starting
-from tracked seeds or the validated prior wire corpus. The job has a 90-minute
-bound, does not cancel an older lineage writer, and retains failure artifacts
-for 14 days. Budget choice:
+from tracked seeds or the validated prior wire corpus. The 33 targets use 66
+minutes of target time inside the job's 90-minute bound, which does not cancel
+an older lineage writer and retains failure artifacts for 14 days. Budget choice:
 all targets briefly rather than a rotating subset — every surface gets
 nightly coverage and the whole job stays bounded by per-target timers.
 
@@ -165,7 +178,7 @@ which cannot meet rustbgpd's fail-closed corpus-reuse rule. ClusterFuzzLite's
 Rust integration also documents AddressSanitizer as the only supported
 sanitizer, so the manual workflow does not claim unsupported coverage mode.
 
-`scripts/check_fuzz_target_inventory.py` gates the exact 23-target inventory in
+`scripts/check_fuzz_target_inventory.py` gates the exact 33-target inventory in
 the ordinary PR/push `CI / core` job (which feeds the aggregate `CI / check`
 result), before a manual ClusterFuzzLite build,
 and again inside the shared fuzzer build path. It compares cargo metadata and

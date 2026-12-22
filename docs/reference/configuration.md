@@ -2068,9 +2068,9 @@ stays `Down` in this case â€” the remote-AdminDown cause is tracked separately â
 `GetBfdSessions` still shows `Down` and reports
 `remote_administrative_down = true`; the BGP coupling uses that cause to permit
 BGP.) In non-strict mode, a detection timeout or remote-signaled `Down` tears
-BGP down only after BFD reached `Up`; a handshake timeout does not. If the
-remote clears `AdminDown` while BFD remains `Down`, its administrative permit
-ends in both modes and BGP is torn down.
+BGP down only after BFD reached `Up`; a handshake timeout does not. An `Up`
+packet that arrives after the peer's `AdminDown`, because it was delayed or the
+peer has just enabled BFD again, does not count as a failure in either mode.
 
 When the peer ends `AdminDown` and BFD enters `Init`, strict mode applies
 again:
@@ -6480,19 +6480,22 @@ vote. It loses flooded frames too when the port is suppressed. The daemon
 warns when it first sees this combination. On an unbound port such a VLAN
 prevents suppression.
 
-A refused or unconfirmed action makes the affected instance `NotReady` for
-as long as the conflict lasts. `rbgp evpn instances` shows it as `not-ready`
-with a reason that starts with `BUM:`. An instance without a segment has no
-action and stays `Ready`: if it loses flooded frames on a shared trunk, check
-`evpn_current_apply_failures{kind="bum_port"}` for a failed write that should
-have enabled flooding. The bridge itself still works, so
-the instance keeps its SVI MAC route, its known-unicast FDB rows and its
-routing. An instance whose VLAN is on no CE port has nothing to suppress and
-stays `Ready`. So does one whose port is confirmed blocked by a single-active
+A refused or unconfirmed action makes the affected instance `NotReady` for as
+long as the conflict lasts. `rbgp evpn instances` shows it as `not-ready` with
+a reason that starts with `BUM:`. If Linux refuses the flags for good, the
+daemon tries again about once a minute, or later if its reads of the link list
+are incomplete. You can also set them by hand: the instance becomes `Ready` on
+the next complete read of the link list. An instance without a segment has no action and stays `Ready`: if it loses flooded frames on a shared
+trunk, check `evpn_current_apply_failures{kind="bum_port"}` for a failed write
+that should have enabled flooding. The bridge itself still works, so the
+instance keeps its SVI MAC route, its known-unicast FDB rows and its routing.
+An instance whose VLAN is on no CE port has nothing to suppress and stays
+`Ready`. So does one whose port is confirmed blocked by a single-active
 segment, and observe-only mode never changes instance readiness.
 If a read of the kernel's lists is incomplete, a port whose action it does
-not settle keeps its flags. Until a later read, the instance keeps an earlier
-failure, and still reports a new one on the ports that the read shows.
+not settle keeps its flags. Such a read never ends an earlier failure of the
+instance. If it does not show a port's flags, the last known ones count: a wrong
+flag, or one that the daemon has not managed to set, is still reported.
 
 ### FRR all-active ES peers
 

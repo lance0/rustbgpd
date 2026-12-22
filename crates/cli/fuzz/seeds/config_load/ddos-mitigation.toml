@@ -1,0 +1,155 @@
+# DDoS mitigation configuration
+#
+# rustbgpd as a FlowSpec + RTBH route injector for automated DDoS mitigation.
+# A mitigation platform (e.g., prefixd, custom automation) pushes FlowSpec
+# rules and blackhole routes via gRPC. rustbgpd distributes them to edge
+# routers that enforce filtering at line rate.
+#
+# Architecture:
+#   Detection → Mitigation platform → rustbgpd (gRPC) → Edge routers (eBGP)
+#
+# See docs/explanation/use-cases.md for detailed walkthrough and API examples.
+
+[global]
+asn = 65500
+router_id = "10.255.0.1"
+listen_port = 179
+# RFC 7999 receiver scoping. When an EBGP peer sends BLACKHOLE
+# (65535:666), rustbgpd preserves BLACKHOLE and adds NO_ADVERTISE so
+# the route is not propagated beyond this mitigation domain.
+#
+# This example leaves FIB enforcement off: it scopes BLACKHOLE in the
+# control plane only. The following startup-only opt-in installs local
+# host-route kernel discards with bounded active rows and install attempts;
+# broad prefixes remain rejected unless allow_blackhole_broad_prefixes is set.
+honor_blackhole = true
+# install_blackhole_discard = true
+# blackhole_discard_max_active = 1000
+# blackhole_discard_install_rate_per_minute = 60
+# blackhole_discard_install_burst = 20
+# RFC 8212: an eBGP neighbor with no explicit policy carries nothing in
+# that direction. Deleting either chain below stops mitigation rules
+# reaching the edge routers — visibly — instead of silently reverting to
+# permit-all on a config whose whole job is controlled distribution.
+# Startup-only — SIGHUP keeps the running value, so changing it takes a
+# daemon restart.
+ebgp_requires_policy = true
+
+[global.telemetry]
+prometheus_addr = "127.0.0.1:9179"
+log_format = "json"
+
+# Local gRPC uses the implicit owner-only socket at
+# <runtime_state_dir>/grpc.sock. Its filesystem ownership authenticates the
+# implicit local-operator identity at operator tier.
+
+# Remote mitigation-platform access over TCP. Under tier a TCP listener needs a
+# bearer token + matching principal (or native mTLS); create the token file
+# first, then uncomment. For remote access prefer an mTLS proxy
+# (see examples/envoy-mtls/).
+# Only give this principal to a trusted controller: injection requires
+# operator access, which also grants other administrative RPCs.
+# use-case-remote-tcp:begin
+# [global.telemetry.grpc_tcp]
+# enabled = true
+# address = "127.0.0.1:50051"
+# token_file = "/etc/rustbgpd/grpc-token"
+# principal = "mitigation-platform"
+# [security.grpc.roles]
+# mitigation-platform = "operator"
+# use-case-remote-tcp:end
+
+# Preserve the compatibility receive-side behavior explicitly. Set "rfc9117"
+# to validate received FlowSpec against unicast routes (requires a restart).
+# Local rules injected by this mitigation platform remain trusted origination.
+[flowspec]
+validation = "off"
+
+# Mirror inbound updates and live outbound announcements and withdrawals.
+# Keep the mutation history in the controller, including withheld rules.
+[bmp]
+sys_name = "rustbgpd-ddos"
+[[bmp.collectors]]
+address = "10.0.0.100:5000"
+monitor = ["rib_in_pre", "rib_out_post"]
+
+# --- RTBH safety guard ---
+# Keep BLACKHOLE strict at the import policy edge: allow only exact host
+# routes and reject broader BLACKHOLE-tagged prefixes. The global
+# honor_blackhole knob above still appends the implicit RFC 7999 scoping rule
+# after this chain, so accepted BLACKHOLE routes also get NO_ADVERTISE.
+[policy.definitions.blackhole-host-routes]
+default_action = "permit"
+
+[[policy.definitions.blackhole-host-routes.statements]]
+prefix = "0.0.0.0/0"
+ge = 32
+le = 32
+match_community = ["BLACKHOLE"]
+action = "permit"
+
+[[policy.definitions.blackhole-host-routes.statements]]
+prefix = "::/0"
+ge = 128
+le = 128
+match_community = ["BLACKHOLE"]
+action = "permit"
+
+[[policy.definitions.blackhole-host-routes.statements]]
+prefix = "0.0.0.0/0"
+ge = 0
+le = 31
+match_community = ["BLACKHOLE"]
+action = "deny"
+
+[[policy.definitions.blackhole-host-routes.statements]]
+prefix = "::/0"
+ge = 0
+le = 127
+match_community = ["BLACKHOLE"]
+action = "deny"
+
+# --- Export policy: permit-all, on purpose ---
+# This daemon exists to push FlowSpec rules and RTBH routes to the edge
+# routers below, so the export direction is deliberately unfiltered: what
+# the mitigation platform injects is what the edge enforces. The scoping
+# that keeps it inside the mitigation domain is on the routes themselves —
+# `honor_blackhole` above adds NO_ADVERTISE to accepted BLACKHOLE routes,
+# and the import chain rejects broad BLACKHOLE prefixes before they ever
+# reach this direction. Stated rather than omitted so the unfiltered
+# egress of a blackhole injector reads as a decision, not an oversight.
+[policy.definitions.distribute-mitigation]
+default_action = "permit"
+
+[policy]
+import_chain = ["blackhole-host-routes"]
+export_chain = ["distribute-mitigation"]
+
+# Import-decision explain, on. The import chain above rejects blackhole
+# announcements for being too broad (it matches prefixes by breadth and
+# the BLACKHOLE community, never by next hop), and "why was my
+# blackhole dropped?" is the question this deployment gets asked
+# during an incident. Explain is opt-in daemon-wide because the cache is
+# per session; a handful of edge routers announcing host routes is a
+# small bill. Raise `cache_size` only if a peer sends more than 4096
+# distinct prefixes.
+[policy.explain]
+enabled = true
+
+# --- Edge routers ---
+# These enforce FlowSpec rules in hardware. Use short hold times so
+# rustbgpd can detect and react to router failures quickly.
+
+[[neighbors]]
+address = "10.0.0.1"
+remote_asn = 65001
+description = "edge-router-1"
+families = ["ipv4_unicast", "ipv4_flowspec", "ipv6_flowspec"]
+hold_time = 30
+
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65001
+description = "edge-router-2"
+families = ["ipv4_unicast", "ipv4_flowspec", "ipv6_flowspec"]
+hold_time = 30
