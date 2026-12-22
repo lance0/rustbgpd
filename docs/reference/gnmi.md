@@ -254,12 +254,13 @@ restart. This also holds for a confirmed Set that is canceled or times out. If
 the operations are not valid against the accepted file, the Set is refused and
 nothing changes.
 
-A Set is also refused with `FAILED_PRECONDITION` if the running config already
-matches it but the accepted file does not. This happens when the Set touches an
-edit that is not running: one that waits for a restart, or one that a partly
-applied reload left only in the file. `rbgp config last-reload` shows the edit.
-Reload or restart the daemon, then retry. A Set that would change neither still
-succeeds.
+A Set that affects only settings in the file that are not running yet is refused
+with `FAILED_PRECONDITION`, and nothing changes. An example is the deletion of a
+neighbor that was added with `tcp_mss` and waits for a restart, or of one that a
+partly applied reload left only in the file. `rbgp config last-reload` lists
+these settings. Edit the file and reload, or restart the daemon first and retry.
+If the same Set also changes the running config, both changes are written. A Set
+that changes neither the file nor the running config still succeeds.
 
 ### `Set` commit-confirmed workflow
 

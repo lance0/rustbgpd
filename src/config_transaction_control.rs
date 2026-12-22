@@ -140,8 +140,9 @@ struct PendingConfirmedTransaction {
     /// and timeout.
     prior_snapshot: Arc<AcceptedConfigSnapshot>,
     /// The accepted config file before the transaction, written back by
-    /// abort, timeout and boot revert. It differs from `prior_snapshot` when
-    /// a reload accepted an edit that waits for a restart.
+    /// abort, timeout and boot revert if it still validates. It differs from
+    /// `prior_snapshot` when a reload accepted an edit that waits for a
+    /// restart.
     prior_document: Arc<AcceptedConfigSnapshot>,
     /// Disk-backed v3 authority. The raw object owns the prior bytes; live
     /// rollback reuses the snapshots above and retains no duplicate full
@@ -1106,10 +1107,10 @@ impl ConfigTransactionController {
                         .is_noop()
                     {
                         return Err(OwnedGnmiSetError::Clean(GnmiSetError::FailedPrecondition(
-                            "the running config already matches this Set, but the accepted config \
-                             file does not, because it holds an edit that is not running; nothing \
-                             was applied. Run `rbgp config last-reload` to see the edit, then \
-                             reload (SIGHUP) or restart the daemon and retry"
+                            "this Set affects only settings in the config file that are not \
+                             running yet; nothing was changed. Edit the file and reload \
+                             (SIGHUP), or restart the daemon first and retry. `rbgp config \
+                             last-reload` lists these settings"
                                 .to_string(),
                         )));
                     }
@@ -1198,6 +1199,13 @@ impl ConfigTransactionController {
                 )
             })?
             .map_err(ConfigTransactionApplyError::Unavailable)?;
+        let prior_document = revertible_document(
+            &prior_document,
+            &prior_snapshot,
+            &confirmed.confirm_id,
+            progress.pre_effect_deadline(),
+        )
+        .await;
         if let Some(launch) = &self.confirm_v3_launch {
             let prior_bytes = prior_document.normalized_toml().len();
             if !launch.accepts_normalized_prior_length(prior_bytes) {
@@ -2226,6 +2234,13 @@ impl ConfigTransactionController {
             confirm_timeout_seconds: 0,
         };
         let prior = &pending.prior_snapshot;
+        let document = revertible_document(
+            &pending.prior_document,
+            prior,
+            &pending.confirm_id,
+            progress.pre_effect_deadline(),
+        )
+        .await;
         let plan = self
             .plan_preloaded_snapshot(Arc::clone(prior), None, None, true)
             .await?;
@@ -2241,7 +2256,7 @@ impl ConfigTransactionController {
         let result = apply_config_transaction_locked_with_preloaded(
             &self.deps,
             request,
-            Some(pending.prior_document.normalized_toml().to_string()),
+            Some(document.normalized_toml().to_string()),
             Some(plan),
             Some(peer_mgr_internal_tx),
             progress,
@@ -2558,6 +2573,64 @@ impl From<ConfigTransactionApplyError> for ApplyFailure {
             fence_reason,
         }
     }
+}
+
+/// The longest wait for the check in [`revertible_document`].
+const REVERT_DOCUMENT_CHECK_LIMIT: Duration = Duration::from_secs(10);
+
+/// The config file that a revert writes: the accepted one, or the running
+/// config if the accepted one no longer validates. An edit that waits for a
+/// restart can name a file that has disappeared since. Dropping the edit is
+/// better than a revert that cannot run.
+///
+/// Validation reads such files, so it runs off the async workers. It gets at
+/// most half of the time left, because the revert must still stage the
+/// running config if the file system does not answer.
+async fn revertible_document(
+    accepted: &Arc<AcceptedConfigSnapshot>,
+    running: &Arc<AcceptedConfigSnapshot>,
+    confirm_id: &str,
+    deadline: Option<tokio::time::Instant>,
+) -> Arc<AcceptedConfigSnapshot> {
+    if accepted.normalized_toml() == running.normalized_toml() {
+        return Arc::clone(accepted);
+    }
+    let (checked, against) = (Arc::clone(accepted), Arc::clone(running));
+    let check = tokio::task::spawn_blocking(move || {
+        checked.config_ref().validate().map_err(|error| {
+            let changes = crate::config::classify_config_transaction_v1(
+                &crate::config::diff_config(against.config_ref(), checked.config_ref()),
+            );
+            let edits = [
+                changes.restart_required_sections,
+                changes.supported_sections,
+                changes.unsupported_sections,
+            ]
+            .concat()
+            .join(", ");
+            (error.to_string(), edits)
+        })
+    });
+    let limit = deadline.map_or(REVERT_DOCUMENT_CHECK_LIMIT, |deadline| {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        REVERT_DOCUMENT_CHECK_LIMIT.min(left / 2)
+    });
+    let (error, edits) = match tokio::time::timeout(limit, check).await {
+        Ok(Ok(Ok(()))) => return Arc::clone(accepted),
+        Ok(Ok(Err(invalid))) => invalid,
+        Ok(Err(error)) => (error.to_string(), "unknown".to_string()),
+        Err(_) => (
+            "validation did not finish in time".to_string(),
+            "unknown".to_string(),
+        ),
+    };
+    warn!(
+        confirm_id,
+        error,
+        dropped_edits = edits,
+        "the accepted config file no longer validates; a revert of this transaction writes the running config and drops these edits from the file"
+    );
+    Arc::clone(running)
 }
 
 /// The LAN-277 mutation-fence rejection for the wedged (ambiguous confirmed

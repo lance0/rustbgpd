@@ -9750,7 +9750,7 @@ async fn gnmi_set_without_a_running_change_is_refused_if_the_file_would_change()
             if refused {
                 assert!(
                     matches!(&result, Err(GnmiSetError::FailedPrecondition(message))
-                        if message.contains("nothing was applied")),
+                        if message.contains("nothing was changed")),
                     "{case}, confirmed {confirmed}: {result:?}"
                 );
             } else {

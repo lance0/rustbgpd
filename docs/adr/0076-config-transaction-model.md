@@ -374,10 +374,18 @@ written file follows the row order of the accepted file, not that of the running
 config, which a reload can change.
 
 A `Set` can leave the running config as it is and still change the accepted
-result, for example when it deletes a neighbor that a partly applied reload left
-only in the file. A transaction without a running change writes nothing, so this
-`Set` is refused with `FAILED_PRECONDITION` instead of reporting success. The
-comparison is the planner's own, so formatting and row order do not count.
+result, for example when it deletes a neighbor that waits for a restart, or that
+a partly applied reload left only in the file. A transaction without a running
+change writes nothing, so this `Set` is refused with `FAILED_PRECONDITION`
+instead of reporting success. The comparison is the planner's own, so formatting and row order do not count.
+
+An accepted edit can name a file, such as `token_file`, that disappears later,
+and then the accepted config no longer validates. A revert must not depend on
+it. The accepted config is validated when the confirmed transaction starts and
+again at abort or timeout; if it fails or does not answer in time, the journal
+or the written file takes the running config, and a warning names the dropped
+edits. A boot revert has only the journal, so it still refuses to start if the
+file disappeared after the transaction began.
 
 A native `ApplyConfigTransaction` or a history rollback still writes the document
 that the caller supplied or selected. The journal format is unchanged.
