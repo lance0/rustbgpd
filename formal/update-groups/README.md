@@ -87,6 +87,8 @@ The prepared move owns its shared comparison, and nothing keeps it afterward. It
 - The paged preparation that `slow_handoff.rs` makes before a slow client moves. Here that client moves at once.
 - Groups with per-client best paths, route server control communities, OTC, ORF, conditional advertisement, outbound prefix limits and routes that do not fit into a message.
 - A prepared move that is refused because its clients need two different sets of rows. `Refuse` can happen for any reason.
-- Route refresh, the selection hold after a restart, and the withdrawals that are sent at shutdown.
+- A forced resend to a settled client. `try_paged_refresh` in [initial_member_replay.rs](../../crates/rib/src/manager/initial_member_replay.rs) captures what the client already received and resends in pages without a new initial End-of-RIB. This is neither `Join` nor an answer to a peer's ROUTE-REFRESH. `OneEndOfRib` does not check this path.
+- A withdrawal hidden by route-server controls while the key remains in the shared table. `assemble_group_resync` in [update_groups/views.rs](../../crates/rib/src/manager/update_groups/views.rs) can owe that withdrawal without a tombstone.
+- Protocol route refresh, the selection hold after a restart, and shutdown. At close, `stop_resyncs` prevents further resync pages and `flush_reconcile_withdrawals` compares the client's admitted keys with its current routes.
 - VPN, EVPN, FlowSpec and other families, which keep records of their own.
 - A policy that changes while a client is down, and failures between the RIB and the client's socket.

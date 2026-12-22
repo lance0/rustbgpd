@@ -8,8 +8,20 @@ CONSTANTS
     MaxRequests,  \* operations that may start
     MaxCrashes,   \* process or power failures, also during a start
     MaxEdits,     \* edits of the config file by the operator
-    Dropped       \* rules a check removes
+    Dropped,      \* rules a check removes
+    PendingChecks \* whether an edit chooses a validation outcome
 Rule(r) == r \notin Dropped
+
+\* The validation outcome of an accepted file that differs from the running
+\* configuration. The check can finish with the edit valid, with an error that
+\* differs from the running config's error, with the same error as running, or
+\* not finish at all. A different error or an unfinished check falls back to
+\* running; matching errors keep the accepted document.
+Valid == "valid"
+Invalid == "invalid"
+SameError == "same-error"
+Unclear == "unclear"
+Verdicts == {Valid, Invalid, SameError, Unclear}
 
 \* A configuration: live can change at run time, restart cannot. The running
 \* configuration keeps the restart part that it started with.
@@ -32,19 +44,22 @@ VARIABLES
     before,   \* what the current or last request found
     may,      \* files that may remain, from all answers so far
     moved,    \* files that a start moved away and must have kept
-    fresh, requests, crashes, edits
+    fresh, requests, crashes, edits,
+    verdict   \* validation outcome of the accepted file against running
 vars == <<pc, op, run, known, edited, pending, file, loc, jnl, aside, disk, told,
-          before, may, moved, fresh, requests, crashes, edits>>
+          before, may, moved, fresh, requests, crashes, edits, verdict>>
 files == <<file, loc, jnl, aside, disk>>
 fuel == <<fresh, requests, crashes, edits>>
 
-\* found is the accepted file when the operation started; prior is what the
-\* journal records of it. old and new are running configurations, doc the
+\* prior is what the journal records of the accepted file when the operation
+\* starts; target is the file the answers permit, independent of
+\* the rules that choose prior. old and new are running configurations, doc the
 \* file to write and want the file that the client asked for.
-NoOp == [kind |-> "none", id |-> 0, found |-> Absent, prior |-> Absent,
-         old |-> Absent, new |-> Absent, doc |-> Absent, want |-> Absent]
-NoPending == [id |-> 0, found |-> Absent, prior |-> Absent, old |-> Absent, doc |-> Absent,
-              want |-> Absent]
+NoOp == [kind |-> "none", id |-> 0, prior |-> Absent,
+         target |-> Absent, old |-> Absent, new |-> Absent, doc |-> Absent,
+         want |-> Absent]
+NoPending == [id |-> 0, prior |-> Absent, target |-> Absent,
+              old |-> Absent, doc |-> Absent, want |-> Absent]
 Nothing == [run |-> Absent, file |-> Absent, loc |-> 0]
 
 Init ==
@@ -53,7 +68,26 @@ Init ==
     /\ loc = 0 /\ jnl = None /\ aside = {}
     /\ disk = [config |-> {[file |-> file, loc |-> 0, aside |-> {}]}, journal |-> {None}]
     /\ told = "none" /\ before = Nothing /\ may = {file} /\ moved = {}
-    /\ fresh = 1 /\ requests = 0 /\ crashes = 0 /\ edits = 0
+    /\ fresh = 1 /\ requests = 0 /\ crashes = 0 /\ edits = 0 /\ verdict = Valid
+
+\* The journal's prior document. Running replaces the accepted file only for
+\* an invalid edit whose error differs from running, or when the check cannot
+\* finish, and not when the errors match.
+Fallback == verdict \in {Invalid, Unclear} /\ known # run
+ExpectedTarget == IF Fallback THEN run ELSE known
+PriorDocument ==
+    IF ~Rule("prior-is-file") THEN run
+    ELSE IF verdict = Invalid THEN
+        IF Rule("fallback-invalid") THEN run ELSE known
+    ELSE IF verdict = Unclear THEN
+        IF Rule("fallback-unclear") THEN run ELSE known
+    ELSE IF verdict = SameError THEN
+        IF Rule("matching-keeps-accepted") THEN known ELSE run
+    ELSE known
+\* An edit can pick the validation outcome while no transaction is in flight.
+NextVerdict ==
+    IF PendingChecks /\ pc = "idle" /\ pending = NoPending
+    THEN verdict' \in Verdicts ELSE UNCHANGED verdict
 
 \* A rename or an unlink is visible at once and durable when its directory is
 \* synced. The config file, the locator and the saved candidates share one
@@ -87,18 +121,19 @@ Edit ==
         /\ before' = [before EXCEPT !.file = f]
         /\ fresh' = IF both THEN fresh + 1 ELSE fresh
     /\ edited' = TRUE
+    /\ NextVerdict
     /\ UNCHANGED <<pc, op, run, known, pending, loc, jnl, aside, told, moved, requests, crashes>>
 
 \* A request that owns the coordinator. While a transaction is pending only
 \* confirm, abort and the timeout are admitted.
 Start(kind, new, doc, want, next) ==
     /\ pc = "idle" /\ requests < MaxRequests /\ requests' = requests + 1
-    /\ op' = [kind |-> kind, id |-> requests + 1, found |-> known,
-              prior |-> IF Rule("prior-is-file") THEN known ELSE run,
+    /\ op' = [kind |-> kind, id |-> requests + 1,
+              prior |-> PriorDocument, target |-> ExpectedTarget,
               old |-> run, new |-> new, doc |-> doc, want |-> want]
     /\ before' = [run |-> run, file |-> file, loc |-> loc]
     /\ pc' = next /\ told' = "none"
-    /\ UNCHANGED <<run, known, edited, pending, files, moved, crashes, edits>>
+    /\ UNCHANGED <<run, known, edited, pending, files, moved, crashes, edits, verdict>>
 Free == pending = NoPending \/ ~Rule("pending-gate")
 Forward(kind, doc, want, next) ==
     /\ Free /\ Start(kind, Cfg(fresh, run.restart), doc, want, next) /\ fresh' = fresh + 1
@@ -114,10 +149,10 @@ MayWrite(d) == may' = may \cup {d}
 Apply == MayWrite(Own) /\ Forward("apply", Own, Own, "stage")
 Set == MayWrite(Accepted) /\ Forward("set", SetDoc, Accepted, "stage")
 Crud == MayWrite(Accepted) /\ Forward("crud", Accepted, Accepted, "stage")
-\* A restart before the confirmation must return to the accepted file, so the
-\* new document is not allowed here. An unread edit may be moved away.
+\* A restart before confirmation must restore the chosen prior, never the
+\* candidate. An unread edit may be moved away.
 Confirmed == \E d \in {<<Own, Own>>, <<SetDoc, Accepted>>} :
-    /\ MayWrite(known)
+    /\ MayWrite(ExpectedTarget)
     /\ Forward("confirmed", d[1], d[2], IF Rule("journal") THEN "tidy" ELSE "stage")
 Reload ==
     /\ Free /\ Start("reload", Cfg(file.live, run.restart), file, file, "live")
@@ -127,7 +162,7 @@ Confirm ==
     /\ may' = may \cup Left(pending.want) /\ UNCHANGED fresh
 Undo(kind) ==
     /\ pending # NoPending
-    /\ Start(kind, Cfg(pending.old.live, run.restart), pending.prior, pending.found, "stage")
+    /\ Start(kind, Cfg(pending.old.live, run.restart), pending.prior, pending.target, "stage")
     /\ UNCHANGED <<may, fresh>>
 Abort == Undo("abort")
 Timeout == Undo("timeout")
@@ -135,7 +170,7 @@ Undoes == op.kind \in {"abort", "timeout"}
 
 ----
 Step(from, to) == pc = from /\ pc' = to
-Quiet == UNCHANGED <<edited, pending, told, before, may, moved, fuel>>
+Quiet == UNCHANGED <<edited, pending, told, before, may, moved, fuel, verdict>>
 Keep == Quiet /\ UNCHANGED known
 \* The outcome is unknown or bad: no answer, no more changes, exit.
 Fence(p) == Step(p, "fenced") /\ UNCHANGED <<op, run, files>> /\ Keep
@@ -191,7 +226,7 @@ Sync == Step("syncFile", "ack") /\ SyncConfigDir
     /\ UNCHANGED <<op, run>> /\ Keep
 SyncUnclear == Fence("syncFile")
 Accept(next) == pc' = next /\ known' = op.doc /\ edited' = (file # op.doc)
-    /\ UNCHANGED <<op, run, files, pending, told, before, may, moved, fuel>>
+    /\ UNCHANGED <<op, run, files, pending, told, before, may, moved, fuel, verdict>>
 Ack == pc = "ack" /\ Accept(IF Undoes THEN "unlink" ELSE "done")
 \* The acknowledgement is lost, or the change cannot be finalized.
 AckLost == IF Rule("fence-lost-ack") THEN Fence("ack")
@@ -223,7 +258,7 @@ DropUnclear == Fence("syncDrop")
 \* something syncs it. A refusal and a reload do not.
 Only(f) == IF Cardinality(disk.config) = 1 THEN f ELSE may \cup f
 End == pc' = "idle" /\ op' = NoOp
-    /\ UNCHANGED <<run, known, edited, files, before, moved, fuel>>
+    /\ UNCHANGED <<run, known, edited, files, before, moved, fuel, verdict>>
 Refuse ==
     /\ pc = "drop" /\ ~Drops /\ End
     /\ told' = IF Undoes THEN "failed" ELSE "refused"
@@ -236,12 +271,14 @@ Done ==
                  [] Undoes -> "reverted"
                  [] OTHER -> "ok"
     /\ pending' = CASE op.kind = "confirmed" ->
-                        [id |-> op.id, found |-> op.found, prior |-> op.prior,
-                         old |-> op.old, doc |-> op.doc, want |-> op.want]
+                        [id |-> op.id, prior |-> op.prior,
+                         target |-> op.target, old |-> op.old, doc |-> op.doc,
+                         want |-> op.want]
                     [] op.kind = "confirm" \/ Undoes -> NoPending
                     [] OTHER -> pending
-    \* A restart in the confirm window must return to the file before it.
-    /\ may' = CASE op.kind = "confirmed" -> {op.found}
+    \* A restart in the confirm window must return to the file before it, or to
+    \* running when an invalid waiting edit chose that fallback.
+    /\ may' = CASE op.kind = "confirmed" -> {op.target}
                 [] op.kind = "reload" -> Only(Left(op.want))
                 [] OTHER -> Left(op.want)
 
@@ -257,7 +294,7 @@ Down(power) ==
             \* A copy that was never durable goes with the file it was made from.
             /\ moved' = {f \in moved : \A s \in disk.config : f \in s.aside}
        ELSE UNCHANGED <<files, moved>>
-    /\ UNCHANGED <<may, fresh, requests, edits>>
+    /\ UNCHANGED <<may, fresh, requests, edits, verdict>>
 Exit == pc = "fenced" /\ Down(FALSE) /\ UNCHANGED crashes
 Crash == pc \notin {"down", "stuck"} /\ crashes < MaxCrashes /\ crashes' = crashes + 1
     /\ \E power \in BOOLEAN : Down(power)
@@ -274,7 +311,7 @@ Save ==
     /\ Step("save", "syncSave")
     /\ ConfigDir(Absent, loc, (IF Rule("own-copy") THEN aside ELSE {}) \cup {file})
     /\ moved' = moved \cup ({file} \ {jnl.prior})
-    /\ UNCHANGED <<op, run, known, edited, pending, told, before, may, fuel>>
+    /\ UNCHANGED <<op, run, known, edited, pending, told, before, may, fuel, verdict>>
 SyncSave == Step("syncSave", "restore") /\ SyncConfigDir
     /\ UNCHANGED <<op, run>> /\ Keep
 Restore == Step("restore", "syncRestore")
@@ -292,7 +329,7 @@ Load ==
     /\ IF file = Absent THEN pc' = "stuck" /\ UNCHANGED <<run, known, may>>
        ELSE /\ pc' = "idle" /\ run' = file /\ known' = file
             /\ may' = IF Cardinality(disk.config) = 1 THEN may \cap {file} ELSE may
-    /\ UNCHANGED <<op, edited, pending, files, told, before, moved, fuel>>
+    /\ UNCHANGED <<op, edited, pending, files, told, before, moved, fuel, verdict>>
 
 ----
 Next ==
