@@ -120,7 +120,8 @@ Count(x, seen) ==
          IN IF waits THEN [x EXCEPT !.miss = 1]
             ELSE IF once \/ x.miss = Gone THEN Release(x)
             ELSE [x EXCEPT !.miss = IF @ = 0 THEN 2 ELSE @ + 1]
-\* withdraw_undesired, the claim of a wanted prefix and reap_or_report_adopted.
+\* withdraw_undesired, the claim of a wanted prefix and reap_or_report_adopted,
+\* which reports an unclaimed row installed while routes can still claim it.
 Decide(x, seen) ==
     IF x.want
     THEN IF seen = "mark" /\ x.rec
@@ -128,8 +129,10 @@ Decide(x, seen) ==
          ELSE IF seen = "none"
          THEN [x EXCEPT !.op = "install", !.owned = @ \/ x.rec, !.adopted = FALSE]
          ELSE x
-    ELSE IF ~x.rec \/ (x.miss # 0 /\ Rule("delete-only-shown")) THEN x
-    ELSE [x EXCEPT !.op = IF x.owned \/ x.reap THEN "remove" ELSE "no"]
+    ELSE IF ~x.rec THEN x
+    ELSE IF ~x.owned /\ ~x.reap THEN [x EXCEPT !.show = seen = "mark" \/ ~Rule("report-shown-leftover")]
+    ELSE IF x.miss # 0 /\ Rule("delete-only-shown") THEN x
+    ELSE [x EXCEPT !.op = "remove"]
 Dump ==
     /\ s.phase = "dump" /\ ~s.stop
     /\ \E listed \in Listed, saved \in BOOLEAN :

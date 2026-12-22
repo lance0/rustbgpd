@@ -43,8 +43,8 @@ All but `Settles` are invariants. `ours` on a row and the last fields of the sta
 | `tables-stop-after-skip` | 5: route, other program, stop, incomplete read, crash | 927,223 |
 | `tables-lost-after-skip` | 5: route, other program, lost reply, incomplete read, crash | 540,387 |
 | `tables-settle` | 3, of every kind but those two, for `Settles` | 123,338 |
-| `discards` | 8, of every kind | 58,678 |
-| `discards-settle` | the same, for `Settles` | 58,678 |
+| `discards` | 8, of every kind | 59,332 |
+| `discards-settle` | the same, for `Settles` | 59,332 |
 
 An event is something the daemon does not decide. The work that follows is not bounded. The recipe fails if any action is never taken.
 
@@ -76,6 +76,7 @@ Each run removes one rule through `Dropped` and must fail with the named propert
 | The next read decides which of the two values of such a request is there | `RowsRecorded` |
 | An install that the kernel refused leaves the list | `KeepsForeign` |
 | A table change takes effect only after both table sets are saved | `RowsRecorded` |
+| A discard from an earlier run that no route has claimed is reported as installed only if the last read showed it | `HonestStatus` |
 | A missing discard that is still wanted is not given up at all | `RowsRecorded` |
 | A discard request without a reply counts as unknown | `RowsRecorded` |
 
@@ -108,7 +109,7 @@ TLC checks the models, not the Rust code. This table was made by hand from readi
 | `Settle` | `settle_unconfirmed` |
 | `Sweep`, `Reap` | the adoption at the first dump there, `reap_or_report_adopted` |
 | `Count`, `miss` | `count_missed_rows` |
-| `Decide` | the candidate loop in `reconcile_once_with_shutdown`, `withdraw_undesired` |
+| `Decide` | the candidate loop in `reconcile_once_with_shutdown`, `withdraw_undesired`, `reap_or_report_adopted` |
 | `Apply` | `install_eligible`, `remove_then_release_until` |
 | `Save` | `OwnershipState::flush` |
 | `Drain` | `drain_owned_until`, `drain_shown` |

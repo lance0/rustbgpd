@@ -92,6 +92,7 @@ start reject lost-reply-believed FibTables Converged lost-reply-is-unknown "$all
 start reject lost-reply-never-settled FibTables RowsRecorded settle-lost-reply "$all"
 start reject unsent-install-stays-recorded FibTables KeepsForeign drop-unsent "$(events '"route", "refused", "crash", "other"')"
 start reject table-change-without-record FibTables RowsRecorded change-needs-receipt "$(events '"route", "change", "no-save", "crash"')"
+start reject missing-leftover-shown-installed Discards HonestStatus report-shown-leftover
 start reject wanted-discard-released Discards RowsRecorded install-decides
 start reject discard-lost-reply-believed Discards RowsRecorded lost-reply-is-unknown
 
