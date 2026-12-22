@@ -901,8 +901,9 @@ pub(crate) struct PeerSession {
     /// `[rpki] local_revalidation`: retain validation-dependent input for
     /// RFC 9324 local re-evaluation. Fixed for the daemon's lifetime.
     local_revalidation: bool,
-    /// RFC 9324 store; `Some` only while `local_revalidation` is on and the
-    /// import chain matches RPKI or ASPA state.
+    /// Retained import-policy input; `Some` only while `retain_pre_policy` is
+    /// on, or `local_revalidation` is and the import chain matches RPKI or
+    /// ASPA state.
     validation_retention: Option<validation_retention::ValidationRetention>,
 }
 
@@ -2699,9 +2700,12 @@ impl PeerSession {
         let import_needs_as_path_string =
             Self::import_chain_needs_as_path_string(import_policy.as_ref());
         let local_revalidation = config.local_revalidation;
-        let validation_retention = (local_revalidation
-            && Self::import_chain_needs_validation(import_policy.as_ref()))
-        .then(|| validation_retention::ValidationRetention::new(true));
+        let validation_retention = Self::retention_rule(
+            config.retain_pre_policy,
+            local_revalidation,
+            import_policy.as_ref(),
+        )
+        .map(|rule| validation_retention::ValidationRetention::new(rule, true));
         let (outbound_tx, outbound_rx) = mpsc::channel(OUTBOUND_BUFFER);
         let max_prefix_metric_lease = MaxPrefixMetricLease::new(
             metrics.clone(),
@@ -2975,18 +2979,11 @@ impl PeerSession {
     /// directly would desynchronize the gate.
     pub(super) fn install_import_policy(&mut self, policy: Option<PolicyChain>) {
         self.import_needs_as_path_string = Self::import_chain_needs_as_path_string(policy.as_ref());
-        // Starting retention mid-session cannot see routes already received:
-        // the store stays incomplete (Route Refresh fallback) until an RFC
-        // 7313 window has rebuilt every unicast family, or the session resets.
-        let retain =
-            self.local_revalidation && Self::import_chain_needs_validation(policy.as_ref());
-        if !retain {
-            self.validation_retention = None;
-        } else if self.validation_retention.is_none() {
-            let complete = self.fsm.state() != SessionState::Established;
-            self.validation_retention =
-                Some(validation_retention::ValidationRetention::new(complete));
-        }
+        self.apply_retention_rule(Self::retention_rule(
+            self.config.retain_pre_policy,
+            self.local_revalidation,
+            policy.as_ref(),
+        ));
         self.import_policy = policy;
         // Every actual install, including a clear or equal reinstall, advances
         // the local generation before publication and command acknowledgement.

@@ -2275,6 +2275,7 @@ impl PeerSession {
                     gr_peer_restart_time_max,
                     local_ipv6_nexthop,
                     remove_private_as,
+                    retain_pre_policy,
                 } = *config;
                 // LAN-341 hot-apply: these knobs are read from
                 // `self.config` on every evaluation (see the command's
@@ -2324,6 +2325,7 @@ impl PeerSession {
                         );
                     }
                 }
+                self.set_retain_pre_policy(retain_pre_policy);
                 self.config.gr_stale_routes_time = gr_stale_routes_time;
                 self.config.gr_peer_restart_time_max = gr_peer_restart_time_max;
                 let previous_local_ipv6_nexthop = self.config.local_ipv6_nexthop;

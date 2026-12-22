@@ -244,6 +244,7 @@ async fn max_prefix_capacity_metrics_follow_updates_and_runtime_limits() {
                     gr_peer_restart_time_max: session.config.gr_peer_restart_time_max,
                     local_ipv6_nexthop: session.config.local_ipv6_nexthop,
                     remove_private_as: session.config.remove_private_as,
+                    retain_pre_policy: session.config.retain_pre_policy,
                 }),
                 reply,
             })
@@ -866,6 +867,7 @@ async fn runtime_lowering_per_family_limit_enforces_immediately() {
                     gr_peer_restart_time_max: 4095,
                     local_ipv6_nexthop: None,
                     remove_private_as: RemovePrivateAs::Disabled,
+                    retain_pre_policy: false,
                 }),
                 reply,
             })
@@ -922,6 +924,7 @@ async fn runtime_lowering_aggregate_limit_keeps_next_update_semantics() {
                     gr_peer_restart_time_max: 4095,
                     local_ipv6_nexthop: None,
                     remove_private_as: RemovePrivateAs::Disabled,
+                    retain_pre_policy: false,
                 }),
                 reply,
             })
@@ -1146,6 +1149,7 @@ fn received_runtime_update(
         gr_peer_restart_time_max: session.config.gr_peer_restart_time_max,
         local_ipv6_nexthop: session.config.local_ipv6_nexthop,
         remove_private_as: session.config.remove_private_as,
+        retain_pre_policy: session.config.retain_pre_policy,
     }
 }
 
@@ -1753,6 +1757,7 @@ fn mode_runtime_update(
         gr_peer_restart_time_max: session.config.gr_peer_restart_time_max,
         local_ipv6_nexthop: session.config.local_ipv6_nexthop,
         remove_private_as: session.config.remove_private_as,
+        retain_pre_policy: session.config.retain_pre_policy,
     }
 }
 

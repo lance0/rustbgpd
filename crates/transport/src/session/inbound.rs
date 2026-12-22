@@ -2,9 +2,7 @@ use super::import_decision_cache::{
     CachedDecision, CachedPolicyContext, EMPTY_MODIFICATIONS, ImportDecisionKey,
 };
 use super::rejected_routes::{RejectedRouteEntry, policy_reject_detail};
-use super::validation_retention::{
-    RetainedKey, RetainedReach, RetainedTimes, ValidationRetention, reject_depends_on_validation,
-};
+use super::validation_retention::{RetainedKey, RetainedReach, RetainedTimes, ValidationRetention};
 use super::{
     Afi, AsPath, BgpLsFamily, BgpLsRibRoute, BgpLsRouteKey, BgpRole, Event, EvpnRibRoute,
     EvpnRoute, EvpnRouteKey, FlowSpecKey, FlowSpecRoute, Instant, IpAddr, Ipv4Addr,
@@ -3908,8 +3906,7 @@ impl PeerSession {
                             rejected_retained.push((prefix, entry.path_id, reject_entry));
                         }
                         if retention_active {
-                            let retain =
-                                reject_depends_on_validation(self.import_policy.as_ref(), &ctx);
+                            let retain = self.retains_reject(&ctx);
                             retention_evaluated.push((
                                 (prefix, entry.path_id),
                                 retain.then_some((RetainedReach::Body, false)),
@@ -4617,8 +4614,7 @@ impl PeerSession {
                                 rejected_retained.push((entry.prefix, entry.path_id, reject_entry));
                             }
                             if retention_active {
-                                let retain =
-                                    reject_depends_on_validation(self.import_policy.as_ref(), &ctx);
+                                let retain = self.retains_reject(&ctx);
                                 retention_evaluated.push((
                                     (entry.prefix, entry.path_id),
                                     retain.then_some((mp_reach, false)),

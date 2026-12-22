@@ -22,6 +22,16 @@
 //! this session until it resets, and queued work is replaced by an immediate
 //! refresh. The diagnostic `[policy.reject_retention]` LRU is separate: it is
 //! lossy by design and never feeds this store.
+//!
+//! The same store backs `retain_pre_policy` ([`RetentionRule::All`]), which
+//! keeps every IPv4/IPv6-unicast route given to import policy, accepted or
+//! rejected. Coverage is tracked per family ([`Coverage`]). Under that rule a
+//! route import policy evaluated but a limit then withheld is a gap, a refresh
+//! window ended by its timeout proves nothing, and the bound is a per-family
+//! ceiling on all identities instead of one on rejects. Routes stopped before
+//! import policy (loops, OTC, next-hop ownership, treat-as-withdraw) are in
+//! neither rule's scope. The store belongs to one connection: routes the RIB
+//! keeps across a graceful restart are never in it.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -45,6 +55,10 @@ use crate::{ImportRevalidation, ValidationDelta};
 /// peer falls back to Route Refresh.
 // Fixed bound, add a knob if a real table needs more retained rejects.
 pub const VALIDATION_REJECT_LIMIT: usize = 65_536;
+
+/// Identities retained per family under [`RetentionRule::All`] when no received
+/// limit bounds them: about twice a full IPv4 table.
+const PRE_POLICY_CEILING: usize = 1 << 21;
 
 /// Routes replayed per run-loop turn, so reads, timers and commands
 /// interleave with a large re-evaluation.
@@ -83,27 +97,59 @@ pub(super) struct RetainedRoute {
     received_at: ReceivedAt,
 }
 
-/// The overflow that just emptied the store.
+/// Which import-policy input a store keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct RetentionOverflow;
+pub(super) enum RetentionRule {
+    /// `[rpki] local_revalidation`: accepted routes, and rejects another
+    /// validation outcome would admit.
+    ValidationDependent,
+    /// `retain_pre_policy`: every route given to import policy.
+    All,
+}
+
+/// How much of one family's current import-policy input the store holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Coverage {
+    /// Nothing is kept: retention started after routes may have arrived, and
+    /// no RFC 7313 window has opened since.
+    Missing,
+    /// A window opened after retention started is re-sending the family.
+    Refilling,
+    /// Every kept route is current, but at least one evaluated route is not
+    /// kept. Only [`RetentionRule::All`] gets here; the next window refills.
+    Partial,
+    /// Every route the rule covers is kept.
+    Complete,
+    /// The bound was exceeded and the input dropped. The next window refills
+    /// [`RetentionRule::All`]; the other rule waits for the session to reset.
+    Overflowed,
+}
+
+/// The overflow that just emptied the store, or one family of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RetentionOverflow {
+    /// Queued re-evaluation went with the input.
+    dropped_work: bool,
+}
 
 pub(super) struct ValidationRetention {
+    rule: RetentionRule,
+    /// Per-family state, indexed by [`family_index`].
+    coverage: [Coverage; 2],
     routes: BTreeMap<RetainedKey, RetainedRoute>,
+    /// Retained identities per family.
+    held: [usize; 2],
+    /// [`RetentionRule::All`] bound on `held`, refreshed by each UPDATE.
+    ceilings: [usize; 2],
     rejected: usize,
+    /// [`RetentionRule::ValidationDependent`] bound on `rejected`.
     reject_limit: usize,
-    complete: bool,
     attrs: AttrInternTable,
     removals_since_gc: usize,
     /// RFC 7313 windows: identities held before `BoRR` and not yet re-sent.
     /// They are dropped at `EoRR` and never replayed while pending, so local
     /// re-evaluation cannot resurrect a route the peer stopped announcing.
     refresh_stale: HashMap<Afi, HashSet<RetainedKey>>,
-    /// Incomplete store only: unicast AFIs rebuilt by a window opened after
-    /// the store started, `true` once that window closed. Their input is
-    /// retained while the other families are still missing.
-    refill: HashMap<Afi, bool>,
-    /// The reject bound was exceeded: no refill until the session resets.
-    overflowed: bool,
     /// Identities a delta covered and the run loop has not replayed yet.
     pending: VecDeque<RetainedKey>,
     queued: HashSet<RetainedKey>,
@@ -112,30 +158,104 @@ pub(super) struct ValidationRetention {
 impl ValidationRetention {
     /// `complete` is false when retention starts after routes may already
     /// have been received on this session.
-    pub(super) fn new(complete: bool) -> Self {
+    pub(super) fn new(rule: RetentionRule, complete: bool) -> Self {
+        let coverage = if complete {
+            Coverage::Complete
+        } else {
+            Coverage::Missing
+        };
         Self {
+            rule,
+            coverage: [coverage; 2],
             routes: BTreeMap::new(),
+            held: [0; 2],
+            ceilings: [PRE_POLICY_CEILING; 2],
             rejected: 0,
             reject_limit: VALIDATION_REJECT_LIMIT,
-            complete,
             attrs: AttrInternTable::new(),
             removals_since_gc: 0,
             refresh_stale: HashMap::new(),
-            refill: HashMap::new(),
-            overflowed: false,
             pending: VecDeque::new(),
             queued: HashSet::new(),
         }
     }
 
-    /// Whether every route this session currently holds is represented.
+    /// Whether every route the rule covers is represented.
     pub(super) fn is_complete(&self) -> bool {
-        self.complete
+        self.coverage == [Coverage::Complete; 2]
     }
 
-    /// Whether UPDATEs feed the store: it is complete, or being rebuilt.
+    /// Whether UPDATEs feed the store: a family is held or being rebuilt.
     pub(super) fn retains_input(&self) -> bool {
-        self.complete || !self.refill.is_empty()
+        self.retains(Afi::Ipv4) || self.retains(Afi::Ipv6)
+    }
+
+    fn retains(&self, afi: Afi) -> bool {
+        !matches!(
+            self.coverage[family_index(afi)],
+            Coverage::Missing | Coverage::Overflowed
+        )
+    }
+
+    /// Switch rules on a live store, keeping its input and queued work. Input
+    /// kept for validation alone lacks the rejects that hold under every
+    /// outcome, so on an Established session it is only partial for `All`.
+    fn set_rule(
+        &mut self,
+        rule: RetentionRule,
+        established: bool,
+    ) -> Result<(), RetentionOverflow> {
+        if self.rule == rule {
+            return Ok(());
+        }
+        self.rule = rule;
+        for coverage in &mut self.coverage {
+            *coverage = match *coverage {
+                // The other rule's bound says nothing about this one.
+                Coverage::Overflowed => Coverage::Missing,
+                Coverage::Complete | Coverage::Refilling
+                    if established && rule == RetentionRule::All =>
+                {
+                    Coverage::Partial
+                }
+                kept => kept,
+            };
+        }
+        if rule == RetentionRule::ValidationDependent && self.rejected > self.reject_limit {
+            return Err(self.overflow_all());
+        }
+        Ok(())
+    }
+
+    fn overflow_all(&mut self) -> RetentionOverflow {
+        let dropped_work = self.has_pending();
+        *self = Self::new(self.rule, false);
+        self.coverage = [Coverage::Overflowed; 2];
+        RetentionOverflow { dropped_work }
+    }
+
+    /// Drop one family's input and queued work.
+    fn overflow_family(&mut self, afi: Afi) -> RetentionOverflow {
+        // Derived `Prefix` order puts every IPv4 key before every IPv6 key.
+        let first_v6 = (Prefix::V6(Ipv6Prefix::new(Ipv6Addr::UNSPECIFIED, 0)), 0);
+        let v6 = self.routes.split_off(&first_v6);
+        let dropped = match afi {
+            Afi::Ipv4 => std::mem::replace(&mut self.routes, v6),
+            _ => v6,
+        };
+        self.rejected -= dropped.values().filter(|route| !route.accepted).count();
+        drop(dropped);
+        self.held[family_index(afi)] = 0;
+        self.coverage[family_index(afi)] = Coverage::Overflowed;
+        self.refresh_stale.remove(&afi);
+        let queued = self.pending.len();
+        self.pending.retain(|key| prefix_afi(key.0) != afi);
+        self.queued.retain(|key| prefix_afi(key.0) != afi);
+        self.attrs.gc();
+        self.removals_since_gc = 0;
+        RetentionOverflow {
+            dropped_work: self.pending.len() < queued,
+        }
     }
 
     /// Whether queued re-evaluation work remains.
@@ -161,13 +281,18 @@ impl ValidationRetention {
     }
 
     #[cfg(test)]
+    pub(super) fn coverage(&self, afi: Afi) -> Coverage {
+        self.coverage[family_index(afi)]
+    }
+
+    #[cfg(test)]
     pub(super) fn set_reject_limit(&mut self, limit: usize) {
         self.reject_limit = limit;
     }
 
     /// Reset for a new session.
     pub(super) fn clear(&mut self) {
-        *self = Self::new(true);
+        *self = Self::new(self.rule, true);
     }
 
     /// Share one allocation per distinct attribute set.
@@ -177,29 +302,47 @@ impl ValidationRetention {
     }
 
     /// Forget an identity: withdrawn, re-announced, or rejected for a reason
-    /// no validation change can reverse.
-    pub(super) fn remove(&mut self, key: &RetainedKey) {
+    /// no validation change can reverse. Returns whether it was retained.
+    pub(super) fn remove(&mut self, key: &RetainedKey) -> bool {
         for stale in self.refresh_stale.values_mut() {
             stale.remove(key);
         }
-        if let Some(route) = self.routes.remove(key) {
-            if !route.accepted {
-                self.rejected -= 1;
-            }
-            self.removals_since_gc += 1;
-            // Amortized: sweep once removals since the last sweep outnumber
-            // retained routes. Each removal leaves at most one dead interned
-            // set, so dead sets stay proportional to the live store.
-            if self.removals_since_gc > self.routes.len() {
-                self.attrs.gc();
-                self.removals_since_gc = 0;
-            }
+        let Some(route) = self.routes.remove(key) else {
+            return false;
+        };
+        if !route.accepted {
+            self.rejected -= 1;
+        }
+        self.held[family_index(prefix_afi(key.0))] -= 1;
+        self.removals_since_gc += 1;
+        // Amortized: sweep once removals since the last sweep outnumber
+        // retained routes. Each removal leaves at most one dead interned
+        // set, so dead sets stay proportional to the live store.
+        if self.removals_since_gc > self.routes.len() {
+            self.attrs.gc();
+            self.removals_since_gc = 0;
+        }
+        true
+    }
+
+    /// Forget an evaluated route that is not kept. Under
+    /// [`RetentionRule::All`] only a route a limit withheld from the
+    /// Adj-RIB-In gets here, and it is a gap in the family's input.
+    fn omit(&mut self, key: &RetainedKey) {
+        self.remove(key);
+        let coverage = &mut self.coverage[family_index(prefix_afi(key.0))];
+        if self.rule == RetentionRule::All
+            && matches!(coverage, Coverage::Complete | Coverage::Refilling)
+        {
+            *coverage = Coverage::Partial;
         }
     }
 
     /// Retain one route. A reject beyond [`VALIDATION_REJECT_LIMIT`] empties
     /// the store (and its queue) and leaves it incomplete until the session
-    /// resets.
+    /// resets. Under [`RetentionRule::All`] a new identity past the family's
+    /// ceiling empties that family; a replacement never does, so a limit
+    /// lowered below the current table keeps it.
     pub(super) fn insert(
         &mut self,
         key: RetainedKey,
@@ -208,18 +351,27 @@ impl ValidationRetention {
         accepted: bool,
         received_at: ReceivedAt,
     ) -> Result<(), RetentionOverflow> {
-        if !self.complete && !self.refill.contains_key(&prefix_afi(key.0)) {
+        let afi = prefix_afi(key.0);
+        let family = family_index(afi);
+        if !self.retains(afi) {
             return Ok(());
         }
-        self.remove(&key);
-        if !accepted {
-            if self.rejected >= self.reject_limit {
-                *self = Self::new(false);
-                self.overflowed = true;
-                return Err(RetentionOverflow);
+        let replaced = self.remove(&key);
+        match self.rule {
+            RetentionRule::ValidationDependent
+                if !accepted && self.rejected >= self.reject_limit =>
+            {
+                return Err(self.overflow_all());
             }
+            RetentionRule::All if !replaced && self.held[family] >= self.ceilings[family] => {
+                return Err(self.overflow_family(afi));
+            }
+            _ => {}
+        }
+        if !accepted {
             self.rejected += 1;
         }
+        self.held[family] += 1;
         self.routes.insert(
             key,
             RetainedRoute {
@@ -345,13 +497,16 @@ impl ValidationRetention {
     }
 
     /// Open an RFC 7313 window for one unicast AFI. On an incomplete store
-    /// the window starts rebuilding that family.
+    /// the window starts rebuilding that family. An overflowed family is
+    /// empty, so under [`RetentionRule::All`] it refills, or overflows again.
     pub(super) fn begin_refresh(&mut self, afi: Afi) {
-        if !self.complete {
-            if self.overflowed {
-                return;
+        let coverage = &mut self.coverage[family_index(afi)];
+        match *coverage {
+            Coverage::Overflowed if self.rule == RetentionRule::ValidationDependent => return,
+            Coverage::Overflowed | Coverage::Missing | Coverage::Partial => {
+                *coverage = Coverage::Refilling;
             }
-            self.refill.entry(afi).or_insert(false);
+            Coverage::Refilling | Coverage::Complete => {}
         }
         let stale = self
             .routes
@@ -364,23 +519,32 @@ impl ValidationRetention {
 
     /// Close the window: identities the peer did not re-send are gone. A
     /// rebuilt store is complete once every AFI in `unicast` (the negotiated
-    /// unicast families) has closed a window it opened.
-    pub(super) fn end_refresh(&mut self, afi: Afi, unicast: &[Afi]) {
-        if let Some(stale) = self.refresh_stale.remove(&afi) {
-            for key in stale {
-                self.remove(&key);
-            }
-            if let Some(done) = self.refill.get_mut(&afi) {
-                *done = true;
-                if !unicast.is_empty()
-                    && unicast
-                        .iter()
-                        .all(|afi| self.refill.get(afi).copied().unwrap_or(false))
-                {
-                    self.complete = true;
-                    self.refill.clear();
-                }
-            }
+    /// unicast families) has closed a window it opened. `timed_out`: the
+    /// deadline closed it, not the peer's `EoRR`. The sweep still matches the
+    /// Adj-RIB-In, but `All` counts only a refresh the peer finished.
+    pub(super) fn end_refresh(&mut self, afi: Afi, unicast: &[Afi], timed_out: bool) {
+        let Some(stale) = self.refresh_stale.remove(&afi) else {
+            return;
+        };
+        for key in stale {
+            self.remove(&key);
+        }
+        let family = family_index(afi);
+        if self.coverage[family] != Coverage::Refilling {
+            return;
+        }
+        if timed_out && self.rule == RetentionRule::All {
+            self.coverage[family] = Coverage::Partial;
+            return;
+        }
+        self.coverage[family] = Coverage::Complete;
+        if !unicast.is_empty()
+            && unicast
+                .iter()
+                .all(|&afi| self.coverage[family_index(afi)] == Coverage::Complete)
+        {
+            // A family this session did not negotiate has no input to miss.
+            self.coverage = [Coverage::Complete; 2];
         }
     }
 
@@ -393,10 +557,7 @@ impl ValidationRetention {
 /// Whether a denied route could be admitted under some other validation
 /// outcome, so a later VRP or ASPA change may reverse the deny. A reject that
 /// holds for every outcome is not retained.
-pub(super) fn reject_depends_on_validation(
-    chain: Option<&PolicyChain>,
-    ctx: &RouteContext<'_>,
-) -> bool {
+fn reject_depends_on_validation(chain: Option<&PolicyChain>, ctx: &RouteContext<'_>) -> bool {
     use rustbgpd_wire::{AspaValidation, RpkiValidation};
     let Some(chain) = chain else {
         return false;
@@ -573,48 +734,196 @@ impl PeerSession {
         for key in forget {
             store.remove(&key);
         }
-        let had_pending = store.has_pending();
-        let mut attrs = evaluated
+        if evaluated.is_empty() {
+            return;
+        }
+        let ceilings = (store.rule == RetentionRule::All).then(|| self.pre_policy_ceilings());
+        let Some(store) = self.validation_retention.as_mut() else {
+            return;
+        };
+        store.ceilings = ceilings.unwrap_or(store.ceilings);
+        // Intern only what will be held: a set no route references is never
+        // counted as removed, so nothing would sweep it.
+        let attrs = evaluated
             .iter()
-            .any(|(_, retain)| retain.is_some())
+            .any(|(key, retain)| retain.is_some() && store.retains(prefix_afi(key.0)))
             .then(|| store.intern(attrs()));
-        let mut overflowed = false;
+        let mut overflows = Vec::new();
         for (key, retain) in evaluated {
             match (retain, attrs.as_ref()) {
                 (Some((reach, accepted)), Some(shared)) => {
-                    if store
-                        .insert(key, Arc::clone(shared), reach, accepted, received_at(key))
-                        .is_err()
+                    if let Err(overflow) =
+                        store.insert(key, Arc::clone(shared), reach, accepted, received_at(key))
                     {
-                        overflowed = true;
-                        attrs = None;
+                        overflows.push((prefix_afi(key.0), overflow));
                     }
                 }
-                _ => store.remove(&key),
+                (Some(_), None) => {}
+                (None, _) => store.omit(&key),
             }
         }
-        if overflowed {
+        for (afi, overflow) in overflows {
+            self.note_retention_overflow(afi, overflow);
+        }
+    }
+
+    /// Report an overflow, and owe the peer's replay for queued re-evaluation
+    /// that went with the input. Nothing else asks for a refresh here: a table
+    /// above its ceiling would refill and overflow without end.
+    fn note_retention_overflow(&mut self, afi: Afi, overflow: RetentionOverflow) {
+        let all = self
+            .validation_retention
+            .as_ref()
+            .is_some_and(|store| store.rule == RetentionRule::All);
+        if all {
+            warn!(
+                peer = %self.peer_label,
+                ?afi,
+                recovery = self.retention_recovery(),
+                "retained pre-policy routes exceeded the family's bound and were dropped"
+            );
+        } else {
             warn!(
                 peer = %self.peer_label,
                 limit = VALIDATION_REJECT_LIMIT,
                 "RFC 9324 retained validation rejects exceeded the per-session bound; \
                  this session falls back to Route Refresh until it resets"
             );
-            // Queued re-evaluation went with the store: owe the peer's replay.
-            if had_pending {
-                self.refresh_unicast_after_overflow();
+        }
+        if overflow.dropped_work {
+            self.refresh_unicast_after_overflow();
+        }
+    }
+
+    /// What makes incomplete pre-policy input whole again. Only RFC 7313
+    /// marks where a peer's replay ends.
+    fn retention_recovery(&self) -> &'static str {
+        if self
+            .negotiated
+            .as_ref()
+            .is_some_and(|n| n.peer_route_refresh && n.peer_enhanced_route_refresh)
+        {
+            "route_refresh"
+        } else {
+            "session_reset"
+        }
+    }
+
+    /// Per-family bound under `retain_pre_policy`: what the received-prefix
+    /// limit admits, times the configured Add-Path receive limit when the
+    /// family receives Add-Path, else [`PRE_POLICY_CEILING`].
+    fn pre_policy_ceilings(&self) -> [usize; 2] {
+        [
+            (Afi::Ipv4, self.config.max_prefixes_received_ipv4),
+            (Afi::Ipv6, self.config.max_prefixes_received_ipv6),
+        ]
+        .map(|(afi, bound)| {
+            let Some(bound) = bound.map(|bound| bound as usize) else {
+                return PRE_POLICY_CEILING;
+            };
+            if !self.receives_add_path_for_family((afi, Safi::Unicast)) {
+                return bound;
+            }
+            match self.config.peer.paths_limit_receive_max {
+                0 => bound.max(PRE_POLICY_CEILING),
+                paths => bound.saturating_mul(usize::from(paths)),
+            }
+        })
+    }
+
+    /// The rule this configuration and import chain call for, if any.
+    pub(super) fn retention_rule(
+        retain_pre_policy: bool,
+        local_revalidation: bool,
+        policy: Option<&PolicyChain>,
+    ) -> Option<RetentionRule> {
+        if retain_pre_policy {
+            Some(RetentionRule::All)
+        } else {
+            (local_revalidation && Self::import_chain_needs_validation(policy))
+                .then_some(RetentionRule::ValidationDependent)
+        }
+    }
+
+    /// Start, stop or switch retention. Starting mid-session cannot see routes
+    /// already received: the store stays incomplete (Route Refresh fallback)
+    /// until an RFC 7313 window has rebuilt every unicast family, or the
+    /// session resets.
+    pub(super) fn apply_retention_rule(&mut self, rule: Option<RetentionRule>) {
+        let established = self.fsm.state() == SessionState::Established;
+        let Some(rule) = rule else {
+            self.validation_retention = None;
+            return;
+        };
+        let Some(store) = self.validation_retention.as_mut() else {
+            self.validation_retention = Some(ValidationRetention::new(rule, !established));
+            return;
+        };
+        if let Err(overflow) = store.set_rule(rule, established) {
+            // Only the validation rule's store-wide bound can trip here.
+            self.note_retention_overflow(Afi::Ipv4, overflow);
+        }
+    }
+
+    /// Apply a live `retain_pre_policy` change. On an Established session only
+    /// a completed RFC 7313 window makes the input whole, so ask for one; a
+    /// peer without it cannot prove where a replay ends.
+    pub(super) fn set_retain_pre_policy(&mut self, retain: bool) {
+        if std::mem::replace(&mut self.config.retain_pre_policy, retain) == retain {
+            return;
+        }
+        let had_pending = self.revalidation_pending();
+        self.apply_retention_rule(Self::retention_rule(
+            retain,
+            self.local_revalidation,
+            self.import_policy.as_ref(),
+        ));
+        if had_pending && self.validation_retention.is_none() {
+            self.refresh_unicast_after_overflow();
+        }
+        if !retain || self.fsm.state() != SessionState::Established {
+            return;
+        }
+        let recovery = self.retention_recovery();
+        info!(
+            peer = %self.peer_label,
+            recovery,
+            "pre-policy retention started on a live session and is incomplete"
+        );
+        if recovery != "route_refresh" {
+            return;
+        }
+        for (afi, safi) in self.negotiated_unicast() {
+            if let Err(error) = self.send_route_refresh(afi, safi) {
+                warn!(
+                    peer = %self.peer_label,
+                    ?afi,
+                    %error,
+                    "could not request the refresh that completes pre-policy retention"
+                );
             }
         }
     }
 
-    /// Ask the peer to replay the unicast families the dropped queue covered.
-    fn refresh_unicast_after_overflow(&mut self) {
-        let families: Vec<_> = self
-            .negotiated_families()
+    /// Whether the store keeps a route import policy denied.
+    pub(super) fn retains_reject(&self, ctx: &RouteContext<'_>) -> bool {
+        self.validation_retention
+            .as_ref()
+            .is_some_and(|store| store.rule == RetentionRule::All)
+            || reject_depends_on_validation(self.import_policy.as_ref(), ctx)
+    }
+
+    fn negotiated_unicast(&self) -> Vec<(Afi, Safi)> {
+        self.negotiated_families()
             .iter()
             .copied()
             .filter(|&(afi, safi)| safi == Safi::Unicast && matches!(afi, Afi::Ipv4 | Afi::Ipv6))
-            .collect();
+            .collect()
+    }
+
+    /// Ask the peer to replay the unicast families the dropped queue covered.
+    fn refresh_unicast_after_overflow(&mut self) {
+        let families = self.negotiated_unicast();
         let refresh_capable = self
             .negotiated
             .as_ref()
@@ -638,6 +947,11 @@ impl PeerSession {
     }
 }
 
+/// Index into the store's per-family arrays.
+fn family_index(afi: Afi) -> usize {
+    usize::from(afi != Afi::Ipv4)
+}
+
 pub(super) fn prefix_afi(prefix: Prefix) -> Afi {
     match prefix {
         Prefix::V4(_) => Afi::Ipv4,
@@ -658,7 +972,7 @@ mod tests {
     }
 
     fn store(prefixes: &[Prefix]) -> ValidationRetention {
-        let mut store = ValidationRetention::new(true);
+        let mut store = ValidationRetention::new(RetentionRule::ValidationDependent, true);
         let attrs = AttrSet::new(Vec::new());
         for &prefix in prefixes {
             store
@@ -718,7 +1032,7 @@ mod tests {
 
     #[test]
     fn reject_overflow_empties_and_stays_incomplete() {
-        let mut store = ValidationRetention::new(true);
+        let mut store = ValidationRetention::new(RetentionRule::ValidationDependent, true);
         store.set_reject_limit(2);
         let attrs = AttrSet::new(Vec::new());
         let reject = |store: &mut ValidationRetention, last: u8| {
@@ -745,7 +1059,10 @@ mod tests {
             .unwrap();
         store.enqueue(&ValidationDelta::Rpki(None));
         assert!(store.has_pending());
-        assert_eq!(reject(&mut store, 3), Err(RetentionOverflow));
+        assert_eq!(
+            reject(&mut store, 3),
+            Err(RetentionOverflow { dropped_work: true })
+        );
         assert!(!store.is_complete());
         assert_eq!(store.len(), (0, 0));
         assert!(!store.has_pending(), "queued work goes with the store");
@@ -781,7 +1098,7 @@ mod tests {
             .insert((a, 0), attrs, RetainedReach::Body, true, ReceivedAt::now())
             .unwrap();
         assert!(!store.awaiting_refresh(&(a, 0)));
-        store.end_refresh(Afi::Ipv4, &[Afi::Ipv4, Afi::Ipv6]);
+        store.end_refresh(Afi::Ipv4, &[Afi::Ipv4, Afi::Ipv6], false);
         assert!(store.retained(&(a, 0)).is_some());
         assert!(store.retained(&(b, 0)).is_none());
         assert!(store.retained(&(c, 0)).is_some());
@@ -789,7 +1106,7 @@ mod tests {
 
     #[test]
     fn unique_attribute_churn_keeps_the_intern_table_bounded() {
-        let mut store = ValidationRetention::new(true);
+        let mut store = ValidationRetention::new(RetentionRule::ValidationDependent, true);
         let key = (v4([192, 0, 2, 0], 24), 0);
         for med in 0..1_000 {
             let attrs = store.intern(AttrSet::new(vec![PathAttribute::Med(med)]));

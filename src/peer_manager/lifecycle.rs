@@ -2400,6 +2400,7 @@ impl PeerManager {
                         gr_peer_restart_time_max: config.gr_peer_restart_time_max,
                         local_ipv6_nexthop: config.local_ipv6_nexthop,
                         remove_private_as: config.remove_private_as,
+                        retain_pre_policy: managed.transport_config.retain_pre_policy,
                     },
                     // A refusal leaves the whole update without effect only
                     // when this is its first step. Once the session took the

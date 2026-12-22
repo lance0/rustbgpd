@@ -705,6 +705,9 @@ pub struct PeerRuntimeConfigUpdate {
     pub local_ipv6_nexthop: Option<std::net::Ipv6Addr>,
     /// Private AS removal mode for outbound `AS_PATH`.
     pub remove_private_as: crate::config::RemovePrivateAs,
+    /// Retain pre-policy unicast input; see `TransportConfig`. Enabling it on
+    /// a live session requests the enhanced route refresh that completes it.
+    pub retain_pre_policy: bool,
 }
 
 /// Commands sent to a running peer session.
@@ -4403,6 +4406,7 @@ impl PeerHandle {
         gr_peer_restart_time_max: u16,
         local_ipv6_nexthop: Option<std::net::Ipv6Addr>,
         remove_private_as: crate::config::RemovePrivateAs,
+        retain_pre_policy: bool,
         refusable: bool,
         deadline: Duration,
     ) -> Result<bool, PeerCommandError> {
@@ -4421,6 +4425,7 @@ impl PeerHandle {
                 gr_peer_restart_time_max,
                 local_ipv6_nexthop,
                 remove_private_as,
+                retain_pre_policy,
             },
             refusable,
             deadline,

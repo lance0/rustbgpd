@@ -7,6 +7,8 @@ use crate::{ImportRevalidation, ValidationDelta};
 use rustbgpd_rpki::{AspaRecord, AspaTable, ValidationSnapshot, VrpEntry, VrpTable};
 use tokio::sync::watch;
 
+mod pre_policy;
+
 const VALID: [u8; 4] = [192, 0, 2, 0];
 const INVALID: [u8; 4] = [198, 51, 100, 0];
 const OTHER: [u8; 4] = [203, 0, 113, 0];
