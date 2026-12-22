@@ -982,7 +982,10 @@ async fn helper_dirty_for_a_gated_sibling_gets_its_marker_when_the_hold_ends() {
 /// is waited for in IPv6.
 #[tokio::test(start_paused = true)]
 async fn finished_family_leaves_its_sibling_waited_for() {
-    let mut manager = planned(vec![source(X, &[V4, V6])]);
+    // No selection gate, which would hold IPv6 as well.
+    let start = Instant::now();
+    let wait = [source(X, &[V4, V6])];
+    let mut manager = cold().with_eor_source_wait(wait, start, start + MARKER);
     let both = Open {
         families: vec![V4, V6],
         ..helper_only()
