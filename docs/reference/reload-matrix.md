@@ -50,7 +50,7 @@ prints the result as `SIGHUP reload route`:
 | **generation** | Static or interface-only `[[neighbors]]`, `[peer_groups]`, BFD member attachments (including a `[[dynamic_neighbors]]` range's `bfd`), inline policy / neighbor sets / global chains, `[policy.conditional_advertisements]` definitions and neighbor or peer-group attachments, `.rpol` content, dataset contents, dataset bindings (added, removed, or re-mapped `[policy.datasets]` entries), or outbound prefix maxima changed without an incompatible family. This includes adding or removing a whole static neighbor that carries `md5_password` or `ttl_security` | One owned runtime generation: one action per static neighbor from one resolved candidate; a later failure restores retained state and rejects cleanly when compensation is confirmed. Uncertain settlement recovery-fences the daemon |
 | **sequential** | No generation-class or dataset change, or a generation-class change together with TCP-AO rotation or a listener MD5/GTSM edit while dataset contents, dataset bindings, and BFD attachments are unchanged | The existing per-subsystem steps. A listener MD5/GTSM edit applies before the remaining steps; a later failure reconciles the listener with the acknowledged partial runtime's inventory before halting with an authoritative known-partial receipt (a reconciliation that cannot settle fences as known divergence) |
 | **rejected** | A sequential reload (TCP-AO rotation or listener MD5/GTSM edit) changes both policy (catalog, datasets, inline rules or chain attachments) and export settings on any group or neighbor. `--diff` and SIGHUP reject even edits on different peers, a dynamic group's chain change with `route_server_client`, or moving `remove_private_as` between group and neighbor without changing its final value. | No effect. Split into two reloads: apply authentication separately, then reload policy and export settings together. |
-| **rejected** | Dataset content/binding or BFD attachment changes combined with TCP-AO rotation or a listener MD5/GTSM edit; a sequential candidate that adds, removes or edits an interface-only neighbor; a sequential candidate whose peer-group edit adds or changes a config-file-only group field (below), or that changes a conditional-advertisement definition or neighbor attachment; or a generation-class/dataset change combined with `[[dynamic_neighbors]]`, EVPN runtime tables, `[[fib_tables]]`, or `honor_graceful_shutdown` / `honor_blackhole` | No effect; apply independently reloadable families separately |
+| **rejected** | Dataset content/binding or BFD attachment changes combined with TCP-AO rotation or a listener MD5/GTSM edit; a sequential candidate that adds, removes or edits an interface-only neighbor, directly or through its peer group, or that edits `[policy.route_flap_dampening]`; a sequential candidate whose peer-group edit adds or changes a config-file-only group field (below), or that changes a conditional-advertisement definition or neighbor attachment; or a generation-class/dataset change combined with `[[dynamic_neighbors]]`, EVPN runtime tables, `[[fib_tables]]`, or `honor_graceful_shutdown` / `honor_blackhole` | No effect; apply independently reloadable families separately |
 
 The sequential route applies peer-group edits as `SetPeerGroup` definitions,
 which cannot carry the config-file-only group fields: `admin_down`,
@@ -69,6 +69,15 @@ and the peer-group change separately. Outbound prefix maxima of a group
 that already exists apply through their own step and do not cause this
 rejection; on a group the same reload adds, they do. A `tcp_mss` change the
 reload pins until restart does not cause it either.
+
+For the policy and export settings rejection, the export settings are
+`route_server_client`, `rs_control_communities`, `interpret_rfc1997`,
+`route_reflector_client`, `orr_vantage`, `per_client_best`,
+`local_ipv6_nexthop`, `remove_private_as`,
+`send_non_transitive_extended_communities`, `role`, `families`,
+`disable_ipv4_unicast`, `link_local_next_hop`, `prefix_orf_receive`,
+`add_path` and `llgr_stale_time` on a neighbor or peer group, and
+`remote_asn` on a neighbor.
 
 A *listener MD5/GTSM edit* changes the inbound MD5 password or GTSM setting of
 a static neighbor that stays configured, directly or through its peer group,
@@ -967,7 +976,7 @@ targets without changing the binding does not trigger this restriction.
 
 | Field | Class | Notes |
 |---|---|---|
-| `[security.grpc] enforcement` | restart-required | `tier` is the sole typed value, consumed by the gRPC interceptor at server bind time. Retired `legacy` is invalid config and receives migration guidance rather than a runtime class. |
+| `[security.grpc] enforcement` | restart-required | `tier` is the sole typed value, consumed by the gRPC interceptor at server bind time. Retired `legacy` is rejected with the ordinary unknown-value error. |
 | `[security.grpc.roles]` | restart-required | Principal → role (`observer` / `automation` / `operator`) map read at bind. The per-method tier matrix is compiled into `crates/api/src/authz.rs` and is not runtime-configurable. |
 
 ## `[flowspec]` (ADR-0135)
