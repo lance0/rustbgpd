@@ -2049,4 +2049,203 @@ mod tests {
             "stale connect-retry must not emit SessionDown: {actions:?}"
         );
     }
+
+    #[test]
+    fn connect_and_active_manual_or_bfd_teardown_is_silent() {
+        for state in [SessionState::Connect, SessionState::Active] {
+            for event in [Event::ManualStop { reason: None }, Event::BfdDown] {
+                let mut s = drive_to(state);
+                let actions = s.handle_event(event);
+                assert_eq!(s.state(), SessionState::Idle, "{state:?}");
+                assert!(
+                    !has_action(&actions, |a| matches!(a, Action::SendNotification(_))),
+                    "{state:?} must not send NOTIFICATION on teardown: {actions:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn notification_received_before_or_after_established_is_silent() {
+        for state in [
+            SessionState::OpenSent,
+            SessionState::OpenConfirm,
+            SessionState::Established,
+        ] {
+            let mut s = drive_to(state);
+            let notif =
+                rustbgpd_wire::NotificationMessage::new(NotificationCode::Cease, 0, Bytes::new());
+            let actions = s.handle_event(Event::NotificationReceived(notif));
+            assert_eq!(s.state(), SessionState::Idle, "{state:?}");
+            assert!(
+                !has_action(&actions, |a| matches!(a, Action::SendNotification(_))),
+                "{state:?} must not reply to NOTIFICATION: {actions:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn openconfirm_and_established_tcp_failure_is_silent() {
+        for state in [SessionState::OpenConfirm, SessionState::Established] {
+            let mut s = drive_to(state);
+            let actions = s.handle_event(Event::TcpConnectionFails);
+            assert_eq!(s.state(), SessionState::Idle, "{state:?}");
+            assert!(
+                !has_action(&actions, |a| matches!(a, Action::SendNotification(_))),
+                "{state:?} TCP failure must not send NOTIFICATION: {actions:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_error_notifications_preserve_mapping_across_states() {
+        for state in [SessionState::OpenSent, SessionState::OpenConfirm] {
+            let mut s = drive_to(state);
+            let actions = s.handle_event(Event::DecodeError(DecodeError::InvalidMarker));
+            assert_eq!(s.state(), SessionState::Idle, "{state:?}");
+            assert!(
+                has_action(&actions, |a| matches!(
+                    a,
+                    Action::SendNotification(n)
+                        if n.code == NotificationCode::MessageHeader
+                            && n.subcode == 1
+                            && n.data.is_empty()
+                )),
+                "{state:?}: {actions:?}"
+            );
+        }
+        let mut s = drive_to(SessionState::Established);
+        let actions = s.handle_event(Event::DecodeError(DecodeError::UpdateLengthMismatch {
+            detail: "test".into(),
+        }));
+        assert_eq!(s.state(), SessionState::Idle);
+        assert!(
+            has_action(&actions, |a| matches!(
+                a,
+                Action::SendNotification(n)
+                    if n.code == NotificationCode::UpdateMessage
+                        && n.subcode == 1
+                        && n.data.is_empty()
+            )),
+            "Established: {actions:?}"
+        );
+    }
+
+    #[test]
+    fn open_sent_zero_hold_time_stops_hold_timer_without_starting_keepalive() {
+        let mut s = Session::new(test_config());
+        s.handle_event(Event::ManualStart);
+        s.handle_event(Event::TcpConnectionConfirmed);
+        let mut open = peer_open();
+        open.hold_time = 0;
+        let actions = s.handle_event(Event::OpenReceived(open));
+        assert_eq!(s.state(), SessionState::OpenConfirm);
+        assert!(
+            has_action(&actions, |a| matches!(
+                a,
+                Action::StopTimer(TimerType::Hold)
+            )),
+            "{actions:?}"
+        );
+        assert!(
+            !has_action(&actions, |a| matches!(
+                a,
+                Action::StartTimer(timer, _)
+                    if matches!(timer, TimerType::Hold | TimerType::Keepalive)
+            )),
+            "{actions:?}"
+        );
+    }
+
+    #[test]
+    fn open_confirm_keepalive_hold_timer_respects_zero_and_positive_hold_time() {
+        for hold_time in [0u16, 60] {
+            let mut s = Session::new(test_config());
+            s.handle_event(Event::ManualStart);
+            s.handle_event(Event::TcpConnectionConfirmed);
+            let mut open = peer_open();
+            open.hold_time = hold_time;
+            s.handle_event(Event::OpenReceived(open));
+            assert_eq!(s.state(), SessionState::OpenConfirm);
+            let negotiated_hold = u32::from(s.negotiated().expect("negotiated").hold_time);
+            let actions = s.handle_event(Event::KeepaliveReceived);
+            assert_eq!(s.state(), SessionState::Established);
+            if hold_time == 0 {
+                assert!(
+                    !has_action(&actions, |a| matches!(
+                        a,
+                        Action::StartTimer(TimerType::Hold, _)
+                    )),
+                    "{actions:?}"
+                );
+            } else {
+                assert!(
+                    has_action(&actions, |a| matches!(
+                        a,
+                        Action::StartTimer(TimerType::Hold, secs) if *secs == negotiated_hold
+                    )),
+                    "{actions:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn established_keepalive_does_not_start_hold_timer_for_zero_hold_time() {
+        let mut s = Session::new(test_config());
+        s.handle_event(Event::ManualStart);
+        s.handle_event(Event::TcpConnectionConfirmed);
+        let mut open = peer_open();
+        open.hold_time = 0;
+        s.handle_event(Event::OpenReceived(open));
+        s.handle_event(Event::KeepaliveReceived);
+        assert_eq!(s.state(), SessionState::Established);
+        let actions = s.handle_event(Event::KeepaliveReceived);
+        assert!(
+            !has_action(&actions, |a| matches!(
+                a,
+                Action::StartTimer(TimerType::Hold, _)
+            )),
+            "{actions:?}"
+        );
+    }
+
+    #[test]
+    fn unexpected_keepalive_and_route_refresh_report_message_type() {
+        for (state, event, expected_subcode, expected_type) in [
+            (SessionState::OpenSent, Event::KeepaliveReceived, 1u8, 4u8),
+            (
+                SessionState::OpenSent,
+                Event::RouteRefreshReceived {
+                    afi: Afi::Ipv4,
+                    safi: Safi::Unicast,
+                },
+                1,
+                5,
+            ),
+            (
+                SessionState::OpenConfirm,
+                Event::RouteRefreshReceived {
+                    afi: Afi::Ipv4,
+                    safi: Safi::Unicast,
+                },
+                2,
+                5,
+            ),
+        ] {
+            let mut s = drive_to(state);
+            let actions = s.handle_event(event);
+            assert_eq!(s.state(), SessionState::Idle, "{state:?}");
+            assert!(
+                has_action(&actions, |a| matches!(
+                    a,
+                    Action::SendNotification(n)
+                        if n.code == NotificationCode::FsmError
+                            && n.subcode == expected_subcode
+                            && n.data.as_ref() == [expected_type]
+                )),
+                "{state:?}: {actions:?}"
+            );
+        }
+    }
 }

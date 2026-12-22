@@ -1007,11 +1007,8 @@ pub struct RibManager {
     /// export-disposition walk's policy version so a paged walk detects such
     /// a change between pages.
     export_settings_generation: u64,
-    /// Families for which each registered outbound peer advertised the
-    /// Long-Lived Graceful Restart capability (RFC 9494). Gates the
-    /// export of LLGR-stale routes: absent family + eBGP target =
-    /// suppress (§4.3); absent family + iBGP target = advertise with
-    /// `NO_EXPORT` and `LOCAL_PREF` 0, rewritten in transport (§4.6).
+    /// Negotiated families eligible for LLGR-stale export. Without both
+    /// capabilities, suppress on eBGP (§4.3) and rewrite on iBGP (§4.6).
     peer_advertised_llgr_families: HashMap<PeerId, Vec<(Afi, Safi)>>,
     /// Whether each registered outbound peer is eBGP (true) or iBGP (false).
     peer_is_ebgp: HashMap<PeerId, bool>,
@@ -6066,8 +6063,8 @@ impl RibManager {
     ///
     /// The lane is closed, and nothing is read ahead, while any owner
     /// counts or holds queued primaries: an armed expiry cutoff, a captured
-    /// first-group commit frontier, a first-group build with its deferred
-    /// intents or retained session end, a staged release delivery, an owed
+    /// first-group commit frontier, any first-group work except a single-best
+    /// founder scanning without a writer or intents, a staged release delivery, an owed
     /// ORR rebuild, or an admitted route batch that has not finished. At the
     /// drain and receive seams it also stays closed until the head has been
     /// admitted once since the last overtake.
@@ -6100,7 +6097,10 @@ impl RibManager {
                 self.first_group_held_head,
                 first_group_order::HeldHead::Primary
             )
-            || self.first_group_build.is_some()
+            || self
+                .first_group_build
+                .as_ref()
+                .is_some_and(|job| !job.allows_overtake())
             || !self.first_group_deferred_intents.is_empty()
             || self.session_end_retained()
             || self.first_group_replay_due()

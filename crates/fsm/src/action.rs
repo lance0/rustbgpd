@@ -78,9 +78,11 @@ pub struct NegotiatedSession {
     pub extended_nexthop_families: HashMap<(Afi, Safi), Afi>,
     /// Whether both sides support Notification GR (RFC 8538 N-bit).
     pub peer_notification_gr: bool,
-    /// Whether the peer advertised Long-Lived Graceful Restart (RFC 9494).
+    /// LLGR retention eligibility, not capability receipt. False for an
+    /// empty GR list with only zero LLGR times (RFC 9494 §4.2).
     pub peer_llgr_capable: bool,
-    /// Per-family LLGR stale times from the peer's capability.
+    /// Negotiated families listed in the peer's LLGR capability, including
+    /// zero times. Empty without an accompanying GR capability (§4.5).
     pub peer_llgr_families: Vec<LlgrFamily>,
     /// Per-AFI/SAFI Add-Path negotiated mode (RFC 7911).
     ///

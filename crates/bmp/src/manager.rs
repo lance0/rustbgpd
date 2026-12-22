@@ -4639,4 +4639,280 @@ mod tests {
         control_tx.send(BmpControlEvent::Shutdown).await.unwrap();
         handle.await.unwrap();
     }
+
+    #[test]
+    fn dump_failure_dropped_counts_flushed_messages() {
+        assert_eq!(DumpFailure::FlushTimeout(5).dropped(), 5);
+        assert_eq!(DumpFailure::FlushClosed(7).dropped(), 7);
+        assert_eq!(DumpFailure::RequestTimeout.dropped(), 1);
+        assert_eq!(DumpFailure::ChannelClosed.dropped(), 1);
+    }
+
+    #[test]
+    fn collector_phase_loc_rib_peer_up_tracks_phase_flag() {
+        let (sender, _receiver) = mpsc::channel(1);
+        assert!(!CollectorPhase::Disconnected.loc_rib_peer_up());
+        assert!(
+            CollectorPhase::Active {
+                generation: 1,
+                sender: sender.clone(),
+                loc_rib_peer_up: true,
+            }
+            .loc_rib_peer_up()
+        );
+        assert!(
+            !CollectorPhase::Active {
+                generation: 1,
+                sender: sender.clone(),
+                loc_rib_peer_up: false,
+            }
+            .loc_rib_peer_up()
+        );
+        assert!(
+            CollectorPhase::BootstrapPending {
+                generation: 1,
+                sender,
+                loc_rib_peer_up: true,
+                loc_rib_buffer: Vec::new(),
+                started_at: std::time::SystemTime::now(),
+            }
+            .loc_rib_peer_up()
+        );
+    }
+
+    #[tokio::test]
+    async fn manager_keeps_serving_events_after_control_channel_closes() {
+        let (event_tx, event_rx) = mpsc::channel(8);
+        let (control_tx, control_rx) = mpsc::channel(8);
+        let (c_tx, mut c_rx) = mpsc::channel(8);
+        let mgr = BmpManager::new_connected_for_test(
+            event_rx,
+            control_rx,
+            vec![(
+                collector_addr(0),
+                c_tx,
+                BmpMonitorFilter::default(),
+                BmpVersion::V3,
+            )],
+            BgpMetrics::new(),
+        );
+        let handle = tokio::spawn(mgr.run());
+        drop(control_tx);
+        tokio::task::yield_now().await;
+        assert!(
+            !handle.is_finished(),
+            "manager exited while the event lane was still open"
+        );
+        event_tx
+            .send(peer_up_event(sample_peer_info()))
+            .await
+            .unwrap();
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(2), c_rx.recv())
+            .await
+            .expect("event was not served after control closed")
+            .unwrap();
+        assert_eq!(msg[5], 3);
+        drop(event_tx);
+        handle.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancel_dump_removes_and_aborts_the_active_dump() {
+        let (_event_tx, event_rx) = mpsc::channel(1);
+        let (_control_tx, control_rx) = mpsc::channel(1);
+        let (c_tx, _c_rx) = mpsc::channel(1);
+        let mut mgr = BmpManager::new_connected_for_test(
+            event_rx,
+            control_rx,
+            vec![(
+                collector_addr(0),
+                c_tx,
+                BmpMonitorFilter::default(),
+                BmpVersion::V3,
+            )],
+            BgpMetrics::new(),
+        );
+        let (ended_tx, ended_rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _ended = ended_tx;
+            std::future::pending::<()>().await;
+        });
+        mgr.active_dumps.insert(
+            0,
+            ActiveDump {
+                generation: 1,
+                task,
+                buffered: Vec::new(),
+            },
+        );
+        mgr.cancel_dump(0);
+        assert!(mgr.active_dumps.is_empty());
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            let _ = ended_rx.await;
+        })
+        .await
+        .expect("canceled dump task did not stop");
+    }
+
+    #[test]
+    fn collector_disconnect_validates_address_and_generation() {
+        let (_event_tx, event_rx) = mpsc::channel(1);
+        let (_control_tx, control_rx) = mpsc::channel(1);
+        let (c_tx, _c_rx) = mpsc::channel(1);
+        let mut mgr = BmpManager::new_connected_for_test(
+            event_rx,
+            control_rx,
+            vec![(
+                collector_addr(0),
+                c_tx,
+                BmpMonitorFilter::default(),
+                BmpVersion::V3,
+            )],
+            BgpMetrics::new(),
+        );
+        mgr.handle_collector_disconnected(0, collector_addr(1), 1);
+        assert_eq!(mgr.collectors[0].phase.generation(), Some(1));
+        mgr.handle_collector_disconnected(0, collector_addr(0), 2);
+        assert_eq!(mgr.collectors[0].phase.generation(), Some(1));
+        mgr.handle_collector_disconnected(0, collector_addr(0), 1);
+        assert!(matches!(
+            mgr.collectors[0].phase,
+            CollectorPhase::Disconnected
+        ));
+        assert_eq!(mgr.collectors[0].generation.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn stale_dump_done_does_not_remove_a_newer_dump() {
+        let (_event_tx, event_rx) = mpsc::channel(1);
+        let (_control_tx, control_rx) = mpsc::channel(1);
+        let (c_tx, _c_rx) = mpsc::channel(1);
+        let mut mgr = BmpManager::new_connected_for_test(
+            event_rx,
+            control_rx,
+            vec![(
+                collector_addr(0),
+                c_tx,
+                BmpMonitorFilter::default(),
+                BmpVersion::V3,
+            )],
+            BgpMetrics::new(),
+        );
+        let task = tokio::spawn(std::future::pending::<()>());
+        mgr.active_dumps.insert(
+            0,
+            ActiveDump {
+                generation: 2,
+                task,
+                buffered: Vec::new(),
+            },
+        );
+        mgr.handle_dump_done(&DumpDone {
+            collector_id: 0,
+            generation: 1,
+            outcome: DumpOutcome::Complete,
+        });
+        assert!(mgr.active_dumps.contains_key(&0));
+    }
+
+    #[tokio::test]
+    async fn start_loc_rib_dump_skips_collectors_without_loc_rib_filter() {
+        let (_event_tx, event_rx) = mpsc::channel(1);
+        let (_control_tx, control_rx) = mpsc::channel(1);
+        let (c_tx, _c_rx) = mpsc::channel(1);
+        let mut mgr = BmpManager::new_connected_for_test(
+            event_rx,
+            control_rx,
+            vec![(
+                collector_addr(0),
+                c_tx,
+                BmpMonitorFilter::default(),
+                BmpVersion::V3,
+            )],
+            BgpMetrics::new(),
+        );
+        mgr.loc_rib = Some(loc_rib_config());
+        let (dump_tx, _dump_rx) = mpsc::channel(1);
+        mgr.dump_tx = Some(dump_tx);
+        mgr.start_loc_rib_dump(0, 1, Vec::new(), std::time::SystemTime::now());
+        assert!(mgr.active_dumps.is_empty());
+    }
+
+    #[tokio::test]
+    async fn start_loc_rib_dump_skips_a_stale_generation() {
+        let (_event_tx, event_rx) = mpsc::channel(1);
+        let (_control_tx, control_rx) = mpsc::channel(1);
+        let (c_tx, _c_rx) = mpsc::channel(1);
+        let mut mgr = BmpManager::new_connected_for_test(
+            event_rx,
+            control_rx,
+            vec![(collector_addr(0), c_tx, loc_rib_filter(), BmpVersion::V3)],
+            BgpMetrics::new(),
+        );
+        mgr.loc_rib = Some(loc_rib_config());
+        let (dump_tx, _dump_rx) = mpsc::channel(1);
+        mgr.dump_tx = Some(dump_tx);
+        mgr.start_loc_rib_dump(0, 999, Vec::new(), std::time::SystemTime::now());
+        assert!(mgr.active_dumps.is_empty());
+    }
+
+    #[test]
+    fn forwarder_superseded_tracks_generation_bumps() {
+        let (dump_tx, _dump_rx) = mpsc::channel(1);
+        let (collector_tx, _collector_rx) = mpsc::channel(1);
+        let dump = dump_forwarder(dump_tx, collector_tx.clone());
+        assert!(!dump.superseded());
+        dump.generation.fetch_add(1, Ordering::SeqCst);
+        assert!(dump.superseded());
+
+        let flush = FlushForwarder {
+            collector_tx,
+            addr_label: "test".to_string(),
+            generation: Arc::new(AtomicU64::new(1)),
+            dump_generation: 1,
+        };
+        assert!(!flush.superseded());
+        flush.generation.fetch_add(1, Ordering::SeqCst);
+        assert!(flush.superseded());
+    }
+
+    #[tokio::test]
+    async fn flush_held_loc_rib_reports_messages_remaining_after_partial_flush() {
+        let (collector_tx, mut collector_rx) = mpsc::channel(1);
+        let (done_tx, mut done_rx) = mpsc::channel(1);
+        let forwarder = FlushForwarder {
+            collector_tx,
+            addr_label: "test".to_string(),
+            generation: Arc::new(AtomicU64::new(1)),
+            dump_generation: 1,
+        };
+        let buffered = vec![Bytes::from_static(b"a"), Bytes::from_static(b"b")];
+        let handle = tokio::spawn(flush_held_loc_rib(forwarder, buffered, done_tx, 0));
+        assert_eq!(collector_rx.recv().await.unwrap(), Bytes::from_static(b"a"));
+        drop(collector_rx);
+        let done = tokio::time::timeout(std::time::Duration::from_secs(2), done_rx.recv())
+            .await
+            .expect("flush completion was not reported")
+            .unwrap();
+        let DumpOutcome::Failed(failure) = done.outcome else {
+            panic!("expected flush failure");
+        };
+        assert_eq!(failure.dropped(), 1);
+        handle.await.unwrap();
+    }
+
+    #[test]
+    fn buffer_loc_rib_message_overflows_only_past_capacity() {
+        let mut buffer = Vec::new();
+        for _ in 0..LOC_RIB_DUMP_LIVE_BUFFER_CAP {
+            assert!(!buffer_loc_rib_message(
+                &mut buffer,
+                Bytes::from_static(&[0xAA])
+            ));
+        }
+        assert!(buffer_loc_rib_message(
+            &mut buffer,
+            Bytes::from_static(&[0xAA])
+        ));
+    }
 }

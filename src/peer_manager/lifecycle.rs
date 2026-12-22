@@ -3238,6 +3238,90 @@ impl PeerManager {
         )))
     }
 
+    /// The live dynamic members of the groups `changed` admits that no
+    /// configured range would accept into their group again and that do not
+    /// run what the current config gives them, each with what it kept. They
+    /// might not come back from a reset, so they stay up, and a warning names
+    /// them.
+    pub(super) fn members_left_running(
+        &self,
+        mut changed: impl FnMut(&str) -> bool,
+    ) -> Vec<String> {
+        let mut groups = std::collections::HashMap::new();
+        let mut stores = crate::config::ChunkedSetStore::default();
+        let mut members: Vec<_> = (self.peers.iter())
+            .filter(|(peer, managed)| {
+                managed.is_dynamic
+                    && managed.enabled
+                    && managed
+                        .peer_group
+                        .as_deref()
+                        .is_some_and(|group| *groups.entry(group).or_insert_with(|| changed(group)))
+                    // Ended, with its idle notice still queued.
+                    && !managed.handle().session_end_retention().established
+                    && self.readmitting_range(peer, managed).is_none()
+            })
+            .collect();
+        members.sort_by_key(|(peer, _)| *peer);
+        // Whether the policies differ, decided once for each group, AS and
+        // installed policies: the comparison can compile both. Members of many
+        // ASes resolve once for each, bounded by the dynamic neighbor limit.
+        let mut compared = Vec::new();
+        let kept: Vec<String> = members
+            .into_iter()
+            .filter_map(|(peer, managed)| {
+                let config = &self.current_config;
+                let session = managed.dynamic_session_change(config, false).is_some();
+                let installed = (&managed.import_policy, &managed.export_policy);
+                let member = (
+                    &managed.peer_group,
+                    managed.remote_asn,
+                    managed.transport_config.peer.remote_asn_external,
+                    managed.rfc8212_external,
+                );
+                let same = |(seen, ran, _): &&(_, _, bool)| *seen == member && *ran == installed;
+                let policy = if let Some((.., differs)) = compared.iter().find(same) {
+                    *differs
+                } else {
+                    let differs = config
+                        .effective_policy_for_neighbor_in(
+                            &Self::synthetic_policy_neighbor(peer.address, managed),
+                            managed.rfc8212_external,
+                            stores.next_store(),
+                        )
+                        .map_or(true, |mut next| {
+                            let (import, export) = installed;
+                            retain_installed_policy(import.as_ref(), &mut next.import);
+                            retain_installed_policy(export.as_ref(), &mut next.export);
+                            next.import != *import || next.export != *export
+                        });
+                    compared.push((member, installed, differs));
+                    differs
+                };
+                let kept = match (policy, session) {
+                    (true, true) => "policy and session settings",
+                    (true, false) => "policy",
+                    (false, true) => "session settings",
+                    (false, false) => return None,
+                };
+                Some(format!("{peer} ({kept})"))
+            })
+            .collect();
+        let outcome = DynamicPeerBounceOutcome {
+            kept,
+            ..Default::default()
+        };
+        if !outcome.kept.is_empty() {
+            warn!(
+                members = outcome.kept.len(),
+                peers = %outcome.kept_names(),
+                "left dynamic sessions up that no configured range would accept into their group \
+                 again; each keeps the old settings named here until its session ends"
+            );
+        }
+        outcome.kept
+    }
+
     /// Gracefully reset the live members of the peer groups of `ranges` so
     /// they re-accept under the current (already staged) runtime config.
     ///
@@ -3245,7 +3329,7 @@ impl PeerManager {
     /// match, whatever range accepted it) is one of
     /// `ranges` and keeps it in its group. A member that no configured range
     /// would accept into its group again might not come back, so it stays up
-    /// on its running config and is named in the outcome. A session with an ID
+    /// ([`Self::members_left_running`] names it). A session with an ID
     /// of `sessions_before` or above that already runs the current settings
     /// and policies was accepted under them and is left alone.
     ///
@@ -3297,7 +3381,6 @@ impl PeerManager {
         }
 
         let mut matched = Vec::new();
-        let mut kept = Vec::new();
         for (key, managed) in &self.peers {
             let in_group = managed.is_dynamic
                 && managed.enabled
@@ -3310,32 +3393,18 @@ impl PeerManager {
             {
                 continue;
             }
-            match self.readmitting_range(key, managed) {
-                Some(range)
-                    if ranges.iter().any(|target| {
-                        target.addr == range.addr
-                            && target.prefix_len == range.prefix_len
-                            && target.peer_group == range.peer_group
-                    }) =>
-                {
-                    matched.push((key.clone(), range));
-                }
-                // The change does not affect its range.
-                Some(_) => {}
-                None => kept.push(key),
+            // The change might not affect the member's range.
+            if let Some(range) = self.readmitting_range(key, managed)
+                && ranges.iter().any(|target| {
+                    target.addr == range.addr
+                        && target.prefix_len == range.prefix_len
+                        && target.peer_group == range.peer_group
+                })
+            {
+                matched.push((key.clone(), range));
             }
         }
         matched.sort_by(|(a, _), (b, _)| a.cmp(b));
-        kept.sort();
-        outcome.kept = kept.into_iter().map(ToString::to_string).collect();
-        if !outcome.kept.is_empty() {
-            warn!(
-                members = outcome.kept.len(),
-                peers = %outcome.kept_names(),
-                "peer-group reshape: left dynamic sessions up that no configured range would \
-                 accept into their group again; they keep their running config until they end"
-            );
-        }
 
         let reason = rustbgpd_wire::notification::encode_shutdown_communication(
             "peer-group configuration change",

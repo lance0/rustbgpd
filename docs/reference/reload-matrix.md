@@ -220,8 +220,10 @@ A policy transaction reaches the live dynamic sessions of an affected group,
 except those whose session settings wait for a reconnect. That includes a
 session whose range has since been narrowed, replaced or removed, as long as a
 `[[dynamic_neighbors]]` range still uses the group. Once none does, a
-transaction leaves the session on the policy it runs until it reconnects; a
-targeted policy or peer-group RPC still updates it. Dynamic-range
+transaction leaves the session on the policy it runs and
+[names it in the reply](#which-dynamic-members-are-reset); a targeted policy or
+peer-group RPC, or a reload that changes only policy, still updates it.
+Dynamic-range
 peer-group reassignments and mixed policy/session effective-impact candidates
 remain rejected even though SIGHUP can hot-reconcile some of those shapes
 best-effort.
@@ -245,26 +247,43 @@ accepted the member:
   range with `remote_asn = 0` takes any AS except the local one when its group
   sets `route_server_client`, `role`, `next_hop_ownership` or
   `remove_private_as`. A member that has only just connected also stays up if
-  its AS number is not known yet and the range might not take it. The member
-  keeps its old session settings and policy until its session ends. The reply
-  to the transaction gives the number of these members and names up to ten.
-  `SetPeerGroup` has an empty reply, so there, and on SIGHUP, the daemon logs a
-  warning with the same content. If no range uses the group at all, nothing is
-  reset and neither message appears.
+  its AS number is not known yet and the range might not take it.
 - A disabled member has no session to reset. Neither has a disconnected member
   whose routes graceful restart retains; those routes stay until it reconnects
   or the restart timers expire, unless the transaction also changed the import
   policy, which withdraws them. Both take the new settings on their next
   accepted connection.
 
-To move a member that was left up to the new settings, configure a range that
-accepts it, then reset its session.
+A member that stays up because no range would accept it into its group again
+keeps what the change did not reach until its session ends. That includes a
+member of a group that no range uses any more. The daemon reports it whenever a
+change to what its group gives its members leaves it behind, with what it kept:
+`policy`, `session settings`, or `policy and session settings`.
+
+- The reply to a config transaction gives the number of these members and names
+  up to ten.
+- `rbgp reload` and `rbgp config last-reload` list each under unapplied
+  operations as `neighbors.left_running <peer> (<what it kept>)`. The reload is
+  still `complete`.
+- If the peer manager does not answer the check in time, the reply says that
+  the daemon could not check, or the reload lists
+  `neighbors.left_running unknown (check not completed)`. The commit or reload
+  stands.
+- The daemon also logs a warning in every case. For `SetPeerGroup`,
+  `DeletePeerGroup` and a gNMI `Set`, whose replies have no field for this, only
+  the log names the members.
+
+To move such a member to the new settings, configure a range that accepts it,
+then reset its session. You can also end its session; it can then come back into
+its group only if a range accepts it.
 
 An abort or automatic rollback of a confirmed transaction resets members by the
-same rules. If it leaves members up, or cannot confirm the reset of some, the
-abort's reply and the recorded outcome in `GetConfigTransactionStatus` say so and
-name up to ten of each. A member whose reset was not confirmed may still run its
-old settings until it reconnects.
+same rules. If it leaves members up that do not run the restored config, or
+cannot confirm the reset of some, the abort's reply and the recorded outcome in
+`GetConfigTransactionStatus` say so and name up to ten of each. A member that the
+transaction left alone usually runs the restored config already, and is then not
+named. A member whose reset was not confirmed may still run its old settings
+until it reconnects.
 
 Identical peer-group or peer-group-membership mutations are treated as runtime
 no-ops: they return success without publishing a policy event or rebuilding
