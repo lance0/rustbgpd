@@ -93,10 +93,13 @@ async fn accept_at(mgr: &mut PeerManager, addr: IpAddr) -> TcpStream {
     };
     loop {
         let before = sessions(mgr);
-        let started = tokio::time::Instant::now();
         let (server, client) = localhost_inbound_stream().await;
+        let started = tokio::time::Instant::now();
         mgr.handle_inbound(server, sock(addr), None, None).await;
-        if started.elapsed() < super::super::PEER_QUERY_TIMEOUT || sessions(mgr) != before {
+        if before.is_none()
+            || started.elapsed() < super::super::PEER_QUERY_TIMEOUT
+            || sessions(mgr) != before
+        {
             return client;
         }
     }
