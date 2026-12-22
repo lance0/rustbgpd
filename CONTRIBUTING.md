@@ -144,6 +144,9 @@ The recipes intentionally expose their direct commands:
 - `just check-rtr` checks the [RPKI-to-Router model](formal/rtr/README.md) with
   TLC: version fallback, resets, expiry and the merge of several caches. It is
   also optional, requires Java and takes about a minute.
+- `just check-bfd` checks the [BFD model](formal/bfd/README.md) with TLC: two
+  ends with timer changes, polls, restarts, shutdowns and lost packets. It is
+  also optional, requires Java and takes about a minute.
 - `just test-ignored` runs the `#[ignore]`d receipts that need no privileges,
   extra environment, or release build: the RIB sizing harnesses, the extended
   update-group fault corpus, the policy-set allocation receipts, the
