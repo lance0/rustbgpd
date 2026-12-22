@@ -685,6 +685,12 @@ async fn segment_loop(
     let mut tick = tokio::time::interval(Duration::from_secs(10));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    // A start or election stops when it sees newer settings during a RIB
+    // reply, and leaves no record. Those settings always arrive as a
+    // notification, even if they were changed back meanwhile and show no
+    // difference. So a sweep follows the notifications and finds what is left.
+    let mut settings_changed = false;
+
     loop {
         tokio::select! {
             biased;
@@ -695,6 +701,7 @@ async fn segment_loop(
             }
             changed = segments_rx.changed() => {
                 if let Ok(()) = changed {
+                    settings_changed = true;
                     apply_runtime_snapshot(
                         &mut runtime,
                         &mut by_esi,
@@ -714,6 +721,7 @@ async fn segment_loop(
             },
             changed = instances_rx.changed() => {
                 if let Ok(()) = changed {
+                    settings_changed = true;
                     apply_runtime_snapshot(
                         &mut runtime,
                         &mut by_esi,
@@ -732,6 +740,7 @@ async fn segment_loop(
             },
             changed = drained_esis_rx.changed() => {
                 if let Ok(()) = changed {
+                    settings_changed = true;
                     refresh_segment_dependencies(
                         &mut runtime,
                         &mut by_esi,
@@ -753,22 +762,9 @@ async fn segment_loop(
             },
             changed = bindings_changed(&mut es_link_bindings_rx) => {
                 if changed.is_ok() {
+                    settings_changed = true;
                     if let Some(rx) = es_link_bindings_rx.as_mut() {
-                        let previous = std::mem::replace(
-                            &mut runtime.es_link_bindings,
-                            rx.borrow_and_update().clone(),
-                        );
-                        publish_dataplane_snapshots(&runtime, &by_esi);
-                        // Resume only changed bindings, including a start that
-                        // paused after any Type 4, EAD or candidate-query await.
-                        // The existing originators make every retry idempotent.
-                        for state in by_esi.values_mut() {
-                            if previous.get(&state.config.esi)
-                                != runtime.es_link_bindings.get(&state.config.esi)
-                            {
-                                startup_segment_state(&runtime, state, &mut pending_rib_ops).await;
-                            }
-                        }
+                        runtime.es_link_bindings = rx.borrow_and_update().clone();
                         publish_dataplane_snapshots(&runtime, &by_esi);
                     }
                 } else {
@@ -781,6 +777,15 @@ async fn segment_loop(
                     es_link_bindings_rx = None;
                 }
             },
+            () = std::future::ready(()), if settings_changed => {
+                settings_changed = false;
+                // Announce first: the DF wait counts on peers knowing this
+                // candidate.
+                for state in by_esi.values_mut() {
+                    originate_owed(&runtime, state, &mut pending_rib_ops).await;
+                }
+                reelection_sweep(&runtime, &mut by_esi, &mut pending_rib_ops).await;
+            }
             () = crate::evpn_ack::retry_delay(by_esi.values().filter_map(|s| s.recovery_deadline).min()) => {
                 if settle_boot_wait(&mut runtime, &mut by_esi).await {
                     reelection_sweep(&runtime, &mut by_esi, &mut pending_rib_ops).await;
@@ -1211,34 +1216,45 @@ fn segment_intent_is_current(runtime: &SegmentRuntime, state: &SegmentState) -> 
     })
 }
 
-/// Originate a prepared ES. Ordinary `DF_WAIT` advertises the candidate now;
-/// RFC 9785 §4.3(5) Don't-Preempt recovery delays publication until election.
-async fn startup_segment_state(
+/// Send the Type 4 and EAD-per-ES routes that this segment should advertise
+/// and has not sent. `false` means that newer settings stop the caller.
+/// Ordinary `DF_WAIT` advertises the candidate at once; RFC 9785 §4.3(5)
+/// Don't-Preempt recovery delays publication until election.
+async fn originate_owed(
     runtime: &SegmentRuntime,
     state: &mut SegmentState,
     pending: &mut PendingRibOps,
-) {
-    if !segment_intent_is_current(runtime, state)
-        || (state.recovery_deadline.is_some() && state.config.df_dont_preempt)
-    {
-        return;
+) -> bool {
+    if !segment_intent_is_current(runtime, state) {
+        return false;
+    }
+    if state.recovery_deadline.is_some() && state.config.df_dont_preempt {
+        return true;
     }
     // Type 4 ES first so peers see us as a candidate before any
     // EAD routes show up.
     let actions = state.es_origin.on_startup();
     apply(runtime, state, actions, pending).await;
     if !segment_intent_is_current(runtime, state) {
-        return;
+        return false;
     }
-
     let actions = state.start_ead();
     apply(runtime, state, actions, pending).await;
-    if !segment_intent_is_current(runtime, state) {
-        return;
-    }
+    segment_intent_is_current(runtime, state)
+}
 
-    // Include already received remote Type 4 routes in the initial election.
-    run_election_for(runtime, state, pending).await;
+/// Originate a prepared ES, then include already received remote Type 4 routes
+/// in its initial election.
+async fn startup_segment_state(
+    runtime: &SegmentRuntime,
+    state: &mut SegmentState,
+    pending: &mut PendingRibOps,
+) {
+    if originate_owed(runtime, state, pending).await
+        && !(state.recovery_deadline.is_some() && state.config.df_dont_preempt)
+    {
+        run_election_for(runtime, state, pending).await;
+    }
 }
 
 async fn drain(
@@ -1304,7 +1320,7 @@ async fn refresh_segment_dependencies(
     let mut withdrawing = BTreeSet::new();
     let mut starting = BTreeSet::new();
     loop {
-        let (instances, segments, drained, rebound) = {
+        let (instances, segments, drained) = {
             // Freeze desired segments before reading their dependencies. The
             // producer publishes instances and Link seeds before segments, and
             // GCs removed drains afterwards. No watch guard crosses an await.
@@ -1313,27 +1329,10 @@ async fn refresh_segment_dependencies(
             // Committed bindings precede undrain. Non-consuming reads leave
             // newer notifications available to the ordinary actor branches.
             let drained = drained_rx.borrow().clone();
-            let mut rebound = BTreeSet::new();
             if let Some(rx) = bindings_rx {
-                let bindings = rx.borrow().clone();
-                rebound.extend(
-                    by_esi
-                        .values()
-                        .filter(|state| {
-                            state.es_origin.is_advertising()
-                                && runtime.es_link_bindings.get(&state.config.esi)
-                                    != bindings.get(&state.config.esi)
-                        })
-                        .map(|state| state.config.esi),
-                );
-                runtime.es_link_bindings = bindings;
+                runtime.es_link_bindings = rx.borrow().clone();
             }
-            (
-                instances.clone(),
-                segments.as_ref().clone(),
-                drained,
-                rebound,
-            )
+            (instances.clone(), segments.as_ref().clone(), drained)
         };
         let retained: BTreeSet<_> = segments
             .iter()
@@ -1353,15 +1352,6 @@ async fn refresh_segment_dependencies(
         let prior = std::mem::replace(&mut runtime.drained_esis, drained.clone());
         withdrawing.extend(drained.difference(&prior).copied());
         starting.retain(|esi| !drained.contains(esi) && retained.contains(esi));
-        // A binding may change while an undrain's startup acknowledgement is
-        // held. Preserve that retry before updating the cached binding erases
-        // the delta seen by the ordinary binding notification branch. Unstarted
-        // prepared states remain owned by the outer reconciliation queue.
-        starting.extend(
-            rebound
-                .into_iter()
-                .filter(|esi| !drained.contains(esi) && retained.contains(esi)),
-        );
         for esi in prior
             .difference(&drained)
             .filter(|esi| retained.contains(*esi))
@@ -1502,7 +1492,8 @@ async fn run_election_with_candidates(
     // election; role transitions must not re-emit EAD-per-EVI routes
     // for it (sweeps and remote Type 4 events keep firing while
     // drained).
-    if !segment_intent_is_current(runtime, state) {
+    // The DF role also requires a Type 4 that tells peers about it.
+    if !originate_owed(runtime, state, pending).await {
         return;
     }
     if state.recovery_deadline.is_some_and(|deadline| {
@@ -1525,16 +1516,9 @@ async fn run_election_with_candidates(
             return;
         }
     }
-    if delayed_publication {
-        let actions = state.start_ead();
-        apply(runtime, state, actions, pending).await;
-        if !segment_intent_is_current(runtime, state) {
-            return;
-        }
+    if delayed_publication && !originate_owed(runtime, state, pending).await {
+        return;
     }
-    // Re-advertise after recovery even if the prepared NonDf role is unchanged,
-    // retaining those published roles until every awaited action is current.
-    let advertise_all = recovering || state.ead_per_evi.advertised_count() == 0;
     let new_roles = match state.election.run(&candidates, state.config.originator_ip) {
         Ok(r) => r,
         Err(e) => {
@@ -1548,16 +1532,17 @@ async fn run_election_with_candidates(
     };
 
     let esi_str = format_esi(state.config.esi);
-    // Compute and apply per-VNI role changes.
-    let mut transitions: Vec<(EvpnInstanceId, DfRole)> = Vec::new();
+    // Compute and apply per-VNI role changes, and advertise every member not
+    // yet sent, even if its prepared NonDf role is unchanged.
+    let mut transitions: Vec<(EvpnInstanceId, DfRole, bool)> = Vec::new();
     for (&vni, &role) in &new_roles {
-        let prior = state.last_roles.get(&vni).copied();
-        if advertise_all || prior != Some(role) {
-            transitions.push((vni, role));
+        let unsent = !state.ead_per_evi.is_advertising(vni);
+        if unsent || state.last_roles.get(&vni) != Some(&role) {
+            transitions.push((vni, role, unsent));
         }
     }
 
-    for &(vni, role) in &transitions {
+    for &(vni, role, _) in &transitions {
         let actions = state.ead_per_evi.on_vni_role_changed(vni, role);
         let Some(inst) = runtime.instances.get(vni) else {
             warn!(
@@ -1575,11 +1560,11 @@ async fn run_election_with_candidates(
     // Publish one complete election only after every member's owned action
     // has settled against current intent. A stale later ACK must not expose
     // an earlier member's DF role while the old routes await teardown.
-    for (vni, role) in transitions {
+    for (vni, role, unsent) in transitions {
         runtime
             .metrics
             .set_evpn_df_role(esi_str.as_str(), vni.as_u32(), role.is_df());
-        if !advertise_all && state.last_roles.contains_key(&vni) {
+        if !unsent && state.last_roles.contains_key(&vni) {
             runtime
                 .metrics
                 .record_evpn_df_role_change(esi_str.as_str(), vni.as_u32());
@@ -5589,6 +5574,8 @@ mod tests {
             reply.send(actor.events.subscribe()).unwrap();
             // The immediate interval query cannot elect or originate during wait.
             actor.routes_reply().await.send(Vec::new()).unwrap();
+            // The sweep that follows the segment edit above.
+            actor.routes_reply().await.send(Vec::new()).unwrap();
             tokio::time::advance(Duration::from_secs(3)).await;
             actor.sync_reply().await.send(true).unwrap();
             actor.routes_reply().await.send(Vec::new()).unwrap();
@@ -5700,6 +5687,8 @@ mod tests {
             desired[0].member_vnis.insert(vni(103));
             assert!(control.replace_segments(Arc::new(desired.clone())));
             actor.startup().await;
+            // The sweep that follows the segment edit above.
+            actor.routes_reply().await.send(Vec::new()).unwrap();
             tokio::time::advance(Duration::from_secs(3)).await;
             actor.sync_reply().await.send(true).unwrap();
             actor.routes_reply().await.send(Vec::new()).unwrap();
@@ -6699,6 +6688,8 @@ mod tests {
         let control = actor.handle.runtime_control();
         assert!(control.replace_segments(Arc::new(baseline.resolve_ethernet_segments().unwrap())));
         actor.routes_reply().await.send(Vec::new()).unwrap();
+        // The sweep that follows the segment edit above.
+        actor.routes_reply().await.send(Vec::new()).unwrap();
         tokio::time::advance(Duration::from_secs(3)).await;
         actor.sync_reply().await.send(true).unwrap();
         actor.routes_reply().await.send(Vec::new()).unwrap();
@@ -7061,6 +7052,8 @@ mod tests {
             assert!(
                 control.replace_segments(Arc::new(baseline.resolve_ethernet_segments().unwrap()))
             );
+            actor.routes_reply().await.send(Vec::new()).unwrap();
+            // The sweep that follows the segment edit above.
             actor.routes_reply().await.send(Vec::new()).unwrap();
             let mut attrs = attrs_with_es_import_rt(esi(1));
             attrs.push(PathAttribute::ExtendedCommunities(vec![
@@ -7900,6 +7893,36 @@ mod tests {
         }
     }
 
+    /// Answer requests up to the next injection, whose reply is held.
+    async fn hold_next_inject(
+        actor: &mut DfWaitActor,
+        routes: &[EvpnRibRoute],
+    ) -> (
+        EvpnRouteKey,
+        oneshot::Sender<Result<(), rustbgpd_rib::RibCommandError>>,
+    ) {
+        loop {
+            let update = actor.rib_rx.recv().await.unwrap();
+            if let RibUpdate::InjectEvpn { route, reply, .. } = update {
+                actor.injected.push(route.key());
+                return (route.key(), reply);
+            }
+            answer(actor, update, routes);
+        }
+    }
+
+    fn two_segment_actor() -> DfWaitActor {
+        let actor = DfWaitActor::new(DfAlgorithm::DefaultModulo);
+        let control = actor.handle.runtime_control();
+        let mut segments = control.segments_tx.borrow().as_ref().clone();
+        let mut second = segments[0].clone();
+        second.esi = esi(2);
+        second.member_vnis = BTreeSet::from([vni(103)]);
+        segments.push(second);
+        assert!(control.replace_segments(Arc::new(segments)));
+        actor
+    }
+
     fn preferred_remote() -> EvpnRibRoute {
         let mut attrs = attrs_with_es_import_rt(esi(1));
         attrs.push(PathAttribute::ExtendedCommunities(vec![
@@ -7910,6 +7933,101 @@ mod tests {
             ),
         ]));
         type_4_es_route(esi(1), "10.0.0.2", attrs)
+    }
+
+    /// A drain that stops one start and ends while the actor waits for
+    /// another segment leaves nothing to notice. The start must still finish.
+    #[tokio::test(start_paused = true)]
+    async fn drain_undone_behind_another_segment_resumes_a_started_segment() {
+        let mut actor = two_segment_actor();
+        let control = actor.handle.runtime_control();
+        let (key, held) = hold_next_inject(&mut actor, &[]).await;
+        let first = esi_of_key(&key).unwrap();
+        assert!(control.replace_drained_esis(drained_set(&[first])));
+        held.send(Ok(())).unwrap();
+        let (key, held) = hold_next_inject(&mut actor, &[]).await;
+        assert_ne!(esi_of_key(&key), Some(first));
+        assert!(control.replace_drained_esis(drained_set(&[])));
+        held.send(Ok(())).unwrap();
+        // Longer than the boot limit and several periodic sweeps.
+        answer_for(&mut actor, Duration::from_secs(90), &[]).await;
+        let routes: Vec<_> = actor
+            .injected
+            .iter()
+            .filter(|key| esi_of_key(key) == Some(first))
+            .collect();
+        assert!(
+            routes
+                .iter()
+                .any(|key| matches!(key, EvpnRouteKey::EadPerEs { .. })),
+            "the undrained segment never advertises its EAD-per-ES: {routes:?}"
+        );
+        actor.finish().await;
+    }
+
+    /// The same change, but the drain is seen before the first Type 4. The
+    /// segment then elects itself without telling the other edges.
+    #[tokio::test(start_paused = true)]
+    async fn drain_undone_behind_another_segment_starts_an_unsent_segment() {
+        // Segments start in map order, which varies between actors. Only one
+        // order reproduces the fault, so try enough of them.
+        for _ in 0..32 {
+            let mut actor = two_segment_actor();
+            let control = actor.handle.runtime_control();
+            let RibUpdate::SubscribeEvpnRouteEvents { reply } = actor.rib_rx.recv().await.unwrap()
+            else {
+                panic!("expected subscription")
+            };
+            assert!(control.replace_drained_esis(drained_set(&[esi(1)])));
+            reply.send(actor.events.subscribe()).unwrap();
+            let (key, held) = hold_next_inject(&mut actor, &[]).await;
+            assert_eq!(esi_of_key(&key), Some(esi(2)));
+            assert!(control.replace_drained_esis(drained_set(&[])));
+            held.send(Ok(())).unwrap();
+            answer_for(&mut actor, Duration::from_secs(90), &[]).await;
+            actor.assert_role(DfRole::Df);
+            assert!(
+                actor
+                    .injected
+                    .iter()
+                    .any(|key| matches!(key, EvpnRouteKey::Es { esi: id, .. } if *id == esi(1))),
+                "designated forwarder without a Type 4 route: {:?}",
+                actor.injected
+            );
+            actor.finish().await;
+        }
+    }
+
+    /// A binding change during the first member's acknowledgement stops the
+    /// first election. Its repeat must cover the members not yet advertised.
+    #[tokio::test(start_paused = true)]
+    async fn binding_change_during_first_election_keeps_every_member() {
+        let mut instances = EvpnInstanceTable::new();
+        for member in [101, 103, 105] {
+            instances.insert(instance(member)).unwrap();
+        }
+        let mut actor =
+            DfWaitActor::with_members(DfAlgorithm::HighestPreference, instances, &[101, 103, 105]);
+        let remote = [preferred_remote()];
+        let held = loop {
+            let (key, held) = hold_next_inject(&mut actor, &remote).await;
+            if matches!(key, EvpnRouteKey::EadPerEvi { .. }) {
+                break held;
+            }
+            held.send(Ok(())).unwrap();
+        };
+        actor.bindings.send_modify(|bindings| {
+            Arc::make_mut(bindings).get_mut(&esi(1)).unwrap().interface = "es-new".into();
+        });
+        held.send(Ok(())).unwrap();
+        answer_for(&mut actor, Duration::from_secs(90), &remote).await;
+        let members: BTreeSet<_> = actor
+            .injected
+            .iter()
+            .filter(|key| matches!(key, EvpnRouteKey::EadPerEvi { .. }))
+            .collect();
+        assert_eq!(members.len(), 3, "advertised members: {members:?}");
+        actor.finish().await;
     }
 
     /// What the dataplane does with the actor's table on bridge br101, which

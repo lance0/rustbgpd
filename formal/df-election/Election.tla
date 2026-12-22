@@ -19,12 +19,6 @@ VARIABLES s,       \* the segment actor of each edge
           fuel
 vars == <<s, want, link, adv, view, kern, known, fuel>>
 
-\* Where the shipped code differs from this design. check.sh sets each one to
-\* FALSE, the shipped behavior, and expects the counterexample.
-DrainedSuppresses == TRUE   \* a drained segment keeps its flood suppression
-StartResumes == TRUE        \* a start stopped by a change that reverts resumes
-MembersResume == TRUE       \* a stopped per-EVI pass covers the members left
-
 Mod == [alg |-> "mod", pref |-> 0, dp |-> FALSE]
 High(p, d) == [alg |-> "high", pref |-> p, dp |-> d]
 MixedCfgs == {Mod, High(1, FALSE), High(2, TRUE)}
@@ -74,32 +68,34 @@ Operational(r, c, p, recovering) ==
 \* The segment actor. `pc` names the RIB reply it waits for.
 
 Stopped == [pc |-> "down", seen |-> [cfg |-> Mod, drained |-> FALSE, bind |-> FALSE],
-            op |-> Admin(Mod), wait |-> FALSE, due |-> FALSE, owed |-> FALSE,
+            op |-> Admin(Mod), wait |-> FALSE, due |-> FALSE, note |-> FALSE,
             es |-> FALSE, ead |-> FALSE, evi |-> {}, todo |-> {}, cand |-> NoRoles,
             dirty |-> FALSE, roles |-> NoRoles]
 
 Put(p, r) == s' = [s EXCEPT ![p] = r]
 Idle(r) == [r EXCEPT !.pc = "idle", !.cand = NoRoles, !.todo = {}]
-\* The check after each reply found newer settings. The step ends here. A
-\* drained segment has no start to finish.
-Abandon(r) == [Idle(r) EXCEPT !.owed = StartResumes /\ ~r.seen.drained]
 Current(p) == want[p] = s[p].seen
+\* The check after each reply. A step that finds newer settings ends there.
+\* It keeps no record of that: `note` is still to be handled.
+Continue(p, r) == IF Current(p) THEN r ELSE Idle(s[p])
+\* Routes that a running segment should advertise and has not sent
+Unsent(r) == ~r.es \/ ~r.ead \/ r.evi # Vni
 
 \* prepare_segment_startup. The start itself then waits its turn behind the
 \* RIB replies of the actor's other segments.
 Prepare(r, wait) ==
     [Idle(r) EXCEPT !.pc = "turn", !.op = Admin(r.seen.cfg), !.wait = wait,
-                    !.due = FALSE, !.owed = FALSE, !.roles = NonDf]
-\* startup_segment_state. Don't-Preempt recovery advertises after the wait.
-Start(r) ==
-    IF r.wait /\ r.seen.cfg.dp THEN [Idle(r) EXCEPT !.owed = FALSE]
-    ELSE LET a == [Idle(r) EXCEPT !.owed = FALSE]
-         IN IF ~r.es THEN [a EXCEPT !.es = TRUE, !.pc = "type4"]
-            ELSE IF ~r.ead THEN [a EXCEPT !.ead = TRUE, !.pc = "ead"]
-            ELSE [a EXCEPT !.pc = "query"]
+                    !.due = FALSE, !.roles = NonDf]
+\* originate_owed, then the candidate query. Don't-Preempt recovery advertises
+\* after its wait instead.
+Elect(r) ==
+    IF (r.wait /\ r.seen.cfg.dp) THEN [r EXCEPT !.pc = "query"]
+    ELSE IF ~r.es THEN [r EXCEPT !.es = TRUE, !.pc = "type4"]
+    ELSE IF ~r.ead THEN [r EXCEPT !.ead = TRUE, !.pc = "ead"]
+    ELSE [r EXCEPT !.pc = "query"]
 \* drain_segment_state, up to its last withdrawal
 Withdraw(r) ==
-    [Idle(r) EXCEPT !.pc = "withdraw", !.wait = FALSE, !.due = FALSE, !.owed = FALSE,
+    [Idle(r) EXCEPT !.pc = "withdraw", !.wait = FALSE, !.due = FALSE,
                     !.op = Admin(r.seen.cfg), !.es = FALSE, !.ead = FALSE, !.evi = {}]
 
 \* refresh_segment_dependencies and apply_runtime_snapshot
@@ -112,8 +108,7 @@ Adopt(p) ==
                  ELSE IF w.cfg # r.seen.cfg THEN Withdraw(r)
                  ELSE IF r.seen.drained /\ ~w.drained
                  THEN Prepare([r EXCEPT !.seen = w], TRUE)
-                 ELSE IF w.drained THEN [r EXCEPT !.seen = w]
-                 ELSE Start([r EXCEPT !.seen = w]))
+                 ELSE [r EXCEPT !.seen = w])
        /\ UNCHANGED <<want, link, adv, view, kern, known, fuel>>
 Withdrawn(p) ==
     LET r == s[p]
@@ -129,60 +124,52 @@ Withdrawn(p) ==
 
 StartTurn(p) ==
     /\ s[p].pc = "turn"
-    /\ Put(p, IF Current(p) THEN Start(s[p]) ELSE Abandon(s[p]))
+    /\ Put(p, Continue(p, Elect(s[p])))
     /\ UNCHANGED <<want, link, adv, view, kern, known, fuel>>
 Type4Acked(p) ==
     LET r == s[p] IN
     /\ r.pc = "type4"
     /\ adv' = [adv EXCEPT ![p].t4 = Local(r)]
-    /\ Put(p, IF Current(p) THEN Start(r) ELSE Abandon(r))
+    /\ Put(p, Continue(p, Elect(r)))
     /\ UNCHANGED <<want, link, view, kern, known, fuel>>
 EadAcked(p) ==
     LET r == s[p] IN
     /\ r.pc = "ead"
     /\ adv' = [adv EXCEPT ![p].ead = TRUE]
-    /\ Put(p, IF Current(p) THEN Start(r) ELSE Abandon(r))
+    /\ Put(p, Continue(p, Elect(r)))
     /\ UNCHANGED <<want, link, view, kern, known, fuel>>
 
-\* run_election_with_candidates after its last refresh: inject the per-EVI
-\* routes one by one, then publish all roles at once.
-Finish(r, c, p, all) ==
-    LET new == Roles(c, p)
-        moved == {v \in Vni : all \/ MembersResume \/ r.roles[v] # new[v]}
-        todo == moved \ r.evi
-    IN IF todo = {} THEN [Idle(r) EXCEPT !.roles = new]
-       ELSE [r EXCEPT !.pc = "evi", !.todo = todo, !.cand = new]
+\* The rest of run_election_with_candidates, for the roles in r.cand: send the
+\* missing per-EVI routes one by one, then publish all roles at once.
+Finish(r) ==
+    LET todo == Vni \ r.evi
+    IN IF todo = {} THEN [Idle(r) EXCEPT !.roles = r.cand]
+       ELSE [r EXCEPT !.pc = "evi", !.todo = todo]
 Queried(p) ==
     LET r == s[p] IN
     /\ r.pc = "query"
-    /\ IF ~Current(p) THEN Put(p, Abandon(r))
-       ELSE IF r.seen.drained \/ (r.wait /\ ~r.due) THEN Put(p, Idle(r))
+    /\ IF ~Current(p) \/ r.seen.drained \/ (r.wait /\ ~r.due) THEN Put(p, Idle(r))
        ELSE LET c0 == Candidates(r, p)
                 op == Operational(r, c0, p, r.wait)
-                a == [r EXCEPT !.op = op, !.wait = FALSE, !.due = FALSE]
-                c == [c0 EXCEPT ![p] = Local(a)]
+                now == [r EXCEPT !.op = op]
+                a == [now EXCEPT !.wait = FALSE, !.due = FALSE,
+                                 !.cand = Roles([c0 EXCEPT ![p] = Local(now)], p)]
             IN IF op # r.op \/ (r.wait /\ r.seen.cfg.dp)
-               THEN Put(p, [a EXCEPT !.pc = "refresh", !.es = TRUE, !.cand = Roles(c, p)])
-               ELSE Put(p, Finish(a, c, p, r.wait \/ r.evi = {}))
+               THEN Put(p, [a EXCEPT !.pc = "refresh", !.es = TRUE])
+               ELSE Put(p, Finish(a))
     /\ UNCHANGED <<want, link, adv, view, kern, known, fuel>>
-\* The roles were computed before the refresh went out.
-FinishRoles(r) ==
-    LET todo == {v \in Vni : r.evi = {} \/ MembersResume \/ r.roles[v] # r.cand[v]} \ r.evi
-    IN IF todo = {} THEN [Idle(r) EXCEPT !.roles = r.cand]
-       ELSE [r EXCEPT !.pc = "evi", !.todo = todo]
 RefreshAcked(p) ==
     LET r == s[p] IN
     /\ r.pc = "refresh"
     /\ adv' = [adv EXCEPT ![p].t4 = Local(r)]
-    /\ Put(p, IF ~Current(p) THEN Abandon(r)
-              ELSE IF ~r.ead THEN [r EXCEPT !.ead = TRUE, !.pc = "refreshEad"]
-              ELSE FinishRoles(r))
+    /\ Put(p, Continue(p, IF r.ead THEN Finish(r)
+                          ELSE [r EXCEPT !.ead = TRUE, !.pc = "refreshEad"]))
     /\ UNCHANGED <<want, link, view, kern, known, fuel>>
 RefreshEadAcked(p) ==
     LET r == s[p] IN
     /\ r.pc = "refreshEad"
     /\ adv' = [adv EXCEPT ![p].ead = TRUE]
-    /\ Put(p, IF Current(p) THEN FinishRoles(r) ELSE Abandon(r))
+    /\ Put(p, Continue(p, Finish(r)))
     /\ UNCHANGED <<want, link, view, kern, known, fuel>>
 EviAcked(p) ==
     LET r == s[p]
@@ -190,46 +177,45 @@ EviAcked(p) ==
         a == [r EXCEPT !.evi = @ \cup {v}, !.todo = @ \ {v}]
     IN /\ r.pc = "evi"
        /\ adv' = [adv EXCEPT ![p].evi = @ \cup {v}]
-       /\ Put(p, IF ~Current(p) THEN Abandon(a)
+       /\ Put(p, IF ~Current(p) THEN Idle(a)
                  ELSE IF a.todo # {} THEN a
                  ELSE [Idle(a) EXCEPT !.roles = r.cand])
        /\ UNCHANGED <<want, link, view, kern, known, fuel>>
 
-Resume(p) ==
-    /\ s[p].pc = "idle" /\ s[p].owed /\ Current(p)
-    /\ Put(p, Start(s[p]))
+\* The sweep after every settings notification. It finds what a stopped step
+\* left undone, also when the settings are back to what the actor already had.
+Notified(p) ==
+    /\ s[p].pc = "idle" /\ s[p].note /\ Current(p)
+    /\ LET r == [s[p] EXCEPT !.note = FALSE]
+       IN Put(p, IF r.seen.drained THEN r ELSE Elect(r))
     /\ UNCHANGED <<want, link, adv, view, kern, known, fuel>>
 \* The wait can end before every route has arrived. Its length is not modeled.
 \* The deadline stays past until an election consumes it.
 DfTimer(p) ==
     /\ s[p].pc = "idle" /\ s[p].wait /\ Current(p)
-    /\ Put(p, [s[p] EXCEPT !.due = TRUE, !.pc = "query"])
+    /\ Put(p, Elect([s[p] EXCEPT !.due = TRUE]))
     /\ UNCHANGED <<want, link, adv, view, kern, known, fuel>>
 \* The mark is cleared before the query, so a change during it runs again.
 Type4Event(p) ==
     /\ s[p].pc = "idle" /\ s[p].dirty /\ Current(p)
-    /\ Put(p, [s[p] EXCEPT !.dirty = FALSE, !.pc = "query"])
+    /\ LET r == [s[p] EXCEPT !.dirty = FALSE]
+       IN Put(p, IF r.seen.drained THEN r ELSE Elect(r))
     /\ UNCHANGED <<want, link, adv, view, kern, known, fuel>>
 \* The periodic sweep, only where it would change something.
 SweepDue(p) ==
     LET r == s[p] IN
     /\ r.pc = "idle" /\ ~r.seen.drained /\ ~r.wait
     /\ LET c == Candidates(r, p) IN
-       \/ r.roles # Roles(c, p) \/ r.evi = {}
+       \/ r.roles # Roles(c, p) \/ Unsent(r)
        \/ Operational(r, c, p, FALSE) # r.op
 Sweep(p) ==
     /\ SweepDue(p) /\ Current(p)
-    /\ Put(p, [s[p] EXCEPT !.pc = "query"])
+    /\ Put(p, Elect(s[p]))
     /\ UNCHANGED <<want, link, adv, view, kern, known, fuel>>
 
 ----------------------------------------------------------------------------
-\* The kernel. A VNI without a published role leaves the plan: the shipped
-\* reconciler then restores flooding on a port it had suppressed.
-Target(p, v) ==
-    LET role == s[p].roles[v] IN
-    IF role = "ndf" \/ (role = "none" /\ DrainedSuppresses) THEN "drop"
-    ELSE IF role = "none" /\ known[p][v] = "unknown" THEN "unknown"
-    ELSE "flood"
+\* The kernel. A drained segment has no roles, and its rows suppress.
+Target(p, v) == IF s[p].roles[v] = "df" THEN "flood" ELSE "drop"
 Behind(p) == s[p].pc # "down" /\ \E v \in Vni : known[p][v] # Target(p, v)
 Program(p) ==
     /\ Behind(p)
@@ -249,6 +235,7 @@ Deliver(q, p) ==
 ----------------------------------------------------------------------------
 \* Changes from outside. Each uses fuel, except a link that returns and a
 \* drain that ends, which an earlier change made possible.
+Notify(p) == Put(p, [s[p] EXCEPT !.note = TRUE])
 Spend == fuel > 0 /\ fuel' = fuel - 1
 SessionLost(q, p) ==
     /\ Spend /\ q # p /\ s[q].pc # "down" /\ view[q][p] # None
@@ -258,20 +245,24 @@ SessionLost(q, p) ==
 Configure(p) ==
     /\ Spend /\ s[p].pc # "down"
     /\ \E c \in Cfgs \ {want[p].cfg} : want' = [want EXCEPT ![p].cfg = c]
-    /\ UNCHANGED <<s, link, adv, view, kern, known>>
+    /\ Notify(p)
+    /\ UNCHANGED <<link, adv, view, kern, known>>
 Rebind(p) ==
     /\ Spend /\ s[p].pc # "down"
     /\ want' = [want EXCEPT ![p].bind = ~@]
-    /\ UNCHANGED <<s, link, adv, view, kern, known>>
+    /\ Notify(p)
+    /\ UNCHANGED <<link, adv, view, kern, known>>
 Drain(p) ==
     /\ Spend /\ s[p].pc # "down" /\ link[p] /\ ~want[p].drained
     /\ want' = [want EXCEPT ![p].drained = TRUE]
-    /\ UNCHANGED <<s, link, adv, view, kern, known>>
+    /\ Notify(p)
+    /\ UNCHANGED <<link, adv, view, kern, known>>
 LinkDown(p) ==
     /\ Spend /\ s[p].pc # "down" /\ link[p]
     /\ link' = [link EXCEPT ![p] = FALSE]
     /\ want' = [want EXCEPT ![p].drained = TRUE]
-    /\ UNCHANGED <<s, adv, view, kern, known>>
+    /\ Notify(p)
+    /\ UNCHANGED <<adv, view, kern, known>>
 LinkUp(p) ==
     /\ ~link[p]
     /\ link' = [link EXCEPT ![p] = TRUE]
@@ -280,7 +271,8 @@ LinkUp(p) ==
 Undrain(p) ==
     /\ s[p].pc # "down" /\ link[p] /\ want[p].drained
     /\ want' = [want EXCEPT ![p].drained = FALSE]
-    /\ UNCHANGED <<s, link, adv, view, kern, known, fuel>>
+    /\ Notify(p)
+    /\ UNCHANGED <<link, adv, view, kern, known, fuel>>
 \* A stopped daemon leaves the kernel as it was.
 Crash(p) ==
     /\ Spend /\ s[p].pc # "down"
@@ -332,7 +324,7 @@ Live == {p \in PE : s[p].pc # "down"}
 \* Nothing is left to do inside this edge.
 Ready(p) ==
     LET r == s[p] IN
-    /\ r.pc = "idle" /\ Current(p) /\ ~r.dirty /\ ~r.owed /\ ~r.wait
+    /\ r.pc = "idle" /\ Current(p) /\ ~r.dirty /\ ~r.note /\ ~r.wait
     /\ ~SweepDue(p) /\ ~Behind(p)
 \* A stopped daemon may stay down. Its bridge still floods, but it advertises
 \* no Type 3 route, so no other edge sends to it.
@@ -357,7 +349,7 @@ KernelMatches ==
 \* candidates it holds now, without help from the periodic sweep.
 RoleFresh ==
     \A p \in PE : LET r == s[p] IN
-        /\ r.pc = "idle" /\ Current(p) /\ ~r.dirty /\ ~r.owed
+        /\ r.pc = "idle" /\ Current(p) /\ ~r.dirty /\ ~r.note
         /\ ~r.wait /\ ~r.seen.drained
         => r.roles = Roles(Candidates(r, p), p)
 \* An edge that waits or is drained claims nothing, whichever timer is late.
@@ -366,6 +358,9 @@ WaitIsSilent ==
         /\ r.wait => r.roles = NonDf
         /\ r.pc = "idle" /\ r.seen.drained =>
                r.roles = NoRoles /\ ~r.wait /\ adv[p] = NoRoutes
+\* An edge never holds the forwarder role before its Type 4 route is out.
+Announced ==
+    \A p \in PE : (\E v \in Vni : s[p].roles[v] = "df") => adv[p].t4 # None
 \* A settled member advertises every route of the segment with current values.
 Complete ==
     \A p \in PE : Ready(p) /\ ~s[p].seen.drained =>
@@ -394,7 +389,7 @@ Inside(p) ==
     \/ RefreshAcked(p) /\ Did("RefreshAcked")
     \/ RefreshEadAcked(p) /\ Did("RefreshEadAcked")
     \/ EviAcked(p) /\ Did("EviAcked")
-    \/ Resume(p) /\ Did("Resume")
+    \/ Notified(p) /\ Did("Notified")
     \/ DfTimer(p) /\ Did("DfTimer")
     \/ Type4Event(p) /\ Did("Type4Event")
     \/ Sweep(p) /\ Did("Sweep")

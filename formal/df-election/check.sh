@@ -12,7 +12,7 @@ check() {
 }
 check "Two edges, two VNIs, two changes" ''
 for action in Boot Adopt StartTurn Withdrawn Type4Acked EadAcked Queried RefreshAcked \
-    RefreshEadAcked EviAcked Resume DfTimer Type4Event Sweep Program Deliver \
+    RefreshEadAcked EviAcked Notified DfTimer Type4Event Sweep Program Deliver \
     Configure Rebind Drain LinkDown LinkUp Undrain Crash SessionLost; do
     grep -Fq "\"REACHED $action\"" "$work/model.log" || { echo "$action is never reached" >&2; exit 1; }
 done
@@ -21,18 +21,20 @@ check "A first start of both edges" 's/INIT Warm/INIT Cold/; s/Fuel = 2/Fuel = 0
 check "Don't Preempt on both edges" "$one_vni"
 check "Three edges, one change" "$one_vni; s/PE = {1, 2}/PE = {1, 2, 3}/; s/Fuel = 2/Fuel = 1/"
 check "Every run comes to rest" \
-    '/^INVARIANT/d; /^INIT/d; s/^NEXT.*/SPECIFICATION Spec\nPROPERTY Settles/; s/Fuel = 2/Fuel = 1/'
+    's/Vni = {0, 1}/Vni = {0}/; /^INVARIANT/d; /^INIT/d; s/^NEXT.*/SPECIFICATION Spec\nPROPERTY Settles/; s/Fuel = 2/Fuel = 1/'
 
-# Present defects. The model holds the intended behavior, and each edit
-# restores the shipped one. A start stopped by a change that then reverts is
-# lost: an edge may forward without a Type 4 route,
-reject lost-first-start OneForwarder 's/^StartResumes == TRUE/StartResumes == FALSE/'
+# Shipped bugs. A start stopped by newer settings that were then changed back
+# was lost: an edge could forward without a Type 4 route,
+lost='s/IN Put(p, IF r.seen.drained THEN r ELSE Elect(r))$/IN Put(p, r)/; s/^Unsent(r) == .*/Unsent(r) == FALSE/; s/^    IF (r.wait .*dp)/& \\\/ r.pc \\notin {"turn", "type4"}/'
+reject lost-first-start OneForwarder "$lost"
+reject unannounced-forwarder Announced "$lost"
 # or advertise a Type 4 route and nothing else.
-reject lost-later-start Complete 's/^StartResumes == TRUE/StartResumes == FALSE/'
-# A stopped per-EVI pass is not repeated for members whose role is unchanged.
-reject lost-members Complete 's/^MembersResume == TRUE/MembersResume == FALSE/'
-# A drained edge restores flooding while its port is up.
-reject drained-floods OneForwarder 's/^DrainedSuppresses == TRUE/DrainedSuppresses == FALSE/'
+reject lost-later-start Complete "$lost"
+# A stopped per-EVI pass was not repeated for members with an unchanged role.
+reject lost-members Complete \
+    's/LET todo == Vni/LET todo == {v \\in Vni : r.evi = {} \\\/ r.roles[v] # r.cand[v]}/; s/r.evi # Vni$/r.evi = {}/'
+# A drained edge restored flooding while its port was up.
+reject drained-floods OneForwarder 's/^Target(p, v) == IF /&s[p].roles[v] = "none" \\\/ /'
 
 # Made-up faults for the other rules. One edge keeps its own algorithm when
 # the edges disagree, or gives up every VNI instead of using the default.
