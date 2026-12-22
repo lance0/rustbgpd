@@ -7,6 +7,9 @@ use std::collections::HashMap;
 use super::*;
 use crate::route::{FlowSpecKey, FlowSpecRoute};
 
+mod held_export;
+mod held_learned;
+
 const SESSION: u64 = 82;
 
 /// When the rule is removed, relative to the client's flap and the hold.
@@ -229,7 +232,7 @@ fn learn(manager: &mut RibManager, flowspec_announced: Vec<FlowSpecRoute>) {
     drain_route_chunks(manager);
 }
 
-fn end_session(manager: &mut RibManager, family: (Afi, Safi)) {
+pub(super) fn end_session(manager: &mut RibManager, family: (Afi, Safi)) {
     end_session_id(manager, SESSION, family);
 }
 
@@ -616,10 +619,10 @@ async fn learned_flowspec_rule_sent_after_the_removal_stays_at_the_helper() {
     assert_eq!(rules[&key], (peer_v4(SOURCE), false));
 }
 
-/// A rule that is still injected waits in the carry when the new session does
-/// not advertise it, without a running timer. Its removal then releases it.
+/// The new session may not have a rule that is still injected, so the stale
+/// copy leaves at once. No timer keeps running for it.
 #[tokio::test(start_paused = true)]
-async fn unsent_flowspec_rule_leaves_the_helper_once_it_is_removed() {
+async fn denied_flowspec_rule_leaves_the_returning_helper_at_once() {
     for leased in [false, true] {
         let case = Case { leased, ..PLAIN };
         let injected = rule(case, 1, crate::PeerId::LOCAL);
@@ -647,16 +650,17 @@ async fn unsent_flowspec_rule_leaves_the_helper_once_it_is_removed() {
             true,
             Some(deny),
         );
-        let kept = [key.clone()];
-        settle(&mut manager, &mut new_rx, &mut rules, family, &kept);
-        assert_eq!(rules[&key], (crate::PeerId::LOCAL, true));
-        assert!(manager.helper_stale_exempt[&peer_v4(OBSERVER)].settled);
-        assert!(!manager.resync_tick_pending(), "the timer stops");
-
-        remove(&mut manager, case, key.clone()).await;
-        assert!(manager.resync_tick_pending(), "leased {leased}");
         settle(&mut manager, &mut new_rx, &mut rules, family, &[]);
         assert!(manager.selection_deferred(family));
+        assert!(rules.is_empty(), "leased {leased}: {rules:?}");
+        assert!(manager.helper_stale_exempt.is_empty());
+        assert!(!manager.resync_tick_pending(), "the timer stops");
+
+        remove(&mut manager, case, key).await;
+        assert_eq!(
+            settle(&mut manager, &mut new_rx, &mut rules, family, &[]),
+            0
+        );
         assert!(rules.is_empty(), "leased {leased}: {rules:?}");
     }
 }
@@ -844,6 +848,47 @@ async fn caught_up_client_without_the_family_gets_no_flowspec_withdrawal() {
     }
     assert!(manager.dirty_peers.contains(&client) && manager.selection_partial_caught_up(client));
     assert!(manager.helper_stale_exempt.is_empty());
+}
+
+/// A scoped IPv4 session without Extended Next Hop cannot encode even
+/// withdrawals. Keep the key for a capable reconnect inside the same hold.
+#[test]
+fn withheld_ipv4_withdrawal_waits_for_a_capable_session() {
+    const V6: (Afi, Safi) = (Afi::Ipv6, Safi::Unicast);
+    let mut manager = holding_manager(FAMILY);
+    let (_old_tx, mut old_rx, _) =
+        connect_with(&mut manager, SESSION, &[FAMILY], false, true, None);
+    let _waiter = connect_waiter_for(&mut manager, WAITER, &[FAMILY]);
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 12), 32);
+    let key = (Prefix::V4(prefix), 0);
+    let mut rib = PeerRib::new();
+    inject_rtbh(&mut manager, prefix);
+    apply(&mut old_rx, &mut rib, None);
+    assert!(rib.contains_key(&key));
+    end_session(&mut manager, FAMILY);
+    delete(&mut manager, prefix);
+
+    manager.handle_update(RibUpdate::SetPeerWithheldFamilies {
+        peer: peer_v4(OBSERVER),
+        session_id: SESSION + 1,
+        families: vec![(
+            FAMILY,
+            crate::ExactExportErrorCode::Ipv4RequiresExtendedNextHop,
+        )],
+    });
+    let (_blocked_tx, mut blocked, _) =
+        connect_with(&mut manager, SESSION + 1, &[V6], false, true, None);
+    for _ in 0..4 {
+        manager.resync_dirty_peers_bounded();
+        assert_eq!(apply(&mut blocked, &mut rib, Some(key)), 0);
+    }
+    assert!(!manager.resync_tick_pending());
+    end_session_id(&mut manager, SESSION + 1, FAMILY);
+    let (_new_tx, mut new_rx, _) =
+        connect_with(&mut manager, SESSION + 2, &[FAMILY], false, true, None);
+    manager.resync_dirty_peers_bounded();
+    assert_eq!(count_withdrawals(&mut new_rx, &mut rib, key), (1, 0));
+    assert!(manager.selection_deferred(FAMILY));
 }
 
 /// A family that is negotiated but withheld from export, as IPv6 without a

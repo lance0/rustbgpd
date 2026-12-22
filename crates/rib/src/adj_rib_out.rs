@@ -2142,11 +2142,14 @@ impl AdjRibOut {
 
     /// Insert or replace an advertised `FlowSpec` route.
     pub fn insert_flowspec(&mut self, route: FlowSpecRoute) {
+        self.replace_flowspec(route);
+    }
+
+    /// The displaced rule may still be at a GR helper if the writer drops.
+    pub(crate) fn replace_flowspec(&mut self, route: FlowSpecRoute) -> Option<FlowSpecRoute> {
         let (v6, vpn) = (route.afi == Afi::Ipv6, route.rd.is_some());
-        let added = self
-            .flowspec_routes
-            .insert(route.selection_key(), route)
-            .is_none();
+        let old = self.flowspec_routes.insert(route.selection_key(), route);
+        let added = old.is_none();
         track(&mut self.second_family.flowspec, v6 && !vpn, added, false);
         track(
             &mut self.second_family.flowspec_vpn[usize::from(v6)],
@@ -2154,6 +2157,7 @@ impl AdjRibOut {
             added,
             false,
         );
+        old
     }
 
     /// Remove a `FlowSpec` route by rule. Returns `true` if it existed.

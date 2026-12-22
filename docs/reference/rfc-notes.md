@@ -1574,7 +1574,18 @@ candidates, so they are selected and advertised at once; this departs from
 §4.1 for local FlowSpec rules. A rule with no received alternative selects the
 same way at release. For a key that also has a received rule, the local rule
 is advertised until the release, when the ordinary FlowSpec best-path order
-decides. End-of-RIB for the family still waits for the release. See the
+decides. End-of-RIB for the family still waits for the release.
+
+A hold can start after clients already have received rules. Such a rule stays
+as it was advertised while its source still has it, including when the source
+sends it again or its session drops and Graceful Restart keeps its rules.
+Changed attributes, and a rule for the same key from another source, wait for
+the release. A rule that its source withdraws, or that fails enabled RFC 9117
+validation, is withdrawn at once. The ordinary export check also runs inside
+the hold: a client that may no longer have the rule gets a withdrawal at once,
+for example after an export policy change, a new NO_ADVERTISE community, or
+the start of long-lived stale retention toward an external peer without that
+capability (RFC 9494). See the
 [ADR-0141 amendment](../adr/0141-injection-owner-lease.md#amendment-injected-flowspec-skips-selection-deferral-2026-10-26).
 
 ### Injected Unicast During Selection Deferral
