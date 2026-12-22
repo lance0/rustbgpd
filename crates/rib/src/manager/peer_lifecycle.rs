@@ -1608,27 +1608,28 @@ impl RibManager {
         }
     }
 
-    /// A learned rule counts only if the old session advertised it and
-    /// it remains selected. A received candidate waiting for release
-    /// never protects a rule that was withdrawn outright.
+    /// A row whose prefix or rule this peer still gets waits for it. A
+    /// learned rule counts only if the old session advertised it and it
+    /// remains selected: a received candidate waiting for release never
+    /// protects a rule that was withdrawn outright. Neither does a rule
+    /// that this peer may not have.
     fn desires_exempt_row(&self, peer: PeerId, row: &ExemptKey) -> bool {
         match row {
             ExemptKey::Unicast(prefix, _) => self.desires_unicast_prefix(peer, *prefix),
             ExemptKey::FlowSpec(_, _, replaced) => row.flowspec().is_some_and(|key| {
-                (*replaced
-                    && self
-                        .loc_rib
-                        .get_flowspec(&key)
-                        .is_some_and(|r| r.peer != peer))
-                    || self.ribs.get(&LOCAL_PEER).is_some_and(|rib| {
+                let learned = replaced.then(|| self.loc_rib.get_flowspec(&key)).flatten();
+                self.ribs
+                    .get(&LOCAL_PEER)
+                    .and_then(|rib| {
                         rib.get_flowspec(&FlowSpecRouteKey {
                             afi: key.afi,
                             rd: key.rd,
                             rule: key.rule,
                             path_id: 0,
                         })
-                        .is_some()
                     })
+                    .or(learned)
+                    .is_some_and(|rule| self.explain_flowspec_export(peer, rule).is_ok())
             }),
         }
     }

@@ -5937,8 +5937,8 @@ impl RibManager {
                         self.selection_deferred(prefix_family(&route.prefix))
                             && !self.unicast_export_deferral_exempt(route, &mut unicast_deferral_exemptions)
                     })
-                // A deferred FlowSpec Loc-RIB holds only injected rules, so
-                // their announces and withdrawals pass; a received rule here
+                // Injected FlowSpec rules pass, and so do withdrawals. Staging
+                // drops learned rules (`hold_learned_flowspec`), so one here
                 // would be a selection leak.
                 || batch
                     .flowspec_announce
@@ -16786,27 +16786,26 @@ impl RibManager {
                             &mut export_memo,
                             &mut || checkpoint(),
                         );
-                        fs_announce.retain(|route| {
-                            checkpoint();
-                            if route.peer == LOCAL_PEER
-                                || !self.selection_deferral.as_ref().is_some_and(|selection| {
-                                    selection.selection_deferred(route.family())
-                                })
+                        Self::hold_learned_flowspec(
+                            self.selection_deferral.as_ref(),
+                            rib_out,
+                            &mut fs_announce,
+                            &mut fs_withdraw,
+                            &mut || checkpoint(),
+                        );
+                        if resync {
+                            // The resync can follow a policy change, which can
+                            // bar this peer from a rule that a settled carry
+                            // still protects.
+                            if let Some(carried) = self.helper_stale_exempt.get_mut(&peer)
+                                && matches!(
+                                    carried.keys.last(),
+                                    Some(super::ExemptKey::FlowSpec(..))
+                                )
                             {
-                                return true;
+                                carried.settled = false;
                             }
-                            // A held learned rule cannot replace the injected
-                            // rule this peer still has: withdraw that one now.
-                            let key = route.selection_key();
-                            if rib_out
-                                .get_flowspec(&key)
-                                .is_some_and(|old| old.peer == LOCAL_PEER)
-                            {
-                                fs_withdraw.push(key);
-                            }
-                            false
-                        });
-                        if !resync {
+                        } else {
                             // A drain sends what the peer lacks: a rule it
                             // already holds unchanged is not announced again.
                             fs_announce.retain(|route| {

@@ -370,10 +370,9 @@ resolved.
   received rule then follows at selection release, as for a client that
   stayed connected. There is one exception. If rustbgpd queued a learned
   replacement before the disconnect, the helper may hold either rule.
-  While that replacement remains selected, rustbgpd leaves the stale rule
-  in place until it can send the replacement or End-of-RIB. If the
-  replacement disappears first, rustbgpd withdraws the stale rule during
-  the hold.
+  While that replacement remains selected and may go to the helper, rustbgpd
+  leaves the stale rule in place until it can send the replacement or
+  End-of-RIB. Otherwise rustbgpd withdraws the stale rule during the hold.
   When a group stages local routes during the paged build for its first
   receiver, it visits its current exempt IPv4 keys before its IPv6 keys
   when collecting the carry. IPv4 can fill the remaining allowance.
