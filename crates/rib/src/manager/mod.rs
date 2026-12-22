@@ -387,8 +387,7 @@ struct AdjRibOutCommitStats {
     /// Owing peers visited by the owed-row trim and cap scans.
     #[cfg(test)]
     owed_peer_scans: usize,
-    /// Captures of a member's admitted keys from its group's table: two
-    /// walks of the table each, or a share of one cohort capture's two.
+    /// Proofs captured from group tables, including projection-free masks.
     #[cfg(test)]
     group_table_captures: usize,
     /// Rows those captures projected, a cohort's shared walks counted once.
@@ -572,6 +571,15 @@ impl UnicastPrefixPeers {
                 }
             }
         }
+    }
+
+    /// Whether `peer` alone announces `prefix`. An announcer not yet pruned
+    /// answers `false`.
+    fn only_announcer(&self, prefix: &Prefix, peer: PeerId) -> bool {
+        matches!(
+            self.prefixes.get(prefix),
+            Some(PrefixAnnouncers::Inline(epoch)) if self.epoch_peers.get(epoch) == Some(&peer)
+        )
     }
 
     fn epochs(&self, prefix: &Prefix) -> impl Iterator<Item = AdjRibInEpoch> + '_ {
@@ -999,11 +1007,8 @@ pub struct RibManager {
     /// export-disposition walk's policy version so a paged walk detects such
     /// a change between pages.
     export_settings_generation: u64,
-    /// Families for which each registered outbound peer advertised the
-    /// Long-Lived Graceful Restart capability (RFC 9494). Gates the
-    /// export of LLGR-stale routes: absent family + eBGP target =
-    /// suppress (§4.3); absent family + iBGP target = advertise with
-    /// `NO_EXPORT` and `LOCAL_PREF` 0, rewritten in transport (§4.6).
+    /// Negotiated families eligible for LLGR-stale export. Without both
+    /// capabilities, suppress on eBGP (§4.3) and rewrite on iBGP (§4.6).
     peer_advertised_llgr_families: HashMap<PeerId, Vec<(Afi, Safi)>>,
     /// Whether each registered outbound peer is eBGP (true) or iBGP (false).
     peer_is_ebgp: HashMap<PeerId, bool>,
@@ -1353,6 +1358,10 @@ pub struct RibManager {
     /// A check the actor loop runs after every turn (tests only).
     #[cfg(test)]
     actor_turn_check: Option<fn(&RibManager)>,
+    /// Re-select and distribute every retained unicast key at GR entry, as
+    /// the reference for an entry that skips unchanged ones.
+    #[cfg(test)]
+    full_restart_entry: bool,
     #[cfg(test)]
     marker_retry_test_hook: Option<Arc<dyn Fn(&'static str) + Send + Sync>>,
     #[cfg(test)]
@@ -3791,6 +3800,8 @@ impl RibManager {
             #[cfg(test)]
             actor_turn_check: None,
             #[cfg(test)]
+            full_restart_entry: false,
+            #[cfg(test)]
             marker_retry_test_hook: None,
             #[cfg(test)]
             test_replay_slots_after_accept: None,
@@ -5635,6 +5646,13 @@ impl RibManager {
         if self.service_initial_member_replay() {
             return;
         }
+        self.walk_pending_registrations(false);
+    }
+
+    /// The registration queue's walk. With `input_waits` it takes only the
+    /// first client whose published table goes out in pages. A build keeps its
+    /// own busy turns, and a table sent in one turn would hold that input.
+    fn walk_pending_registrations(&mut self, input_waits: bool) {
         self.retire_abandoned_destination_prestage();
         // Only a walk that ends with every entry waiting records the wait.
         self.set_registration_slot_wait(false);
@@ -5653,6 +5671,10 @@ impl RibManager {
             if !waiting {
                 self.pending_initial_registrations.remove(index);
                 self.note_replay_slot_wait(peer, None);
+                continue;
+            }
+            if input_waits && !self.joins_in_pages(peer) {
+                index += 1;
                 continue;
             }
             // A replacement session or a changed export policy must retire its
@@ -5687,7 +5709,7 @@ impl RibManager {
             self.complete_deferred_registration(peer);
             return;
         }
-        self.set_registration_slot_wait(slot_waits);
+        self.set_registration_slot_wait(slot_waits && !input_waits);
         self.retire_unclaimed_founder_groups();
         if self.first_group_build.is_some() {
             self.advance_first_group_build();
@@ -6041,8 +6063,8 @@ impl RibManager {
     ///
     /// The lane is closed, and nothing is read ahead, while any owner
     /// counts or holds queued primaries: an armed expiry cutoff, a captured
-    /// first-group commit frontier, a first-group build with its deferred
-    /// intents or retained session end, a staged release delivery, an owed
+    /// first-group commit frontier, any first-group work except a single-best
+    /// founder scanning without a writer or intents, a staged release delivery, an owed
     /// ORR rebuild, or an admitted route batch that has not finished. At the
     /// drain and receive seams it also stays closed until the head has been
     /// admitted once since the last overtake.
@@ -6075,7 +6097,10 @@ impl RibManager {
                 self.first_group_held_head,
                 first_group_order::HeldHead::Primary
             )
-            || self.first_group_build.is_some()
+            || self
+                .first_group_build
+                .as_ref()
+                .is_some_and(|job| !job.allows_overtake())
             || !self.first_group_deferred_intents.is_empty()
             || self.session_end_retained()
             || self.first_group_replay_due()
@@ -6098,16 +6123,15 @@ impl RibManager {
                 .is_some_and(|records| records.iter().any(|r| r.session_id == session_id))
         };
         let large_table = self.loc_rib.len() >= INITIAL_DUMP_DEFER_MIN_ROUTES;
-        let keep = if self
-            .parked
-            .read_ahead(&mut self.rx, &self.ribs, large_table, &live)
-            == 0
-        {
+        let departure = self.source_departure.as_deref();
+        let parked = &mut self.parked;
+        let read = parked.read_ahead(&mut self.rx, &self.ribs, large_table, departure, &live);
+        let keep = if read == 0 {
             Overtake::Keep
         } else {
             Overtake::Read
         };
-        let Some((candidate, shape)) = self.parked.candidate() else {
+        let Some((candidate, shape)) = self.parked.candidate(departure) else {
             return keep;
         };
         // Only the ordinary alternating seams can pass a refresh. On a
@@ -7504,7 +7528,10 @@ impl RibManager {
                     }
                 });
             }
-            RibUpdate::BeginClose => self.begin_outbound_close(),
+            RibUpdate::BeginClose { reply } => {
+                self.begin_outbound_close();
+                let _ = reply.send(());
+            }
             RibUpdate::InjectEvpn {
                 route,
                 origin,
@@ -10179,13 +10206,15 @@ impl RibManager {
             prestage_primary_since = None;
 
             // Private construction alternates with queued primary work. Ordinary
-            // registrations retain their existing priority behind queued imports.
+            // registrations stay behind queued imports, except that a client
+            // whose table goes out in pages joins after a bounded wait.
             let registering = self.first_group_build.is_some()
                 || self.registration_runnable()
                 || self.initial_member_replays.runnable();
             let handoff = self.slow_handoff_runnable();
             if registering || handoff {
-                if registration_primary_due && self.drain_ready_updates().await {
+                let boost = self.pcb_burst_due();
+                if !boost && registration_primary_due && self.drain_ready_updates().await {
                     primary_run.clear();
                     registration_primary_due = false;
                     continue;
@@ -10200,7 +10229,9 @@ impl RibManager {
                 registration_primary_due = true;
                 // Share this slot, not its page budget. A joining client
                 // must not wait for another peer's private table to retire.
-                if handoff && (!registering || handoff_due) {
+                if boost {
+                    self.advance_first_group_build();
+                } else if handoff && (!registering || handoff_due) {
                     // Finish the admitted distribution window before changing
                     // membership. Don't admit another batch ahead of this page.
                     if self.traced_route_chunk() {

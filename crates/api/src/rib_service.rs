@@ -611,14 +611,11 @@ impl RibService {
     fn received_flowspec_rows_to_proto(
         &self,
         rows: &[ReceivedFlowSpecRoute],
-        peers: Option<&PeerScope>,
+        peers: &PeerScope,
     ) -> Vec<proto::ReceivedFlowSpecRouteEntry> {
         rows.iter()
             .map(|row| {
-                let mut out = match peers {
-                    Some(peers) => received_flowspec_route_to_proto_in(row, peers),
-                    None => received_flowspec_route_to_proto(row),
-                };
+                let mut out = received_flowspec_route_to_proto_in(row, peers);
                 if let Some(entry) = out.route.as_mut() {
                     self.annotate_flowspec_lease(row.injection.as_ref(), entry);
                 }
@@ -720,8 +717,7 @@ impl RibService {
                 .iter()
                 .map(|route| flowspec_route_to_proto_in(route, &peer_scope))
                 .collect(),
-            received_routes: self
-                .received_flowspec_rows_to_proto(&received_routes, Some(&peer_scope)),
+            received_routes: self.received_flowspec_rows_to_proto(&received_routes, &peer_scope),
             received_view: matches!(scope, RouteQueryScope::Received { .. }),
             advertised_view: matches!(scope, RouteQueryScope::Advertised { .. }),
             next_page_token,
@@ -2800,15 +2796,19 @@ fn explain_evpn_to_proto(
     key: proto::EvpnRouteSelector,
     companion_key: Option<proto::EvpnRouteSelector>,
 ) -> proto::ExplainEvpnRouteResponse {
+    let peers = &explain.peer_scope;
+    let row = |route: &EvpnRibRoute| evpn_route_to_proto_in(route, peers);
+    let address = |peer: Option<PeerId>| peer.map_or_else(String::new, |peer| peers.display(peer));
+    let interface =
+        |peer: Option<PeerId>| peer.map_or_else(String::new, |peer| peer_interface_in(peer, peers));
     proto::ExplainEvpnRouteResponse {
         key: Some(key),
-        received_from: explain
-            .received_from
-            .map_or_else(String::new, |peer| peer.to_string()),
-        received: explain.received.as_ref().map(evpn_route_to_proto),
-        best: explain.best.as_ref().map(evpn_route_to_proto),
-        selection_best: explain.selection_best.as_ref().map(evpn_route_to_proto),
-        compared: explain.compared.as_ref().map(evpn_route_to_proto),
+        received_from: address(explain.received_from),
+        received_from_interface: interface(explain.received_from),
+        received: explain.received.as_ref().map(row),
+        best: explain.best.as_ref().map(row),
+        selection_best: explain.selection_best.as_ref().map(row),
+        compared: explain.compared.as_ref().map(row),
         candidate_count: u64::try_from(explain.candidate_count).unwrap_or(u64::MAX),
         selection_reason: explain.reason.map(|reason| proto::ExplainReason {
             code: reason.code().to_string(),
@@ -2816,7 +2816,8 @@ fn explain_evpn_to_proto(
         }),
         selection_deferred: explain.selection_deferred,
         export: explain.export.map(|export| proto::ExplainEvpnExport {
-            peer_address: export.peer.to_string(),
+            peer_address: address(Some(export.peer)),
+            peer_interface: interface(Some(export.peer)),
             decision: explain_decision_to_proto(export.decision),
             reasons: export
                 .reasons
@@ -2825,8 +2826,8 @@ fn explain_evpn_to_proto(
                 .collect(),
             gates: export.gates.into_iter().map(export_gate_to_proto).collect(),
             modifications: Some(explain_modifications_to_proto(&export.modifications)),
-            staged: export.staged.as_ref().map(evpn_route_to_proto),
-            advertised: export.advertised.as_ref().map(evpn_route_to_proto),
+            staged: export.staged.as_ref().map(row),
+            advertised: export.advertised.as_ref().map(row),
             already_advertised: export.already_advertised,
             outbound_dirty: export.outbound_dirty,
         }),
@@ -2846,9 +2847,10 @@ fn explain_evpn_to_proto(
             };
             proto::ExplainSrv6Argument {
                 companion_key,
-                companion: argument.companion.as_ref().map(evpn_route_to_proto),
+                companion: argument.companion.as_ref().map(row),
                 scope: scope.to_string(),
-                scope_peer: peer.map_or_else(String::new, |peer| peer.to_string()),
+                scope_peer: address(peer),
+                scope_peer_interface: interface(peer),
                 status: status.into(),
                 detail: argument.detail,
                 sid: argument.sid.map(|sid| sid.to_string()),
@@ -3127,7 +3129,7 @@ fn scoped_route_to_proto(route: &Route, best: bool, peers: &PeerScope) -> proto:
     }
 }
 
-fn route_to_proto(route: &Route, best: bool) -> proto::Route {
+pub(crate) fn route_to_proto(route: &Route, best: bool) -> proto::Route {
     let mut origin = 0u32;
     let mut as_path = Vec::new();
     // Effective LOCAL_PREF: the attribute value when present, otherwise
@@ -3613,7 +3615,8 @@ impl proto::rib_service_server::RibService for RibService {
                 .await?;
             return Ok(Response::new(proto::ListFlowSpecResponse {
                 routes: Vec::new(),
-                received_routes: self.received_flowspec_rows_to_proto(&matched, None),
+                received_routes: self
+                    .received_flowspec_rows_to_proto(&matched, &PeerScope::capture()),
                 received_view: true,
                 advertised_view: false,
                 ..Default::default()
@@ -3643,8 +3646,11 @@ impl proto::rib_service_server::RibService for RibService {
                 .await?;
         }
 
-        let routes: Vec<proto::FlowSpecRouteEntry> =
-            matched.iter().map(flowspec_route_to_proto).collect();
+        let peers = PeerScope::capture();
+        let routes = matched
+            .iter()
+            .map(|route| flowspec_route_to_proto_in(route, &peers))
+            .collect();
 
         Ok(Response::new(proto::ListFlowSpecResponse {
             routes,
@@ -4590,6 +4596,7 @@ fn flowspec_route_to_proto(route: &FlowSpecRoute) -> proto::FlowSpecRouteEntry {
         components,
         actions,
         peer_address: route.peer.to_string(),
+        peer_interface: interface_text(route.peer.interface().as_deref()),
         afi_safi: afi_safi.into(),
         as_path,
         communities,
@@ -4679,6 +4686,7 @@ pub(crate) fn bgpls_route_to_proto(route: &BgpLsRibRoute) -> proto::BgpLsRouteEn
             .map_or_else(Vec::new, ToOwned::to_owned),
         next_hop: route.next_hop.to_string(),
         peer_address: route.peer.to_string(),
+        peer_interface: interface_text(route.peer.interface().as_deref()),
         as_path,
         communities,
         extended_communities,
@@ -4795,11 +4803,12 @@ fn prefix_sid_to_proto(
     Some(Box::new(view))
 }
 
-/// Family row converters for a page row, with the source address recorded
-/// in the page's RIB turn rather than resolved now.
+/// Family row converters for a page row, with the source address and
+/// interface recorded in the page's RIB turn rather than resolved now.
 fn vpn_route_to_proto_in(route: &VpnRibRoute, peers: &PeerScope) -> proto::VpnRouteEntry {
     proto::VpnRouteEntry {
         peer_address: peers.display(route.peer),
+        peer_interface: peer_interface_in(route.peer, peers),
         ..vpn_route_to_proto(route)
     }
 }
@@ -4810,6 +4819,7 @@ fn labeled_route_to_proto_in(
 ) -> proto::LabeledRouteEntry {
     proto::LabeledRouteEntry {
         peer_address: peers.display(route.peer),
+        peer_interface: peer_interface_in(route.peer, peers),
         ..labeled_route_to_proto(route)
     }
 }
@@ -4817,6 +4827,7 @@ fn labeled_route_to_proto_in(
 fn rtc_route_to_proto_in(route: &RtcRibRoute, peers: &PeerScope) -> proto::RtcRouteEntry {
     proto::RtcRouteEntry {
         peer_address: peers.display(route.peer),
+        peer_interface: peer_interface_in(route.peer, peers),
         ..rtc_route_to_proto(route)
     }
 }
@@ -4824,6 +4835,7 @@ fn rtc_route_to_proto_in(route: &RtcRibRoute, peers: &PeerScope) -> proto::RtcRo
 fn bgpls_route_to_proto_in(route: &BgpLsRibRoute, peers: &PeerScope) -> proto::BgpLsRouteEntry {
     proto::BgpLsRouteEntry {
         peer_address: peers.display(route.peer),
+        peer_interface: peer_interface_in(route.peer, peers),
         ..bgpls_route_to_proto(route)
     }
 }
@@ -4834,6 +4846,7 @@ fn flowspec_route_to_proto_in(
 ) -> proto::FlowSpecRouteEntry {
     proto::FlowSpecRouteEntry {
         peer_address: peers.display(route.peer),
+        peer_interface: peer_interface_in(route.peer, peers),
         ..flowspec_route_to_proto(route)
     }
 }
@@ -4845,13 +4858,25 @@ fn received_flowspec_route_to_proto_in(
     let mut out = received_flowspec_route_to_proto(row);
     if let Some(route) = out.route.as_mut() {
         route.peer_address = peers.display(row.route.peer);
+        route.peer_interface = peer_interface_in(row.route.peer, peers);
     }
     out
+}
+
+/// The interface of a scoped neighbor as of `peers`; empty for a numbered one.
+fn peer_interface_in(peer: PeerId, peers: &PeerScope) -> String {
+    let endpoint = peers.endpoint(peer);
+    interface_text(endpoint.and_then(|endpoint| endpoint.interface).as_deref())
+}
+
+fn interface_text(interface: Option<&str>) -> String {
+    interface.unwrap_or_default().to_string()
 }
 
 fn evpn_route_to_proto_in(route: &EvpnRibRoute, peers: &PeerScope) -> proto::EvpnRouteEntry {
     proto::EvpnRouteEntry {
         peer_address: peers.display(route.peer),
+        peer_interface: peer_interface_in(route.peer, peers),
         ..evpn_route_to_proto(route)
     }
 }
@@ -4892,6 +4917,7 @@ pub(crate) fn vpn_route_to_proto(route: &VpnRibRoute) -> proto::VpnRouteEntry {
         labels: route.nlri.labels.iter().map(|l| l.label).collect(),
         next_hop: route.next_hop.to_string(),
         peer_address: route.peer.to_string(),
+        peer_interface: interface_text(route.peer.interface().as_deref()),
         as_path,
         communities,
         extended_communities,
@@ -4950,6 +4976,7 @@ pub(crate) fn labeled_route_to_proto(route: &LabeledRibRoute) -> proto::LabeledR
         labels: route.nlri.labels.iter().map(|l| l.label).collect(),
         next_hop: route.next_hop.to_string(),
         peer_address: route.peer.to_string(),
+        peer_interface: interface_text(route.peer.interface().as_deref()),
         as_path,
         communities,
         extended_communities,
@@ -4991,6 +5018,7 @@ pub(crate) fn rtc_route_to_proto(route: &RtcRibRoute) -> proto::RtcRouteEntry {
         prefix_len: u32::from(route.nlri.prefix_len),
         next_hop: route.next_hop.to_string(),
         peer_address: route.peer.to_string(),
+        peer_interface: interface_text(route.peer.interface().as_deref()),
         as_path,
         communities,
         stale: route.is_stale,
@@ -5175,6 +5203,7 @@ pub(crate) fn evpn_route_to_proto(route: &EvpnRibRoute) -> proto::EvpnRouteEntry
         label2,
         next_hop: route.next_hop.to_string(),
         peer_address: route.peer.to_string(),
+        peer_interface: interface_text(route.peer.interface().as_deref()),
         as_path,
         communities,
         extended_communities,
@@ -5704,6 +5733,7 @@ mod tests {
                         ..
                     } => {
                         let _ = reply.send(rustbgpd_rib::update::ExplainEvpnRoute {
+                            peer_scope: rustbgpd_rib::PeerScope::default(),
                             key,
                             received_from,
                             received: None,
@@ -6958,6 +6988,7 @@ mod tests {
         key: rustbgpd_wire::EvpnRouteKey,
     ) -> rustbgpd_rib::update::ExplainEvpnRoute {
         rustbgpd_rib::update::ExplainEvpnRoute {
+            peer_scope: rustbgpd_rib::PeerScope::default(),
             key,
             received_from: None,
             received: None,
@@ -7237,6 +7268,7 @@ mod tests {
                     assert!(srv6_argument_companion.is_none());
                     reply
                         .send(rustbgpd_rib::update::ExplainEvpnRoute {
+                            peer_scope: rustbgpd_rib::PeerScope::default(),
                             key,
                             received_from: received,
                             received: None,
@@ -7305,6 +7337,7 @@ mod tests {
             ..evpn_explain_request()
         };
         let explanation = ExplainEvpnRoute {
+            peer_scope: rustbgpd_rib::PeerScope::default(),
             key: installed.key(),
             received_from: Some(source.peer),
             received: Some(source),

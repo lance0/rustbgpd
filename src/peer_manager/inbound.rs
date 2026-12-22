@@ -11,6 +11,7 @@ use tokio::net::TcpStream;
 use tracing::{info, warn};
 
 use super::ManagedPeerState;
+use super::generation::retain_installed_policy;
 use super::{
     ManagedPeer, PEER_LIFECYCLE_COMMAND_TIMEOUT, PEER_POLICY_UPDATE_TIMEOUT, PEER_QUERY_TIMEOUT,
     PeerManager, PendingInbound, TcpAoDesiredInventory,
@@ -277,42 +278,54 @@ impl PeerManager {
 
     /// Whether a dynamic member's reconnect may become its session:
     /// [`Self::dynamic_takeover_in_range`], and, since the new session starts
-    /// from the member's running settings, a fresh accept must resolve to
-    /// those settings. Otherwise the old session ends on its own and the next
-    /// accept takes the current ones. Compiles the group's policies, so an
-    /// accept runs it last, after the accept rate; it runs again at the
-    /// reconnect's promotion, for an edit made in between.
-    fn dynamic_takeover_admitted(&self, peer_key: &PeerKey) -> bool {
+    /// from the member's running settings and policies, a fresh accept must
+    /// resolve to the same ones. Otherwise the old session ends on its own
+    /// and the next accept takes the current ones. Compiles the group's
+    /// policies, so an accept runs it last, after the accept rate; it runs
+    /// again at the reconnect's promotion, for an edit made in between.
+    pub(super) fn dynamic_takeover_admitted(&self, peer_key: &PeerKey) -> bool {
         if !self.dynamic_takeover_in_range(peer_key, None) {
             return false;
         }
         let Some(managed) = self.peers.get(peer_key).filter(|m| m.is_dynamic) else {
             return true;
         };
-        let Some(range) = self.match_dynamic_range(peer_key.address) else {
-            return false;
-        };
-        let Some(group) = self.current_config.peer_groups.get(&range.peer_group) else {
-            return false;
-        };
-        let Ok(resolved) = self.current_config.resolve_dynamic_neighbor(
-            peer_key.address,
-            range.remote_asn,
-            &managed.description,
-            group,
-            &range.peer_group,
-            managed.rfc8212_external,
-        ) else {
+        let Some(resolved) = self.resolve_next_accept(peer_key, managed) else {
             return false;
         };
         let running = &managed.transport_config;
-        let mut fresh =
-            self.build_transport_config(&Self::peer_manager_config_from_resolved(resolved, false));
+        let mut resolved = Self::peer_manager_config_from_resolved(resolved, false);
+        let mut fresh = self.build_transport_config(&resolved);
         if fresh.peer.remote_asn_external && managed.remote_asn == self.local_asn {
             return false;
         }
         managed.retain_dynamic_identity(&mut fresh);
-        fresh == *running
+        // A reload that changes no behavior keeps the installed chains.
+        let (import, export) = (&managed.import_policy, &managed.export_policy);
+        retain_installed_policy(import.as_ref(), &mut resolved.import_policy);
+        retain_installed_policy(export.as_ref(), &mut resolved.export_policy);
+        fresh == *running && resolved.import_policy == *import && resolved.export_policy == *export
+    }
+
+    /// What a new connection from the dynamic member `peer_key` resolves to
+    /// under the current configuration.
+    pub(super) fn resolve_next_accept(
+        &self,
+        peer_key: &PeerKey,
+        managed: &ManagedPeerState,
+    ) -> Option<crate::config::ResolvedNeighbor> {
+        let range = self.match_dynamic_range(peer_key.address)?;
+        let group = self.current_config.peer_groups.get(&range.peer_group)?;
+        self.current_config
+            .resolve_dynamic_neighbor(
+                peer_key.address,
+                range.remote_asn,
+                &managed.description,
+                group,
+                &range.peer_group,
+                managed.rfc8212_external,
+            )
+            .ok()
     }
 
     /// Take one ADR-0120 accept token for a source a dynamic range matched,
@@ -889,6 +902,7 @@ impl PeerManager {
                             }
                         },
                         accepted_dynamic_range: Some(accepted_dynamic_range),
+                        next_dynamic_range: None,
                         pending_refresh: false,
                         pending_export_apply: false,
                         advertise_graceful_shutdown,
@@ -1053,6 +1067,9 @@ impl PeerManager {
             StateQueryOutcome::State(state) => Some(state),
             StateQueryOutcome::SessionGone => None,
             StateQueryOutcome::TimedOut => {
+                self.metrics.record_inbound_connection_drop(
+                    InboundConnectionDropReason::SessionStateUnknown,
+                );
                 info!(
                     peer = %peer_addr,
                     "session state query timed out during inbound handling; keeping the existing session and dropping the inbound connection (remote will retry)"
@@ -1340,6 +1357,9 @@ impl PeerManager {
             StateQueryOutcome::TimedOut => {
                 // As on accept: a wedged primary may be Established, so a
                 // missed deadline must not tear it down. The remote retries.
+                self.metrics.record_inbound_connection_drop(
+                    InboundConnectionDropReason::SessionStateUnknown,
+                );
                 info!(
                     peer = %peer_addr,
                     primary_state = "unknown",
@@ -1750,6 +1770,7 @@ impl PeerManager {
                 config.gr_peer_restart_time_max,
                 config.local_ipv6_nexthop,
                 config.remove_private_as,
+                config.retain_pre_policy,
                 // The knobs the manager already runs for this neighbor.
                 false,
                 PEER_POLICY_UPDATE_TIMEOUT,
@@ -1881,6 +1902,42 @@ impl PeerManager {
         }
     }
 
+    /// End a primary that was read as Idle, unless its own dial has established
+    /// since: RFC 4271 §6.8 keeps that session, and `true` is returned. One that
+    /// does not answer in time may be Established, so it is kept too, as in
+    /// [`Self::retire_primary_for_promotion`].
+    async fn keep_primary_established_since_idle(&mut self, peer_key: &PeerKey) -> bool {
+        let Some(primary) = self.peers.get(peer_key) else {
+            return false;
+        };
+        let commands = primary.handle().commands_sender();
+        let dumped = self
+            .await_session_sweep(PeerHandle::collision_dump_unless_established_with(
+                commands,
+                PEER_LIFECYCLE_COMMAND_TIMEOUT,
+            ))
+            .await;
+        match dumped {
+            Ok(false) => {
+                info!(peer = %peer_key.address, "primary established before its replacement, dropping inbound");
+                true
+            }
+            Ok(true)
+            | Err(
+                rustbgpd_transport::PeerCommandError::SessionExited
+                | rustbgpd_transport::PeerCommandError::ReplyDropped,
+            ) => false,
+            Err(error) => {
+                warn!(peer = %peer_key.address, %error, "primary did not confirm it can be replaced, dropping inbound");
+                true
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one replacement, from its last refusal to the start of the new session"
+    )]
     pub(super) async fn replace_with_inbound(
         &mut self,
         peer_key: PeerKey,
@@ -1909,6 +1966,9 @@ impl PeerManager {
         } else {
             None
         };
+        if Box::pin(self.keep_primary_established_since_idle(&peer_key)).await {
+            return;
+        }
         let replacement = {
             let Some(managed) = self.peers.get(&peer_key) else {
                 return;

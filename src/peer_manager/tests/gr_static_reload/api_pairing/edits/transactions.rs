@@ -1,7 +1,7 @@
 //! Config transactions through the real controller, peer-manager run loop, RIB
 //! and session, with only the config file replaced.
 use super::*;
-use crate::config_transaction_control::ConfigTransactionController;
+use crate::config_transaction_control::{ConfigTransactionController, with_save};
 use crate::fib_table_control::FibTableControlDeps;
 use rustbgpd_api::peer_types::{
     ConfigEvent, ConfigPersistAck, ConfigPersistCommitOutcome, PeerInfo,
@@ -9,6 +9,9 @@ use rustbgpd_api::peer_types::{
 };
 use rustbgpd_api::proto;
 use rustbgpd_api::server::ConfigTransactionApplyError;
+
+mod disable_timeout;
+mod range_members;
 
 /// A daemon with one Established client.
 pub(super) struct Daemon {
@@ -102,17 +105,16 @@ impl Daemon {
     }
 
     /// Abort a pending transaction. A refused abort stages no file.
-    async fn abort(&mut self, confirm_id: &str) -> Result<(), ConfigTransactionApplyError> {
+    pub(super) async fn abort(
+        &mut self,
+        confirm_id: &str,
+    ) -> Result<proto::AbortConfigTransactionResponse, ConfigTransactionApplyError> {
         let request = proto::AbortConfigTransactionRequest {
             confirm_id: confirm_id.into(),
         };
         let abort = self.controller.clone().abort(request);
         let save = persist(&mut self.persist, async { true });
-        tokio::pin!(abort, save);
-        tokio::select! {
-            aborted = &mut abort => aborted.map(drop),
-            () = &mut save => abort.await.map(drop),
-        }
+        with_save(abort, save).await
     }
 
     /// Apply `next`. `before_publish` runs after every runtime change and
@@ -123,18 +125,44 @@ impl Daemon {
         confirm_id: &str,
         before_publish: F,
     ) -> Result<proto::ConfigTransactionApplyResponse, ConfigTransactionApplyError> {
+        let timeout = if confirm_id.is_empty() { 0 } else { 60 };
+        self.apply_for(next, confirm_id, timeout, before_publish)
+            .await
+    }
+
+    /// [`Self::apply`], with the confirmation timeout in seconds. A session
+    /// that changes between the plan and the apply makes the plan stale: plan
+    /// again, as a client does.
+    async fn apply_for<F: Future<Output = bool>>(
+        &mut self,
+        next: &Config,
+        confirm_id: &str,
+        confirm_timeout_seconds: u32,
+        before_publish: F,
+    ) -> Result<proto::ConfigTransactionApplyResponse, ConfigTransactionApplyError> {
         let candidate_toml = crate::config::persisted_config_document(next).unwrap();
-        let request = proto::ApplyConfigTransactionRequest {
-            expected_runtime_snapshot_token: self.token(&candidate_toml).await,
-            candidate_toml,
-            confirm_id: confirm_id.to_owned(),
-            confirm_timeout_seconds: if confirm_id.is_empty() { 0 } else { 60 },
-            ..Default::default()
-        };
-        let apply = self.controller.clone().apply(request);
-        let save = persist(&mut self.persist, before_publish);
-        let (result, ()) = tokio::join!(apply, save);
-        result
+        tokio::pin!(before_publish);
+        for _ in 0..10 {
+            let request = proto::ApplyConfigTransactionRequest {
+                expected_runtime_snapshot_token: self.token(&candidate_toml).await,
+                candidate_toml: candidate_toml.clone(),
+                confirm_id: confirm_id.to_owned(),
+                confirm_timeout_seconds,
+                ..Default::default()
+            };
+            let apply = self.controller.clone().apply(request);
+            let save = persist(&mut self.persist, before_publish.as_mut());
+            let result = with_save(apply, save).await;
+            let stale = matches!(
+                &result,
+                Err(ConfigTransactionApplyError::FailedPrecondition(message))
+                    if message.starts_with("runtime config snapshot changed")
+            );
+            if !stale {
+                return result;
+            }
+        }
+        panic!("every plan was stale when it was applied");
     }
 
     async fn commit(&mut self, next: &Config) {
@@ -154,11 +182,38 @@ impl Daemon {
         info.await.unwrap().expect("the neighbor is configured")
     }
 
+    async fn enable(peers: mpsc::Sender<PeerManagerCommand>) {
+        let (reply, done) = oneshot::channel();
+        let peer = key(SOURCE);
+        let command = PeerManagerCommand::EnablePeer { peer, reply };
+        peers.send(command).await.unwrap();
+        done.await.unwrap().unwrap();
+    }
+
+    async fn disable(peers: mpsc::Sender<PeerManagerCommand>) {
+        let (reply, done) = oneshot::channel();
+        let command = PeerManagerCommand::DisablePeer {
+            peer: key(SOURCE),
+            reason: None,
+            reply,
+        };
+        peers.send(command).await.unwrap();
+        done.await.unwrap().unwrap();
+    }
+
     async fn drain(peers: mpsc::Sender<PeerManagerCommand>) {
+        Self::set_drain(peers, true).await;
+    }
+
+    async fn undrain(peers: mpsc::Sender<PeerManagerCommand>) {
+        Self::set_drain(peers, false).await;
+    }
+
+    async fn set_drain(peers: mpsc::Sender<PeerManagerCommand>, enabled: bool) {
         let (reply, done) = oneshot::channel();
         let command = PeerManagerCommand::SetGracefulShutdown {
             peer: Some(key(SOURCE)),
-            enabled: true,
+            enabled,
             reply,
         };
         peers.send(command).await.unwrap();
@@ -290,7 +345,8 @@ peer_group = "other"
     let mut daemon = run(f);
     config.neighbors = neighbors;
     daemon.commit(&config).await;
-    config.dynamic_neighbors[0].prefix = "127.0.0.0/25".into();
+    // Outside every range while its group's settings move, or it is reset.
+    config.dynamic_neighbors[0].prefix = "127.0.0.128/25".into();
     daemon.commit(&config).await;
     let steps: &[(Option<u16>, &str)] = match member {
         Member::Settled => &[],
@@ -308,7 +364,7 @@ peer_group = "other"
         daemon.commit(&config).await;
     }
     match range {
-        Some("127.0.0.0/25") => {}
+        Some("127.0.0.128/25") => {}
         Some(prefix) => {
             config.dynamic_neighbors[0].prefix = prefix.into();
             daemon.commit(&config).await;
@@ -372,6 +428,16 @@ async fn abort_every_edit(range: Option<&str>) {
                 continue;
             }
             daemon.apply(&next, "undo", async { true }).await.unwrap();
+            if session && range == Some("127.0.0.0/25") {
+                // The range still covers the member, so it was reset.
+                let aborted = daemon.abort("undo").await;
+                assert!(aborted.is_ok(), "{context}: {aborted:?}");
+                assert_eq!(daemon.plan(&before).await.status, Status::Noop, "{context}");
+                daemon.stop();
+                (daemon, socket, _) = Box::pin(member_beside_static(member, range)).await;
+                daemon.sends(2, &"before any edit").await;
+                continue;
+            }
             let reached = policy && member != Member::Deferred;
             daemon.sends(if reached { 0 } else { 2 }, &context).await;
             let aborted = daemon.abort("undo").await;
@@ -424,28 +490,200 @@ families = ["ipv4_unicast", "ipv6_unicast"]
     ))
 }
 
-/// A neighbor edit is rolled back because its file could not be replaced. An
-/// operator command answered in between is not part of the edit.
-async fn operator_command_then_rollback<F: Future<Output = ()>>(
+/// The neighbor as a member of a group with this hold time, whose edit
+/// reshapes the live member.
+fn group_config(hold_time: u16) -> Config {
+    load_test_config(&format!(
+        r#"{BASE}
+[peer_groups.edge]
+hold_time = {hold_time}
+families = ["ipv4_unicast", "ipv6_unicast"]
+[[neighbors]]
+address = "{SOURCE}"
+remote_asn = {SOURCE_ASN}
+peer_group = "edge"
+"#
+    ))
+}
+
+/// An edit is rolled back because its file could not be replaced. An operator
+/// command answered in between is not part of the edit. `before` runs ahead of
+/// the edit.
+async fn operator_command_then_rollback<B: Future<Output = ()>, F: Future<Output = ()>>(
+    config: fn(u16) -> Config,
+    before: impl FnOnce(mpsc::Sender<PeerManagerCommand>) -> B,
     command: impl FnOnce(mpsc::Sender<PeerManagerCommand>) -> F,
 ) -> PeerInfo {
-    let (f, _socket) = Box::pin(client(&static_config(90))).await;
+    let (f, _socket) = Box::pin(client(&config(90))).await;
     let mut daemon = run(f);
+    before(daemon.peers.clone()).await;
     let operator = command(daemon.peers.clone());
     let failed = daemon
-        .apply(&static_config(45), "", async {
+        .apply(&config(45), "", async {
             operator.await;
             false
         })
         .await;
     assert!(failed.is_err(), "{failed:?}");
     let info = daemon.info().await;
+    assert_eq!(info.hold_time, Some(90), "the edit was rolled back");
     daemon.stop();
     info
 }
 
+async fn nothing(_: mpsc::Sender<PeerManagerCommand>) {}
+
+/// Drained, or no longer drained, while the edit was applying.
 #[tokio::test]
-async fn rolled_back_neighbor_edit_keeps_an_operator_drain() {
-    let info = Box::pin(operator_command_then_rollback(Daemon::drain)).await;
-    assert!(info.graceful_shutdown_advertise_intent);
+async fn rolled_back_edit_keeps_an_operator_drain_or_its_end() {
+    let mut drained = Vec::new();
+    for config in [static_config, group_config] {
+        let info = operator_command_then_rollback(config, nothing, Daemon::drain);
+        drained.push(Box::pin(info).await.graceful_shutdown_advertise_intent);
+        let info = operator_command_then_rollback(config, Daemon::drain, Daemon::undrain);
+        drained.push(Box::pin(info).await.graceful_shutdown_advertise_intent);
+        let info = operator_command_then_rollback(config, Daemon::drain, nothing);
+        drained.push(Box::pin(info).await.graceful_shutdown_advertise_intent);
+    }
+    assert_eq!(drained, [true, false, true, true, false, true]);
+}
+
+#[tokio::test]
+async fn rolled_back_edit_keeps_an_operator_disable() {
+    let mut enabled = Vec::new();
+    for config in [static_config, group_config] {
+        let info = operator_command_then_rollback(config, nothing, Daemon::disable);
+        enabled.push(Box::pin(info).await.enabled);
+    }
+    assert_eq!(enabled, [false, false], "neighbor edit, group edit");
+}
+
+#[tokio::test]
+async fn rolled_back_edit_keeps_an_operator_enable() {
+    let mut enabled = Vec::new();
+    for config in [static_config, group_config] {
+        let info = operator_command_then_rollback(config, Daemon::disable, Daemon::enable);
+        enabled.push(Box::pin(info).await.enabled);
+    }
+    assert_eq!(enabled, [true, true], "neighbor edit, group edit");
+}
+
+/// Control: with no operator command in between, the rollback restores the
+/// state from before the edit.
+#[tokio::test]
+async fn rolled_back_edit_restores_the_admin_state_before_it() {
+    for config in [static_config, group_config] {
+        let info = operator_command_then_rollback(config, nothing, nothing);
+        assert!(Box::pin(info).await.enabled);
+        let info = operator_command_then_rollback(config, Daemon::disable, nothing);
+        assert!(!Box::pin(info).await.enabled);
+    }
+}
+
+/// What an operator did during one stage says nothing about a later one,
+/// however the stage ends.
+#[tokio::test]
+async fn an_operator_command_is_remembered_only_while_its_stage_is_open() {
+    let config = static_config(90);
+    let (mut f, _socket) = Box::pin(client(&config)).await;
+    let full = crate::peer_manager::TransactionConfigScope::Full;
+    for end in ["commit", "restore", "reload", "caller gone"] {
+        let stage = Box::pin(f.mgr.stage_transaction_config(config.clone(), full));
+        let rollback = stage.await.unwrap();
+        let (reply, done) = oneshot::channel();
+        let command = PeerManagerCommand::DisablePeer {
+            peer: key(SOURCE),
+            reason: None,
+            reply,
+        };
+        let _ = Box::pin(f.mgr.dispatch_command(command)).await;
+        done.await.unwrap().unwrap();
+        assert_eq!(f.mgr.staged_operator_admin.len(), 1, "{end}");
+        match end {
+            "commit" => {
+                let (reply, done) = oneshot::channel();
+                let command = PeerManagerCommand::CommitConfigSnapshotStage { reply };
+                let _ = Box::pin(f.mgr.dispatch_command(command)).await;
+                done.await.unwrap().unwrap();
+            }
+            "restore" => {
+                let restore = f.mgr.restore_transaction_config(rollback);
+                Box::pin(restore).await.unwrap();
+            }
+            "reload" => f.mgr.finish_snapshot_stage(),
+            // The owner is gone with its rollback; the next stage replaces this one.
+            _ => {
+                drop(rollback);
+                let stage = Box::pin(f.mgr.stage_transaction_config(config.clone(), full));
+                stage.await.unwrap();
+            }
+        }
+        assert!(f.mgr.staged_operator_admin.is_empty(), "{end}");
+    }
+
+    // With no stage open there is nothing to remember.
+    f.mgr.finish_snapshot_stage();
+    let _ = Box::pin(f.mgr.dispatch_command(PeerManagerCommand::EnablePeer {
+        peer: key(SOURCE),
+        reply: oneshot::channel().0,
+    }))
+    .await;
+    assert!(f.mgr.peers[&key(SOURCE)].enabled);
+    assert!(f.mgr.staged_operator_admin.is_empty());
+    f.rib_task.abort();
+}
+
+/// A command answered before the edit reaches its neighbor is already in the
+/// state the edit captures; a later step that disables the neighbor is undone
+/// to it.
+#[tokio::test]
+async fn a_rollback_restores_an_enable_that_preceded_the_edit_in_its_stage() {
+    let up = static_config(90);
+    let mut down = static_config(90);
+    down.neighbors[0].admin_down = Some(true);
+    let (mut f, _socket) = Box::pin(client(&up)).await;
+    f.mgr.disable_peer(key(SOURCE), None).await.unwrap();
+    let full = crate::peer_manager::TransactionConfigScope::Full;
+    let stage = Box::pin(f.mgr.stage_transaction_config(down.clone(), full));
+    let _rollback = stage.await.unwrap();
+    let (reply, done) = oneshot::channel();
+    let peer = key(SOURCE);
+    let command = PeerManagerCommand::EnablePeer { peer, reply };
+    let _ = Box::pin(f.mgr.dispatch_command(command)).await;
+    done.await.unwrap().unwrap();
+
+    let resolved = down.resolve_neighbor(&down.neighbors[0]).unwrap();
+    let edit = PeerManager::peer_manager_config_from_resolved(resolved, false);
+    let prior = Box::pin(f.mgr.reconfigure_peer_runtime(edit)).await;
+    assert!(!f.mgr.peers[&key(SOURCE)].enabled);
+    let undone = Box::pin(f.mgr.reconfigure_peer_runtime(prior.unwrap())).await;
+    undone.unwrap();
+    assert!(f.mgr.peers[&key(SOURCE)].enabled);
+    f.rib_task.abort();
+}
+
+/// Aborting a confirmed delete adds the neighbor as the configuration has it:
+/// a runtime disable is gone, `admin_down` is not (operations.md).
+#[tokio::test]
+async fn aborted_delete_returns_the_neighbor_as_configured() {
+    for admin_down in [false, true] {
+        let mut initial = static_config(90);
+        let (f, _socket) = Box::pin(client(&initial)).await;
+        let mut daemon = run(f);
+        Daemon::disable(daemon.peers.clone()).await;
+        Daemon::drain(daemon.peers.clone()).await;
+        if admin_down {
+            initial.neighbors[0].admin_down = Some(true);
+            daemon.commit(&initial).await;
+        }
+        assert!(!daemon.info().await.enabled);
+        let deleted = load_test_config(BASE);
+        let applied = daemon.apply(&deleted, "deploy", async { true }).await;
+        applied.unwrap();
+        daemon.abort("deploy").await.unwrap();
+        let info = daemon.info().await;
+        assert_eq!(info.enabled, !admin_down);
+        assert!(!info.graceful_shutdown_advertise_intent);
+        daemon.stop();
+    }
 }

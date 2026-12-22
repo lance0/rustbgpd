@@ -396,7 +396,7 @@ async fn session_events_follow_every_retained_prepare_and_shutdown_keeps_the_fif
         manager.first_group_primary_intake(&rebind),
         Intake::Hold
     ));
-    tx.try_send(RibUpdate::BeginClose).unwrap();
+    tx.try_send(RibUpdate::test_begin_close()).unwrap();
     let (reply, mut count) = oneshot::channel();
     tx.try_send(RibUpdate::QueryLocRibCount { reply }).unwrap();
     assert!(!manager.drain_ready_updates().await);
@@ -463,7 +463,7 @@ async fn an_unrelated_eor_starts_selection_release_before_optional_retirement_re
             Err(oneshot::error::TryRecvError::Empty)
         ));
         if matches!(signal, ShutdownSignal::BeginClose) {
-            tx.try_send(RibUpdate::BeginClose).unwrap();
+            tx.try_send(RibUpdate::test_begin_close()).unwrap();
         }
         drop(tx);
         let manager = actor.await;

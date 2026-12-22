@@ -45,31 +45,38 @@ fn consensus<T: Copy + PartialEq>(mut values: impl Iterator<Item = T>) -> Option
 }
 
 impl RibManager {
+    fn has_client_best(&self, peer: PeerId) -> bool {
+        self.peer_per_client_best.contains(&peer) || self.peer_orr_vantage.contains_key(&peer)
+    }
+
     fn advertised_validation(
         &self,
         peer: PeerId,
+        client_best: bool,
         row: &crate::Route,
     ) -> Option<(RpkiValidation, AspaValidation)> {
         let rib = self.ribs.get(&row.peer)?;
-        let source = if row.path_id == 0 {
-            // Single-best exports don't store the received ID. Prefer the
-            // same source's winner; otherwise require sibling agreement.
-            let Some(best) = self.loc_rib.get(&row.prefix).filter(|r| r.peer == row.peer) else {
-                return consensus(
-                    rib.iter_prefix(&row.prefix)
-                        .map(|r| (r.validation_state, r.aspa_state)),
-                );
-            };
-            best
+        if row.path_id == 0 {
+            // Rank zero lost the received ID. A client-specific choice can
+            // differ even when the same source supplied the Loc-RIB winner.
+            // Keep the committed verdicts unless the siblings agree.
+            if !client_best
+                && let Some(best) = self.loc_rib.get(&row.prefix).filter(|r| r.peer == row.peer)
+            {
+                return Some((best.validation_state, best.aspa_state));
+            }
+            return consensus(
+                rib.iter_prefix(&row.prefix)
+                    .map(|r| (r.validation_state, r.aspa_state)),
+            );
+        }
+        let out = self.adj_ribs_out.get(&peer)?;
+        let id = if row.peer == LOCAL_PEER {
+            out.local_export_source(&row.prefix, row.path_id)?.path_id
         } else {
-            let out = self.adj_ribs_out.get(&peer)?;
-            let id = if row.peer == LOCAL_PEER {
-                out.local_export_source(&row.prefix, row.path_id)?.path_id
-            } else {
-                out.received_export_source(&row.prefix, row.path_id)
-            };
-            rib.get(&row.prefix, id)?
+            out.received_export_source(&row.prefix, row.path_id)
         };
+        let source = rib.get(&row.prefix, id)?;
         Some((source.validation_state, source.aspa_state))
     }
 
@@ -78,8 +85,9 @@ impl RibManager {
         peer: PeerId,
         filter: &'a RouteQueryFilter,
     ) -> impl Fn(&crate::Route) -> bool + 'a {
+        let client_best = self.has_client_best(peer);
         move |route| {
-            if let Some(states) = self.advertised_validation(peer, route)
+            if let Some(states) = self.advertised_validation(peer, client_best, route)
                 && states != (route.validation_state, route.aspa_state)
             {
                 let mut row = route.clone();
@@ -130,6 +138,7 @@ macro_rules! advertised_row {
 
 impl AdvertisedRow for crate::route::Route {
     fn refresh_live_fields(manager: &RibManager, peer: PeerId, rows: &mut [Self]) {
+        let client_best = manager.has_client_best(peer);
         for ranks in rows.chunk_by_mut(|a, b| a.peer == b.peer && a.prefix == b.prefix) {
             let first = &ranks[0];
             let Some(rib) = manager.ribs.get(&first.peer) else {
@@ -145,7 +154,7 @@ impl AdvertisedRow for crate::route::Route {
                 if let Some(flags) = flags {
                     (row.is_stale, row.is_llgr_stale) = flags;
                 }
-                if let Some(states) = manager.advertised_validation(peer, row) {
+                if let Some(states) = manager.advertised_validation(peer, client_best, row) {
                     (row.validation_state, row.aspa_state) = states;
                 }
             }
@@ -2614,9 +2623,15 @@ impl RibManager {
             (None, false) => self.explain_unicast_export(peer, prefix, source),
         };
         let mut explanation = explanation;
-        if rd.is_none()
-            && !labeled
-            && explanation.route_peer_interface.is_none()
+        if (rd.is_some() || labeled)
+            && let Some(route_peer) = explanation.route_peer
+        {
+            // These routes record no interface: name the source neighbor's.
+            explanation.route_peer_interface = explanation
+                .peer_scope
+                .endpoint(route_peer)
+                .and_then(|endpoint| endpoint.interface);
+        } else if explanation.route_peer_interface.is_none()
             && let (Some(route_peer), Some(path_id)) =
                 (explanation.route_peer, explanation.route_path_id)
         {
@@ -3308,6 +3323,7 @@ impl RibManager {
             _ => (None, "no retained accepted candidates; absence does not establish whether a peer sent the route".to_string()),
         };
         crate::update::ExplainEvpnRoute {
+            peer_scope: crate::PeerScope::capture(),
             key,
             received_from,
             received: received.cloned(),

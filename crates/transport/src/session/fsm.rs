@@ -1548,6 +1548,10 @@ impl PeerSession {
                 }
                 Action::SessionEstablished(legacy_negotiated) => {
                     self.adopt_diagnostic_settings();
+                    // A replaced session may have left its series behind.
+                    self.metrics
+                        .set_import_retained_routes(&self.peer_label, None);
+                    self.retained_routes_published = None;
                     // The new session takes over from any GR-retained one.
                     // During local restart the RIB may hold restored routes even
                     // without a predecessor session or a remote restart bit.
@@ -1680,11 +1684,9 @@ impl PeerSession {
                     // peer must carry false here.
                     let peer_enhanced_refresh =
                         neg.peer_route_refresh && neg.peer_enhanced_route_refresh;
-                    let peer_llgr_families = if neg.peer_llgr_capable {
-                        neg.peer_llgr_families.clone()
-                    } else {
-                        Vec::new()
-                    };
+                    // Rejoin checks the actual tuples, even those with a zero
+                    // time that cannot start another retention period (§4.2).
+                    let peer_llgr_families = neg.peer_llgr_families.clone();
                     self.negotiated = Some(negotiated);
                     // Sync with the manager's latest stored desired state so a
                     // reconnect (TCP flap or disable/enable) within this task
@@ -1846,17 +1848,7 @@ impl PeerSession {
                             .as_ref()
                             .map(|n| n.negotiated_orf_recv.clone())
                             .unwrap_or_default(),
-                        negotiated_llgr_families: self
-                            .negotiated
-                            .as_ref()
-                            .filter(|n| n.peer_llgr_capable)
-                            .map(|n| {
-                                n.peer_llgr_families
-                                    .iter()
-                                    .map(|f| (f.afi, f.safi))
-                                    .collect()
-                            })
-                            .unwrap_or_default(),
+                        negotiated_llgr_families: export_profile.peer_llgr_families.to_vec(),
                     };
                     let registration = rustbgpd_rib::update::ExportRegistration::new(
                         self.rib_peer(),
@@ -2102,7 +2094,9 @@ impl PeerSession {
                     // session starts complete and refills from its UPDATEs.
                     if let Some(retention) = self.validation_retention.as_mut() {
                         retention.clear();
+                        self.apply_configured_retention();
                     }
+                    self.publish_retained_routes();
                     // Reset framing limit for the next session (RFC 8654 §4:
                     // extended messages are per-session, not persistent).
                     self.read_buf

@@ -771,7 +771,7 @@ const WAIT_SITES: &[WaitSite] = &[
         completion: Completion::Finished,
     },
     WaitSite {
-        site: "lifecycle.rs::handle_due_max_prefix_restarts",
+        site: "lifecycle.rs::restart_max_prefix_peers",
         awaits: "join_all of PeerCommand::Start sends to every due peer",
         drive: Drive::MaxPrefixRestart,
         rib: RibHold::None,
@@ -1868,7 +1868,7 @@ async fn drive(manager: &mut PeerManager, drive: Drive, peers: [IpAddr; 2]) -> R
                 false,
                 &mut super::super::policy::CleanStateQueryWindow::default(),
                 OperatorReadAdmission::Served,
-            ).await.map_err(|error| error.to_string())
+            ).await.map(drop).map_err(|error| error.to_string())
         }
         Drive::Ipv6UnlockPacing => {
             let peer = key(peers[0]);
@@ -1885,6 +1885,7 @@ async fn drive(manager: &mut PeerManager, drive: Drive, peers: [IpAddr; 2]) -> R
                     OperatorReadAdmission::Served,
                 )
                 .await
+                .map(drop)
                 .map_err(|error| error.to_string())
         }
         Drive::GracefulShutdown => manager
@@ -2792,6 +2793,11 @@ const SESSION_SWEEP_SITES: &[(&str, usize, &str)] = &[
          shared encode while holding the collision dump or GR close behind it",
     ),
     (
+        "inbound.rs::keep_primary_established_since_idle",
+        1,
+        "one conditional collision dump of a primary just read as Idle, 500 ms",
+    ),
+    (
         "lifecycle.rs::apply_hot_update",
         1,
         "runtime knobs after any policy step, 500 ms including reply",
@@ -2992,7 +2998,7 @@ const BARE_SESSION_WAIT_FNS: &[(&str, usize, &str)] = &[
     (
         "lifecycle.rs::send_max_prefix_start_before",
         1,
-        "handle_due_max_prefix_restarts joins all Start sends under await_with_readiness \
+        "restart_max_prefix_peers joins all Start sends under await_with_readiness \
          with one shared 500 ms deadline",
     ),
     (
@@ -4382,7 +4388,7 @@ async fn readiness_ping_runs_while_commands_stay_queued() {
         let stranded = Arc::clone(&stranded);
         let dispatched = Arc::clone(&dispatched);
         let readiness_tx = readiness_tx.clone();
-        move |command| {
+        move |_, command| {
             if !matches!(command, PeerManagerCommand::Ping { .. }) {
                 return;
             }

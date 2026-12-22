@@ -365,8 +365,9 @@ pub enum PeerLifecycleError {
     /// (gRPC callers map to `FAILED_PRECONDITION`).
     Precondition(String),
     /// A command may have been delivered but its reply was lost; the caller
-    /// must not assume nothing happened (gRPC callers map to
-    /// `DEADLINE_EXCEEDED`).
+    /// must not assume nothing happened. A disable that returns this has
+    /// disabled the peer, and its session has not stopped yet (gRPC callers
+    /// map to `DEADLINE_EXCEEDED`).
     DeadlineExceeded(String),
     /// An interface-only neighbor (ADR-0142) is already configured on this
     /// interface (gRPC callers map to `ALREADY_EXISTS`).
@@ -767,8 +768,8 @@ pub enum ImportValidationDependency {
 /// (graceful session reset after a peer-group reshape). The peer manager
 /// expands these selectors against its live `ManagedPeer` map. A policy
 /// re-apply targets every dynamic session of the range's peer group, since a
-/// session can outlive the range that accepted it; a reset targets exactly
-/// the dynamic sessions that were accepted by the impacted range.
+/// session can outlive the range that accepted it; a reset targets the
+/// group's sessions that the impacted range would accept again now.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DynamicRangeTarget {
     /// Canonical network address of the accepted dynamic range.
@@ -795,6 +796,41 @@ pub struct DynamicPeerBounceOutcome {
     /// Per-peer signaling failures (`"<peer>: <error>"`). These peers keep
     /// their running config until they reconnect.
     pub failures: Vec<String>,
+    /// Members of an affected group left running because no configured range
+    /// would accept them into it again.
+    pub kept: Vec<String>,
+    /// Members that ended before their reset, whose routes the changed import
+    /// policy withdraws, but the RIB did not confirm it (`"<peer>: <error>"`).
+    pub not_withdrawn: Vec<String>,
+}
+
+impl DynamicPeerBounceOutcome {
+    /// The first ten [`Self::kept`] members, and how many more there are.
+    #[must_use]
+    pub fn kept_names(&self) -> String {
+        first_ten(&self.kept, ", ")
+    }
+
+    /// The first ten [`Self::failures`], and how many more there are.
+    #[must_use]
+    pub fn failure_list(&self) -> String {
+        first_ten(&self.failures, "; ")
+    }
+
+    /// The first ten [`Self::not_withdrawn`], and how many more there are.
+    #[must_use]
+    pub fn not_withdrawn_list(&self) -> String {
+        first_ten(&self.not_withdrawn, "; ")
+    }
+}
+
+fn first_ten(items: &[String], separator: &str) -> String {
+    match items.get(..10) {
+        Some(named) if items.len() > 10 => {
+            format!("{} and {} more", named.join(separator), items.len() - 10)
+        }
+        _ => items.join(separator),
+    }
 }
 
 /// Resolved import/export policy chains for one live peer session.
@@ -1270,9 +1306,11 @@ pub enum PeerManagerCommand {
         /// Reply returns the captured prior chains (the rollback token).
         reply: oneshot::Sender<Result<Vec<ResolvedPeerPolicy>, PolicySnapshotApplyError>>,
     },
-    /// Gracefully reset the live dynamic sessions accepted by the given
-    /// `[[dynamic_neighbors]]` ranges so they re-accept under the committed
-    /// runtime config.
+    /// Gracefully reset the live dynamic sessions that the given
+    /// `[[dynamic_neighbors]]` ranges would accept again now, so they
+    /// re-accept under the committed runtime config. A group member that no
+    /// configured range would accept into its group again stays up and is
+    /// named in the outcome.
     ///
     /// The dynamic counterpart of [`PeerManagerCommand::ApplyPeerReshapeSnapshot`]:
     /// an accepted dynamic peer cannot be delete/re-added (it exists only
@@ -1606,6 +1644,15 @@ pub enum PeerManagerCommand {
         /// `None` for a stale scope, as for `ExplainImportPolicy`.
         reply: oneshot::Sender<Option<SessionQueryOutcome<RejectedRoutesReply>>>,
     },
+    /// Find the session whose retained pre-policy input a caller will read.
+    /// The caller pages from the session itself, so a long read never waits
+    /// in the peer manager.
+    GetPrePolicyReader {
+        /// Neighbor, with the selector's interface scope.
+        peer: PeerKey,
+        /// `None` without a session for exactly that neighbor.
+        reply: oneshot::Sender<Option<rustbgpd_transport::PrePolicyReader>>,
+    },
     /// Query a single named policy definition.
     GetPolicy {
         /// Policy definition name.
@@ -1854,7 +1901,11 @@ pub enum OwnedCatalogMutationOutcome {
 /// Actor-owned settlement proof for a SIGHUP hot peer update.
 #[derive(Debug)]
 pub enum OwnedHotUpdatePeerOutcome {
-    Success,
+    Success {
+        /// The update disabled the peer, and its session has not taken the
+        /// stop yet.
+        stop_pending: bool,
+    },
     RejectedNoEffect(PeerLifecycleError),
     KnownDivergence(PeerLifecycleError),
 }
@@ -2472,6 +2523,9 @@ pub struct PeerManagerNeighborConfig {
     /// RFC 8097 origin-validation-state extended-community opt-out for
     /// ordinary eBGP sessions (resolved; config default `false`).
     pub accept_origin_validation_state: bool,
+    /// Keep the unicast input of import policy (resolved; config default
+    /// `false`).
+    pub retain_pre_policy: bool,
     /// RFC 7947 §2.3.2 route-server control communities: per-target
     /// announce/prepend steering plus outbound scrub (resolved; config
     /// default `route_server_client`).
@@ -3160,6 +3214,25 @@ pub enum Rfc8212PolicyStatus {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn kept_and_failed_members_are_named_up_to_ten() {
+        let mut outcome = super::DynamicPeerBounceOutcome {
+            kept: (0..10).map(|n| n.to_string()).collect(),
+            ..Default::default()
+        };
+        assert_eq!(outcome.kept_names(), "0, 1, 2, 3, 4, 5, 6, 7, 8, 9");
+        outcome.kept.push("10".to_string());
+        assert_eq!(
+            outcome.kept_names(),
+            "0, 1, 2, 3, 4, 5, 6, 7, 8, 9 and 1 more"
+        );
+        outcome.failures = outcome.kept.clone();
+        assert_eq!(
+            outcome.failure_list(),
+            "0; 1; 2; 3; 4; 5; 6; 7; 8; 9 and 1 more"
+        );
+    }
+
     #[test]
     fn runtime_config_snapshot_reply_debug_redacts_toml() {
         let reply = super::RuntimeConfigSnapshotReply {

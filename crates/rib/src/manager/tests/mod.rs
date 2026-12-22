@@ -28,6 +28,69 @@ use crate::update::{
     EffectiveDistributionMode, PageSource, RibRowsPage, RouteQueryScope, route_query_key,
 };
 
+// The OPEN metadata and PeerUp in the order emitted by PeerSession.
+fn reconnect_registration(peer: PeerId, session_id: u64, up: RibUpdate) -> [RibUpdate; 9] {
+    let encoder = exportability::MockExactExportEncoder::accepting(1);
+    [
+        RibUpdate::SetPeerExportContext {
+            peer,
+            session_id,
+            local_role: None,
+        },
+        RibUpdate::SetPeerRsControl {
+            peer,
+            session_id,
+            rs_control_asn: None,
+        },
+        RibUpdate::SetPeerExportEncoder {
+            peer,
+            session_id,
+            encoder,
+        },
+        RibUpdate::SetPeerExportPolicyCounters {
+            peer,
+            session_id,
+            counters: crate::update::ExportPolicyCounters::default(),
+        },
+        RibUpdate::SetPeerGracefulRestartContext {
+            peer,
+            session_id,
+            peer_restart_state: false,
+            peer_gr_helper: false,
+            peer_restart_time: 120,
+            peer_gr_families: vec![],
+            peer_enhanced_refresh: true,
+            peer_llgr_families: vec![],
+            local_llgr_stale_time: 0,
+        },
+        RibUpdate::SetPeerPolicyContext {
+            peer,
+            session_id,
+            peer_group: None,
+        },
+        RibUpdate::SetPeerSourceContext {
+            peer,
+            session_id,
+            context: Arc::new(crate::update::PeerSourceContext {
+                dampening_admission: None,
+                peer_interface: None,
+                accepted_dynamic_range: None,
+                route_server_client: true,
+                exact_export_families: vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)],
+            }),
+        },
+        RibUpdate::SetPeerWithheldFamilies {
+            peer,
+            session_id,
+            families: vec![(
+                (Afi::Ipv6, Safi::Unicast),
+                crate::update::ExactExportErrorCode::MissingIpv6NextHop,
+            )],
+        },
+        up,
+    ]
+}
+
 /// Fill a live channel after the producer's capacity gate, at the existing
 /// encoder-snapshot seam before the commit reserves its channel slot.
 struct FillChannelOnSnapshot {
@@ -1919,6 +1982,7 @@ mod conditional_advertisement;
 mod conditional_advertisement_export;
 mod cursor_presize;
 mod dataplane_paging;
+mod dataset_lookup;
 mod deferred_session_ingress;
 mod distribution_window;
 mod eor_deferral_accounting;
@@ -2000,6 +2064,7 @@ mod ready_drain;
 mod refresh;
 mod refresh_snapshot;
 mod replay;
+mod restart_entry;
 mod rib_series_reap;
 mod rpki;
 mod rs_control;
@@ -2069,15 +2134,20 @@ pub(in crate::manager) fn run_shutdown(
     for update in prelude {
         tx.try_send(update).unwrap();
     }
-    if matches!(signal, ShutdownSignal::BeginClose) {
-        tx.try_send(RibUpdate::BeginClose).unwrap();
-    }
+    let mut close = matches!(signal, ShutdownSignal::BeginClose).then(|| {
+        let (reply, done) = oneshot::channel();
+        tx.try_send(RibUpdate::BeginClose { reply }).unwrap();
+        done
+    });
     let before = crate::manager::slice_timing::group_work();
     drop(tx);
     let mut actor = Box::pin(manager.run_actor());
     let mut context = Context::from_waker(Waker::noop());
     for _ in 1..=MAX_TURNS {
         if let Poll::Ready(manager) = actor.as_mut().poll(&mut context) {
+            if let Some(done) = &mut close {
+                done.try_recv().expect("close turn acknowledged before EOF");
+            }
             let work = crate::manager::slice_timing::group_work()
                 .into_iter()
                 .map(|(stage, count)| {

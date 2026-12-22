@@ -245,11 +245,8 @@ pub fn validate_open(
             negotiated_families.contains(&key) && graceful_restart_preserves_family(key)
         })
         .collect();
-    // Without a GR-listed family, LLGR matters only if some family has a
-    // non-zero Long-Lived Stale Time. With Restart Time and LLST both zero
-    // "none of these procedures would apply" (RFC 9494 §4.2). A GR capability
-    // with no families plus an all-zero LLGR capability, which FRR sends by
-    // default, stays a non-GR, non-LLGR peer, as before.
+    // Without a GR-listed family, retaining this peer's routes requires
+    // a positive LLST (§4.2). Keep zero-time tuples for re-establishment.
     let peer_llgr_capable = peer_llgr_capable
         && !peer_llgr_families.is_empty()
         && (peer_gr_capable || peer_llgr_families.iter().any(|f| f.stale_time > 0));
@@ -1714,7 +1711,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_gr_list_with_zero_stale_time_llgr_is_not_llgr_capable() {
+    fn empty_gr_list_with_zero_llst_keeps_the_tuple_but_disables_retention() {
         // FRR's default OPEN: helper-mode GR (N bit, no families) plus an
         // LLGR capability with a zero Long-Lived Stale Time. Restart Time and
         // LLST are both zero for every family, so no RFC 9494 procedure
@@ -1733,6 +1730,8 @@ mod tests {
         let neg = validate_open(&open, &cfg).unwrap();
         assert!(!neg.peer_gr_capable);
         assert!(!neg.peer_llgr_capable);
+        assert_eq!(neg.peer_llgr_families.len(), 1);
+        assert_eq!(neg.peer_llgr_families[0].stale_time, 0);
         assert!(neg.peer_notification_gr);
     }
 

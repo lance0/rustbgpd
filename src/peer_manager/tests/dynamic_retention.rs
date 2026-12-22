@@ -82,11 +82,27 @@ fn manager_on_metrics(rib_tx: mpsc::Sender<RibUpdate>, metrics: BgpMetrics) -> P
 }
 
 /// Accept `addr` through the real inbound path. Returns the client end,
-/// which must stay open.
+/// which must stay open. When the peer's session answers the state query too
+/// late, the manager drops the connection; connect again then, as a peer does.
 async fn accept_at(mgr: &mut PeerManager, addr: IpAddr) -> TcpStream {
-    let (server, client) = localhost_inbound_stream().await;
-    mgr.handle_inbound(server, sock(addr), None, None).await;
-    client
+    let sessions = |mgr: &PeerManager| {
+        mgr.peers.get(&key(addr)).map(|member| {
+            let candidate = member.pending_inbound.as_ref();
+            (member.session_id(), candidate.map(|c| c.session_id))
+        })
+    };
+    loop {
+        let before = sessions(mgr);
+        let (server, client) = localhost_inbound_stream().await;
+        let started = tokio::time::Instant::now();
+        mgr.handle_inbound(server, sock(addr), None, None).await;
+        if before.is_none()
+            || started.elapsed() < super::super::PEER_QUERY_TIMEOUT
+            || sessions(mgr) != before
+        {
+            return client;
+        }
+    }
 }
 
 async fn accept(mgr: &mut PeerManager) -> TcpStream {
@@ -661,6 +677,48 @@ async fn unretained_member_goes_at_idle_and_a_removed_range_takes_a_retained_one
     rib_task.abort();
 }
 
+/// A reset member's routes are retained for the range that accepts it next.
+/// Its running session still names the range that accepted it.
+#[tokio::test]
+async fn a_reset_member_of_a_narrowed_range_is_retained_in_the_new_range() {
+    let (mut mgr, _rib_tx, rib_task) = manager_with_rib();
+    let mut client = accept(&mut mgr).await;
+    establish_restarting(&mut mgr, &mut client).await;
+    let accepted = mgr.peers[&key(MEMBER)].accepted_dynamic_range.clone();
+    mgr.current_config.dynamic_neighbors[0].prefix = "127.0.0.0/28".into();
+    mgr.dynamic_ranges = PeerManager::parse_dynamic_ranges(&mgr.current_config);
+    let range = mgr.dynamic_ranges[0].accepted_attribution();
+    assert_ne!(accepted.as_ref(), Some(&range));
+    let target = rustbgpd_api::peer_types::DynamicRangeTarget {
+        addr: range.addr,
+        prefix_len: range.prefix_len,
+        peer_group: range.peer_group.clone(),
+    };
+
+    let outcome = mgr
+        .bounce_dynamic_peers_for_ranges(&[target], &[], u64::MAX)
+        .await;
+
+    assert_eq!(outcome.signaled, 1, "{outcome:?}");
+    assert_eq!(mgr.peers[&key(MEMBER)].accepted_dynamic_range, accepted);
+    drop_until_idle(&mut mgr, client).await;
+    assert_eq!(mgr.retained_dynamic[&key(MEMBER)].accepted, range);
+    rib_task.abort();
+}
+
+/// A retained member has no session to reset. A purge of its group leaves it
+/// waiting; it takes the new settings when it reconnects.
+#[tokio::test]
+async fn a_group_purge_leaves_a_retained_member_waiting() {
+    let (mut mgr, rib_tx, rib_task) = manager_with_rib();
+    let peer = retained_member(&mut mgr, &rib_tx, THEIRS).await;
+    let signaled = mgr.purge_dynamic_group_inheritors("ix-members").await;
+    assert_eq!(signaled, Ok(0));
+    assert!(mgr.retained_dynamic.contains_key(&key(MEMBER)));
+    assert_eq!(retention(&rib_tx, peer).await.stale_routes, 3);
+    rib_task.abort();
+}
+
 /// Releasing unadmitted idle members when the member's range is gone
 /// deletes a retained member at once.
 #[tokio::test]
@@ -965,12 +1023,13 @@ async fn helper_only_member_is_retained_from_its_sessions_own_end() {
 
 /// The member's OPEN from `asn`: graceful restart for IPv4 unicast with the
 /// N bit, so its end is a restart whether its transport fails or its hold
-/// timer expires (RFC 8538), and a 3 s hold time.
+/// timer expires (RFC 8538). The members here send no `KEEPALIVE` once
+/// Established, so the hold time outlasts a pause of the test.
 fn restarting_open(asn: u32) -> OpenMessage {
     OpenMessage {
         version: 4,
         my_as: u16::try_from(asn).unwrap(),
-        hold_time: 3,
+        hold_time: 90,
         bgp_identifier: Ipv4Addr::new(10, 0, 0, 2),
         capabilities: vec![
             Capability::MultiProtocol {
@@ -1104,7 +1163,9 @@ pub(super) async fn member_with_held_end() -> (
     let fleet = rustbgpd_rib::ingest_budget::FleetIngest::with_rows(HELD_ROWS);
     let mut mgr = manager_on(rib_tx.clone()).with_fleet_ingest(fleet.clone());
     let mut client = accept(&mut mgr).await;
-    establish_restarting(&mut mgr, &mut client).await;
+    let mut open = restarting_open(MEMBER_ASN);
+    open.hold_time = 3;
+    establish_with_open(&mut mgr, &mut client, MEMBER, open).await;
     let peer = mgr.peers[&key(MEMBER)]
         .transport_config
         .rib_peer

@@ -16,6 +16,7 @@ mod established_import_claim;
 mod export_generation;
 mod import_pairing;
 mod import_probe;
+mod kept_input;
 mod limit_rollback;
 mod refused_policy;
 mod restart_reconnect;
@@ -272,12 +273,20 @@ fn graceful_open_llgr(asn: u32) -> OpenMessage {
 /// an idle primary or promotes a collision candidate) and complete the
 /// handshake. Returns the peer end and the session id that owns it.
 async fn establish_source_with(mgr: &mut PeerManager, open: OpenMessage) -> (TcpStream, u64) {
+    establish_peer_with(mgr, SOURCE, open).await
+}
+
+async fn establish_peer_with(
+    mgr: &mut PeerManager,
+    address: IpAddr,
+    open: OpenMessage,
+) -> (TcpStream, u64) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let listener_addr = listener.local_addr().unwrap();
     let connecting = tokio::spawn(async move { TcpStream::connect(listener_addr).await.unwrap() });
     let (server, _remote) = listener.accept().await.unwrap();
     let mut client = connecting.await.unwrap();
-    mgr.handle_inbound(server, sock(SOURCE), None, None).await;
+    mgr.handle_inbound(server, sock(address), None, None).await;
 
     let mut buf = BytesMut::new();
     assert!(matches!(
@@ -291,7 +300,7 @@ async fn establish_source_with(mgr: &mut PeerManager, open: OpenMessage) -> (Tcp
     ));
     send_bgp_message(&mut client, &Message::Open(open)).await;
     send_bgp_message(&mut client, &Message::Keepalive).await;
-    if mgr.peers[&key(SOURCE)].pending_inbound.is_some() {
+    if mgr.peers[&key(address)].pending_inbound.is_some() {
         let notice = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let notice = mgr
@@ -301,7 +310,7 @@ async fn establish_source_with(mgr: &mut PeerManager, open: OpenMessage) -> (Tcp
                     .expect("the session notification channel stays open");
                 if matches!(
                     &notice,
-                    SessionNotification::OpenReceived { peer_addr, .. } if *peer_addr == SOURCE
+                     SessionNotification::OpenReceived { peer_addr, .. } if *peer_addr == address
                 ) {
                     return notice;
                 }
@@ -312,17 +321,21 @@ async fn establish_source_with(mgr: &mut PeerManager, open: OpenMessage) -> (Tcp
         .expect("the source candidate reports its OPEN");
         mgr.handle_session_notification(notice).await;
     }
-    await_source_established(mgr).await;
-    (client, mgr.peers[&key(SOURCE)].session_id())
+    await_peer_established(mgr, address).await;
+    (client, mgr.peers[&key(address)].session_id())
 }
 
 async fn await_source_established(mgr: &mut PeerManager) {
+    await_peer_established(mgr, SOURCE).await;
+}
+
+async fn await_peer_established(mgr: &mut PeerManager, address: IpAddr) {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             while let Ok(notice) = mgr.session_notify_rx.try_recv() {
                 mgr.handle_session_notification(notice).await;
             }
-            let commands = mgr.peers[&key(SOURCE)].handle().commands_sender();
+            let commands = mgr.peers[&key(address)].handle().commands_sender();
             if PeerHandle::query_state_with(commands, Duration::from_secs(1))
                 .await
                 .is_some_and(|state| state.fsm_state == SessionState::Established)
@@ -683,6 +696,7 @@ fn insert_dialing_source_with_retry(
                 rfc8212_external: false,
                 tcp_ao_protected: false,
                 accepted_dynamic_range: None,
+                next_dynamic_range: None,
                 pending_refresh: false,
                 pending_export_apply: false,
                 tcp_ao_rotation: TcpAoRotationStatus::default(),

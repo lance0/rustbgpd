@@ -1,6 +1,4 @@
-use crate::commands::neighbor::{
-    bare_ip_rpc_address, restore_matching_scoped_address, scope_address,
-};
+use crate::commands::neighbor::{bare_ip_rpc_address, scope_address, scope_row_source};
 use crate::connection::{Connection, MUTATION_RPC_TIMEOUT, mutation_rpc, read_rpc};
 use crate::error::CliError;
 use crate::output::{
@@ -16,9 +14,10 @@ use crate::proto::{
     ExplainAdvertisedRouteRequest, ExplainBestPathRequest, ExplainBestPathResponse,
     ExplainDecision, ExportGateVerdict, FibRouteState, LabeledRouteEntry,
     ListBgpLsRibRoutesRequest, ListBlackholeDiscardsRequest, ListFibRoutesRequest,
-    ListFibRoutesResponse, ListLabeledRibRoutesRequest, ListRejectedRoutesRequest,
-    ListRejectedRoutesResponse, ListRoutesRequest, ListRtcRibRoutesRequest,
-    ListVpnRibRoutesRequest, LookupBestPathRequest, Route, RtcRouteEntry, VpnRouteEntry,
+    ListFibRoutesResponse, ListLabeledRibRoutesRequest, ListPrePolicyRoutesRequest,
+    ListPrePolicyRoutesResponse, ListRejectedRoutesRequest, ListRejectedRoutesResponse,
+    ListRoutesRequest, ListRtcRibRoutesRequest, ListVpnRibRoutesRequest, LookupBestPathRequest,
+    Route, RtcRouteEntry, VpnRouteEntry,
 };
 use serde::Serialize;
 use serde::ser::{SerializeMap, SerializeSeq, Serializer};
@@ -2380,8 +2379,11 @@ pub async fn fib(
     .await?
     .into_inner();
     for route in &mut resp.routes {
-        scope_address(&mut route.peer_address, &route.peer_interface);
-        restore_matching_scoped_address(filters.peer.as_deref(), &mut route.peer_address);
+        scope_row_source(
+            &mut route.peer_address,
+            &route.peer_interface,
+            filters.peer.as_deref(),
+        );
     }
     print_fib_routes(&resp, json, include_fib_page_meta(&filters))
 }
@@ -2414,7 +2416,11 @@ pub async fn bgpls(
         request.page_token = page.next_page_token;
     }
     for route in &mut routes {
-        restore_matching_scoped_address(requested_peer.as_deref(), &mut route.peer_address);
+        scope_row_source(
+            &mut route.peer_address,
+            &route.peer_interface,
+            requested_peer.as_deref(),
+        );
     }
     print_bgpls_routes(&routes, json)
 }
@@ -2466,6 +2472,12 @@ fn family_page_peer(
     Ok(peer)
 }
 
+/// The requested neighbor when it is the source of the rows; an advertised
+/// view names the destination instead.
+fn family_page_source(view: i32, peer: Option<&str>) -> Option<&str> {
+    peer.filter(|_| view != crate::proto::FamilyRouteView::Advertised as i32)
+}
+
 pub async fn vpn_page(
     connection: Connection,
     mut request: crate::proto::ListVpnRibRoutesRequest,
@@ -2481,10 +2493,9 @@ pub async fn vpn_page(
     let mut response = read_rpc("ListVpnRibRoutes", client.list_vpn_rib_routes(request))
         .await?
         .into_inner();
-    if view != crate::proto::FamilyRouteView::Advertised as i32 {
-        for route in &mut response.routes {
-            restore_matching_scoped_address(peer.as_deref(), &mut route.peer_address);
-        }
+    let source = family_page_source(view, peer.as_deref());
+    for route in &mut response.routes {
+        scope_row_source(&mut route.peer_address, &route.peer_interface, source);
     }
     if json {
         output::print_json_pretty(&family_page_json(
@@ -2520,10 +2531,9 @@ pub async fn labeled_page(
     )
     .await?
     .into_inner();
-    if view != crate::proto::FamilyRouteView::Advertised as i32 {
-        for route in &mut response.routes {
-            restore_matching_scoped_address(peer.as_deref(), &mut route.peer_address);
-        }
+    let source = family_page_source(view, peer.as_deref());
+    for route in &mut response.routes {
+        scope_row_source(&mut route.peer_address, &route.peer_interface, source);
     }
     if json {
         output::print_json_pretty(&family_page_json(
@@ -2556,10 +2566,9 @@ pub async fn rtc_page(
     let mut response = read_rpc("ListRtcRibRoutes", client.list_rtc_rib_routes(request))
         .await?
         .into_inner();
-    if view != crate::proto::FamilyRouteView::Advertised as i32 {
-        for route in &mut response.routes {
-            restore_matching_scoped_address(peer.as_deref(), &mut route.peer_address);
-        }
+    let source = family_page_source(view, peer.as_deref());
+    for route in &mut response.routes {
+        scope_row_source(&mut route.peer_address, &route.peer_interface, source);
     }
     if json {
         output::print_json_pretty(&family_page_json(
@@ -2605,7 +2614,11 @@ pub async fn vpn(
         request.page_token = page.next_page_token;
     }
     for route in &mut routes {
-        restore_matching_scoped_address(requested_peer.as_deref(), &mut route.peer_address);
+        scope_row_source(
+            &mut route.peer_address,
+            &route.peer_interface,
+            requested_peer.as_deref(),
+        );
     }
     print_vpn_routes(&routes, json)
 }
@@ -2638,7 +2651,11 @@ pub async fn labeled(
         request.page_token = page.next_page_token;
     }
     for route in &mut routes {
-        restore_matching_scoped_address(requested_peer.as_deref(), &mut route.peer_address);
+        scope_row_source(
+            &mut route.peer_address,
+            &route.peer_interface,
+            requested_peer.as_deref(),
+        );
     }
     print_labeled_routes(&routes, json)
 }
@@ -2670,7 +2687,11 @@ pub async fn rtc(connection: Connection, peer: Option<String>, json: bool) -> Re
         request.page_token = page.next_page_token;
     }
     for route in &mut routes {
-        restore_matching_scoped_address(peer.as_deref(), &mut route.peer_address);
+        scope_row_source(
+            &mut route.peer_address,
+            &route.peer_interface,
+            peer.as_deref(),
+        );
     }
     print_rtc_routes(&routes, json)
 }
@@ -2886,6 +2907,210 @@ fn print_rejected_routes(resp: &ListRejectedRoutesResponse, json: bool) -> Resul
         outln!("{notice}")?;
     }
     Ok(())
+}
+
+/// List the routes a neighbor's session keeps from before import policy:
+/// `rbgp rib received <peer> --pre-policy`. Text output is written page by
+/// page, so a full table is never held here.
+pub async fn pre_policy(
+    connection: Connection,
+    address: &str,
+    family: Option<i32>,
+    limit: Option<u32>,
+    json: bool,
+) -> Result<(), CliError> {
+    let mut client = connection.policy_listing_client();
+    let mut seen_tokens = HashSet::new();
+    let mut request = ListPrePolicyRoutesRequest {
+        peer_address: address.to_string(),
+        afi_safi: family.unwrap_or_default(),
+        ..Default::default()
+    };
+    let mut shown = 0_u32;
+    let mut routes = Vec::new();
+    let mut families: Vec<crate::proto::PrePolicyFamily> = Vec::new();
+    let last = loop {
+        let left = limit.map_or(ROUTE_PAGE_SIZE, |limit| limit - shown);
+        request.page_size = left.min(ROUTE_PAGE_SIZE);
+        let mut page = read_rpc(
+            "ListPrePolicyRoutes",
+            client.list_pre_policy_routes(request.clone()),
+        )
+        .await?
+        .into_inner();
+        check_page_token(&mut seen_tokens, &page.next_page_token)?;
+        scope_address(&mut page.peer_address, &page.peer_interface);
+        // The rows are complete only if every page they came from was.
+        for family in &mut page.families {
+            let gap = |earlier: &&crate::proto::PrePolicyFamily| {
+                earlier.afi_safi == family.afi_safi && !earlier.complete
+            };
+            if family.complete
+                && let Some(earlier) = families.iter().find(gap)
+            {
+                family.clone_from(earlier);
+            }
+        }
+        families.clone_from(&page.families);
+        let rows = std::mem::take(&mut page.routes);
+        if json {
+            shown += u32::try_from(rows.len()).unwrap_or(u32::MAX);
+            routes.extend(rows);
+        } else {
+            let mut stdout = std::io::stdout().lock();
+            if shown == 0 && !rows.is_empty() {
+                write_pre_policy_header(&mut stdout)?;
+            }
+            shown += u32::try_from(rows.len()).unwrap_or(u32::MAX);
+            write_pre_policy_rows(&mut stdout, &rows)?;
+        }
+        if page.next_page_token.is_empty() || limit.is_some_and(|limit| shown >= limit) {
+            break page;
+        }
+        request.page_token.clone_from(&page.next_page_token);
+    };
+    if json {
+        return output::print_json_pretty(&pre_policy_to_json(&last, &routes));
+    }
+    for line in pre_policy_summary(&last, shown) {
+        outln!("{line}")?;
+    }
+    Ok(())
+}
+
+fn write_pre_policy_header(writer: &mut dyn Write) -> std::io::Result<()> {
+    writeln!(
+        writer,
+        "{:<22} {:<8} {:<9} {:<18} {:<10} {:<10} AS Path",
+        "Prefix", "PathId", "Import", "Next Hop", "RPKI", "ASPA"
+    )?;
+    writeln!(writer, "{}", "-".repeat(100))
+}
+
+fn write_pre_policy_rows(
+    writer: &mut dyn Write,
+    rows: &[crate::proto::PrePolicyRoute],
+) -> std::io::Result<()> {
+    for row in rows {
+        let Some(route) = &row.route else { continue };
+        let as_path: Vec<_> = route.as_path.iter().map(ToString::to_string).collect();
+        writeln!(
+            writer,
+            "{:<22} {:<8} {:<9} {:<18} {:<10} {:<10} {}",
+            format!("{}/{}", route.prefix, route.prefix_length),
+            route.path_id,
+            if row.accepted { "accepted" } else { "rejected" },
+            route.next_hop,
+            route.validation_state,
+            route.aspa_state,
+            as_path.join(" "),
+        )?;
+    }
+    writer.flush()
+}
+
+/// What a text listing ends with: whether the rows above are all there is.
+fn pre_policy_summary(page: &ListPrePolicyRoutesResponse, shown: u32) -> Vec<String> {
+    let peer = &page.peer_address;
+    if !page.retention_enabled {
+        return vec![format!(
+            "Pre-policy routes are not kept for {peer} (retain_pre_policy is off)"
+        )];
+    }
+    if !page.session_established {
+        return vec![format!("The session with {peer} is not established")];
+    }
+    let mut lines = Vec::new();
+    if shown == 0 {
+        lines.push(format!("No pre-policy routes for {peer}"));
+    } else if !page.next_page_token.is_empty() {
+        lines.push(format!("{shown} routes shown; more follow"));
+    }
+    for family in &page.families {
+        let name = output::format_family(family.afi_safi);
+        lines.push(if family.complete {
+            let pending = if family.end_of_rib_received {
+                ""
+            } else {
+                " received so far (no End-of-RIB yet)"
+            };
+            format!("{name}: complete, {} routes{pending}", family.routes)
+        } else {
+            format!(
+                "WARNING: {name}: incomplete, {} routes: {}",
+                family.routes, family.detail
+            )
+        });
+    }
+    lines
+}
+
+#[derive(Serialize)]
+struct JsonPrePolicyFamily<'a> {
+    family: &'static str,
+    complete: bool,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    reason: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    action: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    detail: &'a str,
+    routes: u64,
+    ceiling: u64,
+    end_of_rib_received: bool,
+}
+
+#[derive(Serialize)]
+struct JsonPrePolicyRoute<'a> {
+    accepted: bool,
+    #[serde(flatten)]
+    route: JsonRouteRef<'a>,
+}
+
+#[derive(Serialize)]
+struct JsonPrePolicyRoutes<'a> {
+    peer_address: &'a str,
+    retention_enabled: bool,
+    session_established: bool,
+    families: Vec<JsonPrePolicyFamily<'a>>,
+    routes: Vec<JsonPrePolicyRoute<'a>>,
+    /// `--limit` stopped the listing before its end.
+    truncated: bool,
+}
+
+fn pre_policy_to_json<'a>(
+    last: &'a ListPrePolicyRoutesResponse,
+    routes: &'a [crate::proto::PrePolicyRoute],
+) -> JsonPrePolicyRoutes<'a> {
+    JsonPrePolicyRoutes {
+        peer_address: &last.peer_address,
+        retention_enabled: last.retention_enabled,
+        session_established: last.session_established,
+        families: last
+            .families
+            .iter()
+            .map(|family| JsonPrePolicyFamily {
+                family: output::format_family(family.afi_safi),
+                complete: family.complete,
+                reason: &family.reason,
+                action: &family.action,
+                detail: &family.detail,
+                routes: family.routes,
+                ceiling: family.ceiling,
+                end_of_rib_received: family.end_of_rib_received,
+            })
+            .collect(),
+        routes: routes
+            .iter()
+            .filter_map(|row| {
+                Some(JsonPrePolicyRoute {
+                    accepted: row.accepted,
+                    route: JsonRouteRef(row.route.as_ref()?),
+                })
+            })
+            .collect(),
+        truncated: !last.next_page_token.is_empty(),
+    }
 }
 
 pub async fn advertised(
@@ -4288,6 +4513,7 @@ mod tests {
             prefix_len: 0,
             next_hop: "0.0.0.0".to_string(),
             peer_address: "0.0.0.0".to_string(),
+            peer_interface: String::new(),
             as_path: vec![],
             communities: vec![],
             stale: false,
@@ -4302,6 +4528,7 @@ mod tests {
             prefix_len: 96,
             next_hop: "192.0.2.1".to_string(),
             peer_address: "198.51.100.1".to_string(),
+            peer_interface: String::new(),
             as_path: vec![64512],
             communities: vec![],
             stale: false,
@@ -4718,6 +4945,7 @@ mod tests {
             descriptor: vec![2, 205],
             next_hop: "2001:db8::1".into(),
             peer_address: "fe80::2%eth0".into(),
+            peer_interface: String::new(),
             as_path: vec![65001, 65002],
             communities: vec![rustbgpd_wire::COMMUNITY_NO_EXPORT, (65001 << 16) | 7],
             extended_communities: vec![u64::MAX, 5],
@@ -4774,6 +5002,7 @@ mod tests {
             labels: vec![16000, 17000],
             next_hop: "2001:db8::1".into(),
             peer_address: "fe80::2%eth0".into(),
+            peer_interface: String::new(),
             as_path: vec![65001, 65002],
             communities: vec!["NO_EXPORT".into(), "65001:8".into()],
             extended_communities: vec!["RT:65001:9".into(), "SoO:65002:10".into()],
@@ -4827,6 +5056,7 @@ mod tests {
             labels: vec![16001, 17001],
             next_hop: "192.0.2.1".into(),
             peer_address: "192.0.2.2".into(),
+            peer_interface: String::new(),
             as_path: vec![65003, 65004],
             communities: vec!["65003:1".into(), "NO_ADVERTISE".into()],
             extended_communities: vec!["RT:65003:2".into()],
@@ -4869,6 +5099,7 @@ mod tests {
             prefix_len: 96,
             next_hop: "192.0.2.3".into(),
             peer_address: "192.0.2.4".into(),
+            peer_interface: String::new(),
             as_path: vec![65005, 65006],
             communities: vec!["65005:4".into()],
             stale: true,

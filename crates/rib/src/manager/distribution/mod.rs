@@ -35,10 +35,10 @@ use super::helpers::{
     vpn_routes_equal_for_target,
 };
 use super::initial_member_replay::{PacedFallbackCause, PacedJob};
-use super::update_groups::GroupMembership;
 use super::update_groups::admitted_recovery::{
     AdmittedKeyView, AdmittedRecovery, OnReservationRefusal, SnapshotHandle,
 };
+use super::update_groups::{GroupMembership, GroupRibOut};
 use super::{
     AuthoritativeTransitionReceipt, PendingRouteChunk, PendingRoutesReceived,
     PolicyFilteredRouteKey, RibManager, UnicastPrefixPeers,
@@ -268,7 +268,7 @@ impl<P> UnicastDistributionResult<P> {
 /// staging group.
 const MAX_SHARED_UNICAST_PROBE_COHORTS: usize = 8;
 
-/// Maximum length-less (`encoded_lengths = None`, folded-maximum-only)
+/// Maximum length-less (folded-maximum-only)
 /// wire-equivalence cohorts retained per `(group, payload variant)`; total
 /// length-less entries per update group across all payload variants are capped
 /// at `2 * MAX_CLEAN_UNICAST_PROBE_COHORTS` (`256`).
@@ -948,14 +948,20 @@ impl OutboundCommitBatch<'_> {
     }
 }
 
+/// A prestaged length proof alone says nothing about OLD versus NEW.
+/// Only a fenced comparison of this payload can supply a delivery verdict.
+enum ProbeRows {
+    Lengths(Vec<usize>),
+    Maximum,
+    Actions(ActionProof),
+}
+
 struct SharedUnicastProbeCacheEntry {
     announce: Arc<Vec<crate::route::Route>>,
     next_hop_override: Arc<Vec<Option<rustbgpd_policy::NextHopAction>>>,
     source_snapshot: Arc<dyn crate::update::ExactExportSnapshot>,
-    /// Per-row encoded lengths for ordinary/replay ceiling reuse, or `None`
-    /// for folded-maximum-only clean/authoritative cohort entries.
-    encoded_lengths: Option<Vec<usize>>,
-    /// Largest entry of `encoded_lengths`, retained from the probe or computed once:
+    rows: ProbeRows,
+    /// Largest encoded length, retained from the probe or computed once:
     /// the strict-cohort maximum proof consults it once per member, and
     /// re-scanning the full per-route vector per member is quadratic at
     /// fleet scale (measured ~200 ms of fenced actor wall at 700 members
@@ -1001,7 +1007,9 @@ impl SharedUnicastProbeCache {
             .entries
             .iter()
             .filter_map(|entry| {
-                let lengths = entry.encoded_lengths.as_deref()?;
+                let ProbeRows::Lengths(lengths) = &entry.rows else {
+                    return None;
+                };
                 (lengths.len() == announce.len()
                     && Self::entry_matches_payload(entry, announce, next_hop_override))
                 .then_some((entry, lengths))
@@ -1027,6 +1035,20 @@ impl SharedUnicastProbeCache {
         next_hop_override: &Arc<Vec<Option<rustbgpd_policy::NextHopAction>>>,
         target: &dyn crate::update::ExactExportSnapshot,
     ) -> Option<Result<crate::update::ExactExportResult, crate::update::ExactExportError>> {
+        self.reuse_maximum_proof(group_id, announce, next_hop_override, target)
+            .map(|(result, _)| result)
+    }
+
+    fn reuse_maximum_proof(
+        &self,
+        group_id: usize,
+        announce: &Arc<Vec<crate::route::Route>>,
+        next_hop_override: &Arc<Vec<Option<rustbgpd_policy::NextHopAction>>>,
+        target: &dyn crate::update::ExactExportSnapshot,
+    ) -> Option<(
+        Result<crate::update::ExactExportResult, crate::update::ExactExportError>,
+        &ProbeRows,
+    )> {
         let key = Self::payload_key(announce, next_hop_override);
         self.groups
             .get(&group_id)?
@@ -1040,7 +1062,12 @@ impl SharedUnicastProbeCache {
                     entry.source_snapshot.as_ref(),
                     &[entry.encoded_maximum],
                 )?;
-                (results.len() == 1).then(|| results.pop().expect("one result validated above"))
+                (results.len() == 1).then(|| {
+                    (
+                        results.pop().expect("one result validated above"),
+                        &entry.rows,
+                    )
+                })
             })
     }
 
@@ -1054,13 +1081,13 @@ impl SharedUnicastProbeCache {
         announce: Arc<Vec<crate::route::Route>>,
         next_hop_override: Arc<Vec<Option<rustbgpd_policy::NextHopAction>>>,
         source_snapshot: Arc<dyn crate::update::ExactExportSnapshot>,
-        mut encoded_lengths: Option<Vec<usize>>,
+        mut rows: ProbeRows,
         encoded_maximum: usize,
         checkpoint: &mut impl FnMut(),
     ) -> bool {
         let key = Self::payload_key(&announce, &next_hop_override);
         let group = self.groups.entry(group_id).or_default();
-        let has_lengths = encoded_lengths.is_some();
+        let has_lengths = matches!(rows, ProbeRows::Lengths(_));
         let (group_count, group_cap, variant_cap) = if has_lengths {
             (
                 group.total_length_entries,
@@ -1075,7 +1102,7 @@ impl SharedUnicastProbeCache {
             )
         };
         if group_count >= group_cap {
-            if let Some(lengths) = encoded_lengths.as_mut() {
+            if let ProbeRows::Lengths(lengths) = &mut rows {
                 super::retire_vec(lengths, checkpoint);
             }
             return false;
@@ -1088,7 +1115,7 @@ impl SharedUnicastProbeCache {
             }
         });
         if variant_count >= variant_cap {
-            if let Some(lengths) = encoded_lengths.as_mut() {
+            if let ProbeRows::Lengths(lengths) = &mut rows {
                 super::retire_vec(lengths, checkpoint);
             }
             return false;
@@ -1101,7 +1128,7 @@ impl SharedUnicastProbeCache {
             announce,
             next_hop_override,
             source_snapshot,
-            encoded_lengths,
+            rows,
             encoded_maximum,
         });
         if has_lengths {
@@ -1119,7 +1146,7 @@ impl SharedUnicastProbeCache {
             for (_, mut variant) in group.variants.drain() {
                 checkpoint();
                 while let Some(mut entry) = variant.entries.pop() {
-                    if let Some(lengths) = entry.encoded_lengths.as_mut() {
+                    if let ProbeRows::Lengths(lengths) = &mut entry.rows {
                         super::retire_vec(lengths, checkpoint);
                     }
                     checkpoint();
@@ -1404,6 +1431,7 @@ struct PreparedCleanPolicyTransitionPeer {
     sender: tokio::sync::mpsc::Sender<OutboundRouteUpdate>,
     permit: Option<tokio::sync::mpsc::OwnedPermit<OutboundRouteUpdate>>,
     withdrawal: Option<PreparedWithdrawal>,
+    delivery: CleanDelivery,
     /// An rs-control member's rule envelopes when the inventory has rules.
     rules: Option<Box<PreparedRuleEnvelopes>>,
 }
@@ -1907,7 +1935,7 @@ impl CleanPolicyTransitionPhase {
             } => {
                 // The cache shares the proven variants' rows: release its
                 // references first so the variants own the last ones.
-                if !inventory.variants.variants.is_empty() {
+                if inventory.compare_actions || !inventory.variants.variants.is_empty() {
                     probe_cache.retire_with(checkpoint);
                 }
                 (inventory, &mut prepared[..], active_probe.as_deref_mut())
@@ -1979,6 +2007,97 @@ fn clean_inventory_ready(
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum CleanDelivery {
+    #[default]
+    All,
+    Masked,
+    Silent,
+}
+
+/// Record the first needed row rather than a set of source peers. As soon
+/// as a second source contributes, split horizon cannot hide the whole delta.
+#[derive(Clone, Copy, Default)]
+enum NecessaryRows {
+    #[default]
+    None,
+    OneSource(usize),
+    SeveralSources,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ActionProof {
+    needed: NecessaryRows,
+    has_silent: bool,
+    differs: bool,
+}
+
+impl ActionProof {
+    /// Compare only within a probe stride. The sealed source and destination
+    /// do not move at seams; later UPDATEs are delivered separately.
+    fn compare(
+        &mut self,
+        inventory: &mut super::update_groups::CleanPolicyTransitionInventory,
+        old: &GroupRibOut,
+        snapshot: &dyn crate::update::ExactExportSnapshot,
+        range: std::ops::Range<usize>,
+        mut checkpoint: impl FnMut(),
+    ) {
+        let frozen = inventory.action_exclusion.is_some();
+        let mask = Arc::get_mut(&mut inventory.rules).expect("unpublished rule column");
+        for i in range {
+            checkpoint();
+            let row = &inventory.announce[i];
+            let silent = old
+                .table
+                .get(&row.prefix, row.path_id)
+                .is_some_and(|prior| {
+                    if !routes_equal_for_target(prior, row, old.is_ebgp) {
+                        return false;
+                    }
+                    #[cfg(test)]
+                    super::slice_timing::record_work("clean_action_comparisons", 1);
+                    snapshot.unicast_next_hop_actions_equal(
+                        row,
+                        old.nh_override((row.prefix, row.path_id)).as_ref(),
+                        inventory.next_hop_override[i].as_ref(),
+                    )
+                });
+            if frozen {
+                self.differs |= mask[i] != u32::from(silent);
+            } else {
+                mask[i] = u32::from(silent);
+            }
+            if silent {
+                self.has_silent = true;
+            } else {
+                self.needed = match self.needed {
+                    NecessaryRows::None => NecessaryRows::OneSource(i),
+                    NecessaryRows::OneSource(first)
+                        if inventory.announce[first].peer == row.peer =>
+                    {
+                        self.needed
+                    }
+                    _ => NecessaryRows::SeveralSources,
+                };
+            }
+        }
+    }
+
+    fn mixed(self) -> bool {
+        self.has_silent && !matches!(self.needed, NecessaryRows::None)
+    }
+
+    fn delivery(self, peer: PeerId, rows: &[crate::route::Route]) -> CleanDelivery {
+        match self.needed {
+            NecessaryRows::None => CleanDelivery::Silent,
+            NecessaryRows::OneSource(i) if rows[i].peer == peer => CleanDelivery::Silent,
+            _ if self.has_silent => CleanDelivery::Masked,
+            _ => CleanDelivery::All,
+        }
+    }
+}
+
 struct CleanPolicyTransitionProbe {
     peer: PeerId,
     session_id: u64,
@@ -1994,6 +2113,7 @@ struct CleanPolicyTransitionProbe {
     target: CleanProbeTarget,
     cursor: usize,
     encoded_maximum: usize,
+    actions: ActionProof,
 }
 
 type CleanProbePayload = (
@@ -2037,8 +2157,25 @@ impl CleanPolicyTransitionProbe {
         true
     }
 
-    fn into_prepared(self) -> PreparedCleanPolicyTransitionPeer {
-        PreparedCleanPolicyTransitionPeer {
+    fn into_prepared(
+        mut self,
+        inventory: &super::update_groups::CleanPolicyTransitionInventory,
+    ) -> Result<PreparedCleanPolicyTransitionPeer, PacedFallbackCause> {
+        let delivery = if inventory.compare_actions {
+            self.actions.delivery(self.peer, &inventory.announce)
+        } else {
+            CleanDelivery::All
+        };
+        if inventory.compare_actions && delivery != CleanDelivery::Silent {
+            self.permit = Some(
+                self.sender
+                    .clone()
+                    .try_reserve_owned()
+                    .map_err(|_| PacedFallbackCause::WriterUnavailable)?,
+            );
+        }
+        Ok(PreparedCleanPolicyTransitionPeer {
+            delivery,
             peer: self.peer,
             session_id: self.session_id,
             export_policy: self.export_policy,
@@ -2047,7 +2184,7 @@ impl CleanPolicyTransitionProbe {
             permit: self.permit,
             rules: self.rules,
             withdrawal: self.withdrawal,
-        }
+        })
     }
 }
 
@@ -2403,10 +2540,16 @@ impl PendingCleanPolicyTransition {
     ) -> Result<(), String> {
         let pair = self.sealed_pair();
         manager.with_replacement_readiness_age(self.elapsed(), |manager| {
+        let mut unsent = None;
         if let Some(mut phase) = self.phase.take() {
             phase.retire_rule_rows(&mut || {
                 manager.replacement_checkpoint_at("rs_rule_retirement", false);
             });
+            if let CleanPolicyTransitionPhase::ProbeAndPrepare { inventory, .. }
+                | CleanPolicyTransitionPhase::Validate { inventory, .. } = &mut phase
+            {
+                unsent = inventory.take_unsent_actions();
+            }
             phase.retire_with(&mut |force| manager.replacement_checkpoint_at("retirement", force));
             drop(phase);
         }
@@ -2421,6 +2564,9 @@ impl PendingCleanPolicyTransition {
         } else {
             Ok(())
         };
+        if let Some(rows) = unsent {
+            manager.retire_action_payload(rows);
+        }
         manager.reclaim_unused_update_group_policies();
         // Nothing moved: the old group, and a maintained destination's own
         // members, get the keys admitted at seams under their installed
@@ -2817,7 +2963,7 @@ mod shared_unicast_probe_cache_tests {
                 profile,
                 rechecks: Arc::new(AtomicUsize::new(0)),
             }),
-            Some(vec![64; announce.len()]),
+            super::ProbeRows::Lengths(vec![64; announce.len()]),
             64,
             &mut || {},
         )
@@ -2838,7 +2984,7 @@ mod shared_unicast_probe_cache_tests {
                 profile,
                 rechecks: Arc::new(AtomicUsize::new(0)),
             }),
-            None,
+            super::ProbeRows::Maximum,
             64,
             &mut || {},
         )
@@ -3169,7 +3315,7 @@ mod shared_unicast_probe_cache_tests {
             Arc::clone(&announce),
             Arc::clone(&next_hop_override),
             Arc::clone(&snapshot),
-            None,
+            super::ProbeRows::Maximum,
             0,
             &mut || checkpoints += 1,
         ));
@@ -3185,7 +3331,7 @@ mod shared_unicast_probe_cache_tests {
             Arc::clone(&announce),
             Arc::clone(&next_hop_override),
             Arc::clone(&snapshot),
-            Some(vec![192, 256, 256, 64]),
+            super::ProbeRows::Lengths(vec![192, 256, 256, 64]),
             256,
             &mut || checkpoints += 1,
         ));
@@ -3224,6 +3370,7 @@ mod shared_unicast_probe_cache_tests {
             })),
             plan: None,
             target: CleanProbeTarget::Raw,
+            actions: super::ActionProof::default(),
             cursor: 1024,
             encoded_maximum: 256,
         };
@@ -3253,6 +3400,7 @@ mod shared_unicast_probe_cache_tests {
             rules: None,
             plan: None,
             target: CleanProbeTarget::Raw,
+            actions: super::ActionProof::default(),
             cursor: 2048,
             encoded_maximum: 256,
         };
@@ -3731,8 +3879,8 @@ impl ExportGateTrace {
             path_id: self.staged_path_id,
             route_peer: self.best_peer,
             route_path_id: self.best_path_id,
-            // The dry run records the source address only; the unicast
-            // explain answer fills this from the route's provenance.
+            // The dry run records the source peer only; the explain answer
+            // fills this.
             route_peer_interface: None,
             route_type: self.best_route_type,
             reasons,
@@ -4621,7 +4769,7 @@ impl RibManager {
             CleanPolicyTransitionPhase::ProbeAndPrepare {
                 source,
                 destination,
-                inventory,
+                mut inventory,
                 mut cursor,
                 mut probe_cache,
                 mut prepared,
@@ -4717,17 +4865,21 @@ impl RibManager {
                         // and a sibling's full probe of the same `Arc`s proves it.
                         let settled = probe.cursor == 0
                             && (announce.is_empty()
-                                || match probe_cache.reuse_grouped_exact_export_maximum(
+                                || match probe_cache.reuse_maximum_proof(
                                     destination,
                                     &announce,
                                     &next_hop_override,
                                     probe.snapshot.as_ref(),
                                 ) {
-                                    Some(Err(_)) => {
+                                    Some((Err(_), _)) => {
                                         active_probe = Some(probe);
                                         fall_back!(PacedFallbackCause::ExactExport);
                                     }
-                                    Some(Ok(_)) => true,
+                                    Some((Ok(_), ProbeRows::Actions(proof))) => {
+                                        probe.actions = *proof;
+                                        true
+                                    }
+                                    Some((Ok(_), _)) => !inventory.compare_actions,
                                     None => false,
                                 });
                         if !settled {
@@ -4765,42 +4917,48 @@ impl RibManager {
                                         probe.encoded_maximum.max(accepted.encoded_len);
                                 }
                             }
+                            if inventory.compare_actions {
+                                probe.actions.compare(&mut inventory, &manager.group_ribs[&source],
+                                    probe.snapshot.as_ref(), probe.cursor..end, checkpoint);
+                            }
                             probe.cursor = end;
-                            if probe.cursor < announce.len() {
-                                active_probe = Some(probe);
-                            } else {
-                                let encoded_maximum = std::mem::take(&mut probe.encoded_maximum);
-                                // Clean transitions prove strict all-success cohorts via
-                                // `reuse_grouped_exact_export_maximum`, so cold and variant
-                                // entries need no per-row `encoded_lengths` vector.
-                                if probe.target != CleanProbeTarget::Private
-                                    && !probe_cache.store(
-                                        destination,
-                                        announce,
-                                        next_hop_override,
-                                        Arc::clone(&probe.snapshot),
-                                        None,
-                                        encoded_maximum,
-                                        &mut || checkpoint(),
-                                    )
-                                {
+                            if probe.cursor == announce.len() && probe.target != CleanProbeTarget::Private {
+                                let rows = if inventory.compare_actions {
+                                    if probe.actions.mixed() {
+                                        if probe.actions.differs {
+                                            active_probe = Some(probe);
+                                            fall_back!(PacedFallbackCause::InventoryRejected);
+                                        }
+                                        inventory.action_exclusion.get_or_insert_with(|| Arc::new(crate::update::RuleExclusion::every_rule()));
+                                    }
+                                    ProbeRows::Actions(probe.actions)
+                                } else {
+                                    ProbeRows::Maximum
+                                };
+                                if !probe_cache.store(
+                                    destination,
+                                    Arc::clone(&announce),
+                                    next_hop_override,
+                                    Arc::clone(&probe.snapshot),
+                                    rows,
+                                    probe.encoded_maximum,
+                                    &mut || checkpoint(),
+                                ) {
                                     manager.note_paced_fallback(
                                         PacedJob::CleanTransition,
                                         PacedFallbackCause::ProbeCacheCap,
                                         probe.peer,
                                     );
                                 }
-                                if probe.advance() {
-                                    active_probe = Some(probe);
-                                } else {
-                                    prepared.push(probe.into_prepared());
-                                    cursor += 1;
-                                }
                             }
-                        } else if probe.advance() {
+                        }
+                        if (!settled && probe.cursor < announce.len()) || probe.advance() {
                             active_probe = Some(probe);
                         } else {
-                            prepared.push(probe.into_prepared());
+                            match probe.into_prepared(&inventory) {
+                                Ok(member) => prepared.push(member),
+                                Err(cause) => fall_back!(cause),
+                            }
                             cursor += 1;
                         }
                     } else if cursor < pending.replacements.len() {
@@ -4847,6 +5005,7 @@ impl RibManager {
                         };
                         if inventory.announce.is_empty() {
                             prepared.push(PreparedCleanPolicyTransitionPeer {
+                                delivery: CleanDelivery::Silent,
                                 peer,
                                 session_id,
                                 export_policy,
@@ -4858,7 +5017,12 @@ impl RibManager {
                             });
                             cursor += 1;
                         } else {
-                            let Ok(permit) = sender.clone().try_reserve_owned() else {
+                            // An action-only edit may need no writer capacity at all.
+                            let permit = if inventory.compare_actions {
+                                None
+                            } else if let Ok(permit) = sender.clone().try_reserve_owned() {
+                                Some(permit)
+                            } else {
                                 fall_back!(PacedFallbackCause::WriterUnavailable);
                             };
                             let snapshot = snapshot.expect("nonempty announcement payload");
@@ -4903,7 +5067,8 @@ impl RibManager {
                                 export_policy,
                                 snapshot,
                                 sender,
-                                permit: Some(permit),
+                                permit,
+                                actions: ActionProof::default(),
                                 withdrawal,
                                 rules: None,
                                 plan,
@@ -4993,7 +5158,7 @@ impl RibManager {
                         variant.announce.is_empty() == rules.variant_permit.is_none()
                             && rules.private_announce.is_empty() == rules.private_permit.is_none()
                     });
-                    (inventory.announce.is_empty() != member.permit.is_none() || !envelopes_complete)
+                    ((member.delivery == CleanDelivery::Silent) != member.permit.is_none() || !envelopes_complete)
                         .then_some(PacedFallbackCause::CommitRefused)
                 });
                 if let Some(cause) = refusal {
@@ -5090,10 +5255,11 @@ impl RibManager {
                                 announce_rules: Arc::clone(&inventory.rules),
                                 // An rs-control member takes every ruled row
                                 // from its variant or private envelope.
-                                announce_rule_exclusion: member
-                                    .rules
-                                    .is_some()
-                                    .then(|| Arc::clone(&inventory.variants.every_rule)),
+                                announce_rule_exclusion: if member.delivery == CleanDelivery::Masked {
+                                    inventory.action_exclusion.clone()
+                                } else {
+                                    member.rules.is_some().then(|| Arc::clone(&inventory.variants.every_rule))
+                                },
                                 shared_group_encode: Some(Arc::clone(&shared_encode)),
                                 ..OutboundRouteUpdate::default()
                             });
@@ -5209,6 +5375,9 @@ impl RibManager {
                         .policy_transition_stats
                         .route_shell_materializations
                         .saturating_add(materialized_routes);
+                }
+                if let Some(rows) = inventory.take_unsent_actions() {
+                    manager.retire_action_payload(rows);
                 }
                 inventory.retire_with(&mut |force| manager.replacement_checkpoint_at("retirement", force));
                 drop(prepared);
@@ -7000,7 +7169,7 @@ impl RibManager {
                             Arc::clone(&announce),
                             Arc::clone(&next_hop_override),
                             Arc::clone(snapshot),
-                            Some(encoded_lengths),
+                            ProbeRows::Lengths(encoded_lengths),
                             encoded_maximum,
                             &mut || self.replacement_checkpoint(false),
                         );
@@ -11593,7 +11762,7 @@ impl RibManager {
                         Arc::clone(announce),
                         Arc::clone(next_hop_override),
                         Arc::clone(snapshot),
-                        None,
+                        ProbeRows::Maximum,
                         encoded_maximum,
                         &mut || self.replacement_checkpoint(false),
                     ) {
@@ -12011,7 +12180,9 @@ impl RibManager {
         let Some(prestaged) = self.prestaged_inventory.as_mut() else {
             return true;
         };
-        if prestaged.announce.is_empty() {
+        // An action decision needs the sealed OLD row. Probe both together
+        // after repair, rather than recording a length-only proof now.
+        if prestaged.announce.is_empty() || prestaged.compare_actions {
             return true;
         }
         if prestaged.probe.is_none() {
@@ -12082,7 +12253,9 @@ impl RibManager {
         probe: Option<PrestagedTransitionProbe>,
     ) -> SharedUnicastProbeCache {
         let mut cache = SharedUnicastProbeCache::default();
-        if let Some(mut probe) = probe {
+        // Repair can introduce the first action difference after a length
+        // proof was built. Do not let that proof shadow the sealed verdict.
+        if let Some(mut probe) = probe.filter(|_| !inventory.compare_actions) {
             let current = self
                 .peer_export_encoders
                 .get(&probe.peer)
@@ -12108,7 +12281,7 @@ impl RibManager {
                     announce: Arc::clone(&inventory.announce),
                     next_hop_override: Arc::clone(&inventory.next_hop_override),
                     encoded_maximum: probe.maximum_length(),
-                    encoded_lengths: Some(probe.encoded_lengths),
+                    rows: ProbeRows::Lengths(probe.encoded_lengths),
                     source_snapshot: probe.snapshot,
                 };
                 let mut group = SharedUnicastProbeGroupCache::default();
@@ -14755,8 +14928,8 @@ impl RibManager {
                     {
                         self.set_selection_partial_caught_up(peer, false);
                     }
-                    // A drain never runs a peer's resync: its callers skip
-                    // dirty and forced peers.
+                    // A drain never runs a peer's resync, even when the
+                    // close flush checks a dirty receiver's sent rows.
                     // A parked member or a dirty ungrouped ORR peer waiting
                     // for its resync tick still has exact Adj-RIB-Out
                     // admission. For a dirty ORR peer in an ordinary change

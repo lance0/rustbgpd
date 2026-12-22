@@ -6,6 +6,7 @@
 use super::*;
 
 mod prefix_filters;
+mod rolled_back_limit;
 
 use crate::config::{PreparedDatasetGeneration, plan_reload_peer_actions};
 use crate::peer_manager::PeerManagerOperatorQuery;
@@ -688,7 +689,11 @@ async fn a_per_peer_walk_is_undone_over_a_full_mailbox() {
 
 /// Stop the real session's commands at the first one `at` names.
 fn stop_at(mgr: &mut PeerManager, at: fn(&PeerCommand) -> bool) -> Gate {
-    let real = mgr.peers[&key(SOURCE)].handle().commands_sender();
+    stop_peer_at(mgr, SOURCE, at)
+}
+
+fn stop_peer_at(mgr: &mut PeerManager, address: IpAddr, at: fn(&PeerCommand) -> bool) -> Gate {
+    let real = mgr.peers[&key(address)].handle().commands_sender();
     let (relay, mut commands) = mpsc::channel(8);
     let (arrived, reached) = oneshot::channel();
     let (release, released) = oneshot::channel::<()>();
@@ -707,9 +712,9 @@ fn stop_at(mgr: &mut PeerManager, at: fn(&PeerCommand) -> bool) -> Gate {
         }
         Ok(())
     });
-    let session = mgr.peers[&key(SOURCE)].session_id();
+    let session = mgr.peers[&key(address)].session_id();
     let _real = mgr.peers.replace_handle(
-        &key(SOURCE),
+        &key(address),
         PeerHandle::from_parts(relay, relayed),
         session,
     );
@@ -745,7 +750,7 @@ async fn an_export_applies_when_routes_become_held_after_the_import(group: bool)
             config.import_policy = Some(deny_policy_chain());
             config.export_policy = Some(deny_policy_chain());
             let outcome = mgr.hot_update_peer_owned(config).await;
-            let applied = matches!(outcome, OwnedHotUpdatePeerOutcome::Success);
+            let applied = matches!(outcome, OwnedHotUpdatePeerOutcome::Success { .. });
             (applied, format!("{outcome:?}"))
         }
     };
@@ -1530,9 +1535,14 @@ async fn another_session_gets_in_between_two_members_ipv6_tables() {
                     // it can, and then another session sends a message.
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     order.push("table");
-                    other.send(RibUpdate::BeginClose).await.unwrap();
+                    other
+                        .send(RibUpdate::BeginClose {
+                            reply: tokio::sync::oneshot::channel().0,
+                        })
+                        .await
+                        .unwrap();
                 }
-                RibUpdate::BeginClose => order.push("other session"),
+                RibUpdate::BeginClose { .. } => order.push("other session"),
                 RibUpdate::QueryInstalledExportChain { reply, .. } if order.len() == 1 => {
                     let _ = reply.send(None);
                 }

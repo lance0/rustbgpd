@@ -362,13 +362,18 @@ struct RestoredPrimary {
 /// A resolved policy snapshot's walk owns the actor: what it has served at
 /// its seams, and the notifications it holds until it ends.
 pub(super) struct OwnedWalkEvents {
-    /// Notifications that would retire a dynamic peer, and the OPEN of a
+    /// Notifications that would retire a dynamic peer, the end of a session
+    /// task whose changed import the walk is rolling back, and the OPEN of a
     /// retained member's reconnect or collision candidate, whose verdict can
     /// move the member to another RIB identity. Removing a captured peer
-    /// mid-walk, or changing its identity, would make the walk's rollback
-    /// inexact, so they go back on the notification channel when the walk
-    /// ends.
+    /// mid-walk, replacing its session or changing its identity would make
+    /// the walk's rollback inexact, so they go back on the notification
+    /// channel when the walk ends.
     held: Vec<SessionNotification>,
+    /// Peers whose import policy the walk set out to change. Only the
+    /// session that ran the candidate can prove its rollback; a replacement
+    /// cannot (`rollback_session_owns`).
+    changed_imports: BTreeSet<PeerKey>,
     /// Scoped to this walk: only a successor installed with both restored
     /// chains can take over the acknowledging primary's session proof.
     restored_primaries: BTreeMap<PeerKey, RestoredPrimary>,
@@ -740,6 +745,11 @@ pub(crate) enum InternalCommand {
         input: SequentialDeleteInput,
         reply: oneshot::Sender<(OwnedCatalogMutationOutcome, usize)>,
     },
+    /// The disabled neighbors whose session has not taken the stop yet, for
+    /// the receipt of a sequential SIGHUP.
+    PendingStops {
+        reply: oneshot::Sender<Vec<PeerKey>>,
+    },
     /// ADR-0142 preflight of a SIGHUP candidate, before the reload route's
     /// first effect outside the peer manager. Acceptance holds the
     /// candidate's static link-local addresses closed to learned endpoints
@@ -857,6 +867,8 @@ struct ManagedPeerState {
     /// the live matcher changes later, giving transaction planning a stable
     /// target key for established dynamic sessions.
     accepted_dynamic_range: Option<AcceptedDynamicRange>,
+    /// The range that accepts this dynamic member again after a queued reset.
+    next_dynamic_range: Option<AcceptedDynamicRange>,
     /// Tracks unfired Route Refresh intent across calls. Set in any
     /// of three places that can leave a refresh undelivered:
     /// (1) `soft_reset_in` returned Err (session not reachable for
@@ -916,6 +928,12 @@ struct ManagedPeerState {
 }
 
 impl ManagedPeerState {
+    /// The range this dynamic member belongs to once its session ends: its
+    /// retained routes, drain and admin state carry over to that range.
+    fn carry_over_range(&self) -> Option<&AcceptedDynamicRange> {
+        (self.next_dynamic_range.as_ref()).or(self.accepted_dynamic_range.as_ref())
+    }
+
     /// Whether this peer already runs `import`/`export` with no follow-up
     /// owed. A reload generation and an honor-knob re-drive retarget exactly
     /// the peers for which this is false.
@@ -969,7 +987,7 @@ struct PendingInbound {
 }
 
 #[cfg(test)]
-type CommandHook = Arc<dyn Fn(&PeerManagerCommand) + Send + Sync>;
+type CommandHook = Arc<dyn Fn(&PeerManager, &PeerManagerCommand) + Send + Sync>;
 
 /// Manages the lifecycle of all peer sessions.
 ///
@@ -987,6 +1005,8 @@ pub struct PeerManager {
     /// config reconciliation until explicit enable or one configured restart
     /// attempt reaches its deadline; a failed attempt remains latched down.
     max_prefix_latches: HashMap<PeerKey, MaxPrefixLatch>,
+    /// Tightened shutdown limits, only for the duration of a hot cohort.
+    limit_rollback: BTreeMap<PeerKey, lifecycle::LimitRollback>,
     /// Session-task crashes per neighbor, owned by the manager for the same
     /// reason: they outlive each session, and a latched entry keeps the
     /// neighbor disabled until explicit enable.
@@ -1146,6 +1166,11 @@ pub struct PeerManager {
     /// in this window so candidate-only ranges cannot create live peers before
     /// the candidate is durable.
     config_snapshot_staged: bool,
+    /// The enabled state an operator last asked for, for each neighbor
+    /// enabled or disabled while the stage is open. These commands do not
+    /// wait for a transaction, so its rollback must restore that state, not
+    /// the captured one.
+    staged_operator_admin: std::collections::BTreeMap<PeerKey, bool>,
     /// The first displaced snapshot and gate capture survive a superseding
     /// stage. Its candidate was never the live sessions' rollback target.
     staged_snapshot_prior: Option<Arc<Config>>,
@@ -1232,6 +1257,10 @@ pub struct PeerManager {
     /// are skipped lazily when the bounded table needs to evict.
     dead_lettered_pending_order: VecDeque<IpAddr>,
     next_session_id: u64,
+    /// `next_session_id` at the last snapshot commit, which reopens dynamic
+    /// accepts. The transaction resets its dynamic members in a later
+    /// command, and leaves alone those accepted in between.
+    sessions_before_commit: u64,
     /// Globally committed TCP-AO inventory generation. Protected accepts from
     /// a newer listener generation are rejected until established-session
     /// rotation convergence commits the same generation here.
@@ -1873,6 +1902,7 @@ impl PeerManager {
         }
         self.owned_walk = Some(OwnedWalkEvents {
             held: Vec::new(),
+            changed_imports: BTreeSet::new(),
             restored_primaries: BTreeMap::new(),
             served_at: tokio::time::Instant::now(),
             gap_max: Duration::ZERO,
@@ -1920,8 +1950,8 @@ impl PeerManager {
     }
 
     /// Whether the walk that owns the actor holds the end of `peer`'s
-    /// session task: the peer has no session and is retired when the walk
-    /// ends.
+    /// session task: the peer has no session, and is retired or given a new
+    /// one when the walk ends.
     pub(super) fn owned_walk_holds_task_exit(&self, peer: &PeerKey) -> bool {
         let Some(session) = self.peers.get(peer).map(ManagedPeer::session_id) else {
             return false;
@@ -1931,6 +1961,16 @@ impl PeerManager {
                 matches!(held, SessionNotification::TaskExited { session_id, .. } if *session_id == session)
             })
         })
+    }
+
+    /// Whether the walk that owns the actor is rolling back an import policy
+    /// change of `peer`.
+    pub(super) fn rolling_back_import_of(&self, peer: &PeerKey) -> bool {
+        self.operator_read_seam == OperatorReadSeam::Rollback
+            && self
+                .owned_walk
+                .as_ref()
+                .is_some_and(|walk| walk.changed_imports.contains(peer))
     }
 
     /// Count one session notification or lifecycle event handled while a
@@ -2448,6 +2488,7 @@ impl PeerManager {
             deferred_rib: DeferredRibUpdates::default(),
             dampening_control_failed: false,
             max_prefix_latches: HashMap::new(),
+            limit_rollback: BTreeMap::new(),
             session_crashes: HashMap::new(),
             bmp_excluded: BTreeSet::new(),
             next_max_prefix_restart_deadline: None,
@@ -2497,6 +2538,7 @@ impl PeerManager {
             policy_events_tx,
             policy_event_history: VecDeque::new(),
             config_snapshot_staged: false,
+            staged_operator_admin: std::collections::BTreeMap::new(),
             staged_snapshot_prior: None,
             staged_conditional_prior: None,
             staged_policy_routes_prior: None,
@@ -2524,6 +2566,7 @@ impl PeerManager {
             dead_lettered_pending: HashMap::new(),
             dead_lettered_pending_order: VecDeque::new(),
             next_session_id: 1,
+            sessions_before_commit: u64::MAX,
             tcp_ao_generation: rustbgpd_transport::TcpAoRotationGeneration::STARTUP,
             tcp_ao_rotation: rustbgpd_transport::TcpAoRotationStatus::default(),
             tcp_ao_desired_inventory: None,
@@ -2726,6 +2769,7 @@ impl PeerManager {
         // pinned by the build_transport_config field-threading test.
         transport.interpret_rfc1997 = config.interpret_rfc1997;
         transport.accept_origin_validation_state = config.accept_origin_validation_state;
+        transport.retain_pre_policy = config.retain_pre_policy;
         // RFC 7947 §2.3.2: resolved in config (default
         // route_server_client); same field-threading hazard as the
         // knobs above — without this line control communities are
@@ -2968,7 +3012,7 @@ impl PeerManager {
     async fn dispatch_command(&mut self, cmd: PeerManagerCommand) -> ControlFlow<()> {
         #[cfg(test)]
         if let Some(hook) = &self.test_command_hook {
-            hook(&cmd);
+            hook(self, &cmd);
         }
         self.operator_read_seam = OperatorReadSeam::Unfenced;
         // Every arm's future is a slot of this one poll frame in an
@@ -2976,7 +3020,13 @@ impl PeerManager {
         // call. The large ones are built on the heap ([`boxed`]).
         match cmd {
             PeerManagerCommand::EnablePeerOwned { peer, reply } => {
-                let outcome = self.enable_peer_owned(peer).await;
+                let outcome = self.enable_peer_owned(peer.clone()).await;
+                if matches!(
+                    outcome,
+                    rustbgpd_api::peer_types::OwnedDampeningControlOutcome::Applied
+                ) {
+                    self.note_operator_admin(peer, true);
+                }
                 let _ = reply.send(outcome);
             }
             PeerManagerCommand::DisableDampeningCapacity { notice, reply } => {
@@ -3361,8 +3411,13 @@ impl PeerManager {
                     self.reap_retired_policy_routes(&prior);
                 }
                 self.finish_snapshot_stage();
+                self.sessions_before_commit = self.next_session_id;
                 self.reconcile_stale_dynamic_max_prefix_restarts();
+                // Members the transaction resets run the old import policy
+                // until then. One that ends first must still be claimed.
+                let until_reset = self.retention.claim_on_retirement.clone();
                 let result = boxed(|| self.commit_import_retention()).await;
+                self.retention.claim_on_retirement = until_reset;
                 let _ = reply.send(result.map_err(|failure| failure.code));
             }
             PeerManagerCommand::RuntimeConfigSnapshot { reply } => {
@@ -3415,9 +3470,19 @@ impl PeerManager {
                 purge_ranges,
                 reply,
             } => {
-                let outcome = self
-                    .bounce_dynamic_peers_for_ranges(&ranges, &purge_ranges)
+                let mut outcome = self
+                    .bounce_dynamic_peers_for_ranges(
+                        &ranges,
+                        &purge_ranges,
+                        self.sessions_before_commit,
+                    )
                     .await;
+                // A member that ended after the commit never got the reset:
+                // withdraw what it left behind.
+                self.retention.claim_on_retirement.clear();
+                if let Err(unsettled) = boxed(|| self.settle_snapshot_imports()).await {
+                    outcome.not_withdrawn = unsettled;
+                }
                 let _ = reply.send(outcome);
             }
             PeerManagerCommand::StageFibTables { tables, reply } => {
@@ -3439,7 +3504,10 @@ impl PeerManager {
                 let _ = reply.send(self.has_peer_address(address));
             }
             PeerManagerCommand::EnablePeer { peer, reply } => {
-                let result = self.enable_peer(peer).await;
+                let result = self.enable_peer(peer.clone()).await;
+                if result.is_ok() {
+                    self.note_operator_admin(peer, true);
+                }
                 let _ = reply.send(result);
             }
             PeerManagerCommand::DisablePeer {
@@ -3447,7 +3515,9 @@ impl PeerManager {
                 reason,
                 reply,
             } => {
-                let result = boxed(|| self.disable_peer(peer, reason)).await;
+                let result = boxed(|| self.disable_peer(peer.clone(), reason)).await;
+                // The peer is disabled even if its session failed to stop.
+                self.note_operator_admin(peer, false);
                 let _ = reply.send(result);
             }
             PeerManagerCommand::ResetPeer {
@@ -3467,7 +3537,7 @@ impl PeerManager {
                 reply,
             } => {
                 let result = self
-                    .soft_reset_in_reporting_delivery(peer, families)
+                    .soft_reset_in_reporting_delivery(peer, families, false)
                     .await
                     .map_err(lifecycle::soft_reset_in_status_error);
                 let _ = reply.send(result);
@@ -3574,7 +3644,7 @@ impl PeerManager {
             PeerManagerCommand::HotUpdatePeer { config, reply } => {
                 let policy_routes_prior = self.installed_policy_routes_reachability();
                 let outcome = boxed(|| self.hot_update_peer_owned(config)).await;
-                if matches!(&outcome, OwnedHotUpdatePeerOutcome::Success) {
+                if matches!(&outcome, OwnedHotUpdatePeerOutcome::Success { .. }) {
                     self.reap_retired_policy_routes(&policy_routes_prior);
                 }
                 let _ = reply.send(outcome);
@@ -3657,6 +3727,14 @@ impl PeerManager {
                     None => Some(SessionQueryOutcome::SessionGone),
                 };
                 let _ = reply.send(result);
+            }
+            PeerManagerCommand::GetPrePolicyReader { peer, reply } => {
+                let reader = self
+                    .peers
+                    .get(&peer)
+                    .filter(|_| self.stale_neighbor_scope(&peer).is_none())
+                    .map(|managed| managed.handle().pre_policy_reader());
+                let _ = reply.send(reader);
             }
             PeerManagerCommand::GetPolicy { name, reply } => {
                 let _ = reply.send(named_policy_from_config(&self.current_config, &name));
@@ -3819,8 +3897,17 @@ impl PeerManager {
         }
     }
 
+    /// Record an operator's enable or disable of `peer` while a config stage
+    /// is open.
+    fn note_operator_admin(&mut self, peer: PeerKey, enabled: bool) {
+        if self.config_snapshot_staged && self.peers.contains_key(&peer) {
+            self.staged_operator_admin.insert(peer, enabled);
+        }
+    }
+
     fn finish_snapshot_stage(&mut self) {
         self.config_snapshot_staged = false;
+        self.staged_operator_admin.clear();
         self.staged_snapshot_prior = None;
         self.staged_conditional_prior = None;
     }
@@ -3864,6 +3951,8 @@ impl PeerManager {
         self.dynamic_ranges = Self::parse_dynamic_ranges(&self.current_config);
         self.retention.admission_dirty = true;
         self.config_snapshot_staged = true;
+        // A stage whose caller went away is superseded, not finished.
+        self.staged_operator_admin.clear();
         self.metrics.record_policy_generation_loaded();
         Ok(TransactionConfigRollbackToken {
             previous,
@@ -4018,6 +4107,11 @@ impl PeerManager {
                         Some(InternalCommand::PreflightReloadGeneration { candidate, route, reply }) => {
                             let _ = reply.send(self.preflight_reload_generation(&candidate, route));
                         }
+                        Some(InternalCommand::PendingStops { reply }) => {
+                            let mut pending: Vec<_> = self.peers.keys().cloned().collect();
+                            pending.retain(|peer| self.peers.late_stop_pending(peer));
+                            let _ = reply.send(pending);
+                        }
                         Some(InternalCommand::SequentialCatalogDelete { input, reply }) => {
                             let result = boxed(|| self.sequential_catalog_delete(input)).await;
                             let _ = reply.send(result);
@@ -4075,7 +4169,7 @@ impl PeerManager {
                         self.metrics.record_policy_generation_loaded();
                             let result = boxed(|| self.settle_snapshot_imports()).await;
                             if let Some(ack) = ack {
-                                let _ = ack.send(result);
+                                let _ = ack.send(result.map_err(|failed| failed.join("; ")));
                             }
                         }
                         Some(InternalCommand::PlanAcceptedTransactionConfig {

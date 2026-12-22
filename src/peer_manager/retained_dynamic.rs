@@ -126,8 +126,9 @@ pub(super) enum ImportEdit<'a> {
 
 /// The checks that end each retention.
 pub(super) struct RetentionChecks {
-    /// Sessions still on the old policy between Stage and Apply, or ending
-    /// with replay debt after Apply. Only their own retirement binds a claim.
+    /// Sessions still on the old policy between Stage and Apply, or between
+    /// a commit and the reset it owes them, or ending with replay debt after
+    /// Apply. Only their own retirement binds a claim.
     pub(super) claim_on_retirement: HashSet<u64>,
     /// A reconnect can replace the retention before commit. Keep the original
     /// handle and supplier watermark, never just the address or latest owner.
@@ -196,7 +197,7 @@ impl PeerManager {
         retired: (RibRegistrationState, u64),
         import_claim_predates_change: bool,
     ) -> bool {
-        let Some(accepted) = managed.accepted_dynamic_range.clone() else {
+        let Some(accepted) = managed.carry_over_range().cloned() else {
             return false;
         };
         self.retain_dynamic_identity_inner(
@@ -673,8 +674,7 @@ impl PeerManager {
         if include_primaries {
             for managed in self.peers.values() {
                 if managed
-                    .accepted_dynamic_range
-                    .as_ref()
+                    .carry_over_range()
                     .is_some_and(|range| changed(range, managed.import_policy.as_ref()))
                 {
                     self.retention

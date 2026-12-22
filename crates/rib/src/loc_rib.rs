@@ -437,6 +437,20 @@ impl LocRib {
         }
     }
 
+    /// Copy a selected route's staleness to its stored winner when nothing
+    /// else about the selection changed. As in [`Self::recompute`], a flag
+    /// that leaves the preference tier alone is not a change.
+    pub(crate) fn copy_winner_staleness(&mut self, route: &Route) {
+        if let Some((best, _)) = self.routes.get_mut(&route.prefix)
+            && best.peer == route.peer
+            && best.path_id == route.path_id
+            && stale_rank(best) != stale_rank(route)
+        {
+            best.is_stale = route.is_stale;
+            best.is_llgr_stale = route.is_llgr_stale;
+        }
+    }
+
     pub(crate) fn start_registration_scan(&mut self) {
         let scans = self.registration_scans.get_or_insert_with(Box::default);
         assert!(scans.build.is_none(), "one group build at a time");
@@ -464,6 +478,14 @@ impl LocRib {
             .expect("fresh private scan");
         debug_assert!(scan.repairs.is_empty() && scan.displaced.is_none());
         scan.track_candidates = true;
+    }
+
+    /// Whether a private group build depends on every candidate path.
+    pub(crate) fn tracks_registration_candidates(&self) -> bool {
+        self.registration_scans
+            .as_ref()
+            .and_then(|scans| scans.build.as_ref())
+            .is_some_and(|scan| scan.track_candidates)
     }
 
     fn candidate_registration_scan(&mut self) -> Option<&mut RegistrationScan> {

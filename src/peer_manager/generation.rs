@@ -46,6 +46,9 @@ pub(crate) struct ReloadGenerationReceipt {
     pub(crate) replaced: usize,
     pub(crate) added: usize,
     pub(crate) removed: usize,
+    /// Peers this generation disabled whose sessions have not taken the stop
+    /// yet.
+    pub(crate) stops_pending: Vec<PeerKey>,
     /// The dataset handles the generation runs, when it bound changed
     /// contents to new ones instead of publishing them in place.
     pub(crate) datasets: Option<rustbgpd_policy::datasets::DatasetBindings>,
@@ -57,7 +60,11 @@ impl std::fmt::Display for ReloadGenerationReceipt {
             formatter,
             "policy_updated={} hot_updated={} replaced={} added={} removed={}",
             self.policy_updated, self.hot_updated, self.replaced, self.added, self.removed
-        )
+        )?;
+        if !self.stops_pending.is_empty() {
+            write!(formatter, " stops_pending={}", self.stops_pending.len())?;
+        }
+        Ok(())
     }
 }
 
@@ -299,8 +306,17 @@ impl PeerManager {
         actions: Vec<ReloadPeerAction>,
         datasets: PreparedDatasetGeneration,
     ) -> ReloadGenerationOutcome {
-        let outcome =
+        let enabled = self.enabled_before_change();
+        let mut outcome =
             Box::pin(self.apply_held_reload_generation(candidate, actions, datasets)).await;
+        Box::pin(self.finish_limit_rollback(
+            enabled,
+            match &mut outcome {
+                ReloadGenerationOutcome::FullyCompensated(message) => Some(message),
+                _ => None,
+            },
+        ))
+        .await;
         if matches!(outcome, ReloadGenerationOutcome::Applied(_)) {
             self.finish_snapshot_stage();
             self.staged_policy_routes_prior = None;
@@ -457,7 +473,9 @@ impl PeerManager {
         // The snapshot can fail before any runtime-config step. Give its
         // own compensation both sides of every coupled import install.
         for (next, _) in &resolved.hot {
-            let peer = PeerKey::new(next.address, next.interface.clone());
+            // Capture before step 1: a joint policy install can trip the
+            // limit and roll back before the hot-knob priors even exist.
+            let peer = self.capture_limit_rollback(next);
             // Only the snapshot's resolved import can own these limits.
             // A raw dynamic group edit can differ solely in unused sets.
             if !resolved.retiring.contains(&peer)
@@ -593,12 +611,13 @@ impl PeerManager {
         conditional: rustbgpd_rib::ConditionalAdvertisementSet,
         dependents: Vec<DatasetDependent>,
     ) -> ReloadGenerationOutcome {
-        let receipt = ReloadGenerationReceipt {
+        let mut receipt = ReloadGenerationReceipt {
             policy_updated: resolved.policy_targets.len(),
             hot_updated: resolved.hot.len(),
             replaced: resolved.replace.len(),
             added: resolved.add.len(),
             removed: resolved.remove.len(),
+            stops_pending: Vec::new(),
             datasets: (changed_datasets.is_empty() && !loaded_datasets.is_empty())
                 .then(|| candidate.policy.dataset_bindings.clone()),
         };
@@ -797,7 +816,10 @@ impl PeerManager {
                 )
                 .await
             {
-                OwnedHotUpdatePeerOutcome::Success => {
+                OwnedHotUpdatePeerOutcome::Success { stop_pending } => {
+                    if stop_pending {
+                        receipt.stops_pending.push(peer);
+                    }
                     applied.hot_priors.push((prior, latch));
                     self.drain_operator_queries(OperatorReadAdmission::Served)
                         .await;
@@ -972,6 +994,7 @@ impl PeerManager {
             }
         }
         self.metrics.record_policy_generation_loaded();
+        (receipt.stops_pending).retain(|peer| self.peers.late_stop_pending(peer));
         self.publish_reload_generation_events(&prior_config, receipt.policy_updated);
         info!(%receipt, "reload generation applied");
         ReloadGenerationOutcome::Applied(receipt)
@@ -1333,6 +1356,7 @@ impl PeerManager {
         }
         for (prior, latch) in applied.hot_priors.into_iter().rev() {
             let peer = PeerKey::new(prior.address, prior.interface.clone());
+            let disabled = prior.restore_admin_enabled == Some(false);
             let step_reads = Self::unwind_read_admission(
                 &failures,
                 "a failed earlier restoration can leave neighbor state inconsistent",
@@ -1347,8 +1371,8 @@ impl PeerManager {
                 )
                 .await
             {
-                Ok(()) => {
-                    self.restore_max_prefix_latch(&peer, latch);
+                Ok(_) => {
+                    self.restore_max_prefix_latch(&peer, latch, disabled);
                     self.drain_operator_queries(step_reads).await;
                 }
                 Err(error) => failures.push(format!("restore hot update {peer}: {error}")),

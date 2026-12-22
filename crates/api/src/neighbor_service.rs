@@ -3310,22 +3310,7 @@ mod tests {
     fn reads_report_the_configured_mode_and_the_negotiated_asn() {
         let mut info = peer_info("10.0.0.9".parse().unwrap());
         info.remote_asn = 65009; // learned from OPEN
-        info.negotiated_session = Some(rustbgpd_transport::NegotiatedSessionState {
-            bmp_peer_up_pending: false,
-            local_address: None,
-            hold_time: 90,
-            keepalive_interval: 30,
-            remote_router_id: "192.0.2.9".parse().unwrap(),
-            four_octet_as: true,
-            families: Vec::new(),
-            add_path_receive_families: Vec::new(),
-            peer_route_refresh: false,
-            peer_enhanced_route_refresh: false,
-            peer_extended_message: false,
-            outbound_max_message_bytes: rustbgpd_wire::MAX_MESSAGE_LEN,
-            notification_graceful_restart: false,
-            graceful_restart: None,
-        });
+        info.negotiated_session = Some(crate::test_support::negotiated_session("127.0.0.1", None));
         info.negotiated_remote_asn = Some(65009);
         for (mode, proto_mode, asn) in [
             (RemoteAsnMode::Numeric, proto::RemoteAsnMode::Numeric, 65009),
@@ -6314,6 +6299,10 @@ mod tests {
         info.negotiated_session = Some(rustbgpd_transport::NegotiatedSessionState {
             bmp_peer_up_pending: false,
             local_address: Some("127.0.0.1".parse().unwrap()),
+            import_next_hop_self: rustbgpd_transport::PrePolicyNextHopSelf {
+                ipv4: "127.0.0.1".parse().unwrap(),
+                ipv6: None,
+            },
             hold_time: 0,
             keepalive_interval: 0,
             remote_router_id: "192.0.2.7".parse().unwrap(),
@@ -6321,6 +6310,7 @@ mod tests {
             families: vec![(Afi::Ipv6, Safi::Unicast)],
             add_path_receive_families: Vec::new(),
             peer_route_refresh: false,
+            import_replay_available: false,
             peer_enhanced_route_refresh: false,
             peer_extended_message: false,
             outbound_max_message_bytes: rustbgpd_wire::MAX_MESSAGE_LEN,

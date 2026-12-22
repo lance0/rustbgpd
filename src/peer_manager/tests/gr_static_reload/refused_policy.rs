@@ -151,7 +151,7 @@ fn class_of<T: std::fmt::Debug>(result: &Result<T, PolicySnapshotApplyError>) ->
 
 fn hot_class(outcome: &OwnedHotUpdatePeerOutcome) -> Class {
     match outcome {
-        OwnedHotUpdatePeerOutcome::Success => Class::Applied,
+        OwnedHotUpdatePeerOutcome::Success { .. } => Class::Applied,
         OwnedHotUpdatePeerOutcome::RejectedNoEffect(_) => Class::NoEffect,
         OwnedHotUpdatePeerOutcome::KnownDivergence(_) => Class::Fences,
     }

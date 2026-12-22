@@ -66,7 +66,7 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
 - The `NO_EXPORT` gate deliberately outranks RFC 9494 LLGR export eligibility:
   a route RECEIVED already carrying `NO_EXPORT` (the upstream §4.6 stale form
   is `LLGR_STALE` + `NO_EXPORT`) is suppressed toward eBGP peers in honor mode
-  even where the peer advertised the LLGR capability for the family. RFC 1997
+  even where the peer advertised the LLGR capability. RFC 1997
   is a MUST; LLGR eligibility only makes a stale route *deliverable*, it does
   not override the community's egress restriction.
 - The same predicate covers single-best plus Add-Path for unicast, VPN, and
@@ -417,6 +417,12 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
   the inbound one is closed with Cease 6/7. The one exception is a Graceful
   Restart peer that reconnects while that session is Established; see
   [RFC 4724 §4.2](#42--procedures-for-the-receiving-speaker).
+  A session that was Idle when the inbound connection arrived but establishes
+  before it is replaced is kept too, and the inbound connection is closed
+  without a NOTIFICATION. The same happens if that session does not confirm
+  within 500 ms that it can be replaced, since it may have established.
+- The [TLA+ takeover model](../../formal/session-takeover/README.md) checks
+  how the manager replaces one session with another while both can still act.
 - If the configured session's state cannot be read within the peer-query
   deadline when the inbound connection's OPEN arrives, it is treated as
   possibly Established: it keeps its connection and the inbound one is
@@ -1441,8 +1447,8 @@ deadline, the close is refused and the new connection is closed with Cease
 6/7; the peer retries. A `[[dynamic_neighbors]]` member gets the same takeover
 while its accepting range still admits it (matching prefix, peer group, remote
 AS and TCP-AO protection, outside a staged config transaction), a new accept
-would resolve to the settings the member already runs, and the source is
-within its `[inbound_admission]` rate. After a peer-group edit that applies on
+would resolve to the settings and policies the member already runs, and the
+source is within its `[inbound_admission]` rate. After a peer-group edit that applies on
 the next session, the reconnect is closed at accept instead; the old session
 ends on its own, and the next connection takes the new settings. The range and
 the settings are checked again when the reconnect's OPEN arrives. Closing the
@@ -1655,10 +1661,10 @@ capability is retained and enters the LLGR phase immediately: its routes
 become LLGR-stale, receive the `LLGR_STALE` community, and are swept at that
 family's Long-Lived Stale Time. Families in both capabilities run the GR phase
 first, unless the peer's Restart Time is zero: then every family skips it.
-A peer that sends a GR capability with an empty family list plus LLGR
-is LLGR-capable when at least one family has a non-zero Long-Lived Stale Time,
-and RFC 8538 Notification GR applies to its retention too. A family with both a
-zero Restart Time and a zero Long-Lived Stale Time gets no retention ("none of
+With an empty GR family list, only families with a positive Long-Lived
+Stale Time qualify for retention. RFC 8538 Notification GR applies to
+that retention too. A family with both a zero Restart Time and a zero
+Long-Lived Stale Time gets no retention ("none of
 these procedures would apply"). FRR's default helper-mode OPEN (a GR
 capability with no families and an LLGR capability with a zero stale time)
 therefore gets no route retention from rustbgpd. Notification GR is negotiated
@@ -1667,6 +1673,13 @@ still receives Hard Reset for protective max-prefix and BFD teardown. The
 Hard Reset encapsulates the original Cease reason and its data, preventing
 the helper from retaining rustbgpd's routes after protective teardown.
 An LLGR capability without any GR capability is ignored.
+
+Export depends on the neighbor's capabilities, not its retention timers.
+A peer that sent both GR and LLGR can receive `LLGR_STALE` routes in any
+negotiated family (§4.3), even with no LLGR tuples (§3.1), without the
+`NO_EXPORT` and zero `LOCAL_PREF` applied to non-LLGR iBGP peers (§4.6).
+On reconnect, listing the family with a zero time leaves its original
+LLGR timer running until synchronization or expiry (§4.2).
 
 On re-establishment, a family already in the LLGR phase whose tuple the new
 LLGR capability omits, or whose new OPEN has no LLGR capability (or no GR
@@ -2085,6 +2098,8 @@ or finite.
   Transactions are bounded by deadline and record/byte budgets. The expire
   interval (§6) is enforced at all times, including during an in-flight query
   and a hung connect.
+- The [TLA+ RTR model](../../formal/rtr/README.md) checks version fallback,
+  resets, expiry and the merge of several caches.
 - ASPA over RTR v2 uses 8210bis replacement semantics: announce replaces
   the customer's provider set; withdraw removes the customer ASN.
 - Strict acceptance limits (8210bis-31): per-PDU length is capped at
@@ -2441,15 +2456,17 @@ or finite.
   previously reused for this cause. The data field is empty: RFC 9384
   defines no reason string for the subcode, so the RFC 9003 shutdown
   communication is neither attached on send nor extracted on receipt.
-- **When the daemon sends it.** An Up→Down failure tears down BGP, as
-  does the end of a remote administrative permit while BFD remains Down.
-  A repeated Down report for an unchanged session is not a new failure.
+- **When the daemon sends it.** An Up→Down failure tears down BGP. A
+  repeated Down report for an unchanged session is not a new failure, and
+  neither is an Up packet that arrives after the peer's AdminDown.
   In strict mode, a timeout from Init also tears down BGP, even if BFD
   never reached Up. Switching a live strict neighbor to another configured
   BFD profile can send the same Cease: the replacement BFD session starts
   Down and must permit BGP again. If remote AdminDown ends and BFD enters
   Init, a BGP handshake closes with this Cease but an already established
   BGP session stays up.
+- The [TLA+ BFD model](../../formal/bfd/README.md) checks what two ends of
+  a session report under loss, timer changes, restarts and shutdowns.
 - **Handshake states, not just Established.** BFD Down in OpenSent or
   OpenConfirm also sends the typed Cease, and uniquely among failed
   handshakes it emits `SessionDown` so the shared transport teardown path

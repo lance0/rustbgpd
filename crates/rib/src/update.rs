@@ -1857,8 +1857,9 @@ pub struct ExplainAdvertisedRoute {
     /// ladder selects a route, and for other families.
     pub route_path_id: Option<u32>,
     /// Interface of `route_peer` when it is a scoped (IPv6 link-local)
-    /// neighbor, from the selected unicast route's recorded source
-    /// provenance. `None` for numbered peers and other families.
+    /// neighbor: a unicast route's recorded source provenance, or the
+    /// neighbor's own interface for a VPN or labeled route. `None` for
+    /// numbered peers.
     pub route_peer_interface: Option<Arc<str>>,
     /// Selected best route type.
     pub route_type: Option<rustbgpd_policy::RouteType>,
@@ -2056,6 +2057,9 @@ pub struct ExplainSrv6Argument {
 /// Bounded exact-key EVPN selection and optional export snapshot.
 #[derive(Debug, Clone)]
 pub struct ExplainEvpnRoute {
+    /// The peer table as of this reply, for rendering its handles after the
+    /// RIB moves on.
+    pub peer_scope: PeerScope,
     pub key: EvpnRouteKey,
     pub received_from: Option<PeerId>,
     /// Retained accepted source route; absence is not import-rejection history.
@@ -3547,7 +3551,11 @@ pub enum RibUpdate {
     /// envelope whose private rows withdraw (or move a key they withdraw)
     /// needs channel capacity only, not outbound credit, so the withdrawals
     /// reach the sessions ahead of their Cease.
-    BeginClose,
+    BeginClose {
+        /// Sent after the RIB has tried to queue the owed withdrawals,
+        /// not after the sessions have written them to the wire.
+        reply: oneshot::Sender<()>,
+    },
     /// Return a deleted neighbor's handle to the peer table, after the
     /// `PeerDeleted` that cleaned up its state. The peer manager sends it
     /// once the neighbor is gone for good (not across a reconfigure), so
@@ -3626,12 +3634,9 @@ pub enum RibUpdate {
         /// entries (RFC 5291/5292). Initial advertisement for these families is
         /// gated until the peer sends a ROUTE-REFRESH (RFC 5291 §6).
         negotiated_orf_recv: Vec<(Afi, Safi)>,
-        /// Families for which the peer advertised the Long-Lived Graceful
-        /// Restart capability (RFC 9494). LLGR-stale routes must not be
-        /// advertised to an eBGP peer whose family is absent from this
-        /// list (RFC 9494 §4.3 export restriction); iBGP peers take the
-        /// §4.6 `NO_EXPORT` + `LOCAL_PREF`-0 form instead, applied in
-        /// transport.
+        /// Eligible for LLGR-stale export: all negotiated families when
+        /// the peer sent both GR and LLGR, none otherwise (RFC 9494 §§4.3–4.6).
+        /// The actual tuples for rejoin are in `SetPeerGracefulRestartContext`.
         negotiated_llgr_families: Vec<(Afi, Safi)>,
     },
     /// A negotiated family that the session withheld from `PeerUp`'s
@@ -5163,6 +5168,14 @@ pub enum RibUpdate {
 }
 
 impl RibUpdate {
+    /// For tests that dispatch the turn directly or only inspect intake.
+    #[cfg(test)]
+    pub(crate) fn test_begin_close() -> Self {
+        Self::BeginClose {
+            reply: oneshot::channel().0,
+        }
+    }
+
     /// Charge a route-bearing message to its session's `budget`, one route
     /// per announced or withdrawn entry of any family: a withdrawal fans out
     /// to as many receivers as an announcement. An ORF update costs the
@@ -5430,7 +5443,7 @@ impl RibUpdate {
             Self::PeerDown { .. } => RibActorTurnKind::PeerDown,
             Self::PeerDeleted { .. }
             | Self::LateSessionEnd(_)
-            | Self::BeginClose
+            | Self::BeginClose { .. }
             | Self::RetireEorGraceInterface { .. }
             | Self::ReleasePeer { .. }
             | Self::RebindPeer { .. }

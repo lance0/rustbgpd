@@ -37,11 +37,14 @@ use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
 
+use rustbgpd_policy::datasets::{DatasetData, DatasetSnapshot};
 use rustbgpd_policy::{NextHopAction, PolicyAction, PolicyChain, chain_default_permit_label};
 use rustbgpd_wire::{Afi, BgpRole, LargeCommunity, Prefix, Safi, VpnAddressFamily, VpnRouteKey};
 use tracing::{debug, info, warn};
 
 use super::distribution::OutboundCommitBatch;
+use super::flowspec_validation::prefix_covers;
+use crate::adj_rib_in::AdjRibIn;
 use crate::attr_set::AttrSet;
 use crate::fast_hash::{AddrMap, FastMap, FastState, ShardedMap};
 
@@ -229,8 +232,8 @@ pub(super) struct GroupKey {
     /// classifier keeps VPN/RTC per-client-best combinations on the
     /// per-peer fallback with the existing `per_client_best` reason.
     per_client_best: bool,
-    /// Exact set of families the peer advertised LLGR for (RFC 9494
-    /// export-restriction input), sorted raw `(afi, safi)` values.
+    /// Families eligible for LLGR-stale export (RFC 9494 §4.3),
+    /// sorted raw `(afi, safi)` values.
     llgr_families: Vec<(u16, u8)>,
 }
 
@@ -721,6 +724,8 @@ pub(in crate::manager) struct GroupRibOut {
     /// Non-owning older universe; removed keys stay unadmitted and new OLD
     /// keys use charged sparse additions. Storage lives only in the ledger.
     recovery_snapshot: Option<admitted_recovery::SnapshotHandle>,
+    /// The hinted pool still names exactly the group's unicast keys and slots.
+    recovery_keys_current: bool,
     /// Received RTC/reflection input beside the single post-policy EVPN body.
     pub(in crate::manager) evpn_inputs: FastMap<rustbgpd_wire::EvpnRouteKey, EvpnGroupInput>,
     pub(in crate::manager) evpn_policy_denied:
@@ -1067,6 +1072,7 @@ impl GroupRibOut {
             table: AdjRibOut::with_capacity(GROUP_FILTERED_PLACEHOLDER, capacity)
                 .with_vpn_key_log(),
             recovery_snapshot: None,
+            recovery_keys_current: false,
             evpn_inputs: FastMap::default(),
             evpn_policy_denied: FastMap::default(),
             source_attrs: PolicyRows::default(),
@@ -1307,6 +1313,9 @@ impl GroupRibOut {
     /// Commit one staged delta into the group table, keeping the
     /// source-count and next-hop-override residue in sync.
     fn apply_delta(&mut self, delta: &GroupDelta) {
+        // Only insertions and removals invalidate the pool's inverse positions.
+        // Attribute edits and source flips keep the same key and slot; capture
+        // subtracts today's sources, never a previous member's exclusions.
         let key = (delta.prefix, delta.path_id);
         self.rs_index_proof = None;
         if let Some(log) = &mut self.inventory_log {
@@ -1344,6 +1353,8 @@ impl GroupRibOut {
             if old_peer != Some(route.peer) {
                 if let Some(old_peer) = old_peer {
                     self.dec_source(old_peer, &delta.prefix);
+                } else {
+                    self.recovery_keys_current = false;
                 }
                 self.inc_source(route.peer, &delta.prefix);
             }
@@ -1352,6 +1363,7 @@ impl GroupRibOut {
                 .table
                 .withdraw_returning_peer(&delta.prefix, delta.path_id)
             {
+                self.recovery_keys_current = false;
                 self.dec_source(old_peer, &delta.prefix);
             }
             if !self.source_control_passthrough {
@@ -3014,7 +3026,7 @@ impl RibManager {
         }
         super::with_executor_handoff(|| {
             self.with_replacement_readiness(|manager| {
-                manager.capture_group_admitted_keys_with_readiness(peer, true)
+                manager.capture_group_admitted_keys_with_readiness(peer, true, false)
             })
         });
     }
@@ -3073,7 +3085,11 @@ impl RibManager {
         // Activate the interior checkpoints without admitting other work.
         super::with_executor_handoff(|| {
             self.with_replacement_readiness(|manager| {
-                manager.capture_group_admitted_keys_with_readiness(peer, mark_dirty_on_refusal)
+                manager.capture_group_admitted_keys_with_readiness(
+                    peer,
+                    mark_dirty_on_refusal,
+                    false,
+                )
             })
         })
     }
@@ -3107,7 +3123,14 @@ impl RibManager {
         }
         for (gid, members) in cohorts {
             if let [peer] = members[..] {
-                if self.capture_group_admitted_keys(peer) {
+                // A lone shared-capture candidate needs no cohort walk if
+                // split horizon is its only per-member exclusion.
+                let plain = !self.peer_rs_control.contains_key(&peer);
+                if super::with_executor_handoff(|| {
+                    self.with_replacement_readiness(|manager| {
+                        manager.capture_group_admitted_keys_with_readiness(peer, true, plain)
+                    })
+                }) {
                     captured.push(peer);
                 }
                 continue;
@@ -3299,7 +3322,7 @@ impl RibManager {
         else {
             return begun
                 .into_iter()
-                .filter(|&peer| self.capture_begun_group_admitted_keys(peer, true))
+                .filter(|&peer| self.capture_begun_group_admitted_keys(peer, true, false))
                 .collect();
         };
         #[cfg(test)]
@@ -3341,12 +3364,14 @@ impl RibManager {
         // on it is sealed.
         if !captured.is_empty()
             && let Some(group) = self.group_ribs.get_mut(&gid)
+            && group.recovery_snapshot != capture.handle
         {
+            group.recovery_keys_current = true;
             group.recovery_snapshot = capture.handle;
         }
         self.refresh_group_recovery_gauges();
         for peer in capture.individual {
-            if self.capture_begun_group_admitted_keys(peer, true) {
+            if self.capture_begun_group_admitted_keys(peer, true, false) {
                 captured.push(peer);
             }
         }
@@ -3356,7 +3381,7 @@ impl RibManager {
     /// Test oracle: a proof served by a cohort capture equals the member's
     /// own group projection, key for key.
     #[cfg(test)]
-    fn assert_cohort_proof_matches_own_capture(&self, peer: PeerId) {
+    pub(in crate::manager) fn assert_cohort_proof_matches_own_capture(&self, peer: PeerId) {
         use admitted_recovery::Key;
         let group = &self.group_ribs[&self.grouped_member_of(peer).expect("grouped")];
         let rs_control = self
@@ -3399,6 +3424,7 @@ impl RibManager {
         &mut self,
         peer: PeerId,
         mark_dirty_on_refusal: bool,
+        plain: bool,
     ) -> bool {
         let mut checkpoint = self.group_capture_checkpoint();
         if let Err(error) = self.with_summary_recovery_ledger(None, |ledger, _, _, live| {
@@ -3407,7 +3433,7 @@ impl RibManager {
             self.record_group_recovery_refusal(peer, error, mark_dirty_on_refusal);
             return false;
         }
-        self.capture_begun_group_admitted_keys(peer, mark_dirty_on_refusal)
+        self.capture_begun_group_admitted_keys(peer, mark_dirty_on_refusal, plain)
     }
 
     #[expect(
@@ -3418,6 +3444,7 @@ impl RibManager {
         &mut self,
         peer: PeerId,
         mark_dirty_on_refusal: bool,
+        plain: bool,
     ) -> bool {
         use admitted_recovery::Key;
         let gid = self.grouped_member_of(peer);
@@ -3507,6 +3534,7 @@ impl RibManager {
         } else {
             let mut capture = |ledger: &mut admitted_recovery::AdmittedRecovery,
                                group: Option<&GroupRibOut>,
+                               ribs: &HashMap<PeerId, crate::adj_rib_in::AdjRibIn>,
                                rejected: Option<&HashSet<ExactExportKey>>,
                                limits: Option<
                 &super::outbound_prefix_limits::OutboundPrefixLimits,
@@ -3559,15 +3587,25 @@ impl RibManager {
                         Key::Vpn(key.nlri_key, key.path_id)
                     })
                 };
-                let result = ledger.capture_full_old_with_checkpoint(
-                    peer,
-                    group.recovery_snapshot,
-                    &group.table,
-                    true,
-                    project_uc,
-                    project_vpn,
-                    &mut checkpoint,
-                );
+                let shortcut = if plain {
+                    ledger.capture_plain_old(peer, group, ribs, &mut checkpoint)
+                } else {
+                    Ok(None)
+                };
+                let result = match shortcut {
+                    Ok(Some(outcome)) => Ok(outcome),
+                    // An optional allocation refused once must go straight
+                    // to flat capture, not try to build the same pool twice.
+                    other => ledger.capture_full_old_with_checkpoint(
+                        peer,
+                        group.recovery_snapshot,
+                        &group.table,
+                        other.is_ok(),
+                        project_uc,
+                        project_vpn,
+                        &mut checkpoint,
+                    ),
+                };
                 if let Ok(outcome) = &result {
                     snapshot_handle = outcome.handle;
                 }
@@ -3583,6 +3621,7 @@ impl RibManager {
                     capture(
                         ledger,
                         group,
+                        &manager.ribs,
                         manager.peer_unexportable.get(&peer),
                         manager.outbound_prefix_limits.get(&peer),
                         live,
@@ -3592,6 +3631,7 @@ impl RibManager {
                 capture(
                     &mut self.pending_group_admitted,
                     gid.and_then(|gid| self.group_ribs.get(&gid)),
+                    &self.ribs,
                     self.peer_unexportable.get(&peer),
                     self.outbound_prefix_limits.get(&peer),
                     None,
@@ -3604,10 +3644,11 @@ impl RibManager {
             self.adj_rib_out_commit_stats.group_capture_projections += projections.get();
         }
         if let (Some(gid), Some(handle)) = (gid, snapshot_handle) {
-            self.group_ribs
-                .get_mut(&gid)
-                .expect("captured group")
-                .recovery_snapshot = Some(handle);
+            let group = self.group_ribs.get_mut(&gid).expect("captured group");
+            if group.recovery_snapshot != Some(handle) {
+                group.recovery_keys_current = true;
+                group.recovery_snapshot = Some(handle);
+            }
         }
         if let Err(error) = result {
             self.record_group_recovery_refusal(peer, error, mark_dirty_on_refusal);
@@ -3699,10 +3740,10 @@ impl RibManager {
                     .flatten()
             });
         if let Some(handle) = handle {
-            self.group_ribs
-                .get_mut(&gid)
-                .expect("captured group")
-                .recovery_snapshot = Some(handle);
+            let group = self.group_ribs.get_mut(&gid).expect("captured group");
+            // An empty proof can already own a different, older pool.
+            group.recovery_keys_current &= group.recovery_snapshot == Some(handle);
+            group.recovery_snapshot = Some(handle);
         }
     }
 
@@ -4642,7 +4683,7 @@ impl RibManager {
     /// probes, a handle the swap does not name, an intervening publication,
     /// families other than unicast and VPN, a deferred VPN selection, and
     /// conditional advertisement.
-    fn dataset_swap_bound(
+    pub(in crate::manager) fn dataset_swap_bound(
         &self,
         peers: &[PeerId],
         swaps: &[DatasetSwap],
@@ -4678,7 +4719,9 @@ impl RibManager {
             }
             changed.push((Arc::clone(&swap.prior), current));
         }
-        // The walks below checkpoint once per visited slot or route.
+        let roots = self.dataset_lookup_roots(&changed);
+        // Comparing the lists checkpoints once per entry; the lookups and
+        // walks below once per root and per visited prefix, slot or route.
         let differs = |prefix: Prefix, as_path: Option<&rustbgpd_wire::AsPath>| {
             let origin = as_path.and_then(rustbgpd_wire::AsPath::origin_asn);
             changed.iter().any(|(prior, current)| {
@@ -4693,13 +4736,24 @@ impl RibManager {
             let route_differs = |route: &&Route| differs(route.prefix, route.as_path());
             let vpn_differs = |route: &&VpnRibRoute| differs(route.inner_prefix(), route.as_path());
             for rib in self.ribs.values() {
-                prefixes.extend(
-                    rib.iter_slots()
-                        .inspect(|_| self.replacement_checkpoint(false))
-                        .flatten()
-                        .filter(route_differs)
-                        .map(|route| route.prefix),
-                );
+                if let Some(roots) = &roots {
+                    for root in roots {
+                        self.replacement_checkpoint(false);
+                        prefixes.extend(
+                            rib.prefixes_within(root)
+                                .inspect(|_| self.replacement_checkpoint(false))
+                                .filter(|prefix| differs(*prefix, None)),
+                        );
+                    }
+                } else {
+                    prefixes.extend(
+                        rib.iter_slots()
+                            .inspect(|_| self.replacement_checkpoint(false))
+                            .flatten()
+                            .filter(route_differs)
+                            .map(|route| route.prefix),
+                    );
+                }
                 vpn.extend(
                     rib.iter_vpn_slots()
                         .inspect(|_| self.replacement_checkpoint(false))
@@ -4708,13 +4762,15 @@ impl RibManager {
                         .map(|route| route.key().nlri_key),
                 );
             }
-            prefixes.extend(
-                self.loc_rib
-                    .iter()
-                    .inspect(|_| self.replacement_checkpoint(false))
-                    .filter(route_differs)
-                    .map(|route| route.prefix),
-            );
+            if roots.is_none() {
+                prefixes.extend(
+                    self.loc_rib
+                        .iter()
+                        .inspect(|_| self.replacement_checkpoint(false))
+                        .filter(route_differs)
+                        .map(|route| route.prefix),
+                );
+            }
             vpn.extend(
                 self.loc_rib
                     .iter_vpn()
@@ -4728,6 +4784,51 @@ impl RibManager {
             prefixes,
             vpn,
         })
+    }
+
+    /// The prefixes to look under for the unicast routes `changed` can
+    /// affect, none covering another, or `None` when the candidate and
+    /// Loc-RIB walk must run. A lookup reads route prefixes alone, so every
+    /// changed dataset must be a prefix set, and it reads Adj-RIB-In alone,
+    /// so every best route must still have a candidate there: a held
+    /// selection can keep one whose last candidate has left. Looking under
+    /// more roots than the walk has rows would cost more than the walk.
+    pub(in crate::manager) fn dataset_lookup_roots(
+        &self,
+        changed: &[(Arc<DatasetSnapshot>, Arc<DatasetSnapshot>)],
+    ) -> Option<Vec<Prefix>> {
+        if self.selection_deferred_any() || self.release_owns_selection() {
+            return None;
+        }
+        let rows = self.loc_rib.len()
+            + self
+                .ribs
+                .values()
+                .map(AdjRibIn::unicast_slot_count)
+                .sum::<usize>();
+        let limit = rows / self.ribs.len().max(1);
+        let mut roots = Vec::new();
+        for (prior, current) in changed {
+            let (DatasetData::Prefix(prior), DatasetData::Prefix(current)) =
+                (&prior.data, &current.data)
+            else {
+                return None;
+            };
+            roots.extend(
+                prior
+                    .changed_roots(current)
+                    .inspect(|_| self.replacement_checkpoint(false))
+                    .flatten()
+                    .take(limit + 1),
+            );
+            if roots.len() > limit {
+                return None;
+            }
+        }
+        // A covering prefix sorts before everything under it.
+        roots.sort_unstable();
+        roots.dedup_by(|root, kept| prefix_covers(*kept, *root));
+        Some(roots)
     }
 
     /// The peers a dataset re-evaluation of `peers` must reach (every
@@ -6245,9 +6346,9 @@ fn classify_effective_distribution_mode(
 
 /// What a dataset swap provably changes: the re-evaluation targets and
 /// the unicast prefixes and VPN identities whose export verdict differs.
-struct DatasetSwapBound {
+pub(in crate::manager) struct DatasetSwapBound {
     targets: HashSet<PeerId>,
-    prefixes: HashSet<Prefix>,
+    pub(in crate::manager) prefixes: HashSet<Prefix>,
     vpn: HashSet<VpnRouteKey>,
 }
 

@@ -73,8 +73,8 @@ pub(super) struct FirstGroupBuild {
     other_destination_waits: bool,
     // Optional prepare belongs to the exact source cohort and session that asked.
     prepare_source: Option<(usize, Waiter)>,
-    // Turns this attempt fell behind a waiting command, session end or
-    // rejoin, including a persistent repair tail after discovery.
+    // Turns behind a waiter, or with repairs after discovery for a lone
+    // per-client founder. A new waiter never inherits the latter count.
     behind_turns: u16,
     policy: Option<Box<FirstGroupPolicy>>,
     pcb: Option<Box<pcb::FirstGroupPcb>>,
@@ -219,6 +219,16 @@ impl FirstGroupPolicy {
 }
 
 impl FirstGroupBuild {
+    /// A joining member has no published table yet. Its scan already
+    /// repairs changes from live input. A writer or a different destination
+    /// waiting for this slot must keep its original admission order.
+    pub(super) fn allows_overtake(&self) -> bool {
+        matches!(self.phase, FirstGroupPhase::Scanning(Some(_)))
+            && self.pcb.is_none()
+            && self.writer.is_none()
+            && !self.other_destination_waits
+    }
+
     pub(super) fn paced_job(&self) -> PacedJob {
         if self.reload.is_some() {
             PacedJob::ReloadBuild
@@ -767,6 +777,14 @@ impl RibManager {
             })
     }
 
+    /// Attach after the source or cancelled destination has claimed its slot.
+    pub(super) fn retire_action_payload(&mut self, rows: Vec<crate::route::Route>) {
+        self.optional_destination_retirement
+            .get_or_insert_default()
+            .inventories
+            .push(OptionalInventoryRetirement::unsent(rows));
+    }
+
     /// Charge all retained structures to the same physical page. Completing
     /// this page only releases the slot; another turn starts the next build.
     pub(super) fn advance_optional_destination_retirement(&mut self) -> usize {
@@ -1018,17 +1036,17 @@ impl RibManager {
         gid: usize,
         rejected: Option<Box<RejectedBatchedInventory>>,
     ) {
-        debug_assert!(
-            self.first_group_build.is_none() && !self.optional_destination_retirement_active()
-        );
+        debug_assert!(self.first_group_build.is_none());
         let inventory = self
             .take_destination_inventory_retirement(gid)
             .unwrap_or_default();
         let table = self.detach_memberless_destination(gid, rejected);
-        self.optional_destination_retirement = Some(Box::new(OptionalDestinationRetirement {
-            inventories: smallvec![inventory],
-            detached: smallvec![table],
-        }));
+        // A refused clean transition can leave its unsent payload here before
+        // its closed reply releases the prepared table. Keep both.
+        let owner = self.optional_destination_retirement.get_or_insert_default();
+        debug_assert!(owner.detached.is_empty());
+        owner.inventories.push(inventory);
+        owner.detached.push(table);
     }
 
     /// A writer can defer its only mover. Give the complete table back to
@@ -1199,7 +1217,22 @@ impl RibManager {
 
     /// Look at one waiter per busy turn. A second cold group, or a retry after
     /// overflow, can start under steady ingress without reordering warm joins.
+    /// Once per [`BEHIND_TURNS_BEFORE_SEAL`] turns, walk the queue for a client
+    /// whose table goes out in pages: input that never pauses would otherwise
+    /// hold it back for good.
     pub(super) fn advance_busy_first_group(&mut self, search: &mut usize) {
+        let behind = &mut self.initial_member_replays.registration_behind_turns;
+        *behind = behind.saturating_add(1);
+        // A queue that all waits for replay slots keeps its count until one
+        // frees.
+        if *behind >= BEHIND_TURNS_BEFORE_SEAL
+            && self.pending_route_batches.is_empty()
+            && self.registration_runnable()
+        {
+            self.initial_member_replays.registration_behind_turns = 0;
+            self.walk_pending_registrations(true);
+            return;
+        }
         if self.first_group_build.is_none() {
             // No cold build starts on a busy turn while any replay is due: a
             // retained intent or a held general head, with no writer and no
@@ -1242,6 +1275,18 @@ impl RibManager {
             }
         }
         self.advance_first_group_build();
+    }
+
+    /// Borrow only the registration branch's intake slot, at a batch
+    /// boundary. A higher-priority owner can have arrived since the last page.
+    pub(super) fn pcb_burst_due(&self) -> bool {
+        self.first_group_build.as_ref().is_some_and(|job| {
+            job.pcb.as_ref().is_some_and(|pcb| pcb.boosting())
+                && matches!(job.phase, FirstGroupPhase::Scanning(_))
+                && !job.other_destination_waits
+                && self.pending_route_batches.is_empty()
+                && !self.slow_rejoin_waits_for(job.gid)
+        })
     }
 
     // Keep the existing queue as the authority on pending registrations, even
@@ -1334,7 +1379,7 @@ impl RibManager {
             }
             // A policy mutation already counted its live founder's handoff. A
             // departed or replaced registration has no remaining work to retry.
-            if current
+            let retry = current
                 || self
                     .live_sessions
                     .get(&job.peer)
@@ -1344,8 +1389,10 @@ impl RibManager {
                             && record.registration_wait_since.is_some()
                             && !record.registration_policy_fallback
                             && !record.outbound_tx.is_closed()
-                    })
-            {
+                    });
+            let counted = cause == PacedFallbackCause::Lag
+                && job.pcb.as_ref().is_some_and(|pcb| pcb.reported_lag());
+            if retry && !counted {
                 self.note_paced_fallback(job.paced_job(), cause, job.peer);
             }
             self.clear_first_group_commit_frontier();
@@ -1368,7 +1415,7 @@ impl RibManager {
         if outrun {
             self.seal_first_group_commit_frontier();
         }
-        self.advance_first_group_page(job, allow_finish);
+        self.advance_first_group_page(job, allow_finish, keeps_waiting);
     }
 
     fn first_group_outrun(
@@ -1380,6 +1427,9 @@ impl RibManager {
     ) -> bool {
         if !allow_finish {
             return false;
+        }
+        if let Some(pcb) = &mut job.pcb {
+            pcb.set_contention(keeps_waiting, &mut job.behind_turns);
         }
         if keeps_waiting && job.behind(&self.loc_rib, rejoin || job.other_destination_waits) {
             job.behind_turns = job.behind_turns.saturating_add(1);
@@ -1398,11 +1448,26 @@ impl RibManager {
 
     /// Stage one bounded page. A completed scan can publish only after all
     /// admitted routes and their distribution have reached the commit frontier.
-    fn advance_first_group_page(&mut self, mut job: Box<FirstGroupBuild>, allow_finish: bool) {
+    fn advance_first_group_page(
+        &mut self,
+        mut job: Box<FirstGroupBuild>,
+        allow_finish: bool,
+        keeps_waiting: bool,
+    ) {
         #[cfg(test)]
         let work = super::slice_timing::GroupBuildWork::start();
         if let Some(pcb) = &mut job.pcb {
-            if !pcb.advance(self, &mut job.table, page_memo(&mut job.memo)) {
+            let repairs = self.loc_rib.registration_discovery_finished()
+                && self.loc_rib.registration_scan_status() == RegistrationScanStatus::Scanning;
+            let complete = pcb.advance(self, &mut job.table, page_memo(&mut job.memo));
+            if !keeps_waiting && pcb.finish_turn(&mut job.behind_turns, repairs) {
+                self.note_paced_fallback(
+                    PacedJob::PerClientBestBuild,
+                    PacedFallbackCause::Lag,
+                    job.peer,
+                );
+            }
+            if !complete {
                 self.first_group_build = Some(job);
                 return;
             }

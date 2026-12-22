@@ -722,6 +722,137 @@ fn drain_final_unicast(
     state
 }
 
+#[test]
+fn advertised_validation_per_client_sibling() {
+    advertised_validation_sibling(false);
+}
+
+#[test]
+fn advertised_validation_orr_sibling() {
+    advertised_validation_sibling(true);
+}
+
+fn sibling_client(orr: bool) -> (RibManager, PeerId, mpsc::Receiver<OutboundRouteUpdate>) {
+    let target = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
+    let clients = [(target, Some(vantage_at_node_b()))];
+    let (mut manager, _tx, mut receivers) =
+        setup_orr_pacing_manager(if orr { &clients } else { &[] }, &[], 64);
+    let out = if orr {
+        receivers.pop().unwrap().1
+    } else {
+        let (tx, rx) = mpsc::channel(64);
+        let mut up = lifecycle::test_peer_up(target, 0, tx);
+        let mut chain = deny_default_prefix_chain();
+        let deny = &mut chain.policies[0].policy.entries[0];
+        deny.prefix = None;
+        deny.match_as_path = Some(rustbgpd_policy::AsPathRegex::new("_65003_").unwrap());
+        if let RibUpdate::PeerUp {
+            per_client_best,
+            export_policy,
+            ..
+        } = &mut up
+        {
+            *per_client_best = true;
+            *export_policy = Some(chain);
+        }
+        manager.handle_update(up);
+        assert!(manager.grouped_member_of(target).is_some());
+        rx
+    };
+
+    (manager, target, out)
+}
+
+fn advertised_validation_sibling(orr: bool) {
+    use crate::update::RouteQueryFilter;
+    use rustbgpd_rpki::{AspaRecord, AspaTable, VrpEntry, VrpTable};
+    use rustbgpd_wire::{AspaValidation, AspaValidationContext};
+
+    let (mut manager, target, mut out) = sibling_client(orr);
+    // ASPA Valid and Unknown tie. Path 1 wins locally by ID, but B is
+    // closer to path 2. For the policy case, deny the RPKI winner instead.
+    let vrps = |origins: &[u32]| {
+        Arc::new(VrpTable::new(
+            origins
+                .iter()
+                .map(|&origin_asn| VrpEntry {
+                    prefix: "198.51.100.0".parse().unwrap(),
+                    prefix_len: 24,
+                    max_len: 24,
+                    origin_asn,
+                })
+                .collect(),
+        ))
+    };
+    if !orr {
+        manager.handle_rpki_cache_update(vrps(&[65003]), None);
+    }
+    manager.handle_aspa_cache_update(
+        Arc::new(AspaTable::new(vec![AspaRecord {
+            customer_asn: 65004,
+            provider_asns: vec![65001],
+        }])),
+        None,
+    );
+    let source = Ipv4Addr::new(192, 0, 2, 9);
+    register_test_peer(&mut manager, peer_v4(source), 0);
+    let path = |id, origin, hop| {
+        let mut route = make_route_with_as_path(orr_prefix(), source, vec![65001, origin]);
+        route.path_id = id;
+        route.next_hop = hop;
+        route.aspa_context = crate::route::AspaContextId::intern(AspaValidationContext {
+            neighbor_asn: Some(65001),
+            local_role: None,
+            first_as_check_exempt: false,
+        });
+        route
+    };
+    manager.handle_update(lifecycle::test_session_routes_received(
+        peer_v4(source),
+        0,
+        vec![path(1, 65003, orr_nh_x()), path(2, 65004, orr_nh_y())],
+    ));
+    drain_route_chunks(&mut manager);
+    let verdict = |row: &Route| (row.validation_state, row.aspa_state);
+    let best = manager.loc_rib.get(&orr_prefix_key().0).unwrap();
+    assert_eq!(best.path_id, 1);
+    let sent = drain_final_unicast(&mut out);
+    let sent = &sent[&orr_prefix_key()];
+    assert_eq!(sent.next_hop, orr_nh_y());
+    assert_eq!(sent.aspa_state, AspaValidation::Valid);
+    assert_ne!(verdict(best), verdict(sent));
+    if !orr {
+        assert_eq!(sent.validation_state, RpkiValidation::Invalid);
+    }
+
+    let check = |manager: &mut RibManager, expected| {
+        let filter: RouteQueryFilter = Box::new(move |row| verdict(row) == expected);
+        for predicate in [None, Some(&filter)] {
+            let (reply, mut rx) = oneshot::channel();
+            manager.handle_query_routes_page_versioned(
+                RouteQueryScope::Advertised { peer: target },
+                predicate,
+                None,
+                None,
+                10,
+                reply,
+            );
+            let page = rx.try_recv().unwrap().unwrap();
+            assert_eq!(page.total, 1);
+            assert_eq!(page.routes[0].next_hop, orr_nh_y());
+            assert_eq!(verdict(&page.routes[0]), expected);
+        }
+    };
+    check(&mut manager, verdict(sent));
+    manager.handle_aspa_cache_update(Arc::new(AspaTable::new(vec![])), None);
+    manager.handle_rpki_cache_update(vrps(&[]), None);
+    assert!(out.is_empty(), "verdict-only changes sent an UPDATE");
+    check(
+        &mut manager,
+        (RpkiValidation::NotFound, AspaValidation::Unknown),
+    );
+}
+
 /// THE arc's signature behavior: two RR clients bound to different
 /// vantages receive DIVERGENT bests for the same prefix — each exits
 /// via the next-hop closest to its own IGP location, not the RR's.
@@ -1277,6 +1408,102 @@ async fn bgpls_withdrawal_of_all_links_reverts_orr_peers_to_standard_best() {
         out_a.try_recv().is_err(),
         "client at A already held the standard best — zero messages"
     );
+}
+
+/// A neighbor supplies the topology that makes a client prefer Y over X, and
+/// ends. An UPDATE that adds Y is ranked as in arrival order: it may pass the
+/// neighbor's cleanup, but not a queued session end that takes the topology
+/// away, or the client would be sent Y and then X again.
+#[tokio::test(start_paused = true)]
+async fn an_update_passing_a_topology_supplier_ranks_as_in_arrival_order() {
+    let y = Some(orr_nh_y());
+    // The supplier stays: the client moves to Y.
+    topology_supplier(false, |_| vec![], true, y).await;
+    // Its departure runs, and its cleanup is queued.
+    let cleanup = super::inbound_overtake::deletion::cleanup;
+    topology_supplier(true, |peer| cleanup(peer).into(), true, None).await;
+    // Its session end is queued too, or alone.
+    let down = |peer| RibUpdate::PeerDown {
+        peer,
+        session_id: 0,
+    };
+    let deleted = |peer| std::iter::once(down(peer)).chain(cleanup(peer)).collect();
+    topology_supplier(false, deleted, false, None).await;
+    topology_supplier(false, |peer| vec![down(peer)], false, None).await;
+}
+
+/// Queue `behind` and then Y, behind a table or, if `departing`, behind the
+/// supplier's running departure. `overtakes` says that Y must pass something in
+/// the lane; `sent` is the next hop the client is sent, in both arms.
+async fn topology_supplier(
+    departing: bool,
+    behind: impl Fn(PeerId) -> Vec<RibUpdate>,
+    overtakes: bool,
+    sent: Option<IpAddr>,
+) {
+    let feed = peer_v4(ORR_FEED);
+    for strict in [true, false] {
+        let (tx, rx) = mpsc::channel(64);
+        let cluster = Some(Ipv4Addr::new(10, 255, 0, 1));
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, cluster, BgpMetrics::new());
+        manager.parked.strict_fifo = strict;
+        let actor = tokio::spawn(manager.run_actor());
+        let client = peer_v4(Ipv4Addr::new(10, 0, 0, 3));
+        let mut client = orr_client_peer_up(&tx, client, Some(vantage_at_node_b())).await;
+        for source in [ORR_SRC_X, ORR_SRC_Y] {
+            register_orr_source(&tx, source).await;
+        }
+        tx.send(registering_peer_up(feed, 0)).await.unwrap();
+        feed_square_topology(&tx, ORR_FEED).await;
+        let table = |base: u32, count| {
+            (0..count)
+                .map(|index| Ipv4Prefix::new(Ipv4Addr::from(base + index), 32))
+                .collect::<Vec<_>>()
+        };
+        let own = table(0x0a09_0000, 12_000).into_iter();
+        let own = own.map(|prefix| make_route(prefix, ORR_FEED)).collect();
+        announce_unicast(&tx, ORR_FEED, own).await;
+        let x = |prefix| ibgp_route(prefix, ORR_SRC_X, orr_nh_x());
+        announce_unicast(&tx, ORR_SRC_X, vec![x(orr_prefix())]).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        while client.try_recv().is_ok() {}
+
+        // No await until the actor is to take the first message.
+        if departing {
+            let down = RibUpdate::PeerDown {
+                peer: feed,
+                session_id: 0,
+            };
+            tx.try_send(down).unwrap();
+            tokio::task::yield_now().await;
+        } else {
+            let more = table(0x0a0a_0000, 2_000).into_iter().map(x).collect();
+            announce_unicast(&tx, ORR_SRC_X, more).await;
+        }
+        for update in behind(feed) {
+            tx.try_send(update).unwrap();
+        }
+        let y = ibgp_route(orr_prefix(), ORR_SRC_Y, orr_nh_y());
+        announce_unicast(&tx, ORR_SRC_Y, vec![y]).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        drop(tx);
+        let manager = actor.await.unwrap();
+        let passed = super::inbound_overtake::overtakes(&manager);
+        let passed = passed.iter().any(|(_, count)| *count > 0.0);
+        if strict || overtakes {
+            assert_eq!(passed, !strict);
+        }
+        let mut wire = Vec::new();
+        while let Ok(update) = client.try_recv() {
+            let (prefix, _) = orr_prefix_key();
+            let gone = update.withdraw.iter().filter(|row| row.0 == prefix);
+            wire.extend(gone.map(|_| None));
+            let routes = update.announce.iter().filter(|row| row.prefix == prefix);
+            wire.extend(routes.map(|route| Some(route.next_hop)));
+        }
+        let sent = Vec::from_iter(sent.map(Some));
+        assert_eq!(wire, sent, "strict: {strict}");
+    }
 }
 
 /// A client that establishes AFTER the routes and topology are in place

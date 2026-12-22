@@ -350,6 +350,20 @@ impl Lab {
         assert!(!self.locator_path.exists(), "{context}: locator remains");
     }
 
+    /// Wait for this many history rows. A start records its row in the
+    /// background, after it begins to serve.
+    fn history_with(&self, rows: usize) -> serde_json::Value {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let history = rbgp_json(&self.grpc_addr, &["--json", "config", "history"]);
+            if history["entries"].as_array().map(Vec::len) == Some(rows) {
+                return history;
+            }
+            assert!(Instant::now() < deadline, "not {rows} rows: {history}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     fn assert_no_v3_residue_eventually(&self, context: &str) {
         let raw_tombstone = self
             .raw_path
@@ -497,9 +511,8 @@ impl Lab {
 }
 
 fn metadata_history(lab: &Lab, expected_rows: usize) -> Vec<serde_json::Value> {
-    let history = rbgp_json(&lab.grpc_addr, &["--json", "config", "history"]);
+    let history = lab.history_with(expected_rows);
     let entries = history["entries"].as_array().expect("history entries");
-    assert_eq!(entries.len(), expected_rows, "{history}");
     for (index, entry) in entries.iter().enumerate() {
         assert_eq!(entry["index"], index);
         assert_eq!(entry["provenance_status"], "metadata_only");
@@ -676,24 +689,12 @@ fn sigkill_in_confirm_window_boots_previous_config_and_saves_candidate_aside() {
         "saved-aside file must hold the unconfirmed candidate:\n{saved_aside}"
     );
     lab.assert_no_v3_authority("boot revert must consume v3 authority");
-    // Boot records asynchronously after binding the RPC listener.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let history = rbgp_json(&lab.grpc_addr, &["--json", "config", "history"]);
-        if history["entries"].as_array().unwrap().len() == 3 {
-            assert_eq!(history["entries"][0]["principal"], "");
-            assert_eq!(
-                history["entries"][1]["principal"],
-                "rustbgpd://operator/commit-confirm-test"
-            );
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "boot revert not recorded: {history}"
-        );
-        thread::sleep(Duration::from_millis(50));
-    }
+    let history = lab.history_with(3);
+    assert_eq!(history["entries"][0]["principal"], "");
+    assert_eq!(
+        history["entries"][1]["principal"],
+        "rustbgpd://operator/commit-confirm-test"
+    );
     lab.assert_no_v3_residue_eventually("boot revert must clean v3 residue");
     let stderr = daemon.stderr();
     assert!(
@@ -866,15 +867,11 @@ impl Lab {
     fn accept_listener_with_token_file(&self, daemon: &Daemon) -> PathBuf {
         let token = self.dir.join("token");
         self.write_token(&token);
-        let listener = format!(
-            "[global.telemetry.grpc_tcp]\naddress = \"127.0.0.1:0\"\ntoken_file = \"{}\"\n\
-             principal = \"rustbgpd://operator/commit-confirm-test\"\n\n",
-            token.display()
-        );
+        let listener = token_listener(&token);
         self.edit_and_reload(
             daemon,
             "[peer_groups.ix-members]",
-            &format!("{listener}[peer_groups.ix-members]"),
+            &format!("{listener}\n[peer_groups.ix-members]"),
             "complete",
         );
         token
@@ -953,6 +950,15 @@ impl Lab {
                     .map(|_| ())
             })
     }
+}
+
+/// A gRPC listener that names a token file.
+fn token_listener(token: &Path) -> String {
+    format!(
+        "\n[global.telemetry.grpc_tcp]\naddress = \"127.0.0.1:0\"\ntoken_file = \"{}\"\n\
+         principal = \"rustbgpd://operator/commit-confirm-test\"\n",
+        token.display()
+    )
 }
 
 /// The gNMI path of a neighbor, or of a leaf below it.
@@ -1066,6 +1072,159 @@ fn live_revert_drops_a_waiting_edit_that_no_longer_validates() {
         daemon.sigkill();
         let _daemon = lab.spawn("restarted.stderr.log");
         assert_eq!(lab.effective(), before);
+    }
+}
+
+/// The config that a revert restores can itself name a file that is missing
+/// now. The revert still runs and warns about the next start. An unrelated edit
+/// that waits for a restart stays in the file.
+#[test]
+fn abort_restores_a_config_that_names_a_missing_file() {
+    revert_with_a_missing_file("600", |lab| {
+        rbgp_json(&lab.grpc_addr, &["--json", "config", "abort", "gone"]);
+    });
+}
+
+/// See [`abort_restores_a_config_that_names_a_missing_file`].
+#[test]
+fn timeout_auto_revert_restores_a_config_that_names_a_missing_file() {
+    revert_with_a_missing_file("2", Lab::wait_for_auto_revert);
+}
+
+fn revert_with_a_missing_file(seconds: &str, revert: impl Fn(&Lab)) {
+    let temp = tempfile::tempdir().expect("failed to create temp dir");
+    let lab = lab(temp.path());
+    let token = lab.dir.join("token");
+    lab.write_token(&token);
+    for path in [&lab.config_path, &lab.candidate_path] {
+        let toml = std::fs::read_to_string(path).unwrap() + &token_listener(&token);
+        std::fs::write(path, toml).unwrap();
+    }
+    let mut daemon = lab.spawn("daemon.stderr.log");
+    lab.accept_edit_that_waits_for_a_restart(&daemon);
+    let before = lab.effective();
+    lab.apply_confirmed(&daemon, "gone", seconds);
+    std::fs::remove_file(&token).unwrap();
+    revert(&lab);
+    assert_eq!(lab.effective(), before);
+    lab.assert_no_v3_authority("the revert must finish");
+    let file = std::fs::read_to_string(&lab.config_path).unwrap();
+    assert!(file.contains("token_file"), "{file}");
+    assert!(file.contains("worker_threads = 3"), "{file}");
+    assert!(!file.contains("192.0.2.0/24"), "{file}");
+    let log = daemon.stderr();
+    let warning = log
+        .lines()
+        .find(|line| line.contains("refuses to start with this config file"))
+        .unwrap_or_else(|| panic!("no warning about the next start: {log}"));
+    assert!(warning.contains(token.to_str().unwrap()), "{warning}");
+    assert!(!log.contains("dropped_edits"), "{log}");
+
+    daemon.child.kill().unwrap();
+    daemon.child.wait().unwrap();
+    let refused = Command::new(env!("CARGO_BIN_EXE_rustbgpd"))
+        .arg(&lab.config_path)
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    let error = String::from_utf8_lossy(&refused.stderr);
+    assert!(error.contains(token.to_str().unwrap()), "{error}");
+    lab.write_token(&token);
+    let _daemon = lab.spawn("restarted.stderr.log");
+    assert_eq!(
+        lab.effective()["dynamic_neighbors"],
+        before["dynamic_neighbors"]
+    );
+}
+
+/// Every way to give the daemon a new config reads the files that it names
+/// before anything changes.
+#[test]
+fn a_new_config_that_names_a_missing_or_invalid_file_changes_nothing() {
+    let temp = tempfile::tempdir().expect("failed to create temp dir");
+    let lab = lab(temp.path());
+    let token = lab.dir.join("token");
+    lab.write_token(&token);
+    let original = std::fs::read_to_string(&lab.config_path).unwrap();
+    let with_listener = format!("{original}{}", token_listener(&token));
+    // The history row of the first start names the file. The config that runs
+    // afterwards does not.
+    std::fs::write(&lab.config_path, &with_listener).unwrap();
+    let history = || rbgp_json(&lab.grpc_addr, &["--json", "config", "history"]);
+    let mut first = lab.spawn("first.stderr.log");
+    lab.history_with(1);
+    first.child.kill().unwrap();
+    first.child.wait().unwrap();
+    std::fs::write(&lab.config_path, &original).unwrap();
+    let daemon = lab.spawn("second.stderr.log");
+    let effective = lab.effective();
+    let rows = lab.history_with(2);
+
+    let candidate = lab.dir.join("names-a-file.toml");
+    std::fs::write(
+        &candidate,
+        format!("{with_listener}{DYNAMIC_NEIGHBOR_EXTRA}"),
+    )
+    .unwrap();
+    let candidate = candidate.to_str().unwrap();
+    let plan = rbgp_json(
+        &lab.grpc_addr,
+        &[
+            "--json",
+            "config",
+            "plan",
+            lab.candidate_path.to_str().unwrap(),
+        ],
+    );
+    let snapshot = plan["runtime_snapshot_token"].as_str().unwrap();
+
+    let token_error = "grpc_tcp.token_file";
+    let apply = [
+        "--json",
+        "config",
+        "apply",
+        candidate,
+        "--expected-runtime-snapshot-token",
+        snapshot,
+    ];
+    let confirmed = [&apply[..], &["--confirm-id", "no"]].concat();
+    for refusals in [1, 2] {
+        if refusals == 1 {
+            std::fs::remove_file(&token).unwrap();
+        } else {
+            std::fs::write(&token, "").unwrap();
+        }
+        for (args, expected) in [
+            (&["--json", "config", "diff", candidate][..], token_error),
+            (&["--json", "config", "plan", candidate], token_error),
+            (&apply, token_error),
+            (&confirmed, token_error),
+            (
+                &["--json", "config", "rollback", "1"],
+                "missing, unreadable, or changed",
+            ),
+        ] {
+            let output = rbgp(&lab.grpc_addr, args);
+            assert!(!output.status.success(), "{args:?}: {output:?}");
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(error.contains(expected), "{args:?}: {error}");
+        }
+        std::fs::write(&lab.config_path, &with_listener).unwrap();
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(daemon.child.id().cast_signed()),
+            nix::sys::signal::Signal::SIGHUP,
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let refused = |line: &&str| line.contains("\"ERROR\"") && line.contains(token_error);
+        while daemon.stderr().lines().filter(refused).count() < refusals {
+            assert!(Instant::now() < deadline, "{}", daemon.stderr());
+            thread::sleep(Duration::from_millis(50));
+        }
+        std::fs::write(&lab.config_path, &original).unwrap();
+        assert_eq!(lab.effective(), effective);
+        assert_eq!(history(), rows);
+        lab.assert_no_v3_authority("a refused config must leave no authority");
     }
 }
 

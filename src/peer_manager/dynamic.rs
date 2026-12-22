@@ -467,8 +467,7 @@ impl PeerManager {
         managed: &ManagedPeerState,
     ) -> bool {
         managed
-            .accepted_dynamic_range
-            .as_ref()
+            .carry_over_range()
             .is_some_and(|accepted| self.dynamic_range_admits(accepted, managed.remote_asn))
     }
 
@@ -491,6 +490,32 @@ impl PeerManager {
                 && range.peer_group == accepted.peer_group
                 && (range.remote_asn == 0 || range.remote_asn == remote_asn)
         })
+    }
+
+    /// The configured range that would accept a new connection from the
+    /// dynamic member `peer` into the peer group it is in now. The AS of a
+    /// member of an any-AS range is unknown (0) until its session's OPEN
+    /// notice is handled, which can be after it is Established. Only a range
+    /// that takes every AS is then sure to accept it, or an any-AS range if
+    /// the session itself already refuses the local AS.
+    pub(super) fn readmitting_range(
+        &self,
+        peer: &PeerKey,
+        managed: &ManagedPeerState,
+    ) -> Option<AcceptedDynamicRange> {
+        let accepted = managed.accepted_dynamic_range.as_ref()?;
+        self.match_dynamic_range(peer.address)
+            .filter(|range| {
+                range.peer_group == accepted.peer_group
+                    && (self.current_config.dynamic_range_accepts_asn(
+                        range.remote_asn,
+                        &range.peer_group,
+                        managed.remote_asn,
+                    ) || (managed.remote_asn == 0
+                        && range.remote_asn == 0
+                        && managed.transport_config.peer.remote_asn_external))
+            })
+            .map(DynamicRange::accepted_attribution)
     }
 
     pub(super) fn reconcile_stale_dynamic_max_prefix_restarts(&mut self) {
@@ -665,7 +690,7 @@ impl PeerManager {
             refresh: managed.pending_refresh,
             export_apply: managed.pending_export_apply,
             graceful_shutdown: managed.advertise_graceful_shutdown,
-            accepted_range: managed.accepted_dynamic_range.clone(),
+            accepted_range: managed.carry_over_range().cloned(),
             remote_asn: managed.remote_asn,
         };
         let cap = self.dynamic_neighbor_limit as usize;

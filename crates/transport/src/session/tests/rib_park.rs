@@ -866,6 +866,7 @@ fn limit_update(
         gr_peer_restart_time_max: session.config.gr_peer_restart_time_max,
         local_ipv6_nexthop: session.config.local_ipv6_nexthop,
         remove_private_as: session.config.remove_private_as,
+        retain_pre_policy: session.config.retain_pre_policy,
     }
 }
 
@@ -1226,7 +1227,6 @@ async fn rib_park_holds_orf_update_and_observes_following_stop() {
 enum ParkedRetirement {
     UnlessEstablished,
     UnlessConnected,
-    CollisionUnlessEstablished,
 }
 
 async fn parked_conditional_retirement_is_refused(retirement: ParkedRetirement) {
@@ -1256,11 +1256,6 @@ async fn parked_conditional_retirement_is_refused(retirement: ParkedRetirement) 
         }
         ParkedRetirement::UnlessConnected => {
             handle.shutdown_unless_connected_timeout(deadline).await
-        }
-        ParkedRetirement::CollisionUnlessEstablished => {
-            handle
-                .collision_dump_unless_established_timeout(deadline)
-                .await
         }
     };
     assert!(
@@ -1306,9 +1301,55 @@ async fn rib_park_refuses_connected_shutdown_without_claiming_retirement() {
     parked_conditional_retirement_is_refused(ParkedRetirement::UnlessConnected).await;
 }
 
+/// A connection that replaces an Idle session asks it to end only if it is
+/// not Established, and then replaces it. A session that refused while its
+/// messages wait for the RIB could redial and establish before that, once the
+/// RIB drains. It ends at once instead, and the RIB still receives its held
+/// UPDATE and its end, in order.
+/// Mutation-red: refused like the other conditional retirements, the session
+/// keeps running.
 #[tokio::test]
-async fn rib_park_refuses_conditional_collision_dump_without_claiming_retirement() {
-    parked_conditional_retirement_is_refused(ParkedRetirement::CollisionUnlessEstablished).await;
+async fn rib_park_ends_an_idle_session_on_a_conditional_collision_dump() {
+    let RibPark {
+        mut session,
+        commands,
+        mut rib_rx,
+        server: _server,
+        fillers,
+        ..
+    } = rib_park().await;
+    park_with_buffered(&mut session, &[]).await;
+    let _ = session
+        .handle_command(PeerCommand::Stop { reason: None })
+        .await;
+    assert_eq!(session.fsm.state(), SessionState::Idle);
+    assert_eq!(session.rib_backlog.len(), 2);
+    let task = tokio::spawn(async move { session.run().await });
+    let handle = crate::PeerHandle::from_parts(commands, task);
+    // Paused: the deadline cannot elapse while the session still has the
+    // command to answer, however loaded the host is.
+    tokio::time::pause();
+    let result = handle
+        .collision_dump_unless_established_timeout(Duration::from_millis(100))
+        .await;
+    tokio::time::resume();
+    assert_eq!(result, Ok(true));
+    assert_eq!(rib_rx.len(), fillers, "the reply did not wait for the RIB");
+
+    for _ in 0..fillers {
+        rib_rx.recv().await.unwrap();
+    }
+    let update = tokio::time::timeout(Duration::from_secs(5), rib_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(announced_v4(&update), vec![Prefix::V4(held())]);
+    assert!(matches!(
+        rib_rx.recv().await.unwrap(),
+        RibUpdate::PeerDown { .. }
+    ));
+    let ended = tokio::time::timeout(Duration::from_secs(5), rib_rx.recv()).await;
+    assert!(matches!(ended, Ok(None)), "the session's task has ended");
 }
 
 /// A conditional retirement that keeps the session changes nothing, so a
@@ -1901,6 +1942,7 @@ async fn rib_park_answers_route_refresh_without_releasing_held_input() {
         .send(PeerCommand::SendRouteRefresh {
             afi: Afi::Ipv4,
             safi: Safi::Unicast,
+            replay_retained: false,
             reply,
         })
         .await
@@ -1920,6 +1962,7 @@ async fn rib_park_answers_route_refresh_without_releasing_held_input() {
         .send(PeerCommand::SendRouteRefresh {
             afi: Afi::Ipv4,
             safi: Safi::Unicast,
+            replay_retained: false,
             reply,
         })
         .await

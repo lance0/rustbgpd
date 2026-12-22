@@ -266,13 +266,13 @@ impl Session {
                 diagnostic: self.local_diag,
             });
         } else if self.remote_admin_down != was_remote_admin_down {
-            // The local state did not move (e.g. already Down), but the
-            // *reason* changed: the remote flipped into or out of `AdminDown`.
-            // RFC 5882 §4.1/§4.2 treats "peer disabled BFD" and "genuine
-            // liveness failure" differently at the coupling layer, so this
-            // must be published even without a local state transition —
-            // otherwise a remote AdminDown while we are already Down is
-            // swallowed and BGP stays torn down (or vice versa).
+            // The local state did not move (already Down), but the *reason*
+            // changed: the remote now signals `AdminDown`. RFC 5882 §4.1/§4.2
+            // treats "peer disabled BFD" and "genuine liveness failure"
+            // differently at the coupling layer, so this must be published
+            // even without a local state transition. Otherwise a remote
+            // AdminDown while we are already Down is swallowed and BGP stays
+            // torn down.
             actions.push(Action::StateChanged {
                 old,
                 new: self.state,
@@ -350,10 +350,12 @@ impl Session {
 
     /// RFC 5880 §6.8.6 state transitions (async, no demand).
     fn apply_fsm(&mut self, received: SessionState) {
-        // Track whether the remote is signaling AdminDown (RFC 5882 §4.2). This
-        // reflects the last received remote state: true for AdminDown, false for
-        // any liveness-bearing state (Down/Init/Up).
-        self.remote_admin_down = received == SessionState::AdminDown;
+        // Track whether the remote is signaling AdminDown (RFC 5882 §4.2). Down
+        // and Init end it: the remote has started a new handshake. An Up that
+        // reaches a Down session does not. A remote cannot come Up on our Down,
+        // so that packet was sent before the AdminDown or crossed our Down.
+        self.remote_admin_down = received == SessionState::AdminDown
+            || (self.remote_admin_down && received == SessionState::Up);
         if received == SessionState::AdminDown {
             if self.state != SessionState::Down {
                 self.local_diag = Diagnostic::NeighborSignaledDown;
@@ -979,7 +981,7 @@ mod tests {
     }
 
     #[test]
-    fn remote_admin_down_flip_while_down_is_published() {
+    fn remote_admin_down_while_down_is_published() {
         // Local goes Down via detection timeout: a genuine liveness failure.
         let (mut s, _) = bring_up();
         let _ = s.handle(Event::DetectTimerExpires);
@@ -1007,16 +1009,34 @@ mod tests {
         )));
         assert_eq!(state_changes(&a).len(), 0);
 
-        // Flipping back out of AdminDown without a local transition (remote
-        // claims Up while we are Down — ignored by the FSM) is published too:
-        // BGP was allowed under §4.1 and must now be treated as down again.
-        let a = s.handle(Event::PacketReceived(peer(SessionState::Up, 0x0000_00AA)));
-        assert_eq!(s.state(), SessionState::Down);
+        // The peer's return is a handshake, not a cause change while Down.
+        let a = s.handle(Event::PacketReceived(peer(SessionState::Down, 0)));
         assert!(!s.remote_admin_down());
         assert_eq!(
             state_changes(&a),
-            vec![(SessionState::Down, SessionState::Down)]
+            vec![(SessionState::Down, SessionState::Init)]
         );
+    }
+
+    #[test]
+    fn an_up_packet_after_the_peers_admin_down_is_not_a_failure() {
+        // The peer shuts BFD down, and its last Up packet arrives after its
+        // AdminDown. The same happens when the peer enables BFD again and
+        // comes Up on our previous Init before it hears our Down.
+        let (mut s, _) = bring_up();
+        let _ = s.handle(Event::PacketReceived(peer(
+            SessionState::AdminDown,
+            0x0000_00AA,
+        )));
+        assert!(s.remote_admin_down());
+
+        let a = s.handle(Event::PacketReceived(peer(SessionState::Up, 0x0000_00AA)));
+        assert_eq!(s.state(), SessionState::Down);
+        assert!(
+            s.remote_admin_down(),
+            "an Up does not say that the path failed"
+        );
+        assert_eq!(state_changes(&a), vec![]);
     }
 
     #[test]

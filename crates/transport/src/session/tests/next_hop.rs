@@ -1,6 +1,9 @@
 use super::*;
 use rustbgpd_rib::AttrSet;
 
+mod clean_reload;
+mod clean_reload_random;
+
 #[tokio::test]
 async fn process_update_accepts_ipv4_mp_link_local_for_scoped_unnumbered_peer() {
     let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
@@ -2777,6 +2780,7 @@ pub(super) fn local_ipv6_nexthop_update(
         gr_peer_restart_time_max: config.gr_peer_restart_time_max,
         local_ipv6_nexthop: value,
         remove_private_as: config.remove_private_as,
+        retain_pre_policy: config.retain_pre_policy,
     }
 }
 
@@ -5077,6 +5081,8 @@ async fn action_only_replacement_frames(
     assert_eq!(initial.announce.len(), 1);
     session.send_route_update(initial);
     let mut frames = vec![read_single_raw_bgp_message(&mut server).await];
+    let other_initial = receivers[1].recv().await.unwrap();
+    assert_eq!(other_initial.announce.len(), 1);
     let replacements = || {
         peers
             .into_iter()
@@ -5121,30 +5127,25 @@ async fn action_only_replacement_frames(
             .await
             .unwrap();
         assert_eq!(response.await.unwrap().len(), 1);
-    } else {
-        if clean {
-            let (reply, response) = tokio::sync::oneshot::channel();
-            session
-                .rib_tx
-                .send(RibUpdate::ReplacePeerExportPolicies {
-                    preparation: None,
-                    replacements: replacements(),
-                    reply,
-                })
-                .await
-                .unwrap();
-            assert_eq!(
-                response.await.unwrap().unwrap(),
-                ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
-                    prepared_batch: None
-                },
-                "action-only inventory must hand off before any cohort member commits"
-            );
-            assert!(
-                receivers[0].try_recv().is_err(),
-                "a refused cohort cannot emit a partial transition"
-            );
+    } else if clean && !private {
+        let (reply, response) = tokio::sync::oneshot::channel();
+        session
+            .rib_tx
+            .send(RibUpdate::ReplacePeerExportPolicies {
+                preparation: None,
+                replacements: replacements(),
+                reply,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            response.await.unwrap().unwrap(),
+            ExportPolicyCohortOutcome::Committed
+        );
+        if !rs_client {
+            assert!(receivers.iter().all(mpsc::Receiver::is_empty));
         }
+    } else {
         let (reply, response) = tokio::sync::oneshot::channel();
         session
             .rib_tx
