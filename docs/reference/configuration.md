@@ -2942,12 +2942,16 @@ family has returned and sent its own End-of-RIB. This needs no setting.
   [`admin_down = true`](#administrative-down-admin_down) or
   `graceful_restart = false` on it, or delete it, before the restart.
 - **Not waited for.** Dynamic neighbors, neighbors with `admin_down = true` at
-  startup, a neighbor that returns with Restart State set or without
-  Graceful Restart for the family, and one that is deleted during the wait. A
-  reload that changes a neighbor's families rebuilds it, which ends the wait
-  for it too. After a session collision, a neighbor that falls back to its
-  older session is waited for only if it supports enhanced route refresh (RFC
-  7313), because its End-of-RIB may have been sent already.
+  startup, a neighbor that returns with Restart State set or without Graceful
+  Restart for the family, and one that is deleted during the wait. After a
+  session collision, a neighbor that falls back to its older session is waited
+  for only if it supports enhanced route refresh (RFC 7313), because its
+  End-of-RIB may have been sent already.
+- **Changed during the wait.** The neighbors and families to wait for are
+  fixed at startup. A reload that removes a family from a neighbor ends the
+  wait for that family only once the neighbor returns with the new families;
+  until then it counts as missing, for up to 30 seconds after daemon start. A
+  neighbor or family added by a reload is not waited for.
 - **Disabled during the wait.** Disabling a neighbor does not end the wait for
   it: it counts as missing until 30 seconds after daemon start.
 - **Not held.** Announcements and withdrawals, End-of-RIB toward a neighbor
