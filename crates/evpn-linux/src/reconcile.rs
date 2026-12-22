@@ -64,7 +64,7 @@ use rustbgpd_evpn::{EvpnInstanceId, EvpnIpPrefixValue, IpVrfId, MacAddress};
 use crate::backoff::RetrySchedule;
 use crate::dataplane::{Dataplane, DataplaneOp, KernelEvent, RoutePresence, SelfTarget};
 use crate::diff::{Plan, compute_diff, peer_sync_target};
-use crate::enforcement::build_bum_enforcement_status;
+use crate::enforcement::{build_bum_enforcement_status, hidden_blocked_ports};
 use crate::error::{DataplaneError, FailureClass, ProbeError};
 use crate::l3_adoption::{AdoptedL3VxlanFdbTarget, L3RowKey, own_route_metric};
 use crate::l3_diff::L3ResolutionReceipt;
@@ -917,6 +917,10 @@ enum InventoryRead {
 /// A route is withdrawn when this many complete reads in a row leave it
 /// out, even if no lookup confirms that it is gone.
 const MAX_MISSED_READS: u8 = 3;
+/// Passes in a row whose incomplete link list hides a port that must be
+/// blocked before the daemon warns, and the least time between two warnings.
+const HIDDEN_PORT_PASSES: u32 = 3;
+const HIDDEN_PORT_WARN_INTERVAL: Duration = Duration::from_mins(10);
 /// Missing routes one pass may ask the kernel about.
 const MAX_ROUTE_LOOKUPS: usize = 10_000;
 /// A pass asks about no further route after this much time. The last one
@@ -1028,6 +1032,13 @@ struct ActorState {
     /// suppression. `last_bum_plan` forgets a port that is outside its bridge.
     /// This keeps it until a complete dump lacks a link of that name.
     bum_suppress_accepted: BTreeMap<String, u32>,
+    /// Ports that must be blocked and that an incomplete link list hides, with
+    /// the number of passes in a row.
+    hidden_ports: BTreeMap<String, u32>,
+    /// The ports that the current warning about `hidden_ports` names.
+    hidden_ports_warned: BTreeSet<String>,
+    /// The last such warning, kept after it ended to limit the rate.
+    hidden_ports_warned_at: Option<Instant>,
     /// Retry schedule for single-active AC-gate `SetAcPortState`
     /// ops, keyed by AC-port ifindex. Independent from the BUM
     /// schedule even though both are ifindex-keyed — the two op
@@ -1417,6 +1428,9 @@ impl ActorState {
             bum_rewrite: RetrySchedule::new(),
             bum_rewrite_counts: BTreeMap::new(),
             bum_suppress_accepted: BTreeMap::new(),
+            hidden_ports: BTreeMap::new(),
+            hidden_ports_warned: BTreeSet::new(),
+            hidden_ports_warned_at: None,
             ac_gate_retry: RetrySchedule::new(),
             ac_gate_permanent_failures: BTreeMap::new(),
             ac_gate_unconfirmed: BTreeMap::new(),
@@ -2430,6 +2444,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         let ac_resolution =
             crate::ac_gate::resolve_ac_gate_plan(&intent.bum_enforcement, &snapshot);
         self.settle_unconfirmed_ports(&snapshot, &new_bum_plan, &ac_resolution);
+        if self.config.apply_bum_enforcement {
+            self.warn_about_hidden_ports(hidden_blocked_ports(&intent.bum_enforcement, &snapshot));
+        }
 
         let port_names: BTreeMap<u32, &str> = snapshot
             .bridge_ports
@@ -8676,6 +8693,53 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             self.state.repaired_self.remove(&(vni, vlan, mac));
         }
         false
+    }
+
+    /// Tell the operator that blocking cannot be applied to the `hidden` ports
+    /// while the kernel link list stays incomplete, and when that has ended.
+    fn warn_about_hidden_ports(&mut self, hidden: BTreeSet<String>) {
+        let state = &mut self.state;
+        let before = std::mem::take(&mut state.hidden_ports);
+        state.hidden_ports = hidden
+            .into_iter()
+            .map(|port| {
+                let passes = before
+                    .get(&port)
+                    .map_or(1, |passes| passes.saturating_add(1));
+                (port, passes)
+            })
+            .collect();
+        if state.hidden_ports.is_empty() {
+            let ports = std::mem::take(&mut state.hidden_ports_warned);
+            if !ports.is_empty() {
+                tracing::info!(
+                    ?ports,
+                    "no port that must be blocked is missing from the kernel link list any more"
+                );
+            }
+            return;
+        }
+        let ports: BTreeSet<_> = state
+            .hidden_ports
+            .iter()
+            .filter(|&(_, &passes)| passes >= HIDDEN_PORT_PASSES)
+            .map(|(port, _)| port.clone())
+            .collect();
+        let now = Instant::now();
+        let recent = state
+            .hidden_ports_warned_at
+            .is_some_and(|at| now.duration_since(at) < HIDDEN_PORT_WARN_INTERVAL);
+        if ports.is_empty() || recent {
+            return;
+        }
+        tracing::warn!(
+            ?ports,
+            "kernel link list stays incomplete because links keep changing; BUM blocking could \
+             not be applied or checked on these ports, so they may send duplicate broadcast \
+             traffic"
+        );
+        state.hidden_ports_warned = ports;
+        state.hidden_ports_warned_at = Some(now);
     }
 
     /// Whether the kernel accepted BUM suppression on the port that `ifindex`
@@ -18614,6 +18678,87 @@ mod accepted_probe_tests {
             assert_eq!(handle.bum_port_flags(), expected, "{segments:?}");
             assert_eq!(handle.apply_count(), writes + 1, "{segments:?}");
         }
+    }
+
+    /// The link list stays incomplete and never shows `eth2`, which must be
+    /// blocked, nor `eth4`, which forwards. One warning names `eth2` after
+    /// several passes in a row. It repeats at a limited rate and ends when the
+    /// port is back.
+    #[tokio::test(start_paused = true)]
+    async fn hidden_port_that_must_be_blocked_is_warned_about_at_a_limited_rate() {
+        use rustbgpd_evpn::DfRole;
+
+        const WARNING: &str = "kernel link list stays incomplete";
+        const RECOVERED: &str = "no port that must be blocked is missing";
+        let dp = crate::in_memory::InMemoryDataplane::new();
+        let handle = dp.handle();
+        let mut bum = rustbgpd_evpn::BumEnforcementTable::new();
+        for (seed, port, role) in [
+            (1, "eth2", DfRole::NonDf),
+            (2, "eth3", DfRole::NonDf),
+            (3, "eth4", DfRole::Df),
+        ] {
+            bum.insert(
+                rustbgpd_evpn::EthernetSegmentIdentifier::new([seed; 10]),
+                EvpnInstanceId::new(100).unwrap(),
+                role,
+                "br100".to_string(),
+            )
+            .port = Some(port.to_string());
+        }
+        let mut intent = DataplaneIntent::empty();
+        intent.bum_enforcement = Arc::new(bum);
+        let show = |ports: &[(&str, u32)], incomplete| {
+            let ifindexes = ports.iter().map(|&(_, ifindex)| ifindex).collect();
+            handle.set_links(port_test_bridge_links("br100", ifindexes));
+            handle.remove_bridge_port("eth2");
+            for &(name, ifindex) in ports {
+                handle.set_bridge_port(name, ifindex, Some(crate::ac_gate::BR_STATE_FORWARDING));
+            }
+            handle.set_link_dump_incomplete(incomplete);
+        };
+        let (log, _guard) = LogBuffer::capture();
+        let (mut actor, _intent_tx) = port_test_actor(dp, intent);
+        let mut passes = async |count: u32| {
+            for _ in 0..count {
+                actor.reconcile_once_for_test().await;
+                tokio::time::advance(Duration::from_secs(1)).await;
+            }
+            (log.lines(WARNING).len(), log.lines(RECOVERED).len())
+        };
+
+        // An incomplete list that shows the port starts the count again.
+        show(&[("eth3", 11)], true);
+        assert_eq!(passes(2).await, (0, 0));
+        show(&[("eth2", 10), ("eth3", 11)], true);
+        assert_eq!(passes(1).await, (0, 0));
+        show(&[("eth3", 11)], true);
+        assert_eq!(passes(2).await, (0, 0));
+        assert_eq!(passes(1).await, (1, 0));
+        let line = log.lines(WARNING).remove(0);
+        assert!(line.contains("WARN"), "{line}");
+        assert!(line.contains("ports={\"eth2\"}"), "{line}");
+
+        // Neither more passes nor a new episode warns again before the limit.
+        assert_eq!(passes(100).await, (1, 0));
+        show(&[("eth2", 10), ("eth3", 11), ("eth4", 12)], false);
+        assert_eq!(passes(2).await, (1, 1));
+        assert_eq!(
+            handle.bum_port_flags()[&10],
+            crate::bum_filter::BumPortFlags::suppress_all()
+        );
+        show(&[("eth3", 11)], true);
+        assert_eq!(passes(3).await, (1, 1));
+        tokio::time::advance(Duration::from_mins(10)).await;
+        assert_eq!(passes(3).await, (2, 1));
+        show(&[("eth2", 10), ("eth3", 11), ("eth4", 12)], false);
+        assert_eq!(passes(2).await, (2, 2));
+
+        // Without an earlier warning there is nothing to end.
+        show(&[("eth3", 11)], true);
+        assert_eq!(passes(1).await, (2, 2));
+        show(&[("eth2", 10), ("eth3", 11), ("eth4", 12)], false);
+        assert_eq!(passes(1).await, (2, 2));
     }
 
     /// Once a complete dump lacks the segment's port, the row covers every port

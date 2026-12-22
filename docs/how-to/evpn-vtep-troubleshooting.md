@@ -283,6 +283,36 @@ bridge -d link show dev "$port"
 
 Do not apply this to a port still suppressed by DF election or another controller.
 
+### Warning: `kernel link list stays incomplete`
+
+The daemon reads the kernel's link list to find the ports that must not
+flood. If links change during a read, the list can be incomplete, and the
+daemon reads it again. This warning means that at least three passes in a row
+got an incomplete list without a port that must be blocked. `ports` names
+these ports. If the whole bridge of a segment without an `interface` is
+missing, it names the bridge.
+
+Until the port is back in the list, the daemon cannot block it or check it.
+A port that it blocked before normally stays blocked. A new port, or one that
+left its bridge and joined again, can send broadcast, unknown-unicast and
+multicast frames that the designated forwarder sends too. `rbgp evpn es list`
+shows the wanted state, so it can still say `bum=suppress`.
+
+1. Check a named port with `bridge -d link show dev "$port"`. `flood off`,
+   `mcast_flood off` and `bcast_flood off` mean that it is blocked.
+2. Find what keeps changing links, for example a container runtime or a
+   script that creates and deletes interfaces. `ip monitor link` shows the
+   changes.
+
+The warning repeats at most every ten minutes. When the port is in the list
+again, or need not be blocked any more, the daemon applies the wanted state and
+logs `no port that must be blocked is missing from the kernel link list any
+more`.
+
+If the daemon can tell from the bridge VLAN list that a link was left out, it
+rejects the read instead. It then logs `EVPN inventory read failed` with the
+missing ifindex, and changes nothing until a read succeeds.
+
 ## Duplicate-MAC / mobility noise
 
 Duplicate-MAC detection runs per `(VNI, MAC)` using the RFC 7432 §15.1

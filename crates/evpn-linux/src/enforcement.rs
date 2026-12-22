@@ -6,6 +6,8 @@
 //! exactly which bridge / VXLAN / CE-facing ports would be targeted
 //! before we choose the concrete Linux primitive.
 
+use std::collections::BTreeSet;
+
 use rustbgpd_evpn::{
     BumEnforcementEntry, BumEnforcementReadiness, BumEnforcementStatus, BumEnforcementTable,
     BumForwardingAction,
@@ -54,6 +56,24 @@ fn enforced_ports<'a>(
         }
     }
     Ok(ports)
+}
+
+/// The ports that must be suppressed but whose suppression an interrupted
+/// link dump prevents, because it lacks a port or bridge that the daemon needs
+/// to know. A segment without its own port is listed by its bridge.
+pub(crate) fn hidden_blocked_ports(
+    intent: &BumEnforcementTable,
+    snapshot: &KernelSnapshot,
+) -> BTreeSet<String> {
+    intent
+        .iter()
+        .filter(|entry| entry.action == BumForwardingAction::Suppress)
+        .filter(|entry| match snapshot.links.get(&entry.bridge) {
+            Some(bridge) => enforced_ports(intent, entry, snapshot, bridge).is_err(),
+            None => snapshot.link_dump_incomplete && !snapshot.link_name_exists(&entry.bridge),
+        })
+        .map(|entry| entry.port.as_ref().unwrap_or(&entry.bridge).clone())
+        .collect()
 }
 
 /// Resolve desired BUM-enforcement rows against the current kernel
@@ -174,6 +194,54 @@ mod tests {
         assert_eq!(rows[0].vxlan_ifindex, Some(200));
         assert_eq!(rows[0].ce_port_ifindexes, vec![10, 11]);
         assert_eq!(rows[0].readiness, BumEnforcementReadiness::Ready);
+    }
+
+    /// Only an incomplete dump hides ports. A drained row is not applied while
+    /// the port of a forwarder is hidden, and no row is while its bridge is.
+    #[test]
+    fn hidden_blocked_ports_are_those_whose_suppression_is_not_applied() {
+        let bridge = || KernelLinkInfo {
+            bridge_name: "br100".to_string(),
+            ce_port_ifindexes: vec![10],
+            ..KernelLinkInfo::default()
+        };
+        let non_df = DfRole::NonDf;
+        for (segments, bridge_shown, incomplete, expected) in [
+            (vec![("eth2", non_df, false)], true, true, vec![]),
+            (vec![("eth3", non_df, false)], true, true, vec!["eth3"]),
+            (vec![("eth3", non_df, false)], true, false, vec![]),
+            (vec![("eth3", DfRole::Df, false)], true, true, vec![]),
+            (
+                vec![("eth2", non_df, true), ("eth3", DfRole::Df, false)],
+                true,
+                true,
+                vec!["eth2"],
+            ),
+            (vec![("eth2", non_df, false)], false, true, vec!["eth2"]),
+            (vec![("eth2", non_df, false)], false, false, vec![]),
+            (vec![("", non_df, false)], true, true, vec![]),
+            (vec![("", non_df, false)], false, true, vec!["br100"]),
+        ] {
+            let mut table = BumEnforcementTable::new();
+            for (seed, &(port, role, drained)) in (1..).zip(&segments) {
+                let row = table.insert(esi(seed), vni(100), role, "br100".to_string());
+                row.port = Some(port.to_string()).filter(|port| !port.is_empty());
+                row.drained = drained;
+            }
+            let mut snapshot = KernelSnapshot::new();
+            snapshot.link_dump_incomplete = incomplete;
+            snapshot.insert_bridge_port("eth2", 10, None);
+            snapshot.insert_link_name("eth2");
+            if bridge_shown {
+                snapshot.insert_link(bridge());
+            }
+            let hidden = hidden_blocked_ports(&table, &snapshot);
+            assert_eq!(
+                hidden.into_iter().collect::<Vec<_>>(),
+                expected,
+                "{segments:?} bridge_shown={bridge_shown} incomplete={incomplete}"
+            );
+        }
     }
 
     #[test]
