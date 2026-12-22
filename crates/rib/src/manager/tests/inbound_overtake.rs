@@ -1211,7 +1211,7 @@ async fn parked_and_hashed_rows_stay_within_their_caps() {
     // are hashed over two seams.
     assert!(manager.parked.take().is_some());
     let mut seams = 0;
-    while manager.parked.candidate().is_none() {
+    while manager.parked.candidate(None).is_none() {
         let work = manager.parked.read_ahead(
             &mut manager.rx,
             &manager.ribs,
@@ -1557,7 +1557,7 @@ async fn counting_parked_messages_is_linear_in_the_messages_read() {
     manager
         .parked
         .read_ahead(&mut manager.rx, &manager.ribs, false, None, &noop);
-    assert!(manager.parked.candidate().is_some());
+    assert!(manager.parked.candidate(None).is_some());
     assert!(take_count_visits() <= 3);
 }
 
@@ -1584,12 +1584,12 @@ async fn table_probes_are_reserved_within_the_seam_budget() {
         .parked
         .read_ahead(&mut manager.rx, &manager.ribs, false, None, &noop);
     assert_eq!(first, INSPECT_WORK_PER_SEAM, "the hashes fill the seam");
-    assert!(manager.parked.candidate().is_none(), "the probes wait");
+    assert!(manager.parked.candidate(None).is_none(), "the probes wait");
     let second = manager
         .parked
         .read_ahead(&mut manager.rx, &manager.ribs, false, None, &noop);
     assert_eq!(second, usize::from(ends) * OVERTAKE_ROWS);
-    assert!(manager.parked.candidate().is_some());
+    assert!(manager.parked.candidate(None).is_some());
 }
 
 /// A small UPDATE parked behind the head is a route message like any other:

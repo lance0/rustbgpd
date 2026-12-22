@@ -6105,7 +6105,7 @@ impl RibManager {
         } else {
             Overtake::Read
         };
-        let Some((candidate, shape)) = self.parked.candidate() else {
+        let Some((candidate, shape)) = self.parked.candidate(departure) else {
             return keep;
         };
         // Only the ordinary alternating seams can pass a refresh. On a

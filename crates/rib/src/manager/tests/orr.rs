@@ -1495,13 +1495,14 @@ async fn topology_supplier(
         }
         let mut wire = Vec::new();
         while let Ok(update) = client.try_recv() {
-            wire.extend(
-                (update.announce.iter())
-                    .filter(|route| route.prefix == orr_prefix_key().0)
-                    .map(|route| route.next_hop),
-            );
+            let (prefix, _) = orr_prefix_key();
+            let gone = update.withdraw.iter().filter(|row| row.0 == prefix);
+            wire.extend(gone.map(|_| None));
+            let routes = update.announce.iter().filter(|row| row.prefix == prefix);
+            wire.extend(routes.map(|route| Some(route.next_hop)));
         }
-        assert_eq!(wire, Vec::from_iter(sent), "strict: {strict}");
+        let sent = Vec::from_iter(sent.map(Some));
+        assert_eq!(wire, sent, "strict: {strict}");
     }
 }
 
