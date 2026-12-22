@@ -332,7 +332,7 @@ build](../soaks/soak-rs-flagship-24h-2026-12-20.md#one-hour-release-build-run)
 then passed the same 22 gates, with 6 reloads and 2 trips; it is too short to
 judge memory growth.
 
-v0.89.0 (release date pending) adds separate BGP-LS and BGP-LS VPN limits,
+v0.89.0 (2026-12-22) adds separate BGP-LS and BGP-LS VPN limits,
 renders ASPA verification for ARouteServer users and explains which hop makes
 a path ASPA-invalid. ASPA Valid and Unknown paths now tie before `LOCAL_PREF`.
 A reload no longer briefly sends a route that both the old and the new

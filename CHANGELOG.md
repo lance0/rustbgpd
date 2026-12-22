@@ -11,7 +11,7 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-## [0.89.0] — release date pending
+## [0.89.0] — 2026-12-22
 
 ### Security
 

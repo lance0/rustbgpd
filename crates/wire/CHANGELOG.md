@@ -3,7 +3,7 @@
 This changelog covers the independently published `rustbgpd-wire` crate. Daemon
 and workspace changes remain in the repository-level `CHANGELOG.md`.
 
-## 0.30.1 - Unreleased
+## 0.30.1 - 2026-12-22
 
 - New `is_valid_ipv4_nexthop` reports whether an IPv4 address can be sent as a
   BGP next hop. It rejects unspecified, loopback, multicast and broadcast
