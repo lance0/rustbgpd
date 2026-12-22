@@ -1125,14 +1125,16 @@ enum PolicyAction {
         #[arg(long, default_value_t = 0)]
         show_rejected: u32,
     },
-    /// Compare a candidate export chain with the one installed for a peer
+    /// Compare a candidate chain with the one installed for a peer
     ///
-    /// Evaluates the peer's installed export chain and the candidate over
-    /// the same live Loc-RIB best routes and reports the routes that would
-    /// change: newly rejected, newly accepted, and accepted with different
-    /// attributes. Policy chains only: native egress steps (split
-    /// horizon, iBGP/RR rules, RS control communities, OTC, NO_EXPORT)
-    /// apply to neither side. Read-only. The daemon stops a walk after
+    /// Evaluates the peer's installed chain and the candidate over the same
+    /// routes and reports the routes that would change: newly rejected,
+    /// newly accepted, and accepted with different attributes. Export uses
+    /// the live Loc-RIB best routes. Import uses every route the peer
+    /// announced, so it needs retain_pre_policy and a complete family in
+    /// `rib received <addr> --pre-policy`. Policy chains only: native egress
+    /// steps (split horizon, iBGP/RR rules, RS control communities, OTC,
+    /// NO_EXPORT) apply to neither side. Read-only. The daemon stops a walk after
     /// 60 s, as for `policy test`. Exit codes: 0 ran, 1 compile diagnostics.
     Compare {
         /// Path to the candidate `.rpol` file
@@ -1146,9 +1148,12 @@ enum PolicyAction {
         /// other installed member stays in place
         #[arg(long, value_name = "MEMBER")]
         replace: Option<String>,
-        /// Export target whose installed chain is the baseline
+        /// Neighbor whose installed chain is the baseline
         #[arg(long = "neighbor")]
         neighbor: String,
+        /// Which of the neighbor's chains to compare
+        #[arg(long, value_parser = ["import", "export"], default_value = "export")]
+        direction: String,
         /// Address family filter (ipv4_unicast, ipv6_unicast)
         #[arg(short = 'a', long, value_parser = family_value)]
         family: Option<String>,
@@ -6278,6 +6283,7 @@ async fn run(cli: Cli, binary_name: &'static str) -> Result<(), CliError> {
                 policies,
                 replace,
                 neighbor,
+                direction,
                 family,
                 limit,
                 all: _,
@@ -6291,6 +6297,7 @@ async fn run(cli: Cli, binary_name: &'static str) -> Result<(), CliError> {
                         policies: &policies,
                         replace: replace.as_deref(),
                         peer: &neighbor,
+                        direction: &direction,
                         family: family.as_deref(),
                         // Omitted and `--all` both evaluate the whole snapshot (RPC limit 0).
                         limit: limit.unwrap_or(0),

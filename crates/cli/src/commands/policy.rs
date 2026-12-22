@@ -1453,8 +1453,10 @@ pub struct CompareOptions<'a> {
     pub policies: &'a [String],
     /// Installed member the single candidate policy replaces.
     pub replace: Option<&'a str>,
-    /// Export target peer.
+    /// The neighbor whose installed chain is the baseline.
     pub peer: &'a str,
+    /// `import` or `export`.
+    pub direction: &'a str,
     /// Optional family filter (`ipv4_unicast`, `ipv6_unicast`).
     pub family: Option<&'a str>,
     /// Max routes evaluated (0 = all).
@@ -1477,6 +1479,7 @@ struct JsonCompareRoute<'a> {
 struct JsonCompare<'a> {
     file: &'a str,
     peer: &'a str,
+    direction: &'a str,
     compiled: bool,
     #[serde(skip_serializing_if = "str::is_empty")]
     diagnostics: &'a str,
@@ -1510,6 +1513,7 @@ fn compare_to_json<'a>(
     JsonCompare {
         file: opts.file,
         peer: opts.peer,
+        direction: opts.direction,
         compiled: resp.compiled,
         diagnostics: &resp.diagnostics,
         installed_chain: &resp.installed_chain,
@@ -1524,8 +1528,9 @@ fn compare_to_json<'a>(
     }
 }
 
-/// `rbgp policy compare` — compare a candidate export chain with the one
-/// installed for a peer, over the live Loc-RIB.
+/// `rbgp policy compare` — compare a candidate chain with the one installed
+/// for a peer: export over the live Loc-RIB, import over the routes the
+/// peer's session keeps from before import policy.
 pub async fn compare(
     connection: Connection,
     opts: CompareOptions<'_>,
@@ -1553,6 +1558,7 @@ pub async fn compare(
         limit: opts.limit,
         max_samples: opts.max_samples,
         datasets,
+        direction: opts.direction.to_string(),
     };
     if request.encoded_len() > TEST_POLICY_MAX_REQUEST_BYTES {
         return Err(CliError::Argument(
@@ -1568,6 +1574,12 @@ pub async fn compare(
     )
     .await?
     .into_inner();
+    // An older daemon ignores the direction and compares export.
+    if opts.direction == "import" && resp.direction != "import" {
+        return Err(CliError::Rpc(
+            "this daemon compares export policy only; upgrade it to compare import policy".into(),
+        ));
+    }
 
     if json {
         output::print_json_pretty(&compare_to_json(&resp, &opts))?;
@@ -1590,7 +1602,12 @@ pub async fn compare(
         }
     };
     outln!(
-        "export to {} over {} route{}:",
+        "{} {} over {} route{}:",
+        if opts.direction == "import" {
+            "import from"
+        } else {
+            "export to"
+        },
         opts.peer,
         resp.routes_evaluated,
         if resp.routes_evaluated == 1 { "" } else { "s" }
@@ -3397,6 +3414,7 @@ mod tests {
             policies: &policies,
             replace: Some("client-x"),
             peer: "fe80::9%eth0",
+            direction: "export",
             family: Some("ipv6_unicast"),
             limit: 0,
             max_samples: 3,
@@ -3422,6 +3440,20 @@ mod tests {
             crate::proto::AddressFamily::Ipv6Unicast as i32
         );
         assert_eq!(captured.max_samples, 3);
+        assert_eq!(captured.direction, "export");
+
+        // The mock answers without a direction, as a daemon that only
+        // compares export does.
+        let import = CompareOptions {
+            direction: "import",
+            ..opts
+        };
+        let error = compare(connection.clone(), import, false)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("export policy only"), "{error}");
+        let captured = server.state.last_compare_policy.lock().await.clone();
+        assert_eq!(captured.unwrap().direction, "import");
 
         let resp = proto::ComparePolicyResponse {
             compiled: true,
@@ -3449,6 +3481,7 @@ mod tests {
                 policies: &policies,
                 replace: Some("client-x"),
                 peer: "192.0.2.1",
+                direction: "export",
                 family: None,
                 limit: 0,
                 max_samples: 3,

@@ -1506,14 +1506,22 @@ service PolicyService {
   // unicast routes.
   rpc TestPolicy(TestPolicyRequest) returns (TestPolicyResponse);
 
-  // ComparePolicy — compare a candidate .rpol export chain with the
-  // export chain installed for one peer, over the same version-fenced walk
-  // of Loc-RIB best routes, and report only the routes whose verdict or
-  // resulting attributes differ. The candidate is either a whole chain or
+  // ComparePolicy — compare a candidate .rpol chain with the chain installed
+  // for one peer and report only the routes whose verdict or resulting
+  // attributes differ. Export compares over the same version-fenced walk of
+  // Loc-RIB best routes. The candidate is either a whole chain or
   // one policy replacing one named member of the installed chain. The
   // installed chain is read when the walk starts, from the peer's live
   // outbound registration; a peer without one returns FAILED_PRECONDITION.
   // Compile, paging, ABORTED and UNAVAILABLE behavior match TestPolicy.
+  //
+  // Import compares over the routes the peer's session keeps under
+  // retain_pre_policy (see ListPrePolicyRoutes), so it is exact: routes the
+  // installed chain rejects are evaluated too. It returns
+  // FAILED_PRECONDITION when the setting is off, the session is not
+  // Established, or a requested family is incomplete, and names the reason
+  // and the fix. ABORTED when those routes or the RPKI or ASPA data change
+  // during the walk.
   //
   // Policy chains only: native egress steps (split horizon, iBGP and
   // route-reflector rules, RS control communities, OTC, NO_EXPORT, ORF,
@@ -2349,8 +2357,8 @@ message ComparePolicyRequest {
   // entry in policies replaces; every other installed member, including
   // daemon-appended members, stays in place. Empty compares whole chains.
   string replace_member = 3;
-  // Required managed peer: its installed export chain is the baseline,
-  // and its address, ASN and peer group are the evaluation context.
+  // Required managed peer: its installed chain is the baseline, and its
+  // address, ASN and peer group are the evaluation context.
   string peer = 4;
   // UNSPECIFIED compares IPv4 + IPv6 unicast.
   AddressFamily afi_safi = 5;
@@ -2361,13 +2369,15 @@ message ComparePolicyRequest {
   uint32 max_samples = 7;
   // Candidate dataset bindings, as in TestPolicyRequest.datasets.
   repeated TestPolicyDataset datasets = 8;
+  // "export" (the default when empty) or "import".
+  string direction = 9;
 }
 
 // One route the installed and candidate chains treat differently.
 message ComparePolicyRoute {
   string prefix = 1;
   uint32 prefix_length = 2;
-  // Source peer of the Loc-RIB best route.
+  // Source peer of the route.
   string peer = 3;
   // Attribute changes each chain applies to an accepted route, rendered
   // like TestPolicyDiff.changes. Empty on the side that rejects.
@@ -2381,7 +2391,7 @@ message ComparePolicyResponse {
   bool compiled = 1;
   string diagnostics = 2;
   // Member names in evaluation order. An empty installed_chain means no
-  // export chain applies: every route is accepted unmodified.
+  // chain applies: every route is accepted unmodified.
   repeated string installed_chain = 3;
   repeated string candidate_chain = 4;
   uint64 routes_evaluated = 5;
@@ -2395,6 +2405,9 @@ message ComparePolicyResponse {
   repeated ComparePolicyRoute newly_rejected_routes = 9;
   repeated ComparePolicyRoute newly_accepted_routes = 10;
   repeated ComparePolicyRoute attributes_changed_routes = 11;
+  // Direction compared. Empty from a daemon that predates the field and
+  // compares export whatever the request says.
+  string direction = 12;
 }
 
 message TestPolicyDataset {

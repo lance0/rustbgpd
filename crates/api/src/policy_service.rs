@@ -598,9 +598,7 @@ impl PolicyService {
     async fn walk_dry_run_pages<S, F>(
         &self,
         slot: &DryRunSlot,
-        rib_tx: &mpsc::Sender<rustbgpd_rib::RibUpdate>,
-        query_scope: rustbgpd_rib::RouteQueryScope,
-        row_scope: Option<&PeerKey>,
+        source: DryRunSource<'_>,
         deadline: tokio::time::Instant,
         mut page: rustbgpd_rib::RoutePage,
         limit: u32,
@@ -666,16 +664,12 @@ impl PolicyService {
             if tokio::time::Instant::now() >= deadline {
                 return Err(expired(evaluated));
             }
-            let result = tokio::time::timeout_at(
-                deadline,
-                query_test_policy_page(rib_tx, query_scope, Some(after), Some(snapshot_version)),
-            )
-            .await;
+            let result =
+                tokio::time::timeout_at(deadline, source.page_after(after, snapshot_version)).await;
             if tokio::time::Instant::now() >= deadline {
                 return Err(expired(evaluated));
             }
             page = result.map_err(|_| expired(evaluated))??;
-            require_row_scope(row_scope, &page.routes)?;
         }
     }
 
@@ -1988,9 +1982,11 @@ impl proto::policy_service_server::PolicyService for PolicyService {
         let (mut response, hits) = self
             .walk_dry_run_pages(
                 &slot,
-                rib_tx,
-                query_scope,
-                row_scope,
+                DryRunSource::Rib {
+                    tx: rib_tx,
+                    query_scope,
+                    row_scope,
+                },
                 deadline,
                 page,
                 req.limit,
@@ -2037,6 +2033,15 @@ impl proto::policy_service_server::PolicyService for PolicyService {
                 "policies must name 1 to {COMPARE_POLICY_MAX_MEMBERS} candidate members"
             )));
         }
+        let direction = match req.direction.as_str() {
+            "" | "export" => "export",
+            "import" => "import",
+            other => {
+                return Err(Status::invalid_argument(format!(
+                    "direction must be \"import\" or \"export\", got {other:?}"
+                )));
+            }
+        };
         if !req.replace_member.is_empty() && req.policies.len() != 1 {
             return Err(Status::invalid_argument(
                 "replace_member takes exactly one candidate policy",
@@ -2103,6 +2108,7 @@ impl proto::policy_service_server::PolicyService for PolicyService {
                 return Ok(Response::new(proto::ComparePolicyResponse {
                     compiled: false,
                     diagnostics,
+                    direction: direction.to_string(),
                     ..Default::default()
                 }));
             }
@@ -2111,35 +2117,48 @@ impl proto::policy_service_server::PolicyService for PolicyService {
         let mut charge =
             |policy: &rustbgpd_policy::ir::CompiledPolicy| charge_chain_budget(&mut budget, policy);
 
-        // The baseline is the chain the live distribution path evaluates
-        // for this peer, read before the walk starts.
+        // The baseline is the chain the live path evaluates for this peer,
+        // read before the walk starts: for import with the first page of the
+        // session's input, for export from the outbound registration.
         let rib_tx = self.rib_tx.as_ref().ok_or_else(|| {
             Status::failed_precondition("route snapshot runtime unavailable on this listener")
         })?;
-        let installed = self
-            .dry_run_setup_read(
-                deadline,
-                "RIB",
-                rib_manager_read(rib_tx, |reply| RibUpdate::QueryInstalledExportChain {
-                    peer: target,
-                    reply,
-                }),
-            )
-            .await?
-            .ok_or_else(|| {
-            Status::failed_precondition(format!(
-                "peer {target} has no live outbound registration; its export chain is installed per session"
-            ))
-        })?;
-        // The chain belongs to the registered session's neighbor, which a
-        // reload may have moved to another interface since the selector was
-        // parsed.
-        if installed.peer_interface.as_deref() != target_key.interface.as_deref() {
-            return Err(Status::not_found(format!(
-                "neighbor {target_key} not found"
-            )));
-        }
-        let installed = installed.chain;
+        let (installed, import) = if direction == "import" {
+            let first = crate::pre_policy::Walk::start(
+                &self.peer_mgr_tx,
+                &target_key,
+                family_filter.map(|v4| if v4 { Afi::Ipv4 } else { Afi::Ipv6 }),
+            );
+            let (walk, page) = self
+                .dry_run_setup_read(deadline, "neighbor's session", first)
+                .await?;
+            (page.chain.clone(), Some((walk, page)))
+        } else {
+            let installed = self
+                .dry_run_setup_read(
+                    deadline,
+                    "RIB",
+                    rib_manager_read(rib_tx, |reply| RibUpdate::QueryInstalledExportChain {
+                        peer: target,
+                        reply,
+                    }),
+                )
+                .await?
+                .ok_or_else(|| {
+                Status::failed_precondition(format!(
+                    "peer {target} has no live outbound registration; its export chain is installed per session"
+                ))
+            })?;
+            // The chain belongs to the registered session's neighbor, which a
+            // reload may have moved to another interface since the selector was
+            // parsed.
+            if installed.peer_interface.as_deref() != target_key.interface.as_deref() {
+                return Err(Status::not_found(format!(
+                    "neighbor {target_key} not found"
+                )));
+            }
+            (installed.chain, None)
+        };
         let local_asn = self
             .local_asn
             .or_else(|| installed.as_ref().and_then(|chain| chain.local_asn));
@@ -2160,7 +2179,7 @@ impl proto::policy_service_server::PolicyService for PolicyService {
         } else {
             let installed = installed.as_deref().ok_or_else(|| {
                 Status::failed_precondition(format!(
-                    "peer {target} has no installed export chain to replace a member of"
+                    "peer {target} has no installed {direction} chain to replace a member of"
                 ))
             })?;
             let names = chain_member_names(installed);
@@ -2215,24 +2234,42 @@ impl proto::policy_service_server::PolicyService for PolicyService {
             candidate: pins.frame(&candidate),
         };
 
-        let page = self
-            .dry_run_setup_read(
-                deadline,
-                "RIB",
-                query_test_policy_page(rib_tx, RouteQueryScope::Best, None, None),
+        let (source, page, peer_context) = if let Some((walk, page)) = import {
+            // The ASN and group the session evaluates import policy with.
+            let context = page
+                .peer_asn
+                .map(|asn| (target_key.clone(), (asn, page.peer_group.clone())));
+            (
+                DryRunSource::PrePolicy(walk),
+                crate::pre_policy::dry_run_page(page),
+                context.into_iter().collect(),
             )
-            .await?;
-        let peer_context = self
-            .dry_run_setup_read(
-                deadline,
-                "peer manager",
-                dry_run_peer_context(
-                    &self.peer_mgr_tx,
-                    self.operator_tx.as_ref(),
-                    Some(&target_key),
-                ),
-            )
-            .await?;
+        } else {
+            let page = self
+                .dry_run_setup_read(
+                    deadline,
+                    "RIB",
+                    query_test_policy_page(rib_tx, RouteQueryScope::Best, None, None),
+                )
+                .await?;
+            let peer_context = self
+                .dry_run_setup_read(
+                    deadline,
+                    "peer manager",
+                    dry_run_peer_context(
+                        &self.peer_mgr_tx,
+                        self.operator_tx.as_ref(),
+                        Some(&target_key),
+                    ),
+                )
+                .await?;
+            let source = DryRunSource::Rib {
+                tx: rib_tx,
+                query_scope: RouteQueryScope::Best,
+                row_scope: None,
+            };
+            (source, page, peer_context)
+        };
 
         let scope = ComparePolicyScope {
             target: target_key.clone(),
@@ -2244,14 +2281,13 @@ impl proto::policy_service_server::PolicyService for PolicyService {
             compiled: true,
             installed_chain: chain_member_names(&installed),
             candidate_chain: chain_member_names(&candidate),
+            direction: direction.to_string(),
             ..Default::default()
         };
         let response = self
             .walk_dry_run_pages(
                 &slot,
-                rib_tx,
-                RouteQueryScope::Best,
-                None,
+                source,
                 deadline,
                 page,
                 req.limit,
@@ -2747,6 +2783,44 @@ async fn query_test_policy_page(
     })
 }
 
+/// Where a dry run's walk reads the pages after its first.
+enum DryRunSource<'a> {
+    /// A RIB table, fenced by the first page's version.
+    Rib {
+        tx: &'a mpsc::Sender<rustbgpd_rib::RibUpdate>,
+        query_scope: rustbgpd_rib::RouteQueryScope,
+        /// Refuse a page with a row of another interface's neighbor.
+        row_scope: Option<&'a PeerKey>,
+    },
+    /// The input one session keeps from before import policy.
+    PrePolicy(crate::pre_policy::Walk),
+}
+
+impl DryRunSource<'_> {
+    async fn page_after(
+        &self,
+        after: rustbgpd_rib::RouteQueryKey,
+        version: rustbgpd_rib::RoutePageVersion,
+    ) -> Result<rustbgpd_rib::RoutePage, Status> {
+        match self {
+            Self::Rib {
+                tx,
+                query_scope,
+                row_scope,
+            } => {
+                let page =
+                    query_test_policy_page(tx, *query_scope, Some(after), Some(version)).await?;
+                require_row_scope(*row_scope, &page.routes)?;
+                Ok(page)
+            }
+            Self::PrePolicy(walk) => {
+                let page = walk.page_after((after.0, after.2)).await?;
+                Ok(crate::pre_policy::dry_run_page(page))
+            }
+        }
+    }
+}
+
 /// Route selection scope for one `TestPolicy` dry run.
 struct TestPolicyScope {
     /// Import (Adj-RIB-In snapshot, peer context from each route's
@@ -2944,7 +3018,8 @@ fn compile_compare_candidates(
 
 /// Route selection scope for one `ComparePolicy` run.
 struct ComparePolicyScope {
-    /// Export target: its address and peer context are the evaluation context.
+    /// The compared neighbor: its address and peer context are the
+    /// evaluation context.
     target: PeerKey,
     /// `Some(true)` = IPv4 only, `Some(false)` = IPv6 only.
     family_filter: Option<bool>,
@@ -3316,7 +3391,7 @@ fn render_modification_changes(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use rustbgpd_rib::PeerId;
     use std::sync::{Arc, Mutex};
 
@@ -6043,9 +6118,11 @@ policy p {
             }
             let walk = svc.walk_dry_run_pages(
                 &slot,
-                &rib_tx,
-                rustbgpd_rib::RouteQueryScope::Best,
-                None,
+                DryRunSource::Rib {
+                    tx: &rib_tx,
+                    query_scope: rustbgpd_rib::RouteQueryScope::Best,
+                    row_scope: None,
+                },
                 deadline,
                 rustbgpd_rib::RoutePage {
                     releasing: [false; 2],
@@ -6473,7 +6550,10 @@ policy client-x {
 
     /// The chain a config resolve installs from `source`: each member an
     /// `.rpol`-backed `NamedPolicy`, compiled with live hit counters.
-    fn installed_rpol_chain(source: &str, members: &[&str]) -> rustbgpd_policy::PolicyChain {
+    pub(crate) fn installed_rpol_chain(
+        source: &str,
+        members: &[&str],
+    ) -> rustbgpd_policy::PolicyChain {
         installed_rpol_chain_bound(source, members, &[])
     }
 

@@ -938,7 +938,10 @@ publication-failure compensation use these same admission points.
 context; their route pages retain their version fence, without a shared
 generation pin across peer context and routes. `ComparePolicy` reads the
 installed export chain in one RIB query before its first page, so a chain
-installed after the walk starts is not its baseline.
+installed after the walk starts is not its baseline. An import comparison asks
+the peer manager only for the session to read. The chain, the peer context and
+every page then come from that session, and a change to its routes or
+validation data ends the walk with `ABORTED`.
 
 When a reload's export-policy transition is rejected and rolled back, the peer
 manager serves session snapshots, import-statistics collections,
@@ -5773,7 +5776,8 @@ rbgp peer-group detach 10.0.0.5
 ```
 
 `rbgp policy compare` reports the routes the candidate would newly reject,
-newly accept or send with different attributes; see
+newly accept or send with different attributes. `--direction import` compares
+an import chain, over routes kept from before import policy; see
 [comparing a candidate with the installed export chain](rpol-language.md#comparing-a-candidate-with-the-installed-export-chain).
 
 `--from-file` accepts JSON whose shape mirrors the proto message
