@@ -1979,6 +1979,14 @@ impl proto::policy_service_server::PolicyService for PolicyService {
             compiled: true,
             ..Default::default()
         };
+        // The samples share the reply with the term hits, sized here at their
+        // widest counts.
+        let widest: Vec<_> = hits.iter().map(|hits| vec![u64::MAX; hits.len()]).collect();
+        let used = proto::TestPolicyResponse {
+            term_hits: render_test_policy_term_hits(&chain, &widest),
+            ..Default::default()
+        }
+        .encoded_len();
         let walk_chain = std::sync::Arc::clone(&chain);
         let ((mut response, _), hits) = self
             .walk_dry_run_pages(
@@ -1991,7 +1999,7 @@ impl proto::policy_service_server::PolicyService for PolicyService {
                 deadline,
                 page,
                 req.limit,
-                ((response, 0), hits),
+                ((response, used), hits),
                 move |page, (progress, hits)| {
                     run_test_policy_page(&walk_chain, page, &scope, &peer_context, progress, hits);
                     progress.0.routes_evaluated
@@ -2290,6 +2298,8 @@ impl proto::policy_service_server::PolicyService for PolicyService {
             families_without_end_of_rib,
             ..Default::default()
         };
+        // The samples share the reply with the chains' member names.
+        let used = response.encoded_len();
         let (response, _) = self
             .walk_dry_run_pages(
                 &slot,
@@ -2297,7 +2307,7 @@ impl proto::policy_service_server::PolicyService for PolicyService {
                 deadline,
                 page,
                 req.limit,
-                (response, 0),
+                (response, used),
                 move |page, progress| {
                     run_compare_policy_page(
                         &installed,
@@ -2875,7 +2885,7 @@ struct TestPolicyScope {
 /// Evaluate the compiled candidate policy read-only over the route
 /// snapshot: counts, per-term hit counters, and up to
 /// `scope.show_changes` before/after diff samples. The progress is the
-/// response so far and the encoded size of its samples. Pure function of
+/// response so far and its encoded size. Pure function of
 /// its inputs — no daemon state is touched (ADR-0096 Decision 6).
 fn run_test_policy_page(
     chain: &rustbgpd_policy::ir::CompiledChain,
@@ -2966,9 +2976,9 @@ fn run_test_policy_page(
     }
 }
 
-/// Add one sample to its class, up to `max`. `bytes` is the encoded size of a
-/// response's samples: where they would make it too large every class stops,
-/// so each keeps the first of its routes.
+/// Add one sample to its class, up to `max`. `bytes` is the response's
+/// encoded size: where a sample would make it too large every class stops, so
+/// each keeps the first of its routes.
 fn push_sample<T: prost::Message>(
     samples: &mut Vec<T>,
     max: usize,
@@ -5950,6 +5960,54 @@ policy p {
         let whole = run(1).await;
         assert_eq!((whole.diffs.len(), whole.rejected_routes.len()), (1000, 1));
         assert!(!whole.samples_truncated);
+    }
+
+    /// The names a reply repeats from the request count toward the same byte
+    /// budget: long ones leave room for fewer samples.
+    #[tokio::test]
+    async fn dry_run_samples_share_the_byte_budget_with_names() {
+        use prost::Message;
+        use std::fmt::Write;
+
+        let name = "n".repeat(3 * 512 * 1024);
+        let mut actions = String::new();
+        for value in 0..256 {
+            let _ = write!(actions, "add community 65001:{value}; ");
+        }
+        let request = proto::TestPolicyRequest {
+            rpol_source: format!("policy p {{ term {name} {{ {actions} accept }} }}"),
+            policy: "p".into(),
+            show_changes: 1000,
+            ..test_policy_request()
+        };
+        let svc = test_policy_service(customer_routes(1000));
+        let tested = PolicyServiceRpc::test_policy(&svc, Request::new(request))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(
+            tested.encoded_len() < 4 * 1024 * 1024,
+            "{}",
+            tested.encoded_len()
+        );
+        assert_eq!(tested.modified, 1000);
+        assert!(tested.samples_truncated && !tested.diffs.is_empty());
+
+        let source = format!("policy {name} {{ term t {{ {actions} accept }} }}");
+        let request = proto::ComparePolicyRequest {
+            max_samples: 1000,
+            ..compare_request(&source, &[&name], "")
+        };
+        let compared = run_compare(customer_routes(1000), None, request)
+            .await
+            .unwrap();
+        assert!(
+            compared.encoded_len() < 4 * 1024 * 1024,
+            "{}",
+            compared.encoded_len()
+        );
+        assert_eq!(compared.attributes_changed, 1000);
+        assert!(compared.samples_truncated && !compared.attributes_changed_routes.is_empty());
     }
 
     /// `rpol` source with one typecheck error per policy.

@@ -2556,7 +2556,7 @@ Changes (up to 2):
 - `--limit N` caps how many routes are evaluated (`N` ≥ 1; `--limit 0` is
   a usage error); `--all`, the default, evaluates every route.
   `--show-changes N` caps the before/after attribute diff samples
-  (`N` ≤ 1000). Diffs and rejected routes together stop at about 3 MiB; the
+  (`N` ≤ 1000). Diffs and rejected routes stop where the response reaches about 3 MiB; the
   output says so, and the counts stay complete.
 - The daemon runs at most two `policy test` and `policy compare` requests at
   once per API listener and refuses more with `RESOURCE_EXHAUSTED`. A walk
