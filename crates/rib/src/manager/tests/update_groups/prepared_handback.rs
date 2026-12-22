@@ -173,7 +173,7 @@ fn drain_optional_retirement(manager: &mut RibManager) -> usize {
     pages
 }
 
-fn run_clean_to_completion(
+pub(super) fn run_clean_to_completion(
     mut manager: RibManager,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = RibManager>>> {
     Box::pin(async move {
@@ -343,137 +343,102 @@ async fn changed_denial_ten_term_filter_stages_destination_once_across_sizes() {
     }
 }
 
-/// 2. Next-hop-only policy change at K=8 and K=32 and two table sizes:
-/// Clean falls back with the prepared table, authoritative rejects action-only
-/// diff without discarding the table, and the paced walk adopts it -> 1 build
-/// instead of 3.
+/// One destination and one receiver comparison per row, independent of
+/// cohort size. The fixture's snapshots all share one wire profile.
 #[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "verifies Prepare, Clean fallback, authoritative rejection, and paced adoption counts together"
-)]
-async fn next_hop_only_change_builds_destination_once_instead_of_three_times() {
+async fn next_hop_only_change_shares_receiver_comparisons_8() {
+    for rows in [1024, 4096] {
+        shared_action_change(8, rows).await;
+    }
+}
+
+#[tokio::test]
+async fn next_hop_only_change_shares_receiver_comparisons_32() {
+    for rows in [1024, 4096] {
+        shared_action_change(32, rows).await;
+    }
+}
+
+async fn shared_action_change(members: usize, rows: u32) {
     let old = next_hop_only_chain(None);
     let new = next_hop_only_chain(Some(NextHopAction::Self_));
     let batch_id = NonZeroU64::new(202).unwrap();
 
-    for (members, rows) in [(8_usize, 1024_u32), (8, 4096), (32, 1024), (32, 4096)] {
-        let (mut manager, peers, mut writers) =
-            direct_clean_transition_fixture(&old, members, 0, None, None);
-        let mut views = populate_rows(&mut manager, &mut writers, rows);
-        settle_fixture_startup(&mut manager);
+    let (mut manager, peers, mut writers) =
+        direct_clean_transition_fixture(&old, members, 0, None, None);
+    let mut views = populate_rows(&mut manager, &mut writers, rows);
+    settle_fixture_startup(&mut manager);
 
-        let (tx, rx) = mpsc::channel(64);
-        manager.rx = rx;
-        let before = group_work();
-        let actor = tokio::spawn(manager.run_actor());
+    let (tx, rx) = mpsc::channel(64);
+    manager.rx = rx;
+    let before = group_work();
+    let actor = tokio::spawn(manager.run_actor());
 
-        let (reply, prepared) = oneshot::channel();
-        tx.send(RibUpdate::PrepareExportPolicyDestination {
-            preparation: Some(batch_id),
-            peer: peers[0],
+    let (reply, prepared) = oneshot::channel();
+    tx.send(RibUpdate::PrepareExportPolicyDestination {
+        preparation: Some(batch_id),
+        peer: peers[0],
+        export_policy: Some(new.clone()),
+        reply,
+    })
+    .await
+    .unwrap();
+    let preparation = prepared.await.unwrap().unwrap();
+    for &peer in &peers {
+        tx.send(RibUpdate::SetPeerSessionExportPolicy {
+            peer,
+            session_id: 0,
             export_policy: Some(new.clone()),
-            reply,
         })
         .await
         .unwrap();
-        assert_eq!(
-            prepared.await.unwrap(),
-            Ok(DestinationPreparation::InventoryRejected),
-            "members={members} rows={rows}"
-        );
-        for &peer in &peers {
-            tx.send(RibUpdate::SetPeerSessionExportPolicy {
-                peer,
-                session_id: 0,
-                export_policy: Some(new.clone()),
-            })
-            .await
-            .unwrap();
-        }
-        let (reply, clean) = oneshot::channel();
-        tx.send(RibUpdate::ReplacePeerExportPolicies {
-            preparation: Some(CohortPreparation::Initial(batch_id)),
-            replacements: batch_replacements(&peers, &new),
-            reply,
-        })
-        .await
-        .unwrap();
-        assert_eq!(
-            clean.await.unwrap().unwrap(),
-            ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
-                prepared_batch: Some(batch_id),
-            }
-        );
+    }
+    let (reply, clean) = oneshot::channel();
+    tx.send(RibUpdate::ReplacePeerExportPolicies {
+        preparation: Some(CohortPreparation::Initial(batch_id)),
+        replacements: batch_replacements(&peers, &new),
+        reply,
+    })
+    .await
+    .unwrap();
+    let outcome = clean.await.unwrap().unwrap();
+    drop(tx);
+    let manager = actor.await.unwrap();
+    let after = group_work();
+    let comparisons = work_delta(&before, &after, "clean_action_comparisons");
+    let commits = work_delta(&before, &after, "shared_transition_member_commits");
+    eprintln!(
+        "{members} members, {rows} rows: {comparisons} comparisons, {commits} shared commits, {outcome:?}"
+    );
+    assert_eq!(commits, members);
+    assert_eq!(comparisons, rows as usize);
+    assert_eq!(outcome, ExportPolicyCohortOutcome::Committed);
+    assert_eq!(preparation, DestinationPreparation::Staged);
 
-        let (reply, auth) = oneshot::channel();
-        tx.send(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
-            replacements: batch_replacements(&peers, &new),
-            reply,
-        })
-        .await
-        .unwrap();
-        let deferred = auth.await.unwrap().unwrap();
-        assert_eq!(
-            deferred, peers,
-            "action-only diff hands all members to paced walk"
+    assert_eq!(
+        work_delta(&before, &after, "group_staged_key"),
+        rows as usize,
+        "next-hop-only must build once, not three times (members={members} rows={rows})"
+    );
+    assert_eq!(
+        work_delta(&before, &after, "synchronous_group_builds"),
+        0,
+        "clean transition must adopt the prepared table (members={members} rows={rows})"
+    );
+    assert!(manager.prepared_destination.is_none());
+    assert!(manager.prepared_clean_batch.is_none());
+    assert_no_live_inventory_logs(&manager);
+    assert_no_memberless_groups(&manager);
+    assert!(manager.first_group_slot_available());
+
+    for (writer, view) in writers.iter_mut().zip(&mut views) {
+        apply_wire_updates(writer, view);
+        assert_eq!(view.len(), rows as usize);
+        assert!(
+            view.values()
+                .all(|(_, _, _, _, nh)| *nh == Some(NextHopAction::Self_)),
+            "every advertised route must carry NextHopAction::Self_"
         );
-
-        let mut remaining = deferred;
-        let mut cost = None;
-        while !remaining.is_empty() {
-            let (reply, paced) = oneshot::channel();
-            tx.send(RibUpdate::ApplyPacedExportPolicies {
-                replacements: batch_replacements(&remaining, &new),
-                cost,
-                reply,
-            })
-            .await
-            .unwrap();
-            let outcome = paced.await.unwrap().unwrap();
-            cost = outcome.cost;
-            remaining = outcome.pending;
-            for (writer, view) in writers.iter_mut().zip(&mut views) {
-                apply_wire_updates(writer, view);
-            }
-        }
-
-        tx.send(RibUpdate::DiscardPreparedExportPolicyDestination {
-            peer: peers[0],
-            export_policy: Some(new.clone()),
-            prepared_batch: Some(batch_id),
-        })
-        .await
-        .unwrap();
-        drop(tx);
-        let manager = actor.await.unwrap();
-        let after = group_work();
-
-        assert_eq!(
-            work_delta(&before, &after, "group_staged_key"),
-            rows as usize,
-            "next-hop-only must build once, not three times (members={members} rows={rows})"
-        );
-        assert_eq!(
-            work_delta(&before, &after, "synchronous_group_builds"),
-            0,
-            "paced walk must adopt the prepared table (members={members} rows={rows})"
-        );
-        assert!(manager.prepared_destination.is_none());
-        assert!(manager.prepared_clean_batch.is_none());
-        assert_no_live_inventory_logs(&manager);
-        assert_no_memberless_groups(&manager);
-        assert!(manager.first_group_slot_available());
-
-        for (writer, view) in writers.iter_mut().zip(&mut views) {
-            apply_wire_updates(writer, view);
-            assert_eq!(view.len(), rows as usize);
-            assert!(
-                view.values()
-                    .all(|(_, _, _, _, nh)| *nh == Some(NextHopAction::Self_)),
-                "every advertised route must carry NextHopAction::Self_"
-            );
-        }
     }
 }
 

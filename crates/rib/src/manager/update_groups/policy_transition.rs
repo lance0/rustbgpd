@@ -87,8 +87,8 @@ fn inventory_entry(
     old: &GroupRibOut,
     new: &GroupRibOut,
     route: &Route,
-    rs_asns: &[u32],
-    classes: &mut RuleClasses,
+    (rs_asns, classes): (&[u32], &mut RuleClasses),
+    compare_actions: &mut bool,
     loc: &crate::loc_rib::LocRib,
     newly_permitted: &mut HashSet<Prefix>,
 ) -> Result<InventoryEntry, &'static str> {
@@ -98,6 +98,7 @@ fn inventory_entry(
     let key = (route.prefix, route.path_id);
     let source = (!rs_asns.is_empty()).then(|| new.source_control(key));
     let next_hop = new.nh_override(key);
+    let mut action_only = false;
     if let Some(prior) = old.table.get(&route.prefix, route.path_id) {
         if prior.peer != route.peer {
             return Err("source flip");
@@ -114,8 +115,7 @@ fn inventory_entry(
             if old.nh_override(key) == next_hop {
                 return Ok(InventoryEntry::Unchanged);
             }
-            // Action-only diffs require receiver preparation equivalence.
-            return Err("receiver next-hop action diff");
+            action_only = true;
         }
     } else {
         if !released_denial(old, new, route, loc) {
@@ -139,6 +139,13 @@ fn inventory_entry(
             .saturating_add(crate::manager::POLICY_TRANSITION_ROUTE_SLICE);
         classes.rule_for(tagged, (communities, large), rs_asns, rows)
     });
+    // A receiver mask and RS variants both need the raw rule column. Never
+    // combine them, in either visit order. Repair may leave this flag set
+    // after removing the last action change; the sealed probe rechecks OLD.
+    if (action_only || *compare_actions) && !classes.is_empty() {
+        return Err("next-hop comparison with route-server rules");
+    }
+    *compare_actions |= action_only;
     Ok(InventoryEntry::Changed { next_hop, rule })
 }
 
@@ -183,6 +190,7 @@ pub(in crate::manager) struct PrestagedTransitionInventory {
     /// The RFC 7947 control rule of each `announce` row, aligned with it.
     rules: Vec<u32>,
     classes: Box<RuleClasses>,
+    pub(in crate::manager) compare_actions: bool,
     pub(in crate::manager) probe: Option<crate::manager::distribution::PrestagedTransitionProbe>,
     /// Keys failing a drift check as of their last visit.
     pub(in crate::manager) failed: ShardedMap<(Prefix, u32), &'static str>,
@@ -322,8 +330,8 @@ impl InventoryRepair {
                 old,
                 new,
                 route,
-                &state.rs_asns,
-                &mut state.classes,
+                (&state.rs_asns, &mut state.classes),
+                &mut state.compare_actions,
                 loc,
                 &mut state.newly_permitted,
             ) {
@@ -442,13 +450,24 @@ impl InventoryRepair {
 /// removed or recreated. The slot owner supplies one shared poll budget.
 #[derive(Default)]
 pub(in crate::manager) struct OptionalInventoryRetirement {
+    unsent: Vec<Route>,
     pub(in crate::manager) staging: Option<Box<crate::manager::distribution::PrestageBuffers>>,
     inventory: Option<PrestagedTransitionInventory>,
     logs: [Option<InventoryLog>; 2],
 }
 
 impl OptionalInventoryRetirement {
+    pub(in crate::manager) fn unsent(unsent: Vec<Route>) -> Self {
+        Self {
+            unsent,
+            ..Self::default()
+        }
+    }
+
     pub(in crate::manager) fn retire_page(&mut self, budget: &mut usize) -> bool {
+        if !retire_inventory_vec(&mut self.unsent, budget) {
+            return false;
+        }
         if let Some(staging) = &mut self.staging {
             if !staging.retire_page(budget) {
                 return false;
@@ -473,6 +492,7 @@ impl OptionalInventoryRetirement {
             next_hop_override,
             rules,
             classes,
+            compare_actions: _,
             probe,
             failed,
             rs_control_failed,
@@ -800,8 +820,8 @@ impl RibManager {
                 old,
                 new,
                 route,
-                rs_asns,
-                &mut inventory.classes,
+                (rs_asns, &mut inventory.classes),
+                &mut inventory.compare_actions,
                 &self.loc_rib,
                 &mut inventory.newly_permitted,
             ) {
@@ -923,6 +943,7 @@ impl RibManager {
             next_hop_override: Vec::new(),
             rules: Vec::new(),
             classes: Box::default(),
+            compare_actions: false,
             probe: None,
             failed: ShardedMap::default(),
             rs_control_failed: ShardedMap::default(),
@@ -1009,8 +1030,8 @@ impl RibManager {
                 old,
                 new,
                 route,
-                &prestaged.rs_asns,
-                &mut prestaged.classes,
+                (&prestaged.rs_asns, &mut prestaged.classes),
+                &mut prestaged.compare_actions,
                 &self.loc_rib,
                 &mut prestaged.newly_permitted,
             ) {
@@ -1283,8 +1304,8 @@ impl RibManager {
                     old,
                     new,
                     route,
-                    &prestaged.rs_asns,
-                    &mut prestaged.classes,
+                    (&prestaged.rs_asns, &mut prestaged.classes),
+                    &mut prestaged.compare_actions,
                     &self.loc_rib,
                     &mut HashSet::new(),
                 )
@@ -1341,6 +1362,11 @@ impl RibManager {
             inventory_degraded(source, destination, Some(key), term);
             return PrestagedInventoryOutcome::Degraded(degraded_cause(term));
         }
+        // A repair can remove a failed key without removing its interned
+        // rule. The rule column still cannot serve both purposes.
+        if prestaged.compare_actions && !prestaged.classes.is_empty() {
+            return PrestagedInventoryOutcome::Degraded(PacedFallbackCause::InventoryRejected);
+        }
         // Rules are relative to the walk's ASN superset, which covers the
         // cohort's own ASNs: every verdict the cohort needs reads them.
         let mut inventory = CleanPolicyTransitionInventoryBuilder {
@@ -1350,6 +1376,7 @@ impl RibManager {
             next_hop_override: std::mem::take(&mut prestaged.next_hop_override),
             rules: std::mem::take(&mut prestaged.rules),
             classes: std::mem::take(&mut prestaged.classes),
+            compare_actions: prestaged.compare_actions,
             ..CleanPolicyTransitionInventoryBuilder::default()
         };
         // Permit counts: one per staged entry under the group-uniform
@@ -1408,6 +1435,7 @@ impl RibManager {
             inventory,
             logs,
             staging: None,
+            unsent: Vec::new(),
         }
     }
 
