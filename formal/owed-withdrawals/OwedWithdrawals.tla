@@ -1,7 +1,7 @@
 -------------------------- MODULE OwedWithdrawals --------------------------
 EXTENDS Naturals, TLC
 CONSTANTS Run, SiblingEvents, Omit
-VARIABLES rib, members, tomb, build, waiting, hold, left
+VARIABLES rib, expected, members, tomb, build, waiting, hold, left
 
 Clients == {"a", "b"}
 Keys == {"x", "y"}
@@ -9,7 +9,7 @@ Groups == {"all", "filter"}
 Empty == [k \in Keys |-> "none"]
 Present(t) == {k \in Keys : t[k] # "none"}
 Changed(s, t) == {k \in Keys : s[k] # t[k]}
-Idle == [busy |-> FALSE, rows |-> Empty, repair |-> {}]
+Idle == [busy |-> FALSE, rows |-> Empty, repair |-> {}, current |-> TRUE]
 
 \* A control community hides the backup from a, not b. It does not remove
 \* the slot from the group. A policy denial removes the slot itself.
@@ -27,7 +27,7 @@ Session(g, full) ==
     [group |-> g, full |-> full, wire |-> Empty, own |-> Empty,
      dirty |-> FALSE, exact |-> FALSE, proof |-> {}, extra |-> {},
      keyed |-> {}, whole |-> FALSE, force |-> FALSE, request |-> FALSE,
-     local |-> {}, answerOK |-> TRUE]
+     local |-> {}, answerOK |-> TRUE, before |-> Empty]
 Live(p) == p.group # "off"
 Private(p) == p.group = "private"
 Owing(p) == p.whole \/ p.keyed # {}
@@ -43,6 +43,7 @@ Start(c, g, full, r) == LET rows == View(c, g, r) IN
     Send(Session(g, full), rows, Present(rows), {})
 Init ==
     /\ rib = [k \in Keys |-> IF Run = "hold" THEN "local" ELSE "winner"]
+    /\ expected = rib
     /\ \E blocked \in BOOLEAN :
          members = [c \in Clients |-> Start(c, IF Run = "private" /\ c = "a"
                                                 THEN "private" ELSE "all",
@@ -91,23 +92,26 @@ Change ==
     /\ ~waiting /\ hold = "open"
     /\ \E k \in Keys, v \in (IF Run = "hold" THEN {"local", "learned", "none"}
                              ELSE {"winner", "hidden", "none"}), room \in BOOLEAN :
-         /\ rib[k] # v /\ Stage([rib EXCEPT ![k] = v], room)
+         /\ rib[k] # v /\ expected' = [rib EXCEPT ![k] = v]
+         /\ Stage([rib EXCEPT ![k] = v], room)
     /\ UNCHANGED waiting
 SourceDown ==
     /\ Run # "hold" /\ ~waiting /\ Lost # rib
+    \* The accepted input owns the expectation, not the later replay.
+    /\ expected' = Lost
     /\ IF build.busy THEN /\ waiting' = TRUE /\ UNCHANGED <<rib, members, tomb, build, hold>>
        ELSE /\ \E room \in BOOLEAN : Stage(Lost, room) /\ UNCHANGED waiting
 ReplayDown ==
     /\ waiting /\ ~build.busy /\ waiting' = FALSE
     /\ IF Omit = "departure"
-       THEN /\ rib' = Lost /\ UNCHANGED <<members, tomb, build, hold>>
+       THEN UNCHANGED <<rib, members, tomb, build, hold>>
        ELSE \E room \in BOOLEAN : Stage(Lost, room)
-    /\ UNCHANGED left
+    /\ UNCHANGED <<left, expected>>
 
 Set(c, p) ==
     /\ members' = [members EXCEPT ![c] = p]
     /\ tomb' = Tidy(members', tomb)
-    /\ UNCHANGED <<rib, build, waiting, hold>>
+    /\ UNCHANGED <<rib, expected, build, waiting, hold>>
 
 \* An unfinished move carries candidate keys, not a comparison against an
 \* intended table. Refused OLD cannot be reconstructed from the destination.
@@ -127,25 +131,26 @@ Leave(c) ==
     /\ Live(members[c])
     /\ members' = [members EXCEPT ![c] = Session("off", FALSE)]
     /\ tomb' = IF Omit = "sibling" THEN [g \in Groups |-> {}] ELSE Tidy(members', tomb)
-    /\ UNCHANGED <<rib, build, waiting, hold>>
+    /\ UNCHANGED <<rib, expected, build, waiting, hold>>
 Join(c) == /\ ~Live(members[c]) /\ Set(c, Start(c, "all", FALSE, rib))
 
 \* One private reload page, then changes to already scanned slots. Only
 \* unicast receipts can pass this writer. A session end waits at the head.
 Begin ==
     /\ members["a"].group = "all"
-    /\ build' = [busy |-> TRUE, rows |-> Table(rib, "filter"), repair |-> {}]
-    /\ UNCHANGED <<rib, members, tomb, waiting, hold>>
+    /\ build' = [Idle EXCEPT !.busy = TRUE, !.rows = Table(rib, "filter")]
+    /\ UNCHANGED <<rib, expected, members, tomb, waiting, hold>>
 Repair ==
     /\ build.busy /\ \E k \in build.repair :
          build' = [build EXCEPT !.repair = @ \ {k}, !.rows[k] = Table(rib, "filter")[k]]
-    /\ UNCHANGED <<rib, members, tomb, waiting, hold, left>>
+    /\ UNCHANGED <<rib, expected, members, tomb, waiting, hold, left>>
 Commit ==
-    /\ build.busy /\ build.repair = {} /\ build' = Idle
+    /\ build.busy /\ (build.repair = {} \/ Omit = "premature")
+    /\ build' = [Idle EXCEPT !.current = (build.rows = Table(rib, "filter"))]
     /\ \E room \in BOOLEAN :
          members' = [members EXCEPT !["a"] = Moved("a", @, "filter", room)]
     /\ tomb' = Tidy(members', tomb)
-    /\ UNCHANGED <<rib, waiting, hold, left>>
+    /\ UNCHANGED <<rib, expected, waiting, hold, left>>
 
 \* Grouped resync enumerates even the slots that have become invisible.
 \* With proof, include all admitted losses and exclude every unproved one.
@@ -170,31 +175,39 @@ Drain(c, p) ==
          IN Set(c, [Send(p, rows, page \cap Present(rows), (page \cap Present(p.own)) \ Present(rows))
                     EXCEPT !.keyed = @ \ page, !.whole = FALSE])
 
+\* The reference policy uses the input, not the staged output or proof.
+Allowed(c, p) == [k \in Keys |-> IF (k = "x" /\ p.group = "filter") \/
+                                    (c = "a" /\ rib[k] = "hidden") THEN "none" ELSE rib[k]]
+
 \* A peer request is not a force. Absorb private debt; with proof, send
 \* losses inside the answer. Otherwise the dirty resync goes first.
 Answer(c, p) ==
     /\ p.request /\ (~p.dirty \/ p.exact \/ Omit = "barrier")
-    /\ LET rows == View(c, p.group, rib)
+    /\ LET rows == IF Omit = "projection" /\ p.dirty /\ p.exact
+                   THEN Table(rib, p.group) ELSE View(c, p.group, rib)
            old == IF p.exact THEN p.proof ELSE Present(p.own)
            sent == Send(p, rows, Present(rows), old \ Present(rows))
-       IN Set(c, [sent EXCEPT !.answerOK = (sent.wire = rows),
+       IN Set(c, [sent EXCEPT !.answerOK = (sent.wire = Allowed(c, p)),
                      !.request = FALSE, !.keyed = {}, !.whole = FALSE,
                      !.proof = IF p.exact THEN Present(rows) ELSE @])
 
 \* A selection hold can start after the group staged a learned replacement
 \* but before this member accepted it. Keep the member dirty until release.
 Arm == /\ members["a"].dirty /\ hold' = "armed"
-       /\ UNCHANGED <<rib, members, tomb, build, waiting>>
+       /\ UNCHANGED <<rib, expected, members, tomb, build, waiting>>
 Partial ==
     LET p == members["a"]
-        send == {k \in Keys : rib[k] = "local"}
+        local == {k \in Keys : rib[k] = "local"}
         removed == Candidates("a", p) \ Present(rib)
-        replaced == IF Omit = "hold" THEN {} ELSE Present(rib) \ send
+        replaced == IF Omit = "hold" THEN {} ELSE Present(rib) \ local
+        send == IF Omit = "early" THEN local \cup (replaced \cap p.local) ELSE local
+        withdraw == (removed \cup replaced) \cap (IF Omit = "learned" THEN Keys ELSE p.local)
+        sent == Send(p, rib, send, withdraw \ send)
     IN /\ hold = "armed" /\ ~p.full /\ hold' = "swept"
-       /\ members' = [members EXCEPT !["a"] = Send(p, rib, send, (removed \cup replaced) \cap p.local)]
-       /\ UNCHANGED <<rib, tomb, build, waiting, left>>
+       /\ members' = [members EXCEPT !["a"] = [sent EXCEPT !.before = p.wire]]
+       /\ UNCHANGED <<rib, expected, tomb, build, waiting, left>>
 Release == /\ hold \in {"armed", "swept"} /\ hold' = "released"
-           /\ UNCHANGED <<rib, members, tomb, build, waiting, left>>
+           /\ UNCHANGED <<rib, expected, members, tomb, build, waiting, left>>
 
 Input ==
     /\ IF Run = "siblings" THEN left > 0 /\ left' = left - 1 ELSE UNCHANGED left
@@ -220,12 +233,10 @@ Service ==
 \* Deadlock checking requires a service step even after the last input.
 Done == /\ ~build.busy /\ ~waiting /\ hold \in {"open", "released"}
         /\ \A c \in Clients : ~Pending(members[c])
-        /\ UNCHANGED <<rib, members, tomb, build, waiting, hold, left>>
+        /\ UNCHANGED <<rib, expected, members, tomb, build, waiting, hold, left>>
 Next == Input \/ Service \/ Repair \/ Commit \/ ReplayDown \/ Partial \/ Release \/ Done
 
-\* The reference policy uses the input, not the staged output or proof.
-Allowed(c, p) == [k \in Keys |-> IF (k = "x" /\ p.group = "filter") \/
-                                    (c = "a" /\ rib[k] = "hidden") THEN "none" ELSE rib[k]]
+DepartureApplied == waiting \/ rib = expected
 CaughtUp == \A c \in Clients : LET p == members[c] IN
     Live(p) /\ ~Pending(p) => p.wire = Allowed(c, p)
 Recorded == \A c \in Clients : LET p == members[c] IN
@@ -233,7 +244,9 @@ Recorded == \A c \in Clients : LET p == members[c] IN
     /\ ~p.dirty /\ Live(p) => Changed(p.wire, Allowed(c, p)) \subseteq
                                  (IF p.whole THEN Keys ELSE p.keyed)
 AnswerComplete == \A c \in Clients : members[c].answerOK
-HeldRemoval == hold = "swept" => \A k \in Keys :
-    (members["a"].wire[k] = "local") = (rib[k] = "local")
-BuildReady == build.busy /\ build.repair = {} => build.rows = Table(rib, "filter")
+HeldRemoval == hold = "swept" => LET p == members["a"] IN
+    p.wire = [k \in Keys |-> CASE rib[k] = "local" -> "local"
+                               [] p.before[k] = "learned" -> "learned"
+                               [] OTHER -> "none"]
+BuildReady == build.current /\ (build.busy /\ build.repair = {} => build.rows = Table(rib, "filter"))
 =============================================================================

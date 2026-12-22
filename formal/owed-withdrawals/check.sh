@@ -23,6 +23,10 @@ control moves move Recorded
 control moves force-move CaughtUp
 control moves barrier AnswerComplete
 control reload repair BuildReady
-control reload departure CaughtUp
+control reload departure DepartureApplied
+control reload premature BuildReady
+control moves projection AnswerComplete
+control hold early HeldRemoval
+control hold learned HeldRemoval
 control siblings sibling Recorded
 control private overflow Recorded

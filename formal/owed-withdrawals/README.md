@@ -21,18 +21,20 @@ A group stages changes before sending, so a member that falls behind needs a
 snapshot of admitted keys. When memory runs out, it falls back to group
 tombstones, hidden slots and the keys it carried from earlier moves.
 
+- `DepartureApplied`: the source's end fixes the expected routes when it
+  enters the queue. Clearing the queue must leave those routes in the RIB.
 - `CaughtUp`: once the sender has no work left for a connected client, the
   client has the routes and values that current policy permits.
 - `Recorded`: even before retry, the sender can name every route the client
   still holds but should lose. Outside a dirty resync, a key or a whole-family
   obligation covers each difference. A request for a refresh is not proof.
-- `AnswerComplete`: the client has the right table at the end of a peer
-  ROUTE-REFRESH answer, before any later resync can hide a mistake.
-- `HeldRemoval`: after a retry during a selection hold, an injected host
-  route remains exactly where it is still live. A learned replacement cannot
-  be sent yet, so it cannot stand in for a withdrawal.
-- `BuildReady`: a destination ready for publication matches the current
-  inputs, even if an UPDATE withdrew a route after the scan passed it.
+- `AnswerComplete`: compare the receiver with its own policy at the end
+  of a ROUTE-REFRESH answer, before a later resync can hide a mistake.
+- `HeldRemoval`: a retry sends live injected routes and withdraws removed
+  ones. Elsewhere it preserves learned routes the client already had,
+  without sending any new learned replacements.
+- `BuildReady`: check the staged rows against current inputs both when
+  repairs finish and when the destination commits.
 
 Only the run with two independent slow clients limits the number of events.
 It allows five external events, with no limit on returning credit or serving
@@ -54,9 +56,11 @@ past bugs: skip the withdrawal for a held replacement, skip hidden slots on a
 forced resend, or leave those slots behind on a move. The move must fail both
 at the loss of the record and after the client catches up. Further controls
 drop carried keys on force, bypass the peer-refresh barrier, miss a build
-repair or a queued departure, clear a sibling's tombstones or discard an
-overflowing set. Each requires the named invariant and TLC exit 12, not a
-timeout or parse error.
+repair, drop the queued session end entirely, clear a sibling's tombstones
+or discard an overflowing set. Others commit before repair, answer with
+the unfiltered group table, send a learned replacement early or withdraw
+a learned row during the hold. Each requires the named invariant and TLC
+exit 12, not a timeout or parse error.
 
 ## Action map
 
