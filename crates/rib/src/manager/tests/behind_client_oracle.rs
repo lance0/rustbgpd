@@ -1355,21 +1355,12 @@ fn paged_config(rng: &mut Rng, config: &mut Config, victim: usize, send: usize) 
             client.families &= 0b11;
         }
     }
-    for client in &mut config.clients {
-        // With one slot, a resync that sends another family leaves no room
-        // for the End-of-RIB of the withheld IPv6 family, and the next tick
-        // starts it again ahead of the pages. A session has 4,096 slots.
-        if client.add_path != 0 {
-            client.capacity = 2;
-        }
-    }
     let client = &mut config.clients[victim];
     client.limit = 0;
     client.conditional = false;
     client.policy = rng.pick(&[0, 0, 2, 3, 4]);
     if PAGED_SENDS[send] == "paged_first_tables" {
         client.add_path = rng.pick(&[2, 8]);
-        client.capacity = 2;
         client.per_client_best = false;
     } else {
         client.add_path = 0;
