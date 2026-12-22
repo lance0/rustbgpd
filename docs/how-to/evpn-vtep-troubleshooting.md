@@ -273,8 +273,14 @@ these causes:
 If an Ethernet Segment port was non-DF or drained when rustbgpd was killed,
 Linux keeps its bridge-port flood flags. If the segment or port binding was
 removed before restart, rustbgpd no longer manages that port and cannot tell
-who set its flags. A clean stop restores flooding. This is separate from a
+who set its flags. A clean stop restores flooding, but only on ports that are
+still in the bridge where rustbgpd suppressed them. This is separate from a
 missing zero-MAC VXLAN flood row.
+
+The same can happen without a crash if a port moves to another bridge at the
+moment when rustbgpd blocks it. If it moves between the last read of the link
+list and the write, the block lands on the port in its new bridge. rustbgpd no
+longer treats that port as its own and leaves the block there.
 
 Inspect the affected access port with `bridge -d link show dev "$port"`.
 If it has left EVPN management **and its intended policy allows all three
@@ -678,7 +684,8 @@ value 1 is current).
    [configuration](../reference/configuration.md)). `rbgp evpn es list <esi>` shows
    `df-recovery=pending:<N>ms` meanwhile.
 4. A crash-stopped daemon can leave the port disabled (clean
-   shutdown restores forwarding; a kill cannot). The next daemon
+   shutdown restores forwarding if the port is still in its bridge; a kill
+   cannot). The next daemon
    start re-evaluates and re-opens it if this PE is DF, and a
    carrier flap re-enables it kernel-side regardless.
 
