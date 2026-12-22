@@ -1320,7 +1320,7 @@ impl PeerManager {
                 {
                     return;
                 }
-                self.learn_dynamic_remote_asn(&peer_key, peer_asn);
+                self.learn_dynamic_remote_asn(&peer_key, peer_asn, false);
                 if let Some(pending) = self
                     .peers
                     .get(&peer_key)
@@ -1868,7 +1868,9 @@ impl PeerManager {
             return;
         }
         if let Some(peer_asn) = *peer_asn {
-            self.learn_dynamic_remote_asn(&peer_key, peer_asn);
+            // The first OPEN can be a collision loser's.
+            let established = *new == rustbgpd_fsm::SessionState::Established;
+            self.learn_dynamic_remote_asn(&peer_key, peer_asn, established);
         }
         self.note_unnumbered_session_state(&peer_key, *old, *new);
         self.publish_state_lifecycle_event(&peer_key, role, *old, *new, teardown_cause.as_deref());
@@ -1881,11 +1883,15 @@ impl PeerManager {
         }
     }
 
-    fn learn_dynamic_remote_asn(&mut self, peer_key: &PeerKey, peer_asn: u32) {
+    /// A dynamic member keeps the AS of the first OPEN until its session is
+    /// `established`, which settles it.
+    fn learn_dynamic_remote_asn(&mut self, peer_key: &PeerKey, peer_asn: u32, established: bool) {
         let Some(managed) = self.peers.get_mut(peer_key).filter(|_| peer_asn != 0) else {
             return;
         };
-        if managed.is_dynamic && managed.remote_asn == 0 {
+        if managed.is_dynamic
+            && (managed.remote_asn == 0 || established && managed.remote_asn != peer_asn)
+        {
             managed.remote_asn = peer_asn;
             managed.transport_config.peer.remote_asn = peer_asn;
             managed.transport_config.peer.remote_asn_external = false;

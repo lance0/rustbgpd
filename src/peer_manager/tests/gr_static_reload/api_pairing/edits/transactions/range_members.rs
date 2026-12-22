@@ -192,85 +192,169 @@ async fn a_reset_range_member_stays_drained() {
     }
 }
 
-/// A rolled-back transaction does not claim a full restore while a member it
-/// could not reset runs on: neither the abort's reply nor, after a timeout,
-/// the recorded outcome.
+/// A rolled-back transaction names a member that runs on under the candidate
+/// because its reset did not arrive, in the abort's reply and, after a
+/// timeout, in the recorded outcome. A member that no reset reached never ran
+/// the candidate, so the text says only what is known.
 #[tokio::test]
 async fn a_rollback_names_the_members_it_could_not_reset() {
-    for expires in [false, true] {
+    let unconfirmed = |text: &str| {
+        text.contains("The reset of 1 dynamic session(s)/range(s) could not be confirmed")
+            && text.contains("may still run their old config")
+            && text.contains("127.0.0.7: stop timed out")
+    };
+    for (expires, runs_candidate) in [(false, true), (true, true), (false, false)] {
         let mut config = range_config("permit-all");
-        let (f, _socket) = Box::pin(range_client(config.clone())).await;
-        let queue = f.mgr.peers[&key(SOURCE)].handle().commands_sender();
+        let (mut f, socket) = Box::pin(range_client(config.clone())).await;
+        let current = Arc::new(std::sync::Mutex::new(None));
+        f.mgr.test_command_hook = Some(Arc::new({
+            let current = Arc::clone(&current);
+            move |mgr, _| {
+                let member = mgr.peers.get(&key(SOURCE));
+                *current.lock().unwrap() = member.map(|member| member.handle().commands_sender());
+            }
+        }));
         let mut daemon = run(f);
-        // The session takes no command, so neither reset reaches it.
-        let _slots = queue.reserve_many(queue.max_capacity()).await.unwrap();
+        let queue = async |daemon: &Daemon| {
+            daemon.info().await;
+            current.lock().unwrap().clone().unwrap()
+        };
         config.peer_groups.get_mut("edge").unwrap().hold_time = Some(45);
-        let timeout = if expires { 1 } else { 60 };
+        let timeout = if expires { 3 } else { 60 };
+        let old = queue(&daemon).await;
+        let full = old.max_capacity() * usize::from(!runs_candidate);
+        let slots = old.reserve_many(full).await.unwrap();
         let applied = daemon.apply_for(&config, "undo", timeout, async { true });
         let text = applied.await.unwrap().human_text;
-        assert!(text.contains("could not be signaled"), "{text}");
-        let expected = |text: &str| {
-            text.contains("runs the restored config. 1 dynamic session(s)/range(s) could not")
-                && text.contains("127.0.0.7: stop timed out")
+        assert_eq!(unconfirmed(&text), !runs_candidate, "{text}");
+        drop(slots);
+        let _client = if runs_candidate {
+            Some(Box::pin(reconnect(&daemon, socket)).await)
+        } else {
+            None
         };
+        let runs = if runs_candidate { 45 } else { 90 };
+        assert_eq!(daemon.info().await.hold_time, Some(runs));
+
+        // The session takes no command, so the rollback cannot reset it.
+        let session = queue(&daemon).await;
+        let _slots = session.reserve_many(session.max_capacity()).await.unwrap();
         if expires {
             persist(&mut daemon.persist, async { true }).await;
         } else {
             let text = daemon.abort("undo").await.unwrap().human_text;
-            assert!(expected(&text), "{text}");
+            assert!(unconfirmed(&text), "{text}");
         }
         let status = daemon.controller.status_fn();
         let mut text = String::new();
         for _ in 0..200 {
             let request = proto::GetConfigTransactionStatusRequest::default();
             text = status(request).await.unwrap().human_text;
-            if expected(&text) {
+            if unconfirmed(&text) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(expected(&text), "{text}");
+        assert!(unconfirmed(&text), "{text}");
+        assert_eq!(daemon.info().await.hold_time, Some(runs));
         daemon.stop();
     }
 }
 
 /// The commit reopens dynamic accepts before the transaction's reset arrives.
-/// A session accepted in between is left alone, unless it still runs the
-/// settings of one it replaced.
+/// A member accepted in between is left alone, unless it still runs the
+/// settings of a session it replaced.
 #[tokio::test]
 async fn a_transaction_leaves_a_member_accepted_after_its_commit_alone() {
-    let (mut f, socket) = Box::pin(range_client(range_config("permit-all"))).await;
-    let accepted = f.mgr.peers[&key(SOURCE)].session_id();
+    let (mut f, before) = Box::pin(range_client(range_config("permit-all"))).await;
     let (reply, committed) = oneshot::channel();
     let command = PeerManagerCommand::CommitConfigSnapshotStage { reply };
     let _ = Box::pin(f.mgr.dispatch_command(command)).await;
     committed.await.unwrap().unwrap();
-    assert!(f.mgr.sessions_before_commit > accepted);
+    let address = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 9));
+    let (after, _) = Box::pin(establish_peer_with(&mut f.mgr, address, dual_stack_open())).await;
 
-    f.mgr.sessions_before_commit = accepted;
-    let range = rustbgpd_api::peer_types::DynamicRangeTarget {
-        addr: "127.0.0.0".parse().unwrap(),
-        prefix_len: 24,
-        peer_group: "edge".into(),
-    };
-    for stale in [false, true] {
-        if stale {
-            let edge = f.mgr.current_config.peer_groups.get_mut("edge");
-            edge.unwrap().hold_time = Some(45);
-        }
+    let reset = async |mgr: &mut PeerManager| {
         let (reply, outcome) = oneshot::channel();
+        let range = rustbgpd_api::peer_types::DynamicRangeTarget {
+            addr: "127.0.0.0".parse().unwrap(),
+            prefix_len: 24,
+            peer_group: "edge".into(),
+        };
         let command = PeerManagerCommand::BounceDynamicRangePeers {
-            ranges: vec![range.clone()],
+            ranges: vec![range],
             purge_ranges: Vec::new(),
             reply,
         };
-        let _ = Box::pin(f.mgr.dispatch_command(command)).await;
-        let outcome = outcome.await.unwrap();
-        assert_eq!(outcome.signaled, usize::from(stale), "{outcome:?}");
-        assert!(outcome.kept.is_empty(), "{outcome:?}");
-    }
-    ended(socket).await;
+        let _ = Box::pin(mgr.dispatch_command(command)).await;
+        outcome.await.unwrap()
+    };
+    let outcome = reset(&mut f.mgr).await;
+    assert_eq!(outcome.signaled, 1, "{outcome:?}");
+    assert!(outcome.kept.is_empty(), "{outcome:?}");
+    ended(before).await;
+    assert_eq!(
+        f.mgr.get_peer_info(&key(address)).await.unwrap().state,
+        SessionState::Established
+    );
+
+    let edge = f.mgr.current_config.peer_groups.get_mut("edge");
+    edge.unwrap().hold_time = Some(45);
+    reset(&mut f.mgr).await;
+    ended(after).await;
     f.rib_task.abort();
+}
+
+/// A connection that lost the collision sent its OPEN first, with another AS.
+/// A range that takes only the live session's AS still resets the member.
+#[tokio::test]
+async fn a_collision_loser_does_not_name_the_members_as() {
+    let mut config = range_config("permit-all");
+    config.dynamic_neighbors[0].remote_asn = 0;
+    let (mut mgr, rib_tx, rib_task) = manager_with_rib_for(config);
+    let connect = async |mgr: &mut PeerManager| {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let socket = TcpStream::connect(listener.local_addr().unwrap());
+        let (socket, accepted) = tokio::join!(socket, listener.accept());
+        let mut socket = socket.unwrap();
+        mgr.handle_inbound(accepted.unwrap().0, sock(SOURCE), None, None)
+            .await;
+        let open = read_bgp_message(&mut socket, &mut BytesMut::new()).await;
+        assert!(matches!(open, Message::Open(_)));
+        socket
+    };
+    let mut winner = connect(&mut mgr).await;
+    let mut loser = connect(&mut mgr).await;
+    assert!(mgr.peers[&key(SOURCE)].pending_inbound.is_some());
+    // Below the local router ID, so the first connection is kept.
+    let mut open = graceful_open(OBSERVER_ASN);
+    open.bgp_identifier = Ipv4Addr::new(9, 0, 0, 2);
+    send_bgp_message(&mut loser, &Message::Open(open)).await;
+    let notice = mgr.session_notify_rx.recv().await.unwrap();
+    mgr.handle_session_notification(notice).await;
+    ended(loser).await;
+    assert_eq!(mgr.peers[&key(SOURCE)].remote_asn, OBSERVER_ASN);
+
+    send_bgp_message(&mut winner, &Message::Open(dual_stack_open())).await;
+    send_bgp_message(&mut winner, &Message::Keepalive).await;
+    await_peer_established(&mut mgr, SOURCE).await;
+    mgr.drain_ready_session_lifecycle_notifications();
+    assert_eq!(mgr.peers[&key(SOURCE)].remote_asn, SOURCE_ASN);
+
+    mgr.current_config.dynamic_neighbors[0].remote_asn = SOURCE_ASN;
+    mgr.dynamic_ranges = PeerManager::parse_dynamic_ranges(&mgr.current_config);
+    let ranges = [rustbgpd_api::peer_types::DynamicRangeTarget {
+        addr: "127.0.0.0".parse().unwrap(),
+        prefix_len: 24,
+        peer_group: "edge".into(),
+    }];
+    let outcome = mgr
+        .bounce_dynamic_peers_for_ranges(&ranges, &[], u64::MAX)
+        .await;
+    assert_eq!(outcome.signaled, 1, "{outcome:?}");
+    ended(winner).await;
+    drop(rib_tx);
+    rib_task.abort();
 }
 
 /// A reload that changes the discard list resets a member whose range an

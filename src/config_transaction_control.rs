@@ -3779,13 +3779,14 @@ fn peer_session_reshape_commit_message(commit: &PeerSessionReshapeCommit) -> Str
     message
 }
 
-/// One sentence for each kind of live dynamic session a reshape did not
-/// reset, which still runs its previous config.
+/// One sentence for each kind of live dynamic session a reshape is not known
+/// to have reset. One that could not be signaled may already run the config
+/// in force, if an earlier reset did not reach it either.
 fn not_reset(bounce: &DynamicPeerBounceOutcome) -> Vec<String> {
     let mut sentences = Vec::new();
     if !bounce.failures.is_empty() {
         sentences.push(format!(
-            "{} dynamic session(s)/range(s) could not be signaled and keep their running config until they reconnect: {}",
+            "The reset of {} dynamic session(s)/range(s) could not be confirmed, so they may still run their old config until they reconnect: {}",
             bounce.failures.len(),
             bounce.failure_list()
         ));
@@ -3914,8 +3915,7 @@ async fn send_bounce_dynamic_range_peers(
             .iter()
             .map(|range| {
                 format!(
-                    "{}/{} ({}): peer manager unavailable; live dynamic sessions keep \
-                     their running config until they reconnect",
+                    "{}/{} ({}): peer manager unavailable",
                     range.addr, range.prefix_len, range.peer_group
                 )
             })
@@ -4739,13 +4739,8 @@ fn rollback_outcome(summary: &str, sessions: &SessionReport) -> String {
             reset_sessions_without_route_refresh(&sessions.reset_sessions)
         )
     };
-    let not_reset = not_reset(&sessions.dynamic_bounce);
-    if !not_reset.is_empty() {
-        let _ = write!(
-            outcome,
-            " Not every live session runs the restored config. {}",
-            not_reset.join(" ")
-        );
+    for sentence in not_reset(&sessions.dynamic_bounce) {
+        let _ = write!(outcome, " {sentence}");
     }
     outcome
 }

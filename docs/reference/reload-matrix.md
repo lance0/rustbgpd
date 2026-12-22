@@ -247,9 +247,10 @@ To move a member that was left up to the new settings, configure a range that
 accepts it, then reset its session.
 
 An abort or automatic rollback of a confirmed transaction resets members by the
-same rules. If it leaves one up, or cannot signal one, the abort's reply and
-the recorded outcome in `GetConfigTransactionStatus` say that not every live
-session runs the restored config, and name up to ten of each.
+same rules. If it leaves members up, or cannot confirm the reset of some, the
+abort's reply and the recorded outcome in `GetConfigTransactionStatus` say so and
+name up to ten of each. A member whose reset was not confirmed may still run its
+old settings until it reconnects.
 
 Identical peer-group or peer-group-membership mutations are treated as runtime
 no-ops: they return success without publishing a policy event or rebuilding

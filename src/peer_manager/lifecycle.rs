@@ -3230,7 +3230,9 @@ impl PeerManager {
                 && (managed.accepted_dynamic_range.as_ref())
                     .is_some_and(|accepted| peer_groups.contains(accepted.peer_group.as_str()));
             // The ID alone does not say it: a session that replaced one still
-            // connecting starts from that one's settings.
+            // connecting starts from that one's settings. Nor do the settings:
+            // they leave out the group's policies. So a member that an undelivered
+            // reset left on the settings a rollback restores is still reset.
             if !in_group
                 || (managed.session_id() >= sessions_before && self.dynamic_takeover_admitted(key))
             {
