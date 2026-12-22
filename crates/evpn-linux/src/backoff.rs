@@ -131,6 +131,11 @@ impl<K: Ord + Copy> RetrySchedule<K> {
         self.entries.get(&key).map(|s| s.next_due_ms)
     }
 
+    /// Consecutive failures recorded for `key`.
+    pub(crate) fn failures(&self, key: K) -> u32 {
+        self.entries.get(&key).map_or(0, |s| s.consecutive_failures)
+    }
+
     /// Keys whose retry is due at or before `now_ms`.
     #[must_use]
     pub fn keys_due(&self, now_ms: u64) -> Vec<K> {

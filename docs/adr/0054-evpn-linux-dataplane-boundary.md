@@ -381,6 +381,14 @@ previously-suppressed ports are restored to `allow_all` so the
 kernel never holds a stale suppress on a port the orchestrator no
 longer manages.
 
+*Amended 2026-12-21.* Linux turns flooding on when a port joins a
+bridge. A suppressed port that leaves its bridge and joins again between
+two passes keeps its name and ifindex, so the plan alone does not change.
+If a complete link dump shows any flood flag on at a port that must
+suppress, the reconciler writes the flags again, and backs off up to 5
+seconds if they do not stay. It does not correct the flags of a port that
+may flood.
+
 `LinuxDataplane::apply` consumes the `DataplaneOp::SetBumPortFlags`
 ops the reconciler emits and issues a single `RTM_NEWLINK` (sent
 through `rtnetlink::LinkHandle::set_port`) carrying `IFLA_LINKINFO`
