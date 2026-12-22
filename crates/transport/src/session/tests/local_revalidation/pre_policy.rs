@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
 use crate::config::MaxPrefixAction;
-use crate::session::validation_retention::Coverage;
+use crate::session::validation_retention::{Coverage, VALIDATION_REJECT_LIMIT};
 
 const V4: (Afi, Safi) = (Afi::Ipv4, Safi::Unicast);
 const V6: (Afi, Safi) = (Afi::Ipv6, Safi::Unicast);
@@ -253,6 +253,65 @@ async fn a_timed_out_refresh_does_not_complete_the_store() {
     assert_eq!(f.retained(VALID), Some(true));
 }
 
+/// A timeout sweeps the Adj-RIB-In as an `EoRR` does. A family that was
+/// complete when the window opened still equals what stands there.
+#[tokio::test]
+async fn a_timeout_keeps_a_complete_family_equal_to_the_adj_rib_in() {
+    let mut f = retaining(|_| {}).await;
+    f.announce(VALID).await;
+    f.announce(OTHER).await;
+    f.session.begin_refresh_accounting(V4.0, V4.1);
+    f.announce(VALID).await;
+    f.session.elapse_refresh_windows_for_test();
+    f.session.expire_refresh_accounting_windows().unwrap();
+    assert_eq!(coverage(&f.session, Afi::Ipv4), Coverage::Complete);
+    assert_eq!(f.retained(VALID), Some(true));
+    assert_eq!(f.retained(OTHER), None);
+    assert_eq!(f.session.known_unicast_v4, 1, "swept there too");
+}
+
+/// A safety rejection replaces what the peer announced for an identity, also
+/// when the path cap withholds the rejection itself.
+#[tokio::test]
+async fn a_capped_safety_rejection_forgets_the_route_it_replaced() {
+    let mut f = retaining(|config| {
+        config.peer.local_role = Some(BgpRole::Provider);
+        config.max_prefix_action = MaxPrefixAction::Block;
+        config.peer.paths_limit_receive_max = 1;
+    })
+    .await;
+    f.session
+        .install_import_policy(Some(tagged_or_invalid_deny()));
+    negotiate(&mut f.session, true, true);
+    let key = |path_id| (Prefix::V4(prefix(VALID)), path_id);
+    // Without a received limit a denied path takes no slot, so both fit.
+    for (path_id, tagged) in [(1, true), (2, false)] {
+        let route = Announcement {
+            tagged,
+            ..Announcement::default()
+        };
+        f.session
+            .process_update(model_announce(key(path_id), route, true))
+            .await;
+    }
+    assert_eq!(f.retained_path(VALID, 1), Some(false));
+    assert_eq!(f.retained_path(VALID, 2), Some(true));
+    set_limits(&mut f.session, |config| {
+        config.max_prefixes_received_ipv4 = Some(100);
+    })
+    .await;
+    let leaked = Announcement {
+        otc: true,
+        ..Announcement::default()
+    };
+    f.session
+        .process_update(model_announce(key(1), leaked, true))
+        .await;
+    assert_eq!(f.retained_path(VALID, 1), None);
+    assert_eq!(f.retained_path(VALID, 2), Some(true));
+    assert_eq!(coverage(&f.session, Afi::Ipv4), Coverage::Complete);
+}
+
 /// Over the ceiling, one family is dropped and says so. The other keeps its
 /// input, nothing is requested unprompted, and a refresh that fits refills it.
 #[tokio::test]
@@ -270,6 +329,16 @@ async fn overflow_empties_one_family_until_a_refresh_fits() {
     // A replacement is not growth, even once the limit is below the table.
     f.session.config.max_prefixes_received_ipv4 = Some(1);
     f.announce(VALID).await;
+    assert_eq!(coverage(&f.session, Afi::Ipv4), Coverage::Complete);
+    // Nor is one that the same UPDATE also withdraws.
+    let again = Announcement {
+        withdrawn: true,
+        ..Announcement::default()
+    };
+    let key = (Prefix::V4(prefix(VALID)), 0);
+    f.session
+        .process_update(model_announce(key, again, false))
+        .await;
     assert_eq!(coverage(&f.session, Afi::Ipv4), Coverage::Complete);
 
     f.session.config.max_prefixes_received_ipv4 = Some(2);
@@ -290,7 +359,7 @@ async fn overflow_empties_one_family_until_a_refresh_fits() {
 }
 
 /// Queued replay work cannot be honored once its input is dropped, so the
-/// session owes the peer's replay. That is asked for once.
+/// session owes that family's replay from the peer. It is asked for once.
 #[tokio::test]
 async fn overflow_with_queued_replay_requests_one_refresh() {
     let mut f = retaining(|config| {
@@ -306,7 +375,7 @@ async fn overflow_with_queued_replay_requests_one_refresh() {
     f.announce(OTHER).await;
     assert!(!f.session.revalidation_pending());
     assert_eq!(f.next_refresh_request().await, Some(Afi::Ipv4));
-    assert_eq!(f.next_refresh_request().await, Some(Afi::Ipv6));
+    f.assert_wire_silent().await;
     f.refresh_v4(&[VALID, OTHER]).await;
     f.assert_wire_silent().await;
 }
@@ -336,8 +405,13 @@ async fn switching_rules_keeps_input_but_not_unproved_completeness() {
     f.session.end_refresh_accounting(V6.0, V6.1);
     assert_eq!(f.retained(INVALID), Some(false));
 
-    // Everything the RPKI rule needs is in the complete store.
+    // Everything the RPKI rule needs is in the complete store. The reject no
+    // validation change can reverse leaves it, and its reject budget.
+    let store = f.session.validation_retention.as_mut().unwrap();
+    store.set_reject_limit(0);
     f.session.set_retain_pre_policy(false);
+    assert_eq!(f.retained(INVALID), None);
+    assert_eq!(f.retained(VALID), Some(true));
     assert!(matches!(answer(&mut f), ImportRevalidation::Local { .. }));
 
     // Without that rule, turning the setting off frees the store.
@@ -361,12 +435,20 @@ impl Rng {
 
 type Key = (Prefix, u32);
 
+/// What import policy makes of a model route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Verdict {
+    Accepted,
+    DeniedByValidation,
+    Denied,
+}
+
 /// One family's reference state.
 #[derive(Default)]
 struct Reference {
     /// The routes import policy was given that still stand, with the MED that
     /// tells one announcement of an identity from the next.
-    standing: BTreeMap<Key, u32>,
+    standing: BTreeMap<Key, (u32, Verdict)>,
     /// The store must say Complete exactly while this holds.
     whole: bool,
     window: Option<Window>,
@@ -402,6 +484,8 @@ impl Reference {
         }
     }
 
+    /// Both endings sweep the same routes from the Adj-RIB-In and from here,
+    /// so an exact family stays exact. Only a finished one starts coverage.
     fn close(&mut self, finished: bool) {
         let Some(window) = self.window.take() else {
             return;
@@ -420,13 +504,15 @@ enum Limits {
     Ceiling,
     /// Limits withhold routes policy evaluated.
     Block,
+    /// Limits and their action change while the session is up.
+    Live,
 }
 
-const PREFIXES: u32 = 10;
-/// Prefix indexes below this are denied by import policy.
-const DENIED: u32 = 3;
-/// The store's per-family ceiling under [`Limits::Ceiling`].
-const CEILING: u32 = 6;
+const PREFIXES: u32 = 8;
+/// The prefix index whose routes are RPKI-Invalid.
+const RPKI_INVALID: u32 = 0;
+/// The community that import policy denies under every validation outcome.
+const DENY: u32 = 0xFDEA_0001;
 
 fn model_prefix(family: usize, index: u32) -> Prefix {
     if family == 0 {
@@ -436,15 +522,81 @@ fn model_prefix(family: usize, index: u32) -> Prefix {
     }
 }
 
-fn denied_prefixes() -> Vec<Prefix> {
-    (0..DENIED)
-        .flat_map(|index| [model_prefix(0, index), model_prefix(1, index)])
-        .collect()
+/// VRPs that make every [`RPKI_INVALID`] route Invalid.
+fn model_vrps() -> ValidationSnapshot {
+    let entry = |family| {
+        let (prefix, prefix_len) = match model_prefix(family, RPKI_INVALID) {
+            Prefix::V4(p) => (IpAddr::V4(p.addr), p.len),
+            Prefix::V6(p) => (IpAddr::V6(p.addr), p.len),
+        };
+        VrpEntry {
+            prefix,
+            prefix_len,
+            max_len: prefix_len,
+            origin_asn: 64_999,
+        }
+    };
+    vrps(vec![entry(0), entry(1)])
 }
 
-fn model_announce((prefix, path_id): Key, med: u32, looped: bool, add_path: bool) -> UpdateMessage {
+fn tagged_or_invalid_deny() -> PolicyChain {
+    let tagged = PolicyStatement {
+        match_rpki_validation: None,
+        match_community: vec![rustbgpd_policy::CommunityMatch::Standard { value: DENY }],
+        ..deny_invalid_statement(true)
+    };
+    import_chain(vec![tagged, deny_invalid_statement(true)])
+}
+
+/// Apply limit changes the way a live reload does.
+async fn set_limits(session: &mut PeerSession, change: impl FnOnce(&mut TransportConfig)) {
+    let mut config = session.config.clone();
+    change(&mut config);
+    let (reply, done) = tokio::sync::oneshot::channel();
+    let _ = session
+        .handle_command(PeerCommand::UpdateRuntimeConfig {
+            refusable: true,
+            config: Box::new(crate::handle::PeerRuntimeConfigUpdate {
+                max_prefixes: config.max_prefixes,
+                max_prefixes_ipv4: config.max_prefixes_ipv4,
+                max_prefixes_ipv6: config.max_prefixes_ipv6,
+                max_prefixes_received_ipv4: config.max_prefixes_received_ipv4,
+                max_prefixes_received_ipv6: config.max_prefixes_received_ipv6,
+                max_prefixes_family: config.max_prefixes_family,
+                max_prefix_action: config.max_prefix_action,
+                max_prefix_warning_percent: config.max_prefix_warning_percent,
+                gr_stale_routes_time: config.gr_stale_routes_time,
+                gr_peer_restart_time_max: config.gr_peer_restart_time_max,
+                local_ipv6_nexthop: config.local_ipv6_nexthop,
+                remove_private_as: config.remove_private_as,
+                retain_pre_policy: config.retain_pre_policy,
+            }),
+            reply,
+        })
+        .await;
+    done.await.unwrap().unwrap();
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent features of one test route"
+)]
+struct Announcement {
+    med: u32,
+    /// Our ASN is in the path: stopped before import policy.
+    looped: bool,
+    /// Carries OTC from a customer: stopped before import policy.
+    otc: bool,
+    /// Carries [`DENY`].
+    tagged: bool,
+    /// The same UPDATE also withdraws the identity.
+    withdrawn: bool,
+}
+
+fn model_announce((prefix, path_id): Key, route: Announcement, add_path: bool) -> UpdateMessage {
     let mut as_path = vec![65002];
-    if looped {
+    if route.looped {
         as_path.push(65001);
     }
     let mut attributes = vec![
@@ -452,32 +604,47 @@ fn model_announce((prefix, path_id): Key, med: u32, looped: bool, add_path: bool
         PathAttribute::AsPath(AsPath {
             segments: vec![AsPathSegment::AsSequence(as_path)],
         }),
-        PathAttribute::Med(med),
+        PathAttribute::Med(route.med),
     ];
+    if route.tagged {
+        attributes.push(PathAttribute::Communities(vec![DENY]));
+    }
+    if route.otc {
+        attributes.push(PathAttribute::OnlyToCustomer(65002));
+    }
     let mut body = Vec::new();
+    let mut withdrawn = Vec::new();
     match prefix {
         Prefix::V4(prefix) => {
             attributes.push(PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 2)));
             body.push(Ipv4NlriEntry { path_id, prefix });
+            if route.withdrawn {
+                withdrawn.push(Ipv4NlriEntry { path_id, prefix });
+            }
         }
-        Prefix::V6(_) => attributes.push(PathAttribute::MpReachNlri(Box::new(MpReachNlri {
-            afi: Afi::Ipv6,
-            safi: Safi::Unicast,
-            next_hop: "2001:db8::2".parse().unwrap(),
-            link_local_next_hop: None,
-            announced: vec![NlriEntry { path_id, prefix }],
-            flowspec_announced: vec![],
-            evpn_announced: vec![],
-            bgpls_announced: vec![],
-            labeled_announced: vec![],
-            vpn_announced: vec![],
-            rtc_announced: vec![],
-            vpn_flowspec_announced: vec![],
-        }))),
+        Prefix::V6(_) => {
+            if route.withdrawn {
+                attributes.push(v6_unreach(prefix, path_id));
+            }
+            attributes.push(PathAttribute::MpReachNlri(Box::new(MpReachNlri {
+                afi: Afi::Ipv6,
+                safi: Safi::Unicast,
+                next_hop: "2001:db8::2".parse().unwrap(),
+                link_local_next_hop: None,
+                announced: vec![NlriEntry { path_id, prefix }],
+                flowspec_announced: vec![],
+                evpn_announced: vec![],
+                bgpls_announced: vec![],
+                labeled_announced: vec![],
+                vpn_announced: vec![],
+                rtc_announced: vec![],
+                vpn_flowspec_announced: vec![],
+            })));
+        }
     }
     UpdateMessage::build(
         &body,
-        &[],
+        &withdrawn,
         &attributes,
         true,
         add_path,
@@ -485,30 +652,47 @@ fn model_announce((prefix, path_id): Key, med: u32, looped: bool, add_path: bool
     )
 }
 
+fn v6_unreach(prefix: Prefix, path_id: u32) -> PathAttribute {
+    PathAttribute::MpUnreachNlri(Box::new(rustbgpd_wire::MpUnreachNlri {
+        afi: Afi::Ipv6,
+        safi: Safi::Unicast,
+        withdrawn: vec![NlriEntry { path_id, prefix }],
+        flowspec_withdrawn: vec![],
+        evpn_withdrawn: vec![],
+        bgpls_withdrawn: vec![],
+        labeled_withdrawn: vec![],
+        vpn_withdrawn: vec![],
+        rtc_withdrawn: vec![],
+        vpn_flowspec_withdrawn: vec![],
+    }))
+}
+
 fn model_withdraw((prefix, path_id): Key, add_path: bool) -> UpdateMessage {
-    let unreach = match prefix {
-        Prefix::V4(prefix) => return ipv4_withdraw(prefix, path_id, add_path),
-        Prefix::V6(_) => rustbgpd_wire::MpUnreachNlri {
-            afi: Afi::Ipv6,
-            safi: Safi::Unicast,
-            withdrawn: vec![NlriEntry { path_id, prefix }],
-            flowspec_withdrawn: vec![],
-            evpn_withdrawn: vec![],
-            bgpls_withdrawn: vec![],
-            labeled_withdrawn: vec![],
-            vpn_withdrawn: vec![],
-            rtc_withdrawn: vec![],
-            vpn_flowspec_withdrawn: vec![],
-        },
-    };
+    if let Prefix::V4(prefix) = prefix {
+        return ipv4_withdraw(prefix, path_id, add_path);
+    }
     UpdateMessage::build(
         &[],
         &[],
-        &[PathAttribute::MpUnreachNlri(Box::new(unreach))],
+        &[v6_unreach(prefix, path_id)],
         true,
         false,
         Ipv4UnicastMode::Body,
     )
+}
+
+/// The most routes the store keeps in one family under the current limits.
+fn ceiling(session: &PeerSession, family: usize) -> usize {
+    let config = &session.config;
+    let paths = match (family, session.receives_add_path_for_family(V4)) {
+        (0, true) => usize::from(config.peer.paths_limit_receive_max),
+        _ => 1,
+    };
+    [
+        config.max_prefixes_received_ipv4,
+        config.max_prefixes_received_ipv6,
+    ][family]
+        .map_or(usize::MAX, |bound| bound as usize * paths)
 }
 
 /// Every retained identity of a family: its MED and whether policy accepted it.
@@ -532,10 +716,11 @@ fn stored(session: &PeerSession, family: usize) -> BTreeMap<Key, (u32, bool)> {
     found
 }
 
-/// Random announcements, replacements, withdrawals, loops, Add-Path siblings,
-/// refresh windows (finished, timed out, restarted), session resets, live
-/// toggles and full replays, checked after every step against a reference that
-/// only remembers what the peer currently announces.
+/// Random announcements, replacements, withdrawals, routes stopped before
+/// policy, Add-Path siblings, refresh windows (finished, timed out,
+/// restarted), session resets, live limit changes, live toggles and full
+/// replays, checked after every step against a reference that only remembers
+/// what the peer currently announces.
 ///
 /// The property local replay depends on: a store that says Complete holds
 /// exactly the routes import policy was given that still stand. The reference
@@ -549,31 +734,33 @@ fn stored(session: &PeerSession, family: usize) -> BTreeMap<Key, (u32, bool)> {
 async fn random_input_matches_a_reference_and_complete_means_exact() {
     let mut seen: HashMap<Coverage, u32> = HashMap::new();
     let mut replays = 0;
-    let shapes = [Limits::None, Limits::Ceiling, Limits::Block]
+    let mut dropped_denials = 0;
+    let shapes = [Limits::None, Limits::Ceiling, Limits::Block, Limits::Live]
         .into_iter()
         .flat_map(|limits| [(limits, false), (limits, true)])
         .flat_map(|(limits, add_path)| [(limits, add_path, false), (limits, add_path, true)])
         .cycle();
-    let denied = denied_prefixes();
-    for (seed, (limits, add_path, local_revalidation)) in (0..24_u64).zip(shapes) {
-        let mut f = fixture_with(vrps(vec![]), static_deny(&denied), |config| {
+    for (seed, (limits, add_path, local_revalidation)) in (0..48_u64).zip(shapes) {
+        let mut f = fixture_with(model_vrps(), tagged_or_invalid_deny(), |config| {
             config.local_revalidation = local_revalidation;
             config.retain_pre_policy = true;
             config.peer.families = vec![V4, V6];
+            config.peer.local_role = Some(BgpRole::Provider);
+            config.peer.paths_limit_receive_max = 1;
+            config.max_prefix_action = MaxPrefixAction::Warning;
             match limits {
-                Limits::None => {}
+                Limits::None => config.peer.paths_limit_receive_max = 4,
                 Limits::Ceiling => {
-                    config.max_prefix_action = MaxPrefixAction::Warning;
-                    config.peer.paths_limit_receive_max = 1;
-                    config.max_prefixes_received_ipv4 = Some(CEILING);
-                    config.max_prefixes_received_ipv6 = Some(CEILING);
+                    config.max_prefixes_received_ipv4 = Some(5);
+                    config.max_prefixes_received_ipv6 = Some(5);
                 }
                 Limits::Block => {
                     config.max_prefix_action = MaxPrefixAction::Block;
                     config.peer.paths_limit_receive_max = 2;
-                    config.max_prefixes_received_ipv4 = Some(7);
+                    config.max_prefixes_received_ipv4 = Some(6);
                     config.max_prefixes_ipv6 = Some(4);
                 }
+                Limits::Live => config.max_prefix_action = MaxPrefixAction::Block,
             }
         })
         .await;
@@ -589,12 +776,19 @@ async fn random_input_matches_a_reference_and_complete_means_exact() {
             let afi = [Afi::Ipv4, Afi::Ipv6][family];
             let multipath = add_path && family == 0;
             let path_id = if multipath { 1 + rng.below(3) } else { 0 };
-            let key = (model_prefix(family, rng.below(PREFIXES)), path_id);
+            let index = rng.below(PREFIXES);
+            let key = (model_prefix(family, index), path_id);
+            let route = Announcement {
+                med: step,
+                tagged: rng.below(3) == 0,
+                withdrawn: rng.below(8) == 0,
+                ..Announcement::default()
+            };
             let op = rng.below(100);
-            let context = format!("seed {seed} {limits:?} step {step} op {op} {key:?}");
+            let context = format!("seed {seed} {limits:?} step {step} op {op} {key:?} {route:?}");
             f.rib_routes();
             match op {
-                0..=47 => {
+                0..=45 => {
                     let feeding = enabled
                         && !matches!(
                             coverage(&f.session, afi),
@@ -602,58 +796,84 @@ async fn random_input_matches_a_reference_and_complete_means_exact() {
                         );
                     let before = feeding.then(|| stored(&f.session, family));
                     f.session
-                        .process_update(model_announce(key, step, false, multipath))
+                        .process_update(model_announce(key, route, multipath))
                         .await;
-                    model[family].standing.insert(key, step);
+                    let verdict = if route.tagged {
+                        Verdict::Denied
+                    } else if index == RPKI_INVALID {
+                        Verdict::DeniedByValidation
+                    } else {
+                        Verdict::Accepted
+                    };
+                    model[family].standing.insert(key, (step, verdict));
                     model[family].touch(&key);
                     if let Some(before) = before
                         && !stored(&f.session, family).contains_key(&key)
                     {
-                        match limits {
-                            Limits::None => panic!("{context}: an evaluated route was not kept"),
-                            Limits::Ceiling => assert!(
-                                !before.contains_key(&key) && before.len() >= CEILING as usize,
-                                "{context}: dropped with {} held",
-                                before.len()
-                            ),
-                            Limits::Block => {}
-                        }
+                        // Only a limit withholds a route, and only growth
+                        // past the ceiling drops one.
+                        assert!(
+                            f.session.config.max_prefix_action == MaxPrefixAction::Block
+                                || !before.contains_key(&key)
+                                    && before.len() >= ceiling(&f.session, family),
+                            "{context}: an evaluated route was dropped with {} held",
+                            before.len()
+                        );
                         model[family].lose();
                     }
                 }
-                48..=62 => {
+                46..=57 => {
                     f.session
                         .process_update(model_withdraw(key, multipath))
                         .await;
                     model[family].standing.remove(&key);
                     model[family].touch(&key);
                 }
-                63..=67 => {
+                58..=65 => {
+                    let stopped = Announcement {
+                        looped: op < 60,
+                        otc: op >= 60,
+                        ..route
+                    };
                     f.session
-                        .process_update(model_announce(key, step, true, multipath))
+                        .process_update(model_announce(key, stopped, multipath))
                         .await;
                     model[family].standing.remove(&key);
                     model[family].touch(&key);
                 }
-                68..=75 => {
+                66..=69 if limits == Limits::Live => {
+                    let (v4, v6) = (rng.below(8), rng.below(8));
+                    let block = rng.below(2) == 0;
+                    set_limits(&mut f.session, |config| {
+                        config.max_prefixes_received_ipv4 = (v4 > 2).then_some(v4);
+                        config.max_prefixes_received_ipv6 = (v6 > 2).then_some(v6);
+                        config.max_prefix_action = if block {
+                            MaxPrefixAction::Block
+                        } else {
+                            MaxPrefixAction::Warning
+                        };
+                    })
+                    .await;
+                }
+                70..=76 => {
                     f.session.begin_refresh_accounting(afi, Safi::Unicast);
                     model[family].window = Some(Window {
                         stale: model[family].standing.keys().copied().collect(),
                         clean: enabled,
                     });
                 }
-                76..=85 => {
+                77..=86 => {
                     f.session.end_refresh_accounting(afi, Safi::Unicast);
                     model[family].close(true);
                 }
-                86 | 87 => {
+                87 | 88 => {
                     f.session.elapse_refresh_windows_for_test();
                     f.session.expire_refresh_accounting_windows().unwrap();
                     for family in &mut model {
                         family.close(false);
                     }
                 }
-                88 => {
+                89 => {
                     f.session
                         .drive_fsm(Event::ManualStop { reason: None })
                         .await;
@@ -661,14 +881,34 @@ async fn random_input_matches_a_reference_and_complete_means_exact() {
                     enter_test_fsm_established(&mut f.session);
                     model = Reference::pair();
                 }
-                89..=92 => {
+                90..=92 => {
+                    let mut denials = 0;
+                    if enabled {
+                        // Exactly the budget the validation rule needs.
+                        let mut needed = 0;
+                        for (family, reference) in model.iter().enumerate() {
+                            for key in stored(&f.session, family).keys() {
+                                match reference.standing[key].1 {
+                                    Verdict::Accepted => {}
+                                    Verdict::DeniedByValidation => needed += 1,
+                                    Verdict::Denied => denials += 1,
+                                }
+                            }
+                        }
+                        let store = f.session.validation_retention.as_mut().unwrap();
+                        store.set_reject_limit(needed);
+                    }
                     enabled = !enabled;
                     f.session.set_retain_pre_policy(enabled);
                     for family in &mut model {
                         family.lose();
                     }
+                    if let Some(store) = f.session.validation_retention.as_mut() {
+                        store.set_reject_limit(VALIDATION_REJECT_LIMIT);
+                        dropped_denials += denials;
+                    }
                 }
-                _ if enabled => {
+                93.. if enabled => {
                     let before = [0, 1].map(|family| stored(&f.session, family));
                     let answer = f.session.revalidate_import(&ValidationDelta::Rpki(None));
                     let whole = model.iter().all(|family| family.whole);
@@ -688,34 +928,51 @@ async fn random_input_matches_a_reference_and_complete_means_exact() {
                 }
                 _ => {}
             }
-            if !enabled {
+            if !enabled && !local_revalidation {
+                assert!(f.session.validation_retention.is_none(), "{context}");
                 continue;
             }
             for (family, reference) in model.iter().enumerate() {
                 let state = coverage(&f.session, [Afi::Ipv4, Afi::Ipv6][family]);
-                *seen.entry(state).or_default() += 1;
-                assert_eq!(
-                    state == Coverage::Complete,
-                    reference.whole,
-                    "{context}: family {family} says {state:?}"
-                );
                 let kept = stored(&f.session, family);
                 for (key, &(med, accepted)) in &kept {
+                    let standing = reference.standing.get(key).copied();
                     assert_eq!(
-                        reference.standing.get(key),
-                        Some(&med),
+                        standing.map(|(med, verdict)| (med, verdict == Verdict::Accepted)),
+                        Some((med, accepted)),
                         "{context}: {key:?} is not what the peer announces"
                     );
-                    assert_eq!(accepted, !denied.contains(&key.0), "{context}: {key:?}");
+                    assert!(
+                        enabled || standing.unwrap().1 != Verdict::Denied,
+                        "{context}: {key:?} uses the validation rule's budget"
+                    );
+                }
+                if enabled {
+                    *seen.entry(state).or_default() += 1;
+                    assert_eq!(
+                        state == Coverage::Complete,
+                        reference.whole,
+                        "{context}: family {family} says {state:?}"
+                    );
+                } else {
+                    assert_ne!(state, Coverage::Overflowed, "{context}");
                 }
                 if state != Coverage::Complete {
                     continue;
                 }
-                assert_eq!(
-                    kept.keys().collect::<Vec<_>>(),
-                    reference.standing.keys().collect::<Vec<_>>(),
-                    "{context}: family {family} says Complete but is not exact"
-                );
+                // The validation rule covers no static reject, and does not
+                // track routes a blocking limit withheld.
+                if enabled || matches!(limits, Limits::None | Limits::Ceiling) {
+                    let covered = reference
+                        .standing
+                        .iter()
+                        .filter(|(_, (_, verdict))| enabled || *verdict != Verdict::Denied);
+                    assert_eq!(
+                        kept.keys().collect::<Vec<_>>(),
+                        covered.map(|(key, _)| key).collect::<Vec<_>>(),
+                        "{context}: family {family} says Complete but is not exact"
+                    );
+                }
                 let accepted: BTreeSet<Prefix> = kept
                     .iter()
                     .filter(|(_, (_, accepted))| *accepted)
@@ -739,4 +996,5 @@ async fn random_input_matches_a_reference_and_complete_means_exact() {
         );
     }
     assert!(replays > 50, "only {replays} replays ran");
+    assert!(dropped_denials > 50, "only {dropped_denials} denials left");
 }

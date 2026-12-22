@@ -71,6 +71,10 @@ pub(super) type RetainedKey = (Prefix, u32);
 /// Receive timestamps for the identities of one local replay group.
 pub(super) type RetainedTimes = HashMap<RetainedKey, ReceivedAt>;
 
+/// An identity one UPDATE gave to import policy: how to retain it, or `None`
+/// when it is not kept.
+pub(super) type EvaluatedRoute = (RetainedKey, Option<(RetainedReach, RetainedVerdict)>);
+
 type ReplayKeys = Vec<(RetainedKey, ReceivedAt)>;
 type ReplayGroup = (RetainedReach, Arc<AttrSet>, ReplayKeys);
 
@@ -88,11 +92,22 @@ pub(super) enum RetainedReach {
     },
 }
 
+/// Import policy's verdict on a retained route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RetainedVerdict {
+    Accepted,
+    /// Denied, but another validation outcome would admit it.
+    DeniedByValidation,
+    /// Denied under every validation outcome. Only [`RetentionRule::All`]
+    /// keeps these.
+    Denied,
+}
+
 pub(super) struct RetainedRoute {
     /// Decoded UPDATE attributes without `MP_REACH_NLRI`/`MP_UNREACH_NLRI`.
     attrs: Arc<AttrSet>,
     reach: RetainedReach,
-    accepted: bool,
+    verdict: RetainedVerdict,
     /// Peer receive time of the retained advertisement; local replay reuses it.
     received_at: ReceivedAt,
 }
@@ -126,10 +141,11 @@ pub(super) enum Coverage {
 }
 
 /// The overflow that just emptied the store, or one family of it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) struct RetentionOverflow {
-    /// Queued re-evaluation went with the input.
-    dropped_work: bool,
+    /// Families whose queued re-evaluation went with the input: only the
+    /// peer's replay can still honor it.
+    owed: Vec<Afi>,
 }
 
 pub(super) struct ValidationRetention {
@@ -197,9 +213,10 @@ impl ValidationRetention {
         )
     }
 
-    /// Switch rules on a live store, keeping its input and queued work. Input
-    /// kept for validation alone lacks the rejects that hold under every
-    /// outcome, so on an Established session it is only partial for `All`.
+    /// Switch rules on a live store, keeping the input the new rule covers and
+    /// its queued work. Input kept for validation alone lacks the rejects that
+    /// hold under every outcome, so on an Established session it is only
+    /// partial for `All`; in the other direction those rejects are dropped.
     fn set_rule(
         &mut self,
         rule: RetentionRule,
@@ -221,17 +238,39 @@ impl ValidationRetention {
                 kept => kept,
             };
         }
-        if rule == RetentionRule::ValidationDependent && self.rejected > self.reject_limit {
-            return Err(self.overflow_all());
+        if rule == RetentionRule::ValidationDependent {
+            self.routes
+                .retain(|_, route| route.verdict != RetainedVerdict::Denied);
+            self.recount();
+            if self.rejected > self.reject_limit {
+                return Err(self.overflow_all());
+            }
         }
         Ok(())
     }
 
+    /// Recompute the counters and drop unused attribute sets after a bulk
+    /// removal.
+    fn recount(&mut self) {
+        self.held = [0; 2];
+        self.rejected = 0;
+        for (key, route) in &self.routes {
+            self.held[family_index(prefix_afi(key.0))] += 1;
+            self.rejected += usize::from(route.verdict != RetainedVerdict::Accepted);
+        }
+        self.attrs.gc();
+        self.removals_since_gc = 0;
+    }
+
     fn overflow_all(&mut self) -> RetentionOverflow {
-        let dropped_work = self.has_pending();
+        let owed = if self.has_pending() {
+            vec![Afi::Ipv4, Afi::Ipv6]
+        } else {
+            Vec::new()
+        };
         *self = Self::new(self.rule, false);
         self.coverage = [Coverage::Overflowed; 2];
-        RetentionOverflow { dropped_work }
+        RetentionOverflow { owed }
     }
 
     /// Drop one family's input and queued work.
@@ -239,23 +278,29 @@ impl ValidationRetention {
         // Derived `Prefix` order puts every IPv4 key before every IPv6 key.
         let first_v6 = (Prefix::V6(Ipv6Prefix::new(Ipv6Addr::UNSPECIFIED, 0)), 0);
         let v6 = self.routes.split_off(&first_v6);
-        let dropped = match afi {
-            Afi::Ipv4 => std::mem::replace(&mut self.routes, v6),
-            _ => v6,
-        };
-        self.rejected -= dropped.values().filter(|route| !route.accepted).count();
-        drop(dropped);
-        self.held[family_index(afi)] = 0;
+        if afi == Afi::Ipv4 {
+            self.routes = v6;
+        }
+        self.recount();
         self.coverage[family_index(afi)] = Coverage::Overflowed;
         self.refresh_stale.remove(&afi);
         let queued = self.pending.len();
         self.pending.retain(|key| prefix_afi(key.0) != afi);
         self.queued.retain(|key| prefix_afi(key.0) != afi);
-        self.attrs.gc();
-        self.removals_since_gc = 0;
         RetentionOverflow {
-            dropped_work: self.pending.len() < queued,
+            owed: (self.pending.len() < queued)
+                .then_some(afi)
+                .into_iter()
+                .collect(),
         }
+    }
+
+    /// Families with queued re-evaluation work.
+    fn queued_families(&self) -> Vec<Afi> {
+        [Afi::Ipv4, Afi::Ipv6]
+            .into_iter()
+            .filter(|&afi| self.pending.iter().any(|key| prefix_afi(key.0) == afi))
+            .collect()
     }
 
     /// Whether queued re-evaluation work remains.
@@ -271,7 +316,9 @@ impl ValidationRetention {
     /// `Some(accepted)` for a retained identity.
     #[cfg(test)]
     pub(super) fn retained(&self, key: &RetainedKey) -> Option<bool> {
-        self.routes.get(key).map(|route| route.accepted)
+        self.routes
+            .get(key)
+            .map(|route| route.verdict == RetainedVerdict::Accepted)
     }
 
     /// The attributes kept for a retained identity.
@@ -310,7 +357,7 @@ impl ValidationRetention {
         let Some(route) = self.routes.remove(key) else {
             return false;
         };
-        if !route.accepted {
+        if route.verdict != RetainedVerdict::Accepted {
             self.rejected -= 1;
         }
         self.held[family_index(prefix_afi(key.0))] -= 1;
@@ -348,7 +395,7 @@ impl ValidationRetention {
         key: RetainedKey,
         attrs: Arc<AttrSet>,
         reach: RetainedReach,
-        accepted: bool,
+        verdict: RetainedVerdict,
         received_at: ReceivedAt,
     ) -> Result<(), RetentionOverflow> {
         let afi = prefix_afi(key.0);
@@ -357,6 +404,7 @@ impl ValidationRetention {
             return Ok(());
         }
         let replaced = self.remove(&key);
+        let accepted = verdict == RetainedVerdict::Accepted;
         match self.rule {
             RetentionRule::ValidationDependent
                 if !accepted && self.rejected >= self.reject_limit =>
@@ -377,7 +425,7 @@ impl ValidationRetention {
             RetainedRoute {
                 attrs,
                 reach,
-                accepted,
+                verdict,
                 received_at,
             },
         );
@@ -520,8 +568,12 @@ impl ValidationRetention {
     /// Close the window: identities the peer did not re-send are gone. A
     /// rebuilt store is complete once every AFI in `unicast` (the negotiated
     /// unicast families) has closed a window it opened. `timed_out`: the
-    /// deadline closed it, not the peer's `EoRR`. The sweep still matches the
-    /// Adj-RIB-In, but `All` counts only a refresh the peer finished.
+    /// deadline closed it, not the peer's `EoRR`.
+    ///
+    /// A timeout sweeps the Adj-RIB-In exactly as an `EoRR` does, so a family
+    /// that was complete when the window opened still holds what stands there
+    /// and stays complete. `All` only refuses to start coverage on a refresh
+    /// the peer did not finish.
     pub(super) fn end_refresh(&mut self, afi: Afi, unicast: &[Afi], timed_out: bool) {
         let Some(stale) = self.refresh_stale.remove(&afi) else {
             return;
@@ -720,19 +772,26 @@ impl PeerSession {
     }
 
     /// Apply one UPDATE's effect on the store: forget `forget`, then retain or
-    /// forget each evaluated identity (`Some((reach, accepted))` = retain).
+    /// forget each evaluated identity (`Some((reach, verdict))` = retain).
     pub(super) fn update_validation_retention(
         &mut self,
         forget: impl IntoIterator<Item = RetainedKey>,
-        evaluated: Vec<(RetainedKey, Option<(RetainedReach, bool)>)>,
+        evaluated: Vec<EvaluatedRoute>,
         received_at: impl Fn(RetainedKey) -> ReceivedAt,
         attrs: impl FnOnce() -> Arc<AttrSet>,
     ) {
         let Some(store) = self.validation_retention.as_mut() else {
             return;
         };
+        // An identity both withdrawn and announced is a replacement, not a
+        // removal and a new route: its evaluation below settles it.
+        let mut replaced: Option<HashSet<RetainedKey>> = None;
         for key in forget {
-            store.remove(&key);
+            let replaced =
+                replaced.get_or_insert_with(|| evaluated.iter().map(|(key, _)| *key).collect());
+            if !replaced.contains(&key) {
+                store.remove(&key);
+            }
         }
         if evaluated.is_empty() {
             return;
@@ -751,9 +810,9 @@ impl PeerSession {
         let mut overflows = Vec::new();
         for (key, retain) in evaluated {
             match (retain, attrs.as_ref()) {
-                (Some((reach, accepted)), Some(shared)) => {
+                (Some((reach, verdict)), Some(shared)) => {
                     if let Err(overflow) =
-                        store.insert(key, Arc::clone(shared), reach, accepted, received_at(key))
+                        store.insert(key, Arc::clone(shared), reach, verdict, received_at(key))
                     {
                         overflows.push((prefix_afi(key.0), overflow));
                     }
@@ -763,14 +822,14 @@ impl PeerSession {
             }
         }
         for (afi, overflow) in overflows {
-            self.note_retention_overflow(afi, overflow);
+            self.note_retention_overflow(afi, &overflow);
         }
     }
 
     /// Report an overflow, and owe the peer's replay for queued re-evaluation
     /// that went with the input. Nothing else asks for a refresh here: a table
     /// above its ceiling would refill and overflow without end.
-    fn note_retention_overflow(&mut self, afi: Afi, overflow: RetentionOverflow) {
+    fn note_retention_overflow(&mut self, afi: Afi, overflow: &RetentionOverflow) {
         let all = self
             .validation_retention
             .as_ref()
@@ -790,9 +849,7 @@ impl PeerSession {
                  this session falls back to Route Refresh until it resets"
             );
         }
-        if overflow.dropped_work {
-            self.refresh_unicast_after_overflow();
-        }
+        self.refresh_unicast_after_overflow(&overflow.owed);
     }
 
     /// What makes incomplete pre-policy input whole again. Only RFC 7313
@@ -861,7 +918,7 @@ impl PeerSession {
         };
         if let Err(overflow) = store.set_rule(rule, established) {
             // Only the validation rule's store-wide bound can trip here.
-            self.note_retention_overflow(Afi::Ipv4, overflow);
+            self.note_retention_overflow(Afi::Ipv4, &overflow);
         }
     }
 
@@ -872,14 +929,18 @@ impl PeerSession {
         if std::mem::replace(&mut self.config.retain_pre_policy, retain) == retain {
             return;
         }
-        let had_pending = self.revalidation_pending();
+        let queued = self
+            .validation_retention
+            .as_ref()
+            .map(ValidationRetention::queued_families)
+            .unwrap_or_default();
         self.apply_retention_rule(Self::retention_rule(
             retain,
             self.local_revalidation,
             self.import_policy.as_ref(),
         ));
-        if had_pending && self.validation_retention.is_none() {
-            self.refresh_unicast_after_overflow();
+        if self.validation_retention.is_none() {
+            self.refresh_unicast_after_overflow(&queued);
         }
         if !retain || self.fsm.state() != SessionState::Established {
             return;
@@ -905,12 +966,20 @@ impl PeerSession {
         }
     }
 
-    /// Whether the store keeps a route import policy denied.
-    pub(super) fn retains_reject(&self, ctx: &RouteContext<'_>) -> bool {
-        self.validation_retention
+    /// How the store keeps a route import policy denied, or `None` if it does
+    /// not. The verdict matters under [`RetentionRule::All`] only for a later
+    /// return to the validation rule.
+    pub(super) fn denied_verdict(&self, ctx: &RouteContext<'_>) -> Option<RetainedVerdict> {
+        let all = self
+            .validation_retention
             .as_ref()
-            .is_some_and(|store| store.rule == RetentionRule::All)
-            || reject_depends_on_validation(self.import_policy.as_ref(), ctx)
+            .is_some_and(|store| store.rule == RetentionRule::All);
+        if (!all || self.local_revalidation)
+            && reject_depends_on_validation(self.import_policy.as_ref(), ctx)
+        {
+            return Some(RetainedVerdict::DeniedByValidation);
+        }
+        all.then_some(RetainedVerdict::Denied)
     }
 
     fn negotiated_unicast(&self) -> Vec<(Afi, Safi)> {
@@ -921,9 +990,11 @@ impl PeerSession {
             .collect()
     }
 
-    /// Ask the peer to replay the unicast families the dropped queue covered.
-    fn refresh_unicast_after_overflow(&mut self) {
-        let families = self.negotiated_unicast();
+    /// Ask the peer to replay the unicast families in `owed`, whose queued
+    /// re-evaluation was dropped.
+    fn refresh_unicast_after_overflow(&mut self, owed: &[Afi]) {
+        let mut families = self.negotiated_unicast();
+        families.retain(|(afi, _)| owed.contains(afi));
         let refresh_capable = self
             .negotiated
             .as_ref()
@@ -980,7 +1051,7 @@ mod tests {
                     (prefix, 0),
                     Arc::clone(&attrs),
                     RetainedReach::Body,
-                    true,
+                    RetainedVerdict::Accepted,
                     ReceivedAt::now(),
                 )
                 .unwrap();
@@ -1040,7 +1111,7 @@ mod tests {
                 (v4([192, 0, 2, last], 32), 0),
                 AttrSet::new(Vec::new()),
                 RetainedReach::Body,
-                false,
+                RetainedVerdict::DeniedByValidation,
                 ReceivedAt::now(),
             )
         };
@@ -1053,7 +1124,7 @@ mod tests {
                 (v4([10, 0, 0, 0], 8), 0),
                 Arc::clone(&attrs),
                 RetainedReach::Body,
-                true,
+                RetainedVerdict::Accepted,
                 ReceivedAt::now(),
             )
             .unwrap();
@@ -1061,7 +1132,9 @@ mod tests {
         assert!(store.has_pending());
         assert_eq!(
             reject(&mut store, 3),
-            Err(RetentionOverflow { dropped_work: true })
+            Err(RetentionOverflow {
+                owed: vec![Afi::Ipv4, Afi::Ipv6]
+            })
         );
         assert!(!store.is_complete());
         assert_eq!(store.len(), (0, 0));
@@ -1074,7 +1147,7 @@ mod tests {
                 (v4([1, 1, 1, 1], 32), 0),
                 attrs,
                 RetainedReach::Body,
-                true,
+                RetainedVerdict::Accepted,
                 ReceivedAt::now(),
             )
             .unwrap();
@@ -1095,7 +1168,13 @@ mod tests {
         // The peer re-sends `a`; `b` never comes back.
         let attrs = AttrSet::new(Vec::new());
         store
-            .insert((a, 0), attrs, RetainedReach::Body, true, ReceivedAt::now())
+            .insert(
+                (a, 0),
+                attrs,
+                RetainedReach::Body,
+                RetainedVerdict::Accepted,
+                ReceivedAt::now(),
+            )
             .unwrap();
         assert!(!store.awaiting_refresh(&(a, 0)));
         store.end_refresh(Afi::Ipv4, &[Afi::Ipv4, Afi::Ipv6], false);
@@ -1111,7 +1190,13 @@ mod tests {
         for med in 0..1_000 {
             let attrs = store.intern(AttrSet::new(vec![PathAttribute::Med(med)]));
             store
-                .insert(key, attrs, RetainedReach::Body, true, ReceivedAt::now())
+                .insert(
+                    key,
+                    attrs,
+                    RetainedReach::Body,
+                    RetainedVerdict::Accepted,
+                    ReceivedAt::now(),
+                )
                 .unwrap();
             assert!(
                 store.attrs.len() <= store.routes.len() + 1,

@@ -2,7 +2,9 @@ use super::import_decision_cache::{
     CachedDecision, CachedPolicyContext, EMPTY_MODIFICATIONS, ImportDecisionKey,
 };
 use super::rejected_routes::{RejectedRouteEntry, policy_reject_detail};
-use super::validation_retention::{RetainedKey, RetainedReach, RetainedTimes, ValidationRetention};
+use super::validation_retention::{
+    EvaluatedRoute, RetainedKey, RetainedReach, RetainedTimes, RetainedVerdict, ValidationRetention,
+};
 use super::{
     Afi, AsPath, BgpLsFamily, BgpLsRibRoute, BgpLsRouteKey, BgpRole, Event, EvpnRibRoute,
     EvpnRoute, EvpnRouteKey, FlowSpecKey, FlowSpecRoute, Instant, IpAddr, Ipv4Addr,
@@ -3806,7 +3808,7 @@ impl PeerSession {
         let mut rejected_retained: Vec<(Prefix, u32, RejectedRouteEntry)> = Vec::new();
         // RFC 9324: every unicast identity this UPDATE evaluates, with the
         // retained entry for validation-dependent ones (`None` = forget).
-        let mut retention_evaluated: Vec<(RetainedKey, Option<(RetainedReach, bool)>)> = Vec::new();
+        let mut retention_evaluated: Vec<EvaluatedRoute> = Vec::new();
         // A denied announcement replaces any prior accepted path under the
         // same wire identity; retire it after explicit withdrawals below.
         let mut denied_unicast: Vec<(Prefix, u32)> = Vec::new();
@@ -3906,18 +3908,20 @@ impl PeerSession {
                             rejected_retained.push((prefix, entry.path_id, reject_entry));
                         }
                         if retention_active {
-                            let retain = self.retains_reject(&ctx);
+                            let verdict = self.denied_verdict(&ctx);
                             retention_evaluated.push((
                                 (prefix, entry.path_id),
-                                retain.then_some((RetainedReach::Body, false)),
+                                verdict.map(|verdict| (RetainedReach::Body, verdict)),
                             ));
                         }
                         denied_unicast.push((prefix, entry.path_id));
                         return None;
                     }
                     if retention_active {
-                        retention_evaluated
-                            .push(((prefix, entry.path_id), Some((RetainedReach::Body, true))));
+                        retention_evaluated.push((
+                            (prefix, entry.path_id),
+                            Some((RetainedReach::Body, RetainedVerdict::Accepted)),
+                        ));
                     }
                     let (attrs, nh_action) =
                         import_attr_memo.materialize(attr_bundle.unicast(), &result.modifications);
@@ -4553,8 +4557,10 @@ impl PeerSession {
                         };
                         if result.action == rustbgpd_policy::PolicyAction::Permit {
                             if retention_active {
-                                retention_evaluated
-                                    .push(((entry.prefix, entry.path_id), Some((mp_reach, true))));
+                                retention_evaluated.push((
+                                    (entry.prefix, entry.path_id),
+                                    Some((mp_reach, RetainedVerdict::Accepted)),
+                                ));
                             }
                             let (attrs, nh_action) = import_attr_memo
                                 .materialize(attr_bundle.mp_unicast(), &result.modifications);
@@ -4614,10 +4620,10 @@ impl PeerSession {
                                 rejected_retained.push((entry.prefix, entry.path_id, reject_entry));
                             }
                             if retention_active {
-                                let retain = self.retains_reject(&ctx);
+                                let verdict = self.denied_verdict(&ctx);
                                 retention_evaluated.push((
                                     (entry.prefix, entry.path_id),
-                                    retain.then_some((mp_reach, false)),
+                                    verdict.map(|verdict| (mp_reach, verdict)),
                                 ));
                             }
                             denied_unicast.push((entry.prefix, entry.path_id));
@@ -4718,6 +4724,20 @@ impl PeerSession {
             self.forget_known_path(prefix, path_id);
             self.forget_rejected_path(prefix, path_id);
         }
+        // RFC 9324: explicit withdrawals and pre-policy safety rejections
+        // forget retained input. Taken before Add-Path admission: a rejection
+        // the path cap withholds still replaced what the peer announced, even
+        // when the received limit is full.
+        let retention_forget: Vec<RetainedKey> = if retention_active {
+            withdrawn
+                .iter()
+                .chain(&otc_rejected_unicast)
+                .chain(&ownership_rejected_unicast)
+                .copied()
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut path_admission = self.path_receive_admission(
             otc_rejected_unicast
                 .iter()
@@ -4760,18 +4780,6 @@ impl PeerSession {
                 });
             }
         }
-        // RFC 9324: explicit withdrawals and pre-policy safety rejections
-        // forget retained input, even when the received limit is full.
-        let retention_forget: Vec<RetainedKey> = if retention_active {
-            withdrawn
-                .iter()
-                .chain(&otc_rejected_unicast)
-                .chain(&ownership_rejected_unicast)
-                .copied()
-                .collect()
-        } else {
-            Vec::new()
-        };
         // Only safety rejections mark withdrawn decisions. Import-policy
         // denies keep their own decision.
         let explicit = withdrawn.len();
