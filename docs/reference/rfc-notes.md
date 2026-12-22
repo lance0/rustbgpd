@@ -2085,6 +2085,8 @@ or finite.
   Transactions are bounded by deadline and record/byte budgets. The expire
   interval (§6) is enforced at all times, including during an in-flight query
   and a hung connect.
+- The [TLA+ RTR model](../../formal/rtr/README.md) checks version fallback,
+  resets, expiry and the merge of several caches.
 - ASPA over RTR v2 uses 8210bis replacement semantics: announce replaces
   the customer's provider set; withdraw removes the customer ASN.
 - Strict acceptance limits (8210bis-31): per-PDU length is capped at
