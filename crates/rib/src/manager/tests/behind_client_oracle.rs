@@ -155,8 +155,12 @@ struct Client {
     /// Zero sends one path.
     add_path: u32,
     enhanced: bool,
-    /// Bit set of [`Fam::ALL`]; IPv4 unicast is always on.
+    /// Bit set of [`Fam::ALL`] it negotiated; IPv4 unicast is always on.
     families: u8,
+    /// IPv6 unicast is negotiated but not sent until [`Op::Unlock`].
+    withheld: bool,
+    /// Routes are ranked by the cost from one node of the topology.
+    orr: bool,
     policy: u8,
     limit: u8,
     conditional: bool,
@@ -218,6 +222,10 @@ enum Op {
     Reload(u8),
     Slow(usize, bool),
     Condition(bool),
+    /// A reload supplies the next hop for withheld IPv6 routes.
+    Unlock(usize),
+    /// The cost to the first of the two sources: near or far.
+    Topology(bool),
     Attach(usize, bool),
     Limit(usize, u8),
 }
@@ -248,6 +256,12 @@ fn v6(index: u8) -> Prefix {
 /// The prefix whose presence opens the conditional advertisement.
 fn condition() -> Ipv4Prefix {
     Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 251), 32)
+}
+
+/// The node of the topology that ranks routes for a client with `orr`.
+fn vantage() -> IpAddr {
+    use crate::orr::fixtures::{A, X};
+    IpAddr::V4(Ipv4Addr::new(10, 0, A, X))
 }
 
 fn range((first, count): (u8, u8), keys: u8) -> impl Iterator<Item = u8> {
@@ -501,6 +515,9 @@ struct Link {
     held: Table,
     /// The families whose End-of-RIB has not arrived.
     joining: BTreeSet<Fam>,
+    /// Every filler route is due before IPv4's End-of-RIB: no policy or limit
+    /// kept one back.
+    filler_due: bool,
     /// It may stay above its outbound limit, which came during its first
     /// table: the RIB does not refuse that, and holds back further prefixes.
     over_limit: bool,
@@ -641,7 +658,16 @@ impl Link {
             self.held.insert(key, value);
         }
         for &family in &update.end_of_rib {
-            self.joining.remove(&Fam::of(family));
+            let joined = self.joining.remove(&Fam::of(family));
+            if joined && family == Fam::V4.afi_safi() && self.filler_due {
+                let filler = |key: &&Key| {
+                    key.0 == Fam::V4 && key.1.starts_with("10.2") && !key.1.starts_with("10.200.")
+                };
+                let held = self.held.keys().filter(filler).count();
+                if held != usize::from(FILLER) {
+                    return Err(format!("order: End-of-RIB behind {held} filler routes"));
+                }
+            }
         }
         for fam in self.marked(update, RouteRefreshSubtype::EoRR) {
             for key in self.unreplaced.remove(&fam).unwrap_or_default() {
@@ -683,6 +709,7 @@ struct Harness {
     policies: [u8; CLIENTS],
     limits: [u8; CLIENTS],
     attached: [bool; CLIENTS],
+    withheld: [bool; CLIENTS],
     condition: bool,
     txn: u64,
     reload: Option<Reload>,
@@ -721,6 +748,7 @@ impl Harness {
             policies: config.clients.map(|client| client.policy),
             limits: config.clients.map(|client| client.limit),
             attached: config.clients.map(|client| client.conditional),
+            withheld: config.clients.map(|client| client.withheld),
             condition: false,
             txn: 0,
             reload: None,
@@ -829,6 +857,8 @@ impl Harness {
             Some(client) if !self.unbounded => client.capacity,
             _ => 4096,
         };
+        let withheld = client.is_some() && self.withheld[peer] && families.contains(&Fam::V6);
+        let sendable = families.iter().filter(|&&fam| !withheld || fam != Fam::V6);
         let (tx, rx) = mpsc::channel(capacity);
         let mut up = lifecycle::test_peer_up(id(peer), session_id, tx);
         let RibUpdate::PeerUp {
@@ -840,6 +870,7 @@ impl Harness {
             route_reflector_client,
             per_client_best,
             add_path_send_families,
+            orr_vantage,
             ..
         } = &mut up
         else {
@@ -847,16 +878,15 @@ impl Harness {
         };
         *peer_asn = if self.config.ibgp { RS_ASN } else { asn(peer) };
         *peer_router_id = addr(peer);
-        *sendable_families = families.iter().map(|fam| fam.afi_safi()).collect();
+        *sendable_families = sendable.clone().map(|fam| fam.afi_safi()).collect();
         *is_ebgp = !self.config.ibgp;
         *route_reflector_client = self.config.ibgp;
         if let Some(client) = client {
             *export_policy = policy(self.policies[peer]);
             *per_client_best = client.per_client_best;
+            *orr_vantage = client.orr.then(vantage);
             if client.add_path != 0 {
-                let unicast = families
-                    .iter()
-                    .filter(|fam| matches!(fam, Fam::V4 | Fam::V6));
+                let unicast = sendable.filter(|fam| matches!(fam, Fam::V4 | Fam::V6));
                 *add_path_send_families =
                     add_path_limits(unicast.map(|fam| fam.afi_safi()), client.add_path);
             }
@@ -870,6 +900,9 @@ impl Harness {
                     peer_enhanced_refresh,
                     ..
                 } => *peer_enhanced_refresh = enhanced,
+                RibUpdate::SetPeerWithheldFamilies { families, .. } if !withheld => {
+                    families.clear();
+                }
                 _ => {}
             }
             self.send(update).await;
@@ -880,6 +913,10 @@ impl Harness {
             enhanced,
             held: Table::new(),
             joining: families.iter().copied().collect(),
+            filler_due: client.is_some()
+                && self.config.filler
+                && self.policies[peer] != 1
+                && self.limits[peer] == 0,
             over_limit: false,
             unreplaced: BTreeMap::new(),
         });
@@ -923,7 +960,40 @@ impl Harness {
             rows.collect(),
         ))
         .await;
+        self.topology(true).await;
         self.sync().await;
+    }
+
+    /// Links from the vantage to each source: one of cost 10 to the second,
+    /// and a cheaper or a dearer one to the first.
+    async fn topology(&self, near: bool) {
+        use crate::orr::fixtures::{A, X, Y, link_route, v4_interface, v4_neighbor};
+        let Some(session) = &self.sessions[FILLER_PEER] else {
+            return;
+        };
+        let links = [
+            (X, CLIENTS, if near { 1 } else { 100 }),
+            (Y, CLIENTS + 1, 10),
+        ];
+        self.send(RibUpdate::BgpLsRoutesReceived {
+            session_id: session.session_id,
+            peer: id(FILLER_PEER),
+            announced: links
+                .map(|(remote, source, cost)| {
+                    let interface = v4_interface(Ipv4Addr::new(10, 0, A, remote));
+                    let neighbor = v4_neighbor(addr(source));
+                    link_route(
+                        addr(FILLER_PEER),
+                        A,
+                        remote,
+                        Some(cost),
+                        &[interface, neighbor],
+                    )
+                })
+                .into(),
+            withdrawn: vec![],
+        })
+        .await;
     }
 
     /// The last source supplies the condition's prefix.
@@ -1017,6 +1087,7 @@ impl Harness {
         | Op::Policy(client, _)
         | Op::Slow(client, _)
         | Op::Attach(client, _)
+        | Op::Unlock(client)
         | Op::Limit(client, _) = *op
         {
             if self.sessions[client].is_none() {
@@ -1073,6 +1144,7 @@ impl Harness {
             Op::Policy(client, variant) => {
                 self.finish_reload().await;
                 self.policies[client] = variant;
+                self.hide_filler(client, variant == 1);
                 let replaced = self
                     .ask(|reply| RibUpdate::ReplacePeerExportPolicy {
                         peer: id(client),
@@ -1096,6 +1168,9 @@ impl Harness {
                     .collect();
                 if live.is_empty() {
                     return Ok(());
+                }
+                for client in 0..CLIENTS {
+                    self.hide_filler(client, variant == 1);
                 }
                 let replacements = replacements(&live, variant);
                 let pending = self
@@ -1125,6 +1200,24 @@ impl Harness {
                 .await;
             }
             Op::Condition(present) => self.set_condition(present).await,
+            Op::Unlock(client) => {
+                let config = self.config.clients[client];
+                if config.families().contains(&Fam::V6)
+                    && std::mem::take(&mut self.withheld[client])
+                {
+                    let session = self.sessions[client].as_mut().expect("a live client");
+                    session.joining.insert(Fam::V6);
+                    let session_id = session.session_id;
+                    self.send(RibUpdate::PeerFamilySendable {
+                        peer: id(client),
+                        session_id,
+                        family: Fam::V6.afi_safi(),
+                        add_path_send_limit: (config.add_path != 0).then_some(config.add_path),
+                    })
+                    .await;
+                }
+            }
+            Op::Topology(near) => self.topology(near).await,
             Op::Attach(client, attached) => {
                 self.finish_reload().await;
                 self.attached[client] = attached;
@@ -1133,6 +1226,7 @@ impl Harness {
             Op::Limit(client, limit) => {
                 self.finish_reload().await;
                 let previous = std::mem::replace(&mut self.limits[client], limit);
+                self.hide_filler(client, true);
                 if !self.install_limits().await {
                     self.limits[client] = previous;
                 } else if let Some(session) = &mut self.sessions[client] {
@@ -1141,6 +1235,12 @@ impl Harness {
             }
         }
         Ok(())
+    }
+
+    fn hide_filler(&mut self, client: usize, hidden: bool) {
+        if let Some(session) = &mut self.sessions[client] {
+            session.filler_due &= !hidden;
+        }
     }
 
     async fn dirty(&self, peer: usize) -> bool {
@@ -1310,6 +1410,8 @@ fn random_client(rng: &mut Rng) -> Client {
         enhanced: rng.one_in(2),
         families: if rng.one_in(2) { 1 } else { 1 | rng.byte(128) },
         policy: rng.pick(&[0, 0, 0, 0, 0, 1, 2, 3, 4, 5]),
+        withheld: rng.one_in(3),
+        orr: false,
         limit: rng.pick(&[0, 0, 0, 0, 0, 0, 10, 50]),
         conditional: rng.one_in(8),
     }
@@ -1362,6 +1464,11 @@ fn paged_config(rng: &mut Rng, config: &mut Config, victim: usize, send: usize) 
     if PAGED_SENDS[send] == "paged_first_tables" {
         client.add_path = rng.pick(&[2, 8]);
         client.per_client_best = false;
+        client.orr = rng.one_in(2);
+        if rng.one_in(2) {
+            client.families |= 0b10;
+            client.withheld = true;
+        }
     } else {
         client.add_path = 0;
         client.families &= 0b11;
@@ -1422,6 +1529,8 @@ fn random_event(rng: &mut Rng, config: &Config, client: usize) -> Op {
         5..=8 => Op::Policy(client, rng.byte(POLICIES)),
         9 => Op::Reload(rng.byte(POLICIES)),
         10..=11 => Op::Slow(client, !rng.one_in(3)),
+        12 if config.clients[client].withheld => Op::Unlock(client),
+        12 if config.clients[client].orr => Op::Topology(rng.one_in(2)),
         12 => Op::Condition(rng.one_in(2)),
         13 => Op::Attach(client, rng.one_in(2)),
         _ => Op::Limit(client, rng.pick(&[0, 5, 20, 40, 80])),
@@ -1512,6 +1621,17 @@ fn paged_ops(rng: &mut Rng, config: &Config, aim: Aim, send: usize) -> Vec<Op> {
         }
         _ => vec![Op::Up(aim.victim)],
     };
+    let client = config.clients[aim.victim];
+    if client.orr {
+        for change in 0..rng.below(12) {
+            ops.push(Op::Topology(change % 2 == 1));
+            ops.push(Op::Tick);
+            ops.push(Op::Read(aim.victim, rng.pick(&[None, Some(1)])));
+        }
+    }
+    if client.withheld && rng.one_in(2) {
+        ops.push(Op::Unlock(aim.victim));
+    }
     for _ in 0..=rng.below(2) {
         // The first page is queued, and the next one waits for room.
         if !rng.one_in(4) {
