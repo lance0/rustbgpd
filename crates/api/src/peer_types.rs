@@ -765,9 +765,10 @@ pub enum ImportValidationDependency {
 /// Carried by [`PeerManagerCommand::ApplyPolicyImpactSnapshot`] (re-apply
 /// resolved policy chains) and [`PeerManagerCommand::BounceDynamicRangePeers`]
 /// (graceful session reset after a peer-group reshape). The peer manager
-/// expands these selectors against its live `ManagedPeer` map so a
-/// dynamic-range transaction targets exactly the dynamic sessions that were
-/// accepted by the impacted range.
+/// expands these selectors against its live `ManagedPeer` map. A policy
+/// re-apply targets every dynamic session of the range's peer group, since a
+/// session can outlive the range that accepted it; a reset targets exactly
+/// the dynamic sessions that were accepted by the impacted range.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DynamicRangeTarget {
     /// Canonical network address of the accepted dynamic range.
@@ -1247,7 +1248,8 @@ pub enum PeerManagerCommand {
     ///
     /// `static_targets` are already resolved by the transaction controller.
     /// `dynamic_ranges` are expanded inside the peer-manager actor against live
-    /// dynamic peers whose stored accepted-range attribution matches the target.
+    /// dynamic peers of the target's peer group; those already running their
+    /// chains are skipped.
     /// Each expanded target's prior chains are captured before the new ones
     /// are hot-applied through the same per-peer path SIGHUP uses. On the
     /// first per-peer apply failure the command attempts to restore the peers

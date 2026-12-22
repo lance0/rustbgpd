@@ -393,6 +393,14 @@ fn neighbor_line(model: &mut Model, line: usize, text: &str, rest: &str, af: Opt
             let description = attr[1..].join(" ");
             entry(model, &peer, line).description(description);
         }
+        // FRR's `timers connect <N>` sets the TCP connect-retry timer, not
+        // the keepalive/hold pair.
+        ["timers", "connect", ..] => skip(
+            model,
+            line,
+            text.to_owned(),
+            "rustbgpd has no setting for the TCP connect-retry timer; it uses its own backoff",
+        ),
         ["timers", keepalive, hold] => {
             if let Ok(hold_secs) = hold.parse::<u16>() {
                 warn_keepalive(model, &format!("neighbor {peer}"), keepalive, hold_secs);
