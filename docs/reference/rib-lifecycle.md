@@ -238,13 +238,14 @@ table, and hands updates to each session over a bounded channel.
     another session may be admitted ahead of them, one at each seam: between
     two queued messages, and between two key pages of a paced departure.
     `bgp_rib_inbound_overtake_total{seam}` counts them.
-  - **What it may pass:** other sessions' session-up, session-down and
-    unicast route messages, and the context a session stages before it
-    registers. It never passes a message of its own session, a route message
-    that carries one of its prefixes, the session-up or session-down of a
-    session that holds one of its prefixes or any BGP-LS route, or a context
-    change of a session that is already registered, such as a family that
-    becomes sendable and exports its table and End-of-RIB. BGP-LS counts
+  - **What it may pass:** another session's bring-up, teardown, unicast
+    route messages, IPv4 or IPv6 unicast End-of-RIB, and context staged
+    before registration. An UPDATE never passes its own session's messages
+    or an earlier UPDATE for any of its prefixes. It also waits behind a
+    session-up, session-down or End-of-RIB if that peer holds one of those
+    prefixes or any BGP-LS route. A context change on a registered session
+    also blocks it, for example when a family becomes sendable and exports
+    its table and End-of-RIB. BGP-LS counts
     because optimal route reflection can rank every prefix by it. A session's
     own updates and every prefix's updates therefore keep their arrival
     order; two sessions' updates for different prefixes may not.
@@ -258,12 +259,13 @@ table, and hands updates to each session over a bounded channel.
   - **Queued refresh requests.** At 10,000 or more unicast prefixes in the
     Loc-RIB, one such UPDATE may also pass other peers' queued IPv4 or IPv6
     unicast ROUTE-REFRESH requests, even for the same family. It may pass
-    independent route input with them, but not session changes. The next
-    turn goes to the queue head, which may answer a whole refresh cohort.
+    independent route input with them, but not session changes or End-of-RIB.
+    The next turn goes to the queue head, which may answer a whole refresh cohort.
     This exception does not apply between departure pages or below 10,000
     prefixes. An UPDATE with more than 16 rows still waits behind the requests.
-  - **What closes the lane:** End-of-RIB, other refresh messages, an ORF update, a policy
-    change, an injected route, a query, any other message kind, a due
+  - **What closes the lane:** End-of-RIB for any other family, other refresh
+    messages, an ORF update, a policy change, an injected route, a query,
+    any other message kind, a due
     stale-route or hold timer that is draining the input queued before its
     deadline. During a first-group build the lane opens only for a single-best
     join still scanning its unpublished table, without a waiting writer or
@@ -275,10 +277,9 @@ table, and hands updates to each session over a bounded channel.
     9117 FlowSpec validation, because a rule's feasibility depends on
     covering and more-specific unicast prefixes. The lane also stays closed
     while a planned restart's selection deferral may still hold a family,
-    and while more than 64 of the peers with a queued session-up,
-    session-down or cleanup have received routes in the RIB. A peer without
-    any, such as a client that reconnects after its routes were withdrawn,
-    does not count. Its own UPDATEs still wait for its setup.
+    from before it arms until release finishes. A unicast End-of-RIB can
+    remove stale routes without naming them, so the actor checks the sender's
+    received routes even when only one family is restarting.
   - **The trade:** the small UPDATEs served between queued departures each
     cost one distribution pass, so in a 50-member simultaneous flap on a
     700-member server the withdrawals reach surviving members later at the
@@ -290,9 +291,13 @@ table, and hands updates to each session over a bounded channel.
   - **Bounds:** after each such UPDATE the queue's head is admitted before
     the next one, so queued work always advances. A paced departure lets one
     pass per 16,384 receiver-keys of its own completed pages, as the first
-    work of an actor poll. The actor reads at most 1,024 messages ahead of
-    the channel and indexes at most 65,536 of their routes; a route message
-    that would cross that is held unindexed and nothing passes it.
+    work of an actor poll. Beyond the head, the actor reads at most 512 messages per
+    opportunity and parks up to 1,024 in all. That fits 113 nine-message
+    reconnects (including End-of-RIB) and the small UPDATE. Route hashes and
+    table lookups share a 32,768-operation budget per opportunity; checks
+    that do not fit wait for the next one. The actor indexes at most 65,536
+    parked routes. It holds a message that would cross that limit without
+    indexing it, and nothing passes it.
 - **Query, summary and readiness lanes.** Operator reads have their own
   lanes ([ADR-0132](../adr/0132-operator-read-path.md)). The readiness
   lane is also served at checkpoints inside long turns, so a liveness or

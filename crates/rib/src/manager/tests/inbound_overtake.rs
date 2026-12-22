@@ -3,6 +3,7 @@
 //! unicast refresh requests on large tables. Driven through the real actor loop.
 
 pub(super) mod deletion;
+mod end_of_rib;
 mod refresh;
 
 use std::sync::Mutex;
@@ -469,7 +470,7 @@ async fn a_wide_or_non_unicast_update_keeps_fifo() {
     .await;
 }
 
-/// On a small table these all close the lane: End-of-RIB, route refresh,
+/// On a small table these all close the lane: non-unicast End-of-RIB, route refresh,
 /// a policy change, an injection and a query.
 #[tokio::test(start_paused = true)]
 async fn a_message_off_the_allowlist_closes_the_lane() {
@@ -481,7 +482,7 @@ async fn a_message_off_the_allowlist_closes_the_lane() {
                 peer: peer_v4(source(1)),
                 session_id: 0,
                 afi: Afi::Ipv4,
-                safi: Safi::Unicast,
+                safi: Safi::RtConstrain,
             }),
         ),
         (
@@ -1147,13 +1148,10 @@ async fn an_update_for_a_key_the_live_departure_owes_keeps_fifo() {
     );
 }
 
-/// Sixty-five session ends are parked, the last one of a session that holds
-/// prefix P, then a small UPDATE for P. Beyond [`RESET_SESSIONS_LIMIT`]
-/// sessions with a table nothing is checked and nothing passes.
+/// Even the last of a long run of session ends fences its own prefixes.
 #[tokio::test(start_paused = true)]
-async fn nothing_passes_more_session_ends_than_the_lane_checks() {
-    use crate::manager::parked_primaries::RESET_SESSIONS_LIMIT;
-    let ends = u8::try_from(RESET_SESSIONS_LIMIT).unwrap() + 1;
+async fn a_conflict_in_the_last_of_many_session_ends_keeps_fifo() {
+    let ends = 100;
     let (tx, mut manager, log) = fleet(ends + 1, 2);
     manager.handle_update(rows(source(ends), 500_000, 1));
     for index in 1..ends {
@@ -1564,8 +1562,8 @@ async fn counting_parked_messages_is_linear_in_the_messages_read() {
     assert!(take_count_visits() <= 3);
 }
 
-/// Resets of peers without a table need no table probes, even beyond the
-/// limit. They still fence their own routes and any subsequent live context.
+/// Resets of peers without a table need no prefix probes. They still
+/// fence their own routes and any subsequent live context.
 #[test]
 fn cold_reconnect_resets_without_a_table_are_not_probed() {
     for peers in [64, 65, 100] {
@@ -1652,10 +1650,8 @@ async fn cold_reconnect_probes_gr_retention_and_topology_suppliers() {
 }
 
 #[test]
-fn only_resets_of_peers_with_a_table_count_toward_the_probe_limit() {
-    use crate::manager::parked_primaries::RESET_SESSIONS_LIMIT;
-    let limit = u8::try_from(RESET_SESSIONS_LIMIT).unwrap();
-    for (tables, passes) in [(0, true), (limit, true), (limit + 1, false)] {
+fn repeated_resets_charge_one_lookup_per_peer_and_probe_each_table_once() {
+    for tables in [0, 64, 65, 100] {
         // The sources with a table end, some are deleted, and all come back,
         // behind the routes of a client that is already up.
         let (tx, mut manager, _) = fleet(102, 0);
@@ -1678,12 +1674,22 @@ fn only_resets_of_peers_with_a_table_count_toward_the_probe_limit() {
                 .unwrap();
             }
             tx.try_send(registering_peer_up(peer, 1)).unwrap();
+            // The marker and PeerUp share a table probe.
+            tx.try_send(RibUpdate::EndOfRib {
+                peer,
+                session_id: 1,
+                afi: Afi::Ipv4,
+                safi: Safi::Unicast,
+            })
+            .unwrap();
         }
         tx.try_send(rows(OTHER, 1_000, 1)).unwrap();
-        manager
-            .parked
-            .read_ahead(&mut manager.rx, &manager.ribs, false, None, &|_, _| false);
-        assert_eq!(manager.parked.candidate(None).is_some(), passes, "{tables}");
+        let work =
+            manager
+                .parked
+                .read_ahead(&mut manager.rx, &manager.ribs, false, None, &|_, _| false);
+        assert_eq!(work, 17 + 100 + usize::from(tables));
+        assert!(manager.parked.candidate(None).is_some(), "{tables}");
     }
 
     // A route ahead of a reset may give the peer the table it clears.
@@ -1725,12 +1731,12 @@ fn hashing_waiting_updates_is_linear_in_the_messages_read() {
 
 /// The table probes of the final check are charged to the seam's budget
 /// before they run: 32,768 parked rows fill one seam, and the probes of a
-/// 16-row UPDATE against 64 parked session ends wait for the next.
+/// 16-row UPDATE against 100 parked session ends wait for the next.
 #[tokio::test(start_paused = true)]
 async fn table_probes_are_reserved_within_the_seam_budget() {
-    use crate::manager::parked_primaries::{INSPECT_WORK_PER_SEAM, RESET_SESSIONS_LIMIT};
+    use crate::manager::parked_primaries::INSPECT_WORK_PER_SEAM;
     const TABLES: u8 = 32;
-    let ends = u8::try_from(RESET_SESSIONS_LIMIT).unwrap();
+    let ends = 100;
     let (tx, mut manager, _log) = fleet(TABLES + ends, 2);
     for index in 0..ends {
         let row = 800_000 + u32::from(index);

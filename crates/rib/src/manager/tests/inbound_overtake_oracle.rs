@@ -122,17 +122,19 @@ fn queue(seed: u64, deletes: bool, wires: &mut Vec<Log>, stable: &mut Vec<bool>)
                 queue.extend(reconnect_registration(peer, 1, up));
                 wires.push(collect(outbound_rx));
                 stable.push(false);
-                // Nothing passes an End-of-RIB, so what follows waits until
-                // the group's first member is registered.
-                let up = (0..SOURCES).find(|at| sessions[usize::from(*at)].1);
-                if let Some(at) = up.filter(|_| joiner == 0) {
-                    queue.push(RibUpdate::EndOfRib {
-                        peer: peers[usize::from(at)],
-                        session_id: sessions[usize::from(at)].0,
-                        afi: Afi::Ipv4,
-                        safi: Safi::Unicast,
+                // Fence the founder's registration so the contested updates
+                // exercise the running build, not just the queue before it.
+                if joiner == 0 {
+                    queue.push(RibUpdate::QueryLocRibCount {
+                        reply: oneshot::channel().0,
                     });
                 }
+                queue.push(RibUpdate::EndOfRib {
+                    peer,
+                    session_id: 1,
+                    afi: Afi::Ipv4,
+                    safi: Safi::Unicast,
+                });
             }
             for at in 0..SOURCES {
                 let (session, up) = sessions[usize::from(at)];
