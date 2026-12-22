@@ -223,6 +223,72 @@ async fn group_policy_edit_with_an_explicit_default_reaches_a_live_range_member(
     f.rib_task.abort();
 }
 
+/// With no range left for the group, policy and group edits still reach the
+/// member; only a transaction does not.
+#[tokio::test]
+async fn targeted_edits_reach_a_member_no_range_admits() {
+    for group_edit in [false, true] {
+        let (mut f, mut socket) = Box::pin(range_client(range_config("permit-all"))).await;
+        f.mgr.current_config.dynamic_neighbors.clear();
+        let mut edited = crate::policy_admin::config_peer_group_to_api(
+            &f.mgr.current_config.peer_groups["edge"],
+        );
+        edited.export_policy_chain = vec!["deny-target".into()];
+        let mutation = if group_edit {
+            OwnedCatalogMutation::SetPeerGroup {
+                name: "edge".into(),
+                definition: Box::new(edited),
+            }
+        } else {
+            deny_target()
+        };
+        mutate(&mut f, mutation).await;
+        assert!(
+            !target_reaches(&f.rib_tx, &mut socket).await,
+            "{group_edit}"
+        );
+        f.rib_task.abort();
+    }
+}
+
+/// The policy event counts each member once, live range members included,
+/// whether the group edit is applied in place or rebuilds the static member.
+#[tokio::test]
+async fn group_edit_counts_a_range_member_once() {
+    let static_member =
+        "[[neighbors]]\naddress = \"192.0.2.7\"\nremote_asn = 65002\npeer_group = \"edge\"\n";
+    for (hold_time, sibling, count) in [
+        (None, "", 1),
+        (Some(90), "", 1),
+        (None, static_member, 2),
+        (Some(90), static_member, 2),
+    ] {
+        let initial = range_config_with("permit-all", sibling);
+        let (mut f, mut socket) = Box::pin(range_client(initial)).await;
+        if !sibling.is_empty() {
+            let sibling = "192.0.2.7".parse().unwrap();
+            let handle = fake_peer_handle(sibling, SessionState::Idle, None, Arc::default());
+            insert_test_managed_peer(&mut f.mgr, sibling, handle, false);
+        }
+        let mut events = f.mgr.policy_events_tx.subscribe();
+        let mut edited = crate::policy_admin::config_peer_group_to_api(
+            &f.mgr.current_config.peer_groups["edge"],
+        );
+        edited.hold_time = hold_time;
+        edited.export_policy_chain = vec!["deny-target".into()];
+        let mutation = OwnedCatalogMutation::SetPeerGroup {
+            name: "edge".into(),
+            definition: Box::new(edited),
+        };
+        mutate(&mut f, mutation).await;
+        let event = events.try_recv().unwrap();
+        assert_eq!(event.affected_peer_count, count, "{hold_time:?} {sibling}");
+        assert!(events.try_recv().is_err(), "one edit, one event");
+        assert!(!target_reaches(&f.rib_tx, &mut socket).await);
+        f.rib_task.abort();
+    }
+}
+
 /// The same edit while rebuilding a static member of the group fails. With
 /// `lose_restore`, the live member never answers the restore of its policy.
 async fn failed_group_edit(lose_restore: bool) -> (OwnedCatalogMutationOutcome, bool) {

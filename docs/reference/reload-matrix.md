@@ -205,9 +205,12 @@ unclassified field reshapes static members; accepted dynamic sessions keep
 their running session settings until reconnect, except for the explicit
 `discard_path_attributes` purge. The peer-group section below describes the
 separate policy, prefix-limit and restart-scheduling updates.
-A policy transaction reaches every live dynamic session of an
-affected group, including one whose range has since been narrowed.
-Dynamic-range
+A policy transaction reaches the live dynamic sessions of an affected group,
+except those whose session settings wait for a reconnect. That includes a
+session whose range has since been narrowed, replaced or removed, as long as a
+`[[dynamic_neighbors]]` range still uses the group. Once none does, a
+transaction leaves the session on the policy it runs until it reconnects; a
+targeted policy or peer-group RPC still updates it. Dynamic-range
 peer-group reassignments and mixed policy/session effective-impact candidates
 remain rejected even though SIGHUP can hot-reconcile some of those shapes
 best-effort.

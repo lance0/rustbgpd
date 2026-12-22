@@ -9549,7 +9549,9 @@ impl PeerManager {
             self.sync_dynamic_max_prefix_restart_for_group(name);
         }
         self.reconcile_stale_dynamic_max_prefix_restarts();
-        self.publish_policy_config_event(&event, priors.len());
+        // The two sets are disjoint: the reshape skips both kinds of member
+        // that took their policies above.
+        self.publish_policy_config_event(&event, policy_priors.len() + priors.len());
         OwnedCatalogMutationOutcome::Success
     }
 
