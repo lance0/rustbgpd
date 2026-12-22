@@ -2478,6 +2478,80 @@ fn frr_timers_connect_does_not_replace_hold_time() {
 }
 
 #[test]
+fn frr_instance_timers_apply_only_without_neighbor_or_group_hold() {
+    let parse_neighbor_hold = |source: &str, address: &str| -> Option<i64> {
+        let imported = import_source(SourceFormat::Frr, "frr-instance-timers.conf", source)
+            .expect("translates");
+        let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid toml");
+        doc["neighbors"]
+            .as_array()
+            .expect("neighbors")
+            .iter()
+            .find(|neighbor| neighbor["address"].as_str() == Some(address))
+            .and_then(|neighbor| neighbor.get("hold_time"))
+            .and_then(toml::Value::as_integer)
+    };
+
+    let before = "router bgp 65000\n\
+                  bgp router-id 192.0.2.10\n\
+                  timers bgp 60 180\n\
+                  neighbor 192.0.2.1 remote-as 64496\n!\n";
+    assert_eq!(parse_neighbor_hold(before, "192.0.2.1"), Some(180));
+    let imported =
+        import_source(SourceFormat::Frr, "frr-instance-before.conf", before).expect("translates");
+    assert!(
+        imported.report.warnings.is_empty(),
+        "{:?}",
+        imported.report.warnings
+    );
+    assert_eq!(imported.report.exit_code, 0);
+
+    let after = "router bgp 65000\n\
+                 bgp router-id 192.0.2.10\n\
+                 neighbor 192.0.2.1 remote-as 64496\n\
+                 timers bgp 60 180\n!\n";
+    assert_eq!(parse_neighbor_hold(after, "192.0.2.1"), Some(180));
+
+    let neighbor_override = "router bgp 65000\n\
+                             bgp router-id 192.0.2.10\n\
+                             timers bgp 60 180\n\
+                             neighbor 192.0.2.1 remote-as 64496\n\
+                             neighbor 192.0.2.1 timers 30 90\n!\n";
+    assert_eq!(
+        parse_neighbor_hold(neighbor_override, "192.0.2.1"),
+        Some(90)
+    );
+
+    let group_override = "router bgp 65000\n\
+                          bgp router-id 192.0.2.10\n\
+                          timers bgp 60 180\n\
+                          neighbor G peer-group\n\
+                          neighbor G timers 30 90\n\
+                          neighbor 192.0.2.1 remote-as 64496\n\
+                          neighbor 192.0.2.1 peer-group G\n!\n";
+    let imported = import_source(SourceFormat::Frr, "frr-instance-group.conf", group_override)
+        .expect("translates");
+    let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid toml");
+    assert_eq!(doc["peer_groups"]["G"]["hold_time"].as_integer(), Some(90));
+    let neighbor = &doc["neighbors"].as_array().expect("neighbors")[0];
+    assert!(
+        neighbor.get("hold_time").is_none(),
+        "group hold must win without a neighbor override: {neighbor}"
+    );
+
+    let group_without_hold = "router bgp 65000\n\
+                              bgp router-id 192.0.2.10\n\
+                              timers bgp 60 180\n\
+                              neighbor G peer-group\n\
+                              neighbor 192.0.2.1 remote-as 64496\n\
+                              neighbor 192.0.2.1 peer-group G\n!\n";
+    assert_eq!(
+        parse_neighbor_hold(group_without_hold, "192.0.2.1"),
+        Some(180)
+    );
+}
+
+#[test]
 fn frr_ipv6_only_sets_disable_ipv4_unicast() {
     let source = "router bgp 65000\n\
                   bgp router-id 192.0.2.10\n\

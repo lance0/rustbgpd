@@ -72,6 +72,9 @@ enum Block {
     Nested,
 }
 
+/// Per-group metadata carried into neighbor finalization.
+type GroupInfo = (bool, Vec<String>, Option<u32>, Option<u16>);
+
 /// One peer or group's active address families and source ordering.
 #[derive(Clone, Default)]
 struct ActiveFamilies {
@@ -414,7 +417,7 @@ fn finalize_families(model: &mut Model, state: &mut ParseState) {
         model.groups[idx].omit_families = omit;
     }
 
-    let group_info: HashMap<String, (bool, Vec<String>, Option<u32>)> = model
+    let group_info: HashMap<String, GroupInfo> = model
         .groups
         .iter()
         .map(|group| {
@@ -424,6 +427,7 @@ fn finalize_families(model: &mut Model, state: &mut ParseState) {
                     group.omit_families,
                     group.families.clone(),
                     group.remote_asn,
+                    group.hold_time,
                 ),
             )
         })
@@ -439,13 +443,17 @@ fn finalize_families(model: &mut Model, state: &mut ParseState) {
             .as_ref()
             .and_then(|name| group_info.get(name));
         let emit_families = match group {
-            Some((false, group_families, _)) if !touched && active == *group_families => Vec::new(),
+            Some((false, group_families, _, _)) if !touched && active == *group_families => {
+                Vec::new()
+            }
             _ => active.clone(),
         };
         if active.is_empty()
             && neighbor.address.parse::<IpAddr>().is_ok()
             && (neighbor.remote_asn.is_some()
-                || group.and_then(|(_, _, remote_asn)| *remote_asn).is_some())
+                || group
+                    .and_then(|(_, _, remote_asn, _)| *remote_asn)
+                    .is_some())
         {
             warnings.push(format!(
                 "neighbor {}: source leaves no address family active in FRR, but rustbgpd enables \
@@ -453,6 +461,12 @@ fn finalize_families(model: &mut Model, state: &mut ParseState) {
                  remove the neighbor by hand",
                 neighbor.address
             ));
+        }
+        // FRR applies `timers bgp` as the instance default when neither the
+        // neighbor nor its peer group carries a hold time. It is independent
+        // of source order: the parse pass records it before this post-pass.
+        if neighbor.hold_time.is_none() && group.and_then(|(_, _, _, hold)| *hold).is_none() {
+            neighbor.hold_time = state.default_hold;
         }
         neighbor.families = emit_families;
         neighbor.family_source = if active.is_empty() {
