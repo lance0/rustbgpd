@@ -1557,7 +1557,7 @@ pub struct RibManager {
     /// on resync success.
     pending_extra_withdraws: HashMap<PeerId, update_groups::ExtraWithdraws>,
     /// Exempt (RTBH, host or injected `FlowSpec`) keys withdrawn while our
-    /// End-of-RIB may be held (a selection gate or replay grace): per update
+    /// End-of-RIB may be held (by selection, grace or an awaited source): per
     /// group, and per private receiver once its withdrawal is queued. A
     /// session that ends before its queued withdrawal reaches the peer
     /// leaves that row stale at a GR helper, and the group table or
@@ -1567,12 +1567,12 @@ pub struct RibManager {
     hold_exempt_withdrawn: BTreeMap<HoldWithdrawOwner, BTreeSet<ExemptKey>>,
     /// Hold sources (a selection family, a grace window) that went away
     /// since the last retirement pass; nonzero means a carry or ledger may
-    /// have become retirable.
+    /// have become retirable. The wait for route sources starts its own pass.
     helper_stale_hold_ends: u32,
     release_helper_retirement: Option<peer_lifecycle::ReleaseHelperRetirement>,
     /// Exempt keys an ended session of a GR-capable peer may still
     /// hold as stale (RFC 4724 §4.2). The peer drops stale routes only at
-    /// our End-of-RIB, which a selection hold or replay grace can defer, so
+    /// our End-of-RIB, which selection, grace or an awaited source can hold, so
     /// the next session withdraws the ones it does not advertise while it
     /// is held. Bounded by the exempt rows; retired per family once that
     /// End-of-RIB is sent or can no longer be held.

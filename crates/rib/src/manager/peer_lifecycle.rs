@@ -1886,8 +1886,8 @@ impl RibManager {
                 if advertised {
                     done.push(key);
                 } else if !self.eor_withheld(peer, family) {
-                    // Only the selection, RTC and grace holds withhold the
-                    // marker. An End-of-RIB owed behind an ORF table, a
+                    // Only the selection, RTC, grace and route-source holds
+                    // withhold the marker. An End-of-RIB owed behind an ORF table, a
                     // resync or a refused send is neither withheld nor
                     // sent: its keys wait here, and
                     // `helper_stale_needs_rescan` re-walks them once a

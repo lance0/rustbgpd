@@ -477,15 +477,11 @@ impl RibManager {
                         || self.has_private_evpn_handoff(peer))
                     && !self.evpn_feed_is_current(peer)
             }
-            // A force bit kept only for a family a selection gate still
-            // defers is not a pending resync: the forced pass already ran
-            // for everything else (`selection_partial_caught_up`), and the
-            // gate's release runs the rest.
-            EorHold::Resync => {
-                self.dirty_peers.contains(&peer)
-                    || (self.force_outbound_peers.contains(&peer)
-                        && !self.selection_partial_caught_up(peer))
-            }
+            // A dirty mark or force bit kept only for a family a selection
+            // gate still defers is not a pending resync: the pass already
+            // ran for everything else (`selection_partial_caught_up`), and
+            // the gate's release runs the rest.
+            EorHold::Resync => self.resync_pending(peer),
             EorHold::OwedKeys => self.owes_before_marker(peer, family),
         }
     }
@@ -907,11 +903,7 @@ impl RibManager {
         missing_group_rows_admitted: bool,
     ) {
         let caught_up = self.selection_partial_caught_up(peer);
-        let offer = if caught_up {
-            Offer::Table
-        } else {
-            Offer::Release
-        };
+        let offer = Offer::Release;
         // A refused terminal behind a held member's newly admitted rows
         // captures its exact group baseline for the corrective resync.
         let retry_marker_only = caught_up || !missing_group_rows_admitted;
@@ -1136,14 +1128,7 @@ impl RibManager {
             } else {
                 Offer::Retry
             };
-            // A sibling gate can keep a dirty peer parked after its table
-            // was admitted. Any new missed delta invalidates that receipt.
-            let covered = if self.selection_partial_caught_up(peer) {
-                HoldSet::EMPTY.with(EorHold::Resync)
-            } else {
-                HoldSet::EMPTY
-            };
-            return self.eor_free_for(peer, family, offer, covered);
+            return self.eor_free_for(peer, family, offer, HoldSet::EMPTY);
         }
         self.eor_retry_ready(peer, family)
     }
@@ -1232,8 +1217,8 @@ impl RibManager {
         // Between two turns of the same waiter every other peer is served at
         // most once, so a waiter waits at most ceil(connected_clients / 8)
         // finished departures (`RESYNC_PEERS_PER_TICK` = 8). No waiter can
-        // return during this call because `refresh_eor_retry` only inserts
-        // while `source_departure` is `Some`.
+        // return during this call: `refresh_eor_retry` only inserts while
+        // `source_departure` is `Some`; no `queue_released_markers` runs here.
         let mut spent = 0;
         while spent < budget {
             let after = self

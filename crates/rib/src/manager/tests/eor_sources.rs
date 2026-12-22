@@ -334,7 +334,19 @@ async fn source_that_flaps_after_the_limit_is_not_waited_for() {
     let _x = up(&mut manager, X, 1, open(&[V4]));
     after(&mut manager, LIMIT).await;
     assert_eq!(eors(&mut manager, &mut helper), []);
-    down(&mut manager, X, 1);
+    let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let subscriber = CaptureSubscriber {
+        level: tracing::Level::WARN,
+        events: Arc::clone(&captured),
+    };
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::callsite::rebuild_interest_cache();
+        down(&mut manager, X, 1);
+    });
+    let events = captured.lock().unwrap();
+    let named = |event: &CapturedFields| event.0.get("neighbors").cloned();
+    let named: Vec<_> = events.iter().filter_map(named).collect();
+    assert_eq!(named, [X.to_string()], "{events:?}");
     assert_eq!(eors(&mut manager, &mut helper), [V4]);
 }
 
@@ -700,6 +712,19 @@ async fn collision_survivor_is_waited_for_until_its_refresh_ends() {
     }
 }
 
+/// We never ask for a refresh of VPN `FlowSpec`, so no refresh end can come.
+#[tokio::test(start_paused = true)]
+async fn collision_survivor_is_not_waited_for_in_a_family_we_never_refresh() {
+    const VPN_FLOWSPEC: (Afi, Safi) = (Afi::Ipv4, Safi::FlowSpecVpn);
+    let mut manager = planned(vec![source(X, &[V4, VPN_FLOWSPEC])]);
+    let _first = up(&mut manager, X, 1, open(&[V4, VPN_FLOWSPEC]));
+    let _second = up(&mut manager, X, 2, open(&[V4, VPN_FLOWSPEC]));
+    assert!(manager.eor_sources_awaited(Some(VPN_FLOWSPEC)));
+    down(&mut manager, X, 2);
+    assert!(manager.eor_sources_awaited(Some(V4)));
+    assert!(!manager.eor_sources_awaited(Some(VPN_FLOWSPEC)));
+}
+
 /// The end of the wait queues every held marker and sends none itself; each
 /// timer turn then sends at most one page, whatever the receiver count.
 #[tokio::test(start_paused = true)]
@@ -826,4 +851,308 @@ async fn limit_inside_a_departure_keeps_end_of_rib_behind_its_withdrawals() {
     tick(&mut manager);
     assert_eq!(table.read(&mut helper, &[]), 1);
     assert!(table.0.is_empty());
+}
+
+/// A hold on IPv4 End-of-RIB ends while the helper is still dirty for IPv6
+/// alone, whose selection gate is closed: its IPv4 table was sent, so the
+/// marker leaves now and not with IPv6.
+#[tokio::test(start_paused = true)]
+async fn helper_dirty_for_a_gated_sibling_gets_its_marker_when_the_hold_ends() {
+    for hold in [None, Some(EorHold::RouteSources), Some(EorHold::Grace)] {
+        let start = Instant::now();
+        let mut sources = vec![source(OTHER, &[V4, V6])];
+        let mut manager = cold().with_selection_deferral(SelectionDeferralConfig {
+            timeout: MARKER,
+            waiters: sources.clone(),
+        });
+        if hold == Some(EorHold::RouteSources) {
+            sources.push(source(X, &[V4]));
+        }
+        manager = manager.with_eor_source_wait(sources, start, start + MARKER);
+        if hold == Some(EorHold::Grace) {
+            manager = manager.with_eor_grace(crate::EorGraceConfig {
+                peers: vec![crate::EorGracePeerConfig {
+                    peer: HELPER.into(),
+                    deadline: start + LIMIT,
+                    families: vec![V4],
+                }],
+                replay_owners: vec![],
+            });
+        }
+        let both = Open {
+            families: vec![V4, V6],
+            ..helper_only()
+        };
+        let mut helper = up(&mut manager, HELPER, 1, both);
+        let _other = up(&mut manager, OTHER, 1, open(&[V4, V6]));
+        feed(&mut manager, OTHER, 1, &[1], &[]);
+        // A full writer refuses an injected blackhole and leaves it dirty.
+        let writer = manager.outbound_peers[&HELPER].clone();
+        while writer.try_send(OutboundRouteUpdate::default()).is_ok() {}
+        super::gr_helper_stale_exempt::inject_rtbh(
+            &mut manager,
+            Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 2), 32),
+        );
+        assert_eq!(queued_eors(&mut helper), []);
+        let resync = |manager: &mut RibManager, helper: &mut Output| {
+            let mut sent = Vec::new();
+            for _ in 0..5 {
+                manager.resync_dirty_peers_bounded();
+                sent.extend(eors(manager, helper));
+            }
+            sent
+        };
+        assert_eq!(resync(&mut manager, &mut helper), []);
+        manager.handle_update(end_of_rib(OTHER, 1, V4));
+        drain_unicast_release(&mut manager);
+        let mut sent = resync(&mut manager, &mut helper);
+        if hold.is_some() {
+            assert_eq!(sent, [], "{hold:?}");
+            assert!(manager.dirty_peers.contains(&HELPER), "{hold:?}");
+            after(&mut manager, LIMIT).await;
+            sent = eors(&mut manager, &mut helper);
+        }
+        assert_eq!(sent, [V4], "{hold:?}");
+        manager.handle_update(end_of_rib(OTHER, 1, V6));
+        drain_unicast_release(&mut manager);
+        assert_eq!(resync(&mut manager, &mut helper), [V6], "{hold:?}");
+    }
+}
+
+/// A source that finished IPv4 still has a session: past the return limit it
+/// is waited for in IPv6.
+#[tokio::test(start_paused = true)]
+async fn finished_family_leaves_its_sibling_waited_for() {
+    let mut manager = planned(vec![source(X, &[V4, V6])]);
+    let both = Open {
+        families: vec![V4, V6],
+        ..helper_only()
+    };
+    let mut helper = up(&mut manager, HELPER, 1, both);
+    let _x = up(&mut manager, X, 1, open(&[V4, V6]));
+    manager.handle_update(end_of_rib(X, 1, V4));
+    assert_eq!(eors(&mut manager, &mut helper), [V4]);
+    after(&mut manager, LIMIT).await;
+    assert_eq!(eors(&mut manager, &mut helper), [], "X still sends IPv6");
+    manager.handle_update(end_of_rib(X, 1, V6));
+    assert_eq!(eors(&mut manager, &mut helper), [V6]);
+}
+
+/// The table an ORF receiver unlocks during the wait is not held; one
+/// End-of-RIB follows at the limit.
+#[tokio::test(start_paused = true)]
+async fn orf_table_does_not_wait() {
+    use rustbgpd_wire::{AddressPrefixOrf, OrfAction, OrfMatch, WhenToRefresh};
+    let mut manager = planned(vec![source(X, &[V4])]);
+    let _other = up(&mut manager, OTHER, 1, helper_only());
+    feed(&mut manager, OTHER, 1, &[1], &[]);
+    manager.peer_may_hold_stale.insert(HELPER);
+    let ([context, mut peer_up], mut helper) = session(HELPER, 1, helper_only());
+    if let RibUpdate::PeerUp {
+        negotiated_orf_recv,
+        ..
+    } = &mut peer_up
+    {
+        *negotiated_orf_recv = vec![V4];
+    }
+    manager.handle_update(context);
+    manager.handle_update(peer_up);
+    let mut table = Table::stale(&[1, 7]);
+    assert_eq!(table.read(&mut helper, &[1, 7]), 0);
+    let (reply, _response) = oneshot::channel();
+    manager.handle_update(RibUpdate::PeerOrfUpdate {
+        peer: HELPER,
+        session_id: 1,
+        afi: V4.0,
+        safi: V4.1,
+        when: WhenToRefresh::Immediate,
+        groups: vec![vec![AddressPrefixOrf {
+            action: OrfAction::Add,
+            match_: OrfMatch::Permit,
+            sequence: 1,
+            min_len: 0,
+            max_len: 32,
+            prefix: Some(Prefix::V4(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0))),
+        }]],
+        reply,
+    });
+    for _ in 0..3 {
+        manager.resync_dirty_peers_bounded();
+    }
+    assert_eq!(table.read(&mut helper, &[1, 7]), 0);
+    assert!(!table.0[&prefix(1)], "the unlocked table was held");
+    after(&mut manager, LIMIT).await;
+    tick(&mut manager);
+    manager.resync_dirty_peers_bounded();
+    assert_eq!(table.read(&mut helper, &[1]), 1);
+}
+
+const MODEL_FAMILIES: [(Afi, Safi); 3] = [V4, V6, (Afi::L2Vpn, Safi::Evpn)];
+
+/// The documented rules: who is waited for in each family, and whether it
+/// has a session.
+#[derive(Clone, Debug, Default)]
+struct Rules([BTreeMap<PeerId, bool>; 3]);
+
+impl Rules {
+    fn arrives(&mut self, peer: PeerId, open: &Open, survivor: bool) {
+        for (family, waiting) in MODEL_FAMILIES.iter().zip(&mut self.0) {
+            let lists = open.gr.as_ref().is_some_and(|gr| gr.contains(family));
+            if open.restarting || !lists || (survivor && !open.enhanced_refresh) {
+                waiting.remove(&peer);
+            } else if let Some(up) = waiting.get_mut(&peer) {
+                *up = true;
+            }
+        }
+    }
+
+    fn leaves(&mut self, peer: PeerId, elapsed: Duration) {
+        for waiting in &mut self.0 {
+            if elapsed >= LIMIT {
+                waiting.remove(&peer);
+            } else if let Some(up) = waiting.get_mut(&peer) {
+                *up = false;
+            }
+        }
+    }
+
+    fn deleted(&mut self, peer: PeerId) {
+        for waiting in &mut self.0 {
+            waiting.remove(&peer);
+        }
+    }
+
+    fn clock(&mut self, elapsed: Duration) {
+        for waiting in &mut self.0 {
+            waiting.retain(|_, up| elapsed < MARKER && (*up || elapsed < LIMIT));
+        }
+    }
+}
+
+struct Live {
+    id: u64,
+    open: Open,
+    output: Output,
+    marked: [usize; 3],
+    survivor: bool,
+}
+
+/// Random histories against [`Rules`]: every session gets each family's
+/// End-of-RIB exactly once, as soon as nobody is awaited, and none before.
+#[tokio::test(start_paused = true)]
+async fn random_histories_send_each_marker_once_and_on_time() {
+    let mut survivors = 0;
+    for seed in 1..=150_u64 {
+        let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut roll = |n: usize| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            usize::try_from(rng % u64::try_from(n).unwrap()).unwrap()
+        };
+        let peers = [1, 2, 3, 4, 5].map(|octet| peer_v4(Ipv4Addr::new(10, 0, 0, octet)));
+        let start = Instant::now();
+        let mut rules = Rules::default();
+        let mut roster = Vec::new();
+        for &peer in &peers[..3] {
+            let mut families = Vec::new();
+            for (family, waiting) in MODEL_FAMILIES.iter().zip(&mut rules.0) {
+                if roll(3) != 0 {
+                    families.push(*family);
+                    waiting.insert(peer, false);
+                }
+            }
+            roster.push(source(peer, &families));
+        }
+        let mut manager = cold().with_eor_source_wait(roster, start, start + MARKER);
+        let mut live: BTreeMap<PeerId, Vec<Live>> = BTreeMap::new();
+        for step in 0..40_u64 {
+            let peer = peers[roll(5)];
+            let sessions = live.entry(peer).or_default();
+            match roll(10) {
+                0..=2 if sessions.len() < 2 => {
+                    let open = Open {
+                        gr: match roll(8) {
+                            0 => None,
+                            1 => Some(vec![]),
+                            _ => Some(
+                                MODEL_FAMILIES
+                                    .into_iter()
+                                    .filter(|_| roll(4) != 0)
+                                    .collect(),
+                            ),
+                        },
+                        restarting: roll(6) == 0,
+                        enhanced_refresh: roll(2) == 0,
+                        families: MODEL_FAMILIES.to_vec(),
+                    };
+                    let output = up(&mut manager, peer, step + 1, open.clone());
+                    rules.arrives(peer, &open, false);
+                    sessions.push(Live {
+                        id: step + 1,
+                        open,
+                        output,
+                        marked: [0; 3],
+                        survivor: false,
+                    });
+                }
+                3..=5 if !sessions.is_empty() => {
+                    let (which, family) = (roll(sessions.len()), roll(3));
+                    let id = sessions[which].id;
+                    manager.handle_update(end_of_rib(peer, id, MODEL_FAMILIES[family]));
+                    if which + 1 == sessions.len() {
+                        rules.0[family].remove(&peer);
+                    }
+                }
+                6 | 7 if !sessions.is_empty() => {
+                    let which = roll(sessions.len());
+                    let current = which + 1 == sessions.len();
+                    down(&mut manager, peer, sessions.remove(which).id);
+                    match sessions.last_mut() {
+                        Some(survivor) if current => {
+                            survivors += 1;
+                            survivor.survivor = true;
+                            rules.arrives(peer, &survivor.open, true);
+                        }
+                        None => rules.leaves(peer, start.elapsed()),
+                        Some(_) => {}
+                    }
+                }
+                8 if roll(3) == 0 => {
+                    for gone in sessions.drain(..).rev() {
+                        down(&mut manager, peer, gone.id);
+                    }
+                    delete(&mut manager, peer, false);
+                    rules.deleted(peer);
+                }
+                9 => {
+                    after(&mut manager, Duration::from_secs([1, 5, 10, 40][roll(4)])).await;
+                    rules.clock(start.elapsed());
+                }
+                _ => continue,
+            }
+            tick(&mut manager);
+            manager.resync_dirty_peers_bounded();
+            tick(&mut manager);
+            manager.assert_eor_settled();
+            for (peer, sessions) in &mut live {
+                // A replaced session and a failed-back one follow other rules.
+                let Some(session) = sessions.last_mut().filter(|last| !last.survivor) else {
+                    continue;
+                };
+                let helper = session.open.gr.is_some() && !session.open.restarting;
+                let sent = queued_eors(&mut session.output);
+                for (index, family) in MODEL_FAMILIES.iter().enumerate() {
+                    session.marked[index] += sent.iter().filter(|sent| *sent == family).count();
+                    let held = helper && !rules.0[index].is_empty();
+                    assert_eq!(
+                        session.marked[index],
+                        usize::from(!held),
+                        "seed {seed}, step {step}: {family:?} toward {peer}: {rules:?}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(survivors > 0);
 }

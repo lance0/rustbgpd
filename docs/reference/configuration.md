@@ -2925,6 +2925,10 @@ family has returned and sent its own End-of-RIB. This needs no setting.
   A session that drops before its End-of-RIB counts as missing again; the 30
   seconds do not start over, and past them the neighbor is no longer waited
   for.
+- **Per family.** The wait is separate for each family, so with
+  `[flowspec] validation = "rfc9117"` a FlowSpec rule can leave a helper at
+  the FlowSpec End-of-RIB because its unicast route comes from a neighbor that
+  is still missing and is not configured for FlowSpec.
 - **Cost.** A route that a neighbor withdrew while rustbgpd was down, or that
   export policy now denies, stays at the helpers until End-of-RIB. **When one
   configured Graceful Restart neighbor of the family does not return, that is
@@ -2939,7 +2943,9 @@ family has returned and sent its own End-of-RIB. This needs no setting.
   startup, a neighbor that returns with Restart State set or without
   Graceful Restart for the family, and one that is deleted during the wait. A
   reload that changes a neighbor's families rebuilds it, which ends the wait
-  for it too.
+  for it too. After a session collision, a neighbor that falls back to its
+  older session is waited for only if it supports enhanced route refresh (RFC
+  7313), because its End-of-RIB may have been sent already.
 - **Disabled during the wait.** Disabling a neighbor does not end the wait for
   it: it counts as missing until 30 seconds after daemon start.
 - **Not held.** Announcements and withdrawals, End-of-RIB toward a neighbor
@@ -2950,12 +2956,15 @@ family has returned and sent its own End-of-RIB. This needs no setting.
 - **During the wait.** A ROUTE-REFRESH from a helper is kept and answered
   right after End-of-RIB, as whenever End-of-RIB is held (RFC 7313 §4), so the
   answer can take as long as the wait. Changed routes are still sent
-  meanwhile. Operator outbound replay is refused. An injected blackhole or FlowSpec rule that is
+  meanwhile. Operator outbound replay is refused. A policy reload is applied,
+  but without the pacing that otherwise splits its work for these helpers, so
+  it can take one longer turn. An injected blackhole or FlowSpec rule that is
   deleted while a helper reconnects is still withdrawn from it, within the
   limits described [below](#planned-restart-end-of-rib-grace-window). A second
   planned restart sends no held End-of-RIB.
 - **Log.** Startup logs that End-of-RIB waits. When a limit ends the wait for
-  a neighbor, a WARN line names it in `neighbors`.
+  a neighbor, or its session drops after the 30 seconds and before its
+  End-of-RIB, a WARN line names it in `neighbors`.
 
 #### Planned-restart End-of-RIB grace window
 
@@ -2963,9 +2972,9 @@ After a planned restart, an injection controller (for example a DDoS detector
 feeding blackholes through `rustbgpd-gobgp-bridge`) re-adds its routes only
 once it notices the restart. Without a window, rustbgpd sends End-of-RIB with
 its initial table, about a second after the session returns, unless it still
-[waits for a neighbor](#planned-restart-wait-for-returning-neighbors). The upstream
-helper then removes every stale route it kept from the previous session, and
-a blackhole stays missing until the controller replays it.
+[waits for a neighbor](#planned-restart-wait-for-returning-neighbors). The
+upstream helper then removes every stale route it kept from the previous
+session, and a blackhole stays missing until the controller replays it.
 
 `gr_eor_grace_time` holds End-of-RIB toward one static neighbor (or the static
 members of a peer group) for that many seconds after daemon start:
@@ -3048,10 +3057,10 @@ operator decision.
 
 **A helper that flaps during the hold.** The helper keeps the ended
 session's routes stale until End-of-RIB. While End-of-RIB toward it is held,
-by selection deferral, the wait for returning neighbors or this grace window, rustbgpd withdraws an RTBH or
-host route deleted since then, but not one whose prefix still has another
-route, local or received from another peer, even if this peer's export
-policy denies it. The helper keeps that RTBH until an ordinary route for the
+by selection deferral, the wait for returning neighbors or this grace window,
+rustbgpd withdraws an RTBH or host route deleted since then, but not one whose
+prefix still has another route, local or received from another peer, even if
+this peer's export policy denies it. The helper keeps that RTBH until an ordinary route for the
 prefix is advertised to it at the same key, or until End-of-RIB, whichever
 comes first. An RTBH controller that replaces a blackhole with an ordinary
 route at the same prefix should expect the RTBH to stay while that
@@ -3088,8 +3097,8 @@ local RTBH unicast (`/32`, `/128` or standard BLACKHOLE `65535:666`) and
 FlowSpec rules are exempt. The grace window holds only the End-of-RIB
 marker. `MarkReplayComplete` and
 `gr_eor_replay_owners` release the grace window and never shorten selection
-deferral, the wait for returning neighbors or other convergence and refresh holds. End-of-RIB leaves only when
-all applicable gates have released.
+deferral, the wait for returning neighbors or other convergence and refresh
+holds. End-of-RIB leaves only when all applicable gates have released.
 
 A reload stores a new `gr_eor_grace_time` for the next planned restart; it
 does not change a window already running. `gr_eor_replay_owners` is read once

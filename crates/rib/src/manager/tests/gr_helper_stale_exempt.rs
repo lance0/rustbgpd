@@ -149,7 +149,7 @@ fn register_with(
     (tx, rx, occupied)
 }
 
-fn inject_rtbh(manager: &mut RibManager, prefix: Ipv4Prefix) {
+pub(super) fn inject_rtbh(manager: &mut RibManager, prefix: Ipv4Prefix) {
     inject_with_communities(manager, prefix, vec![rustbgpd_wire::COMMUNITY_BLACKHOLE]);
 }
 

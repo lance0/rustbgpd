@@ -60,6 +60,19 @@ fn target_of(sources: &Sources, peer: PeerId) -> Option<EorGraceTarget> {
         .filter(|target| sources.contains_key(target))
 }
 
+fn warn_given_up(names: BTreeSet<String>) {
+    let count = names.len();
+    if count == 0 {
+        return;
+    }
+    let names: Vec<String> = names.into_iter().take(NAMED_SOURCES).collect();
+    warn!(
+        count,
+        neighbors = %names.join(","),
+        "planned restart: End-of-RIB no longer waits for these Graceful Restart neighbors; when End-of-RIB reaches a helper, it removes the routes it still holds stale from before the restart"
+    );
+}
+
 impl RibManager {
     /// Install the wait of a planned restart before the actor starts. A cold
     /// start installs none. `sources` are the configured Graceful Restart
@@ -98,9 +111,9 @@ impl RibManager {
     }
 
     /// Apply `change` to every family, and release the markers of a family
-    /// it leaves without an awaited neighbor. This call only queues them, one
-    /// step per owed marker: the paged marker ticks send them, and what the
-    /// wait kept for deleted routes retires in pages too.
+    /// it leaves without an awaited neighbor: queued here, one step each, and
+    /// sent by the paged marker ticks. Keys kept for deleted routes retire in
+    /// pages after the last family, before that in each helper's next flush.
     fn change_eor_sources(&mut self, mut change: impl FnMut((Afi, Safi), &mut Sources)) {
         let Some(wait) = self.eor_sources.as_mut() else {
             return;
@@ -186,11 +199,15 @@ impl RibManager {
     /// `peer`'s last session ended: it is missing again until the return
     /// limit, or no longer waited for once that has passed.
     pub(super) fn eor_source_down(&mut self, peer: PeerId) {
-        let before_limit = self
-            .eor_sources
-            .as_ref()
-            .is_some_and(|wait| wait.return_by.is_some());
+        let Some(wait) = &self.eor_sources else {
+            return;
+        };
+        let before_limit = wait.return_by.is_some();
+        let awaited = wait.waiting.values().filter(|_| !before_limit);
+        let names = awaited.filter_map(|sources| Some(target_of(sources, peer)?.to_string()));
+        let given_up = names.collect();
         self.change_eor_source(peer, |_, _, _| before_limit.then_some(false));
+        warn_given_up(given_up);
     }
 
     /// `peer`'s current session has sent its whole `synced` table: its
@@ -242,14 +259,6 @@ impl RibManager {
                 keep
             });
         });
-        if !names.is_empty() {
-            let count = names.len();
-            let names: Vec<String> = names.into_iter().take(NAMED_SOURCES).collect();
-            warn!(
-                count,
-                neighbors = %names.join(","),
-                "planned restart: End-of-RIB no longer waits for these Graceful Restart neighbors; when End-of-RIB reaches a helper, it removes the routes it still holds stale from before the restart"
-            );
-        }
+        warn_given_up(names);
     }
 }
