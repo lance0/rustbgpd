@@ -205,6 +205,8 @@ unclassified field reshapes static members; accepted dynamic sessions keep
 their running session settings until reconnect, except for the explicit
 `discard_path_attributes` purge. The peer-group section below describes the
 separate policy, prefix-limit and restart-scheduling updates.
+A policy transaction reaches every live dynamic session of an
+affected group, including one whose range has since been narrowed.
 Dynamic-range
 peer-group reassignments and mixed policy/session effective-impact candidates
 remain rejected even though SIGHUP can hot-reconcile some of those shapes
@@ -560,6 +562,10 @@ settings match again or an all-hot edit brings the export settings up to date.
 RIB-owned outbound prefix maxima and manager-owned max-prefix restart scheduling
 still update separately. Per-peer tracing directives remain scoped to configured
 static neighbors.
+
+The group edit that makes the settings match again also installs the group's
+current policies. An edit that writes out a value the member already runs, such
+as the default `hold_time`, does not defer its policies.
 
 | Field | Class | Notes |
 |---|---|---|
