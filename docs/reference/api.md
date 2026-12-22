@@ -880,8 +880,8 @@ omitted bytes or authorize use of commit-confirm cleanup residue.
 For a supported transaction with an independent mutation, the plan carries one canonical committed candidate
 through token, runtime stage, persistence, and accepted history. It may materialize omitted RFC 8212 presence
 (epoch-1 omission as epoch 1 plus explicit `false`; epoch-2 omission as epoch 2 plus explicit `true`)
-without changing effective policy. Representation-only or posture-changing candidates are rejected before
-mutation. FIB transactions stage the full tables-plus-posture snapshot;
+without changing effective policy. A candidate that differs only by that materialization is `NOOP`; partial or
+posture-changing candidates are rejected before mutation. FIB transactions stage the full tables-plus-posture snapshot;
 determinate failures attempt to restore both. Lost persistence acknowledgement remains ambiguous after attempted restore; rollback or post-durable finalization failure is also ambiguous.
 
 Index 0 is not necessarily the running or currently persisted config. Payload rows
