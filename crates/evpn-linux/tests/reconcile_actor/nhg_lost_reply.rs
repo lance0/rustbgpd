@@ -1141,13 +1141,9 @@ async fn macs_refused_during_startup_return() {
     h.shutdown().await;
 }
 
-/// A refused MAC still forwards through the group of an earlier run. That
-/// group stays until the MAC has moved to a new one.
-#[tokio::test(start_paused = true)]
-async fn refused_mac_keeps_the_group_of_an_earlier_run() {
-    use rustbgpd_evpn_linux::nh_id_alloc::{NHG_TAG, VTEP_NH_TAG};
-    let mut h = spawn();
-    let (member, group) = (VTEP_NH_TAG | 1, NHG_TAG | 1);
+/// Preload MAC 1 with the one-member group of an earlier run and return the
+/// VTEP it forwards to.
+fn preload_earlier_group(h: &Harness, member: u32, group: u32) -> IpAddr {
     let gateway = ipa(VTEPS[0]);
     for (id, kind) in [
         (member, KernelNexthopKind::Member { gateway }),
@@ -1164,6 +1160,17 @@ async fn refused_mac_keeps_the_group_of_an_earlier_run() {
     let mut row = other_group_row(1);
     row.nh_id = Some(group);
     h.handle.pre_load_fdb(vni(100), row);
+    gateway
+}
+
+/// A refused MAC still forwards through the group of an earlier run. That
+/// group stays until the MAC has moved to a new one.
+#[tokio::test(start_paused = true)]
+async fn refused_mac_keeps_the_group_of_an_earlier_run() {
+    use rustbgpd_evpn_linux::nh_id_alloc::{NHG_TAG, VTEP_NH_TAG};
+    let mut h = spawn();
+    let (member, group) = (VTEP_NH_TAG | 1, NHG_TAG | 1);
+    let gateway = preload_earlier_group(&h, member, group);
     for _ in 0..3 {
         let op = install(1, false);
         h.handle.inject_failure_permission_denied(Some(op));
@@ -1180,4 +1187,42 @@ async fn refused_mac_keeps_the_group_of_an_earlier_run() {
     let nexthops = h.handle.nexthop_ops();
     assert!(!nexthops.contains_key(&group) && !nexthops.contains_key(&member));
     h.shutdown().await;
+}
+
+/// A check clears the refusal, and the retry fails for another reason. The
+/// earlier run's group stays even if no dump shows its row, until the MAC has
+/// moved to a new group or is withdrawn.
+#[tokio::test(start_paused = true)]
+async fn failed_retry_keeps_the_group_of_an_earlier_run() {
+    use rustbgpd_evpn_linux::nh_id_alloc::{NHG_TAG, VTEP_NH_TAG};
+    for withdraw in [false, true] {
+        let mut h = spawn();
+        let (member, group) = (VTEP_NH_TAG | 1, NHG_TAG | 1);
+        preload_earlier_group(&h, member, group);
+        let op = install(1, false);
+        h.handle.inject_failure_permission_denied(Some(op.clone()));
+        let failed = publish(&mut h, 1, grouped(&[1])).await.failed;
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        // One pass ends startup adoption, the next check clears the refusal,
+        // and from then on each retry fails until the errors are used up.
+        for _ in 0..60 {
+            h.handle.inject_failure_io(Some(op.clone()));
+        }
+        wait(&mut h, 125).await;
+        // Like a row that no dump shows any more.
+        h.handle.force_remove_fdb(vni(100), None, mac(1));
+        wait(&mut h, 65).await;
+        assert!(h.handle.nexthop_ops().contains_key(&group));
+
+        if withdraw {
+            publish(&mut h, 2, grouped(&[])).await;
+            wait(&mut h, 65).await;
+        } else {
+            wait(&mut h, 400).await;
+            assert_eq!(kernel_vteps(&h, 1), VTEPS.map(ipa));
+        }
+        let nexthops = h.handle.nexthop_ops();
+        assert!(!nexthops.contains_key(&group) && !nexthops.contains_key(&member));
+        h.shutdown().await;
+    }
 }
