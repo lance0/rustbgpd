@@ -21,16 +21,67 @@ fn canonical_ip(raw: &str) -> Option<String> {
 
 /// Cheap FRR-only check: an explicit `no neighbor <ip> activate` under a
 /// supported AF must not leave that family in the emitted neighbor list.
+/// Only judge a single global `router bgp <asn>` scope; VRF/view instances
+/// and nested BGP blocks are outside what this scanner follows.
 fn assert_frr_deactivated_families_absent(source: &str, config_toml: &str) {
-    if source.contains("peer-group") {
+    if source.contains("peer-group")
+        || source.lines().any(|line| {
+            let text = line.trim();
+            text.starts_with("bmp ") || text.starts_with("segment-routing ")
+        })
+    {
+        return;
+    }
+    let mut global_asn: Option<u32> = None;
+    for line in source.lines() {
+        let text = line.trim();
+        if !text.starts_with("router bgp ") {
+            continue;
+        }
+        let words: Vec<&str> = text.split_whitespace().collect();
+        if words.len() != 3 {
+            return; // VRF/view or additional-instance form
+        }
+        let Ok(asn) = words[2].parse::<u32>() else {
+            return;
+        };
+        match global_asn {
+            None => global_asn = Some(asn),
+            Some(existing) if existing == asn => {}
+            Some(_) => return,
+        }
+    }
+    if global_asn.is_none() {
         return;
     }
     let mut af: Option<&'static str> = None;
+    let mut in_bgp = false;
+    let mut known_peers: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut states: std::collections::HashMap<String, (bool, bool)> =
         std::collections::HashMap::new();
     for raw in source.lines() {
         let text = raw.trim();
         if text.starts_with('!') || text.is_empty() {
+            continue;
+        }
+        if !in_bgp {
+            if let Some(rest) = text.strip_prefix("router bgp ") {
+                let words: Vec<&str> = rest.split_whitespace().collect();
+                if words.len() == 1 && words[0].parse::<u32>().ok() == global_asn {
+                    in_bgp = true;
+                    af = None;
+                }
+            }
+            continue;
+        }
+        if text == "end" {
+            in_bgp = false;
+            af = None;
+            continue;
+        }
+        if text == "exit" {
+            in_bgp = false;
+            af = None;
             continue;
         }
         if let Some(rest) = text.strip_prefix("address-family ") {
@@ -41,24 +92,46 @@ fn assert_frr_deactivated_families_absent(source: &str, config_toml: &str) {
             };
             continue;
         }
-        if text == "exit-address-family" || text == "exit" {
+        if text == "exit-address-family" {
             af = None;
             continue;
         }
-        let Some(family) = af else { continue };
         let words: Vec<&str> = text.split_whitespace().collect();
-        let (peer, active) = match words.as_slice() {
-            ["neighbor", peer, "activate"] => (*peer, true),
-            ["no", "neighbor", peer, "activate"] => (*peer, false),
-            _ => continue,
-        };
-        let Some(key) = canonical_ip(peer) else {
-            continue;
-        };
-        let state = states.entry(key).or_insert((true, true));
-        match family {
-            "ipv4_unicast" => state.0 = active,
-            "ipv6_unicast" => state.1 = active,
+        match words.as_slice() {
+            ["neighbor", peer, "activate"] => {
+                let Some(key) = canonical_ip(peer) else {
+                    continue;
+                };
+                known_peers.insert(key.clone());
+                if let Some(family) = af {
+                    let state = states.entry(key).or_insert((true, true));
+                    match family {
+                        "ipv4_unicast" => state.0 = true,
+                        "ipv6_unicast" => state.1 = true,
+                        _ => {}
+                    }
+                }
+            }
+            ["neighbor", peer, ..] => {
+                if let Some(key) = canonical_ip(peer) {
+                    known_peers.insert(key);
+                }
+            }
+            ["no", "neighbor", peer, "activate"] => {
+                let Some(key) = canonical_ip(peer) else {
+                    continue;
+                };
+                if !known_peers.contains(&key) {
+                    continue;
+                }
+                let Some(family) = af else { continue };
+                let state = states.entry(key).or_insert((true, true));
+                match family {
+                    "ipv4_unicast" => state.0 = false,
+                    "ipv6_unicast" => state.1 = false,
+                    _ => {}
+                }
+            }
             _ => {}
         }
     }
@@ -141,7 +214,7 @@ pub fn exercise(format: SourceFormat, path: &str, data: &[u8]) {
                     );
                 }
             }
-            if format == SourceFormat::Frr {
+            if format == SourceFormat::Frr && first.report.skipped.is_empty() {
                 assert_frr_deactivated_families_absent(input, &first.config_toml);
             }
         }

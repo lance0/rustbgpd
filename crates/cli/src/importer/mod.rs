@@ -473,6 +473,8 @@ fn finish(
         );
     }
 
+    normalize_mapped_neighbor_addresses(&mut model.neighbors, &mut model.warnings);
+
     // Resolve chained templates (`template bgp child from base`) first so
     // groups carry their full inherited families, limits, and attributes
     // before neighbors inherit from them.
@@ -1229,6 +1231,28 @@ fn resolve_limits_and_families(
                 ));
             }
         }
+    }
+}
+
+/// Convert IPv4-mapped IPv6 neighbor addresses to plain IPv4 before duplicate
+/// detection, family selection, and emission. rustbgpd rejects mapped
+/// addresses as neighbor identities, and GoBGP/FRR treat them as IPv4 peers.
+fn normalize_mapped_neighbor_addresses(neighbors: &mut [Neighbor], warnings: &mut Vec<String>) {
+    for neighbor in neighbors {
+        let Ok(std::net::IpAddr::V6(v6)) = neighbor.address.parse::<std::net::IpAddr>() else {
+            continue;
+        };
+        let Some(v4) = v6.to_ipv4_mapped() else {
+            continue;
+        };
+        let original = neighbor.address.clone();
+        let normalized = v4.to_string();
+        neighbor.address.clone_from(&normalized);
+        warnings.push(format!(
+            "neighbor {original}: IPv4-mapped IPv6 address normalized to plain IPv4 \
+             {normalized}; rustbgpd rejects IPv4-mapped IPv6 neighbor addresses — use the plain \
+             address by hand if the intent was different"
+        ));
     }
 }
 

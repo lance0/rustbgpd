@@ -2396,11 +2396,34 @@ fn frr_no_default_ipv4_neighbor_with_no_active_family_warns() {
                   neighbor 192.0.2.2 remote-as 65001\n!\n";
     let imported = import_source(SourceFormat::Frr, "frr-no-af.conf", source).expect("translates");
     assert!(
-        imported
-            .report
-            .warnings
-            .iter()
-            .any(|w| { w.contains("192.0.2.2") && w.contains("no bgp default ipv4-unicast") }),
+        imported.report.warnings.iter().any(|w| {
+            w.contains("192.0.2.2")
+                && w.contains("leaves no address family active in FRR")
+                && !w.contains("no bgp default ipv4-unicast")
+                && !w.contains("no neighbor")
+        }),
+        "{:?}",
+        imported.report.warnings
+    );
+    assert_eq!(imported.report.exit_code, 2);
+}
+
+#[test]
+fn frr_empty_family_warning_is_cause_neutral_after_late_default_change() {
+    let source = "router bgp 65000\n\
+                  bgp router-id 192.0.2.10\n\
+                  no bgp default ipv4-unicast\n\
+                  neighbor 192.0.2.1 remote-as 65000\n\
+                  bgp default ipv4-unicast\n";
+    let imported =
+        import_source(SourceFormat::Frr, "frr-late-default.conf", source).expect("translates");
+    assert!(
+        imported.report.warnings.iter().any(|w| {
+            w.contains("192.0.2.1")
+                && w.contains("leaves no address family active in FRR")
+                && !w.contains("no bgp default ipv4-unicast")
+                && !w.contains("no neighbor")
+        }),
         "{:?}",
         imported.report.warnings
     );
@@ -2832,6 +2855,309 @@ peer-group = "G"
     let n = &doc["neighbors"].as_array().expect("neighbors")[0];
     assert_eq!(n["peer_group"].as_str(), Some("G"));
     assert_eq!(n["disable_ipv4_unicast"].as_bool(), Some(true));
+}
+
+#[test]
+fn frr_repeated_peer_group_binding_preserves_member_families() {
+    let first = "router bgp 65000\n\
+                 bgp router-id 192.0.2.10\n\
+                 neighbor G peer-group\n\
+                 neighbor G remote-as 65000\n\
+                 neighbor 192.0.2.1 peer-group G\n\
+                 address-family ipv6 unicast\n\
+                  neighbor G activate\n\
+                 exit-address-family\n\
+                 address-family ipv4 unicast\n\
+                  no neighbor 192.0.2.1 activate\n\
+                 exit-address-family\n\
+                 neighbor 192.0.2.1 peer-group G\n";
+    let second_block = format!("{first}exit\nrouter bgp 65000\n neighbor 192.0.2.1 peer-group G\n");
+    for (label, source) in [
+        ("same block", first.to_owned()),
+        ("second block", second_block),
+    ] {
+        let imported =
+            import_source(SourceFormat::Frr, "frr-repeat-bind.conf", &source).expect("translates");
+        assert!(
+            imported.report.warnings.is_empty(),
+            "{label}: {:?}",
+            imported.report.warnings
+        );
+        assert_eq!(imported.report.exit_code, 0, "{label}");
+        let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid toml");
+        let n = &doc["neighbors"].as_array().expect("neighbors")[0];
+        assert_eq!(
+            n["families"]
+                .as_array()
+                .expect("families")
+                .iter()
+                .map(|v| v.as_str().expect("str"))
+                .collect::<Vec<_>>(),
+            vec!["ipv6_unicast"],
+            "{label}: {}",
+            imported.config_toml
+        );
+        assert_eq!(n["disable_ipv4_unicast"].as_bool(), Some(true), "{label}");
+    }
+}
+
+#[test]
+fn ipv4_mapped_neighbor_addresses_normalize_with_warning_for_all_formats() {
+    let gobgp = r#"
+[global.config]
+as = 65000
+router-id = "192.0.2.10"
+
+[[neighbors]]
+[neighbors.config]
+neighbor-address = "::ffff:192.0.2.1"
+peer-as = 65000
+"#;
+    let imported =
+        import_source(SourceFormat::Gobgp, "gobgp-mapped.toml", gobgp).expect("translates");
+    assert_eq!(imported.report.exit_code, 2);
+    assert!(
+        imported
+            .report
+            .warnings
+            .iter()
+            .any(|w| { w.contains("IPv4-mapped IPv6") && w.contains("192.0.2.1") }),
+        "{:?}",
+        imported.report.warnings
+    );
+    let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid toml");
+    let n = &doc["neighbors"].as_array().expect("neighbors")[0];
+    assert_eq!(n["address"].as_str(), Some("192.0.2.1"));
+    assert!(n.get("families").is_none(), "{n}");
+    assert!(n.get("disable_ipv4_unicast").is_none(), "{n}");
+
+    let frr = "router bgp 65000\n\
+               bgp router-id 192.0.2.10\n\
+               neighbor ::ffff:192.0.2.1 remote-as 65000\n";
+    let imported = import_source(SourceFormat::Frr, "frr-mapped.conf", frr).expect("translates");
+    assert_eq!(imported.report.exit_code, 2);
+    assert!(
+        imported
+            .report
+            .warnings
+            .iter()
+            .any(|w| { w.contains("IPv4-mapped IPv6") && w.contains("192.0.2.1") }),
+        "{:?}",
+        imported.report.warnings
+    );
+    let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid toml");
+    let n = &doc["neighbors"].as_array().expect("neighbors")[0];
+    assert_eq!(n["address"].as_str(), Some("192.0.2.1"));
+
+    let bird = "router id 192.0.2.10;\n\
+                protocol bgp mapped {\n\
+                  local as 65000;\n\
+                  neighbor ::ffff:192.0.2.1 as 65000;\n\
+                  ipv4;\n\
+                }\n";
+    let imported = import_source(SourceFormat::Bird, "bird-mapped.conf", bird).expect("translates");
+    assert_eq!(imported.report.exit_code, 2);
+    let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid toml");
+    let n = &doc["neighbors"].as_array().expect("neighbors")[0];
+    assert_eq!(n["address"].as_str(), Some("192.0.2.1"));
+}
+
+#[test]
+fn ipv4_mapped_and_plain_neighbors_report_the_duplicate() {
+    let gobgp = r#"
+[global.config]
+as = 65000
+router-id = "192.0.2.10"
+
+[[neighbors]]
+[neighbors.config]
+neighbor-address = "::ffff:192.0.2.1"
+peer-as = 65000
+
+[[neighbors]]
+[neighbors.config]
+neighbor-address = "192.0.2.1"
+peer-as = 65000
+"#;
+    let imported =
+        import_source(SourceFormat::Gobgp, "gobgp-mapped-dup.toml", gobgp).expect("translates");
+    assert_eq!(imported.report.exit_code, 2);
+    assert!(
+        imported.report.warnings.iter().any(|w| {
+            w.contains("duplicate neighbor 192.0.2.1")
+                && w.contains("resolves to the same IP address")
+        }),
+        "{:?}",
+        imported.report.warnings
+    );
+    let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid toml");
+    let neighbors = doc["neighbors"].as_array().expect("neighbors");
+    assert_eq!(neighbors.len(), 2);
+    assert!(
+        neighbors
+            .iter()
+            .all(|n| n["address"].as_str() == Some("192.0.2.1"))
+    );
+}
+
+#[test]
+fn frr_sibling_address_family_header_replaces_the_open_family() {
+    let source = "router bgp 65000\n\
+                  bgp router-id 192.0.2.10\n\
+                  neighbor 192.0.2.1 remote-as 65000\n\
+                  address-family ipv4 unicast\n\
+                   no neighbor 192.0.2.1 activate\n\
+                  !\n\
+                  address-family ipv6 unicast\n\
+                   neighbor 192.0.2.1 activate\n\
+                  exit-address-family\n";
+    let imported =
+        import_source(SourceFormat::Frr, "frr-sibling-af.conf", source).expect("translates");
+    assert!(
+        imported.report.warnings.is_empty(),
+        "{:?}",
+        imported.report.warnings
+    );
+    assert_eq!(imported.report.exit_code, 0);
+    let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid toml");
+    let n = &doc["neighbors"].as_array().expect("neighbors")[0];
+    assert_eq!(
+        n["families"]
+            .as_array()
+            .expect("families")
+            .iter()
+            .map(|v| v.as_str().expect("str"))
+            .collect::<Vec<_>>(),
+        vec!["ipv6_unicast"]
+    );
+    assert_eq!(n["disable_ipv4_unicast"].as_bool(), Some(true));
+}
+
+#[test]
+fn frr_unknown_address_family_header_stops_the_previous_family() {
+    let source = "router bgp 65000\n\
+                  bgp router-id 192.0.2.10\n\
+                  neighbor 192.0.2.1 remote-as 65000\n\
+                  address-family ipv4 unicast\n\
+                   no neighbor 192.0.2.1 activate\n\
+                  address-family l2vpn evpn\n\
+                   neighbor 192.0.2.1 activate\n\
+                  exit-address-family\n";
+    let imported =
+        import_source(SourceFormat::Frr, "frr-unknown-af.conf", source).expect("translates");
+    assert_eq!(imported.report.exit_code, 2);
+    assert!(
+        imported
+            .report
+            .skipped
+            .iter()
+            .any(|s| s.stanza.contains("address-family l2vpn evpn")),
+        "{:?}",
+        imported.report.skipped
+    );
+    assert!(
+        imported
+            .report
+            .warnings
+            .iter()
+            .any(|w| w.contains("192.0.2.1") && w.contains("leaves no address family active")),
+        "{:?}",
+        imported.report.warnings
+    );
+    let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid toml");
+    let n = &doc["neighbors"].as_array().expect("neighbors")[0];
+    assert!(n.get("families").is_none(), "{n}");
+}
+
+#[test]
+fn frr_unusual_order_commands_are_reported() {
+    let cases = [
+        (
+            "undeclared group activation",
+            "router bgp 65000\n\
+             bgp router-id 192.0.2.10\n\
+             neighbor 192.0.2.1 remote-as 65000\n\
+             address-family ipv6 unicast\n\
+              neighbor G activate\n\
+             exit-address-family\n\
+             neighbor G peer-group\n\
+             neighbor G remote-as 65000\n",
+            "neighbor G activate",
+        ),
+        (
+            "no router bgp",
+            "router bgp 65000\n\
+             bgp router-id 192.0.2.10\n\
+             neighbor 192.0.2.1 remote-as 65000\n\
+             no router bgp 65000\n",
+            "no router bgp 65000",
+        ),
+        (
+            "no neighbor peer-group",
+            "router bgp 65000\n\
+             bgp router-id 192.0.2.10\n\
+             neighbor G peer-group\n\
+             neighbor G remote-as 65000\n\
+             neighbor 192.0.2.1 peer-group G\n\
+             no neighbor 192.0.2.1 peer-group G\n",
+            "no neighbor 192.0.2.1 peer-group G",
+        ),
+        (
+            "no neighbor",
+            "router bgp 65000\n\
+             bgp router-id 192.0.2.10\n\
+             neighbor 192.0.2.1 remote-as 65000\n\
+             no neighbor 192.0.2.1\n",
+            "no neighbor 192.0.2.1",
+        ),
+        (
+            "different peer group",
+            "router bgp 65000\n\
+             bgp router-id 192.0.2.10\n\
+             neighbor G1 peer-group\n\
+             neighbor G1 remote-as 65000\n\
+             neighbor G2 peer-group\n\
+             neighbor G2 remote-as 65000\n\
+             neighbor 192.0.2.1 peer-group G1\n\
+             neighbor 192.0.2.1 peer-group G2\n",
+            "neighbor 192.0.2.1 peer-group G2",
+        ),
+        (
+            "remove and re-add peer",
+            "router bgp 65000\n\
+             bgp router-id 192.0.2.10\n\
+             neighbor 192.0.2.1 remote-as 65000\n\
+             no neighbor 192.0.2.1\n\
+             neighbor 192.0.2.1 remote-as 65001\n",
+            "no neighbor 192.0.2.1",
+        ),
+        (
+            "remove and re-add group",
+            "router bgp 65000\n\
+             bgp router-id 192.0.2.10\n\
+             neighbor G peer-group\n\
+             neighbor G remote-as 65000\n\
+             neighbor 192.0.2.1 peer-group G\n\
+             no neighbor G\n\
+             neighbor G peer-group\n\
+             neighbor G remote-as 65000\n",
+            "no neighbor G",
+        ),
+    ];
+    for (label, source, expected_skip) in cases {
+        let imported =
+            import_source(SourceFormat::Frr, "frr-unusual.conf", source).expect("translates");
+        assert_eq!(imported.report.exit_code, 2, "{label}");
+        assert!(
+            imported
+                .report
+                .skipped
+                .iter()
+                .any(|s| s.stanza.contains(expected_skip)),
+            "{label}: expected skip {expected_skip:?}, got {:?}",
+            imported.report.skipped
+        );
+    }
 }
 
 #[test]
