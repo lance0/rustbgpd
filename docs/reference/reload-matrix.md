@@ -156,6 +156,19 @@ changes apply or both roll back.
 Already queued updates keep their original settings. Graceful Restart helpers
 can still withdraw stale routes during the pause.
 
+When a reload, catalog edit or config transaction changes a conditional
+advertisement and an export chain, a route must pass both gates until the new
+chain is in place. The prior gate keeps its last decision while the new one
+tracks condition changes and settle timers. A delayed reconcile can delay
+newly permitted announcements. A route already sent that only the new gate
+suppresses can remain advertised until the closing install succeeds and the
+peer resyncs. On rollback the old gate stays in force until
+the prior chains are restored. An interface-only neighbor awaiting a rebind
+keeps its old gate until that session stops.
+Changing a neighbor's peer group installs the new gate before the replacement
+session starts. A commit awaiting confirmation uses the committed gate.
+Aborting it or letting it expire applies both gates again during the revert.
+
 In `rustbgpd --diff --json`, a field's `impact: "hot_applied"` describes
 this in-place application path; it is not a promise that BGP stays Established.
 `impact: "session_reset"` and the `summary.sessions_will_reset` count describe
@@ -367,7 +380,9 @@ policy leaves the routes and their deadlines alone.
 
 Changing the contents of a dataset used by the effective import policy
 counts as an import change. A down static neighbor with stale routes
-blocks that dataset reload before publication. A retained dynamic neighbor
+blocks an in-place change of that dataset before publication. When the
+reload also [installs the chains again](#policy), its stale
+routes are withdrawn, as for any import policy change. A retained dynamic neighbor
 does not: rustbgpd withdraws its old routes only if the generation commits.
 A rollback, unchanged contents or an export-only reference leaves them alone.
 A dynamic member that was connected during the change and could have accepted
@@ -767,7 +782,7 @@ These also retarget a left-behind peer:
   The generation requires every reapplied peer to converge cleanly, so while
   a left-behind peer still does not answer, it rejects the operator's
   unrelated edit and restores the prior generation.
-  For a dataset change, the daemon first retries an owed import refresh
+  For a dataset change that goes [in place](#policy), the daemon first retries an owed import refresh
   under the installed policy on each affected peer. An Established peer
   must support Route Refresh. For a down peer, the daemon must confirm
   that the session has ended and the RIB holds no routes for it. Retry
@@ -836,7 +851,7 @@ chains all add/change/remove cleanly via reload.
 | `rpol_roots` | live | Extra `import` resolution roots; a change takes effect through the same SIGHUP recompile path (it matters only when it changes the resolved module graph's content, which reloads as an rpol content change). |
 | `rpol_max_graph_bytes` | live | Read from the incoming config on every load (`load_rpol_files` consumes it before compiling each unit), so the value in the reloaded file governs that same SIGHUP's recompile — no restart, no second reload. A candidate/reloaded config whose units exceed its own budget is rejected whole; the running generation is untouched. |
 | `require_passing_tests` | live | Read from the incoming config on every load, like `rpol_max_graph_bytes`: with it on, a SIGHUP whose `.rpol` units have a failing in-language test is rejected before any runtime effect (the error names the file, the test, and the expected and actual outcome), and the running generation is untouched. Turning it on while the loaded units fail their tests rejects that same reload. Config transactions reject a change to it as unsupported, like the other `.rpol` load settings. |
-| `[policy.datasets]` | live | SIGHUP stages content for generation settlement through the stable live handles and refreshes referencing peers. Export re-evaluation reaches every member of the referencing peers' update groups and takes one of three paths. A per-peer full resync is used when any of them has no live outbound registration or sends a family other than IPv4/IPv6 unicast and VPNv4/VPNv6, when a VPN best-path selection is held by graceful-restart deferral, or while any conditional advertisement is installed. Otherwise only the routes whose prefix (a VPN route's inner prefix) or origin AS the old and new contents answer differently are re-evaluated, provided every export chain probes the swapped dataset only with `route.prefix in` or `route.origin-as in`, no chain reads a different dataset handle of the same name, and no other publication of that dataset intervened. If any of those three conditions fails, the full re-evaluation runs once per update group and sends members only the routes whose export changed (see [refresh and observability](rpol-language.md#refresh-failure-and-observability)). Content-equal re-reads are no-ops; malformed input rejects before publication. Adding, removing, or re-mapping an entry (a member's datasets, say) rides in the same generation: a new dataset must load cleanly or the candidate is rejected at load, a removed one must no longer be declared, and a re-mapped one is a content change through its existing handle. Compensation restores prior contents at a new generation and the prior binding set with the prior config; see [dataset settlement](operations.md#configuration-reload-sighup). |
+| `[policy.datasets]` | live | SIGHUP stages content for generation settlement. Changed contents normally go in place, through the live handles the running policies already read, and referencing peers are refreshed; this includes reloads that add, remove or replace neighbors. rustbgpd instead installs the referencing import and export chains again, bound to the new contents, when a neighbor that reads the changed dataset keeps its session and also changes its own policy chain, conditional advertisements, `local_ipv6_nexthop` or `remove_private_as`, or when a neighbor that is being removed, replaced or rebound has a conditional advertisement that reads it. A conditional advertisement reads a dataset through its `advertise_policy` or its `condition_policy`; in these reloads a condition that the new contents change takes effect at once, like an edited definition, not after `settle_time`. No import or export chain then runs with the other configuration's contents, a reinstalled chain with unchanged rules keeps its counters, and a rollback puts the prior chains back without republishing contents. This costs a rebuild of each affected update group's table. For an in-place change, export re-evaluation reaches every member of the referencing peers' update groups and takes one of three paths. A per-peer full resync is used when any of them has no live outbound registration or sends a family other than IPv4/IPv6 unicast and VPNv4/VPNv6, when a VPN best-path selection is held by graceful-restart deferral, or while any conditional advertisement is installed. Otherwise only the routes whose prefix (a VPN route's inner prefix) or origin AS the old and new contents answer differently are re-evaluated, provided every export chain probes the swapped dataset only with `route.prefix in` or `route.origin-as in`, no chain reads a different dataset handle of the same name, and no other publication of that dataset intervened. If any of those three conditions fails, the full re-evaluation runs once per update group and sends members only the routes whose export changed (see [refresh and observability](rpol-language.md#refresh-failure-and-observability)). Content-equal re-reads are no-ops; malformed input rejects before publication. Adding, removing, or re-mapping an entry (a member's datasets, say) rides in the same generation: a new dataset must load cleanly or the candidate is rejected at load, a removed one must no longer be declared, and a re-mapped one is a content change through its existing handle. Compensation of an in-place change restores prior contents at a new generation, after the neighbors it added, removed or replaced are back as they were, and the prior binding set with the prior config; see [dataset settlement](operations.md#configuration-reload-sighup). |
 | `[policy.explain] enabled` (ADR-0073) | restart-required (per peer) | Reload logs a warning and leaves established sessions unchanged. Each peer takes the new setting when BGP next reaches Established, after a reconnect or `rbgp neighbor <addr> reset`. No daemon restart is needed. This affects diagnostics only, not route acceptance. |
 | `[policy.explain] cache_size` (ADR-0073) | restart-required (per peer) | The new cache capacity applies at the next establishment, not in place. |
 | `[policy.reject_retention] enabled` | restart-required (per peer) | Like import explain, rejected-route retention changes at the next establishment after a reconnect or neighbor reset. It does not affect route acceptance. |

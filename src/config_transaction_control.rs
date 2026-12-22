@@ -8,7 +8,7 @@ mod live_policy_impact;
 
 use live_policy_impact::commit_live_policy_impact_locked;
 #[cfg(test)]
-use live_policy_impact::resolve_live_policy_targets;
+use live_policy_impact::{resolve_live_policy_targets, rollback_live_policy_and_snapshot};
 
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -3032,8 +3032,9 @@ async fn commit_apply_family_inner(
     install: ImportPolicyInstall,
     progress: &RuntimeConfigMutationProgress,
 ) -> Result<(proto::ConfigTransactionApplyResponse, Vec<PeerKey>), ApplyFailure> {
-    // Only the live-policy family restores import chains; the others carry
-    // no import qualification for `install` to relax.
+    // Every full snapshot can move a gate, even if no live import chain
+    // changes. Carry the direction of the confirmed revert through staging.
+    let scope = full_snapshot_scope(install);
     let mut reset_sessions = Vec::new();
     let response = match family {
         ApplyFamily::FibTables => {
@@ -3056,6 +3057,7 @@ async fn commit_apply_family_inner(
                 config_tx,
                 candidate_toml,
                 &candidate,
+                scope,
                 progress,
             )
             .await?;
@@ -3076,6 +3078,7 @@ async fn commit_apply_family_inner(
                 config_tx,
                 candidate_toml,
                 &candidate,
+                scope,
                 progress,
             )
             .await?;
@@ -3119,6 +3122,7 @@ async fn commit_apply_family_inner(
                 config_tx,
                 candidate_toml,
                 &candidate,
+                scope,
                 progress,
             )
             .await?;
@@ -3137,6 +3141,7 @@ async fn commit_apply_family_inner(
                 candidate_toml,
                 &candidate,
                 &supported_sections,
+                scope,
                 progress,
             )
             .await?;
@@ -3244,6 +3249,13 @@ async fn commit_fib_transaction(
     ))
 }
 
+fn full_snapshot_scope(install: ImportPolicyInstall) -> TransactionConfigScope {
+    match install {
+        ImportPolicyInstall::Change => TransactionConfigScope::Full,
+        ImportPolicyInstall::Restore => TransactionConfigScope::FullRestore,
+    }
+}
+
 async fn stage_preloaded_config_snapshot(
     peer_mgr_internal_tx: &mpsc::Sender<InternalCommand>,
     candidate: Box<Config>,
@@ -3271,7 +3283,7 @@ async fn stage_preloaded_config_snapshot(
                 RuntimeConfigFenceReason::AcknowledgementLost,
             )
         })?
-        .map_err(|error| ConfigTransactionApplyError::InvalidArgument(error).into())
+        .map_err(ApplyFailure::from)
 }
 
 async fn restore_preloaded_config_snapshot(
@@ -3294,9 +3306,7 @@ async fn restore_preloaded_config_snapshot(
         Ok(Ok(())) => Ok(()),
         Ok(Err(message)) => Err(ConfigTransactionApplyError::RecoveryRequired {
             reason: RuntimeConfigFenceReason::KnownDivergence,
-            message: format!(
-                "retained routes accepted under the discarded policy could not be withdrawn: {message}"
-            ),
+            message: format!("config snapshot rollback failed: {message}"),
         }),
         Err(_) => Err(ConfigTransactionApplyError::RecoveryRequired {
             reason: RuntimeConfigFenceReason::AcknowledgementLost,
@@ -3501,6 +3511,7 @@ async fn commit_candidate_snapshot_locked(
     config_tx: &mpsc::Sender<ConfigEvent>,
     candidate_toml: String,
     candidate: &Config,
+    scope: TransactionConfigScope,
     progress: &RuntimeConfigMutationProgress,
 ) -> Result<(), ApplyFailure> {
     let permit = reserve_persist_permit(config_tx, progress).await?;
@@ -3511,12 +3522,9 @@ async fn commit_candidate_snapshot_locked(
     )
     .await;
     let staged = stage_candidate_config(permit, candidate_toml, progress).await?;
-    let rollback = stage_preloaded_config_snapshot(
-        peer_mgr_internal_tx,
-        Box::new(candidate.clone()),
-        TransactionConfigScope::Full,
-    )
-    .await?;
+    let rollback =
+        stage_preloaded_config_snapshot(peer_mgr_internal_tx, Box::new(candidate.clone()), scope)
+            .await?;
     progress.begin_settling();
     if let Err(failure) = staged.commit().await {
         if failure.fence_reason.is_some() {
@@ -3543,17 +3551,15 @@ async fn commit_dynamic_neighbors_locked(
     config_tx: &mpsc::Sender<ConfigEvent>,
     candidate_toml: String,
     candidate: &Config,
+    scope: TransactionConfigScope,
     progress: &RuntimeConfigMutationProgress,
 ) -> Result<(), ApplyFailure> {
     let permit = reserve_persist_permit(config_tx, progress).await?;
     progress.begin_mutation();
     let staged = stage_candidate_config(permit, candidate_toml, progress).await?;
-    let rollback = stage_preloaded_config_snapshot(
-        peer_mgr_internal_tx,
-        Box::new(candidate.clone()),
-        TransactionConfigScope::Full,
-    )
-    .await?;
+    let rollback =
+        stage_preloaded_config_snapshot(peer_mgr_internal_tx, Box::new(candidate.clone()), scope)
+            .await?;
     if dynamic_range_listener_auth_inventory(rollback.previous())
         != dynamic_range_listener_auth_inventory(candidate)
     {
@@ -3582,8 +3588,9 @@ async fn commit_dynamic_neighbors_locked(
 }
 
 #[expect(
+    clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "one linear add/change/remove apply pass whose every failure arm threads the same rollback pair"
+    reason = "one linear add/change/remove apply pass carries the snapshot scope and threads the same rollback pair"
 )]
 async fn commit_static_neighbors_locked(
     peer_mgr_tx: &mpsc::Sender<PeerManagerCommand>,
@@ -3592,17 +3599,15 @@ async fn commit_static_neighbors_locked(
     candidate_toml: String,
     candidate: &Config,
     committed_sections: &[String],
+    scope: TransactionConfigScope,
     progress: &RuntimeConfigMutationProgress,
 ) -> Result<(), ApplyFailure> {
     let permit = reserve_persist_permit(config_tx, progress).await?;
     progress.begin_mutation();
     let staged = stage_candidate_config(permit, candidate_toml, progress).await?;
-    let rollback = stage_preloaded_config_snapshot(
-        peer_mgr_internal_tx,
-        Box::new(candidate.clone()),
-        TransactionConfigScope::Full,
-    )
-    .await?;
+    let rollback =
+        stage_preloaded_config_snapshot(peer_mgr_internal_tx, Box::new(candidate.clone()), scope)
+            .await?;
     let neighbor_diff = diff_neighbors(&rollback.previous().neighbors, &candidate.neighbors);
     if committed_sections.iter().any(|s| {
         s != TRANSACTION_NEIGHBOR_ADD_SECTION
@@ -3777,17 +3782,15 @@ async fn commit_peer_session_reshape_locked(
     config_tx: &mpsc::Sender<ConfigEvent>,
     candidate_toml: String,
     candidate: &Config,
+    scope: TransactionConfigScope,
     progress: &RuntimeConfigMutationProgress,
 ) -> Result<PeerSessionReshapeCommit, ApplyFailure> {
     let permit = reserve_persist_permit(config_tx, progress).await?;
     progress.begin_mutation();
     let staged = stage_candidate_config(permit, candidate_toml, progress).await?;
-    let rollback = stage_preloaded_config_snapshot(
-        peer_mgr_internal_tx,
-        Box::new(candidate.clone()),
-        TransactionConfigScope::Full,
-    )
-    .await?;
+    let rollback =
+        stage_preloaded_config_snapshot(peer_mgr_internal_tx, Box::new(candidate.clone()), scope)
+            .await?;
 
     let targets = match resolve_peer_session_reshape_targets(rollback.previous(), candidate) {
         Ok(targets) => targets,
@@ -4058,7 +4061,11 @@ async fn rollback_peer_reshape_and_snapshot(
     let live_rollback = send_apply_peer_reshape_snapshot(peer_mgr_tx, priors)
         .await
         .map(|_| ());
-    let snapshot_rollback = restore_preloaded_config_snapshot(peer_mgr_internal_tx, rollback).await;
+    let snapshot_rollback = restore_preloaded_config_snapshot(
+        peer_mgr_internal_tx,
+        rollback.after_live_restore(live_rollback.is_ok()),
+    )
+    .await;
     match (live_rollback, snapshot_rollback) {
         // Each replaced session was reset twice; its peer saw both.
         (Ok(()), Ok(())) if sessions_replaced => original.fully_compensated(),
@@ -4495,7 +4502,11 @@ async fn rollback_static_and_snapshot(
     // replaced a session, which its peer saw even though it was undone.
     let peers_touched = !applied.is_empty();
     let static_rollback = rollback_static_ops(peer_mgr_tx, applied).await;
-    let snapshot_rollback = restore_preloaded_config_snapshot(peer_mgr_internal_tx, rollback).await;
+    let snapshot_rollback = restore_preloaded_config_snapshot(
+        peer_mgr_internal_tx,
+        rollback.after_live_restore(static_rollback.is_ok()),
+    )
+    .await;
     match (static_rollback, snapshot_rollback) {
         (Ok(()), Ok(())) if peers_touched => original.fully_compensated(),
         (Ok(()), Ok(())) => original,

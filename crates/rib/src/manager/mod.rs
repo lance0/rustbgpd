@@ -7251,11 +7251,15 @@ impl RibManager {
             }
             RibUpdate::InstallConditionalAdvertisements {
                 set,
+                prior_gates,
                 swapping_datasets,
                 reply,
             } => {
-                let _ = reply
-                    .send(self.handle_install_conditional_advertisements(set, &swapping_datasets));
+                let _ = reply.send(self.install_paired_conditional_advertisements(
+                    set,
+                    &swapping_datasets,
+                    &prior_gates,
+                ));
             }
             RibUpdate::RestoreConditionalAdvertisements { capture, reply } => {
                 self.handle_restore_conditional_advertisements(capture);

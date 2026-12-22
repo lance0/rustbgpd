@@ -179,6 +179,7 @@ jobs:
                         usr/share/doc/rustbgpd/LICENSES.md \
                         usr/share/doc/rustbgpd/examples/rustbgpd-dataplane.conf \
                         usr/share/doc/rustbgpd/examples/rustbgpd-unnumbered.conf \
+                        usr/share/doc/rustbgpd/examples/rustbgpd-container.service \
                         usr/share/doc/rustbgpd/monitoring/rustbgpd-overview.json \
                         usr/share/doc/rustbgpd/monitoring/rustbgpd-evpn.json \
                         usr/share/doc/rustbgpd/monitoring/rustbgpd-alerts.yml \

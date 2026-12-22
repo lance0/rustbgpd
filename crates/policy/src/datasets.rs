@@ -38,6 +38,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
 
 use arc_swap::ArcSwap;
@@ -197,12 +198,20 @@ pub struct DatasetHandle {
     name: Arc<str>,
     kind: DatasetKind,
     current: ArcSwap<DatasetSnapshot>,
-    /// Retirement copies must not join a live policy's update group.
-    pub(crate) retiring: bool,
+    /// Which contents this handle follows, fixed for its life. Ordinary loads
+    /// share one source, so loading a file again never makes a chain differ.
+    /// A copy or successor that can hold other contents beside a live handle
+    /// of the same name gets its own, so their chains never compare equal.
+    pub(crate) source: u64,
+    retiring: bool,
     /// Most recent refresh failure; load-path only, never touched by
     /// evaluation. Cleared on the next successful refresh.
     last_error: Mutex<Option<String>>,
 }
+
+/// The source every ordinary load shares; copies and successors draw above it.
+const LOADED_SOURCE: u64 = 0;
+static NEXT_SOURCE: AtomicU64 = AtomicU64::new(LOADED_SOURCE + 1);
 
 impl DatasetHandle {
     /// A new handle at generation 1.
@@ -214,25 +223,61 @@ impl DatasetHandle {
     #[must_use]
     pub fn new(name: &str, kind: DatasetKind, data: DatasetData) -> Self {
         assert_eq!(data.kind(), kind, "dataset data matches declared kind");
-        Self::from_snapshot(
-            name,
-            kind,
-            Arc::new(DatasetSnapshot {
-                generation: 1,
-                data,
-            }),
-        )
-    }
-
-    fn from_snapshot(name: &str, kind: DatasetKind, snapshot: Arc<DatasetSnapshot>) -> Self {
-        assert_eq!(snapshot.data.kind(), kind, "dataset snapshot matches kind");
         Self {
             name: Arc::from(name),
             kind,
-            current: ArcSwap::new(snapshot),
+            current: ArcSwap::from_pointee(DatasetSnapshot {
+                generation: 1,
+                data,
+            }),
+            source: LOADED_SOURCE,
             retiring: false,
             last_error: Mutex::new(None),
         }
+    }
+
+    fn with_snapshot(&self, snapshot: Arc<DatasetSnapshot>, source: u64) -> Self {
+        assert_eq!(
+            snapshot.data.kind(),
+            self.kind,
+            "dataset snapshot matches kind"
+        );
+        Self {
+            name: Arc::clone(&self.name),
+            kind: self.kind,
+            current: ArcSwap::new(snapshot),
+            source,
+            retiring: false,
+            last_error: Mutex::new(None),
+        }
+    }
+
+    /// `data` loaded for this dataset but not published. It keeps this
+    /// handle's source: a contents change alone is not a policy change.
+    ///
+    /// # Panics
+    ///
+    /// If `data`'s kind differs from the handle's.
+    #[must_use]
+    pub fn staged(&self, data: DatasetData) -> Self {
+        let generation = 1;
+        self.with_snapshot(Arc::new(DatasetSnapshot { generation, data }), self.source)
+    }
+
+    /// The next generation of this dataset in a handle of its own. Chains
+    /// bound to this handle keep its contents, and no chain bound to the
+    /// successor compares equal to them.
+    ///
+    /// # Panics
+    ///
+    /// If `data`'s kind differs from the handle's.
+    #[must_use]
+    pub fn successor(&self, data: DatasetData) -> Self {
+        let generation = self.pin().generation + 1;
+        self.with_snapshot(
+            Arc::new(DatasetSnapshot { generation, data }),
+            NEXT_SOURCE.fetch_add(1, Ordering::Relaxed),
+        )
     }
 
     /// Keep a retiring session on the current contents across publication.
@@ -240,11 +285,8 @@ impl DatasetHandle {
     #[must_use]
     pub fn retirement_copy(&self) -> Self {
         Self {
-            name: Arc::clone(&self.name),
-            kind: self.kind,
-            current: ArcSwap::new(self.pin()),
             retiring: true,
-            last_error: Mutex::new(None),
+            ..self.with_snapshot(self.pin(), NEXT_SOURCE.fetch_add(1, Ordering::Relaxed))
         }
     }
 
@@ -462,11 +504,7 @@ impl DatasetBindings {
     pub fn detached_clone(&self) -> Self {
         let mut detached = Self::new();
         for handle in self.handles.values() {
-            detached.insert(Arc::new(DatasetHandle::from_snapshot(
-                handle.name(),
-                handle.kind(),
-                handle.pin(),
-            )));
+            detached.insert(Arc::new(handle.with_snapshot(handle.pin(), handle.source)));
         }
         detached
     }

@@ -598,6 +598,53 @@ fn config_diff_flags_dataset_contents_not_compared_when_content_changes() {
     assert!(changed_text.contains("Plan: 1 to change"), "{changed_text}");
 }
 
+/// A reload that bound new contents in a handle of their own runs chains no
+/// separately loaded candidate shares. The same file still shows no change,
+/// and a reload of it stages contents against the running handle.
+#[test]
+fn config_diff_ignores_which_handle_a_reload_bound() {
+    let dir = dataset_config_dir("64500\n");
+    let prior = load_dir(&dir).expect("initial config with dataset loads");
+    let list = dir.path().join("datasets").join("customers.list");
+    fs::write(&list, "64501\n").unwrap();
+    let path = dir.path().join("config.toml");
+    let stage = |running: &Config| {
+        let bindings = &running.policy.dataset_bindings;
+        let mut next =
+            Config::load_with_diagnostics_and_staged_datasets(path.to_str().unwrap(), bindings)
+                .unwrap();
+        let staged = next.prepare_staged_datasets(bindings);
+        let datasets = staged.prepare_generation(running, &next).unwrap();
+        (next, datasets)
+    };
+    let (mut running, mut datasets) = stage(&prior);
+    datasets.rebind(&mut running);
+    let bound = Arc::clone(running.policy.dataset_bindings.get("customers").unwrap());
+    let old = prior.policy.dataset_bindings.get("customers").unwrap();
+    assert!(!Arc::ptr_eq(&bound, old));
+    assert_eq!((old.pin().generation, bound.pin().generation), (1, 2));
+    assert_ne!(
+        prior.resolved_neighbors().unwrap()[0].import_policy,
+        running.resolved_neighbors().unwrap()[0].import_policy,
+        "the running chain differs from one bound to the prior handle"
+    );
+
+    let candidate = load_dir(&dir).expect("the running file loads again");
+    let diff = diff_config(&running, &candidate);
+    assert!(!diff.has_any_changes());
+    assert!(diff.effective_neighbor_impact.is_empty());
+
+    fs::write(&list, "64502\n").unwrap();
+    let (next, datasets) = stage(&running);
+    assert_eq!(datasets.changed_names(), ["customers"]);
+    assert_eq!(
+        next.resolved_neighbors().unwrap()[0].import_policy,
+        running.resolved_neighbors().unwrap()[0].import_policy
+    );
+    let _prior = datasets.publish();
+    assert_eq!(bound.pin().generation, 3);
+}
+
 #[test]
 fn config_diff_emits_no_changes_only_when_no_datasets_declared() {
     let mut old = parse(valid_toml()).expect("clean config");

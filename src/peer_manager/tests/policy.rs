@@ -2859,6 +2859,18 @@ async fn catalog_conditional_install_refused_before_dispatch_rejects_cleanly() {
     let installed = mgr.conditional_advertisements.clone();
     let before = mgr.current_config.clone();
     let outcome = mgr
+        .apply_peer_group_change_owned(super::peer_groups::set_edge_hold_time_event(45), Vec::new())
+        .await;
+    assert!(
+        matches!(
+            &outcome,
+            OwnedCatalogMutationOutcome::RejectedNoEffect(
+                rustbgpd_api::peer_types::CatalogMutationError::FailedPrecondition(error)
+            ) if error.contains("rib_apply_rejected")
+        ),
+        "{outcome:?}"
+    );
+    let outcome = mgr
         .apply_policy_change_owned(
             ConfigEvent::SetPolicy {
                 name: "edge-in".to_string(),
@@ -2882,6 +2894,99 @@ async fn catalog_conditional_install_refused_before_dispatch_rejects_cleanly() {
     assert!(!mgr.conditional_install_uncertain);
     assert_eq!(mgr.conditional_advertisements, installed);
     assert_eq!(mgr.current_config, before);
+}
+
+/// A catalog change whose conditional install loses its acknowledgement may
+/// have taken effect: the owner loop must not reconcile over it.
+#[tokio::test]
+async fn catalog_conditional_install_without_acknowledgement_stays_fenced() {
+    use rustbgpd_api::peer_types::{
+        ConfigEvent, NamedPolicyDefinition, OwnedCatalogMutationOutcome,
+    };
+
+    let mut mgr = test_peer_manager();
+    let (rib_tx, mut rib_rx) = mpsc::channel(4);
+    mgr.rib_tx = rib_tx;
+    mgr.conditional_advertisements.attachments.insert(
+        std::net::IpAddr::from(Ipv4Addr::new(10, 0, 0, 1)).into(),
+        vec![Arc::from("backup")],
+    );
+    let installed = mgr.conditional_advertisements.clone();
+    let rib = tokio::spawn(async move {
+        let mut installs = 0;
+        while let Some(command) = rib_rx.recv().await {
+            installs += usize::from(matches!(
+                command,
+                RibUpdate::InstallConditionalAdvertisements { .. }
+            ));
+        }
+        installs
+    });
+    let outcome = mgr
+        .apply_policy_change_owned(
+            ConfigEvent::SetPolicy {
+                name: "edge-in".to_string(),
+                definition: NamedPolicyDefinition {
+                    default_action: "permit".to_string(),
+                    statements: vec![],
+                },
+                ack: None,
+            },
+            None,
+        )
+        .await;
+    assert!(
+        matches!(
+            outcome,
+            OwnedCatalogMutationOutcome::CompensationAmbiguous(_)
+        ),
+        "{outcome:?}"
+    );
+    mgr.conditional_reconcile_pending = true;
+    mgr.run_due_reconciles().await;
+    assert_eq!(mgr.conditional_advertisements, installed);
+    drop(mgr);
+    assert_eq!(rib.await.unwrap(), 1, "no reconcile follows the lost reply");
+}
+
+/// A fenced manager ignores an expired conditional retry, and so does one with
+/// a staged config. Waking for it would keep the owner loop busy, since only a
+/// reconcile clears it.
+#[tokio::test(start_paused = true)]
+async fn an_expired_conditional_retry_does_not_spin_a_fenced_or_staged_owner_loop() {
+    struct Woken(std::sync::atomic::AtomicBool);
+    impl std::task::Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    for staged in [false, true] {
+        let mut mgr = test_peer_manager();
+        let (_commands, rx) = mpsc::channel(1);
+        mgr.rx = rx;
+        mgr.conditional_reconcile_fenced = !staged;
+        mgr.config_snapshot_staged = staged;
+        mgr.conditional_reconcile_retry =
+            Some((tokio::time::Instant::now(), Duration::from_secs(1)));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let woken = Arc::new(Woken(std::sync::atomic::AtomicBool::new(true)));
+        let waker = std::task::Waker::from(Arc::clone(&woken));
+        let mut owner = Box::pin(mgr.run());
+        let mut idle = false;
+        for _ in 0..100 {
+            idle = !woken.0.swap(false, std::sync::atomic::Ordering::Relaxed);
+            if idle {
+                break;
+            }
+            let polled = owner
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(&waker));
+            assert!(polled.is_pending(), "the owner loop ended");
+            tokio::task::yield_now().await;
+        }
+        assert!(idle, "the owner loop never went idle (staged: {staged})");
+    }
 }
 
 /// A session that answers RFC 9324 re-evaluation requests with `answer` and

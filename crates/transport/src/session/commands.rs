@@ -2147,8 +2147,11 @@ impl PeerSession {
                 install,
                 reply,
             } => {
-                let policy = policy.map(|policy| *policy);
+                let mut policy = policy.map(|policy| *policy);
                 let changes_chain = policy != self.import_policy;
+                if let (Some(next), Some(installed)) = (&mut policy, &self.import_policy) {
+                    next.continue_counters(installed);
+                }
                 if install.refused(
                     self.fsm.state() == SessionState::Established,
                     self.negotiated
