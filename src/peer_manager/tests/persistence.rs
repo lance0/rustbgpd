@@ -633,10 +633,7 @@ async fn presence_create_preserves_raw_inheritance_over_disk_actor_and_reload() 
         assert_eq!(raw.graceful_restart, None);
         let effective = snapshot.resolve_neighbor(raw).unwrap();
         assert!(effective.transport_config.route_reflector_client);
-        assert_eq!(
-            effective.transport_config.cluster_id,
-            Some(Ipv4Addr::new(10, 0, 0, 1))
-        );
+        assert_eq!(snapshot.cluster_id(), Some(Ipv4Addr::new(10, 0, 0, 1)));
         assert!(!effective.transport_config.peer.graceful_restart);
     }
 }

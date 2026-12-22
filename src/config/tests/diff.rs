@@ -3520,3 +3520,59 @@ fn diff_policy_lists_names_sorted() {
     assert_eq!(diff.neighbor_sets_removed, expected("rem"));
     assert_eq!(diff.neighbor_sets_changed, expected("chg"));
 }
+
+/// `Config::cluster_id` reads every neighbor when none is a route-reflector
+/// client, so a pass over all neighbors must not call it for each one.
+#[test]
+fn whole_config_passes_read_each_neighbor_for_the_cluster_id_at_most_once() {
+    use std::fmt::Write as _;
+
+    let config = |neighbors: usize, hold_time: u32| {
+        let mut toml = String::from(
+            "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\
+             [global.telemetry]\nlog_format = \"json\"\n[peer_groups.edge]\n",
+        );
+        for i in 1..=neighbors {
+            let _ = write!(
+                toml,
+                "[[neighbors]]\naddress = \"10.9.0.{i}\"\nremote_asn = {}\n\
+                 hold_time = {hold_time}\n",
+                65100 + i
+            );
+        }
+        toml.push_str("[[neighbors]]\ninterface = \"swp1\"\nremote_asn = \"external\"\n");
+        toml.push_str(
+            "[[dynamic_neighbors]]\nprefix = \"10.20.0.0/24\"\npeer_group = \"edge\"\n\
+             remote_asn = 65200\n",
+        );
+        parse(&toml).unwrap()
+    };
+    let visits = |neighbors: usize| {
+        let (old, new) = (config(neighbors, 90), config(neighbors, 60));
+        let count = |pass: &dyn Fn()| {
+            CLUSTER_ID_NEIGHBOR_VISITS.set(0);
+            pass();
+            CLUSTER_ID_NEIGHBOR_VISITS.get()
+        };
+        [
+            count(&|| drop(diff_config(&old, &new))),
+            count(&|| drop(plan_reload_peer_actions(&old, &new).unwrap())),
+            count(&|| drop(old.resolved_neighbors_for_startup().unwrap())),
+            count(&|| drop(old.resolved_neighbors_for_comparison().unwrap())),
+            count(&|| drop(old.interface_only_resolved_for_comparison().unwrap())),
+            // The changed neighbors a reload resolves one at a time.
+            count(&|| {
+                for neighbor in &new.neighbors {
+                    new.resolve_neighbor(neighbor).unwrap();
+                    new.resolve_neighbor_hot_fields(neighbor).unwrap();
+                }
+            }),
+        ]
+    };
+    // The comparison looks the value up once in each of its two configs, for
+    // the restart-required report; `+ 1` is the interface-only neighbor.
+    assert_eq!(
+        (visits(8), visits(32)),
+        ([2 * (8 + 1), 0, 0, 0, 0, 0], [2 * (32 + 1), 0, 0, 0, 0, 0])
+    );
+}

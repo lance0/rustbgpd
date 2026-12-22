@@ -108,6 +108,8 @@ impl Config {
             return Some(cid.parse().expect("validated in Config::load"));
         }
         let static_rr = self.neighbors.all().any(|n| {
+            #[cfg(test)]
+            CLUSTER_ID_NEIGHBOR_VISITS.with(|count| count.set(count.get() + 1));
             n.route_reflector_client.unwrap_or_else(|| {
                 n.peer_group
                     .as_deref()
@@ -1031,21 +1033,17 @@ impl Config {
 
     /// Configuration comparison only: the placeholder scope must never be
     /// installed in a transport. Interface names remain part of peer identity.
-    /// The resolved cluster id is cleared: RFC 4456 reflection mode is fixed
-    /// at startup, so a config-derived change is not a session change.
     pub(super) fn resolve_neighbor_for_comparison(
         &self,
         neighbor: &Neighbor,
         store: &mut SetStore,
     ) -> Result<ResolvedNeighbor, ConfigError> {
-        let mut resolved = self.resolve_neighbor_pinned_with_store(
+        self.resolve_neighbor_pinned_with_store(
             neighbor,
             false,
             Some(store),
             LinkLocalScopeMode::Retain(Some(0)),
-        )?;
-        resolved.transport_config.cluster_id = None;
-        Ok(resolved)
+        )
     }
 
     /// Project fields for a `HotUpdatePeer` payload only. A hot update never
@@ -1420,12 +1418,6 @@ impl Config {
                 || std::sync::Arc::from([]),
                 |codes| std::sync::Arc::from(codes.iter().copied().collect::<Vec<_>>()),
             );
-        // RFC 4456: thread the local cluster-id just like
-        // `PeerManager::build_transport_config`. Without it a runtime-added
-        // iBGP client (this path backs the snapshot-sync gRPC peer adds)
-        // reflects routes with no CLUSTER_LIST prepend and skips inbound
-        // cluster-loop detection until the daemon restarts.
-        transport.cluster_id = self.cluster_id();
         transport.max_as_path_length = self.global.max_as_path_length;
         // ADR-0073: this is the second transport-construction path (the
         // resolved-neighbor one used by snapshot-sync gRPC peer adds);
@@ -1643,6 +1635,12 @@ impl Config {
     ) -> Neighbor {
         let mut neighbor =
             Self::synthetic_dynamic_neighbor(addr, remote_asn, description, peer_group_name);
+        neighbor.remote_asn = Self::dynamic_remote_asn(remote_asn, group);
+        neighbor
+    }
+
+    /// The AS numbers a range with this `remote_asn` accepts into `group`.
+    fn dynamic_remote_asn(remote_asn: u32, group: &PeerGroupConfig) -> super::RemoteAsn {
         // Only wildcard ranges need an OPEN-time eBGP check. A fixed ASN
         // must still match exactly, even when the group requires eBGP.
         if remote_asn == 0
@@ -1651,9 +1649,27 @@ impl Config {
                 || group.next_hop_ownership.is_some()
                 || group.remove_private_as.is_some())
         {
-            neighbor.remote_asn = super::RemoteAsn::External;
+            super::RemoteAsn::External
+        } else {
+            super::RemoteAsn::Asn(remote_asn)
         }
-        neighbor
+    }
+
+    /// Whether a range with this `remote_asn` accepts an OPEN from `peer_asn`
+    /// into `group_name`.
+    pub(crate) fn dynamic_range_accepts_asn(
+        &self,
+        remote_asn: u32,
+        group_name: &str,
+        peer_asn: u32,
+    ) -> bool {
+        self.peer_groups.get(group_name).is_some_and(|group| {
+            if Self::dynamic_remote_asn(remote_asn, group).is_external() {
+                peer_asn != self.global.asn
+            } else {
+                remote_asn == 0 || remote_asn == peer_asn
+            }
+        })
     }
 
     #[allow(
@@ -1676,14 +1692,7 @@ impl Config {
     pub(crate) fn resolved_neighbors_for_comparison(
         &self,
     ) -> Result<Vec<ResolvedNeighbor>, ConfigError> {
-        let mut resolved =
-            self.resolved_neighbors_with_scope(LinkLocalScopeMode::Retain(Some(0)))?;
-        for neighbor in &mut resolved {
-            // See `resolve_neighbor_for_comparison`: the startup-fixed
-            // reflection mode is not a session property to compare.
-            neighbor.transport_config.cluster_id = None;
-        }
-        Ok(resolved)
+        self.resolved_neighbors_with_scope(LinkLocalScopeMode::Retain(Some(0)))
     }
 
     fn resolved_neighbors_with_scope(
@@ -1927,6 +1936,11 @@ pub fn outbound_prefix_limits_loosen(rollback: &Config, candidate: &Config) -> b
 
 #[derive(Clone)]
 pub struct ResolvedNeighbor {
+    /// `cluster_id` is always `None` here. The daemon takes
+    /// [`Config::cluster_id`] once at startup, RFC 4456 reflection mode is
+    /// fixed from then on, and the peer manager gives every session that
+    /// running value. Looking it up per neighbor would read the whole
+    /// neighbor list each time.
     pub transport_config: TransportConfig,
     /// Config-owned administrative-down boot state: `Some(reason)` when the
     /// resolved `admin_down` is true (an empty reason sends no RFC 9003
@@ -2072,6 +2086,9 @@ impl UnpolicedEbgpBoundary {
 thread_local! {
     /// Effective-policy resolutions (chain compilations) on this thread.
     pub(crate) static POLICY_RESOLUTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Neighbors read by [`Config::cluster_id`] on this thread.
+    pub(crate) static CLUSTER_ID_NEIGHBOR_VISITS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 /// Resolved policy chains for one neighbor plus the ADR-0112 directional
