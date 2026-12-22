@@ -22989,6 +22989,7 @@ async fn discarding_a_paced_preparation_retires_its_hold_withdrawals() {
     assert!(manager.first_group_slot_available());
 }
 
+mod action_repair;
 mod authoritative_cohort;
 mod cancelled_prestage;
 mod clean_destination_discovery;
