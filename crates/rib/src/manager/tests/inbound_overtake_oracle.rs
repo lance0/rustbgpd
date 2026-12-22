@@ -28,6 +28,12 @@
 //! as the first members of a group, so that UPDATEs pass while the group's
 //! first table is built. What such a receiver is sent before its table is
 //! complete depends on the pages, so only its final table is compared.
+//!
+//! A third set of queues is mostly End-of-RIB markers of restarted sources,
+//! whose stale routes still win many prefixes, and small UPDATEs that compete
+//! with them. An UPDATE that passes a marker it depends on leaves the same
+//! tables, but the receivers do not see the sweep's withdrawal. Each run has
+//! one message per window, so the streams must be equal, not just coalesce.
 
 use super::exportability::ReusableExactExportEncoder;
 use super::inbound_overtake::deletion::{cleanup, handle};
@@ -122,17 +128,19 @@ fn queue(seed: u64, deletes: bool, wires: &mut Vec<Log>, stable: &mut Vec<bool>)
                 queue.extend(reconnect_registration(peer, 1, up));
                 wires.push(collect(outbound_rx));
                 stable.push(false);
-                // Nothing passes an End-of-RIB, so what follows waits until
-                // the group's first member is registered.
-                let up = (0..SOURCES).find(|at| sessions[usize::from(*at)].1);
-                if let Some(at) = up.filter(|_| joiner == 0) {
-                    queue.push(RibUpdate::EndOfRib {
-                        peer: peers[usize::from(at)],
-                        session_id: sessions[usize::from(at)].0,
-                        afi: Afi::Ipv4,
-                        safi: Safi::Unicast,
+                // Fence the founder's registration so the contested updates
+                // exercise the running build, not just the queue before it.
+                if joiner == 0 {
+                    queue.push(RibUpdate::QueryLocRibCount {
+                        reply: oneshot::channel().0,
                     });
                 }
+                queue.push(RibUpdate::EndOfRib {
+                    peer,
+                    session_id: 1,
+                    afi: Afi::Ipv4,
+                    safi: Safi::Unicast,
+                });
             }
             for at in 0..SOURCES {
                 let (session, up) = sessions[usize::from(at)];
@@ -632,4 +640,90 @@ async fn compare(deletes: bool) {
         eprintln!("{passed} of them during a first-group build");
         assert!(passed >= 16.0, "{passed} overtakes during a build");
     }
+}
+
+/// Sources `0..RESTARTED` came back with stale routes and owe a marker.
+const RESTARTED: u8 = 3;
+
+/// Each receiver's per-prefix streams, the Loc-RIB and the overtakes.
+async fn marker_outcome(seed: u64, strict: bool) -> (Vec<Streams>, Vec<String>, f64) {
+    let mut rng = Rng(seed);
+    let (tx, mut manager, _log, wires) = wired_fleet(SOURCES, RECEIVERS);
+    manager.parked.strict_fifo = strict;
+    manager.distribution_window_limits.messages = 1;
+    for at in 0..RESTARTED {
+        let peer = peer_v4(source(at));
+        // Few enough that a sweep often leaves a prefix with no route.
+        let routes = (0..6)
+            .map(|_| make_route(prefix(rng.below(SHARED)), source(at)))
+            .collect();
+        manager.handle_update(test_session_routes_received(peer, 0, routes));
+        drain_route_chunks(&mut manager);
+        if at == 0 {
+            let family = vec![(Afi::Ipv4, Safi::Unicast)];
+            manager.handle_update(gr_with_llgr(peer, 300, family.clone(), family, 3_600));
+            manager.sweep_gr_stale(peer);
+        } else {
+            manager.handle_update(restarting(peer, 0));
+        }
+        manager.handle_update(registering_peer_up(peer, 1));
+    }
+    for _ in 0..48 {
+        let fresh = RESTARTED + u8::try_from(rng.below(3)).unwrap();
+        let back = u8::try_from(rng.below(u32::from(RESTARTED))).unwrap();
+        let (at, session_id) = match rng.below(10) {
+            0..=1 => {
+                tx.try_send(RibUpdate::EndOfRib {
+                    peer: peer_v4(source(back)),
+                    session_id: 1,
+                    afi: Afi::Ipv4,
+                    safi: Safi::Unicast,
+                })
+                .unwrap();
+                continue;
+            }
+            2 => (back, 1),
+            _ => (fresh, 0),
+        };
+        let shared = prefix(rng.below(SHARED));
+        let withdraws = rng.below(3) == 0;
+        let routes = (!withdraws).then(|| make_route(shared, source(at)));
+        let mut update = test_session_routes_received(
+            peer_v4(source(at)),
+            session_id,
+            routes.into_iter().collect(),
+        );
+        if let RibUpdate::RoutesReceived { withdrawn, .. } = &mut update
+            && withdraws
+        {
+            withdrawn.push((Prefix::V4(shared), 0));
+        }
+        tx.try_send(update).unwrap();
+    }
+    drop(tx);
+    let manager = Box::pin(manager.run_actor()).await;
+    // Let the writers' collectors drain.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let mut loc_rib: Vec<_> = (manager.loc_rib.iter())
+        .map(|route| format!("{:?} {} {}", route.prefix, route.next_hop, route.is_stale))
+        .collect();
+    loc_rib.sort();
+    let streams = (wires.iter())
+        .map(|wire| (sequences(wire), markers(wire)))
+        .collect();
+    (streams, loc_rib, overtaken(&manager))
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_lane_shows_receivers_every_sweep_strict_fifo_shows() {
+    let mut passed = 0.0;
+    for seed in 1..=64 {
+        let (shown, fifo, none) = Box::pin(marker_outcome(seed, true)).await;
+        assert!(none == 0.0, "seed {seed}: strict FIFO overtook");
+        let (streams, lane, count) = Box::pin(marker_outcome(seed, false)).await;
+        assert_eq!(lane, fifo, "seed {seed}: {count} overtakes");
+        assert_eq!(streams, shown, "seed {seed}: {count} overtakes");
+        passed += count;
+    }
+    assert!(passed >= 256.0, "the oracle exercised {passed} overtakes");
 }
