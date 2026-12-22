@@ -35,7 +35,10 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `rs-config-render` renders ARouteServer ASPA verification (1.25 and later)
   when `cfg.rpki_aspas.source` is `rtr`. Client import policies reject or tag
   ASPA-invalid routes, and exports drop them except for authorized blackhole
-  requests. ASPA data from JSON and some tagging options are refused.
+  requests. Pass `--rtr-cache`. The renderer refuses a JSON or unset ASPA
+  source, `aspa_supported_by_target: false`, a client that enables ASPA while
+  the general switch is off, a "not performed" community, and
+  `tag_and_reject` together with ASPA import rejection.
 - `rbgp rib --prefix P --explain`, `ExplainBestPath` and `LookupBestPath` name
   the customer and the excluded provider on an accepted ASPA-invalid path when
   the current ASPA table proves the failing hop.
@@ -114,20 +117,25 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - If a new session replaced the old one while only the long-lived stale timer
   still held a peer's routes, rustbgpd cleared the peer's whole table. It now
-  keeps the stale routes until End-of-RIB or the original timer.
+  keeps the stale routes until End-of-RIB or the original timer, in every
+  family the new session still lists for LLGR.
 - When a peer restarts again before an earlier restart has finished, its
   retained routes are handled the same way whether the new session arrives
-  before or after the old one ends. A family missing from the new
-  Long-Lived Graceful Restart (LLGR) capability loses its LLGR-stale routes at
-  once, also on later reconnects. A family missing only from the Graceful
-  Restart (GR) capability loses its GR-stale routes and keeps its LLGR-stale
-  ones. A route refreshed after LLGR began is no longer withdrawn when the
-  new session lists its family for GR only.
-- `bgp_gr_active_peers` no longer stays at 1 after the last retained route is
-  gone. `bgp_rib_prefixes` counts retained paths on reconnect and drops stale
+  before or after the old one ends. A family missing from the new Long-Lived
+  Graceful Restart (LLGR) capability loses its LLGR-stale routes at once, also
+  on later reconnects. A family missing only from the Graceful Restart (GR)
+  capability loses its GR-stale routes and keeps its LLGR-stale ones until
+  End-of-RIB or their original timer. A route refreshed after LLGR began is no
+  longer withdrawn when the new session lists its family for GR only.
+- `bgp_gr_active_peers` no longer stays at 1 when a returning peer has dropped
+  the last retained family. It reads 1 until the GR or LLGR wait of every
+  family has ended, which can be after the last stale route is gone. An
+  earlier LLGR timer keeps running if the peer now offers zero stale time.
+  `bgp_rib_prefixes` counts retained paths on reconnect and drops stale
   paths removed at End-of-RIB.
 - A peer that reconnects under graceful restart is no longer refused while
-  its old session is busy with an outbound replay.
+  its old session is busy with an outbound replay. The replay then ends with
+  `FAILED_PRECONDITION`; repeat `rbgp neighbor PEER replay-out` afterward.
 - A peer that reconnects with a different route-reflector client role gets
   its new role applied to retained routes in every family. Non-clients could
   receive a route meant for clients only or miss an eligible one.
@@ -140,12 +148,13 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   at a route-batch boundary. Other peers and reads can wait for that turn.
   Clients that negotiate unicast and VPN FlowSpec can also join in pages while
   the RIB holds no FlowSpec rules.
-- Routes that change while a client receives its first table are now sent in
-  batches instead of one per turn, which shortens the wait for End-of-RIB.
+- During a client's initial replay, routes that change behind it are now sent
+  in batches instead of one per turn, which shortens the wait for End-of-RIB.
   Repeated changes to one prefix, an outbound prefix limit or a steady stream
-  of changes can still delay it.
-- A receiver catching up on unicast, labeled unicast, VPN, EVPN or FlowSpec
-  now gets End-of-RIB after its first table even under continuous changes. On
+  of changes can still prolong this phase.
+- A slow receiver that has used up its send credit and is catching up on
+  unicast, labeled unicast, VPN, EVPN or FlowSpec now gets End-of-RIB after
+  its first table; continuous changes no longer hold back that marker. On
   a slow dual-stack session, a busy IPv6 backlog no longer delays the IPv4
   End-of-RIB and withdrawals. Ordinary FlowSpec catch-up processes up to 1,024
   rules per step within the receiver's send credit. Refresh, replay and
@@ -160,9 +169,9 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   client that had fallen too far behind in unicast, labeled unicast, VPN or
   EVPN, and any FlowSpec withdrawals that were dropped along with them. A
   client that keeps routes across a restart could otherwise keep a withdrawn
-  route or rule. It tries once, and for the four route types only if the
-  client was sent at most 4,096 routes of that type. A client whose queue is
-  full or whose session closes first can still miss them.
+  route or rule. It tries once. A client can still miss withdrawals if its
+  queue is full, if its session closes first, or if it was sent more than
+  4,096 routes of one of the four types, counting IPv4 and IPv6 together.
 - Reloading or rolling back export policy no longer resets the reported age
   of an unfinished outbound resync, including
   `bgp_rib_outbound_dirty_oldest_seconds`.
@@ -182,18 +191,21 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 #### BFD and link monitoring
 
 - Strict BFD now blocks new BGP connections and closes unfinished handshakes
-  whenever BFD does not permit the session, including after the peer ends its
-  BFD shutdown and enters `Init` or reports `Down`. A primary handshake in
-  `OpenSent` or `OpenConfirm` closes with Cease/BFD Down (6/10). An
-  established session stays up while BFD starts again, but a BFD timeout
-  still tears it down. Routes retained by graceful restart stay while a
-  reconnect waits for BFD, until a BFD failure or the original timer ends
-  them.
+  unless BFD is Up or the peer reports `AdminDown`. This includes the time
+  after the peer ends its BFD shutdown and enters `Init` or reports `Down`. A
+  primary handshake in `OpenSent` or `OpenConfirm` closes with Cease/BFD Down
+  (6/10). An established session stays up while BFD starts again, but a BFD
+  timeout still tears it down, even if another BFD handshake has begun. Routes
+  retained by graceful restart stay while a reconnect waits for BFD, until a
+  BFD failure or the original timer ends them.
 - A strict neighbor on an IPv6 link-local address no longer connects over a
   new interface index with permission from the old one.
-- Removing BFD from a neighbor repeats `AdminDown` for the peer's detection
-  time, so one lost packet no longer looks like a failure. After silence, BFD
-  resumes slow transmission even if the peer requested no packets.
+- Removing BFD from a neighbor now normally repeats `AdminDown` for about the
+  peer's detection time, so one lost packet no longer looks like a failure.
+  It is still sent only once if the peer asks for no packets, if the session
+  is already down, or when the daemon shuts down.
+- After one detection time without packets, BFD resumes slow transmission even
+  if the peer had asked for no packets or a very long interval.
 - Disabling a neighbor drains BFD even when stopping BGP fails. Changing
   profiles while disabling clears the old hold. A delayed registration on
   one interface can no longer stop BGP on another with the same address.
@@ -472,12 +484,23 @@ may choose different paths during the upgrade.
   actions across active families produce `shutdown` and a warning. Check
   [limit and timer differences](docs/cookbook/route-server-migration.md#the-mechanical-first-step-bird-frr-and-gobgp)
   before cutover.
-- Check inherited timers and limits. BIRD multicast channels no longer
-  become unicast. Nonstandard ports, per-peer local addresses and keepalive
-  mismatches need review. FRR group conflicts and `no bgp default ipv4-unicast`
-  with no active family now warn. A GoBGP neighbor's family list replaces
-  the group's. Review untranslated family settings, keepalives, misplaced
-  fields and zero limits that would inherit a group limit.
+- An imported neighbor without a hold time gets rustbgpd's 90 seconds, not
+  BIRD's 240 or FRR's 180. Set `hold_time` if the old value matters.
+  Keepalives are always a third of the negotiated hold time.
+- For BIRD, multicast channels no longer become unicast. Ports other than 179,
+  `local` addresses on a neighbor and extra limit options are not carried
+  over; each gives a warning and exit 2.
+- For FRR, the importer keeps a neighbor's own remote AS or address family
+  when it conflicts with the peer group, but FRR itself may use the group's.
+  Compare the result with the running FRR configuration. If
+  `no bgp default ipv4-unicast` leaves a neighbor with no family, the importer
+  now warns, because rustbgpd would turn on its default families: set
+  `families` or remove the neighbor.
+- For GoBGP, a neighbor's family list replaces the group's. The report lists
+  what you must carry over by hand: `enabled = false` on a family, limit
+  thresholds, Add-Path, GR and LLGR, per-family policy, extra timer sections,
+  keepalives without a hold time, misplaced fields, and zero limits that would
+  inherit a group limit.
 - `TestPolicy` and `rbgp policy test` now count and show only effective
   attribute and next-hop changes. `rbgp policy stats` reports a failed
   SIGHUP dataset read or parse (up to 512 bytes). The old snapshot stays
