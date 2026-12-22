@@ -1,0 +1,114 @@
+# End-of-RIB after a planned restart
+
+A helper can reconnect before the neighbor that supplied its routes. If we
+send End-of-RIB for an empty table, the helper discards those stale routes.
+They come back only when the source sends them again.
+
+Run `just check-eor-wait` from the workspace root. This optional check uses
+Bash, Java and the [shared TLC runner](../tlc.sh). It checks a model of
+the daemon's source wait. The [restart hold model](../restart-hold/README.md)
+checks the more detailed writer and injection histories.
+
+## Two clocks, two decisions
+
+The selection gate starts dormant. Once armed it waits for current sessions,
+not absent peers. After it releases, a late source can send routes right
+away. Only the marker toward a helper still waits for that source.
+
+`waiting` starts with the eligible GR sources for each family at startup.
+It only shrinks. Adding a neighbor or family by reload cannot extend it.
+Removing a family from a missing neighbor keeps the same neighbor identity
+and does not shorten the wait. Its next OPEN can rule the family out. A return
+with Restart State set, without GR, without the family or with an empty GR
+family list rules the source out. A helper with an empty list can still
+keep our stale routes. A current session's End-of-RIB finishes that family's
+wait for the source. Neither exclusion nor completion is undone by a flap.
+
+`Limit` removes missing sources 30 seconds after process start. A source
+already sending a table keeps its place. If it drops before finishing,
+it can return before the limit, but a drop after the limit ends its wait.
+`Deadline` ends the whole wait, including selection and replay grace. It
+can come first, coincide with the limit (same result), or follow it. The
+clock records expiry events, not wall time spent processing queued input.
+
+Deletion removes a source. Disabling it ends its session but leaves a missing
+entry until the limit. A disabled neighbor can be enabled again. A new or
+dynamic neighbor can use a deleted slot without inheriting its wait. A new
+helper still benefits from the wait for the other sources.
+
+## What TLC checks
+
+Each run explores a finite graph to exhaustion, with no event-count limit.
+A row is a distinct key per source and family. The model observes one
+writer at a time: no receiver can read another receiver's outbound markers.
+
+| Run | Observation |
+| --- | --- |
+| `roster` | Two sources, a separate helper, either return order, missing peers and repeated flaps. |
+| `overlap` | The first source also receives the second's routes. It never receives its own. |
+| `families` | One source and a helper, unicast and FlowSpec together. A reload can remove FlowSpec while the source is missing. |
+| `refresh` | A dual-stack source and an added helper, with or without a missing IPv4 source. Either family can finish first. The writer can refuse data and the helper can request both tables again. |
+| `mutual` | Two speakers return with Restart State set. Each also has a missing neighbor. Neither should need a timer to send to the other. |
+| `host`, `rule` | A helper can read an injected host route or FlowSpec rule, disconnect, and return after deletion or reinjection. Replay grace can end before or after the source wait. |
+
+- `RoutesFirst` checks the receiver's fresh rows immediately before the
+  marker. It also catches a later announcement from a still-awaited source
+  to an already marked helper. This second check catches the empty-table
+  case even though no row was available when the marker went out.
+- `Once` detects a second initial marker. Each session starts with fresh
+  marker debt. Disconnect cancels that session's undelivered debt.
+- `Eventually` is a bounded obligation. From every state after the deadline,
+  and earlier whenever the holds clear, the next successful service of a
+  live family must leave it marked. Service drains the outstanding data and
+  has room for one marker. It can also drain just the data and refuse the
+  marker. No bound is claimed on failed attempts. Progress requires timers
+  to fire and the session to stay up for a successful service; it does not
+  require a source to finish or stop flapping.
+- `StartupWait` checks that editing the missing source leaves its FlowSpec
+  entry in place until the next OPEN, deletion or timeout.
+- `RefreshProgress` checks one successful retry. A request waits for its
+  own initial marker. Once the writer has caught up on every family it can
+  send, it answers requests for finished families even if another family
+  is still dirty behind a selection gate.
+- `NoCycle` offers both speakers a turn in either order, without advancing
+  time. The incoming selection exclusion and outgoing helper test matter
+  independently.
+- `RemovedGone` inspects the result of data service **before** the marker
+  sweeps stale keys. Connected clients need a withdrawal. On reconnect a
+  carried deletion needs one while a hold applies. If no service succeeds
+  until all holds end, a stale key can instead leave at End-of-RIB.
+
+The controls remove the source hold (the old behavior), cut off a slow
+sender at 30 seconds, skip data, repeat a marker, ignore the restart
+deadline, wait on a restarting peer in each direction, and lose each kind
+of carried deletion. Two more prune a family at reload and make every
+dirty peer wait for resync before answering a refresh, even when only its
+sibling family is held. Each must violate its named invariant with TLC exit
+12. A timeout or a different error fails the check.
+
+## Correspondence and limits
+
+All Rust paths below are relative to `crates/rib/src/manager/` unless noted.
+
+| Model | Rust operation |
+| --- | --- |
+| `Init`, `Open`, `Close` | `src/main.rs` (workspace root) builds the startup roster. `peer_lifecycle.rs` registers the active session, classifies teardown and finishes deletion. `eor_sources.rs` updates each family. |
+| `Reload` | `src/peer_manager/reconcile.rs` (workspace root) keeps the same handle for a changed neighbor. The edit sends no deletion to `eor_sources.rs`. |
+| `Request`, `Refuse`, `Retry` | `route_refresh.rs` queues answers. `refresh_rides_resync` distinguishes outstanding data from a caught-up peer waiting only for a sibling gate. |
+| `Selection`, `Release` | `selection_deferral.rs` classifies the OPEN and evaluates the current waiters. |
+| `Announce`, `End` | `mod.rs` accepts current-session input, processes the table and selection transition, then completes the source. |
+| `Limit`, `Deadline`, `ReplayComplete` | `expire_eor_sources`, selection expiry and `eor_grace.rs`. Replay completion changes grace only. |
+| `Data`, `Marker` | `peer_lifecycle.rs` flushes carried deletions. `eor_hold.rs` tests the holds on each offer, sends after the data and retires the obligation. |
+
+A service stands for ordered delivery, not one actor turn or TCP write.
+The model omits collision failback, interface rebinding, simultaneous
+writers competing for credit, retained inbound routes after a drop, ORF,
+RT-Constrain, policy, Add-Path and the carry limit. It counts initial
+markers separately from refresh answers. A retry represents an entire
+enhanced refresh response, not the individual packets or timer scheduling.
+The model starts after startup filtering and uses one grace flag in the
+injection runs, not per-family controller deadlines. A source drop removes its row. Local
+and received keys do not collide here. The restart hold model covers
+replacement at the same key, unread envelopes and the documented candidate
+exceptions. Neither model guarantees delivery to a permanently blocked
+writer or after shutdown.
