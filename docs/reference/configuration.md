@@ -1263,9 +1263,11 @@ recovery, if rustbgpd cannot identify the routes the peer holds, it sends
 a withdrawal for each replacement the limit blocks. Otherwise the peer
 could keep the old route even after the source withdraws it.
 
-When a source disconnects, the daemon can process a new route before it
-finishes sending the withdrawals. A client at its limit can therefore
-record a blocked attempt even if those withdrawals will free space.
+When a source disconnects or restarts, the daemon can process a new route
+before it finishes sending the withdrawals and backup routes. A client at
+its limit can therefore record a blocked attempt even if those withdrawals
+will free space, and the new route can take the last free slot before a
+backup route does.
 Once a slot opens, the daemon rechecks that client's routes for the
 affected family without waiting for another UPDATE.
 

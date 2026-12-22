@@ -42,16 +42,20 @@ accept() {
     fi
     echo "Passed: $1, $(grep -Eo '[0-9]+ distinct states' "$log" | tail -1), $(grep -Eo 'Finished in .* at' "$log")"
 }
-# drop RULE INVARIANT removes one rule and checks that invariant alone. A
-# parse error, timeout or other violation is not a counterexample to it. TLC
-# 1.7.4 returns 12 for a safety violation.
+# drop RULE INVARIANT [CFG-EDIT] removes one rule and checks that invariant
+# alone. A parse error, timeout or other violation is not a counterexample to
+# it. TLC 1.7.4 returns 12 for a safety violation.
 drop() {
-    local status=0 log=$work/$1/log
+    local status=0 log=$work/$1/log extra=${3:-} edit
     if ! grep -Fq "Rule(\"$1\")" "$model.tla"; then
         echo "$1: no such rule" >&2
         exit 1
     fi
-    run_tlc "$1" "/^INVARIANT/{/ $2\$/!d};s/Dropped = {}/Dropped = {\"$1\"}/" || status=$?
+    edit="/^INVARIANT/{/ $2\$/!d};s/Dropped = {}/Dropped = {\"$1\"}/"
+    if [[ -n $extra ]]; then
+        edit="$extra;$edit"
+    fi
+    run_tlc "$1" "$edit" || status=$?
     if [[ $status != 12 ]] || ! grep -Fxq "Error: Invariant $2 is violated." "$log"; then
         cat "$log"
         echo "$1: expected $2 counterexample (exit 12), got exit $status" >&2
@@ -60,8 +64,10 @@ drop() {
     echo "Counterexample: without $1 ($2)"
 }
 
+pending_checks='s/MaxCrashes = 2/MaxCrashes = 1/;s/PendingChecks = FALSE/PendingChecks = TRUE/'
 start accept two-failures ''
 start accept four-requests 's/MaxRequests = 3/MaxRequests = 4/;s/MaxEdits = 1/MaxEdits = 2/'
+start accept pending-checks "$pending_checks"
 start drop pending-gate Undoable
 start drop journal Undoable
 start drop sync-before-tidy Starts
@@ -77,6 +83,9 @@ start drop sync-file Allowed
 start drop sync-unlink Allowed
 start drop boot-revert Allowed
 start drop own-copy Kept
+start drop fallback-invalid Allowed "$pending_checks"
+start drop fallback-unclear Allowed "$pending_checks"
+start drop matching-keeps-accepted Allowed "$pending_checks"
 
 for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
 exit "$failed"

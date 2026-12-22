@@ -10,6 +10,7 @@ One static neighbor, its session with a bounded command queue, and everything th
 
 - an operator's enable, disable, delete and add
 - `admin_down` in a reload, and the undo of a reload that fails later
+- a policy walk that rolls back this neighbor's changed import, holding its session task exit until the walk ends
 - the prefix-limit latch, its countdown and its one automatic restart
 - the late stop: a `Stop` that found no room and waits in line
 - strict and non-strict BFD, with their holds and retries
@@ -27,8 +28,11 @@ TLC checks the model. It does not run the Rust code. The recipe also checks that
 | `Undone` | An undone reload leaves the neighbor as it was: present or not, enabled or not, with its settings, its latch and its countdown. |
 | `OneAttempt` | A countdown runs exactly while the one automatic attempt is owed: the neighbor was meant to run when it exceeded its limit, an interval was configured, and nothing has used or canceled the attempt. |
 | `Restarts` | A countdown ends. A late stop can defer the attempt, but not forever. |
+| `ExitHeld` | While the walk rolls back the changed import, it owns a primary task exit: no crash is counted and the session is not replaced. |
+| `ExitReturned` | A held exit is returned to the notification channel exactly once when the walk ends. |
+| `ImportOriginal` | An undone import change was attested by the session that changed it. |
 
-All but `Restarts` are invariants. `Restarts` is a temporal property and relies on the fairness stated in the module. The variable `g` records what should happen from the decisions alone; only the properties read it.
+All but `Restarts` are invariants. `Restarts` is a temporal property and relies on the fairness stated in the module. The variable `g` records what should happen from the decisions alone; only the properties read it. `ExitReturned` remembers whether the walk took the exit. When the walk ends it checks the queue itself, before another handler can take the notice.
 
 `Undone` has four exceptions:
 
@@ -41,11 +45,12 @@ All but `Restarts` are invariants. `Restarts` is a temporal property and relies 
 
 | Run | Queue | BFD | Reload |
 |---|---|---|---|
-| `two-slots` | 2 commands | none, non-strict | every kind |
-| `strict-bfd` | 1 command | strict | every kind |
+| `two-slots` | 2 commands | none, non-strict | all except import |
+| `strict-bfd` | 1 command | strict | all except import |
 | `countdown-ends` (`Restarts`) | 1 command | none | in place |
+| `walk-import` | 1 command | none, non-strict | import only |
 
-The real queue holds eight commands. A stop finds no room when the queue is full, whatever its size, and two slots are enough for another command to enter ahead of a waiting one. `strict-bfd` uses one slot to keep the recipe short; the same run with two slots has 4.8 million states and also passes, in about half a minute by itself.
+The `walk-import` run uses one slot and only the import kind to keep the held-exit checks short. The real queue holds eight commands. A stop finds no room when the queue is full, whatever its size, and two slots are enough for another command to enter ahead of a waiting one. `strict-bfd` uses one slot to keep the recipe short; the same run with two slots has 4.8 million states and also passes, in about half a minute by itself.
 
 Two crashes set the crash latch instead of three (one in `countdown-ends`), and a latched neighbor does not crash again. At most two notices wait at a time. There is no limit on the number of commands, reloads or breaches, or on trace length.
 
@@ -68,6 +73,10 @@ Each run removes one rule or edits the model, and must fail with the named prope
 | `crash-latch-ends-countdown`: the countdown lifts a crash latch | `Enabled` |
 | `bfd-start-not-retried`: BFD's `Start` finds no room and is forgotten | `Runs` |
 | `late-stop-never-sent`: the waiting stop never gets its turn | `Restarts` |
+| `hold-owned-exit`: a primary exit during an import rollback is handled at once instead of held | `ExitHeld` |
+| `return-held-exit`: the walk ends without returning the held exit | `ExitReturned` |
+| `return-held-once`: the walk returns the held exit twice | `ExitReturned` |
+| `original-attests-undo`: a replacement session attests the import undo | `ImportOriginal` |
 
 This model found `disabled-has-no-countdown`, `undone-interval-kept` and `recheck-replaces-start`. The second never restarted the neighbor, but the rejection announced a restart. Under `src/peer_manager/tests`, `disable_timeout.rs` has unit tests for the first two, the late stop and the lost restart, `bfd.rs` for the third, and `rolled_back_limit.rs` for the undone limit.
 
@@ -94,19 +103,22 @@ This model found `disabled-has-no-countdown`, `undone-interval-kept` and `rechec
 | `Begin` | `apply_reload_generation`, `enabled_before_change`, `capture_limit_rollback`, `prepare_bfd_reload` |
 | `ApplyLimit`, `UndoLimit` | `UpdateRuntimeConfig`, or the limits paired with an import policy install |
 | `ApplyHot`, `UndoHot` | `apply_hot_update`, `config_admin_enable`, `rearm_max_prefix_restart`, `restore_max_prefix_latch` |
+| `ApplyImport`, `UndoImport` | `update_runtime_policies_for_peer_key`, `ChangedImport::capture`, `ChangedImport::still_owns`, `finish_ended_import`, `finish_policy_rollback_refresh`, `adopt_policies_of_held_task_exit` in `policy.rs` |
 | `ApplyReplace`, `UndoReplace` | `reconfigure_peer_classified`, `replace_max_prefix_restart`, `restore_peer_reshape_priors` |
 | `ApplyRemove`, `UndoRemove` | steps 4 and the re-add in `unwind_reload_generation`; `install_deleted_incidents` |
 | `ApplyAdd`, `UndoAdd` | step 6 of `apply_resolved_generation`, and `unwind_reload_generation` |
 | `Commit`, `Abort` | `commit_bfd_reload_with_ack`, `abort_bfd_reload` in `bfd.rs` |
-| `Settle` | `finish_limit_rollback` |
+| `HoldExit` | the primary-exit hold in `handle_session_task_exit` in `notifications.rs`; `rolling_back_import_of`, `hold_for_owned_walk` in `mod.rs` |
+| `Settle` | `finish_limit_rollback`; `end_owned_walk` in `mod.rs` returns a held task exit |
 
 Session paths are relative to `crates/transport/src`. The BFD functions the manager calls are in `src/peer_manager/bfd.rs`, the reload steps in `generation.rs` beside it, and the rest in `lifecycle.rs`.
 
 ## What the model leaves out
 
 - Real time. A send that waits up to 500 ms is one step: it succeeds in a state with room and can time out in one without. The model says that a countdown ends in one attempt, not when.
+- The teardown evidence itself. A held exit keeps the original session's identity available for the check. The model assumes its producer confirms teardown; the exit notice alone is not that confirmation in Rust. A replacement cannot answer for the original, nor can it invalidate an answer already received.
 - Failures that fence the daemon, such as an undo whose `Start` finds no room. The daemon exits, so the trace ends there. Whether every such failure is reported as one is not checked.
-- Routes and policies. A breach can happen whenever the session is up. A neighbor stopped because an import policy that was undone let in more routes counts as a genuine prefix-limit stop: rustbgpd names it in the rejection and does not restart it.
+- Routes and policy contents. An import change is one bit with no routes behind it. A breach can happen whenever the session is up. A neighbor stopped because an import policy that was undone let in more routes counts as a genuine prefix-limit stop: rustbgpd names it in the rejection and does not restart it.
 - Other neighbors. A reload that changes only others can still fail and be undone.
 - Edits to a neighbor's BFD settings, link events and the BFD scope of link-local neighbors.
 - Dynamic and interface-only neighbors, inbound connections and collisions, dampening, and graceful restart.
