@@ -814,7 +814,9 @@ resolved.
     blackhole worker always uses the main table and one metric for each
     address family, so change the other program's protocol or metric.
   - Linux keeps no other mark that tells the two routes apart. This is an
-    accepted limit, not a planned fix.
+    accepted limit, not a planned fix. Two
+    [models of route ownership](../../formal/fib-ownership/README.md) check
+    the rules around it.
 
 - **No DelayOpen timer.** RFC 4271 §8 optional. Not planned for v1.
 - **gRPC listener shape is restart-required; credential bytes rotate on
