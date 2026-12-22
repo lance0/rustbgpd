@@ -275,6 +275,59 @@ async fn later_edits_after_a_timed_out_disable() {
     );
 }
 
+/// The late stop ends the session between a client's plan and its apply. The
+/// apply answers `FAILED_PRECONDITION` and changes nothing, and a new plan
+/// applies.
+#[tokio::test]
+async fn late_stop_between_plan_and_apply_asks_for_a_new_plan() {
+    let mut next = static_config(90);
+    let (f, mut socket) = Box::pin(client(&next)).await;
+    let commands = commands(&f);
+    let mut daemon = run(f);
+    let slots = commands.reserve_many(commands.max_capacity()).await;
+    disable(&daemon.peers)
+        .await
+        .expect_err("the stop found no room");
+    next.neighbors.all_mut().next().unwrap().description = Some("edited".into());
+    let candidate_toml = crate::config::persisted_config_document(&next).unwrap();
+    let planned = daemon.token(&candidate_toml).await;
+
+    drop(slots);
+    assert!(ends(&mut socket).await);
+    let deadline = Duration::from_secs(5);
+    tokio::time::timeout(deadline, async {
+        while daemon.token(&candidate_toml).await == planned {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the ended session changes the token");
+
+    let apply = daemon
+        .controller
+        .clone()
+        .apply(proto::ApplyConfigTransactionRequest {
+            expected_runtime_snapshot_token: planned,
+            candidate_toml,
+            ..Default::default()
+        });
+    let refused = tokio::time::timeout(deadline, apply)
+        .await
+        .expect("a stale plan is answered")
+        .unwrap_err()
+        .into_status();
+    assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+    assert!(
+        refused
+            .message()
+            .starts_with("runtime config snapshot changed"),
+        "{refused:?}"
+    );
+    assert!(daemon.persist.try_recv().is_err(), "no file is written");
+    daemon.commit(&next).await;
+    daemon.stop();
+}
+
 #[tokio::test]
 async fn neighbor_with_a_timed_out_disable_does_not_dial_after_a_flap() {
     let (mut mgr, _rib_tx, rib_task) = manager_with_rib();
