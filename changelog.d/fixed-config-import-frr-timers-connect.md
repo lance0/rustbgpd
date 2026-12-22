@@ -1,6 +1,6 @@
 ### Fixed
 
-- `rbgp config import --format frr` no longer treats
-  `neighbor <peer> timers connect <seconds>` as a keepalive/hold-time setting.
-  It reports the TCP connect-retry timer as untranslated, preserving the
-  configured keepalive/hold pair or the daemon default when none is set.
+- `rbgp config import --format frr` no longer reads
+  `neighbor <peer> timers connect <seconds>` as a hold time. It reports the
+  line as not translated, since rustbgpd has no such setting, and keeps the
+  neighbor's configured hold time.
