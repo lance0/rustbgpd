@@ -70,7 +70,7 @@ Opens(p) == CASE mode[p] = "deleted" -> {"added", "dynamic"}
 Open(p, m) ==
     /\ mode' = [mode EXCEPT ![p] = m]
     /\ waiting' = waiting \ (From(p) \ ({p} \X Expected(m)))
-    /\ selecting' = IF m \in {"added", "dynamic"} THEN selecting
+    /\ selecting' = IF p \notin Sources \/ m \in {"added", "dynamic"} THEN selecting
                     ELSE Release(Selection(p, m))
     /\ client' = IF p # Receiver THEN client ELSE
            [client EXCEPT !.owed = Negotiated(m), !.marked = {}]
@@ -95,7 +95,7 @@ Close(p, why) ==
                                   THEN "deleted" ELSE why]
     /\ waiting' = IF why = "deleted" \/ clock # "running"
                   THEN waiting \ From(p) ELSE waiting
-    /\ selecting' = IF Up(mode[p]) /\ mode[p] \notin {"added", "dynamic"}
+    /\ selecting' = IF p \in Sources /\ Up(mode[p]) /\ mode[p] \notin {"added", "dynamic"}
                     THEN Release(Selection(p, "down")) ELSE selecting
     /\ rows' = rows \ From(p)
     /\ LET stale == client.wire \cap From(Local)
@@ -208,6 +208,10 @@ Next == IF Run = "mutual" THEN Mutual ELSE IF Run = "refresh" THEN RefreshNext E
     \/ Limit \/ Deadline \/ ReplayComplete \/ Reload
     \/ UNCHANGED <<mode, waiting, selecting, clock, rows, grace, client, pair>>
 
+\* An unrelated helper can open and close before the first source. Neither
+\* transition may consume the dormant gate that source must still arm.
+RosterOnly == [][(\E p \in Peers \ Sources : mode'[p] # mode[p]) =>
+                 UNCHANGED selecting]_selecting
 RoutesFirst == ~client.gap
 RemovedGone == ~client.missed
 Once == ~client.duplicate

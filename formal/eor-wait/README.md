@@ -11,7 +11,8 @@ checks the more detailed writer and injection histories.
 
 ## Two clocks, two decisions
 
-The selection gate starts dormant. Once armed it waits for current sessions,
+The selection gate starts dormant. Only a startup source can arm it.
+Once armed it waits for current sessions,
 not absent peers. After it releases, a late source can send routes right
 away. Only the marker toward a helper still waits for that source.
 
@@ -64,6 +65,8 @@ writer at a time: no receiver can read another receiver's outbound markers.
   marker. No bound is claimed on failed attempts. Progress requires timers
   to fire and the session to stay up for a successful service; it does not
   require a source to finish or stop flapping.
+- `RosterOnly` checks each transition: opening or closing a helper outside
+  the source roster leaves selection unchanged, even before any source opens.
 - `StartupWait` checks that editing the missing source leaves its FlowSpec
   entry in place until the next OPEN, deletion or timeout.
 - `RefreshProgress` checks one successful retry. A request waits for its
