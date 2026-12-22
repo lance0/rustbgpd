@@ -90,6 +90,10 @@ check-paced-work:
 check-reload-model:
     bash formal/reload/check.sh
 
+# Check when one neighbor may run (enable, limits, BFD, reload rollback) in TLC.
+check-neighbor-run-state:
+    bash formal/neighbor-run-state/check.sh
+
 # Check the pinned developer tooling versions.
 check-devtools:
     python3 scripts/check_developer_tooling.py --self-test

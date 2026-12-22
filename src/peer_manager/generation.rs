@@ -1356,6 +1356,7 @@ impl PeerManager {
         }
         for (prior, latch) in applied.hot_priors.into_iter().rev() {
             let peer = PeerKey::new(prior.address, prior.interface.clone());
+            let disabled = prior.restore_admin_enabled == Some(false);
             let step_reads = Self::unwind_read_admission(
                 &failures,
                 "a failed earlier restoration can leave neighbor state inconsistent",
@@ -1371,7 +1372,7 @@ impl PeerManager {
                 .await
             {
                 Ok(_) => {
-                    self.restore_max_prefix_latch(&peer, latch);
+                    self.restore_max_prefix_latch(&peer, latch, disabled);
                     self.drain_operator_queries(step_reads).await;
                 }
                 Err(error) => failures.push(format!("restore hot update {peer}: {error}")),
