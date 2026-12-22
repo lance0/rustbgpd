@@ -25,13 +25,24 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   gets the withdrawal as soon as its queue drains. Unicast needed a client in
   an update group; FlowSpec, IPv4, IPv6 and VPN, affected every client.
   Releases 0.88.0 and 0.89.0 have this defect, and earlier releases may too.
+- A removed FlowSpec rule no longer stays at a client whose session drops and
+  returns after a planned Graceful Restart. If an API-injected rule was
+  deleted, or its lease expired, around the time the client was disconnected,
+  rustbgpd did not send the withdrawal to the new session. A client with
+  Graceful Restart then kept the rule until rustbgpd sent End-of-RIB: when
+  startup route selection ended, at most the restart window
+  (`gr_restart_time`, 120 seconds by default), or when the End-of-RIB grace
+  window (`gr_eor_grace_time`) ended. The returning client now gets the
+  withdrawal right after its first routes, for IPv4, IPv6 and VPN FlowSpec. A
+  rule that is still injected is not withdrawn. Removed RTBH routes already
+  had this protection.
 
 ### Upgrade notes
 
 - There is no container image for 0.89.0. Its image build stopped when a
-  model test found the defect fixed here. Container users go from 0.88.0 to
-  0.89.1, and the 0.89.0 upgrade notes apply to them. The 0.89.0 binaries and
-  crates are published and stay available.
+  model test found the first defect listed above. Container users go from
+  0.88.0 to 0.89.1, and the 0.89.0 upgrade notes apply to them. The 0.89.0
+  binaries and crates are published and stay available.
 
 ## [0.89.0] — 2026-12-22
 
