@@ -2059,7 +2059,7 @@ fn teardown_report(
         RtrError::SessionIdMismatch { pdu, .. } => Some((0, pdu.clone(), "session ID mismatch")),
         // §5.12: invalid ASPA provider list → Error Code 9.
         RtrError::AspaProviderList { pdu } => Some((9, pdu.clone(), "ASPA provider list error")),
-        // 8210bis §9 / §12 code 10 ("Transport Error") is only defined from
+        // 8210bis §9 / §12 code 10 ("Transport Failure") is only defined from
         // RTR version 2 onward; §12 forbids sending error codes undefined
         // for the session's protocol version.
         RtrError::TransactionTimeout => (version >= crate::rtr_codec::RTR_VERSION_2).then_some((
