@@ -3044,6 +3044,12 @@ stale time is purged when its GR phase ends, or at session down if the GR
 capability does not list it. There is no per-family LLGR switch (see
 [RFC notes](rfc-notes.md#rfc-9494-5--per-afisafi-configuration)).
 
+A peer that lists a family with a zero Long-Lived Stale Time can still
+receive `LLGR_STALE` routes for that family from other peers. On reconnect,
+a listed zero does not shorten a running LLGR timer. Unrefreshed routes
+stay until End-of-RIB or the original deadline, whichever comes first.
+An LLGR capability without a GR capability is ignored.
+
 The effective LLGR stale time is `min(local llgr_stale_time, peer's per-family minimum)`.
 If that timer expires during replay, rustbgpd removes unrefreshed routes.
 Refreshed routes stay usable, but another reset before the family synchronizes

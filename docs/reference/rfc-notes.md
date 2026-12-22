@@ -1655,10 +1655,10 @@ capability is retained and enters the LLGR phase immediately: its routes
 become LLGR-stale, receive the `LLGR_STALE` community, and are swept at that
 family's Long-Lived Stale Time. Families in both capabilities run the GR phase
 first, unless the peer's Restart Time is zero: then every family skips it.
-A peer that sends a GR capability with an empty family list plus LLGR
-is LLGR-capable when at least one family has a non-zero Long-Lived Stale Time,
-and RFC 8538 Notification GR applies to its retention too. A family with both a
-zero Restart Time and a zero Long-Lived Stale Time gets no retention ("none of
+With an empty GR family list, only families with a positive Long-Lived
+Stale Time qualify for retention. RFC 8538 Notification GR applies to
+that retention too. A family with both a zero Restart Time and a zero
+Long-Lived Stale Time gets no retention ("none of
 these procedures would apply"). FRR's default helper-mode OPEN (a GR
 capability with no families and an LLGR capability with a zero stale time)
 therefore gets no route retention from rustbgpd. Notification GR is negotiated
@@ -1667,6 +1667,12 @@ still receives Hard Reset for protective max-prefix and BFD teardown. The
 Hard Reset encapsulates the original Cease reason and its data, preventing
 the helper from retaining rustbgpd's routes after protective teardown.
 An LLGR capability without any GR capability is ignored.
+
+A zero Long-Lived Stale Time does not remove a family from the capability.
+The peer can receive `LLGR_STALE` routes for that family (§4.3), without
+the `NO_EXPORT` and zero `LOCAL_PREF` applied to non-LLGR iBGP peers (§4.6).
+On reconnect, listing the family with a zero time leaves its original
+LLGR timer running until synchronization or expiry (§4.2).
 
 On re-establishment, a family already in the LLGR phase whose tuple the new
 LLGR capability omits, or whose new OPEN has no LLGR capability (or no GR

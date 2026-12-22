@@ -613,13 +613,15 @@ fn llgr_peer_keeps_llgr_stale_community() {
     ] {
         let mut session = make_test_session(65001, remote_asn);
         let mut negotiated = negotiated_session(remote_asn, false);
-        negotiated.peer_llgr_capable = capable;
-        negotiated.peer_llgr_families = vec![LlgrFamily {
-            afi,
-            safi: Safi::Unicast,
-            stale_time: 3600,
-            forwarding_preserved: false,
-        }];
+        if capable {
+            negotiated.peer_llgr_capable = true;
+            negotiated.peer_llgr_families.push(LlgrFamily {
+                afi,
+                safi: Safi::Unicast,
+                stale_time: 3600,
+                forwarding_preserved: false,
+            });
+        }
         session.negotiated = Some(Arc::new(negotiated));
         let mut route = make_route(100);
         AttrSet::edit(&mut route.attributes, |attrs| {

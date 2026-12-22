@@ -1684,6 +1684,14 @@ impl PeerSession {
                     // peer must carry false here.
                     let peer_enhanced_refresh =
                         neg.peer_route_refresh && neg.peer_enhanced_route_refresh;
+                    // A zero time still lists the family for export and for
+                    // a running LLGR timer on rejoin (RFC 9494 §§4.2–4.3).
+                    // Only the next retention period uses the eligibility flag.
+                    let negotiated_llgr_families = neg
+                        .peer_llgr_families
+                        .iter()
+                        .map(|f| (f.afi, f.safi))
+                        .collect();
                     let peer_llgr_families = if neg.peer_llgr_capable {
                         neg.peer_llgr_families.clone()
                     } else {
@@ -1850,17 +1858,7 @@ impl PeerSession {
                             .as_ref()
                             .map(|n| n.negotiated_orf_recv.clone())
                             .unwrap_or_default(),
-                        negotiated_llgr_families: self
-                            .negotiated
-                            .as_ref()
-                            .filter(|n| n.peer_llgr_capable)
-                            .map(|n| {
-                                n.peer_llgr_families
-                                    .iter()
-                                    .map(|f| (f.afi, f.safi))
-                                    .collect()
-                            })
-                            .unwrap_or_default(),
+                        negotiated_llgr_families,
                     };
                     let registration = rustbgpd_rib::update::ExportRegistration::new(
                         self.rib_peer(),

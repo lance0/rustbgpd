@@ -286,7 +286,6 @@ impl SessionExportProfile {
                 session
                     .negotiated
                     .as_ref()
-                    .filter(|neg| neg.peer_llgr_capable)
                     .map(|neg| {
                         neg.peer_llgr_families
                             .iter()
