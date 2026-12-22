@@ -1467,6 +1467,9 @@ impl PeerManager {
                                     .get_mut(&peer_key)
                                     .and_then(|m| m.pending_inbound.take())
                                 {
+                                    self.metrics.record_inbound_connection_drop(
+                                        rustbgpd_telemetry::reason_labels::InboundConnectionDropReason::SessionStateUnknown,
+                                    );
                                     info!(peer = %peer_addr, "primary state query timed out after BackToIdle; dropping inbound collision candidate");
                                     self.queue_notification_retirement(
                                         &peer_key,
