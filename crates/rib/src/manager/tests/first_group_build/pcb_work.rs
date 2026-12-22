@@ -630,8 +630,271 @@ fn crowded_prefix_losing_path_churn_still_joins() {
     assert_eq!(delivered_rows(&mut rx), [(prefix, peer_v4(OTHER))]);
 }
 
+// The only visible path alternates between two preferences, but never
+// wins in the Loc-RIB. Change A while B ranks and vice versa: neither the
+// per-key discard count nor the number of queued keys has to grow.
+async fn alternating_hidden_path_churn(paths: u32, gap: usize, messages: u16) {
+    use crate::ingest_budget::{FleetIngest, IngestBudget};
+
+    const ROWS: u16 = 6_000;
+    let (mut manager, tx, _) = fixture(ROWS);
+    manager.initial_member_replays.min_routes = None;
+    seed_crowded_prefixes(&mut manager, 2, paths, CLIENT_ASN);
+    let mut rx = register(&mut manager, 1, CLIENT_ASN);
+    assert!(manager.first_group_build.is_some());
+    let mut actor = Box::pin(manager.run_actor());
+    let mut tx = Some(tx);
+    let budget = IngestBudget::new();
+    let fleet = FleetIngest::new();
+    let mut sent = 0_u16;
+    let mut polls = 0_usize;
+    let mut seen = HashSet::new();
+    let mut first = None;
+    let mut markers = Vec::new();
+    let manager = poll_fn(|cx| {
+        assert!(
+            polls < 2 * gap * usize::from(messages),
+            "join did not settle"
+        );
+        if sent < messages && polls.is_multiple_of(gap) {
+            let prefix = prefixes(sent % 2)[0];
+            let losing = route(prefix, OTHER, 101 + u32::from((sent / 2) % 2));
+            let mut update = test_routes_received(peer_v4(OTHER), vec![losing]).metered(&budget);
+            let credit = fleet.rows_needed(&update);
+            if credit != 0 {
+                assert!(fleet.admit_or_queue(&mut update, credit).is_none());
+            }
+            tx.as_ref().unwrap().try_send(update).unwrap();
+            sent += 1;
+        }
+        polls += 1;
+        let result = actor.as_mut().poll(cx);
+        while let Ok(update) = rx.try_recv().map(delivered) {
+            assert!(update.unicast_withdrawals().next().is_none());
+            for row in update.announce.iter() {
+                first.get_or_insert((polls, sent));
+                let alternate = [prefixes(0)[0], prefixes(1)[0]].contains(&row.prefix);
+                assert_eq!(row.peer, peer_v4(if alternate { OTHER } else { SOURCE }));
+                seen.insert(row.prefix);
+            }
+            for &family in &update.end_of_rib {
+                assert_eq!(seen.len(), usize::from(ROWS));
+                markers.push((family, polls, sent));
+            }
+        }
+        if sent == messages && budget.unfinished() == 0 && !markers.is_empty() {
+            tx.take();
+        }
+        cx.waker().wake_by_ref();
+        result
+    })
+    .await;
+    assert!(manager.grouped_member_of(receiver(1)).is_some());
+    assert_eq!(seen, (0..ROWS).map(|i| prefixes(i)[0]).collect());
+    assert_eq!(markers.len(), 1);
+    assert_eq!(markers[0].0, DUAL[0]);
+    eprintln!("{paths} paths: first {first:?}, End-of-RIB {markers:?}");
+    assert_paced_fallbacks_where(
+        &manager.metrics,
+        |job| job == "per_client_best_build",
+        &[("per_client_best_build", "lag", 1.0)],
+    );
+    assert!(
+        markers[0].2 < messages,
+        "{paths} paths: first (poll, sent) = {first:?}, End-of-RIB = {markers:?}; waited out the feed"
+    );
+}
+
+// Fixed producer schedules, independent of discovery order and output.
+// A gap near one repair plus the two input polls keeps the tail alive.
+#[tokio::test(start_paused = true)]
+async fn actor_delivers_first_table_during_alternating_hidden_path_churn() {
+    Box::pin(alternating_hidden_path_churn(128, 18, 384)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn actor_delivers_first_table_during_crowded_hidden_path_churn() {
+    Box::pin(alternating_hidden_path_churn(1_024, 176, 96)).await;
+}
+
+// Discovery has handed its last page to the ranker. Leave a full repair
+// log behind it. Even the first eight crowded keys alone exceed a burst.
+fn lagging_founder(
+    keys: u16,
+) -> (
+    RibManager,
+    mpsc::Sender<RibUpdate>,
+    mpsc::Receiver<OutboundRouteUpdate>,
+) {
+    let (mut m, tx, _) = fixture(0);
+    seed(&mut m, keys, 1_024);
+    let rx = register(&mut m, 1, CLIENT_ASN);
+    m.advance_first_group_build();
+    assert!(m.loc_rib.registration_discovery_finished());
+    let rows = (0..u16::try_from(crate::loc_rib::REGISTRATION_REPAIR_LIMIT).unwrap())
+        .map(|i| route(prefixes(i + keys)[0], SOURCE, 200))
+        .collect();
+    m.handle_update(test_routes_received(peer_v4(SOURCE), rows));
+    drain_route_chunks(&mut m);
+    for _ in 0..SEAL_BUDGET {
+        assert!(!m.pcb_burst_due());
+        m.advance_first_group_build();
+    }
+    assert!(m.pcb_burst_due());
+    (m, tx, rx)
+}
+
+#[tokio::test(start_paused = true)]
+async fn crowded_repairs_bound_the_pause_and_give_primary_equal_turns() {
+    for keys in [8, 32] {
+        check_pause(keys);
+    }
+}
+
+fn check_pause(keys: u16) {
+    use crate::ingest_budget::IngestBudget;
+    use std::task::{Context, Waker};
+
+    let (mut m, tx, _rx) = lagging_founder(keys);
+    let rows = m.loc_rib.len();
+    let metrics = m.metrics.clone();
+    let (general, queries) = mpsc::channel(1);
+    m.query_rx = queries;
+    let (reply, mut count) = oneshot::channel();
+    general
+        .try_send(RibUpdate::QueryLocRibCount { reply })
+        .unwrap();
+    let mut actor = Box::pin(m.run_actor());
+    let mut poll = || {
+        assert!(
+            actor
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+    };
+
+    // Change an already queued key so the full log cannot overflow. Keep
+    // one real UPDATE waiting. It takes one receive and one route chunk.
+    let budget = IngestBudget::new();
+    let mut sent = 0;
+    let mut feed = || {
+        if budget.unfinished() == 0 {
+            let row = route(prefixes(keys)[0], OTHER, 300 + sent % 2);
+            tx.try_send(test_routes_received(peer_v4(OTHER), vec![row]).metered(&budget))
+                .unwrap();
+            sent += 1;
+        }
+    };
+    feed();
+    let mut work = Build::default();
+    for turn in 0..PAGE {
+        let before = snapshot();
+        poll();
+        work.record(&before, snapshot(), CHARGED);
+        assert_eq!(
+            tx.capacity(),
+            tx.max_capacity() - 1,
+            "early intake at {turn}"
+        );
+        if turn == 0 {
+            assert_eq!(count.try_recv(), Ok(rows));
+        }
+    }
+    assert_eq!(work.polls, PAGE);
+    assert!(work.peak["work_units"] <= CANDIDATE_BUDGET);
+    assert!(work.total["work_units"] <= PAGE * CANDIDATE_BUDGET);
+    eprintln!(
+        "{keys} keys: {} charged, peak {}",
+        work.total["work_units"], work.peak["work_units"]
+    );
+    // Normal service must start immediately, then alternate with at least
+    // one full burst's worth of ordinary build turns before priority recurs.
+    let normal = if keys == 32 { PAGE } else { 2 };
+    for turn in 0..normal {
+        feed();
+        poll();
+        assert_eq!(tx.capacity(), tx.max_capacity(), "FIFO held at {turn}");
+        assert_eq!(budget.unfinished(), 1 - turn % 2, "UPDATE at {turn}");
+        poll();
+    }
+    if keys == 32 {
+        feed();
+        for _ in 0..PAGE {
+            poll();
+            assert_ne!(tx.capacity(), tx.max_capacity());
+        }
+        poll();
+        assert_eq!(tx.capacity(), tx.max_capacity());
+    }
+    assert_paced_fallbacks_where(
+        &metrics,
+        |job| job == "per_client_best_build",
+        &[("per_client_best_build", "lag", 1.0)],
+    );
+}
+
+// The second discard leaves a partial heap to retire across the boundary.
+// The next attempt must not borrow the ordinary one-turn forced rank.
+#[test]
+fn twice_discarded_rank_is_still_paged_during_priority() {
+    let (mut m, _tx, _) = fixture(0);
+    seed(&mut m, 1, 1_024);
+    let mut rx = register(&mut m, 1, CLIENT_ASN);
+    let prefix = prefixes(0)[0];
+    let change = |m: &mut RibManager, pref| {
+        m.handle_update(test_routes_received(
+            peer_v4(OTHER),
+            vec![route(prefix, OTHER, pref)],
+        ));
+        drain_route_chunks(m);
+    };
+    m.advance_first_group_build();
+    change(&mut m, 101);
+    m.advance_first_group_build();
+    assert!(!m.loc_rib.registration_candidate_queued(&prefix));
+    m.handle_update(other_marker().1);
+    drain_route_chunks(&mut m);
+    for _ in 1..SEAL_BUDGET - 1 {
+        m.advance_first_group_build();
+    }
+    change(&mut m, 102);
+    m.advance_first_group_build();
+    assert!(m.pcb_burst_due());
+    let mut work = Build::default();
+    while m.pcb_burst_due() {
+        let before = snapshot();
+        m.advance_first_group_build();
+        work.record(&before, snapshot(), CHARGED);
+        assert!(work.polls <= PAGE);
+    }
+    assert!(work.peak["work_units"] <= CANDIDATE_BUDGET);
+    assert_eq!(work.total["first_pcb_gathered"], 1_024 + 1); // rank and marker
+    assert_eq!(work.total.get("pcb_forced_ranks").copied().unwrap_or(0), 0);
+    assert!(delivered_rows(&mut rx).contains(&(prefix, peer_v4(OTHER))));
+}
+
+#[test]
+fn cancelled_burst_releases_intake_before_retirement_finishes() {
+    let (mut m, _tx, _rx) = lagging_founder(8);
+    m.handle_update(RibUpdate::PeerDown {
+        peer: receiver(1),
+        session_id: 1,
+    });
+    m.advance_first_group_build();
+    assert!(!m.pcb_burst_due());
+    settle(&mut m);
+    assert!(m.grouped_member_of(receiver(1)).is_none());
+}
+
 #[test]
 fn two_alternating_repairs_cannot_starve_a_queued_rejoin() {
+    for prior in [0, SEAL_BUDGET - 1, SEAL_BUDGET] {
+        queued_rejoin_after(prior);
+    }
+}
+
+fn queued_rejoin_after(prior: usize) {
     let (mut m, _tx, _) = fixture(0);
     let _client = register(&mut m, 1, CLIENT_ASN);
     let _siblings = [2, 3].map(|n| {
@@ -658,26 +921,16 @@ fn two_alternating_repairs_cannot_starve_a_queued_rejoin() {
     m.handle_update(slow(1, false));
     let _founder = register(&mut m, 4, CLIENT_ASN);
     assert!(m.first_group_build.is_some());
-    for _ in 0..32 {
-        if m.slow_handoff.is_none() {
-            break;
-        }
-        m.advance_slow_handoff();
-    }
-    assert!(!m.slow_handoff_runnable());
     // Change B while A ranks and vice versa. Never invalidate the active
     // rank or fill even one page of the repair queue.
     let mut next = 0;
     let mut changes = 0;
-    for _ in 0..512 {
-        if m.slow_handoff_runnable() {
-            break;
-        }
+    let mut churn = |m: &mut RibManager| {
         let prefix = prefixes(next)[0];
         if !m.loc_rib.registration_candidate_queued(&prefix) {
             let losing = route(prefix, OTHER, 101 + (changes / 2) % 2);
             m.handle_update(test_routes_received(peer_v4(OTHER), vec![losing]));
-            drain_route_chunks(&mut m);
+            drain_route_chunks(m);
             changes += 1;
         }
         let queued = m.loc_rib.registration_candidate_queued(&prefix);
@@ -685,6 +938,33 @@ fn two_alternating_repairs_cannot_starve_a_queued_rejoin() {
         if queued && !m.loc_rib.registration_candidate_queued(&prefix) {
             next ^= 1;
         }
+    };
+    // Let the rejoin reach the head before lag, just before priority,
+    // or while priority is active. It must get its own full budget.
+    for _ in 0..512 {
+        if m.pcb_burst_due() || m.first_group_behind_turns().map(usize::from) == Some(prior) {
+            break;
+        }
+        churn(&mut m);
+    }
+    assert_eq!(m.pcb_burst_due(), prior == SEAL_BUDGET);
+    if prior < SEAL_BUDGET {
+        assert_eq!(m.first_group_behind_turns().map(usize::from), Some(prior));
+    }
+    for _ in 0..32 {
+        if m.slow_handoff.is_none() {
+            break;
+        }
+        m.advance_slow_handoff();
+    }
+    assert!(!m.slow_handoff_runnable());
+    for turn in 0..512 {
+        if m.slow_handoff_runnable() {
+            assert!(turn >= SEAL_BUDGET);
+            break;
+        }
+        assert!(!m.pcb_burst_due());
+        churn(&mut m);
     }
     assert!(changes > 2);
     assert!(

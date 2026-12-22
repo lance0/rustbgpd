@@ -8,7 +8,7 @@ use super::super::distribution::release_pcb::{
     CANDIDATES_PER_POLL, FirstGroupSelection, PreparedPcb,
 };
 use super::super::update_groups::{FirstPcbCommit, GroupRibOut};
-use super::RibManager;
+use super::{BEHIND_TURNS_BEFORE_SEAL, REGISTRATION_PAGE_SIZE, RibManager};
 use crate::manager::distribution::ExportMemo;
 
 /// Partial ranks of one prefix that input may discard before the build ranks
@@ -17,6 +17,17 @@ use crate::manager::distribution::ExportMemo;
 /// prefix whose losing paths keep changing would hold the founder forever.
 /// The forced rank costs that prefix's candidates once, not the table.
 pub(in crate::manager) const RANK_DISCARDS_BEFORE_FORCED: u8 = 2;
+
+/// A lone founder may borrow primary turns, never an unbounded rank.
+/// Once it has borrowed, even a new backlog must wait for equal service.
+#[derive(Default)]
+enum RepairPace {
+    #[default]
+    Watching,
+    Contended,
+    Burst(usize),
+    Sharing(usize),
+}
 
 #[derive(Default)]
 pub(super) struct FirstGroupPcb {
@@ -28,9 +39,64 @@ pub(super) struct FirstGroupPcb {
     // Partial ranks discarded per prefix, until that prefix commits.
     discarded: HashMap<Prefix, u8>,
     forced: bool,
+    pace: RepairPace,
 }
 
 impl FirstGroupPcb {
+    pub(super) fn boosting(&self) -> bool {
+        matches!(self.pace, RepairPace::Burst(_))
+    }
+
+    pub(super) fn reported_lag(&self) -> bool {
+        matches!(self.pace, RepairPace::Burst(_) | RepairPace::Sharing(_))
+    }
+
+    /// A waiting destination or rejoin has its own 64-turn handoff. Never
+    /// transfer a lone founder's lag to that waiter, or seal for the founder.
+    pub(super) fn set_contention(&mut self, waiting: bool, behind_turns: &mut u16) {
+        match (&self.pace, waiting) {
+            (RepairPace::Watching, true) => {
+                *behind_turns = 0;
+                self.pace = RepairPace::Contended;
+            }
+            (RepairPace::Contended, false) => {
+                *behind_turns = 0;
+                self.pace = RepairPace::Watching;
+            }
+            (RepairPace::Burst(_), true) => self.pace = RepairPace::Sharing(REGISTRATION_PAGE_SIZE),
+            _ => {}
+        }
+    }
+
+    /// Count actual build turns, not elapsed time or the number of keys.
+    /// Return true only on the first transition to priority in this build.
+    pub(super) fn finish_turn(&mut self, behind_turns: &mut u16, repairs: bool) -> bool {
+        match &mut self.pace {
+            RepairPace::Watching if repairs => {
+                *behind_turns += 1;
+                if *behind_turns == BEHIND_TURNS_BEFORE_SEAL {
+                    *behind_turns = 0;
+                    self.pace = RepairPace::Burst(REGISTRATION_PAGE_SIZE);
+                    return true;
+                }
+            }
+            RepairPace::Burst(left) => {
+                *left -= 1;
+                if *left == 0 {
+                    self.pace = RepairPace::Sharing(REGISTRATION_PAGE_SIZE);
+                }
+            }
+            RepairPace::Sharing(left) => {
+                *left = left.saturating_sub(1);
+                if *left == 0 && repairs {
+                    self.pace = RepairPace::Burst(REGISTRATION_PAGE_SIZE);
+                }
+            }
+            RepairPace::Watching | RepairPace::Contended => {}
+        }
+        false
+    }
+
     /// Take at most one discovery/repair page and share one candidate budget
     /// across its prefixes, including the receiver's control-index preparation.
     pub(super) fn advance(
@@ -72,10 +138,11 @@ impl FirstGroupPcb {
                 self.page.pop_front();
                 self.active = Some(prefix);
                 self.selection = FirstGroupSelection::default();
-                self.forced = self
-                    .discarded
-                    .get(&prefix)
-                    .is_some_and(|&discards| discards >= RANK_DISCARDS_BEFORE_FORCED);
+                self.forced = !self.boosting()
+                    && self
+                        .discarded
+                        .get(&prefix)
+                        .is_some_and(|&discards| discards >= RANK_DISCARDS_BEFORE_FORCED);
             }
             let prefix = self.active.expect("started prefix");
             // A queued repair owns a fresh pass over the current paths. Never

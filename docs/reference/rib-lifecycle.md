@@ -480,16 +480,26 @@ if needed. Any other session keeps its own Adj-RIB-Out.
       In an [actor test](../../formal/paced-work/README.md#what-the-actor-did-under-finite-input),
       back-to-back UPDATEs of 1,024 routes delayed both groups at about
       265,000 changes/s.
-    - With per-client best, a peer can keep changing a few prefixes
-      where route-server controls hide most paths from the client.
-      The RIB must rank the paths again even if the overall winner stays
-      the same. Alternating changes to two prefixes with 1,024 paths each
-      delayed the first table at about 333 changes/s with fixed gaps or
-      1,000/s with random gaps.
+    - With per-client best, changing a path that loses in the Loc-RIB can
+      still force the RIB to rank a prefix again for the client. After
+      discovery, a first member with no competing claim on the build slot
+      gets priority after 64 build turns with repairs queued. At a route
+      batch boundary, the RIB can defer other peers’ updates and other
+      registrations for up to 1,024 build turns. Each turn spends at most
+      128 candidate work units, including heap comparisons, projection and
+      retirement. There are no forced ranks during those turns. The RIB
+      still yields and serves operator reads between turns. Timers and
+      source departures keep their usual priority.
+      [Actor tests](../../crates/rib/src/manager/tests/first_group_build/pcb_work.rs)
+      deliver the first table and End-of-RIB while two prefixes with 128
+      or 1,024 paths each keep changing. More work can outlast the burst.
+      If it does, the RIB gives queued updates the next turn and resumes
+      normal sharing for at least 1,024 build turns before another burst.
+      This bounds the pause, not the time to join under arbitrary churn.
 
     Once the changes slow enough for the RIB to catch up, the clients
-    receive the rest of their tables and End-of-RIB. These rates are
-    estimates for the test setup, not thresholds for a live session.
+    receive the rest of their tables and End-of-RIB. The measured rate
+    above is an estimate for the test setup, not a live-session threshold.
 - *One-turn build.* Every other grouped session takes `ensure_group_table`:
   a walk of the whole Loc-RIB that stages every family the group owns.
   That includes grouped sessions with a configured role,
