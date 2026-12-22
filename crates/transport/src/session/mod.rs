@@ -918,18 +918,20 @@ struct ImportExcess {
 }
 
 impl ImportExcess {
-    // Let a buffered withdrawal run when RIB admission resumes. Even a
-    // session with no Hold Timer must eventually enforce the limit.
+    // Let withdrawals in the read buffer or socket run when input resumes.
+    // Even a session with no Hold Timer must eventually enforce the limit.
     const PARK_GRACE: Duration = Duration::from_secs(5);
 
     async fn wait(&mut self, parked: bool) {
-        let end = if parked {
-            self.deadline + Self::PARK_GRACE
-        } else {
-            self.deadline
-        };
-        if self.expires.deadline() != end {
-            self.expires.as_mut().reset(end);
+        let extended = self.expires.deadline() != self.deadline;
+        if parked && !extended {
+            self.expires
+                .as_mut()
+                .reset(self.deadline + Self::PARK_GRACE);
+        } else if !parked && extended && tokio::time::Instant::now() < self.deadline {
+            // Undo an early park, but never race a socket read against an
+            // already elapsed deadline once the grace period has started.
+            self.expires.as_mut().reset(self.deadline);
         }
         self.expires.as_mut().await;
     }
@@ -4094,7 +4096,7 @@ impl PeerSession {
                 // peer sends nothing after a joint policy/limit change.
                 () = async {
                     if let Some(excess) = import_excess {
-                        excess.wait(rib_parked).await;
+                        excess.wait(input_parked).await;
                     }
                 }, if import_excess.is_some() => {
                     self.import_excess = None;

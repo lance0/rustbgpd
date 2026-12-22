@@ -1929,74 +1929,118 @@ async fn another_joint_edit_keeps_the_first_replay_deadline() {
 
 #[tokio::test(start_paused = true)]
 async fn parked_import_replay_drains_buffered_withdrawals_but_cannot_wait_forever() {
-    for release in [true, false] {
-        let (mut session, mut rib, mut notices, _peer) =
-            notifying_session(mode_config(MaxPrefixAction::Shutdown)).await;
-        lower_with_import(&mut session).await;
-        session.timers.stop_all();
+    check_parked_replay(false, ReplayReply::Buffered).await;
+    check_parked_replay(false, ReplayReply::Blocked).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn import_replay_keeps_grace_for_socket_withdrawals_after_input_resumes() {
+    check_parked_replay(false, ReplayReply::Socket).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn import_replay_waits_for_ingest_credit_with_an_empty_backlog() {
+    check_parked_replay(true, ReplayReply::Socket).await;
+    check_parked_replay(true, ReplayReply::Blocked).await;
+}
+
+#[derive(PartialEq, Eq)]
+enum ReplayReply {
+    Buffered,
+    Socket,
+    Blocked,
+}
+
+async fn check_parked_replay(ingest_only: bool, reply: ReplayReply) {
+    use rustbgpd_rib::ingest_budget::{INGEST_BUDGET_ROUTES, IngestBudget};
+    let (mut session, mut rib, mut notices, mut peer) =
+        notifying_session(mode_config(MaxPrefixAction::Shutdown)).await;
+    lower_with_import(&mut session).await;
+    session.timers.stop_all();
+    while rib.try_recv().is_ok() {}
+    if ingest_only {
+        session.ingest_budget = Some(IngestBudget::new());
+        let mut batch = placeholder_routes_received();
+        let RibUpdate::RoutesReceived { withdrawn, .. } = &mut batch else {
+            unreachable!()
+        };
+        withdrawn.resize(INGEST_BUDGET_ROUTES, (Prefix::V4(v4_prefix(99)), 0));
+        session.deliver_routes_to_rib(batch).unwrap();
+        assert!(session.ingest_gate_closed && session.rib_backlog.is_empty());
+    } else {
         while session
             .rib_tx
             .try_send(placeholder_routes_received())
             .is_ok()
         {}
         session.send_to_rib(placeholder_routes_received()).unwrap();
-        for i in 1..=2 {
-            let frame = rustbgpd_wire::encode_message(&Message::Update(ipv4_withdraw(
-                v4_prefix(i),
-                0,
-                false,
-            )))
-            .unwrap();
-            session.read_buf.buf.extend_from_slice(&frame);
+    }
+    let withdrawals = [1, 2].map(|i| {
+        rustbgpd_wire::encode_message(&Message::Update(ipv4_withdraw(v4_prefix(i), 0, false)))
+            .unwrap()
+    });
+    if reply == ReplayReply::Buffered {
+        for frame in &withdrawals {
+            session.read_buf.buf.extend_from_slice(frame);
         }
-        let (commands, rx) = mpsc::channel(4);
-        session.commands = rx;
-        let actor = tokio::spawn(async move { session.run().await });
-        tokio::time::advance(rustbgpd_rib::ERR_REFRESH_TIMEOUT).await;
-        assert!(
-            tokio::time::timeout(Duration::from_secs(1), notices.recv())
-                .await
-                .is_err()
-        );
-        if release {
-            while rib.try_recv().is_ok() {}
-            tokio::time::timeout(Duration::from_secs(1), async {
-                let mut withdrawn = 0;
-                while withdrawn < 2 {
-                    if let RibUpdate::RoutesReceived {
-                        withdrawn: rows, ..
-                    } = rib.recv().await.unwrap().unmetered()
-                    {
-                        withdrawn += rows.len();
-                    }
-                }
-            })
+    }
+    let (commands, rx) = mpsc::channel(4);
+    session.commands = rx;
+    let actor = tokio::spawn(async move { session.run().await });
+    tokio::time::advance(rustbgpd_rib::ERR_REFRESH_TIMEOUT).await;
+    let second = Duration::from_secs(1);
+    assert!(tokio::time::timeout(second, notices.recv()).await.is_err());
+
+    if reply == ReplayReply::Blocked {
+        let notice = tokio::time::timeout(ImportExcess::PARK_GRACE, notices.recv())
             .await
             .unwrap();
-            tokio::time::advance(ImportExcess::PARK_GRACE).await;
-            let state =
-                crate::PeerHandle::query_state_with(commands.clone(), Duration::from_secs(1))
-                    .await
-                    .unwrap();
-            assert_eq!(state.fsm_state, SessionState::Established);
-            assert!(notices.try_recv().is_err());
-        } else {
-            let notice = tokio::time::timeout(ImportExcess::PARK_GRACE, notices.recv())
-                .await
-                .unwrap();
-            assert!(matches!(
-                notice,
-                Some(SessionNotification::MaxPrefixExceeded {
-                    count: 3,
-                    bound: 1,
-                    ..
-                })
-            ));
-            while rib.try_recv().is_ok() {}
+        assert!(matches!(
+            notice,
+            Some(SessionNotification::MaxPrefixExceeded {
+                count: 3,
+                bound: 1,
+                ..
+            })
+        ));
+        while rib.try_recv().is_ok() {}
+    } else {
+        while rib.try_recv().is_ok() {}
+        if reply == ReplayReply::Socket {
+            // Release at +1s. Hold the socket reply back until +2s so an
+            // immediate expiry on unpark cannot lose a random select race.
+            assert!(tokio::time::timeout(second, notices.recv()).await.is_err());
+            tokio::time::resume();
+            for frame in withdrawals {
+                peer.write_all(&frame).await.unwrap();
+            }
         }
-        drop(commands);
-        actor.await.unwrap().unwrap();
+        tokio::time::timeout(second, async {
+            let mut withdrawn = 0;
+            while withdrawn < 2 {
+                if let RibUpdate::RoutesReceived {
+                    withdrawn: rows, ..
+                } = rib.recv().await.unwrap().unmetered()
+                {
+                    withdrawn += rows.len();
+                }
+            }
+        })
+        .await
+        .unwrap();
+        if reply == ReplayReply::Socket {
+            tokio::time::pause();
+        }
+        tokio::time::advance(ImportExcess::PARK_GRACE).await;
+        let state = crate::PeerHandle::query_state_with(commands.clone(), second)
+            .await
+            .unwrap();
+        assert_eq!(state.fsm_state, SessionState::Established);
+        assert_eq!(state.prefix_count, 1);
+        assert!(notices.try_recv().is_err());
     }
+    drop(commands);
+    actor.await.unwrap().unwrap();
 }
 
 #[tokio::test(start_paused = true)]
