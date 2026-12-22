@@ -98,6 +98,10 @@ check-paced-work:
 check-reload-model:
     bash formal/reload/check.sh
 
+# Check who owns the kernel routes of [[fib_tables]] and BLACKHOLE in TLC.
+check-fib-ownership:
+    bash formal/fib-ownership/check.sh
+
 # Check when one neighbor may run (enable, limits, BFD, reload rollback) in TLC.
 check-neighbor-run-state:
     bash formal/neighbor-run-state/check.sh
@@ -121,6 +125,7 @@ check-update-groups:
 # Check how one connection to a neighbor takes over from another in TLC.
 check-session-takeover:
     bash formal/session-takeover/check.sh
+
 
 # Check the pinned developer tooling versions.
 check-devtools:

@@ -365,6 +365,10 @@ resolved.
   withdrawn-in-hold keys per peer or update group; keys past that limit are
   not recorded, so a deleted RTBH among them stays at the helper until
   its family's End-of-RIB. IPv4 and IPv6 share the per-helper allowance.
+  Injected FlowSpec rules use the same tracking and allowance. A deleted or
+  expired rule is withdrawn even when a received rule has the same match: the
+  received rule then follows at selection release, as for a client that
+  stayed connected.
   When a group stages local routes during the paged build for its first
   receiver, it visits its current exempt IPv4 keys before its IPv6 keys
   when collecting the carry. IPv4 can fill the remaining allowance.
@@ -807,14 +811,16 @@ resolved.
   - General FIB (`fib-owned.json`): the route must match the table ID,
     metric, prefix, next hop and `proto bgp`.
   - Blackhole (`blackhole-owned.json`): the route must match the prefix,
-    table 254 (main), `proto bgp` and the blackhole type. The metric is not
-    compared.
+    table 254 (main), `proto bgp`, the blackhole type and the daemon's metric
+    (0 for IPv4, 1024 for IPv6).
   - If another program on the same host writes `proto bgp` routes, give its
     routes a different table or metric from the general FIB entry. The
-    blackhole worker always uses the main table and ignores the metric, so
-    change the other program's protocol instead.
+    blackhole worker always uses the main table and one metric for each
+    address family, so change the other program's protocol or metric.
   - Linux keeps no other mark that tells the two routes apart. This is an
-    accepted limit, not a planned fix.
+    accepted limit, not a planned fix. Two
+    [models of route ownership](../../formal/fib-ownership/README.md) check
+    the rules around it.
 
 - **No DelayOpen timer.** RFC 4271 §8 optional. Not planned for v1.
 - **gRPC listener shape is restart-required; credential bytes rotate on

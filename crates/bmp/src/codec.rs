@@ -1568,4 +1568,50 @@ mod tests {
         assert_eq!(afi, 1);
         assert_eq!(msg[stat_offset + 6], 1); // SAFI
     }
+
+    #[test]
+    fn non_as4_global_peer_keeps_v_l_and_o_flags_with_a() {
+        let mut info = sample_peer_info();
+        info.is_as4 = false;
+        info.is_ipv6 = true;
+        info.is_post_policy = true;
+        info.is_rib_out = true;
+        let msg = encode_route_monitoring(&info, &[0; 23], None, BmpVersion::V3);
+        assert_eq!(
+            msg[BMP_COMMON_HEADER_LEN + 1],
+            PEER_FLAG_V | PEER_FLAG_L | PEER_FLAG_A | PEER_FLAG_O
+        );
+    }
+
+    #[test]
+    fn large_asymmetric_opens_and_peer_down_pdu_encode() {
+        let info = sample_peer_info();
+        let local_open = vec![0xA1; 70];
+        let remote_open = vec![0xB2; 200];
+        let peer_up = encode_peer_up(
+            &info,
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            179,
+            12_345,
+            &local_open,
+            &remote_open,
+            BmpVersion::V3,
+        );
+        verify_common_header(&peer_up, BMP_MSG_PEER_UP);
+        assert_eq!(
+            peer_up.len(),
+            BMP_COMMON_HEADER_LEN + PER_PEER_HEADER_LEN + 20 + local_open.len() + remote_open.len()
+        );
+
+        let peer_down = encode_peer_down(
+            &info,
+            &PeerDownReason::LocalNotification(vec![0xC3; 100].into()),
+            BmpVersion::V3,
+        );
+        verify_common_header(&peer_down, BMP_MSG_PEER_DOWN);
+        assert_eq!(
+            peer_down.len(),
+            BMP_COMMON_HEADER_LEN + PER_PEER_HEADER_LEN + 1 + 100
+        );
+    }
 }

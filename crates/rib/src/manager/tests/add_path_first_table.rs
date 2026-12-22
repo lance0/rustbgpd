@@ -646,6 +646,7 @@ fn a_resync_ends_a_paged_table_with_its_cause() {
     rig.manager.handle_update(RibUpdate::RefreshPeerOutbound {
         peer: rig.peer,
         reply,
+        done: None,
     });
     result.try_recv().unwrap().unwrap();
     rig.read();
@@ -1063,6 +1064,7 @@ fn random_events_between_pages_leave_an_exact_table() {
                     rig.manager.handle_update(RibUpdate::RefreshPeerOutbound {
                         peer: rig.peer,
                         reply,
+                        done: None,
                     });
                 }
                 10 => {

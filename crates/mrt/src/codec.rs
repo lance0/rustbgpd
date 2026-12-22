@@ -4583,4 +4583,223 @@ mod tests {
             assert!(buf.is_empty(), "buffer must be restored on error");
         }
     }
+
+    #[test]
+    fn sort_cancellable_by_merges_runs_and_handles_two_elements() {
+        let budget = WarmSnapshotBudget::new(
+            Instant::now() + Duration::from_mins(1),
+            Arc::new(AtomicBool::new(false)),
+            1 << 20,
+        );
+        let mut values = vec![1_u32, 0];
+        sort_cancellable_by(&mut values, Some(&budget), u32::cmp).unwrap();
+        assert_eq!(values, vec![0, 1]);
+
+        let mut values: Vec<u32> = (0..600).map(|index| (index * 37) % 257).collect();
+        let mut expected = values.clone();
+        expected.sort_unstable();
+        sort_cancellable_by(&mut values, Some(&budget), u32::cmp).unwrap();
+        assert_eq!(values, expected);
+    }
+
+    #[test]
+    fn budget_checks_temporary_allocation_and_buffer_check_honors_cancellation() {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let budget = WarmSnapshotBudget::new(
+            Instant::now() + Duration::from_mins(1),
+            Arc::clone(&cancelled),
+            4,
+        );
+        assert!(matches!(
+            budget.check_temporary_allocation(5),
+            Err(WarmSnapshotBudgetError::SizeLimitExceeded {
+                attempted: 5,
+                cap: 4
+            })
+        ));
+        cancelled.store(true, Ordering::Release);
+        let mut bytes = Vec::new();
+        let buffer = EncodeBuffer::new(&mut bytes, Some(&budget));
+        assert!(matches!(
+            buffer.check(),
+            Err(EncodeError::WarmSnapshotBudget(
+                WarmSnapshotBudgetError::Cancelled
+            ))
+        ));
+    }
+
+    #[test]
+    fn record_buffer_keeps_attribute_scratch_and_accepts_exact_cap() {
+        let mut scratch = Vec::with_capacity(128);
+        scratch.extend_from_slice(&[7; 32]);
+        let mut bytes = Vec::new();
+        let mut buffer = EncodeBuffer::record(&mut bytes, 4, scratch);
+        assert_eq!(buffer.attr_scratch.len(), 32);
+        buffer.extend_from_slice(&[1, 2, 3, 4]).unwrap();
+        assert_eq!(buffer.len(), 4);
+    }
+
+    #[test]
+    fn synthesize_evpn_attributes_keeps_route_attributes_and_next_hop() {
+        let peer = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        let mut route = make_evpn_macip(peer, peer);
+        route.next_hop = "2001:db8::1".parse().unwrap();
+        route.link_local_next_hop = Some("fe80::1".parse().unwrap());
+        route.attributes = AttrSet::new(vec![PathAttribute::Med(42)]);
+        let attrs = synthesize_evpn_attributes(&route);
+        assert!(attrs.contains(&PathAttribute::Med(42)));
+        assert!(attrs.iter().any(|attr| match attr {
+            PathAttribute::MpReachNlri(mp) => {
+                mp.afi == Afi::L2Vpn
+                    && mp.safi == Safi::Evpn
+                    && mp.next_hop == route.next_hop
+                    && mp.link_local_next_hop == route.link_local_next_hop
+                    && mp.evpn_announced.is_empty()
+            }
+            _ => false,
+        }));
+    }
+
+    #[test]
+    fn debug_unique_attribute_check_uses_length_bounds() {
+        if !cfg!(debug_assertions) {
+            return;
+        }
+        let mut below_limit = vec![0_u8; usize::from(u16::MAX) - 1];
+        below_limit[..6].copy_from_slice(&[0x40, 1, 0, 0x40, 1, 0]);
+        assert!(
+            std::panic::catch_unwind(|| debug_assert_unique_attribute_types(&below_limit)).is_err()
+        );
+        let mut at_limit = vec![0_u8; usize::from(u16::MAX)];
+        at_limit[..6].copy_from_slice(&[0x40, 1, 0, 0x40, 1, 0]);
+        assert!(
+            std::panic::catch_unwind(|| debug_assert_unique_attribute_types(&at_limit)).is_err()
+        );
+        let mut above_limit = vec![0_u8; usize::from(u16::MAX) + 1];
+        above_limit[..6].copy_from_slice(&[0x40, 1, 0, 0x40, 1, 0]);
+        assert!(
+            std::panic::catch_unwind(|| debug_assert_unique_attribute_types(&above_limit)).is_ok()
+        );
+    }
+
+    #[test]
+    fn encode_prefix_bytes_accepts_maximum_lengths() {
+        let v4 = Prefix::V4(Ipv4Prefix {
+            addr: Ipv4Addr::BROADCAST,
+            len: 32,
+        });
+        let v6 = Prefix::V6(Ipv6Prefix {
+            addr: Ipv6Addr::from([0xFF; 16]),
+            len: 128,
+        });
+        for (prefix, expected_len) in [(v4, 1 + 4), (v6, 1 + 16)] {
+            let mut bytes = Vec::new();
+            let mut buffer = EncodeBuffer::new(&mut bytes, None);
+            encode_prefix_bytes(&mut buffer, &prefix).unwrap();
+            assert_eq!(buffer.len(), expected_len);
+        }
+    }
+
+    #[test]
+    fn warm_snapshot_rejects_scoped_route_and_evpn_link_local_companion() {
+        let peer_addr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        let peer = make_peer(peer_addr, 64_501);
+        let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24));
+        let mut route = make_route(prefix, peer_addr, peer_addr);
+        route.next_hop_scope = Some(Box::new(rustbgpd_rib::route::NextHopScope {
+            interface: Arc::from("eth0"),
+            ifindex: 7,
+        }));
+        assert!(matches!(
+            encode_warm_snapshot(
+                Ipv4Addr::new(10, 0, 0, 1),
+                "generation-1",
+                std::slice::from_ref(&peer),
+                &[route],
+                &[],
+                1_700_000_000,
+                &[],
+            ),
+            Err(EncodeError::UnsupportedWarmRouteProfile { .. })
+        ));
+
+        let mut evpn = make_evpn_macip(peer_addr, peer_addr);
+        evpn.next_hop = "2001:db8::1".parse().unwrap();
+        evpn.link_local_next_hop = Some("fe80::1".parse().unwrap());
+        assert!(matches!(
+            encode_warm_snapshot(
+                Ipv4Addr::new(10, 0, 0, 1),
+                "generation-1",
+                &[peer],
+                &[],
+                &[evpn],
+                1_700_000_000,
+                &[],
+            ),
+            Err(EncodeError::UnsupportedWarmRouteProfile { .. })
+        ));
+    }
+
+    #[test]
+    fn streaming_live_unicast_groups_same_prefix_and_uses_current_time() {
+        let wall = || {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            u32::try_from(now).unwrap()
+        };
+        let before = wall();
+        let collector = Ipv4Addr::new(1, 2, 3, 4);
+        let peers = [
+            make_peer("192.0.2.1".parse().unwrap(), 65_001),
+            make_peer("192.0.2.2".parse().unwrap(), 65_002),
+        ];
+        let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24));
+        let routes = [
+            make_route(prefix, peers[0].peer_addr, peers[0].peer_addr),
+            make_route(prefix, peers[1].peer_addr, peers[1].peer_addr),
+        ];
+        let mut encoder = StreamingEncoder::new(collector, &peers, 1_700_000_000, 4096).unwrap();
+        let mut bytes = Vec::new();
+        encoder.write_peer_index(&mut bytes).unwrap();
+        encoder.write_unicast(&routes, &mut bytes).unwrap();
+        let after = wall();
+        let rows: Vec<_> = crate::reader::SnapshotReader::new(&bytes)
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert!(
+                row.originated_time >= before,
+                "{} < {before}",
+                row.originated_time
+            );
+            assert!(
+                row.originated_time <= after,
+                "{} > {after}",
+                row.originated_time
+            );
+        }
+    }
+
+    #[test]
+    fn snapshot_accepts_maximum_peer_table() {
+        let peers: Vec<_> = (0..u16::MAX)
+            .map(|index| {
+                let addr = IpAddr::V4(Ipv4Addr::new(
+                    10,
+                    0,
+                    u8::try_from(index >> 8).unwrap(),
+                    u8::try_from(index & 0xFF).unwrap(),
+                ));
+                make_peer(addr, 65_000)
+            })
+            .collect();
+        let bytes =
+            encode_snapshot(Ipv4Addr::new(1, 2, 3, 4), &peers, &[], &[], 1_700_000_000).unwrap();
+        let reader = crate::reader::SnapshotReader::new(&bytes).unwrap();
+        assert_eq!(reader.peers().len(), peers.len());
+    }
 }

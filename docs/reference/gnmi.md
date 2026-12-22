@@ -203,6 +203,9 @@ Transaction and validation behavior:
 - The external-policy-input fence above applies even when the requested
   peer-group leaf itself is unrelated to policy; the executor would otherwise
   adopt the whole generated candidate snapshot.
+- A Set can leave a live dynamic session on its old policy or session settings
+  ([Which dynamic members are reset](reload-matrix.md#which-dynamic-members-are-reset)).
+  `SetResponse` has no field for this, so only the daemon log names the session.
 - If a candidate peer-group edit would affect a dynamic-neighbor range in a
   way that the transaction model cannot safely reshape (for example a range
   peer-group reassignment, or mixed policy/session impact), the transaction
