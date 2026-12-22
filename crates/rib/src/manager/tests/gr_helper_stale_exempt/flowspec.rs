@@ -7,6 +7,8 @@ use std::collections::HashMap;
 use super::*;
 use crate::route::{FlowSpecKey, FlowSpecRoute};
 
+mod held_learned;
+
 const SESSION: u64 = 82;
 
 /// When the rule is removed, relative to the client's flap and the hold.
