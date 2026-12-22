@@ -326,7 +326,9 @@ flowchart TD
 ```
 
 A new session registers at once on a quiet or small RIB. On a large busy
-one an ordinary registration waits behind queued input. A session
+one an ordinary registration waits behind queued input: for a bounded number
+of turns if its table goes out in pages, otherwise until a turn finds no
+input queued. A session
 eligible for the paced build (single-best unicast, or policy-free eBGP
 per-client best, first member of its group)
 is deferred on any large RIB, busy or quiet, and builds the group table
@@ -344,8 +346,20 @@ decides between three cases:
   the registration in the `PeerUp` turn.
 - *Ordinary deferred registration.* With at least 10,000 routes and
   queued work, the registration is queued. Queued registrations complete
-  one at a time, only when no route batch or primary input is waiting, so
-  a sustained feed holds them back.
+  one at a time when no route batch or primary input is waiting. Input that
+  never pauses cannot hold back a client whose group table is ready and
+  goes out in pages (the paged replay below). After every 64 registration
+  turns that find input queued, the oldest such client registers at the next
+  turn with no route batch open. One client registers per 64 turns, so a
+  large fleet that reconnects under such input still joins slowly.
+  A client whose table goes out in one turn has no such bound, because that
+  turn would hold the queued input. It waits for a turn that finds no input
+  queued. Settings that cause this include Add-Path send, a BGP Role, an
+  outbound prefix limit, ORF, ORR, and most families other than IPv4 and
+  IPv6 unicast. A client that leaves loses its place
+  and the next one takes the turn. A new session or export policy is used
+  as it stands when the client registers. Tests:
+  [`join_wait.rs`](../../crates/rib/src/manager/tests/first_group_build/join_wait.rs).
 - *Cold paced build.* A session eligible for the paced build below (with
   at least 10,000 routes in the Loc-RIB) is deferred even when the actor
   is quiet, and its build does not wait for the queue to empty: one
@@ -356,9 +370,9 @@ decides between three cases:
   test `busy_primary_fifo_allows_successive_cold_groups_to_start_and_finish`
   in
   [`tests/first_group_build.rs`](../../crates/rib/src/manager/tests/first_group_build.rs)).
-  One table is built at a time. Sustained input therefore holds back the
-  ordinary deferred registrations but not the start and progress of these
-  builds; input that outruns a build still postpones its join (below).
+  One table is built at a time. Sustained input therefore does not hold
+  back the start and progress of these builds; input that outruns a build
+  still postpones its join (below).
 
 **Group or private.** The session's negotiated state and export chain are
 classified. A groupable session joins the group with its key, creating it
@@ -567,9 +581,11 @@ holds under [Restart](#restart)).
   lagging member.
   End-of-RIB follows the last page, at a route-batch
   boundary. A plain single-best member receives queued changes in order.
-  If it spends eight consecutive writer turns on those changes, new changes
+  Once it has spent eight writer turns on those changes, new changes
   use the scan's key repairs. The existing queue drains first, then the
   member resumes discovery and receives the current rows for repaired keys.
+  A page that sends the last repair can also send End-of-RIB, so changes that
+  arrive between any two turns do not hold the marker back.
   A per-client-best member's slot also follows its runner-up, and
   a route-server client's slot follows its own RFC 7947 view of the
   candidates: suppression and the prepend and scrub rewrite. Both can change
