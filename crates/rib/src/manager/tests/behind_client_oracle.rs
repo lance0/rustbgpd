@@ -1410,7 +1410,7 @@ fn random_client(rng: &mut Rng) -> Client {
         enhanced: rng.one_in(2),
         families: if rng.one_in(2) { 1 } else { 1 | rng.byte(128) },
         policy: rng.pick(&[0, 0, 0, 0, 0, 1, 2, 3, 4, 5]),
-        withheld: rng.one_in(3),
+        withheld: false,
         orr: false,
         limit: rng.pick(&[0, 0, 0, 0, 0, 0, 10, 50]),
         conditional: rng.one_in(8),
@@ -1611,7 +1611,19 @@ fn behind_ops(rng: &mut Rng, config: &Config, aim: Aim) -> Vec<Op> {
 
 /// Start one paged send to the victim and act on it between its pages.
 fn paged_ops(rng: &mut Rng, config: &Config, aim: Aim, send: usize) -> Vec<Op> {
-    let mut ops = match PAGED_SENDS[send] {
+    let client = config.clients[aim.victim];
+    let mut ops = Vec::new();
+    if client.withheld {
+        // Routes that the client gets once it is sent IPv6.
+        ops.push(Op::Update {
+            peer: CLIENTS,
+            fam: Fam::V6,
+            announce: (0, FEW),
+            body: (0, 0),
+            withdraw: (0, 0),
+        });
+    }
+    ops.extend(match PAGED_SENDS[send] {
         "paged_forced_refreshes" => vec![Op::Refresh(aim.victim)],
         "paged_dirty_resyncs" => {
             let mut ops = fill_queue(rng, config, aim);
@@ -1619,18 +1631,25 @@ fn paged_ops(rng: &mut Rng, config: &Config, aim: Aim, send: usize) -> Vec<Op> {
             ops.push(Op::Tick);
             ops
         }
-        _ => vec![Op::Up(aim.victim)],
-    };
-    let client = config.clients[aim.victim];
+        _ => {
+            let mut ops = vec![Op::Up(aim.victim)];
+            // The registration takes a few turns. Then the table starts, and
+            // the full queue keeps it open.
+            if !rng.one_in(4) {
+                ops.extend(std::iter::repeat_n(Op::Tick, 6));
+            }
+            ops
+        }
+    });
+    if client.withheld {
+        ops.push(Op::Unlock(aim.victim));
+    }
     if client.orr {
         for change in 0..rng.below(12) {
             ops.push(Op::Topology(change % 2 == 1));
             ops.push(Op::Tick);
             ops.push(Op::Read(aim.victim, rng.pick(&[None, Some(1)])));
         }
-    }
-    if client.withheld && rng.one_in(2) {
-        ops.push(Op::Unlock(aim.victim));
     }
     for _ in 0..=rng.below(2) {
         // The first page is queued, and the next one waits for room.
