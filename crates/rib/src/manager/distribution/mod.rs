@@ -8368,8 +8368,8 @@ impl RibManager {
                 // Queued is not delivered: a session ending first leaves an
                 // exempt row it withdrew stale at a GR helper, and this table
                 // will no longer name it. Read its provenance before the commit.
-                let queued_exempt_withdrawals: Vec<(Prefix, u32)> = if hold_active {
-                    withdraw
+                let queued_exempt_withdrawals: Vec<super::ExemptKey> = if hold_active {
+                    let unicast = withdraw
                         .iter()
                         .inspect(|_| checkpoint())
                         .filter(|(prefix, path_id)| {
@@ -8377,8 +8377,17 @@ impl RibManager {
                                 .local_export_source(prefix, *path_id)
                                 .is_some_and(|source| source.deferral_exempt)
                         })
-                        .copied()
-                        .collect()
+                        .map(|&key| key.into());
+                    let rules = flowspec_withdraw
+                        .iter()
+                        .inspect(|_| checkpoint())
+                        .filter(|key| {
+                            rib_out
+                                .get_flowspec(key)
+                                .is_some_and(|route| route.peer == LOCAL_PEER)
+                        })
+                        .map(|key| key.clone().into());
+                    unicast.chain(rules).collect()
                 } else {
                     Vec::new()
                 };
