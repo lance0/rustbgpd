@@ -4962,11 +4962,12 @@ local rule, leased or not
 While deferral holds the FlowSpec family, only local rules are selection
 candidates: a re-injected rule is selected and sent to Established peers at
 once, and a peer whose session comes up later gets it in its initial table.
-Rules received from peers wait for the deferral to release. So does the
-family's End-of-RIB, so a Graceful Restart helper keeps the stale rules from
-the previous session until then. When deferral releases, the ordinary FlowSpec
-best-path order chooses between a local rule and a received rule with the
-same key; a received rule that wins replaces the local one on the wire, and
+Rules received from peers wait for the deferral to release, except that a rule
+already advertised when the deferral started stays while its source has it and
+the peer may have it. The family's End-of-RIB also waits, so a Graceful Restart
+helper keeps the stale rules from the previous session until then. When
+deferral releases, the ordinary FlowSpec best-path order chooses between a
+local rule and a received rule with the same key; a received rule that wins replaces the local one on the wire, and
 the local rule then reads `selected: false` and `not_selected`.
 
 `DeleteFlowSpec` removes only a rule added through `AddFlowSpec`; it never

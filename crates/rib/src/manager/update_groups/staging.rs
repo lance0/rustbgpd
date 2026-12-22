@@ -849,14 +849,16 @@ impl RibManager {
             labeled_filtered = per_client_best_result.policy_filtered;
         }
         self.replacement_checkpoint(true);
-        // The committed table forgets a withdrawn row's provenance; keep the
-        // exempt rows withdrawn outright while our End-of-RIB may be held,
-        // for a GR helper's flap.
+        // A replacement also erases the old exemption before we know
+        // whether the helper read the new row.
         if !speculative && self.helper_stale_may_hold_any() {
             let withdrawn = out
                 .deltas
                 .iter()
-                .filter(|delta| delta.new.is_none() && delta.withdrawn_exempt())
+                .filter(|delta| {
+                    !delta.local_source.is_some_and(|s| s.deferral_exempt)
+                        && delta.withdrawn_exempt()
+                })
                 .map(|delta| (delta.prefix, delta.path_id));
             self.record_hold_exempt_withdrawn(
                 super::super::HoldWithdrawOwner::Group(gid),

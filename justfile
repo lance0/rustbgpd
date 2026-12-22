@@ -130,6 +130,10 @@ check-owed-withdrawals:
 check-route-request:
     bash formal/route-request/check.sh
 
+# Check which injected rows survive a planned restart at each client.
+check-restart-hold:
+    bash formal/restart-hold/check.sh
+
 # Check how one connection to a neighbor takes over from another in TLC.
 check-session-takeover:
     bash formal/session-takeover/check.sh

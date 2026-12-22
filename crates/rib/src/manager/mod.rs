@@ -1555,11 +1555,10 @@ pub struct RibManager {
     /// intersects these with the member's actual admitted-key proof. Cleared
     /// on resync success.
     pending_extra_withdraws: HashMap<PeerId, update_groups::ExtraWithdraws>,
-    /// Exempt (RTBH, host or injected `FlowSpec`) keys withdrawn while our
-    /// End-of-RIB may be held (a selection gate or replay grace): per update
-    /// group, and per private receiver once its withdrawal is queued. A
-    /// session that ends before its queued withdrawal reaches the peer
-    /// leaves that row stale at a GR helper, and the group table or
+    /// Exempt (RTBH, host or injected `FlowSpec`) keys withdrawn or replaced
+    /// while End-of-RIB may be held (a selection gate or replay grace): per
+    /// update group and per receiver. A session that ends before the change
+    /// reaches the peer leaves that row stale at a GR helper. The group table or
     /// Adj-RIB-Out no longer names it. Bounded per owner by
     /// [`HELPER_STALE_EXEMPT_LIMIT`]; retired once nothing can hold that
     /// End-of-RIB.
@@ -2658,21 +2657,22 @@ const EXEMPT_FLOWSPEC: [(Afi, Safi); 4] = [
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum ExemptKey {
     Unicast(Prefix, u32),
-    /// Index in [`EXEMPT_FLOWSPEC`], then the rule.
-    FlowSpec(u8, Arc<(Option<RouteDistinguisher>, FlowSpecRule)>),
+    /// Family index, rule, and whether the ended session last advertised
+    /// a learned replacement. Only the carry, not the queue ledger, sets it.
+    FlowSpec(u8, Arc<(Option<RouteDistinguisher>, FlowSpecRule)>, bool),
 }
 
 impl ExemptKey {
     fn family(&self) -> (Afi, Safi) {
         match self {
             Self::Unicast(prefix, _) => prefix_family(prefix),
-            Self::FlowSpec(family, _) => EXEMPT_FLOWSPEC[usize::from(*family)],
+            Self::FlowSpec(family, ..) => EXEMPT_FLOWSPEC[usize::from(*family)],
         }
     }
 
     /// The `FlowSpec` key, if this is one.
     fn flowspec(&self) -> Option<FlowSpecKey> {
-        let Self::FlowSpec(family, rule) = self else {
+        let Self::FlowSpec(family, rule, _) = self else {
             return None;
         };
         Some(FlowSpecKey {
@@ -2680,6 +2680,13 @@ impl ExemptKey {
             rd: rule.0,
             rule: rule.1.clone(),
         })
+    }
+
+    fn with_replacement(mut self, learned: bool) -> Self {
+        if let Self::FlowSpec(_, _, replaced) = &mut self {
+            *replaced = learned;
+        }
+        self
     }
 
     /// The lowest possible key of the families after `family`.
@@ -2692,7 +2699,11 @@ impl ExemptKey {
             (_, Safi::Unicast) => 0,
             family => flowspec_index(family) + 1,
         };
-        Self::FlowSpec(next, Arc::new((None, FlowSpecRule { components: vec![] })))
+        Self::FlowSpec(
+            next,
+            Arc::new((None, FlowSpecRule { components: vec![] })),
+            false,
+        )
     }
 }
 
@@ -2709,7 +2720,11 @@ impl From<(Prefix, u32)> for ExemptKey {
 
 impl From<FlowSpecKey> for ExemptKey {
     fn from(key: FlowSpecKey) -> Self {
-        Self::FlowSpec(flowspec_index(key.family()), Arc::new((key.rd, key.rule)))
+        Self::FlowSpec(
+            flowspec_index(key.family()),
+            Arc::new((key.rd, key.rule)),
+            false,
+        )
     }
 }
 
