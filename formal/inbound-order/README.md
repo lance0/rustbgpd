@@ -14,6 +14,10 @@ client's table. For example, if a stale winner goes away at End-of-RIB
 and a second source then announces the prefix, the client must see the
 withdrawal. Comparing only the last winner would miss that error.
 
+[WaitingInput](WaitingInput.tla) is a second, smaller model for messages
+that wait [beside the queue](#messages-that-wait-beside-the-queue) while a
+table build owns the actor. The same command runs both.
+
 ## What the checks mean
 
 - `History` compares changes per prefix, including withdrawals, with one
@@ -76,7 +80,7 @@ including background routes); below that threshold it stays FIFO. The
 model rechecks eligibility at every seam, so it can also try orders lost
 to a one-time parking decision, a read budget or a missed opportunity.
 It omits the hash index, queue capacity, timer cutoffs, staged session
-context, competing jobs, writer backpressure and transport. A refresh is
+context, competing jobs (the second model has one), writer backpressure and transport. A refresh is
 one complete answer, not a coalesced cohort or a request during a hold.
 
 **No outbound prefix limit.** With one free slot, admitting y before x can
@@ -88,6 +92,41 @@ is atomic here. Other families, Add-Path, policy changes, session collisions
 and the details of best-path ranking are outside this check.
 
 [The recipe](check.sh) requires examples of ordinary and paged passes,
-including two passes of the same head. It then removes one rule at a time.
+including two passes of the same head. For each model it then removes one
+rule at a time.
 Each negative run must violate its named invariant with TLC exit 12. A
 parse error, timeout or failure of a different property fails the recipe.
+
+## Messages that wait beside the queue
+
+An operator's policy change for A waits for a paged table build. A session
+end or a refresh from A must run after that change, but need not hold up
+other input. The reference applies the change and then every arrival at
+once. The other machine keeps up to two such messages in an ordered window
+and lets later input pass them. After the commit they return to the front
+of the queue. Both A and B send routes, refresh, finish their tables,
+disconnect and return. A can also open and close a refresh window.
+
+- `Tables` compares the received tables, stale sets, policy, selection gate
+  and both clients' tables when everything has settled.
+- `PerPeer` allows one exception to a session's own order: its routes and
+  End-of-RIB may pass its own waiting refresh. The first model has no such
+  exception, because there a refresh never leaves the queue.
+- `Answered` requires every answer to A to show the new policy.
+- `Release` forbids opening a restart's selection gate while a waiting
+  session end would start its peer over.
+- `Flow` requires that a route at the head never waits for the build unless
+  its own session has ended. A strict per-session order fails it.
+
+| Model | Rust |
+|---|---|
+| `Decision` | `first_group_order.rs`: `primary_intake_for`, `intake_for`, `reload_route_intake`, `marker_passes_retained_end`, `holds_earlier_input_of`, `first_group_writer_affects_peer` |
+| `Commit` | `first_group_order.rs`: `take_first_group_deferred_intent` |
+
+TLC explores four arrivals with a build of two pages. In half of the runs
+the reload builds its own table, which admits only routes. In half, a second
+change for another client keeps the window waiting after the first commit.
+The table is one visible prefix for A and two for B. The window holds two
+messages where Rust holds eight. The model leaves out a full window that
+also holds policy commands, refreshes that share an answer, an armed timer
+(which runs the window in place) and the routes a build repairs.
