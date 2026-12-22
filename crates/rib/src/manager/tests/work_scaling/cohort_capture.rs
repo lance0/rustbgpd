@@ -396,6 +396,64 @@ fn attribute_and_source_changes_keep_pool_positions_but_not_exclusions() {
 }
 
 #[test]
+fn cohort_recapture_does_not_make_an_old_pool_current() {
+    let mut f = fleet(5, false, None);
+    f.receivers[2..].iter_mut().for_each(Receiver::read);
+    // The first two writers hold the pool from before the insertion.
+    f.announce(external(), 0, 9, 1);
+    f.assert_all_missed_with_proof(&f.writers[..2]);
+    f.receivers[2..].iter_mut().for_each(Receiver::read);
+    // The next cohort can share that pool with a sparse addition. The
+    // last writer must still include the new key in its own proof.
+    let cohort = &f.writers[2..4];
+    assert_eq!(f.manager.capture_group_admitted_keys_batch(cohort), cohort);
+    assert!(
+        f.receivers[4]
+            .admitted
+            .contains_key(&Prefix::V4(prefix(9, 0)))
+    );
+    assert_eq!(
+        f.manager.capture_group_admitted_keys_batch(&[member(4)]),
+        [member(4)]
+    );
+    for index in 0..5 {
+        f.check_stopped_writer(index);
+    }
+}
+
+#[test]
+fn losing_paths_and_filtered_prefixes_do_not_hide_own_winners() {
+    let mut f = fleet(2, false, None);
+    let rows = f.rows();
+    let peer = member(0);
+    // Prefix 1 has an external winner, 9 is absent from the group, and
+    // 100 is ours. Multiple received paths still cost one probe per prefix.
+    let mut row = make_route(prefix(1, 0), Ipv4Addr::LOCALHOST);
+    set_peer(&mut row, peer);
+    let input = f.manager.ribs.get_mut(&peer).unwrap();
+    for id in 1..rows - OWN {
+        row.path_id = u32::try_from(id).unwrap();
+        input.insert(row.clone());
+    }
+    row.prefix = Prefix::V4(prefix(9, 0));
+    let probes = || {
+        slice_timing::group_work()
+            .get("capture_source_probes")
+            .copied()
+            .unwrap_or(0)
+    };
+    for (id, projections, expected) in [(1, 0, OWN + 2), (2, 2 * rows, 0)] {
+        row.path_id = id;
+        f.manager.ribs.get_mut(&peer).unwrap().insert(row.clone());
+        let before = probes();
+        f.check_capture(0, projections);
+        assert_eq!(probes() - before, expected);
+        f.check_stopped_writer(0);
+        f.manager.release_group_admitted_keys(peer);
+    }
+}
+
+#[test]
 fn changed_input_falls_back_without_building_another_pool() {
     for replace in [false, true] {
         let mut f = fleet(2, false, None);

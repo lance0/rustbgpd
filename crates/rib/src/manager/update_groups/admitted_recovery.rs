@@ -1715,14 +1715,19 @@ impl AdmittedRecovery {
             return Ok(None);
         }
         let own = group.source_counts.get(&peer).map_or(0, |n| n[0] + n[1]);
+        let table = &group.table;
+        // Losing paths and Add-Path siblings are harmless. Bound the search
+        // by the group size even if most of this peer's input was filtered.
         let input = if own == 0 {
             None
-        } else if let Some(rib) = ribs.get(&peer).filter(|rib| rib.len() == own) {
+        } else if let Some(rib) = ribs
+            .get(&peer)
+            .filter(|rib| (own..=table.len()).contains(&rib.len()))
+        {
             Some(rib)
         } else {
             return Ok(None);
         };
-        let table = &group.table;
         let keys = table.len() - own;
         let Some(handle) =
             self.share_group_capture_with_checkpoint(peer, hint, table, (keys, 0), checkpoint)?
@@ -1747,15 +1752,18 @@ impl AdmittedRecovery {
                 #[cfg(test)]
                 crate::manager::slice_timing::record_work("capture_source_probes", 1);
                 let (Some(row), Some(slot)) = table.lookup_route_and_handle(&prefix, 0) else {
-                    break;
+                    continue;
                 };
                 if row.peer != peer {
-                    break;
+                    continue;
                 }
                 let pos = snapshot.slot_positions[slot as usize] as usize;
                 debug_assert_eq!(snapshot.keys[pos], Key::Unicast(prefix, 0));
                 record.words[pos / 64] &= !(1 << (pos % 64));
                 cleared += 1;
+                if cleared == own {
+                    break;
+                }
             }
         }
         if cleared != own {
