@@ -810,6 +810,7 @@ mod tests {
                 vlans: vec![vlan_row(10)],
                 vlan_tunnels: vec![],
             });
+            link.port_ifindexes.push(7);
             let mut cache = cache_with("br100", link);
             cache.bind_local_mac_vlan_attribution(&instances);
             assert_eq!(probe_one(&inst, &cache), InstanceProbe::Ready);

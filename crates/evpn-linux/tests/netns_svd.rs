@@ -1240,6 +1240,31 @@ async fn vlan_bum_requires_one_action_per_ce_port() {
         );
     }
     ns.exec("bridge", &["vlan", "add", "vid", "1", "dev", "ce"]);
+    // An upper of the managed bridge that is a port of another bridge, where
+    // an operator turned flooding off.
+    ns.exec("ip", &["link", "add", "foreign", "type", "bridge"]);
+    ns.exec(
+        "ip",
+        &[
+            "link", "add", "link", "brvlan", "name", "upper", "type", "vlan", "id", "10",
+        ],
+    );
+    ns.exec("ip", &["link", "set", "upper", "master", "foreign"]);
+    ns.exec(
+        "bridge",
+        &[
+            "link",
+            "set",
+            "dev",
+            "upper",
+            "flood",
+            "off",
+            "mcast_flood",
+            "off",
+            "bcast_flood",
+            "off",
+        ],
+    );
     ns.exec(
         "bridge",
         &[
@@ -1376,6 +1401,14 @@ async fn check_vlan_bum() {
             } else {
                 assert_eq!(row.state, InstanceState::Ready, "{row:?}");
             }
+        }
+        let upper = Command::new("bridge")
+            .args(["-d", "link", "show", "dev", "upper"])
+            .output()
+            .unwrap();
+        let upper = String::from_utf8(upper.stdout).unwrap();
+        for flag in [" flood off", "mcast_flood off", "bcast_flood off"] {
+            assert!(upper.contains(flag), "{upper}");
         }
         for row in &report.bum_enforcement {
             assert_eq!(

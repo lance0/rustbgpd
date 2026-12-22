@@ -533,22 +533,9 @@ fn snapshot_vlan_targets(cache: &links::LinkCache, snapshot: &mut KernelSnapshot
             continue;
         };
         let vlans = snapshot.bum_vlans.entry(name.clone()).or_insert_with(|| {
-            let mut ports: Vec<_> = bridge
-                .port_vlan_inventory
-                .iter()
-                .filter(|p| !p.is_vxlan)
-                .map(|p| p.ifindex)
-                .collect();
             // A bound port without any VLAN rows is still a port of this
             // bridge. Never widen its segment to the other ports.
-            ports.extend(
-                cache
-                    .master_slaves_by_name
-                    .get(name)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|n| cache.bridge_ports_by_name.get(n).map(|p| p.ifindex)),
-            );
+            let mut ports = bridge.port_ifindexes.clone();
             ports.sort_unstable();
             ports.dedup();
             let older = |port| cache.older_vlan_rows.contains(&port);
