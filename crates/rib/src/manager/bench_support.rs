@@ -3115,6 +3115,14 @@ impl RibManager {
             peer_llgr_families: Vec::new(),
             llgr_stale_time: 0,
         });
+        self.bench_finish_source_departure();
+    }
+
+    /// Run the pages a retirement or a retention change left behind.
+    fn bench_finish_source_departure(&mut self) {
+        while self.source_departure.is_some() {
+            self.advance_source_departure();
+        }
     }
 
     /// Register a source's session 0 through the production
@@ -3749,6 +3757,7 @@ impl RibManager {
         let started = std::time::Instant::now();
         self.handle_update(update);
         while self.process_next_route_chunk() {}
+        self.bench_finish_source_departure();
         u64::try_from(started.elapsed().as_nanos()).expect("duration fits u64")
     }
 
@@ -3756,6 +3765,7 @@ impl RibManager {
     /// which promotes its stale routes to the LLGR phase when LLGR applies.
     pub fn bench_expire_gr_timer(&mut self, peer: PeerId) {
         self.sweep_gr_stale(peer);
+        self.bench_finish_source_departure();
     }
 
     /// `[unicast, labeled, VPN]` paths stored in `peer`'s Adj-RIB-In.
