@@ -3604,7 +3604,7 @@ impl PeerManager {
             PeerManagerCommand::HotUpdatePeer { config, reply } => {
                 let policy_routes_prior = self.installed_policy_routes_reachability();
                 let outcome = boxed(|| self.hot_update_peer_owned(config)).await;
-                if matches!(&outcome, OwnedHotUpdatePeerOutcome::Success) {
+                if matches!(&outcome, OwnedHotUpdatePeerOutcome::Success { .. }) {
                     self.reap_retired_policy_routes(&policy_routes_prior);
                 }
                 let _ = reply.send(outcome);

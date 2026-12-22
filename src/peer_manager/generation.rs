@@ -46,6 +46,9 @@ pub(crate) struct ReloadGenerationReceipt {
     pub(crate) replaced: usize,
     pub(crate) added: usize,
     pub(crate) removed: usize,
+    /// Peers this generation disabled whose sessions have not taken the stop
+    /// yet.
+    pub(crate) stops_pending: Vec<PeerKey>,
     /// The dataset handles the generation runs, when it bound changed
     /// contents to new ones instead of publishing them in place.
     pub(crate) datasets: Option<rustbgpd_policy::datasets::DatasetBindings>,
@@ -57,7 +60,11 @@ impl std::fmt::Display for ReloadGenerationReceipt {
             formatter,
             "policy_updated={} hot_updated={} replaced={} added={} removed={}",
             self.policy_updated, self.hot_updated, self.replaced, self.added, self.removed
-        )
+        )?;
+        if !self.stops_pending.is_empty() {
+            write!(formatter, " stops_pending={}", self.stops_pending.len())?;
+        }
+        Ok(())
     }
 }
 
@@ -604,12 +611,13 @@ impl PeerManager {
         conditional: rustbgpd_rib::ConditionalAdvertisementSet,
         dependents: Vec<DatasetDependent>,
     ) -> ReloadGenerationOutcome {
-        let receipt = ReloadGenerationReceipt {
+        let mut receipt = ReloadGenerationReceipt {
             policy_updated: resolved.policy_targets.len(),
             hot_updated: resolved.hot.len(),
             replaced: resolved.replace.len(),
             added: resolved.add.len(),
             removed: resolved.remove.len(),
+            stops_pending: Vec::new(),
             datasets: (changed_datasets.is_empty() && !loaded_datasets.is_empty())
                 .then(|| candidate.policy.dataset_bindings.clone()),
         };
@@ -808,7 +816,10 @@ impl PeerManager {
                 )
                 .await
             {
-                OwnedHotUpdatePeerOutcome::Success => {
+                OwnedHotUpdatePeerOutcome::Success { stop_pending } => {
+                    if stop_pending {
+                        receipt.stops_pending.push(peer);
+                    }
                     applied.hot_priors.push((prior, latch));
                     self.drain_operator_queries(OperatorReadAdmission::Served)
                         .await;
@@ -1358,7 +1369,7 @@ impl PeerManager {
                 )
                 .await
             {
-                Ok(()) => {
+                Ok(_) => {
                     self.restore_max_prefix_latch(&peer, latch);
                     self.drain_operator_queries(step_reads).await;
                 }

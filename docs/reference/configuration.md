@@ -1825,7 +1825,8 @@ makes no connection attempts, refuses inbound connections and reads 0 in
 Cease/Administrative Shutdown carrying `admin_down_reason` (inside a Cease /
 Hard Reset when the peer negotiated RFC 8538 Notification Graceful Restart),
 and clearing it enables the peer. The [reload matrix](reload-matrix.md#administrative-state)
-classifies both.
+classifies both, and says what the reload reports when a busy session has not
+taken the stop yet.
 
 The runtime `rbgp neighbor <addr> enable|disable` toggle stays transient (it
 is not persisted to the file). A reload acts only when the resolved
@@ -2078,8 +2079,9 @@ again:
   in `Init`, the session closes with Cease/BFD Down.
 
 A local operator disable or delete stops BGP through the normal neighbor
-lifecycle. Disabling a neighbor also drains BFD, even if the BGP stop
-command fails. The command still reports the failure. A disabled neighbor
+lifecycle. Disabling a neighbor also drains BFD, even if a busy BGP session
+has not taken the stop yet or the stop fails. The command reports either. A
+disabled neighbor
 retains no BFD hold across reload. On re-enable, strict mode waits for a
 fresh BFD handshake, unless the peer reports AdminDown.
 

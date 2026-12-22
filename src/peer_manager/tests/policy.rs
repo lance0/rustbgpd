@@ -2199,10 +2199,13 @@ async fn channel_full_disable_peer_returns_timeout_instead_of_wedging_manager() 
         result.is_err(),
         "full session command channel must surface as a failed disable, not a silent success"
     );
-    let err = format!("{}", result.unwrap_err());
+    let err = result.unwrap_err();
     assert!(
-        err.contains("timed out") && err.contains("stop"),
-        "error should preserve the channel-full stop timeout detail: {err}"
+        matches!(
+            err,
+            rustbgpd_api::peer_types::PeerLifecycleError::DeadlineExceeded(_)
+        ),
+        "the peer is disabled and its session has not stopped: {err:?}"
     );
     assert!(
         !mgr.peers

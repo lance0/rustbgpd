@@ -177,7 +177,7 @@ async fn owned_hot_export_chain_update_waits_past_rib_reply_timeout() {
         let _ = reply.send(Ok(()));
     });
     assert!(
-        matches!(outcome, OwnedHotUpdatePeerOutcome::Success),
+        matches!(outcome, OwnedHotUpdatePeerOutcome::Success { .. }),
         "{outcome:?}"
     );
     assert_eq!(

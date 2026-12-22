@@ -577,6 +577,9 @@ service NeighborService {
   rpc ListNeighbors(ListNeighborsRequest) returns (ListNeighborsResponse);
   rpc GetNeighborState(GetNeighborStateRequest) returns (NeighborState);
   rpc EnableNeighbor(EnableNeighborRequest) returns (EnableNeighborResponse);
+  // Disable one neighbor and stop its session with Cease / Administrative
+  // Shutdown. DEADLINE_EXCEEDED can mean that the neighbor is disabled and
+  // its busy session has not taken the stop yet; the stop stays queued.
   rpc DisableNeighbor(DisableNeighborRequest) returns (DisableNeighborResponse);
   rpc SoftResetIn(SoftResetInRequest) returns (SoftResetInResponse);
   rpc RefreshOutbound(RefreshOutboundRequest) returns (RefreshOutboundResponse);

@@ -9827,7 +9827,7 @@ impl PeerManager {
                     )
                     .await
                 {
-                    Ok(()) => {
+                    Ok(_) => {
                         self.restore_max_prefix_latch(&restored, latch);
                         self.drain_operator_queries(step_reads).await;
                     }
