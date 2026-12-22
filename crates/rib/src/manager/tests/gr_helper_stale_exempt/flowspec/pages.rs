@@ -8,6 +8,8 @@ use crate::manager::tests::work_scaling::{Work, checkpoints_in};
 use crate::manager::{ExemptKey, HELPER_STALE_EXEMPT_LIMIT, HelperStaleExempt, HoldWithdrawOwner};
 use crate::outbound_credit::CHUNK_ROWS;
 
+const HELPERS: [Ipv4Addr; 2] = [OBSERVER, Ipv4Addr::new(192, 0, 2, 90)];
+
 fn carry(keys: &BTreeSet<ExemptKey>) -> HelperStaleExempt {
     HelperStaleExempt {
         ended: mpsc::channel(1).0.downgrade(),
@@ -390,4 +392,90 @@ fn another_helpers_window_survives_retirement_until_its_own_deadline() {
     m.expire_eor_grace(later);
     drain_unicast_release(&mut m);
     assert_eq!(remaining(&m), 0);
+}
+
+/// Owners kept by a later window free nothing: looking them up is the work.
+#[test]
+fn owner_lookups_spend_the_retirement_page() {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let later = deadline + Duration::from_secs(10);
+    let kept = 3 * CHUNK_ROWS;
+    let helpers: Vec<_> = (0..=kept).map(|i| peer_v4(host(200, i).addr)).collect();
+    let mut m = RibManager::new(
+        mpsc::channel(1).1,
+        dummy_query_rx(),
+        None,
+        None,
+        BgpMetrics::new(),
+    )
+    .with_eor_grace(crate::EorGraceConfig {
+        peers: helpers
+            .iter()
+            .enumerate()
+            .map(|(i, &peer)| crate::EorGracePeerConfig {
+                peer: peer.into(),
+                deadline: if i == 0 { deadline } else { later },
+                families: vec![FAMILY],
+            })
+            .collect(),
+        replay_owners: vec![],
+    });
+    for &peer in &helpers {
+        m.helper_stale_exempt.insert(peer, carry(&gone(1)));
+    }
+    let checks = |work: &Work| work.get("helper_stale_retire").copied().unwrap_or(0);
+    let mut peak = checks(&checkpoints_in(|| m.expire_eor_grace(deadline)));
+    while m.unicast_release_runnable() {
+        peak = peak.max(checks(&checkpoints_in(|| m.advance_unicast_release())));
+    }
+    // One checkpoint per lookup, and one more for the record it frees.
+    assert!(peak <= CHUNK_ROWS + 1, "{peak} owners in one turn");
+    assert_eq!(remaining(&m), kept);
+}
+
+#[test]
+fn group_ledger_outlives_another_members_window() {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let later = deadline + Duration::from_secs(10);
+    let mut m = RibManager::new(
+        mpsc::channel(1).1,
+        dummy_query_rx(),
+        None,
+        None,
+        BgpMetrics::new(),
+    )
+    .with_eor_grace(crate::EorGraceConfig {
+        peers: [(HELPERS[0], later), (HELPERS[1], deadline)]
+            .map(|(ip, deadline)| crate::EorGracePeerConfig {
+                peer: peer_v4(ip).into(),
+                deadline,
+                families: vec![FAMILY],
+            })
+            .to_vec(),
+        replay_owners: vec![],
+    });
+    let (tx, mut rx, _) = register(&mut m, SESSION, true, false);
+    let _other = register_peer(&mut m, HELPERS[1], 90, true, false, false);
+    let mut rib = PeerRib::new();
+    inject_rtbh(&mut m, host(1, 0));
+    drain_resync_ticks(&mut m);
+    apply(&mut rx, &mut rib, None);
+    assert_eq!(rib.len(), 1);
+    // A full writer refuses this member's withdrawal.
+    let full = occupy(&tx);
+    delete(&mut m, host(1, 0));
+    let ledger = HoldWithdrawOwner::Group(m.grouped_member_of(peer_v4(OBSERVER)).unwrap());
+    assert!(m.hold_exempt_withdrawn.contains_key(&ledger));
+    m.expire_eor_grace(deadline);
+    drain_unicast_release(&mut m);
+    assert!(
+        m.hold_exempt_withdrawn.contains_key(&ledger),
+        "the group's record was freed inside the later window"
+    );
+    clean_end(&mut m, SESSION);
+    drop((full, rx));
+    let (_, mut rx, _) = register(&mut m, SESSION + 1, true, false);
+    drain_resync_ticks(&mut m);
+    assert_eq!(apply(&mut rx, &mut rib, None), 0, "End-of-RIB stays held");
+    assert!(rib.is_empty(), "the client still has {rib:?}");
 }

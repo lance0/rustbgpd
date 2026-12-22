@@ -384,7 +384,9 @@ resolved.
   A large recheck or cleanup takes several turns. All helpers share a
   budget of 1,024 keys per turn. Other neighbors' updates can run between
   pages. If the hold ends first, End-of-RIB clears any stale rows still
-  waiting for withdrawal.
+  waiting for withdrawal. A shutdown while these turns are still running drops
+  the withdrawals not sent yet: the client keeps those rows stale until the
+  next process sends End-of-RIB.
   Injected FlowSpec rules use the same tracking and allowance. A deleted or
   expired rule is withdrawn even when a received rule has the same match: the
   received rule then follows at selection release, as for a client that
