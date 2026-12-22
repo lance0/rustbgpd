@@ -1093,16 +1093,16 @@ struct ActorState {
     /// Same fingerprint-equality semantics as the BUM map: a new
     /// desired state for the same ifindex clears the suppression.
     ac_gate_permanent_failures: BTreeMap<u32, DataplaneOp>,
-    /// AC ports whose last `SetAcPortState` returned `Unconfirmed`,
-    /// mapped to the bound interface name observed when the write was sent.
-    ac_gate_unconfirmed: BTreeMap<u32, String>,
+    /// AC ports whose last `SetAcPortState` returned `Unconfirmed`. Port
+    /// identity lives in `last_ac_gate_managed`, which keeps them as blocked.
+    ac_gate_unconfirmed: BTreeSet<u32>,
     /// Whether the most recent `drain()` confirmed every BUM and AC-gate
     /// bridge-port restore (never `Clean` while any port remained unknown or
     /// failed to restore).
     last_drain_ports: PortDrainOutcome,
     /// AC ports under gate management as of the last reconcile pass
-    /// (ifindex → desired blocked). Used ONLY to restore ports that
-    /// *leave* management to `BR_STATE_FORWARDING` (ES/binding
+    /// (ifindex → name, bridge and desired blocked). Used ONLY to
+    /// restore ports that *leave* management to `BR_STATE_FORWARDING` (ES/binding
     /// removed, redundancy mode flipped, shutdown) — never for
     /// change detection, which diffs desired against the *observed*
     /// port state each pass because the kernel rewrites bridge-port
@@ -1218,7 +1218,7 @@ struct ActorState {
     /// entered the plan (`None` when the snapshot named no bridge port for
     /// it). Linux resets the flags of a port that joins a bridge, so the ones
     /// that this actor wrote end with the port's stay in that bridge. See
-    /// [`Self::forget_moved_bum_ports`].
+    /// [`Self::forget_moved_ports`].
     last_bum_ports: BTreeMap<u32, Option<(String, u32)>>,
     /// IP-VRF routes as last reported. The next read is compared with them.
     last_ip_vrf_routes: HashMap<IpVrfId, Vec<LocalIpRouteObservation>>,
@@ -1477,7 +1477,7 @@ impl ActorState {
             hidden_ports: HiddenPorts::default(),
             ac_gate_retry: RetrySchedule::new(),
             ac_gate_permanent_failures: BTreeMap::new(),
-            ac_gate_unconfirmed: BTreeMap::new(),
+            ac_gate_unconfirmed: BTreeSet::new(),
             last_drain_ports: PortDrainOutcome::Clean,
             last_ac_gate_managed: BTreeMap::new(),
             warned_unresolved_ac_gates: BTreeSet::new(),
@@ -1550,21 +1550,22 @@ impl ActorState {
     /// Whether `ifindex` is still the port, and in the bridge, that it was
     /// recorded as.
     fn same_bum_port(&self, ifindex: u32, snapshot: &KernelSnapshot) -> bool {
-        let ports = &snapshot.bridge_ports;
         match self.last_bum_ports.get(&ifindex) {
             None => true,
-            Some(None) => !ports.values().any(|port| port.ifindex == ifindex),
-            Some(Some((name, bridge))) => ports
-                .get(name)
-                .is_some_and(|port| (port.ifindex, port.bridge) == (ifindex, *bridge)),
+            Some(None) => !snapshot
+                .bridge_ports
+                .values()
+                .any(|port| port.ifindex == ifindex),
+            Some(Some((name, bridge))) => snapshot.shows_port(ifindex, name, *bridge),
         }
     }
 
     /// Forget every port that a complete link list no longer shows as recorded:
     /// it is gone, another link has its ifindex, or it moved to another bridge.
-    /// Its flags are not this actor's any more and must not be restored. If it
-    /// is planned again, it starts afresh, without the old backoff or refusals.
-    fn forget_moved_bum_ports(&mut self, snapshot: &KernelSnapshot) {
+    /// Its flags and state are not this actor's any more and must not be
+    /// restored. If it is planned again, it starts afresh, without the old
+    /// backoff or refusals.
+    fn forget_moved_ports(&mut self, snapshot: &KernelSnapshot) {
         let ports = self.last_bum_ports.keys().copied();
         let moved: Vec<u32> = ports
             .filter(|&ifindex| !self.same_bum_port(ifindex, snapshot))
@@ -1578,6 +1579,19 @@ impl ActorState {
             self.bum_permanent_failures.remove(&ifindex);
             self.current_apply_failures
                 .remove(&CurrentFailureKey::Bum(ifindex));
+        }
+        let ports = self.last_ac_gate_managed.iter();
+        let moved: Vec<u32> = ports
+            .filter(|&(&i, port)| !snapshot.shows_port(i, &port.interface, port.bridge))
+            .map(|(&ifindex, _)| ifindex)
+            .collect();
+        for ifindex in moved {
+            self.last_ac_gate_managed.remove(&ifindex);
+            self.ac_gate_unconfirmed.remove(&ifindex);
+            self.ac_gate_retry.record_success(ifindex);
+            self.ac_gate_permanent_failures.remove(&ifindex);
+            self.current_apply_failures
+                .remove(&CurrentFailureKey::AcGate(ifindex));
         }
     }
 
@@ -1635,7 +1649,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
 
     #[cfg(test)]
     pub(crate) fn ac_gate_unconfirmed_ifindexes(&self) -> Vec<u32> {
-        self.state.ac_gate_unconfirmed.keys().copied().collect()
+        self.state.ac_gate_unconfirmed.iter().copied().collect()
     }
 
     /// Run the actor loop until shutdown.
@@ -2569,28 +2583,6 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             .collect();
         self.prune_missing_bridge_port_permanent_failures(&snapshot, &port_names);
         self.forget_refusals_of_other_port_states(&new_bum_plan, &ac_resolution.managed, &snapshot);
-        // On a complete dump, a port that replaced an earlier link under the
-        // same ifindex must not inherit the old port's confirmed state,
-        // backoff, or permanent failure suppression. BUM ports: see
-        // `forget_moved_bum_ports`.
-        if !snapshot.link_dump_incomplete {
-            for (&ifindex, managed) in &ac_resolution.managed {
-                let replaced = self
-                    .state
-                    .last_ac_gate_managed
-                    .get(&ifindex)
-                    .is_some_and(|prior| prior.interface != managed.interface);
-                if replaced {
-                    self.state.last_ac_gate_managed.remove(&ifindex);
-                    self.state.ac_gate_unconfirmed.remove(&ifindex);
-                    self.state.ac_gate_retry.record_success(ifindex);
-                    self.state.ac_gate_permanent_failures.remove(&ifindex);
-                    self.state
-                        .current_apply_failures
-                        .remove(&CurrentFailureKey::AcGate(ifindex));
-                }
-            }
-        }
 
         let prior_bum_plan: Vec<crate::bum_filter::BumPortFlagPlan> = self
             .state
@@ -2733,7 +2725,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         if self.config.apply_bum_enforcement {
             for change in ac_resolution.ops.iter().chain(ac_restore.iter()) {
                 if snapshot.link_dump_incomplete
-                    && self.state.ac_gate_unconfirmed.contains_key(&change.ifindex)
+                    && self.state.ac_gate_unconfirmed.contains(&change.ifindex)
                 {
                     continue;
                 }
@@ -3022,23 +3014,13 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         && let Some(port) = self.state.last_ac_gate_managed.get(&op.ifindex)
                         && port.blocked
                     {
-                        new_managed.insert(
-                            op.ifindex,
-                            crate::ac_gate::AcGateManagedPort {
-                                interface: port.interface.clone(),
-                                blocked: true,
-                            },
-                        );
+                        new_managed.insert(op.ifindex, port.clone());
                     }
                 }
-                for (&ifindex, interface) in &self.state.ac_gate_unconfirmed {
-                    new_managed.insert(
-                        ifindex,
-                        crate::ac_gate::AcGateManagedPort {
-                            interface: interface.clone(),
-                            blocked: true,
-                        },
-                    );
+                for &ifindex in &self.state.ac_gate_unconfirmed {
+                    if let Some(port) = self.state.last_ac_gate_managed.get(&ifindex) {
+                        new_managed.insert(ifindex, port.clone());
+                    }
                 }
                 if snapshot.link_dump_incomplete {
                     for (&ifindex, port) in &self.state.last_ac_gate_managed {
@@ -4095,7 +4077,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     || snapshot.hold_bum_port(*key)
             });
             self.state.ac_gate_retry.retain(|key| {
-                planned_ac_gate.contains(key) || self.state.ac_gate_unconfirmed.contains_key(key)
+                planned_ac_gate.contains(key) || self.state.ac_gate_unconfirmed.contains(key)
             });
             self.state
                 .managed_retry
@@ -4327,19 +4309,19 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                                 self.state.last_bum_ports.insert(*ifindex, port);
                             }
                             DataplaneOp::SetAcPortState { ifindex, .. } => {
-                                let interface = snapshot
-                                    .bridge_ports
-                                    .iter()
-                                    .find(|(_, port)| port.ifindex == *ifindex)
-                                    .map(|(name, _)| name.clone())
-                                    .or_else(|| {
-                                        self.state
-                                            .last_ac_gate_managed
-                                            .get(ifindex)
-                                            .map(|port| port.interface.clone())
-                                    });
-                                if let Some(interface) = interface {
-                                    self.state.ac_gate_unconfirmed.insert(*ifindex, interface);
+                                let mut ports = snapshot.bridge_ports.iter();
+                                if let Some((name, port)) =
+                                    ports.find(|(_, port)| port.ifindex == *ifindex)
+                                {
+                                    self.state.ac_gate_unconfirmed.insert(*ifindex);
+                                    self.state.last_ac_gate_managed.insert(
+                                        *ifindex,
+                                        crate::ac_gate::AcGateManagedPort {
+                                            interface: name.clone(),
+                                            bridge: port.bridge,
+                                            blocked: true,
+                                        },
+                                    );
                                 }
                             }
                             _ if is_fdb_write(op) => {
@@ -9057,7 +9039,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         if snapshot.link_dump_incomplete {
             return;
         }
-        self.state.forget_moved_bum_ports(snapshot);
+        self.state.forget_moved_ports(snapshot);
         self.settle_unconfirmed_bum_ports(snapshot, new_bum_plan);
         self.settle_unconfirmed_ac_ports(snapshot, ac_resolution);
     }
@@ -9139,25 +9121,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         snapshot: &KernelSnapshot,
         ac_resolution: &crate::ac_gate::AcGateResolution,
     ) {
-        let ac_keys: Vec<(u32, String)> = self
-            .state
-            .ac_gate_unconfirmed
-            .iter()
-            .map(|(&ifindex, interface)| (ifindex, interface.clone()))
-            .collect();
-        for (ifindex, expected_interface) in ac_keys {
-            let Some(observed) = snapshot
-                .bridge_ports
-                .get(&expected_interface)
-                .filter(|port| port.ifindex == ifindex)
-            else {
-                self.state.ac_gate_unconfirmed.remove(&ifindex);
-                self.state.last_ac_gate_managed.remove(&ifindex);
-                self.state.ac_gate_retry.record_success(ifindex);
-                self.state.ac_gate_permanent_failures.remove(&ifindex);
-                self.state
-                    .current_apply_failures
-                    .remove(&CurrentFailureKey::AcGate(ifindex));
+        let ac_keys: Vec<u32> = self.state.ac_gate_unconfirmed.iter().copied().collect();
+        for ifindex in ac_keys {
+            let mut ports = snapshot.bridge_ports.values();
+            let Some(observed) = ports.find(|port| port.ifindex == ifindex) else {
                 continue;
             };
             let managed_desired = ac_resolution.managed.get(&ifindex).map(|p| p.blocked);
@@ -9186,15 +9153,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 }
             } else if let Some(state) = observed.state {
                 self.state.ac_gate_unconfirmed.remove(&ifindex);
-                if state == crate::ac_gate::BR_STATE_DISABLED {
-                    self.state.last_ac_gate_managed.insert(
-                        ifindex,
-                        crate::ac_gate::AcGateManagedPort {
-                            interface: expected_interface,
-                            blocked: true,
-                        },
-                    );
-                } else if managed_desired.is_none() {
+                if state != crate::ac_gate::BR_STATE_DISABLED && managed_desired.is_none() {
                     self.state.last_ac_gate_managed.remove(&ifindex);
                 }
             }
@@ -9236,7 +9195,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 .last_ac_gate_managed
                 .iter()
                 .filter_map(|(&ifindex, port)| port.blocked.then_some(ifindex))
-                .chain(self.state.ac_gate_unconfirmed.keys().copied())
+                .chain(self.state.ac_gate_unconfirmed.iter().copied())
                 .collect()
         } else {
             BTreeSet::new()
@@ -9276,9 +9235,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             let mut port_restore_incomplete = false;
             // A port may have been replaced after the last pass, with its
             // ifindex taken by an unrelated link. Revalidate each restore
-            // against a fresh complete snapshot, under the drain timeout: the
-            // AC gate by its bound interface name, BUM by the name and bridge
-            // the ifindex had when it entered the plan. A restore whose
+            // against a fresh complete snapshot, under the drain timeout, by the
+            // recorded name and bridge of the ifindex. A restore whose
             // identity cannot be confirmed, including every restore when the
             // dump fails or is interrupted, is skipped rather than aimed at an
             // unknown device, and shutdown does not report a clean restore.
@@ -9309,7 +9267,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             let mut bum_restore_ops = Vec::new();
             let mut ac_gate_restore_ops = Vec::new();
             if let Some(snapshot) = port_snapshot.as_ref() {
-                self.state.forget_moved_bum_ports(snapshot);
+                self.state.forget_moved_ports(snapshot);
                 for ifindex in bum_candidates {
                     let unconfirmed = self.state.bum_unconfirmed.contains(&ifindex);
                     if !unconfirmed && !self.state.last_bum_plan.contains_key(&ifindex) {
@@ -9338,25 +9296,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     });
                 }
                 for ifindex in ac_candidates {
-                    let expected_interface = self
-                        .state
-                        .ac_gate_unconfirmed
-                        .get(&ifindex)
-                        .map(String::as_str)
-                        .or_else(|| {
-                            self.state
-                                .last_ac_gate_managed
-                                .get(&ifindex)
-                                .map(|port| port.interface.as_str())
-                        });
-                    let observed = expected_interface
-                        .and_then(|interface| snapshot.bridge_ports.get(interface))
-                        .filter(|port| port.ifindex == ifindex);
-                    let Some(observed) = observed else {
-                        self.state.last_ac_gate_managed.remove(&ifindex);
-                        self.state.ac_gate_unconfirmed.remove(&ifindex);
-                        self.state.ac_gate_retry.record_success(ifindex);
-                        self.state.ac_gate_permanent_failures.remove(&ifindex);
+                    let port = self.state.last_ac_gate_managed.get(&ifindex);
+                    let Some(observed) =
+                        port.and_then(|port| snapshot.bridge_ports.get(&port.interface))
+                    else {
                         continue;
                     };
                     let already_restored = observed.state
@@ -9409,12 +9352,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 };
                 if let Err(e) = self.dataplane.apply(&op).await {
                     port_restore_incomplete = true;
-                    if matches!(e, DataplaneError::Unconfirmed(_))
-                        && let Some(port) = self.state.last_ac_gate_managed.get(&ifindex)
-                    {
-                        self.state
-                            .ac_gate_unconfirmed
-                            .insert(ifindex, port.interface.clone());
+                    if matches!(e, DataplaneError::Unconfirmed(_)) {
+                        self.state.ac_gate_unconfirmed.insert(ifindex);
                     }
                     tracing::warn!(error = %e, ?op, "AC-gate restore during drain failed");
                     // Best-effort, like the BUM restore above.
@@ -20526,11 +20465,11 @@ mod accepted_probe_tests {
         }
     }
 
-    /// `eth2` was suppressed in bridge 5. Where it is no longer planned, its
-    /// flooding comes back only while it is still in that bridge, whoever set
-    /// its flags in between.
+    /// The daemon blocked `eth2` in bridge 5: its flooding, or the whole port.
+    /// Once its segment is removed, the port is restored only while it is still
+    /// in that bridge, whoever blocked it in between.
     #[tokio::test(start_paused = true)]
-    async fn port_is_restored_only_in_the_bridge_where_it_was_suppressed() {
+    async fn port_is_restored_only_in_the_bridge_where_it_was_blocked() {
         #[derive(Clone, Copy, Debug, PartialEq)]
         enum End {
             Pass,
@@ -20539,33 +20478,32 @@ mod accepted_probe_tests {
             Shutdown,
             Crash,
         }
-        for (now_in, end) in [5, 9].into_iter().flat_map(|bridge| {
+        for (whole_port, now_in, end) in [false, true].into_iter().flat_map(|whole_port| {
             use End::{Crash, LostReply, Pass, Shutdown, Truncated};
-            [Pass, LostReply, Truncated, Shutdown, Crash].map(|end| (bridge, end))
+            let ends = [Pass, LostReply, Truncated, Shutdown, Crash];
+            [5, 9]
+                .into_iter()
+                .flat_map(move |bridge| ends.map(|end| (whole_port, bridge, end)))
         }) {
-            let case = format!("bridge {now_in}, {end:?}");
-            let intent = bum_intent_for_bridge("br100", rustbgpd_evpn::DfRole::NonDf);
-            let dp = crate::in_memory::InMemoryDataplane::new();
-            let mut handle = dp.handle();
-            let (mut actor, _intent_tx) = port_test_actor(dp, intent.clone());
+            let case = format!("whole port: {whole_port}, bridge {now_in}, {end:?}");
+            let (mut actor, mut handle, op, mut intent) = blocking_actor(whole_port);
             show_port(&handle, Some("eth2"));
             handle.set_bridge_port_bridge("eth2", 5);
             if end == End::LostReply {
-                handle.inject_lost_reply(suppress_eth2(), true);
+                handle.inject_lost_reply(op, true);
             }
             actor.reconcile_once_for_test().await;
-            assert!(eth2_is_suppressed(&handle), "{case}");
+            assert!(eth2_is_blocked(&handle, whole_port), "{case}");
 
             if end == End::Crash {
-                // The new process does not know who set the flags.
-                let dp = crate::in_memory::InMemoryDataplane::new();
-                handle = dp.handle();
-                actor = port_test_actor(dp, intent).0;
+                // The new process does not know who blocked the port.
+                (actor, handle, _, intent) = blocking_actor(whole_port);
             }
-            // No VXLAN device makes the port a planned one any more. In a new
-            // bridge, a new port starts flooding until another program stops it.
+            intent.send_replace(Arc::new(DataplaneIntent::empty()));
+            // In a new bridge, a new port starts out unblocked until another
+            // program blocks it.
             handle.set_links(port_test_bridge_links("br100", vec![]));
-            report_suppression(&handle);
+            block_eth2(&handle, whole_port);
             handle.set_bridge_port_bridge("eth2", now_in);
             let writes = handle.apply_count();
             tokio::time::advance(Duration::from_secs(1)).await;
@@ -20584,37 +20522,54 @@ mod accepted_probe_tests {
                 }
             }
             let restored = now_in == 5 && end != End::Crash;
-            assert_eq!(eth2_is_suppressed(&handle), !restored, "{case}");
+            assert_eq!(eth2_is_blocked(&handle, whole_port), !restored, "{case}");
             assert_eq!(handle.apply_count(), writes + usize::from(restored));
             assert!(actor.state.last_bum_plan.is_empty(), "{case}");
             assert!(actor.state.last_bum_ports.is_empty(), "{case}");
+            assert!(actor.state.last_ac_gate_managed.is_empty(), "{case}");
         }
     }
 
     /// The bridge is deleted and created again under its name, and `eth2` joins
-    /// it. The new bridge port starts out flooding and is suppressed once more,
-    /// also if the old one refused that for good.
+    /// it. The new bridge port starts out unblocked and is blocked once more,
+    /// also if the kernel refused that for good on the old one.
     #[tokio::test(start_paused = true)]
-    async fn port_of_a_recreated_bridge_is_suppressed_afresh() {
-        for refused in [false, true] {
-            let intent = bum_intent_for_bridge("br100", rustbgpd_evpn::DfRole::NonDf);
-            let dp = crate::in_memory::InMemoryDataplane::new();
-            let handle = dp.handle();
-            let (mut actor, _intent_tx) = port_test_actor(dp, intent);
+    async fn port_of_a_recreated_bridge_is_blocked_afresh() {
+        for (whole_port, refused) in [(false, false), (false, true), (true, false), (true, true)] {
+            let case = format!("whole port: {whole_port}, refused: {refused}");
+            let (mut actor, handle, op, _intent) = blocking_actor(whole_port);
             show_port(&handle, Some("eth2"));
             handle.set_bridge_port_bridge("eth2", 5);
             if refused {
-                assert_eq!(refused_writes(&mut actor, &handle).await, 3);
-            } else {
-                actor.reconcile_once_for_test().await;
+                handle.inject_failure_permission_denied(Some(op));
             }
+            actor.reconcile_once_for_test().await;
+            assert_eq!(eth2_is_blocked(&handle, whole_port), !refused, "{case}");
             show_port(&handle, Some("eth2"));
             handle.set_bridge_port_bridge("eth2", 9);
             let writes = handle.apply_count();
             actor.reconcile_once_for_test().await;
-            assert!(eth2_is_suppressed(&handle), "refused: {refused}");
-            assert_eq!(handle.apply_count(), writes + 1, "refused: {refused}");
-            assert!(actor.state.current_apply_failures.is_empty());
+            assert!(eth2_is_blocked(&handle, whole_port), "{case}");
+            assert_eq!(handle.apply_count(), writes + 1, "{case}");
+            assert!(actor.state.current_apply_failures.is_empty(), "{case}");
+        }
+    }
+
+    /// Block `eth2` like another program: its flooding, or the whole port.
+    fn block_eth2(handle: &crate::in_memory::InMemoryHandle, whole_port: bool) {
+        if whole_port {
+            handle.set_bridge_port("eth2", 10, Some(crate::ac_gate::BR_STATE_DISABLED));
+        } else {
+            report_suppression(handle);
+        }
+    }
+
+    fn eth2_is_blocked(handle: &crate::in_memory::InMemoryHandle, whole_port: bool) -> bool {
+        if whole_port {
+            let state = handle.kernel_snapshot().bridge_ports["eth2"].state;
+            state == Some(crate::ac_gate::BR_STATE_DISABLED)
+        } else {
+            eth2_is_suppressed(handle)
         }
     }
 
@@ -20625,6 +20580,7 @@ mod accepted_probe_tests {
         ReconcileActor<crate::in_memory::InMemoryDataplane>,
         crate::in_memory::InMemoryHandle,
         DataplaneOp,
+        watch::Sender<Arc<DataplaneIntent>>,
     ) {
         let dp = crate::in_memory::InMemoryDataplane::new();
         let handle = dp.handle();
@@ -20639,8 +20595,8 @@ mod accepted_probe_tests {
             let role = rustbgpd_evpn::DfRole::NonDf;
             (bum_intent_for_bridge("br100", role), suppress_eth2())
         };
-        let (actor, _intent_tx) = port_test_actor(dp, intent);
-        (actor, handle, op)
+        let (actor, intent) = port_test_actor(dp, intent);
+        (actor, handle, op, intent)
     }
 
     /// Incomplete lists show and hide a port whose write keeps failing. The
@@ -20649,7 +20605,7 @@ mod accepted_probe_tests {
     #[tokio::test(start_paused = true)]
     async fn port_that_incomplete_lists_hide_keeps_its_backoff() {
         for (whole_port, hidden_every) in [(false, 2), (false, 3), (true, 2), (true, 3)] {
-            let (mut actor, handle, op) = blocking_actor(whole_port);
+            let (mut actor, handle, op, _intent) = blocking_actor(whole_port);
             for _ in 0..1000 {
                 handle.inject_failure_other(Some(op.clone()), "transient netlink error");
             }
@@ -20691,7 +20647,7 @@ mod accepted_probe_tests {
         for whole_port in [false, true] {
             for permanent in [false, true] {
                 let case = format!("whole port: {whole_port}, permanent: {permanent}");
-                let (mut actor, handle, op) = blocking_actor(whole_port);
+                let (mut actor, handle, op, _intent) = blocking_actor(whole_port);
                 show_port(&handle, Some("eth2"));
                 if permanent {
                     handle.inject_failure_permission_denied(Some(op));

@@ -1038,6 +1038,13 @@ impl KernelSnapshot {
             .any(|v| v.stale && v.ports.contains(&port))
     }
 
+    /// Whether `ifindex` is the bridge port `name` in the bridge with ifindex
+    /// `bridge`.
+    pub(crate) fn shows_port(&self, ifindex: u32, name: &str, bridge: u32) -> bool {
+        let port = self.bridge_ports.get(name);
+        port.is_some_and(|port| (port.ifindex, port.bridge) == (ifindex, bridge))
+    }
+
     /// Empty snapshot.
     #[must_use]
     pub fn new() -> Self {
