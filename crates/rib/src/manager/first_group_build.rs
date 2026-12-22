@@ -1207,7 +1207,22 @@ impl RibManager {
 
     /// Look at one waiter per busy turn. A second cold group, or a retry after
     /// overflow, can start under steady ingress without reordering warm joins.
+    /// Once per [`BEHIND_TURNS_BEFORE_SEAL`] turns, walk the queue for a client
+    /// whose table goes out in pages: input that never pauses would otherwise
+    /// hold it back for good.
     pub(super) fn advance_busy_first_group(&mut self, search: &mut usize) {
+        let behind = &mut self.initial_member_replays.registration_behind_turns;
+        *behind = behind.saturating_add(1);
+        // A queue that all waits for replay slots keeps its count until one
+        // frees.
+        if *behind >= BEHIND_TURNS_BEFORE_SEAL
+            && self.pending_route_batches.is_empty()
+            && self.registration_runnable()
+        {
+            self.initial_member_replays.registration_behind_turns = 0;
+            self.walk_pending_registrations(true);
+            return;
+        }
         if self.first_group_build.is_none() {
             // No cold build starts on a busy turn while any replay is due: a
             // retained intent or a held general head, with no writer and no
