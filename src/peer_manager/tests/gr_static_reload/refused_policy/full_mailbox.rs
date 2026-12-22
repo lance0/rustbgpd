@@ -1527,9 +1527,14 @@ async fn another_session_gets_in_between_two_members_ipv6_tables() {
                     // it can, and then another session sends a message.
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     order.push("table");
-                    other.send(RibUpdate::BeginClose).await.unwrap();
+                    other
+                        .send(RibUpdate::BeginClose {
+                            reply: tokio::sync::oneshot::channel().0,
+                        })
+                        .await
+                        .unwrap();
                 }
-                RibUpdate::BeginClose => order.push("other session"),
+                RibUpdate::BeginClose { .. } => order.push("other session"),
                 RibUpdate::QueryInstalledExportChain { reply, .. } if order.len() == 1 => {
                     let _ = reply.send(None);
                 }

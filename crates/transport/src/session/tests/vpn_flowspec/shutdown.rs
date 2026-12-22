@@ -32,20 +32,15 @@ fn local_rule((afi, safi): (Afi, Safi)) -> FlowSpecRoute {
     }
 }
 
-async fn check_wire(
-    session: &mut PeerSession,
-    rx: &mut mpsc::Receiver<OutboundRouteUpdate>,
-    socket: &mut TcpStream,
-    withdrawing: bool,
-) {
-    while let Ok(update) = rx.try_recv() {
-        session.test_drain_outbound(update).await;
-    }
-    session.enqueue_bulk(&Message::Keepalive).unwrap();
+async fn check_wire(socket: &mut TcpStream, withdrawing: bool) {
     let mut seen = HashSet::new();
     loop {
         let update = match read_message(socket).await {
-            Message::Keepalive => break,
+            Message::Keepalive if !withdrawing => break,
+            Message::Notification(notification) if withdrawing => {
+                assert_eq!(notification.code, NotificationCode::Cease);
+                break;
+            }
             Message::Update(update) => update.parse(true, false, &[]).unwrap(),
             other => panic!("unexpected message: {other:?}"),
         };
@@ -111,6 +106,7 @@ async fn close_before_retry(grouped: bool) {
     let (mut session, input) = session_with(families.clone());
     let (client, mut socket) = connected_stream_pair().await;
     session.test_install_stream(client);
+    enter_test_fsm_established(&mut session);
     session.publish_export_profile();
     let peer = PeerId::from_addr(session.peer_ip);
     let (_tx, queries) = mpsc::channel(8);
@@ -122,7 +118,7 @@ async fn close_before_retry(grouped: bool) {
         session_id: 1,
         encoder: session.export_encoder.clone(),
     });
-    let (sender, mut rx) = mpsc::channel(8);
+    let sender = session.outbound_tx.clone();
     manager.bench_timed_update(RibUpdate::PeerUp {
         supersedes: None,
         peer,
@@ -141,7 +137,7 @@ async fn close_before_retry(grouped: bool) {
         negotiated_orf_recv: if grouped { vec![] } else { vec![v4] },
         negotiated_llgr_families: vec![],
     });
-    while let Ok(update) = rx.try_recv() {
+    while let Ok(update) = session.outbound_rx.try_recv() {
         assert_ne!(update.end_of_rib, []);
     }
     let (reply, mut label) = oneshot::channel();
@@ -156,7 +152,11 @@ async fn close_before_retry(grouped: bool) {
         });
         result.try_recv().unwrap().unwrap();
     }
-    check_wire(&mut session, &mut rx, &mut socket, false).await;
+    while let Ok(update) = session.outbound_rx.try_recv() {
+        session.test_drain_outbound(update).await;
+    }
+    session.enqueue_bulk(&Message::Keepalive).unwrap();
+    check_wire(&mut socket, false).await;
     let slots: Vec<_> = sender
         .try_reserve_many(sender.capacity())
         .unwrap()
@@ -173,10 +173,20 @@ async fn close_before_retry(grouped: bool) {
         });
         result.try_recv().unwrap().unwrap();
     }
-    assert!(rx.is_empty());
     drop(slots);
-    manager.bench_timed_update(RibUpdate::BeginClose);
-    check_wire(&mut session, &mut rx, &mut socket, true).await;
+    // Stop the RIB between admission and dispatch. Closing the session
+    // here would drain an empty queue and send Cease without withdrawals.
+    let (reply, mut done) = oneshot::channel();
+    session
+        .rib_tx
+        .try_send(RibUpdate::BeginClose { reply })
+        .unwrap();
+    assert!(session.outbound_rx.is_empty());
+    assert_eq!(done.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+    manager.bench_drain_primary_updates();
+    done.try_recv().expect("close turn finished");
+    let _ = session.handle_command(PeerCommand::Shutdown).await;
+    check_wire(&mut socket, true).await;
 }
 
 #[tokio::test]

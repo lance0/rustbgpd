@@ -3547,7 +3547,11 @@ pub enum RibUpdate {
     /// envelope whose private rows withdraw (or move a key they withdraw)
     /// needs channel capacity only, not outbound credit, so the withdrawals
     /// reach the sessions ahead of their Cease.
-    BeginClose,
+    BeginClose {
+        /// Sent after the RIB has tried to queue the owed withdrawals,
+        /// not after the sessions have written them to the wire.
+        reply: oneshot::Sender<()>,
+    },
     /// Return a deleted neighbor's handle to the peer table, after the
     /// `PeerDeleted` that cleaned up its state. The peer manager sends it
     /// once the neighbor is gone for good (not across a reconfigure), so
@@ -5163,6 +5167,14 @@ pub enum RibUpdate {
 }
 
 impl RibUpdate {
+    /// For tests that dispatch the turn directly or only inspect intake.
+    #[cfg(test)]
+    pub(crate) fn test_begin_close() -> Self {
+        Self::BeginClose {
+            reply: oneshot::channel().0,
+        }
+    }
+
     /// Charge a route-bearing message to its session's `budget`, one route
     /// per announced or withdrawn entry of any family: a withdrawal fans out
     /// to as many receivers as an announcement. An ORF update costs the
@@ -5430,7 +5442,7 @@ impl RibUpdate {
             Self::PeerDown { .. } => RibActorTurnKind::PeerDown,
             Self::PeerDeleted { .. }
             | Self::LateSessionEnd(_)
-            | Self::BeginClose
+            | Self::BeginClose { .. }
             | Self::RetireEorGraceInterface { .. }
             | Self::ReleasePeer { .. }
             | Self::RebindPeer { .. }

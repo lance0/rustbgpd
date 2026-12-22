@@ -223,7 +223,7 @@ fn assert_close_withdraws(grouped: bool, families: &[(Afi, Safi)]) {
         assert_eq!(manager.grouped_member_of(*peer).is_some(), grouped);
         assert_eq!(manager.dirty_peers.contains(peer), !grouped, "{case}");
         let fallbacks = owing_fallbacks(&manager);
-        manager.handle_update(RibUpdate::BeginClose);
+        manager.handle_update(RibUpdate::test_begin_close());
         let updates = send_all(rx);
         let (announced, withdrawn) = sent(&updates);
         assert_eq!(announced, Vec::<String>::new(), "{case}");
@@ -280,7 +280,7 @@ fn rows_read(manager: &RibManager) -> usize {
 
 /// What `BeginClose` withdraws from the first of `receivers`.
 fn close_withdraws(manager: &mut RibManager, receivers: &mut [Stalled]) -> BTreeSet<String> {
-    manager.handle_update(RibUpdate::BeginClose);
+    manager.handle_update(RibUpdate::test_begin_close());
     let (announced, withdrawn) = sent(&send_all(&mut receivers[0].rx));
     assert_eq!(announced, Vec::<String>::new());
     withdrawn.into_iter().collect()
@@ -438,7 +438,7 @@ fn begin_close_reads_each_evicted_members_rules_once() {
         }
         evict(&mut manager, family, &mut stalled);
         let read = rows_read(&manager);
-        manager.handle_update(RibUpdate::BeginClose);
+        manager.handle_update(RibUpdate::test_begin_close());
         for receiver in &mut stalled {
             let (_, withdrawn) = sent(&send_all(&mut receiver.rx));
             assert_eq!(withdrawn.into_iter().collect::<BTreeSet<_>>(), both(family));
@@ -595,7 +595,7 @@ fn begin_close_walks_only_each_dirty_peers_sent_rules() {
         }
         let read = rows_read(&manager);
         let ((), work) = crate::manager::tests::grouped_move_work::measured(|| {
-            manager.handle_update(RibUpdate::BeginClose);
+            manager.handle_update(RibUpdate::test_begin_close());
         });
         assert_eq!(work.total("close rows walked"), expected);
         assert_eq!(work.total("resync winner rows"), 0);
@@ -616,7 +616,7 @@ fn begin_close_does_not_charge_a_full_writer_with_no_rules_to_check() {
     assert!(manager.owing(peer).is_none());
     manager.mark_outbound_dirty(peer);
     let before = refusals(&manager);
-    manager.handle_update(RibUpdate::BeginClose);
+    manager.handle_update(RibUpdate::test_begin_close());
     assert!((refusals(&manager) - before).abs() < f64::EPSILON);
 }
 
@@ -638,7 +638,7 @@ fn begin_close_covers_a_dirty_peers_live_flowspec_cursor_once() {
     change(&mut manager, family, [], [1], 0);
     drop(slots);
     let before = rows_read(&manager);
-    manager.handle_update(RibUpdate::BeginClose);
+    manager.handle_update(RibUpdate::test_begin_close());
     let updates = send_all(&mut receivers[0].rx);
     assert_eq!(rows_read(&manager) - before, 128);
     assert!(updates.iter().all(|update| update.end_of_rib.is_empty()));

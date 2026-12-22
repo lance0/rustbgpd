@@ -851,7 +851,7 @@ fn begin_close_flushes_owed_withdrawals() {
     send_all(&mut source);
     assert_eq!(owed(&manager, peer, EVPN), 25);
     assert!(held(&mut rx).is_empty(), "spent credit queues nothing");
-    manager.handle_update(RibUpdate::BeginClose);
+    manager.handle_update(RibUpdate::test_begin_close());
     let queued = held(&mut rx);
     let withdrawn: usize = queued.iter().map(|update| update.evpn_withdraw.len()).sum();
     let announced: usize = queued.iter().map(|update| update.evpn_announce.len()).sum();
@@ -940,7 +940,7 @@ fn begin_close_owing_flush_count(receivers: usize, table: u32) -> (CountedTurn, 
         "the keyed set is at the byte cap"
     );
     let turn = counted_turn(&mut manager, readiness_tx, "", |manager| {
-        manager.handle_update(RibUpdate::BeginClose);
+        manager.handle_update(RibUpdate::test_begin_close());
     });
     let serviced: usize = manager
         .replacement_readiness_receipts
@@ -1043,7 +1043,7 @@ fn otc_fallback_close_flushes_unrelated_owed_withdrawal() {
     assert_eq!(owed(&manager, peer, V4), 2);
     assert!(held(&mut rx).is_empty());
 
-    manager.handle_update(RibUpdate::BeginClose);
+    manager.handle_update(RibUpdate::test_begin_close());
     let queued = send_all(&mut rx);
     assert_eq!(
         queued.len(),
@@ -1098,7 +1098,7 @@ fn close_marker_held_by_withdrawal() -> (
 #[test]
 fn begin_close_settles_the_marker_freed_by_owed_withdrawals() {
     let (mut manager, peer, mut rx, _charge) = close_marker_held_by_withdrawal();
-    manager.handle_update(RibUpdate::BeginClose);
+    manager.handle_update(RibUpdate::test_begin_close());
     manager.assert_eor_settled();
     let queued = send_all(&mut rx);
     assert_eq!(queued.len(), 2);
@@ -1122,7 +1122,7 @@ fn begin_close_retries_a_refused_marker_without_a_missed_release() {
         .try_reserve_many(sender.capacity() - 1)
         .unwrap()
         .collect();
-    manager.handle_update(RibUpdate::BeginClose);
+    manager.handle_update(RibUpdate::test_begin_close());
     assert_eq!(owed(&manager, peer, V4), 0);
     assert!(manager.eor_holds(peer, V4).contains(EorHold::Writer));
     assert!(!manager.dirty_peers.contains(&peer));
@@ -1144,7 +1144,7 @@ fn begin_close_keeps_the_marker_behind_remaining_announcements() {
     let (mut manager, peer, mut rx, _charge) = close_marker_held_by_withdrawal();
     received(&mut manager, vec![route(2, 0)], vec![], vec![], vec![]);
     assert_eq!(owed(&manager, peer, V4), 2);
-    manager.handle_update(RibUpdate::BeginClose);
+    manager.handle_update(RibUpdate::test_begin_close());
     let queued = send_all(&mut rx);
     assert_eq!(queued.len(), 1);
     assert_eq!(queued[0].unicast_withdrawals().count(), 1);
@@ -1161,7 +1161,7 @@ fn begin_close_keeps_the_marker_behind_remaining_announcements() {
 fn begin_close_keeps_the_marker_behind_another_hold() {
     let (mut manager, peer, mut rx, _charge) = close_marker_held_by_withdrawal();
     manager.owe_eor_behind_orf_table(peer, V4);
-    manager.handle_update(RibUpdate::BeginClose);
+    manager.handle_update(RibUpdate::test_begin_close());
     let queued = send_all(&mut rx);
     assert_eq!(queued.len(), 1);
     assert_eq!(queued[0].unicast_withdrawals().count(), 1);
@@ -5033,7 +5033,7 @@ fn begin_close_flushes_typed_withdrawals_and_moves_only() {
             apply_typed_wire(&mut reference_wire, &send_all(&mut reference_rx));
             assert_eq!(owed(&manager, peer, family), 3);
             assert!(held(&mut rx).is_empty());
-            manager.handle_update(RibUpdate::BeginClose);
+            manager.handle_update(RibUpdate::test_begin_close());
             let sent = held(&mut rx);
             assert_eq!(
                 apply_typed_wire(&mut wire, &sent),

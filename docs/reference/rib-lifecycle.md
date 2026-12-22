@@ -887,9 +887,15 @@ counted in `bgp_rib_outbound_owing_fallback_total`.
   not delay recovery: local rules and withdrawals go out during the hold.
   Received rules wait for release, then drain from a fresh inventory.
 
-**Shutdown.** Before the sessions close, the RIB makes one attempt per
-receiver and family to send the withdrawals it is owed
-(`owing_close_flush`). An evicted receiver has no list position, so the RIB
+**Shutdown.** The daemon waits up to five seconds for the RIB to try to
+queue withdrawals before asking sessions to close. That one deadline
+includes queue admission, any wait behind a departure or first group
+build, and the withdrawal pass. If the wait expires or the RIB drops
+the reply, the daemon logs a warning and continues shutdown. The reply
+does not confirm delivery to the peer.
+
+The RIB makes one attempt per receiver and family (`owing_close_flush`).
+An evicted receiver has no list position, so the RIB
 compares the rows it was sent with what it should have now, and withdraws
 the difference, FlowSpec first
 (`begin_close_withdraws_flowspec_owed_to_an_evicted_group_member` in
@@ -915,8 +921,9 @@ graceful restart:
 - any family's, for a receiver under a policy reload hold, which admits
   nothing until the reload settles;
 - any family's, for a receiver with an EVPN recovery reset pending;
-- unicast, labeled unicast, VPN and EVPN withdrawals missed by a dirty
-  receiver without an eviction, unless recorded separately as owed keys.
+- unicast, labeled unicast, VPN, EVPN, BGP-LS and RT-Constrain withdrawals
+  missed by a dirty receiver without an eviction, unless recorded separately
+  as owed keys.
   Those tables can require a full resync against shared group state or
   routes still under selection. Shutdown does not run that resync;
 - unicast, labeled unicast, VPN or EVPN, for an evicted receiver that was

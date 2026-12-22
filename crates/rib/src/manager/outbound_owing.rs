@@ -3817,8 +3817,9 @@ impl RibManager {
         let mut refused = 0;
         let tables = if evicted { &TABLES[..] } else { &TABLES[..1] };
         for &table in tables {
-            // Only a still-clean member kept tracking private FlowSpec
-            // changes after eviction. A missing record proves nothing.
+            // Only a still-clean member kept tracking private FlowSpec changes
+            // after eviction. Defensively require the group and record to
+            // survive and no forced resync before trusting that negative.
             if table[0].is_flowspec()
                 && !dirty
                 && !self.force_outbound_peers.contains(&peer)
