@@ -137,7 +137,7 @@ async fn during_drain<T: Send + 'static>(
     .with_readiness_queries(readiness);
     let entered = Arc::new(Notify::new());
     let started = entered.clone();
-    mgr.test_command_hook = Some(Arc::new(move |cmd| {
+    mgr.test_command_hook = Some(Arc::new(move |_, cmd| {
         if !matches!(cmd, PeerManagerCommand::ResetPeer { .. }) {
             started.notify_one();
         }

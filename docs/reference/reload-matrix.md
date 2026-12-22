@@ -206,8 +206,9 @@ peer-group/session reshape impact. Reshapes include peer-group field edits or
 static-neighbor peer-group reassignments that require affected sessions to be
 rebuilt; the transaction executor captures prior static peer configs and
 restores them if apply or persistence fails, and after a successful persist it
-gracefully resets the live dynamic sessions accepted by an affected range so
-they re-accept under the committed config (ADR-0086). Targeted peer-group RPCs
+gracefully resets the live dynamic sessions an affected range covers so
+they re-accept under the committed config (ADR-0086); see
+[Which dynamic members are reset](#which-dynamic-members-are-reset). Targeted peer-group RPCs
 and SIGHUP partition a group edit's changed fields by impact class: an all-`live`
 change set applies inherited runtime knobs in place to static and accepted
 dynamic members without replacing sessions. A set mixing in a session-reset, restart-required, or
@@ -224,6 +225,42 @@ targeted policy or peer-group RPC still updates it. Dynamic-range
 peer-group reassignments and mixed policy/session effective-impact candidates
 remain rejected even though SIGHUP can hot-reconcile some of those shapes
 best-effort.
+
+### Which dynamic members are reset
+
+A config transaction that changes a peer group's session settings resets the
+group's live dynamic members. So does a `discard_path_attributes` change,
+through `SetPeerGroup` or SIGHUP as well; that reset also withdraws the
+member's routes. The ranges configured now decide, not the range that accepted
+the member:
+
+- A member is reset if the range that covers its address now, by longest
+  match, uses its peer group and accepts its AS number. That includes a member
+  whose range has since been narrowed or split.
+- Any other member stays up, because it might not be accepted again: no range
+  covers it, a range of another group does, or the range takes another AS. A
+  range with `remote_asn = 0` takes any AS except the local one when its group
+  sets `route_server_client`, `role`, `next_hop_ownership` or
+  `remove_private_as`. The member
+  keeps its old session settings and policy until its session ends. The reply
+  to the transaction gives the number of these members and names up to ten.
+  `SetPeerGroup` has an empty reply, so there, and on SIGHUP, the daemon logs a
+  warning with the same content. If no range uses the group at all, nothing is
+  reset and neither message appears.
+- A disabled member has no session to reset. Neither has a disconnected member
+  whose routes graceful restart retains; those routes stay until it reconnects
+  or the restart timers expire. Both take the new settings on their next
+  accepted connection.
+
+To move a member that was left up to the new settings, configure a range that
+accepts it, then reset its session.
+
+An abort or automatic rollback of a confirmed transaction resets members by the
+same rules. If it leaves members up, or cannot confirm the reset of some, the
+abort's reply and the recorded outcome in `GetConfigTransactionStatus` say so and
+name up to ten of each. A member whose reset was not confirmed may still run its
+old settings until it reconnects.
+
 Identical peer-group or peer-group-membership mutations are treated as runtime
 no-ops: they return success without publishing a policy event or rebuilding
 sessions.
@@ -690,7 +727,7 @@ as the default `hold_time`, does not defer its policies.
 | `disable_ipv4_unicast` | live (effective next session) | Group-level IPv6-only toggle; same OPEN-time semantics as the neighbor field, effective on the inheriting peer's next session. |
 | `link_local_next_hop` | live (effective next session) | Group-level capability 77 opt-in; same OPEN-time semantics as the neighbor field. Every inheriting neighbor must be interface-bound IPv6 link-local, and dynamic ranges may not use such a group. |
 | `remove_private_as` | live | |
-| `discard_path_attributes` | live (purge session reset) | Inherited by route-server clients. Static inheritors are purged and rebuilt. Enabled accepted dynamic inheritors are purge-reset in every collision generation and re-accept under the committed group value; a signaling failure is surfaced rather than reported as a clean replacement. Disabled/down dynamic peers take the value on their next accepted connection. |
+| `discard_path_attributes` | live (purge session reset) | Inherited by route-server clients. Static inheritors are purged and rebuilt. Enabled dynamic inheritors that a configured range [would accept again](#which-dynamic-members-are-reset) are purge-reset in every collision generation and re-accept under the committed group value; a signaling failure is surfaced rather than reported as a clean replacement. Disabled/down dynamic peers take the value on their next accepted connection. |
 | `add_path` | live (effective next session) | |
 | `log_level` | live | Same as neighbor — inherited per-peer tracing level, replaced on SIGHUP; it reaches the group's running sessions. |
 | `import_policy` | live | Inline import statements inherited by peers that do not set their own import policy / chain. |
@@ -1014,7 +1051,7 @@ targets without changing the binding does not trigger this restriction.
 
 | Section | Class | Notes |
 |---|---|---|
-| `[[fib_tables]]` | reload-applied | Hot-applies to the running ADR-0061 FIB reconciler on SIGHUP (add/remove a table; change `allowed_neighbors` / `allowed_peer_groups` / `max_routes` / ECMP caps / `families`). Snapshot advances only after the actor acks. If the kernel refuses to withdraw a route from a removed table or a removed address family, the daemon puts the previous tables back, fences itself (`known_divergence`) and exits 70, which ends every BGP session. Fix rows that `rbgp rib fib` shows as `failed` before you remove a table or a family. Starting FIB from an empty config (reconciler not spawned) still requires a restart. |
+| `[[fib_tables]]` | reload-applied | Hot-applies to the running ADR-0061 FIB reconciler on SIGHUP (add/remove a table; change `allowed_neighbors` / `allowed_peer_groups` / `max_routes` / ECMP caps / `families`). Snapshot advances only after the actor acks. If the kernel refuses to withdraw a route from a removed table or a removed address family, the daemon puts the previous tables back, fences itself (`known_divergence`) and exits 70, which ends every BGP session. Fix rows that `rbgp rib fib` shows as `failed` before you remove a table or a family. If the FIB step is rejected while the snapshot still advances, later `SetFibTable` / `DeleteFibTable` refuse with `FAILED_PRECONDITION` naming the differing tables until another SIGHUP applies them or the daemon restarts. Starting FIB from an empty config (reconciler not spawned) still requires a restart. |
 | `[global] install_blackhole_discard` (FIB-side) | restart-required | See `[global]` above. |
 
 ## `[[bfd_profiles]]`

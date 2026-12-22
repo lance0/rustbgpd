@@ -44,14 +44,14 @@ use rustbgpd_wire::{
     LargeCommunity, MacAddress, Prefix, RouteDistinguisher, Safi,
 };
 
-#[cfg(test)]
-pub(crate) use resolution::POLICY_RESOLUTIONS;
 pub(crate) use resolution::UnpolicedEbgpBoundary;
 #[allow(
     unused_imports,
     reason = "preserve the crate::config helper path for sibling modules; the binary mirror has no local importer"
 )]
 pub(crate) use resolution::reserved_rfc8212_deny_chain;
+#[cfg(test)]
+pub(crate) use resolution::{CLUSTER_ID_NEIGHBOR_VISITS, POLICY_RESOLUTIONS};
 #[allow(
     unused_imports,
     reason = "preserve the public crate::config API for library consumers; the binary mirror cannot observe external use"
@@ -3733,7 +3733,7 @@ impl EffectiveNeighborImpact {
 }
 
 /// A static neighbor's identity: its address and, when scoped, interface.
-fn neighbor_key(neighbor: &Neighbor) -> (&str, Option<&str>) {
+pub(crate) fn neighbor_key(neighbor: &Neighbor) -> (&str, Option<&str>) {
     (neighbor.address.as_str(), neighbor.interface.as_deref())
 }
 
@@ -7780,16 +7780,6 @@ fn attribute_rpol_term_changes(
     }
 }
 
-/// A copy of `transport` without the startup-fixed cluster id, for
-/// comparisons that must not report a reflection-mode change.
-fn transport_ignoring_cluster_id(
-    transport: &rustbgpd_transport::TransportConfig,
-) -> rustbgpd_transport::TransportConfig {
-    let mut transport = transport.clone();
-    transport.cluster_id = None;
-    transport
-}
-
 /// Surface `[[dynamic_neighbors]]` ranges whose resolved effective policy moves
 /// between `old` and `new`.
 ///
@@ -7861,11 +7851,8 @@ fn dynamic_range_effective_impact(
         prior_transport
             .local_forwarding_state
             .clone_from(&new_resolved.transport_config.local_forwarding_state);
-        // The cluster id is the startup-fixed reflection mode, not an
-        // inheritable session setting this comparison reports.
-        let transport_changed = old_vantage != new_vantage
-            || transport_ignoring_cluster_id(&prior_transport)
-                != transport_ignoring_cluster_id(&new_resolved.transport_config);
+        let transport_changed =
+            old_vantage != new_vantage || prior_transport != new_resolved.transport_config;
 
         let mut reasons: Vec<String> = Vec::new();
         if import_moved {

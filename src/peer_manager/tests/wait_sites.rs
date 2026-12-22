@@ -4382,7 +4382,7 @@ async fn readiness_ping_runs_while_commands_stay_queued() {
         let stranded = Arc::clone(&stranded);
         let dispatched = Arc::clone(&dispatched);
         let readiness_tx = readiness_tx.clone();
-        move |command| {
+        move |_, command| {
             if !matches!(command, PeerManagerCommand::Ping { .. }) {
                 return;
             }
