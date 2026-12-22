@@ -241,9 +241,10 @@ table, and hands updates to each session over a bounded channel.
     unicast route messages, and the context a session stages before it
     registers. It never passes a message of its own session, a route message
     that carries one of its prefixes, the session-up or session-down of a
-    session that holds one of its prefixes, or a context change of a session
-    that is already registered, such as a family that becomes sendable and
-    exports its table and End-of-RIB. A session's own updates and every prefix's
+    session that holds one of its prefixes or any BGP-LS route, or a context
+    change of a session that is already registered, such as a family that
+    becomes sendable and exports its table and End-of-RIB. BGP-LS counts
+    because optimal route reflection can rank every prefix by it. A session's own updates and every prefix's
     updates therefore keep their arrival order; two sessions' updates for
     different prefixes may not.
   - **A deleted neighbor's cleanup.** Deleting a neighbor queues its final

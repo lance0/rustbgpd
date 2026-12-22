@@ -31,7 +31,9 @@
 //! - no `PeerUp`, `PeerDown` or cleanup ahead belongs to a peer whose Adj-RIB-In
 //!   holds one of its prefixes. Such a message resets that table, which can
 //!   withdraw the winning path for the prefix without naming it, and a
-//!   receiver would then see a different UPDATE sequence.
+//!   receiver would then see a different UPDATE sequence. The table must hold
+//!   no BGP-LS routes either: they can rank any prefix for a client with
+//!   optimal route reflection.
 //!
 //! The set ahead of a parked message only shrinks (the head leaves, or
 //! returns unchanged), and a session's table gains a prefix only through its
@@ -388,7 +390,8 @@ impl Ahead {
 
     /// Whether `update`, which [`Self::could_pass`], shares no prefix with a
     /// route message ahead or with the table of a session whose `PeerUp` or
-    /// `PeerDown` is ahead; and the table lookups spent deciding. Every
+    /// `PeerDown` is ahead, and that table holds no BGP-LS routes; and the
+    /// table lookups spent deciding. Every
     /// route message ahead must be hashed.
     fn passes(
         &self,
@@ -411,8 +414,10 @@ impl Ahead {
         }
         let held = self.resets.keys().any(|reset| {
             ribs.get(reset).is_some_and(|rib| {
-                prefixes(announced, withdrawn)
-                    .any(|prefix| rib.iter_prefix(&prefix).next().is_some())
+                // Optimal route reflection ranks every prefix by BGP-LS.
+                rib.bgpls_len() > 0
+                    || prefixes(announced, withdrawn)
+                        .any(|prefix| rib.iter_prefix(&prefix).next().is_some())
             })
         });
         (
