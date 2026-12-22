@@ -782,10 +782,10 @@ async fn a_group_edit_applies_when_routes_become_held_after_its_import_step() {
     .await;
 }
 
-/// One neighbor edit changes a policy and a limit. Routes the session has to
-/// hold between the two steps must not leave the edit half applied.
+/// Held routes after the joint import and limit install must not prevent
+/// the remaining runtime settings from taking effect.
 #[tokio::test]
-async fn a_limit_applies_when_routes_become_held_after_the_policy_step() {
+async fn a_timer_applies_when_routes_become_held_after_the_policy_and_limit() {
     let mut front = Box::pin(Front::new(plain())).await;
     let metrics = front.metrics();
     let gate = stop_at(&mut front.f.mgr, |command| {
@@ -794,6 +794,8 @@ async fn a_limit_applies_when_routes_become_held_after_the_policy_step() {
     let mut config = plain();
     config.import_policy = Some(deny_policy_chain());
     config.max_prefixes = Some(5_000);
+    config.gr_stale_routes_time += 1;
+    let stale_time = config.gr_stale_routes_time;
     let outcome = Box::pin(with_the_first_session_busy(
         (&front.mailbox, &mut front.source, &metrics),
         gate,
@@ -810,9 +812,10 @@ async fn a_limit_applies_when_routes_become_held_after_the_policy_step() {
     assert_eq!(front.left(class).await, applied, "{outcome:?}");
     let managed = &front.f.mgr.peers[&key(SOURCE)];
     assert_eq!(managed.max_prefixes, Some(5_000));
+    assert_eq!(managed.transport_config.gr_stale_routes_time, stale_time);
 }
 
-/// A reload applies a neighbor's policies and its limits in separate steps.
+/// A reload applies a neighbor's export policy and its limits in separate steps.
 /// Routes the session has to hold between the two must not undo the reload once
 /// the session took its policy; a limit that is its first step is still refused.
 async fn a_generation_limit_when_routes_become_held_before_it(policy: bool) {

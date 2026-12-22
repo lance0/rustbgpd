@@ -231,6 +231,7 @@ async fn denied_classic_replacement_withdraws_exact_route_and_remains_explainabl
     let (reply_tx, reply_rx) = oneshot::channel();
     let flow = session
         .handle_command(PeerCommand::UpdateImportPolicy {
+            limits: None,
             policy: Some(Box::new(deny_chain)),
             install: crate::handle::ImportPolicyInstall::Change,
             reply: reply_tx,
@@ -771,6 +772,7 @@ async fn denied_replacement_is_removed_before_eorr_and_cannot_survive_gr() {
     assert_eq!(
         session
             .handle_command(PeerCommand::UpdateImportPolicy {
+                limits: None,
                 policy: Some(Box::new(deny_policy)),
                 install: crate::handle::ImportPolicyInstall::Change,
                 reply: reply_tx,

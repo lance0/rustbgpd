@@ -22,7 +22,7 @@ impl ManagedPeerState {
     pub(super) fn dynamic_policy_deferred(
         &self,
         candidate: &crate::config::Config,
-        applies_export_knobs: bool,
+        applies_hot_knobs: bool,
     ) -> bool {
         if !self.is_dynamic {
             return false;
@@ -39,7 +39,7 @@ impl ManagedPeerState {
         fresh.peer_group.clone_from(&running.peer_group);
         fresh.cluster_id = running.cluster_id;
         fresh.bmp_rib_out = running.bmp_rib_out;
-        crate::config::transport_session_change(fresh, running, applies_export_knobs)
+        crate::config::transport_session_change(fresh, running, applies_hot_knobs)
             == Some(crate::config::ReloadPeerActionKind::Replace)
     }
 
