@@ -1040,7 +1040,7 @@ async fn refresh_of_a_released_family_does_not_wait_for_a_gated_sibling() {
             manager.handle_update(RibUpdate::RouteRefreshRequest {
                 peer: HELPER,
                 session_id: 1,
-                queued: Default::default(),
+                queued: std::sync::Arc::default(),
                 afi,
                 safi,
             });
