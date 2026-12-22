@@ -14,6 +14,7 @@ mod dial_import;
 mod down_import_settle;
 mod established_import_claim;
 mod export_generation;
+mod import_pairing;
 mod import_probe;
 mod limit_rollback;
 mod refused_policy;
@@ -1053,7 +1054,7 @@ async fn send_import_install(
     install: rustbgpd_transport::ImportPolicyInstall,
 ) -> Result<(), rustbgpd_transport::PeerCommandError> {
     let commands = fixture.mgr.peers[&key(SOURCE)].handle().commands_sender();
-    PeerHandle::update_import_policy_via(commands, policy, install).await
+    PeerHandle::update_import_policy_via(commands, policy, install, None).await
 }
 
 #[tokio::test]

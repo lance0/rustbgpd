@@ -1,5 +1,6 @@
 use super::*;
 
+mod import_pairing_dynamic;
 mod import_repair;
 mod scoped_honor_identity;
 pub(in crate::peer_manager) mod scoped_honor_work;
@@ -30,6 +31,7 @@ struct GenerationSessionCounters {
     /// The chain this session last installed, as a session holds only its
     /// current chain; meaningful once the matching install counter is nonzero.
     installed_import: Mutex<Option<PolicyChain>>,
+    import_install_bound: Mutex<Option<u32>>,
     installed_export: Mutex<Option<PolicyChain>>,
     export_installs: AtomicU32,
     /// Reject this many export-policy updates without installing them.
@@ -88,7 +90,12 @@ fn generation_session(addr: IpAddr) -> (PeerHandle, Arc<GenerationSessionCounter
         while let Some(command) = session_rx.recv().await {
             let command = crate::peer_manager::test_support::acknowledge_test_shutdown(command);
             match command {
-                PeerCommand::UpdateImportPolicy { policy, reply, .. } => {
+                PeerCommand::UpdateImportPolicy {
+                    policy,
+                    limits,
+                    reply,
+                    ..
+                } => {
                     if in_task.drop_import_replies.load(Ordering::SeqCst) > 0 {
                         in_task.drop_import_replies.fetch_sub(1, Ordering::SeqCst);
                         drop(reply);
@@ -100,6 +107,8 @@ fn generation_session(addr: IpAddr) -> (PeerHandle, Arc<GenerationSessionCounter
                         policy.as_deref(),
                     )));
                     *in_task.installed_import.lock().unwrap() = policy.as_deref().cloned();
+                    *in_task.import_install_bound.lock().unwrap() =
+                        limits.and_then(|l| l.max_prefixes);
                     answer_policy_update(&in_task.late_import_acks, reply);
                 }
                 PeerCommand::UpdateExportPolicy { policy, reply, .. } => {
@@ -2762,6 +2771,45 @@ async fn hot_update_failure_fences_after_policy_effects() {
     harness.shutdown().await;
 }
 
+/// Publishing into the installed chain would permit AS 64999 before the
+/// session receives its new bound. A policy-only install would do the same.
+#[tokio::test]
+async fn import_dataset_widening_takes_the_lower_limit_with_it() {
+    let fixture = dataset_generation_fixture();
+    let prior = fixture.load();
+    let mut harness = GenerationHarness::new(&prior);
+    let addr: IpAddr = "10.0.0.2".parse().unwrap();
+    let old = harness.mgr.peers[&key(addr)].import_policy.clone().unwrap();
+    let mut route = sample_route();
+    route.origin_asn = Some(64999);
+    assert_eq!(old.evaluate(&route).action, PolicyAction::Deny);
+
+    let toml = std::fs::read_to_string(&fixture.config_path).unwrap();
+    std::fs::write(
+        &fixture.config_path,
+        toml.replace("max_prefixes = 1000", "max_prefixes = 1"),
+    )
+    .unwrap();
+    let (candidate, prepared) = prepare_dataset_candidate(&fixture, &prior);
+    let actions = plan_reload_peer_actions(&prior, &candidate).unwrap();
+    let outcome = Box::pin(
+        harness
+            .mgr
+            .apply_reload_generation(candidate, actions, prepared),
+    )
+    .await;
+    assert!(
+        matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(old.evaluate(&route).action, PolicyAction::Deny);
+    let session = &harness.counters[&addr];
+    let installed = session.installed_import.lock().unwrap().clone().unwrap();
+    assert_eq!(installed.evaluate(&route).action, PolicyAction::Permit);
+    assert_eq!(*session.import_install_bound.lock().unwrap(), Some(1));
+    harness.shutdown().await;
+}
+
 /// A generation has published a dataset and moved one peer's policy when
 /// another peer's session, waiting on a full RIB mailbox, refuses its limit
 /// change. That refusal had no effect, so the unwind decides the outcome: it
@@ -2777,13 +2825,20 @@ async fn refused_limit_after_policy_effects_unwinds_or_fences() {
             fixture.dir.path().join("members.rpol"),
             format!(
                 "{DATASET_RPOL}\npolicy plain-out {{ term all {{ set med 10; accept }} }}\n\
+                 policy plain-in {{ term all {{ accept }} }}\n\
                  policy other-out {{ term all {{ set med 20; accept }} }}"
             ),
         )
         .unwrap();
-        // The bystander reads no dataset, so the contents change in place.
+        // The bystander reads no dataset and the group only reads it on
+        // export. Publication stays in place and the limit can be refused
+        // independently of the bystander's policy.
         let toml = std::fs::read_to_string(&fixture.config_path)
             .unwrap()
+            .replace(
+                "import_policy_chain = [\"members-out\"]",
+                "import_policy_chain = [\"plain-in\"]",
+            )
             .replace(
                 "hold_time = 180\nexport_policy_chain = [\"members-out\"]",
                 "hold_time = 180\nexport_policy_chain = [\"plain-out\"]",
