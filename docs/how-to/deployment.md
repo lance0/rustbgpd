@@ -1068,6 +1068,14 @@ For a systemd-supervised container, follow these steps in order:
    sudo rm /etc/rustbgpd/rustbgpd-container.env
    ```
 
+   Then set `RUSTBGPD_IMAGE` in `/etc/default/rustbgpd-container` to the
+   release you are installing. Image tags omit the leading `v`:
+
+   ```sh
+   sudo sed -i 's|^RUSTBGPD_IMAGE=.*|RUSTBGPD_IMAGE=ghcr.io/lance0/rustbgpd:<version>|' \
+     /etc/default/rustbgpd-container
+   ```
+
 4. Give the config and state directories to uid/gid 999:
 
    ```sh
@@ -1095,9 +1103,9 @@ For a systemd-supervised container, follow these steps in order:
    release tag, or fetch it directly with `<release-tag>` set to that tag:
 
    ```sh
-   sudo curl -fsSL -o /etc/systemd/system/rustbgpd-container.service \
-     https://raw.githubusercontent.com/lance0/rustbgpd/<release-tag>/examples/systemd/rustbgpd-container.service
-   sudo chmod 0644 /etc/systemd/system/rustbgpd-container.service
+   curl -fsSL -o rustbgpd-container.service \
+     https://raw.githubusercontent.com/lance0/rustbgpd/<release-tag>/examples/systemd/rustbgpd-container.service &&
+     sudo install -m 0644 rustbgpd-container.service /etc/systemd/system/
    ```
 
    If you edited the old installed unit instead of replacing it, change
@@ -1178,6 +1186,13 @@ a systemd-supervised host-network container:
    sudo rm /etc/default/rustbgpd-container
    ```
 
+   Then select the v0.88.0 image, or the newer one starts again:
+
+   ```sh
+   sudo sed -i 's|^RUSTBGPD_IMAGE=.*|RUSTBGPD_IMAGE=ghcr.io/lance0/rustbgpd:0.88.0|' \
+     /etc/rustbgpd/rustbgpd-container.env
+   ```
+
 3. Return the config and state directories to root ownership:
 
    ```sh
@@ -1191,9 +1206,9 @@ a systemd-supervised host-network container:
    `/etc/rustbgpd/rustbgpd-container.env`):
 
    ```sh
-   sudo curl -fsSL -o /etc/systemd/system/rustbgpd-container.service \
-     https://raw.githubusercontent.com/lance0/rustbgpd/v0.88.0/examples/systemd/rustbgpd-container.service
-   sudo chmod 0644 /etc/systemd/system/rustbgpd-container.service
+   curl -fsSL -o rustbgpd-container.service \
+     https://raw.githubusercontent.com/lance0/rustbgpd/v0.88.0/examples/systemd/rustbgpd-container.service &&
+     sudo install -m 0644 rustbgpd-container.service /etc/systemd/system/
    ```
 
 5. Reload systemd and start the v0.88.0 image:
@@ -1203,8 +1218,15 @@ a systemd-supervised host-network container:
    sudo systemctl start rustbgpd-container
    ```
 
-   Verify the daemon runs as root: `docker exec rustbgpd id` reports
-   `uid=0(root)`. For a manual `docker run` deployment, stop the container,
+   Check that `rbgp --version` in the container reports 0.88.0 and that the
+   daemon runs as uid 0:
+
+   ```sh
+   docker exec rustbgpd rbgp --version
+   docker exec rustbgpd grep -E "^(Uid|Gid)" /proc/1/status
+   ```
+
+   For a manual `docker run` deployment, stop the container,
    run the step 3 `chown`, and use the v0.88.0 root `docker run` command
    (`--user=root --cap-drop=ALL --cap-add=NET_BIND_SERVICE`, without
    `setpriv`).

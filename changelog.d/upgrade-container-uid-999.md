@@ -8,7 +8,7 @@
   the container as root only to hand over to uid/gid 999 with `setpriv`. Stop
   the service, move `/etc/rustbgpd/rustbgpd-container.env` to
   `/etc/default/rustbgpd-container` (`root:root`, mode 0644), remove the old
-  file, `sudo chown -R 999:999 /etc/rustbgpd /var/lib/rustbgpd`, install the
+  file, set `RUSTBGPD_IMAGE` to the new release, `sudo chown -R 999:999 /etc/rustbgpd /var/lib/rustbgpd`, install the
   new unit, run `sudo systemctl daemon-reload`, and start it. Manual
   `docker run` users must apply the same ownership change and use the new
   `setpriv` command. See
