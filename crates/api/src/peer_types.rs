@@ -1634,6 +1634,15 @@ pub enum PeerManagerCommand {
         /// `None` for a stale scope, as for `ExplainImportPolicy`.
         reply: oneshot::Sender<Option<SessionQueryOutcome<RejectedRoutesReply>>>,
     },
+    /// Find the session whose retained pre-policy input a caller will read.
+    /// The caller pages from the session itself, so a long read never waits
+    /// in the peer manager.
+    GetPrePolicyReader {
+        /// Neighbor, with the selector's interface scope.
+        peer: PeerKey,
+        /// `None` without a session for exactly that neighbor.
+        reply: oneshot::Sender<Option<rustbgpd_transport::PrePolicyReader>>,
+    },
     /// Query a single named policy definition.
     GetPolicy {
         /// Policy definition name.
@@ -2500,6 +2509,9 @@ pub struct PeerManagerNeighborConfig {
     /// RFC 8097 origin-validation-state extended-community opt-out for
     /// ordinary eBGP sessions (resolved; config default `false`).
     pub accept_origin_validation_state: bool,
+    /// Keep the unicast input of import policy (resolved; config default
+    /// `false`).
+    pub retain_pre_policy: bool,
     /// RFC 7947 §2.3.2 route-server control communities: per-target
     /// announce/prepend steering plus outbound scrub (resolved; config
     /// default `route_server_client`).

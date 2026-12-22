@@ -1685,7 +1685,7 @@ impl PeerManager {
         if state.fsm_state == SessionState::Established {
             if state
                 .negotiated_session
-                .is_some_and(|negotiated| negotiated.peer_route_refresh)
+                .is_some_and(|negotiated| negotiated.import_replay_available)
             {
                 return Ok(true);
             }
@@ -1852,7 +1852,7 @@ impl PeerManager {
                 }
                 state
                     .negotiated_session
-                    .is_some_and(|negotiated| !negotiated.peer_route_refresh)
+                    .is_some_and(|negotiated| !negotiated.import_replay_available)
                     .then(|| PolicyApplyFailure {
                         code: RuntimeConfigPolicyFailureCode::PreflightRejected,
                         message: import_refresh_refusal(peer_key),
@@ -4414,6 +4414,7 @@ impl PeerManager {
                                         .soft_reset_in_reporting_delivery(
                                             peer_key.clone(),
                                             Vec::new(),
+                                            true,
                                         )
                                         .await;
                                     match self
@@ -6932,7 +6933,7 @@ impl PeerManager {
                 if dependent.import
                     && !state
                         .negotiated_session
-                        .is_some_and(|negotiated| negotiated.peer_route_refresh)
+                        .is_some_and(|negotiated| negotiated.import_replay_available)
                 {
                     return Err(format!(
                         "dataset dependent {peer} has no Route Refresh capability"
@@ -7156,7 +7157,7 @@ impl PeerManager {
             if dependent.import
                 && *is_established
                 && let Err(failure) = self
-                    .soft_reset_in_reporting_delivery(dependent.peer.clone(), Vec::new())
+                    .soft_reset_in_reporting_delivery(dependent.peer.clone(), Vec::new(), true)
                     .await
             {
                 let message = format!(
@@ -8721,6 +8722,7 @@ impl PeerManager {
             next_hop_ownership: None,
             interpret_rfc1997: None,
             accept_origin_validation_state: None,
+            retain_pre_policy: None,
             rs_control_communities: None,
             role: None,
             strict_role: None,
@@ -9276,6 +9278,7 @@ impl PeerManager {
             fast_external_failover: tc.fast_external_failover,
             interpret_rfc1997: tc.interpret_rfc1997,
             accept_origin_validation_state: tc.accept_origin_validation_state,
+            retain_pre_policy: tc.retain_pre_policy,
             rs_control_communities: tc.rs_control_communities,
             remove_private_as: tc.remove_private_as,
             discard_path_attributes: tc.discard_path_attributes.clone(),

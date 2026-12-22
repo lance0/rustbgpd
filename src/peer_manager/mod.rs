@@ -2740,6 +2740,7 @@ impl PeerManager {
         // pinned by the build_transport_config field-threading test.
         transport.interpret_rfc1997 = config.interpret_rfc1997;
         transport.accept_origin_validation_state = config.accept_origin_validation_state;
+        transport.retain_pre_policy = config.retain_pre_policy;
         // RFC 7947 §2.3.2: resolved in config (default
         // route_server_client); same field-threading hazard as the
         // knobs above — without this line control communities are
@@ -3497,7 +3498,7 @@ impl PeerManager {
                 reply,
             } => {
                 let result = self
-                    .soft_reset_in_reporting_delivery(peer, families)
+                    .soft_reset_in_reporting_delivery(peer, families, false)
                     .await
                     .map_err(lifecycle::soft_reset_in_status_error);
                 let _ = reply.send(result);
@@ -3687,6 +3688,14 @@ impl PeerManager {
                     None => Some(SessionQueryOutcome::SessionGone),
                 };
                 let _ = reply.send(result);
+            }
+            PeerManagerCommand::GetPrePolicyReader { peer, reply } => {
+                let reader = self
+                    .peers
+                    .get(&peer)
+                    .filter(|_| self.stale_neighbor_scope(&peer).is_none())
+                    .map(|managed| managed.handle().pre_policy_reader());
+                let _ = reply.send(reader);
             }
             PeerManagerCommand::GetPolicy { name, reply } => {
                 let _ = reply.send(named_policy_from_config(&self.current_config, &name));
