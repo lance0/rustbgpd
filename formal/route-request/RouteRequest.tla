@@ -8,7 +8,7 @@ Keys == {"a", "b", "x"}
 Permit == {"a", "b"}
 Masks == {{}, {"a"}, {"b"}, Keys}
 Clients == IF Run = "group" THEN {1, 2} ELSE {1}
-Vacant == [busy |-> FALSE, add |-> {}, drop |-> {}, end |-> "none", expect |-> {}]
+Vacant == [busy |-> FALSE, add |-> {}, drop |-> {}, begin |-> FALSE, end |-> "none", expect |-> {}]
 
 \* Reference demand. DEFER changes installed, not the request for a full
 \* resend. Each affected prefix samples the new list on its next evaluation.
@@ -22,6 +22,7 @@ Open(kind, hold, ready, stale, helper) ==
         wait |-> IF kind = "rtc" \/ (wait /\ ~(helper /\ Omit = "helper")) THEN "peer" ELSE "none",
         needsTable |-> wait, capped |-> FALSE, completed |-> FALSE,
         initial |-> TRUE, answer |-> FALSE, dirty |-> kind = "plain",
+        deferred |-> FALSE, bracketDue |-> FALSE,
         adj |-> {}, residue |-> {}, pipe |-> Vacant,
         wire |-> stale, stale |-> stale, marked |-> FALSE,
         early |-> FALSE, gap |-> FALSE, missed |-> FALSE]
@@ -56,9 +57,6 @@ Expire(p) ==
     [p EXCEPT !.capped = TRUE,
               !.wait = IF (@ = "peer" /\ Omit # "timeout") \/ Omit = "epoch"
                        THEN "none" ELSE @]
-Release(p) ==
-    LET q == [p EXCEPT !.hold = "none", !.wait = IF @ = "publish" THEN "none" ELSE @]
-    IN IF p.hold = "rtc" THEN Stage(p, [q EXCEPT !.used = p.installed], table) ELSE q
 Unlock(p) ==
     LET held == p.initial /\ ~p.asked /\ p.hold # "none"
         wait == held /\ ~p.capped /\ Omit # "unlock"
@@ -67,14 +65,29 @@ Unlock(p) ==
     IN IF p.asked THEN Stage(p, q, table) ELSE q
 
 \* Plain ROUTE-REFRESH uses the installed list. An IMMEDIATE edit can
-\* replace that list; Keys means remove-all. Before initial completion
-\* either one requests the first flood, not a second pair of markers.
+\* replace that list; Keys means remove-all. A sendable family's first
+\* request unlocks its initial table. Keep any separate answer already owed.
 Request(p, mask) ==
     LET q == [p EXCEPT !.installed = mask, !.asked = TRUE, !.open = TRUE,
                        !.used = IF p.hold = "rtc" THEN @ ELSE mask,
                        !.wait = IF p.kind = "orf" THEN "none" ELSE @,
-                       !.answer = ~p.initial]
+                       !.answer = @ \/ ~p.initial]
     IN Stage(p, q, table)
+Plain(p) ==
+    IF ~p.ready /\ p.hold = "selection" THEN [p EXCEPT !.deferred = TRUE]
+    ELSE Request(p, p.installed)
+
+\* Decide at release: a family still withheld has no initial table. Its
+\* empty EoR precedes the queued answer. If it unlocked first, the request
+\* supplies that table instead. The observer owes a pair only in case one.
+Release(p) ==
+    LET q == [p EXCEPT !.hold = "none", !.wait = IF @ = "publish" THEN "none" ELSE @,
+                       !.deferred = FALSE]
+    IN CASE p.hold = "rtc" -> Stage(p, [q EXCEPT !.used = p.installed], table)
+         [] p.deferred -> [Request(q, p.installed) EXCEPT
+                              !.answer = ~p.ready /\ Omit # "absorb",
+                              !.bracketDue = ~p.ready]
+         [] OTHER -> q
 Defer(p, mask) ==
     LET q == [p EXCEPT !.installed = mask]
     IN CASE Omit = "defer" /\ ~p.open -> [Request(q, mask) EXCEPT !.asked = FALSE]
@@ -87,7 +100,8 @@ Touch(p, k) == Stage(p, [p EXCEPT !.used = (@ \ {k}) \cup (p.installed \cap {k})
 \* Private tables commit only on admission. A refused marker may follow
 \* the data in another slot. A refresh reserves its whole answer together.
 CanEnd(p) == p.initial /\ p.wait = "none" /\ p.hold \in {"none", "rtc"}
-DataReady(p) == p.dirty /\ p.ready /\ p.hold # "selection"
+DataReady(p) == p.dirty /\ p.hold # "selection" /\
+    (IF p.answer THEN ~p.initial \/ Omit = "reverse" ELSE p.ready)
 Work(p) == DataReady(p) \/ CanEnd(p)
 Allowed(p) ==
     /\ p.hold \in {"none", "rtc"}
@@ -105,7 +119,9 @@ Queue(p, t, finish) ==
         drop == IF data THEN old \ rows ELSE {}
         add == IF ~data THEN {} ELSE IF p.answer THEN rows ELSE rows \ p.adj
         msg == [busy |-> TRUE, add |-> add, drop |-> drop, end |-> end,
-                expect |-> IF end = "none" THEN {} ELSE Want(p, table)]
+                begin |-> end = "eorr" /\ Omit # "begin",
+                expect |-> IF end = "none" \/ (end = "eor" /\ p.bracketDue)
+                           THEN {} ELSE Want(p, table)]
     IN [p EXCEPT !.pipe = msg, !.adj = (@ \ drop) \cup add,
                  !.dirty = @ /\ ~data, !.answer = @ /\ ~data,
                  !.residue = IF data THEN {} ELSE @,
@@ -117,7 +133,7 @@ Queue(p, t, finish) ==
 \* cannot change the table an already admitted marker completes.
 Read(p) ==
     LET m == p.pipe
-        stale == IF m.end = "eorr" THEN p.wire ELSE p.stale
+        stale == IF m.begin THEN p.wire ELSE p.stale
         early == Omit = "eorr" /\ m.end = "eorr"
         fresh == IF early THEN {} ELSE m.add
         wire == (p.wire \ m.drop) \cup fresh
@@ -126,7 +142,8 @@ Read(p) ==
         held == IF end THEN wire \ left ELSE wire
     IN [p EXCEPT !.wire = held \cup m.add, !.stale = IF end THEN {} ELSE left,
                  !.pipe = Vacant, !.marked = @ \/ m.end = "eor",
-                 !.early = @ \/ (m.end = "eorr" /\ ~p.marked),
+                 !.bracketDue = @ /\ ~(p.marked /\ m.begin /\ m.end = "eorr"),
+                 !.early = @ \/ (m.end = "eorr" /\ (~p.marked \/ ~m.begin)),
                  !.gap = @ \/ (end /\ held # m.expect),
                  !.missed = @ \/ (m.end = "eorr" /\ (wire \ m.expect) # {})]
 Drain(p) == IF p.pipe.busy THEN Read(p) ELSE p
@@ -144,7 +161,7 @@ Step(i, p) ==
        /\ \/ \E m \in Masks : Set(i, Defer(p, m)) \/ (p.ready /\ Set(i, Request(p, m)))
           \/ /\ p.open /\ \E k \in Permit : Set(i, Touch(p, k))
           \/ /\ ~p.ready /\ Set(i, Unlock(p))
-    \/ /\ Run # "group" /\ p.ready /\ Set(i, Request(p, p.installed))
+    \/ /\ Run # "group" /\ Set(i, Plain(p))
     \/ /\ Run = "flap"
        /\ \E k \in IF p.kind = "plain" THEN {"rtc", "orf"} ELSE {"plain"} :
              Set(i, Open(k, "none", TRUE, p.wire, TRUE))
@@ -170,6 +187,8 @@ Withdrawn == \A i \in Clients : LET p == peers[i] IN
     /\ (~p.dirty => p.adj \subseteq Want(p, table))
 Closed == \A i \in Clients : ~peers[i].asked => peers[i].adj = {}
 Ordered == \A i \in Clients : ~peers[i].early /\ ~peers[i].gap
+SeparateAnswer == \A i \in Clients : LET p == peers[i] IN
+    p.bracketDue => ~Serve(Serve(p)).bracketDue
 Completes == \A i \in Clients : LET p == peers[i] IN
     (p.hold = "none" /\ (p.capped \/ p.wait = "none")) => Serve(p).marked
 =============================================================================

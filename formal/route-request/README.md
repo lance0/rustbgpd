@@ -28,7 +28,7 @@ check observes missing withdrawals before the sweep can hide them.
 | Run | Interleavings |
 |---|---|
 | `orf` | Fresh client or helper, with or without our selection hold. `DEFER` installs a list without opening the gate. A changed prefix uses it. `IMMEDIATE` and plain refresh request the table. Remove-all installs permit-all in either mode. |
-| `late` | A withheld unicast family becomes sendable before or after selection or replay grace ends. An already completed empty table does not need another initial marker just because the family can now send. |
+| `late` | A withheld unicast family can become sendable before or after selection or replay grace ends. A plain refresh can arrive before the family becomes sendable. |
 | `rtc` | Our RT-Constrain selection is deferred independently of VPN export. A peer's completion cancels its 60-second cap and waits for membership publication. Without completion the cap releases the marker for the current view. |
 | `group` | Two VPN clients share a changing policy table. Each changes its own membership. The first may stall, including between its initial data and marker. The second already completed its first table and reads each admission immediately. |
 | `flap` | Reconnect between plain and filtered sessions, losing unread messages and the old filter but retaining the receiver's actual rows as stale. |
@@ -40,6 +40,12 @@ settlement. `Withdrawn` checks the record for a missed membership withdrawal,
 the admitted view after repair, and explicit removal inside a refresh.
 `Ordered` checks permission to release, the live rows at each marker and the
 initial End-of-RIB before a bracketed refresh.
+
+A refresh during selection waits for release. If the family becomes sendable
+first, the request unlocks the initial table. If it remains withheld at
+release, the receiver expects an empty End-of-RIB, then a separate BoRR and
+EoRR. `SeparateAnswer` grants two successful writer visits and checks that
+the receiver saw both brackets in order, even if the family never unlocks.
 
 `Completes` checks bounded progress from every reachable state after local
 holds and any required timer have ended. Drain an unread slot and grant a
@@ -60,6 +66,9 @@ the recipe.
 | Send an empty initial marker to a helper still waiting for its ORF table (`5c1bd9326`) | `Ordered` |
 | Expire a completed RTC wait before selection publishes membership (`13eba380b`) | `Ordered` |
 | Forget the table wait on a late unlock during a hold (`9524d7ea7`) | `Ordered` |
+| Absorb the withheld refresh into the initial marker | `SeparateAnswer` |
+| Answer the withheld refresh before the initial marker | `Ordered` |
+| Omit BoRR from the withheld answer | `SeparateAnswer` |
 | Use a sibling's membership when projecting the shared table | `Exact` |
 | Forget a withdrawal while the writer is full and resync is already due | `Withdrawn` |
 | Send EoRR before refresh announcements | `Ordered` |
@@ -76,6 +85,7 @@ are relative to `crates/rib/src/manager/` unless they start with `crates/`.
 | `Membership`, `Stage`, `Change` | `mod.rs::set_rt_membership` captures the old view. `update_groups.rs::apply_rtc_membership_delta_to_grouped_member` records keys leaving membership in `pending_extra_withdraws` for a dirty member. |
 | `Complete`, `Expire`, `Release` | `mod.rs::rtc_membership_complete`, `expire_eor_holds`, `release_orf_eor_hold`; `eor_hold.rs::rt_membership_completed_while_deferred`; `selection_deferral.rs` rebuilds membership before `publish_rebuilt_rt_memberships`. |
 | `Defer`, `Touch`, `Request` | `distribution/mod.rs::handle_peer_orf_update`, `distribution/unicast.rs` and `route_refresh.rs::send_route_refresh_response_with_readiness`. The first response can supply the initial table instead of sending BoRR. |
+| `Plain`, `Release` | `selection_deferral.rs::finish_selection_marker_peer` settles the marker before `finish_selection_refresh`. See `tests/selection_deferral_orf_edges.rs::withheld_orf_family_refreshed_under_selection_keeps_its_refresh_markers`. |
 | `Queue`, `Read` | `route_refresh.rs` stages explicit withdrawals against the real advertised view. `eor_hold.rs` retains refused markers. `crates/transport/src/session/outbound.rs::send_route_update_slice` orders frames. The receiving table is an independent observer. |
 
 VPN filters the shared table per member. EVPN uses the same membership test

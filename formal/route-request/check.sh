@@ -19,6 +19,9 @@ control orf defer Closed
 control orf helper Ordered
 control rtc epoch Ordered
 control late unlock Ordered
+control late absorb SeparateAnswer
+control late reverse Ordered
+control late begin SeparateAnswer
 control group sibling Exact
 control group narrow Withdrawn
 control orf eorr Ordered
