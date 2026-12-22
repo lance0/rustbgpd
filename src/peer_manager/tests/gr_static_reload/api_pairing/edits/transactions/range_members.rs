@@ -263,16 +263,21 @@ async fn a_rollback_names_the_members_it_could_not_reset() {
 
 /// The commit reopens dynamic accepts before the transaction's reset arrives.
 /// A member accepted in between is left alone, unless it still runs the
-/// settings of a session it replaced.
+/// settings or the policies of a session it replaced.
 #[tokio::test]
 async fn a_transaction_leaves_a_member_accepted_after_its_commit_alone() {
-    let (mut f, before) = Box::pin(range_client(range_config("permit-all"))).await;
+    let deny_all = "[policy.definitions.deny-all]\ndefault_action = \"deny\"\n";
+    let config = range_config_with("permit-all", deny_all);
+    let (mut f, before) = Box::pin(range_client(config)).await;
     let (reply, committed) = oneshot::channel();
     let command = PeerManagerCommand::CommitConfigSnapshotStage { reply };
     let _ = Box::pin(f.mgr.dispatch_command(command)).await;
     committed.await.unwrap().unwrap();
     let address = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 9));
     let (after, _) = Box::pin(establish_peer_with(&mut f.mgr, address, dual_stack_open())).await;
+    let policy = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 10));
+    let (after_policy, _) =
+        Box::pin(establish_peer_with(&mut f.mgr, policy, dual_stack_open())).await;
 
     let reset = async |mgr: &mut PeerManager| {
         let (reply, outcome) = oneshot::channel();
@@ -293,10 +298,28 @@ async fn a_transaction_leaves_a_member_accepted_after_its_commit_alone() {
     assert_eq!(outcome.signaled, 1, "{outcome:?}");
     assert!(outcome.kept.is_empty(), "{outcome:?}");
     ended(before).await;
-    assert_eq!(
-        f.mgr.get_peer_info(&key(address)).await.unwrap().state,
-        SessionState::Established
+    for member in [address, policy] {
+        let info = f.mgr.get_peer_info(&key(member)).await.unwrap();
+        assert_eq!(info.state, SessionState::Established);
+    }
+
+    // The first member runs the new policy, the other one still the old.
+    let edge = f.mgr.current_config.peer_groups.get_mut("edge").unwrap();
+    edge.export_policy_chain = vec!["deny-all".into()];
+    let resolved = f.mgr.current_config.resolve_dynamic_neighbor(
+        address,
+        SOURCE_ASN,
+        "",
+        &f.mgr.current_config.peer_groups["edge"],
+        "edge",
+        false,
     );
+    let export = resolved.unwrap().export_policy;
+    f.mgr.peers.get_mut(&key(address)).unwrap().export_policy = export;
+    let outcome = reset(&mut f.mgr).await;
+    // `before` was not retired yet, so its reset is signaled again.
+    assert_eq!(outcome.signaled, 2, "{outcome:?}");
+    ended(after_policy).await;
 
     let edge = f.mgr.current_config.peer_groups.get_mut("edge");
     edge.unwrap().hold_time = Some(45);

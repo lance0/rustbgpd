@@ -277,11 +277,11 @@ impl PeerManager {
 
     /// Whether a dynamic member's reconnect may become its session:
     /// [`Self::dynamic_takeover_in_range`], and, since the new session starts
-    /// from the member's running settings, a fresh accept must resolve to
-    /// those settings. Otherwise the old session ends on its own and the next
-    /// accept takes the current ones. Compiles the group's policies, so an
-    /// accept runs it last, after the accept rate; it runs again at the
-    /// reconnect's promotion, for an edit made in between.
+    /// from the member's running settings and policies, a fresh accept must
+    /// resolve to the same ones. Otherwise the old session ends on its own
+    /// and the next accept takes the current ones. Compiles the group's
+    /// policies, so an accept runs it last, after the accept rate; it runs
+    /// again at the reconnect's promotion, for an edit made in between.
     pub(super) fn dynamic_takeover_admitted(&self, peer_key: &PeerKey) -> bool {
         if !self.dynamic_takeover_in_range(peer_key, None) {
             return false;
@@ -306,13 +306,15 @@ impl PeerManager {
             return false;
         };
         let running = &managed.transport_config;
-        let mut fresh =
-            self.build_transport_config(&Self::peer_manager_config_from_resolved(resolved, false));
+        let resolved = Self::peer_manager_config_from_resolved(resolved, false);
+        let mut fresh = self.build_transport_config(&resolved);
         if fresh.peer.remote_asn_external && managed.remote_asn == self.local_asn {
             return false;
         }
         managed.retain_dynamic_identity(&mut fresh);
         fresh == *running
+            && resolved.import_policy == managed.import_policy
+            && resolved.export_policy == managed.export_policy
     }
 
     /// Take one ADR-0120 accept token for a source a dynamic range matched,

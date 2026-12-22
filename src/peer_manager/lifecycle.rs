@@ -3173,7 +3173,7 @@ impl PeerManager {
     /// would accept into its group again might not come back, so it stays up
     /// on its running config and is named in the outcome. A session with an ID
     /// of `sessions_before` or above that already runs the current settings
-    /// was accepted under them and is left alone.
+    /// and policies was accepted under them and is left alone.
     ///
     /// The dynamic counterpart of [`Self::apply_peer_reshape_snapshot`]: an
     /// accepted dynamic peer cannot be delete/re-added — it exists only
@@ -3229,10 +3229,8 @@ impl PeerManager {
                 && managed.enabled
                 && (managed.accepted_dynamic_range.as_ref())
                     .is_some_and(|accepted| peer_groups.contains(accepted.peer_group.as_str()));
-            // The ID alone does not say it: a session that replaced one still
-            // connecting starts from that one's settings. Nor do the settings:
-            // they leave out the group's policies. So a member that an undelivered
-            // reset left on the settings a rollback restores is still reset.
+            // The ID alone does not say it: a session that replaced another
+            // starts from that one's settings and policies.
             if !in_group
                 || (managed.session_id() >= sessions_before && self.dynamic_takeover_admitted(key))
             {
