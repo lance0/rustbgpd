@@ -50,6 +50,22 @@ pub(super) struct LlgrPeerConfig {
     pub(super) stale_routes_time: u64,
 }
 
+impl LlgrPeerConfig {
+    /// The `families` that enter the LLGR phase: those in the peer's LLGR
+    /// capability with a non-zero Long-Lived Stale Time. A zero LLST means
+    /// no LLGR period for the family (RFC 9494 §4.2), so its routes end
+    /// with the GR phase instead of being promoted and swept at once.
+    pub(super) fn promoted_families(&self, families: &[(Afi, Safi)]) -> Vec<(Afi, Safi)> {
+        let mut promoted = families.to_vec();
+        promoted.retain(|&family| {
+            self.peer_llgr_families
+                .iter()
+                .any(|entry| (entry.afi, entry.safi) == family && entry.stale_time > 0)
+        });
+        promoted
+    }
+}
+
 /// Safe cast from usize to i64 for gauge metrics.
 #[expect(
     clippy::cast_possible_wrap,

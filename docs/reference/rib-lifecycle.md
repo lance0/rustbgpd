@@ -1634,8 +1634,9 @@ remains fails the registration over to the survivor
 [`peer_lifecycle.rs`](../../crates/rib/src/manager/peer_lifecycle.rs)).
 
 **Entry into graceful restart.** Entry marks the source's retained unicast
-routes stale in one turn, with a readiness checkpoint per table slot. A
-stale route only ranks lower than before, so two kinds of prefix keep their
+routes stale in one turn, with a readiness checkpoint per table slot. The
+same turn deletes routes that an earlier restart left stale, unless the ended
+session signaled a graceful end. A stale route only ranks lower than before, so two kinds of prefix keep their
 winner and what every receiver was sent. The RIB neither re-selects them nor
 stages them again:
 
@@ -1646,18 +1647,56 @@ stages them again:
   so one of them anywhere in the receiver set turns this rule off for every
   prefix.
 
-Every other retained prefix is re-selected and distributed in the same turn:
-the source's path wins but another path exists, or the source has several
-paths. So are routes that entry removes, such as ones still stale from an
-earlier restart. All retained unicast prefixes are re-selected while BMP
+Every other retained prefix is re-selected and distributed: the source's path
+wins but another path exists, or the source has several paths. So are the
+prefixes of routes that entry deleted. All retained unicast prefixes are re-selected while BMP
 Loc-RIB monitoring is on, which reports the winner's staleness, and while a
 selection hold is pending or active for any family. A family that goes
 straight to long-lived staleness (restart time zero) is selected once, when
 its routes are promoted. Other address families re-select every retained key.
 A prefix that is not re-selected sends no best-changed route event. The FIB
 still reads its candidates again, because a stale path can leave an
-equal-cost set. Tests:
-[`restart_entry.rs`](../../crates/rib/src/manager/tests/restart_entry.rs).
+equal-cost set. During an RPKI or ASPA validation walk, a prefix that is not
+re-selected gets its new verdict when the walk reaches it, as every other
+untouched prefix does.
+
+For a source with at most 1,024 physical unicast slots, all of this happens
+in the turn that marks the routes. A larger table is re-selected by the
+departure job described below, in pages of at most 1,024 paths, and each page
+is delivered before the next is selected. A page takes whole prefixes, so
+one with more paths than that has a page of its own. The prefixes that lost a route come
+first, then the source's table in prefix order. Routes that go straight to
+long-lived staleness take that state, and leave if tagged `NO_LLGR`, in their
+page. The same pages promote a table whose restart timer ends while the
+source is still away. What may run between two pages is listed under *What a
+live departure job holds*. In particular:
+
+- An UPDATE that shares a prefix with the source's table waits until the job
+  ends, also when the page of that prefix is past or keeps its result.
+  Later UPDATEs of the same peer wait behind it; independent ones of other
+  peers may pass it.
+- A new session of the source, its End-of-RIB and a second restart wait in
+  queue order. The restart and long-lived timers start in the first turn, and
+  one that falls due during the job runs after it.
+- The source's advertised-route tables are freed by the same job.
+- An outbound prefix limit does not turn the pages off. An UPDATE that runs
+  between two pages can take a client's last free slot before the page that
+  has a backup route for it, as it can when a session ends without a restart.
+  The client never exceeds its limit, and gets the backup when a slot frees.
+
+A larger table is still re-selected in one turn, and counted once in
+`bgp_rib_paced_fallback_total{job="source_departure"}`, when another job
+holds the slot (`slot_busy`), when a selection hold is pending or active for
+any family (`selection_release`), and as `ineligible_shape` in these cases:
+the source has routes of another family or in a unicast family that is not
+retained; conditional advertisement or FlowSpec validation is configured; a
+new session registers before the old one has ended; or the restart timer ends
+after the source has returned. The End-of-RIB sweep of routes that were not
+announced again also runs in one turn, as does the deletion of the earlier
+restart's routes. Tests:
+[`restart_entry.rs`](../../crates/rib/src/manager/tests/restart_entry.rs),
+[pages](../../crates/rib/src/manager/tests/restart_entry/pages.rs) and
+[events between pages](../../crates/rib/src/manager/tests/restart_entry/oracle/events.rs).
 
 **The teardown turn.** A `PeerDown` with no surviving session ends any
 GR or LLGR retention immediately, even if the peer reconnected but has not
@@ -1716,7 +1755,7 @@ delivers routes, frees private tables or does both.
 | Session changes, commands and other primary messages | Stay in queue order behind the job. A small UPDATE can pass the departing neighbor's own deletion cleanup |
 
 This hold has no fixed time limit, but the job cannot starve. Its detached
-tables cannot grow, and each private page except the last spends all 1,024
+or retained tables cannot grow, and each private page except the last spends all 1,024
 units. At a seam between pages, the job admits at most one independent UPDATE
 from the head of the queue and applies all of its route chunks. If the job
 has unicast keys, it first checks that UPDATE at 16 rows per poll. One small

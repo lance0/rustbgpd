@@ -1364,6 +1364,9 @@ pub struct RibManager {
     /// the reference for an entry that skips unchanged ones.
     #[cfg(test)]
     full_restart_entry: bool,
+    /// Rows a table must exceed to page its retention, and rows per page.
+    #[cfg(test)]
+    retention_page_rows: usize,
     #[cfg(test)]
     marker_retry_test_hook: Option<Arc<dyn Fn(&'static str) + Send + Sync>>,
     #[cfg(test)]
@@ -3873,6 +3876,8 @@ impl RibManager {
             #[cfg(test)]
             full_restart_entry: false,
             #[cfg(test)]
+            retention_page_rows: ROUTES_RECEIVED_CHUNK_SIZE,
+            #[cfg(test)]
             marker_retry_test_hook: None,
             #[cfg(test)]
             test_replay_slots_after_accept: None,
@@ -6202,7 +6207,7 @@ impl RibManager {
         } else {
             Overtake::Read
         };
-        let Some((candidate, shape)) = self.parked.candidate(departure) else {
+        let Some((candidate, shape)) = self.parked.candidate(&self.ribs, departure) else {
             return keep;
         };
         // Only the ordinary alternating seams can pass a refresh. On a
@@ -6220,7 +6225,7 @@ impl RibManager {
         ) || self
             .source_departure
             .as_ref()
-            .is_some_and(|work| !work.independent(candidate, shape))
+            .is_some_and(|work| !work.independent(&self.ribs, candidate, shape))
         {
             return keep;
         }
