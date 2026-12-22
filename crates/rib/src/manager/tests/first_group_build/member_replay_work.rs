@@ -18,6 +18,8 @@ enum Member {
     Policy,
     // An eBGP per-client-best member, with no export policy.
     PerClientBest,
+    // An eBGP member with the BGP Role that route servers configure.
+    RouteServer,
 }
 
 async fn cold_join(pages: u16, member: Member) -> ReplayWork {
@@ -62,9 +64,17 @@ async fn cold_join_with(pages: u16, member: Member, hold_last: bool, burst: u16)
     };
     *sendable_families = vec![(Afi::Ipv4, Safi::Unicast)];
     *per_client_best = member == Member::PerClientBest;
-    *is_ebgp = *per_client_best;
-    *route_reflector_client = !*per_client_best;
+    *is_ebgp = matches!(member, Member::PerClientBest | Member::RouteServer);
+    *route_reflector_client = !*is_ebgp;
     *export_policy = with_policy.then(|| community_chain(TAG));
+    if member == Member::RouteServer {
+        tx.try_send(RibUpdate::SetPeerExportContext {
+            peer,
+            session_id: 1,
+            local_role: Some(rustbgpd_wire::BgpRole::RouteServer),
+        })
+        .unwrap();
+    }
     tx.try_send(up).unwrap();
 
     let visits = || {
@@ -131,7 +141,12 @@ async fn cold_join_with(pages: u16, member: Member, hold_last: bool, burst: u16)
 #[tokio::test]
 async fn initial_member_replay_bounds_visits_per_physical_poll() {
     let mut results = Vec::new();
-    for member in [Member::Plain, Member::Policy, Member::PerClientBest] {
+    for member in [
+        Member::Plain,
+        Member::Policy,
+        Member::PerClientBest,
+        Member::RouteServer,
+    ] {
         for pages in [8, 32] {
             let work = cold_join(pages, member).await;
             eprintln!("{member:?}, pages={pages}, {work:?}");
@@ -155,7 +170,7 @@ async fn initial_member_replay_bounds_visits_per_physical_poll() {
 #[tokio::test]
 async fn reconcile_bounds_visits_per_physical_poll() {
     const BURST: u16 = 4_200;
-    for member in [Member::Plain, Member::PerClientBest] {
+    for member in [Member::Plain, Member::PerClientBest, Member::RouteServer] {
         for pages in [8, 32] {
             let reconciles = || {
                 crate::manager::slice_timing::group_work()

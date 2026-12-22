@@ -18,8 +18,9 @@ use crate::outbound_credit::OutboundOperation;
 use crate::route::Route;
 use crate::update::{ExactExportKey, ExactExportSnapshot};
 
-// After a short run of journal-only writer turns, leave new changes to their
-// scan repairs so discovery can make progress while the writer keeps draining.
+// After this many writer turns on the ordered log, leave new changes to their
+// scan repairs. A repair page can complete the replay in its own turn. A log
+// turn cannot, so input that never pauses would hold back End-of-RIB for good.
 const MAX_ORDERED_TURNS: u8 = 8;
 const MAX_BODY_BYTES: usize = 256 * 1024;
 
@@ -91,7 +92,7 @@ pub(super) struct ReplayChanges {
     coalesced: BTreeSet<Prefix>,
     // Set by the first coalesced change for the rest of the replay.
     coalesce_new: bool,
-    // Consecutive writer turns spent on the ordered log since the last scan page.
+    // Writer turns this replay has spent on the ordered log.
     ordered_turns: u8,
     body_bytes: usize,
 }
@@ -108,10 +109,9 @@ impl ReplayChanges {
         }
     }
 
-    /// Charge a writer turn to the log, or start a new run when discovery resumes.
+    /// Charge a writer turn to the log if it holds anything.
     pub(super) fn take_ordered_turn(&mut self) -> bool {
         if self.pending.is_empty() {
-            self.ordered_turns = 0;
             return false;
         }
         self.ordered_turns = self.ordered_turns.saturating_add(1);

@@ -1831,7 +1831,8 @@ makes no connection attempts, refuses inbound connections and reads 0 in
 Cease/Administrative Shutdown carrying `admin_down_reason` (inside a Cease /
 Hard Reset when the peer negotiated RFC 8538 Notification Graceful Restart),
 and clearing it enables the peer. The [reload matrix](reload-matrix.md#administrative-state)
-classifies both.
+classifies both, and says what the reload reports when a busy session has not
+taken the stop yet.
 
 The runtime `rbgp neighbor <addr> enable|disable` toggle stays transient (it
 is not persisted to the file). A reload acts only when the resolved
@@ -2084,8 +2085,9 @@ again:
   in `Init`, the session closes with Cease/BFD Down.
 
 A local operator disable or delete stops BGP through the normal neighbor
-lifecycle. Disabling a neighbor also drains BFD, even if the BGP stop
-command fails. The command still reports the failure. A disabled neighbor
+lifecycle. Disabling a neighbor also drains BFD, even if a busy BGP session
+has not taken the stop yet or the stop fails. The command reports either. A
+disabled neighbor
 retains no BFD hold across reload. On re-enable, strict mode waits for a
 fresh BFD handshake, unless the peer reports AdminDown.
 
@@ -3438,8 +3440,10 @@ is logged and the session goes on without them. If a re-evaluation of them had
 not finished, the daemon requests a route refresh instead, and resets the
 session of a peer that cannot do one: its remaining routes would otherwise stay
 as the previous policy left them.
-`bgp_import_retained_routes{peer}` counts the routes a session keeps and is
-absent while the setting is off.
+`bgp_import_retained_routes{peer}` counts live routes and is absent while the
+setting is off. After an enhanced refresh, expired routes can still occupy
+memory until the session frees them in batches. Including those routes, a
+family can hold up to twice its peak live route count.
 
 Turning the setting on or off by reload does not reset the session. Turning it
 off frees the kept routes, after any re-evaluation still under way. With
@@ -4219,7 +4223,12 @@ that cache, it checks only the affected routes described above. It checks
 all retained routes if there is no previous table or the list of changes
 is larger than the new table. In either case it works in batches.
 
-Each session keeps at most 65,536 retained rejects. A session that exceeds the
+When an enhanced refresh ends, routes the peer did not send again immediately
+stop counting toward the reject limit. The session frees their retained input
+in batches, including during incoming UPDATEs. Prefix-limit accounting still
+walks the session's routes at the start and end of a refresh.
+
+Each session keeps at most 65,536 live retained rejects. A session that exceeds the
 bound discards its retained input, logs a warning, and falls back to inbound
 Route Refresh for later changes until the session resets;
 `bgp_validation_import_refreshes_total{outcome="fallback_refresh"}` counts each

@@ -330,34 +330,18 @@ async fn reconfigure_restore_that_takes_the_peer_down_sends_the_prior_reason() {
     assert_eq!(starts.load(Ordering::SeqCst), 0);
 }
 
-/// A config-driven disable counts as applied only once `Stop` was enqueued.
-/// The first reload cannot enqueue it (full session channel); the peer is left
-/// disabled but `admin_down` unrecorded, and the next reload sends the Stop
-/// with the configured reason.
+/// A config-driven disable that finds the session's queue full is recorded,
+/// and its `Stop` keeps its place: it arrives with the configured reason ahead
+/// of a later `Start`. A repeated disable adds no second one.
 #[tokio::test(start_paused = true)]
-async fn failed_admin_down_stop_enqueue_is_retried_by_the_next_reload() {
+async fn admin_down_stop_keeps_its_place_in_a_full_session_queue() {
     use rustbgpd_transport::PeerCommand;
 
     let mut mgr = test_peer_manager();
     let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 7));
     let (session_tx, mut session_rx) = mpsc::channel::<PeerCommand>(1);
-    session_tx.try_send(PeerCommand::Start).unwrap();
-    let (gate_tx, gate_rx) = oneshot::channel::<()>();
-    let (stop_tx, mut stops) = mpsc::unbounded_channel();
-    let task = tokio::spawn(async move {
-        let _ = gate_rx.await;
-        while let Some(command) = session_rx.recv().await {
-            let command = crate::peer_manager::test_support::acknowledge_test_shutdown(command);
-            match command {
-                PeerCommand::Stop { reason } => {
-                    let _ = stop_tx.send(reason);
-                }
-                PeerCommand::Shutdown => break,
-                _ => {}
-            }
-        }
-        Ok(())
-    });
+    session_tx.try_send(PeerCommand::CheckLinks).unwrap();
+    let task = tokio::spawn(std::future::pending());
     insert_test_managed_peer(
         &mut mgr,
         addr,
@@ -367,41 +351,45 @@ async fn failed_admin_down_stop_enqueue_is_retried_by_the_next_reload() {
     let mut down = forward_config(&mgr, addr);
     down.admin_down = Some("maintenance".to_string());
 
-    assert!(
-        mgr.hot_update_peer_in_place(
-            down.clone(),
+    let stop_pending = mgr
+        .hot_update_peer_in_place(
+            down,
             rustbgpd_transport::ImportPolicyInstall::Change,
             false,
             &mut super::super::policy::CleanStateQueryWindow::default(),
             OperatorReadAdmission::Served,
         )
         .await
-        .is_err()
-    );
-    assert_eq!(mgr.peers[&key(addr)].admin_down, None, "not recorded");
-
-    gate_tx.send(()).unwrap();
-    mgr.hot_update_peer_in_place(
-        down,
-        rustbgpd_transport::ImportPolicyInstall::Change,
-        false,
-        &mut super::super::policy::CleanStateQueryWindow::default(),
-        OperatorReadAdmission::Served,
-    )
-    .await
-    .unwrap();
-    let reason = tokio::time::timeout(Duration::from_secs(1), stops.recv())
-        .await
-        .expect("the retry enqueues Stop");
-    assert_eq!(
-        reason,
-        Some(Some(
-            rustbgpd_wire::notification::encode_shutdown_communication("maintenance")
-        ))
-    );
+        .unwrap();
+    assert!(stop_pending);
     let managed = &mgr.peers[&key(addr)];
     assert!(!managed.enabled);
     assert_eq!(managed.admin_down.as_deref(), Some("maintenance"));
+
+    let repeated = mgr.disable_peer(key(addr), None).await.unwrap_err();
+    assert_eq!(
+        repeated.to_string(),
+        "peer 10.0.0.7 is disabled, but its session has not taken the stop yet"
+    );
+    let mut enable = Box::pin(mgr.enable_peer(key(addr)));
+    assert!(futures::poll!(&mut enable).is_pending());
+    assert!(matches!(
+        session_rx.recv().await,
+        Some(PeerCommand::CheckLinks)
+    ));
+    let Some(PeerCommand::Stop { reason }) = session_rx.recv().await else {
+        panic!("the late stop is next in line");
+    };
+    assert_eq!(
+        reason,
+        Some(rustbgpd_wire::notification::encode_shutdown_communication(
+            "maintenance"
+        ))
+    );
+    enable.await.unwrap();
+    assert!(matches!(session_rx.recv().await, Some(PeerCommand::Start)));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(session_rx.try_recv().is_err(), "one stop in all");
 }
 
 /// Each administrative hold-down reports its owner, and enable clears it.

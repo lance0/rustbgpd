@@ -365,8 +365,9 @@ pub enum PeerLifecycleError {
     /// (gRPC callers map to `FAILED_PRECONDITION`).
     Precondition(String),
     /// A command may have been delivered but its reply was lost; the caller
-    /// must not assume nothing happened (gRPC callers map to
-    /// `DEADLINE_EXCEEDED`).
+    /// must not assume nothing happened. A disable that returns this has
+    /// disabled the peer, and its session has not stopped yet (gRPC callers
+    /// map to `DEADLINE_EXCEEDED`).
     DeadlineExceeded(String),
     /// An interface-only neighbor (ADR-0142) is already configured on this
     /// interface (gRPC callers map to `ALREADY_EXISTS`).
@@ -1891,7 +1892,11 @@ pub enum OwnedCatalogMutationOutcome {
 /// Actor-owned settlement proof for a SIGHUP hot peer update.
 #[derive(Debug)]
 pub enum OwnedHotUpdatePeerOutcome {
-    Success,
+    Success {
+        /// The update disabled the peer, and its session has not taken the
+        /// stop yet.
+        stop_pending: bool,
+    },
     RejectedNoEffect(PeerLifecycleError),
     KnownDivergence(PeerLifecycleError),
 }

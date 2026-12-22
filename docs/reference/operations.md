@@ -1308,6 +1308,9 @@ before it signals. `rbgp doctor` warns when the latest outcome is `rejected_no_e
 `known_partial`, or `task_failed`. A preflight rejection has no selected route.
 For `known_partial`, applied identities come from acknowledged reload operations,
 and unapplied identities are planned operations that failed or were not reached.
+A `complete` reload can list `neighbors.stop <peer>` there: the reload disabled
+that neighbor, but its session had not taken the stop yet
+([Administrative state](reload-matrix.md#administrative-state)).
 One aggregate generation apply is one operation; startup-pinned fields and
 no-ops are absent. Each list retains
 at most 32 identities and reports total and omitted counts. Recovery-fenced
@@ -1526,11 +1529,19 @@ and the abort, timeout or startup revert of a confirmed transaction. The
 running value does not change before the restart.
 
 If such an edit names a file, for example `token_file`, and that file is missing
-or invalid when a confirmed transaction starts, or at any point of its abort or
-timeout before the file is written, the revert still runs. It writes the running
-config, and a warning names the edits that it drops from the config file. If the
-file disappears in the confirm window and the daemon also restarts in it, the
-start is refused; put the file back and start the daemon again.
+or invalid when a confirmed transaction starts or when its abort or timeout
+begins, the revert still runs. It writes the running config, and a warning names
+the edits that it drops from the config file. If the file disappears in the
+confirm window and the daemon also restarts in it, the start is refused; put the
+file back and start the daemon again.
+
+A credential file that the running config itself names can also be missing at an
+abort or timeout. The revert then restores the previous config as it was. A
+warning names the file, because the daemon refuses to start with this config
+until the file is back. An edit that waits for a restart stays in the file. If
+that edit names a second missing file, the edit can stay too; the next start
+then names each file in turn. If the file system does not answer, the revert
+goes ahead after at most ten seconds and drops the waiting edit.
 
 `rbgp config apply` and `rbgp config rollback` are different: they write the
 document that you supply or select. A document that contains the waiting edit is
@@ -2205,8 +2216,10 @@ administratively; the daemon starts it when nothing else withholds it (strict
 BFD, or an interface-only neighbor with no bound link-local address).
 `rbgp doctor` reports a crash latch, or a max-prefix latch with no armed
 restart, as a stuck peer that names the latch and the last error, rather than
-as administratively disabled. A hold reported by the daemon is shown even when
-the session read is stale.
+as administratively disabled. It warns when a disabled neighbor's session is
+still `Established` because it has not taken the stop yet, or does not answer
+the state read. A hold reported by the daemon is shown even when the session
+read is stale.
 
 Before an explicit enable, inspect the latch:
 
@@ -2462,7 +2475,9 @@ before the next episode.
 The RIB splits large jobs into bounded turns. `bgp_rib_paced_fallback_total{job,cause}`
 counts each decision to decline a paced path, restart a job from the beginning,
 finish a prefix over budget, or hand remaining work to recovery. The successor
-can itself run in pages.
+can itself run in pages. For `per_client_best_build`, `lag` also counts a build
+that fell behind and took priority over incoming updates. That build can
+still finish. It counts `lag` at most once.
 A cohort handoff counts once regardless of the number of members or routes.
 The `paced job fallback` debug event includes the job, cause and, for a
 peer-specific decision, the peer. [RIB lifecycle matrix](rib-lifecycle.md)
@@ -3111,7 +3126,7 @@ name it.
 | `bgp_rib_route_refresh_actor_duration_seconds{operation}` | Wall-clock RIB-actor time for accepted inbound Enhanced Route Refresh work. The closed `operation` label is `begin` (BoRR's full stale snapshot/count/gauge update), `eorr` (an active EoRR's complete stale sweep, recompute, distribution, and cleanup), or `timeout` (the same active finisher after expiry). Duplicate accepted BoRRs are counted; stale-session markers and EoRR/timeout markers without an active family are not. Uses the standard RIB actor duration buckets. |
 | `bgp_rib_outbound_registered_peers` | Global count of peers currently registered for outbound route distribution. It has no `peer` label and cannot identify an unregistered Established peer. Confirm a suspected gap with the peer's session state and `bgp_peer_update_group{peer}`: its series is absent when no outbound membership exists; absence can also persist while initial registration is deferred behind queued imports; there is no fixed maximum delay |
 | `bgp_rib_outbound_registration_pending_peers` | Established sessions the RIB holds a live-session record for but has not registered for outbound distribution: an initial registration deferred behind queued imports, or one that never completed. Counted from the session records rather than the deferral queue, so a registration lost from the queue stays counted. Unlabeled; sampled at most once per second. See [delayed outbound registration](#delayed-outbound-registration) |
-| `bgp_rib_outbound_registration_pending_oldest_seconds` | Age in whole seconds of the oldest wait counted above, 0 when none. A wait starts at the session's `PeerUp`, or at a collision failback onto a survivor whose earlier registration had completed, and ends when the registration completes or the session goes down. It keeps rising while the actor is otherwise idle. An investigation signal, not a readiness condition: legitimate import deferral has no fixed bound |
+| `bgp_rib_outbound_registration_pending_oldest_seconds` | Age in whole seconds of the oldest wait counted above, 0 when none. A wait starts at the session's `PeerUp`, or at a collision failback onto a survivor whose earlier registration had completed, and ends when the registration completes or the session goes down. It keeps rising while the actor is otherwise idle. An investigation signal, not a readiness condition: import deferral is bounded only for a client whose table goes out in pages |
 | `bgp_rib_outbound_registration_replaced_total{peer}` | `PeerUp` re-registrations that replaced a still-registered outbound sender for the same address — two sessions overlapped (collision window); the replacement resets the prior session's RIB state and keeps the superseded session live for failover; its `PeerDown` is matched by session identity. Also counts a replacement that registers before the retired session it names has ended; that session is not kept for failover |
 | `bgp_rib_stale_peer_down_ignored_total{peer}` | `PeerDown`/`PeerGracefulRestart` events discarded because their session id didn't match the registered session — a stale teardown from a superseded collision-loser session; the surviving session's state is untouched. Also counts a late `PeerDown`, delivered for an aborted session after its task ended, that finds no session registered while the peer's graceful-restart retention was created by a different session, and the same for any `PeerDown` from a session its replacement named as superseded |
 | `bgp_rib_stale_session_message_ignored_total{peer,kind}` | Session-scoped RIB messages discarded because they belong to a superseded session or a peer with no registered session. This includes route data and End-of-RIB or route-refresh begin/end/timeout markers from an unregistered peer whose routes are retained under Graceful Restart. A deferred `PeerUp` already owns ingress and remains accepted. `kind` labels: `routes`, `bgpls`, `vpn`, `labeled`, `rtc`, `eor`, `refresh`, `orf`, `policy_context`, `slow_peer`, `family_sendable`. These identify the combined unicast / FlowSpec / EVPN `RoutesReceived` envelope, the separate BGP-LS, VPN, labeled-unicast, and RT-Constrain route-message variants, End-of-RIB, route-refresh request / RFC 7313 BoRR/EoRR, RFC 5291 ORF push, peer-group policy identity, slow-peer state, and a family made sendable mid-session (IPv6 unicast unlocked by a reloaded `local_ipv6_nexthop`) respectively. The registered session's state is untouched |
@@ -3484,7 +3499,13 @@ drop that already recovered.
 Established sessions without `bgp_peer_update_group` membership for that
 `instance` and `peer` address. Any present value, including group `0` or the
 private-path sentinel `-1`, means registered. Queued imports take priority over
-initial outbound registration and can defer it without a fixed maximum delay.
+initial outbound registration. If a client's group table is ready and
+[goes out in pages](rib-lifecycle.md#session-comes-up), one such client joins
+for every 64 registration turns that find input queued. Other clients can
+still wait without a fixed maximum delay while imports never pause: those with
+Add-Path send, one of the BGP Roles `route_server_client`, `customer` or
+`peer`, an outbound prefix limit or another setting that sends the table in one
+turn.
 Five minutes is an investigation policy, not a guaranteed startup budget or
 proof that registration was lost. Inspect peer state and RIB backlog before
 attributing the absence to a fault; slow-peer and writer-queue signals can stay
@@ -5193,6 +5214,15 @@ purged when the disable finds the session Idle or reconnecting. A config
 `admin_down`, the session-crash latch and the max-prefix latch disable the
 same way; a max-prefix breach already sends its own Cease as a Hard Reset
 under the N bit.
+
+A session that is too busy to take the stop within 500 ms stays up until it
+does. `disable` then exits 1 with `peer <addr> is disabled, but its session has
+not taken the stop yet`. The peer is disabled, and the stop stays queued, so
+repeating the command is not needed. Watch `rbgp neighbor <addr>` until its
+state leaves `Established (Admin)`; `rbgp doctor` warns until then. An `enable`
+in the meantime waits for the stop, so the session ends and then starts again.
+If the enable times out too, the peer stays disabled. Deleting the neighbor
+ends a session that never takes the stop.
 
 ### Reset a peer session
 

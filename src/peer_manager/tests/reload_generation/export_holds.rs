@@ -103,7 +103,7 @@ async fn paired_edit(owner: Owner, fault: Fault) -> (&'static str, Holds) {
             let resolved = next.resolve_neighbor(&next.neighbors[0]).unwrap();
             let config = PeerManager::peer_manager_config_from_resolved(resolved, false);
             match harness.mgr.hot_update_peer_owned(config).await {
-                OwnedHotUpdatePeerOutcome::Success => "applied",
+                OwnedHotUpdatePeerOutcome::Success { .. } => "applied",
                 OwnedHotUpdatePeerOutcome::RejectedNoEffect(_) => "restored",
                 OwnedHotUpdatePeerOutcome::KnownDivergence(_) => "ambiguous",
             }

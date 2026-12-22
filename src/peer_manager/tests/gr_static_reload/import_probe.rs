@@ -46,7 +46,7 @@ async fn change(mgr: &mut PeerManager, path: Change) {
                 .await;
             let outcome = result.await.unwrap();
             assert!(
-                matches!(outcome, OwnedHotUpdatePeerOutcome::Success),
+                matches!(outcome, OwnedHotUpdatePeerOutcome::Success { .. }),
                 "{outcome:?}"
             );
         }
