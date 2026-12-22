@@ -223,7 +223,7 @@ fn assert_close_withdraws(grouped: bool, families: &[(Afi, Safi)]) {
         assert_eq!(manager.grouped_member_of(*peer).is_some(), grouped);
         assert_eq!(manager.dirty_peers.contains(peer), !grouped, "{case}");
         let fallbacks = owing_fallbacks(&manager);
-        manager.handle_update(RibUpdate::BeginClose);
+        manager.handle_update(RibUpdate::test_begin_close());
         let updates = send_all(rx);
         let (announced, withdrawn) = sent(&updates);
         assert_eq!(announced, Vec::<String>::new(), "{case}");
@@ -280,7 +280,7 @@ fn rows_read(manager: &RibManager) -> usize {
 
 /// What `BeginClose` withdraws from the first of `receivers`.
 fn close_withdraws(manager: &mut RibManager, receivers: &mut [Stalled]) -> BTreeSet<String> {
-    manager.handle_update(RibUpdate::BeginClose);
+    manager.handle_update(RibUpdate::test_begin_close());
     let (announced, withdrawn) = sent(&send_all(&mut receivers[0].rx));
     assert_eq!(announced, Vec::<String>::new());
     withdrawn.into_iter().collect()
@@ -290,8 +290,8 @@ fn both(family: (Afi, Safi)) -> BTreeSet<String> {
     BTreeSet::from([name(family, 0), name(family, 1)])
 }
 
-/// A receiver that is not evicted is flushed from its debt alone: the rows
-/// it holds are not read.
+/// A clean receiver that kept its cursor is flushed from its debt alone:
+/// the rows it holds are not read.
 #[test]
 fn begin_close_reads_only_the_debt_of_a_receiver_that_kept_its_cursor() {
     for family in [FLOWSPEC[0], L4, EVPN] {
@@ -438,7 +438,7 @@ fn begin_close_reads_each_evicted_members_rules_once() {
         }
         evict(&mut manager, family, &mut stalled);
         let read = rows_read(&manager);
-        manager.handle_update(RibUpdate::BeginClose);
+        manager.handle_update(RibUpdate::test_begin_close());
         for receiver in &mut stalled {
             let (_, withdrawn) = sent(&send_all(&mut receiver.rx));
             assert_eq!(withdrawn.into_iter().collect::<BTreeSet<_>>(), both(family));
@@ -502,6 +502,174 @@ fn evicted_holding(
     }];
     evict(&mut manager, rotated, &mut receivers);
     (manager, receivers)
+}
+
+/// A clean group member keeps its record after EVPN eviction. Changes
+/// after eviction must still reach the close flush, even after promotion
+/// to dirty (when a new withdrawal no longer enters the record).
+#[test]
+fn begin_close_checks_flowspec_debt_after_evpn_eviction() {
+    for (rows, dirty, withdraw) in [
+        (32, false, true),
+        (32, true, true),
+        (32, false, false),
+        (128, false, false),
+    ] {
+        let mut manager = grouping(true);
+        let family = FLOWSPEC[0];
+        let families = vec![V4, EVPN, family];
+        let _source = up(&mut manager, peer_v4(SOURCE), families.clone());
+        let peer = peer_v4(Ipv4Addr::new(10, 0, 61, 1));
+        let mut rx = up(&mut manager, peer, families);
+        send_all(&mut rx);
+        for index in 0..rows {
+            change(&mut manager, family, [index], [], 0);
+            assert_eq!(sent(&send_all(&mut rx)).0, [name(family, index)]);
+        }
+        change(&mut manager, EVPN, 0..4, [], 0);
+        assert_eq!(sent(&send_all(&mut rx)).0.len(), 4);
+        let credit = manager.outbound_credit_handle(peer);
+        let mut receivers = [Stalled {
+            peer,
+            rx,
+            _charge: OutboundCharge::new(&credit, manager.outbound_row_credit()),
+        }];
+        change(&mut manager, EVPN, [], [0], 0);
+        evict(&mut manager, EVPN, &mut receivers);
+        assert!(manager.grouped_member_of(peer).is_some());
+        assert!(!manager.dirty_peers.contains(&peer));
+        assert!(manager.owing(peer).is_some());
+        if dirty {
+            manager.mark_outbound_dirty(peer);
+        }
+        let mut expected = both(EVPN);
+        if withdraw {
+            let sender = manager.outbound_peers[&peer].clone();
+            let _slots: Vec<_> = sender
+                .try_reserve_many(sender.capacity())
+                .unwrap()
+                .collect();
+            change(&mut manager, family, [], [0], 0);
+            expected.insert(name(family, 0));
+        }
+        assert_eq!(manager.owes(peer, family), withdraw && !dirty);
+        assert!(receivers[0].rx.is_empty());
+        let (walked, withdrawn) = close_walk(&mut manager, &mut receivers);
+        assert_eq!(withdrawn, expected, "dirty={dirty} withdraw={withdraw}");
+        assert_eq!(walked, 4 + if withdraw { usize::from(rows) } else { 0 });
+    }
+}
+
+/// No peer owes a withdrawal. Even with other families and other rules
+/// in the Loc-RIB, each dirty peer compares only its own sent rules once.
+#[test]
+fn begin_close_walks_only_each_dirty_peers_sent_rules() {
+    for (peers, rows) in [(8, 32), (32, 128), (2, 4097)] {
+        let mut manager = manager(1 << 16);
+        let _source = up(
+            &mut manager,
+            peer_v4(SOURCE),
+            vec![V4, FLOWSPEC[0], FLOWSPEC[1]],
+        );
+        let mut receivers: Vec<_> = (1..=peers)
+            .map(|host| {
+                let peer = peer_v4(Ipv4Addr::new(10, 0, 61, host));
+                let rx = up(
+                    &mut manager,
+                    peer,
+                    vec![V4, FLOWSPEC[usize::from(host % 2)]],
+                );
+                (peer, rx)
+            })
+            .collect();
+        change(&mut manager, V4, 0..100, [], 0);
+        change(&mut manager, FLOWSPEC[0], 0..rows, [], 0);
+        change(&mut manager, FLOWSPEC[1], 0..rows / 2, [], 0);
+        let mut expected = 0;
+        for (index, (peer, rx)) in receivers.iter_mut().enumerate() {
+            let n = usize::from(if index % 2 == 0 { rows / 2 } else { rows });
+            assert_eq!(flowspec_sent(&send_all(rx)).0.len(), n);
+            assert!(manager.owing(*peer).is_none());
+            manager.mark_outbound_dirty(*peer);
+            expected += n;
+        }
+        let read = rows_read(&manager);
+        let ((), work) = crate::manager::tests::grouped_move_work::measured(|| {
+            manager.handle_update(RibUpdate::test_begin_close());
+        });
+        assert_eq!(work.total("close rows walked"), expected);
+        assert_eq!(work.total("resync winner rows"), 0);
+        assert_eq!(rows_read(&manager) - read, expected);
+        assert!(receivers.iter().all(|(_, rx)| rx.is_empty()));
+    }
+}
+
+/// A dirty unicast-only peer without a debt record is not a failed send.
+#[test]
+fn begin_close_does_not_charge_a_full_writer_with_no_rules_to_check() {
+    let mut manager = manager(1024);
+    let peer = peer_v4(Ipv4Addr::new(10, 0, 61, 1));
+    let mut rx = up_session(&mut manager, peer, 0, vec![V4], 1);
+    send_all(&mut rx);
+    let sender = manager.outbound_peers[&peer].clone();
+    let _slot = sender.try_reserve().unwrap();
+    assert!(manager.owing(peer).is_none());
+    manager.mark_outbound_dirty(peer);
+    let before = refusals(&manager);
+    manager.handle_update(RibUpdate::test_begin_close());
+    assert!((refusals(&manager) - before).abs() < f64::EPSILON);
+}
+
+/// Going dirty does not erase a cursor. Do not walk it again or release
+/// its marker after comparing the rules the receiver actually holds.
+#[test]
+fn begin_close_covers_a_dirty_peers_live_flowspec_cursor_once() {
+    let family = FLOWSPEC[0];
+    let (mut manager, mut receivers) = stalled(manager(1024), family, 1, 128);
+    let peer = receivers[0].peer;
+    assert!(manager.owes(peer, family));
+    manager.owe_eor(peer, family);
+    manager.mark_outbound_dirty(peer);
+    let sender = manager.outbound_peers[&peer].clone();
+    let slots: Vec<_> = sender
+        .try_reserve_many(sender.capacity())
+        .unwrap()
+        .collect();
+    change(&mut manager, family, [], [1], 0);
+    drop(slots);
+    let before = rows_read(&manager);
+    manager.handle_update(RibUpdate::test_begin_close());
+    let updates = send_all(&mut receivers[0].rx);
+    assert_eq!(rows_read(&manager) - before, 128);
+    assert!(updates.iter().all(|update| update.end_of_rib.is_empty()));
+    let (announced, withdrawn) = sent(&updates);
+    assert_eq!(announced, Vec::<String>::new());
+    assert_eq!(withdrawn.len(), 2);
+    assert_eq!(BTreeSet::from_iter(withdrawn), both(family));
+}
+
+#[test]
+fn begin_close_skips_full_and_closed_writers_before_comparison() {
+    for (closed, dirty) in [(false, true), (true, true), (false, false), (true, false)] {
+        let (mut manager, mut receivers) = stalled(manager(1024), FLOWSPEC[0], 1, 128);
+        let peer = receivers[0].peer;
+        if dirty {
+            manager.mark_outbound_dirty(peer);
+        }
+        let sender = manager.outbound_peers[&peer].clone();
+        let mut slots = Vec::new();
+        if closed {
+            receivers[0].rx.close();
+        } else {
+            slots.extend(sender.try_reserve_many(sender.capacity()).unwrap());
+        }
+        let read = rows_read(&manager);
+        assert_eq!(
+            close_walk(&mut manager, &mut receivers),
+            (0, BTreeSet::new())
+        );
+        assert_eq!(rows_read(&manager), read);
+    }
 }
 
 /// A selection hold refuses the envelope of the family `on_hold`; the

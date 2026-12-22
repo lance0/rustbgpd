@@ -555,6 +555,13 @@ impl std::io::Write for CapturedLog {
 
 impl CapturedLog {
     fn install(&self) -> tracing::subscriber::DefaultGuard {
+        // While only one subscriber is registered, a log line first reached
+        // on another thread is turned off for every thread if that thread has
+        // none. Registering a second one makes tracing ask all of them.
+        static SECOND: std::sync::LazyLock<tracing::Dispatch> = std::sync::LazyLock::new(|| {
+            tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default())
+        });
+        std::sync::LazyLock::force(&SECOND);
         let writer = self.clone();
         tracing::subscriber::set_default(
             tracing_subscriber::fmt()
@@ -578,6 +585,20 @@ impl CapturedLog {
             "{text}"
         );
     }
+}
+
+/// The thread of another test, without a subscriber, can be the first to reach
+/// a log line.
+#[test]
+fn captured_log_keeps_a_line_first_logged_on_another_thread() {
+    fn log() {
+        tracing::warn!("logged on two threads");
+    }
+    let captured = CapturedLog::default();
+    let _guard = captured.install();
+    std::thread::spawn(log).join().unwrap();
+    log();
+    assert_eq!(captured.text().matches("logged on two threads").count(), 1);
 }
 
 /// A peer that `latch` took down and a reload then configured down. A

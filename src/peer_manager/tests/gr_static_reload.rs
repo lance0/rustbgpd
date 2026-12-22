@@ -695,6 +695,7 @@ fn insert_dialing_source_with_retry(
                 rfc8212_external: false,
                 tcp_ao_protected: false,
                 accepted_dynamic_range: None,
+                next_dynamic_range: None,
                 pending_refresh: false,
                 pending_export_apply: false,
                 tcp_ao_rotation: TcpAoRotationStatus::default(),

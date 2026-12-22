@@ -5919,6 +5919,13 @@ the committed table set, and reports whether the reconciler was started with an
 open command channel (it does not query the reconciler, so this is not a
 responsiveness check).
 
+If the accepted config file holds `[[fib_tables]]` changes that are not
+running in the reconciler — for example when a SIGHUP adopted the file but its
+FIB step was rejected — `SetFibTable` and `DeleteFibTable` refuse with
+`FAILED_PRECONDITION`, naming the differing tables, instead of overwriting the
+pending edit; nothing is applied or written. Retry SIGHUP to apply the
+accepted tables, or restart rustbgpd if the reconciler cannot apply them.
+
 **Config transactions** (ADR-0076): `ConfigService.PlanConfigTransaction` can
 validate a complete candidate TOML and return an optimistic runtime snapshot
 token; `ApplyConfigTransaction` commits one pure runtime family at a time:
@@ -5929,7 +5936,7 @@ impact for static neighbors and accepted dynamic peers. Peer-group/session
 reshape impact is also committable — for example a peer-group `hold_time` edit
 or a static neighbor peer-group reassignment that requires the affected
 sessions to be rebuilt. Static members are reconfigured in place with captured
-prior configs; live dynamic sessions accepted by an affected
+prior configs; live dynamic sessions covered by an affected
 `[[dynamic_neighbors]]` range are gracefully reset after persist and re-accept
 under the committed config on reconnect (ADR-0086). The apply path re-checks
 the token under the shared runtime-config coordinator, rejects mixed or
@@ -6103,7 +6110,7 @@ duplicate_mac_detection = { action = "detect", window_seconds = 180, threshold =
 | `local_vtep_ip`       | string   | yes      | --      | Source IP for VXLAN encap on this VTEP |
 | `bridge`              | string   | no       | --      | Linux bridge name for kernel reconciliation. Omit for RR-only deployments. Without `bridge_vlan`, a `Ready` L2VNI requires a non-VLAN-aware bridge with exactly one VXLAN port carrying `nolearning`; with `bridge_vlan`, it requires a traditional `vlan_filtering=1` bridge whose matching VXLAN member carries the configured VLAN |
 | `bridge_vlan`         | u32      | no       | --      | Local Linux bridge VLAN selector (`1..=4094`) for ADR-0089 VLAN-aware bridge attribution. Valid only with `bridge`; this is **not** an EVPN Ethernet Tag (routes use `ethernet_tag`, `0` for `vlan_based` rows), and FDB writes plus AF_BRIDGE local-MAC observations for this instance are scoped with `NDA_VLAN` |
-| `advertise_svi_mac`   | bool     | no       | `false` | Originate a Type 2 route for the bridge's own MAC (RFC 9135 §6.1) when the instance has a Ready bridge report |
+| `advertise_svi_mac`   | bool     | no       | `false` | Originate a Type 2 route for the bridge's own MAC (RFC 9135 §6.1) while the bridge binding is ready |
 | `sticky_macs`         | string[] | no       | `[]`    | MAC addresses whose Type 2 routes carry the RFC 7432 §15.4 sticky bit when they are originated: MACs the local kernel learns, and the SVI MAC under `advertise_svi_mac`. This is not a static FDB and originates nothing by itself; a listed MAC that is never learned locally (and is not the SVI MAC) has no effect (ADR-0056) |
 | `ip_vrf`              | string   | no       | --      | Name of an `[[evpn_ip_vrfs]]` entry to link this L2VNI to (Gate 9 IRB binding) |
 | `apply_aliasing_ecmp` | bool     | no       | `true`  | Program ADR-0059 FDB nexthop groups for multi-homed Type 2 routes (aliasing-ECMP via `NDA_NH_ID` + `NHA_FDB`). Flip to `false` to roll this L2VNI back to single-dst FDB rows at the primary VTEP. Single-homed Type 2 entries are unaffected |
@@ -6156,8 +6163,8 @@ crossings, not to applying a configuration change.
   a collect-metadata / SVD VXLAN member whose VLAN tunnel mapping ties
   that VLAN to the instance VNI. Without `bridge_vlan`, a
   `vlan_filtering=1` bridge remains `NotReady`.
-- `advertise_svi_mac = true` is inert until the instance has a Ready
-  bridge report with a bridge MAC; configs without `bridge` are accepted
+- `advertise_svi_mac = true` is inert until the dataplane reports a working
+  bridge binding with a bridge MAC; configs without `bridge` are accepted
   but originate nothing. When `local_vtep_ip` changes, the daemon's own
   gateway and host MACs do not count as remote sites, even while the old
   routes are being withdrawn. A route injected through the API with a
@@ -6368,8 +6375,43 @@ originator_ip = "10.0.0.1"                     # source IP used for Type 1/4 ori
 | `df_dont_preempt` | bool   | no       | `false`       | RFC 9785 Don't-Preempt recovery. Only valid with `"highest-preference"` / `"lowest-preference"`. Startup and drain recovery wait three seconds for remote Type 4 routes, keeping the local role non-DF. Any recovery started within 30 seconds of daemon start (startup, drain, link, or a newly added segment) also waits until an L2VPN/EVPN session is established, every established one has sent End-of-RIB, and graceful-restart selection deferral no longer holds L2VPN/EVPN, at most until those 30 seconds pass. If the preferred remote PE advertises DP=1 and the local administrative preference would preempt it, advertise that remote preference with DP=0. Restore configured preference/DP on becoming the reference PE. Explicit DF configuration changes override inheritance. Mixed DP is allowed but cannot guarantee non-preemption; reference routes arriving after the wait can also allow preemption. |
 | `redundancy_mode` | string | no       | `"all-active"` | `"all-active"` sets the ESI Label extcomm Single-Active flag to 0 and allows receiver-side aliasing ECMP. `"single-active"` sets the flag to 1, suppresses all-active aliasing ECMP for remote single-active ES reachability, and enables the receive-side backup-path pre-install path from ADR-0083 |
 | `originator_ip` | string   | yes      | --            | Source IP carried in Type 1/4 origination. Usually equals a member VNI's `local_vtep_ip` |
-| `interface`     | string   | no       | --            | ADR-0085 attachment-circuit link binding: name of the local link whose carrier drives this ES's link drain. When set, carrier loss on the link drains the segment automatically, and a non-DF or drained segment suppresses BUM frames on this port alone if it is itself a port of the member VNI's bridge. Otherwise, every CE-facing port of that bridge is suppressed. Before changing `interface`, disconnect the CE from the old port: it floods again as soon as the change applies, and the CE could receive BUM frames twice ([ADR-0084](../adr/0084-evpn-ethernet-segment-drain.md#amendment-2026-12-21-a-drained-segment-suppresses-bum-frames)) |
+| `interface`     | string   | no       | --            | ADR-0085 attachment-circuit link binding: name of the local link whose carrier drives this ES's link drain. Carrier loss drains the segment automatically. If the link is a port of the member VNI's bridge, a non-DF or drained segment targets only that port for BUM suppression. Otherwise it targets all CE-facing ports carrying the service. [Shared trunks have limits](#bum-flooding-on-vlan-aware-bridges). Before changing `interface`, disconnect the CE from the old port: it floods again as soon as the change applies, and the CE could receive BUM frames twice ([ADR-0084](../adr/0084-evpn-ethernet-segment-drain.md#amendment-2026-12-21-a-drained-segment-suppresses-bum-frames)) |
 | `recovery_delay_seconds` | u64 | no     | `30`          | ADR-0085 hold-off (seconds, `0..=3600`) to wait after carrier returns before releasing the link drain. Only valid with `interface` — rejected without it. |
+
+### BUM flooding on VLAN-aware bridges
+
+With `apply_bum_enforcement = true`, rustbgpd resolves each `bridge_vlan`
+to its fixed-VNI VXLAN port or its tunnel mapping on a shared VXLAN device.
+The Ethernet Segment's `interface` limits suppression to that bridge port.
+Without a matching binding, the segment covers every CE port carrying the
+VLAN, including single-homed ports.
+
+Linux sets broadcast, unknown-unicast and multicast flood flags for the
+**whole port**. If VLAN 10 needs suppression but VLAN 20 on the same port
+needs flooding, rustbgpd enables flooding for both. A configured instance
+without a segment on that port also needs flooding. The segment row for
+VLAN 10 reports `NotReady` and the CE can receive duplicates there. VLAN 20
+works as elected and is not affected.
+Use separate ports or elect the same forwarder for all VLANs on the trunk.
+
+On a bound port, a VLAN without an EVPN instance (often VLAN 1) does not
+vote. It loses flooded frames too when the port is suppressed. The daemon
+warns when it first sees this combination. On an unbound port such a VLAN
+prevents suppression.
+
+A refused or unconfirmed action makes the affected instance `NotReady` for
+as long as the conflict lasts. `rbgp evpn instances` shows it as `not-ready`
+with a reason that starts with `BUM:`. An instance without a segment has no
+action and stays `Ready`: if it loses flooded frames on a shared trunk, check
+`evpn_current_apply_failures{kind="bum_port"}` for a failed write that should
+have enabled flooding. The bridge itself still works, so
+the instance keeps its SVI MAC route, its known-unicast FDB rows and its
+routing. An instance whose VLAN is on no CE port has nothing to suppress and
+stays `Ready`. So does one whose port is confirmed blocked by a single-active
+segment, and observe-only mode never changes instance readiness.
+If a read of the kernel's lists is incomplete, a port whose action it does
+not settle keeps its flags. Until a later read, the instance keeps an earlier
+failure, and still reports a new one on the ports that the read shows.
 
 ### FRR all-active ES peers
 

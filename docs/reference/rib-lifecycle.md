@@ -924,16 +924,31 @@ counted in `bgp_rib_outbound_owing_fallback_total`.
   not delay recovery: local rules and withdrawals go out during the hold.
   Received rules wait for release, then drain from a fresh inventory.
 
-**Shutdown.** Before the sessions close, the RIB makes one attempt per
-receiver and family to send the withdrawals it is owed
-(`owing_close_flush`). An evicted receiver has no list position, so the RIB
+**Shutdown.** The daemon waits up to five seconds for the RIB to try to
+queue withdrawals before asking sessions to close. That one deadline
+includes queue admission, any wait behind a departure or first group
+build, and the withdrawal pass. If the wait expires or the RIB drops
+the reply, the daemon logs a warning and continues shutdown. The reply
+does not confirm delivery to the peer.
+
+The RIB makes one attempt per receiver and family (`owing_close_flush`).
+An evicted receiver has no list position, so the RIB
 compares the rows it was sent with what it should have now, and withdraws
 the difference, FlowSpec first
 (`begin_close_withdraws_flowspec_owed_to_an_evicted_group_member` in
 [`tests/outbound_owing/close_eviction.rs`](../../crates/rib/src/manager/tests/outbound_owing/close_eviction.rs)).
-The work grows with evicted receivers × the rows each was sent. FlowSpec is
-always compared in full. For an evicted receiver nothing is compared once
-its channel is closed or full, and a refused family is not tried again.
+A receiver waiting for a full resync (marked dirty) can also miss a
+FlowSpec withdrawal without losing its list position. Shutdown checks
+each such receiver's sent FlowSpec rules once, including VPN FlowSpec.
+A group member that lost its position but stayed clean can skip that
+check if its remaining record shows no FlowSpec changes pending.
+
+The work in this turn grows with the sum of the sent tables checked,
+not the number of rules in the Loc-RIB. There is no row limit for
+FlowSpec. The 4,096-row limit below counts live routes, not hash buckets:
+after a large table shrinks, walking a nonempty labeled, VPN, EVPN or
+FlowSpec table can still visit empty buckets. The comparison stops when
+the channel is closed or full, and a refused family is not tried again.
 These withdrawals are not sent, and the receiver drops the
 routes when its session closes, or keeps them as stale if it negotiated
 graceful restart:
@@ -943,8 +958,11 @@ graceful restart:
 - any family's, for a receiver under a policy reload hold, which admits
   nothing until the reload settles;
 - any family's, for a receiver with an EVPN recovery reset pending;
-- any family's, for a receiver marked dirty without an eviction, which only
-  the resync tick repairs;
+- unicast, labeled unicast, VPN, EVPN, BGP-LS and RT-Constrain withdrawals
+  missed by a dirty receiver without an eviction, unless recorded separately
+  as owed keys.
+  Those tables can require a full resync against shared group state or
+  routes still under selection. Shutdown does not run that resync;
 - unicast, labeled unicast, VPN or EVPN, for an evicted receiver that was
   sent more than 4,096 rows of that table (IPv4 and IPv6 counted together),
   except the owed keys a group member kept when it was evicted;
