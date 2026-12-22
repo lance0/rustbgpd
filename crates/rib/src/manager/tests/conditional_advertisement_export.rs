@@ -1726,6 +1726,56 @@ fn interleaved_export(shape: Shape, two_gates: bool) {
     }
 }
 
+/// An advertising definition skips evaluation but still occupies its slot.
+/// Publish after the first candidate: a missing slot makes the second gate
+/// fall back to a fresh walk and leaks the other candidate, in either order.
+#[tokio::test(start_paused = true)]
+async fn advertising_gate_preserves_the_next_predicates_dataset_pin() {
+    use crate::manager::conditional_advertisement::AFTER_ADVERTISE_POLICY;
+    let prefixes = [controlled(), other()];
+    let blocked = Arc::new(DatasetHandle::new(
+        "blocked",
+        DatasetKind::Prefix,
+        DatasetData::Prefix(PrefixSet::new(
+            prefixes.map(|p| PrefixSetEntry::exact(v4(p))),
+        )),
+    ));
+    let mut set = install_set(
+        definition(prefix_predicate(), ConditionalAdvertiseIf::Absent),
+        &[TARGET],
+    );
+    let mut second = definition(
+        dataset_chain("blocked", &blocked, " { accept } reject"),
+        ConditionalAdvertiseIf::Present,
+    );
+    second.name = Arc::from("second");
+    set.attachments
+        .values_mut()
+        .next()
+        .unwrap()
+        .push(Arc::clone(&second.name));
+    set.definitions.push(second);
+    let mut manager = manager_with(set);
+    elapse(&mut manager, SETTLE).await;
+    let mut rx = peer_up(&mut manager, TARGET, Shape::default());
+    AFTER_ADVERTISE_POLICY.set(Some(Box::new(move || {
+        blocked.refresh(data(None)).unwrap();
+    })));
+    let routes = |pref| prefixes.map(|p| route(p, SOURCE, pref, false)).into();
+    announce(&mut manager, SOURCE, routes(100));
+    assert!(AFTER_ADVERTISE_POLICY.take().is_none());
+    assert_eq!(drain(&mut rx), Wire::default());
+    assert!(prefixes.iter().all(|&p| !has(&manager, TARGET, p)));
+
+    // A new pass sees the empty dataset. The first definition would
+    // still suppress controlled() if it had not settled to Advertise.
+    announce(&mut manager, SOURCE, routes(200));
+    assert_eq!(
+        drain(&mut rx),
+        wire(&[(controlled(), 0), (other(), 0)], &[])
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn conditional_pin_work_skips_unattached_peers() {
     let frames = || {
@@ -1762,16 +1812,19 @@ async fn conditional_pin_work_skips_unattached_peers() {
             announce(
                 &mut manager,
                 SOURCE,
-                vec![route(controlled(), SOURCE, 100, false)],
+                vec![
+                    route(controlled(), SOURCE, 100, false),
+                    route(other(), SOURCE, 100, false),
+                ],
             );
             assert_eq!(
                 frames() - before,
                 if attached { 2 * usize::from(k) } else { 0 }
             );
             for (&peer, rx) in peers.iter().zip(&mut outputs) {
-                assert_eq!(drain(rx), wire(&[(controlled(), 0)], &[]));
+                assert_eq!(drain(rx), wire(&[(controlled(), 0), (other(), 0)], &[]));
                 let hits = manager.export_policy_for(ip(peer)).unwrap().hit_counters();
-                assert_eq!(hits.evals(), 1);
+                assert_eq!(hits.evals(), 2);
             }
         }
     }
