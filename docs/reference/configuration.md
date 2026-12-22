@@ -5908,7 +5908,7 @@ impact for static neighbors and accepted dynamic peers. Peer-group/session
 reshape impact is also committable — for example a peer-group `hold_time` edit
 or a static neighbor peer-group reassignment that requires the affected
 sessions to be rebuilt. Static members are reconfigured in place with captured
-prior configs; live dynamic sessions accepted by an affected
+prior configs; live dynamic sessions covered by an affected
 `[[dynamic_neighbors]]` range are gracefully reset after persist and re-accept
 under the committed config on reconnect (ADR-0086). The apply path re-checks
 the token under the shared runtime-config coordinator, rejects mixed or

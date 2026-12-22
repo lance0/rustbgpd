@@ -493,6 +493,22 @@ impl PeerManager {
         })
     }
 
+    /// The range in `ranges` that would accept a new connection from the
+    /// dynamic member `peer` into the peer group it is in now.
+    pub(super) fn readmitting_range(
+        ranges: &[DynamicRange],
+        peer: &PeerKey,
+        managed: &ManagedPeerState,
+    ) -> Option<AcceptedDynamicRange> {
+        let accepted = managed.accepted_dynamic_range.as_ref()?;
+        select_dynamic_range(ranges, peer.address)
+            .filter(|range| {
+                range.peer_group == accepted.peer_group
+                    && (range.remote_asn == 0 || range.remote_asn == managed.remote_asn)
+            })
+            .map(DynamicRange::accepted_attribution)
+    }
+
     pub(super) fn reconcile_stale_dynamic_max_prefix_restarts(&mut self) {
         let mut unmatched: Vec<PeerKey> = Vec::new();
         let mut policy_changed: Vec<PeerKey> = Vec::new();

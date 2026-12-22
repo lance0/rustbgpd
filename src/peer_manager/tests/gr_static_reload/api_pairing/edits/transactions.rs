@@ -10,6 +10,8 @@ use rustbgpd_api::peer_types::{
 use rustbgpd_api::proto;
 use rustbgpd_api::server::ConfigTransactionApplyError;
 
+mod range_members;
+
 /// A daemon with one Established client.
 pub(super) struct Daemon {
     pub(super) peers: mpsc::Sender<PeerManagerCommand>,
@@ -290,7 +292,8 @@ peer_group = "other"
     let mut daemon = run(f);
     config.neighbors = neighbors;
     daemon.commit(&config).await;
-    config.dynamic_neighbors[0].prefix = "127.0.0.0/25".into();
+    // Outside every range while its group's settings move, or it is reset.
+    config.dynamic_neighbors[0].prefix = "127.0.0.128/25".into();
     daemon.commit(&config).await;
     let steps: &[(Option<u16>, &str)] = match member {
         Member::Settled => &[],
@@ -308,7 +311,7 @@ peer_group = "other"
         daemon.commit(&config).await;
     }
     match range {
-        Some("127.0.0.0/25") => {}
+        Some("127.0.0.128/25") => {}
         Some(prefix) => {
             config.dynamic_neighbors[0].prefix = prefix.into();
             daemon.commit(&config).await;
@@ -372,6 +375,16 @@ async fn abort_every_edit(range: Option<&str>) {
                 continue;
             }
             daemon.apply(&next, "undo", async { true }).await.unwrap();
+            if session && range == Some("127.0.0.0/25") {
+                // The range still covers the member, so it was reset.
+                let aborted = daemon.abort("undo").await;
+                assert!(aborted.is_ok(), "{context}: {aborted:?}");
+                assert_eq!(daemon.plan(&before).await.status, Status::Noop, "{context}");
+                daemon.stop();
+                (daemon, socket, _) = Box::pin(member_beside_static(member, range)).await;
+                daemon.sends(2, &"before any edit").await;
+                continue;
+            }
             let reached = policy && member != Member::Deferred;
             daemon.sends(if reached { 0 } else { 2 }, &context).await;
             let aborted = daemon.abort("undo").await;

@@ -197,7 +197,7 @@ Transaction and validation behavior:
   config changes. Unused peer-group catalog edits commit as catalog-only
   transactions; edits that affect live sessions use ADR-0076's
   peer-group/session reshape executor — static members are reconfigured in
-  place, and live dynamic sessions accepted by an affected range are
+  place, and live dynamic sessions covered by an affected range are
   gracefully reset after persist to re-accept under the committed config
   (ADR-0086).
 - The external-policy-input fence above applies even when the requested

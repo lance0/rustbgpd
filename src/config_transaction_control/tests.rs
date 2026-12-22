@@ -2157,7 +2157,7 @@ async fn fake_snapshot_peer_manager_recording_bounces_and_purges(
                 purge_calls.lock().await.push(purge_ranges);
                 let _ = reply.send(DynamicPeerBounceOutcome {
                     signaled,
-                    failures: Vec::new(),
+                    ..Default::default()
                 });
             }
             _ => panic!("unexpected peer-manager command in snapshot transaction test"),

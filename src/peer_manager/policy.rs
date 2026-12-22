@@ -9589,10 +9589,11 @@ impl PeerManager {
         }
     }
 
-    /// Purge-reset every live dynamic session inheriting `group` after the
+    /// Purge-reset the live dynamic sessions inheriting `group` after the
     /// group's ingress discard list changed. Any failed signal is surfaced:
     /// leaving a live session on the prior normalization contract is not a
-    /// successful catalog replacement.
+    /// successful catalog replacement. A member that no range would accept
+    /// into `group` again is left up and logged, not a failure.
     pub(super) async fn purge_dynamic_group_inheritors(
         &mut self,
         group: &str,

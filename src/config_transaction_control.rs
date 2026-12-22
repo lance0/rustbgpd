@@ -3740,8 +3740,9 @@ struct PeerSessionReshapeCommit {
 }
 
 /// Human text for a committed peer-group/session reshape: static reconfigure
-/// count, dynamic reset count, and any per-peer signaling failures (which keep
-/// their running config until reconnect — reported, never swallowed).
+/// count, dynamic reset count, any per-peer signaling failures (which keep
+/// their running config until reconnect — reported, never swallowed), and the
+/// members left running because they could not come back.
 fn peer_session_reshape_commit_message(commit: &PeerSessionReshapeCommit) -> String {
     let mut message = format!(
         "Committed peer-group/session reshape runtime config transaction.\n{} live session(s) reconfigured.\n",
@@ -3762,6 +3763,14 @@ fn peer_session_reshape_commit_message(commit: &PeerSessionReshapeCommit) -> Str
             commit.dynamic_bounce.failures.join("; ")
         );
     }
+    if !commit.dynamic_bounce.kept.is_empty() {
+        let _ = writeln!(
+            message,
+            "{} live dynamic session(s) left running: {}. No configured range would accept them into their peer group again, so they keep their running config until they end.",
+            commit.dynamic_bounce.kept.len(),
+            commit.dynamic_bounce.kept_names()
+        );
+    }
     message
 }
 
@@ -3769,8 +3778,8 @@ fn peer_session_reshape_commit_message(commit: &PeerSessionReshapeCommit) -> Str
 /// candidate on disk, stage the candidate snapshot, reconfigure the affected
 /// concrete static peers (capturing prior configs), publish the staged
 /// candidate, and roll back live peers + snapshot on a publication failure.
-/// After a successful publish, gracefully reset the live dynamic sessions accepted by
-/// the affected ranges — they re-accept under the committed (already staged)
+/// After a successful publish, gracefully reset the live dynamic sessions the
+/// affected ranges cover — they re-accept under the committed (already staged)
 /// config on reconnect. The dynamic reset is deliberately post-persist and
 /// best-effort: a failed transaction never flaps a dynamic peer, and a
 /// per-peer signaling failure degrades to the documented
@@ -3874,6 +3883,7 @@ async fn send_bounce_dynamic_range_peers(
     }
     let unavailable = |ranges: &[DynamicRangeTarget]| DynamicPeerBounceOutcome {
         signaled: 0,
+        kept: Vec::new(),
         failures: ranges
             .iter()
             .map(|range| {
