@@ -3458,10 +3458,13 @@ impl PeerManager {
                     )
                     .await;
                 // A member that ended after the commit never got the reset:
-                // withdraw what it left behind.
-                self.retention.claim_on_retirement.clear();
-                if let Err(error) = boxed(|| self.settle_snapshot_imports()).await {
-                    outcome.failures.push(error);
+                // withdraw what it left behind. Without ranges there is no
+                // reset, only the report below.
+                if !ranges.is_empty() {
+                    self.retention.claim_on_retirement.clear();
+                    if let Err(error) = boxed(|| self.settle_snapshot_imports()).await {
+                        outcome.failures.push(error);
+                    }
                 }
                 outcome.kept = self.members_left_running(|name| groups.iter().any(|g| g == name));
                 let _ = reply.send(outcome);

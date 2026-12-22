@@ -303,6 +303,9 @@ async fn a_member_that_ended_after_the_commit_is_not_named() {
             }
             assert_eq!(f.mgr.peers.contains_key(&key(SOURCE)), !retired);
         }
+        // A withdrawal still owed to a session that this report does not reset.
+        let owed = std::collections::HashSet::from([u64::MAX]);
+        f.mgr.retention.claim_on_retirement.clone_from(&owed);
         let (reply, outcome) = oneshot::channel();
         let command = PeerManagerCommand::BounceDynamicRangePeers {
             ranges: Vec::new(),
@@ -318,6 +321,7 @@ async fn a_member_that_ended_after_the_commit_is_not_named() {
         };
         assert_eq!(outcome.kept, named, "ended: {ended:?}");
         assert_eq!(outcome.failures, [] as [String; 0]);
+        assert_eq!(f.mgr.retention.claim_on_retirement, owed);
         f.rib_task.abort();
     }
 }
