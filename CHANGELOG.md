@@ -112,6 +112,19 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   peer group and configured ASN must all match. A configuration transaction
   that changes a dynamic group's route-reflector role now also resets members
   of a range that starts at the router ID.
+- Live dynamic neighbors no longer keep an old policy after one of these
+  edits reports success:
+  - a peer-group edit that takes back a session change that was waiting for a
+    reconnect, when a policy edit had skipped them in the meantime;
+  - a peer-group edit with a new policy and a session setting that does not
+    change theirs, such as writing out the default `hold_time`;
+  - a configuration transaction that changes their group's policy after their
+    `[[dynamic_neighbors]]` range was narrowed, replaced or removed, while
+    another range still uses the group.
+
+  A neighbor whose session settings wait for a reconnect still keeps its
+  policy until then. The policy event for a peer-group edit now also counts
+  the live dynamic neighbors that took the new policy.
 
 #### Graceful restart
 
@@ -161,8 +174,9 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   updates before a synchronization marker can still cover a whole family at
   once.
 - Readiness probes are answered while the RIB copies outstanding unicast,
-  labeled unicast, VPN or EVPN changes for a route refresh, or unicast changes
-  for `rbgp neighbor PEER replay-out`. Other UPDATEs still wait for that copy.
+  labeled unicast, VPN, EVPN or FlowSpec changes for a route refresh, or
+  unicast changes for `rbgp neighbor PEER replay-out`. Other UPDATEs still
+  wait for that copy.
 - When many peers answer a route refresh at once, a small UPDATE from another
   peer no longer waits behind all their replies.
 - At shutdown, rustbgpd now also tries to send the withdrawals owed to a
@@ -251,6 +265,11 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   interface index is programmed again after an earlier permanent failure.
 - A port that leaves its bridge no longer counts as an EVPN carrier loss,
   which could drain an Ethernet Segment and withdraw its routes.
+- An Ethernet Segment port on a VTEP that is not the designated forwarder no
+  longer keeps flooding after it quickly leaves its bridge and joins again.
+  Linux turns flooding on at every join, so the CE could receive broadcast,
+  unknown-unicast and multicast frames twice. The daemon now turns flooding
+  off again.
 - EVPN waits at most two seconds for each kernel reply to an L3 or nexthop
   write. An L3 route, neighbor or Router MAC write with an unknown result
   pauses all EVPN L3 programming; L2 continues. After two dump intervals the
@@ -439,6 +458,9 @@ may choose different paths during the upgrade.
 - A transaction rollback now withdraws retained routes from dynamic peers
   that could have used the discarded import policy. Peers already down
   before the change keep their routes and timers.
+- EVPN now also reverses a manual `bridge link set ... flood on` on an
+  Ethernet Segment port that must not flood because the VTEP is not the
+  designated forwarder. Remove scripts that rely on it.
 - Before you remove an address family from `[[fib_tables]]`, check
   `rbgp rib fib` and `bgp_fib_kernel_failures_total` and fix failed
   withdrawals. If rustbgpd cannot withdraw a route of the removed family, it
@@ -492,7 +514,10 @@ may choose different paths during the upgrade.
   over; each gives a warning and exit 2.
 - For FRR, the importer keeps a neighbor's own remote AS or address family
   when it conflicts with the peer group, but FRR itself may use the group's.
-  Compare the result with the running FRR configuration. If
+  Compare the result with the running FRR configuration.
+  `neighbor PEER timers connect` is reported as not translated instead of
+  being read as a hold time: check `hold_time` in configurations imported by
+  an older `rbgp`. If
   `no bgp default ipv4-unicast` leaves a neighbor with no family, the importer
   now warns, because rustbgpd would turn on its default families: set
   `families` or remove the neighbor.
