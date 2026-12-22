@@ -310,6 +310,49 @@ async fn a_second_restart_re_selects_deleted_rows_in_pages() {
     }
 }
 
+/// A neighbor that returns between two pages and sends every prefix under
+/// another path ID, then restarts again, keeps only the new paths.
+#[tokio::test(start_paused = true)]
+async fn a_return_between_pages_with_new_path_ids_keeps_only_those() {
+    for end_of_rib in [false, true] {
+        let mut manager = new_manager();
+        manager.retention_page_rows = 16;
+        let _out = join(&mut manager, 0, Receives::Winner);
+        announce(&mut manager, SOURCE, rows(SOURCE, 256, 200));
+        let (tx, mut driven) = Driven::new(manager);
+        tx.try_send(restart(SOURCE, 1, 120, 360)).unwrap();
+        driven.reach_pages(2).await;
+        tx.try_send(registering_peer_up(peer_v4(SOURCE), 2))
+            .unwrap();
+        let renumbered = |route| Route {
+            path_id: 37,
+            ..route
+        };
+        let new = rows(SOURCE, 256, 100).into_iter().map(renumbered);
+        tx.try_send(received(SOURCE, 2, new.collect())).unwrap();
+        tx.try_send(restart(SOURCE, 2, 120, 360)).unwrap();
+        if end_of_rib {
+            tx.try_send(registering_peer_up(peer_v4(SOURCE), 3))
+                .unwrap();
+            let one = renumbered(make_route(prefix(0), SOURCE));
+            tx.try_send(received(SOURCE, 3, vec![one])).unwrap();
+            tx.try_send(RibUpdate::EndOfRib {
+                peer: peer_v4(SOURCE),
+                session_id: 3,
+                afi: FAMILY.0,
+                safi: FAMILY.1,
+            })
+            .unwrap();
+        }
+        drop(tx);
+        let (manager, ..) = driven.finish().await;
+        let rib = &manager.ribs[&peer_v4(SOURCE)];
+        assert_eq!(rib.len(), if end_of_rib { 1 } else { 256 });
+        let kept = |route: &Route| route.path_id == 37 && route.is_stale != end_of_rib;
+        assert!(rib.iter().all(kept));
+    }
+}
+
 /// A small table is promoted in the first turn, also when the session's own
 /// advertised-route table is large and leaves a job that frees it.
 #[tokio::test(start_paused = true)]

@@ -3798,7 +3798,7 @@ fn lifecycle_rejection_prune_reads_follow_the_overlay_not_the_table() {
 }
 
 #[derive(Clone, Copy)]
-enum UnindexedRejectionFamily {
+pub(super) enum UnindexedRejectionFamily {
     FlowSpec,
     BgpLs,
     Rtc,
@@ -3813,7 +3813,7 @@ impl UnindexedRejectionFamily {
         }
     }
 
-    fn flowspec_route(source: Ipv4Addr, id: u32) -> FlowSpecRoute {
+    pub(super) fn flowspec_route(source: Ipv4Addr, id: u32) -> FlowSpecRoute {
         let mut route = make_flowspec_route(source);
         route.rule.components = vec![rustbgpd_wire::FlowSpecComponent::DestinationPrefix(
             rustbgpd_wire::FlowSpecPrefix::V4(Ipv4Prefix::new(

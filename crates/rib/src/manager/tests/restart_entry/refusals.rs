@@ -1,6 +1,7 @@
 //! A departure drops the refusals of the routes it withdraws, a bounded part
 //! of them in each turn.
 
+use super::super::exportability::UnindexedRejectionFamily;
 use super::super::selection_deferral_dirty_rtbh::{WAITER, manager_with_dormant_waiter};
 use super::pages::Driven;
 use super::*;
@@ -190,55 +191,324 @@ async fn a_teardown_without_a_departure_ends_the_refusals() {
     assert!(manager.peer_unexportable.is_empty());
 }
 
-/// A departure also ends the refusals of the source's other families, for a
-/// client with few refusals and one with more than a turn reads.
+/// Refused rows of the source in [`refusals_left`].
+const DEAD: u32 = 100;
+
+/// The kinds of row whose refusals a departure ends.
+#[derive(Clone, Copy, Debug)]
+enum Refused {
+    /// The source's route is the best one.
+    Winner,
+    /// A refused lower rank of the source's paths.
+    Rank,
+    /// A route no selection picked, because its family is held.
+    Held,
+    /// The best route is another source's, so the refusal stays.
+    Backup,
+    Rule,
+    /// A rule that lost its winner with its covering route.
+    InvalidRule,
+    Evpn,
+    Vpn,
+    Labeled,
+    BgpLs,
+    Rtc,
+}
+
+/// Up to and beyond the most refusals that one turn reads, a departure leaves
+/// exactly what a prune of every client in one turn leaves.
 #[tokio::test(start_paused = true)]
-async fn a_departure_ends_the_refusals_of_every_family() {
-    let mut manager = new_manager();
-    let _out: Vec<_> = (0..8)
-        .map(|index| join(&mut manager, index, Receives::Winner))
-        .collect();
-    let kept: Vec<_> = (0..1500)
-        .map(|row| ExactExportKey::Unicast(Prefix::V4(prefix(100_000 + row)), 0))
-        .collect();
-    let others = (0..1500).map(|row| make_route(prefix(100_000 + row), OTHER));
-    announce(&mut manager, OTHER, others.collect());
-    register_test_peer(&mut manager, peer_v4(SOURCE), 1);
-    let flowspec = make_flowspec_route(SOURCE);
-    let evpn = make_evpn_imet(SOURCE, 7);
-    let ended = [
-        ExactExportKey::FlowSpec(flowspec.selection_key()),
-        ExactExportKey::Evpn(evpn.key()),
-        ExactExportKey::Unicast(Prefix::V4(prefix(3)), 0),
-    ];
-    let mut update = received(SOURCE, 1, rows(SOURCE, 4096, 100));
+async fn a_departure_ends_the_refusals_of_every_kind_of_row() {
+    use Refused::{Backup, BgpLs, Evpn, Held, InvalidRule, Labeled, Rank, Rtc, Rule, Vpn, Winner};
+    let mut wrong = Vec::new();
+    for kind in [
+        Winner,
+        Rank,
+        Held,
+        Backup,
+        Rule,
+        InvalidRule,
+        Evpn,
+        Vpn,
+        Labeled,
+        BgpLs,
+        Rtc,
+    ] {
+        for held in [PAGE, PAGE + 1] {
+            let left = refusals_left(kind, held);
+            if left != [0, 0] {
+                wrong.push((kind, held, left));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "(kind, refusals, [dead, lost]): {wrong:?}"
+    );
+}
+
+/// Announce the source's rules and their covering route, and withdraw that
+/// one again for [`Refused::InvalidRule`]. Returns the rules' keys.
+fn announce_rules(manager: &mut RibManager, kind: Refused) -> Vec<ExactExportKey> {
+    let rules = || (0..DEAD).map(|row| UnindexedRejectionFamily::flowspec_route(SOURCE, row));
+    let cover = Ipv4Prefix::new(Ipv4Addr::new(10, 45, 0, 0), 16);
+    let cover = make_route_with_as_path(cover, SOURCE, vec![65_001]);
+    let mut update = received(SOURCE, 1, vec![cover.clone()]);
     let RibUpdate::RoutesReceived {
-        flowspec_announced,
-        evpn_announced,
-        ..
+        flowspec_announced, ..
     } = &mut update
     else {
         unreachable!()
     };
-    flowspec_announced.push(flowspec);
-    evpn_announced.push(evpn);
+    flowspec_announced.extend(rules().map(|rule| FlowSpecRoute {
+        attributes: cover.attributes.clone(),
+        ..rule
+    }));
     manager.handle_update(update);
-    drain_route_chunks(&mut manager);
-    for (index, kept) in [&kept[..], &kept[..5]].into_iter().enumerate() {
-        for key in kept.iter().chain(&ended) {
-            let client = peer_v4(client(u32::try_from(index).unwrap()));
-            manager.set_exact_export_rejection(client, key.clone(), true);
-        }
+    drain_route_chunks(manager);
+    while manager.process_flowspec_validation_chunk() {}
+    assert_eq!(manager.loc_rib.flowspec_len(), DEAD as usize);
+    if matches!(kind, Refused::InvalidRule) {
+        let mut update = received(SOURCE, 1, Vec::new());
+        let RibUpdate::RoutesReceived { withdrawn, .. } = &mut update else {
+            unreachable!()
+        };
+        withdrawn.push((cover.prefix, 0));
+        manager.handle_update(update);
+        drain_route_chunks(manager);
+        while manager.process_flowspec_validation_chunk() {}
+        assert_eq!(manager.loc_rib.flowspec_len(), 0);
     }
+    rules()
+        .map(|rule| ExactExportKey::FlowSpec(rule.selection_key()))
+        .collect()
+}
+
+/// Give the source rows of another family. Returns their keys.
+fn insert_other_family(manager: &mut RibManager, family: Refused) -> Vec<ExactExportKey> {
+    let octets = 0..u8::try_from(DEAD).unwrap();
+    let source = manager.ribs.get_mut(&peer_v4(SOURCE)).unwrap();
+    match family {
+        Refused::Evpn => (0..DEAD)
+            .map(|tag| make_evpn_imet(SOURCE, tag))
+            .map(|route| {
+                let key = ExactExportKey::Evpn(route.key());
+                source.insert_evpn(route);
+                key
+            })
+            .collect(),
+        Refused::Vpn => octets
+            .map(|octet| make_vpn_rib_route(SOURCE, octet, 100, 100))
+            .map(|route| {
+                let key = ExactExportKey::Vpn(route.key());
+                source.insert_vpn(route);
+                key
+            })
+            .collect(),
+        Refused::Labeled => octets
+            .map(|octet| make_labeled_rib_route(SOURCE, octet, 100, 100))
+            .map(|route| {
+                let key = ExactExportKey::Labeled(route.key());
+                source.insert_labeled(route);
+                key
+            })
+            .collect(),
+        Refused::BgpLs => octets
+            .map(|octet| make_bgpls_route(SOURCE, octet, 100))
+            .map(|route| {
+                let key = ExactExportKey::BgpLs(route.key());
+                source.insert_bgpls(route);
+                key
+            })
+            .collect(),
+        Refused::Rtc => octets
+            .map(|octet| make_rtc_rib_route(SOURCE, octet.into(), 100))
+            .map(|route| {
+                let key = ExactExportKey::Rtc(route.key());
+                source.insert_rtc(route);
+                key
+            })
+            .collect(),
+        unicast => unreachable!("{unicast:?}"),
+    }
+}
+
+/// Refusals that a departure leaves without a route, and those it ends though
+/// their route stays, for a client with `held` refusals in all.
+fn refusals_left(kind: Refused, held: usize) -> [usize; 2] {
+    let mut manager = manager_with_dormant_waiter();
+    if matches!(kind, Refused::InvalidRule) {
+        manager = manager.with_flowspec_validation(65_000);
+    }
+    let receives = if matches!(kind, Refused::Rank) {
+        Receives::AddPath
+    } else {
+        Receives::Winner
+    };
+    let _out: Vec<_> = (0..2)
+        .map(|index| join(&mut manager, index, receives))
+        .collect();
+    let row = |index| ExactExportKey::Unicast(Prefix::V4(prefix(index)), 0);
+    let stay = (0..2048).map(|row| make_route(prefix(100_000 + row), OTHER));
+    announce(&mut manager, OTHER, stay.collect());
+    if matches!(kind, Refused::Held) {
+        arm_selection_waiter(&mut manager, peer_v4(WAITER), &[(Afi::Ipv4, Safi::Unicast)]);
+    }
+    if matches!(kind, Refused::Backup) {
+        announce(&mut manager, OTHER, rows(OTHER, DEAD, 200));
+    }
+    // IPv6 routes start the job also while IPv4 is held.
+    let v6 = (0..200).map(|row| {
+        let net = Ipv6Addr::new(0x2001, 0xdb8, row, 0, 0, 0, 0, 0);
+        let route = make_v6_route(Ipv6Prefix::new(net, 48), "2001:db8::1".parse().unwrap());
+        Route {
+            peer: peer_v4(SOURCE),
+            ..route
+        }
+    });
+    announce(&mut manager, SOURCE, v6.collect());
+    let dead: Vec<_> = match kind {
+        Refused::Winner | Refused::Held | Refused::Backup => {
+            manager.handle_update(received(SOURCE, 1, rows(SOURCE, DEAD, 100)));
+            (0..DEAD).map(row).collect()
+        }
+        Refused::Rank => {
+            let paths = (0..DEAD).flat_map(|row| {
+                (1..=2).map(move |path_id| Route {
+                    path_id,
+                    ..make_route_with_lp(prefix(row), SOURCE, 100)
+                })
+            });
+            manager.handle_update(received(SOURCE, 1, paths.collect()));
+            (0..DEAD)
+                .map(|row| ExactExportKey::Unicast(Prefix::V4(prefix(row)), 2))
+                .collect()
+        }
+        Refused::Rule | Refused::InvalidRule => announce_rules(&mut manager, kind),
+        family => insert_other_family(&mut manager, family),
+    };
+    drain_route_chunks(&mut manager);
+    assert_eq!(dead.len(), DEAD as usize);
+    let target = peer_v4(client(0));
+    let live = (0..).map(|index| row(100_000 + index));
+    for key in dead.into_iter().chain(live).take(held) {
+        manager.set_exact_export_rejection(target, key, true);
+    }
+    assert_eq!(manager.peer_unexportable[&target].len(), held);
     manager.handle_update(RibUpdate::PeerDown {
         peer: peer_v4(SOURCE),
         session_id: 1,
     });
-    assert!(manager.source_departure.is_some());
+    assert!(manager.source_departure.is_some(), "{kind:?}");
     drain_source_departure(&mut manager);
-    for (index, kept) in [&kept[..], &kept[..5]].into_iter().enumerate() {
-        let client = peer_v4(client(u32::try_from(index).unwrap()));
-        let left: HashSet<_> = kept.iter().cloned().collect();
-        assert_eq!(manager.peer_unexportable[&client], left);
+    let left = manager.peer_unexportable[&target].clone();
+    manager.prune_exact_export_rejections();
+    let pruned = &manager.peer_unexportable[&target];
+    let stay = if matches!(kind, Refused::Backup) {
+        held
+    } else {
+        held - DEAD as usize
+    };
+    [left.difference(pruned).count(), stay - pruned.len()]
+}
+
+/// A departure whose large clients lose the page lookups counts one fallback.
+/// Four thousand and ninety-six lookups per prefix are still allowed.
+#[tokio::test(start_paused = true)]
+async fn a_departure_that_cannot_look_up_refusals_is_counted_once() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Case {
+        /// The highest path ID ever refused.
+        PathId(u32),
+        /// Rules, but no client with more refusals than one turn reads.
+        SmallClient,
+        Hold,
+        Rules,
+        /// The teardown already counts the other family.
+        Counted,
+        Kept,
+        Deleted,
+    }
+    use Case::{Counted, Deleted, Hold, Kept, PathId, Rules, SmallClient};
+    for (case, expected) in [
+        (PathId(4095), 0),
+        (PathId(4096), 1),
+        (SmallClient, 0),
+        (Hold, 1),
+        (Rules, 1),
+        (Counted, 1),
+        (Kept, 0),
+        (Deleted, 1),
+    ] {
+        let mut manager = if case == Hold {
+            manager_with_dormant_waiter()
+        } else {
+            new_manager()
+        };
+        let _out: Vec<_> = (0..2)
+            .map(|index| join(&mut manager, index, Receives::Winner))
+            .collect();
+        let stay = (0..2048).map(|row| make_route(prefix(100_000 + row), OTHER));
+        announce(&mut manager, OTHER, stay.collect());
+        if case == Hold {
+            arm_selection_waiter(&mut manager, peer_v4(WAITER), &[(Afi::Ipv4, Safi::Unicast)]);
+        }
+        let mut routes = rows(SOURCE, 1500, 100);
+        if !matches!(case, Kept | Deleted) {
+            routes.truncate(512);
+        }
+        let tag = |route| tagged(route, rustbgpd_wire::COMMUNITY_NO_LLGR);
+        if case == Deleted {
+            routes = routes.into_iter().map(tag).collect();
+        }
+        let v6 = Prefix::V6(Ipv6Prefix::new("2001:db8::".parse().unwrap(), 32));
+        if case == Hold {
+            routes.push(Route {
+                prefix: v6,
+                ..make_route(prefix(0), SOURCE)
+            });
+        }
+        announce(&mut manager, SOURCE, routes);
+        let mut update = received(SOURCE, 1, Vec::new());
+        let RibUpdate::RoutesReceived {
+            flowspec_announced,
+            evpn_announced,
+            ..
+        } = &mut update
+        else {
+            unreachable!()
+        };
+        if matches!(case, Rules | SmallClient) {
+            flowspec_announced.push(make_flowspec_route(SOURCE));
+        }
+        if case == Counted {
+            evpn_announced.push(make_evpn_imet(SOURCE, 7));
+        }
+        manager.handle_update(update);
+        drain_route_chunks(&mut manager);
+        let path_id = match case {
+            PathId(path_id) => path_id,
+            Hold | Rules => 0,
+            SmallClient | Counted | Kept | Deleted => 4096,
+        };
+        let refused = if case == SmallClient { PAGE } else { PAGE + 1 };
+        for row in 0..u32::try_from(refused).unwrap() {
+            let key = ExactExportKey::Unicast(Prefix::V4(prefix(100_000 + row)), path_id);
+            manager.set_exact_export_rejection(peer_v4(client(0)), key, true);
+        }
+        let end = match case {
+            Kept => restart(SOURCE, 1, 120, 360),
+            Deleted => llgr_end(SOURCE),
+            _ => RibUpdate::PeerDown {
+                peer: peer_v4(SOURCE),
+                session_id: 1,
+            },
+        };
+        manager.handle_update(end);
+        assert!(manager.source_departure.is_some(), "{case:?}");
+        drain_source_departure(&mut manager);
+        let counted = [("source_departure", "ineligible_shape", 1.0)];
+        let ours = |job: &str| job == "source_departure";
+        assert_paced_fallbacks_where(&manager.metrics, ours, &counted[..expected]);
     }
 }

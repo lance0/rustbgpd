@@ -1789,14 +1789,20 @@ within 82 ms. These figures cover cleanup only.
 [Teardown implementation](../../crates/rib/src/manager/peer_lifecycle.rs)
 and [cleanup receipt](../perf/peer-teardown-cleanup-readiness-7ff33596-2026-10-16.md).
 
-A client keeps a record of each route it was refused at export. A paged
-departure ends the records of its own unicast and FlowSpec routes. For a
-client with more than 1,024 records, each page looks up its own prefixes, so
-the work does not grow with the records. The other clients' records are read
-after the last page, up to about 1,024 per turn. The pages look up nothing
-while a selection hold is active, or if that would cost more than a page
-allows, which takes a neighbor that sent many paths for one prefix. Then each
-turn after the last page reads all records of one such client.
+A client keeps a record of each route it was refused at export. A departure
+that delivers in pages ends the records of the source's routes. For a client
+with more than 1,024 records, each page looks up its own prefixes. The other
+clients' records are read after the last page, up to about 1,024 per turn.
+The pages look up nothing while a selection hold is active, when the source
+had FlowSpec rules, since a rule without a winner is in no page, or if it
+would cost more than a page allows. The limit is 4,096 lookups per prefix:
+one for each large client and each path ID up to the highest one refused
+since the daemon started. Then each
+turn after the last page reads all records of one large client, and the
+departure counts one `ineligible_shape` unless it already counted a fallback.
+Records of EVPN, BGP-LS, VPN, labeled unicast and RT-Constrain routes end in
+the teardown turn, which reads every client's records if the source had such
+routes.
 
 **Delivery after source loss.** Paged source input also pages delivery. For other sources the actor adds the counts of affected
 unicast prefixes and FlowSpec keys and multiplies by the outbound peer count

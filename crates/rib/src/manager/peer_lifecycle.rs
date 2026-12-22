@@ -1015,6 +1015,7 @@ impl RibManager {
             }
             let keys = affected.len() + fs_affected.len();
             let fanout_refusal = manager.departure_fanout_refusal(keys, pace_departure);
+            let mut counted = input_refused;
             if !input_refused {
                 // The detached input and its receiver delivery belong to this one teardown.
                 let cause = if !evpn_affected.is_empty()
@@ -1031,6 +1032,7 @@ impl RibManager {
                 };
                 if let Some(cause) = cause {
                     manager.note_paced_fallback(PacedJob::SourceDeparture, cause, peer);
+                    counted = true;
                 }
             }
             if fanout_refusal.is_none() {
@@ -1040,6 +1042,9 @@ impl RibManager {
                     std::mem::take(&mut changed),
                     &fs_affected,
                 );
+                if counted && let Some(work) = manager.source_departure.as_mut() {
+                    work.refusals.uncounted = false;
+                }
             } else {
                 manager.distribute_changes(&changed, &affected);
                 if !fs_affected.is_empty() {

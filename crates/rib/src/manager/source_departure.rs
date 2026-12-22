@@ -10,7 +10,7 @@ use rustbgpd_telemetry::metrics::RibActorWorkUnit;
 use super::distribution::ReleaseDistribution;
 use super::graceful_restart::{RetentionMark, RetentionPages};
 use super::helpers::{LOCAL_PEER, prefix_family, unicast_deferral_exempt};
-use super::initial_member_replay::PacedFallbackCause;
+use super::initial_member_replay::{PacedFallbackCause, PacedJob};
 use super::intake::{RouteInput, operation};
 use super::private_departure::PrivateTables;
 use super::{Afi, HashMap, HashSet, Overtake, PeerId, Prefix, RibManager, RibUpdate, Safi};
@@ -187,9 +187,12 @@ pub(super) struct SourceDeparture {
 #[derive(Default)]
 pub(super) struct RefusalCleanup {
     /// Clients with more refusals than one turn reads. Each page looks up its
-    /// own keys in their sets. Empty if that costs more than a page allows;
-    /// then they count as the others.
+    /// own prefixes in their sets. Empty if the pages miss some of the
+    /// source's routes or the lookups cost more than a page allows; then
+    /// these clients count as the others.
     pub(super) looked_up: Vec<PeerId>,
+    /// Large clients lost the lookup, and no fallback counts this departure.
+    pub(super) uncounted: bool,
     /// The highest path ID to look up. An UPDATE that runs between two pages
     /// shares no prefix with the job, so it adds none.
     path_id_max: u32,
@@ -311,8 +314,7 @@ impl SourceDeparture {
                 ))));
             }
         }
-        let width = page_width(self.flowspec.len(), KEYS_PER_PAGE, private_width)
-            .min(self.refusals.width());
+        let width = page_width(self.flowspec.len(), KEYS_PER_PAGE, private_width);
         let keys: HashSet<_> = self.flowspec.by_ref().take(width).collect();
         self.page_rows = keys.len() * self.peers.len();
         (!keys.is_empty()).then_some(Page::FlowSpec { keys, next: 0 })
@@ -632,7 +634,7 @@ impl RibManager {
             flowspec: flowspec.into_iter(),
             family_keys,
             page: None,
-            refusals: self.departure_refusals(source),
+            refusals: self.departure_refusals(source, fs_affected),
             primary,
             page_rows: 0,
             progress: 0,
@@ -898,11 +900,11 @@ impl RibManager {
         if let PrimaryTurn::AfterBatch { head, offset } = work.primary {
             work.primary = PrimaryTurn::CheckFrom { head, offset };
         }
-        self.forget_page_refusals(page);
+        self.forget_page_refusals(&page);
     }
 
     /// Choose the clients whose refusals the pages look up.
-    fn departure_refusals(&self, source: PeerId) -> RefusalCleanup {
+    fn departure_refusals(&self, source: PeerId, rules: &HashSet<FlowSpecKey>) -> RefusalCleanup {
         let path_id_max = self.refused_path_id_max;
         let mut looked_up: Vec<_> = (self.peer_unexportable.iter())
             .filter(|&(&peer, keys)| {
@@ -910,15 +912,19 @@ impl RibManager {
             })
             .map(|(&peer, _)| peer)
             .collect();
-        // Pages skip the prefixes of a selection hold.
-        if self.selection_deferred_any()
-            || looked_up.len() * (path_id_max as usize + 1)
-                > QUIET_PAGE_RECEIVER_KEYS / KEYS_PER_PAGE
-        {
+        // Pages skip the prefixes of a selection hold and the FlowSpec rules
+        // whose winner does not change, such as one that had none.
+        let lost = !looked_up.is_empty()
+            && (self.selection_deferred_any()
+                || !rules.is_empty()
+                || looked_up.len() * (path_id_max as usize + 1)
+                    > QUIET_PAGE_RECEIVER_KEYS / KEYS_PER_PAGE);
+        if lost {
             looked_up.clear();
         }
         RefusalCleanup {
             looked_up,
+            uncounted: lost,
             path_id_max,
             others: None,
         }
@@ -927,37 +933,32 @@ impl RibManager {
     /// Forget what clients with many refusals were refused of a delivered
     /// page, if no route is left. Until its delivery a refusal is what
     /// suppresses a withdrawal the client must not get.
-    fn forget_page_refusals(&mut self, page: Page) {
+    fn forget_page_refusals(&mut self, page: &Page) {
+        let Page::Unicast(delivered) = page else {
+            return;
+        };
         let work = self.source_departure.as_ref().expect("active departure");
         if work.refusals.looked_up.is_empty() || work.kept_every_route() {
             return;
         }
-        let mut delivered: Vec<_> = match page {
-            Page::Unicast(pass) => (pass.prefixes.into_iter())
-                .map(|prefix| ExactExportKey::Unicast(prefix, 0))
-                .collect(),
-            Page::FlowSpec { keys, .. } => keys.into_iter().map(ExactExportKey::FlowSpec).collect(),
-        };
         self.with_replacement_readiness(|manager| {
             let readiness = manager.replacement_readiness.clone();
             let work = manager.source_departure.as_ref().expect("active departure");
             let mut refused = Vec::new();
-            for key in &mut delivered {
-                for id in 0..=work.refusals.path_id_max {
-                    match key {
-                        ExactExportKey::Unicast(_, path_id) => *path_id = id,
-                        _ if id != 0 => break,
-                        _ => {}
-                    }
-                    for &peer in &work.refusals.looked_up {
+            for &peer in &work.refusals.looked_up {
+                let Some(refusals) = manager.peer_unexportable.get(&peer) else {
+                    continue;
+                };
+                for &prefix in &delivered.prefixes {
+                    for path_id in 0..=work.refusals.path_id_max {
                         super::replacement_readiness_checkpoint_at(
                             &readiness,
                             "exact_rejection_retirement",
                             false,
                         );
-                        let refusals = manager.peer_unexportable.get(&peer);
-                        if refusals.is_some_and(|keys| keys.contains(key)) {
-                            refused.push((peer, key.clone()));
+                        let key = ExactExportKey::Unicast(prefix, path_id);
+                        if refusals.contains(&key) {
+                            refused.push((peer, key));
                         }
                     }
                 }
@@ -973,6 +974,15 @@ impl RibManager {
         if work.private_only || work.kept_every_route() {
             return false;
         }
+        if std::mem::take(&mut work.refusals.uncounted) {
+            let source = work.source;
+            self.note_paced_fallback(
+                PacedJob::SourceDeparture,
+                PacedFallbackCause::IneligibleShape,
+                source,
+            );
+        }
+        let work = self.source_departure.as_mut().expect("active departure");
         let RefusalCleanup {
             looked_up, others, ..
         } = &mut work.refusals;
