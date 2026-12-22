@@ -315,7 +315,12 @@ is never dropped. The common path follows
    after the grace and leaves recovery evidence for the next boot.
 2. Attempt the optional warm checkpoint and restart-marker publication, then
    fence EVPN runtime applies out of teardown.
-3. Ask the local-MAC, SVI-MAC, L3, and segment originators to drain, waiting up
+3. Ask the RIB to send the withdrawals its clients are still owed, waiting up
+   to five seconds for the RIB to accept the request. The RIB makes one attempt
+   per client and family and does not wait for a full channel;
+   [Receiver falls behind](../reference/rib-lifecycle.md#receiver-falls-behind)
+   lists the withdrawals this flush does not cover.
+4. Ask the local-MAC, SVI-MAC, L3, and segment originators to drain, waiting up
    to five seconds for each actor, then await the complete best-effort sweep of
    locally originated IMET routes. These peer-visible withdrawal attempts
    deliberately start before Administrative Shutdown while BGP sessions are still
@@ -326,9 +331,9 @@ is never dropped. The common path follows
    Writer-owned KEEPALIVEs keep sessions live during the bounded attempts
    independently of a session task blocked on RIB delivery
    ([ADR-0078](../adr/0078-inbound-rib-backpressure.md)).
-4. Send the sole PeerManager shutdown command, which initiates
+5. Send the sole PeerManager shutdown command, which initiates
    Cease/Administrative Shutdown (subcode 2), and await peer teardown.
-5. Drain local-only BLACKHOLE and general-FIB state, BFD sessions, and EVPN
+6. Drain local-only BLACKHOLE and general-FIB state, BFD sessions, and EVPN
    Linux dataplane state, followed by the remaining daemon services.
 
 The coordinated path does not replace Administrative Shutdown with an

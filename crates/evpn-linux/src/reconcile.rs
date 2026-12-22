@@ -280,13 +280,18 @@ fn current_failure_class(class: FailureClass) -> &'static str {
 fn retain_current_failures_for_plan(
     failures: &mut BTreeMap<CurrentFailureKey, CurrentFailure>,
     plan: &Plan,
+    bum_rewrite: &RetrySchedule<u32>,
 ) {
     let planned: BTreeMap<_, _> = plan
         .ops
         .iter()
         .map(|op| (current_failure_key(op), op))
         .collect();
-    failures.retain(|key, failure| planned.get(key).is_some_and(|op| *op == &failure.op));
+    failures.retain(|key, failure| {
+        // A failed rewrite of a flooding port has no op while it waits.
+        matches!(key, CurrentFailureKey::Bum(ifindex) if bum_rewrite.next_due_for(*ifindex).is_some())
+            || planned.get(key).is_some_and(|op| *op == &failure.op)
+    });
 }
 
 fn bounded_apply_error(error: &str) -> String {
@@ -633,6 +638,7 @@ mod current_failure_tests {
         CurrentFailure, FailureClass, bounded_apply_error, current_failure_class,
         current_failure_key, retain_current_failures_for_plan,
     };
+    use crate::backoff::RetrySchedule;
     use crate::dataplane::DataplaneOp;
     use crate::diff::Plan;
     use rustbgpd_evpn::{EthernetSegmentIdentifier, EthernetTagId, EvpnInstanceId, MacAddress};
@@ -683,10 +689,10 @@ mod current_failure_tests {
             ops: vec![remove, add],
             ..Default::default()
         };
-        retain_current_failures_for_plan(&mut failures, &plan);
+        retain_current_failures_for_plan(&mut failures, &plan, &RetrySchedule::new());
         assert_eq!(failures.len(), 2);
         plan.ops.remove(0);
-        retain_current_failures_for_plan(&mut failures, &plan);
+        retain_current_failures_for_plan(&mut failures, &plan, &RetrySchedule::new());
         assert_eq!(failures.len(), 1);
         assert!(failures.contains_key(&current_failure_key(&plan.ops[0])));
     }
@@ -1006,9 +1012,18 @@ struct ActorState {
     /// BUM ports whose last `SetBumPortFlags` returned `Unconfirmed`
     /// (timeout or closed reply stream). Port identity lives in
     /// `last_bum_port_names` (retained for both `last_bum_plan` and
-    /// `bum_unconfirmed`). Observed flood flags only settle or retry
-    /// ports in this set; confirmed ports continue to trust `last_bum_plan`.
+    /// `bum_unconfirmed`). Observed flood flags settle or retry the ports in
+    /// this set. A confirmed port trusts `last_bum_plan`, except when it must
+    /// suppress and the kernel reports that it floods (`bum_rewrite`).
     bum_unconfirmed: BTreeSet<u32>,
+    /// Confirmed suppressed ports that were written again because the kernel
+    /// reported flooding. Paces these rewrites alone, instead of `bum_retry`,
+    /// whether the kernel accepted the last one or not. An entry stays until a
+    /// complete dump shows suppression, or the plan or the port changes.
+    bum_rewrite: RetrySchedule<u32>,
+    /// Rewrites planned in a row for each port in `bum_rewrite`. Its own count
+    /// also grows when a dump proves nothing.
+    bum_rewrite_counts: BTreeMap<u32, u32>,
     /// Retry schedule for single-active AC-gate `SetAcPortState`
     /// ops, keyed by AC-port ifindex. Independent from the BUM
     /// schedule even though both are ifindex-keyed — the two op
@@ -1395,6 +1410,8 @@ impl ActorState {
             bum_retry: RetrySchedule::new(),
             bum_permanent_failures: BTreeMap::new(),
             bum_unconfirmed: BTreeSet::new(),
+            bum_rewrite: RetrySchedule::new(),
+            bum_rewrite_counts: BTreeMap::new(),
             ac_gate_retry: RetrySchedule::new(),
             ac_gate_permanent_failures: BTreeMap::new(),
             ac_gate_unconfirmed: BTreeMap::new(),
@@ -1552,6 +1569,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             let next_fdb = self.state.retry.earliest_due();
             let next_flood = self.state.flood_retry.earliest_due();
             let next_bum = self.state.bum_retry.earliest_due();
+            let next_bum_rewrite = self.state.bum_rewrite.earliest_due();
             let next_ac_gate = self.state.ac_gate_retry.earliest_due();
             let next_nhg = self.state.nhg_retry.earliest_due();
             let next_managed = self.state.managed_retry.earliest_due();
@@ -1561,6 +1579,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 next_fdb,
                 next_flood,
                 next_bum,
+                next_bum_rewrite,
                 next_ac_gate,
                 next_nhg,
                 next_managed,
@@ -1774,6 +1793,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         self.state.retry.defer_due(now_ms);
         self.state.flood_retry.defer_due(now_ms);
         self.state.bum_retry.defer_due(now_ms);
+        self.state.bum_rewrite.defer_due(now_ms);
         self.state.ac_gate_retry.defer_due(now_ms);
         self.state.nhg_retry.defer_due(now_ms);
         self.state.managed_retry.defer_due(now_ms);
@@ -2398,9 +2418,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
 
         // Resolve the BUM-enforcement and AC-gate plans against this pass's
         // fresh snapshot, and settle any unconfirmed port writes from earlier
-        // passes BEFORE planning new ops. Confirmed BUM ports continue to
-        // trust `last_bum_plan` (observed flood flags only settle or retry
-        // ports in `bum_unconfirmed`).
+        // passes BEFORE planning new ops. Confirmed BUM ports trust
+        // `last_bum_plan`, apart from `suppressed_ports_that_flood` below.
         let bum_enforcement = build_bum_enforcement_status(&intent.bum_enforcement, &snapshot);
         let new_bum_plan = crate::bum_filter::compute_flag_plan(&bum_enforcement, &snapshot);
         let ac_resolution =
@@ -2476,6 +2495,14 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 }
             }
         }
+        let bum_rewrites =
+            self.suppressed_ports_that_flood(&snapshot, &port_names, &new_bum_plan, &bum_changes);
+        bum_changes.extend(bum_rewrites.iter().map(|&ifindex| {
+            crate::bum_filter::BumPortFlagPlan {
+                ifindex,
+                flags: crate::bum_filter::BumPortFlags::suppress_all(),
+            }
+        }));
         // A restore (an ifindex that left the plan) applies only while
         // the ifindex still names the port it was managed as. A port that
         // vanished, or whose ifindex now belongs to another link, is
@@ -2831,6 +2858,19 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 }
                 // else: failed or unconfirmed → leave last_bum_plan[ifindex]
                 // as-is so the next pass re-evaluates against fresh evidence.
+            }
+            for ifindex in bum_rewrites {
+                if self.state.bum_unconfirmed.contains(&ifindex)
+                    || self.state.bum_permanent_failures.contains_key(&ifindex)
+                {
+                    // Settled from the next dump, or not repeated at all.
+                    self.state.bum_rewrite.record_success(ifindex);
+                } else {
+                    // A later pass checks whether the port still floods.
+                    self.state.bum_retry.record_success(ifindex);
+                    let now_ms = self.state.now_ms();
+                    self.state.bum_rewrite.record_failure(ifindex, now_ms);
+                }
             }
         } else {
             // Observe-only mode: record the would-have-applied plan
@@ -3869,7 +3909,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // A full plan is authoritative for L2 apply failures. A matching
         // entry survives permanent suppression and transient backoff; an
         // absent or reshaped operation is no longer a current failure.
-        retain_current_failures_for_plan(&mut self.state.current_apply_failures, plan);
+        retain_current_failures_for_plan(
+            &mut self.state.current_apply_failures,
+            plan,
+            &self.state.bum_rewrite,
+        );
 
         // Prune retry entries whose op left the plan (withdrawn or
         // superseded): a stale entry's past-due deadline would
@@ -4208,7 +4252,23 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     if err.stops_fdb_pass() {
                         fdb_pass_stopped = true;
                     }
-                    let class = err.class();
+                    // The kernel answers a write to a port outside a bridge
+                    // with EOPNOTSUPP, like one with an unsupported flag. If it
+                    // accepted the same flags on this port before, the port has
+                    // left its bridge and can come back.
+                    let left_bridge = matches!(
+                        op,
+                        DataplaneOp::SetBumPortFlags { ifindex, flags }
+                            if self.state.last_bum_plan.get(ifindex) == Some(flags)
+                    ) && matches!(
+                        err,
+                        DataplaneError::KernelTooOld { .. } | DataplaneError::LinkNotFound { .. }
+                    );
+                    let class = if left_bridge {
+                        FailureClass::Transient
+                    } else {
+                        err.class()
+                    };
                     self.state.current_failure_sequence =
                         self.state.current_failure_sequence.saturating_add(1);
                     self.state.current_apply_failures.insert(
@@ -8597,10 +8657,85 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         false
     }
 
+    /// Confirmed suppressed ports that the kernel reports as flooding and
+    /// that this pass must write again.
+    ///
+    /// Linux turns flooding on when a port joins a bridge. A port that leaves
+    /// its bridge and joins again between two passes keeps its name and
+    /// ifindex, so only the observed flags show that its suppression is gone,
+    /// and the CE would receive BUM frames twice. A port planned as `allow_all`
+    /// is left as it is: flags turned off by an operator duplicate nothing.
+    ///
+    /// Partly reported flags and incomplete link dumps prove nothing, so they
+    /// neither cause a rewrite nor end the tracking of an earlier one.
+    fn suppressed_ports_that_flood(
+        &mut self,
+        snapshot: &KernelSnapshot,
+        port_names: &BTreeMap<u32, &str>,
+        new_bum_plan: &[crate::bum_filter::BumPortFlagPlan],
+        bum_changes: &[crate::bum_filter::BumPortFlagPlan],
+    ) -> BTreeSet<u32> {
+        let suppress = crate::bum_filter::BumPortFlags::suppress_all();
+        let mut rewrites = BTreeSet::new();
+        if !self.config.apply_bum_enforcement {
+            return rewrites;
+        }
+        let now_ms = self.state.now_ms();
+        if snapshot.link_dump_incomplete {
+            self.state.bum_rewrite.defer_due(now_ms);
+            return rewrites;
+        }
+        let mut waiting = BTreeSet::new();
+        for plan in new_bum_plan.iter().filter(|plan| plan.flags == suppress) {
+            let ifindex = plan.ifindex;
+            if bum_changes.iter().any(|change| change.ifindex == ifindex) {
+                continue;
+            }
+            let name = port_names.get(&ifindex).copied();
+            let observed = name
+                .map(|name| snapshot.bridge_ports[name].flood_flags)
+                .unwrap_or_default();
+            let due_ms = self.state.bum_rewrite.next_due_for(ifindex);
+            if due_ms.is_some_and(|due_ms| due_ms > now_ms) {
+                waiting.insert(ifindex);
+            } else if !observed.is_complete() {
+                if due_ms.is_some() {
+                    self.state.bum_rewrite.record_failure(ifindex, now_ms);
+                    waiting.insert(ifindex);
+                }
+            } else if !observed.matches(suppress) {
+                rewrites.insert(ifindex);
+                if self.state.bum_permanent_failures.contains_key(&ifindex) {
+                    continue;
+                }
+                let count = self.state.bum_rewrite_counts.entry(ifindex).or_default();
+                match *count {
+                    0 => tracing::info!(
+                        interface = name,
+                        "suppressed bridge port floods again; writing its BUM flood flags again"
+                    ),
+                    3 => tracing::warn!(
+                        interface = name,
+                        "bridge port keeps flooding after repeated BUM flood-flag writes; \
+                         another program may be changing its flags"
+                    ),
+                    _ => {}
+                }
+                *count = count.saturating_add(1);
+            }
+        }
+        let tracked = |ifindex: &u32| waiting.contains(ifindex) || rewrites.contains(ifindex);
+        self.state.bum_rewrite.retain(tracked);
+        self.state
+            .bum_rewrite_counts
+            .retain(|ifindex, _| tracked(ifindex));
+        rewrites
+    }
+
     /// Settle previously unconfirmed `SetBumPortFlags` and `SetAcPortState`
     /// writes from a fresh complete `KernelSnapshot` that started after those
     /// writes. A partial/interrupted link dump settles nothing. Confirmed BUM
-    /// ports are untouched here and continue to trust `last_bum_plan`.
+    /// ports are untouched here.
     fn settle_unconfirmed_ports(
         &mut self,
         snapshot: &KernelSnapshot,
@@ -17741,6 +17876,21 @@ mod accepted_probe_tests {
 
     struct WarnCounter {
         warns: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        _second: tracing::Dispatch,
+    }
+
+    impl WarnCounter {
+        /// Tests run on parallel threads. With a single registered dispatcher,
+        /// tracing-core asks only the calling thread's default when it caches a
+        /// callsite, so a neighbor thread without a subscriber can cache it as
+        /// never-interested for everyone. A second live dispatcher makes it
+        /// consult every registered one.
+        fn dispatch(warns: &std::sync::Arc<std::sync::atomic::AtomicUsize>) -> tracing::Dispatch {
+            tracing::Dispatch::new(Self {
+                warns: warns.clone(),
+                _second: tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()),
+            })
+        }
     }
 
     impl tracing::Subscriber for WarnCounter {
@@ -17760,6 +17910,18 @@ mod accepted_probe_tests {
         }
         fn enter(&self, _span: &tracing::span::Id) {}
         fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    #[test]
+    fn warn_counter_sees_a_callsite_first_hit_on_another_thread() {
+        fn hit() {
+            tracing::warn!("first hit without a subscriber");
+        }
+        let warns = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dispatch = WarnCounter::dispatch(&warns);
+        std::thread::spawn(hit).join().unwrap();
+        tracing::dispatcher::with_default(&dispatch, hit);
+        assert_eq!(warns.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
@@ -17801,9 +17963,7 @@ mod accepted_probe_tests {
         let mut empty_live = crate::l3_adoption::L3AdoptionDump::default();
         empty_live.verified_scopes.insert(vrf_id, (101, ifindex));
         let warns = std::sync::Arc::new(AtomicUsize::new(0));
-        let dispatch = tracing::Dispatch::new(WarnCounter {
-            warns: warns.clone(),
-        });
+        let dispatch = WarnCounter::dispatch(&warns);
         let run_drift = |actor: &mut ReconcileActor<crate::in_memory::InMemoryDataplane>,
                          live: &crate::l3_adoption::L3AdoptionDump,
                          now_ms: u64| {
@@ -17926,9 +18086,7 @@ mod accepted_probe_tests {
         let probes = InstanceProbes::new();
         let unconfirmed = BTreeSet::new();
         let warns = std::sync::Arc::new(AtomicUsize::new(0));
-        let dispatch = tracing::Dispatch::new(WarnCounter {
-            warns: warns.clone(),
-        });
+        let dispatch = WarnCounter::dispatch(&warns);
         let run = |actor: &mut ReconcileActor<InMemoryDataplane>| {
             let mut snapshot = KernelSnapshot::new();
             snapshot.insert_fdb(vni, repaired(a));
@@ -18022,9 +18180,7 @@ mod accepted_probe_tests {
         actor.state.repaired_self.insert(key);
         let desired = RemoteMacTable::builder().build();
         let warns = std::sync::Arc::new(AtomicUsize::new(0));
-        let dispatch = tracing::Dispatch::new(WarnCounter {
-            warns: warns.clone(),
-        });
+        let dispatch = WarnCounter::dispatch(&warns);
         let withdraw_with_conflict = |actor: &mut ReconcileActor<InMemoryDataplane>| {
             handle.pre_load_fdb(vni, repaired(b));
             let mut snapshot = KernelSnapshot::new();
@@ -18319,46 +18475,406 @@ mod accepted_probe_tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn confirmed_bum_port_with_contradicting_observed_flags_gets_no_write() {
-        let dp = crate::in_memory::InMemoryDataplane::new();
-        let handle = dp.handle();
-        handle.set_links(port_test_bridge_links("br100", vec![10]));
+    /// Sets the flood flags that the fake kernel reports for `eth2` (ifindex 10).
+    fn report_flood_flags(
+        handle: &crate::in_memory::InMemoryHandle,
+        flags: crate::bum_filter::ObservedBumPortFlags,
+    ) {
         handle.set_bridge_port_with_flags(
             "eth2",
             10,
             Some(crate::ac_gate::BR_STATE_FORWARDING),
+            flags,
+        );
+    }
+
+    fn report_flooding(handle: &crate::in_memory::InMemoryHandle) {
+        report_flood_flags(
+            handle,
             crate::bum_filter::ObservedBumPortFlags::from_flags(
                 crate::bum_filter::BumPortFlags::allow_all(),
             ),
         );
+    }
+
+    /// One bridge with port `eth2`, after the first pass wrote its flags.
+    async fn confirmed_bum_port(
+        role: rustbgpd_evpn::DfRole,
+    ) -> (
+        ReconcileActor<crate::in_memory::InMemoryDataplane>,
+        crate::in_memory::InMemoryHandle,
+    ) {
+        let dp = crate::in_memory::InMemoryDataplane::new();
+        let handle = dp.handle();
+        handle.set_links(port_test_bridge_links("br100", vec![10]));
+        report_flooding(&handle);
+        let (mut actor, _intent_tx) = port_test_actor(dp, bum_intent_for_bridge("br100", role));
+        actor.reconcile_once_for_test().await;
+        assert_eq!(handle.apply_count(), 1);
+        assert_eq!(actor.bum_unconfirmed_ifindexes(), Vec::<u32>::new());
+        (actor, handle)
+    }
+
+    /// A confirmed port that must suppress is written again when the kernel
+    /// reports any flood flag on. A port planned as `allow_all` keeps the flags
+    /// that somebody else set.
+    #[tokio::test(start_paused = true)]
+    async fn confirmed_bum_port_with_contradicting_observed_flags_is_written_only_to_suppress() {
+        use crate::bum_filter::{BumPortFlags, ObservedBumPortFlags};
+        use rustbgpd_evpn::DfRole;
+
+        let suppress = BumPortFlags::suppress_all();
+        let one_on = BumPortFlags {
+            broadcast_flood: true,
+            ..suppress
+        };
+        for (role, observed, writes) in [
+            (DfRole::NonDf, BumPortFlags::allow_all(), 1),
+            (DfRole::NonDf, one_on, 1),
+            (DfRole::NonDf, suppress, 0),
+            (DfRole::Df, suppress, 0),
+            (DfRole::Df, one_on, 0),
+        ] {
+            let case = format!("{role:?} {observed:?}");
+            let (mut actor, handle) = confirmed_bum_port(role).await;
+            report_flood_flags(&handle, ObservedBumPortFlags::from_flags(observed));
+            actor.reconcile_once_for_test().await;
+            assert_eq!(handle.apply_count(), 1 + writes, "{case}");
+            if writes == 1 {
+                assert_eq!(handle.bum_port_flags()[&10], suppress, "{case}");
+            }
+
+            // The check after the write finds the flags in place and ends.
+            tokio::time::advance(Duration::from_secs(1)).await;
+            actor.reconcile_once_for_test().await;
+            assert_eq!(handle.apply_count(), 1 + writes, "{case}");
+            assert!(actor.state.bum_rewrite.is_empty(), "{case}");
+        }
+    }
+
+    /// Between two passes the port leaves its bridge and joins again under the
+    /// same name and ifindex, so the kernel turns flooding on. This can happen
+    /// any number of times.
+    #[tokio::test(start_paused = true)]
+    async fn port_that_rejoins_its_bridge_is_suppressed_again() {
+        let (mut actor, handle) = confirmed_bum_port(rustbgpd_evpn::DfRole::NonDf).await;
+        for rejoins in 1..=5 {
+            handle.remove_bridge_port("eth2");
+            report_flooding(&handle);
+            actor.reconcile_once_for_test().await;
+            assert_eq!(handle.apply_count(), 1 + rejoins);
+            tokio::time::advance(Duration::from_secs(1)).await;
+            actor.reconcile_once_for_test().await;
+            assert_eq!(handle.apply_count(), 1 + rejoins);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unproven_flooding_writes_nothing_to_a_confirmed_bum_port() {
+        use crate::bum_filter::{BumPortFlags, ObservedBumPortFlags};
+
+        let (mut actor, handle) = confirmed_bum_port(rustbgpd_evpn::DfRole::NonDf).await;
+        report_flood_flags(
+            &handle,
+            ObservedBumPortFlags {
+                broadcast_flood: None,
+                ..ObservedBumPortFlags::from_flags(BumPortFlags::allow_all())
+            },
+        );
+        actor.reconcile_once_for_test().await;
+        assert_eq!(handle.apply_count(), 1, "partly reported flags");
+
+        report_flooding(&handle);
+        handle.set_link_dump_incomplete(true);
+        actor.reconcile_once_for_test().await;
+        assert_eq!(handle.apply_count(), 1, "incomplete link dump");
+
+        handle.set_link_dump_incomplete(false);
+        actor.reconcile_once_for_test().await;
+        assert_eq!(handle.apply_count(), 2);
+    }
+
+    /// Every write makes the kernel send a link event, which wakes a pass 50 ms
+    /// later. If the kernel still reports flooding, the writes must back off.
+    #[tokio::test(start_paused = true)]
+    async fn port_that_floods_after_every_acknowledged_write_backs_off() {
+        let (mut actor, handle) = confirmed_bum_port(rustbgpd_evpn::DfRole::NonDf).await;
+        let mut writes = Vec::new();
+        for _ in 0..4 {
+            let before = handle.apply_count();
+            for _ in 0..(30_000 / 50) {
+                report_flooding(&handle);
+                actor.reconcile_once_for_test().await;
+                let due = actor.state.bum_rewrite.earliest_due().unwrap();
+                assert!(due > actor.state.now_ms(), "the timer would spin");
+                tokio::time::advance(Duration::from_millis(50)).await;
+            }
+            writes.push(handle.apply_count() - before);
+        }
+        // Doubling from 100 ms to the 5 s limit, then one write per 5 s.
+        assert!((8..=14).contains(&writes[0]), "{writes:?}");
+        assert!(
+            writes[1..].iter().all(|n| (4..=9).contains(n)),
+            "{writes:?}"
+        );
+
+        // An incomplete dump moves a deadline that has passed.
+        tokio::time::advance(Duration::from_secs(10)).await;
+        handle.set_link_dump_incomplete(true);
+        actor.reconcile_once_for_test().await;
+        assert!(actor.state.bum_rewrite.earliest_due().unwrap() > actor.state.now_ms());
+    }
+
+    fn suppress_eth2() -> DataplaneOp {
+        DataplaneOp::SetBumPortFlags {
+            ifindex: 10,
+            flags: crate::bum_filter::BumPortFlags::suppress_all(),
+        }
+    }
+
+    fn eth2_is_suppressed(handle: &crate::in_memory::InMemoryHandle) -> bool {
+        handle.kernel_snapshot().bridge_ports["eth2"]
+            .flood_flags
+            .matches(crate::bum_filter::BumPortFlags::suppress_all())
+    }
+
+    /// The port leaves its bridge again just before the write and joins again
+    /// before the next pass. The kernel rejects the write with `EOPNOTSUPP`, as
+    /// it does for an unsupported flag, or with `ENODEV`. It accepted the same
+    /// flags on this port before, so the rejection can pass.
+    #[tokio::test(start_paused = true)]
+    async fn rewrite_rejected_outside_the_bridge_is_retried() {
+        for kernel_too_old in [true, false] {
+            let (mut actor, handle) = confirmed_bum_port(rustbgpd_evpn::DfRole::NonDf).await;
+            report_flooding(&handle);
+            if kernel_too_old {
+                handle.inject_failure_kernel_too_old(Some(suppress_eth2()));
+            } else {
+                handle.inject_failure_link_not_found(suppress_eth2());
+            }
+            actor.reconcile_once_for_test().await;
+            assert!(!eth2_is_suppressed(&handle));
+            assert!(actor.state.bum_permanent_failures.is_empty());
+
+            tokio::time::advance(Duration::from_secs(1)).await;
+            actor.reconcile_once_for_test().await;
+            assert!(eth2_is_suppressed(&handle));
+        }
+    }
+
+    /// A failed rewrite stays reported while it waits for its deadline, and
+    /// while the kernel does not show whether the port floods.
+    #[tokio::test(start_paused = true)]
+    async fn failed_rewrite_stays_reported_until_it_succeeds() {
+        let (mut actor, handle) = confirmed_bum_port(rustbgpd_evpn::DfRole::NonDf).await;
+        report_flooding(&handle);
+        handle.inject_failure_other(Some(suppress_eth2()), "transient netlink error");
+        actor.reconcile_once_for_test().await;
+        assert_eq!(actor.state.current_apply_failures.len(), 1);
+
+        let attempts = handle.apply_count();
+        actor.reconcile_once_for_test().await;
+        assert_eq!(handle.apply_count(), attempts, "backoff not elapsed");
+        assert_eq!(actor.state.current_apply_failures.len(), 1, "waiting");
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        handle.set_link_dump_incomplete(true);
+        actor.reconcile_once_for_test().await;
+        assert_eq!(handle.apply_count(), attempts);
+        assert_eq!(actor.state.current_apply_failures.len(), 1, "no evidence");
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        handle.set_link_dump_incomplete(false);
+        actor.reconcile_once_for_test().await;
+        assert!(eth2_is_suppressed(&handle));
+        assert!(actor.state.current_apply_failures.is_empty());
+    }
+
+    /// The fourth rewrite in a row warns once. Dumps that prove nothing in
+    /// between neither hide the warning nor count as rewrites.
+    #[tokio::test(start_paused = true)]
+    async fn port_that_keeps_flooding_is_warned_about_once() {
+        use tracing::instrument::WithSubscriber as _;
+
+        for unproven_after in 0..=5 {
+            let (mut actor, handle) = confirmed_bum_port(rustbgpd_evpn::DfRole::NonDf).await;
+            let (sub, warns) = WarnMessages::new();
+            let warned = || {
+                let warns = warns.lock().unwrap();
+                warns
+                    .iter()
+                    .filter(|m| m.contains("keeps flooding"))
+                    .count()
+            };
+            async {
+                for rewrites in 1..=8 {
+                    report_flooding(&handle);
+                    actor.reconcile_once_for_test().await;
+                    assert_eq!(handle.apply_count(), 1 + rewrites);
+                    assert_eq!(
+                        warned(),
+                        usize::from(rewrites >= 4),
+                        "{rewrites} rewrites, unproven dumps after {unproven_after}"
+                    );
+                    tokio::time::advance(Duration::from_secs(10)).await;
+                    if rewrites == unproven_after {
+                        handle.set_link_dump_incomplete(true);
+                        for _ in 0..4 {
+                            actor.reconcile_once_for_test().await;
+                            tokio::time::advance(Duration::from_secs(10)).await;
+                        }
+                        handle.set_link_dump_incomplete(false);
+                    }
+                }
+            }
+            .with_subscriber(sub)
+            .await;
+        }
+    }
+
+    /// Permissions do not come back on their own: one attempt, one warning.
+    #[tokio::test(start_paused = true)]
+    async fn rewrite_without_permission_is_not_repeated() {
+        let (mut actor, handle) = confirmed_bum_port(rustbgpd_evpn::DfRole::NonDf).await;
+        report_flooding(&handle);
+        for _ in 0..20 {
+            handle.inject_failure_permission_denied(Some(suppress_eth2()));
+        }
+        let before = handle.apply_count();
+        for _ in 0..20 {
+            actor.reconcile_once_for_test().await;
+            assert_eq!(handle.apply_count(), before + 1);
+            assert!(actor.state.bum_permanent_failures.contains_key(&10));
+            assert_eq!(actor.state.current_apply_failures.len(), 1);
+            assert_eq!(actor.state.bum_rewrite.earliest_due(), None);
+            assert_eq!(actor.state.bum_retry.earliest_due(), None);
+            tokio::time::advance(Duration::from_secs(10)).await;
+        }
+    }
+
+    /// The first write proves nothing about what the port supports.
+    #[tokio::test(start_paused = true)]
+    async fn unsupported_first_write_is_not_repeated() {
+        let dp = crate::in_memory::InMemoryDataplane::new();
+        let handle = dp.handle();
+        handle.set_links(port_test_bridge_links("br100", vec![10]));
+        report_flooding(&handle);
+        handle.inject_failure_kernel_too_old(Some(suppress_eth2()));
         let (mut actor, _intent_tx) = port_test_actor(
             dp,
             bum_intent_for_bridge("br100", rustbgpd_evpn::DfRole::NonDf),
         );
+        for _ in 0..3 {
+            actor.reconcile_once_for_test().await;
+            assert_eq!(handle.apply_count(), 1);
+            assert!(actor.state.bum_permanent_failures.contains_key(&10));
+            tokio::time::advance(Duration::from_secs(10)).await;
+        }
+    }
 
-        // Pass 1: confirmed suppress write.
-        actor.reconcile_once_for_test().await;
-        assert_eq!(handle.apply_count(), 1);
-        assert_eq!(actor.bum_unconfirmed_ifindexes(), Vec::<u32>::new());
+    /// After a failed rewrite, passes that cannot tell whether the port floods
+    /// keep the retry alive. It ends when a complete dump shows suppression, or
+    /// when the plan or the port changes.
+    #[tokio::test(start_paused = true)]
+    async fn failed_rewrite_is_retried_until_the_port_is_known_to_suppress() {
+        use crate::bum_filter::{BumPortFlags, ObservedBumPortFlags};
 
-        // Simulate an operator manually flipping flood flags back to allow_all.
-        // Confirmed BUM ports must continue to trust `last_bum_plan` (no drift repair).
-        handle.set_bridge_port_with_flags(
-            "eth2",
-            10,
-            Some(crate::ac_gate::BR_STATE_FORWARDING),
-            crate::bum_filter::ObservedBumPortFlags::from_flags(
-                crate::bum_filter::BumPortFlags::allow_all(),
-            ),
-        );
-        actor.reconcile_once_for_test().await;
-        assert_eq!(
-            handle.apply_count(),
-            1,
-            "confirmed BUM port with contradicting observed flags must not be rewritten"
-        );
-        assert_eq!(actor.bum_unconfirmed_ifindexes(), Vec::<u32>::new());
+        #[derive(Clone, Copy, Debug)]
+        enum Then {
+            Floods,
+            Suppressed,
+            PlanChanges,
+            PortReplaced,
+        }
+        for incomplete_dump in [true, false] {
+            for then in [
+                Then::Floods,
+                Then::Suppressed,
+                Then::PlanChanges,
+                Then::PortReplaced,
+            ] {
+                let case = format!("incomplete dump: {incomplete_dump}, then {then:?}");
+                let dp = crate::in_memory::InMemoryDataplane::new();
+                let handle = dp.handle();
+                handle.set_links(port_test_bridge_links("br100", vec![10]));
+                report_flooding(&handle);
+                let (mut actor, intent_tx) = port_test_actor(
+                    dp,
+                    bum_intent_for_bridge("br100", rustbgpd_evpn::DfRole::NonDf),
+                );
+                actor.reconcile_once_for_test().await;
+                report_flooding(&handle);
+                handle.inject_failure_other(Some(suppress_eth2()), "transient netlink error");
+                actor.reconcile_once_for_test().await;
+                let attempts = handle.apply_count();
+                assert_eq!(attempts, 2, "{case}");
+
+                if incomplete_dump {
+                    handle.set_link_dump_incomplete(true);
+                } else {
+                    report_flood_flags(
+                        &handle,
+                        ObservedBumPortFlags {
+                            broadcast_flood: None,
+                            ..ObservedBumPortFlags::from_flags(BumPortFlags::allow_all())
+                        },
+                    );
+                }
+                for _ in 0..5 {
+                    actor.reconcile_once_for_test().await;
+                    assert_eq!(handle.apply_count(), attempts, "{case}");
+                    let state = &actor.state;
+                    let due = [&state.bum_rewrite, &state.bum_retry]
+                        .iter()
+                        .filter_map(|schedule| schedule.earliest_due())
+                        .min();
+                    let due = due.unwrap_or_else(|| panic!("no wakeup: {case}"));
+                    assert!(due > actor.state.now_ms(), "the timer would spin: {case}");
+                    tokio::time::advance(Duration::from_secs(10)).await;
+                }
+
+                handle.set_link_dump_incomplete(false);
+                let writes = match then {
+                    Then::Floods => {
+                        report_flooding(&handle);
+                        1
+                    }
+                    Then::Suppressed => {
+                        report_flood_flags(
+                            &handle,
+                            ObservedBumPortFlags::from_flags(BumPortFlags::suppress_all()),
+                        );
+                        0
+                    }
+                    Then::PlanChanges => {
+                        intent_tx
+                            .send(Arc::new(bum_intent_for_bridge(
+                                "br100",
+                                rustbgpd_evpn::DfRole::Df,
+                            )))
+                            .unwrap();
+                        1
+                    }
+                    Then::PortReplaced => {
+                        handle.remove_bridge_port("eth2");
+                        handle.set_bridge_port_with_flags(
+                            "eth9",
+                            10,
+                            Some(crate::ac_gate::BR_STATE_FORWARDING),
+                            ObservedBumPortFlags::from_flags(BumPortFlags::allow_all()),
+                        );
+                        1
+                    }
+                };
+                actor.reconcile_once_for_test().await;
+                assert_eq!(handle.apply_count(), attempts + writes, "{case}");
+                tokio::time::advance(Duration::from_secs(10)).await;
+                actor.reconcile_once_for_test().await;
+                assert_eq!(handle.apply_count(), attempts + writes, "{case}");
+                assert!(actor.state.bum_rewrite.is_empty(), "{case}");
+                assert!(actor.state.bum_retry.is_empty(), "{case}");
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -18629,7 +19145,8 @@ mod accepted_probe_tests {
         assert_eq!(actor.bum_unconfirmed_ifindexes(), Vec::<u32>::new());
         assert_eq!(handle.apply_count(), 2);
 
-        // Even if the kernel continues omitting broadcast_flood on later dumps,
+        // Partly reported flags prove nothing: even if the kernel continues
+        // omitting broadcast_flood on later dumps,
         // the confirmed port trusts `last_bum_plan` and emits zero rewrites.
         handle.set_bridge_port_with_flags(
             "eth2",
@@ -18699,6 +19216,10 @@ mod accepted_probe_tests {
 
     struct WarnMessages {
         messages: Arc<std::sync::Mutex<Vec<String>>>,
+        /// With a single registered dispatcher, tracing-core asks only the
+        /// calling thread's default when it caches a callsite. A parallel test
+        /// without a subscriber could then turn a warning off for everyone.
+        _second: tracing::Dispatch,
     }
 
     impl WarnMessages {
@@ -18707,6 +19228,7 @@ mod accepted_probe_tests {
             (
                 Self {
                     messages: Arc::clone(&messages),
+                    _second: tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()),
                 },
                 messages,
             )
@@ -18747,6 +19269,18 @@ mod accepted_probe_tests {
         }
         fn enter(&self, _span: &tracing::span::Id) {}
         fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    #[test]
+    fn warn_messages_sees_a_callsite_first_hit_on_another_thread() {
+        fn hit() {
+            tracing::warn!("first hit without a subscriber");
+        }
+        let (sub, warns) = WarnMessages::new();
+        let dispatch = tracing::Dispatch::new(sub);
+        std::thread::spawn(hit).join().unwrap();
+        tracing::dispatcher::with_default(&dispatch, hit);
+        assert_eq!(warns.lock().unwrap().len(), 1);
     }
 
     #[tokio::test(start_paused = true)]
@@ -20075,9 +20609,7 @@ mod accepted_probe_tests {
         handle.inject_failure_link_not_found(op);
 
         let warns = std::sync::Arc::new(AtomicUsize::new(0));
-        let dispatch = tracing::Dispatch::new(WarnCounter {
-            warns: warns.clone(),
-        });
+        let dispatch = WarnCounter::dispatch(&warns);
         let mut failed_reports = 0;
         for pass in 0..20 {
             tracing::dispatcher::with_default(&dispatch, || {
@@ -20122,9 +20654,7 @@ mod accepted_probe_tests {
         handle.inject_failure_permission_denied(Some(op));
 
         let warns = std::sync::Arc::new(AtomicUsize::new(0));
-        let dispatch = tracing::Dispatch::new(WarnCounter {
-            warns: warns.clone(),
-        });
+        let dispatch = WarnCounter::dispatch(&warns);
         for _ in 0..5 {
             tracing::dispatcher::with_default(&dispatch, || {
                 futures::executor::block_on(actor.reconcile_once_for_test());

@@ -86,6 +86,10 @@ check-df-election:
 check-paced-work:
     bash formal/paced-work/check.sh
 
+# Check reload generations against live sessions in TLC.
+check-reload-model:
+    bash formal/reload/check.sh
+
 # Check the pinned developer tooling versions.
 check-devtools:
     python3 scripts/check_developer_tooling.py --self-test

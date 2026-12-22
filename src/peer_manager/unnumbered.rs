@@ -1301,13 +1301,15 @@ impl PeerManager {
     /// A runtime catalog edit to `next` moves some interface-only neighbors'
     /// policy chains without changing their bind-time settings (a member
     /// that overrides the edited session knob): no rebind will give the
-    /// bound peer its new chains, so they apply live here. Returns the
-    /// captured priors for [`Self::restore_interface_only_policies`]. The
+    /// bound peer its new chains, so they apply live here, in one snapshot
+    /// with the edited group's `dynamic_members`. Returns the
+    /// captured priors for [`Self::restore_group_policies`]. The
     /// failure keeps its settlement classification: a failed apply whose own
     /// restore also failed is ambiguous, not compensated.
-    pub(super) async fn apply_interface_only_policy_deltas(
+    pub(super) async fn apply_group_policy_deltas(
         &mut self,
         next: &crate::config::Config,
+        dynamic_members: Vec<rustbgpd_api::peer_types::ResolvedPeerPolicy>,
     ) -> Result<
         Vec<rustbgpd_api::peer_types::ResolvedPeerPolicy>,
         super::policy::PolicySnapshotFailure,
@@ -1331,6 +1333,7 @@ impl PeerManager {
                     export_policy: chains.1,
                 })
             })
+            .chain(dynamic_members)
             .collect();
         if targets.is_empty() {
             return Ok(Vec::new());
@@ -1345,10 +1348,10 @@ impl PeerManager {
         .await
     }
 
-    /// Put back the chains [`Self::apply_interface_only_policy_deltas`]
+    /// Put back the chains [`Self::apply_group_policy_deltas`]
     /// replaced; `false` when that failed and runtime state is uncertain.
     /// `operator_reads` is `Fenced` when the edit already ended ambiguously.
-    pub(super) async fn restore_interface_only_policies(
+    pub(super) async fn restore_group_policies(
         &mut self,
         priors: Vec<rustbgpd_api::peer_types::ResolvedPeerPolicy>,
         operator_reads: super::OperatorReadAdmission,
@@ -1364,7 +1367,7 @@ impl PeerManager {
         };
         warn!(
             error = %error.message,
-            "interface-only policy chains could not be restored after the peer-group change failed"
+            "live members' policy chains could not be restored after the peer-group change failed"
         );
         false
     }

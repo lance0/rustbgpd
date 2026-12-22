@@ -65,6 +65,7 @@ The recipe edits temporary copies of the model and checks only the named invaria
 - The other ports of the bridge. A segment whose `interface` is a port of the bridge does not suppress them, and any other segment suppresses all of them.
 - Several DF Election communities on one route, which the daemon reads as the default algorithm.
 - Bridges whose flood flags cannot be written, or whose port serves several segments.
+- Flood flags that change outside the daemon. Linux turns flooding on when a port joins a bridge. The reconciler writes the flags again if a port that must suppress is found flooding (`suppressed_ports_that_flood` in `crates/evpn-linux/src/reconcile.rs`), but in the model only `Program` changes them.
 - What remote edges send. A stopped daemon leaves its flags in place, but it withdraws its Type 3 route, so the model does not count it as a forwarder.
 
 ## Action map

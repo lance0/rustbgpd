@@ -232,10 +232,10 @@ drain reason and through the recovery delay:
   port for all traffic, as before. That includes another segment on that port.
 - Suppression ends when the segment is elected DF again after the last drain
   reason and the DF wait. The first pass after a start writes the flags of each
-  port again, whatever the kernel has. Later passes compare with the last
-  write that the kernel confirmed, not with the flags that the port has now.
+  port again, whatever the kernel has. Later passes write them again if a port
+  that must suppress is found flooding.
 
-Three limits are older than this amendment and remain:
+Two limits are older than this amendment and remain:
 
 - The daemon writes no flood flags on a bridge that has several VXLAN ports, or
   one VXLAN device shared by several VNIs. A drained segment there keeps
@@ -245,10 +245,6 @@ Three limits are older than this amendment and remain:
   from the configuration before the next start, the daemon no longer manages
   the port, and it stays suppressed. See
   [the recovery steps](../how-to/evpn-vtep-troubleshooting.md#access-port-still-suppresses-flooding-after-a-crash).
-- Linux turns flooding on when a port joins a bridge. If a suppressed port
-  leaves its bridge and joins again before the next pass, under the same name
-  and ifindex, the daemon does not notice, and the port floods until its role
-  changes or the daemon restarts.
 
 `apply_bum_enforcement = false` still leaves all ports alone.
 
