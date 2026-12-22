@@ -528,7 +528,7 @@ const LATCHED_PEER: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 /// WARN lines logged on this thread while [`CapturedLog::install`]'s guard
 /// lives.
 #[derive(Clone, Default)]
-struct CapturedLog(Arc<std::sync::Mutex<Vec<u8>>>);
+pub(super) struct CapturedLog(Arc<std::sync::Mutex<Vec<u8>>>);
 
 impl std::io::Write for CapturedLog {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -542,7 +542,7 @@ impl std::io::Write for CapturedLog {
 }
 
 impl CapturedLog {
-    fn install(&self) -> tracing::subscriber::DefaultGuard {
+    pub(super) fn install(&self) -> tracing::subscriber::DefaultGuard {
         // While only one subscriber is registered, a log line first reached
         // on another thread is turned off for every thread if that thread has
         // none. Registering a second one makes tracing ask all of them.
@@ -560,7 +560,7 @@ impl CapturedLog {
         )
     }
 
-    fn text(&self) -> String {
+    pub(super) fn text(&self) -> String {
         String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
     }
 

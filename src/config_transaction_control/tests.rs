@@ -2154,6 +2154,7 @@ async fn fake_snapshot_peer_manager_recording_bounces_and_purges(
                 ranges,
                 purge_ranges,
                 reply,
+                ..
             } => {
                 let signaled = ranges.len();
                 bounce_calls.lock().await.push(ranges);
@@ -2723,6 +2724,10 @@ async fn fake_live_policy_peer_manager(
                             reset_sessions: Vec::new(),
                         }),
                 );
+            }
+            PeerManagerCommand::BounceDynamicRangePeers { ranges, reply, .. } => {
+                assert!(ranges.is_empty(), "a policy change resets no member");
+                let _ = reply.send(DynamicPeerBounceOutcome::default());
             }
             _ => panic!("unexpected peer-manager command in live-policy transaction test"),
         }
@@ -14741,4 +14746,32 @@ fn an_unconfirmed_withdrawal_is_not_reported_as_an_unconfirmed_reset() {
     assert!(sentence.contains("routes of 1 dynamic session(s) that ended"));
     assert!(sentence.contains("127.0.0.7: no answer"), "{sentence}");
     assert!(!sentence.contains("old config"), "{sentence}");
+}
+
+/// The report of the members left running resets nothing, so it does not hold
+/// a durable commit open, and an answer that never comes is not success.
+#[tokio::test(start_paused = true)]
+async fn a_missing_member_report_is_named_and_does_not_hold_the_commit() {
+    for (capacity, closed) in [(1, false), (8, false), (8, true)] {
+        let (tx, mut rx) = mpsc::channel(capacity);
+        if capacity == 1 {
+            let (reply, _) = oneshot::channel();
+            tx.try_send(PeerManagerCommand::CommitConfigSnapshotStage { reply })
+                .unwrap();
+        }
+        if closed {
+            rx.close();
+        }
+        let report = send_bounce_dynamic_range_peers(&tx, vec![], vec![], vec!["edge".into()]);
+        let outcome = tokio::time::timeout(Duration::from_secs(60), report)
+            .await
+            .expect("the report has its own bound");
+        let sentences = not_reset(&outcome);
+        assert!(
+            sentences
+                .iter()
+                .any(|sentence| sentence.contains("could not check")),
+            "{sentences:?}"
+        );
+    }
 }

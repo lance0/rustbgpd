@@ -14,6 +14,7 @@
 //! Concurrent evaluators keep their independently acquired snapshot pins.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
 use rustbgpd_api::peer_types::{
@@ -49,6 +50,9 @@ pub(crate) struct ReloadGenerationReceipt {
     /// Peers this generation disabled whose sessions have not taken the stop
     /// yet.
     pub(crate) stops_pending: Vec<PeerKey>,
+    /// Dynamic members left on their old settings or policy, as
+    /// [`PeerManager::members_left_running`] names them.
+    pub(crate) left_running: Vec<String>,
     /// The dataset handles the generation runs, when it bound changed
     /// contents to new ones instead of publishing them in place.
     pub(crate) datasets: Option<rustbgpd_policy::datasets::DatasetBindings>,
@@ -63,6 +67,9 @@ impl std::fmt::Display for ReloadGenerationReceipt {
         )?;
         if !self.stops_pending.is_empty() {
             write!(formatter, " stops_pending={}", self.stops_pending.len())?;
+        }
+        if !self.left_running.is_empty() {
+            write!(formatter, " left_running={}", self.left_running.len())?;
         }
         Ok(())
     }
@@ -161,6 +168,51 @@ pub(super) fn retain_installed_policy(
     {
         *candidate = Some(installed.share());
     }
+}
+
+/// Whether the settings or policies that peer group `name` gives its dynamic
+/// members differ between `old` and `new`, by the comparison that decides
+/// whether a policy is installed. Needs no range: members can outlive every
+/// range of their group.
+pub(crate) fn dynamic_group_changed(old: &Config, new: &Config, name: &str) -> bool {
+    let (Some(old_group), Some(new_group)) = (old.peer_groups.get(name), new.peer_groups.get(name))
+    else {
+        return old.peer_groups.contains_key(name) != new.peer_groups.contains_key(name);
+    };
+    let any = crate::config::DynamicNeighborConfig {
+        prefix: String::new(),
+        peer_group: name.to_owned(),
+        remote_asn: 0,
+        description: None,
+        tcp_ao: None,
+        bfd: None,
+    };
+    [
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+    ]
+    .into_iter()
+    .any(|addr| {
+        let resolve = |config: &Config, group| {
+            let (mut resolved, vantage) = config
+                .resolve_dynamic_range_for_comparison(addr, &any, group)
+                .ok()?;
+            resolved.transport_config.local_forwarding_state = None;
+            Some((resolved, vantage))
+        };
+        match (resolve(old, old_group), resolve(new, new_group)) {
+            (Some((old, old_vantage)), Some((mut new, new_vantage))) => {
+                retain_installed_policy(old.import_policy.as_ref(), &mut new.import_policy);
+                retain_installed_policy(old.export_policy.as_ref(), &mut new.export_policy);
+                old.import_policy != new.import_policy
+                    || old.export_policy != new.export_policy
+                    || old.transport_config != new.transport_config
+                    || old_vantage != new_vantage
+            }
+            (None, None) => false,
+            _ => true,
+        }
+    })
 }
 
 /// Ignore unused RPOL source tables consistently for generation resolution,
@@ -618,6 +670,7 @@ impl PeerManager {
             added: resolved.add.len(),
             removed: resolved.remove.len(),
             stops_pending: Vec::new(),
+            left_running: Vec::new(),
             datasets: (changed_datasets.is_empty() && !loaded_datasets.is_empty())
                 .then(|| candidate.policy.dataset_bindings.clone()),
         };
@@ -967,6 +1020,9 @@ impl PeerManager {
             self.sync_dynamic_max_prefix_restart_for_group(name);
         }
         self.reconcile_stale_dynamic_max_prefix_restarts();
+        receipt.left_running = self.members_left_running(|name| {
+            dynamic_group_changed(&prior_config, &self.current_config, name)
+        });
         for name in loaded_datasets {
             self.metrics.record_policy_dataset_loaded(name);
         }
