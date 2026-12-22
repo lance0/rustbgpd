@@ -1392,7 +1392,7 @@ impl RibManager {
     /// Regroup peers whose attachment presence changed and resync every
     /// registered peer whose gate inputs changed: its attachment list, the
     /// content of an attached definition, or an attached definition's
-    /// applied state.
+    /// applied state. A paired peer's resync waits for the closing install.
     fn settle_conditional_advertisement_change(
         &mut self,
         prior_attachments: &BTreeMap<PeerEndpoint, Vec<Arc<str>>>,
@@ -1410,6 +1410,7 @@ impl RibManager {
         let attachments = &self.conditional_advertisements.attachments;
         let mut regroup = Vec::new();
         let mut dirty = BTreeSet::new();
+        let mut gates_changed = false;
         // Attachments are keyed by configured endpoint; the registered
         // sessions at each endpoint are the peers they apply to.
         let mut registered: HashMap<PeerEndpoint, Vec<PeerId>> = HashMap::new();
@@ -1421,30 +1422,34 @@ impl RibManager {
         for address in prior_attachments.keys().chain(attachments.keys()) {
             let before = prior_attachments.get(address);
             let after = attachments.get(address);
+            let peers = registered.get(address).map_or(&[][..], Vec::as_slice);
+            let inputs_changed = before != after
+                || before
+                    .into_iter()
+                    .chain(after)
+                    .flatten()
+                    .any(|name| changed.contains(name));
+            gates_changed |= inputs_changed && !peers.is_empty();
             // The peer stays gated and ungrouped. New exports already
             // check both predicates; defer its one full resync until the
             // closing install (or restore), not once per install.
             if after.is_some_and(|names| prior_gates.values().any(|alias| names.contains(alias))) {
                 continue;
             }
-            let peers = registered.get(address).map_or(&[][..], Vec::as_slice);
             if before.is_some() != after.is_some() {
                 regroup.extend_from_slice(peers);
             }
-            if before != after
-                || before
-                    .into_iter()
-                    .chain(after)
-                    .flatten()
-                    .any(|name| changed.contains(name))
-            {
+            if inputs_changed {
                 dirty.extend(peers.iter().copied());
             }
+        }
+        // An explain reads the new gates before any resync.
+        if gates_changed {
+            self.advance_export_settings();
         }
         if dirty.is_empty() {
             return;
         }
-        self.advance_export_settings();
         let mut regrouped = false;
         let mut evpn_feeds = std::collections::HashMap::new();
         for peer in regroup {

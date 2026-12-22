@@ -41,6 +41,7 @@ INPUTS = (
     "docs/grafana/rustbgpd-evpn.json",
     "examples/prometheus/rustbgpd-alerts.yml",
     "examples/prometheus/rustbgpd-alerts_test.yml",
+    "examples/systemd/rustbgpd-container.service",
     "Dockerfile",
     "docs/how-to/deployment.md",
     contract.SYSTEMD_UNIT,
@@ -57,7 +58,7 @@ MUTATIONS = (
         "contents:\n",
         "contents:\n  - src: examples/systemd/rustbgpd-unnumbered.conf\n"
         "    dst: /etc/systemd/system/rustbgpd.service.d/rustbgpd-unnumbered.conf\n",
-        "native drop-in must ship only as an example",
+        "native systemd example must ship only as an example",
     ),
     (
         WORKFLOW,
@@ -70,6 +71,14 @@ MUTATIONS = (
         'rpm -qpR "$rpm"',
         'echo rpm -qpR "$rpm"',
         "real native package assertions",
+    ),
+    (
+        "packaging/nfpm.yaml",
+        "  - src: examples/systemd/rustbgpd-container.service\n"
+        "    dst: /usr/share/doc/rustbgpd/examples/rustbgpd-container.service",
+        "  - src: omitted-container-unit\n"
+        "    dst: /usr/share/doc/rustbgpd/examples/rustbgpd-container.service",
+        "native systemd example must ship only as an example",
     ),
     (
         WORKFLOW,
@@ -136,6 +145,12 @@ MUTATIONS = (
         "      mode: 0750\n      owner: rustbgpd\n      group: rustbgpd",
         "      mode: 0770\n      owner: rustbgpd\n      group: rustbgpd",
         "native config directory",
+    ),
+    (
+        "packaging/nfpm.yaml",
+        "  - dst: /usr/share/rustbgpd/proto\n    type: dir\n",
+        "",
+        "native packaged directories",
     ),
     (
         contract.SYSTEMD_TEMPLATE,

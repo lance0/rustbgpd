@@ -5803,7 +5803,8 @@ routes in the kernel. This conservative rule avoids
 replacing or deleting FRR/BIRD routes in the same table and metric.
 If another writer changes a row while rustbgpd owns it, the next reconcile
 reports `owned_route_drifted`, releases ownership, and preserves the live
-kernel row.
+kernel row. The unicast FIB never claims a route that uses a nexthop
+object (`nhid`), even when Linux also lists the gateway rustbgpd recorded.
 
 Linux can keep multiple IPv4 routes with the same table, metric and prefix.
 Rustbgpd checks every such route against its recorded BGP next hops. When
@@ -5830,7 +5831,11 @@ the table by live reload and check `ip -4 route show table 1000 proto bgp`
 and `ip -6 route show table 1000 proto bgp`. If shutdown was incomplete,
 restart with the original configuration and receipt first. Editing the
 file while stopped does not create a two-generation transition receipt.
-Without a matching signature the daemon will not claim those old rows.
+If you remove all tables offline, rustbgpd leaves the routes alone unless
+one of the recorded table sets was empty. If you added table B alongside
+table A at runtime and restart with only A, rustbgpd may withdraw B's
+matching routes. The saved record cannot distinguish removing B offline
+from a crash before the configuration containing B was saved.
 
 If restart is not possible, stop rustbgpd and inspect both address
 families. **Only if rustbgpd was the sole BGP writer in table 1000**, run
@@ -5870,11 +5875,11 @@ peer-group, policy, or dataset changes is rejected before any effect; reload
 the table edit on its own
 ([SIGHUP reload routes](reload-matrix.md#sighup-reload-routes)).
 
-**Restart still required to *start* the FIB subsystem from an empty config**:
-if no `[[fib_tables]]` were present at startup the reconciler was never spawned,
-so adding the first table needs a restart (SIGHUP logs this and leaves the
-runtime unchanged). Deleting all tables at runtime is fine — the actor stays
-alive but idle, and re-adding a table later hot-applies.
+**If rustbgpd starts without `[[fib_tables]]`, restart to add the first table.**
+A recovery worker may finish an interrupted change to or from an empty table
+list, then exit. It accepts no live changes. SIGHUP logs the restart requirement
+and leaves the runtime unchanged. If you delete all tables at runtime instead,
+the reconciler stays idle and accepts new tables without a restart.
 
 **gRPC / CLI runtime CRUD** (same lifecycle rules as SIGHUP): `RibService`
 exposes `SetFibTable` (create-or-replace by name — the request carries the full

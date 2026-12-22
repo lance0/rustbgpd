@@ -16,6 +16,7 @@ SYSTEMD = (
     "share/systemd/rustbgpd.service",
     "share/systemd/rustbgpd@.service",
     *(f"share/systemd/{name}" for name in DROP_INS),
+    "share/systemd/rustbgpd-container.service",
 )
 MONITORING = (
     (
@@ -38,6 +39,16 @@ MONITORING = (
         "share/monitoring/rustbgpd-alerts_test.yml",
         "/usr/share/doc/rustbgpd/monitoring/rustbgpd-alerts_test.yml",
     ),
+)
+PACKAGED_DIRECTORIES = (
+    "/usr/share/rustbgpd",
+    "/usr/share/rustbgpd/proto",
+    "/usr/share/rustbgpd/ribsnap",
+    "/usr/share/doc/rustbgpd",
+    "/usr/share/doc/rustbgpd/examples",
+    "/usr/share/doc/rustbgpd/examples/route-server",
+    "/usr/share/doc/rustbgpd/examples/route-reflector",
+    "/usr/share/doc/rustbgpd/monitoring",
 )
 PACKAGED_FILES = (
     (
@@ -721,13 +732,15 @@ def check(root: Path) -> list[str]:
                 nfpm,
             )
         )
-        for name in DROP_INS:
+        for name in (*DROP_INS, "rustbgpd-container.service"):
             source = f"examples/systemd/{name}"
             if not read(source).strip():
                 errors.append(f"empty systemd example: {source}")
             targets = {dst for src, dst in mappings if src == source}
             if targets != {f"/usr/share/doc/rustbgpd/examples/{name}"}:
-                errors.append(f"native drop-in must ship only as an example: {source}")
+                errors.append(
+                    f"native systemd example must ship only as an example: {source}"
+                )
         expected_monitoring = {(source, native) for source, _, native in MONITORING}
         missing_monitoring = expected_monitoring - mappings
         if missing_monitoring:
@@ -764,6 +777,14 @@ def check(root: Path) -> list[str]:
             errors.append(
                 "native config directory: /etc/rustbgpd must be packaged as type dir 0750 rustbgpd:rustbgpd"
             )
+        declared_directories = set(
+            re.findall(r"(?m)^  - dst: (/\S+)\n    type: dir$", nfpm)
+        )
+        missing_directories = set(PACKAGED_DIRECTORIES) - declared_directories
+        if missing_directories:
+            errors.append(
+                f"native packaged directories missing {sorted(missing_directories)!r}"
+            )
 
         select_script(
             workflow,
@@ -782,6 +803,7 @@ def check(root: Path) -> list[str]:
             "usr/share/man/man8/rustbgpd.8.gz",
             "usr/share/doc/rustbgpd/LICENSES.md",
             *(f"usr/share/doc/rustbgpd/examples/{name}" for name in DROP_INS),
+            "usr/share/doc/rustbgpd/examples/rustbgpd-container.service",
             *(dst.lstrip("/") for _, _, dst in MONITORING),
             *(dst.lstrip("/") for _, _, dst in PACKAGED_FILES),
         )
