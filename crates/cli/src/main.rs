@@ -39,6 +39,7 @@ use crate::error::CliError;
 use crate::output::parse_family;
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use clap_complete::{Generator, Shell};
+use rustbgpctl::ribdiff_snapshot::parse_community_str;
 use std::path::PathBuf;
 
 use pager::PagerMode;
@@ -3312,34 +3313,6 @@ fn reject_events_parent_filters_for_subcommand(
         )));
     }
     Ok(())
-}
-
-/// Parse community string "ASN:value" or a well-known alias into u32.
-fn parse_community_str(s: &str) -> Result<u32, String> {
-    match s {
-        "BLACKHOLE" => return Ok(rustbgpd_wire::COMMUNITY_BLACKHOLE),
-        "NO_EXPORT" => return Ok(rustbgpd_wire::COMMUNITY_NO_EXPORT),
-        "NO_ADVERTISE" => return Ok(rustbgpd_wire::COMMUNITY_NO_ADVERTISE),
-        "NO_EXPORT_SUBCONFED" => return Ok(rustbgpd_wire::COMMUNITY_NO_EXPORT_SUBCONFED),
-        "GRACEFUL_SHUTDOWN" => return Ok(rustbgpd_wire::COMMUNITY_GRACEFUL_SHUTDOWN),
-        "LLGR_STALE" => return Ok(rustbgpd_wire::COMMUNITY_LLGR_STALE),
-        "NO_LLGR" => return Ok(rustbgpd_wire::COMMUNITY_NO_LLGR),
-        _ => {}
-    }
-
-    let (high, low) = s.split_once(':').ok_or_else(|| {
-        format!("invalid community: {s} (expected ASN:value or well-known alias)")
-    })?;
-    let h: u32 = high
-        .parse()
-        .map_err(|_| format!("invalid community ASN: {high}"))?;
-    let l: u32 = low
-        .parse()
-        .map_err(|_| format!("invalid community value: {low}"))?;
-    if h > 65535 || l > 65535 {
-        return Err(format!("community values must be <= 65535: {s}"));
-    }
-    Ok((h << 16) | l)
 }
 
 /// Parse a canonical `global:local1:local2` large-community filter.

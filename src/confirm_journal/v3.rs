@@ -321,10 +321,13 @@ impl LaunchIdentity {
             .map_err(PublishError::ordinary)?;
         let raw = Entry::fixed(Arc::clone(&pending), RAW_FILE_NAME);
         let metadata = Entry::fixed(Arc::clone(&pending), METADATA_FILE_NAME);
+        // This syncs the locator directory. An earlier process may have stopped
+        // between the unlink of its locator and the sync, and a locator that
+        // comes back after a power failure needs its journal.
+        locator.cleanup_stage().map_err(PublishError::ordinary)?;
         cleanup_locator_absent_residue_pinned(&pending).map_err(PublishError::ordinary)?;
         raw.cleanup_stage().map_err(PublishError::ordinary)?;
         metadata.cleanup_stage().map_err(PublishError::ordinary)?;
-        locator.cleanup_stage().map_err(PublishError::ordinary)?;
 
         let raw_identity = raw
             .publish_with(raw_bytes, PublishRole::Raw, &mut step)
@@ -716,7 +719,7 @@ impl ResidueCleanupStall {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Locator {
+pub(crate) struct Locator {
     version: u32,
     confirm_id: String,
     metadata_path: LosslessPath,
@@ -729,7 +732,7 @@ struct Locator {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Metadata {
+pub(crate) struct Metadata {
     version: u32,
     confirm_id: String,
     deadline_unix_seconds: u64,
@@ -745,7 +748,7 @@ struct Metadata {
     manifest: Manifest,
 }
 
-fn encode_locator(value: &Locator) -> io::Result<Vec<u8>> {
+pub(crate) fn encode_locator(value: &Locator) -> io::Result<Vec<u8>> {
     validate_locator(value)?;
     let mut bytes = serde_json::to_vec(value).map_err(invalid)?;
     bytes.push(b'\n');
@@ -753,7 +756,7 @@ fn encode_locator(value: &Locator) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn decode_locator(bytes: &[u8]) -> io::Result<Locator> {
+pub(crate) fn decode_locator(bytes: &[u8]) -> io::Result<Locator> {
     enforce_cap("locator", bytes.len(), MAX_LOCATOR_BYTES)?;
     if !bytes.starts_with(b"{\"version\":3,") {
         return Err(invalid("locator is not canonical v3"));
@@ -780,7 +783,7 @@ fn validate_locator(value: &Locator) -> io::Result<()> {
     Ok(())
 }
 
-fn encode_metadata(value: &Metadata) -> io::Result<Vec<u8>> {
+pub(crate) fn encode_metadata(value: &Metadata) -> io::Result<Vec<u8>> {
     validate_metadata(value)?;
     let mut bytes = serde_json::to_vec(value).map_err(invalid)?;
     bytes.push(b'\n');
@@ -788,7 +791,7 @@ fn encode_metadata(value: &Metadata) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn decode_metadata(bytes: &[u8]) -> io::Result<Metadata> {
+pub(crate) fn decode_metadata(bytes: &[u8]) -> io::Result<Metadata> {
     enforce_cap("metadata", bytes.len(), MAX_METADATA_BYTES)?;
     if !bytes.starts_with(b"{\"version\":3,") {
         return Err(invalid("metadata is not canonical v3"));
@@ -1992,6 +1995,35 @@ log_format = "json"
         assert!(!failed);
         assert!(!cleanup.unwrap().cleanup());
         assert!(!fixture.metadata.exists() && !fixture.raw.exists());
+    }
+
+    /// A process killed after it unlinked the locator leaves an unlink that a
+    /// power failure can still undo. The locator would then name a journal
+    /// that is gone, and boot would refuse to start.
+    #[test]
+    fn publication_syncs_the_absent_locator_before_it_removes_residue() {
+        let fixture = fixture();
+        fixture
+            .launch
+            .publish(&fixture.state, "deploy-1", 9, &fixture.prior)
+            .unwrap();
+        fs::remove_file(fixture.launch.locator_path()).unwrap();
+        // The step that syncs the locator directory fails on this name.
+        let mut stage = fixture.launch.locator_path().into_os_string();
+        stage.push(".tmp");
+        fs::create_dir(&stage).unwrap();
+
+        fixture
+            .launch
+            .publish(&fixture.state, "deploy-2", 9, &fixture.prior)
+            .unwrap_err();
+        assert!(fixture.metadata.exists() && fixture.raw.exists());
+
+        fs::remove_dir(&stage).unwrap();
+        fixture
+            .launch
+            .publish(&fixture.state, "deploy-2", 9, &fixture.prior)
+            .unwrap();
     }
 
     #[test]

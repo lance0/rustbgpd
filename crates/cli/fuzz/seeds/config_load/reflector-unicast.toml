@@ -1,0 +1,19 @@
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+cluster_id = "10.0.0.1"    # enables route reflector mode
+ebgp_requires_policy = true
+
+[global.telemetry]
+log_format = "json"
+
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65001
+route_reflector_client = true    # this peer is a RR client
+
+[[neighbors]]
+address = "10.0.0.3"
+remote_asn = 65001
+# non-client -- receives reflected client routes only

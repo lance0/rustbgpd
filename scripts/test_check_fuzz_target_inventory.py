@@ -51,7 +51,17 @@ class FuzzTargetInventoryTests(unittest.TestCase):
         self.assertEqual(actual["crates/bfd"], ("decode_bfd_control",))
         self.assertEqual(
             actual["crates/cli"],
-            ("import_bird", "import_frr", "import_gobgp", "ribsnap_convert"),
+            (
+                "config_diff",
+                "config_load",
+                "gnmi_path",
+                "import_bird",
+                "import_frr",
+                "import_gobgp",
+                "ribdiff_snapshot",
+                "ribsnap_convert",
+                "state_file",
+            ),
         )
         self.assertEqual(actual["crates/rpki"], ("decode_rtr_pdu",))
 
