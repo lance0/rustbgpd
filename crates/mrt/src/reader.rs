@@ -1960,4 +1960,78 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn record_and_decompression_limits_are_exact() {
+        assert_eq!(MAX_RECORD_LEN, 16_777_216);
+        assert_eq!(MAX_DECOMPRESSED_LEN, 4_294_967_296);
+        let mut header = vec![0_u8; 12];
+        header[8..12].copy_from_slice(&u32::try_from(MAX_RECORD_LEN).unwrap().to_be_bytes());
+        assert!(matches!(
+            read_record(&header, 0),
+            Err(ReadError::Truncated { .. })
+        ));
+    }
+
+    #[test]
+    fn reader_accepts_maximum_prefix_lengths() {
+        let peer_addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        let peer = make_peer(peer_addr, 65_001);
+        let v4 = Prefix::V4(Ipv4Prefix {
+            addr: Ipv4Addr::new(203, 0, 113, 255),
+            len: 32,
+        });
+        let v6 = Prefix::V6(Ipv6Prefix {
+            addr: "2001:db8::ffff".parse().unwrap(),
+            len: 128,
+        });
+        for prefix in [v4, v6] {
+            let route = make_route(prefix, peer_addr, peer_addr);
+            let data = encode_snapshot(
+                COLLECTOR,
+                std::slice::from_ref(&peer),
+                std::slice::from_ref(&route),
+                &[],
+                TS,
+            )
+            .unwrap();
+            let mut reader = SnapshotReader::new(&data).unwrap();
+            let (entries, err) = drain(&mut reader);
+            assert!(err.is_none(), "{prefix:?}: {err:?}");
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].nlri, SnapshotNlri::Unicast(prefix));
+        }
+    }
+
+    #[test]
+    fn generic_records_with_one_matching_afi_or_safi_are_skipped() {
+        let mut data = encode_snapshot(COLLECTOR, &[], &[], &[], TS).unwrap();
+        for (afi, safi) in [(1_u16, 70_u8), (25_u16, 1_u8)] {
+            let mut generic = Vec::new();
+            generic.extend_from_slice(&0_u32.to_be_bytes());
+            generic.extend_from_slice(&afi.to_be_bytes());
+            generic.push(safi);
+            generic.extend_from_slice(&[0xEF; 6]);
+            data.extend_from_slice(&raw_record(13, 6, &generic));
+        }
+        let mut reader = SnapshotReader::new(&data).unwrap();
+        let (entries, err) = drain(&mut reader);
+        assert!(err.is_none(), "{err:?}");
+        assert!(entries.is_empty());
+        assert_eq!(reader.skipped_records(), 2);
+    }
+
+    #[test]
+    fn decompress_if_gzip_rejects_short_inputs_and_two_byte_magic() {
+        for data in [&[][..], &[0x1f][..]] {
+            assert!(matches!(
+                decompress_if_gzip(data).unwrap(),
+                Cow::Borrowed(_)
+            ));
+        }
+        assert!(matches!(
+            decompress_if_gzip(&[0x1f, 0x8b]),
+            Err(ReadError::Gzip(_))
+        ));
+    }
 }

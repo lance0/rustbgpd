@@ -137,6 +137,10 @@ The recipes intentionally expose their direct commands:
   with TLC, including completion under sustained input. It requires Java.
 - `just check-reload-model` checks the [reload generation model](formal/reload/README.md)
   with TLC. It is also optional, requires Java and takes about two minutes.
+- `just check-fib-ownership` checks two
+  [models of who owns a kernel route](formal/fib-ownership/README.md) with
+  TLC: other programs' routes, crashes, lost replies and incomplete reads. It
+  is also optional, requires Java and takes a little more than a minute.
 - `just check-neighbor-run-state` checks the
   [model of when one neighbor may run](formal/neighbor-run-state/README.md)
   with TLC: enable and disable, prefix-limit stops, BFD and reload rollback.

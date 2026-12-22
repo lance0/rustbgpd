@@ -2554,4 +2554,62 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn accept_minimum_nonzero_hold_time() {
+        let cfg = test_config();
+        let mut open = peer_open();
+        open.hold_time = 3;
+        let neg = validate_open(&open, &cfg).unwrap();
+        assert_eq!(neg.hold_time, 3);
+    }
+
+    #[test]
+    fn llgr_drops_families_outside_the_negotiated_intersection() {
+        let mut cfg = test_config();
+        cfg.graceful_restart = true;
+        cfg.llgr_stale_time = 3600;
+        let mut open = peer_open();
+        open.capabilities.push(Capability::GracefulRestart {
+            restart_state: false,
+            notification: true,
+            restart_time: 0,
+            families: vec![],
+        });
+        open.capabilities
+            .push(Capability::LongLivedGracefulRestart(vec![LlgrFamily {
+                afi: Afi::Ipv6,
+                safi: Safi::Unicast,
+                forwarding_preserved: true,
+                stale_time: 3600,
+            }]));
+        let neg = validate_open(&open, &cfg).unwrap();
+        assert_eq!(neg.peer_llgr_families, Vec::new());
+        assert!(!neg.peer_llgr_capable);
+    }
+
+    #[test]
+    fn malformed_graceful_restart_length_eight_is_rejected() {
+        use bytes::BytesMut;
+
+        let mut open = peer_open();
+        open.capabilities.push(Capability::Unknown {
+            code: capability_code::GRACEFUL_RESTART,
+            data: Bytes::from_static(&[0; 8]),
+        });
+        let mut wire = BytesMut::new();
+        open.encode(&mut wire).unwrap();
+        let mut body = wire
+            .freeze()
+            .split_off(rustbgpd_wire::constants::HEADER_LEN);
+        let body_len = body.len();
+        let decoded = OpenMessage::decode(&mut body, body_len).unwrap();
+        assert!(matches!(
+            decoded.capabilities.last(),
+            Some(Capability::Unknown { code, data })
+                if *code == capability_code::GRACEFUL_RESTART && data.len() == 8
+        ));
+        let err = validate_open(&decoded, &test_config()).unwrap_err();
+        assert_eq!((err.code, err.subcode), (NotificationCode::OpenMessage, 0));
+    }
 }

@@ -288,5 +288,6 @@ mod rs_control_rules;
 mod stable_denial;
 
 mod dirty_prestage;
+mod paged_forced_replay;
 
 mod refusal_recovery;
