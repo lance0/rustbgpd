@@ -54,4 +54,5 @@ remote_asn = 64497
 description = "transit-b v6"
 hold_time = 60
 families = ["ipv6_unicast"]
+disable_ipv4_unicast = true
 max_prefixes_ipv6_unicast = 200000

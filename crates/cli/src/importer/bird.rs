@@ -8,8 +8,8 @@
 //! hand-translation, never guessed at.
 
 use super::{
-    FamilyLimit, GENERIC_GUIDANCE, Group, LimitNote, MaxPrefixAction, Model, Neighbor,
-    RPOL_GUIDANCE, Skip,
+    FamilyLimit, FamilySource, GENERIC_GUIDANCE, Group, LimitNote, MaxPrefixAction, Model,
+    Neighbor, RPOL_GUIDANCE, Skip,
 };
 
 const INCLUDE_GUIDANCE: &str = "BIRD imports are deliberately single-file; flatten all referenced \
@@ -194,6 +194,8 @@ struct BgpAcc {
     ipv6_limit: Option<FamilyLimit>,
     auth_present: bool,
     admin_down: Option<bool>,
+    /// At least one source channel block or statement named an unsupported family.
+    unsupported_channel: bool,
 }
 
 enum Frame {
@@ -383,6 +385,12 @@ fn bgp_open(model: &mut Model, acc: &mut BgpAcc, line: usize, header: &str) -> F
             Frame::Channel(true)
         }
         _ => {
+            if matches!(
+                words.first().copied(),
+                Some("ipv4" | "ipv6" | "vpn4" | "vpn6" | "flow4" | "flow6")
+            ) {
+                acc.unsupported_channel = true;
+            }
             let guidance = if header.contains("filter") {
                 RPOL_GUIDANCE
             } else if matches!(words.as_slice(), ["ipv4" | "ipv6", ..]) {
@@ -486,12 +494,20 @@ fn bgp_stmt(model: &mut Model, acc: &mut BgpAcc, line: usize, text: &str) {
             &format!("{}: {text}", scope(acc)),
             "set route_server_client = true on the neighbor by hand",
         ),
-        _ => skip(
-            model,
-            line,
-            &format!("{}: {text}", scope(acc)),
-            GENERIC_GUIDANCE,
-        ),
+        _ => {
+            if matches!(
+                words.first().copied(),
+                Some("ipv4" | "ipv6" | "vpn4" | "vpn6" | "flow4" | "flow6")
+            ) {
+                acc.unsupported_channel = true;
+            }
+            skip(
+                model,
+                line,
+                &format!("{}: {text}", scope(acc)),
+                GENERIC_GUIDANCE,
+            );
+        }
     }
 }
 
@@ -583,6 +599,13 @@ fn channel_stmt(model: &mut Model, stack: &mut [Frame], ipv6: bool, line: usize,
 }
 
 fn finalize_bgp(model: &mut Model, acc: BgpAcc) {
+    let family_source = if !acc.families.is_empty() {
+        FamilySource::Supported
+    } else if acc.unsupported_channel {
+        FamilySource::UnsupportedOnly
+    } else {
+        FamilySource::Unspecified
+    };
     if let (Some(keepalive), Some(hold)) = (acc.keepalive, acc.hold_time)
         && u32::from(keepalive) != u32::from(hold) / 3
     {
@@ -600,6 +623,8 @@ fn finalize_bgp(model: &mut Model, acc: BgpAcc) {
             hold_time: acc.hold_time,
             keepalive: acc.keepalive.map(u32::from),
             families: acc.families,
+            family_source,
+            omit_families: false,
             ipv4_limit: acc.ipv4_limit,
             ipv6_limit: acc.ipv6_limit,
             max_prefix_action: None,
@@ -624,13 +649,13 @@ fn finalize_bgp(model: &mut Model, acc: BgpAcc) {
         remote_asn: acc.remote_asn,
         description: acc.description,
         peer_group: acc.from,
-        peer_group_line: 0,
-        family_activation_lines: Vec::new(),
         hold_time: acc.hold_time,
         keepalive: acc.keepalive.map(u32::from),
         max_prefixes_ipv4_unlimited: false,
         max_prefixes_ipv6_unlimited: false,
         families: acc.families,
+        family_source,
+        source_name: Some(format!("protocol {}", acc.name)),
         ipv4_limit: acc.ipv4_limit,
         ipv6_limit: acc.ipv6_limit,
         max_prefix_action: None,
