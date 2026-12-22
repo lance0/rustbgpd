@@ -2732,6 +2732,10 @@ impl ExactExportSnapshot for SessionExportProfile {
         SessionExportProfile::generation(self)
     }
 
+    fn withheld_family_add_path(&self, family: (Afi, Safi)) -> bool {
+        self.add_path_send(family)
+    }
+
     fn unicast_wire_next_hop(
         &self,
         route: &Route,
