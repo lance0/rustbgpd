@@ -1807,7 +1807,7 @@ async fn bounce_dynamic_peers_signals_only_matching_enabled_dynamic_sessions() {
     assert_eq!(outcome.signaled, 1, "{outcome:?}");
     assert!(outcome.failures.is_empty(), "{outcome:?}");
     // Its own range accepts it, and is not one of those that changed.
-    assert!(outcome.kept.is_empty(), "{outcome:?}");
+    assert_eq!(mgr.members_left_running(|_| true), [] as [String; 0]);
     wait_counter(&matched_counters.stop_for_reconnect, 1).await;
     for counters in [&static_counters, &other_range_counters, &disabled_counters] {
         assert_eq!(counters.stop_for_reconnect.load(Ordering::SeqCst), 0);

@@ -289,6 +289,7 @@ async fn a_transaction_leaves_a_member_accepted_after_its_commit_alone() {
         let command = PeerManagerCommand::BounceDynamicRangePeers {
             ranges: vec![range],
             purge_ranges: Vec::new(),
+            groups: vec!["edge".into()],
             reply,
         };
         let _ = Box::pin(mgr.dispatch_command(command)).await;
@@ -486,7 +487,8 @@ async fn a_member_whose_as_is_unknown_is_reset_only_if_every_as_is_accepted() {
             .bounce_dynamic_peers_for_ranges(&ranges, &[], u64::MAX)
             .await;
         assert_eq!(outcome.signaled, usize::from(!external_only), "{outcome:?}");
-        assert_eq!(outcome.kept.len(), usize::from(external_only));
+        let kept = mgr.members_left_running(|group| group == "edge");
+        assert_eq!(kept.len(), usize::from(external_only), "{kept:?}");
         rib_task.abort();
     }
 }
@@ -621,6 +623,7 @@ async fn a_reset_reaches_the_routes_of_a_member_that_dropped_after_the_commit() 
                     peer_group: "edge".into(),
                 }],
                 purge_ranges: Vec::new(),
+                groups: vec!["edge".into()],
                 reply,
             };
             let _ = Box::pin(f.mgr.dispatch_command(command)).await;
@@ -637,7 +640,8 @@ async fn a_reset_reaches_the_routes_of_a_member_that_dropped_after_the_commit() 
 }
 
 /// A reset compares an edited `.rpol` import policy with the installed one
-/// once, however many members run it.
+/// once, however many members run it. So does the report of the members that
+/// no range accepts.
 #[tokio::test]
 async fn a_reset_compiles_the_import_policies_once_for_all_members() {
     let dir = tempfile::tempdir().unwrap();
@@ -667,7 +671,7 @@ peer_group = "edge"
         Config::load_with_diagnostics(path.to_str().unwrap()).unwrap()
     };
     let compiles = || rustbgpd_policy::engine::CHAIN_COMPILES.get();
-    for members in [8, 32] {
+    for (members, range_left) in [(8, true), (32, true), (8, false), (32, false)] {
         let (mut mgr, _rib_tx, rib_task) = manager_with_rib_for(load("accept"));
         let mut clients = Vec::new();
         for host in 1..=members {
@@ -675,17 +679,25 @@ peer_group = "edge"
             clients.push(connect_from(&mut mgr, address).await);
         }
         mgr.current_config = load("reject");
+        if !range_left {
+            mgr.delete_dynamic_range("127.0.0.0/24").unwrap();
+        }
         let ranges = [rustbgpd_api::peer_types::DynamicRangeTarget {
             addr: "127.0.0.0".parse().unwrap(),
             prefix_len: 24,
             peer_group: "edge".into(),
         }];
         let before = compiles();
-        let outcome = mgr
-            .bounce_dynamic_peers_for_ranges(&ranges, &[], u64::MAX)
-            .await;
+        let settled = if range_left {
+            let outcome = mgr
+                .bounce_dynamic_peers_for_ranges(&ranges, &[], u64::MAX)
+                .await;
+            outcome.signaled
+        } else {
+            mgr.members_left_running(|_| true).len()
+        };
         let work = compiles() - before;
-        assert_eq!(outcome.signaled, usize::from(members), "{outcome:?}");
+        assert_eq!(settled, usize::from(members));
         assert_eq!(work, 2, "{members} members: the old and the new policy");
         rib_task.abort();
     }
