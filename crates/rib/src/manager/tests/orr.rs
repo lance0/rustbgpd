@@ -722,6 +722,137 @@ fn drain_final_unicast(
     state
 }
 
+#[test]
+fn advertised_validation_per_client_sibling() {
+    advertised_validation_sibling(false);
+}
+
+#[test]
+fn advertised_validation_orr_sibling() {
+    advertised_validation_sibling(true);
+}
+
+fn sibling_client(orr: bool) -> (RibManager, PeerId, mpsc::Receiver<OutboundRouteUpdate>) {
+    let target = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
+    let clients = [(target, Some(vantage_at_node_b()))];
+    let (mut manager, _tx, mut receivers) =
+        setup_orr_pacing_manager(if orr { &clients } else { &[] }, &[], 64);
+    let out = if orr {
+        receivers.pop().unwrap().1
+    } else {
+        let (tx, rx) = mpsc::channel(64);
+        let mut up = lifecycle::test_peer_up(target, 0, tx);
+        let mut chain = deny_default_prefix_chain();
+        let deny = &mut chain.policies[0].policy.entries[0];
+        deny.prefix = None;
+        deny.match_as_path = Some(rustbgpd_policy::AsPathRegex::new("_65003_").unwrap());
+        if let RibUpdate::PeerUp {
+            per_client_best,
+            export_policy,
+            ..
+        } = &mut up
+        {
+            *per_client_best = true;
+            *export_policy = Some(chain);
+        }
+        manager.handle_update(up);
+        assert!(manager.grouped_member_of(target).is_some());
+        rx
+    };
+
+    (manager, target, out)
+}
+
+fn advertised_validation_sibling(orr: bool) {
+    use crate::update::RouteQueryFilter;
+    use rustbgpd_rpki::{AspaRecord, AspaTable, VrpEntry, VrpTable};
+    use rustbgpd_wire::{AspaValidation, AspaValidationContext};
+
+    let (mut manager, target, mut out) = sibling_client(orr);
+    // ASPA Valid and Unknown tie. Path 1 wins locally by ID, but B is
+    // closer to path 2. For the policy case, deny the RPKI winner instead.
+    let vrps = |origins: &[u32]| {
+        Arc::new(VrpTable::new(
+            origins
+                .iter()
+                .map(|&origin_asn| VrpEntry {
+                    prefix: "198.51.100.0".parse().unwrap(),
+                    prefix_len: 24,
+                    max_len: 24,
+                    origin_asn,
+                })
+                .collect(),
+        ))
+    };
+    if !orr {
+        manager.handle_rpki_cache_update(vrps(&[65003]), None);
+    }
+    manager.handle_aspa_cache_update(
+        Arc::new(AspaTable::new(vec![AspaRecord {
+            customer_asn: 65004,
+            provider_asns: vec![65001],
+        }])),
+        None,
+    );
+    let source = Ipv4Addr::new(192, 0, 2, 9);
+    register_test_peer(&mut manager, peer_v4(source), 0);
+    let path = |id, origin, hop| {
+        let mut route = make_route_with_as_path(orr_prefix(), source, vec![65001, origin]);
+        route.path_id = id;
+        route.next_hop = hop;
+        route.aspa_context = crate::route::AspaContextId::intern(AspaValidationContext {
+            neighbor_asn: Some(65001),
+            local_role: None,
+            first_as_check_exempt: false,
+        });
+        route
+    };
+    manager.handle_update(lifecycle::test_session_routes_received(
+        peer_v4(source),
+        0,
+        vec![path(1, 65003, orr_nh_x()), path(2, 65004, orr_nh_y())],
+    ));
+    drain_route_chunks(&mut manager);
+    let verdict = |row: &Route| (row.validation_state, row.aspa_state);
+    let best = manager.loc_rib.get(&orr_prefix_key().0).unwrap();
+    assert_eq!(best.path_id, 1);
+    let sent = drain_final_unicast(&mut out);
+    let sent = &sent[&orr_prefix_key()];
+    assert_eq!(sent.next_hop, orr_nh_y());
+    assert_eq!(sent.aspa_state, AspaValidation::Valid);
+    assert_ne!(verdict(best), verdict(sent));
+    if !orr {
+        assert_eq!(sent.validation_state, RpkiValidation::Invalid);
+    }
+
+    let check = |manager: &mut RibManager, expected| {
+        let filter: RouteQueryFilter = Box::new(move |row| verdict(row) == expected);
+        for predicate in [None, Some(&filter)] {
+            let (reply, mut rx) = oneshot::channel();
+            manager.handle_query_routes_page_versioned(
+                RouteQueryScope::Advertised { peer: target },
+                predicate,
+                None,
+                None,
+                10,
+                reply,
+            );
+            let page = rx.try_recv().unwrap().unwrap();
+            assert_eq!(page.total, 1);
+            assert_eq!(page.routes[0].next_hop, orr_nh_y());
+            assert_eq!(verdict(&page.routes[0]), expected);
+        }
+    };
+    check(&mut manager, verdict(sent));
+    manager.handle_aspa_cache_update(Arc::new(AspaTable::new(vec![])), None);
+    manager.handle_rpki_cache_update(vrps(&[]), None);
+    assert!(out.is_empty(), "verdict-only changes sent an UPDATE");
+    check(
+        &mut manager,
+        (RpkiValidation::NotFound, AspaValidation::Unknown),
+    );
+}
+
 /// THE arc's signature behavior: two RR clients bound to different
 /// vantages receive DIVERGENT bests for the same prefix — each exits
 /// via the next-hop closest to its own IGP location, not the RR's.
