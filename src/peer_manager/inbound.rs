@@ -25,14 +25,25 @@ impl ManagedPeerState {
         candidate: &crate::config::Config,
         applies_hot_knobs: bool,
     ) -> bool {
+        self.dynamic_session_change(candidate, applies_hot_knobs)
+            == Some(crate::config::ReloadPeerActionKind::Replace)
+    }
+
+    /// How the session settings of `candidate` differ from those this dynamic
+    /// session runs. A missing group counts as a replacement.
+    pub(super) fn dynamic_session_change(
+        &self,
+        candidate: &crate::config::Config,
+        applies_hot_knobs: bool,
+    ) -> Option<crate::config::ReloadPeerActionKind> {
         if !self.is_dynamic {
-            return false;
+            return None;
         }
         let running = &self.transport_config;
         let Some(mut fresh) = self.peer_group.as_deref().and_then(|group| {
             candidate.dynamic_member_transport(running.remote_addr.ip(), self.remote_asn, group)
         }) else {
-            return true;
+            return Some(crate::config::ReloadPeerActionKind::Replace);
         };
         self.retain_dynamic_identity(&mut fresh);
         // The manager supplies these independently of group resolution.
@@ -41,7 +52,6 @@ impl ManagedPeerState {
         fresh.cluster_id = running.cluster_id;
         fresh.bmp_rib_out = running.bmp_rib_out;
         crate::config::transport_session_change(fresh, running, applies_hot_knobs)
-            == Some(crate::config::ReloadPeerActionKind::Replace)
     }
 
     fn retain_dynamic_identity(&self, fresh: &mut rustbgpd_transport::TransportConfig) {

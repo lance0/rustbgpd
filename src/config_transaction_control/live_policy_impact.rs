@@ -1,8 +1,8 @@
 use tokio::sync::{mpsc, oneshot};
 
 use rustbgpd_api::peer_types::{
-    ConfigEvent, DynamicRangeTarget, PeerKey, PeerManagerCommand, PolicySnapshotApplyError,
-    ResolvedPeerPolicy, RestoredPolicySnapshot,
+    ConfigEvent, DynamicPeerBounceOutcome, DynamicRangeTarget, PeerKey, PeerManagerCommand,
+    PolicySnapshotApplyError, ResolvedPeerPolicy, RestoredPolicySnapshot,
 };
 use rustbgpd_api::runtime_config_settlement::RuntimeConfigFenceReason;
 use rustbgpd_api::server::ConfigTransactionApplyError;
@@ -12,9 +12,10 @@ use crate::config::{Config, diff_config_with};
 use crate::peer_manager::{InternalCommand, TransactionConfigRollbackToken};
 
 use super::{
-    ApplyFailure, RuntimeConfigMutationProgress, combine_rollback_errors,
+    ApplyFailure, RuntimeConfigMutationProgress, changed_dynamic_groups, combine_rollback_errors,
     commit_config_snapshot_stage, reserve_persist_permit, restore_preloaded_config_snapshot,
-    rollback_snapshot_after_error, stage_candidate_config, stage_preloaded_config_snapshot,
+    rollback_snapshot_after_error, send_bounce_dynamic_range_peers, stage_candidate_config,
+    stage_preloaded_config_snapshot,
 };
 
 /// Commit a live-impact policy/peer-group/global-chain transaction: durably
@@ -22,7 +23,7 @@ use super::{
 /// affected static neighbors' resolved chains to their live sessions
 /// (capturing priors), publish the staged candidate, and roll back live +
 /// snapshot on a publication failure. Returns the number of live sessions
-/// re-evaluated and the sessions reset.
+/// re-evaluated, the sessions reset, and the dynamic members left behind.
 ///
 /// `install` is `Restore` only when a commit-confirmed transaction rolls
 /// back (abort, gNMI cancel, auto-revert): the candidate here is the prior
@@ -39,7 +40,7 @@ pub(super) async fn commit_live_policy_impact_locked(
     candidate: &Config,
     install: ImportPolicyInstall,
     progress: &RuntimeConfigMutationProgress,
-) -> Result<(usize, Vec<PeerKey>), ApplyFailure> {
+) -> Result<(usize, Vec<PeerKey>, DynamicPeerBounceOutcome), ApplyFailure> {
     let permit = reserve_persist_permit(config_tx, progress).await?;
     progress.begin_mutation();
     let staged = stage_candidate_config(permit, candidate_toml, progress).await?;
@@ -63,6 +64,7 @@ pub(super) async fn commit_live_policy_impact_locked(
         }
     };
 
+    let groups = changed_dynamic_groups(rollback.previous(), candidate);
     let applied = match install {
         ImportPolicyInstall::Change => send_apply_policy_impact_snapshot(peer_mgr_tx, targets)
             .await
@@ -115,7 +117,8 @@ pub(super) async fn commit_live_policy_impact_locked(
     }
     // Ambiguous-persistence window (a): candidate durable on disk from here on.
     commit_config_snapshot_stage(peer_mgr_tx).await?;
-    Ok((priors.len(), reset_sessions))
+    let left = send_bounce_dynamic_range_peers(peer_mgr_tx, Vec::new(), Vec::new(), groups).await;
+    Ok((priors.len(), reset_sessions, left))
 }
 
 #[derive(Default)]

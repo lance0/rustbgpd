@@ -206,6 +206,17 @@ async fn count_cell(n: usize, h: usize, width: usize) {
             );
             reply.send(Ok(())).unwrap();
         }
+        // One check for members left running, however many neighbors there are.
+        if h > 0 {
+            let Some(PeerManagerCommand::BounceDynamicRangePeers { ranges, reply, .. }) =
+                rx.recv().await
+            else {
+                panic!("expected the check for members left running");
+            };
+            assert!(ranges.is_empty(), "a reload resets no member");
+            let nobody = rustbgpd_api::peer_types::DynamicPeerBounceOutcome::default();
+            reply.send(nobody).unwrap();
+        }
     };
     let (outcome, ()) = tokio::join!(reload_honors(&config, h, &tx), receiver);
     assert!(outcome.is_some(), "{outcome:?}");
