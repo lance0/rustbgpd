@@ -802,8 +802,13 @@ impl ValidationRetention {
         }
     }
 
-    /// Queue what the delta covers among the next `limit` routes and VRPs.
+    /// Queue what the delta covers among the next `limit` routes and VRPs,
+    /// unless more are waiting: a walk goes first, and a queue that grew behind
+    /// it would be scanned whole when the next one starts.
     fn scan_page(&mut self, limit: usize) {
+        if self.pending.len() > limit {
+            return;
+        }
         let Some(mut scan) = self.scan.take() else {
             return;
         };
@@ -1978,6 +1983,43 @@ mod tests {
         }
     }
 
+    /// While a whole-family replay fills every turn, the routes a lookup finds
+    /// wait for it. The lookup waits too, or the queue would grow to the size
+    /// of the table, and the next whole-family replay scans the queue.
+    ///
+    /// Mutant: a lookup that goes on while a page of its routes waits.
+    #[test]
+    fn a_lookup_during_a_replay_queues_at_most_two_pages() {
+        const PAGES: usize = 8;
+        let mut store = both_families(PAGES);
+        store.enqueue(&ValidationDelta::Rpki(None));
+        let vrp = |addr: IpAddr| rustbgpd_rpki::VrpEntry {
+            prefix: addr,
+            prefix_len: 0,
+            max_len: 32,
+            origin_asn: 1,
+        };
+        let tables = [
+            vrp(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+            vrp("::".parse().unwrap()),
+        ];
+        store.enqueue(&ValidationDelta::Rpki(Some(Arc::from(tables))));
+        let mut replays: HashMap<RetainedKey, usize> = HashMap::new();
+        let mut peak = 0;
+        while store.has_pending() {
+            for (_, _, keys) in store.take_chunk(REPLAY_CHUNK).0 {
+                for (key, _) in keys {
+                    *replays.entry(key).or_default() += 1;
+                }
+            }
+            peak = peak.max(store.pending.len());
+        }
+        assert!(peak <= 2 * REPLAY_CHUNK, "{peak} routes queued");
+        // The change arrived after the replay started, so it runs in full.
+        assert_eq!(replays.len(), 2 * PAGES * REPLAY_CHUNK);
+        assert!(replays.values().all(|&replays| replays == 2));
+    }
+
     /// `pages` full pages of routes in each family.
     fn both_families(pages: usize) -> ValidationRetention {
         let prefixes: Vec<_> = (0..u32::try_from(pages * REPLAY_CHUNK).unwrap())
@@ -2083,7 +2125,7 @@ mod tests {
             let mut store = both_families(2);
             store.enqueue(&delta);
             for _ in 0..pages {
-                store.scan_page(REPLAY_CHUNK);
+                store.take_chunk(REPLAY_CHUNK);
             }
             assert!(store.scan.is_some(), "{name}");
             store.pending.clear();
