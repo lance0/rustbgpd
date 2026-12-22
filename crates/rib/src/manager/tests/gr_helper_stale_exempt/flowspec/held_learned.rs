@@ -5,12 +5,8 @@
 use super::*;
 
 const OTHER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 84);
-const FAMILIES: [(Afi, bool); 4] = [
-    (Afi::Ipv4, false),
-    (Afi::Ipv6, false),
-    (Afi::Ipv4, true),
-    (Afi::Ipv6, true),
-];
+/// Sessions discard received VPN rules, so no learned one reaches the RIB.
+const AFIS: [Afi; 2] = [Afi::Ipv4, Afi::Ipv6];
 
 /// One change at the client: the rule's source and `LOCAL_PREF`, or `None`
 /// for a withdrawal.
@@ -57,8 +53,8 @@ struct Held {
 }
 
 impl Held {
-    fn new((afi, vpn): (Afi, bool), sources: &[(Ipv4Addr, u32)]) -> Self {
-        let case = Case { afi, vpn, ..PLAIN };
+    fn new(afi: Afi, sources: &[(Ipv4Addr, u32)]) -> Self {
+        let case = Case { afi, ..PLAIN };
         let family = rule(case, 1, peer_v4(SOURCE)).family();
         let mut manager = holding_manager(family);
         let mut sessions: Vec<_> = sources
@@ -148,36 +144,36 @@ impl Held {
 
 #[test]
 fn rule_sent_again_stays() {
-    for family in FAMILIES {
-        let mut held = Held::new(family, &[(SOURCE, 100)]);
+    for afi in AFIS {
+        let mut held = Held::new(afi, &[(SOURCE, 100)]);
         held.send(SOURCE, Some(100));
-        assert_eq!(held.seen(), [], "{family:?}");
-        assert_eq!(held.release(), [], "{family:?}");
+        assert_eq!(held.seen(), [], "{afi:?}");
+        assert_eq!(held.release(), [], "{afi:?}");
     }
 }
 
 #[test]
 fn rule_stays_while_its_source_restarts() {
-    for family in FAMILIES {
-        let mut held = Held::new(family, &[(SOURCE, 100)]);
+    for afi in AFIS {
+        let mut held = Held::new(afi, &[(SOURCE, 100)]);
         held.restart_source();
-        assert_eq!(held.seen(), [], "{family:?}");
+        assert_eq!(held.seen(), [], "{afi:?}");
         // The stale mark counts as a change at release, so the same rule is
         // sent once more.
-        assert_eq!(held.release(), [Some(from(SOURCE, 100))], "{family:?}");
+        assert_eq!(held.release(), [Some(from(SOURCE, 100))], "{afi:?}");
     }
 }
 
 #[test]
 fn rule_withdrawn_by_its_source_leaves_at_once() {
-    for family in FAMILIES {
-        let mut held = Held::new(family, &[(SOURCE, 100)]);
+    for afi in AFIS {
+        let mut held = Held::new(afi, &[(SOURCE, 100)]);
         held.send(SOURCE, None);
-        assert_eq!(held.seen(), [None], "{family:?}");
+        assert_eq!(held.seen(), [None], "{afi:?}");
         // It is new now, so it waits like any received rule.
         held.send(SOURCE, Some(100));
-        assert_eq!(held.seen(), [], "{family:?}");
-        assert_eq!(held.release(), [Some(from(SOURCE, 100))], "{family:?}");
+        assert_eq!(held.seen(), [], "{afi:?}");
+        assert_eq!(held.release(), [Some(from(SOURCE, 100))], "{afi:?}");
     }
 }
 
@@ -185,11 +181,11 @@ fn rule_withdrawn_by_its_source_leaves_at_once() {
 /// for an ordinary unicast route.
 #[test]
 fn changed_attributes_wait_for_the_release() {
-    for family in FAMILIES {
-        let mut held = Held::new(family, &[(SOURCE, 100)]);
+    for afi in AFIS {
+        let mut held = Held::new(afi, &[(SOURCE, 100)]);
         held.send(SOURCE, Some(150));
-        assert_eq!(held.seen(), [], "{family:?}");
-        assert_eq!(held.release(), [Some(from(SOURCE, 150))], "{family:?}");
+        assert_eq!(held.seen(), [], "{afi:?}");
+        assert_eq!(held.release(), [Some(from(SOURCE, 150))], "{afi:?}");
     }
 
     let prefix = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 1), 32);
@@ -228,42 +224,38 @@ fn changed_attributes_wait_for_the_release() {
 /// rule it displaced waits for the release.
 #[test]
 fn injected_rule_displaces_the_learned_one() {
-    for family in FAMILIES {
-        let mut held = Held::new(family, &[(SOURCE, 100)]);
+    for afi in AFIS {
+        let mut held = Held::new(afi, &[(SOURCE, 100)]);
         let local = rule(held.case, 1, crate::PeerId::LOCAL);
         let key = local.selection_key();
         inject(&mut held.manager, local);
-        assert_eq!(
-            held.seen(),
-            [Some((crate::PeerId::LOCAL, 200))],
-            "{family:?}"
-        );
+        assert_eq!(held.seen(), [Some((crate::PeerId::LOCAL, 200))], "{afi:?}");
         // The learned rule is not the winner now, so this changes nothing.
         held.send(SOURCE, Some(100));
-        assert_eq!(held.seen(), [], "{family:?}");
+        assert_eq!(held.seen(), [], "{afi:?}");
         let (reply, mut response) = oneshot::channel();
         held.manager
             .handle_withdraw_flowspec(key, false, "", false, None, reply);
         assert!(response.try_recv().unwrap().unwrap().removed);
-        assert_eq!(held.seen(), [None], "{family:?}");
+        assert_eq!(held.seen(), [None], "{afi:?}");
         held.send(SOURCE, Some(100));
-        assert_eq!(held.seen(), [], "{family:?}");
-        assert_eq!(held.release(), [Some(from(SOURCE, 100))], "{family:?}");
+        assert_eq!(held.seen(), [], "{afi:?}");
+        assert_eq!(held.release(), [Some(from(SOURCE, 100))], "{afi:?}");
     }
 }
 
 /// The other source's rule never stands in for the winner inside the hold.
 #[test]
 fn second_source_waits_when_the_winners_source_leaves() {
-    for family in FAMILIES {
+    for afi in AFIS {
         for restart in [false, true] {
-            let mut held = Held::new(family, &[(SOURCE, 200), (OTHER, 100)]);
+            let mut held = Held::new(afi, &[(SOURCE, 200), (OTHER, 100)]);
             held.send(OTHER, None);
             held.send(OTHER, Some(100));
-            assert_eq!(held.seen(), [], "{family:?}: not the winner");
+            assert_eq!(held.seen(), [], "{afi:?}: not the winner");
             if restart {
                 held.restart_source();
-                assert_eq!(held.seen(), [], "{family:?}");
+                assert_eq!(held.seen(), [], "{afi:?}");
             }
             held.manager.handle_update(RibUpdate::PeerDown {
                 peer: peer_v4(SOURCE),
@@ -271,8 +263,8 @@ fn second_source_waits_when_the_winners_source_leaves() {
             });
             drain_source_departure(&mut held.manager);
             // Also ends the retention of a session that is restarting.
-            assert_eq!(held.seen(), [None], "{family:?}");
-            assert_eq!(held.release(), [Some(from(OTHER, 100))], "{family:?}");
+            assert_eq!(held.seen(), [None], "{afi:?}");
+            assert_eq!(held.release(), [Some(from(OTHER, 100))], "{afi:?}");
         }
     }
 }
@@ -359,13 +351,9 @@ fn rule_that_fails_validation_leaves_at_once() {
 /// not told to drop it when the source sends it again.
 #[test]
 fn returning_client_keeps_the_learned_rule() {
-    for family in FAMILIES {
+    for afi in AFIS {
         for restart in [false, true] {
-            let case = Case {
-                afi: family.0,
-                vpn: family.1,
-                ..PLAIN
-            };
+            let case = Case { afi, ..PLAIN };
             let learned = rule(case, 1, peer_v4(SOURCE));
             let (key, family) = (learned.selection_key(), learned.family());
             let mut manager = holding_manager(family);
@@ -396,7 +384,7 @@ fn returning_client_keeps_the_learned_rule() {
                 learn(&mut held.manager, vec![learned]);
             }
             held.client = connect_waiter_for(&mut held.manager, OBSERVER, &[family]);
-            assert_eq!(held.seen(), [], "{family:?} restart={restart}");
+            assert_eq!(held.seen(), [], "{afi:?} restart={restart}");
             assert!(held.manager.eor_withheld(peer_v4(OBSERVER), family));
         }
     }
@@ -409,12 +397,8 @@ fn returning_client_keeps_the_learned_rule() {
 /// protects the learned rule.
 #[test]
 fn a_later_session_replaces_the_record_of_an_earlier_one() {
-    for family in FAMILIES {
-        let case = Case {
-            afi: family.0,
-            vpn: family.1,
-            ..PLAIN
-        };
+    for afi in AFIS {
+        let case = Case { afi, ..PLAIN };
         let client = peer_v4(OBSERVER);
         let learned = rule(case, 1, peer_v4(SOURCE));
         let family = learned.family();
@@ -432,10 +416,10 @@ fn a_later_session_replaces_the_record_of_an_earlier_one() {
             let keys = &manager.helper_stale_exempt[&client].keys;
             keys.iter().cloned().collect::<Vec<_>>()
         };
-        assert_eq!(carried(&manager), only, "{family:?}");
+        assert_eq!(carried(&manager), only, "{afi:?}");
 
         let _second = connect(&mut manager, SESSION, family, false, true);
-        assert_eq!(carried(&manager), only, "{family:?}");
+        assert_eq!(carried(&manager), only, "{afi:?}");
         manager.hold_exempt_withdrawn.insert(
             super::super::super::HoldWithdrawOwner::Peer(client),
             [injected.clone()].into(),
@@ -449,7 +433,7 @@ fn a_later_session_replaces_the_record_of_an_earlier_one() {
         assert_eq!(
             carried(&manager),
             [injected.with_replacement(true)],
-            "{family:?}"
+            "{afi:?}"
         );
     }
 }
