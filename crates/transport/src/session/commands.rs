@@ -1910,7 +1910,6 @@ impl PeerSession {
                 }
                 PeerCommand::ShutdownUnlessEstablished { reply, ticket }
                 | PeerCommand::ShutdownUnlessConnected { reply, ticket }
-                | PeerCommand::CollisionDumpUnlessEstablished { reply, ticket }
                 | PeerCommand::CloseForGracefulRestart { reply, ticket }
                     if !kept =>
                 {
@@ -1923,6 +1922,9 @@ impl PeerSession {
                 }
                 // Reads, bounded refresh/revalidation scheduling, promotion,
                 // and terminal commands retain their actual acknowledgements.
+                // So does a conditional collision dump: its caller replaces
+                // this session at once, and one that kept running could
+                // redial and establish before that.
                 _ => {}
             }
         }

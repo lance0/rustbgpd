@@ -4985,12 +4985,13 @@ async fn residual_peer_up(rib_rx: &mut mpsc::Receiver<RibUpdate>, expected: u64)
 }
 
 /// The primary establishes after the candidate is accepted, then its TCP
-/// fails behind a full RIB mailbox. The candidate's export-policy sync cannot
-/// complete while that mailbox is full, so the manager refuses promotion at
-/// the sync, before it claims the candidate or asks the primary to retire,
-/// and closes the candidate before it can register beside the old primary.
+/// fails behind a full RIB mailbox. The candidate is the neighbor's only live
+/// connection, so it is promoted. Its registration waits until the RIB has the
+/// primary's end, and names the primary.
+/// Mutation-red: when the primary refuses to end while its `PeerDown` waits
+/// for the RIB, the manager keeps it and closes the candidate.
 #[tokio::test]
-async fn full_rib_refuses_candidate_promotion_at_the_candidate_sync() {
+async fn full_rib_promotes_the_candidate_over_an_idle_primary() {
     let (mut mgr, rib_tx, mut rib_rx) = replacement_residual_manager(SessionState::Idle);
     let peer = key(IpAddr::V4(Ipv4Addr::LOCALHOST));
     let mut primary = accept_residual_connection(&mut mgr).await;
@@ -5034,14 +5035,36 @@ async fn full_rib_refuses_candidate_promotion_at_the_candidate_sync() {
     drop(primary);
     let idle = residual_notification(&mut mgr, primary_id, true).await;
     mgr.handle_session_notification(idle).await;
-    assert_eq!(mgr.peers[&peer].session_id(), primary_id);
+    assert_eq!(mgr.peers[&peer].session_id(), candidate_id);
     assert!(mgr.peers[&peer].pending_inbound.is_none());
     mgr.handle_session_notification(candidate_open).await;
-    while let Ok(update) = rib_rx.try_recv() {
-        assert!(
-            !matches!(update, RibUpdate::PeerUp { session_id, .. } if session_id == candidate_id)
-        );
-    }
+
+    let mut primary_ended = false;
+    let supersedes = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let update = match rib_rx.recv().await.unwrap() {
+                RibUpdate::LateSessionEnd(end) => *end,
+                update => update,
+            };
+            match update {
+                RibUpdate::PeerDown { session_id, .. } if session_id == primary_id => {
+                    primary_ended = true;
+                }
+                RibUpdate::PeerUp {
+                    session_id,
+                    supersedes,
+                    ..
+                } if session_id == candidate_id => {
+                    return supersedes.map(std::num::NonZeroU64::get);
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the promoted candidate registers once the RIB drains");
+    assert!(primary_ended, "the RIB has the primary's end first");
+    assert_eq!(supersedes, Some(primary_id));
 }
 
 /// Forward the manager's RIB traffic to a real RIB through the first update
