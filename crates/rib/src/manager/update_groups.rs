@@ -5634,6 +5634,8 @@ impl RibManager {
             && let Some(group_ledger) = self
                 .hold_exempt_withdrawn
                 .get(&super::HoldWithdrawOwner::Group(gid))
+            // A released group's ledger can still be awaiting its page.
+            && self.helper_stale_may_hold(peer)
         {
             let keys: Vec<_> = group_ledger
                 .iter()

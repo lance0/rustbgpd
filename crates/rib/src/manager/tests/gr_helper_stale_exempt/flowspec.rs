@@ -9,6 +9,7 @@ use crate::route::{FlowSpecKey, FlowSpecRoute};
 
 mod held_export;
 mod held_learned;
+mod pages;
 
 const SESSION: u64 = 82;
 
