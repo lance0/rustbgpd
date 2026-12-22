@@ -2807,7 +2807,11 @@ impl rustbgpd_api::proto::rib_service_server::RibService for MockRibService {
                 bgp_ls_id: 0,
                 router_id: "000000000001".to_string(),
                 reachable_nodes: 4,
-                peers: vec!["192.0.2.1".to_string()],
+                peers: vec![
+                    "192.0.2.1".into(),
+                    "fe80::1%eth0".into(),
+                    "fe80::1%eth1".into(),
+                ],
             }],
             topology_nodes: 4,
             topology_links: 4,
