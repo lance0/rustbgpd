@@ -229,3 +229,82 @@ async fn check_bfd_failure(in_walk: bool) {
     assert_eq!(counters.start.load(Ordering::SeqCst), 1);
     assert!(!mgr.bfd_withholding(&ADDR));
 }
+
+#[tokio::test]
+async fn dynamic_rollback_retires_the_failed_bfd_session_before_reconnect() {
+    let mut lab = dynamic_bfd::lab(dynamic_bfd::range_bfd_config());
+    lab.accept(ADDR).await;
+    let peer = key(ADDR);
+    let id = lab.mgr.peers[&peer].session_id();
+    let revision = lab.member(ADDR).unwrap().revision;
+    let mut next = PeerManager::removed_peer_config(&peer, &lab.mgr.peers[&peer]);
+    next.max_prefixes_ipv4 = Some(1);
+    lab.mgr.capture_limit_rollback(&next);
+    lab.mgr
+        .handle_bfd_state_change(crate::bfd_runtime::BfdStateChange {
+            revision,
+            ..down(ADDR)
+        })
+        .await;
+    assert!(lab.mgr.bfd_withholding(&ADDR));
+    lab.mgr.handle_session_notification(breach(id, false)).await;
+
+    // QueryState follows Stop in the session mailbox. Consume its Idle
+    // notice while the latch still owns the disabled member.
+    let state = lab.mgr.peers[&peer].handle().query_state().await.unwrap();
+    assert_eq!(state.fsm_state, SessionState::Idle);
+    lab.mgr.drain_ready_session_notifications(None).await;
+    assert!(!lab.mgr.peers[&peer].enabled && lab.mgr.max_prefix_latches.contains_key(&peer));
+
+    let message = settle(&mut lab.mgr).await;
+    assert!(!lab.mgr.bfd_withholding(&ADDR), "{message}");
+    let idle = tokio::time::timeout(Duration::from_secs(5), lab.mgr.session_notify_rx.recv())
+        .await
+        .expect("passive Start returns to Idle")
+        .unwrap();
+    assert!(matches!(idle, SessionNotification::BackToIdle { session_id, .. } if session_id == id));
+    lab.mgr.handle_session_notification(idle).await;
+    assert!(!lab.mgr.peers.contains_key(&peer));
+    assert!(lab.member(ADDR).is_none());
+    lab.accept(ADDR).await;
+    assert_ne!(lab.mgr.peers[&peer].session_id(), id);
+    assert!(lab.member(ADDR).unwrap().revision > revision);
+}
+
+#[tokio::test]
+async fn tightening_accepted_ipv4_cannot_lift_an_unchanged_scope_with_the_same_bound() {
+    for (afi, received) in [(Afi::Ipv6, false), (Afi::Ipv4, true)] {
+        let mut mgr = test_peer_manager();
+        let counters = Arc::new(FakePeerCounters::default());
+        let handle = session(&mgr, 1, counters.clone());
+        insert_test_managed_peer(&mut mgr, ADDR, handle, false);
+        let peer = key(ADDR);
+        let managed = mgr.peers.get_mut(&peer).unwrap();
+        if received {
+            managed.transport_config.max_prefixes_received_ipv4 = Some(1);
+        } else {
+            managed.transport_config.max_prefixes_ipv6 = Some(1);
+        }
+        let mut next = PeerManager::removed_peer_config(&peer, managed);
+        next.max_prefixes_ipv4 = Some(1);
+        mgr.capture_limit_rollback(&next);
+        mgr.handle_session_notification(SessionNotification::MaxPrefixExceeded {
+            session_id: 1,
+            role: SessionRole::Primary,
+            peer_addr: ADDR,
+            count: 2,
+            bound: 1,
+            family: Some((afi, Safi::Unicast)),
+            received,
+            path_limit: false,
+        })
+        .await;
+        let message = settle(&mut mgr).await;
+        mgr.peers[&peer].handle().query_state().await.unwrap();
+        assert_eq!(counters.start.load(Ordering::SeqCst), 0, "{message}");
+        assert!(
+            !mgr.peers[&peer].enabled && mgr.max_prefix_latches.contains_key(&peer),
+            "{message}"
+        );
+    }
+}

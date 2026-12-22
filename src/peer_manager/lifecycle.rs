@@ -1048,7 +1048,10 @@ impl PeerManager {
                 let _ = self.invalidate_max_prefix_restart_without_recompute(&peer);
             }
             let address = peer.address;
+            // A dynamic member's BFD session ends with its socket. Start
+            // returns it to Idle for removal, without dialing the neighbor.
             if restore_bfd_failure
+                && !self.peers[&peer].is_dynamic
                 && let Some(coupling) = self.bfd_coupling.as_mut()
                 && coupling.configured.contains_key(&address)
             {

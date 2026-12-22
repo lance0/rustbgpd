@@ -1636,9 +1636,9 @@ impl PeerManager {
                     // primary against the session captured before the edit.
                     watch.candidate_only =
                         installed && !path_limit && watch.covers(family, received, bound, count);
-                    // Disabling the neighbor drains BFD and clears its hold,
-                    // either here or on generation abort. A clean rollback
-                    // must still wait for a fresh permit after a failure.
+                    // Disabling drains BFD here or on generation abort. Save
+                    // a failure already handled before this breach so a static
+                    // neighbor still waits for a fresh permit on rollback.
                     watch.bfd_failure = self.bfd_coupling.as_ref().is_some_and(|coupling| {
                         coupling.held_down.get(&peer_addr) == Some(&super::bfd::BfdHold::Failure)
                     });
