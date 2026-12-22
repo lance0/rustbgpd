@@ -90,6 +90,10 @@ check-paced-work:
 check-reload-model:
     bash formal/reload/check.sh
 
+# Check who owns the kernel routes of [[fib_tables]] and BLACKHOLE in TLC.
+check-fib-ownership:
+    bash formal/fib-ownership/check.sh
+
 # Check the pinned developer tooling versions.
 check-devtools:
     python3 scripts/check_developer_tooling.py --self-test
