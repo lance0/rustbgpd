@@ -78,6 +78,10 @@ check-session-fifo:
 check-gr:
     bash formal/gr/check.sh
 
+# Check EVPN designated forwarder election and its kernel flags in TLC.
+check-df-election:
+    bash formal/df-election/check.sh
+
 # Check paced RIB event ordering, recovery and progress under continuous input.
 check-paced-work:
     bash formal/paced-work/check.sh
