@@ -1267,6 +1267,9 @@ struct ActorState {
     /// retry when the desired op changes, suppress when the exact
     /// permanent-failed op recurs.
     l3_permanent_failures: BTreeMap<L3OpKey, DataplaneOp>,
+    /// Group installs whose refusal the last drift check cleared and that
+    /// have not run since. A repeated refusal logs at debug.
+    l3_refusals_cleared: BTreeSet<L3OpKey>,
     /// ADR-0059 slice 3b: NHID allocator + per-group refcount state
     /// for FDB nexthop groups. Constructed empty; populated during
     /// the first reconcile pass by the startup-adoption helper, then
@@ -1409,6 +1412,12 @@ struct ActorState {
     /// stops re-attempting the dump (and emitting a warn) on every
     /// reconcile trigger. Transient/conflict failures leave this
     /// false; the next reconcile pass retries.
+    ///
+    /// No setting controls this. Only the daemon sets it, until it
+    /// restarts, and only when the kernel refuses to list nexthops at all.
+    /// Refused L2 and L3 nexthop-group writes are retried after a check, so
+    /// from then on they wait until their shape changes, they are withdrawn
+    /// or the daemon restarts. Reports carry it as `drift_recovery_disabled`.
     drift_disabled: bool,
     /// Drift / orphan-cleanup deltas accumulated since the last
     /// [`DataplaneReport`]. Drained into the report so the daemon can
@@ -1524,6 +1533,7 @@ impl ActorState {
             l3_owned: crate::l3_diff::L3OwnedState::default(),
             last_l3_drop_counts: std::collections::BTreeMap::new(),
             l3_permanent_failures: BTreeMap::new(),
+            l3_refusals_cleared: BTreeSet::new(),
             event_stream_open: true,
             lookup_budget: LookupBudget::default(),
             l3_confirm: <[L3Confirm; 2]>::default(),
@@ -3239,6 +3249,17 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     _ => false,
                 }
             });
+            if !self.state.l3_refusals_cleared.is_empty() {
+                let installs: BTreeSet<L3OpKey> = l3_plan
+                    .ops
+                    .iter()
+                    .filter(|op| matches!(op, DataplaneOp::InstallL3FdbNhg { .. }))
+                    .filter_map(l3_op_key)
+                    .collect();
+                self.state
+                    .l3_refusals_cleared
+                    .retain(|key| installs.contains(key));
+            }
             let l3_now_ms = self.state.now_ms();
             // Apply-time fail-stop: an `AddRemoteIpRoute` whose
             // prerequisite `AddL3Neighbor` or `AddL3VxlanFdb` failed
@@ -3750,7 +3771,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     Ok(outcome) => {
                         crate::l3_diff::record_l3_success(&mut self.state.l3_owned, op);
                         let recovered = l3_key.as_ref().is_some_and(|key| {
-                            self.state.l3_retry.next_due_for(*key).is_some()
+                            self.state.l3_refusals_cleared.remove(key)
+                                || self.state.l3_retry.next_due_for(*key).is_some()
                                 || self.state.l3_permanent_failures.contains_key(key)
                         });
                         if recovered && restore.is_none() {
@@ -3868,10 +3890,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                             FailureClass::Permanent => {
                                 // A drift check runs a refused group install
                                 // again, so its first failure was logged.
-                                let repeated = matches!(op, DataplaneOp::InstallL3FdbNhg { .. })
-                                    && l3_key.is_some_and(|key| {
-                                        self.state.l3_retry.next_due_for(key).is_some()
-                                    });
+                                let repeated = l3_key
+                                    .is_some_and(|key| self.state.l3_refusals_cleared.remove(&key));
                                 if let Some(key) = l3_key {
                                     // Drop from the transient schedule
                                     // so we don't double-tick; the
@@ -3974,6 +3994,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         } else {
             self.state.last_l3_drop_counts.clear();
             self.state.l3_permanent_failures.clear();
+            self.state.l3_refusals_cleared.clear();
             self.state.warned_foreign_l3.clear();
             self.state.l3_repair_errors.clear();
             self.state.l3_neighbors_tried.clear();
@@ -5506,15 +5527,15 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             self.state.nhg_refusals_due = Some(Instant::now());
         }
         // L3 ops run after this check, so refused installs run in this same
-        // pass. The due retry entry marks a repeated refusal, which logs at
-        // debug.
-        let now_ms = self.state.now_ms();
-        let l3_retry = &mut self.state.l3_retry;
+        // pass. One that is withheld there runs in the first pass that can
+        // write it, and gets no retry timer: that would wake a full pass per
+        // router MAC.
+        let cleared = &mut self.state.l3_refusals_cleared;
+        cleared.clear();
         self.state.l3_permanent_failures.retain(|key, op| {
             let refused_group = matches!(op, DataplaneOp::InstallL3FdbNhg { .. });
             if refused_group {
-                l3_retry.record_failure(*key, now_ms);
-                l3_retry.make_due(*key, now_ms);
+                cleared.insert(*key);
             }
             !refused_group
         });
