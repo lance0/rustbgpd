@@ -1967,4 +1967,91 @@ mod tests {
             });
         });
     }
+
+    struct BrokenFlush;
+
+    impl AsyncWrite for BrokenFlush {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "injected flush failure",
+            )))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn flush_with_timeout_propagates_flush_error() {
+        let mut writer = BrokenFlush;
+        let error = BmpClient::flush_with_timeout(&mut writer)
+            .await
+            .expect_err("flush failure was swallowed");
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_backoff_doubles_and_caps() {
+        let addr = "127.0.0.1:9".parse().unwrap();
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&attempts);
+        let handle = tokio::spawn(async move {
+            connect_with_reconnect_shutdown(
+                addr,
+                Duration::from_secs(4),
+                &mut shutdown_rx,
+                move |_| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    std::future::ready(Err::<TcpStream, _>(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionRefused,
+                        "test refusal",
+                    )))
+                },
+            )
+            .await
+        });
+        while attempts.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        for _ in 0..2 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        for _ in 0..2 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            2,
+            "second retry must wait two seconds"
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        for _ in 0..2 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        tokio::time::advance(Duration::from_secs(4)).await;
+        for _ in 0..2 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(attempts.load(Ordering::SeqCst), 4);
+        shutdown_tx.send(true).unwrap();
+        tokio::task::yield_now().await;
+        assert!(handle.is_finished());
+        assert!(handle.await.unwrap().is_none());
+    }
 }
