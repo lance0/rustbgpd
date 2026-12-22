@@ -1603,7 +1603,7 @@ impl PeerManager {
                 } else {
                     let counted = if received { "received" } else { "accepted" };
                     family.map_or_else(
-                        || format!("max-prefix limit exceeded: {count} accepted, bound {bound}"),
+                        || format!("aggregate max-prefix limit exceeded: {count} accepted, bound {bound}"),
                         |(afi, safi)| {
                             format!(
                                 "max-prefix limit exceeded for {afi:?}/{safi:?}: {count} {counted}, bound {bound}"

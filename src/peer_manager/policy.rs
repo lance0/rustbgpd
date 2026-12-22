@@ -8234,10 +8234,18 @@ impl PeerManager {
         event: ConfigEvent,
         affected_peers: Option<Vec<PeerKey>>,
     ) -> OwnedCatalogMutationOutcome {
+        // Policy-only SetPeerGroup edits take the snapshot path, not the
+        // hot cohort, but can still shut down a member during refresh.
+        let enabled =
+            matches!(event, ConfigEvent::SetPeerGroup { .. }).then(|| self.enabled_before_change());
         self.begin_import_retention_scope();
         // Keep the refresh state out of every command-dispatch poll frame.
         let outcome = Box::pin(self.apply_policy_change_owned_inner(event, affected_peers)).await;
-        self.finish_catalog_import_retention(outcome).await
+        if let Some(enabled) = enabled {
+            Box::pin(self.finish_group_change(enabled, outcome)).await
+        } else {
+            self.finish_catalog_import_retention(outcome).await
+        }
     }
 
     /// Settle a catalog edit's collected claims at its own commit point.
@@ -9355,6 +9363,7 @@ impl PeerManager {
         affected_peers: Vec<PeerKey>,
         listener_converged: bool,
     ) -> OwnedCatalogMutationOutcome {
+        let enabled = self.enabled_before_change();
         self.begin_import_retention_scope();
         // The body clones the running configuration onto its own stack frame;
         // boxing it keeps every caller's future under clippy's size ceiling.
@@ -9367,13 +9376,28 @@ impl PeerManager {
         ))
         .await;
         self.peers.end_batch(batch);
+        Box::pin(self.finish_group_change(enabled, result)).await
+    }
+
+    async fn finish_group_change(
+        &mut self,
+        enabled: Vec<PeerKey>,
+        result: OwnedCatalogMutationOutcome,
+    ) -> OwnedCatalogMutationOutcome {
         let mut outcome = self.finish_catalog_import_retention(result).await;
-        Box::pin(self.finish_limit_rollback(match &mut outcome {
-            OwnedCatalogMutationOutcome::FullyCompensated(
-                CatalogMutationError::FailedPrecondition(message),
-            ) => Some(message),
-            _ => None,
-        }))
+        Box::pin(self.finish_limit_rollback(
+            enabled,
+            match &mut outcome {
+                OwnedCatalogMutationOutcome::FullyCompensated(
+                    CatalogMutationError::FailedPrecondition(message)
+                    | CatalogMutationError::Internal(message)
+                    | CatalogMutationError::Invalid(message)
+                    | CatalogMutationError::NotFound(message)
+                    | CatalogMutationError::RestartRequired(message),
+                ) => Some(message),
+                _ => None,
+            },
+        ))
         .await;
         outcome
     }

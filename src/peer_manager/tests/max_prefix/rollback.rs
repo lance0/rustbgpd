@@ -47,7 +47,7 @@ fn breach(id: u64, path_limit: bool) -> SessionNotification {
 
 async fn settle(mgr: &mut PeerManager) -> String {
     let mut message = String::from("prior settings restored");
-    Box::pin(mgr.finish_limit_rollback(Some(&mut message))).await;
+    Box::pin(mgr.finish_limit_rollback(vec![key(ADDR)], Some(&mut message))).await;
     message
 }
 
@@ -171,10 +171,50 @@ async fn rollback_cannot_lift_another_incident_or_restart_a_replacement() {
             "{hold:?}: {message}"
         );
         assert!(
-            message.contains("127.0.0.7 remains disabled"),
+            message.contains("127.0.0.7 stopped by its prefix limit during this change")
+                && message.contains("remains disabled")
+                && message.contains("rbgp neighbor 127.0.0.7 enable"),
             "{hold:?}: {message}"
         );
     }
+}
+
+#[tokio::test]
+async fn rollback_reports_only_new_shutdowns_and_bounds_the_list() {
+    let mut mgr = test_peer_manager();
+    for n in 1..=33 {
+        let addr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, n));
+        let handle = fake_peer_handle(addr, SessionState::Established, None, Arc::default());
+        insert_test_managed_peer(&mut mgr, addr, handle, false);
+    }
+    mgr.peers
+        .get_mut(&key("192.0.2.1".parse().unwrap()))
+        .unwrap()
+        .enabled = false;
+    let enabled = mgr.enabled_before_change();
+    for n in 1..=33 {
+        let mut notice = breach(u64::from(n), false);
+        if let SessionNotification::MaxPrefixExceeded { peer_addr, .. } = &mut notice {
+            *peer_addr = Ipv4Addr::new(192, 0, 2, n).into();
+        }
+        mgr.session_notify_tx.send(notice).unwrap();
+    }
+    let mut message = String::from("refused");
+    Box::pin(mgr.finish_limit_rollback(enabled, Some(&mut message))).await;
+    assert_eq!(mgr.max_prefix_latches.len(), 33);
+    assert!(!message.contains("192.0.2.1 stopped"), "{message}");
+    assert!(
+        message.contains("rbgp neighbor 192.0.2.2 enable"),
+        "{message}"
+    );
+    let (entries, suffix) = message.split_once("; and ").unwrap();
+    let shown = entries.matches(" stopped by its prefix limit").count();
+    assert!(
+        shown <= 16 && entries.len() <= "refused".len() + 2048,
+        "{message}"
+    );
+    assert_eq!(shown, entries.matches(" enable' to retry").count());
+    assert_eq!(suffix, format!("{} more", 32 - shown));
 }
 
 #[tokio::test]

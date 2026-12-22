@@ -1,5 +1,5 @@
 //! A second Established session refuses its first hot edit while holding an
-//! UPDATE. Only a breach of the surviving bounds may keep the first peer down.
+//! UPDATE. The rejection must distinguish a restart from a latched shutdown.
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,6 +120,10 @@ async fn refuse(f: &mut Retained, case: Breach, initial: &Config) -> String {
     } else {
         candidate.neighbors[1].max_prefixes = Some(100);
     }
+    refuse_generation(f, initial, candidate).await
+}
+
+async fn refuse_generation(f: &mut Retained, initial: &Config, candidate: Config) -> String {
     let actions = plan_reload_peer_actions(initial, &candidate).unwrap();
     let outcome = f
         .mgr
@@ -291,6 +295,7 @@ async fn check_settlement(
         Breach::AlreadyStopped => {
             assert_eq!(latch.unwrap().generation, prior_incident.unwrap());
             assert!(!managed.enabled);
+            assert!(!reason.contains("127.0.0.7 stopped"), "{reason}");
         }
         Breach::QueuedBeforeCapture | Breach::BeforeInstall | Breach::BothBounds => {
             let bound = if case == Breach::BothBounds { 1 } else { 2 };
@@ -301,7 +306,7 @@ async fn check_settlement(
                     .contains(&format!("3 received, bound {bound}"))
             );
             assert!(!managed.enabled);
-            assert!(reason.contains("127.0.0.7 remains disabled"), "{reason}");
+            assert_stopped(reason, &format!("Ipv4/Unicast: 3 received, bound {bound}"));
         }
         Breach::StrictBfd => {
             assert!(managed.enabled && latch.is_none());
@@ -325,12 +330,8 @@ async fn check_settlement(
                 assert!(f.mgr.peers[&peer].enabled);
                 assert!(!f.mgr.max_prefix_latches.contains_key(&peer));
             }
-            assert!(
-                reason.contains("127.0.0.7 settings restored")
-                    && reason.contains("remains disabled")
-                    && reason.contains("rbgp neighbor 127.0.0.7 enable"),
-                "{reason}"
-            );
+            assert_stopped(reason, "Ipv4/Unicast: 2 received, bound 1");
+            assert!(reason.contains("restart failed"), "{reason}");
         }
         Breach::Disable => {
             assert!(!managed.enabled && latch.is_none());
@@ -353,6 +354,171 @@ async fn check_settlement(
             );
             let (_socket, _) = establish_source_with(&mut f.mgr, graceful_open(SOURCE_ASN)).await;
         }
+    }
+}
+
+fn assert_stopped(reason: &str, detail: &str) {
+    assert!(
+        reason.contains("127.0.0.7 stopped by its prefix limit during this change")
+            && reason.contains(detail)
+            && reason.contains("remains disabled")
+            && reason.contains("rbgp neighbor 127.0.0.7 enable")
+            && !reason.contains("rolled-back limit"),
+        "{reason}"
+    );
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Widen {
+    PolicyOnly,
+    Joint,
+    GroupAggregate,
+    BothPermit,
+    OldQueued,
+    OldDuringChange,
+}
+
+async fn refuse_widening(f: &mut Retained, initial: &Config, case: Widen) -> String {
+    if case == Widen::GroupAggregate {
+        let mut definition =
+            crate::policy_admin::config_peer_group_to_api(&initial.peer_groups["edge"]);
+        definition.import_policy_chain = vec!["permit-all".into()];
+        let outcome = api_pairing::set_peer_group(f, definition).await;
+        let OwnedCatalogMutationOutcome::FullyCompensated(CatalogMutationError::Internal(reason)) =
+            outcome
+        else {
+            panic!("expected clean group policy rollback: {outcome:?}");
+        };
+        assert!(reason.starts_with("policy_preflight_rejected;"), "{reason}");
+        return reason;
+    }
+    let mut candidate = initial.clone();
+    candidate.neighbors[0].import_policy_chain = vec!["permit-all".into()];
+    if case == Widen::Joint {
+        candidate.neighbors[0].max_prefixes_ipv4_unicast = Some(1);
+    }
+    candidate.neighbors[1].max_prefixes = Some(100);
+    refuse_generation(f, initial, candidate).await
+}
+
+async fn answer_refresh(source: &mut TcpStream, case: Widen) {
+    let mut buf = BytesMut::new();
+    while !matches!(
+        read_bgp_message(source, &mut buf).await,
+        Message::RouteRefresh(_)
+    ) {}
+    // One UPDATE can cross both the new and the old limit. The
+    // count alone cannot prove which routes the old policy denies.
+    let response = match case {
+        Widen::Joint => announce(HELD, 2),
+        Widen::BothPermit => peer_update(MARKER, None),
+        _ => peer_update(HELD, None),
+    };
+    send_bgp_message(source, &response).await;
+    expect_cease(source, u8::from(case != Widen::GroupAggregate)).await;
+}
+
+async fn check_widening(case: Widen) {
+    let bound = match case {
+        Widen::Joint => Some(2),
+        Widen::GroupAggregate => None,
+        _ => Some(1),
+    };
+    let mut initial = import_pairing::config(bound, "shutdown", "deny-target");
+    if case == Widen::GroupAggregate {
+        initial.neighbors[0].max_prefixes = Some(1);
+    }
+    initial.neighbors[0].max_prefix_restart_seconds = std::num::NonZeroU32::new(60);
+    let (mut f, mut source, mut sibling, mailbox) = Box::pin(sessions(&initial)).await;
+    let peer = key(SOURCE);
+    // The old policy accepts the fixture's first route but not this one.
+    send_bgp_message(&mut source, &peer_update(HELD, None)).await;
+    let handle = f.mgr.peers[&peer].handle();
+    while handle
+        .query_state()
+        .await
+        .unwrap()
+        .import_policy_routes_denied
+        == 0
+    {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(loc_rib_count(&f.rib_tx).await, 1);
+    let slots = mailbox.reserve_many(mailbox.max_capacity()).await.unwrap();
+    send_bgp_message(&mut sibling, &peer_update(LATER, None)).await;
+    until_held(&f.mgr, "channel_full").await;
+    let gate = stop_peer_at(&mut f.mgr, SIBLING, |cmd| {
+        matches!(
+            cmd,
+            PeerCommand::UpdateRuntimeConfig { .. } | PeerCommand::UpdateImportPolicy { .. }
+        )
+    });
+    if case == Widen::OldQueued {
+        send_bgp_message(&mut source, &peer_update(MARKER, None)).await;
+        expect_cease(&mut source, 1).await;
+    }
+    let before = (case == Widen::OldDuringChange).then(|| {
+        stop_peer_at(&mut f.mgr, SOURCE, |cmd| {
+            matches!(cmd, PeerCommand::UpdateImportPolicy { .. })
+        })
+    });
+    let (reason, ()) = tokio::join!(Box::pin(refuse_widening(&mut f, &initial, case)), async {
+        if let Some(before) = before {
+            before.reached.await.unwrap();
+            send_bgp_message(&mut source, &peer_update(MARKER, None)).await;
+            expect_cease(&mut source, 1).await;
+            before.release.send(()).unwrap();
+        }
+        gate.reached.await.unwrap();
+        if !matches!(case, Widen::OldQueued | Widen::OldDuringChange) {
+            answer_refresh(&mut source, case).await;
+        }
+        gate.release.send(()).unwrap();
+    });
+    drop(slots);
+    assert_eq!(f.mgr.current_config, initial);
+    let managed = &f.mgr.peers[&peer];
+    assert_eq!(managed.import_policy, resolved(&initial, 0).import_policy);
+    assert_eq!(managed.transport_config.max_prefixes_ipv4, bound);
+    assert!(!managed.enabled, "{case:?}: {reason}");
+    assert_eq!(
+        managed.handle().query_state().await.unwrap().fsm_state,
+        SessionState::Idle
+    );
+    let latch = &f.mgr.max_prefix_latches[&peer];
+    assert!(latch.deadline.is_some());
+    assert_eq!(f.mgr.max_prefix_restart_wake(), latch.deadline);
+    assert_stopped(
+        &reason,
+        match case {
+            Widen::Joint => "Ipv4/Unicast: 3 accepted, bound 1",
+            Widen::GroupAggregate => "aggregate max-prefix limit exceeded: 2 accepted, bound 1",
+            _ => "Ipv4/Unicast: 2 accepted, bound 1",
+        },
+    );
+    f.rib_task.abort();
+}
+
+#[tokio::test]
+async fn refused_import_widening_reports_the_shutdown_without_lifting_it() {
+    for case in [
+        Widen::PolicyOnly,
+        Widen::Joint,
+        Widen::GroupAggregate,
+        Widen::BothPermit,
+    ] {
+        tokio::time::timeout(Duration::from_secs(8), Box::pin(check_widening(case)))
+            .await
+            .unwrap_or_else(|_| panic!("timed out: {case:?}"));
+    }
+}
+
+#[tokio::test]
+async fn old_policy_breach_is_named_without_blame_before_or_during_install() {
+    for case in [Widen::OldQueued, Widen::OldDuringChange] {
+        tokio::time::timeout(Duration::from_secs(8), Box::pin(check_widening(case)))
+            .await
+            .unwrap_or_else(|_| panic!("timed out: {case:?}"));
     }
 }
 
@@ -409,6 +575,9 @@ async fn a_later_refusal_cannot_restart_a_committed_or_unsettled_breach() {
             );
             expect_cease(&mut source, 1).await;
         }
+        // Start the next change before handling a queued notice. A stale
+        // watch from the first change must not authorize a restart here.
+        let enabled = f.mgr.enabled_before_change();
         f.mgr.drain_ready_session_notifications(None).await;
         assert!(!f.mgr.peers[&peer].enabled, "{outcome:?}");
         let incident = f.mgr.max_prefix_latches[&peer].generation;
@@ -418,7 +587,7 @@ async fn a_later_refusal_cannot_restart_a_committed_or_unsettled_breach() {
         other.max_prefixes = Some(50);
         f.mgr.capture_limit_rollback(&other);
         let mut refusal = String::from("unrelated refusal");
-        Box::pin(f.mgr.finish_limit_rollback(Some(&mut refusal))).await;
+        Box::pin(f.mgr.finish_limit_rollback(enabled, Some(&mut refusal))).await;
         assert!(!f.mgr.peers[&peer].enabled, "{refusal}");
         assert_eq!(f.mgr.max_prefix_latches[&peer].generation, incident);
         f.rib_task.abort();

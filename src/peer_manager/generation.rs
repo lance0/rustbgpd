@@ -299,12 +299,16 @@ impl PeerManager {
         actions: Vec<ReloadPeerAction>,
         datasets: PreparedDatasetGeneration,
     ) -> ReloadGenerationOutcome {
+        let enabled = self.enabled_before_change();
         let mut outcome =
             Box::pin(self.apply_held_reload_generation(candidate, actions, datasets)).await;
-        Box::pin(self.finish_limit_rollback(match &mut outcome {
-            ReloadGenerationOutcome::FullyCompensated(message) => Some(message),
-            _ => None,
-        }))
+        Box::pin(self.finish_limit_rollback(
+            enabled,
+            match &mut outcome {
+                ReloadGenerationOutcome::FullyCompensated(message) => Some(message),
+                _ => None,
+            },
+        ))
         .await;
         if matches!(outcome, ReloadGenerationOutcome::Applied(_)) {
             self.finish_snapshot_stage();
