@@ -1047,6 +1047,11 @@ impl PeerOwing {
         self.whole & family.bit() != 0
     }
 
+    /// Whether what `family` owes is sent even where the receiver holds it.
+    fn resends(&self, family: OwedFamily) -> bool {
+        self.resend & family.bit() != 0
+    }
+
     /// Owed keys of `family` exempt from its selection hold.
     fn exempt_len(&self, family: OwedFamily) -> usize {
         match family {
@@ -2832,7 +2837,7 @@ impl RibManager {
         };
         let from = owing.cursor_from(index, held);
         let mut drain = OwingDrain::new(peer, family, budget);
-        drain.resend = owing.resend & family.bit() != 0;
+        drain.resend = owing.resends(family);
         let pair = family.afi_safis()[0];
         let waiting = !held && self.eor_waits_only_on_cursor(peer, pair);
         let log_end = self.owed_rows_head(list);
@@ -3122,9 +3127,7 @@ impl RibManager {
         let popped = keys.len();
         let budget = Self::owing_step_budget(family, popped, budget);
         let mut drain = OwingDrain::keyed(peer, family, budget, keys.clone());
-        drain.resend = self
-            .owing(peer)
-            .is_some_and(|owing| owing.resend & family.bit() != 0);
+        drain.resend = self.owing(peer).is_some_and(|owing| owing.resends(family));
         self.distribute_owing_drain(&mut drain);
         match drain.outcome {
             Some(Ok(())) => {
@@ -3816,6 +3819,7 @@ impl RibManager {
             return OwingDrain::whole(peer, family);
         };
         let mut drain = OwingDrain::new(peer, family, usize::MAX);
+        drain.resend = owing.resends(family);
         match list {
             RowCursor::Ipv4Unicast | RowCursor::Ipv6Unicast => self.copy_barrier_rows(
                 &mut drain.unicast,

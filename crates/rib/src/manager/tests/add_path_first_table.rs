@@ -543,7 +543,13 @@ impl Rig {
             // The answer to a route refresh carries its own.
             if update.refresh_markers.is_empty() {
                 let unicast = |family: &&(Afi, Safi)| **family == V4;
-                self.markers += update.end_of_rib.iter().filter(unicast).count();
+                let markers = update.end_of_rib.iter().filter(unicast).count();
+                let unsent = self.unsent.len();
+                assert!(
+                    markers == 0 || unsent == 0,
+                    "End-of-RIB before {unsent} rows of an outbound refresh"
+                );
+                self.markers += markers;
             }
         }
     }
@@ -1201,32 +1207,73 @@ fn a_fallback_finishes_an_outbound_refresh() {
 }
 
 /// A route that leaves amid the pages of an outbound refresh and comes back as
-/// it was behind them is sent again too, from the change log.
+/// it was behind them is sent again too, from the change log. A route refresh
+/// that takes over the rest of the log does the same: the row goes out ahead of
+/// End-of-RIB and of the answer ([`Rig::read`] checks the order).
 #[test]
 fn an_outbound_refresh_covers_a_route_that_came_back() {
-    let mut rig = Rig::paged();
-    rig.tick();
-    rig.refresh();
-    let gone = 0..64;
-    for source in 1..=SOURCES {
-        rig.withdraw(source, gone.clone());
+    #[derive(Debug, PartialEq)]
+    enum Request {
+        None,
+        /// Pending when the last page goes out.
+        AmidPages,
+        BehindPages,
     }
-    let mut ticks = 0;
-    while rig.manager.loc_rib.first_table_pages_left(rig.peer) {
-        ticks += 1;
-        assert!(ticks < 40);
+    for request in [Request::None, Request::AmidPages, Request::BehindPages] {
+        let mut rig = Rig::paged();
         rig.tick();
+        rig.refresh();
+        let gone = 0..64;
+        for source in 1..=SOURCES {
+            rig.withdraw(source, gone.clone());
+        }
+        let mut ticks = 0;
+        while rig.manager.loc_rib.first_table_pages_left(rig.peer) {
+            ticks += 1;
+            assert!(ticks < 40);
+            rig.tick();
+        }
+        // More than one step of the log ahead of the route.
+        rig.change(1, gone.end..TABLE, 1);
+        for source in 1..=SOURCES {
+            let address = Ipv4Addr::new(10, 0, 0, source);
+            let routes = gone.clone().map(|index| make_route(prefix(index), address));
+            rig.manager
+                .handle_update(test_routes_received(peer_v4(address), routes.collect()));
+            drain_route_chunks(&mut rig.manager);
+        }
+        let ask = |rig: &mut Rig| {
+            rig.manager.handle_update(RibUpdate::RouteRefreshRequest {
+                peer: rig.peer,
+                session_id: 1,
+                afi: Afi::Ipv4,
+                safi: Safi::Unicast,
+                queued: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            });
+        };
+        if request == Request::AmidPages {
+            ask(&mut rig);
+        }
+        while rig.open() {
+            ticks += 1;
+            assert!(ticks < 80);
+            rig.tick();
+        }
+        if request != Request::AmidPages {
+            assert!(!rig.unsent.is_empty() && rig.markers == 0, "in the log");
+        }
+        if request == Request::BehindPages {
+            ask(&mut rig);
+        }
+        while rig.markers == 0 {
+            ticks += 1;
+            assert!(ticks < 120);
+            rig.tick();
+        }
+        rig.finish();
+        assert_eq!(rig.answers > 0, request != Request::None, "{request:?}");
+        rig.assert_as_one_turn(LIMIT);
     }
-    for source in 1..=SOURCES {
-        let address = Ipv4Addr::new(10, 0, 0, source);
-        let routes = gone.clone().map(|index| make_route(prefix(index), address));
-        rig.manager
-            .handle_update(test_routes_received(peer_v4(address), routes.collect()));
-        drain_route_chunks(&mut rig.manager);
-    }
-    assert!(rig.open() && !rig.unsent.is_empty());
-    rig.finish();
-    rig.assert_as_one_turn(LIMIT);
 }
 
 /// A resync that a restart selection hold of another family keeps open would
