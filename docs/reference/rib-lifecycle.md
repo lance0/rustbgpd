@@ -47,8 +47,9 @@ finishes the unit it is in, and one unit can be a whole table.
 | Plain unicast, grouped | Table build **paced** ([receipt](../perf/first-group-build-registration-2026-11.md)); initial table **paced** from 10,000 routes | Read gate and window bound the input ahead of another peer's update, not one pass | Resync **paced** from 10,000 routes | **one turn** per request; queued requests share it | At most 1,024 prefixes switch between permitted and denied: **bounded turns**, updates held until the inventory is sealed. Otherwise one shared turn; an eligible destination table is built in pages first | **paced** between batches; input held inside a batch | Selection **paced** above 1,024 unicast slots, otherwise one turn. Large fanout **paced** |
 | Group-shareable export policy | Single-best unicast table build and initial table **paced** | As plain | As plain | As plain | As plain | As plain; not measured with policy | As plain. Policy shape not measured |
 | Route-server control, single best | Table build **paced**, with the first client's control index; initial table **paced** from 10,000 routes, also for each client of a rejoining cohort | As plain; not measured | As plain; not measured | As plain; not measured | As plain; not measured | As plain; not measured | As plain; not measured |
-| Configured role | Table build and initial table together in **one turn**; not measured | As plain; not measured | Resync **one turn**; not measured | As plain; not measured | As plain if nothing is OTC-blocked; not measured | As plain; not measured | As plain. Role shape not measured |
-| Route-server per-client best | Cold policy-free, role-free eBGP unicast group build and initial table **paced**; with export policy, initial table **one turn** | Window; per-client ranking not measured | Policy-free eBGP: as plain. With export policy: resync **one turn**. Not measured | One turn per request, never shared | Shared cohort **one turn**; other members **paced** by command; not measured | **paced** between batches, as plain; a crowded prefix alone | Selection **paced** above 1,024 unicast slots, otherwise one turn. Large fanout uses narrow key pages |
+| BGP Role `route_server` or `provider` | As the same client without a role; not measured | As plain; not measured | As plain; not measured | As plain; not measured | As plain; not measured | As plain; not measured | As plain. Role shape not measured |
+| BGP Role `route_server_client`, `customer` or `peer`, which can withhold a route | Table build and initial table together in **one turn**; not measured | As plain; not measured | Resync **one turn**; not measured | As plain; not measured | As plain if nothing is OTC-blocked; not measured | As plain; not measured | As plain. Role shape not measured |
+| Route-server per-client best | Cold policy-free eBGP unicast group build, with no role or with `route_server` or `provider`, and initial table **paced**; with export policy, initial table **one turn** | Window; per-client ranking not measured | Policy-free eBGP: as plain. With export policy: resync **one turn**. Not measured | One turn per request, never shared | Shared cohort **one turn**; other members **paced** by command; not measured | **paced** between batches, as plain; a crowded prefix alone | Selection **paced** above 1,024 unicast slots, otherwise one turn. Large fanout uses narrow key pages |
 | Kept private: ORF, ORR, conditional advertisement, peer-context policy, slow-peer isolation | Initial table **one turn** per receiver; not measured | Window; work grows with receivers | **paced** row cursor; fallback resync one turn | One turn per request | Members **paced** by command, a whole-table resync each; not measured | **paced** row cursor | Large fanout **paced**. Private single-best measured |
 | Add-Path send | As kept private; not measured | As kept private | As kept private; not measured with several paths | One turn per request | As kept private | As kept private; not measured with several paths | Large fanout uses narrow key pages. Not measured |
 | Dual-stack (IPv4 and IPv6 unicast) | As its row above; one table holds both families | As its row above | As above, per family | Per family | As its row above | Each family released separately | Selection as its row above; separate unicast pages per AFI |
@@ -169,9 +170,9 @@ What backs each **paced** and **bounded turns** mark:
 ### Worked example: a route-server client joins a 1M-route table
 
 A single-best route-server client negotiates IPv4 and IPv6 unicast,
-uses route-server controls and a shared export policy, and has no local
-role configured. It reaches Established with a million best routes in
-the Loc-RIB and no restart hold.
+uses route-server controls and a shared export policy, and has either no
+local role or the role `route_server`. It reaches Established with a million
+best routes in the Loc-RIB and no restart hold.
 
 1. **Registration is queued.** If the group already exists, the client
    can use its table. Otherwise it waits for the shared build slot.
@@ -354,9 +355,10 @@ decides between three cases:
   large fleet that reconnects under such input still joins slowly.
   A client whose table goes out in one turn has no such bound, because that
   turn would hold the queued input. It waits for a turn that finds no input
-  queued. Settings that cause this include Add-Path send, a BGP Role, an
-  outbound prefix limit, ORF, ORR, and most families other than IPv4 and
-  IPv6 unicast. A client that leaves loses its place
+  queued. Settings that cause this include Add-Path send, the BGP Roles
+  `route_server_client`, `customer` and `peer`, an outbound prefix limit,
+  ORF, ORR, and most families other than IPv4 and IPv6 unicast. A client
+  that leaves loses its place
   and the next one takes the turn. A new session or export policy is used
   as it stands when the client registers. Tests:
   [`join_wait.rs`](../../crates/rib/src/manager/tests/first_group_build/join_wait.rs).
@@ -385,7 +387,11 @@ if needed. Any other session keeps its own Adj-RIB-Out.
   admits a session that negotiated only IPv4 or IPv6 unicast, with an
   optional group-shareable export policy for single-best, or a policy-free
   eBGP per-client-best profile. Both profiles allow route-server controls
-  and require an unconfigured local role.
+  and the BGP Roles `route_server` and `provider`, whose sessions only add
+  the RFC 9234 attribute to what they send. The roles `route_server_client`,
+  `customer` and `peer` can withhold a route that carries the attribute.
+  Replay pages do not keep the record of withheld routes, so those sessions
+  are refused.
   It also refuses an iBGP non-client on a route reflector and any family
   still inside a restart selection hold.
   [`first_group_build.rs`](../../crates/rib/src/manager/first_group_build.rs)
@@ -527,7 +533,8 @@ if needed. Any other session keeps its own Adj-RIB-Out.
     above is an estimate for the test setup, not a live-session threshold.
 - *One-turn build.* Every other grouped session takes `ensure_group_table`:
   a walk of the whole Loc-RIB that stages every family the group owns.
-  That includes grouped sessions with a configured role,
+  That includes grouped sessions whose role can withhold routes
+  (`route_server_client`, `customer`, `peer`),
   an export policy on a per-client-best session, and
   any session that also negotiated VPN,
   EVPN or another non-unicast family. It runs inside the registration
