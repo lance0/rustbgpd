@@ -280,13 +280,18 @@ fn current_failure_class(class: FailureClass) -> &'static str {
 fn retain_current_failures_for_plan(
     failures: &mut BTreeMap<CurrentFailureKey, CurrentFailure>,
     plan: &Plan,
+    bum_rewrite: &RetrySchedule<u32>,
 ) {
     let planned: BTreeMap<_, _> = plan
         .ops
         .iter()
         .map(|op| (current_failure_key(op), op))
         .collect();
-    failures.retain(|key, failure| planned.get(key).is_some_and(|op| *op == &failure.op));
+    failures.retain(|key, failure| {
+        // A failed rewrite of a flooding port has no op while it waits.
+        matches!(key, CurrentFailureKey::Bum(ifindex) if bum_rewrite.next_due_for(*ifindex).is_some())
+            || planned.get(key).is_some_and(|op| *op == &failure.op)
+    });
 }
 
 fn bounded_apply_error(error: &str) -> String {
@@ -633,6 +638,7 @@ mod current_failure_tests {
         CurrentFailure, FailureClass, bounded_apply_error, current_failure_class,
         current_failure_key, retain_current_failures_for_plan,
     };
+    use crate::backoff::RetrySchedule;
     use crate::dataplane::DataplaneOp;
     use crate::diff::Plan;
     use rustbgpd_evpn::{EthernetSegmentIdentifier, EthernetTagId, EvpnInstanceId, MacAddress};
@@ -683,10 +689,10 @@ mod current_failure_tests {
             ops: vec![remove, add],
             ..Default::default()
         };
-        retain_current_failures_for_plan(&mut failures, &plan);
+        retain_current_failures_for_plan(&mut failures, &plan, &RetrySchedule::new());
         assert_eq!(failures.len(), 2);
         plan.ops.remove(0);
-        retain_current_failures_for_plan(&mut failures, &plan);
+        retain_current_failures_for_plan(&mut failures, &plan, &RetrySchedule::new());
         assert_eq!(failures.len(), 1);
         assert!(failures.contains_key(&current_failure_key(&plan.ops[0])));
     }
@@ -1015,6 +1021,9 @@ struct ActorState {
     /// whether the kernel accepted the last one or not. An entry stays until a
     /// complete dump shows suppression, or the plan or the port changes.
     bum_rewrite: RetrySchedule<u32>,
+    /// Rewrites planned in a row for each port in `bum_rewrite`. Its own count
+    /// also grows when a dump proves nothing.
+    bum_rewrite_counts: BTreeMap<u32, u32>,
     /// Retry schedule for single-active AC-gate `SetAcPortState`
     /// ops, keyed by AC-port ifindex. Independent from the BUM
     /// schedule even though both are ifindex-keyed — the two op
@@ -1402,6 +1411,7 @@ impl ActorState {
             bum_permanent_failures: BTreeMap::new(),
             bum_unconfirmed: BTreeSet::new(),
             bum_rewrite: RetrySchedule::new(),
+            bum_rewrite_counts: BTreeMap::new(),
             ac_gate_retry: RetrySchedule::new(),
             ac_gate_permanent_failures: BTreeMap::new(),
             ac_gate_unconfirmed: BTreeMap::new(),
@@ -3899,7 +3909,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // A full plan is authoritative for L2 apply failures. A matching
         // entry survives permanent suppression and transient backoff; an
         // absent or reshaped operation is no longer a current failure.
-        retain_current_failures_for_plan(&mut self.state.current_apply_failures, plan);
+        retain_current_failures_for_plan(
+            &mut self.state.current_apply_failures,
+            plan,
+            &self.state.bum_rewrite,
+        );
 
         // Prune retry entries whose op left the plan (withdrawn or
         // superseded): a stale entry's past-due deadline would
@@ -8690,13 +8704,16 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     waiting.insert(ifindex);
                 }
             } else if !observed.matches(suppress) {
-                match self.state.bum_rewrite.failures(ifindex) {
-                    0 if !self.state.bum_permanent_failures.contains_key(&ifindex) => {
-                        tracing::info!(
-                            interface = name,
-                            "suppressed bridge port floods again; writing its BUM flood flags again"
-                        );
-                    }
+                rewrites.insert(ifindex);
+                if self.state.bum_permanent_failures.contains_key(&ifindex) {
+                    continue;
+                }
+                let count = self.state.bum_rewrite_counts.entry(ifindex).or_default();
+                match *count {
+                    0 => tracing::info!(
+                        interface = name,
+                        "suppressed bridge port floods again; writing its BUM flood flags again"
+                    ),
                     3 => tracing::warn!(
                         interface = name,
                         "bridge port keeps flooding after repeated BUM flood-flag writes; \
@@ -8704,12 +8721,14 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     ),
                     _ => {}
                 }
-                rewrites.insert(ifindex);
+                *count = count.saturating_add(1);
             }
         }
+        let tracked = |ifindex: &u32| waiting.contains(ifindex) || rewrites.contains(ifindex);
+        self.state.bum_rewrite.retain(tracked);
         self.state
-            .bum_rewrite
-            .retain(|ifindex| waiting.contains(ifindex) || rewrites.contains(ifindex));
+            .bum_rewrite_counts
+            .retain(|ifindex, _| tracked(ifindex));
         rewrites
     }
 
@@ -18589,6 +18608,76 @@ mod accepted_probe_tests {
             tokio::time::advance(Duration::from_secs(1)).await;
             actor.reconcile_once_for_test().await;
             assert!(eth2_is_suppressed(&handle));
+        }
+    }
+
+    /// A failed rewrite stays reported while it waits for its deadline, and
+    /// while the kernel does not show whether the port floods.
+    #[tokio::test(start_paused = true)]
+    async fn failed_rewrite_stays_reported_until_it_succeeds() {
+        let (mut actor, handle) = confirmed_bum_port(rustbgpd_evpn::DfRole::NonDf).await;
+        report_flooding(&handle);
+        handle.inject_failure_other(Some(suppress_eth2()), "transient netlink error");
+        actor.reconcile_once_for_test().await;
+        assert_eq!(actor.state.current_apply_failures.len(), 1);
+
+        let attempts = handle.apply_count();
+        actor.reconcile_once_for_test().await;
+        assert_eq!(handle.apply_count(), attempts, "backoff not elapsed");
+        assert_eq!(actor.state.current_apply_failures.len(), 1, "waiting");
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        handle.set_link_dump_incomplete(true);
+        actor.reconcile_once_for_test().await;
+        assert_eq!(handle.apply_count(), attempts);
+        assert_eq!(actor.state.current_apply_failures.len(), 1, "no evidence");
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        handle.set_link_dump_incomplete(false);
+        actor.reconcile_once_for_test().await;
+        assert!(eth2_is_suppressed(&handle));
+        assert!(actor.state.current_apply_failures.is_empty());
+    }
+
+    /// The fourth rewrite in a row warns once. Dumps that prove nothing in
+    /// between neither hide the warning nor count as rewrites.
+    #[tokio::test(start_paused = true)]
+    async fn port_that_keeps_flooding_is_warned_about_once() {
+        use tracing::instrument::WithSubscriber as _;
+
+        for unproven_after in 0..=5 {
+            let (mut actor, handle) = confirmed_bum_port(rustbgpd_evpn::DfRole::NonDf).await;
+            let (sub, warns) = WarnMessages::new();
+            let warned = || {
+                let warns = warns.lock().unwrap();
+                warns
+                    .iter()
+                    .filter(|m| m.contains("keeps flooding"))
+                    .count()
+            };
+            async {
+                for rewrites in 1..=8 {
+                    report_flooding(&handle);
+                    actor.reconcile_once_for_test().await;
+                    assert_eq!(handle.apply_count(), 1 + rewrites);
+                    assert_eq!(
+                        warned(),
+                        usize::from(rewrites >= 4),
+                        "{rewrites} rewrites, unproven dumps after {unproven_after}"
+                    );
+                    tokio::time::advance(Duration::from_secs(10)).await;
+                    if rewrites == unproven_after {
+                        handle.set_link_dump_incomplete(true);
+                        for _ in 0..4 {
+                            actor.reconcile_once_for_test().await;
+                            tokio::time::advance(Duration::from_secs(10)).await;
+                        }
+                        handle.set_link_dump_incomplete(false);
+                    }
+                }
+            }
+            .with_subscriber(sub)
+            .await;
         }
     }
 
