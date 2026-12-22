@@ -1630,6 +1630,12 @@ impl PeerManager {
                     error.clone(),
                     restart_seconds,
                 );
+                if let Some(watch) = self.limit_rollback.get_mut(&peer_key) {
+                    // Another terminal incident must never be lifted with this one.
+                    watch.candidate_only = installed
+                        && !path_limit
+                        && watch.covers(session_id, family, received, bound, count);
+                }
                 self.set_bfd_peer_disabled(peer_addr, true);
 
                 let stop_primary = self

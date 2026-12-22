@@ -299,8 +299,13 @@ impl PeerManager {
         actions: Vec<ReloadPeerAction>,
         datasets: PreparedDatasetGeneration,
     ) -> ReloadGenerationOutcome {
-        let outcome =
+        let mut outcome =
             Box::pin(self.apply_held_reload_generation(candidate, actions, datasets)).await;
+        Box::pin(self.finish_limit_rollback(match &mut outcome {
+            ReloadGenerationOutcome::FullyCompensated(message) => Some(message),
+            _ => None,
+        }))
+        .await;
         if matches!(outcome, ReloadGenerationOutcome::Applied(_)) {
             self.finish_snapshot_stage();
             self.staged_policy_routes_prior = None;
@@ -457,7 +462,9 @@ impl PeerManager {
         // The snapshot can fail before any runtime-config step. Give its
         // own compensation both sides of every coupled import install.
         for (next, _) in &resolved.hot {
-            let peer = PeerKey::new(next.address, next.interface.clone());
+            // Capture before step 1: a joint policy install can trip the
+            // limit and roll back before the hot-knob priors even exist.
+            let peer = self.capture_limit_rollback(next);
             // Only the snapshot's resolved import can own these limits.
             // A raw dynamic group edit can differ solely in unused sets.
             if !resolved.retiring.contains(&peer)

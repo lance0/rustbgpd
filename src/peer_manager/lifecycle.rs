@@ -1,5 +1,6 @@
 use rustbgpd_rib::PeerId;
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::net::IpAddr;
 
 use rustbgpd_api::peer_types::{
@@ -10,7 +11,7 @@ use rustbgpd_api::peer_types::{
 };
 use rustbgpd_rib::{RibCommandError, RibUpdate};
 use rustbgpd_transport::handle::ImportLimits;
-use rustbgpd_transport::{PeerCommand, PeerCommandError};
+use rustbgpd_transport::{MaxPrefixAction, PeerCommand, PeerCommandError, PrefixLimitFamily};
 use rustbgpd_transport::{PeerHandle, SessionIdentity, TcpAoKeyring};
 use rustbgpd_wire::{Afi, Safi};
 use tokio::sync::oneshot;
@@ -65,6 +66,81 @@ impl ImportLimitPair {
             rustbgpd_transport::ImportPolicyInstall::Change => self.change,
             rustbgpd_transport::ImportPolicyInstall::Restore => self.restore,
         }
+    }
+}
+
+pub(super) struct LimitRollback {
+    session_id: u64,
+    limits: ImportLimitPair,
+    pub(super) candidate_only: bool,
+}
+
+struct TightenedLimit {
+    family: Option<(Afi, Safi)>,
+    received: bool,
+    bound: u32,
+    prior: Option<u32>,
+}
+
+impl LimitRollback {
+    fn tightened(&self) -> impl Iterator<Item = TightenedLimit> {
+        let new = &self.limits.change;
+        let old = &self.limits.restore;
+        let v4 = Some((Afi::Ipv4, Safi::Unicast));
+        let v6 = Some((Afi::Ipv6, Safi::Unicast));
+        [
+            (None, false, new.max_prefixes, old.max_prefixes),
+            (v4, false, new.max_prefixes_ipv4, old.max_prefixes_ipv4),
+            (v6, false, new.max_prefixes_ipv6, old.max_prefixes_ipv6),
+            (
+                v4,
+                true,
+                new.max_prefixes_received_ipv4,
+                old.max_prefixes_received_ipv4,
+            ),
+            (
+                v6,
+                true,
+                new.max_prefixes_received_ipv6,
+                old.max_prefixes_received_ipv6,
+            ),
+        ]
+        .into_iter()
+        .chain(PrefixLimitFamily::ALL.into_iter().map(|family| {
+            (
+                Some(family.afi_safi()),
+                false,
+                new.max_prefixes_family.get(family),
+                old.max_prefixes_family.get(family),
+            )
+        }))
+        .filter_map(|(family, received, next, prior)| {
+            let next = next?;
+            let prior = prior.filter(|_| old.max_prefix_action == MaxPrefixAction::Shutdown);
+            prior
+                .is_none_or(|bound| next < bound)
+                .then_some(TightenedLimit {
+                    family,
+                    received,
+                    bound: next,
+                    prior,
+                })
+        })
+    }
+
+    pub(super) fn covers(
+        &self,
+        session_id: u64,
+        family: Option<(Afi, Safi)>,
+        received: bool,
+        bound: u32,
+        count: usize,
+    ) -> bool {
+        self.session_id == session_id
+            && self.tightened().any(|limit| {
+                (limit.family, limit.received, limit.bound) == (family, received, bound)
+                    && limit.prior.is_none_or(|max| count <= max as usize)
+            })
     }
 }
 
@@ -817,10 +893,61 @@ impl PeerManager {
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the restart fan-out keeps hold-down expiry, BFD withholding, and per-peer outcome bookkeeping together"
-    )]
+    pub(super) fn capture_limit_rollback(&mut self, next: &PeerManagerNeighborConfig) -> PeerKey {
+        let peer = PeerKey::new(next.address, next.interface.clone());
+        let Some(managed) = self.peers.get(&peer) else {
+            return peer;
+        };
+        if next.max_prefix_action != MaxPrefixAction::Shutdown
+            || !managed.enabled
+            || self.max_prefix_latches.contains_key(&peer)
+        {
+            return peer;
+        }
+        let watch = LimitRollback {
+            session_id: managed.session_id(),
+            limits: ImportLimitPair {
+                change: import_limits(next),
+                restore: ImportLimits::from(&managed.transport_config),
+            },
+            candidate_only: false,
+        };
+        if watch.tightened().next().is_some() {
+            self.limit_rollback.insert(peer.clone(), watch);
+        }
+        peer
+    }
+
+    pub(super) async fn finish_limit_rollback(&mut self, refusal: Option<&mut String>) {
+        let Some(message) = refusal else {
+            self.limit_rollback.clear();
+            return;
+        };
+        if self.limit_rollback.is_empty() {
+            return;
+        }
+        // A session queues its breach before it can acknowledge a restore.
+        // One finite round catches the notices not served by a policy walk.
+        self.drain_ready_session_lifecycle_notifications();
+        if let Ok(notice) = self.session_notify_rx.try_recv() {
+            Box::pin(self.handle_session_notification(notice)).await;
+        }
+        let due = std::mem::take(&mut self.limit_rollback)
+            .into_iter()
+            .filter_map(|(peer, watch)| {
+                let latch = self.max_prefix_latches.get(&peer)?;
+                (watch.candidate_only
+                    && latch.source_session_id == watch.session_id
+                    && self.peers.get(&peer)?.session_id() == watch.session_id)
+                    .then_some((peer, latch.generation))
+            })
+            .collect::<Vec<_>>();
+        if !due.is_empty() {
+            self.restart_max_prefix_peers(due, tokio::time::Instant::now(), Some(message))
+                .await;
+        }
+    }
+
     pub(super) async fn handle_due_max_prefix_restarts(&mut self) {
         let now = tokio::time::Instant::now();
         let mut due: Vec<(PeerKey, u64)> = self
@@ -835,13 +962,26 @@ impl PeerManager {
             })
             .collect();
         due.sort_by(|left, right| left.0.cmp(&right.0));
+        self.restart_max_prefix_peers(due, now, None).await;
+    }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the restart fan-out keeps hold-down expiry, BFD withholding, and per-peer outcome bookkeeping together"
+    )]
+    async fn restart_max_prefix_peers(
+        &mut self,
+        due: Vec<(PeerKey, u64)>,
+        now: tokio::time::Instant,
+        mut rollback: Option<&mut String>,
+    ) {
         let attempt_deadline = now + PEER_LIFECYCLE_COMMAND_TIMEOUT;
         let mut starts = Vec::with_capacity(due.len());
         for (peer, generation) in due {
             let latch_matches = self.max_prefix_latches.get(&peer).is_some_and(|latch| {
                 latch.generation == generation
-                    && latch.deadline.is_some_and(|deadline| deadline <= now)
+                    && (rollback.is_some()
+                        || latch.deadline.is_some_and(|deadline| deadline <= now))
             });
             // A session-crash latch holds until explicit enable: the
             // hold-down's one automatic restart must not lift it.
@@ -849,7 +989,15 @@ impl PeerManager {
                 && self.peers.get(&peer).is_some_and(|managed| {
                     !managed.enabled
                         && managed.pending_inbound.is_none()
-                        && managed.max_prefix_restart_seconds.is_some()
+                        && (rollback.is_some() || managed.max_prefix_restart_seconds.is_some())
+                        && (rollback.is_none()
+                            || !managed
+                                .transport_config
+                                .dampening_admission
+                                .as_ref()
+                                .is_some_and(
+                                    rustbgpd_rib::dampening::DampeningAdmission::is_blocked,
+                                ))
                         && (!managed.is_dynamic
                             || self.dynamic_peer_still_allowed_by_current_ranges(managed))
                         && self.dynamic_restart_policy_still_current(managed)
@@ -873,12 +1021,22 @@ impl PeerManager {
                 self.publish_max_prefix_latched_metric(&peer, false);
                 self.set_bfd_peer_disabled(address, false);
                 self.mark_bfd_withheld(address);
+                let reason = if let Some(message) = rollback.as_deref_mut() {
+                    let _ = write!(
+                        message,
+                        "; {peer} stopped by rolled-back limit, re-enabled pending BFD"
+                    );
+                    info!(peer = %address, "max-prefix rollback; strict BFD still withholds BGP until BFD Up");
+                    format!("peer {address} re-enabled after max-prefix rollback; waiting for BFD")
+                } else {
+                    info!(peer = %address, "max-prefix hold-down expired; strict BFD still withholds BGP until BFD Up");
+                    format!("peer {address} max-prefix hold-down expired; waiting for BFD")
+                };
                 self.publish_peer_lifecycle_event(
                     &peer,
                     SessionLifecycleEventType::PeerEnabled,
-                    format!("peer {address} max-prefix hold-down expired; waiting for BFD"),
+                    reason,
                 );
-                info!(peer = %address, "max-prefix hold-down expired; strict BFD still withholds BGP until BFD Up");
                 continue;
             }
             let commands = self
@@ -898,7 +1056,7 @@ impl PeerManager {
             .await_with_readiness(
                 futures::future::join_all(attempts),
                 OperatorReadAdmission::Fenced {
-                    reason: "bounded max-prefix restart fan-out outside any policy transaction",
+                    reason: "bounded max-prefix restart fan-out after settlement",
                 },
             )
             .await;
@@ -914,14 +1072,22 @@ impl PeerManager {
                     let _ = self.max_prefix_latches.remove(&peer);
                     self.publish_max_prefix_latched_metric(&peer, false);
                     self.set_bfd_peer_disabled(address, false);
+                    let reason = if let Some(message) = rollback.as_deref_mut() {
+                        let _ = write!(
+                            message,
+                            "; {peer} stopped by rolled-back limit, restart requested"
+                        );
+                        info!(peer = %address, "peer restart requested after max-prefix rollback");
+                        format!("peer {address} restart requested after max-prefix rollback")
+                    } else {
+                        info!(peer = %address, "peer automatically restarted after max-prefix hold-down");
+                        format!("peer {address} automatically restarted after max-prefix hold-down")
+                    };
                     self.publish_peer_lifecycle_event(
                         &peer,
                         SessionLifecycleEventType::PeerEnabled,
-                        format!(
-                            "peer {address} automatically restarted after max-prefix hold-down"
-                        ),
+                        reason,
                     );
-                    info!(peer = %address, "peer automatically restarted after max-prefix hold-down");
                 }
                 Err(error) => {
                     if let Some(latch) = self.max_prefix_latches.get_mut(&peer) {
@@ -929,6 +1095,10 @@ impl PeerManager {
                             "automatic max-prefix restart failed: {error}; peer remains disabled; run 'rbgp neighbor {} enable' to retry",
                             peer.label()
                         );
+                        if let Some(message) = rollback.as_deref_mut() {
+                            let _ =
+                                write!(message, "; {peer} settings restored but {}", latch.error);
+                        }
                     }
                     warn!(peer = %address, %error, "automatic max-prefix restart attempt failed; peer remains latched disabled");
                 }

@@ -9365,7 +9365,15 @@ impl PeerManager {
         ))
         .await;
         self.peers.end_batch(batch);
-        self.finish_catalog_import_retention(result).await
+        let mut outcome = self.finish_catalog_import_retention(result).await;
+        Box::pin(self.finish_limit_rollback(match &mut outcome {
+            OwnedCatalogMutationOutcome::FullyCompensated(
+                CatalogMutationError::FailedPrecondition(message),
+            ) => Some(message),
+            _ => None,
+        }))
+        .await;
+        outcome
     }
 
     #[expect(
@@ -9760,7 +9768,7 @@ impl PeerManager {
             ..Default::default()
         };
         for (next, prior) in cohort {
-            let peer = PeerKey::new(next.address, next.interface.clone());
+            let peer = self.capture_limit_rollback(&next);
             let latch = self.max_prefix_latches.get(&peer).cloned();
             let Err(error) = self
                 .hot_update_peer_in_place(

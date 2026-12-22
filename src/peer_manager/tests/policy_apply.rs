@@ -2664,10 +2664,12 @@ impl WindowRollback {
     async fn assert_obligation_heals(mut self, script: &WindowSessionScript) {
         script.held_refreshes.store(0, Ordering::SeqCst);
         let (prior_import, prior_export) = self.prior.clone();
-        self.mgr
-            .update_runtime_policies(self.b, Some(prior_import), Some(prior_export))
-            .await
-            .expect("the retry under the restored chains succeeds");
+        Box::pin(
+            self.mgr
+                .update_runtime_policies(self.b, Some(prior_import), Some(prior_export)),
+        )
+        .await
+        .expect("the retry under the restored chains succeeds");
         assert!(
             !self.holds_window_route().await,
             "the retained refresh obligation re-evaluates the route under the restored chain"

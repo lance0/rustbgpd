@@ -284,6 +284,14 @@ even if the peer sent nothing. Received-prefix limits count before policy and ge
 allowance. With `block`, existing routes stay but new prefixes cannot take
 a slot beyond the new limit.
 
+If a reload or `SetPeerGroup` rolls back after a tighter inbound limit
+stopped a neighbor, the session still went down. Once the old settings
+are back, rustbgpd requests a restart if only the rejected limit was
+exceeded. The rejection names those neighbors. Strict BFD still gates
+reconnection. If the restart request fails, the neighbor stays disabled;
+retry with `rbgp neighbor <addr> enable`. An earlier shutdown or a count
+above the restored limit still requires the usual recovery.
+
 ### Administrative state
 
 `admin_down` is the configured boot state and the runtime
