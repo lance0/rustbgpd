@@ -7218,6 +7218,8 @@ impl RibManager {
                     refresh: sorted(self.pending_refresh.get(&peer)),
                     end_of_rib: sort(self.eor_pending(peer).into_iter().collect()),
                     live_operation: self.outbound_operation_live(peer),
+                    paged: self.is_initial_member_replay(peer)
+                        || self.loc_rib.first_table_open(peer),
                     credit_rows: self.outbound_credit_rows(peer),
                     owed_pending: self
                         .owing(peer)

@@ -666,6 +666,8 @@ impl RibManager {
         );
         debug_assert!(previous.is_none(), "a live replay was overwritten");
         self.initial_member_replays.ready.push_back(peer);
+        #[cfg(test)]
+        super::slice_timing::record_work("paged_initial_replays", 1);
         self.set_initial_group_admitted_counts(peer, [0; 8]);
         self.start_initial_replay_policy(peer, gid);
         #[cfg(feature = "bench-internals")]
@@ -1226,6 +1228,8 @@ impl RibManager {
             _ => None,
         };
         self.enroll_grouped_reconcile(peer, gid, 0, None, done, family);
+        #[cfg(test)]
+        super::slice_timing::record_work("paged_forced_refreshes", 1);
         true
     }
 
@@ -1259,6 +1263,8 @@ impl RibManager {
             return Err(Some(PacedFallbackCause::MissingProof));
         }
         self.enroll_grouped_reconcile(peer, gid, 0, None, None, None);
+        #[cfg(test)]
+        super::slice_timing::record_work("paged_dirty_resyncs", 1);
         Ok(())
     }
 

@@ -1657,6 +1657,8 @@ impl RibManager {
             self.owe_whole_family(peer, family);
         }
         self.loc_rib.start_first_table_scan(peer);
+        #[cfg(test)]
+        super::slice_timing::record_work("paged_first_tables", 1);
         true
     }
 

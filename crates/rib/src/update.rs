@@ -1602,6 +1602,8 @@ pub struct OutboundOwed {
     pub end_of_rib: Vec<(Afi, Safi)>,
     /// A whole-table operation is still queued or being sent.
     pub live_operation: bool,
+    /// The unicast table is going out in pages.
+    pub paged: bool,
     /// Private rows the peer's queued envelopes hold against its credit.
     pub credit_rows: usize,
     /// Owed private-family keys, as `(family, key)` with the key rendered as
