@@ -54,6 +54,14 @@ enum ActiveSessionRegistration {
     CollisionFailback,
 }
 
+/// How the current session handles one family's stale helper keys.
+#[derive(Clone, Copy)]
+enum HelperWithdrawal {
+    Retire,
+    WaitForReconnect,
+    Send { add_path: bool },
+}
+
 /// The source owner fences a successor until its last incumbent withdrawal.
 pub(super) enum AfterDeparture {
     Expiry,
@@ -436,6 +444,7 @@ impl RibManager {
             SessionTeardownDisposition::FailOver
         } else {
             self.live_sessions.remove(&peer);
+            self.eor_source_down(peer);
             SessionTeardownDisposition::TeardownActive
         }
     }
@@ -1246,6 +1255,7 @@ impl RibManager {
             self.forget_helper_stale_exempt(peer);
         }
         self.eor_grace_peer_deleted(peer, keep_series);
+        self.eor_source_deleted(peer, keep_series);
         self.pending_peer_export_context.remove_peer(peer);
         self.pending_peer_withheld_families.remove_peer(peer);
         self.pending_peer_rs_control.remove_peer(peer);
@@ -1389,7 +1399,8 @@ impl RibManager {
             return;
         }
         // Carry while our next End-of-RIB toward the peer may be held: by a
-        // selection hold, armed now or later, or by its replay grace window.
+        // selection hold, armed now or later, by its replay grace window, or
+        // by the wait for returning route sources.
         if !self.helper_stale_may_hold(peer) {
             return;
         }
@@ -1399,7 +1410,7 @@ impl RibManager {
     }
 
     /// The exempt rows the session holds or may still hold: its table's,
-    /// and those withdrawn outright in the hold (`keys`), which may not have
+    /// and those withdrawn or replaced (`keys`), whose changes may not have
     /// reached the peer. The flush withdraws none whose key still has a
     /// desired row, so an over-carried key never removes a row the helper
     /// rightly keeps.
@@ -1442,16 +1453,18 @@ impl RibManager {
             .flat_map(crate::adj_rib_out::AdjRibOut::iter_flowspec)
         {
             checkpoint();
-            let earlier = self.helper_stale_exempt.get_mut(&peer);
             if route.peer == LOCAL_PEER {
                 insert_bounded(&mut keys, [route.selection_key()], &mut || {});
-            } else if !keys.is_empty() || earlier.is_some() {
-                // A learned rule sent after the injected one took its place
-                // at the peer, which rightly keeps it.
-                let key = route.selection_key().into();
-                keys.remove(&key);
-                if let Some(earlier) = earlier {
-                    earlier.keys.remove(&key);
+            } else if !keys.is_empty() || self.helper_stale_exempt.contains_key(&peer) {
+                // The helper may have read the learned rule, or still hold
+                // the injection. Protect the former only while it survives.
+                let key = ExemptKey::from(route.selection_key());
+                if keys.remove(&key) {
+                    keys.insert(key.with_replacement(true));
+                } else if let Some(earlier) = self.helper_stale_exempt.get_mut(&peer)
+                    && earlier.keys.remove(&key)
+                {
+                    earlier.keys.insert(key.with_replacement(true));
                 }
             }
         }
@@ -1476,11 +1489,23 @@ impl RibManager {
             carried.settled = false;
             carried.orf_blocked.clear();
             carried.gate_blocked.clear();
-            insert_bounded(&mut carried.keys, keys, &mut checkpoint);
+            // The last session's disposition supersedes any earlier one.
+            // A match consumes one slot even across repeated flaps.
+            for key in keys {
+                checkpoint();
+                if let ExemptKey::FlowSpec(_, _, replaced) = &key {
+                    carried
+                        .keys
+                        .remove(&key.clone().with_replacement(!replaced));
+                }
+                if carried.keys.len() < super::HELPER_STALE_EXEMPT_LIMIT {
+                    carried.keys.insert(key);
+                }
+            }
         }
     }
 
-    /// Keep an exempt key withdrawn outright in the hold, up to the limit,
+    /// Keep an exempt key withdrawn or replaced, up to the limit,
     /// checkpointing under the caller's `stage`.
     pub(super) fn record_hold_exempt_withdrawn(
         &mut self,
@@ -1539,16 +1564,15 @@ impl RibManager {
     /// End-of-RIB. The peer's own routes never count: split horizon never
     /// sends a route back to its source.
     fn desires_unicast_prefix(&self, peer: PeerId, prefix: Prefix) -> bool {
-        self.loc_rib
-            .get(&prefix)
-            .is_some_and(|best| best.peer != peer)
-            || self.unicast_prefix_peers.peers(&prefix).any(|source| {
-                source != peer
-                    && self
-                        .ribs
-                        .get(&source)
-                        .is_some_and(|rib| rib.iter_prefix(&prefix).next().is_some())
-            })
+        // Selection can freeze a pre-hold winner in the Loc-RIB even
+        // after its source has withdrawn the last candidate.
+        self.unicast_prefix_peers.peers(&prefix).any(|source| {
+            source != peer
+                && self
+                    .ribs
+                    .get(&source)
+                    .is_some_and(|rib| rib.iter_prefix(&prefix).next().is_some())
+        })
     }
 
     /// Whether this peer can withdraw `family`'s carried keys now: no ORF
@@ -1598,38 +1622,60 @@ impl RibManager {
         }
     }
 
-    /// Whether the helper's stale row may be one it should still hold. A
-    /// `FlowSpec` rule counts only while it is injected. A learned rule for
-    /// the key does not: a session that had stayed up would hold nothing
-    /// there until the release either.
+    /// A row whose prefix or rule this peer still gets waits for it. A
+    /// learned rule counts only if the old session advertised it and it
+    /// remains selected: a received candidate waiting for release never
+    /// protects a rule that was withdrawn outright. Neither does a rule
+    /// that this peer may not have.
     fn desires_exempt_row(&self, peer: PeerId, row: &ExemptKey) -> bool {
         match row {
             ExemptKey::Unicast(prefix, _) => self.desires_unicast_prefix(peer, *prefix),
-            ExemptKey::FlowSpec(..) => self.ribs.get(&LOCAL_PEER).zip(row.flowspec()).is_some_and(
-                |(rib, FlowSpecKey { afi, rd, rule })| {
-                    let path_id = 0;
-                    rib.get_flowspec(&FlowSpecRouteKey {
-                        afi,
-                        rd,
-                        rule,
-                        path_id,
+            ExemptKey::FlowSpec(_, _, replaced) => row.flowspec().is_some_and(|key| {
+                let learned = replaced.then(|| self.loc_rib.get_flowspec(&key)).flatten();
+                self.ribs
+                    .get(&LOCAL_PEER)
+                    .and_then(|rib| {
+                        rib.get_flowspec(&FlowSpecRouteKey {
+                            afi: key.afi,
+                            rd: key.rd,
+                            rule: key.rule,
+                            path_id: 0,
+                        })
                     })
-                    .is_some()
-                },
-            ),
+                    .or(learned)
+                    .is_some_and(|rule| self.explain_flowspec_export(peer, rule).is_ok())
+            }),
         }
     }
 
-    /// Injected rules were removed: a carried one that waited because it was
-    /// still injected can leave its helper at the next retry.
-    pub(super) fn recheck_helper_stale_flowspec(&mut self, removed: &HashSet<FlowSpecKey>) {
-        if self.helper_stale_exempt.is_empty() {
-            return;
-        }
-        let removed: Vec<ExemptKey> = removed.iter().cloned().map(Into::into).collect();
+    /// A local deletion (including expiry) or the loss of a selected
+    /// replacement can unblock a settled carry.
+    pub(super) fn recheck_helper_stale_flowspec(&mut self, changed: &HashSet<FlowSpecKey>) {
+        let checkpoint =
+            || super::replacement_readiness_checkpoint(&self.replacement_readiness, false);
         for carried in self.helper_stale_exempt.values_mut() {
-            super::replacement_readiness_checkpoint(&self.replacement_readiness, false);
-            if carried.settled && removed.iter().any(|key| carried.keys.contains(key)) {
+            checkpoint();
+            if !carried.settled || !matches!(carried.keys.last(), Some(ExemptKey::FlowSpec(..))) {
+                continue;
+            }
+            // A large departure need not copy its rules for a small carry.
+            let touched = if carried.keys.len() <= changed.len() {
+                carried
+                    .keys
+                    .iter()
+                    .rev()
+                    .inspect(|_| checkpoint())
+                    .map_while(ExemptKey::flowspec)
+                    .any(|key| changed.contains(&key))
+            } else {
+                changed.iter().any(|key| {
+                    checkpoint();
+                    let row = ExemptKey::from(key.clone());
+                    carried.keys.contains(&row)
+                        || carried.keys.contains(&row.with_replacement(true))
+                })
+            };
+            if touched {
                 carried.settled = false;
             }
         }
@@ -1716,7 +1762,7 @@ impl RibManager {
             done.extend(withdrawn.iter().cloned());
             self.record_hold_exempt_withdrawn(
                 super::HoldWithdrawOwner::Peer(peer),
-                withdrawn,
+                withdrawn.into_iter().map(|key| key.with_replacement(false)),
                 "helper_stale_exempt",
             );
         }
@@ -1808,6 +1854,39 @@ impl RibManager {
         }
     }
 
+    fn helper_withdrawal_mode(
+        &self,
+        peer: PeerId,
+        family: (Afi, Safi),
+        snapshot: &dyn crate::update::ExactExportSnapshot,
+    ) -> HelperWithdrawal {
+        if self.helper_stale_family_retired(peer, family) {
+            return HelperWithdrawal::Retire;
+        }
+        // PeerUp lists Add-Path limits for announcements only. Withholding
+        // IPv6 for lack of a next hop does not change MP_UNREACH encoding.
+        if let Some((_, reason)) = self
+            .registered_withheld_families(peer)
+            .iter()
+            .find(|(withheld, _)| *withheld == family)
+        {
+            // Scoped IPv4 without Extended Next Hop has no withdrawal
+            // encoding. Keep the key until another session or its marker.
+            if *reason == crate::ExactExportErrorCode::Ipv4RequiresExtendedNextHop {
+                return HelperWithdrawal::WaitForReconnect;
+            }
+            return HelperWithdrawal::Send {
+                add_path: snapshot.withheld_family_add_path(family),
+            };
+        }
+        HelperWithdrawal::Send {
+            add_path: self
+                .peer_add_path_send_families
+                .get(&peer)
+                .is_some_and(|families| families.contains(&family)),
+        }
+    }
+
     fn flush_ready_helper_stale_exempt(&mut self, peers: &[PeerId], changed: &HashSet<Prefix>) {
         for &peer in peers {
             // An independent UPDATE can apply between departure batches.
@@ -1843,51 +1922,45 @@ impl RibManager {
             } else {
                 (carried.orf_blocked.clone(), carried.gate_blocked.clone())
             };
-            let add_path = self.peer_add_path_send_families.get(&peer);
-            // Keys follow the current session's Add-Path mode: without it,
-            // every path of the ended session is the prefix's one key. A key
-            // the session advertises is its own now. One whose prefix still
-            // has a route, or whose family an ORF gate holds, waits.
+            let snapshot = encoder.snapshot();
             // Each wire row with the carried keys it withdraws: without
             // Add-Path, every path of a prefix is its one row.
             let mut withdraw = std::collections::BTreeMap::<ExemptKey, Vec<ExemptKey>>::new();
             let mut done = Vec::new();
-            // Whether each family's keys retire depends only on the family.
-            let mut retired_families: Vec<((Afi, Safi), bool)> = Vec::new();
+            let mut refreshed = Vec::new();
+            let mut modes = Vec::new();
             for key in candidates {
                 self.replacement_checkpoint_at("helper_stale_exempt", false);
                 let family = key.family();
-                // A key is withdrawn only while our End-of-RIB for its family
-                // is held (a selection gate, staged or not, or replay grace),
-                // and retires once that End-of-RIB can no longer be held or
-                // has gone out. A family whose End-of-RIB may still be held
-                // later keeps its keys until then.
-                let retired = if let Some(&(_, retired)) =
-                    retired_families.iter().find(|(seen, _)| *seen == family)
+                let mode = if let Some(&(_, mode)) = modes.iter().find(|(seen, _)| *seen == family)
                 {
-                    retired
+                    mode
                 } else {
-                    let retired = self.helper_stale_family_retired(peer, family);
-                    retired_families.push((family, retired));
-                    retired
+                    let mode = self.helper_withdrawal_mode(peer, family, snapshot.as_ref());
+                    modes.push((family, mode));
+                    mode
                 };
-                if retired {
-                    done.push(key);
-                    continue;
-                }
-                let keyed = add_path.is_some_and(|families| families.contains(&family));
-                let row = match key {
-                    ExemptKey::Unicast(prefix, _) if !keyed => ExemptKey::Unicast(prefix, 0),
+                let row = match (mode, &key) {
+                    (HelperWithdrawal::Retire, _) => {
+                        done.push(key);
+                        continue;
+                    }
+                    (HelperWithdrawal::WaitForReconnect, _) => continue,
+                    (HelperWithdrawal::Send { add_path: false }, ExemptKey::Unicast(prefix, _)) => {
+                        ExemptKey::Unicast(*prefix, 0)
+                    }
                     _ => key.clone(),
                 };
                 let Some(advertised) = self.advertises_exempt_row(peer, &row) else {
                     continue;
                 };
                 if advertised {
+                    // Admission can itself be lost in another flap.
+                    refreshed.push(key.clone().with_replacement(false));
                     done.push(key);
                 } else if !self.eor_withheld(peer, family) {
-                    // Only the selection, RTC and grace holds withhold the
-                    // marker. An End-of-RIB owed behind an ORF table, a
+                    // Only the selection, RTC, grace and route-source holds
+                    // withhold the marker. An End-of-RIB owed behind an ORF table, a
                     // resync or a refused send is neither withheld nor
                     // sent: its keys wait here, and
                     // `helper_stale_needs_rescan` re-walks them once a
@@ -1903,7 +1976,13 @@ impl RibManager {
                     withdraw.entry(row).or_default().push(key);
                 }
             }
-            let snapshot = encoder.snapshot();
+            if !refreshed.is_empty() {
+                self.record_hold_exempt_withdrawn(
+                    super::HoldWithdrawOwner::Peer(peer),
+                    refreshed,
+                    "helper_stale_exempt",
+                );
+            }
             let refused = !self.send_helper_stale_chunks(peer, &snapshot, withdraw, &mut done);
             let Some(carried) = self.helper_stale_exempt.get_mut(&peer) else {
                 continue;
@@ -1955,8 +2034,9 @@ impl RibManager {
     }
 
     /// Whether our End-of-RIB toward `peer` may still be held for some
-    /// family: a selection gate is unreleased, or a replay grace window
-    /// covers the peer. Neither, and no carry or ledger is kept for it.
+    /// family: a selection gate is unreleased, a replay grace window covers
+    /// the peer, or a route source is awaited. None of them, and no carry or
+    /// ledger is kept for it.
     pub(super) fn helper_stale_may_hold(&self, peer: PeerId) -> bool {
         self.selection_deferral
             .as_ref()
@@ -1965,6 +2045,7 @@ impl RibManager {
                 .into_iter()
                 .any(|afi| self.release_marker_pending(peer, (afi, Safi::Unicast)))
             || self.eor_grace_covers(peer, None)
+            || self.eor_sources_awaited(None)
     }
 
     /// [`Self::helper_stale_may_hold`] for any peer.
@@ -1974,6 +2055,7 @@ impl RibManager {
             .is_some_and(super::selection_deferral::SelectionDeferral::may_hold)
             || self.release_markers_active()
             || self.eor_grace_open()
+            || self.eor_sources_awaited(None)
     }
 
     /// [`Self::helper_stale_may_hold`] for one family.
@@ -1983,6 +2065,7 @@ impl RibManager {
             .is_some_and(|selection| selection.may_hold_family(family))
             || self.release_marker_pending(peer, family)
             || self.eor_grace_covers(peer, Some(family))
+            || self.eor_sources_awaited(Some(family))
     }
 
     /// A hold source went away (a selection family released, or a grace
@@ -1992,8 +2075,8 @@ impl RibManager {
         self.retire_helper_stale_exempt();
     }
 
-    /// A terminal unicast release can free carriers and ledgers unrelated
-    /// to its live receiver roster. Page both owner indexes and their keys.
+    /// A terminal unicast release or the last awaited route source can free
+    /// unrelated carriers and ledgers. Page both owner indexes and their keys.
     pub(super) fn schedule_release_helper_retirement(&mut self) {
         if (!self.helper_stale_exempt.is_empty() || !self.hold_exempt_withdrawn.is_empty())
             && !self.release_markers_active()
@@ -2184,7 +2267,7 @@ impl RibManager {
 
     /// The later session did not negotiate `family`, so the helper drops its
     /// stale rows itself (RFC 4724 §4.2). A negotiated family this session
-    /// withholds from export still takes withdrawals.
+    /// withholds from export keeps its keys even if it cannot withdraw them.
     fn helper_stale_family_absent(&self, peer: PeerId, family: (Afi, Safi)) -> bool {
         self.helper_stale_session_replaced(peer)
             && self
@@ -2224,10 +2307,10 @@ impl RibManager {
     }
 
     /// No held End-of-RIB can need `family`'s carried keys at `peer` any
-    /// more: neither a selection gate nor a grace window can hold it, the
-    /// current session did not negotiate the family, or it is not held and
-    /// the current session has sent it, which purges the rows the helper
-    /// kept.
+    /// more: no selection gate, grace window or awaited route source can
+    /// hold it, the current session did not negotiate the family, or it is
+    /// not held and the current session has sent it, which purges the rows
+    /// the helper kept.
     fn helper_stale_family_retired(&self, peer: PeerId, family: (Afi, Safi)) -> bool {
         !self.helper_stale_family_may_hold(peer, family)
             || self.helper_stale_family_absent(peer, family)
@@ -3403,6 +3486,10 @@ impl RibManager {
             "all ordinary selection waiters satisfied or excluded",
         );
         self.reselect_newly_deferred_local(&previously_deferred);
+        self.eor_source_up(
+            peer,
+            matches!(registration, ActiveSessionRegistration::CollisionFailback),
+        );
 
         // LAN-475: the initial table dump is a full O(table) staged pass on
         // the single-threaded RIB actor. A mass reconnect (e.g. tens of

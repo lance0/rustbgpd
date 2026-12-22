@@ -149,7 +149,7 @@ fn register_with(
     (tx, rx, occupied)
 }
 
-fn inject_rtbh(manager: &mut RibManager, prefix: Ipv4Prefix) {
+pub(super) fn inject_rtbh(manager: &mut RibManager, prefix: Ipv4Prefix) {
     inject_with_communities(manager, prefix, vec![rustbgpd_wire::COMMUNITY_BLACKHOLE]);
 }
 
@@ -703,6 +703,63 @@ fn add_path_change_across_the_flap_keeps_the_live_rtbh() {
         }
     }
     assert!(announced);
+}
+
+/// End-of-RIB waits for a neighbor that has not returned, with no selection
+/// hold and no replay grace window: an RTBH deleted while the helper is
+/// away, or whose queued withdrawal is lost with its session, still leaves
+/// it inside that wait, and nothing is carried once the wait is over.
+#[tokio::test(start_paused = true)]
+async fn deleted_rtbh_leaves_a_returning_helper_inside_the_source_wait() {
+    for (grouped, unread) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("grouped {grouped}, unread {unread}");
+        let start = tokio::time::Instant::now();
+        let deadline = start + Duration::from_secs(120);
+        let (_tx, rx) = mpsc::channel(16);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+            .with_eor_source_wait(
+                [SelectionDeferralWaiterConfig {
+                    peer: peer_v4(WAITER).into(),
+                    families: vec![FAMILY],
+                }],
+                start,
+                deadline,
+            );
+        let (_old_tx, mut old_rx, _) = register(&mut manager, 82, grouped, false);
+        let mut rib = PeerRib::new();
+        let rtbh = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 2), 32);
+        let kept = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 3), 32);
+        inject_rtbh(&mut manager, rtbh);
+        inject_rtbh(&mut manager, kept);
+        assert_eq!(apply(&mut old_rx, &mut rib, None), 0, "{case}");
+        assert_eq!(rib.len(), 2);
+        if unread {
+            delete(&mut manager, rtbh);
+        }
+        clean_end(&mut manager, 82);
+        drop(old_rx);
+        for stale in rib.values_mut() {
+            *stale = true;
+        }
+        if !unread {
+            delete(&mut manager, rtbh);
+        }
+        let (_new_tx, mut new_rx, _) = register(&mut manager, 182, grouped, false);
+        let kept_key = (Prefix::V4(kept), 0);
+        let mut markers = 0;
+        for _ in 0..4 {
+            manager.resync_dirty_peers_bounded();
+            markers += apply(&mut new_rx, &mut rib, Some(kept_key));
+        }
+        assert_eq!(markers, 0, "{case}: End-of-RIB waits");
+        assert_eq!(rib, PeerRib::from([(kept_key, false)]), "{case}");
+
+        manager.expire_eor_sources(deadline);
+        manager.resync_dirty_peers_bounded();
+        assert_eq!(apply(&mut new_rx, &mut rib, Some(kept_key)), 1, "{case}");
+        assert!(manager.helper_stale_exempt.is_empty(), "{case}");
+        assert!(manager.hold_exempt_withdrawn.is_empty(), "{case}");
+    }
 }
 
 /// The peer's permit-all Address Prefix ORF, which lifts the initial gate.
@@ -2942,7 +2999,11 @@ fn carried_keys_are_grouped_by_family() {
     for family in 0..4 {
         for rd in [None, Some(rustbgpd_wire::RouteDistinguisher([0xff; 8]))] {
             let rule = make_flowspec_route(SOURCE).rule;
-            keys.push(super::ExemptKey::FlowSpec(family, Arc::new((rd, rule))));
+            keys.push(super::ExemptKey::FlowSpec(
+                family,
+                Arc::new((rd, rule)),
+                rd.is_some(),
+            ));
         }
     }
     assert!(keys.is_sorted());
@@ -4059,5 +4120,7 @@ fn second_session_loss_keeps_the_stale_blackhole_withdrawal_for_the_third() {
 }
 
 mod carry_cap;
+mod displaced_rtbh;
 mod flowspec;
 mod held_policy_move;
+mod unread_replacement;

@@ -136,6 +136,9 @@ The recipes intentionally expose their direct commands:
   [EVPN port block model](formal/evpn-port-blocks/README.md) with TLC: which
   bridge ports the reconciler blocks, and which ones it opens again. It is
   also optional, requires Java and takes about two minutes.
+- `just check-inbound-order` checks the [RIB input queue](formal/inbound-order/README.md)
+  against strict arrival order, including restart pages and End-of-RIB.
+  This optional local check requires Java.
 - `just check-paced-work` checks the [paced RIB model](formal/paced-work/README.md)
   with TLC, including completion under sustained input. It requires Java.
 - `just check-reload-model` checks the [reload generation model](formal/reload/README.md)
@@ -168,6 +171,10 @@ The recipes intentionally expose their direct commands:
 - `just check-route-request` checks the [route request model](formal/route-request/README.md)
   with TLC: RT-Constrain membership, prefix filters, withdrawals and the markers
   that complete a table. It is optional, requires Java and takes about a minute.
+- `just check-restart-hold` checks the
+  [planned restart model](formal/restart-hold/README.md) with TLC: what slow
+  and returning clients keep while selection or End-of-RIB waits. It is
+  optional, requires Java and takes about a minute.
 - `just check-session-takeover` checks the
   [model of session takeover](formal/session-takeover/README.md) with TLC:
   collisions, early reconnects, range members and retained routes. It is also

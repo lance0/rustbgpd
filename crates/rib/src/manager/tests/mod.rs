@@ -1990,6 +1990,7 @@ mod distribution_window;
 mod eor_deferral_accounting;
 mod eor_grace;
 mod eor_hold;
+mod eor_sources;
 mod events_metrics;
 mod evpn;
 mod evpn_clean_regroup;
@@ -2105,6 +2106,7 @@ mod work_scaling;
 mod llgr_add_path_retention;
 
 mod advertised_gauge_after_hold;
+mod held_export_changes;
 
 /// How the actor's primary channel is closed. `BeginClose` is admitted before
 /// EOF, so the actor must process it and then exit.

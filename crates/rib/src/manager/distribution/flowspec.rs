@@ -655,6 +655,53 @@ impl RibManager {
         })
     }
 
+    /// The winner's current row at its source, if it is still eligible. A
+    /// held family selects it again, so a source that sends its table again
+    /// or restarts keeps its rule. Every receiver's export check reads this
+    /// row: one that may no longer have it gets a withdrawal at once, and
+    /// other changes wait for the release (`hold_learned_flowspec`).
+    fn held_flowspec_winner<'a>(
+        key: &FlowSpecKey,
+        ribs: &'a HashMap<PeerId, AdjRibIn>,
+        loc_rib: &LocRib,
+        validation: &crate::manager::flowspec_validation::ValidationState,
+    ) -> Option<&'a crate::route::FlowSpecRoute> {
+        let winner = loc_rib.get_flowspec(key)?;
+        ribs.get(&winner.peer)?
+            .get_flowspec(&winner.key())
+            .filter(|row| validation.eligible(row, loc_rib))
+    }
+
+    /// Drop staged learned rules of a held family: they wait for the
+    /// release, which sends each receiver what it lacks. Withdrawals stay.
+    pub(super) fn hold_learned_flowspec(
+        selection_deferral: Option<&crate::manager::selection_deferral::SelectionDeferral>,
+        rib_out: &AdjRibOut,
+        fs_announce: &mut Vec<crate::route::FlowSpecRoute>,
+        fs_withdraw: &mut Vec<FlowSpecKey>,
+        checkpoint: &mut impl FnMut(),
+    ) {
+        let Some(selection) = selection_deferral else {
+            return;
+        };
+        fs_announce.retain(|route| {
+            checkpoint();
+            if route.peer == LOCAL_PEER || !selection.selection_deferred(route.family()) {
+                return true;
+            }
+            // A held learned rule cannot replace the injected rule this
+            // peer still has: withdraw that one now.
+            let key = route.selection_key();
+            if rib_out
+                .get_flowspec(&key)
+                .is_some_and(|old| old.peer == LOCAL_PEER)
+            {
+                fs_withdraw.push(key);
+            }
+            false
+        });
+    }
+
     fn select_validated_flowspec_keys(
         &mut self,
         affected: &HashSet<FlowSpecKey>,
@@ -699,7 +746,10 @@ impl RibManager {
             // local rule is looked up directly (injection always uses path
             // id 0, and local rules are always eligible), so replaying a
             // received table during deferral costs O(1) per key, not a scan.
-            let candidates: Vec<&FlowSpecRoute> = if self.selection_deferred(key.family()) {
+            // A received rule selected before the hold stays selected until
+            // its source drops it.
+            let held = self.selection_deferred(key.family());
+            let candidates: Vec<&FlowSpecRoute> = if held {
                 let local = FlowSpecRouteKey {
                     afi: key.afi,
                     rd: key.rd,
@@ -709,6 +759,14 @@ impl RibManager {
                 self.ribs
                     .get(&LOCAL_PEER)
                     .and_then(|rib| rib.get_flowspec(&local))
+                    .or_else(|| {
+                        Self::held_flowspec_winner(
+                            key,
+                            &self.ribs,
+                            &self.loc_rib,
+                            &self.flowspec_validation,
+                        )
+                    })
                     .into_iter()
                     .collect()
             } else {
@@ -742,6 +800,7 @@ impl RibManager {
             return changed_keys;
         }
 
+        self.recheck_helper_stale_flowspec(&changed_keys);
         let lens = self.loc_rib.family_lens();
         crate::manager::helpers::set_loc_rib_prefixes(
             &self.metrics,
@@ -920,6 +979,13 @@ impl RibManager {
                     &mut fs_announce,
                     &mut fs_withdraw,
                     &mut export_memo,
+                    &mut checkpoint,
+                );
+                Self::hold_learned_flowspec(
+                    self.selection_deferral.as_ref(),
+                    rib_out,
+                    &mut fs_announce,
+                    &mut fs_withdraw,
                     &mut checkpoint,
                 );
                 crate::manager::add_export_tally(

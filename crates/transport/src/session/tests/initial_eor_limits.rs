@@ -803,6 +803,111 @@ async fn wire_withheld_family_has_the_lower_limit() {
     wire_case(&shape, false).await.judge(&[(V4, 3), (V6, 0)]);
 }
 
+/// Losing the local IPv6 next hop stops announcements, not Add-Path encoding.
+/// Read the old announcement and the new withdrawal before either End-of-RIB.
+#[tokio::test]
+async fn withheld_ipv6_withdrawal_names_the_helpers_actual_path() {
+    let (rib, rx) = mpsc::channel(64);
+    let (_queries, query_rx) = mpsc::channel(8);
+    let helper = PeerId::from_ipv4(Ipv4Addr::new(10, 0, 0, 2));
+    let manager = rustbgpd_rib::RibManager::new(rx, query_rx, None, None, BgpMetrics::new())
+        .with_eor_grace(rustbgpd_rib::EorGraceConfig {
+            peers: vec![rustbgpd_rib::EorGracePeerConfig {
+                peer: helper.into(),
+                deadline: tokio::time::Instant::now() + Duration::from_secs(120),
+                families: UNICAST.to_vec(),
+            }],
+            replay_owners: vec![],
+        });
+    tokio::spawn(manager.run());
+
+    let mut route = make_v6_unicast_route("2001:db8::1".parse().unwrap());
+    let prefix = Prefix::V6(Ipv6Prefix::new("2001:db8::9".parse().unwrap(), 128));
+    route.prefix = prefix;
+    route.peer = PeerId::LOCAL;
+    route.origin_type = rustbgpd_rib::RouteOrigin::Local;
+    route.attributes = AttrSet::new(vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath { segments: vec![] }),
+        PathAttribute::Communities(vec![rustbgpd_wire::COMMUNITY_BLACKHOLE]),
+    ]);
+    let (reply, injected) = oneshot::channel();
+    rib.send(RibUpdate::InjectRoute { route, reply })
+        .await
+        .unwrap();
+    injected.await.unwrap().unwrap();
+
+    let mut sent = None;
+    for id in [1, 2] {
+        let shape = Shape {
+            name: "GR-WITHHELD",
+            v6_next_hop: id == 1,
+            ..BASE
+        };
+        let (mut peer, mut relay) = session(&shape, 64, SessionIdentity::primary(id));
+        let (local, mut wire) = connected_stream_pair().await;
+        peer.test_install_stream(local);
+        let mut hello = open(&shape);
+        hello.capabilities.push(Capability::GracefulRestart {
+            restart_state: false,
+            notification: false,
+            restart_time: 120,
+            families: vec![],
+        });
+        peer.drive_fsm(Event::ManualStart).await;
+        peer.drive_fsm(Event::OpenReceived(hello)).await;
+        peer.drive_fsm(Event::KeepaliveReceived).await;
+        assert_eq!(peer.fsm.state(), SessionState::Established);
+        assert_eq!(peer.ipv6_unicast_withheld, id == 2);
+        while let Ok(update) = relay.try_recv() {
+            rib.send(update).await.unwrap();
+        }
+        let update = tokio::time::timeout(Duration::from_secs(5), peer.outbound_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(update.end_of_rib, []);
+        peer.test_drain_outbound(update).await;
+        let message = read_update(shape.name, &mut wire).await;
+        let parsed = message.parse(true, true, UNICAST).unwrap();
+        if id == 1 {
+            let row = parsed
+                .attributes
+                .iter()
+                .find_map(|attr| match attr {
+                    PathAttribute::MpReachNlri(mp) => mp.announced.first(),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(row.prefix, prefix);
+            assert_ne!(row.path_id, 0);
+            sent = Some(*row);
+            peer.handle_tcp_disconnect();
+            peer.drive_fsm(Event::TcpConnectionFails).await;
+            while let Ok(update) = relay.try_recv() {
+                rib.send(update).await.unwrap();
+            }
+            let (reply, removed) = oneshot::channel();
+            rib.send(RibUpdate::WithdrawInjected {
+                prefix,
+                path_id: 0,
+                allow_missing: false,
+                owner: String::new(),
+                override_owner: false,
+                reply,
+            })
+            .await
+            .unwrap();
+            assert!(removed.await.unwrap().unwrap().removed);
+        } else {
+            let [PathAttribute::MpUnreachNlri(mp)] = parsed.attributes.as_slice() else {
+                panic!("expected a withdrawal, got {parsed:?}");
+            };
+            assert_eq!(mp.withdrawn, [sent.unwrap()]);
+        }
+    }
+}
+
 #[tokio::test]
 async fn wire_control_equal_limits() {
     let shape = Shape {
