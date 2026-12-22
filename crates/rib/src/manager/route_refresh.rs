@@ -1448,8 +1448,6 @@ impl RibManager {
             .get(&peer)
             .and_then(|m| m.get(&family))
             .cloned();
-        // ADR-0137: a replayed family goes through the same gate.
-        let conditional = self.conditional_gate(peer, false);
         let owned_evpn = (family == (Afi::L2Vpn, Safi::Evpn))
             .then(|| self.evpn_grouped_member_of(peer))
             .flatten();
@@ -1511,6 +1509,11 @@ impl RibManager {
         let export_pol = self
             .export_policy_for(peer)
             .map(rustbgpd_policy::PolicyChain::share);
+        let conditional = if family.1 == Safi::Unicast {
+            self.conditional_gate(peer, false, export_pol.as_ref())
+        } else {
+            None
+        };
         let sendable = self.peer_sendable_families.get(&peer).cloned();
         let llgr = self.peer_advertised_llgr_families.get(&peer).cloned();
         let rtc_filter = self.rtc_export_filter(peer, sendable.as_ref());
