@@ -1318,9 +1318,16 @@ impl PeerManager {
         {
             failures.push(error.to_string());
         }
-        // Restore the contents once no session of the failed generation runs:
-        // its chains read the live handles. Rebuilt sessions hold a copy of
-        // the prior contents, so only then may the captured chains return.
+        // A session that could not be put back runs the candidate's settings,
+        // so the prior contents or policies beside them would be a mix. Leave
+        // it and the sessions below on the candidate, holds and both gates
+        // included: the owner fences and the daemon exits.
+        if !failures.is_empty() {
+            return Err(failures.join("; "));
+        }
+        // Restore the contents now that no session of the failed generation
+        // runs: its chains read the live handles. Rebuilt sessions hold a copy
+        // of the prior contents, so only then may the captured chains return.
         if let Some(prior) = applied.dataset_prior {
             prior.restore();
         }
