@@ -122,6 +122,7 @@ check-update-groups:
 check-session-takeover:
     bash formal/session-takeover/check.sh
 
+
 # Check the pinned developer tooling versions.
 check-devtools:
     python3 scripts/check_developer_tooling.py --self-test
