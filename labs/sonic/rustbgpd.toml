@@ -1,0 +1,25 @@
+[global]
+asn = 65100
+router_id = "10.1.0.10"
+# FRR in the switch's bgp container owns port 179 on every address.
+listen_port = 1179
+listen_addresses = ["127.0.0.2"]
+ebgp_requires_policy = true
+
+[global.telemetry]
+prometheus_addr = "127.0.0.1:9179"
+log_format = "json"
+
+[global.telemetry.grpc_uds]
+path = "/var/lib/rustbgpd/grpc.sock"
+
+# FRR, addressed by the switch's Loopback0.
+[[neighbors]]
+address = "10.1.0.1"
+remote_asn = 65100
+description = "switch-frr"
+hold_time = 90
+families = ["ipv4_unicast"]
+# FRR holds a dynamic neighbor's slot for the whole restart time, and refuses
+# the new session until it ends.
+graceful_restart = false
