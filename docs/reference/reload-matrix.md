@@ -265,6 +265,10 @@ change to what its group gives its members leaves it behind, with what it kept:
 - `rbgp reload` and `rbgp config last-reload` list each under unapplied
   operations as `neighbors.left_running <peer> (<what it kept>)`. The reload is
   still `complete`.
+- If the peer manager does not answer the check in time, the reply says that
+  the daemon could not check, or the reload lists
+  `neighbors.left_running unknown (check not completed)`. The commit or reload
+  stands.
 - The daemon also logs a warning in every case. For `SetPeerGroup` and a gNMI
   `Set`, whose replies have no field for this, only the log names the members.
 

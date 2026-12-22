@@ -3234,18 +3234,19 @@ impl PeerManager {
             .filter(|(peer, managed)| {
                 managed.is_dynamic
                     && managed.enabled
-                    // Ended, with its idle notice still queued.
-                    && !managed.handle().session_end_retention().established
-                    && self.readmitting_range(peer, managed).is_none()
                     && managed
                         .peer_group
                         .as_deref()
                         .is_some_and(|group| *groups.entry(group).or_insert_with(|| changed(group)))
+                    // Ended, with its idle notice still queued.
+                    && !managed.handle().session_end_retention().established
+                    && self.readmitting_range(peer, managed).is_none()
             })
             .collect();
         members.sort_by_key(|(peer, _)| *peer);
         // Whether the policies differ, decided once for each group, AS and
-        // installed policies: the comparison can compile both.
+        // installed policies: the comparison can compile both. Members of many
+        // ASes resolve once for each, bounded by the dynamic neighbor limit.
         let mut compared = Vec::new();
         let kept: Vec<String> = members
             .into_iter()

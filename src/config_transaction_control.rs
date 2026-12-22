@@ -18,6 +18,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, Semaphore, mpsc, oneshot, watch};
 
 use rustbgpd_api::health_probe::DaemonGate;
+use rustbgpd_api::neighbor_observation::PEER_MANAGER_READ_TIMEOUT;
 use rustbgpd_api::owner_publication::{
     OWNER_PUBLICATION_TIMEOUT, dispatch_configured_owner_publication,
 };
@@ -4015,6 +4016,12 @@ fn not_reset(bounce: &DynamicPeerBounceOutcome) -> Vec<String> {
             bounce.not_withdrawn_list()
         ));
     }
+    if bounce.unchecked {
+        sentences.push(
+            "The daemon could not check whether live dynamic sessions that no configured range accepts any more keep their old settings."
+                .to_string(),
+        );
+    }
     sentences
 }
 
@@ -4118,7 +4125,7 @@ async fn commit_peer_session_reshape_locked(
 /// The peer groups whose dynamic members' settings or policies the transaction
 /// changes. Compares the two configs, so a member that is already behind does
 /// not make an unrelated edit concern its group.
-fn changed_dynamic_groups(previous: &Config, candidate: &Config) -> Vec<String> {
+pub(crate) fn changed_dynamic_groups(previous: &Config, candidate: &Config) -> Vec<String> {
     (previous.peer_groups.keys())
         .filter(|name| dynamic_group_changed(previous, candidate, name))
         .cloned()
@@ -4129,7 +4136,9 @@ fn changed_dynamic_groups(previous: &Config, candidate: &Config) -> Vec<String> 
 /// contract: the transaction is already durable, so a command-channel failure
 /// is folded into the outcome's failure list (the affected sessions keep
 /// their running config until they reconnect) instead of failing the commit.
-async fn send_bounce_dynamic_range_peers(
+/// Without ranges it only asks which members of `groups` are left running, and
+/// a manager that does not answer in time does not hold the caller.
+pub(crate) async fn send_bounce_dynamic_range_peers(
     peer_mgr_tx: &mpsc::Sender<PeerManagerCommand>,
     ranges: Vec<DynamicRangeTarget>,
     purge_ranges: Vec<DynamicRangeTarget>,
@@ -4138,7 +4147,24 @@ async fn send_bounce_dynamic_range_peers(
     if ranges.is_empty() && groups.is_empty() {
         return DynamicPeerBounceOutcome::default();
     }
-    let unavailable = |ranges: &[DynamicRangeTarget]| DynamicPeerBounceOutcome {
+    let unchecked = !groups.is_empty();
+    let (reply, answer) = oneshot::channel();
+    let command = PeerManagerCommand::BounceDynamicRangePeers {
+        ranges: ranges.clone(),
+        purge_ranges,
+        groups,
+        reply,
+    };
+    let exchange = async {
+        peer_mgr_tx.send(command).await.ok()?;
+        answer.await.ok()
+    };
+    let outcome = if ranges.is_empty() {
+        (tokio::time::timeout(PEER_MANAGER_READ_TIMEOUT, exchange).await).unwrap_or(None)
+    } else {
+        exchange.await
+    };
+    outcome.unwrap_or_else(|| DynamicPeerBounceOutcome {
         failures: ranges
             .iter()
             .map(|range| {
@@ -4148,25 +4174,9 @@ async fn send_bounce_dynamic_range_peers(
                 )
             })
             .collect(),
+        unchecked,
         ..Default::default()
-    };
-    let (reply_tx, reply_rx) = oneshot::channel();
-    if peer_mgr_tx
-        .send(PeerManagerCommand::BounceDynamicRangePeers {
-            ranges: ranges.clone(),
-            purge_ranges,
-            groups,
-            reply: reply_tx,
-        })
-        .await
-        .is_err()
-    {
-        return unavailable(&ranges);
-    }
-    match reply_rx.await {
-        Ok(outcome) => outcome,
-        Err(_) => unavailable(&ranges),
-    }
+    })
 }
 
 /// Resolved commit set for a peer-group/session reshape transaction: static

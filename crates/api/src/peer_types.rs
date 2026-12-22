@@ -803,6 +803,8 @@ pub struct DynamicPeerBounceOutcome {
     /// Members that ended before their reset, whose routes the changed import
     /// policy withdraws, but the RIB did not confirm it (`"<peer>: <error>"`).
     pub not_withdrawn: Vec<String>,
+    /// The check for [`Self::kept`] got no answer, so there may be some.
+    pub unchecked: bool,
 }
 
 impl DynamicPeerBounceOutcome {

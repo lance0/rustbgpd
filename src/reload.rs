@@ -42,6 +42,7 @@ use crate::config::{
     pin_unreconciled_daemon_runtime_fields,
 };
 use crate::config_persister::ConfigMutation;
+use crate::config_transaction_control::{changed_dynamic_groups, send_bounce_dynamic_range_peers};
 use crate::evpn_runtime_converger::{
     EVPN_REPAIR_NEEDS_RESTART, EvpnRuntimeReloadApply, EvpnRuntimeReloadTerminal,
     EvpnRuntimeRepairNeed,
@@ -4883,6 +4884,15 @@ async fn reload_config_with_tcp_ao_recorded_inner(
     // there bubbles up through the SetPolicy / etc command result
     // handled above, returning an authoritative partial receipt so the
     // failure is surfaced rather than logged-and-forgotten.
+
+    let groups = changed_dynamic_groups(current, &working_config);
+    let left = send_bounce_dynamic_range_peers(peer_mgr_tx, Vec::new(), Vec::new(), groups).await;
+    for member in &left.kept {
+        progress.record_unapplied("neighbors.left_running", member);
+    }
+    if left.unchecked {
+        progress.record_unapplied("neighbors.left_running", "unknown (check not completed)");
+    }
 
     info!("config reload complete");
     acknowledged_reload(
@@ -11423,6 +11433,103 @@ remote_asn = 65030
         assert_eq!(calls.len(), 1);
     }
 
+    /// The sequential route applies a group edit step by step, and its record
+    /// names a member that the finished reload leaves running, or says that
+    /// the check got no answer.
+    #[tokio::test]
+    async fn complete_sequential_record_names_a_member_left_running() {
+        let initial = format!("{}\n[peer_groups.edge]\nhold_time = 90\n", baseline_toml());
+        // The neighbor MD5 change keeps the candidate on the sequential route.
+        let desired = initial
+            .replace(
+                "remote_asn = 65002\nhold_time = 90",
+                "remote_asn = 65002\nhold_time = 90\nmd5_password = \"secret\"",
+            )
+            .replace(
+                "[peer_groups.edge]\nhold_time = 90",
+                "[peer_groups.edge]\nhold_time = 45",
+            );
+        let current = load_config_from_toml("sequential-left", &initial);
+        let path = unique_temp_path("sequential-left-running");
+        std::fs::write(&path, desired).unwrap();
+        for answered in [true, false] {
+            let (peer_mgr_tx, mut peer_mgr_rx) = mpsc::channel(8);
+            let mock = tokio::spawn(async move {
+                while let Some(command) = peer_mgr_rx.recv().await {
+                    match command {
+                        PeerManagerCommand::SequentialSetPeerGroup { reply, .. } => {
+                            let _ = reply.send(OwnedCatalogMutationOutcome::Success);
+                        }
+                        PeerManagerCommand::ReconcilePeers { changed, reply, .. } => {
+                            let effects = changed.into_iter().map(|peer| {
+                                PeerReconcileEffect::Replaced(
+                                    rustbgpd_api::peer_types::PeerKey::new(
+                                        peer.address,
+                                        peer.interface,
+                                    ),
+                                )
+                            });
+                            let _ = reply.send(rustbgpd_api::peer_types::PeerReconcileOutcome {
+                                effects: effects.collect(),
+                                ..Default::default()
+                            });
+                        }
+                        PeerManagerCommand::BounceDynamicRangePeers {
+                            ranges,
+                            groups,
+                            reply,
+                            ..
+                        } if answered => {
+                            assert!(ranges.is_empty(), "a reload resets no member");
+                            assert_eq!(groups, ["edge"]);
+                            let _ =
+                                reply.send(rustbgpd_api::peer_types::DynamicPeerBounceOutcome {
+                                    kept: vec!["10.0.0.9 (session settings)".into()],
+                                    ..Default::default()
+                                });
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            let (internal_tx, generation) = spawn_generation_mock(vec![], None);
+            let trace: SighupReloadTraceHandle = Arc::default();
+            let authority = reload_config_recorded_with_internal(
+                path.to_str().unwrap(),
+                &current,
+                current.global.telemetry.grpc_tcp.as_ref(),
+                current.global.telemetry.grpc_uds.as_ref(),
+                &peer_mgr_tx,
+                Some(&internal_tx),
+                None,
+                None,
+                Some(Arc::clone(&trace)),
+                None,
+            )
+            .await
+            .expect("the reload is applied");
+            drop((internal_tx, peer_mgr_tx));
+            mock.await.unwrap();
+            assert!(generation.await.unwrap().is_empty(), "stays sequential");
+            let record = crate::last_sighup_record(
+                std::time::SystemTime::now(),
+                &Ok(Ok(authority)),
+                &trace.lock().unwrap(),
+            );
+            assert_eq!(record.outcome, "complete");
+            let unapplied: Vec<_> = (record.unapplied.iter())
+                .map(|effect| (effect.bucket.as_str(), effect.target.as_str()))
+                .collect();
+            let want = if answered {
+                "10.0.0.9 (session settings)"
+            } else {
+                "unknown (check not completed)"
+            };
+            assert_eq!(unapplied, [("neighbors.left_running", want)]);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
     /// The sequential route applies a group edit through the `SetPeerGroup`
     /// definition, so the group's config-file-only fields must survive it,
     /// and a candidate that changes one of them must be rejected before any
@@ -13670,6 +13777,11 @@ tcp_ao = [
                             ..Default::default()
                         });
                     }
+                    PeerManagerCommand::BounceDynamicRangePeers { ranges, reply, .. } => {
+                        assert!(ranges.is_empty(), "a reload resets no member");
+                        let _ = reply
+                            .send(rustbgpd_api::peer_types::DynamicPeerBounceOutcome::default());
+                    }
                     other => panic!("unexpected sequential command: {}", cmd_tag(&other)),
                 }
             }
@@ -14061,6 +14173,11 @@ tcp_ao = [
                             failures,
                             ..Default::default()
                         });
+                    }
+                    PeerManagerCommand::BounceDynamicRangePeers { ranges, reply, .. } => {
+                        assert!(ranges.is_empty(), "a reload resets no member");
+                        let _ = reply
+                            .send(rustbgpd_api::peer_types::DynamicPeerBounceOutcome::default());
                     }
                     other => panic!("unexpected sequential command: {}", cmd_tag(&other)),
                 }

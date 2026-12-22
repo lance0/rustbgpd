@@ -8519,8 +8519,12 @@ impl PeerManager {
             }
         }
         self.metrics.record_policy_generation_loaded();
-        self.replace_current_config(next_config);
+        let previous = self.replace_current_config(next_config);
         self.reconcile_stale_dynamic_max_prefix_restarts();
+        // A member that waits for a session change does not take a policy.
+        self.members_left_running(|name| {
+            crate::config::dynamic_group_changed(&previous, &self.current_config, name)
+        });
         Ok(applied)
     }
 
@@ -9477,7 +9481,11 @@ impl PeerManager {
             let outcome = self
                 .apply_peer_group_hot_change(event, next_config, &name, cohort)
                 .await;
-            return self.settle_group_policies(policy_priors, outcome).await;
+            let outcome = self.settle_group_policies(policy_priors, outcome).await;
+            if matches!(outcome, OwnedCatalogMutationOutcome::Success) {
+                self.members_left_running(|group| group == name);
+            }
+            return outcome;
         }
 
         // Install before the first live policy edit or delete/re-add. A

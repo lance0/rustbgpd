@@ -277,6 +277,70 @@ async fn set_peer_group_logs_a_member_it_leaves_on_its_old_settings() {
     }
 }
 
+/// Run one catalog mutation and return what it logged.
+async fn logged(mgr: &mut PeerManager, mutation: OwnedCatalogMutation) -> String {
+    let log = CapturedLog::default();
+    let guard = log.install();
+    let (reply, outcome) = oneshot::channel();
+    let command = PeerManagerCommand::OwnedCatalogMutation { mutation, reply };
+    let _ = Box::pin(mgr.dispatch_command(command)).await;
+    let outcome = outcome.await.unwrap();
+    drop(guard);
+    assert!(
+        matches!(outcome, OwnedCatalogMutationOutcome::Success),
+        "{outcome:?}"
+    );
+    log.text()
+}
+
+/// A member that waits for an earlier session edit does not take a policy
+/// either, whichever edit brings it. A repeated edit changes nothing, so it
+/// logs nothing.
+#[tokio::test]
+async fn a_policy_edit_names_a_member_that_waits_for_an_earlier_session_edit() {
+    let set_group = |group: &crate::config::PeerGroupConfig| OwnedCatalogMutation::SetPeerGroup {
+        name: "edge".into(),
+        definition: Box::new(crate::policy_admin::config_peer_group_to_api(group)),
+    };
+    for edit in [
+        "group policy",
+        "group policy and limit",
+        "policy definition",
+    ] {
+        let deny_all = "[policy.definitions.deny-all]\ndefault_action = \"deny\"\n";
+        let config = range_config_with("permit-all", deny_all);
+        let (mut f, _socket) = Box::pin(range_client(config)).await;
+        f.mgr.delete_dynamic_range("127.0.0.0/24").unwrap();
+        let mut group = f.mgr.current_config.peer_groups["edge"].clone();
+        group.hold_time = Some(45);
+        let text = logged(&mut f.mgr, set_group(&group)).await;
+        assert!(text.contains("127.0.0.7 (session settings)"), "{text}");
+
+        let denied = range_config_with("permit-all", deny_all);
+        let denied = crate::policy_admin::named_policy_from_config(&denied, "deny-all").unwrap();
+        let mutation = || {
+            if edit == "policy definition" {
+                return OwnedCatalogMutation::SetPolicy {
+                    name: "permit-all".into(),
+                    definition: Box::new(denied.clone()),
+                };
+            }
+            let mut group = group.clone();
+            group.export_policy_chain = vec!["deny-all".into()];
+            if edit == "group policy and limit" {
+                group.max_prefixes = Some(1000);
+            }
+            set_group(&group)
+        };
+        let text = logged(&mut f.mgr, mutation()).await;
+        let named = "127.0.0.7 (policy and session settings)";
+        assert_eq!(text.matches(named).count(), 1, "{edit}: {text}");
+        let text = logged(&mut f.mgr, mutation()).await;
+        assert!(!text.contains("127.0.0.7"), "{edit}, repeated: {text}");
+        f.rib_task.abort();
+    }
+}
+
 /// The member's session ends after the commit, with its idle notice handled by
 /// then or still queued. It keeps nothing, so the reply does not name it.
 #[tokio::test]
