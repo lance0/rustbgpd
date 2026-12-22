@@ -39,8 +39,10 @@ Alive(x) == x.s.fsm # "dead"
 Room(x) == Alive(x) /\ Len(x.s.q) < Size
 Full(x) == Alive(x) /\ Len(x.s.q) = Size
 Push(x, c) == [x EXCEPT !.s.q = Append(@, c), !.g.overtook = @ \/ (c = "Start" /\ x.s.late)]
-\* A new session under the same neighbor has a queue of its own.
-Renew(x) == [x EXCEPT !.s = [Fresh EXCEPT !.low = x.s.low], !.b.retry = "none", !.r.same = FALSE]
+\* A new session under the same neighbor has a queue of its own. It loses the
+\* import-change ownership of a walk in progress.
+Renew(x) == [x EXCEPT !.s = [Fresh EXCEPT !.low = x.s.low], !.b.retry = "none",
+                      !.r.same = FALSE, !.r.orig = FALSE]
 
 ----
 \* BFD, as the manager sees it.
@@ -157,6 +159,9 @@ Crash == /\ Alive(St) /\ n.present /\ ~CrashLatched(St) /\ Len(s.notes) < 2
 ----
 \* Notices, handled between any two manager steps, also during a reload.
 
+\* The walk is rolling back an import change of this neighbor.
+RollingBackImport(x) ==
+    x.r.pc \in {"undo", "settle"} /\ x.r.kind = "import" /\ x.r.changed
 Notice(kinds) == r.pc # "undone" /\ s.notes # <<>> /\ Head(s.notes) \in kinds
 
 BreachNotice ==   \* MaxPrefixExceeded in handle_one_session_notification
@@ -174,6 +179,7 @@ BreachNotice ==   \* MaxPrefixExceeded in handle_one_session_notification
 
 CrashNotice ==   \* handle_session_task_exit
     /\ Notice({"crash"})
+    /\ ~(RollingBackImport(St) /\ Rule("hold-owned-exit"))
     /\ LET retried == b.retry = "Start"
            x == [Renew(St) EXCEPT !.n.crashes = @ + 1]
            again == SetBfd(x, FALSE)
@@ -186,6 +192,14 @@ CrashNotice ==   \* handle_session_task_exit
               ELSE IF Reloading(St) THEN [again EXCEPT !.b.retry = IF retried THEN "Start" ELSE "none"]
               ELSE IF retried \/ b.hold # "failure" THEN Release(again)
               ELSE again)
+
+\* hold_for_owned_walk for a primary exit during the rollback of this
+\* neighbor's changed import: the crash is not counted and the session is
+\* not replaced until the walk ends.
+HoldExit ==
+    /\ RollingBackImport(St) /\ Rule("hold-owned-exit")
+    /\ ~r.held /\ Notice({"crash"})
+    /\ Set([St EXCEPT !.s.notes = Tail(@), !.r.held = TRUE, !.r.exit_held = TRUE])
 
 ----
 \* The operator, and the countdown's timer. Both wait for a reload to end.
@@ -254,7 +268,10 @@ NoReload == [
     latch |-> "none", crashes |-> 0, hold |-> "none",           \* before it
     saved |-> "none",                                           \* latch at this neighbor's step
     same |-> FALSE, tight |-> FALSE, failed |-> FALSE,          \* LimitRollback
-    want |-> FALSE, owed |-> FALSE, genuine |-> FALSE, busy |-> FALSE]   \* for the properties
+    want |-> FALSE, owed |-> FALSE, genuine |-> FALSE, busy |-> FALSE,   \* for the properties
+    imp |-> FALSE, changed |-> FALSE, orig |-> FALSE,                    \* import rollback
+    held |-> FALSE,                                      \* walk owns the notice
+    exit_held |-> FALSE, crash_at_undo |-> 0, attested |-> FALSE]  \* history for the properties
 Steps == IF r.kind = "other" THEN {} ELSE IF r.kind = "hot" /\ r.low THEN {"limit", "main"} ELSE {"main"}
 
 Begin ==
@@ -264,10 +281,11 @@ Begin ==
         /\ kind \in {"other", "remove", "add"} => ~low /\ timed = n.every
         /\ kind \in {"other", "remove"} => down = n.down
         /\ kind = "hot" => low \/ down # n.down \/ timed # n.every
+        /\ kind = "import" => ~low /\ down = n.down /\ timed = n.every
         /\ Set([St EXCEPT !.r = [NoReload EXCEPT
                 !.pc = "apply", !.kind = kind, !.low = low, !.down = down, !.timed = timed,
                 !.present = n.present, !.enabled = n.enabled, !.admin = n.down, !.every = n.every,
-                !.latch = n.latch, !.crashes = n.crashes, !.hold = b.hold,
+                !.latch = n.latch, !.crashes = n.crashes, !.hold = b.hold, !.imp = n.imp,
                 !.same = kind = "hot" /\ low, !.want = g.want, !.owed = g.owed]])
 
 Did(x, step) == [x EXCEPT !.r.done = @ \cup {step}]
@@ -298,6 +316,13 @@ ApplyHot ==
           /\ starts => CanStart(St)
           /\ Set(Did(IF stops THEN Want(Disable(x), FALSE)
                      ELSE IF starts THEN StartEnabled(y, FALSE) ELSE y, "main"))
+
+\* update_runtime_policies_for_peer_key: capture the session that changed the
+\* import; only it can attest the import's undo.
+ApplyImport ==
+    /\ Forward("import")
+    /\ Answers
+    /\ Set(Did([St EXCEPT !.n.imp = ~r.imp, !.r.changed = TRUE, !.r.orig = TRUE], "main"))
 
 \* reconfigure_peer: no latch is lifted, and its countdown ends.
 Replace(x, asked) == Add(Detach(x), asked)
@@ -332,11 +357,21 @@ Commit ==
            notes == [i \in DOMAIN y.s.notes |-> IF y.s.notes[i] = "tight" THEN "breach" ELSE y.s.notes[i]]
        IN Set([y EXCEPT !.r = NoReload, !.s.low = FALSE, !.s.notes = notes])
 
-Fail == r.pc = "apply" /\ Set([St EXCEPT !.r.pc = "undo"])
+Fail == r.pc = "apply" /\ Set([St EXCEPT !.r.pc = "undo",
+                                      !.r.crash_at_undo = IF r.kind = "import" THEN n.crashes ELSE 0])
 
 UndoLimit ==
     /\ r.pc = "undo" /\ "limit" \in r.done /\ Answers
     /\ Set(Undid([St EXCEPT !.s.low = FALSE], "limit"))
+
+\* restore_resolved_policies: the original session must still be the
+\* neighbor's session for the import undo to be attested.
+UndoImport ==
+    /\ Back("import")
+    /\ Answers \/ r.held
+    /\ (r.orig \/ ~Rule("original-attests-undo"))
+    \* Record who answered here. A later replacement cannot change that answer.
+    /\ Set(Undid([St EXCEPT !.n.imp = r.imp, !.r.attested = r.orig], "main"))
 
 \* The captured prior restores exactly the captured admin state, and a latch
 \* gets its countdown back (restore_max_prefix_latch).
@@ -372,6 +407,14 @@ Abort ==   \* abort_bfd_reload
            x == Publish([St EXCEPT !.b.hold = hold])
        IN Set(IF owes THEN Release(x) ELSE x)
 
+\* end_owned_walk puts a held primary exit back on the notification channel.
+ReturnHeld(x) ==
+    IF ~x.r.held THEN x
+    ELSE [x EXCEPT !.r.held = FALSE,
+                   !.s.notes = CASE ~Rule("return-held-exit") -> @
+                                 [] ~Rule("return-held-once") -> Append(Append(@, "crash"), "crash")
+                                 [] OTHER -> Append(@, "crash")]
+
 \* finish_limit_rollback. The session queued every breach under the
 \* candidate's limits before it answered the undo, so all are handled first.
 Settle ==
@@ -387,7 +430,8 @@ Settle ==
                 ELSE IF Withhold(y) \/ y.b.hold # "none" THEN Mark(SetBfd(on, FALSE), "initial")
                 ELSE IF Room(y) THEN SetBfd(Push(on, "Start"), FALSE)
                 ELSE [x EXCEPT !.r.busy = TRUE]
-       IN Set([z EXCEPT !.r.pc = "undone", !.g.want = z.r.want, !.g.owed = z.r.owed])
+       IN LET w == ReturnHeld(z)
+          IN Set([w EXCEPT !.r.pc = "undone", !.g.want = w.r.want, !.g.owed = w.r.owed])
 Finish == r.pc = "undone" /\ Set([St EXCEPT !.r = NoReload])
 
 ----
@@ -395,7 +439,7 @@ Init ==
     /\ mode \in Modes
     /\ \E every \in BOOLEAN :
         n = [present |-> FALSE, enabled |-> FALSE, down |-> FALSE, every |-> every,
-             latch |-> "none", crashes |-> 0]
+             imp |-> FALSE, latch |-> "none", crashes |-> 0]
     /\ s = Fresh
     /\ b = [off |-> TRUE, up |-> FALSE, msg |-> "none", hold |-> "none", retry |-> "none"]
     /\ r = NoReload
@@ -403,16 +447,16 @@ Init ==
 
 Next ==
     \/ Take \/ LateStop \/ Connect \/ Drop \/ Breach \/ Crash
-    \/ BreachNotice \/ CrashNotice
+    \/ BreachNotice \/ CrashNotice \/ HoldExit
     \/ Enable \/ DisableByOperator \/ Delete \/ ReAdd \/ Timer
     \/ BfdUp \/ BfdDown \/ BfdFail \/ BfdRevoke \/ BfdNotice \/ BfdRetry
-    \/ Begin \/ ApplyLimit \/ ApplyHot \/ ApplyReplace \/ ApplyRemove \/ ApplyAdd \/ Commit
-    \/ Fail \/ UndoLimit \/ UndoHot \/ UndoReplace \/ UndoRemove \/ UndoAdd \/ Abort \/ Settle \/ Finish
+    \/ Begin \/ ApplyLimit \/ ApplyHot \/ ApplyImport \/ ApplyReplace \/ ApplyRemove \/ ApplyAdd \/ Commit
+    \/ Fail \/ UndoLimit \/ UndoHot \/ UndoImport \/ UndoReplace \/ UndoRemove \/ UndoAdd \/ Abort \/ Settle \/ Finish
 \* Fairness is for Restarts only. The session takes commands, the late stop
 \* gets its turn, and the manager handles notices and finishes a reload. A due
 \* countdown is served between two reloads, however many there are.
-Reload == \/ ApplyLimit \/ ApplyHot \/ ApplyReplace \/ ApplyRemove \/ ApplyAdd \/ Commit
-          \/ UndoLimit \/ UndoHot \/ UndoReplace \/ UndoRemove \/ UndoAdd \/ Abort \/ Settle \/ Finish
+Reload == \/ ApplyLimit \/ ApplyHot \/ ApplyImport \/ ApplyReplace \/ ApplyRemove \/ ApplyAdd \/ Commit
+          \/ UndoLimit \/ UndoHot \/ UndoImport \/ UndoReplace \/ UndoRemove \/ UndoAdd \/ Abort \/ Settle \/ Finish
 Fairness == /\ WF_vars(Take) /\ WF_vars(LateStop) /\ WF_vars(BreachNotice) /\ WF_vars(CrashNotice)
             /\ WF_vars(Reload) /\ SF_vars(Timer)
 Spec == Init /\ [][Next]_vars /\ Fairness
@@ -452,4 +496,21 @@ OneAttempt == Idle /\ n.present => (n.latch = "armed" /\ ~CrashLatched(St) <=> g
 \*    The countdown ends in an attempt or in an operator's decision. It cannot
 \*    be put off forever.
 Restarts == n.latch = "armed" ~> n.latch # "armed"
+\* 6. While a changed import is being rolled back, the walk owns the
+\*    neighbor's task exit: it counts no crash and replaces no session.
+ExitHeld ==
+    /\ (r.held => RollingBackImport(St))
+    /\ (r.exit_held /\ r.pc \in {"undo", "settle"} => (r.held /\ ~Alive(St) /\ s.notes = <<>>))
+    /\ (RollingBackImport(St) => n.crashes = r.crash_at_undo)
+\* 7. The walk returns a held exit exactly once, after it ends, for the
+\*    next handler.
+ExitReturned ==
+    (r.pc = "undone" /\ r.exit_held) =>
+        /\ ~r.held
+        /\ s.notes = <<"crash">>
+\* 8. Only the session that changed the import attests its undo.
+ImportOriginal ==
+    (r.pc \in {"undo", "settle", "undone"} /\ r.changed /\ "main" \notin r.done) =>
+        /\ r.attested
+        /\ n.imp = r.imp
 ====
