@@ -314,6 +314,9 @@ resolved.
   Otherwise the helper clears the stale route at IPv4 End-of-RIB.
   IPv6 withdrawals still work without a local IPv6 next hop, including
   when the helper negotiates Add-Path.
+  A helper that had Add-Path and reconnects without it can also keep the
+  deleted route until End-of-RIB, because the new session cannot name the
+  old path ID.
 
 - **A GR helper can keep a deleted RTBH whose prefix still has another
   route until End-of-RIB.** This applies after a planned restart, when a
