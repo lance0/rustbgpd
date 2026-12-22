@@ -157,7 +157,9 @@ pub struct BumPortFlagPlan {
 ///
 /// A bridge with a `Ready` row gets a plan for every CE-facing port, with
 /// `allow_all` where no row suppresses. The first pass after a restart then
-/// repairs ports that an earlier daemon left suppressed.
+/// repairs ports that an earlier daemon left suppressed. After an interrupted
+/// link dump only the ports of `Ready` rows get a plan, because another port
+/// may belong to a row that is not ready.
 #[must_use]
 pub fn compute_flag_plan(
     rows: &[BumEnforcementStatus],
@@ -170,7 +172,9 @@ pub fn compute_flag_plan(
         if row.readiness != BumEnforcementReadiness::Ready {
             continue;
         }
-        if let Some(link) = snapshot.links.get(&row.bridge) {
+        if !snapshot.link_dump_incomplete
+            && let Some(link) = snapshot.links.get(&row.bridge)
+        {
             for &ifindex in &link.ce_port_ifindexes {
                 by_ifindex
                     .entry(ifindex)

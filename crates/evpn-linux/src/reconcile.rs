@@ -18475,6 +18475,148 @@ mod accepted_probe_tests {
         }
     }
 
+    /// An interrupted link dump leaves out the port of one segment and shows
+    /// the other ports of its bridge. The missing port may still be there, so
+    /// no flags change until a complete dump.
+    #[tokio::test(start_paused = true)]
+    async fn partial_link_dump_does_not_move_suppression_to_another_port() {
+        use crate::bum_filter::{BumPortFlags, ObservedBumPortFlags};
+        use rustbgpd_evpn::DfRole;
+
+        let suppress = BumPortFlags::suppress_all();
+        let allow = BumPortFlags::allow_all();
+        let show_ports = |handle: &crate::in_memory::InMemoryHandle, ports: &[(&str, u32)]| {
+            let ifindexes = ports.iter().map(|&(_, ifindex)| ifindex).collect();
+            handle.set_links(port_test_bridge_links("br100", ifindexes));
+            for name in ["eth2", "eth3", "eth4"] {
+                handle.remove_bridge_port(name);
+            }
+            let written = handle.bum_port_flags();
+            for &(name, ifindex) in ports {
+                handle.set_bridge_port_with_flags(
+                    name,
+                    ifindex,
+                    Some(crate::ac_gate::BR_STATE_FORWARDING),
+                    ObservedBumPortFlags::from_flags(*written.get(&ifindex).unwrap_or(&allow)),
+                );
+            }
+        };
+        let (eth2, eth3, eth4) = (("eth2", 10), ("eth3", 11), ("eth4", 12));
+        // Segments by port, role and drain, the ports that the partial dump
+        // shows, and the ports that every pass must suppress.
+        let cases = [
+            (
+                vec![("eth2", DfRole::NonDf, false)],
+                vec![eth3, eth4],
+                vec![10],
+            ),
+            (
+                vec![("eth2", DfRole::NonDf, true)],
+                vec![eth3, eth4],
+                vec![10],
+            ),
+            (
+                vec![("eth2", DfRole::NonDf, false), ("eth3", DfRole::Df, false)],
+                vec![eth3, eth4],
+                vec![10],
+            ),
+            // The missing port belongs to a forwarder. The drained segment
+            // must not give way on its own port.
+            (
+                vec![
+                    ("eth2", DfRole::NonDf, true),
+                    ("eth3", DfRole::Df, false),
+                    ("eth4", DfRole::Df, false),
+                ],
+                vec![eth2, eth4],
+                vec![10],
+            ),
+        ];
+        for (segments, partial, suppressed) in cases {
+            let dp = crate::in_memory::InMemoryDataplane::new();
+            let handle = dp.handle();
+            show_ports(&handle, &[eth2, eth3, eth4]);
+            let mut bum = rustbgpd_evpn::BumEnforcementTable::new();
+            for (seed, &(port, role, drained)) in (1..).zip(&segments) {
+                let row = bum.insert(
+                    rustbgpd_evpn::EthernetSegmentIdentifier::new([seed; 10]),
+                    EvpnInstanceId::new(100).unwrap(),
+                    role,
+                    "br100".to_string(),
+                );
+                row.port = Some(port.to_string());
+                row.drained = drained;
+            }
+            let mut intent = DataplaneIntent::empty();
+            intent.bum_enforcement = Arc::new(bum);
+            let (mut actor, _intent_tx) = port_test_actor(dp, intent);
+            actor.reconcile_once_for_test().await;
+            let expected: BTreeMap<_, _> = [10, 11, 12]
+                .map(|port| {
+                    let flags = if suppressed.contains(&port) {
+                        suppress
+                    } else {
+                        allow
+                    };
+                    (port, flags)
+                })
+                .into();
+            assert_eq!(handle.bum_port_flags(), expected, "{segments:?}");
+            assert_eq!(actor.state.last_bum_plan, expected, "{segments:?}");
+            let writes = handle.apply_count();
+
+            show_ports(&handle, &partial);
+            handle.set_link_dump_incomplete(true);
+            for _ in 0..2 {
+                actor.reconcile_once_for_test().await;
+                assert_eq!(handle.bum_port_flags(), expected, "{segments:?}");
+                assert_eq!(handle.apply_count(), writes, "{segments:?}");
+                assert_eq!(actor.state.last_bum_plan, expected, "{segments:?}");
+                tokio::time::advance(Duration::from_secs(1)).await;
+            }
+
+            // The kernel turned flooding on for every port meanwhile. The next
+            // complete dump finds each port and writes the suppression again.
+            show_ports(&handle, &[eth2, eth3, eth4]);
+            report_flooding(&handle);
+            handle.set_link_dump_incomplete(false);
+            actor.reconcile_once_for_test().await;
+            assert_eq!(handle.bum_port_flags(), expected, "{segments:?}");
+            assert_eq!(handle.apply_count(), writes + 1, "{segments:?}");
+        }
+    }
+
+    /// Once a complete dump lacks the segment's port, the row covers every port
+    /// that is left.
+    #[tokio::test(start_paused = true)]
+    async fn removed_segment_port_moves_suppression_after_a_complete_dump() {
+        let dp = crate::in_memory::InMemoryDataplane::new();
+        let handle = dp.handle();
+        handle.set_links(port_test_bridge_links("br100", vec![10, 11]));
+        handle.set_bridge_port("eth2", 10, Some(crate::ac_gate::BR_STATE_FORWARDING));
+        handle.set_bridge_port("eth3", 11, Some(crate::ac_gate::BR_STATE_FORWARDING));
+        let mut intent = bum_intent_for_bridge("br100", rustbgpd_evpn::DfRole::NonDf);
+        let mut bum = rustbgpd_evpn::BumEnforcementTable::clone(&intent.bum_enforcement);
+        let row = bum.iter().next().unwrap().clone();
+        bum.insert(row.esi, row.vni, row.role, row.bridge).port = Some("eth2".to_string());
+        intent.bum_enforcement = Arc::new(bum);
+        let (mut actor, _intent_tx) = port_test_actor(dp, intent);
+        actor.reconcile_once_for_test().await;
+
+        handle.set_links(port_test_bridge_links("br100", vec![11]));
+        handle.remove_bridge_port("eth2");
+        for (incomplete, eth3) in [
+            (true, crate::bum_filter::BumPortFlags::allow_all()),
+            (false, crate::bum_filter::BumPortFlags::suppress_all()),
+        ] {
+            handle.set_link_dump_incomplete(incomplete);
+            actor.reconcile_once_for_test().await;
+            assert_eq!(handle.bum_port_flags()[&11], eth3);
+        }
+        let ports: Vec<_> = actor.state.last_bum_plan.keys().copied().collect();
+        assert_eq!(ports, [11]);
+    }
+
     /// Sets the flood flags that the fake kernel reports for `eth2` (ifindex 10).
     fn report_flood_flags(
         handle: &crate::in_memory::InMemoryHandle,
