@@ -1618,9 +1618,11 @@ grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
   localhost:50051 rustbgpd.v1.NeighborService/RefreshOutbound
 ```
 
-`scheduled: true` means the RIB accepted the refresh pass; resulting updates
-were enqueued or retained for the ordinary dirty-retry path. It does not
-confirm writer drain or remote receipt.
+`scheduled: true` means the RIB accepted the refresh pass. For an eligible
+[unicast group member](rib-lifecycle.md#receiver-falls-behind), the RIB
+replies after resending in pages, handing off the remaining work to
+recovery, or losing the session. Success does not confirm writer drain
+or remote receipt.
 Unknown peers return `NOT_FOUND`; managed peers without an active outbound RIB
 registration return `FAILED_PRECONDITION`.
 

@@ -980,6 +980,21 @@ against what it holds.
   owes withdrawals, or 64 paced replays already running. A reconcile that
   falls back after it starts counts once. A selection hold is not counted.
 
+**Graceful shutdown and `refresh-out`.** A graceful shutdown toggle or
+`rbgp neighbor PEER refresh-out` resends even unchanged routes. For a
+settled, writable unicast group member eligible for the paged resync
+above, the RIB first records the keys the member holds, then resends in
+pages. The first step can still walk the whole group table. Other peers'
+updates can run between pages. A route that no longer fits after adding
+the graceful shutdown community is withdrawn. There is no new End-of-RIB.
+
+The background refresher waits for one member at a time, including while
+its session processes a page. It moves on when the replay ends, the
+session ends, or a full channel or recovery takes over the remaining work.
+The toggle itself does not wait for those replays. A mixed-family session
+or one with an outbound prefix limit still uses the whole-table path.
+Peer ROUTE-REFRESH and `replay-out` are separate operations.
+
 Before an ordinary pass changes a group's unicast table, it records the
 previously admitted keys for clean members whose writers are full. For one
 eligible member without route-server controls, the RIB can mark all keys

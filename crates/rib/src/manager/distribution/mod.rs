@@ -12272,6 +12272,9 @@ impl RibManager {
             self.mark_outbound_dirty(peer);
         }
         self.set_selection_partial_caught_up(peer, false);
+        let Err(reply) = self.try_paged_refresh(peer, reply) else {
+            return;
+        };
         self.force_outbound_peers.insert(peer);
         self.refresh_eor_retry(peer);
         self.distribute_scoped_resync([peer], HashMap::new(), false);
