@@ -1802,16 +1802,18 @@ async fn reap_or_report_adopted<F>(
     if adoption.pending.is_empty() {
         return;
     }
+    let mut adopted = Vec::new();
     if !ownership.available {
         for &prefix in &adoption.pending {
             if desired.contains(&prefix) || owned.contains_key(&prefix) {
                 continue;
             }
-            upsert_blackhole_status(
-                statuses,
-                adopted_failure_status(prefix, "ownership_state_unavailable"),
-            );
+            adopted.push(adopted_failure_status(
+                prefix,
+                "ownership_state_unavailable",
+            ));
         }
+        replace_statuses(statuses, adopted);
         return;
     }
     let reapable = tokio::time::Instant::now() >= adoption.reap_after;
@@ -1826,20 +1828,17 @@ async fn reap_or_report_adopted<F>(
         }
         // The row can still be there, so say that it waits for a later dump.
         if presences.get(&prefix) != Some(&KernelRoutePresence::Marker) {
-            upsert_blackhole_status(statuses, adopted_failure_status(prefix, "remove_deferred"));
+            adopted.push(adopted_failure_status(prefix, "remove_deferred"));
             continue;
         }
         if !reapable {
-            upsert_blackhole_status(
-                statuses,
-                BlackholeStatus {
-                    prefix,
-                    peer: unspecified_peer(prefix),
-                    peer_interface: None,
-                    state: BlackholeState::Installed,
-                    reason: "adopted_pending_reap".to_string(),
-                },
-            );
+            adopted.push(BlackholeStatus {
+                prefix,
+                peer: unspecified_peer(prefix),
+                peer_interface: None,
+                state: BlackholeState::Installed,
+                reason: "adopted_pending_reap".to_string(),
+            });
             continue;
         }
         reap.push(prefix);
@@ -1860,25 +1859,23 @@ async fn reap_or_report_adopted<F>(
                 );
             }
             Removal::KernelFailed => {
-                upsert_blackhole_status(statuses, adopted_failure_status(prefix, "reap_failed"));
+                adopted.push(adopted_failure_status(prefix, "reap_failed"));
             }
             Removal::Unknown => {
-                upsert_blackhole_status(statuses, adopted_failure_status(prefix, "remove_unknown"));
+                adopted.push(adopted_failure_status(prefix, "remove_unknown"));
             }
             Removal::Unresponsive => {
-                upsert_blackhole_status(
-                    statuses,
-                    adopted_failure_status(prefix, "kernel_unresponsive"),
-                );
+                adopted.push(adopted_failure_status(prefix, "kernel_unresponsive"));
             }
             Removal::OwnershipUnavailable => {
-                upsert_blackhole_status(
-                    statuses,
-                    adopted_failure_status(prefix, "ownership_state_unavailable"),
-                );
+                adopted.push(adopted_failure_status(
+                    prefix,
+                    "ownership_state_unavailable",
+                ));
             }
         }
     }
+    replace_statuses(statuses, adopted);
 }
 
 fn adopted_failure_status(prefix: Prefix, reason: &str) -> BlackholeStatus {
@@ -1891,15 +1888,15 @@ fn adopted_failure_status(prefix: Prefix, reason: &str) -> BlackholeStatus {
     }
 }
 
-fn upsert_blackhole_status(statuses: &mut Vec<BlackholeStatus>, status: BlackholeStatus) {
-    if let Some(existing) = statuses
-        .iter_mut()
-        .find(|existing| existing.prefix == status.prefix)
-    {
-        *existing = status;
-    } else {
-        statuses.push(status);
-    }
+/// Add the rows of `new`, in place of any earlier row for the same prefix.
+fn replace_statuses(statuses: &mut Vec<BlackholeStatus>, new: Vec<BlackholeStatus>) {
+    let replaced: HashSet<Prefix> = new.iter().map(|status| status.prefix).collect();
+    statuses.retain(|status| {
+        #[cfg(test)]
+        tests::STATUS_ROWS_READ.set(tests::STATUS_ROWS_READ.get() + 1);
+        !replaced.contains(&status.prefix)
+    });
+    statuses.extend(new);
 }
 
 /// Adopted rows have no announcing peer; status rows use the
@@ -2604,6 +2601,11 @@ pub(super) mod tests {
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     };
+
+    thread_local! {
+        /// Status rows that a pass compared with the adopted prefixes.
+        pub(super) static STATUS_ROWS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 
     /// Fake kernel: `installed` holds marker rows (ours or crash
     /// leftovers — the dump cannot tell), `foreign` holds non-marker
@@ -7133,6 +7135,37 @@ pub(super) mod tests {
         pass(&mut state, &mut fib, Vec::new()).await;
         assert_eq!(fib.remove_calls, [prefix]);
         assert!(state.ownership.prefixes.is_empty());
+    }
+
+    /// A crash after the receipt write and before the installs leaves a
+    /// receipt whose rows are all missing. Reporting them reads each earlier
+    /// status row once, however many there are.
+    /// Mutation-red: a search of the rows for each prefix reads 500 of them per
+    /// prefix at 1,000, and more with every prefix added.
+    #[tokio::test]
+    async fn missing_receipt_rows_are_reported_with_flat_work_per_prefix() {
+        for count in [1_000_u32, 8_000] {
+            let prefixes: Vec<Prefix> = (0..count)
+                .map(|i| Prefix::V4(Ipv4Prefix::new(Ipv4Addr::from(0x0a00_0000 + i), 32)))
+                .collect();
+            // Every second prefix already has a row: an iBGP route asks for it.
+            let routes = prefixes.iter().step_by(2).map(|&prefix| {
+                route(
+                    prefix,
+                    RouteOrigin::Ibgp,
+                    vec![rustbgpd_wire::COMMUNITY_BLACKHOLE],
+                )
+            });
+            let mut state = state_with_receipt(prefixes.iter().copied());
+            STATUS_ROWS_READ.set(0);
+            let statuses = pass(&mut state, &mut FakeFib::default(), routes.collect()).await;
+            assert_eq!(statuses.len(), prefixes.len());
+            assert!(
+                statuses.iter().all(|row| row.reason == "remove_deferred"),
+                "each missing row replaces the rejected one"
+            );
+            assert_eq!(STATUS_ROWS_READ.get(), prefixes.len() / 2);
+        }
     }
 
     /// The pause between two shutdown dumps ends with the cleanup deadline.
