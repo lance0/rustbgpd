@@ -16476,3 +16476,31 @@ policy route_attr_only {
         assert!(rendered.contains("MAX_EVAL_COST"), "{rendered}");
     }
 }
+
+#[test]
+fn route_type_local_and_gated_empty_branch_keep_meaning() {
+    use crate::engine::RouteType;
+
+    let chain = compile_ok("policy p { term t { if route.route-type == local { accept } } }");
+    assert_eq!(
+        chain.policies[0].terms[0].guard,
+        MatchExpr::RouteTypeIs(RouteType::Local)
+    );
+    let mut local = route_ctx(
+        Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 8)),
+        &[],
+        RpkiValidation::NotFound,
+    );
+    local.route_type = Some(RouteType::Local);
+    assert_eq!(chain.evaluate(&local).action, PolicyAction::Permit);
+
+    let chain =
+        compile_ok("policy p { term t { if route.local-pref >= 0 { } else { reject } accept } }");
+    let mut ctx = route_ctx(
+        Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 8)),
+        &[],
+        RpkiValidation::NotFound,
+    );
+    ctx.local_pref = Some(100);
+    assert_eq!(chain.evaluate(&ctx).action, PolicyAction::Permit);
+}
