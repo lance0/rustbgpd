@@ -11,6 +11,7 @@ use tokio::net::TcpStream;
 use tracing::{info, warn};
 
 use super::ManagedPeerState;
+use super::generation::retain_installed_policy;
 use super::{
     ManagedPeer, PEER_LIFECYCLE_COMMAND_TIMEOUT, PEER_POLICY_UPDATE_TIMEOUT, PEER_QUERY_TIMEOUT,
     PeerManager, PendingInbound, TcpAoDesiredInventory,
@@ -277,11 +278,11 @@ impl PeerManager {
 
     /// Whether a dynamic member's reconnect may become its session:
     /// [`Self::dynamic_takeover_in_range`], and, since the new session starts
-    /// from the member's running settings, a fresh accept must resolve to
-    /// those settings. Otherwise the old session ends on its own and the next
-    /// accept takes the current ones. Compiles the group's policies, so an
-    /// accept runs it last, after the accept rate; it runs again at the
-    /// reconnect's promotion, for an edit made in between.
+    /// from the member's running settings and policies, a fresh accept must
+    /// resolve to the same ones. Otherwise the old session ends on its own
+    /// and the next accept takes the current ones. Compiles the group's
+    /// policies, so an accept runs it last, after the accept rate; it runs
+    /// again at the reconnect's promotion, for an edit made in between.
     pub(super) fn dynamic_takeover_admitted(&self, peer_key: &PeerKey) -> bool {
         if !self.dynamic_takeover_in_range(peer_key, None) {
             return false;
@@ -306,13 +307,17 @@ impl PeerManager {
             return false;
         };
         let running = &managed.transport_config;
-        let mut fresh =
-            self.build_transport_config(&Self::peer_manager_config_from_resolved(resolved, false));
+        let mut resolved = Self::peer_manager_config_from_resolved(resolved, false);
+        let mut fresh = self.build_transport_config(&resolved);
         if fresh.peer.remote_asn_external && managed.remote_asn == self.local_asn {
             return false;
         }
         managed.retain_dynamic_identity(&mut fresh);
-        fresh == *running
+        // A reload that changes no behavior keeps the installed chains.
+        let (import, export) = (&managed.import_policy, &managed.export_policy);
+        retain_installed_policy(import.as_ref(), &mut resolved.import_policy);
+        retain_installed_policy(export.as_ref(), &mut resolved.export_policy);
+        fresh == *running && resolved.import_policy == *import && resolved.export_policy == *export
     }
 
     /// Take one ADR-0120 accept token for a source a dynamic range matched,
@@ -889,6 +894,7 @@ impl PeerManager {
                             }
                         },
                         accepted_dynamic_range: Some(accepted_dynamic_range),
+                        next_dynamic_range: None,
                         pending_refresh: false,
                         pending_export_apply: false,
                         advertise_graceful_shutdown,

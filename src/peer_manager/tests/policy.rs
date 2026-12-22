@@ -2011,6 +2011,7 @@ async fn pending_refresh_re_arms_when_peer_still_not_established() {
                 rfc8212_external: false,
                 tcp_ao_protected: false,
                 accepted_dynamic_range: None,
+                next_dynamic_range: None,
                 pending_refresh: true,
                 pending_export_apply: false,
                 tcp_ao_rotation: TcpAoRotationStatus::default(),

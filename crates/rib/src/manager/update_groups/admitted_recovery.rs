@@ -1026,6 +1026,8 @@ impl AdmittedRecovery {
                 return Err(self.missing_proof(peer));
             }
             if direct {
+                #[cfg(test)]
+                crate::manager::slice_timing::record_work("capture_pool_keys", 1);
                 // The charged pool is bounded well below EMPTY_SLOT entries.
                 slot_positions[slot as usize] = u32::try_from(owned.len()).expect("bounded pool");
             }
@@ -1696,6 +1698,96 @@ impl AdmittedRecovery {
             }
         }
         Ok(shape)
+    }
+
+    /// Plain single-best staging already excluded OTC-blocked routes. The
+    /// member gets the whole pool except its own winners. Input can be ahead
+    /// of this OLD table, so prove each exclusion and the total independently.
+    pub(super) fn capture_plain_old(
+        &mut self,
+        peer: PeerId,
+        group: &super::GroupRibOut,
+        ribs: &std::collections::HashMap<PeerId, crate::adj_rib_in::AdjRibIn>,
+        checkpoint: &mut impl FnMut(bool),
+    ) -> Result<Option<FullCaptureOutcome>, Failure> {
+        let hint = group.recovery_snapshot;
+        if !group.recovery_keys_current && hint.is_some_and(|h| self.snapshot_index(h).is_some()) {
+            return Ok(None);
+        }
+        let own = group.source_counts.get(&peer).map_or(0, |n| n[0] + n[1]);
+        let table = &group.table;
+        // Losing paths and Add-Path siblings are harmless. Bound the search
+        // by the group size even if most of this peer's input was filtered.
+        let input = if own == 0 {
+            None
+        } else if let Some(rib) = ribs
+            .get(&peer)
+            .filter(|rib| (own..=table.len()).contains(&rib.len()))
+        {
+            Some(rib)
+        } else {
+            return Ok(None);
+        };
+        let keys = table.len() - own;
+        let Some(handle) =
+            self.share_group_capture_with_checkpoint(peer, hint, table, (keys, 0), checkpoint)?
+        else {
+            return Ok(None);
+        };
+        let snapshot = &self.snapshots[self.snapshot_index(handle).expect("attached pool")];
+        let index = self.index(peer).expect("begun capture");
+        let record = &mut self.records[index];
+        let n = snapshot.keys.len();
+        debug_assert_eq!(n, table.len());
+        for (i, word) in record.words.iter_mut().enumerate() {
+            checkpoint(false);
+            #[cfg(test)]
+            crate::manager::slice_timing::record_work("capture_mask_words", 1);
+            *word = u64::MAX >> (64 - (n - 64 * i).min(64));
+        }
+        let mut cleared = 0;
+        if let Some(input) = input {
+            for prefix in input.release_prefixes_from(None) {
+                checkpoint(false);
+                #[cfg(test)]
+                crate::manager::slice_timing::record_work("capture_source_probes", 1);
+                let (Some(row), Some(slot)) = table.lookup_route_and_handle(&prefix, 0) else {
+                    continue;
+                };
+                if row.peer != peer {
+                    continue;
+                }
+                let pos = snapshot.slot_positions[slot as usize] as usize;
+                debug_assert_eq!(snapshot.keys[pos], Key::Unicast(prefix, 0));
+                record.words[pos / 64] &= !(1 << (pos % 64));
+                cleared += 1;
+                if cleared == own {
+                    break;
+                }
+            }
+        }
+        if cleared != own {
+            // Leave the pool attached for the ordinary walk. No entries
+            // have been charged yet, and the walk expects a zeroed mask.
+            for word in &mut record.words {
+                checkpoint(false);
+                *word = 0;
+            }
+            return Ok(None);
+        }
+        record.masked = keys;
+        self.entries += keys;
+        Ok(Some(FullCaptureOutcome {
+            handle: Some(handle),
+            #[cfg(any(test, feature = "bench-internals"))]
+            keys,
+            #[cfg(any(test, feature = "bench-internals"))]
+            strategy: FullCaptureStrategy::Indexed,
+            #[cfg(any(test, feature = "bench-internals"))]
+            fallback: None,
+            #[cfg(any(test, feature = "bench-internals"))]
+            mismatches: 0,
+        }))
     }
 
     /// Two actual projections: count/classify, then populate. No member sort or scratch.
@@ -5942,6 +6034,7 @@ mod tests {
         assert_eq!(error.cause, FailureCause::PeerLimit);
         assert_eq!(ledger.bytes(), before);
     }
+
     fn slot_key(n: u32) -> Key {
         Key::Unicast(Prefix::V4(Ipv4Prefix::new(Ipv4Addr::from(n), 32)), 0)
     }
