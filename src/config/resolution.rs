@@ -1643,6 +1643,12 @@ impl Config {
     ) -> Neighbor {
         let mut neighbor =
             Self::synthetic_dynamic_neighbor(addr, remote_asn, description, peer_group_name);
+        neighbor.remote_asn = Self::dynamic_remote_asn(remote_asn, group);
+        neighbor
+    }
+
+    /// The AS numbers a range with this `remote_asn` accepts into `group`.
+    fn dynamic_remote_asn(remote_asn: u32, group: &PeerGroupConfig) -> super::RemoteAsn {
         // Only wildcard ranges need an OPEN-time eBGP check. A fixed ASN
         // must still match exactly, even when the group requires eBGP.
         if remote_asn == 0
@@ -1651,9 +1657,27 @@ impl Config {
                 || group.next_hop_ownership.is_some()
                 || group.remove_private_as.is_some())
         {
-            neighbor.remote_asn = super::RemoteAsn::External;
+            super::RemoteAsn::External
+        } else {
+            super::RemoteAsn::Asn(remote_asn)
         }
-        neighbor
+    }
+
+    /// Whether a range with this `remote_asn` accepts an OPEN from `peer_asn`
+    /// into `group_name`.
+    pub(crate) fn dynamic_range_accepts_asn(
+        &self,
+        remote_asn: u32,
+        group_name: &str,
+        peer_asn: u32,
+    ) -> bool {
+        self.peer_groups.get(group_name).is_some_and(|group| {
+            if Self::dynamic_remote_asn(remote_asn, group).is_external() {
+                peer_asn != self.global.asn
+            } else {
+                remote_asn == 0 || remote_asn == peer_asn
+            }
+        })
     }
 
     #[allow(

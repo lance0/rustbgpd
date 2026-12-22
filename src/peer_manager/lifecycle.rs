@@ -3164,8 +3164,16 @@ impl PeerManager {
         )))
     }
 
-    /// Gracefully reset the live dynamic sessions accepted by `ranges` so
+    /// Gracefully reset the live members of the peer groups of `ranges` so
     /// they re-accept under the current (already staged) runtime config.
+    ///
+    /// A member is reset when the range that would accept it now (longest
+    /// match, whatever range accepted it) is one of
+    /// `ranges` and keeps it in its group. A member that no configured range
+    /// would accept into its group again might not come back, so it stays up
+    /// on its running config and is named in the outcome. A session with an ID
+    /// of `sessions_before` or above that already runs the current settings
+    /// was accepted under them and is left alone.
     ///
     /// The dynamic counterpart of [`Self::apply_peer_reshape_snapshot`]: an
     /// accepted dynamic peer cannot be delete/re-added — it exists only
@@ -3195,6 +3203,7 @@ impl PeerManager {
         &mut self,
         ranges: &[DynamicRangeTarget],
         purge_ranges: &[DynamicRangeTarget],
+        sessions_before: u64,
     ) -> DynamicPeerBounceOutcome {
         let mut outcome = DynamicPeerBounceOutcome::default();
         if ranges.is_empty() {
@@ -3209,47 +3218,61 @@ impl PeerManager {
             .iter()
             .map(|range| (range.addr, range.prefix_len, range.peer_group.as_str()))
             .collect();
-        for peer_group in peer_groups {
+        for peer_group in &peer_groups {
             self.sync_dynamic_max_prefix_restart_for_group(peer_group);
         }
 
-        let mut matched: Vec<PeerKey> = self
-            .peers
-            .iter()
-            .filter(|(_, managed)| {
-                managed.is_dynamic
-                    && managed.enabled
-                    && managed
-                        .accepted_dynamic_range
-                        .as_ref()
-                        .is_some_and(|accepted| {
-                            ranges.iter().any(|range| {
-                                range.addr == accepted.addr
-                                    && range.prefix_len == accepted.prefix_len
-                                    && range.peer_group == accepted.peer_group
-                            })
-                        })
-            })
-            .map(|(key, _)| key.clone())
-            .collect();
-        matched.sort();
+        let mut matched = Vec::new();
+        let mut kept = Vec::new();
+        for (key, managed) in &self.peers {
+            let in_group = managed.is_dynamic
+                && managed.enabled
+                && (managed.accepted_dynamic_range.as_ref())
+                    .is_some_and(|accepted| peer_groups.contains(accepted.peer_group.as_str()));
+            // The ID alone does not say it: a session that replaced one still
+            // connecting starts from that one's settings. Nor do the settings:
+            // they leave out the group's policies. So a member that an undelivered
+            // reset left on the settings a rollback restores is still reset.
+            if !in_group
+                || (managed.session_id() >= sessions_before && self.dynamic_takeover_admitted(key))
+            {
+                continue;
+            }
+            match self.readmitting_range(key, managed) {
+                Some(range)
+                    if ranges.iter().any(|target| {
+                        target.addr == range.addr
+                            && target.prefix_len == range.prefix_len
+                            && target.peer_group == range.peer_group
+                    }) =>
+                {
+                    matched.push((key.clone(), range));
+                }
+                // The change does not affect its range.
+                Some(_) => {}
+                None => kept.push(key),
+            }
+        }
+        matched.sort_by(|(a, _), (b, _)| a.cmp(b));
+        kept.sort();
+        outcome.kept = kept.into_iter().map(ToString::to_string).collect();
+        if !outcome.kept.is_empty() {
+            warn!(
+                members = outcome.kept.len(),
+                peers = %outcome.kept_names(),
+                "peer-group reshape: left dynamic sessions up that no configured range would \
+                 accept into their group again; they keep their running config until they end"
+            );
+        }
 
         let reason = rustbgpd_wire::notification::encode_shutdown_communication(
             "peer-group configuration change",
         );
         let mut signals = Vec::with_capacity(matched.len());
-        for peer_key in &matched {
+        for (peer_key, range) in &matched {
             let managed = &self.peers[peer_key];
-            let purge_routes = managed
-                .accepted_dynamic_range
-                .as_ref()
-                .is_some_and(|accepted| {
-                    purge_ranges.contains(&(
-                        accepted.addr,
-                        accepted.prefix_len,
-                        accepted.peer_group.as_str(),
-                    ))
-                });
+            let purge_routes =
+                purge_ranges.contains(&(range.addr, range.prefix_len, range.peer_group.as_str()));
             let primary = managed.handle().commands_sender();
             let pending = managed
                 .pending_inbound
@@ -3300,9 +3323,14 @@ impl PeerManager {
             .await_session_sweep(futures::future::join_all(signals))
             .await;
 
-        for (peer_key, signaled) in matched.into_iter().zip(signaled) {
+        for ((peer_key, range), signaled) in matched.into_iter().zip(signaled) {
             match signaled {
                 Ok(()) => {
+                    // Its retained routes and drain carry over to the next
+                    // session by range, so name the one that will accept it.
+                    if let Some(managed) = self.peers.get_mut(&peer_key) {
+                        managed.accepted_dynamic_range = Some(range);
+                    }
                     info!(
                         peer = %peer_key,
                         "peer-group reshape: signaled dynamic session to reset; it \

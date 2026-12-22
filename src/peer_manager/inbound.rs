@@ -282,7 +282,7 @@ impl PeerManager {
     /// accept takes the current ones. Compiles the group's policies, so an
     /// accept runs it last, after the accept rate; it runs again at the
     /// reconnect's promotion, for an edit made in between.
-    fn dynamic_takeover_admitted(&self, peer_key: &PeerKey) -> bool {
+    pub(super) fn dynamic_takeover_admitted(&self, peer_key: &PeerKey) -> bool {
         if !self.dynamic_takeover_in_range(peer_key, None) {
             return false;
         }

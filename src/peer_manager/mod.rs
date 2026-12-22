@@ -969,7 +969,7 @@ struct PendingInbound {
 }
 
 #[cfg(test)]
-type CommandHook = Arc<dyn Fn(&PeerManagerCommand) + Send + Sync>;
+type CommandHook = Arc<dyn Fn(&PeerManager, &PeerManagerCommand) + Send + Sync>;
 
 /// Manages the lifecycle of all peer sessions.
 ///
@@ -1239,6 +1239,10 @@ pub struct PeerManager {
     /// are skipped lazily when the bounded table needs to evict.
     dead_lettered_pending_order: VecDeque<IpAddr>,
     next_session_id: u64,
+    /// `next_session_id` at the last snapshot commit, which reopens dynamic
+    /// accepts. The transaction resets its dynamic members in a later
+    /// command, and leaves alone those accepted in between.
+    sessions_before_commit: u64,
     /// Globally committed TCP-AO inventory generation. Protected accepts from
     /// a newer listener generation are rejected until established-session
     /// rotation convergence commits the same generation here.
@@ -2533,6 +2537,7 @@ impl PeerManager {
             dead_lettered_pending: HashMap::new(),
             dead_lettered_pending_order: VecDeque::new(),
             next_session_id: 1,
+            sessions_before_commit: u64::MAX,
             tcp_ao_generation: rustbgpd_transport::TcpAoRotationGeneration::STARTUP,
             tcp_ao_rotation: rustbgpd_transport::TcpAoRotationStatus::default(),
             tcp_ao_desired_inventory: None,
@@ -2977,7 +2982,7 @@ impl PeerManager {
     async fn dispatch_command(&mut self, cmd: PeerManagerCommand) -> ControlFlow<()> {
         #[cfg(test)]
         if let Some(hook) = &self.test_command_hook {
-            hook(&cmd);
+            hook(self, &cmd);
         }
         self.operator_read_seam = OperatorReadSeam::Unfenced;
         // Every arm's future is a slot of this one poll frame in an
@@ -3376,6 +3381,7 @@ impl PeerManager {
                     self.reap_retired_policy_routes(&prior);
                 }
                 self.finish_snapshot_stage();
+                self.sessions_before_commit = self.next_session_id;
                 self.reconcile_stale_dynamic_max_prefix_restarts();
                 let result = boxed(|| self.commit_import_retention()).await;
                 let _ = reply.send(result.map_err(|failure| failure.code));
@@ -3431,7 +3437,11 @@ impl PeerManager {
                 reply,
             } => {
                 let outcome = self
-                    .bounce_dynamic_peers_for_ranges(&ranges, &purge_ranges)
+                    .bounce_dynamic_peers_for_ranges(
+                        &ranges,
+                        &purge_ranges,
+                        self.sessions_before_commit,
+                    )
                     .await;
                 let _ = reply.send(outcome);
             }

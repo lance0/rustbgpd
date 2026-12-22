@@ -1211,7 +1211,7 @@ executor stages the candidate on disk and the snapshot, reconfigures affected
 static peers with the same delete/re-add semantics as SIGHUP, captures prior
 peer configs for rollback, publishes the staged candidate with an
 acknowledgement, and restores both live peers and the snapshot on a publication
-failure. Live dynamic sessions accepted by an affected
+failure. Live dynamic sessions covered by an affected
 `[[dynamic_neighbors]]` range cannot be delete/re-added (they exist only
 because the remote dialed in), so after a successful persist the executor
 gracefully resets them with a Cease NOTIFICATION carrying an RFC 9003 shutdown
@@ -1220,7 +1220,11 @@ config, and the `dynamic_neighbor_limit` slot accounting stays owned by the
 normal session-idle reaping. The dynamic reset is post-persist and best-effort
 by contract: a failed transaction never flaps a dynamic peer, and a session
 that could not be signaled keeps its running config until it reconnects
-(reported in the apply response, never silently swallowed). Reassigning a
+(reported in the apply response, never silently swallowed). A member that no
+configured range would accept into its group again is left up on its running
+config; the response counts these members and names up to ten
+([which members are reset](reload-matrix.md#which-dynamic-members-are-reset)).
+Reassigning a
 range to a different peer group remains a `[[dynamic_neighbors]]` record edit
 outside the reshape family (ADR-0086).
 

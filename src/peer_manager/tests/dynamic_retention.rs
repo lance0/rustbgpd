@@ -661,6 +661,19 @@ async fn unretained_member_goes_at_idle_and_a_removed_range_takes_a_retained_one
     rib_task.abort();
 }
 
+/// A retained member has no session to reset. A purge of its group leaves it
+/// waiting; it takes the new settings when it reconnects.
+#[tokio::test]
+async fn a_group_purge_leaves_a_retained_member_waiting() {
+    let (mut mgr, rib_tx, rib_task) = manager_with_rib();
+    let peer = retained_member(&mut mgr, &rib_tx, THEIRS).await;
+    let signaled = mgr.purge_dynamic_group_inheritors("ix-members").await;
+    assert_eq!(signaled, Ok(0));
+    assert!(mgr.retained_dynamic.contains_key(&key(MEMBER)));
+    assert_eq!(retention(&rib_tx, peer).await.stale_routes, 3);
+    rib_task.abort();
+}
+
 /// Releasing unadmitted idle members when the member's range is gone
 /// deletes a retained member at once.
 #[tokio::test]
