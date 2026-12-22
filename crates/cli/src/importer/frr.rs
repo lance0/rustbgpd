@@ -1,14 +1,18 @@
 //! FRR (vtysh running-config style) structural frontend.
 //!
 //! Line-oriented: `router bgp` opens the BGP block, `address-family`
-//! opens a sub-block, `!` separates top-level stanzas. Policy carriers
+//! opens a sub-block, `!` is a stanza separator that never ends the BGP
+//! block, and `exit` closes one nested block. Policy carriers
 //! (route-maps, prefix-lists, community-lists, per-neighbor policy
 //! attachments) are reported for `.rpol` hand-translation, never
 //! guessed at.
 
+use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
+
 use super::{
-    FamilyLimit, GENERIC_GUIDANCE, Group, LimitNote, MaxPrefixAction, Model, Neighbor,
-    RPOL_GUIDANCE, Skip,
+    FamilyLimit, FamilySource, GENERIC_GUIDANCE, Group, LimitNote, MaxPrefixAction, Model,
+    Neighbor, RPOL_GUIDANCE, Skip,
 };
 
 /// Top-level daemon boilerplate with no BGP-structural content.
@@ -45,93 +49,216 @@ const POLICY_LINE_TOP: &[&str] = &[
     "ip as-path access-list",
 ];
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Af {
     V4,
     V6,
     Unsupported,
 }
 
+impl Af {
+    fn family(self) -> Option<&'static str> {
+        match self {
+            Self::V4 => Some("ipv4_unicast"),
+            Self::V6 => Some("ipv6_unicast"),
+            Self::Unsupported => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Block {
+    Af(Af),
+    Nested,
+}
+
+/// Per-group metadata carried into neighbor finalization.
+type GroupInfo = (bool, Vec<String>, Option<u32>, Option<u16>);
+
+/// One peer or group's active address families and source ordering.
+#[derive(Clone, Default)]
+struct ActiveFamilies {
+    v4: bool,
+    v6: bool,
+    /// Families activated in source order; an implicit default IPv4 is
+    /// emitted last, matching the old default post-pass order.
+    order: Vec<&'static str>,
+}
+
+impl ActiveFamilies {
+    fn new(default_ipv4: bool) -> Self {
+        Self {
+            v4: default_ipv4,
+            v6: false,
+            order: Vec::new(),
+        }
+    }
+
+    fn contains(&self, family: &str) -> bool {
+        match family {
+            "ipv4_unicast" => self.v4,
+            "ipv6_unicast" => self.v6,
+            _ => false,
+        }
+    }
+
+    fn set_raw(&mut self, family: &'static str, active: bool) {
+        match family {
+            "ipv4_unicast" => self.v4 = active,
+            "ipv6_unicast" => self.v6 = active,
+            _ => {}
+        }
+    }
+
+    fn activate(&mut self, family: &'static str, add_order: bool) {
+        let was_active = self.contains(family);
+        self.set_raw(family, true);
+        if (add_order || !was_active) && !self.order.contains(&family) {
+            self.order.push(family);
+        }
+    }
+
+    fn deactivate(&mut self, family: &'static str) {
+        self.set_raw(family, false);
+        self.order.retain(|candidate| *candidate != family);
+    }
+
+    fn members(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .order
+            .iter()
+            .filter(|family| self.contains(family))
+            .map(|family| (*family).to_owned())
+            .collect();
+        if self.v4 && !out.iter().any(|family| family == "ipv4_unicast") {
+            out.push("ipv4_unicast".to_owned());
+        }
+        if self.v6 && !out.iter().any(|family| family == "ipv6_unicast") {
+            out.push("ipv6_unicast".to_owned());
+        }
+        out
+    }
+}
+
+struct ParseState {
+    default_ipv4: bool,
+    default_hold: Option<u16>,
+    groups: HashMap<String, ActiveFamilies>,
+    peers: HashMap<String, ActiveFamilies>,
+    /// Neighbor keys whose family state was changed by a member-level command
+    /// since the last bind.
+    touched: HashSet<String>,
+}
+
 #[must_use]
 #[expect(
     clippy::too_many_lines,
-    reason = "one pass preserves stanza state before resolving inherited peer defaults"
+    reason = "one pass preserves BGP block state and ordered FRR peer activation"
 )]
 pub fn parse(input: &str) -> Model {
     let mut model = Model::default();
     let mut in_bgp = false;
-    let mut af: Option<Af> = None;
+    let mut blocks: Vec<Block> = Vec::new();
     // True while swallowing the indented body of an already-reported
     // top-level stanza (route-map entries, another routing protocol).
     let mut swallow_top = false;
-    // FRR activates IPv4 unicast on every neighbor unless the config
-    // says `no bgp default ipv4-unicast`.
-    let mut default_ipv4 = true;
-    let mut default_hold: Option<u16> = None;
+    // FRR activates IPv4 unicast on newly created peers unless the config
+    // says `no bgp default ipv4-unicast` at the time the peer is created.
+    let mut state = ParseState {
+        default_ipv4: true,
+        default_hold: None,
+        groups: HashMap::new(),
+        peers: HashMap::new(),
+        touched: HashSet::new(),
+    };
 
     for (idx, raw) in input.lines().enumerate() {
         let line = idx + 1;
         let text = raw.trim();
-        if text.is_empty() || text == "!" {
-            // vtysh running-config has no explicit `exit` for `router
-            // bgp`: the section ends at the next column-0 `!` (inner
-            // separators are indented, " !").
-            if raw.starts_with('!') {
-                in_bgp = false;
-                af = None;
+        if text.is_empty() {
+            continue;
+        }
+        if text.starts_with('!') {
+            // `!` is a stanza separator at any indentation; it never ends
+            // `router bgp`.
+            if !in_bgp {
                 swallow_top = false;
             }
             continue;
         }
 
         if in_bgp {
-            match text {
-                "exit-address-family" => {
-                    af = None;
-                    continue;
+            if text == "exit-address-family" {
+                if matches!(blocks.last(), Some(Block::Af(_))) {
+                    blocks.pop();
                 }
-                "exit" | "end" => {
-                    if af.take().is_none() {
-                        in_bgp = false;
-                    }
-                    continue;
-                }
-                _ => {}
-            }
-            if let Some(rest) = text.strip_prefix("address-family ") {
-                af = Some(match rest.trim() {
-                    "ipv4 unicast" | "ipv4" => Af::V4,
-                    "ipv6 unicast" | "ipv6" => Af::V6,
-                    other => {
-                        skip(
-                            &mut model,
-                            line,
-                            format!("address-family {other}"),
-                            "address family outside the structural subset (ipv4/ipv6 \
-                             unicast only)",
-                        );
-                        Af::Unsupported
-                    }
-                });
                 continue;
             }
-            if af == Some(Af::Unsupported) {
-                continue; // body of an already-reported address family
+            if text == "exit" {
+                if blocks.pop().is_some() {
+                    continue;
+                }
+                in_bgp = false;
+                continue;
             }
-            bgp_line(
-                &mut model,
-                line,
-                text,
-                af.as_ref(),
-                &mut default_ipv4,
-                &mut default_hold,
-            );
-            continue;
+            if text == "end" {
+                in_bgp = false;
+                blocks.clear();
+                continue;
+            }
+            let indented = raw.starts_with(char::is_whitespace);
+            if !indented && !is_bgp_root_command(text) {
+                in_bgp = false;
+                blocks.clear();
+                // Fall through: the current line starts the next top-level stanza.
+            } else {
+                if matches!(blocks.last(), Some(Block::Nested)) {
+                    skip(&mut model, line, text.to_owned(), GENERIC_GUIDANCE);
+                    continue;
+                }
+                if let Some(rest) = text.strip_prefix("address-family ") {
+                    let af = match rest.trim() {
+                        "ipv4 unicast" | "ipv4" => Af::V4,
+                        "ipv6 unicast" | "ipv6" => Af::V6,
+                        other => {
+                            skip(
+                                &mut model,
+                                line,
+                                format!("address-family {other}"),
+                                "address family outside the structural subset (ipv4/ipv6 \
+                                 unicast only)",
+                            );
+                            Af::Unsupported
+                        }
+                    };
+                    // FRR resolves a sibling address-family command against
+                    // the parent BGP node: a new header replaces the open AF.
+                    match blocks.last_mut() {
+                        Some(Block::Af(existing)) => *existing = af,
+                        _ => blocks.push(Block::Af(af)),
+                    }
+                    continue;
+                }
+                if matches!(blocks.last(), Some(Block::Af(Af::Unsupported))) {
+                    continue; // body of an already-reported address family
+                }
+                if blocks.is_empty() && opens_bgp_nested_block(text) {
+                    skip(&mut model, line, text.to_owned(), GENERIC_GUIDANCE);
+                    blocks.push(Block::Nested);
+                    continue;
+                }
+                let af = match blocks.last() {
+                    Some(Block::Af(af)) => Some(*af),
+                    _ => None,
+                };
+                bgp_line(&mut model, line, text, af.as_ref(), &mut state);
+                continue;
+            }
         }
 
         if let Some(rest) = text.strip_prefix("router bgp ") {
             let mut instance = rest.split_whitespace();
-            let asn = instance.next().and_then(|word| word.parse().ok());
+            let asn = instance.next().and_then(|word| word.parse::<u32>().ok());
             if instance.next().is_some() {
                 skip(
                     &mut model,
@@ -142,22 +269,28 @@ pub fn parse(input: &str) -> Model {
                 swallow_top = true;
                 continue;
             }
-            if model.local_asn.is_some() {
-                skip(
-                    &mut model,
-                    line,
-                    text.to_owned(),
-                    "additional BGP instance/view: rustbgpd runs one instance per daemon",
-                );
-                swallow_top = true;
-                continue;
-            }
-            match asn {
-                Some(asn) => {
+            match (asn, model.local_asn) {
+                (Some(asn), Some(existing)) if existing == asn => {
+                    in_bgp = true;
+                    blocks.clear();
+                    swallow_top = false;
+                }
+                (Some(_), Some(_)) => {
+                    skip(
+                        &mut model,
+                        line,
+                        text.to_owned(),
+                        "additional BGP instance/view: rustbgpd runs one instance per daemon",
+                    );
+                    swallow_top = true;
+                }
+                (Some(asn), None) => {
                     model.local_asn = Some(asn);
                     in_bgp = true;
+                    blocks.clear();
+                    swallow_top = false;
                 }
-                None => skip(&mut model, line, text.to_owned(), GENERIC_GUIDANCE),
+                (None, _) => skip(&mut model, line, text.to_owned(), GENERIC_GUIDANCE),
             }
             continue;
         }
@@ -195,91 +328,154 @@ pub fn parse(input: &str) -> Model {
         skip(&mut model, line, text.to_owned(), GENERIC_GUIDANCE);
     }
 
-    // Post-pass: FRR's default IPv4-unicast activation is additive to
-    // explicit AF activation and applies to peer groups as well as peers.
-    // Also apply the `timers bgp` instance-default hold time to neighbors
-    // without their own timers (group timers inherit at daemon level).
-    if default_ipv4 {
-        for group in &mut model.groups {
-            if !group.families.iter().any(|family| family == "ipv4_unicast") {
-                group.families.push("ipv4_unicast".to_owned());
-            }
+    finalize_families(&mut model, &mut state);
+    model
+}
+
+fn is_bgp_root_command(text: &str) -> bool {
+    // Top-level policy lines starting with `bgp` are not BGP-node commands.
+    for policy in [
+        "bgp community-list",
+        "bgp large-community-list",
+        "bgp extcommunity-list",
+        "bgp as-path access-list",
+    ] {
+        if text.starts_with(policy) {
+            return false;
         }
     }
-    let mut family_order_warnings = Vec::new();
+    [
+        "address-family ",
+        "exit-address-family",
+        "neighbor ",
+        "no neighbor ",
+        "bgp ",
+        "no bgp ",
+        "timers ",
+        "maximum-path",
+        "bmp ",
+        "segment-routing ",
+        "redistribute ",
+        "network ",
+        "aggregate-address ",
+        "distance ",
+        "table-map ",
+        "update-delay ",
+        "bestpath ",
+        "confederation ",
+        "default-metric ",
+        "log-neighbor-changes",
+        "router-id ",
+        "graceful-restart",
+    ]
+    .iter()
+    .any(|prefix| text.starts_with(prefix))
+}
+
+fn opens_bgp_nested_block(text: &str) -> bool {
+    text.starts_with("bmp targets") || text.starts_with("segment-routing ")
+}
+
+fn finalize_families(model: &mut Model, state: &mut ParseState) {
+    let mut neighbor_active: HashMap<String, Vec<String>> = HashMap::new();
     for neighbor in &model.neighbors {
-        let Some(group) = neighbor
-            .peer_group
-            .as_ref()
-            .and_then(|name| model.groups.iter().find(|group| &group.name == name))
-        else {
-            continue;
-        };
-        let mut explicit = Vec::new();
-        for family in &neighbor.families {
-            if !explicit.contains(&family) {
-                explicit.push(family);
-            }
-        }
-        for family in explicit {
-            if !group.families.iter().any(|active| active == family) {
-                let activation_line = neighbor
-                    .family_activation_lines
-                    .iter()
-                    .rev()
-                    .find(|(name, _)| name == family)
-                    .map_or(neighbor.source_line, |(_, line)| *line);
-                if neighbor.peer_group_line <= activation_line {
-                    continue;
-                }
-                family_order_warnings.push(format!(
-                    "neighbor {}: line {}: source activates {family} and joins peer group {} \
-                     without it; FRR command order can disable the family on joining the group \
-                     (the running config drops it), while the importer keeps {family} — verify \
-                     the intended families by hand",
-                    neighbor.address, neighbor.source_line, group.name
-                ));
-            }
-        }
+        let active = state
+            .peers
+            .get(&neighbor.address)
+            .map(ActiveFamilies::members)
+            .unwrap_or_default();
+        neighbor_active.insert(neighbor.address.clone(), active);
     }
-    model.warnings.extend(family_order_warnings);
-    let groups = &model.groups;
+
+    for group in &mut model.groups {
+        group.families = state
+            .groups
+            .get(&group.name)
+            .map(ActiveFamilies::members)
+            .unwrap_or_default();
+        group.family_source = if group.families.is_empty() {
+            FamilySource::Unspecified
+        } else {
+            FamilySource::Supported
+        };
+    }
+    for idx in 0..model.groups.len() {
+        let group_name = model.groups[idx].name.clone();
+        let group_families = model.groups[idx].families.clone();
+        let omit = model
+            .neighbors
+            .iter()
+            .filter(|neighbor| neighbor.peer_group.as_deref() == Some(group_name.as_str()))
+            .any(|neighbor| {
+                let member: &[String] = neighbor_active
+                    .get(&neighbor.address)
+                    .map_or(&[][..], Vec::as_slice);
+                group_families
+                    .iter()
+                    .any(|family| !member.iter().any(|candidate| candidate == family))
+            });
+        model.groups[idx].omit_families = omit;
+    }
+
+    let group_info: HashMap<String, GroupInfo> = model
+        .groups
+        .iter()
+        .map(|group| {
+            (
+                group.name.clone(),
+                (
+                    group.omit_families,
+                    group.families.clone(),
+                    group.remote_asn,
+                    group.hold_time,
+                ),
+            )
+        })
+        .collect();
+    let mut warnings = Vec::new();
     for neighbor in &mut model.neighbors {
+        let active = neighbor_active
+            .remove(&neighbor.address)
+            .unwrap_or_default();
+        let touched = state.touched.contains(&neighbor.address);
         let group = neighbor
             .peer_group
             .as_ref()
-            .and_then(|name| groups.iter().find(|group| &group.name == name));
-        let inherits_families = group.is_some_and(|g| !g.families.is_empty());
-        if default_ipv4
-            && !neighbor
-                .families
-                .iter()
-                .any(|family| family == "ipv4_unicast")
-            && (!neighbor.families.is_empty() || !inherits_families)
+            .and_then(|name| group_info.get(name));
+        let emit_families = match group {
+            Some((false, group_families, _, _)) if !touched && active == *group_families => {
+                Vec::new()
+            }
+            _ => active.clone(),
+        };
+        if active.is_empty()
+            && neighbor.address.parse::<IpAddr>().is_ok()
+            && (neighbor.remote_asn.is_some()
+                || group
+                    .and_then(|(_, _, remote_asn, _)| *remote_asn)
+                    .is_some())
         {
-            neighbor.families.push("ipv4_unicast".to_owned());
-        }
-        if neighbor.hold_time.is_none() && group.and_then(|g| g.hold_time).is_none() {
-            neighbor.hold_time = default_hold;
-        }
-        if !default_ipv4
-            && neighbor.families.is_empty()
-            && !inherits_families
-            && neighbor.address.parse::<std::net::IpAddr>().is_ok()
-            && neighbor
-                .remote_asn
-                .or_else(|| group.and_then(|g| g.remote_asn))
-                .is_some()
-        {
-            model.warnings.push(format!(
-                "neighbor {}: `no bgp default ipv4-unicast` leaves no address family active in \
-                 FRR, but rustbgpd enables default families when `families` is omitted — activate \
-                 the intended families or remove the neighbor by hand",
+            warnings.push(format!(
+                "neighbor {}: source leaves no address family active in FRR, but rustbgpd enables \
+                 default families when `families` is omitted — activate the intended families or \
+                 remove the neighbor by hand",
                 neighbor.address
             ));
         }
+        // FRR applies `timers bgp` as the instance default when neither the
+        // neighbor nor its peer group carries a hold time. It is independent
+        // of source order: the parse pass records it before this post-pass.
+        if neighbor.hold_time.is_none() && group.and_then(|(_, _, _, hold)| *hold).is_none() {
+            neighbor.hold_time = state.default_hold;
+        }
+        neighbor.families = emit_families;
+        neighbor.family_source = if active.is_empty() {
+            FamilySource::Unspecified
+        } else {
+            FamilySource::Supported
+        };
     }
-    model
+    model.warnings.extend(warnings);
 }
 
 fn skip(model: &mut Model, line: usize, mut stanza: String, guidance: impl Into<String>) {
@@ -293,18 +489,11 @@ fn skip(model: &mut Model, line: usize, mut stanza: String, guidance: impl Into<
 
 /// One line inside `router bgp` (global part or a supported
 /// address-family block).
-fn bgp_line(
-    model: &mut Model,
-    line: usize,
-    text: &str,
-    af: Option<&Af>,
-    default_ipv4: &mut bool,
-    default_hold: &mut Option<u16>,
-) {
+fn bgp_line(model: &mut Model, line: usize, text: &str, af: Option<&Af>, state: &mut ParseState) {
     let words: Vec<&str> = text.split_whitespace().collect();
 
     if let Some(rest) = text.strip_prefix("neighbor ") {
-        neighbor_line(model, line, text, rest, af);
+        neighbor_line(model, line, text, rest, af, state);
         return;
     }
     match words.as_slice() {
@@ -312,12 +501,18 @@ fn bgp_line(
             model.router_id = Some((*id).to_owned());
             return;
         }
+        ["no", "neighbor", peer, "activate"] => {
+            if let Some(family) = af.and_then(|af| af.family()) {
+                deactivate_family(model, state, peer, family, line, text);
+                return;
+            }
+        }
         ["no", "bgp", "default", "ipv4-unicast"] => {
-            *default_ipv4 = false;
+            state.default_ipv4 = false;
             return;
         }
         ["bgp", "default", "ipv4-unicast"] => {
-            *default_ipv4 = true;
+            state.default_ipv4 = true;
             return;
         }
         // Behavior-neutral for rustbgpd: it has no eBGP policy gate.
@@ -325,7 +520,7 @@ fn bgp_line(
         ["timers", "bgp", keepalive, hold] => {
             if let Ok(hold) = hold.parse::<u16>() {
                 warn_keepalive(model, "instance default", keepalive, hold);
-                *default_hold = Some(hold);
+                state.default_hold = Some(hold);
                 return;
             }
         }
@@ -345,8 +540,238 @@ fn bgp_line(
     skip(model, line, text.to_owned(), GENERIC_GUIDANCE);
 }
 
-/// `neighbor <peer> ...` — `<peer>` is an address or a peer-group name.
-fn neighbor_line(model: &mut Model, line: usize, text: &str, rest: &str, af: Option<&Af>) {
+fn canonical_peer_key(peer: &str) -> String {
+    peer.parse::<IpAddr>()
+        .map_or_else(|_| peer.to_owned(), |ip| ip.to_string())
+}
+
+fn ensure_neighbor(model: &mut Model, state: &mut ParseState, peer: &str, line: usize) -> usize {
+    let key = canonical_peer_key(peer);
+    if let Some(pos) = model
+        .neighbors
+        .iter()
+        .position(|neighbor| neighbor.address == key)
+    {
+        return pos;
+    }
+    let default_ipv4 = state.default_ipv4;
+    state
+        .peers
+        .entry(key.clone())
+        .or_insert_with(|| ActiveFamilies::new(default_ipv4));
+    model.neighbors.push(Neighbor {
+        address: key,
+        source_line: line,
+        ..Neighbor::default()
+    });
+    model.neighbors.len() - 1
+}
+
+fn ensure_group(model: &mut Model, state: &mut ParseState, name: &str) -> usize {
+    if let Some(pos) = model.groups.iter().position(|group| group.name == name) {
+        return pos;
+    }
+    let default_ipv4 = state.default_ipv4;
+    state
+        .groups
+        .entry(name.to_owned())
+        .or_insert_with(|| ActiveFamilies::new(default_ipv4));
+    model.groups.push(Group {
+        name: name.to_owned(),
+        ..Group::default()
+    });
+    model.groups.len() - 1
+}
+
+fn group_members(model: &Model, group_name: &str) -> Vec<String> {
+    model
+        .neighbors
+        .iter()
+        .filter(|neighbor| neighbor.peer_group.as_deref() == Some(group_name))
+        .map(|neighbor| neighbor.address.clone())
+        .collect()
+}
+
+fn activate_family(
+    model: &mut Model,
+    state: &mut ParseState,
+    peer: &str,
+    family: &'static str,
+    line: usize,
+    text: &str,
+) {
+    if peer.parse::<IpAddr>().is_ok() {
+        let idx = ensure_neighbor(model, state, peer, line);
+        let key = model.neighbors[idx].address.clone();
+        let peer_state = state
+            .peers
+            .entry(key.clone())
+            .or_insert_with(|| ActiveFamilies::new(state.default_ipv4));
+        peer_state.activate(family, true);
+        state.touched.insert(key);
+        return;
+    }
+    if let Some(group_idx) = model.groups.iter().position(|group| group.name == peer) {
+        let group_name = model.groups[group_idx].name.clone();
+        let already_active = state
+            .groups
+            .get(&group_name)
+            .is_some_and(|state| state.contains(family));
+        if already_active {
+            return;
+        }
+        let default_ipv4 = state.default_ipv4;
+        let group_state = state
+            .groups
+            .entry(group_name.clone())
+            .or_insert_with(|| ActiveFamilies::new(default_ipv4));
+        group_state.activate(family, true);
+        for member in group_members(model, &group_name) {
+            let member_state = state
+                .peers
+                .entry(member)
+                .or_insert_with(|| ActiveFamilies::new(default_ipv4));
+            member_state.activate(family, false);
+        }
+        return;
+    }
+    skip(
+        model,
+        line,
+        text.to_owned(),
+        "peer name is neither an imported IP neighbor nor a declared peer group — carry the \
+         activation over by hand if needed",
+    );
+}
+
+fn deactivate_family(
+    model: &mut Model,
+    state: &mut ParseState,
+    peer: &str,
+    family: &'static str,
+    line: usize,
+    text: &str,
+) {
+    if peer.parse::<IpAddr>().is_ok() {
+        let key = canonical_peer_key(peer);
+        if let Some(neighbor) = model
+            .neighbors
+            .iter()
+            .find(|neighbor| neighbor.address == key)
+        {
+            let neighbor_key = neighbor.address.clone();
+            let default_ipv4 = state.default_ipv4;
+            let peer_state = state
+                .peers
+                .entry(neighbor_key.clone())
+                .or_insert_with(|| ActiveFamilies::new(default_ipv4));
+            peer_state.deactivate(family);
+            state.touched.insert(neighbor_key);
+            return;
+        }
+        skip(
+            model,
+            line,
+            text.to_owned(),
+            "neighbor is not declared; FRR rejects deactivating an undeclared neighbor — \
+             declare it first or verify by hand",
+        );
+        return;
+    }
+    if let Some(group) = model.groups.iter().find(|group| group.name == peer) {
+        let group_name = group.name.clone();
+        let already_active = state
+            .groups
+            .get(&group_name)
+            .is_some_and(|state| state.contains(family));
+        if !already_active {
+            return;
+        }
+        if let Some(group_state) = state.groups.get_mut(&group_name) {
+            group_state.deactivate(family);
+        }
+        for member in group_members(model, &group_name) {
+            if let Some(member_state) = state.peers.get_mut(&member) {
+                member_state.deactivate(family);
+            }
+        }
+        return;
+    }
+    skip(
+        model,
+        line,
+        text.to_owned(),
+        "peer name is neither an imported IP neighbor nor a declared peer group — carry the \
+         deactivation over by hand if needed",
+    );
+}
+
+fn bind_peer_group(
+    model: &mut Model,
+    state: &mut ParseState,
+    peer: &str,
+    group_name: &str,
+    line: usize,
+    text: &str,
+) {
+    let idx = ensure_neighbor(model, state, peer, line);
+    let key = model.neighbors[idx].address.clone();
+    if model.neighbors[idx].peer_group.as_deref() == Some(group_name) {
+        return;
+    }
+    if let Some(existing) = model.neighbors[idx].peer_group.clone() {
+        skip(
+            model,
+            line,
+            text.to_owned(),
+            format!(
+                "peer already belongs to peer group {existing}; FRR refuses changing peer groups \
+                 — keep the original binding or verify by hand"
+            ),
+        );
+        return;
+    }
+    model.neighbors[idx].peer_group = Some(group_name.to_owned());
+    if !model.groups.iter().any(|group| group.name == group_name) {
+        return;
+    }
+    let default_ipv4 = state.default_ipv4;
+    let group_state = state
+        .groups
+        .entry(group_name.to_owned())
+        .or_insert_with(|| ActiveFamilies::new(default_ipv4))
+        .clone();
+    if let Some(member_state) = state.peers.get(&key) {
+        let cleared: Vec<&'static str> = match (member_state.v4, group_state.v4) {
+            (true, false) => vec!["ipv4_unicast"],
+            _ => Vec::new(),
+        }
+        .into_iter()
+        .chain(match (member_state.v6, group_state.v6) {
+            (true, false) => vec!["ipv6_unicast"],
+            _ => Vec::new(),
+        })
+        .collect();
+        for family in cleared {
+            model.warnings.push(format!(
+                "neighbor {key}: line {line}: source activates {family} and joins peer group \
+                 {group_name} without it; FRR drops {family} on binding — importer follows FRR \
+                 state; verify the intended families by hand"
+            ));
+        }
+    }
+    state.peers.insert(key.clone(), group_state);
+    state.touched.remove(&key);
+}
+
+fn neighbor_line(
+    model: &mut Model,
+    line: usize,
+    text: &str,
+    rest: &str,
+    af: Option<&Af>,
+    state: &mut ParseState,
+) {
     let mut words = rest.split_whitespace();
     let Some(peer) = words.next() else {
         skip(model, line, text.to_owned(), GENERIC_GUIDANCE);
@@ -355,28 +780,22 @@ fn neighbor_line(model: &mut Model, line: usize, text: &str, rest: &str, af: Opt
     let peer = peer.to_owned();
     let attr: Vec<&str> = words.collect();
 
-    // Group declaration comes first in FRR configs, so a bare
-    // `neighbor NAME peer-group` line decides which map `NAME` lives in.
+    // Group declaration comes first in FRR configs; the group name is literal.
     if attr == ["peer-group"] {
-        if !model.groups.iter().any(|g| g.name == peer) {
-            model.groups.push(Group {
-                name: peer,
-                ..Group::default()
-            });
-        }
+        ensure_group(model, state, &peer);
         return;
     }
     if let ["peer-group", group] = attr.as_slice() {
-        entry(model, &peer, line).peer_group(Some((*group).to_owned()), line);
+        bind_peer_group(model, state, &peer, group, line, text);
         return;
     }
 
     match attr.as_slice() {
         ["remote-as", value] => match value.parse::<u32>() {
-            Ok(asn) => entry(model, &peer, line).remote_asn(asn),
+            Ok(asn) => entry(model, state, &peer, line).remote_asn(asn),
             Err(_) if *value == "internal" => {
                 if let Some(local) = model.local_asn {
-                    entry(model, &peer, line).remote_asn(local);
+                    entry(model, state, &peer, line).remote_asn(local);
                 } else {
                     skip(model, line, text.to_owned(), GENERIC_GUIDANCE);
                 }
@@ -391,7 +810,7 @@ fn neighbor_line(model: &mut Model, line: usize, text: &str, rest: &str, af: Opt
         },
         ["description", ..] => {
             let description = attr[1..].join(" ");
-            entry(model, &peer, line).description(description);
+            entry(model, state, &peer, line).description(description);
         }
         // FRR's `timers connect <N>` sets the TCP connect-retry timer, not
         // the keepalive/hold pair.
@@ -404,24 +823,26 @@ fn neighbor_line(model: &mut Model, line: usize, text: &str, rest: &str, af: Opt
         ["timers", keepalive, hold] => {
             if let Ok(hold_secs) = hold.parse::<u16>() {
                 warn_keepalive(model, &format!("neighbor {peer}"), keepalive, hold_secs);
-                entry(model, &peer, line).hold_time(hold_secs);
+                entry(model, state, &peer, line).hold_time(hold_secs);
             } else {
                 skip(model, line, text.to_owned(), GENERIC_GUIDANCE);
             }
         }
-        ["password", ..] => entry(model, &peer, line).auth(),
+        ["password", ..] => entry(model, state, &peer, line).auth(),
         // `shutdown rtt ...` is a conditional shutdown, not an admin state.
-        ["shutdown"] => entry(model, &peer, line).admin_down(None),
+        ["shutdown"] => entry(model, state, &peer, line).admin_down(None),
         ["shutdown", "message", message @ ..] if !message.is_empty() => {
-            entry(model, &peer, line).admin_down(Some(message.join(" ")));
+            entry(model, state, &peer, line).admin_down(Some(message.join(" ")));
         }
-        ["activate"] => match af {
-            Some(Af::V4) => entry(model, &peer, line).family("ipv4_unicast", line),
-            Some(Af::V6) => entry(model, &peer, line).family("ipv6_unicast", line),
-            _ => skip(model, line, text.to_owned(), GENERIC_GUIDANCE),
-        },
-        ["maximum-prefix", limit, rest @ ..] => {
-            apply_maximum_prefix(model, line, text, &peer, af, limit, rest);
+        ["activate"] => {
+            if let Some(family) = af.and_then(|af| af.family()) {
+                activate_family(model, state, &peer, family, line, text);
+            } else {
+                skip(model, line, text.to_owned(), GENERIC_GUIDANCE);
+            }
+        }
+        ["maximum-prefix", ..] => {
+            apply_maximum_prefix(model, state, line, text, &peer, af, &attr[1..]);
         }
         [
             "route-map" | "prefix-list" | "filter-list" | "distribute-list" | "unsuppress-map",
@@ -436,13 +857,17 @@ fn neighbor_line(model: &mut Model, line: usize, text: &str, rest: &str, af: Opt
 /// Translate `neighbor <peer> maximum-prefix <limit> [rest...]` for v4/v6 AFs.
 fn apply_maximum_prefix(
     model: &mut Model,
+    state: &mut ParseState,
     line: usize,
     text: &str,
     peer: &str,
     af: Option<&Af>,
-    limit: &str,
-    rest: &[&str],
+    options: &[&str],
 ) {
+    let Some((limit, rest)) = options.split_first() else {
+        skip(model, line, text.to_owned(), GENERIC_GUIDANCE);
+        return;
+    };
     let (Some(Af::V4 | Af::V6), Ok(limit)) = (af, limit.parse::<u32>()) else {
         skip(model, line, text.to_owned(), GENERIC_GUIDANCE);
         return;
@@ -477,7 +902,7 @@ fn apply_maximum_prefix(
             (action, Some(LimitNote::FrrExtraOptions { line, dropped }))
         }
     };
-    entry(model, peer, line).set_family_limit(
+    entry(model, state, peer, line).set_family_limit(
         ipv6,
         FamilyLimit {
             limit,
@@ -495,15 +920,26 @@ enum Entry<'a> {
     Neighbor(&'a mut Neighbor),
 }
 
-fn entry<'a>(model: &'a mut Model, peer: &str, line: usize) -> Entry<'a> {
-    if let Some(pos) = model.groups.iter().position(|g| g.name == peer) {
+fn entry<'a>(model: &'a mut Model, state: &mut ParseState, peer: &str, line: usize) -> Entry<'a> {
+    let is_ip = peer.parse::<IpAddr>().is_ok();
+    let key = canonical_peer_key(peer);
+    if !is_ip && let Some(pos) = model.groups.iter().position(|group| group.name == peer) {
         return Entry::Group(&mut model.groups[pos]);
     }
-    if let Some(pos) = model.neighbors.iter().position(|n| n.address == peer) {
+    if let Some(pos) = model
+        .neighbors
+        .iter()
+        .position(|neighbor| neighbor.address == key)
+    {
         return Entry::Neighbor(&mut model.neighbors[pos]);
     }
+    let default_ipv4 = state.default_ipv4;
+    state
+        .peers
+        .entry(key.clone())
+        .or_insert_with(|| ActiveFamilies::new(default_ipv4));
     model.neighbors.push(Neighbor {
-        address: peer.to_owned(),
+        address: key,
         source_line: line,
         ..Neighbor::default()
     });
@@ -523,12 +959,6 @@ impl Entry<'_> {
         }
         // Group descriptions have no rustbgpd equivalent; harmless.
     }
-    fn peer_group(self, group: Option<String>, line: usize) {
-        if let Entry::Neighbor(n) = self {
-            n.peer_group = group;
-            n.peer_group_line = line;
-        }
-    }
     fn hold_time(self, hold: u16) {
         match self {
             Entry::Group(g) => g.hold_time = Some(hold),
@@ -547,23 +977,6 @@ impl Entry<'_> {
         match self {
             Entry::Group(g) => g.auth_present = true,
             Entry::Neighbor(n) => n.auth_present = true,
-        }
-    }
-    fn family(self, family: &str, line: usize) {
-        match self {
-            Entry::Group(g) => g.families.push(family.to_owned()),
-            Entry::Neighbor(n) => {
-                n.families.push(family.to_owned());
-                if let Some((_, existing)) = n
-                    .family_activation_lines
-                    .iter_mut()
-                    .find(|(name, _)| name == family)
-                {
-                    *existing = line;
-                } else {
-                    n.family_activation_lines.push((family.to_owned(), line));
-                }
-            }
         }
     }
     fn set_family_limit(self, ipv6: bool, limit: FamilyLimit) {
