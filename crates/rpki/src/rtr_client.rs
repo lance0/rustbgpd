@@ -905,8 +905,8 @@ impl RtrClient {
         if matches!(error, RtrError::ServerError { code: 4, .. }) {
             return true;
         }
-        // Server closed the connection, or answered with a lower version
-        // byte, before this attempt's version was accepted: no epoch is
+        // Server closed the connection, answered with a lower version byte
+        // or never answered, before this attempt's version was accepted: no epoch is
         // held, or the held epoch is from v1 and this attempt probes v2.
         // Real-world caches like GoRTR and StayRTR disconnect on
         // unsupported versions instead of sending error code 4. A PDU that
@@ -921,7 +921,10 @@ impl RtrClient {
                 .is_none_or(|epoch| epoch.version < self.negotiated_version)
             && matches!(
                 error,
-                RtrError::Io(_) | RtrError::ConnectionClosed | RtrError::VersionMismatch { .. }
+                RtrError::Io(_)
+                    | RtrError::ConnectionClosed
+                    | RtrError::VersionMismatch { .. }
+                    | RtrError::TransactionTimeout
             )
     }
 
@@ -4331,6 +4334,73 @@ mod tests {
         assert!(
             matches!(refresh, VrpUpdate::IncrementalUpdate { .. }),
             "{probes} silent v2 probes, then {refresh:?}"
+        );
+    }
+
+    /// Serve a cache that speaks version 1 and never answers version 2, until
+    /// `stop` has passed. Returns the queries it saw.
+    async fn serve_v1_silent_at_v2(
+        listener: &TcpListener,
+        end_of_data: (u32, u32, u32),
+        stop: Duration,
+    ) -> Vec<u8> {
+        use crate::rtr_codec::{RTR_VERSION, RTR_VERSION_2};
+        let mut versions = Vec::new();
+        let (refresh, retry, expire) = end_of_data;
+        let _ = timeout(stop, async {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut header = [0u8; 8];
+                while stream.read_exact(&mut header).await.is_ok() {
+                    let mut rest = vec![0u8; usize::from(header[7]) - 8];
+                    stream.read_exact(&mut rest).await.unwrap();
+                    versions.push(header[0]);
+                    if header[0] == RTR_VERSION_2 {
+                        continue;
+                    }
+                    let mut pdus = timed_table(1, &[1], retry, expire);
+                    if let Some(RtrPdu::EndOfData { refresh: r, .. }) = pdus.last_mut() {
+                        *r = refresh;
+                    }
+                    write_pdus_version(&mut stream, &pdus, RTR_VERSION).await;
+                }
+            }
+        })
+        .await;
+        versions
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cache_silent_at_v2_is_tried_at_v1_on_a_first_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, _updates) = updates(64);
+        let client = tokio::spawn(RtrClient::new(test_config(addr, 3600, 600, 7200), tx).run());
+        let day = Duration::from_hours(24);
+        let versions = serve_v1_silent_at_v2(&listener, (3600, 600, 7200), day).await;
+        client.abort();
+        assert!(versions.contains(&1), "queries in one day: {versions:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_v2_probe_does_not_outlast_short_lived_data() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut updates) = updates(64);
+        let client = tokio::spawn(RtrClient::new(test_config(addr, 3600, 600, 7200), tx).run());
+        // The first connection is lost, so the client falls back to version 1.
+        drop(listener.accept().await.unwrap());
+        // The cache's timers satisfy the draft: expire is above both others.
+        let day = Duration::from_hours(24);
+        let versions = serve_v1_silent_at_v2(&listener, (3600, 600, 4400), day).await;
+        client.abort();
+        let mut seen = Vec::new();
+        while let Ok(update) = updates.try_recv() {
+            seen.push(matches!(update, VrpUpdate::ServerDown { .. }));
+        }
+        assert!(
+            !seen.contains(&true),
+            "removals {seen:?}, queries in one day: {versions:?}"
         );
     }
 
