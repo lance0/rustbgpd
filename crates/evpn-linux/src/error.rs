@@ -24,11 +24,6 @@ pub enum DataplaneError {
     #[error("kernel rejected operation: {0}")]
     InvalidArgument(String),
 
-    /// The VXLAN FDB write naming this group returned `EINVAL`. This
-    /// can mean the group disappeared; a preflight rejection cannot.
-    #[error("kernel rejected FDB write for nexthop group {0}: {1}")]
-    FdbGroupRejected(u32, String),
-
     /// The expected bridge / VXLAN link does not exist. The instance
     /// will be reported `NotReady` until the operator creates it.
     #[error("link not found: {name}")]
@@ -127,7 +122,6 @@ impl DataplaneError {
             | Self::Unanswered(_)
             | Self::Other(_) => FailureClass::Transient,
             Self::InvalidArgument(_)
-            | Self::FdbGroupRejected(..)
             | Self::LinkNotFound { .. }
             | Self::KernelTooOld { .. }
             | Self::PermissionDenied(_)

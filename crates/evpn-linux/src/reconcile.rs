@@ -122,19 +122,6 @@ struct ManagedNetdevOpKey {
 }
 
 #[derive(Debug)]
-struct FdbFailure {
-    op: DataplaneOp,
-    /// Only a rejected write naming this ID can depend on its recreation.
-    rejected_group: Option<u32>,
-}
-
-impl std::borrow::Borrow<DataplaneOp> for FdbFailure {
-    fn borrow(&self) -> &DataplaneOp {
-        &self.op
-    }
-}
-
-#[derive(Debug)]
 struct ManagedFailure {
     op: DataplaneOp,
     blocker: Option<crate::snapshot::LinkIdentity>,
@@ -1063,7 +1050,7 @@ struct ActorState {
     /// unrelated `RemoteMacTable` change for *other* keys does not
     /// clear suppression on the failed key, which is what
     /// generation-wide clearing would do.
-    permanent_failures: BTreeMap<(EvpnInstanceId, MacAddress), FdbFailure>,
+    permanent_failures: BTreeMap<(EvpnInstanceId, MacAddress), DataplaneOp>,
     /// Retry schedule for Gate 8b BUM port-flag ops, keyed by
     /// CE-port ifindex. Independent from the FDB schedule so the
     /// two op shapes never collide on the key space.
@@ -1143,8 +1130,11 @@ struct ActorState {
     /// Per-group permanent-failure suppression for
     /// `UpdateFdbNhgMembers`. Same fingerprint-equality semantics as
     /// the FDB / BUM maps: a different member set on the same
-    /// `AliasGroupKey` clears the suppression.
+    /// `AliasGroupKey` clears the suppression. So does each drift check.
     nhg_permanent_failures: BTreeMap<crate::group_state::AliasGroupKey, DataplaneOp>,
+    /// Set when a drift check cleared refused nexthop-group ops: the next
+    /// pass, which runs them again, is due now.
+    nhg_refusals_due: Option<Instant>,
     /// Retry schedule for ADR-0091 managed-netdev bridge ops, keyed
     /// by `(op-kind, bridge-name)`. Separate from FDB placeholder
     /// keys so two bridge lifecycle failures cannot suppress each
@@ -1503,6 +1493,7 @@ impl ActorState {
             warned_stp_ac_gates: BTreeSet::new(),
             nhg_retry: RetrySchedule::new(),
             nhg_permanent_failures: BTreeMap::new(),
+            nhg_refusals_due: None,
             managed_retry: RetrySchedule::new(),
             managed_permanent_failures: BTreeMap::new(),
             l3_retry: RetrySchedule::new(),
@@ -1734,6 +1725,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             let retry_due = retry_due
                 .into_iter()
                 .chain(held_delete_due)
+                .chain(self.state.nhg_refusals_due)
                 .chain(self.state.confirm_remote_fdb_followup)
                 .chain(self.state.l3_confirm.iter().filter_map(|it| it.followup))
                 .min();
@@ -2050,6 +2042,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     async fn reconcile_once(&mut self, from_periodic_tick: bool) {
         let pass_start_ms = self.state.now_ms();
         self.state.lookup_budget = LookupBudget::default();
+        self.state.nhg_refusals_due = None;
         for confirm in &mut self.state.l3_confirm {
             confirm.followup = confirm.followup.filter(|due| *due > Instant::now());
         }
@@ -4543,29 +4536,23 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                                 }
                                 _ => {
                                     self.state.retry.record_success(fdb_key_for_failed);
-                                    let rejected_group = match &err {
-                                        DataplaneError::FdbGroupRejected(id, _) => Some(*id),
-                                        _ => None,
-                                    };
-                                    self.state.permanent_failures.insert(
-                                        fdb_key_for_failed,
-                                        FdbFailure {
-                                            op: op.clone(),
-                                            rejected_group,
-                                        },
-                                    );
+                                    self.state
+                                        .permanent_failures
+                                        .insert(fdb_key_for_failed, op.clone());
                                 }
                             }
-                            // The slow retry of a refused port write is not
-                            // a new failure.
+                            // The slow retry of a refused port or nexthop-group
+                            // write is not a new failure.
                             if matches!(
                                 op,
                                 DataplaneOp::SetBumPortFlags { .. }
                                     | DataplaneOp::SetAcPortState { .. }
+                                    | DataplaneOp::InstallFdbNhg { .. }
+                                    | DataplaneOp::UpdateFdbNhgMembers { .. }
                             ) && previous.is_some_and(|previous| {
                                 previous.class == FailureClass::Permanent && previous.op == *op
                             }) {
-                                tracing::debug!(?op, error = %err, "port write is still refused");
+                                tracing::debug!(?op, error = %err, "write is still refused");
                                 continue;
                             }
                             failed.push(FailedOp {
@@ -4828,9 +4815,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     async fn cleanup_unreferenced_adoptions(&mut self, snapshot: &KernelSnapshot) -> bool {
         // (1) Suppression gate.
         let any_fdb_nhg_perm_failure = !self.state.nhg_permanent_failures.is_empty()
-            || self.state.permanent_failures.values().any(|failure| {
+            || self.state.permanent_failures.values().any(|op| {
                 matches!(
-                    failure.op,
+                    op,
                     DataplaneOp::InstallFdbNhg { .. }
                         | DataplaneOp::UpdateFdbNhgMembers { .. }
                         | DataplaneOp::RemoveFdbNhg { .. }
@@ -5320,7 +5307,6 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         }
 
         // (2) Missing or member-set-drifted groups — re-add (REPLACE).
-        let mut recreated = BTreeSet::new();
         for (key, g_id, members) in &tracked_groups {
             self.state.progress.checkpoint();
             // Resolve expected kernel-side member IDs through the
@@ -5351,9 +5337,6 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             {
                 Ok(()) => {
                     self.state.fdb_nhg_drift_since_report.groups_replaced += 1;
-                    if !actual_by_id.contains_key(g_id) {
-                        recreated.insert(*g_id);
-                    }
                     tracing::info!(
                         id = *g_id,
                         ?key,
@@ -5369,31 +5352,6 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 ),
             }
         }
-
-        // One pass over failures, including joining MACs with no group
-        // reference yet. A present ID rules out a missing dependency;
-        // a failed re-add leaves the blocker for the next drift read.
-        // Never replay a saved write: the next plan checks intent and
-        // ownership again, including a bridge leg left by a failed pair.
-        self.state.permanent_failures.retain(|_, failure| {
-            let Some(id) = failure.rejected_group else {
-                return true;
-            };
-            let DataplaneOp::InstallFdbNhg { group_key, .. } = &failure.op else {
-                return true;
-            };
-            if actual_by_id.contains_key(&id)
-                || self
-                    .state
-                    .groups
-                    .group(group_key)
-                    .is_none_or(|group| group.id != id)
-            {
-                failure.rejected_group = None;
-                return true;
-            }
-            !recreated.contains(&id)
-        });
 
         // (3) Stale tagged FDB rows from a prior daemon — collect
         //     for `remove_leftover_fdb` any FDB row whose `nh_id` is
@@ -5518,6 +5476,20 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         if self.state.pending_l3.is_none() {
             self.reconcile_l3_nhg_drift(actual_l3_by_id, allow_l3_unreferenced_cleanup)
                 .await;
+        }
+        // The kernel refuses a group or row that names a nexthop it lost, and
+        // the steps above restore those. So every refused group or row write
+        // runs once more after each check, planned again from the current
+        // intent, whatever restored the nexthop. The ordinary backoff would
+        // instead wake a full pass per MAC every few seconds while a kernel
+        // keeps refusing.
+        let refused = self.state.nhg_permanent_failures.len() + self.state.permanent_failures.len();
+        self.state.nhg_permanent_failures.clear();
+        self.state
+            .permanent_failures
+            .retain(|_, op| !matches!(op, DataplaneOp::InstallFdbNhg { .. }));
+        if self.state.permanent_failures.len() < refused {
+            self.state.nhg_refusals_due = Some(Instant::now());
         }
         true
     }
@@ -13291,7 +13263,7 @@ fn op_waits_for_vxlan_target(op: &DataplaneOp) -> bool {
 fn forget_resolved_vxlan_target_failures(
     waiting: &mut BTreeSet<EvpnInstanceId>,
     flood_failures: &mut BTreeMap<(EvpnInstanceId, IpAddr), DataplaneOp>,
-    mac_failures: &mut BTreeMap<(EvpnInstanceId, MacAddress), FdbFailure>,
+    mac_failures: &mut BTreeMap<(EvpnInstanceId, MacAddress), DataplaneOp>,
     probes: &InstanceProbes,
 ) -> usize {
     let with_failures: BTreeSet<EvpnInstanceId> = flood_failures
@@ -23109,26 +23081,39 @@ mod accepted_probe_tests {
         let dst: IpAddr = "10.0.0.2".parse().unwrap();
         let mac = MacAddress::new([2, 0, 0, 0, 0, 1]);
         let flood_op = DataplaneOp::AddFloodFdb { vni: v100, dst };
+        let mac_op = DataplaneOp::AddRemoteFdb {
+            vni: v100,
+            mac,
+            vlan: None,
+            dst,
+        };
         let v300 = EvpnInstanceId::new(300).unwrap();
         let mut flood = BTreeMap::from([
             ((v100, dst), flood_op.clone()),
             ((v200, dst), DataplaneOp::AddFloodFdb { vni: v200, dst }),
             ((v300, dst), DataplaneOp::AddFloodFdb { vni: v300, dst }),
         ]);
-        let mut macs = BTreeMap::from([v100, v200, v300].map(|vni| {
+        let mut macs = BTreeMap::from([
+            ((v100, mac), mac_op.clone()),
             (
-                (vni, mac),
-                FdbFailure {
-                    op: DataplaneOp::AddRemoteFdb {
-                        vni,
-                        mac,
-                        vlan: None,
-                        dst,
-                    },
-                    rejected_group: None,
+                (v200, mac),
+                DataplaneOp::AddRemoteFdb {
+                    vni: v200,
+                    mac,
+                    vlan: None,
+                    dst,
                 },
-            )
-        }));
+            ),
+            (
+                (v300, mac),
+                DataplaneOp::AddRemoteFdb {
+                    vni: v300,
+                    mac,
+                    vlan: None,
+                    dst,
+                },
+            ),
+        ]);
         let v400 = EvpnInstanceId::new(400).unwrap();
         let mut waiting = BTreeSet::from([v100, v200, v300, v400]);
         let mut current = InstanceProbes::new();
