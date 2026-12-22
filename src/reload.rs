@@ -666,11 +666,11 @@ impl<'a> SighupMutationProgress<'a> {
         let mut trace = trace.lock().expect("SIGHUP trace poisoned");
         for (changed, field) in [
             (
-                current.evpn_instances != desired.evpn_instances,
+                config::evpn_instances_changed(current, desired),
                 "[[evpn_instances]]",
             ),
             (
-                current.evpn_ip_vrfs != desired.evpn_ip_vrfs,
+                config::evpn_ip_vrfs_changed(current, desired),
                 "[[evpn_ip_vrfs]]",
             ),
             (
@@ -1373,13 +1373,6 @@ fn copy_tcp_ao_runtime_fields(target: &mut Config, source: &Config) {
             range.tcp_ao.clone_from(&desired.tcp_ao);
         }
     }
-}
-
-fn evpn_runtime_changed(new_config: &Config, current: &Config) -> bool {
-    new_config.evpn_instances != current.evpn_instances
-        || new_config.evpn_ip_vrfs != current.evpn_ip_vrfs
-        || new_config.ethernet_segments != current.ethernet_segments
-        || new_config.evpn_core_isolation != current.evpn_core_isolation
 }
 
 fn copy_outbound_prefix_limit_fields(target: &mut Config, source: &Config) {
@@ -3051,12 +3044,13 @@ async fn reload_config_with_tcp_ao_recorded_inner(
     if reject_retention_changed {
         progress.pending_restart("[policy.reject_retention]");
     }
-    let fib_tables_changed = new_config.fib_tables != current.fib_tables;
+    let fib_tables_changed = config::fib_tables_changed(current, &new_config);
     if fib_tables_changed && fib_cmd_tx.is_none() {
         progress.pending_restart("[[fib_tables]]");
     }
     let dynamic_neighbors_changed = new_config.dynamic_neighbors != current.dynamic_neighbors;
-    let evpn_runtime_pending = !svd_pinned && evpn_runtime_changed(&new_config, current);
+    let evpn_runtime_pending =
+        !svd_pinned && config::evpn_runtime_config_changed(&new_config, current);
     // A repair is not an EVPN table change: it must not enter
     // `evpn_runtime_pending`, which also decides the route and would reject a
     // neighbor or policy reload. The sequential path still plans the step,
@@ -3636,7 +3630,7 @@ async fn reload_config_with_tcp_ao_recorded_inner(
         let attempt = apply
             .apply_config_if_changed(
                 &new_config,
-                move |new, live| !svd_pinned && evpn_runtime_changed(new, live),
+                move |new, live| !svd_pinned && config::evpn_runtime_config_changed(new, live),
                 svd_pinned,
                 move || {
                     if let Some(operation) = evpn_operation.as_ref() {
@@ -3657,7 +3651,8 @@ async fn reload_config_with_tcp_ao_recorded_inner(
             EvpnRuntimeReloadTerminal::Unchanged => {
                 // ApplyEvpnRuntime may have committed other EVPN changes
                 // since the peer-manager snapshot. Never replay that snapshot.
-                if svd_pinned && evpn_runtime_changed(&new_config, &attempt.baseline) {
+                if svd_pinned && config::evpn_runtime_config_changed(&new_config, &attempt.baseline)
+                {
                     copy_evpn_runtime_fields(&mut new_config, &attempt.baseline);
                     progress.pending_evpn_restart(&new_config, &desired_config);
                     if let Err(error) = new_config.validate() {
@@ -3684,7 +3679,7 @@ async fn reload_config_with_tcp_ao_recorded_inner(
                 }
             }
             EvpnRuntimeReloadTerminal::RejectedNoEffect(error)
-                if !evpn_runtime_changed(&new_config, &attempt.baseline) =>
+                if !config::evpn_runtime_config_changed(&new_config, &attempt.baseline) =>
             {
                 // Nothing changed the EVPN tables: the apply ran only to
                 // repair a pending partial. A refusal left the model
@@ -3760,7 +3755,7 @@ async fn reload_config_with_tcp_ao_recorded_inner(
                 );
             }
         }
-    } else if evpn_runtime_changed(&new_config, current) {
+    } else if config::evpn_runtime_config_changed(&new_config, current) {
         progress.pending_evpn_restart(current, &new_config);
         error!(
             "EVPN runtime config differs but the ADR-0063 coordinator is unavailable; \
@@ -4753,7 +4748,7 @@ async fn reload_config_with_tcp_ao_recorded_inner(
     // 6b. [[fib_tables]] hot-apply. Unlike the honor knobs above, FIB programs
     //     kernel state, so the snapshot advances ONLY after the actor
     //     acknowledges the new desired set — no best-effort advance on failure.
-    if new_config.fib_tables != current.fib_tables {
+    if fib_tables_changed {
         match fib_cmd_tx {
             Some(tx) => {
                 let (reply_tx, reply_rx) = oneshot::channel();
@@ -5658,7 +5653,7 @@ log_format = "json"
             // +1: the refused-repair reload test loads its initial file.
             // +1: the first-step divergence generation test loads its initial
             // file.
-            (concat!("load_tier", "_test_config("), 46),
+            (concat!("load_tier", "_test_config("), 48),
             // +4: the two config-bridge advisory tests load their prior and
             // candidate.
             // +2: the two TCP-AO pin tests for new and inherited chains.
@@ -10859,6 +10854,101 @@ hold_time = 90
         assert_eq!(published.applied_count, 0);
         assert_eq!(published.unapplied_count, 0);
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// Table order means nothing, so a reload must take the route that the
+    /// config diff announces: a neighbor edit beside reordered rows is still
+    /// one generation, and rows that only moved reach no actor.
+    #[tokio::test]
+    async fn reload_of_reordered_tables_takes_the_announced_route() {
+        const FIB: [&str; 2] = [
+            "[[fib_tables]]\nname = \"edge\"\ntable_id = 100\nmetric = 200\n",
+            "[[fib_tables]]\nname = \"core\"\ntable_id = 101\nmetric = 200\n",
+        ];
+        const INSTANCES: [&str; 2] = [
+            "[[evpn_instances]]\nvni = 100\nrd = \"65000:100\"\nroute_targets = [\"65000:100\"]\nlocal_vtep_ip = \"10.0.0.1\"\n",
+            "[[evpn_instances]]\nvni = 200\nrd = \"65000:200\"\nroute_targets = [\"65000:200\"]\nlocal_vtep_ip = \"10.0.0.1\"\n",
+        ];
+        const VRFS: [&str; 2] = [
+            "[[evpn_ip_vrfs]]\nname = \"blue\"\nvni = 5000\nrd = \"65000:5000\"\nroute_targets = [\"65000:5000\"]\nlocal_vtep_ip = \"10.0.0.1\"\nrouter_mac = \"02:00:00:00:00:01\"\nvrf_device = \"vrf-blue\"\nl3vxlan_device = \"vni5000\"\ntable_id = 5000\n",
+            "[[evpn_ip_vrfs]]\nname = \"red\"\nvni = 5001\nrd = \"65000:5001\"\nroute_targets = [\"65000:5001\"]\nlocal_vtep_ip = \"10.0.0.1\"\nrouter_mac = \"02:00:00:00:00:01\"\nvrf_device = \"vrf-red\"\nl3vxlan_device = \"vni5001\"\ntable_id = 5001\n",
+        ];
+        let base = baseline_toml();
+        let edited = base.replace("hold_time = 90", "hold_time = 45");
+        for (tables, [first, second]) in [
+            ("fib", FIB),
+            ("evpn instances", INSTANCES),
+            ("ip vrfs", VRFS),
+        ] {
+            for (neighbor_edit, actors) in [(true, true), (false, true), (false, false)] {
+                let case = format!("{tables}, neighbor edit {neighbor_edit}, actors {actors}");
+                let path = unique_temp_path("reload-reordered-tables");
+                std::fs::write(&path, format!("{base}\n{first}\n{second}")).unwrap();
+                let initial = load_tier_test_config(&path);
+                let next = if neighbor_edit { &edited } else { base };
+                std::fs::write(&path, format!("{next}\n{second}\n{first}")).unwrap();
+                let announced =
+                    config::diff_config(&initial, &load_tier_test_config(&path)).sighup_route;
+
+                let (peer_mgr_tx, mut peer_mgr_rx) = mpsc::channel(8);
+                let (internal_tx, generation) = spawn_generation_mock(Vec::new(), None);
+                let (fib_tx, mut fib_rx) = mpsc::channel(8);
+                // A converge call would fence the reload.
+                let (evpn, _coordinator) = evpn_reload_apply(
+                    &initial,
+                    Err(
+                        crate::evpn_runtime_converger::DaemonEvpnRuntimeConvergeError::KnownDivergence(
+                            rustbgpd_evpn::EvpnRuntimeConvergeError::new("tables only moved"),
+                        ),
+                    ),
+                );
+                let trace: SighupReloadTraceHandle =
+                    Arc::new(Mutex::new(SighupReloadTrace::default()));
+                let outcome = reload_config_recorded_with_internal(
+                    path.to_str().unwrap(),
+                    &initial,
+                    initial.global.telemetry.grpc_tcp.as_ref(),
+                    initial.global.telemetry.grpc_uds.as_ref(),
+                    &peer_mgr_tx,
+                    Some(&internal_tx),
+                    actors.then_some(&fib_tx),
+                    actors.then_some(&evpn),
+                    Some(Arc::clone(&trace)),
+                    initial.cluster_id(),
+                )
+                .await;
+                drop((peer_mgr_tx, internal_tx, fib_tx));
+                std::fs::remove_file(&path).unwrap();
+
+                match &outcome {
+                    SighupReloadOutcome::CleanNoEffect(error) => {
+                        panic!("{case}: announced {announced:?}, but the reload refused: {error}")
+                    }
+                    SighupReloadOutcome::Acknowledged(settled) => assert!(
+                        matches!(settled.completion, SighupCompletion::Complete),
+                        "{case}"
+                    ),
+                    SighupReloadOutcome::RecoveryFenced { .. } => {
+                        panic!("{case}: the reload fenced")
+                    }
+                }
+                let calls = generation.await.unwrap();
+                assert_eq!(calls.len(), usize::from(neighbor_edit), "{case}");
+                assert_eq!(
+                    announced == config::SighupReloadRoute::Generation,
+                    neighbor_edit,
+                    "{case}: {announced:?}"
+                );
+                assert!(peer_mgr_rx.recv().await.is_none(), "{case}");
+                assert!(fib_rx.recv().await.is_none(), "{case}");
+                let trace = trace.lock().unwrap();
+                assert!(trace.pending_restart_required_fields.is_empty(), "{case}");
+                if !neighbor_edit {
+                    assert!(trace.planned.is_empty(), "{case}");
+                    assert!(trace.applied.is_empty(), "{case}");
+                }
+            }
+        }
     }
 
     #[tokio::test]

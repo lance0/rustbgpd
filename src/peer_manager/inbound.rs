@@ -290,20 +290,7 @@ impl PeerManager {
         let Some(managed) = self.peers.get(peer_key).filter(|m| m.is_dynamic) else {
             return true;
         };
-        let Some(range) = self.match_dynamic_range(peer_key.address) else {
-            return false;
-        };
-        let Some(group) = self.current_config.peer_groups.get(&range.peer_group) else {
-            return false;
-        };
-        let Ok(resolved) = self.current_config.resolve_dynamic_neighbor(
-            peer_key.address,
-            range.remote_asn,
-            &managed.description,
-            group,
-            &range.peer_group,
-            managed.rfc8212_external,
-        ) else {
+        let Some(resolved) = self.resolve_next_accept(peer_key, managed) else {
             return false;
         };
         let running = &managed.transport_config;
@@ -318,6 +305,27 @@ impl PeerManager {
         retain_installed_policy(import.as_ref(), &mut resolved.import_policy);
         retain_installed_policy(export.as_ref(), &mut resolved.export_policy);
         fresh == *running && resolved.import_policy == *import && resolved.export_policy == *export
+    }
+
+    /// What a new connection from the dynamic member `peer_key` resolves to
+    /// under the current configuration.
+    pub(super) fn resolve_next_accept(
+        &self,
+        peer_key: &PeerKey,
+        managed: &ManagedPeerState,
+    ) -> Option<crate::config::ResolvedNeighbor> {
+        let range = self.match_dynamic_range(peer_key.address)?;
+        let group = self.current_config.peer_groups.get(&range.peer_group)?;
+        self.current_config
+            .resolve_dynamic_neighbor(
+                peer_key.address,
+                range.remote_asn,
+                &managed.description,
+                group,
+                &range.peer_group,
+                managed.rfc8212_external,
+            )
+            .ok()
     }
 
     /// Take one ADR-0120 accept token for a source a dynamic range matched,

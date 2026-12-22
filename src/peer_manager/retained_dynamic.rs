@@ -126,8 +126,9 @@ pub(super) enum ImportEdit<'a> {
 
 /// The checks that end each retention.
 pub(super) struct RetentionChecks {
-    /// Sessions still on the old policy between Stage and Apply, or ending
-    /// with replay debt after Apply. Only their own retirement binds a claim.
+    /// Sessions still on the old policy between Stage and Apply, or between
+    /// a commit and the reset it owes them, or ending with replay debt after
+    /// Apply. Only their own retirement binds a claim.
     pub(super) claim_on_retirement: HashSet<u64>,
     /// A reconnect can replace the retention before commit. Keep the original
     /// handle and supplier watermark, never just the address or latest owner.

@@ -573,6 +573,15 @@ impl UnicastPrefixPeers {
         }
     }
 
+    /// Whether `peer` alone announces `prefix`. An announcer not yet pruned
+    /// answers `false`.
+    fn only_announcer(&self, prefix: &Prefix, peer: PeerId) -> bool {
+        matches!(
+            self.prefixes.get(prefix),
+            Some(PrefixAnnouncers::Inline(epoch)) if self.epoch_peers.get(epoch) == Some(&peer)
+        )
+    }
+
     fn epochs(&self, prefix: &Prefix) -> impl Iterator<Item = AdjRibInEpoch> + '_ {
         let slice: &[AdjRibInEpoch] = match self.prefixes.get(prefix) {
             None => &[],
@@ -1352,6 +1361,10 @@ pub struct RibManager {
     /// A check the actor loop runs after every turn (tests only).
     #[cfg(test)]
     actor_turn_check: Option<fn(&RibManager)>,
+    /// Re-select and distribute every retained unicast key at GR entry, as
+    /// the reference for an entry that skips unchanged ones.
+    #[cfg(test)]
+    full_restart_entry: bool,
     #[cfg(test)]
     marker_retry_test_hook: Option<Arc<dyn Fn(&'static str) + Send + Sync>>,
     #[cfg(test)]
@@ -3789,6 +3802,8 @@ impl RibManager {
             replacement_readiness_test_hook: None,
             #[cfg(test)]
             actor_turn_check: None,
+            #[cfg(test)]
+            full_restart_entry: false,
             #[cfg(test)]
             marker_retry_test_hook: None,
             #[cfg(test)]

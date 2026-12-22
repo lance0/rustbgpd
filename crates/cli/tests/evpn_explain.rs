@@ -500,6 +500,7 @@ async fn argument_pair_preserves_candidate_status_and_snapshot_provenance() {
                 }),
                 scope: scope.into(),
                 scope_peer: peer.split('%').next().unwrap().into(),
+                scope_peer_interface: String::new(),
                 status: status as i32,
                 detail: format!("fixture {label}"),
                 sid: sid.map(str::to_string),

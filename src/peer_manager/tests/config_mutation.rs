@@ -1884,7 +1884,7 @@ async fn dynamic_purge_keeps_a_member_whose_as_its_group_no_longer_accepts() {
     let group = mgr.current_config.peer_groups.get_mut("ix-members");
     group.unwrap().route_server_client = Some(true);
     let mut members = Vec::new();
-    // The last has not sent its OPEN yet.
+    // The last has not sent its OPEN yet, and will refuse one from the local AS.
     for (session_id, asn) in (11..).zip([65030, 65001, 0]) {
         let addr = IpAddr::V4(Ipv4Addr::new(10, 30, 0, u8::try_from(session_id).unwrap()));
         let counters = Arc::new(FakePeerCounters::default());
@@ -1899,7 +1899,9 @@ async fn dynamic_purge_keeps_a_member_whose_as_its_group_no_longer_accepts() {
             16,
             "ix-members",
         );
-        mgr.peers.get_mut(&key(addr)).unwrap().remote_asn = asn;
+        let member = mgr.peers.get_mut(&key(addr)).unwrap();
+        member.remote_asn = asn;
+        member.transport_config.peer.remote_asn_external = asn == 0;
         members.push(counters);
     }
 

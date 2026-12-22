@@ -22,7 +22,7 @@ use super::schema::{
 use super::{
     ChunkedSetStore, Config, ConfigError, DEFAULT_HOLD_TIME, InboundAdmissionConfig, Neighbor,
     PeerGroupConfig, SecurityConfig, TcpAoConfig, TcpAoKeyringConfig, dynamic_prefixes_intersect,
-    is_unicast_nonzero_mac, parse_mac_address,
+    is_unicast_nonzero_mac, parse_mac_address, sorted_by_name,
 };
 
 /// Remove the disabled family before checking required families against the
@@ -1034,15 +1034,17 @@ impl Config {
             }
         }
 
-        // Eagerly validate all policies at load time
-        for (name, set) in &self.policy.neighbor_sets {
+        // Eagerly validate all policies at load time. HashMap order is
+        // randomized per process; sort namespace keys so the first reported
+        // diagnostic is deterministic.
+        for (name, set) in sorted_by_name(&self.policy.neighbor_sets) {
             parse_neighbor_set(name, set, &self.peer_groups)?;
         }
 
         // Chain validation shares chunked stores so each AS-path regex
         // compiles once per chunk rather than once per chain.
         let mut stores = ChunkedSetStore::default();
-        for (name, group) in &self.peer_groups {
+        for (name, group) in sorted_by_name(&self.peer_groups) {
             validate_peer_group(
                 name,
                 group,
@@ -1065,7 +1067,7 @@ impl Config {
         }
 
         // Validate named policy definitions
-        for (name, cfg) in &self.policy.definitions {
+        for (name, cfg) in sorted_by_name(&self.policy.definitions) {
             parse_named_policy(name, cfg, &self.policy.neighbor_sets, &self.peer_groups)?;
         }
 
@@ -2692,7 +2694,7 @@ impl Config {
                 ));
             }
         }
-        for (name, group) in &self.peer_groups {
+        for (name, group) in sorted_by_name(&self.peer_groups) {
             if group.md5_password.as_deref() == Some(super::REDACTED_SECRET) {
                 return Err(placeholder_error(
                     &format!("peer_groups.{name}"),
@@ -2737,9 +2739,17 @@ impl Config {
 /// `.rpol` policies share one namespace with `[policy.definitions]`, so the
 /// compiled registry is checked too.
 fn validate_reserved_policy_names(config: &Config) -> Result<(), ConfigError> {
-    let toml_names = config.policy.definitions.keys();
-    let rpol_names = config.policy.rpol.policies.keys();
-    for name in toml_names.chain(rpol_names) {
+    let mut names: Vec<&str> = sorted_by_name(&config.policy.definitions)
+        .into_iter()
+        .map(|(name, _)| name.as_str())
+        .chain(
+            sorted_by_name(&config.policy.rpol.policies)
+                .into_iter()
+                .map(|(name, _)| name.as_str()),
+        )
+        .collect();
+    names.sort_unstable();
+    for name in names {
         if rustbgpd_policy::is_rfc8212_reserved_policy_name(name) {
             return Err(ConfigError::InvalidPolicyEntry {
                 reason: format!(
@@ -4127,7 +4137,7 @@ fn validate_inbound_admission(cfg: &InboundAdmissionConfig) -> Result<(), Config
 }
 
 fn validate_grpc_security(security: &SecurityConfig) -> Result<(), ConfigError> {
-    for principal in security.grpc.roles.keys() {
+    for (principal, _) in sorted_by_name(&security.grpc.roles) {
         if principal.trim().is_empty() {
             return Err(ConfigError::InvalidGrpcConfig {
                 reason: "security.grpc.roles principal keys must not be empty".to_string(),
@@ -4585,7 +4595,7 @@ fn validate_bfd(config: &Config) -> Result<(), ConfigError> {
             });
         }
     }
-    for (group_name, group) in &config.peer_groups {
+    for (group_name, group) in sorted_by_name(&config.peer_groups) {
         if let Some(bfd) = &group.bfd
             && !profile_defined(&bfd.profile)
         {

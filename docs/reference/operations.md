@@ -1199,7 +1199,9 @@ a second for a peer with its own export policy. Served at each boundary
   the restored one during a rollback). A neighbor held down by BFD has its
   session replaced but not started until BFD is Up. The third crash in ten
   minutes latches the neighbor. A max-prefix breach stops the session and
-  latches the neighbor. An OPEN collision is resolved.
+  latches the neighbor. An OPEN collision is resolved. The exception is a
+  crash during the rollback of a change to that neighbor's import policy,
+  listed below.
 
 The bound is on what a boundary takes from each queue, not on what a served
 event's handler drains: session up and down events are taken whole, and a
@@ -1216,6 +1218,10 @@ These still wait until the walk or rollback has ended:
 - The removal of a dynamic neighbor whose session went idle or whose task
   ended. It stays in the peer table, so a rollback can restore it, and is
   removed right after.
+- The replacement of a static neighbor whose session task crashed while its
+  changed import policy was being rolled back. Only the session that ran the
+  rejected policy can show that the prior one is back, so it is replaced
+  right after the rollback, on the prior policy.
 - During a SIGHUP reload, a BFD Up and every other BFD change that would
   release a held session: the session is started once the reload has
   committed or rolled back. A policy change made over gRPC serves BFD Up
@@ -4197,7 +4203,7 @@ per-cache readiness metrics and RTR logs for those questions.
 | `evpn_ip_vrf_installed_routes{vrf}` | Our remote Type 5 routes in each IP-VRF kernel table. A route that the kernel has lost does not count until it is back |
 | `evpn_ip_vrf_remote_prefix_drops{vrf,reason}` | Current remote Type 5 projection drops by bounded IP-VRF/reason labels. Overlay-index reasons include `overlay_index_no_linked_l2vni`, `unresolved_overlay_index_gateway`, and `ambiguous_overlay_index_gateway`; `vrf="_unscoped"` means the drop happened before a configured IP-VRF could be selected. `non_zero_ethernet_tag` counts routes for a configured IP-VRF that carry a non-zero Ethernet Tag; Type 5 VLAN-aware bundle routes are not imported. |
 | `evpn_l2_remote_route_drops{vni,reason}` | Current remote Type 1 EAD-per-EVI, Type 2 and Type 3 IMET routes that select a local L2VNI but that the VTEP does not program, by local VNI and reason. A route selects an instance by VNI (the IMET PMSI label) and route target, or a VLAN-aware bundle member by route target and Ethernet Tag. `ethernet_tag_mismatch` means the route carries another Ethernet Tag than the instance (`0` for `vlan_based` rows). `vni_mismatch` means a bundle member's route target and Ethernet Tag select the route but its VNI differs (locally assigned VNIs are unsupported). `multihoming_unsupported` counts multi-homed Type 2 and EAD-per-EVI routes for a bundle member. The routes stay in Adj-RIB-In and are still reflected. `rbgp evpn instances` shows the same counts per instance. |
-| `evpn_current_apply_failures{vni,kind,class}` | Still-current Linux L2 apply failures, including operations suppressed after a permanent error and those waiting for transient backoff. `kind` is one of `fdb`, `flood`, `fdb_nhg`, `bum_port`, `ac_gate`, `managed_netdev`; `class` is `transient` or `permanent`. `vni="unscoped"` identifies bridge-port and managed-netdev operations without per-instance attribution. The actor removes a resolved or retired tuple; absent series mean zero. No MAC or interface name is a label. |
+| `evpn_current_apply_failures{vni,kind,class}` | Still-current Linux L2 apply failures, including operations suppressed after a permanent error and those waiting for transient backoff. `kind` is one of `fdb`, `flood`, `fdb_nhg`, `bum_port`, `ac_gate`, `managed_netdev`; `class` is `transient` or `permanent`. `vni="unscoped"` identifies bridge-port and managed-netdev operations without per-instance attribution. The actor removes a resolved or retired tuple; absent series mean zero. While the kernel link list is incomplete, a `bum_port`, `ac_gate` or `managed_netdev` failure stays until a complete list settles it. No MAC or interface name is a label. |
 | `evpn_foreign_replaces_blocked_total` | Installs or replaces withheld because an exact-key foreign kernel row already exists |
 | `evpn_foreign_deletes_skipped_total` | Deletes skipped after the live kernel row ceased to be rustbgpd-owned |
 | `evpn_foreign_owned_relinquished_total` | Owned keys released after another writer replaced the live kernel row |
