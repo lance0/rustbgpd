@@ -847,7 +847,7 @@ async fn policy_timeout_requires_convergence(path: PolicyMutation) {
         if matches!(path, PolicyMutation::Restore) {
             assert!(
                 h.mgr
-                    .restore_interface_only_policies(
+                    .restore_group_policies(
                         vec![rustbgpd_api::peer_types::ResolvedPeerPolicy {
                             address: key.address,
                             interface: key.interface.clone(),

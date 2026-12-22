@@ -776,11 +776,13 @@ fn walk_addrs() -> Vec<IpAddr> {
 }
 
 /// How the [`spawn_controlled_session`] stubs of one walk answer: each command
-/// after `delay_ms`, or not at all once `silent`.
+/// after `delay_ms`, or not at all once `silent`. `hot_updates` counts the
+/// runtime-config updates that reached them.
 #[derive(Clone, Default)]
 struct SessionPace {
     silent: Arc<std::sync::atomic::AtomicBool>,
     delay_ms: Arc<std::sync::atomic::AtomicU64>,
+    hot_updates: Arc<AtomicUsize>,
 }
 
 impl SessionPace {
@@ -800,6 +802,9 @@ fn spawn_controlled_session(addr: IpAddr, pace: &SessionPace) -> PeerHandle {
         while let Some(command) = receiver.recv().await {
             if matches!(command, PeerCommand::Shutdown) {
                 break;
+            }
+            if matches!(command, PeerCommand::UpdateRuntimeConfig { .. }) {
+                pace.hot_updates.fetch_add(1, Ordering::SeqCst);
             }
             if pace.silent.load(Ordering::SeqCst) {
                 parked.push(command);
@@ -1420,8 +1425,8 @@ async fn reload_undo_ends_at_a_failed_replacement_undo() {
         walk.insert_member(addr, spawn_controlled_session(addr, &pace));
     }
     // Its replacement succeeds and its restore fails, so the hot updates are
-    // not undone and no slow session holds a read. It is down, so the injected start failure is left
-    // for the added neighbor.
+    // not undone and no slow session holds a read. It is down, so the injected
+    // start failure is left for the added neighbor.
     let replaced = walk_addr(100);
     let (stopped_tx, stopped) = oneshot::channel();
     let undo_pace = pace.clone();
@@ -1437,6 +1442,12 @@ async fn reload_undo_ends_at_a_failed_replacement_undo() {
     let actor = spawn_reload(walk.manager, prior, candidate);
     stopped.await.unwrap();
     let wait = walk.reads.time_read(EARLY, actor).await;
+    // The actor has exited, so a restore of any session would be counted.
+    assert_eq!(
+        pace.hot_updates.load(Ordering::SeqCst),
+        WALK_PEERS,
+        "one forward update per session and no restore after the failure"
+    );
     assert!(wait <= Duration::from_millis(600), "got {wait:?}");
 }
 
