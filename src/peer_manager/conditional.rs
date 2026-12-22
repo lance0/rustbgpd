@@ -250,6 +250,10 @@ impl PeerManager {
         let mut set = config.conditional_advertisement_set_with_bindings(bindings)?;
         let installed = &self.conditional_advertisements;
         for (key, peer) in &self.peers {
+            if peer.is_dynamic {
+                // A gate at its address was a configured neighbor's.
+                continue;
+            }
             let endpoint = key.rib_endpoint();
             let rebind = peer.transport_config.interface_only
                 && key

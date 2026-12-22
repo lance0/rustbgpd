@@ -1254,7 +1254,7 @@ added at runtime.
 
 | RPC | Description |
 |-----|-------------|
-| `AddNeighbor` | Add a peer dynamically through the presence-aware intent (starts session immediately); waits for the atomic config-file update and leaves no runtime change on persistence failure. Refused with `FAILED_PRECONDITION` naming the covering range when the address falls in a `[[dynamic_neighbors]]` range whose peer group applies `md5_password` or `ttl_security` on the startup-pinned BGP listener (add via the config file and SIGHUP instead) |
+| `AddNeighbor` | Add a peer dynamically through the presence-aware intent (starts session immediately); waits for the atomic config-file update and leaves no runtime change on persistence failure. Refused with `FAILED_PRECONDITION` naming the covering range when the address falls in a `[[dynamic_neighbors]]` range whose peer group applies `md5_password` or `ttl_security` on the startup-pinned BGP listener (add via the config file and SIGHUP instead). A neighbor's conditional advertisements are installed before its session starts; when the RIB cannot take them within 5 seconds the add returns `FAILED_PRECONDITION` with nothing changed, and can be retried |
 | `DeleteNeighbor` | Remove a peer and tear down its session (Cease / Administrative Shutdown, inside a Cease / Hard Reset when the peer negotiated RFC 8538 Notification GR); waits for the atomic config-file update and rolls runtime back on persistence failure |
 | `ListNeighbors` | List peers with session state and counters; supports optional keyset pagination via `page_size` (0 = full list; values above 1000 clamp, and responses trim to ~3 MiB while keeping at least one row) and signed `page_token` / `next_page_token` + `total_count` in canonical IP/interface order (`page_token` with `page_size = 0`, malformed, or foreign tokens return `INVALID_ARGUMENT`). Keyset paging has no snapshot generation or `ABORTED` path: stable keys appear once, while a row whose key changes mid-walk (such as an unnumbered neighbor that binds) can be missed. Check `rib_status` on each page, including the last ([Partial neighbor listing](#partial-neighbor-listing)) |
 | `GetNeighborState` | Get detailed state for a single peer |
@@ -2344,11 +2344,12 @@ the last committed advertisement.
 
 For unicast Add-Path, RPKI and ASPA verdicts follow the received path ID
 stored for each advertised rank. Single-best exports do not store that ID.
-When the source peer also supplies the Loc-RIB winner, the listing uses
-that winner's verdicts. They can differ from the path sent if per-client
-selection chose another path from the same peer or a regroup is incomplete.
-Otherwise, the listing uses the source's verdicts only if all its paths
-agree. Without a match it keeps the last advertised verdicts.
+If the source's paths for the prefix agree, the listing uses their current
+verdicts. If they disagree, per-client best and optimal route reflection
+clients keep the verdicts recorded at advertisement. Other clients use the
+Loc-RIB winner's verdicts if it came from that source, and the recorded
+verdicts otherwise. During a partial move between update groups, a row
+left over from the old group can therefore show the new winner's verdicts.
 
 Unicast explain and `ListAdvertisedRoutes` return `FAILED_PRECONDITION` while
 the daemon does not know which routes a peer holds. The listing's message is
@@ -2613,6 +2614,10 @@ distinguish those deployment states; this route field cannot do so by itself.
 The `rpki_validation` request filter selects that recorded fact and therefore
 inherits the same distinction. `aspa_validation` likewise selects the recorded
 per-route ASPA fact rather than cache readiness.
+For single-best advertisements to per-client best or optimal route
+reflection clients, `Route.validation_state` and `Route.aspa_state` retain
+the values recorded when the route was sent if the source's paths for
+that prefix disagree.
 
 ### Watch route changes (streaming)
 
