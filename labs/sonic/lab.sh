@@ -15,7 +15,7 @@ esac
 
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 lab="$repo_root/labs/sonic"
-image=${RUSTBGPD_IMAGE:-ghcr.io/lance0/rustbgpd:0.88.0}
+image=${RUSTBGPD_IMAGE:-ghcr.io/lance0/rustbgpd:0.89.1}
 compose=(docker compose --project-name rustbgpd-lab-sonic --file "$lab/docker-compose.yml")
 
 # Run a command on the switch. The login is the public default of the VS image.
