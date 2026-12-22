@@ -78,6 +78,7 @@ start reject record-after-change HoldsItsView '"record-before-change"' "$session
 start reject group-withdrawals HoldsItsView '"carry-withdrawals"' "$alone"
 start reject batch-withdrawals HoldsItsView '"batch-withdrawals"' "$together"
 start reject moving-tables HoldsItsView '"freeze-pair"' "$together"
+start reject comparison-of-another HoldsItsView '"own-comparison"' "$together"
 start reject own-route-back NoOwnRoute '"skip-source"' "$together"
 start reject early-marker OneEndOfRib '"marker-last"' "$sessions"
 start reject no-record-no-resync NothingStuck '"resync-without-record"' "$sessions"

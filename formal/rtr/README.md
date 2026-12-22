@@ -34,11 +34,11 @@ A cache has a session, a serial and a table for each pair of them. It speaks ver
 | `EpochMatches` | A Serial Query continues from exactly what the manager holds. So after a fallback, ASPA records from version 2 stay until the first version 1 End of Data or until they expire, and no longer. |
 | `FatalFlushes` | After a wrong-length Prefix PDU or a fatal Error Report, the serial state is gone and the manager drops that cache's records. |
 | `Union` | The published records are the union of what the caches hold. A record that two caches have survives the loss of one, and a dead cache's own records go. |
-| `Settles` | Once events stop, the cache's latest table is in use at the best version it speaks, and stays in use. |
+| `Settles` | Once events stop, the manager holds the cache's latest table, by session and serial, at the best version the cache speaks, and keeps it. |
 
-TLC explores one cache through two events (2,291,066 distinct states), and two caches with a common record through one event (1,374,916), or through two if the manager keeps up (312,024). `Settles` covers one cache through two events with a prompt manager (134,052). The recipe fails if any action is never taken. There is no trace-length cutoff.
+TLC explores one cache through two events (2,477,589 distinct states), and two caches with a common record through one event (1,319,466), or through two if the manager keeps up (312,024). `Settles` covers one cache through two events with a prompt manager (134,052). The recipe fails if any action is never taken. There is no trace-length cutoff.
 
-Time runs in ticks: refresh 2, retry 1, transaction deadline 1, version 2 probe 3, expire 9, or 4 with two caches. The order of the first four matches the defaults. Nine ticks are enough for a refresh, an unanswered probe and the retries that two events can cost.
+Time runs in ticks: refresh 2, retry 1, transaction deadline 1, version 2 probe 3, expire 9, or 4 with two caches. The order of the first four matches the defaults. The refresh and retry timers start once the last message to the manager is in its queue, as in the client; expiry and the probe do not wait for a slow manager. Nine ticks are enough for a refresh, an unanswered probe and the retries that two events can cost.
 
 The recipe then removes one rule at a time through `Dropped`. TLC must report the named property and exit with status 12, or 13 for `Settles`, so a parse error, a timeout or another violation fails the run. The first seven were shipped bugs:
 

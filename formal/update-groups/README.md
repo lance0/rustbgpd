@@ -8,7 +8,7 @@ Run it from the repository root. It needs Bash, GNU coreutils and Java, takes ab
 
 ## Model
 
-Two prefixes, two policies and two or three clients. The policies agree on one prefix. On the other, the second policy denies one route and changes all others. A client may advertise a route itself, which is then never sent back to it. Each client's queue holds one message, so one unread message already fills it.
+Two prefixes, two policies and two or three clients. The policies agree on one prefix. On the other, the second policy denies one route and changes all others. One client gets a changed route in its old form, as when only the next hop differs and its session sets that anyway. A client may advertise a route itself, which is then never sent back to it. Each client's queue holds one message, so one unread message already fills it.
 
 - A route changes, or a client leaves, joins again and gets its first table in one message or in pages. One client keeps our routes over a restart until End-of-RIB, as a Graceful Restart helper does.
 - A client that missed a message gets a resync in one message or in pages. The pages may be given up at any time. The record of what a client was sent may be refused, as when memory for it runs out.
@@ -23,12 +23,14 @@ Two prefixes, two policies and two or three clients. The policies agree on one p
 | `OneEndOfRib` | Each session gets End-of-RIB once, and only when the client holds the whole table. |
 | `TableIsCurrent` | A group's table is up to date, except while a move is prepared. |
 | `NothingStuck` | While something is owed or unread, some step can go on. |
-| `WorkEnds` | Every such step leaves less to do. With `NothingStuck`, everything settles if no new event comes. |
+| `WorkEnds` | Every such step leaves less to do. |
+
+`NothingStuck` and `WorkEnds` together mean that everything settles once no new event comes, provided that the work keeps being scheduled: the RIB takes its next step whenever it has one, and each client goes on reading its queue. That is an assumption: the specification has no fairness condition for it. A client that stops reading for good stays behind until its session ends.
 
 | Run | Clients | Events | Distinct states |
 |---|---|---|---|
-| `everything` | 2 | 3 | 885,530 |
-| `three-clients`: moves together, the record is never refused | 3 | 3 | 609,371 |
+| `everything` | 2 | 3 | 875,649 |
+| `three-clients`: moves together, the record is never refused | 3 | 3 | 603,363 |
 | `first-clients`: no client at the start, joins and leaves | 2 | 4 | 403,175 |
 
 An event is a route change, a session change, a move, or giving up the pages. The events are bounded; the work that follows them is not. The recipe fails if any action is never taken.
@@ -47,6 +49,7 @@ The recipe then removes one rule at a time through `Dropped`. TLC must report th
 | A client that leaves while it is behind takes the group's withdrawals along | `HoldsItsView` |
 | So does one that moves with others, and the withdrawals of the move itself | `HoldsItsView` |
 | The two groups of a prepared move wait for route changes, so the prepared difference still fits | `HoldsItsView` |
+| A client reuses the comparison of another only if both write routes alike and neither owns one of them | `HoldsItsView` |
 | A shared message skips a client's own routes | `NoOwnRoute` |
 | End-of-RIB waits for the last page | `OneEndOfRib` |
 | A client without a record is resynced too | `NothingStuck` |
@@ -70,14 +73,20 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 | `Redirect` | `move_blocked_policy_member` |
 | `MoveTogether` | `apply_batched_group_transition`, `batched_transition_inventory` |
 | `Prepare`, `Change` while prepared | `begin_clean_policy_transition`, `advance_clean_policy_transition` up to `Validate`; `admit_clean_transition_seam` |
-| `Commit`, `Refuse`, `Resume` | the `CommitMembers` phase, `commit_clean_policy_transition_member`; `discard_uncommitted_transition`; `deliver_owed_pair_keys` |
+| `Needs` | `ActionProof::compare` against the old group's table, `ActionProof::delivery` for the client's own routes, `reuse_maximum_proof` for clients that write routes alike |
+| `Commit`, `Refuse`, `Resume` | the `CommitMembers` phase with `CleanDelivery`, `commit_clean_policy_transition_member`; `discard_uncommitted_transition`; `deliver_owed_pair_keys` |
 | `Drain` | the client's session, and the client |
+
+The prepared move owns its shared comparison, and nothing keeps it afterward. It stays valid because both tables wait for the commit; `Validate` refuses the move if a client's session or its way of writing routes changed. If the caller is gone, the move still commits or is refused as usual.
+
+`MoveTogether` compares the two tables but not the forms that each client gets, so it may repeat a route that the client has. That is harmless, and no property forbids it.
 
 ## Left out
 
 - The order of jobs, page sizes, budgets and timers. The [paced RIB model](../paced-work/README.md) covers part of that. Here a page is one prefix, and it sends the row as it is now. The ordered log of changes during a first table is not modeled.
 - The paged preparation that `slow_handoff.rs` makes before a slow client moves. Here that client moves at once.
 - Groups with per-client best paths, route server control communities, OTC, ORF, conditional advertisement, outbound prefix limits and routes that do not fit into a message.
+- A prepared move that is refused because its clients need two different sets of rows. `Refuse` can happen for any reason.
 - Route refresh, the selection hold after a restart, and the withdrawals that are sent at shutdown.
 - VPN, EVPN, FlowSpec and other families, which keep records of their own.
 - A policy that changes while a client is down, and failures between the RIB and the client's socket.
