@@ -6212,8 +6212,11 @@ pub fn diff_config_with(
     }
     pin_managed_netdevs(&mut reload_new, old);
     // SIGHUP validates before the RFC 8212 posture pin; mirror that order so
-    // `--diff` refuses exactly what the reload refuses.
-    let reload_validation_error = reload_new.validate().err().map(|error| error.to_string());
+    // `--diff` refuses exactly what the reload refuses. Callers load `new` with
+    // full validation and no pin above changes a credential field, so the
+    // credential files are not read again: the peer manager compares on its own
+    // task, which must not wait for a file system.
+    let reload_validation_error = (reload_new.validate_structure().err()).map(|e| e.to_string());
     pin_rfc8212_posture_startup_only(&mut reload_new, old);
     let neighbor_diff = diff_neighbors(&old.neighbors, &reload_new.neighbors);
 
@@ -6647,7 +6650,7 @@ fn configured_peer_group_tcp_mss(config: &Config) -> BTreeMap<String, u16> {
         .collect()
 }
 
-fn tcp_mss_restart_required_changed(old: &Config, new: &Config) -> bool {
+pub(crate) fn tcp_mss_restart_required_changed(old: &Config, new: &Config) -> bool {
     static_tcp_mss_changed(old, new) || unnumbered::interface_only_tcp_mss_changed(old, new)
 }
 

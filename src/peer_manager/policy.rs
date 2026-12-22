@@ -9324,7 +9324,7 @@ impl PeerManager {
             );
         }
         if let Err(error) = reject_peer_group_tcp_mss_change(
-            crate::config::diff_config(&self.current_config, &next_config).tcp_mss_changed,
+            crate::config::tcp_mss_restart_required_changed(&self.current_config, &next_config),
         ) {
             return OwnedCatalogMutationOutcome::RejectedNoEffect(error);
         }

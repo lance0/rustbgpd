@@ -581,6 +581,10 @@ impl AcceptedConfigSnapshot {
         }))
     }
 
+    /// Derive the snapshot of a config transaction's document. No file that it
+    /// names is read. A new candidate had full validation when it was loaded. A
+    /// revert restores a config that already ran, and must work when a
+    /// credential file of that config is missing or does not answer.
     pub(crate) fn derive_toml_without_sources(
         &self,
         content: &str,
@@ -601,7 +605,7 @@ impl AcceptedConfigSnapshot {
         config.policy.dataset_bindings = self.config.policy.dataset_bindings.detached_clone();
         config.policy.dataset_events = self.config.policy.dataset_events.clone();
         config
-            .validate()
+            .validate_structure()
             .map_err(|error| format!("invalid {source_name}: {error}"))?;
         self.derive_config(config)
     }
