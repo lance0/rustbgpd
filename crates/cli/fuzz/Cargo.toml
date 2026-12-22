@@ -14,6 +14,29 @@ serde_json = "1"
 [dependencies.rustbgpctl]
 path = ".."
 
+[dependencies.rustbgpd]
+path = "../../.."
+default-features = false
+features = ["bench-internals"]
+
+[[bin]]
+name = "import_bird"
+path = "fuzz_targets/import_bird.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "import_frr"
+path = "fuzz_targets/import_frr.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "import_gobgp"
+path = "fuzz_targets/import_gobgp.rs"
+test = false
+doc = false
+
 [[bin]]
 name = "ribsnap_convert"
 path = "fuzz_targets/ribsnap_convert.rs"

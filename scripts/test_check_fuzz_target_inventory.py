@@ -49,7 +49,10 @@ class FuzzTargetInventoryTests(unittest.TestCase):
             ("snapshot_reader_drain", "warm_bundle_manifest"),
         )
         self.assertEqual(actual["crates/bfd"], ("decode_bfd_control",))
-        self.assertEqual(actual["crates/cli"], ("ribsnap_convert",))
+        self.assertEqual(
+            actual["crates/cli"],
+            ("import_bird", "import_frr", "import_gobgp", "ribsnap_convert"),
+        )
         self.assertEqual(actual["crates/rpki"], ("decode_rtr_pdu",))
 
     def test_every_single_manifest_target_omission_is_rejected(self) -> None:
