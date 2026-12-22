@@ -1732,6 +1732,7 @@ fn import_recording_handle(
                     policy,
                     install,
                     reply,
+                    ..
                 } => {
                     let policy = policy.map(|chain| *chain);
                     if install.refused(queries >= idle_queries, route_refresh, policy != current) {

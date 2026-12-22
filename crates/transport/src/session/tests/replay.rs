@@ -171,6 +171,7 @@ async fn deferred_replay_keeps_a_nested_mutation_before_its_snapshot() {
     let (reply, mut mutation) = oneshot::channel();
     commands
         .try_send(PeerCommand::UpdateImportPolicy {
+            limits: None,
             policy: None,
             // An ordering probe, not a policy change: exempt from the
             // Route Refresh refusal.
@@ -567,6 +568,7 @@ async fn exercise_live_replay_admission(wait: ReplayAdmissionWait) {
         }
         commands
             .try_send(PeerCommand::UpdateImportPolicy {
+                limits: None,
                 policy: Some(Box::new(rustbgpd_policy::PolicyChain::new(vec![]))),
                 // An ordering probe, not a policy change: exempt from the
                 // Route Refresh refusal.
