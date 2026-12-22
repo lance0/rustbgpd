@@ -1067,6 +1067,9 @@ impl PeerManager {
             StateQueryOutcome::State(state) => Some(state),
             StateQueryOutcome::SessionGone => None,
             StateQueryOutcome::TimedOut => {
+                self.metrics.record_inbound_connection_drop(
+                    InboundConnectionDropReason::SessionStateUnknown,
+                );
                 info!(
                     peer = %peer_addr,
                     "session state query timed out during inbound handling; keeping the existing session and dropping the inbound connection (remote will retry)"
@@ -1354,6 +1357,9 @@ impl PeerManager {
             StateQueryOutcome::TimedOut => {
                 // As on accept: a wedged primary may be Established, so a
                 // missed deadline must not tear it down. The remote retries.
+                self.metrics.record_inbound_connection_drop(
+                    InboundConnectionDropReason::SessionStateUnknown,
+                );
                 info!(
                     peer = %peer_addr,
                     primary_state = "unknown",

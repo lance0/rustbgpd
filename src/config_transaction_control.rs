@@ -5033,4 +5033,5 @@ mod tests;
 #[cfg(test)]
 pub(crate) use tests::{
     apply_live_policy_test_transaction, apply_live_policy_test_transaction_failing_publish,
+    with_save,
 };

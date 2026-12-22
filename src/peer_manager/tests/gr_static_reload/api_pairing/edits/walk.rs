@@ -404,17 +404,14 @@ impl Walk {
             // Live again under the candidate before the decision.
             self.connected().await;
         }
-        let controller = self.daemon.controller.clone();
         if change == Change::Confirmed {
             let request = proto::ConfirmConfigTransactionRequest { confirm_id };
+            let controller = self.daemon.controller.clone();
             controller.confirm(request).await.unwrap();
             return true;
         }
         let sessions = self.sessions;
-        let abort = controller.abort(proto::AbortConfigTransactionRequest { confirm_id });
-        let save = persist(&mut self.daemon.persist, async { true });
-        let (aborted, ()) = tokio::join!(abort, save);
-        aborted.unwrap();
+        self.daemon.abort(&confirm_id).await.unwrap();
         if resets {
             self.reconnected(sessions).await;
         }

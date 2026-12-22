@@ -4006,9 +4006,11 @@ Drops are counted in
 drop sites and are recorded even while the limiter is disabled, and
 `notification_backoff` counts the NOTIFICATION reconnect-backoff hold, and
 `rib_cleanup_pending` counts connections refused while a deleted neighbor's
-RIB cleanup waits for RIB mailbox room, and `bfd_unavailable` counts
+RIB cleanup waits for RIB mailbox room, `bfd_unavailable` counts
 dynamic-range connections refused because their BFD session could not be
-registered without waiting. See
+registered without waiting, and `session_state_unknown` counts connections
+dropped because the neighbor's existing session did not answer a state query
+in time. See
 `docs/reference/operations.md` for the metric reference.
 
 ---
