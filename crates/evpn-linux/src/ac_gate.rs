@@ -70,14 +70,16 @@ pub struct AcGatePortPlan {
 
 /// One bridge port under AC-gate management.
 ///
-/// The bound interface name is the port's identity. A restore targets
-/// the remembered ifindex only while the snapshot still resolves that
-/// name to it, so an ifindex recycled by an unrelated link is never
-/// touched.
+/// The bound interface name and the bridge are the port's identity. A
+/// restore targets the remembered ifindex only while the snapshot still
+/// shows it under that name in that bridge, so neither an ifindex recycled
+/// by an unrelated link nor a port that moved to another bridge is touched.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcGateManagedPort {
     /// Bound interface name the port resolved from.
     pub interface: String,
+    /// Kernel ifindex of the bridge that the port is in.
+    pub bridge: u32,
     /// Desired blocked state this pass.
     pub blocked: bool,
 }
@@ -144,6 +146,7 @@ pub fn resolve_ac_gate_plan(
             .and_modify(|existing| existing.blocked |= blocked) // blocked wins
             .or_insert_with(|| AcGateManagedPort {
                 interface: entry.interface.clone(),
+                bridge: port.bridge,
                 blocked,
             });
     }
@@ -183,9 +186,9 @@ pub fn resolve_ac_gate_plan(
 ///
 /// Ports already observed forwarding (the kernel's carrier check may
 /// have re-enabled them) emit nothing. So does a port whose bound
-/// interface no longer resolves to the remembered ifindex: the link
-/// was deleted, or the ifindex now belongs to an unrelated bridge
-/// port that rustbgpd never gated.
+/// interface no longer resolves to the remembered ifindex and bridge: the
+/// link was deleted or moved, or the ifindex now belongs to an unrelated
+/// bridge port that rustbgpd never gated.
 #[must_use]
 pub fn restore_ops(
     last_managed: &BTreeMap<u32, AcGateManagedPort>,
@@ -202,7 +205,7 @@ pub fn restore_ops(
             let observed = snapshot
                 .bridge_ports
                 .get(&port.interface)
-                .filter(|observed| observed.ifindex == ifindex)?;
+                .filter(|p| (p.ifindex, p.bridge) == (ifindex, port.bridge))?;
             if observed.state.is_some_and(is_stp_owned_state)
                 || observed.state == Some(BR_STATE_FORWARDING)
             {
@@ -241,6 +244,7 @@ mod tests {
                     ifindex,
                     AcGateManagedPort {
                         interface: interface.to_string(),
+                        bridge: 0,
                         blocked,
                     },
                 )
@@ -425,6 +429,14 @@ mod tests {
     fn restore_skips_an_ifindex_recycled_by_another_port() {
         let last = managed(&[(10, "eth2", true)]);
         let snap = snapshot_with_port("other", 10, Some(BR_STATE_DISABLED));
+        assert_eq!(restore_ops(&last, &BTreeMap::new(), &snap), Vec::new());
+    }
+
+    #[test]
+    fn restore_skips_a_port_in_another_bridge() {
+        let last = managed(&[(10, "eth2", true)]);
+        let mut snap = snapshot_with_port("eth2", 10, Some(BR_STATE_DISABLED));
+        snap.bridge_ports.get_mut("eth2").unwrap().bridge = 9;
         assert_eq!(restore_ops(&last, &BTreeMap::new(), &snap), Vec::new());
     }
 

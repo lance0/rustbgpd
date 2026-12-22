@@ -1628,6 +1628,7 @@ fn index_bridge_ports(
                 name,
                 crate::snapshot::KernelBridgePortInfo {
                     ifindex: port.ifindex,
+                    bridge: port.master,
                     state: port.brport_state,
                     flood_flags: port.brport_flood_flags,
                 },
