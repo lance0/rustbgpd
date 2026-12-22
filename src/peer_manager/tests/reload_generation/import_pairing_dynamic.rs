@@ -93,3 +93,102 @@ remote_asn = 65030"#
     );
     harness.shutdown().await;
 }
+
+fn member_config(fixture: &RsFixture, toml: &str, policies: &str) -> Config {
+    std::fs::write(fixture.dir.path().join("members.rpol"), policies).unwrap();
+    fixture.write_toml(&toml.replacen(
+        "export_policy_chain = [\"members-out\"]",
+        "export_policy_chain = [\"members-out\"]\nimport_policy_chain = [\"members-in\"]",
+        1,
+    ));
+    fixture.load()
+}
+
+#[tokio::test]
+async fn unused_set_change_keeps_dynamic_limit_rollback_with_the_knob_step() {
+    let fixture = RsFixture::new();
+    let base = fixture.base_toml();
+    let (groups, _) = base.split_once("[[neighbors]]").unwrap();
+    let toml = format!(
+        "{groups}\n[[dynamic_neighbors]]\nprefix = \"10.9.0.0/24\"\npeer_group = \"members\"\nremote_asn = 65030"
+    );
+    let policies = format!(
+        "{RS_RPOL_MED_10}\npolicy members-in {{ term all {{ set local-pref 100; accept }} }}"
+    );
+    let prior = member_config(&fixture, &toml, &policies);
+    let mut harness = GenerationHarness::new(&prior);
+    let peer = harness.add_dynamic("10.9.0.2", "members", true);
+    let refusing = harness.add_dynamic("10.9.0.3", "members", true);
+    harness.mgr.inject_hot_update_refusals.insert(refusing);
+    let candidate = member_config(
+        &fixture,
+        &toml.replace("max_prefixes = 1000", "max_prefixes = 1"),
+        &format!("prefix-set unused {{ 20.0.0.0/24 }}\n{policies}"),
+    );
+    let outcome = harness.apply(&candidate).await;
+    assert!(
+        matches!(outcome, ReloadGenerationOutcome::FullyCompensated(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(harness.mgr.current_config, prior);
+    let session = &harness.counters[&peer.address];
+    assert_eq!(session.import_installs.load(Ordering::SeqCst), 0);
+    let bounds: Vec<_> = session
+        .runtime_knobs
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|k| k.max_prefixes)
+        .collect();
+    assert_eq!(bounds, [Some(1), Some(1000)]);
+    assert_eq!(
+        harness.mgr.peers[&peer].transport_config.max_prefixes,
+        Some(1000)
+    );
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn cohort_export_refusal_restores_the_failing_members_import_limit() {
+    let fixture = RsFixture::new();
+    let base = fixture.base_toml();
+    let prior = member_config(
+        &fixture,
+        &base,
+        &format!(
+            "{RS_RPOL_MED_10}\npolicy members-in {{ term all {{ set local-pref 100; accept }} }}"
+        ),
+    );
+    let mut harness = GenerationHarness::new(&prior);
+    let failing: IpAddr = "2001:db8::3".parse().unwrap();
+    harness.counters[&failing]
+        .reject_export_updates
+        .store(1, Ordering::SeqCst);
+    let candidate = member_config(
+        &fixture,
+        &base.replace("max_prefixes = 1000", "max_prefixes = 1"),
+        &format!(
+            "{RS_RPOL_MED_20}\npolicy members-in {{ term all {{ set local-pref 200; accept }} }}"
+        ),
+    );
+    let outcome = harness.apply(&candidate).await;
+    assert!(
+        matches!(&outcome, ReloadGenerationOutcome::FullyCompensated(error)
+        if error.contains("injected export-policy apply failure")),
+        "{outcome:?}"
+    );
+    for addr in ["10.0.0.2".parse().unwrap(), failing] {
+        let session = &harness.counters[&addr];
+        assert_eq!(session.import_installs.load(Ordering::SeqCst), 2, "{addr}");
+        assert_eq!(
+            *session.import_install_bound.lock().unwrap(),
+            Some(1000),
+            "{addr}"
+        );
+        assert_eq!(
+            harness.mgr.peers[&key(addr)].transport_config.max_prefixes,
+            Some(1000)
+        );
+    }
+    harness.shutdown().await;
+}

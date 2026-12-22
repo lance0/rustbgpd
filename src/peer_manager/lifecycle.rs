@@ -72,8 +72,9 @@ impl ManagedPeerState {
     pub(super) fn pair_limits(
         &self,
         config: &PeerManagerNeighborConfig,
+        target: Option<&rustbgpd_policy::PolicyChain>,
     ) -> Option<ImportLimitPair> {
-        if self.import_policy == config.import_policy && !self.import_install_unknown {
+        if self.import_policy.as_ref() == target && !self.import_install_unknown {
             return None;
         }
         let restore = ImportLimits::from(&self.transport_config);
@@ -2416,7 +2417,9 @@ impl PeerManager {
         if policies_changed {
             // An inline update is one member, even in a SetPeerGroup cohort.
             // Its compensation supplies the old config as the target.
-            if let Some(mut limits) = self.peers[&peer].pair_limits(&config) {
+            if let Some(mut limits) =
+                self.peers[&peer].pair_limits(&config, config.import_policy.as_ref())
+            {
                 if install == rustbgpd_transport::ImportPolicyInstall::Restore {
                     std::mem::swap(&mut limits.change, &mut limits.restore);
                 }

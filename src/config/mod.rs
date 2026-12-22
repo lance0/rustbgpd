@@ -8277,6 +8277,18 @@ fn conditional_advertisement_changes(old: &Config, new: &Config) -> Vec<String> 
     changes
 }
 
+fn group_or_empty<'a>(
+    config: &'a Config,
+    neighbor: &Neighbor,
+    empty: &'a PeerGroupConfig,
+) -> &'a PeerGroupConfig {
+    neighbor
+        .peer_group
+        .as_ref()
+        .and_then(|name| config.peer_groups.get(name))
+        .unwrap_or(empty)
+}
+
 /// Sequential reload publishes the catalog, groups and neighbors in separate
 /// steps. Equal final settings can hide an intermediate change (e.g. moving
 /// AS stripping from a group to a member). Compare raw edits across the
@@ -8296,7 +8308,7 @@ fn sequential_policy_conflict(old: &Config, new: &Config) -> Option<&'static str
     let mut limits = false;
     // Neighbor and PeerGroupConfig share these fields in the schema. An
     // absent record has no explicit overrides or policy attachments.
-    macro_rules! compare {
+    macro_rules! compare_export {
         ($a:expr, $b:expr) => {{
             let (a, b) = ($a, $b);
             policy |= a.import_policy != b.import_policy
@@ -8324,6 +8336,14 @@ fn sequential_policy_conflict(old: &Config, new: &Config) -> Option<&'static str
             if policy && settings {
                 return Some("export settings");
             }
+        }};
+    }
+    // A new or removed neighbor never takes a separate limit update.
+    // Keep the conservative export check for both.
+    macro_rules! compare {
+        ($a:expr, $b:expr) => {{
+            let (a, b) = ($a, $b);
+            compare_export!(a, b);
             imports |= a.import_policy != b.import_policy
                 || a.import_policy_chain != b.import_policy_chain
                 || a.import_policy_chain.iter().any(changed);
@@ -8363,24 +8383,17 @@ fn sequential_policy_conflict(old: &Config, new: &Config) -> Option<&'static str
             settings |= prior.remote_asn != next.remote_asn;
             if prior.peer_group != next.peer_group {
                 compare!(
-                    prior
-                        .peer_group
-                        .as_ref()
-                        .and_then(|g| old.peer_groups.get(g))
-                        .unwrap_or(&empty),
-                    next.peer_group
-                        .as_ref()
-                        .and_then(|g| new.peer_groups.get(g))
-                        .unwrap_or(&empty)
+                    group_or_empty(old, prior, &empty),
+                    group_or_empty(new, next, &empty)
                 );
             }
             compare!(prior, next);
         } else {
-            compare!(&empty, next);
+            compare_export!(&empty, next);
         }
     }
     for prior in previous.into_values() {
-        compare!(prior, &empty);
+        compare_export!(prior, &empty);
     }
     None
 }

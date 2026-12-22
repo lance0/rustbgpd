@@ -1854,6 +1854,151 @@ async fn import_replay_cannot_reuse_a_drained_shutdown_slot() {
     ));
 }
 
+#[tokio::test]
+async fn import_replay_allows_unrelated_limit_edits_but_not_a_new_ipv4_limit() {
+    let (mut session, _rib, mut notices, _peer) =
+        notifying_session(mode_config(MaxPrefixAction::Shutdown)).await;
+    lower_with_import(&mut session).await;
+    for (v4, v6) in [(1, None), (1, Some(4)), (2, Some(4))] {
+        let mut config = mode_runtime_update(&session, Some(v4), MaxPrefixAction::Shutdown);
+        config.max_prefix_warning_percent = Some(80);
+        config.max_prefixes_ipv6 = v6;
+        let (reply, done) = oneshot::channel();
+        let flow = session
+            .handle_command(PeerCommand::UpdateRuntimeConfig {
+                refusable: true,
+                config: Box::new(config),
+                reply,
+            })
+            .await;
+        assert!(flow.is_continue());
+        done.await.unwrap().unwrap();
+        assert_eq!(session.stop_requested, v4 == 2);
+    }
+    assert!(
+        std::iter::from_fn(|| notices.try_recv().ok()).any(|notice| matches!(
+            notice,
+            SessionNotification::MaxPrefixExceeded {
+                count: 3,
+                bound: 2,
+                ..
+            }
+        ))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_joint_edit_keeps_the_first_replay_deadline() {
+    let (mut session, _rib, mut notices, _peer) =
+        notifying_session(mode_config(MaxPrefixAction::Shutdown)).await;
+    lower_with_import(&mut session).await;
+    session.timers.stop_all();
+    tokio::time::advance(rustbgpd_rib::ERR_REFRESH_TIMEOUT / 2).await;
+    let mut limits = crate::handle::ImportLimits::from(&session.config);
+    limits.max_prefixes_ipv4 = Some(2);
+    let (reply, done) = oneshot::channel();
+    let flow = session
+        .handle_command(PeerCommand::UpdateImportPolicy {
+            policy: None,
+            install: crate::ImportPolicyInstall::Change,
+            limits: Some(Box::new(limits)),
+            reply,
+        })
+        .await;
+    assert!(flow.is_continue());
+    done.await.unwrap().unwrap();
+    assert!(!session.stop_requested);
+    let (commands, rx) = mpsc::channel(4);
+    session.commands = rx;
+    let actor = tokio::spawn(async move { session.run().await });
+    tokio::time::advance(rustbgpd_rib::ERR_REFRESH_TIMEOUT / 2).await;
+    let notice = tokio::time::timeout(Duration::from_secs(1), notices.recv())
+        .await
+        .unwrap();
+    assert!(matches!(
+        notice,
+        Some(SessionNotification::MaxPrefixExceeded {
+            count: 3,
+            bound: 2,
+            ..
+        })
+    ));
+    drop(commands);
+    actor.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn parked_import_replay_drains_buffered_withdrawals_but_cannot_wait_forever() {
+    for release in [true, false] {
+        let (mut session, mut rib, mut notices, _peer) =
+            notifying_session(mode_config(MaxPrefixAction::Shutdown)).await;
+        lower_with_import(&mut session).await;
+        session.timers.stop_all();
+        while session
+            .rib_tx
+            .try_send(placeholder_routes_received())
+            .is_ok()
+        {}
+        session.send_to_rib(placeholder_routes_received()).unwrap();
+        for i in 1..=2 {
+            let frame = rustbgpd_wire::encode_message(&Message::Update(ipv4_withdraw(
+                v4_prefix(i),
+                0,
+                false,
+            )))
+            .unwrap();
+            session.read_buf.buf.extend_from_slice(&frame);
+        }
+        let (commands, rx) = mpsc::channel(4);
+        session.commands = rx;
+        let actor = tokio::spawn(async move { session.run().await });
+        tokio::time::advance(rustbgpd_rib::ERR_REFRESH_TIMEOUT).await;
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), notices.recv())
+                .await
+                .is_err()
+        );
+        if release {
+            while rib.try_recv().is_ok() {}
+            tokio::time::timeout(Duration::from_secs(1), async {
+                let mut withdrawn = 0;
+                while withdrawn < 2 {
+                    if let RibUpdate::RoutesReceived {
+                        withdrawn: rows, ..
+                    } = rib.recv().await.unwrap().unmetered()
+                    {
+                        withdrawn += rows.len();
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            tokio::time::advance(ImportExcess::PARK_GRACE).await;
+            let state =
+                crate::PeerHandle::query_state_with(commands.clone(), Duration::from_secs(1))
+                    .await
+                    .unwrap();
+            assert_eq!(state.fsm_state, SessionState::Established);
+            assert!(notices.try_recv().is_err());
+        } else {
+            let notice = tokio::time::timeout(ImportExcess::PARK_GRACE, notices.recv())
+                .await
+                .unwrap();
+            assert!(matches!(
+                notice,
+                Some(SessionNotification::MaxPrefixExceeded {
+                    count: 3,
+                    bound: 1,
+                    ..
+                })
+            ));
+            while rib.try_recv().is_ok() {}
+        }
+        drop(commands);
+        actor.await.unwrap().unwrap();
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn silent_import_replay_still_enforces_shutdown() {
     let (mut session, _rib, mut notices, _peer) =

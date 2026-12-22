@@ -202,11 +202,17 @@ impl PeerSession {
                 }
             }
         }
+        // An independent limit edit ends only the allowances it changes.
+        // Snapshot the old bounds only while an allowance is outstanding.
+        let previous = (!with_policy && self.import_excess.is_some())
+            .then(|| MaxPrefixScope::ALL.map(|scope| self.max_prefix_scope_usage(scope).1));
         limits.apply(&mut self.config);
         if with_policy {
             self.allow_import_replay_excess();
-        } else {
+        } else if prior.max_prefix_action != limits.max_prefix_action {
             self.import_excess = None;
+        } else if let Some(bounds) = previous {
+            self.reduce_import_replay_excess(Some(&bounds));
         }
         for (afi, was_tracked) in received_was_tracked {
             let tracked = match afi {

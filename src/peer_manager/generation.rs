@@ -93,6 +93,17 @@ struct ResolvedGeneration {
     retiring: BTreeSet<PeerKey>,
 }
 
+impl ResolvedGeneration {
+    fn policy_target(&self, peer: &PeerKey) -> Option<&ResolvedPeerPolicy> {
+        self.policy_targets
+            .binary_search_by(|target| {
+                (target.address, &target.interface).cmp(&(peer.address, &peer.interface))
+            })
+            .ok()
+            .map(|index| &self.policy_targets[index])
+    }
+}
+
 /// A removed peer with the runtime state a faithful re-add needs.
 struct RemovedPeer {
     config: PeerManagerNeighborConfig,
@@ -447,8 +458,12 @@ impl PeerManager {
         // own compensation both sides of every coupled import install.
         for (next, _) in &resolved.hot {
             let peer = PeerKey::new(next.address, next.interface.clone());
+            // Only the snapshot's resolved import can own these limits.
+            // A raw dynamic group edit can differ solely in unused sets.
             if !resolved.retiring.contains(&peer)
-                && let Some(pair) = self.peers[&peer].pair_limits(next)
+                && let Some(target) = resolved.policy_target(&peer)
+                && let Some(pair) =
+                    self.peers[&peer].pair_limits(next, target.import_policy.as_ref())
             {
                 self.paired_import_limits.insert(peer, pair);
             }
@@ -545,12 +560,7 @@ impl PeerManager {
             if resolved.retiring.contains(peer) {
                 return gate_reads(installed, &endpoint);
             }
-            let target = (resolved.policy_targets)
-                .binary_search_by(|target| {
-                    (target.address, &target.interface).cmp(&(peer.address, &peer.interface))
-                })
-                .map(|index| &resolved.policy_targets[index])
-                .ok();
+            let target = resolved.policy_target(peer);
             let chains = [&managed.import_policy, &managed.export_policy];
             let next = target.map(|target| [&target.import_policy, &target.export_policy]);
             let moves = next.is_some_and(|next| next != chains)

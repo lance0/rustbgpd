@@ -274,10 +274,13 @@ in the table below is unchanged.
 
 With `shutdown`, the accepted count may already exceed the new limit before
 the peer replays routes that the new chain denies. That excess has up to
-five minutes from installation to drain. Growth above the inherited count
-trips the limit, and each drop in usage reduces the allowance. If the count
-still exceeds the limit at the deadline the session shuts down, even if the
-peer sent nothing. Received-prefix limits count before policy and get no
+five minutes from installation to drain. A second combined edit keeps the
+first deadline. A warning threshold change or a limit change in another
+family leaves the allowance intact. Growth above the inherited count trips
+the limit, and each drop in usage reduces the allowance. If input is waiting
+for RIB admission at the deadline, the session allows up to five extra
+seconds for buffered replies. Remaining excess shuts the session down,
+even if the peer sent nothing. Received-prefix limits count before policy and get no
 allowance. With `block`, existing routes stay but new prefixes cannot take
 a slot beyond the new limit.
 

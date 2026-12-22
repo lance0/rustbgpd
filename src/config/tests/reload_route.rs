@@ -692,6 +692,23 @@ fn sequential_export_pairing_checks_raw_edits_even_on_different_peers() {
 }
 
 #[test]
+fn sequential_auth_edit_can_add_or_remove_a_neighbor_with_import_limits() {
+    let prior = rs(RS_TOML);
+    let auth = RS_TOML.replace("hold_time = 180", "hold_time = 180\nttl_security = true");
+    let with_peer = rs(&format!(
+        "{auth}\n[[neighbors]]\naddress = \"10.0.0.77\"\nremote_asn = 65077\n\
+         import_policy_chain = [\"members-in\"]\nmax_prefixes = 10"
+    ));
+    for (from, to) in [(&prior, &with_peer), (&with_peer, &prior)] {
+        let route = diff_config(from, to).sighup_route;
+        assert!(
+            matches!(route, SighupReloadRoute::Sequential { .. }),
+            "{route:?}"
+        );
+    }
+}
+
+#[test]
 fn sequential_export_pairing_rejects_moving_stripping_from_group_to_members() {
     let deny = RS_TOML.replace(
         "[policy.definitions.members-out]\ndefault_action = \"permit\"",

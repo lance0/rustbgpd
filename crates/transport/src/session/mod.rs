@@ -913,7 +913,26 @@ pub(crate) struct PeerSession {
 /// received prefixes (which are counted before policy).
 struct ImportExcess {
     ceiling: [usize; MaxPrefixScope::ALL.len()],
+    deadline: tokio::time::Instant,
     expires: Pin<Box<Sleep>>,
+}
+
+impl ImportExcess {
+    // Let a buffered withdrawal run when RIB admission resumes. Even a
+    // session with no Hold Timer must eventually enforce the limit.
+    const PARK_GRACE: Duration = Duration::from_secs(5);
+
+    async fn wait(&mut self, parked: bool) {
+        let end = if parked {
+            self.deadline + Self::PARK_GRACE
+        } else {
+            self.deadline
+        };
+        if self.expires.deadline() != end {
+            self.expires.as_mut().reset(end);
+        }
+        self.expires.as_mut().await;
+    }
 }
 
 /// One exceeded max-prefix bound: the offending count, the configured
@@ -1695,7 +1714,7 @@ impl PeerSession {
     /// accounting boundary before the capacity gauges are published.
     fn reconcile_max_prefix_modes(&mut self) {
         if self.import_excess.is_some() {
-            self.reduce_import_replay_excess();
+            self.reduce_import_replay_excess(None);
         }
         let percent = self.max_prefix_warning_percent();
         let mut recovered_families: Vec<(Afi, Safi)> = Vec::new();
@@ -1902,8 +1921,17 @@ impl PeerSession {
             if !matches!(
                 scope,
                 MaxPrefixScope::Ipv4Received | MaxPrefixScope::Ipv6Received
-            ) && bound.is_some_and(|max| usage > max as usize)
+            ) && let Some(limit) = bound
+                && usage > limit as usize
             {
+                if self
+                    .import_excess
+                    .as_ref()
+                    .is_none_or(|prior| prior.ceiling[scope.index()] == 0)
+                {
+                    info!(peer = %self.peer_label, family = scope.family_label(), count = usage, limit,
+                        "allowing inherited prefixes to drain during import replay");
+                }
                 ceiling[scope.index()] = usage;
             }
         }
@@ -1913,14 +1941,19 @@ impl PeerSession {
             // Another edit must not indefinitely postpone enforcement.
             existing.ceiling = ceiling;
         } else {
+            let expires = Box::pin(tokio::time::sleep(rustbgpd_rib::ERR_REFRESH_TIMEOUT));
             self.import_excess = Some(Box::new(ImportExcess {
                 ceiling,
-                expires: Box::pin(tokio::time::sleep(rustbgpd_rib::ERR_REFRESH_TIMEOUT)),
+                deadline: expires.deadline(),
+                expires,
             }));
         }
     }
 
-    fn reduce_import_replay_excess(&mut self) {
+    fn reduce_import_replay_excess(
+        &mut self,
+        prior: Option<&[Option<u32>; MaxPrefixScope::ALL.len()]>,
+    ) {
         let Some(mut excess) = self.import_excess.take() else {
             return;
         };
@@ -1928,7 +1961,9 @@ impl PeerSession {
             let ceiling = &mut excess.ceiling[scope.index()];
             if *ceiling != 0 {
                 let (usage, bound) = self.max_prefix_scope_usage(scope);
-                *ceiling = if bound.is_some_and(|max| usage > max as usize) {
+                *ceiling = if prior.is_none_or(|old| old[scope.index()] == bound)
+                    && bound.is_some_and(|max| usage > max as usize)
+                {
                     (*ceiling).min(usage)
                 } else {
                     0
@@ -4059,7 +4094,7 @@ impl PeerSession {
                 // peer sends nothing after a joint policy/limit change.
                 () = async {
                     if let Some(excess) = import_excess {
-                        excess.expires.as_mut().await;
+                        excess.wait(rib_parked).await;
                     }
                 }, if import_excess.is_some() => {
                     self.import_excess = None;
