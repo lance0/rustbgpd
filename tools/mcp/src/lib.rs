@@ -1144,8 +1144,16 @@ fn session_events_result(response: &proto::ListSessionEventsResponse) -> Session
         .events
         .iter()
         .map(|event| {
-            serde_json::from_str(&rustbgpd_api::json_format::bgp_event_to_json_line(event))
-                .expect("shared event formatter emits JSON")
+            let mut line: serde_json::Value =
+                serde_json::from_str(&rustbgpd_api::json_format::bgp_event_to_json_line(event))
+                    .expect("shared event formatter emits JSON");
+            // Only the payload carries the interface of a link-local neighbor.
+            if let Some(proto::bgp_event::Payload::Session(session)) = &event.payload {
+                let peer = scoped_peer_address(&session.peer_address, &session.peer_interface);
+                line["payload"]["peer"] = peer.clone().into();
+                line["peer"] = peer.into();
+            }
+            line
         })
         .collect();
     SessionEventsResult {
@@ -1438,30 +1446,7 @@ impl RustbgpdMcp {
                 prefix_length,
             }))
             .await?;
-        Ok(Json(RouteEventsResult {
-            events: response
-                .events
-                .into_iter()
-                .map(|event| RouteEventLine {
-                    event_type: proto::RouteEventType::try_from(event.event_type).map_or_else(
-                        |_| format!("unknown({})", event.event_type),
-                        |kind| strip_enum_prefix(kind.as_str_name(), "ROUTE_EVENT_TYPE_"),
-                    ),
-                    event_id: event.event_id,
-                    timestamp: rustbgpd_api::json_format::unix_seconds_string(
-                        event.timestamp_unix_ms,
-                    ),
-                    prefix: format!("{}/{}", event.prefix, event.prefix_length),
-                    peer_address: event.peer_address,
-                    previous_peer_address: event.previous_peer_address,
-                    target_peer_address: event.target_peer_address,
-                    family: family_label(event.afi_safi),
-                    path_id: event.path_id,
-                    reason: event.reason,
-                })
-                .collect(),
-            retention_note: HISTORY_NOTE.into(),
-        }))
+        Ok(Json(route_events_result(response)))
     }
 
     /// Read installed policy chain counters.
@@ -1482,43 +1467,7 @@ impl RustbgpdMcp {
                 direction: params.direction,
             }))
             .await?;
-        Ok(Json(PolicyStatsResult {
-            chains: response
-                .chains
-                .into_iter()
-                .map(|chain| PolicyChainLine {
-                    peer_address: chain.peer_address,
-                    direction: chain.direction,
-                    routes_evaluated: chain.routes_evaluated,
-                    policy_generation: chain.policy_generation,
-                    eval_errors: chain.eval_errors,
-                    last_error: chain.last_error,
-                    terms: chain
-                        .terms
-                        .into_iter()
-                        .map(|term| PolicyTermLine {
-                            policy_index: term.policy_index,
-                            policy: term.policy,
-                            term_index: term.term_index,
-                            term: term.term,
-                            hits: term.hits,
-                        })
-                        .collect(),
-                })
-                .collect(),
-            datasets: response
-                .datasets
-                .into_iter()
-                .map(|dataset| PolicyDatasetLine {
-                    name: dataset.name,
-                    kind: dataset.kind,
-                    generation: dataset.generation,
-                    records: dataset.records,
-                    path: dataset.path,
-                    last_error: dataset.last_error,
-                })
-                .collect(),
-        }))
+        Ok(Json(policy_stats_result(response)))
     }
 
     /// Dry-run a candidate policy over a bounded route snapshot.
@@ -1883,6 +1832,77 @@ fn stopped_at_gate(gates: &[GateStep]) -> Option<String> {
         .iter()
         .find(|step| step.verdict == "stop")
         .map(|step| step.gate.clone())
+}
+
+fn route_events_result(response: proto::ListRouteEventsResponse) -> RouteEventsResult {
+    RouteEventsResult {
+        events: response
+            .events
+            .into_iter()
+            .map(|event| RouteEventLine {
+                event_type: proto::RouteEventType::try_from(event.event_type).map_or_else(
+                    |_| format!("unknown({})", event.event_type),
+                    |kind| strip_enum_prefix(kind.as_str_name(), "ROUTE_EVENT_TYPE_"),
+                ),
+                event_id: event.event_id,
+                timestamp: rustbgpd_api::json_format::unix_seconds_string(event.timestamp_unix_ms),
+                prefix: format!("{}/{}", event.prefix, event.prefix_length),
+                peer_address: scoped_peer_address(&event.peer_address, &event.peer_interface),
+                previous_peer_address: scoped_peer_address(
+                    &event.previous_peer_address,
+                    &event.previous_peer_interface,
+                ),
+                target_peer_address: scoped_peer_address(
+                    &event.target_peer_address,
+                    &event.target_peer_interface,
+                ),
+                family: family_label(event.afi_safi),
+                path_id: event.path_id,
+                reason: event.reason,
+            })
+            .collect(),
+        retention_note: HISTORY_NOTE.into(),
+    }
+}
+
+fn policy_stats_result(response: proto::GetPolicyStatsResponse) -> PolicyStatsResult {
+    PolicyStatsResult {
+        chains: response
+            .chains
+            .into_iter()
+            .map(|chain| PolicyChainLine {
+                peer_address: scoped_peer_address(&chain.peer_address, &chain.peer_interface),
+                direction: chain.direction,
+                routes_evaluated: chain.routes_evaluated,
+                policy_generation: chain.policy_generation,
+                eval_errors: chain.eval_errors,
+                last_error: chain.last_error,
+                terms: chain
+                    .terms
+                    .into_iter()
+                    .map(|term| PolicyTermLine {
+                        policy_index: term.policy_index,
+                        policy: term.policy,
+                        term_index: term.term_index,
+                        term: term.term,
+                        hits: term.hits,
+                    })
+                    .collect(),
+            })
+            .collect(),
+        datasets: response
+            .datasets
+            .into_iter()
+            .map(|dataset| PolicyDatasetLine {
+                name: dataset.name,
+                kind: dataset.kind,
+                generation: dataset.generation,
+                records: dataset.records,
+                path: dataset.path,
+                last_error: dataset.last_error,
+            })
+            .collect(),
+    }
 }
 
 fn test_policy_result(response: proto::TestPolicyResponse, limit: u32) -> TestPolicyResult {
@@ -2346,6 +2366,70 @@ mod tests {
         assert_eq!(scoped_peer_address("192.0.2.1", ""), "192.0.2.1");
         assert_eq!(scoped_peer_address("", "eth0"), "");
         assert_eq!(scoped_peer_address("fe80::1%eth0", "eth0"), "fe80::1%eth0");
+    }
+
+    #[test]
+    fn policy_stats_name_the_interface_of_a_link_local_neighbor() {
+        let row = |peer: &str, interface: &str| proto::PolicyChainStats {
+            peer_address: peer.into(),
+            peer_interface: interface.into(),
+            ..Default::default()
+        };
+        let stats = policy_stats_result(proto::GetPolicyStatsResponse {
+            chains: vec![
+                row("fe80::1", "eth0"),
+                row("fe80::1", "eth1"),
+                row("global", ""),
+            ],
+            ..Default::default()
+        });
+        let peers: Vec<_> = stats.chains.iter().map(|c| &c.peer_address).collect();
+        assert_eq!(peers, ["fe80::1%eth0", "fe80::1%eth1", "global"]);
+    }
+
+    #[test]
+    fn route_events_name_the_interface_of_each_link_local_neighbor() {
+        let events = route_events_result(proto::ListRouteEventsResponse {
+            events: vec![proto::RouteEvent {
+                peer_address: "fe80::1".into(),
+                peer_interface: "eth0".into(),
+                previous_peer_address: "fe80::1".into(),
+                previous_peer_interface: "eth1".into(),
+                target_peer_address: "fe80::1".into(),
+                target_peer_interface: "eth2".into(),
+                ..Default::default()
+            }],
+        });
+        let event = &events.events[0];
+        assert_eq!(
+            [
+                &event.peer_address,
+                &event.previous_peer_address,
+                &event.target_peer_address
+            ],
+            ["fe80::1%eth0", "fe80::1%eth1", "fe80::1%eth2"]
+        );
+    }
+
+    #[test]
+    fn session_events_name_the_interface_of_a_link_local_neighbor() {
+        let event = |interface: &str| proto::BgpEvent {
+            peer_address: "fe80::1".into(),
+            payload: Some(proto::bgp_event::Payload::Session(proto::SessionEvent {
+                peer_address: "fe80::1".into(),
+                peer_interface: interface.into(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let result = session_events_result(&proto::ListSessionEventsResponse {
+            events: vec![event("eth0"), event("eth1")],
+            ..Default::default()
+        });
+        for (event, expected) in result.events.iter().zip(["fe80::1%eth0", "fe80::1%eth1"]) {
+            assert_eq!(event["peer"], expected);
+            assert_eq!(event["payload"]["peer"], expected);
+        }
     }
 
     #[tokio::test]
