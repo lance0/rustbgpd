@@ -417,6 +417,10 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
   the inbound one is closed with Cease 6/7. The one exception is a Graceful
   Restart peer that reconnects while that session is Established; see
   [RFC 4724 §4.2](#42--procedures-for-the-receiving-speaker).
+  A session that was Idle when the inbound connection arrived but establishes
+  before it is replaced is kept too, and the inbound connection is closed
+  without a NOTIFICATION. The same happens if that session does not confirm
+  within 500 ms that it can be replaced, since it may have established.
 - If the configured session's state cannot be read within the peer-query
   deadline when the inbound connection's OPEN arrives, it is treated as
   possibly Established: it keeps its connection and the inbound one is
