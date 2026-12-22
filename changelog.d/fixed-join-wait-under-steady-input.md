@@ -4,4 +4,5 @@
   never pause no longer waits indefinitely for its first routes. If its
   [table goes out in pages](../docs/reference/rib-lifecycle.md#session-comes-up),
   it now joins after a bounded number of RIB turns. Clients with Add-Path send,
-  a BGP Role or an outbound prefix limit still wait for a pause.
+  an outbound prefix limit or one of the BGP Roles `route_server_client`,
+  `customer` and `peer` still wait for a pause.

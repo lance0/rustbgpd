@@ -58,14 +58,14 @@ async fn deliver(
     seen_markers
 }
 
-async fn lagged_withdrawals() {
+async fn lagged_withdrawals(role: Option<BgpRole>) {
     let (tx, rx) = mpsc::channel(32);
     let (_queries, queries) = mpsc::channel(1);
     let (observe, mut events) = mpsc::unbounded_channel();
     let mut manager = rustbgpd_rib::RibManager::new(rx, queries, None, None, BgpMetrics::new())
         .with_bench_initial_replay_observer(move |_, _, event| observe.send(event).unwrap());
     let (mut session, mut wire, _, _commands) =
-        establish_member(&tx, true, false, Changes::None, true).await;
+        establish_member(&tx, role, true, false, Changes::None, true).await;
     manager.bench_drain_primary_updates();
     manager.bench_complete_deferred_registrations();
     let mut state = Received::default();
@@ -87,6 +87,11 @@ async fn lagged_withdrawals() {
         assert_eq!(deliver(&mut session, &mut wire, page, &mut state).await, 0);
     }
     assert_eq!(state.table.keys().copied().collect::<Vec<_>>(), keys);
+    let mark = role.map(|_| PathAttribute::OnlyToCustomer(LOCAL_ASN));
+    for attrs in state.table.values() {
+        let sent = attrs.iter().find(|attr| attr.only_to_customer().is_some());
+        assert_eq!(sent, mark.as_ref());
+    }
     let survivor = prefix(0);
     let expected = BTreeMap::from([(survivor, state.table[&survivor].clone())]);
     state.only_announce = Some(survivor);
@@ -142,7 +147,9 @@ async fn lagged_withdrawals() {
 
 #[tokio::test]
 async fn lagged_receiver_withdraws_its_large_old_table_on_the_wire() {
-    tokio::time::timeout(Duration::from_secs(60), Box::pin(lagged_withdrawals()))
-        .await
-        .expect("grouped recovery to finish");
+    for role in [None, Some(BgpRole::RouteServer), Some(BgpRole::Provider)] {
+        tokio::time::timeout(Duration::from_secs(60), Box::pin(lagged_withdrawals(role)))
+            .await
+            .expect("grouped recovery to finish");
+    }
 }

@@ -3490,8 +3490,9 @@ initial outbound registration. If a client's group table is ready and
 [goes out in pages](rib-lifecycle.md#session-comes-up), one such client joins
 for every 64 registration turns that find input queued. Other clients can
 still wait without a fixed maximum delay while imports never pause: those with
-Add-Path send, a BGP Role, an outbound prefix limit or another setting that
-sends the table in one turn.
+Add-Path send, one of the BGP Roles `route_server_client`, `customer` or
+`peer`, an outbound prefix limit or another setting that sends the table in one
+turn.
 Five minutes is an investigation policy, not a guaranteed startup budget or
 proof that registration was lost. Inspect peer state and RIB backlog before
 attributing the absence to a fault; slow-peer and writer-queue signals can stay

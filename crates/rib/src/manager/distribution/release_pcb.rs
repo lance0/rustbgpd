@@ -88,7 +88,7 @@ impl RibManager {
         budget: &mut usize,
     ) -> Option<PreparedPcb> {
         debug_assert!(group.per_client_best && group.is_ebgp);
-        debug_assert!(group.export_chain.is_none() && group.local_role.is_none());
+        debug_assert!(group.export_chain.is_none() && !super::otc_role_blocks(group.local_role));
         // The build's persistent memo shares modified attributes across pages.
         self.poll_pcb_prefix(group, prefix, pcb, memo, budget)
     }
