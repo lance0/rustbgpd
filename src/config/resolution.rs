@@ -1656,7 +1656,8 @@ impl Config {
     }
 
     /// Whether a range with this `remote_asn` accepts an OPEN from `peer_asn`
-    /// into `group_name`.
+    /// into `group_name`. A `peer_asn` of 0 is one not known yet: only a
+    /// range that takes every AS accepts it.
     pub(crate) fn dynamic_range_accepts_asn(
         &self,
         remote_asn: u32,
@@ -1665,7 +1666,7 @@ impl Config {
     ) -> bool {
         self.peer_groups.get(group_name).is_some_and(|group| {
             if Self::dynamic_remote_asn(remote_asn, group).is_external() {
-                peer_asn != self.global.asn
+                peer_asn != 0 && peer_asn != self.global.asn
             } else {
                 remote_asn == 0 || remote_asn == peer_asn
             }

@@ -24,6 +24,7 @@ use super::bfd::BfdHold;
 use super::conditional::{
     ConditionalAdvertisementPrior, ConditionalReplyWait, ConditionalRequestError,
 };
+use super::generation::retain_installed_policy;
 use super::{
     ManagedPeer, OperatorReadAdmission, PEER_LIFECYCLE_COMMAND_TIMEOUT, PEER_POLICY_UPDATE_TIMEOUT,
     PeerManager, PeerShutdownOutcome,
@@ -3268,10 +3269,27 @@ impl PeerManager {
             "peer-group configuration change",
         );
         let mut signals = Vec::with_capacity(matched.len());
+        // The import policy each range gives its members, compiled once.
+        let mut next_imports = std::collections::HashMap::new();
         for (peer_key, range) in &matched {
             let managed = &self.peers[peer_key];
-            let purge_routes =
-                purge_ranges.contains(&(range.addr, range.prefix_len, range.peer_group.as_str()));
+            let next_import = next_imports
+                .entry((range.addr, range.prefix_len, managed.rfc8212_external))
+                .or_insert_with(|| {
+                    self.resolve_next_accept(peer_key, managed)
+                        .map(|next| next.import_policy)
+                });
+            let import_changes = next_import.clone().is_none_or(|mut next| {
+                retain_installed_policy(managed.import_policy.as_ref(), &mut next);
+                next != managed.import_policy
+            });
+            // Retention would keep routes the next import policy may reject.
+            let purge_routes = import_changes
+                || purge_ranges.contains(&(
+                    range.addr,
+                    range.prefix_len,
+                    range.peer_group.as_str(),
+                ));
             let primary = managed.handle().commands_sender();
             let pending = managed
                 .pending_inbound

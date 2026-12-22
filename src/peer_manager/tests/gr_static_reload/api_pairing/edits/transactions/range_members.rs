@@ -328,6 +328,19 @@ async fn a_transaction_leaves_a_member_accepted_after_its_commit_alone() {
     f.rib_task.abort();
 }
 
+/// Another connection from the member, past the daemon's OPEN.
+async fn connect(mgr: &mut PeerManager) -> TcpStream {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let socket = TcpStream::connect(listener.local_addr().unwrap());
+    let (socket, accepted) = tokio::join!(socket, listener.accept());
+    let mut socket = socket.unwrap();
+    mgr.handle_inbound(accepted.unwrap().0, sock(SOURCE), None, None)
+        .await;
+    let open = read_bgp_message(&mut socket, &mut BytesMut::new()).await;
+    assert!(matches!(open, Message::Open(_)));
+    socket
+}
+
 /// A connection that lost the collision sent its OPEN first, with another AS.
 /// The member takes the AS of the session it keeps, also if that session's
 /// `Established` event was dropped, and a range that takes only that AS
@@ -342,17 +355,6 @@ async fn a_collision_loser_does_not_name_the_members_as() {
         let (mut mgr, rib_tx, rib_task) = manager_with_rib_for(config);
         // Sessions drop every lifecycle event, as they do on a full channel.
         mgr.session_lifecycle_rx.close();
-        let connect = async |mgr: &mut PeerManager| {
-            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-            let socket = TcpStream::connect(listener.local_addr().unwrap());
-            let (socket, accepted) = tokio::join!(socket, listener.accept());
-            let mut socket = socket.unwrap();
-            mgr.handle_inbound(accepted.unwrap().0, sock(SOURCE), None, None)
-                .await;
-            let open = read_bgp_message(&mut socket, &mut BytesMut::new()).await;
-            assert!(matches!(open, Message::Open(_)));
-            socket
-        };
         let first = connect(&mut mgr).await;
         let second = connect(&mut mgr).await;
         let candidate = mgr.peers[&key(SOURCE)].pending_inbound.as_ref();
@@ -374,6 +376,10 @@ async fn a_collision_loser_does_not_name_the_members_as() {
         send_bgp_message(&mut winner, &Message::Open(dual_stack_open())).await;
         send_bgp_message(&mut winner, &Message::Keepalive).await;
         await_peer_established(&mut mgr, SOURCE).await;
+        // The session can be Established before its OPEN notice is handled.
+        while let Ok(notice) = mgr.session_notify_rx.try_recv() {
+            mgr.handle_session_notification(notice).await;
+        }
         assert_eq!(
             mgr.peers[&key(SOURCE)].remote_asn,
             SOURCE_ASN,
@@ -433,4 +439,125 @@ async fn a_reload_resets_a_member_of_a_narrowed_range() {
     assert_eq!(info.accepted_dynamic_range.unwrap().prefix_len, 24);
     ended(socket).await;
     f.rib_task.abort();
+}
+
+/// A session of an any-AS range can be Established while its OPEN notice
+/// still waits. A change that makes the group external-only then leaves the
+/// member up, since it might be a local-AS one that cannot come back. A range
+/// that still takes every AS resets it.
+#[tokio::test]
+async fn a_member_whose_as_is_unknown_is_reset_only_if_every_as_is_accepted() {
+    const LOCAL_ASN: u32 = 65001;
+    for external_only in [true, false] {
+        let mut config = range_config("permit-all");
+        config.dynamic_neighbors[0].remote_asn = 0;
+        assert_eq!(config.global.asn, LOCAL_ASN);
+        let (mut mgr, _rib_tx, rib_task) = manager_with_rib_for(config);
+        let mut socket = connect(&mut mgr).await;
+        send_bgp_message(&mut socket, &Message::Open(graceful_open(LOCAL_ASN))).await;
+        send_bgp_message(&mut socket, &Message::Keepalive).await;
+        let established = async {
+            loop {
+                let session = mgr.peers[&key(SOURCE)].handle().commands_sender();
+                let state = PeerHandle::query_state_with(session, Duration::from_secs(1)).await;
+                if state.is_some_and(|state| state.fsm_state == SessionState::Established) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        let established = tokio::time::timeout(Duration::from_secs(5), established);
+        established.await.expect("the session establishes");
+        assert_eq!(mgr.peers[&key(SOURCE)].remote_asn, 0);
+
+        let edge = mgr.current_config.peer_groups.get_mut("edge").unwrap();
+        edge.hold_time = Some(45);
+        edge.route_server_client = external_only.then_some(true);
+        let ranges = [rustbgpd_api::peer_types::DynamicRangeTarget {
+            addr: "127.0.0.0".parse().unwrap(),
+            prefix_len: 24,
+            peer_group: "edge".into(),
+        }];
+        let outcome = mgr
+            .bounce_dynamic_peers_for_ranges(&ranges, &[], u64::MAX)
+            .await;
+        assert_eq!(outcome.signaled, usize::from(!external_only), "{outcome:?}");
+        assert_eq!(outcome.kept.len(), usize::from(external_only));
+        rib_task.abort();
+    }
+}
+
+/// A reset keeps the member's routes under graceful restart, unless the group
+/// now has another import policy: those routes were accepted by the old one.
+#[tokio::test]
+async fn a_reset_withdraws_the_routes_of_an_import_policy_that_changed() {
+    for (ranges, _) in &RANGES[..2] {
+        for import_changes in [false, true] {
+            let (mut daemon, mut socket, mut config) = Box::pin(member_under(ranges)).await;
+            let update = peer_update([10, 9, 0, 0], None);
+            send_bgp_message(&mut socket, &update).await;
+            await_loc_rib_count(&daemon.rib_tx, 3).await;
+            let edge = config.peer_groups.get_mut("edge").unwrap();
+            edge.hold_time = Some(45);
+            if import_changes {
+                edge.import_policy_chain = vec!["deny-first".into()];
+            }
+            daemon.commit(&config).await;
+            ended(socket).await;
+            // Once the manager retired the member, its session has decided
+            // what is retained.
+            let retired = async {
+                loop {
+                    let (reply, info) = oneshot::channel();
+                    let peer = key(SOURCE);
+                    let command = PeerManagerCommand::GetPeerState { peer, reply };
+                    daemon.peers.send(command).await.unwrap();
+                    if info.await.unwrap().is_none() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            let retired = tokio::time::timeout(Duration::from_secs(5), retired);
+            retired.await.expect("the member is retired");
+            let kept = loc_rib_count(&daemon.rib_tx).await;
+            let want = 2 + usize::from(!import_changes);
+            assert_eq!(kept, want, "{ranges:?}, import changes: {import_changes}");
+            daemon.stop();
+        }
+    }
+}
+
+/// A reset reaches the member's first connection while a second one, which
+/// started from the same old settings, waits for the collision verdict. The
+/// first ends before the verdict, and the second does not take its place.
+#[tokio::test]
+async fn a_reset_member_does_not_keep_its_old_settings_through_a_collision() {
+    let (mut mgr, _rib_tx, rib_task) = manager_with_rib_for(range_config("permit-all"));
+    let _first = connect(&mut mgr).await;
+    let mut second = connect(&mut mgr).await;
+    let candidate = mgr.peers[&key(SOURCE)].pending_inbound.as_ref();
+    let candidate = candidate.unwrap().session_id;
+    send_bgp_message(&mut second, &Message::Open(dual_stack_open())).await;
+    let open = mgr.session_notify_rx.recv().await.unwrap();
+    assert!(matches!(
+        &open,
+        SessionNotification::OpenReceived { session_id, .. } if *session_id == candidate
+    ));
+
+    let edge = mgr.current_config.peer_groups.get_mut("edge").unwrap();
+    edge.hold_time = Some(45);
+    let ranges = [rustbgpd_api::peer_types::DynamicRangeTarget {
+        addr: "127.0.0.0".parse().unwrap(),
+        prefix_len: 24,
+        peer_group: "edge".into(),
+    }];
+    let outcome = mgr
+        .bounce_dynamic_peers_for_ranges(&ranges, &[], u64::MAX)
+        .await;
+    assert_eq!(outcome.signaled, 1, "{outcome:?}");
+    mgr.handle_session_notification(open).await;
+    assert!(!mgr.peers.contains_key(&key(SOURCE)));
+    ended(second).await;
+    rib_task.abort();
 }
