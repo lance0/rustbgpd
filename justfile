@@ -62,6 +62,10 @@ hooks:
 check-fsm:
     bash formal/fsm/check.sh
 
+# Check the ASPA proofs in Lean and replay the spec's cases through rustbgpd-rpki.
+check-aspa:
+    bash formal/aspa/check.sh
+
 # Check the best-path proofs in Lean and replay the spec's cases through rustbgpd-rib.
 check-bestpath:
     bash formal/bestpath/check.sh
