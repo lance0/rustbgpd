@@ -4,7 +4,7 @@ use super::*;
 use crate::config::{PreparedDatasetGeneration, plan_reload_peer_actions};
 use crate::peer_manager::generation::ReloadGenerationOutcome;
 
-fn config(limit: Option<u32>, action: &str, chain: &str) -> Config {
+pub(super) fn config(limit: Option<u32>, action: &str, chain: &str) -> Config {
     let bound = limit.map_or_else(String::new, |max| {
         format!("max_prefixes_ipv4_unicast = {max}\nmax_prefix_action = \"{action}\"\n")
     });
