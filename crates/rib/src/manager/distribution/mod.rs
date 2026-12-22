@@ -17560,12 +17560,9 @@ impl RibManager {
                             }
                         }
                     } else {
-                        // Removing a blocked first choice can leave its already-sent
-                        // alternate unchanged. Clear the remembered edge for the next block.
-                        if member_of.is_none()
-                            && per_client_best
-                            && self.peer_otc_blocked.contains_key(&peer)
-                        {
+                        // A blocked path can leave while the paths already sent stay as
+                        // they are. Clear the remembered edge for the next block.
+                        if member_of.is_none() && self.peer_otc_blocked.contains_key(&peer) {
                             self.reconcile_peer_otc_blocked(peer, &effective_prefixes, Vec::new());
                         }
                         super::retire_vec(&mut unicast.withdraw, &mut || {

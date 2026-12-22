@@ -341,3 +341,43 @@ fn a_drained_table_records_changes_between_its_pages() {
         assert_eq!(drained, whole, "limit {limit}");
     }
 }
+
+fn withdraw(manager: &mut RibManager, source: u8, indices: impl Iterator<Item = usize>) {
+    let mut update = test_routes_received(peer_v4(Ipv4Addr::new(10, 0, 0, source)), Vec::new());
+    let RibUpdate::RoutesReceived { withdrawn, .. } = &mut update else {
+        unreachable!()
+    };
+    *withdrawn = indices
+        .map(|index| (Prefix::V4(prefix(index)), 0))
+        .collect();
+    manager.handle_update(update);
+    drain_route_chunks(manager);
+}
+
+/// A path the client's role blocks can leave while its other paths stay as
+/// they are. The next block is then a new one, and is reported.
+#[test]
+fn an_otc_block_ends_when_its_path_leaves() {
+    let (_tx, rx) = mpsc::channel(1);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let peer = peer_v4(Ipv4Addr::new(10, 0, 1, 1));
+    let (outbound_tx, mut output) = mpsc::channel(64);
+    manager.handle_update(RibUpdate::SetPeerExportContext {
+        peer,
+        session_id: 1,
+        local_role: Some(rustbgpd_wire::BgpRole::Customer),
+    });
+    manager.handle_update(add_path_peer_up(1, u32::MAX, outbound_tx));
+    // Prefix 1 has OTC on the first source's path only.
+    announce_with_otc(&mut manager, std::iter::once(1), 0);
+    let mut blocks = |manager: &RibManager| {
+        let sent: Vec<_> = std::iter::from_fn(|| output.try_recv().ok()).collect();
+        let records = records(manager, peer, &sent);
+        (records.otc_blocked.len(), records.otc_reported.len())
+    };
+    assert_eq!(blocks(&manager), (1, 1));
+    withdraw(&mut manager, 1, std::iter::once(1));
+    assert_eq!(blocks(&manager), (0, 0));
+    announce_with_otc(&mut manager, std::iter::once(1), 0);
+    assert_eq!(blocks(&manager), (1, 1));
+}
