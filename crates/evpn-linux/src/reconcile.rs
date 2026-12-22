@@ -2572,7 +2572,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             );
             let now_ms = self.state.now_ms();
             let retry = &mut self.state.inventory_retry;
-            if undecided.is_empty() {
+            // Only a complete list ends a reported failure, so read again soon.
+            let kept = snapshot.link_dump_incomplete && !self.state.vlan_bum_failures.is_empty();
+            if undecided.is_empty() && !kept {
                 retry.record_success(InventoryRead::BumPorts);
             } else {
                 retry.record_failure(InventoryRead::BumPorts, now_ms);
@@ -8520,19 +8522,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         let mut failures = std::mem::take(&mut self.state.vlan_bum_failures);
         let mut unknown: BTreeSet<_> = undecided.iter().map(|&(_, vni)| vni).collect();
         if snapshot.link_dump_incomplete {
-            // The list can lack a port unnoticed, unless the segment acts only
-            // on the port that it names. It can also lack the VLAN for which
-            // that port's flags were enforced, so they must be right as well.
-            unknown.extend(rows.iter().filter_map(|row| {
-                let entry = intent.bum_enforcement.get(row.esi, row.vni)?;
-                let port = entry.port.as_ref();
-                let port = port.and_then(|name| snapshot.bridge_ports.get(name));
-                let own = port.is_some_and(|port| row.ce_port_ifindexes == [port.ifindex]);
-                let desired = crate::BumPortFlags::for_action(row.action);
-                let settled =
-                    |&p: &u32| self.bum_port_settled(p, desired, true, snapshot, names, applied);
-                (!own || !row.ce_port_ifindexes.iter().all(settled)).then_some(row.vni)
-            }));
+            // The list can lack a port or VLAN unnoticed, so it ends no failure.
+            unknown.extend(rows.iter().map(|row| row.vni));
         }
         failures.retain(|vni, _| unknown.contains(vni));
         for row in rows {
@@ -8588,11 +8579,13 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
 
     /// Whether `port` has the `desired` flood flags. A complete list that shows
     /// them is proof, also if the kernel refused to set them and somebody else
-    /// did. The first write of a plan counts at once, because the flags in
+    /// did. An incomplete list starts a failure only if it shows a wrong flag.
+    /// The first write of a plan counts at once, because the flags in
     /// `snapshot` are older. A port seen flooding again does not count until a
     /// later pass sees it suppressed, not even if this pass wrote its flags:
-    /// another program may keep turning flooding on. Other observed flags are the operator's choice
-    /// where they are not `enforced`, see [`Self::bum_ports_to_rewrite`].
+    /// another program may keep turning flooding on. Other observed flags are
+    /// the operator's choice where they are not `enforced`, see
+    /// [`Self::bum_ports_to_rewrite`].
     fn bum_port_settled(
         &self,
         port: u32,
@@ -8603,20 +8596,23 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         applied: &[AppliedOp],
     ) -> bool {
         let state = &self.state;
+        let name = names.get(&port);
+        let observed = name.map(|name| snapshot.bridge_ports[*name].flood_flags);
+        let wrong = observed.is_some_and(|flags| flags.contradicts(desired));
+        if snapshot.link_dump_incomplete && !wrong {
+            return true;
+        }
         if state.bum_unconfirmed.contains(&port) {
             return false;
         }
-        let name = names.get(&port);
-        let observed = name.map(|name| snapshot.bridge_ports[*name].flood_flags);
         if !snapshot.link_dump_incomplete && observed.is_some_and(|flags| flags.matches(desired)) {
             return true;
         }
         if state.last_bum_plan.get(&port) != Some(&desired) {
             return false;
         }
-        let changed = enforced && observed.is_some_and(|flags| flags.contradicts(desired));
         let written = DataplaneOpKind::SetBumPortFlags { ifindex: port };
-        !changed
+        !(enforced && wrong)
             || !state.bum_rewrite_counts.contains_key(&port)
                 && applied.iter().any(|op| op.kind == written)
     }
@@ -18973,7 +18969,8 @@ mod accepted_probe_tests {
             assert_eq!(state_of(&report, 200), InstanceState::Ready);
             assert!(f.floods("ce"));
         }
-        // The vote changes, also while links keep changing.
+        // The vote changes, also while links keep changing. The port follows at
+        // once, but only a complete list ends the failure.
         for incomplete in [false, true] {
             f.handle.set_link_dump_incomplete(incomplete);
             for (role, ready) in [
@@ -18981,8 +18978,14 @@ mod accepted_probe_tests {
                 (rustbgpd_evpn::DfRole::Df, false),
             ] {
                 f.segment(1, 200, role, "ce");
-                f.pass(ready).await;
+                f.pass(ready && !incomplete).await;
                 assert_eq!(f.floods("ce"), !ready);
+                let state = &f.actor.state;
+                assert_eq!(
+                    state.inventory_retry.earliest_due().is_some(),
+                    incomplete,
+                    "the next read must come soon"
+                );
             }
         }
     }
@@ -19134,14 +19137,24 @@ mod accepted_probe_tests {
             broadcast_flood: None,
             ..off
         };
-        for (flags, ready) in [
-            (on, false),
-            (partly, false),
-            (off, true),
-            (off, true),
-            (on, false),
+        // An incomplete list neither ends nor starts a failure, unless it
+        // shows a wrong flag.
+        let missing = ObservedBumPortFlags::default();
+        for (flags, incomplete, ready) in [
+            (on, false, false),
+            (partly, false, false),
+            (off, true, false),
+            (off, false, true),
+            (off, true, true),
+            (missing, true, true),
+            (off, false, true),
+            (on, true, false),
+            (off, true, false),
+            (off, false, true),
+            (on, false, false),
         ] {
             show(&f, flags);
+            f.handle.set_link_dump_incomplete(incomplete);
             f.pass(ready).await;
         }
         assert_eq!(f.handle.apply_count(), writes, "given up");
@@ -19182,6 +19195,11 @@ mod accepted_probe_tests {
         for _ in 0..2 {
             assert_eq!(state(f.run().await), InstanceState::NotReady);
         }
+        // Nor does one that lacks the flags as well.
+        let missing = ObservedBumPortFlags::default();
+        f.handle
+            .set_bridge_port_with_flags("ce", 7, Some(3), missing);
+        assert_eq!(state(f.run().await), InstanceState::NotReady);
     }
 
     /// The vote of VLAN 20 on one port of a segment may be hidden. A failed
@@ -19200,6 +19218,10 @@ mod accepted_probe_tests {
             f.vlans(8, &[10]);
             f.unbind();
             f.handle.set_link_dump_incomplete(true);
+            let flags = crate::BumPortFlags::allow_all();
+            let flags = crate::bum_filter::ObservedBumPortFlags::from_flags(flags);
+            f.handle
+                .set_bridge_port_with_flags("host", 8, Some(3), flags);
             if reason == Some("not confirmed") {
                 f.handle.inject_failure_other(
                     Some(DataplaneOp::SetBumPortFlags {

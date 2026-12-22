@@ -6405,8 +6405,8 @@ An instance whose VLAN is on no CE port has nothing to suppress and stays
 `Ready`. So does one whose port is confirmed blocked by a single-active
 segment, and observe-only mode never changes instance readiness.
 If a read of the kernel's lists is incomplete, a port whose action it does
-not settle keeps its flags. Until a later read, the instance keeps an earlier
-failure, and still reports a new one on the ports that the read shows.
+not settle keeps its flags. Such a read never ends an earlier failure of the
+instance. It starts a new one only if it shows a port with a wrong flag.
 
 ### FRR all-active ES peers
 
