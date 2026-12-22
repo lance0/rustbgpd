@@ -60,10 +60,11 @@ MarkStale(r, retained, keepGr) ==
 
 \* A running LLST is never restarted. A family with a new zero LLST stays a
 \* waiter while an earlier LLST runs.
+Arm(r, F, cfg) == (F \cap Long(cfg)) \ r.llst
 EnterLlgr(r, F, cfg) ==
     LET promoted == F \cap Long(cfg)
         a == Drop(Move(r, promoted, {"gr"}, "llgr"), F \ promoted, {"gr"})
-        b == [a EXCEPT !.llst = @ \cup promoted]
+        b == [a EXCEPT !.llst = @ \cup Arm(r, F, cfg)]
         waiting == promoted \cup (F \cap b.llst)
     IN IF waiting = {} THEN b ELSE [b EXCEPT !.llw = Set(@) \cup waiting]
 
@@ -124,8 +125,8 @@ SweepLlgr(r, F, ended, expiredLive) ==
 Listed(o) == {f \in Fam : o.llgr[f] # "no"}
 Opens == {o \in [gr : SUBSET Fam, zeroRestart : BOOLEAN, local : BOOLEAN,
                  llgr : [Fam -> {"no", "zero", "long"}]] :
-            \* Negotiation drops an LLGR capability that can retain nothing.
-            /\ o.gr = {} => (Long(o.llgr) # {} \/ \A f \in Fam : o.llgr[f] = "no")
+            \* GR may list no families. Even a zero-only LLGR listing
+            \* matters when deciding what survived a previous restart.
             \* Skip fields that cannot matter.
             /\ o.zeroRestart => o.gr # {}
             /\ o.local \/ (Listed(o) # {} /\ Listed(o) = Long(o.llgr))}
@@ -134,9 +135,10 @@ LlgrConfig(o) == IF o.local /\ Listed(o) # {} THEN o.llgr ELSE NoLlgr
 \* register_active_session: rearm the wait, fold the LLGR waiters into it,
 \* then remove what the OPEN omits.
 Register(r, o) ==
-    LET grOmitted == Set(r.grw) \ o.gr
-        llgrOmitted == Set(r.llw) \ Listed(o)
-        keep == (grOmitted \cap Listed(o)) \ llgrOmitted
+    LET tuples == Listed(o)
+        grOmitted == Set(r.grw) \ o.gr
+        llgrOmitted == Set(r.llw) \ tuples
+        keep == (grOmitted \cap tuples) \ llgrOmitted
         a == IF r.grw # Absent
              THEN [r EXCEPT !.grw = @ \cup Set(r.llw), !.llw = Absent]
              ELSE IF r.llw # Absent
@@ -144,7 +146,7 @@ Register(r, o) ==
              ELSE r
         b == ResolveAll([a EXCEPT !.up = TRUE], keep, TRUE)
         c == ResolveAll(b, (grOmitted \cup llgrOmitted) \ keep, FALSE)
-        unlisted == c.llst \ Listed(o)
+        unlisted == c.llst \ tuples
         d == IF unlisted = {} THEN c ELSE FinishExpiry(SweepLlgr(c, unlisted, {}, FALSE))
         e == IF d.grw # Absent THEN [d EXCEPT !.cfg = LlgrConfig(o)] ELSE d
     IN [e EXCEPT !.open = [gr |-> IF o.zeroRestart THEN {} ELSE o.gr,
@@ -243,6 +245,10 @@ GrTimer ==
                 ELSE IF s.llst # {} THEN Publish(purged)
                 ELSE ReleaseIfDeparted(ClearGauges(purged))
        IN Step("GrTimer", t, {<<"lost", Lost(s, t, Fam)>>,
+                   <<"zero", \E f \in Set(s.grw) : s.cfg[f] = "zero" /\
+                        (f \in Arm(a, Set(s.grw), s.cfg) \/
+                         (f \in t.llst) # (f \in s.llst) \/
+                         Kept(t, f, "llgr") # Kept(s, f, "llgr"))>>,
                    <<"bound", \E f \in Fam : Kept(t, f, "gr") # {}>>})
 
 \* Any set of LLSTs can be due together. With no session to finish the
@@ -273,6 +279,8 @@ Next == \/ \E o \in Opens : PeerUp(o)
 OmittedGone == "omitted" \notin s.failed
 \* PeerUp keeps the stale paths whose capability still lists the family.
 ListedRetained == "listed" \notin s.failed
+\* A new zero listing permits an existing timer, never a new LLST.
+OriginalDeadline == "zero" \notin s.failed
 \* End-of-RIB and timers sweep no fresh path. A graceful end keeps every
 \* path the ending session refreshed.
 RefreshedKept == "lost" \notin s.failed
