@@ -699,6 +699,7 @@ async fn unlock_ipv6_via_runtime_config(session: &mut PeerSession) {
         gr_peer_restart_time_max: config.gr_peer_restart_time_max,
         local_ipv6_nexthop: Some(nh),
         remove_private_as: config.remove_private_as,
+        retain_pre_policy: config.retain_pre_policy,
     };
     let (reply, done) = oneshot::channel();
     assert_eq!(

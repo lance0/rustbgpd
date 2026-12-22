@@ -337,6 +337,7 @@ async fn route_refresh_is_one_priority_frame_and_keeps_errors() {
         .handle_command(PeerCommand::SendRouteRefresh {
             afi: Afi::Ipv4,
             safi: Safi::Unicast,
+            replay_retained: false,
             reply,
         })
         .await;
@@ -351,6 +352,7 @@ async fn route_refresh_is_one_priority_frame_and_keeps_errors() {
         .handle_command(PeerCommand::SendRouteRefresh {
             afi: Afi::Ipv4,
             safi: Safi::Unicast,
+            replay_retained: false,
             reply,
         })
         .await;
@@ -362,6 +364,7 @@ async fn route_refresh_is_one_priority_frame_and_keeps_errors() {
         .handle_command(PeerCommand::SendRouteRefresh {
             afi: Afi::Ipv6,
             safi: Safi::Unicast,
+            replay_retained: false,
             reply,
         })
         .await;
@@ -383,6 +386,7 @@ async fn route_refresh_is_one_priority_frame_and_keeps_errors() {
     member.handle_read_during_wait(PeerCommand::SendRouteRefresh {
         afi: Afi::Ipv4,
         safi: Safi::Unicast,
+        replay_retained: false,
         reply,
     });
     member.serve_deferred_reads();
@@ -727,6 +731,7 @@ async fn a_close_drain_that_encodes_for_its_group_serves_no_later_command() {
             .try_send(PeerCommand::SendRouteRefresh {
                 afi: Afi::Ipv4,
                 safi: Safi::Unicast,
+                replay_retained: false,
                 reply,
             })
             .unwrap();
