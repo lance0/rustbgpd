@@ -392,10 +392,10 @@ async fn deleted_source_is_not_waited_for() {
     }
 }
 
-/// A reload that changes a neighbor's families deletes it and adds it with a
-/// new handle, which no planned restart covers.
+/// A neighbor deleted and added again gets a new handle, which no planned
+/// restart covers.
 #[tokio::test(start_paused = true)]
-async fn source_rebuilt_by_a_reload_is_not_waited_for() {
+async fn source_deleted_and_added_again_is_not_waited_for() {
     let endpoint = || crate::PeerEndpoint::new("10.0.0.9".parse().unwrap(), None);
     let old = PeerId::allocate(endpoint());
     let mut manager = planned(vec![source(old, &[V4])]);
@@ -975,6 +975,94 @@ async fn helper_dirty_for_a_gated_sibling_gets_its_marker_when_the_hold_ends() {
         manager.handle_update(end_of_rib(OTHER, 1, V6));
         drain_unicast_release(&mut manager);
         assert_eq!(resync(&mut manager, &mut helper), [V6], "{hold:?}");
+    }
+}
+
+/// A helper dirty only for IPv6, whose selection gate is closed, asks for its
+/// IPv4 table again. The answer follows the IPv4 End-of-RIB and not IPv6,
+/// whether the wait for a neighbor or a full writer deferred it, and a
+/// request for the held IPv6 neither travels with it nor keeps the timer busy.
+#[tokio::test(start_paused = true)]
+async fn refresh_of_a_released_family_does_not_wait_for_a_gated_sibling() {
+    use rustbgpd_wire::RouteRefreshSubtype::{BoRR, EoRR};
+    for awaited in [false, true] {
+        let start = Instant::now();
+        let mut sources = vec![source(OTHER, &[V4, V6])];
+        let mut manager = cold().with_selection_deferral(SelectionDeferralConfig {
+            timeout: MARKER,
+            waiters: sources.clone(),
+        });
+        if awaited {
+            sources.push(source(X, &[V4]));
+        }
+        manager = manager.with_eor_source_wait(sources, start, start + MARKER);
+        let both = Open {
+            families: vec![V4, V6],
+            ..helper_only()
+        };
+        let mut helper = up(&mut manager, HELPER, 1, both);
+        let _other = up(&mut manager, OTHER, 1, open(&[V4, V6]));
+        feed(&mut manager, OTHER, 1, &[1], &[]);
+        let writer = manager.outbound_peers[&HELPER].clone();
+        while writer.try_send(OutboundRouteUpdate::default()).is_ok() {}
+        super::gr_helper_stale_exempt::inject_rtbh(
+            &mut manager,
+            Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 2), 32),
+        );
+        // Everything sent, as (End-of-RIB families, refresh markers), without
+        // the End-of-RIB an answer carries for peers that lack the markers.
+        let mut run = |manager: &mut RibManager| {
+            let (mut ends, mut markers) = (Vec::new(), Vec::new());
+            for turn in 0..6 {
+                while let Ok(update) = helper.try_recv() {
+                    if update.refresh_markers.is_empty() {
+                        ends.extend(update.end_of_rib);
+                    }
+                    markers.extend(update.refresh_markers);
+                }
+                tick(manager);
+                assert!(
+                    turn == 0 || !manager.resync_dirty_peers(true).backlog,
+                    "spins"
+                );
+            }
+            (ends, markers)
+        };
+        assert_eq!(run(&mut manager), (vec![], vec![]));
+        manager.handle_update(end_of_rib(OTHER, 1, V4));
+        drain_unicast_release(&mut manager);
+        let ends = if awaited { vec![] } else { vec![V4] };
+        assert_eq!(run(&mut manager), (ends, vec![]));
+        assert!(manager.dirty_peers.contains(&HELPER));
+
+        while !awaited && writer.try_send(OutboundRouteUpdate::default()).is_ok() {}
+        for (afi, safi) in [V4, V6] {
+            manager.handle_update(RibUpdate::RouteRefreshRequest {
+                peer: HELPER,
+                session_id: 1,
+                queued: std::sync::Arc::default(),
+                afi,
+                safi,
+            });
+        }
+        assert!(manager.resync_tick_pending(), "awaited {awaited}");
+        let answer = |family: (Afi, Safi)| [BoRR, EoRR].map(|mark| (family.0, family.1, mark));
+        if awaited {
+            assert_eq!(run(&mut manager), (vec![], vec![]));
+            after(&mut manager, LIMIT).await;
+        }
+        let ends = if awaited { vec![V4] } else { vec![] };
+        assert_eq!(
+            run(&mut manager),
+            (ends, answer(V4).to_vec()),
+            "awaited {awaited}"
+        );
+        assert!(manager.dirty_peers.contains(&HELPER));
+        assert!(!manager.resync_tick_pending(), "awaited {awaited}");
+
+        manager.handle_update(end_of_rib(OTHER, 1, V6));
+        drain_unicast_release(&mut manager);
+        assert_eq!(run(&mut manager), (vec![V6], answer(V6).to_vec()));
     }
 }
 

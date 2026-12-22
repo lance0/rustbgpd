@@ -328,7 +328,7 @@ resolved.
   RFC 4724 §4.2 has the helper keep the ended session's routes stale until
   our End-of-RIB. rustbgpd carries the ended session's RTBH and host
   (deferral-exempt) keys to the next session and, while End-of-RIB toward
-  the helper is held by selection deferral or the replay grace window,
+  the helper is held by one of these three,
   withdraws each one that was deleted and whose prefix has no other route
   if the session can carry the withdrawal.
   It deliberately does not withdraw a deleted RTBH whose prefix still has
@@ -384,7 +384,9 @@ resolved.
   A large recheck or cleanup takes several turns. All helpers share a
   budget of 1,024 keys per turn. Other neighbors' updates can run between
   pages. If the hold ends first, End-of-RIB clears any stale rows still
-  waiting for withdrawal.
+  waiting for withdrawal. A shutdown while these turns are still running drops
+  the withdrawals not sent yet: the client keeps those rows stale until the
+  next process sends End-of-RIB.
   Injected FlowSpec rules use the same tracking and allowance. A deleted or
   expired rule is withdrawn even when a received rule has the same match: the
   received rule then follows at selection release, as for a client that

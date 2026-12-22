@@ -2105,6 +2105,7 @@ mod work_scaling;
 mod llgr_add_path_retention;
 
 mod advertised_gauge_after_hold;
+mod held_export_changes;
 
 /// How the actor's primary channel is closed. `BeginClose` is admitted before
 /// EOF, so the actor must process it and then exit.

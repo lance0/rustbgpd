@@ -862,6 +862,10 @@ rbgp completions bash
 rbgp man                # man page (roff) on stdout: rbgp man | man -l -
 ```
 
+`rbgp orr` lists each vantage's bound peers in the `Peers` column, and in
+`vantages[].peers` with `--json`, using the scoped neighbor label
+(`fe80::1%eth0`) for a link-local neighbor and the bare address otherwise.
+
 `events watch` is one-shot: it ends with the stream and does not replay events
 missed while disconnected. A collector that needs to resynchronize after a
 reconnect restarts the watch first, then re-reads current state and reconciles
