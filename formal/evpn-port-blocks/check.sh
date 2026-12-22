@@ -36,9 +36,15 @@ reject split-ready HonestReady 's/sn.want = "split" \\\/ ~Settled/~Settled/'
 # An incomplete list ended the report of a known failure.
 reject hidden-failure HonestReady 's/unknown \/\\ r.fail/FALSE/'
 # Flags that another program set to the right value did not count.
-reject others-flags ReadySettles 's/\\\/ sn.full \/\\ right/\\\/ FALSE/'
+reject others-flags ReadySettles 's/\\\/ r.known = desired/\\\/ FALSE/'
 # An incomplete list then started a failure for such a port again.
-reject flapping Steady 's/\\\/ ~sn.full \/\\ right/\\\/ FALSE/'
+reject flapping Steady 's/Latest(@, sn)/Latest("none", sn)/'
+# Without the port's flags in the list, a failed block was not reported, neither
+# at once nor for a segment that returned before the next try.
+reject failed-write HonestReady 's/Settled(r, d, .*res)/(IF sn.full \\\/ sn.flags THEN & ELSE TRUE)/'
+reject failed-before HonestReady 's/Settled(r, d, .*res)/(IF sn.full \\\/ sn.flags \\\/ res # "held" THEN & ELSE TRUE)/'
+# The next read was planned before the failure was recorded.
+reject late-read ReadSoon '/^Soon(/s/after.fail/before.fail/'
 # A port outside any segment stayed blocked after a restart.
 reject restart Opens 's/IF r.conf # d \\\//IF (r.conf # d \/\\ ~(r.conf = "none" \/\\ d = "open")) \\\//'
 

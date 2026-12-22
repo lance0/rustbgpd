@@ -1,6 +1,6 @@
 # EVPN port block model
 
-Run `just check-evpn-port-blocks` from the repository root to check the [port block model](Ports.tla): who may block an Ethernet Segment port, and who opens it again. It covers both blocks that the EVPN reconciler sets, a port's flood flags and the whole port of a single-active segment. This is a local check, not a CI gate, and takes about two minutes. The prerequisites and the pinned TLC jar are the same as for the [session model](../fsm/README.md).
+Run `just check-evpn-port-blocks` from the repository root to check the [port block model](Ports.tla): who may block an Ethernet Segment port, and who opens it again. It covers both blocks that the EVPN reconciler sets, a port's flood flags and the whole port of a single-active segment. This is a local check, not a CI gate, and takes about five minutes. The prerequisites and the pinned TLC jar are the same as for the [session model](../fsm/README.md).
 
 TLC checks the model only. Nothing replays it through Rust: the action map below is a hand mapping, so a change to those functions needs a matching change here. The [election model](../df-election/README.md) covers how a router gets its role.
 
@@ -8,7 +8,7 @@ TLC checks the model only. Nothing replays it through Rust: the action map below
 
 One port, one managed bridge and one that the daemon does not manage. The managed bridge can be recreated once with a new ifindex. Each kind of block is checked on its own.
 
-A pass reads the link list and writes later. Anything can happen in between and between passes, in any order and without a limit: a new role, a removed or added segment, a port that leaves, returns or moves (also away and back unseen), a recreated bridge, another program that changes the flags, a clean stop, a crash and a restart. A list is complete, or incomplete with the port shown or hidden. A write is answered, refused, held back, or loses its reply with or without effect. Each time a port joins a bridge, the kernel may accept writes to it, not support them, or deny them.
+A pass reads the link list and writes later. Anything can happen in between and between passes, in any order and without a limit: a new role, a removed or added segment, a port that leaves, returns or moves (also away and back unseen), a recreated bridge, another program that changes the flags, a clean stop, a crash and a restart. A list is complete, or incomplete: it can hide the port, or only its flood flags. A write is answered, refused, held back, or loses its reply with or without effect. Each time a port joins a bridge, the kernel may accept writes to it, not support them, or deny them.
 
 Two refusals in a row count as final here, three in the daemon. The recipe fails if any action is never reached.
 
@@ -18,8 +18,9 @@ Two refusals in a row count as final here, three in the daemon. The recipe fails
 |---|---|
 | `OnlyOurs` | The daemon writes only to a port that its list shows in a bridge where the segment binds the port, or where it did last |
 | `CleanStop` | After a clean stop with a complete list and an accepted write, no block of the daemon is left |
-| `HonestReady` | An instance is not reported as Ready while the last list that shows its non-forwarder's port shows it flooding |
-| `Steady` | An incomplete list ends no reported failure, and starts one only if it shows a port in the wrong state |
+| `HonestReady` | An instance is not reported as Ready while its non-forwarder's port floods as far as the daemon can know: the last list with its flags showed it, or a block failed and no list has shown the flags |
+| `Steady` | An incomplete list ends no reported failure. It starts none if the port's flags were right when last seen or written and no write is without a reply |
+| `ReadSoon` | If an incomplete list leaves a reported failure, the next list is read soon |
 | `Blocks` | Once the outside stands still, five complete passes block a non-forwarder's port |
 | `Opens` | In the same way, a forwarder's port ends open, unless another program set its flood flags |
 | `Releases` | In the same way, a port without a segment keeps no block of the daemon |
@@ -48,6 +49,8 @@ The recipe edits temporary copies of the model and checks only the named invaria
 | Past: an incomplete list ends the report of a known failure | `HonestReady` |
 | Past: correct flags that another program set do not count | `ReadySettles` |
 | Past: an incomplete list then starts a failure for such a port again | `Steady` |
+| Past: a failed block is not reported if the list lacks the port's flags, at once or for a segment that returns before the next try | `HonestReady` |
+| Past: the next read is planned before the failure is recorded | `ReadSoon` |
 | Past: a port that an earlier daemon blocked stays blocked after a restart | `Opens` |
 | A whole-port block without a reply leaves the older entry in place, with its old bridge and state | `Releases` |
 | A lost reply counts as confirmed | `Releases` |
@@ -58,8 +61,8 @@ The recipe edits temporary copies of the model and checks only the named invaria
 ## Left out
 
 - Several ports, and an ifindex that another link takes over. The daemon compares name, ifindex and bridge together, and here only the bridge changes.
-- Durations. A backoff is a write that is held back, and the slow retry comes at any time.
-- STP states, a carrier that returns, and flood flags that a kernel reports in part.
+- Durations. A backoff is a write that is held back, and the slow retry comes at any time. `ReadSoon` checks only the decision, not when the read runs.
+- STP states, a carrier that returns, and flood flags that a kernel reports only in part or never.
 - The vote of the VLANs on a trunk. Its result is the role `split`: one VLAN needs suppression and another needs flooding.
 - A segment without a bound interface, which acts on all ports of its bridge.
 
@@ -80,7 +83,7 @@ Functions are in `crates/evpn-linux/src/reconcile.rs` unless noted.
 | `Write`, `Outcome` | `apply_plan`, `port_may_have_left_its_bridge` |
 | `Reply`, `Apply` | Linux, and `linux/bum_filter.rs`, `linux/ac_gate.rs` |
 | `FloodBaseline`, `WholeBaseline` | `reconcile_pass`: the updates of `last_bum_plan` and `last_ac_gate_managed` after `apply_plan`; `apply_plan` itself for a lost reply |
-| `Settled`, `Failing` | `bum_port_settled`, `record_vlan_bum` |
+| `Latest`, `Settled`, `Failing`, `Soon` | `record_vlan_bum`, `bum_port_settled` |
 | `Stop`, `Restore` | `drain` |
 | `Crash`, `Start` | A killed daemon, and `ActorState::new` |
 | `Role` | `publish_bum_enforcement_snapshot` in `src/evpn_segment.rs` |

@@ -28,11 +28,13 @@ NonForwarder == {"block", "split"}
 \* conf, at: the state last confirmed and the bridge it was confirmed in
 \* unc: the last write has no reply. perm: a write the kernel refused for good
 \* ref: refused suppressions in a row. rew: the port was seen flooding again
+\* known: the flood flags last shown by a list or written since then
 \* fail: the instance is reported as not ready
 New == [conf |-> "none", at |-> None, unc |-> FALSE, perm |-> "none",
-        ref |-> 0, rew |-> FALSE, fail |-> FALSE]
+        ref |-> 0, rew |-> FALSE, known |-> "none", fail |-> FALSE]
 Down == [New EXCEPT !.conf = "down"]
-NoSnap == [want |-> "gone", at |-> None, blk |-> FALSE, full |-> TRUE, retry |-> FALSE]
+NoSnap == [want |-> "gone", at |-> None, blk |-> FALSE, flags |-> TRUE,
+           full |-> TRUE, retry |-> FALSE]
 Flag(b) == IF b THEN "block" ELSE "open"
 
 ----------------------------------------------------------------------------
@@ -149,42 +151,57 @@ WholeBaseline(prior, r, sn, op, res) ==
           \/ ~sn.full /\ d = "none" /\ old.conf = "block"
        THEN kept ELSE new
 
+\* The flood flags as this list shows them. An incomplete one can lack them.
+Latest(old, sn) ==
+    IF Shown(sn) /\ sn.flags THEN Flag(sn.blk) ELSE IF sn.full THEN "none" ELSE old
+
 \* record_vlan_bum and bum_port_settled
-Settled(r, sn, desired, enforced, res) ==
-    LET right == Flag(sn.blk) = desired IN
-    \/ ~sn.full /\ right
-    \/ /\ ~r.unc
-       /\ \/ sn.full /\ right
-          \/ r.conf = desired /\ (enforced /\ ~right => ~r.rew /\ res = "yes")
+Settled(r, desired, enforced, res) ==
+    /\ ~r.unc
+    /\ \/ r.known = desired
+       \/ r.conf = desired /\ (enforced /\ r.known # "none" => ~r.rew /\ res = "yes")
 Failing(r, sn, res) ==
     LET d == Desired(sn)
         unknown == ~sn.full /\ sn.want # "gone"
     IN \/ unknown /\ r.fail
-       \/ d # "none" /\ (sn.want = "split" \/ ~Settled(r, sn, d, d = "block", res))
+       \/ d # "none" /\ (sn.want = "split" \/ ~Settled(r, d, d = "block", res))
+\* Whether the next list is read soon and not only with the periodic pass.
+Soon(before, after, sn) == ~sn.full /\ after.fail
 
 Finish(p, sn, res) ==
-    LET a == Outcome(p.r, sn, p.op, res)
+    LET a == [Outcome(p.r, sn, p.op, res) EXCEPT
+                 !.known = IF Kind = "flood" THEN Latest(@, sn) ELSE @]
         b == IF Kind = "flood" THEN FloodBaseline(a, sn, p.op, res)
              ELSE WholeBaseline(p.old, a, sn, p.op, res)
-    IN IF Kind = "flood" THEN [b EXCEPT !.fail = Failing(b, sn, res)] ELSE b
+    IN IF Kind = "flood"
+       THEN [b EXCEPT !.fail = Failing(b, sn, res), !.known = IF res = "yes" THEN p.op ELSE @]
+       ELSE b
 
 ----------------------------------------------------------------------------
 \* Ghosts. bound: where the daemon last planned a state for the port. An
 \* incomplete list only adds a bridge, because it proves no move.
-\* flooding: the last list that showed the port of a non-forwarder showed it
-\* flooding, and no confirmed write has changed that. bad: broken rules.
-Ghost == [bound |-> {}, flooding |-> FALSE, bad |-> {}]
+\* last: the flood flags last shown or confirmed, or "failed" if no list has
+\* shown them since a failed block. flooding: the port of a non-forwarder was last
+\* seen with open flags. bad: broken rules.
+Ghost == [bound |-> {}, last |-> "none", flooding |-> FALSE, bad |-> {}]
 LastBound(sn) ==
     IF Desired(sn) = "none" THEN g.bound
     ELSE {sn.at} \cup (IF sn.full THEN {} ELSE g.bound)
+Last(sn, op, res) ==
+    LET shown == Latest(g.last, sn) IN
+    IF Kind = "whole" THEN "none"
+    ELSE IF res = "yes" THEN op
+    ELSE IF shown = "none" /\ op = "block" /\ res # "held" THEN "failed" ELSE shown
 StillFloods(sn, op, res) ==
     /\ sn.want \in NonForwarder
-    /\ IF Shown(sn) THEN sn.at # Foreign /\ ~sn.blk /\ ~(op = "block" /\ res = "yes")
+    /\ IF Shown(sn) THEN sn.at # Foreign /\ Last(sn, op, res) \in {"open", "failed"}
        ELSE ~sn.full /\ g.flooding
-\* An incomplete list ends no failure, and starts one only for a wrong state.
+\* An incomplete list ends no failure. It starts none if the flags were right
+\* when last seen and no write is without a reply.
 Flaps(sn, before, after) ==
-    /\ ~sn.full /\ sn.want \in {"block", "open"} /\ before # after
-    /\ before \/ Flag(sn.blk) = Desired(sn)
+    /\ ~sn.full /\ sn.want \in {"block", "open"} /\ before.fail # after.fail
+    /\ \/ before.fail
+       \/ Desired(sn) \in {"none", Latest(g.last, sn)} /\ ~after.unc
 \* A write needs a list that shows the port in a bridge where the segment is
 \* bound, or where it was bound last.
 Trespass(sn, sent) == sent /\ Desired(sn) = "none" /\ (~Shown(sn) \/ sn.at \notin g.bound)
@@ -197,17 +214,18 @@ ASSUME TLCSet(1, {})
 ----------------------------------------------------------------------------
 \* The daemon
 
-\* An incomplete list can hide the port. One that is hidden looks as if it
-\* were in no bridge.
-Look(full, hidden, retry) ==
-    [want |-> want, at |-> IF hidden THEN None ELSE k.at, blk |-> ~hidden /\ k.blk,
-     full |-> full, retry |-> retry]
+\* An incomplete list can hide the port or its flood flags. A hidden port looks
+\* as if it were in no bridge.
+Look(full, hidden, flags, retry) ==
+    [want |-> want, at |-> IF hidden THEN None ELSE k.at,
+     blk |-> ~hidden /\ flags /\ k.blk, flags |-> flags, full |-> full, retry |-> retry]
 Read ==
     /\ pc = "idle"
-    /\ \E full, hidden, retry \in BOOLEAN :
+    /\ \E full, hidden, flags, retry \in BOOLEAN :
         /\ hidden => ~full /\ k.at # None
+        /\ ~flags => Kind = "flood" /\ ~full /\ ~hidden /\ k.at # None
         /\ retry => full /\ m.perm # "none"
-        /\ snap' = Look(full, hidden, retry)
+        /\ snap' = Look(full, hidden, flags, retry)
     /\ pc' = "pass" /\ Did("Read")
     /\ UNCHANGED <<k, br, want, m, g>>
 \* "held": an earlier write without a reply ended the pass, or the backoff of
@@ -229,10 +247,12 @@ Write(how) ==
           /\ m' = t
           /\ k' = IF claimed /\ snap.blk THEN [after EXCEPT !.by = "us"] ELSE after
           /\ g' = [bound |-> LastBound(snap),
+                   last |-> Last(snap, p.op, res),
                    flooding |-> StillFloods(snap, p.op, res),
                    bad |-> {c[1] : c \in {x \in {
                        <<"trespass", Trespass(snap, sent)>>,
-                       <<"flap", Flaps(snap, m.fail, t.fail)>>,
+                       <<"flap", Flaps(snap, m, t)>>,
+                       <<"late", ~snap.full /\ t.fail /\ ~Soon(m, t, snap)>>,
                        <<"ready", Kind = "flood" /\ StillFloods(snap, p.op, res) /\ ~t.fail>>} : x[2]}}]
     /\ pc' = "idle" /\ snap' = NoSnap
     /\ UNCHANGED <<br, want>>
@@ -242,7 +262,7 @@ Stop ==
     /\ pc = "idle"
     /\ \E full, hidden \in BOOLEAN :
         /\ hidden => ~full /\ k.at # None
-        /\ snap' = Look(full, hidden, FALSE)
+        /\ snap' = Look(full, hidden, TRUE, FALSE)
     /\ pc' = "stop" /\ Did("Stop")
     /\ UNCHANGED <<k, br, want, m, g>>
 Restore(how) ==
@@ -307,15 +327,17 @@ OnlyOurs == "trespass" \notin g.bad
 \* After a clean stop with a complete list and an accepted write, no block of
 \* the daemon is left, except one that landed in another bridge.
 CleanStop == "left" \notin g.bad
-\* An instance is not Ready while its non-forwarder's port is seen flooding.
+\* An instance is not Ready while its non-forwarder's port is known to flood.
 HonestReady == "ready" \notin g.bad
 \* The reported state does not follow gaps in incomplete lists.
 Steady == "flap" \notin g.bad
+\* A failure that only a complete list can end causes a new read soon.
+ReadSoon == "late" \notin g.bad
 
 \* The outside stands still from here on: complete lists and answered writes.
 \* The slow retry is due once.
 Quiet(x, retry) ==
-    LET sn == [Look(TRUE, FALSE, retry) EXCEPT !.at = x.k.at, !.blk = x.k.blk]
+    LET sn == [Look(TRUE, FALSE, TRUE, retry) EXCEPT !.at = x.k.at, !.blk = x.k.blk]
         p == Planned(x.m, sn)
         after == IF p.sent THEN Apply(x.k, sn, p.op) ELSE x.k
     IN [k |-> after, m |-> Finish(p, sn, IF p.sent THEN Reply(x.k) ELSE "held")]
