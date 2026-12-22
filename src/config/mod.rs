@@ -7958,45 +7958,6 @@ fn dynamic_range_effective_impact(
     out
 }
 
-/// Whether the settings or policies that peer group `name` gives its dynamic
-/// members differ between `old` and `new`. Needs no range: members can outlive
-/// every range of their group.
-pub(crate) fn dynamic_group_changed(old: &Config, new: &Config, name: &str) -> bool {
-    let (Some(old_group), Some(new_group)) = (old.peer_groups.get(name), new.peer_groups.get(name))
-    else {
-        return old.peer_groups.contains_key(name) != new.peer_groups.contains_key(name);
-    };
-    let any = DynamicNeighborConfig {
-        prefix: String::new(),
-        peer_group: name.to_owned(),
-        remote_asn: 0,
-        description: None,
-        tcp_ao: None,
-        bfd: None,
-    };
-    [
-        IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
-        IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
-    ]
-    .into_iter()
-    .any(|addr| {
-        let resolve = |config: &Config, group| {
-            let (resolved, vantage) = config
-                .resolve_dynamic_range_for_comparison(addr, &any, group)
-                .ok()?;
-            let mut transport = resolved.transport_config;
-            transport.local_forwarding_state = None;
-            Some((
-                resolved.import_policy,
-                resolved.export_policy,
-                transport,
-                vantage,
-            ))
-        };
-        resolve(old, old_group) != resolve(new, new_group)
-    })
-}
-
 /// Compare two peer group maps and return names of added/removed/changed groups.
 pub fn diff_peer_groups(
     old: &HashMap<String, PeerGroupConfig>,

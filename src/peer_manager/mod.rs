@@ -665,7 +665,7 @@ pub(crate) struct PlannedTransactionConfig {
     pub(crate) candidate: Box<Config>,
 }
 
-pub(crate) use generation::ReloadGenerationOutcome;
+pub(crate) use generation::{ReloadGenerationOutcome, dynamic_group_changed};
 
 /// A debug-build-only, one-shot failure for a controlled SIGHUP regression.
 #[cfg(all(debug_assertions, not(test)))]

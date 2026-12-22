@@ -389,3 +389,100 @@ async fn a_member_that_ended_after_the_commit_is_not_named() {
         f.rib_task.abort();
     }
 }
+
+/// The member waits for an earlier session edit. An edit that only adds a set
+/// that no policy uses gives its group nothing new, so the reload does not
+/// name it; an edit of the policy does.
+#[tokio::test]
+async fn an_unused_rpol_set_does_not_name_a_member() {
+    let dir = tempfile::tempdir().unwrap();
+    let rpol = dir.path().join("export.rpol");
+    let path = dir.path().join("rustbgpd.toml");
+    let load = |sets: &str, action: &str, hold_time: u16| {
+        let policy = format!("{sets}\npolicy outbound {{ term any {{ {action} }} }}");
+        std::fs::write(&rpol, policy).unwrap();
+        let files = format!("[policy]\nrpol_files = [{rpol:?}]\n[global]");
+        let base = BASE.replacen("[global]", &files, 1);
+        let toml = format!(
+            r#"{base}
+[peer_groups.edge]
+hold_time = {hold_time}
+import_policy_chain = ["permit-all"]
+export_policy_chain = ["outbound"]
+
+[[dynamic_neighbors]]
+prefix = "127.0.0.0/24"
+remote_asn = {SOURCE_ASN}
+peer_group = "edge"
+"#
+        );
+        std::fs::write(&path, tier_authorized_uds_test_config(&toml)).unwrap();
+        Config::load_with_diagnostics(path.to_str().unwrap()).unwrap()
+    };
+    let (mut f, _socket) = Box::pin(range_client(load("", "accept", 90))).await;
+    f.mgr.delete_dynamic_range("127.0.0.0/24").unwrap();
+    let unused = "prefix-set UNUSED { 192.0.2.0/24 }";
+    let steps: [(Config, &[&str]); 3] = [
+        (load("", "accept", 45), &["127.0.0.7 (session settings)"]),
+        (load(unused, "accept", 45), &[]),
+        (
+            load(unused, "reject", 45),
+            &["127.0.0.7 (policy and session settings)"],
+        ),
+    ];
+    for (step, (mut next, left)) in steps.into_iter().enumerate() {
+        next.dynamic_neighbors.clear();
+        let actions = plan_reload_peer_actions(&f.mgr.current_config, &next).unwrap();
+        let datasets = PreparedDatasetGeneration::default();
+        let reload = f.mgr.apply_reload_generation(next, actions, datasets);
+        let ReloadGenerationOutcome::Applied(receipt) = Box::pin(reload).await else {
+            panic!("step {step}: the reload applies");
+        };
+        assert_eq!(receipt.left_running, left, "step {step}");
+    }
+    f.rib_task.abort();
+}
+
+/// Nothing keeps a group in the config for a live member: only its ranges and
+/// neighbors do.
+fn delete_group(config: &mut Config) {
+    config.peer_groups.remove("edge").unwrap();
+}
+
+/// The member waited for a session edit before the group was deleted, and does
+/// again once the rollback restores the group.
+fn group_deletion() -> Case {
+    Case {
+        member: Member::Deferred,
+        edit: delete_group,
+        committed: Some("policy and session settings"),
+        rolled_back: Some("session settings"),
+    }
+}
+
+#[tokio::test]
+async fn abort_restores_the_group_of_a_member() {
+    Box::pin(commit_then_roll_back(group_deletion(), false)).await;
+}
+
+#[tokio::test]
+async fn timeout_restores_the_group_of_a_member() {
+    Box::pin(commit_then_roll_back(group_deletion(), true)).await;
+}
+
+/// A group of the same name comes back with other settings while a member of
+/// the deleted one is still up.
+#[tokio::test]
+async fn a_group_added_again_names_a_member_of_the_deleted_one() {
+    let member = member_beside_static(Member::Settled, None);
+    let (mut daemon, _socket, before) = Box::pin(member).await;
+    let mut deleted = before.clone();
+    delete_group(&mut deleted);
+    daemon.commit(&deleted).await;
+    let mut next = before;
+    next.peer_groups.get_mut("edge").unwrap().hold_time = Some(45);
+    let reply = daemon.apply(&next, "", async { true }).await.unwrap();
+    let reply = reply.human_text;
+    assert!(names(&reply, Some("session settings")), "{reply}");
+    daemon.stop();
+}

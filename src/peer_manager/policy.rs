@@ -8523,7 +8523,7 @@ impl PeerManager {
         self.reconcile_stale_dynamic_max_prefix_restarts();
         // A member that waits for a session change does not take a policy.
         self.members_left_running(|name| {
-            crate::config::dynamic_group_changed(&previous, &self.current_config, name)
+            super::generation::dynamic_group_changed(&previous, &self.current_config, name)
         });
         Ok(applied)
     }

@@ -57,7 +57,7 @@ use crate::config::{
     TRANSACTION_NEIGHBOR_MODIFY_SECTION, TRANSACTION_PEER_GROUP_CATALOG_SECTION,
     TRANSACTION_POLICY_DEFINITIONS_SECTION, TRANSACTION_POLICY_GLOBAL_CHAINS_SECTION,
     TRANSACTION_POLICY_LIVE_IMPACT_SECTION, TRANSACTION_POLICY_NEIGHBOR_SETS_SECTION,
-    TRANSACTION_SESSION_RESHAPE_SECTION, diff_config_with, diff_neighbors, dynamic_group_changed,
+    TRANSACTION_SESSION_RESHAPE_SECTION, diff_config_with, diff_neighbors,
     normalized_discard_path_attributes,
 };
 use crate::fib_table_control::{
@@ -67,7 +67,7 @@ use crate::fib_table_control::{
 use crate::gnmi_set_bridge;
 use crate::peer_manager::{
     InternalCommand, PlannedTransactionConfig, TransactionConfigRollbackToken,
-    TransactionConfigScope, reset_sessions_without_route_refresh,
+    TransactionConfigScope, dynamic_group_changed, reset_sessions_without_route_refresh,
 };
 use crate::reload::transaction_config_snapshot_accepted;
 use rustbgpd_transport::ImportPolicyInstall;
@@ -4124,9 +4124,13 @@ async fn commit_peer_session_reshape_locked(
 
 /// The peer groups whose dynamic members' settings or policies the transaction
 /// changes. Compares the two configs, so a member that is already behind does
-/// not make an unrelated edit concern its group.
+/// not make an unrelated edit concern its group. Includes added groups: a group
+/// can be deleted and come back while a member of it is up.
 pub(crate) fn changed_dynamic_groups(previous: &Config, candidate: &Config) -> Vec<String> {
-    (previous.peer_groups.keys())
+    let groups = previous.peer_groups.keys();
+    let added = candidate.peer_groups.keys();
+    groups
+        .chain(added.filter(|name| !previous.peer_groups.contains_key(*name)))
         .filter(|name| dynamic_group_changed(previous, candidate, name))
         .cloned()
         .collect()
