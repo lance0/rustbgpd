@@ -1632,9 +1632,16 @@ impl PeerManager {
                 );
                 if let Some(watch) = self.limit_rollback.get_mut(&peer_key) {
                     // Another terminal incident must never be lifted with this one.
-                    watch.candidate_only = installed
-                        && !path_limit
-                        && watch.covers(session_id, family, received, bound, count);
+                    // Settlement checks the latch's source and the current
+                    // primary against the session captured before the edit.
+                    watch.candidate_only =
+                        installed && !path_limit && watch.covers(family, received, bound, count);
+                    // Disabling the neighbor drains BFD and clears its hold,
+                    // either here or on generation abort. A clean rollback
+                    // must still wait for a fresh permit after a failure.
+                    watch.bfd_failure = self.bfd_coupling.as_ref().is_some_and(|coupling| {
+                        coupling.held_down.get(&peer_addr) == Some(&super::bfd::BfdHold::Failure)
+                    });
                 }
                 self.set_bfd_peer_disabled(peer_addr, true);
 

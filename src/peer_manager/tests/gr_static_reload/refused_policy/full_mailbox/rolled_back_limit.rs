@@ -7,10 +7,13 @@ enum Breach {
     DuringPolicyWalk,
     AfterWalk,
     AlreadyStopped,
+    QueuedBeforeCapture,
+    BeforeInstall,
     BothBounds,
     PolicyRefused,
     StrictBfd,
     FailedStart,
+    TimedStart,
     Disable,
     AggregateApi,
 }
@@ -128,37 +131,45 @@ async fn refuse(f: &mut Retained, case: Breach, initial: &Config) -> String {
     reason
 }
 
-async fn check_rollback(case: Breach) {
-    let mut initial = load_test_config(GROUP_RELOAD_TOML);
-    initial.neighbors[0].max_prefixes_received_ipv4_unicast = Some(2);
+async fn sessions(initial: &Config) -> (Retained, TcpStream, TcpStream, mpsc::Sender<RibUpdate>) {
     let (mgr, rib, task) = manager_with_rib_for(initial.clone());
     let mut open = graceful_open(SOURCE_ASN);
     open.capabilities.push(Capability::RouteRefresh);
-    let (mut f, mut source) = Box::pin(established_source_on(
+    let (mut f, source) = Box::pin(established_source_on(
         mgr,
         rib,
         task,
-        resolved(&initial, 0),
+        resolved(initial, 0),
         open,
     ))
     .await;
-    let (mut sibling, mailbox) = Box::pin(refusing_session(&mut f)).await;
+    let (sibling, mailbox) = Box::pin(refusing_session(&mut f)).await;
+    (f, source, sibling, mailbox)
+}
+
+async fn check_rollback(case: Breach) {
+    let mut initial = load_test_config(GROUP_RELOAD_TOML);
+    initial.neighbors[0].max_prefixes_received_ipv4_unicast = Some(2);
+    if case == Breach::TimedStart {
+        initial.neighbors[0].max_prefix_restart_seconds = std::num::NonZeroU32::new(30);
+    }
+    let (mut f, mut source, mut sibling, mailbox) = Box::pin(sessions(&initial)).await;
     let peer = key(SOURCE);
     if case != Breach::BothBounds {
         send_bgp_message(&mut source, &peer_update(MARKER, None)).await;
         await_loc_rib_count(&f.rib_tx, 2).await;
     }
-    if case == Breach::AlreadyStopped {
+    if matches!(case, Breach::AlreadyStopped | Breach::QueuedBeforeCapture) {
         send_bgp_message(&mut source, &peer_update(HELD, None)).await;
         expect_cease(&mut source, 2).await;
+    }
+    if case == Breach::AlreadyStopped {
         f.mgr.drain_ready_session_notifications(None).await;
         assert!(!f.mgr.peers[&peer].enabled);
     }
     let prior_incident = f.mgr.max_prefix_latches.get(&peer).map(|l| l.generation);
     let (desired_tx, _desired) = watch::channel(crate::bfd_runtime::BfdRuntimeConfig::default());
     if case == Breach::StrictBfd {
-        // Already established; restoring the old strict membership must
-        // require a fresh BFD Up before the manager sends another Start.
         let (_states, state_rx) = crate::bfd_runtime::state_change_channel();
         f.mgr = f.mgr.with_bfd_coupling(
             desired_tx,
@@ -169,7 +180,13 @@ async fn check_rollback(case: Breach) {
             )]),
         );
     }
-    let release = (case == Breach::FailedStart).then(|| block_start(&mut f.mgr));
+    let release =
+        matches!(case, Breach::FailedStart | Breach::TimedStart).then(|| block_start(&mut f.mgr));
+    let before_install = (case == Breach::BeforeInstall).then(|| {
+        stop_peer_at(&mut f.mgr, SOURCE, |cmd| {
+            matches!(cmd, PeerCommand::UpdateRuntimeConfig { .. })
+        })
+    });
     let (commands, rx) = mpsc::channel(1);
     f.mgr.rx = rx;
     let (reply, disabled) = oneshot::channel();
@@ -182,31 +199,10 @@ async fn check_rollback(case: Breach) {
             PeerCommand::UpdateRuntimeConfig { .. } | PeerCommand::UpdateImportPolicy { .. }
         )
     });
-    let (reason, ()) = tokio::join!(Box::pin(refuse(&mut f, case, &initial)), async {
-        gate.reached.await.expect("second session reached its edit");
-        if case == Breach::BothBounds {
-            send_bgp_message(&mut source, &announce(HELD, 2)).await;
-        }
-        if case == Breach::AggregateApi {
-            // Aggregate enforcement waits for the next UPDATE. Re-announce
-            // one of the two accepted prefixes without changing the count.
-            send_bgp_message(&mut source, &peer_update(MARKER, None)).await;
-            expect_cease(&mut source, 0).await;
-        } else if case != Breach::AlreadyStopped {
-            expect_cease(&mut source, 1).await;
-        }
-        if case == Breach::Disable {
-            commands
-                .send(PeerManagerCommand::DisablePeer {
-                    peer: key(SOURCE),
-                    reason: None,
-                    reply,
-                })
-                .await
-                .unwrap();
-        }
-        gate.release.send(()).unwrap();
-    });
+    let (reason, ()) = tokio::join!(
+        Box::pin(refuse(&mut f, case, &initial)),
+        drive_breach(case, &mut source, before_install, gate, commands, reply)
+    );
     drop(slots);
     if let Some(release) = release {
         release.send(()).unwrap();
@@ -226,6 +222,49 @@ async fn check_rollback(case: Breach) {
     f.mgr.drain_ready_session_notifications(None).await;
     check_settlement(&mut f, case, &reason, &initial, prior_incident).await;
     f.rib_task.abort();
+}
+
+async fn drive_breach(
+    case: Breach,
+    source: &mut TcpStream,
+    before_install: Option<Gate>,
+    gate: Gate,
+    commands: mpsc::Sender<PeerManagerCommand>,
+    reply: oneshot::Sender<Result<(), rustbgpd_api::peer_types::PeerLifecycleError>>,
+) {
+    if let Some(first) = before_install {
+        // Capture is complete but transport still enforces the old bound.
+        first.reached.await.unwrap();
+        send_bgp_message(source, &peer_update(HELD, None)).await;
+        expect_cease(source, 2).await;
+        first.release.send(()).unwrap();
+    }
+    gate.reached.await.expect("second session reached its edit");
+    if case == Breach::BothBounds {
+        send_bgp_message(source, &announce(HELD, 2)).await;
+    }
+    if case == Breach::AggregateApi {
+        // Aggregate enforcement waits for the next UPDATE. Re-announce
+        // one of the two accepted prefixes without changing the count.
+        send_bgp_message(source, &peer_update(MARKER, None)).await;
+        expect_cease(source, 0).await;
+    } else if !matches!(
+        case,
+        Breach::AlreadyStopped | Breach::QueuedBeforeCapture | Breach::BeforeInstall
+    ) {
+        expect_cease(source, 1).await;
+    }
+    if case == Breach::Disable {
+        commands
+            .send(PeerManagerCommand::DisablePeer {
+                peer: key(SOURCE),
+                reason: None,
+                reply,
+            })
+            .await
+            .unwrap();
+    }
+    gate.release.send(()).unwrap();
 }
 
 async fn check_settlement(
@@ -253,9 +292,16 @@ async fn check_settlement(
             assert_eq!(latch.unwrap().generation, prior_incident.unwrap());
             assert!(!managed.enabled);
         }
-        Breach::BothBounds => {
-            assert!(latch.unwrap().error.contains("3 received"));
+        Breach::QueuedBeforeCapture | Breach::BeforeInstall | Breach::BothBounds => {
+            let bound = if case == Breach::BothBounds { 1 } else { 2 };
+            assert!(
+                latch
+                    .unwrap()
+                    .error
+                    .contains(&format!("3 received, bound {bound}"))
+            );
             assert!(!managed.enabled);
+            assert!(reason.contains("127.0.0.7 remains disabled"), "{reason}");
         }
         Breach::StrictBfd => {
             assert!(managed.enabled && latch.is_none());
@@ -266,9 +312,19 @@ async fn check_settlement(
                 "{reason}"
             );
         }
-        Breach::FailedStart => {
+        Breach::FailedStart | Breach::TimedStart => {
             assert!(!managed.enabled);
-            assert!(latch.unwrap().deadline.is_none());
+            let deadline = latch.unwrap().deadline;
+            assert_eq!(deadline.is_some(), case == Breach::TimedStart);
+            assert_eq!(deadline, f.mgr.max_prefix_restart_wake());
+            if let Some(deadline) = deadline {
+                assert!(reason.contains("timed restart still scheduled"), "{reason}");
+                tokio::time::pause();
+                tokio::time::advance(deadline - tokio::time::Instant::now()).await;
+                f.mgr.handle_due_max_prefix_restarts().await;
+                assert!(f.mgr.peers[&peer].enabled);
+                assert!(!f.mgr.max_prefix_latches.contains_key(&peer));
+            }
             assert!(
                 reason.contains("127.0.0.7 settings restored")
                     && reason.contains("remains disabled")
@@ -300,6 +356,75 @@ async fn check_settlement(
     }
 }
 
+// A later refusal must not use a watch left behind by a committed or
+// fenced generation. Exercise the manager directly after ambiguity: in
+// service the outer owner would stop the daemon rather than admit edits.
+#[tokio::test]
+async fn a_later_refusal_cannot_restart_a_committed_or_unsettled_breach() {
+    for ambiguous in [false, true] {
+        let initial = load_test_config(GROUP_RELOAD_TOML);
+        let (mut f, mut source, mut sibling, mailbox) = Box::pin(sessions(&initial)).await;
+        let peer = key(SOURCE);
+        send_bgp_message(&mut source, &peer_update(MARKER, None)).await;
+        await_loc_rib_count(&f.rib_tx, 2).await;
+        let mut next = initial.clone();
+        next.neighbors[0].max_prefixes_received_ipv4_unicast = Some(1);
+        let slots = mailbox.reserve_many(mailbox.max_capacity()).await.unwrap();
+        send_bgp_message(&mut sibling, &peer_update(LATER, None)).await;
+        until_held(&f.mgr, "channel_full").await;
+        if ambiguous {
+            next.neighbors[1].max_prefixes = Some(100);
+            f.mgr.inject_hot_update_failures.insert(peer.clone(), 1);
+        }
+        let actions = plan_reload_peer_actions(&initial, &next).unwrap();
+        let gate = stop_peer_at(
+            &mut f.mgr,
+            if ambiguous { SIBLING } else { SOURCE },
+            |cmd| matches!(cmd, PeerCommand::UpdateRuntimeConfig { .. }),
+        );
+        let (outcome, ()) = tokio::join!(
+            Box::pin(f.mgr.apply_reload_generation(
+                next,
+                actions,
+                PreparedDatasetGeneration::default()
+            )),
+            async {
+                gate.reached.await.unwrap();
+                if ambiguous {
+                    expect_cease(&mut source, 1).await;
+                }
+                gate.release.send(()).unwrap();
+            }
+        );
+        drop(slots);
+        if ambiguous {
+            assert!(
+                matches!(outcome, ReloadGenerationOutcome::CompensationAmbiguous(_)),
+                "{outcome:?}"
+            );
+        } else {
+            assert!(
+                matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+                "{outcome:?}"
+            );
+            expect_cease(&mut source, 1).await;
+        }
+        f.mgr.drain_ready_session_notifications(None).await;
+        assert!(!f.mgr.peers[&peer].enabled, "{outcome:?}");
+        let incident = f.mgr.max_prefix_latches[&peer].generation;
+        // Another generation's clean compensation covers only its own
+        // tightened peer, not the earlier owner's now-legitimate shutdown.
+        let mut other = resolved(&initial, 1);
+        other.max_prefixes = Some(50);
+        f.mgr.capture_limit_rollback(&other);
+        let mut refusal = String::from("unrelated refusal");
+        Box::pin(f.mgr.finish_limit_rollback(Some(&mut refusal))).await;
+        assert!(!f.mgr.peers[&peer].enabled, "{refusal}");
+        assert_eq!(f.mgr.max_prefix_latches[&peer].generation, incident);
+        f.rib_task.abort();
+    }
+}
+
 #[tokio::test]
 async fn policy_walk_handles_the_notice_before_rollback() {
     Box::pin(check_rollback(Breach::DuringPolicyWalk)).await;
@@ -313,6 +438,18 @@ async fn outer_loop_handles_the_notice_after_rollback() {
 #[tokio::test]
 async fn rollback_keeps_an_earlier_shutdown() {
     Box::pin(check_rollback(Breach::AlreadyStopped)).await;
+}
+
+#[tokio::test]
+async fn tightening_cannot_lift_an_old_breach_queued_before_capture_or_install() {
+    for case in [Breach::QueuedBeforeCapture, Breach::BeforeInstall] {
+        Box::pin(check_rollback(case)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_failed_rollback_start_preserves_the_timed_restart() {
+    Box::pin(check_rollback(Breach::TimedStart)).await;
 }
 
 #[tokio::test]

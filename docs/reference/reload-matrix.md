@@ -285,12 +285,20 @@ allowance. With `block`, existing routes stay but new prefixes cannot take
 a slot beyond the new limit.
 
 If a reload or `SetPeerGroup` rolls back after a tighter inbound limit
-stopped a neighbor, the session still went down. Once the old settings
-are back, rustbgpd requests a restart if only the rejected limit was
-exceeded. The rejection names those neighbors. Strict BFD still gates
-reconnection. If the restart request fails, the neighbor stays disabled;
-retry with `rbgp neighbor <addr> enable`. An earlier shutdown or a count
-above the restored limit still requires the usual recovery.
+stopped a neighbor, restoring the settings cannot undo the disconnect.
+After a clean rollback, rustbgpd requests one restart if the reported count
+fits the restored limit and the same session still owns the shutdown.
+Dynamic neighbors must reconnect to rustbgpd. Strict BFD and existing BFD
+failure holds still apply. The rejection names affected neighbors, including
+those left disabled. A failed restart request leaves a scheduled restart
+in place. To retry manually, run `rbgp neighbor <addr> enable`.
+
+An earlier shutdown, an Add-Path violation or a count above the restored
+limit still requires normal recovery. A wider import policy can raise the
+accepted count even when the limit stays the same. Rollback does not
+recount routes under the old policy or restart a neighbor solely because
+the policy changed. This recovery does not apply to configuration
+transactions or commit-confirm rollback.
 
 ### Administrative state
 

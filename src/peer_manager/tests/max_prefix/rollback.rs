@@ -1,0 +1,231 @@
+//! Incident ownership at the end of a clean rollback. The real TCP cases
+//! in `gr_static_reload` cover the forward and reverse config operations.
+use super::*;
+use rustbgpd_transport::SessionRole;
+
+const ADDR: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 7));
+
+// This test session, like transport, keeps taking commands after Stop.
+fn session(mgr: &PeerManager, id: u64, counters: Arc<FakePeerCounters>) -> PeerHandle {
+    max_prefix_on_command_peer_handle(
+        ADDR,
+        id,
+        SessionRole::Primary,
+        MaxPrefixTrigger::Shutdown,
+        mgr.session_notify_tx.clone(),
+        counters,
+    )
+}
+
+fn capture(mgr: &mut PeerManager) {
+    let mut next = make_config(ADDR, 65002);
+    next.max_prefixes_ipv4 = Some(1);
+    mgr.capture_limit_rollback(&next);
+}
+
+fn watched_peer() -> (PeerManager, Arc<FakePeerCounters>) {
+    let mut mgr = test_peer_manager();
+    let counters = Arc::new(FakePeerCounters::default());
+    let handle = session(&mgr, 1, counters.clone());
+    insert_test_managed_peer(&mut mgr, ADDR, handle, false);
+    capture(&mut mgr);
+    (mgr, counters)
+}
+
+fn breach(id: u64, path_limit: bool) -> SessionNotification {
+    SessionNotification::MaxPrefixExceeded {
+        session_id: id,
+        role: SessionRole::Primary,
+        peer_addr: ADDR,
+        count: 2,
+        bound: 1,
+        family: Some((Afi::Ipv4, Safi::Unicast)),
+        received: false,
+        path_limit,
+    }
+}
+
+async fn settle(mgr: &mut PeerManager) -> String {
+    let mut message = String::from("prior settings restored");
+    Box::pin(mgr.finish_limit_rollback(Some(&mut message))).await;
+    message
+}
+
+#[tokio::test]
+async fn rollback_services_the_whole_round_and_waits_for_dynamic_reconnect() {
+    let mut mgr = dynamic_test_manager();
+    let handle = session(&mgr, 1, Arc::default());
+    insert_test_dynamic_managed_peer(
+        &mut mgr,
+        ADDR,
+        1,
+        handle,
+        true,
+        Ipv4Addr::new(127, 0, 0, 0).into(),
+        8,
+        "ix-members",
+    );
+    capture(&mut mgr);
+    mgr.session_notify_tx
+        .send(SessionNotification::MaxPrefixWarning {
+            session_id: 1,
+            role: SessionRole::Primary,
+            peer_addr: ADDR,
+            family: "ipv4_unicast",
+            stage: "accepted",
+            usage: 1,
+            bound: 1,
+            percent: 80,
+            crossings: 1,
+        })
+        .unwrap();
+    mgr.session_notify_tx.send(breach(1, false)).unwrap();
+    mgr.session_notify_tx
+        .send(SessionNotification::BackToIdle {
+            session_id: 1,
+            role: SessionRole::Primary,
+            peer_addr: ADDR,
+        })
+        .unwrap();
+    let message = settle(&mut mgr).await;
+    mgr.drain_ready_session_notifications(None).await;
+    assert!(mgr.peers[&key(ADDR)].enabled, "{message}");
+    assert!(!mgr.max_prefix_latches.contains_key(&key(ADDR)));
+    assert!(
+        message.contains(
+            "127.0.0.7 stopped by rolled-back limit, re-enabled, waiting for it to reconnect"
+        ),
+        "{message}"
+    );
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Hold {
+    AddPath,
+    Duplicate,
+    Candidate,
+    Replaced,
+    Crash,
+    Dampening,
+}
+
+#[tokio::test]
+async fn rollback_cannot_lift_another_incident_or_restart_a_replacement() {
+    for hold in [
+        Hold::AddPath,
+        Hold::Duplicate,
+        Hold::Candidate,
+        Hold::Replaced,
+        Hold::Crash,
+        Hold::Dampening,
+    ] {
+        let (mut mgr, counters) = watched_peer();
+        let peer = key(ADDR);
+        let notice = match hold {
+            Hold::Candidate => {
+                let handle =
+                    fake_peer_handle(ADDR, SessionState::OpenConfirm, None, Arc::default());
+                mgr.peers.get_mut(&peer).unwrap().pending_inbound = Some(PendingInbound {
+                    handle,
+                    session_id: 2,
+                    recovery_reset: None,
+                    restart_reconnect: false,
+                });
+                mgr.register_session(2, &peer);
+                breach(2, false)
+            }
+            _ => breach(1, matches!(hold, Hold::AddPath)),
+        };
+        mgr.handle_session_notification(notice).await;
+        match hold {
+            Hold::Duplicate => mgr.handle_session_notification(breach(1, false)).await,
+            Hold::Replaced => {
+                let handle = session(&mgr, 2, counters.clone());
+                let _old = mgr.peers.replace_handle(&peer, handle, 2).unwrap();
+                mgr.unregister_session(1);
+                mgr.register_session(2, &peer);
+            }
+            Hold::Crash => {
+                mgr.test_record_session_crashes(&peer, session_crash::SESSION_CRASH_LATCH);
+            }
+            Hold::Dampening => {
+                let blocked = Box::pin(dampening_control::capacity_blocked_admission()).await;
+                mgr.peers
+                    .get_mut(&peer)
+                    .unwrap()
+                    .transport_config
+                    .dampening_admission = Some(blocked);
+            }
+            Hold::AddPath | Hold::Candidate => {}
+        }
+        let message = settle(&mut mgr).await;
+        let managed = &mgr.peers[&peer];
+        managed.handle().query_state().await.unwrap();
+        assert_eq!(
+            counters.start.load(Ordering::SeqCst),
+            0,
+            "{hold:?}: {message}"
+        );
+        assert!(
+            !managed.enabled && mgr.max_prefix_latches.contains_key(&peer),
+            "{hold:?}: {message}"
+        );
+        assert!(
+            message.contains("127.0.0.7 remains disabled"),
+            "{hold:?}: {message}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_nonstrict_failure_holds_the_rollback_start_until_bfd_recovers() {
+    for in_walk in [false, true] {
+        Box::pin(check_bfd_failure(in_walk)).await;
+    }
+}
+
+async fn check_bfd_failure(in_walk: bool) {
+    let (mgr, counters) = watched_peer();
+    let (desired, changes) =
+        tokio::sync::watch::channel(crate::bfd_runtime::BfdRuntimeConfig::default());
+    let (_tx, states) = crate::bfd_runtime::state_change_channel();
+    let mut mgr = mgr.with_bfd_coupling(
+        desired,
+        states,
+        HashMap::from([(ADDR, bfd::bfd_params(ADDR, false))]),
+    );
+    let peer = key(ADDR);
+    mgr.session_notify_tx.send(breach(1, false)).unwrap();
+    mgr.handle_bfd_state_change(down(ADDR)).await;
+    assert!(mgr.bfd_withholding(&ADDR));
+    if in_walk {
+        let coupling = mgr.bfd_coupling.as_mut().unwrap();
+        coupling.prior_held.clone_from(&coupling.held_down);
+        coupling.pending = Some(coupling.configured.clone());
+        coupling.reloading = true;
+        mgr.drain_ready_session_notifications(None).await;
+        assert!(!mgr.peers[&peer].enabled);
+        mgr.abort_bfd_reload();
+        assert!(!changes.borrow().sessions[0].enabled);
+    }
+    let message = settle(&mut mgr).await;
+    mgr.peers[&peer].handle().query_state().await.unwrap();
+    assert_eq!(counters.start.load(Ordering::SeqCst), 0, "{message}");
+    assert!(mgr.peers[&peer].enabled && mgr.bfd_withholding(&ADDR));
+    assert!(message.contains("re-enabled pending BFD"), "{message}");
+    let revision = changes.borrow().sessions[0].revision;
+    // An Up from the drained revision cannot release the new session.
+    mgr.handle_bfd_state_change(up(ADDR)).await;
+    assert!(mgr.bfd_withholding(&ADDR));
+    // A failure, unlike an initial admission hold, survives replacement.
+    mgr.keep_bfd_hold_across_replacement(ADDR);
+    assert!(mgr.bfd_withholding(&ADDR));
+    mgr.handle_bfd_state_change(crate::bfd_runtime::BfdStateChange {
+        revision,
+        ..up(ADDR)
+    })
+    .await;
+    mgr.peers[&peer].handle().query_state().await.unwrap();
+    assert_eq!(counters.start.load(Ordering::SeqCst), 1);
+    assert!(!mgr.bfd_withholding(&ADDR));
+}
