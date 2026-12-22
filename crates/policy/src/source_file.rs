@@ -1338,4 +1338,223 @@ mod tests {
         assert_eq!(work.directory_checks, 1);
         assert_eq!(work.reads, 0);
     }
+
+    #[test]
+    fn target_equality_and_inherited_history_follow_authority() {
+        let (dir, target, config) = fixture();
+        assert_eq!(target, target.clone());
+        let mut other_path = target.clone();
+        other_path.path = dir.path().join("elsewhere");
+        assert_ne!(target, other_path);
+        let mut other_id = target.clone();
+        other_id.identity = FileIdentity(target.identity.0, target.identity.1.wrapping_add(1));
+        assert_ne!(target, other_id);
+        assert!(target.same_authority(&target.clone()));
+
+        let prior = target.clone();
+        let replacement = dir.path().join("replacement");
+        std::fs::write(&replacement, "new").unwrap();
+        std::fs::rename(&replacement, &config).unwrap();
+        let (_, current) = SourceFileTarget::open(&config).unwrap();
+        current.inherit_superseded_from(&prior);
+        let history: Vec<_> = current
+            .superseded
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|file| file.metadata().unwrap())
+            .collect();
+        let prior_meta = prior
+            .accepted_file
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .metadata()
+            .unwrap();
+        assert!(history.iter().any(|held| same_file(held, &prior_meta)));
+        assert!(!history.iter().any(|held| {
+            same_file(
+                held,
+                &current
+                    .accepted_file
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .metadata()
+                    .unwrap(),
+            )
+        }));
+
+        let same = current.fork();
+        same.inherit_superseded_from(&current);
+        let same_history = same.superseded.lock().unwrap();
+        assert!(!same_history.iter().any(|held| {
+            same_file(
+                &held.metadata().unwrap(),
+                &current
+                    .accepted_file
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .metadata()
+                    .unwrap(),
+            )
+        }));
+    }
+
+    #[test]
+    fn resolve_or_missing_missing_leaf_and_dangling_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let missing = base.join("not-yet-present.toml");
+        assert_eq!(resolve_or_missing(&missing).unwrap(), missing);
+        let link = base.join("dangling");
+        std::os::unix::fs::symlink(base.join("absent-target"), &link).unwrap();
+        assert!(resolve_or_missing(&link).is_err());
+    }
+
+    #[test]
+    fn verify_target_refuses_symlink_leaf_and_directory_leaf() {
+        let (dir, mut target, config) = fixture();
+        target.accepted_file = Arc::new(Mutex::new(None));
+        let replacement = dir.path().join("replacement");
+        std::fs::write(&replacement, "other").unwrap();
+        std::fs::remove_file(&config).unwrap();
+        std::os::unix::fs::symlink(&replacement, &config).unwrap();
+        assert!(target.verify_target().is_err());
+        std::fs::remove_file(&config).unwrap();
+        std::fs::create_dir(&config).unwrap();
+        assert!(target.verify_target().is_err());
+    }
+
+    #[test]
+    fn protection_activity_and_opened_file_checks_cover_each_branch() {
+        let (dir, target, config) = fixture();
+        assert!(!SourceFileProtection::default().is_active());
+        assert!(
+            SourceFileProtection {
+                files: vec![config.clone()],
+                ..Default::default()
+            }
+            .is_active()
+        );
+        assert!(
+            SourceFileProtection {
+                config_file: Some(config.clone()),
+                ..Default::default()
+            }
+            .is_active()
+        );
+        assert!(SourceFileProtection::default().confined().is_active());
+        let snapshot = SourceFileProtection::new(vec![config.clone()], Some(config))
+            .snapshot(Some(&target))
+            .unwrap();
+        assert!(snapshot.is_active());
+
+        let protected = dir.path().join("secret");
+        std::fs::write(&protected, "secret").unwrap();
+        let alias = dir.path().join("alias");
+        std::fs::hard_link(&protected, &alias).unwrap();
+        let protection = SourceFileProtection::new(vec![protected.clone()], None);
+        assert!(
+            protection
+                .check_opened(&alias, &std::fs::metadata(&alias).unwrap())
+                .is_err()
+        );
+
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "file").unwrap();
+        let nested = blocker.join("child");
+        let data = dir.path().join("data");
+        std::fs::write(&data, "data").unwrap();
+        let missing_branch = SourceFileProtection::new(vec![nested.clone()], None)
+            .with_protected_identities(vec![(
+                nested,
+                SourceFileIdentity {
+                    inner: FileIdentity(0, 0),
+                },
+            )]);
+        assert!(
+            missing_branch
+                .check_opened(&data, &std::fs::metadata(&data).unwrap())
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn open_flags_and_directory_component_bound_are_exact() {
+        use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let real = base.join("real");
+        std::fs::write(&real, "x").unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(open_canonical(&link).is_err());
+        let (file, _) = open_canonical(&real).unwrap();
+        let fd_flags = FdFlag::from_bits_truncate(fcntl(&file, FcntlArg::F_GETFD).unwrap());
+        assert!(fd_flags.contains(FdFlag::FD_CLOEXEC));
+        let flags = directory_walk_flags();
+        assert!(flags.contains(OFlag::O_DIRECTORY));
+        assert!(flags.contains(OFlag::O_NOFOLLOW));
+        assert!(flags.contains(OFlag::O_CLOEXEC));
+
+        let boundary = PathBuf::from(format!("/{}", "a/".repeat(MAX_PATH_COMPONENTS - 1)));
+        assert_eq!(boundary.components().count(), MAX_PATH_COMPONENTS);
+        let error = open_directory(&boundary).unwrap_err();
+        assert_ne!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn same_open_file_and_work_markers_and_mode_guard() {
+        let (dir, _target, config) = fixture();
+        let a = File::open(&config).unwrap();
+        let b = File::open(&config).unwrap();
+        let other_path = dir.path().join("other");
+        std::fs::write(&other_path, "other").unwrap();
+        let c = File::open(&other_path).unwrap();
+        assert!(same_open_file(&a, &b));
+        assert!(!same_open_file(&a, &c));
+
+        take_work();
+        mark_read();
+        mark_stat();
+        let work = take_work();
+        assert_eq!(work.reads, 1);
+        assert_eq!(work.source_stats, 1);
+
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let guard = set_mode(dir.path(), 0o711);
+        assert_eq!(
+            std::fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777,
+            0o711
+        );
+        drop(guard);
+        assert_eq!(
+            std::fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+    }
+
+    #[test]
+    fn snapshot_preserves_inventory_error_kind_when_directory_unchanged() {
+        let (dir, target, config) = fixture();
+        let second = dir.path().join("second");
+        let alias = dir.path().join("alias.rpol");
+        std::fs::write(&second, "new accepted").unwrap();
+        std::fs::rename(&second, &config).unwrap();
+        std::fs::hard_link(&config, &alias).unwrap();
+        let third = dir.path().join("third");
+        std::fs::write(&third, "external").unwrap();
+        std::fs::rename(&third, &config).unwrap();
+        let error = SourceFileProtection::new(vec![config.clone()], Some(config))
+            .snapshot(Some(&target))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
 }
