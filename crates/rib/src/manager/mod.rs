@@ -7243,8 +7243,8 @@ impl RibManager {
                 self.export_reload_holds = peers;
                 let _ = reply.send(());
             }
-            RibUpdate::RefreshPeerOutbound { peer, reply } => {
-                self.handle_refresh_peer_outbound(peer, reply);
+            RibUpdate::RefreshPeerOutbound { peer, reply, done } => {
+                self.handle_refresh_peer_outbound(peer, reply, done);
             }
             RibUpdate::ReevaluatePeerExportPolicies {
                 peers,

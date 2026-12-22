@@ -12420,6 +12420,7 @@ impl RibManager {
         &mut self,
         peer: PeerId,
         reply: tokio::sync::oneshot::Sender<Result<(), RibCommandError>>,
+        done: Option<tokio::sync::oneshot::Sender<()>>,
     ) {
         if !self.outbound_peers.contains_key(&peer) {
             let _ = reply.send(Err(RibCommandError::not_found(format!(
@@ -12445,12 +12446,11 @@ impl RibManager {
             self.mark_outbound_dirty(peer);
         }
         self.set_selection_partial_caught_up(peer, false);
-        let Err(reply) = self.try_paged_refresh(peer, reply) else {
-            return;
-        };
-        self.force_outbound_peers.insert(peer);
-        self.refresh_eor_retry(peer);
-        self.distribute_scoped_resync([peer], HashMap::new(), false);
+        if !self.try_paged_refresh(peer, done) {
+            self.force_outbound_peers.insert(peer);
+            self.refresh_eor_retry(peer);
+            self.distribute_scoped_resync([peer], HashMap::new(), false);
+        }
         let _ = reply.send(Ok(()));
     }
 

@@ -90,14 +90,25 @@ fn check_marker(delta: &Delta, enabled: bool) {
     }
 }
 
+fn refresh(manager: &mut RibManager, peer: PeerId) -> oneshot::Receiver<()> {
+    let (reply, mut accepted) = oneshot::channel();
+    let (done, completion) = oneshot::channel();
+    manager.bench_timed_update(RibUpdate::RefreshPeerOutbound {
+        peer,
+        reply,
+        done: Some(done),
+    });
+    accepted.try_recv().unwrap().unwrap();
+    completion
+}
+
 async fn first_marked_page(
     member: &mut Member,
     manager: &mut RibManager,
     peer: PeerId,
-) -> oneshot::Receiver<Result<(), rustbgpd_rib::update::RibCommandError>> {
+) -> oneshot::Receiver<()> {
     toggle(member, true).await;
-    let (reply, mut pending) = oneshot::channel();
-    manager.bench_timed_update(RibUpdate::RefreshPeerOutbound { peer, reply });
+    let mut pending = refresh(manager, peer);
     for _ in 0..32 {
         assert!(manager.bench_step_refresh_work());
         if !member.exports.is_empty() {
@@ -151,7 +162,7 @@ async fn run(limited: bool) -> Vec<Delta> {
     check_marker(&initial, false);
     let mut phases = Vec::new();
     for (enabled, interrupt) in [(true, false), (false, false), (false, true)] {
-        // Clear GSHUT while the first reply is still pending. A continuation
+        // Clear GSHUT while the first replay is still pending. A continuation
         // rather than a rewind would leave that first page marked.
         let interrupted = if interrupt && !limited {
             Some(first_marked_page(&mut member, &mut manager, peer).await)
@@ -159,11 +170,10 @@ async fn run(limited: bool) -> Vec<Delta> {
             None
         };
         toggle(&mut member, enabled).await;
-        let (reply, mut response) = oneshot::channel();
-        manager.bench_timed_update(RibUpdate::RefreshPeerOutbound { peer, reply });
+        let mut replay = refresh(&mut manager, peer);
         if let Some(pending) = interrupted {
-            response.try_recv().unwrap().unwrap();
-            response = pending;
+            assert_eq!(replay.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+            replay = pending;
         }
         let mut delta = Delta::default();
         for turn in 0..512 {
@@ -179,8 +189,7 @@ async fn run(limited: bool) -> Vec<Delta> {
                     assert!(delta.withdraw.insert(key));
                 }
             }
-            if let Ok(answer) = response.try_recv() {
-                answer.unwrap();
+            if replay.try_recv() == Err(oneshot::error::TryRecvError::Closed) {
                 assert_eq!(turn == 0, limited);
                 break;
             }

@@ -167,8 +167,11 @@ async fn slot_count_matches(path: Path, limit: Limit) {
     lab.ticks("report: ROUTE-REFRESH");
     lab.report("report: ROUTE-REFRESH");
     let (reply, mut response) = oneshot::channel();
-    lab.manager
-        .handle_update(RibUpdate::RefreshPeerOutbound { peer, reply });
+    lab.manager.handle_update(RibUpdate::RefreshPeerOutbound {
+        peer,
+        reply,
+        done: None,
+    });
     println!("[report: operator refresh] reply {:?}", response.try_recv());
     lab.read("report: operator refresh");
     lab.ticks("report: operator refresh");

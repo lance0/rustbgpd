@@ -382,7 +382,7 @@ async fn global_graceful_shutdown_toggles_wedged_peers_in_one_window() {
     let recorded = refreshed.clone();
     tokio::spawn(async move {
         while let Some(update) = rib_rx.recv().await {
-            if let RibUpdate::RefreshPeerOutbound { peer, reply } = update {
+            if let RibUpdate::RefreshPeerOutbound { peer, reply, .. } = update {
                 recorded.lock().unwrap().push(vec![peer]);
                 let _ = reply.send(Ok(()));
             }
@@ -509,9 +509,10 @@ async fn gshut_refreshes_interleave_with_later_route_updates() {
         "the later route update is ahead of the next replay"
     );
     let mut refreshed = 1;
-    while let Ok(RibUpdate::RefreshPeerOutbound { reply, .. }) = rib_rx.try_recv() {
+    while let Ok(RibUpdate::RefreshPeerOutbound { reply, done, .. }) = rib_rx.try_recv() {
         assert!(rib_rx.try_recv().is_err(), "still one at a time");
         reply.send(Ok(())).unwrap();
+        drop(done);
         refreshed += 1;
         settle().await;
     }
@@ -520,6 +521,48 @@ async fn gshut_refreshes_interleave_with_later_route_updates() {
         GSHUT_HEALTHY.len(),
         "every peer is refreshed once"
     );
+}
+
+/// Acceptance starts the pacing window. A held page cannot prevent a
+/// later neighbor from getting the toggle, even with channel space left.
+#[tokio::test(start_paused = true)]
+async fn gshut_paces_healthy_replays_but_moves_past_a_stalled_writer() {
+    let (mut mgr, mut rx, _tx) = gshut_manager_with_rib_queue();
+    mgr.set_graceful_shutdown(None, true).await.unwrap();
+    let Some(RibUpdate::RefreshPeerOutbound {
+        peer: first,
+        reply,
+        done: Some(held),
+    }) = rx.recv().await
+    else {
+        panic!("first refresh missing");
+    };
+    reply.send(Ok(())).unwrap();
+    settle().await;
+    tokio::time::advance(Duration::from_secs(4)).await;
+    settle().await;
+    assert!(rx.is_empty(), "did not pace a healthy replay");
+    tokio::time::advance(Duration::from_secs(1)).await;
+    settle().await;
+    let Ok(RibUpdate::RefreshPeerOutbound {
+        peer: second,
+        reply,
+        done: Some(done),
+    }) = rx.try_recv()
+    else {
+        panic!("stalled replay blocked the next peer");
+    };
+    assert_ne!(first, second);
+    assert!(held.is_closed());
+    reply.send(Ok(())).unwrap();
+    settle().await;
+    assert!(rx.is_empty());
+    drop(done);
+    settle().await;
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(RibUpdate::RefreshPeerOutbound { peer, .. }) if peer != first && peer != second
+    ));
 }
 
 /// The toggle never waits on the RIB: one that never answers neither delays
@@ -605,6 +648,7 @@ async fn a_toggle_mid_refresh_refreshes_the_in_flight_peer_again() {
     let Ok(RibUpdate::RefreshPeerOutbound {
         peer: first,
         reply: first_reply,
+        ..
     }) = rib_rx.try_recv()
     else {
         panic!("the first refresh is sent");
@@ -615,10 +659,11 @@ async fn a_toggle_mid_refresh_refreshes_the_in_flight_peer_again() {
     let mut order = vec![first];
     first_reply.send(Ok(())).unwrap();
     settle().await;
-    while let Ok(RibUpdate::RefreshPeerOutbound { peer, reply }) = rib_rx.try_recv() {
+    while let Ok(RibUpdate::RefreshPeerOutbound { peer, reply, done }) = rib_rx.try_recv() {
         assert!(rib_rx.try_recv().is_err(), "still one at a time");
         order.push(peer);
         reply.send(Ok(())).unwrap();
+        drop(done);
         settle().await;
     }
     assert_eq!(order.len(), 3, "{order:?}");

@@ -8742,7 +8742,7 @@ fn hold_outbound_refreshes(
     let (held_tx, held_rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         while let Some(update) = rx.recv().await {
-            if let RibUpdate::RefreshPeerOutbound { peer, reply } = update {
+            if let RibUpdate::RefreshPeerOutbound { peer, reply, .. } = update {
                 let _ = held_tx.send((peer, reply));
             } else if downstream.send(update).await.is_err() {
                 break;
@@ -8946,7 +8946,7 @@ fn log_outbound_refreshes(harness: &mut GenerationHarness) -> Arc<Mutex<Vec<(IpA
     let in_task = Arc::clone(&log);
     tokio::spawn(async move {
         while let Some(update) = rx.recv().await {
-            if let RibUpdate::RefreshPeerOutbound { peer, reply } = update {
+            if let RibUpdate::RefreshPeerOutbound { peer, reply, .. } = update {
                 let installs = counters[&peer.addr()]
                     .runtime_config_updates
                     .load(Ordering::SeqCst);

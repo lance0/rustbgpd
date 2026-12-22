@@ -223,6 +223,7 @@ async fn refresh_outbound_forwards_exact_peer_and_classifies_failures() {
         let RibUpdate::RefreshPeerOutbound {
             peer: target,
             reply,
+            ..
         } = rib_rx.recv().await.expect("refresh command")
         else {
             panic!("expected outbound refresh");

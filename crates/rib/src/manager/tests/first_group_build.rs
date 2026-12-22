@@ -2217,6 +2217,7 @@ async fn primary_reads_and_other_session_ends_wait_for_a_retained_session_end() 
         command(|reply| RibUpdate::RefreshPeerOutbound {
             peer: peer_v4(OTHER),
             reply,
+            done: None,
         }),
         (
             RibUpdate::BeginRouteRefresh {

@@ -91,7 +91,11 @@ fn miss_delivery(manager: &mut RibManager, peer: PeerId, grouped: bool) {
         });
     } else {
         let (reply, mut accepted) = oneshot::channel();
-        manager.bench_timed_update(RibUpdate::RefreshPeerOutbound { peer, reply });
+        manager.bench_timed_update(RibUpdate::RefreshPeerOutbound {
+            peer,
+            reply,
+            done: None,
+        });
         accepted.try_recv().unwrap().unwrap();
     }
     let (reply, mut state) = oneshot::channel();

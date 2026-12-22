@@ -4703,8 +4703,11 @@ pub enum RibUpdate {
     RefreshPeerOutbound {
         /// The target peer.
         peer: PeerId,
-        /// Response channel for success/failure.
+        /// Acknowledges acceptance, not completion of a paged resend.
         reply: oneshot::Sender<Result<(), RibCommandError>>,
+        /// Optional pacing signal for the background refresher. Dropped
+        /// when the replay finishes, parks on a full queue or hands back.
+        done: Option<oneshot::Sender<()>>,
     },
     /// Peer sent us a ROUTE-REFRESH — re-advertise our Loc-RIB for this family.
     RouteRefreshRequest {

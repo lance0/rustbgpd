@@ -357,8 +357,10 @@ impl Drop for OutboundRefresher {
 
 /// Drain forced outbound refreshes one peer at a time: each
 /// `RefreshPeerOutbound` is sent only after the RIB answered the one before,
-/// so the RIB's FIFO lane carries at most one replay ahead of the sessions'
-/// route updates. Requests for a peer already waiting are merged; the replay
+/// so the RIB's FIFO lane carries at most one request ahead of the sessions'
+/// route updates. A separate bounded wait keeps healthy paged resends serial
+/// without letting a stalled writer stop the queue. Requests for a peer
+/// already waiting are merged; the replay
 /// reads the peer's state when the RIB runs it, so one is enough. A peer the
 /// RIB no longer has registered for outbound updates (deleted, or not yet
 /// Established) is skipped: its next `PeerUp` emits fresh. Each time the
@@ -383,15 +385,28 @@ async fn run_outbound_refresher(
             continue;
         };
         let (reply, response) = oneshot::channel();
+        let (done, completion) = oneshot::channel();
         if rib_tx
-            .send(RibUpdate::RefreshPeerOutbound { peer, reply })
+            .send(RibUpdate::RefreshPeerOutbound {
+                peer,
+                reply,
+                done: Some(done),
+            })
             .await
             .is_err()
         {
             return;
         }
         match response.await {
-            Ok(Ok(())) => refreshed += 1,
+            Ok(Ok(())) => {
+                refreshed += 1;
+                if tokio::time::timeout(super::RIB_REPLY_TIMEOUT, completion)
+                    .await
+                    .is_err()
+                {
+                    warn!(%peer, "outbound replay still pending; continuing with the next peer");
+                }
+            }
             Ok(Err(RibCommandError::NotFound(_))) => skipped += 1,
             Ok(Err(error)) => {
                 failed += 1;
@@ -4525,8 +4540,8 @@ impl PeerManager {
         // (3) Force re-emission of already-advertised routes so the toggle
         // is visible on the wire without waiting for an unrelated RIB event,
         // for every peer whose session acknowledged, each after its own
-        // toggle. The refresher replays one peer's table per RIB turn, off
-        // this actor, so the operator's reply does not wait for it.
+        // toggle. The refresher runs off this actor, so the operator's
+        // reply does not wait for it.
         if !acknowledged.is_empty() {
             let peers = acknowledged
                 .iter()
@@ -4594,6 +4609,7 @@ impl PeerManager {
             permit.send(RibUpdate::RefreshPeerOutbound {
                 peer: rib_peer,
                 reply,
+                done: None,
             });
             response
                 .await

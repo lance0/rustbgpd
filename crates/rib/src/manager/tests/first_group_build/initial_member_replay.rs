@@ -155,7 +155,11 @@ async fn replace_sender_during_replay(force: bool) {
         // Hold the first page so the forced reconcile cannot finish before
         // the next PeerUp reuses session 7 with a different writer.
         let (reply, result) = oneshot::channel();
-        manager.handle_update(RibUpdate::RefreshPeerOutbound { peer, reply });
+        manager.handle_update(RibUpdate::RefreshPeerOutbound {
+            peer,
+            reply,
+            done: None,
+        });
         result.await.unwrap().unwrap();
         assert!(manager.initial_member_replay_changes_pending(peer));
         assert!(!manager.force_outbound_peers.contains(&peer));
@@ -718,7 +722,11 @@ async fn shutdown_during_a_paced_member_replay() {
                 assert!(manager.is_initial_member_replay(peer));
                 if rewind {
                     let (reply, _pending) = oneshot::channel();
-                    manager.handle_update(RibUpdate::RefreshPeerOutbound { peer, reply });
+                    manager.handle_update(RibUpdate::RefreshPeerOutbound {
+                        peer,
+                        reply,
+                        done: None,
+                    });
                 }
                 if label == "grouped_resync" {
                     // Finish the first table, then hand the member to a

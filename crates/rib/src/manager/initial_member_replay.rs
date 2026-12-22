@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use changes::ReplayChanges;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use super::distribution::{
     FreshUnicast, LazyCleanGroupPrior, OutboundCommitBatch, SharedUnicastPrecommit,
@@ -148,8 +148,6 @@ enum ReconcileEntry {
     Live,
 }
 
-type RefreshReply = tokio::sync::oneshot::Sender<Result<(), crate::update::RibCommandError>>;
-
 /// Rewinds a replay may take before it takes the dirty resync with cause
 /// `lag`.
 // Interim liveness bound: churn that overflows every rescan, or a member
@@ -195,9 +193,9 @@ struct Replay {
     // The reconcile consumed a forced resync, which holds until R1 has
     // resent every row. A fallback before then must force its resync.
     forced: bool,
-    // The serial outbound refresher waits through page-latch waits and
-    // rewinds, but not for a full writer or a handoff to dirty recovery.
-    refresh_reply: Option<RefreshReply>,
+    // Dropping this signal lets the background refresher move on. It is
+    // independent of the command acknowledgement and never owns the job.
+    refresh_done: Option<oneshot::Sender<()>>,
     // R2's position: the last proof key it visited, and whether it is done.
     swept: Option<Key>,
     sweep_done: bool,
@@ -217,14 +215,6 @@ struct Replay {
     // or from a later dirty mark. The member counts as pending a resync
     // until the replay completes.
     dirty_since: Option<tokio::time::Instant>,
-}
-
-impl Replay {
-    fn release_refresher(&mut self) {
-        if let Some(reply) = self.refresh_reply.take() {
-            let _ = reply.send(Ok(()));
-        }
-    }
 }
 
 /// What a paceable registration waits for before its replay can start.
@@ -640,7 +630,7 @@ impl RibManager {
                 rewind: false,
                 rearms: 0,
                 forced: false,
-                refresh_reply: None,
+                refresh_done: None,
                 swept: None,
                 sweep_done: false,
                 sweep_due: false,
@@ -804,7 +794,7 @@ impl RibManager {
         // Teardown and replacement end any owed one-turn resync with the
         // session; a fallback records its own entry after this.
         self.initial_member_replays.one_turn.remove(&peer);
-        let Some(mut replay) = self.initial_member_replays.members.remove(&peer) else {
+        let Some(replay) = self.initial_member_replays.members.remove(&peer) else {
             return false;
         };
         // A forced resync the reconcile had not finished passes to the
@@ -818,7 +808,6 @@ impl RibManager {
         self.initial_member_replays.blocked.retain(|p| *p != peer);
         self.stop_replay_scan(peer, replay.lap.is_some(), replay.universe);
         self.refresh_eor_retry(peer);
-        replay.release_refresher();
         true
     }
 
@@ -1135,36 +1124,51 @@ impl RibManager {
     pub(super) fn try_paged_refresh(
         &mut self,
         peer: PeerId,
-        reply: RefreshReply,
-    ) -> Result<(), RefreshReply> {
-        if !self.group_capture_fresh(peer)
-            || !self.shared_policy_transition_member_ready(peer)
+        done: Option<oneshot::Sender<()>>,
+    ) -> bool {
+        // Leave a second force to rewind the live job, not replace it.
+        if self.is_initial_member_replay(peer)
+            // Don't take a replay slot for a blocked channel, reload hold
+            // or an earlier whole-table operation still with the writer.
             || self.outbound_channel_full(peer)
             || self.outbound_operation_live(peer)
+            // The scoped pass owns any earlier force and its marker order.
             || self.force_outbound_peers.contains(&peer)
             || self.eor.owes_peer(peer)
             || self.pending_refresh.contains_key(&peer)
+            // A group capture alone cannot cover extra withdrawals.
             || self.pending_extra_withdraws.contains_key(&peer)
-            || self.peer_orf_filters.contains_key(&peer)
-            || self.retain_initial_group_admitted(peer)
-            || self.source_departure.is_some()
+            // Shutdown drains withdrawals, not new scans.
             || self.outbound_closing
         {
-            return Err(reply);
+            return false;
         }
-        let Ok(gid) = self.resync_reconcile_refusal(peer, ReconcileEntry::Clean) else {
-            return Err(reply);
+        let gid = match self.resync_reconcile_refusal(peer, ReconcileEntry::Clean) {
+            Ok(gid) => gid,
+            Err(cause) => {
+                // A direct force bypasses the dirty tick's fallback accounting.
+                if let Some(PacedFallbackCause::ReplayCap) = cause
+                    && self.group_capture_fresh(peer)
+                {
+                    self.note_paced_fallback(
+                        PacedJob::GroupedResync,
+                        PacedFallbackCause::ReplayCap,
+                        peer,
+                    );
+                }
+                return false;
+            }
         };
         // As in the scoped pass, use the pooled single-member capture.
         // An empty join proof would lose withdrawals on exact-export refusal.
         if self.capture_group_admitted_keys_batch(&[peer]).is_empty()
             || !self.pending_group_admitted.begin_paged_reconcile(peer)
         {
-            return Err(reply);
+            return false;
         }
         self.force_outbound_peers.insert(peer);
-        self.enroll_grouped_reconcile(peer, gid, 0, None, Some(reply));
-        Ok(())
+        self.enroll_grouped_reconcile(peer, gid, 0, None, done);
+        true
     }
 
     /// The resync tick's unit for dirty `peer`. An eligible grouped member
@@ -1249,18 +1253,18 @@ impl RibManager {
             return false;
         }
         let replay_since = replay.and_then(|job| job.dirty_since);
-        let refresh_reply = self
+        let refresh_done = self
             .initial_member_replays
             .members
             .get_mut(&peer)
-            .and_then(|job| job.refresh_reply.take());
+            .and_then(|job| job.refresh_done.take());
         if live {
             self.abort_initial_member_replay(peer);
         }
         self.drop_peer_owing(peer);
         self.set_selection_partial_caught_up(peer, false);
         self.move_reconciling_member(peer, source, destination);
-        self.enroll_grouped_reconcile(peer, destination, rearms, replay_since, refresh_reply);
+        self.enroll_grouped_reconcile(peer, destination, rearms, replay_since, refresh_done);
         true
     }
 
@@ -1270,7 +1274,7 @@ impl RibManager {
         gid: usize,
         rearms: u16,
         replay_since: Option<tokio::time::Instant>,
-        refresh_reply: Option<RefreshReply>,
+        refresh_done: Option<oneshot::Sender<()>>,
     ) {
         let forced = self.force_outbound_peers.remove(&peer);
         self.initial_member_replays.one_turn.remove(&peer);
@@ -1302,7 +1306,7 @@ impl RibManager {
                 rewind: true,
                 rearms,
                 forced,
-                refresh_reply,
+                refresh_done,
                 swept: None,
                 sweep_done: false,
                 sweep_due: false,
@@ -1454,7 +1458,7 @@ impl RibManager {
                     .members
                     .get_mut(&peer)
                     .expect("live replay")
-                    .release_refresher();
+                    .refresh_done = None;
             }
             self.initial_member_replays.blocked.push_back(peer);
             return;

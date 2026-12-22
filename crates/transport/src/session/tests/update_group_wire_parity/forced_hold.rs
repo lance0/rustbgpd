@@ -137,6 +137,7 @@ async fn resend(family: (Afi, Safi), private: bool, enabled: bool, enhanced: boo
     run.send(RibUpdate::RefreshPeerOutbound {
         peer: PeerId::from_ipv4(A),
         reply,
+        done: None,
     })
     .await;
     done.await.unwrap().unwrap();

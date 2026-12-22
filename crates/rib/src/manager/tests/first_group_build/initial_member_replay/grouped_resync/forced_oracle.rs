@@ -77,7 +77,7 @@ fn history(event: Event, mut seed: u64, reference: bool) -> View {
         while other.try_recv().is_ok() {}
     }
     m.initial_member_replays.min_routes = Some(1);
-    let mut answer = request(&mut m, peer);
+    let mut done = request(&mut m, peer);
     assert_eq!(m.is_initial_member_replay(peer), !reference);
     if !reference {
         for _ in 0..64 {
@@ -94,7 +94,7 @@ fn history(event: Event, mut seed: u64, reference: bool) -> View {
     inject(event, &mut m, &mut rx, &mut view, key);
     if event == Event::SecondForce && !reference {
         assert!(matches!(
-            answer.try_recv(),
+            done.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
         ));
     }
@@ -119,10 +119,7 @@ fn history(event: Event, mut seed: u64, reference: bool) -> View {
             m.resync_dirty_peers_bounded();
         }
     }
-    answer
-        .try_recv()
-        .expect("refresher did not settle")
-        .unwrap();
+    assert_eq!(done.try_recv(), Err(oneshot::error::TryRecvError::Closed));
     assert!(!m.is_initial_member_replay(peer) && !m.dirty_peers.contains(&peer));
     assert!(!m.force_outbound_peers.contains(&peer));
     assert_eq!(view.markers, 1 + usize::from(event == Event::Flap));
@@ -147,7 +144,10 @@ fn inject(
 ) {
     let peer = receiver(1);
     match event {
-        Event::SecondForce => request(m, peer).try_recv().unwrap().unwrap(),
+        Event::SecondForce => assert_eq!(
+            request(m, peer).try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ),
         Event::Warm | Event::Cold => {
             let (reply, mut result) = oneshot::channel();
             m.handle_update(RibUpdate::ReplacePeerExportPolicy {

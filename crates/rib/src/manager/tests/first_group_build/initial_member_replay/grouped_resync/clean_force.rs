@@ -1,5 +1,6 @@
 use super::*;
 use std::future::{Future, poll_fn};
+use tokio::sync::oneshot::error::TryRecvError;
 
 fn settled(
     pages: u16,
@@ -28,9 +29,11 @@ async fn clean_force_bounds_each_actor_poll_from_8_to_32_pages() {
     for pages in [8, 32] {
         let (manager, tx, mut rx, mut expected) = settled(pages);
         let (reply, mut response) = oneshot::channel();
+        let (done, mut completion) = oneshot::channel();
         tx.try_send(RibUpdate::RefreshPeerOutbound {
             peer: receiver(1),
             reply,
+            done: Some(done),
         })
         .unwrap();
         let mut tx = Some(tx);
@@ -56,10 +59,8 @@ async fn clean_force_bounds_each_actor_poll_from_8_to_32_pages() {
                 }
             }
             peak_rows = peak_rows.max(sent);
-            if tx.is_some()
-                && let Ok(answer) = response.try_recv()
-            {
-                answer.unwrap();
+            if tx.is_some() && completion.try_recv() == Err(TryRecvError::Closed) {
+                response.try_recv().unwrap().unwrap();
                 assert!(
                     expected.is_empty(),
                     "refresher released before the final row"
@@ -89,22 +90,25 @@ async fn clean_force_bounds_each_actor_poll_from_8_to_32_pages() {
     assert!(peak <= REGISTRATION_PAGE_SIZE, "peak per poll {peak}");
 }
 
-pub(super) fn request(
-    manager: &mut RibManager,
-    peer: PeerId,
-) -> oneshot::Receiver<Result<(), crate::update::RibCommandError>> {
-    let (reply, response) = oneshot::channel();
-    manager.handle_update(RibUpdate::RefreshPeerOutbound { peer, reply });
+pub(super) fn request(manager: &mut RibManager, peer: PeerId) -> oneshot::Receiver<()> {
+    let (reply, mut response) = oneshot::channel();
+    let (done, completion) = oneshot::channel();
+    manager.handle_update(RibUpdate::RefreshPeerOutbound {
+        peer,
+        reply,
+        done: Some(done),
+    });
     response
+        .try_recv()
+        .expect("accepted before any page")
+        .unwrap();
+    completion
 }
 
-// The refresher sends the next request only after the previous answer.
-// Holding a page's latch must not release it, but ending the session or
-// handing back the replay must not hold up a different neighbor.
+// The background worker paces on the replay, not on command acceptance.
 #[test]
 fn clean_force_releases_the_next_client_at_each_exit() {
     use crate::manager::initial_member_replay::PacedFallbackCause;
-    use tokio::sync::oneshot::error::TryRecvError;
 
     enum Exit {
         Complete,
@@ -120,10 +124,10 @@ fn clean_force_releases_the_next_client_at_each_exit() {
         let mut other = join(&mut manager, next, 1, &DUAL);
         while other.try_recv().is_ok() {}
         manager.initial_member_replays.min_routes = Some(1);
-        let mut answer = request(&mut manager, peer);
+        let mut done = request(&mut manager, peer);
         let page = first_page(&mut manager, &mut rx);
         manager.advance_pending_initial_registration();
-        assert!(matches!(answer.try_recv(), Err(TryRecvError::Empty)));
+        assert!(matches!(done.try_recv(), Err(TryRecvError::Empty)));
         assert!(other.is_empty());
         let mut sent = page.announce.len();
         drop(page);
@@ -140,7 +144,7 @@ fn clean_force_releases_the_next_client_at_each_exit() {
                     if !manager.is_initial_member_replay(peer) {
                         break;
                     }
-                    assert!(matches!(answer.try_recv(), Err(TryRecvError::Empty)));
+                    assert!(matches!(done.try_recv(), Err(TryRecvError::Empty)));
                 }
                 assert_eq!(sent, expected.len());
             }
@@ -168,10 +172,186 @@ fn clean_force_releases_the_next_client_at_each_exit() {
                 assert!(manager.dirty_peers.contains(&peer));
             }
         }
-        answer.try_recv().expect("refresher still waiting").unwrap();
-        let _next_answer = request(&mut manager, next);
+        assert_eq!(done.try_recv(), Err(TryRecvError::Closed));
+        let _next_done = request(&mut manager, next);
         assert!(manager.is_initial_member_replay(next));
         let _page = first_page(&mut manager, &mut other);
         assert!(rx.is_empty());
+    }
+}
+
+/// The only source of a held route withdraws it after the request and
+/// before the first page.
+#[test]
+fn withdrawal_before_the_first_page() {
+    let (mut m, _tx, _) = fixture(V4_ROWS);
+    m.first_group_build_min_routes = usize::MAX;
+    let peer = receiver(1);
+    let mut rx = join(&mut m, peer, 1, &DUAL);
+    while rx.try_recv().is_ok() {}
+    m.initial_member_replays.min_routes = Some(1);
+    let mut done = request(&mut m, peer);
+    let key = prefixes(77)[0];
+    let mut update = test_routes_received(peer_v4(SOURCE), vec![]);
+    let RibUpdate::RoutesReceived { withdrawn, .. } = &mut update else {
+        unreachable!()
+    };
+    withdrawn.push((key, 0));
+    m.handle_update(update);
+    drain_route_chunks(&mut m);
+    let mut gone = 0;
+    for _ in 0..64 {
+        while let Ok(page) = rx.try_recv() {
+            gone += page
+                .unicast_withdrawals()
+                .filter(|(p, _)| *p == key)
+                .count();
+        }
+        m.wake_initial_member_replay();
+        m.advance_pending_initial_registration();
+    }
+    assert_eq!(done.try_recv(), Err(TryRecvError::Closed));
+    assert_eq!(gone, 1, "withdrawals of the departed route");
+}
+
+/// A reload moves the client to a warm group while the refresher waits.
+#[test]
+fn paced_policy_move_keeps_the_pacing_signal() {
+    let (mut m, _tx, _) = replay_fixture();
+    let peer = receiver(1);
+    m.first_group_build_min_routes = usize::MAX;
+    m.initial_member_replays.min_routes = Some(usize::MAX);
+    let mut rx = member(&mut m, peer, 64, false, false);
+    let mut stay = member(&mut m, receiver(3), 64, false, false);
+    let mut warm = member(&mut m, receiver(2), 64, true, false);
+    while rx.try_recv().is_ok() || stay.try_recv().is_ok() || warm.try_recv().is_ok() {}
+    m.initial_member_replays.min_routes = Some(1);
+    let mut done = request(&mut m, peer);
+    let first = first_page(&mut m, &mut rx);
+    let (reply, mut result) = oneshot::channel();
+    m.handle_update(RibUpdate::ApplyPacedExportPolicies {
+        replacements: vec![crate::update::PeerExportPolicyReplacement {
+            original_registration: None,
+            peer,
+            export_policy: Some(community_chain(TAG)),
+        }],
+        cost: None,
+        reply,
+    });
+    assert!(result.try_recv().expect("policy answered").is_ok());
+    assert_eq!(done.try_recv(), Err(TryRecvError::Empty));
+    drop(first);
+    let mut rows = BTreeMap::new();
+    for _ in 0..256 {
+        while let Ok(page) = rx.try_recv() {
+            for row in page.announce.iter() {
+                rows.insert(row.prefix, row.communities().to_vec());
+            }
+        }
+        m.wake_initial_member_replay();
+        m.advance_pending_initial_registration();
+        m.resync_dirty_peers_bounded();
+    }
+    assert_eq!(done.try_recv(), Err(TryRecvError::Closed));
+    assert_eq!(rows.len(), usize::from(V4_ROWS));
+    assert!(rows.values().all(|c| c[..] == [TAG]));
+}
+
+// A dropped pacing receiver (the daemon timeout) cannot cancel the job.
+// Several slow writers still leave room for healthy clients to page.
+#[test]
+fn stalled_refreshes_only_force_one_turn_at_the_replay_cap() {
+    use crate::manager::peer_lifecycle::MAX_JOIN_COHORT;
+    let cap = u8::try_from(MAX_JOIN_COHORT).unwrap();
+    let (mut m, _tx, expected) = fixture(1024);
+    m.first_group_build_min_routes = usize::MAX;
+    let mut feeds: Vec<_> = (1..=cap + 1)
+        .map(|i| {
+            let mut rx = join(&mut m, receiver(i), 1, &DUAL);
+            while rx.try_recv().is_ok() {}
+            rx
+        })
+        .collect();
+    m.initial_member_replays.min_routes = Some(1);
+    let before = whole_table_units(&m);
+    let mut held = Vec::new();
+    for i in 1..=cap {
+        let peer = receiver(i);
+        drop(request(&mut m, peer));
+        held.push(first_page(&mut m, &mut feeds[usize::from(i - 1)]));
+        m.advance_pending_initial_registration();
+        assert!(m.is_initial_member_replay(peer));
+    }
+    assert_eq!(whole_table_units(&m), before);
+    let mut done = request(&mut m, receiver(cap + 1));
+    assert_eq!(done.try_recv(), Err(TryRecvError::Closed));
+    assert_eq!(
+        feeds.last_mut().unwrap().try_recv().unwrap().announce.len(),
+        expected.len()
+    );
+    assert_paced_fallbacks(&m.metrics, &[("grouped_resync", "replay_cap", 1.0)]);
+    let first = held.swap_remove(0).announce.len();
+    let mut sent = first;
+    for _ in 0..64 {
+        m.wake_initial_member_replay();
+        m.advance_pending_initial_registration();
+        while let Ok(page) = feeds[0].try_recv() {
+            sent += page.announce.len();
+        }
+    }
+    assert_eq!(sent, expected.len());
+    assert!(!m.is_initial_member_replay(receiver(1)));
+}
+
+// A small forced resend must not change the ordinary shutdown guarantee.
+#[tokio::test(start_paused = true)]
+async fn below_threshold_close_after_a_missed_withdrawal() {
+    let close = |force: bool, full: bool| {
+        let (mut m, _tx, _) = fixture(80);
+        m.first_group_build_min_routes = usize::MAX;
+        m.initial_member_replays.min_routes = None;
+        let peer = receiver(1);
+        let mut rx = join(&mut m, peer, 1, &DUAL);
+        let key = prefixes(77)[0];
+        let sent = |rx: &mut mpsc::Receiver<OutboundRouteUpdate>| {
+            let mut found = false;
+            while let Ok(page) = rx.try_recv() {
+                found |= page.announce.iter().any(|row| row.prefix == key);
+            }
+            found
+        };
+        assert!(sent(&mut rx));
+        if force {
+            drop(request(&mut m, peer));
+            assert!(sent(&mut rx));
+        }
+        let sender = m.outbound_peers[&peer].clone();
+        let permits = full.then(|| sender.try_reserve_many(sender.capacity()).unwrap());
+        let mut update = test_routes_received(peer_v4(SOURCE), vec![]);
+        let RibUpdate::RoutesReceived { withdrawn, .. } = &mut update else {
+            unreachable!()
+        };
+        withdrawn.push((key, 0));
+        m.handle_update(update);
+        drain_route_chunks(&mut m);
+        assert_eq!(m.dirty_peers.contains(&peer), full);
+        drop(permits);
+        let _end = run_shutdown(m, ShutdownSignal::BeginClose, vec![]);
+        let mut gone = 0;
+        while let Ok(page) = rx.try_recv() {
+            gone += page
+                .unicast_withdrawals()
+                .filter(|(p, _)| *p == key)
+                .count();
+        }
+        gone
+    };
+    for full in [false, true] {
+        let ordinary = close(false, full);
+        eprintln!("below threshold full={full} withdrawals={ordinary:?}");
+        if !full {
+            assert_eq!(ordinary, 1);
+        }
+        assert_eq!(close(true, full), ordinary);
     }
 }

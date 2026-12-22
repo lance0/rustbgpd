@@ -1006,11 +1006,17 @@ pages. The first step can still walk the whole group table. Other peers'
 updates can run between pages. A route that no longer fits after adding
 the graceful shutdown community is withdrawn. There is no new End-of-RIB.
 
-The background refresher waits for one member at a time, including while
-its session processes a page. It moves on when the replay ends, the
-session ends, or a full channel or recovery takes over the remaining work.
-The toggle itself does not wait for those replays. A mixed-family session
-or one with an outbound prefix limit still uses the whole-table path.
+`refresh-out` acknowledges acceptance, not delivery. Even a healthy
+member counts as a pending resync while its paged resend runs.
+The toggle returns after the sessions acknowledge it. Its background
+refresher waits up to five seconds per accepted replay. A full channel,
+session teardown or handoff to recovery ends the wait early. On timeout
+it logs the neighbor and continues with the next one without canceling
+the resend. Stalled replays still occupy slots. With all 64 slots in use,
+the next eligible refresh uses the whole-table path and increments
+`bgp_rib_paced_fallback_total` for `grouped_resync` / `replay_cap`.
+
+A mixed-family session or one with an outbound prefix limit still uses the whole-table path.
 Peer ROUTE-REFRESH and `replay-out` are separate operations.
 
 Before an ordinary pass changes a group's unicast table, it records the
