@@ -1211,6 +1211,140 @@ async fn a_missing_operand_in_the_advertise_policy_is_a_clean_reject() {
     );
 }
 
+const PRIOR: &str = "private prior gate";
+
+fn pair(
+    manager: &mut RibManager,
+    old: &ConditionalAdvertisement,
+    mut next: ConditionalAdvertisementSet,
+) -> crate::ConditionalAdvertisementCapture {
+    let mut copy = old.clone();
+    copy.retiring = true;
+    copy.name = Arc::from(PRIOR);
+    for names in next.attachments.values_mut() {
+        names.push(Arc::clone(&copy.name));
+    }
+    let aliases = BTreeMap::from([(Arc::clone(&old.name), Arc::clone(&copy.name))]);
+    next.definitions.push(copy);
+    manager.install_paired_conditional_advertisements(next, &[], &aliases)
+}
+
+#[tokio::test(start_paused = true)]
+async fn paired_gate_tracks_the_candidate_timer_but_keeps_the_prior_decision() {
+    let old = definition(prefix_predicate(), ConditionalAdvertiseIf::Present);
+    for commit in [false, true] {
+        let mut manager = manager_with(install_set(old.clone(), &[TARGET]));
+        announce(
+            &mut manager,
+            SOURCE,
+            vec![route(controlled(), SOURCE, 100, false)],
+        );
+        elapse(&mut manager, SETTLE).await;
+        let mut rx = peer_up(&mut manager, TARGET, Shape::default());
+        assert_eq!(drain(&mut rx), Wire::default());
+        let mut edited = old.clone();
+        edited.settle_time = SETTLE * 2;
+        let next = install_set(edited, &[TARGET]);
+        let prior = pair(&mut manager, &old, next.clone());
+        announce(
+            &mut manager,
+            SOURCE,
+            vec![route(condition(), SOURCE, 100, false)],
+        );
+        elapse(&mut manager, SETTLE).await;
+        assert_eq!(
+            manager.conditional_advertisement_status()[0].applied,
+            "suppress"
+        );
+        elapse(&mut manager, SETTLE).await;
+        let status = manager.conditional_advertisement_status();
+        assert_eq!(status.len(), 1);
+        assert_eq!((&*status[0].name, status[0].applied), (NAME, "advertise"));
+        assert_eq!(drain(&mut rx), wire(&[(condition(), 0)], &[]));
+        let explanation = explain(&mut manager, TARGET, controlled());
+        let step = conditional_step(&explanation);
+        assert_eq!(step.verdict, crate::update::ExportGateVerdict::Stop);
+        assert!(!step.detail.contains(PRIOR));
+        assert!(!manager.metrics.registry().gather().iter().any(|family| {
+            family.get_metric().iter().any(|metric| {
+                metric
+                    .get_label()
+                    .iter()
+                    .any(|label| label.value() == PRIOR)
+            })
+        }));
+        if commit {
+            manager.handle_install_conditional_advertisements(next, &[]);
+        } else {
+            manager.handle_restore_conditional_advertisements(prior);
+        }
+        resync(&mut manager);
+        assert_eq!(has(&manager, TARGET, controlled()), commit);
+        if !commit {
+            elapse(&mut manager, SETTLE).await;
+        }
+        assert_eq!(drain(&mut rx), wire(&[(controlled(), 0)], &[]));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn unchanged_decision_keeps_the_route_and_costs_one_resync() {
+    use super::grouped_move_work::measured;
+    let old = definition(prefix_predicate(), ConditionalAdvertiseIf::Absent);
+    for size in [8u8, 32] {
+        let peers: Vec<_> = (1..=size).map(|n| Ipv4Addr::new(192, 0, 2, n)).collect();
+        let mut edited = old.clone();
+        edited.settle_time = SETTLE * 2;
+        let next = install_set(edited, &peers);
+        let run = async |paired| {
+            let mut manager = manager_with(install_set(old.clone(), &peers));
+            let mut routes = vec![route(controlled(), SOURCE, 100, false)];
+            routes.extend((0..64).map(|n| {
+                route(
+                    Ipv4Prefix::new(Ipv4Addr::new(10, 1, n, 0), 24),
+                    SOURCE,
+                    100,
+                    false,
+                )
+            }));
+            announce(&mut manager, SOURCE, routes);
+            elapse(&mut manager, SETTLE).await;
+            let mut receivers: Vec<_> = peers
+                .iter()
+                .map(|&p| peer_up(&mut manager, p, Shape::default()))
+                .collect();
+            for rx in &mut receivers {
+                assert_eq!(drain(rx).announced.len(), 65);
+            }
+            let ((), work) = measured(|| {
+                if paired {
+                    pair(&mut manager, &old, next.clone());
+                    resync(&mut manager);
+                    // The old decision must actually permit a fresh evaluation.
+                    assert_eq!(
+                        explain(&mut manager, peers[0], controlled()).decision,
+                        ExplainDecision::Advertise
+                    );
+                }
+                manager.handle_install_conditional_advertisements(next.clone(), &[]);
+                resync(&mut manager);
+            });
+            for rx in &mut receivers {
+                assert_eq!(
+                    drain(rx),
+                    Wire::default(),
+                    "no flap on an unchanged decision"
+                );
+            }
+            work.total("resync winner rows")
+        };
+        let direct = run(false).await;
+        let paired = run(true).await;
+        assert_eq!(direct, usize::from(size) * 65);
+        assert_eq!(paired, direct, "winner visits at K={size}");
+    }
+}
+
 /// Explain reports the suppression with the definition, condition, and
 /// state; the pass names the advertising definition.
 #[tokio::test(start_paused = true)]

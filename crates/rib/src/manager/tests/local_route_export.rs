@@ -3294,6 +3294,7 @@ fn install_conditional(
     let (reply, mut rx) = oneshot::channel();
     manager.handle_update(RibUpdate::InstallConditionalAdvertisements {
         set,
+        prior_gates: std::collections::BTreeMap::new(),
         swapping_datasets: vec![],
         reply,
     });
@@ -3353,6 +3354,39 @@ fn conditional_advertisement_installed_mid_walk_invalidates_the_resumed_walk() {
     install_conditional(
         &mut manager,
         conditional_set(other_prefix(), None, &[PeerId::from_addr(v4(2))]),
+    );
+    assert_walk_invalidated(&mut manager, &first);
+}
+
+/// A paired install defers the peer's resync to the closing install, but the
+/// explain reads the new gate at once, so it invalidates the walk too.
+#[test]
+fn paired_conditional_advertisement_mid_walk_invalidates_the_resumed_walk() {
+    let listed = PeerId::from_addr(v4(2));
+    let old = conditional_set(other_prefix(), None, &[listed]);
+    let (mut manager, _receivers, first) = walk_started_with(0, |manager| {
+        install_conditional(manager, old.clone());
+    });
+    let mut next = conditional_set(v4_prefix(), None, &[listed]);
+    let mut prior = old.definitions[0].clone();
+    prior.name = Arc::from("prior");
+    prior.retiring = true;
+    for names in next.attachments.values_mut() {
+        names.push(Arc::clone(&prior.name));
+    }
+    let prior_gates = [(Arc::from(CONDITIONAL), Arc::clone(&prior.name))].into();
+    next.definitions.push(prior);
+    let (reply, mut rx) = oneshot::channel();
+    manager.handle_update(RibUpdate::InstallConditionalAdvertisements {
+        set: next,
+        prior_gates,
+        swapping_datasets: vec![],
+        reply,
+    });
+    rx.try_recv().unwrap();
+    assert!(
+        !manager.dirty_peers.contains(&listed),
+        "the resync waits for the closing install"
     );
     assert_walk_invalidated(&mut manager, &first);
 }

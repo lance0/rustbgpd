@@ -76,8 +76,8 @@ pub struct ConditionalAdvertisement {
     /// A retiring peer's copy of an installed definition that the
     /// configuration has since edited, installed under a name of its own
     /// until that peer's session is torn down. It is never evaluated: it
-    /// stays `pending`, so it suppresses every route its `advertise_policy`
-    /// selects, and it publishes no metrics and no status.
+    /// holds the prior applied decision during a policy change, otherwise
+    /// stays `pending`. It publishes no metrics and no status.
     pub retiring: bool,
 }
 
@@ -1307,6 +1307,15 @@ impl RibManager {
         set: ConditionalAdvertisementSet,
         swapping: &[String],
     ) -> ConditionalAdvertisementCapture {
+        self.install_paired_conditional_advertisements(set, swapping, &BTreeMap::new())
+    }
+
+    pub(super) fn install_paired_conditional_advertisements(
+        &mut self,
+        set: ConditionalAdvertisementSet,
+        swapping: &[String],
+        prior_gates: &BTreeMap<Arc<str>, Arc<str>>,
+    ) -> ConditionalAdvertisementCapture {
         // A changed attachment regroups its peers, which can retire a group
         // table or build one from the whole Loc-RIB, so the install takes the
         // readiness lane (with the executor handoff).
@@ -1315,11 +1324,26 @@ impl RibManager {
             let prior_definitions = manager.conditional_definition_contents();
             let (capture, transitions) =
                 manager.install_conditional_advertisements_holding(set.definitions, swapping);
+            // Keep the old predicate at its last applied decision. The
+            // configured name tracks the new predicate and its own timers.
+            for (name, alias) in prior_gates {
+                let Some(old) = capture.definitions.get(name) else {
+                    continue;
+                };
+                if let Some(copy) = manager
+                    .conditional_advertisements
+                    .definitions
+                    .get_mut(alias)
+                {
+                    copy.applied = old.applied;
+                }
+            }
             manager.conditional_advertisements.attachments = set.attachments;
             manager.settle_conditional_advertisement_change(
                 &prior_attachments,
                 &prior_definitions,
                 &transitions,
+                prior_gates,
             );
             capture
         })
@@ -1339,6 +1363,7 @@ impl RibManager {
                 &prior_attachments,
                 &prior_definitions,
                 &transitions,
+                &BTreeMap::new(),
             );
         });
     }
@@ -1367,12 +1392,13 @@ impl RibManager {
     /// Regroup peers whose attachment presence changed and resync every
     /// registered peer whose gate inputs changed: its attachment list, the
     /// content of an attached definition, or an attached definition's
-    /// applied state.
+    /// applied state. A paired peer's resync waits for the closing install.
     fn settle_conditional_advertisement_change(
         &mut self,
         prior_attachments: &BTreeMap<PeerEndpoint, Vec<Arc<str>>>,
         prior_definitions: &BTreeMap<Arc<str>, Arc<ConditionalAdvertisement>>,
         transitions: &[Arc<str>],
+        prior_gates: &BTreeMap<Arc<str>, Arc<str>>,
     ) {
         let current = self.conditional_definition_contents();
         let mut changed: BTreeSet<Arc<str>> = transitions.iter().cloned().collect();
@@ -1384,6 +1410,7 @@ impl RibManager {
         let attachments = &self.conditional_advertisements.attachments;
         let mut regroup = Vec::new();
         let mut dirty = BTreeSet::new();
+        let mut gates_changed = false;
         // Attachments are keyed by configured endpoint; the registered
         // sessions at each endpoint are the peers they apply to.
         let mut registered: HashMap<PeerEndpoint, Vec<PeerId>> = HashMap::new();
@@ -1396,23 +1423,33 @@ impl RibManager {
             let before = prior_attachments.get(address);
             let after = attachments.get(address);
             let peers = registered.get(address).map_or(&[][..], Vec::as_slice);
-            if before.is_some() != after.is_some() {
-                regroup.extend_from_slice(peers);
-            }
-            if before != after
+            let inputs_changed = before != after
                 || before
                     .into_iter()
                     .chain(after)
                     .flatten()
-                    .any(|name| changed.contains(name))
-            {
+                    .any(|name| changed.contains(name));
+            gates_changed |= inputs_changed && !peers.is_empty();
+            // The peer stays gated and ungrouped. New exports already
+            // check both predicates; defer its one full resync until the
+            // closing install (or restore), not once per install.
+            if after.is_some_and(|names| prior_gates.values().any(|alias| names.contains(alias))) {
+                continue;
+            }
+            if before.is_some() != after.is_some() {
+                regroup.extend_from_slice(peers);
+            }
+            if inputs_changed {
                 dirty.extend(peers.iter().copied());
             }
+        }
+        // An explain reads the new gates before any resync.
+        if gates_changed {
+            self.advance_export_settings();
         }
         if dirty.is_empty() {
             return;
         }
-        self.advance_export_settings();
         let mut regrouped = false;
         let mut evpn_feeds = std::collections::HashMap::new();
         for peer in regroup {
@@ -1507,11 +1544,18 @@ impl RibManager {
             .iter()
             .map(|name| {
                 let state = self.conditional_advertisements.definitions.get(name);
+                let private = explain && state.is_some_and(|s| s.definition.retiring);
                 GateEntry {
-                    name: Arc::clone(name),
+                    name: if private {
+                        Arc::from("(prior policy)")
+                    } else {
+                        Arc::clone(name)
+                    },
                     definition: state.map(|state| Arc::clone(&state.definition)),
                     applied: state.map_or(AppliedConditionalState::Pending, |state| state.applied),
-                    condition: if explain {
+                    condition: if private {
+                        "holding the previous gate during a policy change".into()
+                    } else if explain {
                         state.map_or_else(
                             || "definition is not installed; failing closed".to_string(),
                             |state| self.explain_condition(state),
