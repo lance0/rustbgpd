@@ -1,0 +1,83 @@
+# What an update group has sent
+
+`just check-update-groups` checks a [TLA+ model](UpdateGroups.tla) of update groups with TLC. Clients with the same export policy share one table. It asks one question: does the RIB always know what each client still lacks, so that every client ends with exactly the routes that are exported to it?
+
+That is not obvious, because the shared table changes before the messages are sent. When a client's queue is full, the table already holds routes that the client never got, and no longer holds routes that the client still has. The RIB keeps small records to make up for that: the prefixes that the client was sent, the group's withdrawals, and what the client held before it changed groups.
+
+Run it from the repository root. It needs Bash, GNU coreutils and Java, takes about a minute, and is an optional local check. The script downloads TLA+ tools 1.7.4 and verifies the pinned SHA-256; `TLA2TOOLS_JAR` names a local copy.
+
+## Model
+
+Two prefixes, two policies and two or three clients. The policies agree on one prefix. On the other, the second policy denies one route and changes all others. A client may advertise a route itself, which is then never sent back to it. Each client's queue holds one message, so one unread message already fills it.
+
+- A route changes, or a client leaves, joins again and gets its first table in one message or in pages. One client keeps our routes over a restart until End-of-RIB, as a Graceful Restart helper does.
+- A client that missed a message gets a resync in one message or in pages. The pages may be given up at any time. The record of what a client was sent may be refused, as when memory for it runs out.
+- One client moves to the other group, or to a table of its own when it is slow, and back. This may happen again before the first move has settled.
+- Several clients of a group move together: at once, or after a preparation during which routes change. A prepared move may be refused or canceled, or commit only some of its clients.
+
+| Property | Meaning |
+|---|---|
+| `HoldsItsView` | A client that is owed nothing holds exactly what is exported to it, without its own routes, once it has read its queue. This also holds after a refused move. |
+| `NoOwnRoute` | A client is never sent its own route. |
+| `WithdrawsWhatWasSent` | If the RIB has a record of what a client was sent, it withdraws nothing else. |
+| `OneEndOfRib` | Each session gets End-of-RIB once, and only when the client holds the whole table. |
+| `TableIsCurrent` | A group's table is up to date, except while a move is prepared. |
+| `NothingStuck` | While something is owed or unread, some step can go on. |
+| `WorkEnds` | Every such step leaves less to do. With `NothingStuck`, everything settles if no new event comes. |
+
+| Run | Clients | Events | Distinct states |
+|---|---|---|---|
+| `everything` | 2 | 3 | 885,530 |
+| `three-clients`: moves together, the record is never refused | 3 | 3 | 609,371 |
+| `first-clients`: no client at the start, joins and leaves | 2 | 4 | 403,175 |
+
+An event is a route change, a session change, a move, or giving up the pages. The events are bounded; the work that follows them is not. The recipe fails if any action is never taken.
+
+The recipe then removes one rule at a time through `Dropped`. TLC must report the named property and exit with status 12, or 13 for `WorkEnds`, so a parse error, a timeout or another violation fails the run. The first six were shipped bugs:
+
+| Rule removed | Violates |
+|---|---|
+| A client that is behind keeps a note of a route that became its own, since the prefix stays in the table | `HoldsItsView` |
+| The table is not taken for what a client was sent if the client was behind when it moved | `HoldsItsView` |
+| A second move keeps what the client held before the first | `HoldsItsView` |
+| A client that leaves its group for a table of its own still gets the withdrawals that it missed | `HoldsItsView` |
+| A withdrawal goes only to a client that was sent the route | `WithdrawsWhatWasSent` |
+| A resync that has no routes to send still sends End-of-RIB | `OneEndOfRib` |
+| What a client was sent is recorded before the table changes | `HoldsItsView` |
+| A client that leaves while it is behind takes the group's withdrawals along | `HoldsItsView` |
+| So does one that moves with others, and the withdrawals of the move itself | `HoldsItsView` |
+| The two groups of a prepared move wait for route changes, so the prepared difference still fits | `HoldsItsView` |
+| A shared message skips a client's own routes | `NoOwnRoute` |
+| End-of-RIB waits for the last page | `OneEndOfRib` |
+| A client without a record is resynced too | `NothingStuck` |
+| A resync settles what was owed | `WorkEnds` |
+
+## Action map
+
+TLC checks the model, not the Rust code. This table is a mapping made by hand from reading the code, and nothing checks it. Review it when these functions change. Paths are under `crates/rib/src/manager/`.
+
+| Model | Implementation |
+|---|---|
+| `tab`, `tomb` | `GroupRibOut::table` and `tombstones` |
+| `dirty`, `proof`, `base`, `extras`, `own` | `dirty_peers`, `pending_group_admitted` with `group_recovery_fallback` for `lost`, `pending_regroup_baseline`, `pending_extra_withdraws`, `adj_ribs_out` |
+| `Pass`, `ToMember`, `ToSolo` | `distribute_changes_inner`; `stage_update_groups`, `emit_group_deltas_for_member_with_checkpoint`, `capture_group_admitted_keys_batch`, `defer_unsent_outbound_pass`, `member_scoped_withdraws` |
+| `Tidy` | `leave_group`, `clear_grouped_member_synced` |
+| `Leave`, `Depart` | `clear_outbound_peer_state`; `source_departure.rs` |
+| `Join` | `send_initial_table_with_readiness`, `start_initial_member_replay` |
+| `Resync`, `Settle` | `resync_dirty_peers`, `assemble_group_resync`, `clear_grouped_member_synced` |
+| `Repair`, `Page`, `Finish`, `GiveUp` | `reconcile_grouped_resync`; `send_initial_member_page`, `sweep_initial_member_page`, `record_initial_replay_changes`; `complete_initial_member_replay`; `recover_initial_member_replay` |
+| `Move`, `MoveAlone` | `recompute_update_group_inner`, `regroup_baseline_is_actual`, `seed_dirty_private_join_proof`; `handle_peer_slow_state`; the per-member part of an export policy change |
+| `Redirect` | `move_blocked_policy_member` |
+| `MoveTogether` | `apply_batched_group_transition`, `batched_transition_inventory` |
+| `Prepare`, `Change` while prepared | `begin_clean_policy_transition`, `advance_clean_policy_transition` up to `Validate`; `admit_clean_transition_seam` |
+| `Commit`, `Refuse`, `Resume` | the `CommitMembers` phase, `commit_clean_policy_transition_member`; `discard_uncommitted_transition`; `deliver_owed_pair_keys` |
+| `Drain` | the client's session, and the client |
+
+## Left out
+
+- The order of jobs, page sizes, budgets and timers. The [paced RIB model](../paced-work/README.md) covers part of that. Here a page is one prefix, and it sends the row as it is now. The ordered log of changes during a first table is not modeled.
+- The paged preparation that `slow_handoff.rs` makes before a slow client moves. Here that client moves at once.
+- Groups with per-client best paths, route server control communities, OTC, ORF, conditional advertisement, outbound prefix limits and routes that do not fit into a message.
+- Route refresh, the selection hold after a restart, and the withdrawals that are sent at shutdown.
+- VPN, EVPN, FlowSpec and other families, which keep records of their own.
+- A policy that changes while a client is down, and failures between the RIB and the client's socket.
