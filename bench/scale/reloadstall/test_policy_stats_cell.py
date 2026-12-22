@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Focused checks for the policy-stats cell's audit parser and flat verdict."""
+import tempfile
 import unittest
+from pathlib import Path
 
 import json
 
-from policy_stats_cell import (MIN_IN_BAND_PAIRS, classify_stats_call, flat_verdict, in_band_problem, pair_offset,
-                               parse_summary, percentile, run_verdict, validate_reply)
+from policy_stats_cell import (COMPILERS, MIN_IN_BAND_PAIRS, classify_stats_call, compiler_processes, flat_verdict,
+                               in_band_problem, load_compiler_names, pair_offset, parse_summary, percentile,
+                               run_verdict, validate_reply)
 
 SUMMARY = ('stage=export elapsed_ms=597 budget_ms=1999 rpc_elapsed_ms=598 code=Ok; '
            'stage=import elapsed_ms=1402 budget_ms=1401 rpc_elapsed_ms=2000 code=DeadlineExceeded '
@@ -156,6 +159,35 @@ class ValidateReply(unittest.TestCase):
     def test_non_list_datasets_fails(self):
         with self.assertRaises(AssertionError):
             validate_reply('policy_stats', stats_reply(datasets={'name': 'x'}), 2)
+
+
+class CompilerRoster(unittest.TestCase):
+    def test_shared_list_includes_c_compiler_and_linker(self):
+        self.assertIn('gcc', COMPILERS)
+        self.assertIn('ld.lld', COMPILERS)
+
+    def test_listed_c_compiler_and_linker_are_caught_and_clean_proc_is_not(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            proc = Path(temporary) / 'proc'
+            proc.mkdir()
+            for pid, name in (('101', 'gcc'), ('102', 'ld.lld'), ('103', 'cat')):
+                process = proc / pid
+                process.mkdir()
+                (process / 'comm').write_text(name + '\n')
+            self.assertEqual(set(compiler_processes(proc=proc)), {'101', '102'})
+            self.assertEqual(compiler_processes(compilers=frozenset(), proc=proc), [])
+            clean = Path(temporary) / 'clean-proc'
+            clean.mkdir()
+            self.assertEqual(compiler_processes(proc=clean), [])
+
+    def test_clean_compiler_name_list_is_empty(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            listed = Path(temporary) / 'listed'
+            listed.write_text('gcc\nld.lld\n\n')
+            clean = Path(temporary) / 'clean'
+            clean.write_text('\n')
+            self.assertEqual(load_compiler_names(listed), frozenset({'gcc', 'ld.lld'}))
+            self.assertEqual(load_compiler_names(clean), frozenset())
 
 
 if __name__ == '__main__':

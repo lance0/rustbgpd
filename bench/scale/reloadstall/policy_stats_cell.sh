@@ -35,12 +35,10 @@ export RUST_LOG=info,grpc_authz=debug,policy_stats=debug
 python3 - "$RUN_DIR/environment.json" "$REPO" "$BIN" "$ENGINE" <<PY
 import hashlib, json, os, platform, subprocess, sys
 out, repo, bins, engine = sys.argv[1:]
+sys.path.insert(0, f'{repo}/bench/scale/reloadstall')
+from policy_stats_cell import compiler_processes
 def sha(p): return hashlib.sha256(open(p, 'rb').read()).hexdigest()
 def run(*c): return subprocess.run(c, capture_output=True, text=True).stdout.strip()
-def comm(p):
-    try: return open(f'/proc/{p}/comm').read().strip()
-    except OSError: return ''
-compilers = [p for p in os.listdir('/proc') if p.isdigit() and comm(p) in ('cargo', 'rustc', 'rustdoc', 'clippy-driver')]
 json.dump({
     'source_head': run('git', '-C', repo, 'rev-parse', 'HEAD'),
     'source_dirty': run('git', '-C', repo, 'status', '--porcelain', '--untracked-files=no'),
@@ -52,7 +50,7 @@ json.dump({
     'kernel': platform.release(), 'nproc': os.cpu_count(), 'loadavg_start': open('/proc/loadavg').read().split()[:3],
     'cpu_model': next((l.split(':', 1)[1].strip() for l in open('/proc/cpuinfo') if l.startswith('model name')), None),
     'cpu_topology': run('lscpu', '-e=CPU,CORE,SOCKET,NODE'),
-    'compiler_processes_at_start': len(compilers),
+    'compiler_processes_at_start': len(compiler_processes()),
 }, open(out, 'w'), indent=2)
 PY
 

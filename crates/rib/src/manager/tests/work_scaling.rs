@@ -1662,7 +1662,7 @@ enum WalkEnd {
     EveryMoverLeft,
 }
 
-/// A next-hop-action-only change cannot share a delta. A caller may leave
+/// The authoritative batch refuses action-only changes. A caller may leave
 /// the returned movers idle while another group starts and imports continue.
 #[test]
 #[expect(

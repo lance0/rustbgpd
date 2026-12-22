@@ -68,6 +68,7 @@ fi
 [[ $# == 3 || $# == 4 ]] || { echo "usage: $0 PARENT_REF CANDIDATE_REF OUT_DIR [ROWS]" >&2; exit 2; }
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 repo=$(git -C "$script_dir" rev-parse --show-toplevel)
+compiler_pattern=$(sed 's/[][\\.^$*+?(){}|]/\\&/g' "$repo/bench/scale/rrtransport/compiler-names.txt" | paste -sd'|' -)
 parent=$(git -C "$repo" rev-parse --verify "$1^{commit}")
 cand=$(git -C "$repo" rev-parse --verify "$2^{commit}")
 out=$(realpath -m "$3")
@@ -98,7 +99,7 @@ else
 fi
 
 ( while :; do
-    echo "$(date +%s) compilers=$(pgrep -x 'cargo|rustc|rustdoc|clippy-driver' | wc -l)"; sleep 1
+    echo "$(date +%s) compilers=$(pgrep -x "$compiler_pattern" | wc -l)"; sleep 1
   done >> "$out/intruders.log" ) & sampler=$!
 trap 'kill $sampler 2>/dev/null' EXIT
 
