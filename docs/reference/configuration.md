@@ -6631,13 +6631,16 @@ otherwise. Dropping an entry never raises a link. Held links are released:
 
 - on clean shutdown, after the EVPN sessions close;
 - after any exit by `rustbgpd --release-core-isolation --runtime-state-dir DIR`,
-  which both shipped systemd units (`rustbgpd.service` and `rustbgpd@.service`)
-  run as `ExecStopPost=-` (recording any helper failure in the journal without
-  restarting a cleanly stopped daemon). It does not read the
+  which the two shipped host systemd units (`rustbgpd.service` and
+  `rustbgpd@.service`) run as `ExecStopPost=-` (recording any helper failure in
+  the journal without restarting a cleanly stopped daemon). It does not read the
   config, refuses while a daemon holds the lock, exits 0 only when no owned link
   is left down, and exits 1 for a missing directory, an unreadable receipt or an
-  ambiguous entry. Supervisors without a stop hook (plain containers, runit,
-  OpenRC without `stop_post`) must run it after the daemon exits;
+  ambiguous entry. The shipped container unit (`rustbgpd-container.service`)
+  does not run it, and grants the daemon only `CAP_NET_BIND_SERVICE`, not the
+  `CAP_NET_ADMIN` that changing link state needs. If you use core isolation in a
+  container, or under a supervisor without a stop hook (runit, OpenRC without
+  `stop_post`), run the command yourself after the daemon exits;
 - at the next start, which adopts matching entries into the startup hold and
   raises entries whose binding is gone or whose table is disabled.
 
