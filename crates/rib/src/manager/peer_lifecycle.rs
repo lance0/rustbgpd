@@ -240,17 +240,33 @@ pub(super) fn prefix_keys(prefix: Prefix) -> std::ops::RangeInclusive<ExemptKey>
 }
 
 /// Whether any carried key's prefix is in `changed`, walking the smaller
-/// side.
+/// side. Keys that `counts` refuses must follow those it accepts.
 fn touches_changed(
     keys: &std::collections::BTreeSet<ExemptKey>,
     changed: &HashSet<Prefix>,
+    counts: impl Fn(&ExemptKey) -> bool,
 ) -> bool {
     if changed.len() < keys.len() {
         changed
             .iter()
-            .any(|&prefix| keys.range(prefix_keys(prefix)).next().is_some())
+            .any(|&prefix| keys.range(prefix_keys(prefix)).next().is_some_and(&counts))
     } else {
-        keys.iter().any(|key| names_changed(key, changed))
+        keys.iter()
+            .take_while(|key| counts(key))
+            .any(|key| names_changed(key, changed))
+    }
+}
+
+impl super::HelperStaleExempt {
+    /// Whether the current scan is past `key`, or none is open. An open one
+    /// still reaches the keys after its cursor and sees their latest state.
+    fn scanned(&self, key: &ExemptKey) -> bool {
+        self.after.as_ref().is_none_or(|after| key <= after)
+    }
+
+    /// Whether a change of `changed` needs another scan.
+    pub(super) fn passed_change(&self, changed: &HashSet<Prefix>) -> bool {
+        touches_changed(&self.keys, changed, |key| self.scanned(key))
     }
 }
 
@@ -1684,14 +1700,15 @@ impl RibManager {
                     .iter()
                     .rev()
                     .inspect(|_| checkpoint())
-                    .map_while(ExemptKey::flowspec)
-                    .any(|key| changed.contains(&key))
+                    .map_while(|row| row.flowspec().map(|key| (row, key)))
+                    .any(|(row, key)| carried.scanned(row) && changed.contains(&key))
             } else {
                 changed.iter().any(|key| {
                     checkpoint();
                     let row = ExemptKey::from(key.clone());
-                    carried.keys.contains(&row)
-                        || carried.keys.contains(&row.with_replacement(true))
+                    [row.clone(), row.with_replacement(true)]
+                        .iter()
+                        .any(|row| carried.scanned(row) && carried.keys.contains(row))
                 })
             };
             if touched {
@@ -1807,7 +1824,8 @@ impl RibManager {
             && let Some(prefix) = changed.iter().next()
         {
             let family = usize::from(matches!(prefix, Prefix::V6(_)));
-            if !carried.release_changed[family] && touches_changed(&carried.keys, changed) {
+            if !carried.release_changed[family] && touches_changed(&carried.keys, changed, |_| true)
+            {
                 carried.release_changed[family] = true;
             }
         }
@@ -1855,7 +1873,7 @@ impl RibManager {
     pub(super) fn flush_departure_helper_stale(&mut self, peer: PeerId, changed: &HashSet<Prefix>) {
         if let Some(carried) = self.helper_stale_exempt.get_mut(&peer)
             && carried.settled
-            && touches_changed(&carried.keys, changed)
+            && carried.passed_change(changed)
         {
             carried.settled = false;
         }
@@ -1943,7 +1961,7 @@ impl RibManager {
                 continue;
             }
             let invalidated =
-                !first && rescan && (!carried.settled || touches_changed(&carried.keys, changed));
+                !first && rescan && (!carried.settled || carried.passed_change(changed));
             left -= candidates.len();
             if left == 0 {
                 self.helper_retry_after = Some(peer);
@@ -2063,7 +2081,7 @@ impl RibManager {
         for (&peer, carried) in &self.helper_stale_exempt {
             if self.helper_stale_flush_candidate(peer) {
                 ready.push(peer);
-            } else if carried.settled && touches_changed(&carried.keys, changed) {
+            } else if carried.settled && carried.passed_change(changed) {
                 skipped_touched.push(peer);
             }
         }

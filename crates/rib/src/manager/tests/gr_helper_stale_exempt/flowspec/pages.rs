@@ -581,3 +581,123 @@ fn a_departing_owner_leaves_its_record_to_the_pages() {
     }
     assert!(over.is_empty(), "in one turn: {over:?}");
 }
+
+// An open pass still reaches a change ahead of its cursor; one at or behind
+// the cursor needs another pass, whichever way the change is noted.
+#[test]
+fn only_a_change_behind_the_cursor_adds_a_pass() {
+    #[derive(Clone, Copy, Debug)]
+    enum Noted {
+        WithPage,
+        PageSpent,
+        NotRunnable,
+    }
+    let rows = 3 * CHUNK_ROWS;
+    let peer = peer_v4(OBSERVER);
+    let mut wrong = Vec::new();
+    for noted in [Noted::WithPage, Noted::PageSpent, Noted::NotRunnable] {
+        // The cursor rests on the last key of the first page.
+        for (at, again) in [
+            (CHUNK_ROWS - 2, true),
+            (CHUNK_ROWS - 1, true),
+            (CHUNK_ROWS, false),
+            (rows - 1, false),
+        ] {
+            let mut m = manager_with_dormant_waiter();
+            let _wait = unicast(&mut m, WAITER, 64, true, false);
+            let _source = unicast(&mut m, SOURCE, 4096, false, false);
+            let (_, mut rx, _) = register(&mut m, SESSION, false, false);
+            // The hold defers these, so every key waits for its prefix.
+            announce(&mut m, (0..rows).map(|i| host(1, i)));
+            drain_resync_ticks(&mut m);
+            m.helper_stale_exempt.insert(peer, carry(&gone(rows)));
+            m.flush_helper_stale_exempt(&HashSet::new());
+            let cursor = (Prefix::V4(host(1, CHUNK_ROWS - 1)), 0).into();
+            assert_eq!(m.helper_stale_exempt[&peer].after, Some(cursor));
+
+            let changed = host(1, at);
+            let work = checkpoints_in(|| {
+                match noted {
+                    Noted::WithPage => {}
+                    Noted::PageSpent => m.helper_rows_left = Some(0),
+                    Noted::NotRunnable => {
+                        m.pending_initial_registrations.push_back(peer);
+                    }
+                }
+                withdraw_received(&mut m, changed);
+                m.helper_rows_left = None;
+                m.pending_initial_registrations.clear();
+                while m.helper_recheck_due() {
+                    m.flush_helper_stale_exempt(&HashSet::new());
+                }
+            });
+            let mut sent = Vec::new();
+            while let Ok(update) = rx.try_recv() {
+                sent.extend(update.unicast_withdrawals().copied());
+            }
+            assert_eq!(sent, [(Prefix::V4(changed), 0)], "{noted:?} at {at}");
+            let checked = work["helper_stale_exempt"];
+            let expected = rows - CHUNK_ROWS + if again { rows } else { 0 };
+            if checked != expected {
+                wrong.push(format!("{noted:?} at {at}: {checked}, not {expected}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+// One prefix can have paths on both sides of the cursor.
+#[test]
+fn a_changed_prefix_that_straddles_the_cursor_adds_a_pass() {
+    let ahead = Prefix::V4(host(1, 2));
+    let prefix = Prefix::V4(host(1, 1));
+    let mut carried = carry(&BTreeSet::from([
+        (prefix, 1).into(),
+        (prefix, 2).into(),
+        (ahead, 1).into(),
+    ]));
+    carried.after = Some((prefix, 1).into());
+    let wide = |prefix| {
+        (0..8)
+            .map(|i| Prefix::V4(host(2, i)))
+            .chain([prefix])
+            .collect::<HashSet<_>>()
+    };
+    // Both ways of walking the smaller side.
+    for changed in [HashSet::from([prefix]), wide(prefix)] {
+        assert!(carried.passed_change(&changed));
+    }
+    for changed in [HashSet::from([ahead]), wide(ahead)] {
+        assert!(!carried.passed_change(&changed));
+        carried.after = None;
+        assert!(carried.passed_change(&changed), "a finished pass is stale");
+        carried.after = Some((prefix, 1).into());
+    }
+}
+
+#[test]
+fn only_a_rule_behind_the_cursor_adds_a_pass() {
+    let mut route = rule(PLAIN, 1, peer_v4(SOURCE));
+    let mut m = holding_manager(route.family());
+    let peer = peer_v4(OBSERVER);
+    let keys: Vec<_> = replacements(&mut m, &mut route, 3).into_iter().collect();
+    for (at, again) in [(0, true), (1, true), (2, false)] {
+        // Fewer changes than keys, and more.
+        for extra in [0, 16] {
+            let mut carried = carry(&keys.iter().cloned().collect());
+            carried.after = Some(keys[1].clone());
+            carried.settled = true;
+            m.helper_stale_exempt.insert(peer, carried);
+            let mut changed: HashSet<_> = [keys[at].flowspec().unwrap()].into();
+            changed.extend((0..extra).map(|i| {
+                route.rule.components = vec![rustbgpd_wire::FlowSpecComponent::DestinationPrefix(
+                    rustbgpd_wire::FlowSpecPrefix::V4(host(2, i)),
+                )];
+                route.selection_key()
+            }));
+            m.recheck_helper_stale_flowspec(&changed);
+            let settled = m.helper_stale_exempt[&peer].settled;
+            assert_eq!(settled, !again, "{at}, {extra} other changes");
+        }
+    }
+}
