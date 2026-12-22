@@ -83,18 +83,17 @@ struct PrefixRestart {
     restore_bfd_failure: bool,
 }
 
-/// Share the catalog rejection's limits across stopped and restarted peers.
-/// Keep each entry (including its recovery command) intact.
+/// One 2 KB list of stopped and restarted peers for the rejection. Keep each
+/// entry (including its recovery command) intact and count the rest.
 struct LimitReport<'a> {
     message: &'a mut String,
     start: usize,
-    shown: usize,
     omitted: usize,
 }
 
 impl LimitReport<'_> {
     fn entry(&mut self, detail: std::fmt::Arguments<'_>) {
-        if self.shown == 16 || self.omitted != 0 {
+        if self.omitted != 0 {
             self.omitted += 1;
             return;
         }
@@ -103,8 +102,6 @@ impl LimitReport<'_> {
         if self.message.len() - self.start > 2048 {
             self.message.truncate(before);
             self.omitted += 1;
-        } else {
-            self.shown += 1;
         }
     }
 
@@ -961,10 +958,9 @@ impl PeerManager {
         let Some(managed) = self.peers.get(&peer) else {
             return peer;
         };
-        if next.max_prefix_action != MaxPrefixAction::Shutdown
-            || !managed.enabled
-            || self.max_prefix_latches.contains_key(&peer)
-        {
+        // Settlement restarts only peers from `enabled_before_change`, so a
+        // disabled or latched peer needs no check here.
+        if next.max_prefix_action != MaxPrefixAction::Shutdown {
             return peer;
         }
         let watch = LimitRollback {
@@ -1000,7 +996,6 @@ impl PeerManager {
         let mut report = LimitReport {
             start: message.len(),
             message,
-            shown: 0,
             omitted: 0,
         };
         let watches = std::mem::take(&mut self.limit_rollback);

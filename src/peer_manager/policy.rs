@@ -663,8 +663,10 @@ impl PolicySnapshotFailure {
 
     /// The settlement outcome this failure reports to an owned caller.
     pub(super) fn into_owned_outcome(self) -> OwnedCatalogMutationOutcome {
-        // The reply carries only the closed failure code; the message names
-        // the peers and the remedy, so the daemon log keeps it.
+        // This error is only the closed failure code; the message names the
+        // peers and the remedy, so the daemon log keeps it. After a clean
+        // rollback, a reload or peer-group edit appends the neighbors its
+        // prefix limits stopped (`finish_limit_rollback`).
         warn!(
             error = self.code.as_str(),
             reason = %self.message,

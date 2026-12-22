@@ -210,7 +210,7 @@ async fn rollback_reports_only_new_shutdowns_and_bounds_the_list() {
     let (entries, suffix) = message.split_once("; and ").unwrap();
     let shown = entries.matches(" stopped by its prefix limit").count();
     assert!(
-        shown <= 16 && entries.len() <= "refused".len() + 2048,
+        shown > 0 && entries.len() <= "refused".len() + 2048,
         "{message}"
     );
     assert_eq!(shown, entries.matches(" enable' to retry").count());

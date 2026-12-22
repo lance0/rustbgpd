@@ -831,7 +831,9 @@ pub enum RuntimeConfigFenceReason {
 
 /// Closed, secret-free failure classification for settlement-owned policy
 /// mutations. These codes may cross the SIGHUP/catalog actor boundary; raw
-/// session, RIB, policy, path, or configuration error text must not.
+/// session, RIB, policy, path, or configuration error text must not. A reply
+/// may follow the code with a bounded list of the neighbors that a prefix
+/// limit stopped during the change, so do not match the whole message.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RuntimeConfigPolicyFailureCode {
     PreflightRejected,
