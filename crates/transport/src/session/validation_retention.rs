@@ -43,7 +43,7 @@ use std::ops::Bound;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rustbgpd_fsm::SessionState;
+use rustbgpd_fsm::{Event, SessionState};
 use rustbgpd_policy::{PolicyAction, PolicyChain, RouteContext};
 use rustbgpd_rib::AttrInternTable;
 use rustbgpd_rib::AttrSet;
@@ -218,6 +218,35 @@ impl RefreshSweep {
     }
 }
 
+/// One family's whole re-evaluation, in key order. It needs no memory per
+/// route, and nothing but a new import chain moves it back.
+#[derive(Debug, Clone, Copy)]
+struct Walk {
+    /// Where the next page starts.
+    next: Bound<RetainedKey>,
+    /// Something changed after the walk had passed routes: run once more.
+    again: bool,
+}
+
+impl Walk {
+    const START: Self = Self {
+        next: Bound::Unbounded,
+        again: false,
+    };
+}
+
+/// A validation delta whose routes are still being looked up.
+#[derive(Debug)]
+struct DeltaScan {
+    delta: ValidationDelta,
+    /// VRPs looked up so far.
+    entry: usize,
+    /// The last route found under the current VRP, or checked for ASPA.
+    after: Option<RetainedKey>,
+    /// Routes and VRPs visited so far.
+    visited: usize,
+}
+
 /// The overflow that just emptied the store, or one family of it.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct RetentionOverflow {
@@ -264,12 +293,17 @@ pub(super) struct ValidationRetention {
     /// `EoRR` and never replayed while pending, so local re-evaluation cannot
     /// resurrect a route the peer stopped announcing.
     refresh_stale: HashMap<Afi, HashSet<RetainedKey>>,
-    /// Whole-family re-evaluation after an import policy change, in key order:
-    /// where the next chunk starts. It needs no memory per route.
-    walks: [Option<Bound<RetainedKey>>; 2],
+    /// Whole-family re-evaluation, indexed by [`family_index`].
+    walks: [Option<Walk>; 2],
+    /// The family the last walk page visited; the other goes first.
+    walked: usize,
+    scan: Option<DeltaScan>,
     /// Identities a delta covered and the run loop has not replayed yet.
     pending: VecDeque<RetainedKey>,
     queued: HashSet<RetainedKey>,
+    /// Input went before its re-evaluation and nobody can send it again: only
+    /// a new session puts its routes under the current policy.
+    replay_lost: bool,
 }
 
 impl ValidationRetention {
@@ -296,8 +330,11 @@ impl ValidationRetention {
             swept: 1,
             refresh_stale: HashMap::new(),
             walks: [None; 2],
+            walked: 1,
+            scan: None,
             pending: VecDeque::new(),
             queued: HashSet::new(),
+            replay_lost: false,
         }
     }
 
@@ -415,7 +452,7 @@ impl ValidationRetention {
         self.pending.retain(|key| prefix_afi(key.0) != afi);
         self.queued.retain(|key| prefix_afi(key.0) != afi);
         RetentionOverflow {
-            owed: (walk.is_some() || self.pending.len() < queued)
+            owed: (walk.is_some() || self.scan.is_some() || self.pending.len() < queued)
                 .then_some(afi)
                 .into_iter()
                 .collect(),
@@ -467,7 +504,10 @@ impl ValidationRetention {
 
     /// Whether queued re-evaluation work remains.
     pub(super) fn has_pending(&self) -> bool {
-        !self.pending.is_empty() || self.walks.iter().any(Option::is_some)
+        self.replay_lost
+            || !self.pending.is_empty()
+            || self.scan.is_some()
+            || self.walks.iter().any(Option::is_some)
     }
 
     /// Whether an ended refresh window left routes to remove.
@@ -657,8 +697,13 @@ impl ValidationRetention {
 
     /// Every retained identity whose prefix equals or is more specific than
     /// `covering`: exactly the routes an RFC 6811 outcome change under a VRP
-    /// for `covering` can reach. One ordered range, never a store scan.
-    pub(super) fn covered(&self, covering: Prefix) -> impl Iterator<Item = &RetainedKey> {
+    /// for `covering` can reach. One ordered range, never a store scan; it
+    /// starts behind `after`, one of its routes.
+    fn covered(
+        &self,
+        covering: Prefix,
+        after: Option<RetainedKey>,
+    ) -> impl Iterator<Item = &RetainedKey> {
         // Derived `Prefix` order is (family, address, length), so every
         // contained prefix lies between the covering prefix and the last
         // host route inside it; nothing else does.
@@ -679,30 +724,84 @@ impl ValidationRetention {
             }
         };
         self.routes[family_index(prefix_afi(covering))]
-            .range((covering, 0)..=(last, u32::MAX))
+            .range((
+                after.map_or(Bound::Included((covering, 0)), Bound::Excluded),
+                Bound::Included((last, u32::MAX)),
+            ))
             .map(|(key, _)| key)
     }
 
-    /// Queue every retained identity `delta` can affect. Returns how many
-    /// were newly queued.
-    pub(super) fn enqueue(&mut self, delta: &ValidationDelta) -> usize {
-        let keys: Vec<RetainedKey> = match delta {
-            ValidationDelta::Rpki(Some(entries)) => entries
-                .iter()
-                .filter_map(vrp_covering_prefix)
-                .flat_map(|covering| self.covered(covering))
-                .copied()
-                .collect(),
+    /// Re-evaluate every retained identity `delta` can affect. A full change
+    /// covers all of them. The routes of any other are looked up in pages, the
+    /// first at once; a second one before that ends covers them all too.
+    pub(super) fn enqueue(&mut self, delta: &ValidationDelta) {
+        let full = matches!(
+            delta,
+            ValidationDelta::Rpki(None) | ValidationDelta::Aspa(None)
+        );
+        if full || self.scan.is_some() {
+            self.walk_all();
+            return;
+        }
+        self.scan = Some(DeltaScan {
+            delta: delta.clone(),
+            entry: 0,
+            after: None,
+            visited: 0,
+        });
+        self.scan_page(REPLAY_CHUNK);
+    }
+
+    /// Every route is re-evaluated, so none needs to be looked up.
+    fn walk_all(&mut self) {
+        self.scan = None;
+        for afi in [Afi::Ipv4, Afi::Ipv6] {
+            if !self.routes[family_index(afi)].is_empty() {
+                self.start_walk(afi);
+            }
+        }
+    }
+
+    /// Queue what the delta covers among the next `limit` routes and VRPs.
+    fn scan_page(&mut self, limit: usize) {
+        let Some(mut scan) = self.scan.take() else {
+            return;
+        };
+        let mut hits = Vec::new();
+        let mut visited = 0;
+        let mut entries = 0;
+        let done = match &scan.delta {
+            ValidationDelta::Rpki(Some(vrps)) => {
+                entries = vrps.len();
+                while visited < limit
+                    && let Some(vrp) = vrps.get(scan.entry)
+                {
+                    let left = limit - visited;
+                    let found = hits.len();
+                    if let Some(covering) = vrp_covering_prefix(vrp) {
+                        hits.extend(self.covered(covering, scan.after).take(left));
+                    }
+                    let found = hits.len() - found;
+                    if found == left {
+                        scan.after = hits.last().copied();
+                    } else {
+                        scan.after = None;
+                        scan.entry += 1;
+                    }
+                    visited += found.max(1);
+                }
+                scan.entry == vrps.len()
+            }
             ValidationDelta::Aspa(Some(changed)) => {
-                // One pass over retained entries with one AS_PATH check
-                // per distinct attribute set (the RIB's ASPA prefilter shape); add an
-                // ASN index if ASPA deltas show up in the session work budget.
-                let mut hits: HashMap<*const AttrSet, bool> = HashMap::new();
-                self.routes
-                    .iter()
-                    .flatten()
-                    .filter(|(_, route)| {
-                        *hits.entry(Arc::as_ptr(&route.attrs)).or_insert_with(|| {
+                // One AS_PATH check per distinct attribute set of the page.
+                let mut affected: HashMap<*const AttrSet, bool> = HashMap::new();
+                let after = scan.after;
+                for (key, route) in self.rows(None, after.as_ref()).take(limit) {
+                    visited += 1;
+                    scan.after = Some(*key);
+                    if *affected
+                        .entry(Arc::as_ptr(&route.attrs))
+                        .or_insert_with(|| {
                             route.attrs.iter().any(|attr| match attr {
                                 PathAttribute::AsPath(path) => {
                                     path.asns().any(|asn| changed.contains(&asn))
@@ -710,64 +809,91 @@ impl ValidationRetention {
                                 _ => false,
                             })
                         })
-                    })
-                    .map(|(key, _)| *key)
-                    .collect()
+                    {
+                        hits.push(*key);
+                    }
+                }
+                visited < limit
             }
-            ValidationDelta::Rpki(None) | ValidationDelta::Aspa(None) => {
-                self.routes.iter().flat_map(Routes::keys).copied().collect()
-            }
+            ValidationDelta::Rpki(None) | ValidationDelta::Aspa(None) => true,
         };
-        let mut queued = 0;
-        for key in keys {
+        for key in hits {
             if self.queued.insert(key) {
                 self.pending.push_back(key);
-                queued += 1;
             }
         }
-        queued
+        scan.visited += visited;
+        if done {
+            return;
+        }
+        if scan.visited > self.len().0 + entries {
+            // VRPs that overlap this much cost more to look up than to replay.
+            self.walk_all();
+        } else {
+            self.scan = Some(scan);
+        }
     }
 
-    /// Re-evaluate one family from its first route on. A walk already under way
-    /// starts over: what it passed went through an older import chain.
+    /// Re-evaluate one family, from its first route on. A walk under way goes
+    /// on, and runs once more for what it has passed already.
     fn start_walk(&mut self, afi: Afi) {
-        self.walks[family_index(afi)] = Some(Bound::Unbounded);
+        let walk = self.walks[family_index(afi)].get_or_insert(Walk::START);
+        walk.again |= walk.next != Bound::Unbounded;
     }
 
-    /// The next `limit` identities the family walks visit.
-    fn walk_page(&mut self, limit: usize) -> Vec<RetainedKey> {
+    /// The import chain changed: what a walk passed went through the older one.
+    fn restart_walks(&mut self) {
+        for walk in self.walks.iter_mut().flatten() {
+            *walk = Walk::START;
+        }
+    }
+
+    /// The next `limit` identities of the family walks, and the families whose
+    /// pass they end. The family that did not fill the last page goes first,
+    /// so a walk that is always asked to run again leaves room for the other.
+    fn walk_page(&mut self, limit: usize) -> (Vec<RetainedKey>, Vec<Afi>) {
         let mut page = Vec::new();
-        for (routes, walk) in self.routes.iter().zip(&mut self.walks) {
-            let Some(start) = *walk else {
+        let mut ended = Vec::new();
+        for family in [1 - self.walked, self.walked] {
+            let Some(walk) = self.walks[family] else {
                 continue;
             };
             let before = page.len();
             page.extend(
-                routes
-                    .range((start, Bound::Unbounded))
+                self.routes[family]
+                    .range((walk.next, Bound::Unbounded))
                     .take(limit - before)
                     .map(|(key, _)| *key),
             );
             if page.len() == limit {
-                *walk = page.last().copied().map(Bound::Excluded);
+                if let Some(last) = page[before..].last() {
+                    self.walks[family] = Some(Walk {
+                        next: Bound::Excluded(*last),
+                        ..walk
+                    });
+                }
+                self.walked = family;
                 break;
             }
-            *walk = None;
+            self.walks[family] = walk.again.then_some(Walk::START);
+            ended.push([Afi::Ipv4, Afi::Ipv6][family]);
         }
-        page
+        (page, ended)
     }
 
     /// Take up to `limit` identities, those of a walk first and queued ones
     /// after; those still retained are grouped
     /// into one synthetic UPDATE per (attribute set, reach). An identity
     /// withdrawn or replaced since it was queued replays its current input or
-    /// nothing; one still awaiting the peer's refresh replay is skipped.
-    fn take_chunk(&mut self, limit: usize) -> Vec<ReplayGroup> {
+    /// nothing; one still awaiting the peer's refresh replay is skipped. Also
+    /// returns the families whose walk ends with this chunk.
+    fn take_chunk(&mut self, limit: usize) -> (Vec<ReplayGroup>, Vec<Afi>) {
+        self.scan_page(limit);
         let mut groups: Vec<ReplayGroup> = Vec::new();
         let mut index: HashMap<(*const AttrSet, RetainedReach), usize> = HashMap::new();
         // Every identity taken counts, replayed or skipped, so one turn stays
         // bounded even when most of the queue is skipped.
-        let mut keys = self.walk_page(limit);
+        let (mut keys, walked) = self.walk_page(limit);
         let queued = self.pending.len().min(limit - keys.len());
         for key in self.pending.drain(..queued) {
             self.queued.remove(&key);
@@ -800,7 +926,7 @@ impl ValidationRetention {
                 }
             }
         }
-        groups
+        (groups, walked)
     }
 
     /// Number the window that opens for a family under [`RetentionRule::All`].
@@ -989,11 +1115,13 @@ impl PeerSession {
         else {
             return ImportRevalidation::Incomplete;
         };
-        let queued = store.enqueue(delta);
+        store.enqueue(delta);
         let (retained, retained_rejects) = store.len();
         info!(
             peer = %self.peer_label,
-            queued,
+            queued = store.pending.len(),
+            looking_up = store.scan.is_some(),
+            whole_table = store.walks.iter().any(Option::is_some),
             retained,
             retained_rejects,
             "RFC 9324 local import re-evaluation queued"
@@ -1010,6 +1138,24 @@ impl PeerSession {
             ValidationDelta::Aspa(_) => Vec::new(),
         };
         ImportRevalidation::Local { refresh_families }
+    }
+
+    /// Settle what the last run-loop turn left, wherever queued work ended:
+    /// the setting may have been turned off while it was waited for. Returns
+    /// whether re-evaluation and a refresh sweep have work.
+    pub(super) fn begin_retention_turn(&mut self) -> (bool, bool) {
+        let replaying = self.revalidation_pending();
+        if !self.config.retain_pre_policy
+            && !replaying
+            && self
+                .validation_retention
+                .as_ref()
+                .is_some_and(|store| store.rule == RetentionRule::All)
+        {
+            self.apply_configured_retention();
+        }
+        self.publish_retained_routes();
+        (replaying, self.retention_sweeping())
     }
 
     /// Bring `bgp_import_retained_routes` up to date. A setting that is off
@@ -1068,8 +1214,12 @@ impl PeerSession {
         let Some(store) = self.validation_retention.as_mut() else {
             return;
         };
-        let walking = store.walks;
-        for (reach, attrs, keys) in store.take_chunk(REPLAY_CHUNK) {
+        if store.replay_lost {
+            self.reset_for_lost_replay().await;
+            return;
+        }
+        let (groups, walked) = store.take_chunk(REPLAY_CHUNK);
+        for (reach, attrs, keys) in groups {
             let times: RetainedTimes = keys.iter().copied().collect();
             let mut attributes = attrs.to_vec();
             let announced = match reach {
@@ -1131,20 +1281,34 @@ impl PeerSession {
                 return;
             }
         }
-        let walks = self
-            .validation_retention
-            .as_ref()
-            .map_or([None; 2], |store| store.walks);
-        for afi in [Afi::Ipv4, Afi::Ipv6] {
-            let family = family_index(afi);
-            if walking[family].is_some() && walks[family].is_none() {
-                self.gr_retained_connection
-                    .end_local_import_replay(afi, Safi::Unicast);
-            }
+        for afi in walked {
+            self.gr_retained_connection
+                .end_local_import_replay(afi, Safi::Unicast);
         }
-        if !self.config.retain_pre_policy {
-            // It may have been turned off while this work was queued.
-            self.apply_configured_retention();
+    }
+
+    /// End a session that holds routes an older policy accepted and cannot get
+    /// them again. An automated reset keeps the reconnect backoff.
+    async fn reset_for_lost_replay(&mut self) {
+        warn!(
+            peer = %self.peer_label,
+            "retained routes were dropped before the current import policy ran over them, and the \
+             peer cannot send them again; resetting the session"
+        );
+        self.local_notification_teardown = true;
+        let reason = rustbgpd_wire::notification::encode_shutdown_communication(
+            "import policy change needs the routes again",
+        );
+        self.drive_fsm(Event::AdministrativeReset {
+            reason: Some(reason),
+        })
+        .await;
+    }
+
+    /// The import chain changed under replay that is still running.
+    pub(super) fn restart_retained_replay(&mut self) {
+        if let Some(store) = self.validation_retention.as_mut() {
+            store.restart_walks();
         }
     }
 
@@ -1440,6 +1604,7 @@ impl PeerSession {
             .negotiated
             .as_ref()
             .is_some_and(|negotiated| negotiated.peer_route_refresh);
+        let mut lost = false;
         for (afi, safi) in families {
             let result = if refresh_capable {
                 self.send_route_refresh(afi, safi)
@@ -1447,6 +1612,7 @@ impl PeerSession {
                 Err("peer did not negotiate Route Refresh".to_owned())
             };
             if let Err(error) = result {
+                lost = true;
                 warn!(
                     peer = %self.peer_label,
                     ?afi,
@@ -1455,6 +1621,14 @@ impl PeerSession {
                      queued re-evaluation for this family is lost"
                 );
             }
+        }
+        if let Some(store) = self
+            .validation_retention
+            .as_mut()
+            .filter(|store| store.rule == RetentionRule::All)
+        {
+            // The run loop resets the session: this is the middle of an UPDATE.
+            store.replay_lost |= lost;
         }
     }
 }
@@ -1516,7 +1690,7 @@ mod tests {
         let all: Vec<_> = inside.iter().chain(&outside).copied().collect();
         let store = store(&all);
         let mut got: Vec<_> = store
-            .covered(v4([10, 0, 0, 0], 16))
+            .covered(v4([10, 0, 0, 0], 16), None)
             .map(|(prefix, _)| *prefix)
             .collect();
         got.sort();
@@ -1526,12 +1700,12 @@ mod tests {
 
         let store = store_v6();
         let got: Vec<_> = store
-            .covered(v6("2001:db8::", 32))
+            .covered(v6("2001:db8::", 32), None)
             .map(|(prefix, _)| *prefix)
             .collect();
         assert_eq!(got, vec![v6("2001:db8::", 32), v6("2001:db8:ffff::", 48)]);
-        assert_eq!(store.covered(v6("::", 0)).count(), 3);
-        assert_eq!(store.covered(v4([0, 0, 0, 0], 0)).count(), 0);
+        assert_eq!(store.covered(v6("::", 0), None).count(), 3);
+        assert_eq!(store.covered(v4([0, 0, 0, 0], 0), None).count(), 0);
     }
 
     fn store_v6() -> ValidationRetention {
@@ -1761,6 +1935,7 @@ mod tests {
             while store.has_pending() {
                 let page: Vec<_> = store
                     .take_chunk(REPLAY_CHUNK)
+                    .0
                     .into_iter()
                     .flat_map(|(_, _, keys)| keys)
                     .map(|(key, _)| key)
@@ -1772,6 +1947,92 @@ mod tests {
             assert_eq!(turns, routes as usize / REPLAY_CHUNK + 1);
             assert!(seen.is_sorted_by(|a, b| a < b), "each once, in order");
             assert_eq!(seen.len(), routes as usize);
+        }
+    }
+
+    /// Finding what a validation change covers is bounded per turn like the
+    /// replay itself, whatever the change and however much of the table it
+    /// covers. Everything covered is replayed in the end.
+    ///
+    /// Mutant: collecting the covered routes when the change arrives.
+    #[test]
+    fn a_validation_change_is_looked_up_in_pages() {
+        use rustbgpd_wire::{AsPath, AsPathSegment};
+        const PAGES: usize = 3;
+        let vrp = |addr: u32, len, origin_asn| rustbgpd_rpki::VrpEntry {
+            prefix: IpAddr::V4(Ipv4Addr::from(addr)),
+            prefix_len: len,
+            max_len: 32,
+            origin_asn,
+        };
+        let routes = u32::try_from(PAGES * REPLAY_CHUNK).unwrap();
+        let mut store = ValidationRetention::new(RetentionRule::All, true);
+        for index in 0..routes {
+            let attrs = store.intern(AttrSet::new(vec![PathAttribute::AsPath(AsPath {
+                segments: vec![AsPathSegment::AsSequence(vec![64500, 64501 + index % 2])],
+            })]));
+            store
+                .insert(
+                    (Prefix::V4(Ipv4Prefix::new(Ipv4Addr::from(index), 32)), 0),
+                    attrs,
+                    RetainedReach::Body,
+                    RetainedVerdict::Accepted,
+                    ReceivedAt::now(),
+                )
+                .unwrap();
+        }
+        let aspa = |asn: u32| ValidationDelta::Aspa(Some(Arc::new([asn].into_iter().collect())));
+        let rpki = |entries: Vec<_>| ValidationDelta::Rpki(Some(entries.into()));
+        let all = routes as usize;
+        for (name, delta, covered, most_turns) in [
+            ("full VRP", ValidationDelta::Rpki(None), all, PAGES + 2),
+            ("full ASPA", ValidationDelta::Aspa(None), all, PAGES + 2),
+            ("ASPA, every route", aspa(64500), all, 2 * PAGES + 2),
+            ("ASPA, half", aspa(64501), all / 2, 2 * PAGES + 2),
+            ("ASPA, no route", aspa(64999), 0, PAGES + 2),
+            (
+                "one short VRP",
+                rpki(vec![vrp(0, 0, 1)]),
+                all,
+                2 * PAGES + 2,
+            ),
+            (
+                "a VRP per route",
+                rpki((0..routes).map(|addr| vrp(addr, 32, 1)).collect()),
+                all,
+                2 * PAGES + 2,
+            ),
+            // Looking the same routes up again and again costs more than
+            // replaying them all.
+            (
+                "a hundred VRPs for one prefix",
+                rpki((0..100).map(|asn| vrp(0, 0, asn)).collect()),
+                all,
+                4 * PAGES + 2,
+            ),
+        ] {
+            store.enqueue(&delta);
+            assert!(store.pending.len() <= REPLAY_CHUNK, "{name}");
+            let mut seen = HashSet::new();
+            let mut turns = 0;
+            while store.has_pending() {
+                let before = store.pending.len();
+                let replayed: usize = store
+                    .take_chunk(REPLAY_CHUNK)
+                    .0
+                    .into_iter()
+                    .map(|(_, _, keys)| {
+                        let count = keys.len();
+                        seen.extend(keys.into_iter().map(|(key, _)| key));
+                        count
+                    })
+                    .sum();
+                assert!(replayed <= REPLAY_CHUNK, "{name}");
+                assert!(store.pending.len() <= before + REPLAY_CHUNK, "{name}");
+                turns += 1;
+                assert!(turns <= most_turns, "{name}");
+            }
+            assert_eq!(seen.len(), covered, "{name}");
         }
     }
 
@@ -1836,7 +2097,7 @@ mod tests {
         store.begin_refresh(Afi::Ipv4);
         store.enqueue(&ValidationDelta::Rpki(None));
         assert_eq!(
-            store.take_chunk(REPLAY_CHUNK).len(),
+            store.take_chunk(REPLAY_CHUNK).0.len(),
             0,
             "nothing replayable"
         );

@@ -2232,6 +2232,7 @@ impl PeerSession {
                 if changes_chain {
                     if self.fsm.state() == SessionState::Established {
                         self.record_import_refresh_debt();
+                        self.restart_retained_replay();
                         if install == ImportPolicyInstall::Restore {
                             // Restore is final, not another provisional edit.
                             // Start every family over, including any still owed

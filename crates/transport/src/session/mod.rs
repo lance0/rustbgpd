@@ -3941,9 +3941,8 @@ impl PeerSession {
             let receive_outbound = self.fsm.state() == SessionState::Established
                 && !replay_waiting
                 && self.pending_outbound.is_none();
-            let revalidating = self.revalidation_pending() && !input_parked;
-            let sweeping = self.retention_sweeping();
-            self.publish_retained_routes();
+            let (replaying, sweeping) = self.begin_retention_turn();
+            let revalidating = replaying && !input_parked;
             // Whatever is ready runs between two units of retention work; with
             // nothing ready, the worker thread serves other tasks.
             let after_retention = std::mem::take(&mut retention_ran);

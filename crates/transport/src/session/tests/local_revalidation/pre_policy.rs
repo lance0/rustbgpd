@@ -88,7 +88,7 @@ impl Fixture {
 
     /// Run all queued re-evaluation, as the run loop would.
     async fn drain(&mut self) {
-        while self.session.revalidation_pending() {
+        while self.session.begin_retention_turn().0 {
             self.session.advance_retention(true).await;
         }
     }

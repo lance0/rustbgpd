@@ -3399,6 +3399,7 @@ without the setting, and a peer that cannot do one refuses the change.
 | The peer's own refresh is running | When it ends |
 | A prefix or path limit withheld a route | After a later refresh in which nothing is withheld, or a session reset |
 | The peer sent more routes than are kept | The same |
+| A reload that turned the setting off failed and was rolled back | As when it is turned on for a connected peer |
 
 `rbgp rib received PEER --pre-policy` shows the state of each family with the
 reason and the command that completes it; see the
@@ -3409,7 +3410,10 @@ the session keeps once per distinct set; 1.2 million routes from one peer added
 about 240 MiB in a test. Re-evaluating them makes no further copy. A family
 keeps at most as many routes as its received-prefix limit, or 2,097,152 without
 one (about 420 MiB); above that the family's kept routes are dropped, a warning
-is logged and the session goes on without them.
+is logged and the session goes on without them. If a re-evaluation of them had
+not finished, the daemon requests a route refresh instead, and resets the
+session of a peer that cannot do one: its remaining routes would otherwise stay
+as the previous policy left them.
 `bgp_import_retained_routes{peer}` counts the routes a session keeps and is
 absent while the setting is off.
 

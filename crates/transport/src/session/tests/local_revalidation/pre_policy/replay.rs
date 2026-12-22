@@ -252,14 +252,13 @@ async fn a_second_change_mid_replay_starts_over() {
 
     f.install(deny(&[first])).await.unwrap();
     f.session.advance_retention(true).await;
-    assert_eq!(f.rib_routes().0.len(), REPLAY_CHUNK);
+    let (announced, withdrawn) = f.rib_routes();
+    assert_eq!(announced.len(), REPLAY_CHUNK - 1, "from the first route on");
+    assert_eq!(withdrawn, vec![first]);
     f.replay(V4).await.unwrap();
     f.replay(V6).await.unwrap();
     f.drain().await;
-    let (announced, withdrawn) = f.rib_routes();
-    assert_eq!(announced.len(), 3 * REPLAY_CHUNK - 1);
-    assert_eq!(announced.last(), Some(&last));
-    assert_eq!(withdrawn, vec![first]);
+    assert_eq!(f.rib_routes().0.last(), Some(&last));
     assert!(!owed(&f.session));
 }
 
@@ -337,6 +336,95 @@ async fn an_overflow_mid_replay_asks_the_peer_for_the_rest() {
     assert!(owed(&f.session));
 }
 
+/// A peer that cannot send the dropped input again is reset: the change was
+/// acknowledged, and nothing else would take the rest of its routes off the old
+/// chain. An overflow that costs no replay leaves the session alone, as does
+/// one the peer can make good.
+///
+/// Mutant: logging the loss and going on.
+#[tokio::test]
+async fn an_overflow_that_loses_a_replay_for_good_resets_the_session() {
+    let bound = u32::try_from(2 * REPLAY_CHUNK).unwrap();
+    for (refresh, replaying, resets) in [
+        (false, true, true),
+        (false, false, false),
+        (true, true, false),
+    ] {
+        let mut f = table(2, |config| {
+            config.max_prefix_action = MaxPrefixAction::Warning;
+            config.max_prefixes_received_ipv4 = Some(bound);
+        })
+        .await;
+        let mut negotiated = negotiated_session(65002, false);
+        negotiated.negotiated_families = vec![V4];
+        negotiated.peer_route_refresh = refresh;
+        install_test_negotiated_session(&mut f.session, negotiated);
+        f.install(deny(&[])).await.unwrap();
+        f.replay(V4).await.unwrap();
+        f.session.advance_retention(true).await;
+        if !replaying {
+            f.drain().await;
+        }
+        f.announce(VALID).await;
+        assert_eq!(coverage(&f.session, Afi::Ipv4), Coverage::Overflowed);
+        f.drain().await;
+        assert_eq!(f.session.fsm.state() != SessionState::Established, resets);
+        if refresh {
+            assert_eq!(f.next_refresh_request().await, Some(Afi::Ipv4));
+        } else if resets {
+            let message = read_single_bgp_message(&mut f.server).await;
+            let Message::Notification(sent) = message else {
+                panic!("expected a NOTIFICATION, got {message:?}");
+            };
+            assert_eq!(sent.code, NotificationCode::Cease);
+            assert_eq!(sent.subcode, cease_subcode::ADMINISTRATIVE_RESET);
+            assert!(!f.session.stop_requested, "the session comes back");
+            assert!(!f.session.revalidation_pending());
+        } else {
+            f.assert_wire_silent().await;
+        }
+    }
+}
+
+/// Validation data that changes faster than one pass takes does not hold a
+/// policy change back, in either family: the pass under way ends, and one more
+/// follows for the data that arrived since.
+///
+/// Mutant: every request starting the family over.
+#[tokio::test]
+async fn validation_changes_do_not_starve_a_policy_change() {
+    let mut f = table(3, |_| {}).await;
+    f.session
+        .process_update(ipv6_announce(v6_prefix(1), 0))
+        .await;
+    let last = nth(Afi::Ipv4, 3 * REPLAY_CHUNK - 1).0;
+    let v6 = Prefix::V6(v6_prefix(1));
+    f.rib_routes();
+    f.install(deny(&[last, v6])).await.unwrap();
+    let mut turns = 0;
+    while owed(&f.session) {
+        f.replay(V4).await.unwrap();
+        f.replay(V6).await.unwrap();
+        f.session.advance_retention(true).await;
+        f.rib_routes();
+        turns += 1;
+        assert!(turns <= 10, "one pass of each family is due by now");
+    }
+    for denied in [last, v6] {
+        assert_eq!(store(&f).retained(&(denied, 0)), Some(false));
+    }
+
+    // Whatever a request arrived too late for is run once more.
+    f.drain().await;
+    f.rib_routes();
+    f.replay(V4).await.unwrap();
+    f.session.advance_retention(true).await;
+    f.replay(V4).await.unwrap();
+    f.replay(V4).await.unwrap();
+    f.drain().await;
+    assert_eq!(f.rib_routes().0.len(), 2 * (3 * REPLAY_CHUNK - 1));
+}
+
 /// A connection that ends mid-replay leaves rows of two chains behind, so
 /// graceful restart must not keep them. The next session starts clean.
 #[tokio::test]
@@ -383,6 +471,29 @@ async fn the_setting_turned_off_mid_replay_lets_it_finish() {
         }
         f.assert_wire_silent().await;
     }
+}
+
+/// The input an overflow drops can be the last a turned-off setting waited
+/// for. The other family's goes too.
+///
+/// Mutant: settling the setting only after a replay turn.
+#[tokio::test]
+async fn an_overflow_ends_the_wait_of_a_setting_turned_off() {
+    let mut f = table(2, |config| {
+        config.max_prefix_action = MaxPrefixAction::Warning;
+        config.max_prefixes_received_ipv4 = Some(u32::try_from(2 * REPLAY_CHUNK).unwrap());
+    })
+    .await;
+    f.session
+        .process_update(ipv6_announce(v6_prefix(1), 0))
+        .await;
+    f.install(deny(&[])).await.unwrap();
+    f.replay(V4).await.unwrap();
+    f.session.advance_retention(true).await;
+    f.session.set_retain_pre_policy(false);
+    f.announce(VALID).await;
+    f.drain().await;
+    assert!(f.session.validation_retention.is_none());
 }
 
 /// With the setting off and no RPKI re-evaluation a session has no store at

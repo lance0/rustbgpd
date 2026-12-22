@@ -4445,6 +4445,7 @@ impl PeerManager {
             commands: managed.handle().commands_sender(),
             configured_families: managed.transport_config.peer.families.clone(),
             replay_retained: true,
+            keeps_input: managed.transport_config.retain_pre_policy,
         })
     }
 }
@@ -4456,6 +4457,9 @@ pub(super) struct SoftResetTarget {
     commands: tokio::sync::mpsc::Sender<PeerCommand>,
     configured_families: Vec<(Afi, Safi)>,
     replay_retained: bool,
+    /// With `retain_pre_policy` each family may be replayed from kept input,
+    /// so a peer without Route Refresh can refuse one and accept the next.
+    keeps_input: bool,
 }
 
 impl SoftResetTarget {
@@ -4477,6 +4481,7 @@ impl SoftResetTarget {
         };
 
         let mut refreshed = Vec::with_capacity(target_families.len());
+        let mut unsupported: Vec<(Afi, Safi)> = Vec::new();
         for (afi, safi) in &target_families {
             match PeerHandle::send_route_refresh_with(
                 self.commands.clone(),
@@ -4499,6 +4504,9 @@ impl SoftResetTarget {
                 // that negotiated down. An explicitly requested family still
                 // errors: the caller named it, so it deserves the answer.
                 Err(PeerCommandError::FamilyNotNegotiated { .. }) if refresh_all => {}
+                Err(PeerCommandError::RouteRefreshUnsupported) if self.keeps_input => {
+                    unsupported.push((*afi, *safi));
+                }
                 Err(e) => {
                     warn!(peer = %address, error = %e, "failed to send route refresh");
                     // Conservative by construction: an already-accepted family
@@ -4543,6 +4551,19 @@ impl SoftResetTarget {
             }
         }
 
+        if !unsupported.is_empty() {
+            let error = PeerCommandError::RouteRefreshUnsupported;
+            warn!(peer = %address, families = ?unsupported, ?refreshed, %error, "failed to send route refresh");
+            return Err(SoftResetFailure {
+                error: PeerLifecycleError::Internal(format!(
+                    "send failed: route refresh to {address} for {unsupported:?}: {error}"
+                )),
+                delivery_began: !refreshed.is_empty(),
+                acknowledgement_lost: false,
+                refused: true,
+                session: SoftResetSession::Unsupported,
+            });
+        }
         info!(peer = %address, families = ?refreshed, "soft reset in requested");
         Ok(())
     }
