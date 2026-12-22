@@ -143,6 +143,9 @@ The recipes intentionally expose their direct commands:
 - `just check-bfd` checks the [BFD model](formal/bfd/README.md) with TLC: two
   ends with timer changes, polls, restarts, shutdowns and lost packets. It is
   also optional, requires Java and takes about a minute.
+- `just check-update-groups` checks the [update group model](formal/update-groups/README.md)
+  with TLC: what each client has been sent when it falls behind, reconnects or
+  changes groups. It is also optional, requires Java and takes about a minute.
 - `just test-ignored` runs the `#[ignore]`d receipts that need no privileges,
   extra environment, or release build: the RIB sizing harnesses, the extended
   update-group fault corpus, the policy-set allocation receipts, the
