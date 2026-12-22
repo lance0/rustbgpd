@@ -605,9 +605,10 @@ value 1 is current).
    means RFC 8584 service carving elected this PE DF for some member
    VNIs and non-DF for others. The gate is per *port*, not per VLAN,
    so blocking would break the DF VNIs; the port stays forwarding
-   and only the per-VNI BUM flood flags enforce. The daemon logs a
-   structured warning when entering this state. Single-VNI ESes
-   never hit it.
+   and its flood flags also cover the whole port. Check for a `BUM:`
+   reason on the instance. A shared trunk with conflicting roles floods
+   on both VLANs. [Separate the ports or align the forwarders](../reference/configuration.md#bum-flooding-on-vlan-aware-bridges).
+   The daemon warns when entering this state.
 3. **`apply_bum_enforcement = false`** — observe-only posture; no
    port mutation at all.
 4. **Binding doesn't resolve** — the bound name must currently be a

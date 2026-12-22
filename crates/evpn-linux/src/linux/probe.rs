@@ -780,6 +780,85 @@ mod tests {
     }
 
     #[test]
+    fn vlan_aware_instance_that_is_ready_resolves_bum_suppression() {
+        use rustbgpd_evpn::{
+            BumEnforcementReadiness, BumEnforcementTable, DfRole, EthernetSegmentIdentifier,
+        };
+
+        let inst = instance_with_vlan(100, "br100", "10.0.0.1", 10);
+        let mut instances = EvpnInstanceTable::new();
+        instances.insert(inst.clone()).unwrap();
+        let mut shared = vlan_aware_link(100, 10, "10.0.0.1");
+        shared.vxlan_ports.push(KernelVxlanInfo {
+            ifindex: 201,
+            vni: 200,
+            ..shared.vxlan_ports[0].clone()
+        });
+        shared.vxlan_attach_count = 2;
+        let mut intent = BumEnforcementTable::new();
+        intent.insert(
+            EthernetSegmentIdentifier::new([1; 10]),
+            inst.id,
+            DfRole::NonDf,
+            "br100".into(),
+        );
+        for (mut link, target) in [(shared, 200), (svd_vlan_aware_link(100, 10, true), 300)] {
+            link.port_vlan_inventory.push(KernelBridgePortVlanInfo {
+                ifindex: 7,
+                name: Some("ce7".into()),
+                is_vxlan: false,
+                vlans: vec![vlan_row(10)],
+                vlan_tunnels: vec![],
+            });
+            let mut cache = cache_with("br100", link);
+            cache.bind_local_mac_vlan_attribution(&instances);
+            assert_eq!(probe_one(&inst, &cache), InstanceProbe::Ready);
+            let mut snapshot = crate::KernelSnapshot::new();
+            super::super::snapshot_vlan_targets(&cache, &mut snapshot);
+            snapshot.insert_link(crate::KernelLinkInfo {
+                bridge_name: "br100".into(),
+                vlan_filtering: true,
+                port_vlan_inventory: cache.bridges["br100"].port_vlan_inventory.clone(),
+                ..Default::default()
+            });
+            let rows = crate::build_bum_enforcement_status(&intent, &snapshot);
+            let plan = crate::compute_flag_plan(&rows, &snapshot);
+            assert_eq!(rows[0].readiness, BumEnforcementReadiness::Ready);
+            assert_eq!(rows[0].vxlan_ifindex, Some(target));
+            assert_eq!(
+                plan,
+                [crate::BumPortFlagPlan {
+                    ifindex: 7,
+                    flags: crate::BumPortFlags::suppress_all()
+                }]
+            );
+
+            // An uncovered VLAN in a compressed range cannot be suppressed.
+            let ce = &mut snapshot.links.get_mut("br100").unwrap().port_vlan_inventory[1];
+            ce.vlans[0].flags.range_begin = true;
+            ce.vlans.push(vlan_row(12));
+            ce.vlans[1].flags.range_end = true;
+            let rows = crate::build_bum_enforcement_status(&intent, &snapshot);
+            let plan = crate::compute_flag_plan(&rows, &snapshot);
+            assert_eq!(
+                plan,
+                [crate::BumPortFlagPlan {
+                    ifindex: 7,
+                    flags: crate::BumPortFlags::allow_all()
+                }]
+            );
+            assert!(
+                matches!(&rows[0].readiness, BumEnforcementReadiness::NotReady { reason } if reason.contains("VLAN 11"))
+            );
+
+            cache.older_vlan_rows.insert(7);
+            let mut stale = crate::KernelSnapshot::new();
+            super::super::snapshot_vlan_targets(&cache, &mut stale);
+            assert!(stale.hold_bum_port(7));
+        }
+    }
+
+    #[test]
     fn not_ready_when_multiple_matching_vxlan_ports_for_vlan_aware_binding() {
         let inst = instance_with_vlan(100, "br100", "10.0.0.1", 10);
         let mut link = vlan_aware_link(100, 10, "10.0.0.1");

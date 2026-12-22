@@ -1013,13 +1013,15 @@ struct ActorState {
     /// (timeout or closed reply stream). Port identity lives in
     /// `last_bum_port_names` (retained for both `last_bum_plan` and
     /// `bum_unconfirmed`). Observed flood flags settle or retry the ports in
-    /// this set. A confirmed port trusts `last_bum_plan`, except when it must
-    /// suppress and the kernel reports that it floods (`bum_rewrite`).
+    /// this set. Confirmed suppression and refused trunks also get
+    /// observed-state repair (`bum_rewrite`).
     bum_unconfirmed: BTreeSet<u32>,
-    /// Confirmed suppressed ports that were written again because the kernel
-    /// reported flooding. Paces these rewrites alone, instead of `bum_retry`,
-    /// whether the kernel accepted the last one or not. An entry stays until a
-    /// complete dump shows suppression, or the plan or the port changes.
+    /// Last complete VLAN enforcement verdicts, separate from the topology
+    /// probes that authorize known-unicast writes and cleanup.
+    vlan_bum_failures: BTreeMap<EvpnInstanceId, String>,
+    warned_extra_vlans: BTreeSet<(u32, u16)>,
+    /// Pace repeated drift repairs independently of `bum_retry` until a
+    /// complete dump shows the expected flags or the plan changes.
     bum_rewrite: RetrySchedule<u32>,
     /// Rewrites planned in a row for each port in `bum_rewrite`. Its own count
     /// also grows when a dump proves nothing.
@@ -1410,6 +1412,8 @@ impl ActorState {
             bum_retry: RetrySchedule::new(),
             bum_permanent_failures: BTreeMap::new(),
             bum_unconfirmed: BTreeSet::new(),
+            vlan_bum_failures: BTreeMap::new(),
+            warned_extra_vlans: BTreeSet::new(),
             bum_rewrite: RetrySchedule::new(),
             bum_rewrite_counts: BTreeMap::new(),
             ac_gate_retry: RetrySchedule::new(),
@@ -1964,6 +1968,12 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // churn re-arm permanent failures on other keys.
         let intent: Arc<DataplaneIntent> = self.intent_rx.borrow_and_update().clone();
         self.state.last_intent_generation = intent.generation;
+        if !Arc::ptr_eq(&intent.instances, &self.state.last_probed_instances) {
+            let previous = &self.state.last_probed_instances;
+            self.state
+                .vlan_bum_failures
+                .retain(|&vni, _| previous.get(vni) == intent.instances.get(vni));
+        }
 
         // A probe error is the absence of evidence about every
         // instance, not a `NotReady` verdict: record the accepted
@@ -2419,8 +2429,25 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // Resolve the BUM-enforcement and AC-gate plans against this pass's
         // fresh snapshot, and settle any unconfirmed port writes from earlier
         // passes BEFORE planning new ops. Confirmed BUM ports trust
-        // `last_bum_plan`, apart from `suppressed_ports_that_flood` below.
-        let bum_enforcement = build_bum_enforcement_status(&intent.bum_enforcement, &snapshot);
+        // `last_bum_plan`, apart from `bum_ports_to_rewrite` below.
+        let crate::enforcement::BumResolution {
+            rows: mut bum_enforcement,
+            refused,
+            extra_vlans,
+        } = crate::enforcement::resolve_bum_enforcement(&intent.bum_enforcement, &snapshot);
+        if self.config.apply_bum_enforcement && !snapshot.link_dump_incomplete {
+            for &(ifindex, vlan) in extra_vlans.difference(&self.state.warned_extra_vlans) {
+                tracing::warn!(
+                    ifindex,
+                    vlan,
+                    "port-wide BUM suppression also stops floods on a VLAN without an EVPN instance"
+                );
+            }
+            self.state
+                .warned_extra_vlans
+                .retain(|&(port, _)| snapshot.hold_bum_port(port));
+            self.state.warned_extra_vlans.extend(extra_vlans);
+        }
         let new_bum_plan = crate::bum_filter::compute_flag_plan(&bum_enforcement, &snapshot);
         let ac_resolution =
             crate::ac_gate::resolve_ac_gate_plan(&intent.bum_enforcement, &snapshot);
@@ -2495,20 +2522,27 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 }
             }
         }
-        let bum_rewrites =
-            self.suppressed_ports_that_flood(&snapshot, &port_names, &new_bum_plan, &bum_changes);
-        bum_changes.extend(bum_rewrites.iter().map(|&ifindex| {
-            crate::bum_filter::BumPortFlagPlan {
-                ifindex,
-                flags: crate::bum_filter::BumPortFlags::suppress_all(),
-            }
-        }));
+        let bum_rewrites = self.bum_ports_to_rewrite(
+            &snapshot,
+            &port_names,
+            &new_bum_plan,
+            &bum_changes,
+            &refused,
+        );
+        bum_changes.extend(
+            bum_rewrites
+                .iter()
+                .map(|(&ifindex, &flags)| crate::bum_filter::BumPortFlagPlan { ifindex, flags }),
+        );
         // A restore (an ifindex that left the plan) applies only while
         // the ifindex still names the port it was managed as. A port that
         // vanished, or whose ifindex now belongs to another link, is
         // dropped from the baseline without a kernel write (never on a
         // partial/interrupted link dump).
         bum_changes.retain(|change| {
+            if snapshot.hold_bum_port(change.ifindex) {
+                return false;
+            }
             let restore = !new_bum_plan.iter().any(|p| p.ifindex == change.ifindex);
             let name_mismatch = self
                 .state
@@ -2542,7 +2576,14 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             }
             true
         });
-        if snapshot.link_dump_incomplete && !self.state.bum_unconfirmed.is_empty() {
+        if !self.state.bum_unconfirmed.is_empty()
+            && (snapshot.link_dump_incomplete
+                || self
+                    .state
+                    .bum_unconfirmed
+                    .iter()
+                    .any(|&port| snapshot.hold_bum_port(port)))
+        {
             self.state.bum_retry.defer_due(self.state.now_ms());
         }
         if snapshot.link_dump_incomplete {
@@ -2862,7 +2903,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 // else: failed or unconfirmed → leave last_bum_plan[ifindex]
                 // as-is so the next pass re-evaluates against fresh evidence.
             }
-            for ifindex in bum_rewrites {
+            for ifindex in bum_rewrites.into_keys() {
                 if self.state.bum_unconfirmed.contains(&ifindex)
                     || self.state.bum_permanent_failures.contains_key(&ifindex)
                 {
@@ -2942,6 +2983,13 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             }
             self.state.last_ac_gate_managed = new_managed;
         }
+        self.record_vlan_bum(
+            &intent,
+            &snapshot,
+            &port_names,
+            &applied,
+            &mut bum_enforcement,
+        );
 
         // Gate 9 slice 6c: drive the L3 install pipeline. Pure-
         // function diff computes the ops from
@@ -8370,6 +8418,82 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         last.retain(|id, _| current.contains_key(id));
     }
 
+    fn record_vlan_bum(
+        &mut self,
+        intent: &DataplaneIntent,
+        snapshot: &KernelSnapshot,
+        names: &BTreeMap<u32, &str>,
+        applied: &[AppliedOp],
+        rows: &mut [rustbgpd_evpn::BumEnforcementStatus],
+    ) {
+        use rustbgpd_evpn::BumEnforcementReadiness::{NotReady, Ready};
+        if !self.config.apply_bum_enforcement || snapshot.link_dump_incomplete {
+            return;
+        }
+        self.state.vlan_bum_failures.retain(|&vni, _| {
+            intent
+                .instances
+                .get(vni)
+                .and_then(|i| i.bridge.as_ref())
+                .and_then(|name| snapshot.bum_vlans.get(name))
+                .is_some_and(|v| v.stale)
+        });
+        for row in rows {
+            if intent
+                .instances
+                .get(row.vni)
+                .is_none_or(|i| i.bridge_vlan.is_none())
+                || snapshot.bum_vlans.get(&row.bridge).is_some_and(|v| v.stale)
+            {
+                continue;
+            }
+            let desired = crate::BumPortFlags::for_action(row.action);
+            if row.readiness == Ready
+                && row.ce_port_ifindexes.iter().any(|port| {
+                    self.state.bum_unconfirmed.contains(port)
+                        || self.state.last_bum_plan.get(port) != Some(&desired)
+                        || (desired == crate::BumPortFlags::suppress_all()
+                            && names.get(port).is_some_and(|name| {
+                                snapshot.bridge_ports[*name]
+                                    .flood_flags
+                                    .contradicts(desired)
+                            })
+                            && !applied.iter().any(|op| {
+                                op.kind == DataplaneOpKind::SetBumPortFlags { ifindex: *port }
+                            }))
+                })
+            {
+                row.readiness = NotReady {
+                    reason: "BUM flood flag change not confirmed".into(),
+                };
+            }
+            let NotReady { reason } = &row.readiness else {
+                continue;
+            };
+            // A single-active backup already gates every frame. A desired
+            // block alone is not evidence: require observation or an ACK.
+            if let Some(gate) = intent.bum_enforcement.ac_gate(row.esi)
+                && gate.state.is_blocked()
+                && let Some(port) = snapshot.bridge_ports.get(&gate.interface)
+                && snapshot
+                    .bum_vlans
+                    .get(&row.bridge)
+                    .is_some_and(|v| v.ports.contains(&port.ifindex))
+                && (port.state == Some(crate::ac_gate::BR_STATE_DISABLED)
+                    || applied.iter().any(|op| {
+                        op.kind
+                            == DataplaneOpKind::SetAcPortState {
+                                ifindex: port.ifindex,
+                                blocked: true,
+                            }
+                    }))
+            {
+                continue;
+            }
+            self.state.vlan_bum_failures.insert(row.vni, reason.clone());
+        }
+    }
+
     /// Send a report, dropping it if the daemon-side receiver has gone
     /// away (it shouldn't during normal operation, but it's not worth
     /// crashing the actor over).
@@ -8400,6 +8524,13 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             }
         }
         for row in &mut payload.instance_status {
+            if row.state == InstanceState::Ready
+                && let Some(reason) = self.state.vlan_bum_failures.get(&row.vni)
+            {
+                row.state = InstanceState::NotReady;
+                row.message = Some(format!("BUM: {reason}"));
+                row.bridge_mac = None;
+            }
             if let Some(summary) = by_vni.get(&row.vni) {
                 row.current_apply_failure_count = summary.count;
                 row.latest_permanent_apply_error =
@@ -8660,26 +8791,27 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         false
     }
 
-    /// Confirmed suppressed ports that the kernel reports as flooding and
-    /// that this pass must write again.
+    /// Confirmed ports whose observed flood flags require a rewrite.
     ///
     /// Linux turns flooding on when a port joins a bridge. A port that leaves
     /// its bridge and joins again between two passes keeps its name and
     /// ifindex, so only the observed flags show that its suppression is gone,
-    /// and the CE would receive BUM frames twice. A port planned as `allow_all`
-    /// is left as it is: flags turned off by an operator duplicate nothing.
+    /// and the CE would receive BUM frames twice. Leave operator changes
+    /// to `allow_all` ports alone except on refused trunks: leaving those
+    /// suppressed would also cut off a forwarding VLAN.
     ///
     /// Partly reported flags and incomplete link dumps prove nothing, so they
     /// neither cause a rewrite nor end the tracking of an earlier one.
-    fn suppressed_ports_that_flood(
+    fn bum_ports_to_rewrite(
         &mut self,
         snapshot: &KernelSnapshot,
         port_names: &BTreeMap<u32, &str>,
         new_bum_plan: &[crate::bum_filter::BumPortFlagPlan],
         bum_changes: &[crate::bum_filter::BumPortFlagPlan],
-    ) -> BTreeSet<u32> {
+        refused: &BTreeSet<u32>,
+    ) -> BTreeMap<u32, crate::BumPortFlags> {
         let suppress = crate::bum_filter::BumPortFlags::suppress_all();
-        let mut rewrites = BTreeSet::new();
+        let mut rewrites = BTreeMap::new();
         if !self.config.apply_bum_enforcement {
             return rewrites;
         }
@@ -8689,7 +8821,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             return rewrites;
         }
         let mut waiting = BTreeSet::new();
-        for plan in new_bum_plan.iter().filter(|plan| plan.flags == suppress) {
+        for plan in new_bum_plan
+            .iter()
+            .filter(|plan| plan.flags == suppress || refused.contains(&plan.ifindex))
+        {
             let ifindex = plan.ifindex;
             if bum_changes.iter().any(|change| change.ifindex == ifindex) {
                 continue;
@@ -8706,9 +8841,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     self.state.bum_rewrite.record_failure(ifindex, now_ms);
                     waiting.insert(ifindex);
                 }
-            } else if !observed.matches(suppress) {
-                rewrites.insert(ifindex);
-                if self.state.bum_permanent_failures.contains_key(&ifindex) {
+            } else if !observed.matches(plan.flags) {
+                rewrites.insert(ifindex, plan.flags);
+                if plan.flags != suppress
+                    || self.state.bum_permanent_failures.contains_key(&ifindex)
+                {
                     continue;
                 }
                 let count = self.state.bum_rewrite_counts.entry(ifindex).or_default();
@@ -8727,7 +8864,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 *count = count.saturating_add(1);
             }
         }
-        let tracked = |ifindex: &u32| waiting.contains(ifindex) || rewrites.contains(ifindex);
+        let tracked = |ifindex: &u32| waiting.contains(ifindex) || rewrites.contains_key(ifindex);
         self.state.bum_rewrite.retain(tracked);
         self.state
             .bum_rewrite_counts
@@ -8759,6 +8896,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     ) {
         let bum_keys: Vec<u32> = self.state.bum_unconfirmed.iter().copied().collect();
         for ifindex in bum_keys {
+            if snapshot.hold_bum_port(ifindex) {
+                continue;
+            }
             let recorded_name = self
                 .state
                 .last_bum_port_names
@@ -18425,6 +18565,258 @@ mod accepted_probe_tests {
         let mut intent = DataplaneIntent::empty();
         intent.bum_enforcement = Arc::new(bum);
         intent
+    }
+
+    struct VlanBumFixture {
+        actor: ReconcileActor<crate::in_memory::InMemoryDataplane>,
+        handle: crate::in_memory::InMemoryHandle,
+        intent: watch::Sender<Arc<DataplaneIntent>>,
+        reports: mpsc::Receiver<DataplaneReport>,
+    }
+
+    impl VlanBumFixture {
+        fn mac() -> MacAddress {
+            MacAddress::new([2, 0, 0, 0, 0, 1])
+        }
+
+        fn new(trunk: bool) -> Self {
+            use crate::snapshot::{BumVlans, KernelBridgePortVlanInfo, KernelBridgeVlanInfo};
+            use rustbgpd_evpn::{DfRole, EthernetSegmentIdentifier};
+
+            let dp = crate::in_memory::InMemoryDataplane::new();
+            let handle = dp.handle();
+            let mut links = port_test_bridge_links("br100", vec![]);
+            let link = links.get_mut("br100").unwrap();
+            link.vlan_filtering = true;
+            link.vxlan = None;
+            for (ifindex, name) in [(7, "ce"), (8, "host")] {
+                let vids = if ifindex == 7 && trunk {
+                    vec![1, 10, 20]
+                } else {
+                    vec![1, 10]
+                };
+                link.port_vlan_inventory.push(KernelBridgePortVlanInfo {
+                    ifindex,
+                    name: Some(name.into()),
+                    is_vxlan: false,
+                    vlans: vids
+                        .into_iter()
+                        .map(|vid| KernelBridgeVlanInfo {
+                            vid,
+                            flags: crate::snapshot::KernelBridgeVlanFlags::default(),
+                        })
+                        .collect(),
+                    vlan_tunnels: vec![],
+                });
+                handle.set_bridge_port(name, ifindex, Some(crate::ac_gate::BR_STATE_FORWARDING));
+            }
+            handle.set_links(links);
+            handle.set_vlan_bum_fixture(
+                "br100",
+                BumVlans {
+                    ports: vec![7, 8],
+                    targets: BTreeMap::from([(100, (10, 6)), (200, (20, 6))]),
+                    configured: BTreeSet::from([10, 20]),
+                    stale: false,
+                },
+                Self::mac(),
+            );
+            let mut intent = DataplaneIntent::empty();
+            intent.instances = Arc::new(table([100, 200].map(|id| {
+                handle.set_probe(vni(id), InstanceProbe::Ready);
+                instance(id, "br100").with_bridge_vlan(Some(BridgeVlan::new(id / 10).unwrap()))
+            })));
+            Arc::make_mut(&mut intent.bum_enforcement)
+                .insert(
+                    EthernetSegmentIdentifier::new([1; 10]),
+                    vni(100),
+                    DfRole::NonDf,
+                    "br100".into(),
+                )
+                .port = Some("ce".into());
+            let (intent, rx) = watch::channel(Arc::new(intent));
+            let (tx, reports) = mpsc::channel(16);
+            let mut config = ReconcileActorConfig::for_tests();
+            config.apply_bum_enforcement = true;
+            let actor = ReconcileActor::new(config, dp, rx, tx, CancellationToken::new());
+            Self {
+                actor,
+                handle,
+                intent,
+                reports,
+            }
+        }
+
+        async fn pass(&mut self, ready: bool) -> DataplaneReport {
+            self.actor.reconcile_once_for_test().await;
+            let report = self.reports.recv().await.unwrap();
+            let row = &report.instance_status[0];
+            assert_eq!(row.vni, vni(100));
+            assert_eq!(row.state == InstanceState::Ready, ready, "{row:?}");
+            assert_eq!(row.bridge_mac, ready.then(Self::mac));
+            report
+        }
+
+        fn stale(&self, stale: bool) {
+            let mut vlans = self
+                .handle
+                .kernel_snapshot()
+                .bum_vlans
+                .remove("br100")
+                .unwrap();
+            vlans.stale = stale;
+            self.handle
+                .set_vlan_bum_fixture("br100", vlans, Self::mac());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn vlan_bum_incomplete_reads_preserve_ready_and_refused_instances() {
+        for trunk in [false, true] {
+            let mut f = VlanBumFixture::new(trunk);
+            let ready = !trunk;
+            f.pass(ready).await;
+            let initial = f.handle.bum_port_flags();
+            assert_eq!(initial[&7].broadcast_flood, trunk);
+            assert_eq!(initial[&8], crate::BumPortFlags::allow_all());
+            let writes = f.handle.apply_count();
+            f.handle.inject_probe_dump_failure();
+            f.pass(ready).await;
+            f.handle.inject_snapshot_dump_failure();
+            f.pass(ready).await;
+            f.handle.set_link_dump_incomplete(true);
+            f.pass(ready).await;
+            f.handle.set_link_dump_incomplete(false);
+            f.stale(true);
+            f.pass(ready).await;
+            assert_eq!(f.handle.apply_count(), writes);
+            assert_eq!(f.handle.bum_port_flags(), initial);
+            f.stale(false);
+            f.pass(ready).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn vlan_bum_bound_default_vlan_warns_once_and_failed_suppression_is_not_ready() {
+        use tracing::instrument::WithSubscriber as _;
+        let mut f = VlanBumFixture::new(false);
+        let (sub, warnings) = WarnMessages::new();
+        f.handle.inject_failure_other(
+            Some(DataplaneOp::SetBumPortFlags {
+                ifindex: 7,
+                flags: crate::BumPortFlags::suppress_all(),
+            }),
+            "write failed",
+        );
+        async {
+            let report = f.pass(false).await;
+            assert!(
+                report.instance_status[0]
+                    .message
+                    .as_ref()
+                    .unwrap()
+                    .contains("not confirmed")
+            );
+            tokio::time::advance(Duration::from_secs(1)).await;
+            f.pass(true).await;
+            f.pass(true).await;
+        }
+        .with_subscriber(sub)
+        .await;
+        assert_eq!(
+            f.handle.bum_port_flags()[&7],
+            crate::BumPortFlags::suppress_all()
+        );
+        assert_eq!(
+            warnings
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|m| m.contains("port-wide BUM suppression"))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn vlan_bum_refused_trunk_repairs_leftover_flags_and_drift() {
+        let mut f = VlanBumFixture::new(true);
+        for _ in 0..2 {
+            f.handle.set_bridge_port_with_flags(
+                "ce",
+                7,
+                Some(3),
+                crate::bum_filter::ObservedBumPortFlags::from_flags(
+                    crate::BumPortFlags::suppress_all(),
+                ),
+            );
+            let report = f.pass(false).await;
+            assert!(
+                report.instance_status[0]
+                    .message
+                    .as_ref()
+                    .unwrap()
+                    .contains("VLAN 20")
+            );
+            assert!(
+                f.handle.kernel_snapshot().bridge_ports["ce"]
+                    .flood_flags
+                    .matches(crate::BumPortFlags::allow_all())
+            );
+        }
+        // A resolved port with no instance on VLAN 1 still suppresses;
+        // a configured VLAN 20 without a segment had to keep forwarding.
+        f.intent.send_modify(|intent| {
+            Arc::make_mut(&mut Arc::make_mut(intent).bum_enforcement)
+                .insert(
+                    rustbgpd_evpn::EthernetSegmentIdentifier::new([2; 10]),
+                    vni(200),
+                    rustbgpd_evpn::DfRole::NonDf,
+                    "br100".into(),
+                )
+                .port = Some("ce".into());
+        });
+        f.pass(true).await;
+        assert_eq!(
+            f.handle.bum_port_flags()[&7],
+            crate::BumPortFlags::suppress_all()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn vlan_bum_observe_only_and_confirmed_ac_block_keep_the_svi() {
+        let mut f = VlanBumFixture::new(true);
+        f.actor.config.apply_bum_enforcement = false;
+        f.pass(true).await;
+        assert!(f.handle.bum_port_flags().is_empty());
+
+        for failed in [false, true] {
+            let mut f = VlanBumFixture::new(true);
+            f.intent.send_modify(|intent| {
+                Arc::make_mut(&mut Arc::make_mut(intent).bum_enforcement).set_ac_gate(
+                    rustbgpd_evpn::EthernetSegmentIdentifier::new([1; 10]),
+                    "ce".into(),
+                    rustbgpd_evpn::AcGateState::Blocked,
+                );
+            });
+            if failed {
+                f.handle.inject_failure_other(
+                    Some(DataplaneOp::SetAcPortState {
+                        ifindex: 7,
+                        blocked: true,
+                    }),
+                    "block failed",
+                );
+            }
+            f.pass(!failed).await;
+            tokio::time::advance(Duration::from_secs(1)).await;
+            f.pass(true).await;
+            f.pass(true).await;
+            assert_eq!(
+                f.handle.kernel_snapshot().bridge_ports["ce"].state,
+                Some(crate::ac_gate::BR_STATE_DISABLED)
+            );
+        }
     }
 
     /// An earlier daemon suppressed every CE-facing port of the bridge and was
