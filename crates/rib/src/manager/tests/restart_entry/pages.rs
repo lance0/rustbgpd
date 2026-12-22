@@ -1,0 +1,870 @@
+//! A large restarted table is re-selected in pages of a departure job: work
+//! per poll, what may run between two pages, and what is refused a page.
+
+use super::*;
+use crate::manager::ROUTES_RECEIVED_CHUNK_SIZE as PAGE;
+use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::Poll;
+
+/// One row more than a table that is still re-selected in one turn.
+const LARGE: u32 = 1025;
+const SOURCE_JOB: &str = "source_departure";
+
+/// What the checks read after each actor turn.
+#[derive(Clone, Copy)]
+struct Turn {
+    paging: bool,
+    /// The source's rows, those GR-stale, and those retained in all.
+    rows: [usize; 3],
+    /// `OTHER` has a row at the followed prefix.
+    followed: bool,
+    /// The unrelated prefix has a winner.
+    unrelated: bool,
+    /// `THIRD`'s rows.
+    third: usize,
+}
+
+impl Turn {
+    fn promoted(self) -> usize {
+        self.rows[2] - self.rows[1]
+    }
+}
+
+thread_local! {
+    static TURN: Cell<Turn> = const {
+        Cell::new(Turn { paging: false, rows: [0; 3], followed: false, unrelated: false, third: 0 })
+    };
+    static FOLLOWED: Cell<u32> = const { Cell::new(0) };
+}
+
+fn unrelated() -> Prefix {
+    Prefix::V4(prefix(60_000))
+}
+
+fn observe(manager: &RibManager) {
+    let rows = manager.ribs.get(&peer_v4(SOURCE)).map_or([0; 3], |rib| {
+        let long_lived = rib.iter().filter(|route| route.is_llgr_stale).count();
+        let restarting = rib.gr_stale_family_len(FAMILY);
+        [rib.len(), restarting, restarting + long_lived]
+    });
+    let followed = Prefix::V4(prefix(FOLLOWED.get()));
+    TURN.set(Turn {
+        paging: manager.paging_retention(),
+        rows,
+        followed: manager
+            .ribs
+            .get(&peer_v4(OTHER))
+            .is_some_and(|rib| rib.iter_prefix(&followed).next().is_some()),
+        unrelated: manager.loc_rib.get(&unrelated()).is_some(),
+        third: manager.ribs.get(&peer_v4(THIRD)).map_or(0, AdjRibIn::len),
+    });
+}
+
+/// The actor run by hand, one poll at a time.
+struct Driven {
+    actor: std::pin::Pin<Box<dyn Future<Output = Box<RibManager>>>>,
+    end: Option<Box<RibManager>>,
+    /// Prefixes selected, rows staged and rows promoted: most in one poll,
+    /// and in all.
+    peak: [usize; 3],
+    total: [usize; 3],
+    polls: usize,
+}
+
+impl Driven {
+    fn new(mut manager: RibManager) -> (mpsc::Sender<RibUpdate>, Self) {
+        let (tx, rx) = mpsc::channel(64);
+        manager.rx = rx;
+        manager.actor_turn_check = Some(observe);
+        observe(&manager);
+        let driven = Self {
+            actor: Box::pin(async move { Box::new(Box::pin(manager.run_actor()).await) }),
+            end: None,
+            peak: [0; 3],
+            total: [0; 3],
+            polls: 0,
+        };
+        (tx, driven)
+    }
+
+    async fn poll(&mut self) -> Turn {
+        let staged = || group_work().get("group_staged_key").copied().unwrap_or(0);
+        let before = [selection_work(), staged(), TURN.get().promoted()];
+        let result = std::future::poll_fn(|cx| Poll::Ready(self.actor.as_mut().poll(cx))).await;
+        let after = [selection_work(), staged(), TURN.get().promoted()];
+        for (index, (after, before)) in after.into_iter().zip(before).enumerate() {
+            let work = after.saturating_sub(before);
+            self.peak[index] = self.peak[index].max(work);
+            self.total[index] += work;
+        }
+        self.polls += 1;
+        assert!(self.polls < 20_000, "the actor did not finish");
+        if let Poll::Ready(manager) = result {
+            self.end = Some(manager);
+        }
+        TURN.get()
+    }
+
+    /// Poll until the entry's job is live, and `pages` times more.
+    async fn reach_pages(&mut self, pages: usize) {
+        while !self.poll().await.paging {}
+        for _ in 0..pages {
+            assert!(self.poll().await.paging, "the job ended early");
+        }
+    }
+
+    async fn finish(mut self) -> (Box<RibManager>, [usize; 3], [usize; 3]) {
+        while self.end.is_none() {
+            self.poll().await;
+        }
+        (self.end.unwrap(), self.peak, self.total)
+    }
+}
+
+fn join_long_lived(
+    manager: &mut RibManager,
+    index: u32,
+    long_lived: bool,
+) -> mpsc::Receiver<OutboundRouteUpdate> {
+    let address = client(index);
+    manager.handle_update(RibUpdate::SetPeerExportEncoder {
+        peer: peer_v4(address),
+        session_id: 1,
+        encoder: ReusableExactExportEncoder::new(u64::from(index) + 1, 1),
+    });
+    let (tx, rx) = mpsc::channel(4096);
+    let mut up = peer_up(address, 1, Receives::Winner, tx);
+    let RibUpdate::PeerUp {
+        negotiated_llgr_families,
+        ..
+    } = &mut up
+    else {
+        unreachable!()
+    };
+    if long_lived {
+        *negotiated_llgr_families = ipv4_sendable();
+    }
+    manager.handle_update(up);
+    rx
+}
+
+fn tables(manager: &RibManager) -> Vec<String> {
+    let mut rows: Vec<_> = manager.loc_rib.iter().map(seen).collect();
+    for rib in manager.ribs.values() {
+        rows.extend(rib.iter().map(seen));
+    }
+    rows.sort();
+    rows
+}
+
+/// The source stays the winner of every row, over a path that is long-lived
+/// stale already or with no other path. A receiver with long-lived support
+/// gets each row again, tagged; the others get a withdrawal. Neither the
+/// table nor the client count raises the work of one poll.
+#[tokio::test(start_paused = true)]
+async fn a_source_that_still_wins_is_promoted_in_pages() {
+    let mut measured = Vec::new();
+    for contested in [false, true] {
+        for count in [4096, 16_384] {
+            for clients in [8, 32] {
+                let mut manager = new_manager();
+                let mut out: Vec<_> = (0..clients)
+                    .map(|index| join_long_lived(&mut manager, index, index % 2 == 0))
+                    .collect();
+                announce(&mut manager, SOURCE, rows(SOURCE, count, 100));
+                if contested {
+                    let other = rows(OTHER, count, 50)
+                        .into_iter()
+                        .map(|route| tagged(route, rustbgpd_wire::COMMUNITY_LLGR_STALE))
+                        .collect();
+                    announce(&mut manager, OTHER, other);
+                }
+                for rx in &mut out {
+                    while rx.try_recv().is_ok() {}
+                }
+                let (tx, driven) = Driven::new(manager);
+                tx.try_send(llgr_end(SOURCE)).unwrap();
+                drop(tx);
+                let (end, peak, total) = driven.finish().await;
+                let all = count as usize;
+                // `OTHER` is a receiver too, in a group of its own.
+                let groups = 2 + usize::from(contested);
+                assert_eq!(total, [all, groups * all, all]);
+                assert!((0..count).all(|row| {
+                    let winner = best(&end, row);
+                    winner.peer == peer_v4(SOURCE) && winner.is_llgr_stale
+                }));
+                for (index, rx) in out.iter_mut().enumerate() {
+                    let expected = if index % 2 == 0 { [all, 0] } else { [0, all] };
+                    assert_eq!(rows_sent_once(rx), expected);
+                }
+                assert_paced_fallbacks(&end.metrics, &[]);
+                measured.push((contested, count, clients, peak));
+            }
+        }
+    }
+    assert!(
+        measured.iter().all(|(.., [selected, staged, promoted])| {
+            *selected <= PAGE && *staged <= 3 * PAGE && *promoted <= PAGE
+        }),
+        "(contested, rows, clients, peak [selected, staged, promoted]): {measured:?}"
+    );
+}
+
+/// Tagged rows of the source and withdrawals, each at most once.
+fn rows_sent_once(rx: &mut mpsc::Receiver<OutboundRouteUpdate>) -> [usize; 2] {
+    let (mut sent, mut gone) = (BTreeSet::new(), BTreeSet::new());
+    while let Ok(update) = rx.try_recv().map(delivered) {
+        for (key, _) in update.unicast_withdrawals() {
+            assert!(gone.insert(*key), "withdrawn twice");
+        }
+        for route in update.announce.iter() {
+            assert_eq!(route.peer, peer_v4(SOURCE));
+            assert!(
+                route
+                    .communities()
+                    .contains(&rustbgpd_wire::COMMUNITY_LLGR_STALE)
+            );
+            assert!(sent.insert(route.prefix), "sent twice");
+        }
+    }
+    [sent.len(), gone.len()]
+}
+
+/// A second restart drops the rows the first one kept, unless the ended
+/// session signaled a graceful end. Their prefixes are re-selected in pages.
+#[tokio::test(start_paused = true)]
+async fn a_second_restart_re_selects_deleted_rows_in_pages() {
+    let count = 4096;
+    let run = |full: bool, keep: bool| async move {
+        let mut manager = new_manager();
+        manager.full_restart_entry = full;
+        let mut out = join(&mut manager, 0, Receives::Winner);
+        announce(&mut manager, SOURCE, rows(SOURCE, count, 100));
+        announce(&mut manager, OTHER, rows(OTHER, count / 4, 50));
+        manager.handle_update(restart(SOURCE, 1, 120, 360));
+        drain_source_departure(&mut manager);
+        manager.handle_update(registering_peer_up(peer_v4(SOURCE), 2));
+        let fresh = rows(SOURCE, count, 100).into_iter().step_by(2).collect();
+        manager.handle_update(received(SOURCE, 2, fresh));
+        drain_route_chunks(&mut manager);
+        while out.try_recv().is_ok() {}
+        let mut again = restart(SOURCE, 2, 120, 360);
+        let RibUpdate::PeerGracefulRestart {
+            peer_notification_gr,
+            ..
+        } = &mut again
+        else {
+            unreachable!()
+        };
+        *peer_notification_gr = keep;
+        let (tx, driven) = Driven::new(manager);
+        tx.try_send(again).unwrap();
+        drop(tx);
+        let (end, peak, _) = driven.finish().await;
+        let left = if keep { count } else { count / 2 };
+        assert_eq!(end.ribs[&peer_v4(SOURCE)].len(), left as usize);
+        if !full {
+            assert!(peak[0] <= PAGE && peak[1] <= PAGE, "{peak:?}");
+            assert_paced_fallbacks(&end.metrics, &[]);
+        }
+        let mut wire = BTreeMap::new();
+        while let Ok(update) = out.try_recv().map(delivered) {
+            for (key, _) in update.unicast_withdrawals() {
+                wire.insert(*key, None);
+            }
+            for route in update.announce.iter() {
+                wire.insert(route.prefix, Some(route.peer));
+            }
+        }
+        (tables(&end), wire)
+    };
+    for keep in [false, true] {
+        let (reference, paged) = (run(true, keep).await, run(false, keep).await);
+        // The full entry may send a winner again that did not change.
+        assert_eq!(paged.0, reference.0, "keep={keep}");
+        let withdrawn = |wire: &BTreeMap<Prefix, Option<PeerId>>| {
+            wire.values().filter(|winner| winner.is_none()).count()
+        };
+        // Every second row left, and `OTHER` has a quarter of those.
+        let expected = if keep { 0 } else { count as usize * 3 / 8 };
+        assert_eq!(
+            [withdrawn(&paged.1), withdrawn(&reference.1)],
+            [expected; 2]
+        );
+    }
+}
+
+/// A small table is promoted in the first turn, also when the session's own
+/// advertised-route table is large and leaves a job that frees it.
+#[tokio::test(start_paused = true)]
+async fn a_small_table_is_promoted_beside_a_large_private_table() {
+    let mut manager = new_manager();
+    let (outbound, _rx) = mpsc::channel(4096);
+    manager.handle_update(peer_up(SOURCE, 1, Receives::AddPath, outbound));
+    announce(&mut manager, OTHER, rows(OTHER, 8192, 100));
+    announce(&mut manager, SOURCE, rows(SOURCE, 8, 200));
+    manager.handle_update(llgr_end(SOURCE));
+    assert!(manager.source_departure.is_some() && !manager.paging_retention());
+    assert_eq!(
+        manager.ribs[&peer_v4(SOURCE)]
+            .iter()
+            .filter(|route| route.is_llgr_stale)
+            .count(),
+        8
+    );
+    assert!((0..8).all(|row| best(&manager, row).peer == peer_v4(OTHER)));
+    drain_source_departure(&mut manager);
+}
+
+/// A restart that promotes when its timer ends.
+fn then_long_lived() -> RibUpdate {
+    let mut end = llgr_end(SOURCE);
+    let RibUpdate::PeerGracefulRestart {
+        restart_time,
+        gr_families,
+        ..
+    } = &mut end
+    else {
+        unreachable!()
+    };
+    *restart_time = 60;
+    *gr_families = ipv4_sendable();
+    end
+}
+
+/// The restart timer promotes in pages while the source is away. Once the
+/// source has a session again, the job would leave it out as a receiver, so
+/// the table is promoted in one turn, and counted.
+#[tokio::test(start_paused = true)]
+async fn the_restart_timer_promotes_in_pages_while_the_source_is_away() {
+    for returned in [false, true] {
+        let mut manager = new_manager();
+        let _out = join(&mut manager, 0, Receives::Winner);
+        announce(&mut manager, SOURCE, rows(SOURCE, 4096, 100));
+        manager.handle_update(then_long_lived());
+        drain_source_departure(&mut manager);
+        if returned {
+            manager.handle_update(registering_peer_up(peer_v4(SOURCE), 2));
+        }
+        let (tx, mut driven) = Driven::new(manager);
+        assert_eq!(driven.poll().await.rows, [4096, 4096, 4096]);
+        // The return replaced the restart time with the wait for End-of-RIB.
+        let wait = if returned { 361 } else { 61 };
+        tokio::time::advance(Duration::from_secs(wait)).await;
+        while driven.poll().await.rows[1] != 0 {}
+        assert_eq!(TURN.get().promoted(), 4096);
+        drop(tx);
+        let (end, peak, _) = driven.finish().await;
+        assert!((0..4096).all(|row| best(&end, row).is_llgr_stale));
+        let deadline = (peer_v4(SOURCE), Afi::Ipv4, Safi::Unicast);
+        assert!(end.llgr_stale_deadlines.contains_key(&deadline));
+        if returned {
+            assert_eq!(peak[2], 4096);
+            let counted = [(SOURCE_JOB, "ineligible_shape", 1.0)];
+            assert_paced_fallbacks(&end.metrics, &counted);
+        } else {
+            assert!(peak[0] <= PAGE && peak[2] <= PAGE, "{peak:?}");
+            assert_paced_fallbacks(&end.metrics, &[]);
+        }
+    }
+}
+
+/// Timers that fall due between two pages run after the last page: the
+/// long-lived stale time of the entry itself, and another peer's restart.
+#[tokio::test(start_paused = true)]
+async fn a_timer_due_between_pages_waits_for_the_last_page() {
+    let mut manager = new_manager();
+    let _out = join(&mut manager, 0, Receives::Winner);
+    announce(&mut manager, SOURCE, rows(SOURCE, 8192, 100));
+    announce(&mut manager, THIRD, vec![make_route(prefix(60_000), THIRD)]);
+    manager.handle_update(restart(THIRD, 1, 1, 360));
+    let (tx, mut driven) = Driven::new(manager);
+    tx.try_send(llgr_end(SOURCE)).unwrap();
+    driven.reach_pages(3).await;
+    tokio::time::advance(Duration::from_secs(20)).await;
+    loop {
+        let turn = driven.poll().await;
+        if !turn.paging {
+            break;
+        }
+        assert_eq!(turn.rows[0], 8192, "swept between two pages");
+        assert!(turn.unrelated, "another peer expired between two pages");
+    }
+    loop {
+        let turn = driven.poll().await;
+        if turn.rows[0] == 0 && !turn.unrelated {
+            break;
+        }
+    }
+    drop(tx);
+    let (end, ..) = driven.finish().await;
+    assert_eq!(end.loc_rib.len(), 0);
+}
+
+/// The source's row at the prefix an UPDATE shares.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Row {
+    Kept,
+    /// Tagged `NO_LLGR`: its page removes it.
+    Tagged,
+    /// Left stale by an earlier restart: the first turn removes it.
+    StaleBefore,
+}
+
+/// An UPDATE for a prefix the source has nothing on runs between two pages.
+/// One that shares a prefix waits for the whole job, whether the page of
+/// that prefix is past or to come, and also when the entry removed the row,
+/// in its page or in the first turn.
+/// A later UPDATE of the same peer waits behind it. One of another peer does
+/// not.
+#[tokio::test(start_paused = true)]
+async fn an_update_runs_between_pages_unless_it_shares_a_prefix() {
+    let count = 8192;
+    for conflict in [None, Some(0), Some(2047), Some(count - 1)] {
+        for state in [Row::Kept, Row::Tagged, Row::StaleBefore] {
+            FOLLOWED.set(conflict.unwrap_or(0));
+            let mut manager = new_manager();
+            let _out = join(&mut manager, 0, Receives::Winner);
+            let mut routes = rows(SOURCE, count, 100);
+            if let (Some(row), Row::Tagged) = (conflict, state) {
+                let row = &mut routes[row as usize];
+                *row = tagged(row.clone(), rustbgpd_wire::COMMUNITY_NO_LLGR);
+            }
+            announce(&mut manager, SOURCE, routes.clone());
+            let mut end = llgr_end(SOURCE);
+            if state == Row::StaleBefore {
+                manager.handle_update(restart(SOURCE, 1, 120, 360));
+                drain_source_departure(&mut manager);
+                manager.handle_update(registering_peer_up(peer_v4(SOURCE), 2));
+                if let Some(row) = conflict {
+                    routes.remove(row as usize);
+                }
+                manager.handle_update(received(SOURCE, 2, routes));
+                drain_route_chunks(&mut manager);
+                let RibUpdate::PeerGracefulRestart { session_id, .. } = &mut end else {
+                    unreachable!()
+                };
+                *session_id = 2;
+            }
+            for other in [OTHER, THIRD] {
+                register_test_peer(&mut manager, peer_v4(other), 1);
+            }
+            let (tx, mut driven) = Driven::new(manager);
+            tx.try_send(end).unwrap();
+            // The pages of the first two rows are over, the last is to come.
+            while driven.poll().await.promoted() < 4 * PAGE {}
+            assert!(TURN.get().paging && TURN.get().promoted() < 7 * PAGE);
+            for row in conflict.into_iter().chain([60_000]) {
+                let route = make_route(prefix(row), OTHER);
+                tx.try_send(received(OTHER, 1, vec![route])).unwrap();
+            }
+            let route = make_route(prefix(60_001), THIRD);
+            tx.try_send(received(THIRD, 1, vec![route])).unwrap();
+            drop(tx);
+            let (mut overtook, mut third_overtook) = (false, false);
+            while driven.end.is_none() {
+                let turn = driven.poll().await;
+                overtook |= turn.paging && turn.unrelated;
+                third_overtook |= turn.paging && turn.third > 0;
+                assert!(
+                    !(turn.paging && turn.followed),
+                    "row {conflict:?} {state:?} changed before the last page"
+                );
+            }
+            assert_eq!(overtook, conflict.is_none(), "{conflict:?} {state:?}");
+            assert!(third_overtook, "{conflict:?} {state:?}");
+            let end = driven.end.unwrap();
+            for row in conflict.into_iter().chain([60_000]) {
+                assert_eq!(best(&end, row).peer, peer_v4(OTHER));
+            }
+        }
+    }
+}
+
+/// A queue that never runs empty does not hold the pages back.
+#[tokio::test(start_paused = true)]
+async fn sustained_updates_do_not_hold_the_pages_back() {
+    let mut taken = Vec::new();
+    for busy in [false, true] {
+        let mut manager = new_manager();
+        let _out = join(&mut manager, 0, Receives::Winner);
+        announce(&mut manager, SOURCE, rows(SOURCE, 16_384, 100));
+        announce(&mut manager, OTHER, rows(OTHER, 16_384, 50));
+        let (tx, mut driven) = Driven::new(manager);
+        tx.try_send(restart(SOURCE, 1, 120, 360)).unwrap();
+        driven.reach_pages(0).await;
+        let first = driven.polls;
+        let mut accepted = 0;
+        let mut turn = TURN.get();
+        while turn.paging {
+            let update = |accepted: u32| {
+                let route = make_route(prefix(20_000 + accepted % 1000), OTHER);
+                received(OTHER, 1, vec![route])
+            };
+            while busy && tx.try_send(update(accepted)).is_ok() {
+                accepted += 1;
+            }
+            turn = driven.poll().await;
+        }
+        taken.push(driven.polls - first);
+        assert_eq!(accepted > 64, busy, "updates run between the pages");
+        drop(tx);
+        driven.finish().await;
+    }
+    // One seam admits one UPDATE, which takes a few polls of its own.
+    assert!(taken[1] <= 8 * taken[0], "polls [idle, busy]: {taken:?}");
+}
+
+/// A read of the restarting family waits for the last page and then sees all
+/// of it. A read of another family does not wait.
+#[tokio::test(start_paused = true)]
+async fn a_read_of_the_family_waits_for_the_last_page() {
+    let mut manager = new_manager();
+    let (queries, query_rx) = mpsc::channel(8);
+    manager.query_rx = query_rx;
+    let _out = join(&mut manager, 0, Receives::Winner);
+    announce(&mut manager, SOURCE, rows(SOURCE, 8192, 100));
+    let (tx, mut driven) = Driven::new(manager);
+    tx.try_send(llgr_end(SOURCE)).unwrap();
+    driven.reach_pages(2).await;
+    let lookup = |prefix| {
+        let (reply, response) = oneshot::channel();
+        queries
+            .try_send(RibUpdate::LookupBestPath { prefix, reply })
+            .unwrap();
+        response
+    };
+    let v6 = Prefix::V6(Ipv6Prefix::new("2001:db8::".parse().unwrap(), 32));
+    let mut other = lookup(v6);
+    let mut held = lookup(Prefix::V4(prefix(8191)));
+    let (reply, mut list) = oneshot::channel();
+    queries
+        .try_send(RibUpdate::QueryBestRoutes {
+            deadline: tokio::time::Instant::now() + Duration::from_secs(60),
+            reply,
+        })
+        .unwrap();
+    let mut early = false;
+    while driven.poll().await.paging {
+        // Reads are offered by the clock.
+        tokio::time::advance(Duration::from_millis(5)).await;
+        early |= other.try_recv().is_ok();
+        assert!(held.try_recv().is_err() && list.try_recv().is_err());
+    }
+    assert!(early, "an IPv6 lookup waited for an IPv4 restart");
+    let (mut found, mut listed) = (None, None);
+    while found.is_none() || listed.is_none() {
+        found = found.or_else(|| held.try_recv().ok());
+        listed = listed.or_else(|| list.try_recv().ok());
+        driven.poll().await;
+    }
+    assert!(found.unwrap().is_some());
+    let listed = listed.unwrap();
+    assert_eq!(listed.len(), 8192);
+    assert!(listed.iter().all(|route| route.is_llgr_stale));
+    drop((tx, queries));
+    driven.finish().await;
+}
+
+/// A receiver that takes nothing does not hold the job, and catches up.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_receiver_catches_up_after_the_pages() {
+    fn read(rx: &mut mpsc::Receiver<OutboundRouteUpdate>, held: &mut BTreeSet<Prefix>) -> usize {
+        while let Ok(update) = rx.try_recv().map(delivered) {
+            for (key, _) in update.unicast_withdrawals() {
+                held.remove(key);
+            }
+            held.extend(update.announce.iter().map(|route| route.prefix));
+        }
+        held.len()
+    }
+    let mut manager = new_manager();
+    let _reads = join(&mut manager, 0, Receives::Winner);
+    let (outbound, mut stalled) = mpsc::channel(1);
+    manager.handle_update(peer_up(client(1), 1, Receives::Winner, outbound));
+    while stalled.try_recv().is_ok() {}
+    announce(&mut manager, SOURCE, rows(SOURCE, 8192, 100));
+    let (tx, mut driven) = Driven::new(manager);
+    let mut held = BTreeSet::new();
+    while read(&mut stalled, &mut held) != 8192 {
+        driven.poll().await;
+        tokio::time::advance(Duration::from_millis(50)).await;
+    }
+    tx.try_send(llgr_end(SOURCE)).unwrap();
+    driven.reach_pages(0).await;
+    while driven.poll().await.paging {}
+    assert_ne!(read(&mut stalled, &mut held), 0, "one message was queued");
+    while read(&mut stalled, &mut held) != 0 {
+        driven.poll().await;
+        tokio::time::advance(Duration::from_millis(50)).await;
+    }
+    drop(tx);
+    driven.finish().await;
+}
+
+/// Shutdown that begins between two pages answers after the last one, with
+/// every withdrawal queued.
+#[tokio::test(start_paused = true)]
+async fn shutdown_between_pages_finishes_them() {
+    let mut manager = new_manager();
+    let mut out = join(&mut manager, 0, Receives::Winner);
+    announce(&mut manager, SOURCE, rows(SOURCE, 8192, 100));
+    while out.try_recv().is_ok() {}
+    let (tx, mut driven) = Driven::new(manager);
+    tx.try_send(llgr_end(SOURCE)).unwrap();
+    driven.reach_pages(2).await;
+    let (reply, mut closed) = oneshot::channel();
+    tx.try_send(RibUpdate::BeginClose { reply }).unwrap();
+    while driven.poll().await.paging {
+        assert!(closed.try_recv().is_err(), "closed between two pages");
+    }
+    while closed.try_recv().is_err() {
+        driven.poll().await;
+    }
+    assert_eq!(rows_sent_once(&mut out), [0, 8192]);
+    drop(tx);
+    driven.finish().await;
+}
+
+/// Loc-RIB monitoring reports each winner's staleness, so the pages re-select
+/// every row and report as much as the full entry does.
+#[tokio::test(start_paused = true)]
+async fn loc_rib_monitoring_gets_every_row_from_the_pages() {
+    let run = |full: bool| async move {
+        let mut manager = new_manager();
+        manager.full_restart_entry = full;
+        announce(&mut manager, SOURCE, rows(SOURCE, 4096, 100));
+        let (monitor, mut events) = mpsc::channel(8192);
+        manager.bmp_tx = Some(monitor);
+        let (tx, driven) = Driven::new(manager);
+        tx.try_send(restart(SOURCE, 1, 120, 360)).unwrap();
+        drop(tx);
+        let (_end, peak, total) = driven.finish().await;
+        assert_eq!(total[0], 4096);
+        assert_eq!(peak[0], if full { 4096 } else { PAGE });
+        std::iter::from_fn(|| events.try_recv().ok()).count()
+    };
+    let (reference, paged) = (run(true).await, run(false).await);
+    assert!(reference >= 4096, "{reference}");
+    assert_eq!(paged, reference);
+}
+
+/// Enter retention with `end` and check how it is counted: a large table
+/// that `cause` keeps out of the pages once, and any other table never.
+fn check_counted(name: &str, mut manager: RibManager, end: RibUpdate, cause: Option<&str>) {
+    let count = manager.ribs[&peer_v4(SOURCE)].unicast_lens()[0];
+    manager.handle_update(end);
+    let paged = manager.paging_retention();
+    assert_eq!(paged, cause.is_none() && count > PAGE, "{name}");
+    let stale = manager.ribs[&peer_v4(SOURCE)].gr_stale_family_len(FAMILY);
+    assert_eq!(stale, count, "{name}");
+    drain_source_departure(&mut manager);
+    let counted: Vec<_> = cause
+        .map(|cause| (SOURCE_JOB, cause, 1.0))
+        .into_iter()
+        .collect();
+    assert_paced_fallbacks(&manager.metrics, &counted);
+}
+
+/// `manager` with `count` rows of the source.
+fn holding(mut manager: RibManager, count: u32) -> RibManager {
+    manager.outbound_row_credit_override = None;
+    announce(&mut manager, SOURCE, rows(SOURCE, count, 100));
+    manager
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_large_table_in_one_turn_is_counted_once() {
+    let end = || restart(SOURCE, 1, 120, 360);
+    check_counted("one page", holding(new_manager(), LARGE - 1), end(), None);
+    check_counted("pages", holding(new_manager(), LARGE), end(), None);
+
+    let held = super::super::selection_deferral_dirty_rtbh::manager_with_dormant_waiter();
+    let cause = Some("selection_release");
+    check_counted("selection hold", holding(held, LARGE), end(), cause);
+
+    let cause = Some("ineligible_shape");
+    let definitions = crate::ConditionalAdvertisementSet {
+        definitions: vec![super::super::conditional_advertisement::absent_if(
+            Duration::from_secs(1),
+        )],
+        attachments: BTreeMap::new(),
+    };
+    let conditional = new_manager().with_conditional_advertisements(definitions);
+    check_counted("conditional", holding(conditional, LARGE), end(), cause);
+    let validation = new_manager().with_flowspec_validation(65_000);
+    check_counted("validation", holding(validation, LARGE), end(), cause);
+
+    let mut flowspec = holding(new_manager(), LARGE);
+    let mut update = received(SOURCE, 1, Vec::new());
+    let RibUpdate::RoutesReceived {
+        flowspec_announced, ..
+    } = &mut update
+    else {
+        unreachable!()
+    };
+    flowspec_announced.push(make_flowspec_route(SOURCE));
+    flowspec.handle_update(update);
+    drain_route_chunks(&mut flowspec);
+    check_counted("another table", flowspec, end(), cause);
+
+    let mut leaves = holding(new_manager(), LARGE);
+    let v6 = Route {
+        prefix: Prefix::V6(Ipv6Prefix::new("2001:db8::".parse().unwrap(), 32)),
+        ..make_route(prefix(0), SOURCE)
+    };
+    leaves.handle_update(received(SOURCE, 1, vec![v6]));
+    drain_route_chunks(&mut leaves);
+    check_counted("a family that leaves", leaves, end(), cause);
+}
+
+/// The two entries the job cannot take: one inside a registration, and one
+/// that finds the job at work. The queue keeps a second entry behind the
+/// first, so the last check calls the handler directly.
+#[tokio::test(start_paused = true)]
+async fn a_replacement_and_a_busy_job_are_counted_once() {
+    let mut replaced = holding(new_manager(), LARGE);
+    replaced.handle_update(restart(SOURCE, 1, 120, 360));
+    drain_source_departure(&mut replaced);
+    replaced.handle_update(registering_peer_up(peer_v4(SOURCE), 2));
+    replaced.handle_update(received(SOURCE, 2, rows(SOURCE, LARGE, 100)));
+    drain_route_chunks(&mut replaced);
+    let mut replacement = registering_peer_up(peer_v4(SOURCE), 3);
+    let RibUpdate::PeerUp { supersedes, .. } = &mut replacement else {
+        unreachable!()
+    };
+    *supersedes = std::num::NonZero::new(2);
+    let cause = Some("ineligible_shape");
+    check_counted("a replacement", replaced, replacement, cause);
+
+    let mut busy = holding(new_manager(), LARGE);
+    announce(&mut busy, OTHER, rows(OTHER, LARGE, 50));
+    busy.handle_update(restart(OTHER, 1, 120, 360));
+    assert!(busy.paging_retention());
+    busy.handle_update(restart(SOURCE, 1, 120, 360));
+    assert_paced_fallbacks(&busy.metrics, &[(SOURCE_JOB, "slot_busy", 1.0)]);
+    let owner = busy.source_departure.as_ref().unwrap().source;
+    assert_eq!(owner, peer_v4(OTHER));
+    drain_source_departure(&mut busy);
+    for source in [SOURCE, OTHER] {
+        let stale = busy.ribs[&peer_v4(source)].gr_stale_family_len(FAMILY);
+        assert_eq!(stale, LARGE as usize);
+    }
+    assert!((0..LARGE).all(|row| best(&busy, row).is_stale));
+}
+
+/// A page counts paths, not prefixes. A prefix goes to the next page if the
+/// rest of this one cannot take it whole, and one that lost a path counts
+/// those it still has. Only a prefix larger than a page exceeds it, alone.
+#[tokio::test(start_paused = true)]
+async fn a_page_counts_every_path_of_its_prefixes() {
+    let paths = |row: u32, ids: std::ops::Range<u32>| {
+        ids.map(move |path_id| Route {
+            path_id,
+            ..make_route_with_lp(prefix(row), SOURCE, 100)
+        })
+    };
+    let mut measured = Vec::new();
+    for (many, lost, longest) in [(900, false, PAGE), (1500, false, 1500), (3, true, PAGE)] {
+        let mut manager = new_manager();
+        let _out = join(&mut manager, 0, Receives::Winner);
+        let mut end = llgr_end(SOURCE);
+        let routes: Vec<_> = if lost {
+            // The first restart keeps path 0. The next session does not send
+            // it again, so the second restart removes it.
+            announce(&mut manager, SOURCE, rows(SOURCE, 4096, 100));
+            manager.handle_update(restart(SOURCE, 1, 120, 360));
+            drain_source_departure(&mut manager);
+            manager.handle_update(registering_peer_up(peer_v4(SOURCE), 2));
+            let RibUpdate::PeerGracefulRestart { session_id, .. } = &mut end else {
+                unreachable!()
+            };
+            *session_id = 2;
+            (0..4096).flat_map(|row| paths(row, 1..1 + many)).collect()
+        } else {
+            register_test_peer(&mut manager, peer_v4(SOURCE), 1);
+            (0..2047)
+                .flat_map(|row| paths(row, 0..if row == 1023 { many } else { 1 }))
+                .collect()
+        };
+        let expected = routes.len();
+        manager.handle_update(received(SOURCE, 1 + u64::from(lost), routes));
+        drain_route_chunks(&mut manager);
+        let (tx, driven) = Driven::new(manager);
+        tx.try_send(end).unwrap();
+        drop(tx);
+        let (end, peak, total) = driven.finish().await;
+        assert_eq!(end.ribs[&peer_v4(SOURCE)].len(), expected);
+        assert_eq!(total[2], expected, "many={many} lost={lost}");
+        assert_paced_fallbacks(&end.metrics, &[]);
+        measured.push((many, lost, peak[2], longest));
+    }
+    assert!(
+        measured.iter().all(|(.., most, longest)| most <= longest),
+        "(paths, second restart, most promoted in one poll, allowed): {measured:?}"
+    );
+}
+
+/// Rejected routes of every receiver that one session end reads again.
+async fn rejections_read(clients: u32, full: bool, end: RibUpdate) -> usize {
+    let mut manager = new_manager();
+    manager.full_restart_entry = full;
+    let _out: Vec<_> = (0..clients)
+        .map(|index| join(&mut manager, index, Receives::Winner))
+        .collect();
+    announce(&mut manager, SOURCE, rows(SOURCE, 4096, 100));
+    let rejected: Vec<_> = (10_000..10_100)
+        .map(|row| make_route(prefix(row), OTHER))
+        .collect();
+    let keys: Vec<_> = rejected
+        .iter()
+        .map(|route| crate::update::ExactExportKey::Unicast(route.prefix, 0))
+        .collect();
+    announce(&mut manager, OTHER, rejected);
+    for index in 0..clients {
+        for key in &keys {
+            manager.set_exact_export_rejection(peer_v4(client(index)), key.clone(), true);
+        }
+    }
+    let read = Arc::new(AtomicUsize::new(0));
+    manager.replacement_readiness_test_hook = Some(Arc::new({
+        let read = Arc::clone(&read);
+        move |stage| {
+            let step = usize::from(stage == "exact_rejection_retirement");
+            read.fetch_add(step, Ordering::Relaxed);
+        }
+    }));
+    let (tx, driven) = Driven::new(manager);
+    tx.try_send(end).unwrap();
+    drop(tx);
+    let (end, ..) = driven.finish().await;
+    let held = |index| end.peer_unexportable[&peer_v4(client(index))].len();
+    assert!((0..clients).all(|index| held(index) == keys.len()));
+    read.load(Ordering::Relaxed)
+}
+
+/// A restart keeps its routes, so its last turn leaves the rejected routes
+/// of the receivers alone, as an entry in one turn does. The sweep that ends
+/// the retention reads them.
+#[tokio::test(start_paused = true)]
+async fn the_last_page_reads_no_rejected_route() {
+    let mut read = Vec::new();
+    for clients in [8, 32] {
+        for full in [true, false] {
+            for end in [restart(SOURCE, 1, 120, 360), llgr_end(SOURCE)] {
+                read.push(rejections_read(clients, full, end).await);
+            }
+        }
+        let down = RibUpdate::PeerDown {
+            peer: peer_v4(SOURCE),
+            session_id: 1,
+        };
+        eprintln!(
+            "session down, {clients} clients: {}",
+            rejections_read(clients, false, down).await
+        );
+    }
+    assert_eq!(read, [0; 8], "(8, 32 clients) x (one turn, pages)");
+}

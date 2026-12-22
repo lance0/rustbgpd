@@ -1,10 +1,14 @@
 //! An ordinary unicast departure selects routes from its detached source in
 //! physical slot pages. The actor distributes changes over key/member pages. A shared stage
 //! owns the actor until its last member has consumed the previous group state.
+//!
+//! A source whose routes stay, stale, runs the same job. Its table stays in
+//! place, and each page re-selects the next prefixes of it.
 
 use rustbgpd_telemetry::metrics::RibActorWorkUnit;
 
 use super::distribution::ReleaseDistribution;
+use super::graceful_restart::RetentionPages;
 use super::helpers::{LOCAL_PEER, prefix_family, unicast_deferral_exempt};
 use super::initial_member_replay::PacedFallbackCause;
 use super::intake::{RouteInput, operation};
@@ -123,6 +127,36 @@ enum Page {
     },
 }
 
+/// Unicast rows a departure selects in pages.
+enum SourceInput {
+    Detached(Box<AdjRibIn>),
+    Retained {
+        removed: HashSet<Prefix>,
+        promote: Vec<(Afi, Safi)>,
+    },
+}
+
+impl SourceInput {
+    /// The job's detached table, retained pages and retired prefixes.
+    fn into_parts(
+        self,
+    ) -> (
+        Option<Box<AdjRibIn>>,
+        Option<Box<RetentionPages>>,
+        Vec<Prefix>,
+    ) {
+        match self {
+            Self::Detached(rib) => (Some(rib), None, Vec::new()),
+            Self::Retained { removed, promote } => {
+                let mut removed: Vec<_> = removed.into_iter().collect();
+                removed.sort_unstable();
+                let pages = RetentionPages::new(promote);
+                (None, Some(Box::new(pages)), removed)
+            }
+        }
+    }
+}
+
 pub(super) struct SourceDeparture {
     pub(super) source: PeerId,
     /// Nonordinary resets have a terminal action and take one unit per poll.
@@ -137,6 +171,8 @@ pub(super) struct SourceDeparture {
     // lookahead can prove a new unicast message independent in O(message rows).
     affected: HashSet<Prefix>,
     detached: Option<Box<AdjRibIn>>,
+    // The source's table stays in the manager. Exclusive with `detached`.
+    retention: Option<Box<RetentionPages>>,
     // Sorted keys removed from the trie. A parked UPDATE needs the exact
     // original source footprint through the final admission seam.
     retired_prefixes: Vec<Prefix>,
@@ -170,6 +206,7 @@ impl SourceDeparture {
             peers: Vec::new(),
             affected: HashSet::new(),
             detached: None,
+            retention: None,
             retired_prefixes: Vec::new(),
             best: HashSet::new(),
             held: HashSet::new(),
@@ -185,6 +222,11 @@ impl SourceDeparture {
             page_rows: 0,
             progress: 0,
         }
+    }
+
+    /// Whether some of the source's prefixes have not been selected yet.
+    fn input_pending(&self) -> bool {
+        self.detached.is_some() || self.retention.as_ref().is_some_and(|work| !work.done)
     }
 
     pub(super) fn holds_family(&self, family: (Afi, Safi)) -> bool {
@@ -211,7 +253,8 @@ impl SourceDeparture {
         // observation, even when the wider page could consume the remainder.
         // Another source-input page already guarantees a seam after these keys.
         let seam = !matches!(self.primary, PrimaryTurn::Fenced)
-            && self.detached.as_ref().is_none_or(|rib| rib.is_empty());
+            && self.detached.as_ref().is_none_or(|rib| rib.is_empty())
+            && self.retention.as_ref().is_none_or(|work| work.done);
         let private_width =
             (QUIET_PAGE_RECEIVER_KEYS / self.peers.len().max(1)).clamp(1, WIDE_KEYS_PER_PAGE);
         let page_width = |remaining: usize, queued_width: usize, quiet_width: usize| {
@@ -253,8 +296,10 @@ impl SourceDeparture {
         (!keys.is_empty()).then_some(Page::FlowSpec { keys, next: 0 })
     }
 
+    /// `input` is the source's table in the manager.
     fn independent_routes(
         &self,
+        input: Option<&AdjRibIn>,
         offset: usize,
         peer: PeerId,
         announced: &[Route],
@@ -266,7 +311,11 @@ impl SourceDeparture {
         let rows = announced.len() + withdrawn.len();
         // Nothing to conflict with: a job that only retires outbound tables
         // or delivers `FlowSpec` rules owns no unicast key.
-        if self.affected.is_empty() && self.retired_prefixes.is_empty() && self.detached.is_none() {
+        let input = match &self.retention {
+            Some(_) => input,
+            None => self.detached.as_deref(),
+        };
+        if self.affected.is_empty() && self.retired_prefixes.is_empty() && input.is_none() {
             return PrimaryHead::Independent(rows);
         }
         let end = (offset + KEYS_PER_PAGE).min(rows);
@@ -282,9 +331,10 @@ impl SourceDeparture {
             if self.affected.contains(prefix)
                 || self.retired_prefixes.binary_search(prefix).is_ok()
                 || self
-                    .detached
+                    .retention
                     .as_ref()
-                    .is_some_and(|rib| rib.has_departing_prefix(prefix))
+                    .is_some_and(|pages| pages.source_left(prefix))
+                || input.is_some_and(|rib| rib.has_departing_prefix(prefix))
             {
                 return PrimaryHead::Fenced;
             }
@@ -298,16 +348,30 @@ impl SourceDeparture {
 
     /// Whether a message of at most one seam's rows commutes with this
     /// departure: another source, and no key the departure still owes.
-    pub(super) fn independent(&self, update: &RibUpdate, shape: RouteInput) -> bool {
+    pub(super) fn independent(
+        &self,
+        ribs: &HashMap<PeerId, AdjRibIn>,
+        update: &RibUpdate,
+        shape: RouteInput,
+    ) -> bool {
         let op = operation(update);
-        matches!(self.classify(op, shape, 0), PrimaryHead::Independent(_))
+        matches!(
+            self.classify(ribs.get(&self.source), op, shape, 0),
+            PrimaryHead::Independent(_)
+        )
     }
 
-    fn classify(&self, op: &RibUpdate, shape: RouteInput, offset: usize) -> PrimaryHead {
+    fn classify(
+        &self,
+        input: Option<&AdjRibIn>,
+        op: &RibUpdate,
+        shape: RouteInput,
+        offset: usize,
+    ) -> PrimaryHead {
         let Some((peer, announced, withdrawn)) = shape.unicast_rows(op) else {
             return PrimaryHead::Fenced;
         };
-        self.independent_routes(offset, peer, announced, withdrawn)
+        self.independent_routes(input, offset, peer, announced, withdrawn)
     }
 }
 
@@ -393,14 +457,39 @@ impl RibManager {
         self.install_source_departure(source, affected, best, fs_affected, None);
     }
 
+    /// Re-select in pages a table whose rows have just been marked stale,
+    /// `removed` lists the prefixes that lost rows, and promote the GR-stale
+    /// rows of `promote` as their pages come.
+    pub(super) fn start_paged_retention(
+        &mut self,
+        source: PeerId,
+        removed: HashSet<Prefix>,
+        promote: Vec<(Afi, Safi)>,
+    ) {
+        self.install_source_departure(
+            source,
+            HashSet::new(),
+            HashSet::new(),
+            &HashSet::new(),
+            Some(SourceInput::Retained { removed, promote }),
+        );
+    }
+
     pub(super) fn start_detached_source_departure(&mut self, source: PeerId, rib: AdjRibIn) {
         self.install_source_departure(
             source,
             HashSet::new(),
             HashSet::new(),
             &HashSet::new(),
-            Some(Box::new(rib)),
+            Some(SourceInput::Detached(Box::new(rib))),
         );
+    }
+
+    /// Whether the live job re-selects a table whose rows turned stale.
+    pub(super) fn paging_retention(&self) -> bool {
+        self.source_departure
+            .as_ref()
+            .is_some_and(|work| work.retention.is_some())
     }
 
     fn departure_unicast_keys(
@@ -444,9 +533,11 @@ impl RibManager {
         affected: HashSet<Prefix>,
         best: HashSet<Prefix>,
         fs_affected: &HashSet<FlowSpecKey>,
-        detached: Option<Box<AdjRibIn>>,
+        input: Option<SourceInput>,
     ) {
         debug_assert!(self.source_departure.is_none());
+        let (detached, retention, retired_prefixes) =
+            input.map_or_else(Default::default, SourceInput::into_parts);
         let (held, unicast) = self.departure_unicast_keys(&affected, &best);
         let readiness = self.replacement_readiness.clone();
         let checkpoint = || super::replacement_readiness_checkpoint(&readiness, false);
@@ -465,12 +556,17 @@ impl RibManager {
                 family_keys.insert(prefix_family(key), keys.len());
             }
         }
-        if let Some(rib) = &detached {
+        let retained = retention.as_ref().and_then(|_| self.ribs.get(&source));
+        if let Some(rib) = detached.as_deref().or(retained) {
             for (afi, count) in [Afi::Ipv4, Afi::Ipv6].into_iter().zip(rib.unicast_lens()) {
                 if count != 0 {
                     family_keys.insert((afi, Safi::Unicast), count);
                 }
             }
+        }
+        for prefix in &retired_prefixes {
+            checkpoint();
+            *family_keys.entry(prefix_family(prefix)).or_default() += 1;
         }
         if detached.is_none() && family_keys.is_empty() {
             return;
@@ -500,14 +596,17 @@ impl RibManager {
         let primary = PrimaryTurn::with_head(pages, None, 0);
         let mut work = Box::new(SourceDeparture {
             source,
-            after: None,
+            after: retention
+                .is_some()
+                .then_some(super::peer_lifecycle::AfterDeparture::Retention),
             peers,
             affected,
             detached,
             private: PrivateTables::default(),
             private_only: false,
-            had_input: true,
-            retired_prefixes: Vec::new(),
+            had_input: retention.is_none(),
+            retention,
+            retired_prefixes,
             best,
             held,
             unicast,
@@ -524,7 +623,8 @@ impl RibManager {
         self.parked.peek(&mut self.rx);
         if let Some((update, shape)) = self.parked.classified_head() {
             let parked_head = self.parked.head_seq();
-            work.primary = match work.classify(operation(update), shape, 0) {
+            let input = self.ribs.get(&source);
+            work.primary = match work.classify(input, operation(update), shape, 0) {
                 PrimaryHead::Fenced => PrimaryTurn::Fenced,
                 PrimaryHead::Independent(next) | PrimaryHead::CheckFrom(next) => {
                     PrimaryTurn::with_head(pages, parked_head, next)
@@ -558,7 +658,7 @@ impl RibManager {
 
     pub(super) fn departure_input_page_due(&self) -> bool {
         self.source_departure.as_ref().is_some_and(|work| {
-            work.detached.is_some() && work.page.is_none() && work.unicast.iter().all(Vec::is_empty)
+            work.input_pending() && work.page.is_none() && work.unicast.iter().all(Vec::is_empty)
         })
     }
 
@@ -567,9 +667,27 @@ impl RibManager {
             .source_departure
             .as_mut()
             .expect("departure owns the actor");
+        let readiness = self.replacement_readiness.clone();
+        if let Some(mut pages) = work.retention.take() {
+            let source = work.source;
+            let removed = std::mem::take(&mut work.retired_prefixes);
+            let mut progress = 0;
+            let affected = self.retention_page(source, &mut pages, &removed, &mut || {
+                progress += 1;
+                super::replacement_readiness_checkpoint_at(&readiness, "gr_page", false);
+            });
+            let work = self
+                .source_departure
+                .as_mut()
+                .expect("departure owns the actor");
+            work.retention = Some(pages);
+            work.retired_prefixes = removed;
+            work.progress += progress;
+            self.select_departure_page(affected);
+            return;
+        }
         let rib = work.detached.as_mut().expect("detached source");
         let mut affected = HashSet::new();
-        let readiness = self.replacement_readiness.clone();
         #[cfg(feature = "bench-internals")]
         let retirement = super::bench_support::retirement_begin(|| (rib.len(), 0));
         let done = rib.retire_unicast_departure_page(
@@ -596,11 +714,16 @@ impl RibManager {
         if done {
             work.detached = None;
         }
-        let best = self.recompute_best(&affected);
+        self.select_departure_page(affected);
         #[cfg(feature = "bench-internals")]
         if selected_last_slot && let Some(probe) = &self.departure_probe {
             probe.selection_finished(false);
         }
+    }
+
+    /// Select one page of the source's prefixes and queue their delivery.
+    fn select_departure_page(&mut self, affected: HashSet<Prefix>) {
+        let best = self.recompute_best(&affected);
         let (held, unicast) = self.departure_unicast_keys(&affected, &best);
         let work = self
             .source_departure
@@ -646,7 +769,7 @@ impl RibManager {
     pub(super) fn departure_private_page_due(&self) -> bool {
         self.source_departure.as_ref().is_some_and(|work| {
             !work.private.is_empty()
-                && work.detached.is_none()
+                && !work.input_pending()
                 && work.page.is_none()
                 && work.unicast.iter().all(Vec::is_empty)
                 && work.flowspec.len() == 0
@@ -698,6 +821,7 @@ impl RibManager {
             }
             let (source, private_only, had_input) =
                 (work.source, work.private_only, work.had_input);
+            let retained = work.retention.is_some();
             let after = work.after.take();
             self.source_departure = None;
             // The last admitted export can release the final strong reference
@@ -713,7 +837,10 @@ impl RibManager {
             } else {
                 super::with_executor_handoff(|| {
                     self.with_replacement_readiness(|manager| {
-                        manager.prune_exact_export_rejections();
+                        // The sweep that ends a retention prunes for it.
+                        if !retained {
+                            manager.prune_exact_export_rejections();
+                        }
                         manager.begin_peer_attribute_gc_round();
                     });
                 });
@@ -815,7 +942,8 @@ impl RibManager {
             }
             if let Some((update, shape)) = self.parked.classified_head() {
                 let head = self.parked.head_seq();
-                match work.classify(operation(update), shape, offset) {
+                let input = self.ribs.get(&work.source);
+                match work.classify(input, operation(update), shape, offset) {
                     PrimaryHead::CheckFrom(offset) => {
                         work.primary = PrimaryTurn::CheckFrom { head, offset };
                         return false;

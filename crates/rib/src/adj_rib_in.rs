@@ -2140,23 +2140,58 @@ impl AdjRibIn {
                 continue;
             };
             if route.is_stale && route_matches_family(route, family) {
-                let before = route.retention();
-                route.is_stale = false;
-                route.is_llgr_stale = true;
-                self.unicast_stale.shift(before, route.retention());
-                checkpoint();
-                if AttrSet::edit(&mut route.attributes, add_llgr_stale_community) {
-                    self.llgr_stale_local_tags
-                        .insert((route.prefix, route.path_id), ());
-                }
-                checkpoint();
-                attr_intern.intern(&mut route.attributes);
-                checkpoint();
+                promote_unicast_route(
+                    route,
+                    &mut self.unicast_stale,
+                    &mut self.llgr_stale_local_tags,
+                    attr_intern,
+                    checkpoint,
+                );
                 affected.push(route.prefix);
             }
         }
         retire_llgr_keys(no_llgr_keys, checkpoint);
         affected
+    }
+
+    /// [`Self::promote_to_llgr_stale`] for one prefix. Returns whether any
+    /// path was promoted or removed.
+    pub(crate) fn promote_prefix_to_llgr_stale(
+        &mut self,
+        prefix: &Prefix,
+        attr_intern: &mut crate::attr_intern::AttrInternTable,
+        checkpoint: &mut impl FnMut(),
+    ) -> bool {
+        let Some(paths) = self.prefix_index.get(prefix) else {
+            return false;
+        };
+        let mut changed = false;
+        let mut no_llgr = Vec::new();
+        for (path_id, handle) in paths.iter() {
+            let Some(route) = self.routes.get_mut(handle).filter(|route| route.is_stale) else {
+                continue;
+            };
+            changed = true;
+            if route
+                .communities()
+                .contains(&rustbgpd_wire::COMMUNITY_NO_LLGR)
+            {
+                no_llgr.push(path_id);
+            } else {
+                promote_unicast_route(
+                    route,
+                    &mut self.unicast_stale,
+                    &mut self.llgr_stale_local_tags,
+                    attr_intern,
+                    checkpoint,
+                );
+            }
+        }
+        for path_id in no_llgr {
+            self.llgr_stale_local_tags.remove(&(*prefix, path_id));
+            self.remove_route_entry_with_checkpoint(prefix, path_id, checkpoint);
+        }
+        changed
     }
 
     /// Remove all LLGR-stale routes, returning their prefixes.
@@ -4250,6 +4285,27 @@ fn retire_llgr_keys<T>(mut keys: Vec<T>, checkpoint: &mut impl FnMut()) {
         }
     }
     drop(keys);
+    checkpoint();
+}
+
+/// Make one GR-stale unicast route LLGR-stale and tag it.
+fn promote_unicast_route(
+    route: &mut Route,
+    stale: &mut StaleCounters,
+    local_tags: &mut ShardedMap<(Prefix, u32), ()>,
+    attr_intern: &mut crate::attr_intern::AttrInternTable,
+    checkpoint: &mut impl FnMut(),
+) {
+    let before = route.retention();
+    route.is_stale = false;
+    route.is_llgr_stale = true;
+    stale.shift(before, route.retention());
+    checkpoint();
+    if AttrSet::edit(&mut route.attributes, add_llgr_stale_community) {
+        local_tags.insert((route.prefix, route.path_id), ());
+    }
+    checkpoint();
+    attr_intern.intern(&mut route.attributes);
     checkpoint();
 }
 
