@@ -1424,6 +1424,7 @@ async fn check_service_cutoffs(refresh_lag: Duration) {
         .unwrap();
     tokio::time::advance(before_gr).await;
     manager.handle_update(restart(a, 1, 10, 360));
+    drain_source_departure(&mut manager);
     manager.handle_update(llgr_end(b));
     let _returning = connect_llgr_peer(&mut manager, b, 2);
     let due = manager.gr_stale_deadlines[&peer_v4(a)];
@@ -1592,11 +1593,13 @@ async fn promoted_offline_llgr_source_withdraws_each_retained_path_through_the_p
     manager.handle_update(received(SOURCE, 0, routes));
     drain_route_chunks(&mut manager);
     manager.handle_update(graceful_restart(10));
+    drain_source_departure(&mut manager);
     while out.try_recv().is_ok() {}
 
     let gr = manager.gr_stale_deadlines[&a];
     tokio::time::advance(gr.saturating_duration_since(tokio::time::Instant::now())).await;
     manager.sweep_gr_stale(a);
+    drain_source_departure(&mut manager);
     let mut promoted = BTreeSet::new();
     while let Ok(update) = out.try_recv().map(delivered) {
         assert!(update.unicast_withdrawals().next().is_none());

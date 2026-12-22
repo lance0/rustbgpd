@@ -1,7 +1,10 @@
-//! Random histories against the full entry.
+//! Random histories against the full entry: one that skips unchanged
+//! prefixes in one turn, and one that also takes its rows in pages.
 
 use super::super::outbound_commit_accounting::barrier;
 use super::*;
+
+mod events;
 
 const SOURCES: [Ipv4Addr; 3] = [SOURCE, OTHER, THIRD];
 const PREFIXES: u64 = 10;
@@ -42,9 +45,7 @@ impl Rng {
             Some(rustbgpd_wire::COMMUNITY_LLGR_STALE),
         ]);
         if let Some(community) = community {
-            let mut attributes: Vec<_> = route.attributes.iter().cloned().collect();
-            attributes.push(PathAttribute::Communities(vec![community]));
-            route.attributes = AttrSet::new(attributes);
+            route = tagged(route, community);
         }
         route.path_id = self.pick([0, 0, 0, 0, 1, 2]);
         route
@@ -53,16 +54,51 @@ impl Rng {
 
 type Wire = BTreeMap<(Prefix, u32), String>;
 
+thread_local! {
+    /// Turns that ended with a retention job live, and those of them with a
+    /// message waiting behind it.
+    static PAGE_TURNS: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
+}
+
+fn count_page_turn(manager: &RibManager) {
+    if manager.paging_retention() {
+        let [turns, waiting] = PAGE_TURNS.get();
+        let behind = usize::from(manager.primary_backlog() > 0);
+        PAGE_TURNS.set([turns + 1, waiting + behind]);
+    }
+}
+
+/// How a manager enters retention.
+#[derive(Clone, Copy)]
+enum Entry {
+    /// Every retained prefix, in one turn.
+    Full,
+    /// One turn without the unchanged prefixes.
+    Skipping,
+    /// Pages of this many rows, for a larger table.
+    Paged(usize),
+}
+
 /// One running manager and what its receivers hold.
 struct Side {
     tx: mpsc::Sender<RibUpdate>,
     actor: tokio::task::JoinHandle<()>,
     fib: tokio::sync::watch::Receiver<u64>,
     wires: BTreeMap<Ipv4Addr, (mpsc::Receiver<OutboundRouteUpdate>, Wire)>,
+    /// A client with an outbound prefix limit, and its unlimited twin.
+    limited: Option<Limited>,
+}
+
+#[derive(Clone, Copy)]
+struct Limited {
+    address: Ipv4Addr,
+    twin: Ipv4Addr,
+    limit: usize,
 }
 
 /// What one step left behind. Sent path IDs are left out: they name a path
-/// for one receiver, and depend on which ones were free at the time.
+/// for one receiver, and depend on which ones were free at the time. Each
+/// side checks them against its own table instead.
 #[derive(Debug, PartialEq)]
 struct Outcome {
     best: Vec<String>,
@@ -77,6 +113,19 @@ fn sorted(routes: &[Route]) -> Vec<String> {
     let mut rows: Vec<_> = routes.iter().map(seen).collect();
     rows.sort();
     rows
+}
+
+/// A stored winner, with its staleness as selection ranks it. A route that
+/// arrived tagged `LLGR_STALE` ranks the same with either flag, and then
+/// selection leaves the stored flags as they were.
+fn stored(route: &Route) -> String {
+    let rank = crate::best_path::stale_rank(route);
+    let unflagged = Route {
+        is_stale: false,
+        is_llgr_stale: false,
+        ..route.clone()
+    };
+    format!("{} rank={rank}", seen(&unflagged))
 }
 
 #[derive(Clone, Copy)]
@@ -100,17 +149,43 @@ impl Session {
     }
 }
 
+/// The end of session `id`, with its routes kept.
+fn ended(address: Ipv4Addr, id: u64, long_lived: bool, keep: bool) -> RibUpdate {
+    let mut end = if long_lived {
+        llgr_end(address)
+    } else {
+        restart(address, id, 60, 60)
+    };
+    let RibUpdate::PeerGracefulRestart {
+        session_id,
+        peer_notification_gr,
+        ..
+    } = &mut end
+    else {
+        unreachable!()
+    };
+    *session_id = id;
+    *peer_notification_gr = keep;
+    end
+}
+
 impl Side {
-    fn new(full: bool) -> Self {
+    fn new(entry: Entry) -> Self {
         let (tx, rx) = mpsc::channel(64);
         let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
-        manager.full_restart_entry = full;
+        super::super::distribution_window::untimed_window(&mut manager);
+        manager.full_restart_entry = matches!(entry, Entry::Full);
+        if let Entry::Paged(rows) = entry {
+            manager.retention_page_rows = rows;
+            manager.actor_turn_check = Some(count_page_turn);
+        }
         let fib = manager.fib_candidate_changes_tx.subscribe();
         Self {
             tx,
             actor: tokio::spawn(manager.run()),
             fib,
             wires: BTreeMap::new(),
+            limited: None,
         }
     }
 
@@ -170,10 +245,15 @@ impl Side {
     /// Fold the rows sent since the last call and return their number.
     fn fold_wires(&mut self) -> usize {
         let mut sent = 0;
-        for (rx, table) in self.wires.values_mut() {
+        let limited = self.limited;
+        for (address, (rx, table)) in &mut self.wires {
+            let limit = limited
+                .filter(|limited| limited.address == *address)
+                .map_or(usize::MAX, |limited| limited.limit);
             while let Ok(update) = rx.try_recv().map(delivered) {
                 for key in update.unicast_withdrawals() {
-                    table.remove(key);
+                    let held = table.remove(key);
+                    assert!(held.is_some(), "{address} never held {key:?}");
                     sent += 1;
                 }
                 for route in update
@@ -190,22 +270,48 @@ impl Side {
                     table.insert((route.prefix, route.path_id), row);
                     sent += 1;
                 }
+                assert!(table.len() <= limit, "{address} exceeds its limit");
             }
         }
         sent
     }
 
+    /// Which prefixes a full client holds depends on the order in which
+    /// routes asked for its slots. It uses every slot it can, and holds the
+    /// routes its twin does.
+    fn check_limited(&self, limited: Limited) {
+        let [held, all] = [limited.address, limited.twin].map(|address| &self.wires[&address].1);
+        assert_eq!(held.len(), limited.limit.min(all.len()), "slots in use");
+        for (key, row) in held {
+            assert_eq!(Some(row), all.get(key), "{key:?}");
+        }
+    }
+
     async fn outcome(&mut self) -> (Outcome, usize) {
         barrier(&self.tx).await;
         let sent = self.fold_wires();
+        if let Some(limited) = self.limited {
+            self.check_limited(limited);
+        }
         let mut received = Vec::new();
         for source in SOURCES {
             let routes = query_received_routes(&self.tx, peer_v4(source)).await;
             received.push(sorted(&routes));
         }
         let mut advertised = Vec::new();
-        for &address in self.wires.keys() {
+        for (&address, (_, wire)) in &self.wires {
             let routes = collect_advertised_routes(&self.tx, peer_v4(address)).await;
+            let listed: BTreeSet<_> = routes
+                .iter()
+                .map(|route| (route.prefix, route.path_id))
+                .collect();
+            assert_eq!(listed, wire.keys().copied().collect(), "{address}");
+            if self
+                .limited
+                .is_some_and(|limited| limited.address == address)
+            {
+                continue;
+            }
             let unnamed = |route: &Route| Route {
                 path_id: 0,
                 ..route.clone()
@@ -215,11 +321,16 @@ impl Side {
         let mut multipath = Vec::new();
         for relax in [false, true] {
             for set in query_fib_install_candidates_relax(&self.tx, 4, relax).await {
-                multipath.push(format!("{relax} {} {:?}", seen(&set.best), set.next_hops));
+                multipath.push(format!("{relax} {} {:?}", stored(&set.best), set.next_hops));
             }
         }
         multipath.sort();
-        let wires = self.wires.values().map(|(_, wire)| {
+        let limited = self.limited.map(|limited| limited.address);
+        let compared = self
+            .wires
+            .iter()
+            .filter(|(address, _)| limited != Some(**address));
+        let wires = compared.map(|(_, (_, wire))| {
             let mut rows: Vec<_> = wire
                 .iter()
                 .map(|((prefix, _), row)| format!("{prefix} {row}"))
@@ -230,8 +341,14 @@ impl Side {
         let wires = wires.collect();
         let fib_woken = self.fib.has_changed().unwrap();
         self.fib.borrow_and_update();
+        let mut best: Vec<_> = query_best_routes(&self.tx)
+            .await
+            .iter()
+            .map(stored)
+            .collect();
+        best.sort();
         let outcome = Outcome {
-            best: sorted(&query_best_routes(&self.tx).await),
+            best,
             received,
             advertised,
             wires,
@@ -278,10 +395,11 @@ fn rows_by_rule(before: &Outcome, source: usize, ranks_losers: bool) -> [usize; 
 /// and whether it entered restart.
 async fn step(
     rng: &mut Rng,
-    sides: &mut [Side; 2],
+    sides: &mut [Side],
     source: usize,
     receives: Receives,
     session: &mut (u64, bool),
+    may_wait: bool,
 ) -> (String, Option<usize>) {
     let address = SOURCES[source];
     let peer = peer_v4(address);
@@ -289,7 +407,7 @@ async fn step(
     let long_lived = rng.below(3) == 0;
     let choice = rng.below(12);
     if !up {
-        if choice < 9 {
+        if choice < 9 || !may_wait {
             *session = (id + 1, true);
             for side in sides {
                 side.up(Session::new(address, id + 1, long_lived, receives))
@@ -297,7 +415,9 @@ async fn step(
             }
             return (format!("{source} up long_lived={long_lived}"), None);
         }
-        // Short of every retention deadline, or past all of them.
+        // Short of every retention deadline, or past all of them. The caller
+        // has let the queue run empty: a deadline that finds a message
+        // queued runs after it, however long the messages before it take.
         let wait = if choice == 11 { 70 } else { 5 };
         tokio::time::advance(Duration::from_secs(wait)).await;
         return (format!("wait {wait}"), None);
@@ -351,22 +471,7 @@ async fn step(
             *session = (id, false);
             let keep = rng.below(2) == 0;
             for side in sides {
-                let mut end = if long_lived {
-                    llgr_end(address)
-                } else {
-                    restart(address, id, 60, 60)
-                };
-                let RibUpdate::PeerGracefulRestart {
-                    session_id,
-                    peer_notification_gr,
-                    ..
-                } = &mut end
-                else {
-                    unreachable!()
-                };
-                *session_id = id;
-                *peer_notification_gr = keep;
-                side.send(end).await;
+                side.send(ended(address, id, long_lived, keep)).await;
                 // What a pass still sends to the ended session is lost.
                 side.wires.remove(&address);
             }
@@ -377,12 +482,13 @@ async fn step(
 }
 
 /// One to three sources end every step with the tables, reads, receiver
-/// state, multipath sets and FIB wake of the full entry, and send no more.
+/// state, multipath sets and FIB wake of the full entry, and a step on its own
+/// sends no more. Steps that queue at once meet the pages of those before.
 #[tokio::test(start_paused = true)]
 async fn random_histories_match_the_full_entry() {
     let mut entries = [0; 3];
     let mut rows = [0; 3];
-    let mut sent = [0; 2];
+    let mut sent = [0; 3];
     for seed in 0..SEEDS {
         let mut rng = Rng(seed);
         let sources = 1 + seed % 3;
@@ -391,7 +497,8 @@ async fn random_histories_match_the_full_entry() {
             1 => Receives::ClientBest,
             _ => Receives::Winner,
         };
-        let mut sides = [Side::new(true), Side::new(false)];
+        let page = 1 + usize::try_from(seed % 4).unwrap();
+        let mut sides = [Entry::Full, Entry::Skipping, Entry::Paged(page)].map(Side::new);
         for side in &mut sides {
             for index in 0..3 {
                 let receives = if index == 2 {
@@ -414,6 +521,7 @@ async fn random_histories_match_the_full_entry() {
                 source,
                 receives,
                 &mut sessions[source],
+                before.is_some(),
             )
             .await;
             history.push(text);
@@ -424,19 +532,32 @@ async fn random_histories_match_the_full_entry() {
                     *total += count;
                 }
             }
-            // Paused time moves only once both actors are idle, so paged
+            if rng.below(3) == 0 {
+                // The next step queues behind this one.
+                history.push("at once".to_owned());
+                before = None;
+                continue;
+            }
+            // Paused time moves only once every actor is idle, so paged
             // departures and sends have finished.
             tokio::time::sleep(Duration::from_millis(100)).await;
-            let [full, skipping] = &mut sides;
-            let (reference, full_sent) = full.outcome().await;
-            let (outcome, skip_sent) = skipping.outcome().await;
-            assert_eq!(outcome, reference, "seed={seed} {history:#?}");
-            assert!(
-                skip_sent <= full_sent,
-                "seed={seed} sent {skip_sent}, full {full_sent}: {history:#?}"
-            );
-            sent = [sent[0] + full_sent, sent[1] + skip_sent];
-            before = Some(outcome);
+            let alone = before.is_some();
+            let mut reference: Option<(Outcome, usize)> = None;
+            for (index, side) in sides.iter_mut().enumerate() {
+                let (outcome, count) = side.outcome().await;
+                sent[index] += count;
+                let Some((reference, most)) = &reference else {
+                    reference = Some((outcome, count));
+                    continue;
+                };
+                assert_eq!(&outcome, reference, "seed={seed} side={index} {history:#?}");
+                // Queued steps share passes, and how depends on their timing.
+                assert!(
+                    !alone || count <= *most,
+                    "seed={seed} side={index} sent {count}, full {most}: {history:#?}"
+                );
+            }
+            before = reference.map(|(outcome, _)| outcome);
         }
         for side in sides {
             drop(side.tx);
@@ -445,8 +566,11 @@ async fn random_histories_match_the_full_entry() {
     }
     eprintln!(
         "entries [restart, long-lived, replaced] {entries:?}; rows [only path, not the winner, \
-         re-selected] {rows:?}; rows sent [full, skipping] {sent:?}"
+         re-selected] {rows:?}; rows sent [full, skipping, paged] {sent:?}; turns with pages left \
+         [all, with a message waiting] {:?}",
+        PAGE_TURNS.get()
     );
+    assert!(PAGE_TURNS.get().iter().all(|&count| count >= 200));
     assert!(entries.iter().all(|&count| count >= 50), "{entries:?}");
     assert!(rows.iter().all(|&count| count >= 50), "{rows:?}");
 }
