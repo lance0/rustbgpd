@@ -2793,6 +2793,11 @@ const SESSION_SWEEP_SITES: &[(&str, usize, &str)] = &[
          shared encode while holding the collision dump or GR close behind it",
     ),
     (
+        "inbound.rs::keep_primary_established_since_idle",
+        1,
+        "one conditional collision dump of a primary just read as Idle, 500 ms",
+    ),
+    (
         "lifecycle.rs::apply_hot_update",
         1,
         "runtime knobs after any policy step, 500 ms including reply",

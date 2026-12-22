@@ -3885,6 +3885,55 @@ async fn zero_llst_ends_retention_when_the_last_gr_family_expires() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn all_zero_rejoin_gr_expiry_keeps_only_the_original_llgr_deadline() {
+    use crate::manager::graceful_restart::StaleExpiry;
+
+    let (_tx, mut manager) = direct_manager(None);
+    let source = retention_source();
+    let _out_rx = establish_peer(&mut manager, source);
+    announce_dual_stack(&mut manager, source);
+    // IPv4 starts in GR, IPv6 goes straight to LLGR.
+    let both = [V4_UNICAST, V6_UNICAST];
+    manager.handle_update(gr_with_llgr(
+        source,
+        10,
+        vec![V4_UNICAST],
+        both.to_vec(),
+        600,
+    ));
+    let original = manager.next_llgr_deadline().unwrap();
+    let _new_rx = reconnect_with_llgr_stale_time(&mut manager, source, &[V4_UNICAST], &both, 0);
+    assert!(
+        adj_route(&manager, source, retention_v4_prefix())
+            .unwrap()
+            .is_stale
+    );
+    assert_llgr_stale(
+        adj_route(&manager, source, retention_v6_prefix()),
+        "on rejoin",
+    );
+
+    // No End-of-RIB: the new OPEN offers neither family a new LLGR period.
+    let gr = manager.next_gr_deadline().unwrap();
+    assert!(gr < original);
+    tokio::time::advance(gr - tokio::time::Instant::now()).await;
+    manager.advance_stale_expiry(StaleExpiry::Gr(gr));
+    assert!(adj_route(&manager, source, retention_v4_prefix()).is_none());
+    assert_llgr_stale(
+        adj_route(&manager, source, retention_v6_prefix()),
+        "after GR",
+    );
+    assert_eq!(manager.next_llgr_deadline(), Some(original));
+    assert_eq!(gr_gauges(&manager, source), (1.0, 1.0));
+
+    tokio::time::advance(original - gr).await;
+    manager.advance_stale_expiry(StaleExpiry::Llgr(original));
+    assert!(adj_route(&manager, source, retention_v6_prefix()).is_none());
+    assert_eq!(manager.next_llgr_deadline(), None);
+    assert_eq!(gr_gauges(&manager, source), (0.0, 0.0));
+}
+
+#[tokio::test(start_paused = true)]
 async fn zero_llst_on_reconnect_preserves_the_running_deadline() {
     let (_tx, mut manager) = direct_manager(None);
     let source = retention_source();
