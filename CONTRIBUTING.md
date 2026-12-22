@@ -133,6 +133,9 @@ The recipes intentionally expose their direct commands:
   [EVPN port block model](formal/evpn-port-blocks/README.md) with TLC: which
   bridge ports the reconciler blocks, and which ones it opens again. It is
   also optional, requires Java and takes about two minutes.
+- `just check-inbound-order` checks the [RIB input queue](formal/inbound-order/README.md)
+  against strict arrival order, including restart pages and End-of-RIB.
+  This optional local check requires Java.
 - `just check-paced-work` checks the [paced RIB model](formal/paced-work/README.md)
   with TLC, including completion under sustained input. It requires Java.
 - `just check-reload-model` checks the [reload generation model](formal/reload/README.md)

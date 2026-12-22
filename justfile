@@ -90,6 +90,10 @@ check-df-election:
 check-evpn-port-blocks:
     bash formal/evpn-port-blocks/check.sh
 
+# Check which RIB inputs can pass the head without changing route delivery.
+check-inbound-order:
+    bash formal/inbound-order/check.sh
+
 # Check paced RIB event ordering, recovery and progress under continuous input.
 check-paced-work:
     bash formal/paced-work/check.sh
