@@ -171,8 +171,15 @@ async fn close_before_page_one_withdraws_the_newly_oversized_route() {
     assert_eq!(done.try_recv(), Err(oneshot::error::TryRecvError::Empty));
     assert!(member.exports.is_empty());
     let (reply, mut closed) = oneshot::channel();
+    export::EXACT_BATCH_ROWS.set(0);
+    export::UNICAST_PROBE_BUILDS.set(0);
     manager.bench_timed_update(RibUpdate::BeginClose { reply });
     closed.try_recv().unwrap();
+    // One shared /32 shape per batch, plus the borderline /24. A scalar
+    // probe per row can exhaust the shutdown wait before later writers.
+    let rows = ROWS as usize + 1;
+    assert_eq!(export::EXACT_BATCH_ROWS.take(), rows);
+    assert!(export::UNICAST_PROBE_BUILDS.take() <= rows.div_ceil(1024) + 1);
     let delta = member.read_delta().await;
     assert_eq!(delta.withdraw, BTreeSet::from([v4_prefix(0)]));
     assert!(delta.announce.is_empty());

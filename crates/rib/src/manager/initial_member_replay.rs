@@ -30,7 +30,9 @@ use super::{PeerId, RibManager};
 use crate::fast_hash::FastSet;
 use crate::loc_rib::{REGISTRATION_PAGE_SIZE, RegistrationScanStatus, ScanBoundary};
 use crate::route::Route;
-use crate::update::{ExactExportKey, OutboundRouteUpdate, RouteQueryKey, route_query_key};
+use crate::update::{
+    ExactExportCandidate, ExactExportKey, OutboundRouteUpdate, RouteQueryKey, route_query_key,
+};
 use rustbgpd_wire::{Afi, Prefix, Safi};
 
 pub(super) use rustbgpd_telemetry::reason_labels::{PacedFallbackCause, PacedJob};
@@ -1828,25 +1830,76 @@ impl RibManager {
             .get(&peer)
             .filter(|_| job.forced)
             .map(|e| e.snapshot());
-        let retains = |prefix: &Prefix, path_id| {
-            let Some(snapshot) = encoder.as_deref() else {
-                return group.member_retains(peer, prefix, path_id, rs_control);
-            };
-            group
-                .adv_entry_post_backstop_for(peer, prefix, path_id, rs_control)
-                .is_some_and(|entry| group.entry_fits_writer(entry, rs_control, snapshot))
-        };
         let mut withdraw = Vec::new();
         let mut prior = FastSet::default();
-        for key in admitted.iter_with_checkpoint(|force| self.replacement_checkpoint(force)) {
-            if let ExactExportKey::Unicast(prefix, path_id) = key
-                && !held[usize::from(matches!(prefix, Prefix::V6(_)))]
-                && !retains(&prefix, path_id)
-            {
-                withdraw.push((prefix, path_id));
-                prior.insert(key);
+        let mut remove = |prefix, id| {
+            withdraw.push((prefix, id));
+            prior.insert(ExactExportKey::Unicast(prefix, id));
+        };
+        let mut keys = admitted.iter_with_checkpoint(|force| self.replacement_checkpoint(force));
+        // Bound scratch space, not the turn. The transport reuses attribute
+        // preparation and exact lengths within each batch. Only RS control
+        // needs owned rows, kept alive through the probe.
+        loop {
+            let mut rewritten = Vec::new();
+            let mut candidates = Vec::new();
+            for key in keys.by_ref() {
+                let ExactExportKey::Unicast(prefix, id) = key else {
+                    continue;
+                };
+                if held[usize::from(matches!(prefix, Prefix::V6(_)))] {
+                    continue;
+                }
+                if encoder.is_none() {
+                    if !group.member_retains(peer, &prefix, id, rs_control) {
+                        remove(prefix, id);
+                    }
+                    continue;
+                }
+                let Some(entry) = group.adv_entry_post_backstop_for(peer, &prefix, id, rs_control)
+                else {
+                    remove(prefix, id);
+                    continue;
+                };
+                if let Some(rs) = rs_control {
+                    rewritten.push((group.rewritten_entry_route(entry, rs), entry.nh));
+                } else {
+                    candidates.push(ExactExportCandidate::Unicast {
+                        route: entry.route,
+                        next_hop_override: entry.nh,
+                    });
+                }
+                if candidates.len() + rewritten.len() == REGISTRATION_PAGE_SIZE {
+                    break;
+                }
+            }
+            candidates.extend(
+                rewritten
+                    .iter()
+                    .map(|(route, nh)| ExactExportCandidate::Unicast {
+                        route,
+                        next_hop_override: *nh,
+                    }),
+            );
+            if candidates.is_empty() {
+                break;
+            }
+            let (results, _) = super::distribution::probe_exact_export_announcements(
+                peer,
+                encoder.as_deref().expect("only forced rows need probes"),
+                &candidates,
+                &mut || self.replacement_checkpoint(false),
+            );
+            for (candidate, result) in candidates.iter().zip(results) {
+                self.replacement_checkpoint(false);
+                if result.is_err()
+                    && let ExactExportKey::Unicast(prefix, id) = candidate.key()
+                {
+                    remove(prefix, id);
+                }
             }
         }
+        drop(keys);
         // Ordinary withdrawal admission can queue behind a still-live page.
         // Acquiring another operation latch here would refuse that writer.
         if !withdraw.is_empty() {

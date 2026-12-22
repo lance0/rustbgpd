@@ -995,6 +995,14 @@ too large. The comparison walks the member's saved keys, including
 positions it no longer holds. No further resync pages start after the
 close flush, even if the writer returns credit.
 
+The RIB batches message-size checks but still walks each receiver's
+saved keys in one turn. With 400,000 IPv4 routes per receiver and 64
+attribute sets, a shared-host shutdown test before the first page took
+1.06 seconds for eight pending resends and 7.97 seconds for 63. In the
+latter case the daemon's five-second wait can expire before the RIB
+queues withdrawals for the last receivers. The refresher waits for up
+to eight completions at once, but a timeout leaves the resend running.
+
 The work in this turn grows with the sum of the sent tables checked,
 not the number of rules in the Loc-RIB. There is no row limit for
 FlowSpec. The 4,096-row limit below counts live routes, not hash buckets:

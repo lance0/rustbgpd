@@ -2254,6 +2254,17 @@ impl GroupRibOut {
             .filter(|entry| !super::distribution::otc_egress_blocked(entry.route, self.local_role))
     }
 
+    pub(in crate::manager) fn rewritten_entry_route(
+        &self,
+        entry: AdvEntry<'_>,
+        rs: (u32, u32),
+    ) -> Route {
+        let (_, large) = self.source_control_for_route(entry.route, entry.source_attrs);
+        let mut route = entry.route.clone();
+        super::distribution::rs_control::rs_control_route_rewrite(&mut route, large, Some(rs));
+        route
+    }
+
     /// A retained key can still require withdrawal if the writer's new
     /// profile rejects the announcement (e.g. GSHUT exceeds its ceiling).
     pub(in crate::manager) fn entry_fits_writer(
@@ -2262,15 +2273,8 @@ impl GroupRibOut {
         rs: Option<(u32, u32)>,
         writer: &dyn crate::update::ExactExportSnapshot,
     ) -> bool {
-        let mut rewritten;
-        let route = if rs.is_some() {
-            let (_, large) = self.source_control_for_route(entry.route, entry.source_attrs);
-            rewritten = entry.route.clone();
-            super::distribution::rs_control::rs_control_route_rewrite(&mut rewritten, large, rs);
-            &rewritten
-        } else {
-            entry.route
-        };
+        let rewritten = rs.map(|rs| self.rewritten_entry_route(entry, rs));
+        let route = rewritten.as_ref().unwrap_or(entry.route);
         writer
             .probe_announcement(crate::update::ExactExportCandidate::Unicast {
                 route,

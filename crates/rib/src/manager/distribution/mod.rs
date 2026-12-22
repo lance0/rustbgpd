@@ -1172,7 +1172,7 @@ impl SharedUnicastProbeCache {
 }
 
 #[inline(never)]
-fn probe_exact_export_announcements(
+pub(super) fn probe_exact_export_announcements(
     peer: PeerId,
     snapshot: &dyn crate::update::ExactExportSnapshot,
     candidates: &[crate::update::ExactExportCandidate<'_>],

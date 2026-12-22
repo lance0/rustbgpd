@@ -136,6 +136,49 @@ fn above_threshold_ipv6_force_ignores_ipv4_background_discovery_work() {
 }
 
 #[test]
+fn force_resends_every_key_after_reusing_group_slots() {
+    let (mut manager, _tx, mut rx, mut expected) = ipv6_group(IPV6_ROWS, 0);
+    let peer = receiver(1);
+    // Leave 160 holes after refill, still above the 10,000-route threshold.
+    let gone: Vec<_> = (0..IPV6_ROWS).step_by(32).map(|i| prefixes(i)[1]).collect();
+    let mut update = test_routes_received(peer_v4(SOURCE), vec![]);
+    let RibUpdate::RoutesReceived { withdrawn, .. } = &mut update else {
+        unreachable!()
+    };
+    withdrawn.extend(gone.iter().map(|&key| (key, 0)));
+    manager.handle_update(update);
+    drain_route_chunks(&mut manager);
+    let mut removed = 0;
+    while let Ok(page) = rx.try_recv() {
+        for &(key, id) in page.unicast_withdrawals() {
+            assert_eq!(id, 0);
+            assert!(expected.remove(&key).is_some());
+            removed += 1;
+        }
+    }
+    assert_eq!(removed, gone.len());
+    // Fill holes across the scan, leaving some vacant. The new source
+    // and preference distinguish the new occupants from the old ones.
+    let refill = gone
+        .iter()
+        .step_by(2)
+        .map(|&p| route(p, OTHER, 200))
+        .collect();
+    manager.handle_update(test_routes_received(peer_v4(OTHER), refill));
+    drain_route_chunks(&mut manager);
+    assert_eq!(drain_pages(&mut rx, &mut expected), gone.len().div_ceil(2));
+    let mut done = request(&mut manager, peer);
+    assert!(manager.is_initial_member_replay(peer));
+    let mut seen = Inventory::new();
+    assert_eq!(
+        finish_force(&mut manager, &mut rx, peer, &mut done, &mut seen),
+        expected.len()
+    );
+    assert_eq!(seen, expected);
+    crate::manager::tests::assert_paced_fallbacks(&manager.metrics, &[]);
+}
+
+#[test]
 fn change_before_the_first_page_is_recorded_only_for_the_members_family() {
     let (mut manager, _tx, mut rx, mut expected) = ipv6_group(IPV6_ROWS, IPV4_BACKGROUND);
     let peer = receiver(1);
