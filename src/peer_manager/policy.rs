@@ -8558,7 +8558,7 @@ impl PeerManager {
         Ok(applied)
     }
 
-    fn resolve_catalog_targets(
+    pub(super) fn resolve_catalog_targets(
         &self,
         next_config: &Config,
         peers: impl IntoIterator<Item = PeerKey>,
@@ -8572,6 +8572,10 @@ impl PeerManager {
         // peers to their captured priors; a compound rollback failure is surfaced
         // and may leave the existing per-peer retry intent armed.
         let resolve_started = Instant::now();
+        // Callers may pass the peer table's hash order. Members apply in this
+        // order, so sort it: a refused edit then always reaches the same ones.
+        let mut peers: Vec<PeerKey> = peers.into_iter().collect();
+        peers.sort_unstable();
         let mut targets: Vec<ResolvedPeerPolicy> = Vec::new();
         let mut stores = crate::config::ChunkedSetStore::default();
         for peer_key in peers {
