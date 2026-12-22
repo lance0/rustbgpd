@@ -90,7 +90,7 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 | `CloseGate` | `reconcile_conditional_advertisements` after a commit and `restore_conditional_advertisements` after a rollback, both in `src/peer_manager/conditional.rs` |
 | `Fail`, `UndoSession`, `UndoFails`, `UndoContents`, `UndoAdvance` | `fail_reload_generation` and `unwind_reload_generation` in `src/peer_manager/generation.rs`; `restore_resolved_policies` in `src/peer_manager/policy.rs`; `DatasetRollback::restore` in `src/config/mod.rs`; `restore_peer_reshape_priors` in `src/peer_manager/lifecycle.rs` |
 | `FailStop` | `ReloadGenerationOutcome::CompensationAmbiguous` |
-| `Down`, `Reconnect`, `Accept` | session events outside the generation |
+| `Down`, `Reconnect`, `Accept` | session events outside the generation; for a crashed session task, `handle_session_task_exit` in `src/peer_manager/notifications.rs`, which may delay `Reconnect` until a rollback ends |
 | `Rebind` | `run_due_reconciles` in `src/peer_manager/mod.rs`; `reconcile_unnumbered` and `install_binding_gate` in `src/peer_manager/unnumbered.rs` |
 | `Reload` in `Datasets` | `StagedDatasetCommit::commit` and `DatasetRollback::restore` in `src/config/mod.rs`; `DatasetHandle::refresh_batch` in `crates/policy/src/datasets.rs` |
 | `Lock`, `Save`, `Odd`, `Store`, `Even`, `Clear` in `Datasets` | `DatasetHandle::publish` in `crates/policy/src/datasets.rs` |

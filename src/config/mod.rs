@@ -66,6 +66,14 @@ pub(crate) use restart_fields::{
 pub use schema::*;
 pub(crate) use validation::{effective_prefix, effective_prefix_str};
 
+/// Map entries in sorted name order so validation diagnostics and
+/// persistence-side checks do not depend on `HashMap` seed order.
+fn sorted_by_name<V>(map: &HashMap<String, V>) -> Vec<(&String, &V)> {
+    let mut entries: Vec<(&String, &V)> = map.iter().collect();
+    entries.sort_unstable_by(|left, right| left.0.cmp(right.0));
+    entries
+}
+
 /// Normalize the raw optional representation used by config inheritance.
 /// An explicit empty set clears inheritance and is therefore effective-empty,
 /// exactly like an omitted peer-group value once the group itself is resolved.
@@ -1026,7 +1034,7 @@ impl Config {
         // deduped by owning file (entries share `Arc<RpolFile>`).
         let mut declared: HashMap<String, (DatasetKind, String)> = HashMap::new();
         let mut seen_files: Vec<*const rustbgpd_policy::rpol::RpolFile> = Vec::new();
-        for entry in self.policy.rpol.policies.values() {
+        for (_, entry) in sorted_by_name(&self.policy.rpol.policies) {
             let ptr = Arc::as_ptr(&entry.file);
             if seen_files.contains(&ptr) {
                 continue;
@@ -1051,7 +1059,7 @@ impl Config {
         }
 
         // Both directions of declaration ↔ binding coverage.
-        for (name, (_, owner)) in &declared {
+        for (name, (_, owner)) in sorted_by_name(&declared) {
             if !self.policy.datasets.contains_key(name) {
                 return Err(ConfigError::InvalidPolicyEntry {
                     reason: format!(
@@ -1060,7 +1068,7 @@ impl Config {
                 });
             }
         }
-        for name in self.policy.datasets.keys() {
+        for (name, _) in sorted_by_name(&self.policy.datasets) {
             if !declared.contains_key(name) {
                 return Err(ConfigError::InvalidPolicyEntry {
                     reason: format!(
@@ -3379,7 +3387,9 @@ pub struct ConfigDiff {
     /// The post-pin candidate SIGHUP would validate failed; the reload refuses
     /// it with this message, so `--diff` must not report the edit as applied.
     pub reload_validation_error: Option<String>,
-    /// Root epoch raw/effective/source tuple changed.
+    /// Root epoch raw/effective/source tuple changed and needs a restart. False
+    /// for the canonical form of the old tuple, which a durable runtime mutation
+    /// writes; [`Self::config_epoch`] still names that transition.
     pub config_epoch_changed: bool,
     pub config_epoch: Option<Rfc8212EpochChange>,
     /// `[global] ebgp_requires_policy` changed. Reported here rather than in
@@ -3387,6 +3397,7 @@ pub struct ConfigDiff {
     /// posture with its raw/effective/source tuple. ADR-0112 requires the RFC 8212
     /// enforcement mode to be named explicitly, because the running mode stays
     /// at its startup value while the on-disk candidate reads differently.
+    /// False for the canonical form, as for [`Self::config_epoch_changed`].
     pub ebgp_requires_policy_changed: bool,
     pub ebgp_requires_policy: Option<Rfc8212PolicyChange>,
     pub rpki_changed: bool,
@@ -4166,9 +4177,7 @@ pub(crate) fn persisted_config_document(config: &Config) -> Result<String, toml:
 /// Render the exact persisted document while bounding statement-serialization
 /// memory and retaining just one header-bearing String. Reject a normalized
 /// document that cannot be read back under the primary config file limit.
-pub(crate) fn persisted_config_document_bounded(
-    config: &mut Config,
-) -> Result<String, toml::ser::Error> {
+pub fn persisted_config_document_bounded(config: &mut Config) -> Result<String, toml::ser::Error> {
     let (document, _) = canonical::render_document_bounded(config)?;
     if document.len() as u64 > MAX_CONFIG_FILE_BYTES {
         return Err(<toml::ser::Error as serde::ser::Error>::custom(format!(
@@ -5384,7 +5393,7 @@ pub fn classify_config_transaction_v1(diff: &ConfigDiff) -> ConfigTransactionSec
 /// representation. Every partial representation edit, effective-value move,
 /// or regression from canonical back to omitted remains restart-required.
 /// The candidate is changed only when the non-tuple diff is independently
-/// committable, so a representation-only request remains rejected/no-op.
+/// committable, so a representation-only request never becomes a commit.
 pub(crate) fn materialize_rfc8212_transaction_candidate(
     live: &Config,
     candidate: &mut Config,
@@ -5988,29 +5997,8 @@ pub fn format_config_diff_with_style(diff: &ConfigDiff, style: &ConfigDiffTextSt
     }
     if !restart_sections.is_empty() {
         let _ = writeln!(out, "{}", style.restart_header);
-        if let Some(change) = diff.config_epoch {
-            let _ = writeln!(
-                out,
-                "config_epoch: raw={} effective={} source={} -> raw={} effective={} source={}",
-                format_epoch_raw(change.before.raw),
-                change.before.effective.value(),
-                format_epoch_source(change.before.source),
-                format_epoch_raw(change.after.raw),
-                change.after.effective.value(),
-                format_epoch_source(change.after.source),
-            );
-        }
-        if let Some(change) = diff.ebgp_requires_policy {
-            let _ = writeln!(
-                out,
-                "[global].ebgp_requires_policy: raw={} effective={} source={} -> raw={} effective={} source={}",
-                format_policy_raw(change.before.raw),
-                change.before.effective,
-                format_policy_source(change.before.source),
-                format_policy_raw(change.after.raw),
-                change.after.effective,
-                format_policy_source(change.after.source),
-            );
+        if diff.config_epoch_changed || diff.ebgp_requires_policy_changed {
+            write_rfc8212_tuple_changes(&mut out, diff);
         }
         for section in &restart_sections {
             let _ = writeln!(out, "  {} {section} changed", style.restart_marker);
@@ -6037,6 +6025,13 @@ pub fn format_config_diff_with_style(diff: &ConfigDiff, style: &ConfigDiffTextSt
                 let _ = writeln!(out, "      {}", change.render());
             }
         }
+        out.push('\n');
+    }
+
+    let tuple_spelled_out = diff.config_epoch.is_some() || diff.ebgp_requires_policy.is_some();
+    if tuple_spelled_out && !diff.config_epoch_changed && !diff.ebgp_requires_policy_changed {
+        out.push_str("Informational (effective values made explicit, nothing to apply):\n");
+        write_rfc8212_tuple_changes(&mut out, diff);
         out.push('\n');
     }
 
@@ -6089,12 +6084,9 @@ const fn format_policy_source(source: Rfc8212PolicySource) -> &'static str {
     }
 }
 
-/// Render the exact tuple transition that accompanies an otherwise supported
-/// transaction. The same raw edit remains restart-required in generic diffs.
-pub(crate) fn format_rfc8212_transaction_materialization(diff: &ConfigDiff) -> String {
+fn write_rfc8212_tuple_changes(out: &mut String, diff: &ConfigDiff) {
     use std::fmt::Write as _;
 
-    let mut out = String::from("Informational transaction materialization:\n");
     if let Some(change) = diff.config_epoch {
         let _ = writeln!(
             out,
@@ -6119,6 +6111,13 @@ pub(crate) fn format_rfc8212_transaction_materialization(diff: &ConfigDiff) -> S
             format_policy_source(change.after.source),
         );
     }
+}
+
+/// Render the exact tuple transition that accompanies an otherwise supported
+/// transaction.
+pub(crate) fn format_rfc8212_transaction_materialization(diff: &ConfigDiff) -> String {
+    let mut out = String::from("Informational transaction materialization:\n");
+    write_rfc8212_tuple_changes(&mut out, diff);
     out.push_str("Route behavior is unchanged.\n");
     out
 }
@@ -6172,6 +6171,7 @@ pub fn diff_config_with(
         before: old_policy,
         after: new_policy,
     });
+    let rfc8212_requires_restart = rfc8212_posture_requires_restart(new, old);
     let neighbor_tcp_ao_changed = neighbor_tcp_ao_restart_required_changed(old, new);
     let dynamic_neighbor_tcp_ao_changed =
         dynamic_neighbor_tcp_ao_restart_required_changed(old, new);
@@ -6347,9 +6347,9 @@ pub fn diff_config_with(
         neighbor_tcp_ao_held,
         dynamic_tcp_ao_pinned,
         reload_validation_error,
-        config_epoch_changed: config_epoch.is_some(),
+        config_epoch_changed: rfc8212_requires_restart && config_epoch.is_some(),
         config_epoch,
-        ebgp_requires_policy_changed: ebgp_requires_policy.is_some(),
+        ebgp_requires_policy_changed: rfc8212_requires_restart && ebgp_requires_policy.is_some(),
         ebgp_requires_policy,
         rpki_changed: !rpki_changes.is_empty(),
         rpki_changes,
@@ -6358,15 +6358,15 @@ pub fn diff_config_with(
         gnmi_dialout_changed: old.gnmi_dialout != new.gnmi_dialout,
         mrt_changed: !mrt_changes.is_empty(),
         mrt_changes,
-        evpn_instances_changed: old.evpn_instances != new.evpn_instances,
-        evpn_ip_vrfs_changed: old.evpn_ip_vrfs != new.evpn_ip_vrfs,
+        evpn_instances_changed: evpn_instances_changed(old, new),
+        evpn_ip_vrfs_changed: evpn_ip_vrfs_changed(old, new),
         ethernet_segments_changed: old.ethernet_segments != new.ethernet_segments,
         evpn_core_isolation_changed: old.evpn_core_isolation != new.evpn_core_isolation,
         managed_netdevs_changed: old.managed_netdevs != new.managed_netdevs,
         security_grpc_changed: old.security != new.security,
         inbound_admission_changed: old.inbound_admission != new.inbound_admission,
         flowspec_changed: old.flowspec != new.flowspec,
-        fib_tables_changed: old.fib_tables != new.fib_tables,
+        fib_tables_changed: fib_tables_changed(old, new),
         fib_tables_requires_restart: old.fib_tables.is_empty() && !new.fib_tables.is_empty(),
         dynamic_neighbors_changed: old.dynamic_neighbors != new.dynamic_neighbors,
         dynamic_neighbors_reload_applied_changed,
@@ -6432,8 +6432,7 @@ pub(crate) fn pin_managed_netdevs(candidate: &mut Config, running: &Config) -> b
 /// or omit a device, but cannot change which bridges the kernel worker owns.
 pub(crate) fn managed_svd_binding_changes(live: &Config, candidate: &Config) -> Vec<String> {
     let mut changes = Vec::new();
-    if live.managed_netdevs.svd_vxlans.is_empty() || live.evpn_instances == candidate.evpn_instances
-    {
+    if live.managed_netdevs.svd_vxlans.is_empty() || !evpn_instances_changed(live, candidate) {
         return changes;
     }
     for svd in &live.managed_netdevs.svd_vxlans {
@@ -6456,9 +6455,41 @@ pub(crate) fn managed_svd_binding_changes(live: &Config, candidate: &Config) -> 
     changes
 }
 
-fn evpn_runtime_config_changed(old: &Config, new: &Config) -> bool {
-    old.evpn_instances != new.evpn_instances
-        || old.evpn_ip_vrfs != new.evpn_ip_vrfs
+fn same_rows<T: PartialEq, K: Ord>(old: &[T], new: &[T], key: impl Fn(&T) -> K) -> bool {
+    if old.len() != new.len() {
+        return false;
+    }
+    let mut old_sorted: Vec<&T> = old.iter().collect();
+    let mut new_sorted: Vec<&T> = new.iter().collect();
+    old_sorted.sort_by_cached_key(|row| key(*row));
+    new_sorted.sort_by_cached_key(|row| key(*row));
+    old_sorted == new_sorted
+}
+
+/// Whether the `[[fib_tables]]` rows differ. Their order means nothing.
+pub(crate) fn fib_tables_changed(old: &Config, new: &Config) -> bool {
+    !same_rows(&old.fib_tables, &new.fib_tables, |row| {
+        (row.table_id, row.metric, row.name.clone())
+    })
+}
+
+/// Whether the `[[evpn_instances]]` rows differ. Their order means nothing.
+pub(crate) fn evpn_instances_changed(old: &Config, new: &Config) -> bool {
+    !same_rows(&old.evpn_instances, &new.evpn_instances, |row| {
+        (row.vni, row.rd.clone())
+    })
+}
+
+/// Whether the `[[evpn_ip_vrfs]]` rows differ. Their order means nothing.
+pub(crate) fn evpn_ip_vrfs_changed(old: &Config, new: &Config) -> bool {
+    !same_rows(&old.evpn_ip_vrfs, &new.evpn_ip_vrfs, |row| {
+        (row.vni, row.name.clone())
+    })
+}
+
+pub(crate) fn evpn_runtime_config_changed(old: &Config, new: &Config) -> bool {
+    evpn_instances_changed(old, new)
+        || evpn_ip_vrfs_changed(old, new)
         || old.ethernet_segments != new.ethernet_segments
         || old.evpn_core_isolation != new.evpn_core_isolation
 }

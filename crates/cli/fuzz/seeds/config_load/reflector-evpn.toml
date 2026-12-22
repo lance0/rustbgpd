@@ -1,0 +1,15 @@
+[global]
+asn = 65000
+router_id = "10.0.0.100"
+listen_port = 179
+cluster_id = "10.0.0.100"
+ebgp_requires_policy = false
+
+[global.telemetry]
+log_format = "json"
+
+[[neighbors]]
+address = "10.0.0.1"
+remote_asn = 65000
+families = ["l2vpn_evpn"]
+route_reflector_client = true

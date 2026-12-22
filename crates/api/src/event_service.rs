@@ -1852,12 +1852,13 @@ mod tests {
     /// payload gaining an 8 B `timestamp_unix_ms` instead) took 40 B out.
     /// The additive `stale` and `llgr_stale` booleans on `EvpnRouteEntry` add
     /// 8 B to each of the two inline `Option<EvpnRouteEntry>` payloads (16 B
-    /// per slot, 976 -> 992 B).
+    /// per slot, 976 -> 992 B). The entries' `peer_interface` strings add 24 B
+    /// to each (48 B per slot, 992 -> 1040 B).
     /// Populated views allocate their boxes and retained attribute data
     /// outside this payload.
     #[test]
     fn watch_events_ring_slot_payload_size_pin() {
-        assert_eq!(std::mem::size_of::<Option<proto::BgpEvent>>(), 992);
+        assert_eq!(std::mem::size_of::<Option<proto::BgpEvent>>(), 1040);
     }
 
     #[test]

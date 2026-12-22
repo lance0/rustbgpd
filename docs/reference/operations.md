@@ -1199,7 +1199,9 @@ a second for a peer with its own export policy. Served at each boundary
   the restored one during a rollback). A neighbor held down by BFD has its
   session replaced but not started until BFD is Up. The third crash in ten
   minutes latches the neighbor. A max-prefix breach stops the session and
-  latches the neighbor. An OPEN collision is resolved.
+  latches the neighbor. An OPEN collision is resolved. The exception is a
+  crash during the rollback of a change to that neighbor's import policy,
+  listed below.
 
 The bound is on what a boundary takes from each queue, not on what a served
 event's handler drains: session up and down events are taken whole, and a
@@ -1216,6 +1218,10 @@ These still wait until the walk or rollback has ended:
 - The removal of a dynamic neighbor whose session went idle or whose task
   ended. It stays in the peer table, so a rollback can restore it, and is
   removed right after.
+- The replacement of a static neighbor whose session task crashed while its
+  changed import policy was being rolled back. Only the session that ran the
+  rejected policy can show that the prior one is back, so it is replaced
+  right after the rollback, on the prior policy.
 - During a SIGHUP reload, a BFD Up and every other BFD change that would
   release a held session: the session is started once the reload has
   committed or rolled back. A policy change made over gRPC serves BFD Up
@@ -3042,8 +3048,9 @@ Ordinary Idle removal and config-rollback reaping return a slot; a terminal
 max-prefix peer retained disabled for explicit recovery still owns one, and so
 does an idle peer kept for graceful restart retention until it is deleted
 (see [`dynamic_neighbor_limit`](configuration.md#global) for the bound).
-`bgp_inbound_connections_dropped_total` breaks accept-path drops down by a
-bounded `reason` vocabulary (ADR-0120): `unconfigured` (source matched no
+`bgp_inbound_connections_dropped_total` breaks inbound connection drops, on
+accept or later while the connection competes with an existing session, down by
+a bounded `reason` vocabulary (ADR-0120): `unconfigured` (source matched no
 static neighbor and no dynamic range, including a link-local connection that
 an interface-only neighbor refused to learn on its interface), `rate_limited` (the opt-in
 `[inbound_admission]` per-source token bucket was empty),
@@ -3052,17 +3059,21 @@ slots are occupied), and
 `notification_backoff` (a configured neighbor dialled in while its session
 waited out an escalated NOTIFICATION reconnect wait; see
 [Debugging a session that won't establish](#debugging-a-session-that-wont-establish)),
-and `rib_cleanup_pending` (a deleted neighbor's RIB cleanup was still waiting
+`rib_cleanup_pending` (a deleted neighbor's RIB cleanup was still waiting
 for room in a full RIB mailbox: a connection that would create a new RIB
 identity, a new dynamic neighbor or a collision candidate beside one kept for
 graceful restart, is refused until it drains, and so is any connection under
 the deleted neighbor's own `peer` label, including an interface-only neighbor
 learned from an inbound connection; the neighbor reconnects on its own timer),
-and `bfd_unavailable` (a `[[dynamic_neighbors]]` range runs BFD but the new
+`bfd_unavailable` (a `[[dynamic_neighbors]]` range runs BFD but the new
 session's BFD session could not be registered without waiting on the BFD
 actor, because a BFD membership change was in progress or the range's socket
-family is not open; the peer retries).
-The metric HELP text lists the same six canonical `reason` values.
+family is not open; the peer retries), and `session_state_unknown` (the
+neighbor's existing session did not answer a state query within 100 ms, for
+example because it was busy; it may be Established, so it is kept and the new
+connection is dropped on accept, when its OPEN arrives, or after the
+existing session reported that it went idle; the peer retries).
+The metric HELP text lists the same seven canonical `reason` values.
 There is deliberately no per-source label — source cardinality is unbounded
 exactly under the floods these drops account for.
 The WARN lines for unknown-source, unmatched link-local, dynamic-limit and
@@ -3086,7 +3097,7 @@ name it.
 | `bgp_dynamic_neighbor_slots_limit` | Effective process-global `dynamic_neighbor_limit` |
 | `bgp_dynamic_neighbor_slots_headroom` | Saturating `limit - used`; at zero, a new matching address is rejected unless a retained neighbor kept only because it may hold our routes can be evicted |
 | `bgp_dynamic_neighbor_retained_until_timestamp_seconds{peer,range,retention}` | An idle dynamic neighbor that keeps its slot for graceful restart retention, with the accepted `range`. `retention="its_routes"` while the RIB retains its routes, valued at the RIB's next GR or LLGR deadline (or the next re-check, at most 30 seconds away, when the RIB reports no timer armed); `retention="our_routes"` while it may retain ours, valued at the latest it can. Unix seconds. A neighbor kept for both has both series. Until a retention check first answers, `its_routes` is valued at the time of the first check, and stays at that value while the RIB does not answer. A value already past is awaiting the neighbor's next check, which removes or renews it; until then a past `its_routes` value still holds the slot. Absent while a reconnect from the address is live, and removed when the neighbor is deleted. `rbgp doctor` reports these as `dynamic_neighbors.retained` |
-| `bgp_inbound_connections_dropped_total{reason}` | Accept-path inbound connection drops by bounded reason: `unconfigured`, `rate_limited` (ADR-0120 `[inbound_admission]`), `dynamic_limit`, `notification_backoff` (a configured neighbor held by its escalated NOTIFICATION reconnect wait), `rib_cleanup_pending` (a deleted neighbor's RIB cleanup was waiting for RIB mailbox room), or `bfd_unavailable` (a BFD range's new session could not register its BFD session without waiting). All six series are exported at 0 from startup |
+| `bgp_inbound_connections_dropped_total{reason}` | Inbound connection drops, on accept or later while competing with an existing session, by bounded reason: `unconfigured`, `rate_limited` (ADR-0120 `[inbound_admission]`), `dynamic_limit`, `notification_backoff` (a configured neighbor held by its escalated NOTIFICATION reconnect wait), `rib_cleanup_pending` (a deleted neighbor's RIB cleanup was waiting for RIB mailbox room), `bfd_unavailable` (a BFD range's new session could not register its BFD session without waiting), or `session_state_unknown` (the neighbor's existing session did not answer a state query in time and was kept). All seven series are exported at 0 from startup |
 | `bgp_bmp_identity_conflicts_total{outcome}` | Neighbors admitted at a link-local address another BMP-monitored neighbor holds: `refused` before the session starts, or `excluded` from BMP when every collector sets `on_identity_conflict = "exclude"`. Both series are exported at 0 from startup |
 | `bgp_bmp_identity_excluded_neighbors` | Neighbors whose sessions currently report nothing to BMP for an identity conflict |
 | `bgp_import_retained_routes{peer}` | IPv4 and IPv6 unicast routes the session keeps under [`retain_pre_policy`](configuration.md#keep-pre-policy-routes-retain_pre_policy), accepted or rejected by import policy. About 210 bytes each besides their attributes. 0 while the session is down or after a family passed its ceiling; absent while the setting is off, also when `[rpki] local_revalidation` keeps routes. |
@@ -4197,7 +4208,7 @@ per-cache readiness metrics and RTR logs for those questions.
 | `evpn_ip_vrf_installed_routes{vrf}` | Our remote Type 5 routes in each IP-VRF kernel table. A route that the kernel has lost does not count until it is back |
 | `evpn_ip_vrf_remote_prefix_drops{vrf,reason}` | Current remote Type 5 projection drops by bounded IP-VRF/reason labels. Overlay-index reasons include `overlay_index_no_linked_l2vni`, `unresolved_overlay_index_gateway`, and `ambiguous_overlay_index_gateway`; `vrf="_unscoped"` means the drop happened before a configured IP-VRF could be selected. `non_zero_ethernet_tag` counts routes for a configured IP-VRF that carry a non-zero Ethernet Tag; Type 5 VLAN-aware bundle routes are not imported. |
 | `evpn_l2_remote_route_drops{vni,reason}` | Current remote Type 1 EAD-per-EVI, Type 2 and Type 3 IMET routes that select a local L2VNI but that the VTEP does not program, by local VNI and reason. A route selects an instance by VNI (the IMET PMSI label) and route target, or a VLAN-aware bundle member by route target and Ethernet Tag. `ethernet_tag_mismatch` means the route carries another Ethernet Tag than the instance (`0` for `vlan_based` rows). `vni_mismatch` means a bundle member's route target and Ethernet Tag select the route but its VNI differs (locally assigned VNIs are unsupported). `multihoming_unsupported` counts multi-homed Type 2 and EAD-per-EVI routes for a bundle member. The routes stay in Adj-RIB-In and are still reflected. `rbgp evpn instances` shows the same counts per instance. |
-| `evpn_current_apply_failures{vni,kind,class}` | Still-current Linux L2 apply failures, including operations suppressed after a permanent error and those waiting for transient backoff. `kind` is one of `fdb`, `flood`, `fdb_nhg`, `bum_port`, `ac_gate`, `managed_netdev`; `class` is `transient` or `permanent`. `vni="unscoped"` identifies bridge-port and managed-netdev operations without per-instance attribution. The actor removes a resolved or retired tuple; absent series mean zero. No MAC or interface name is a label. |
+| `evpn_current_apply_failures{vni,kind,class}` | Still-current Linux L2 apply failures, including operations suppressed after a permanent error and those waiting for transient backoff. `kind` is one of `fdb`, `flood`, `fdb_nhg`, `bum_port`, `ac_gate`, `managed_netdev`; `class` is `transient` or `permanent`. `vni="unscoped"` identifies bridge-port and managed-netdev operations without per-instance attribution. The actor removes a resolved or retired tuple; absent series mean zero. While the kernel link list is incomplete, a `bum_port`, `ac_gate` or `managed_netdev` failure stays until a complete list settles it. No MAC or interface name is a label. |
 | `evpn_foreign_replaces_blocked_total` | Installs or replaces withheld because an exact-key foreign kernel row already exists |
 | `evpn_foreign_deletes_skipped_total` | Deletes skipped after the live kernel row ceased to be rustbgpd-owned |
 | `evpn_foreign_owned_relinquished_total` | Owned keys released after another writer replaced the live kernel row |

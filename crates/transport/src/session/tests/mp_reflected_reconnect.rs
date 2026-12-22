@@ -8,6 +8,8 @@ use rustbgpd_wire::{
 
 type Family = (Afi, Safi);
 
+mod llgr_zero;
+
 async fn register(
     tx: &mpsc::Sender<RibUpdate>,
     family: Family,

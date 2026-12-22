@@ -242,11 +242,19 @@ table, and hands updates to each session over a bounded channel.
     unicast route messages, and the context a session stages before it
     registers. It never passes a message of its own session, a route message
     that carries one of its prefixes, the session-up or session-down of a
-    session that holds one of its prefixes, or a context change of a session
-    that is already registered, such as a family that becomes sendable and
-    exports its table and End-of-RIB. A session's own updates and every prefix's
+    session that holds one of its prefixes or any BGP-LS route, or a context
+    change of a session that is already registered, such as a family that
+    becomes sendable and exports its table and End-of-RIB. BGP-LS counts
+    because optimal route reflection can rank every prefix by it. A session's own updates and every prefix's
     updates therefore keep their arrival order; two sessions' updates for
     different prefixes may not.
+  - **A deleted neighbor's cleanup.** Deleting a neighbor queues its final
+    cleanup behind its session-down. Such an UPDATE may pass that cleanup
+    under the same rules as a session-down: not if the neighbor holds one of
+    its prefixes, or has routes for one still to be withdrawn. It waits about
+    as long as it would if the neighbor were only disabled. An UPDATE that
+    names a prefix still to be withdrawn stays in the queue, and later
+    independent UPDATEs may pass it.
   - **Queued refresh requests.** At 10,000 or more unicast prefixes in the
     Loc-RIB, one such UPDATE may also pass other peers' queued IPv4 or IPv6
     unicast ROUTE-REFRESH requests, even for the same family. It may pass
@@ -1534,6 +1542,32 @@ remains fails the registration over to the survivor
 (`handle_peer_down` and `classify_session_teardown` in
 [`peer_lifecycle.rs`](../../crates/rib/src/manager/peer_lifecycle.rs)).
 
+**Entry into graceful restart.** Entry marks the source's retained unicast
+routes stale in one turn, with a readiness checkpoint per table slot. A
+stale route only ranks lower than before, so two kinds of prefix keep their
+winner and what every receiver was sent. The RIB neither re-selects them nor
+stages them again:
+
+- The source has the only path. The stored best route is marked stale where
+  it is.
+- Another peer's path already wins, and no receiver uses per-client best,
+  Add-Path send or ORR. Those receivers can be sent a path that did not win,
+  so one of them anywhere in the receiver set turns this rule off for every
+  prefix.
+
+Every other retained prefix is re-selected and distributed in the same turn:
+the source's path wins but another path exists, or the source has several
+paths. So are routes that entry removes, such as ones still stale from an
+earlier restart. All retained unicast prefixes are re-selected while BMP
+Loc-RIB monitoring is on, which reports the winner's staleness, and while a
+selection hold is pending or active for any family. A family that goes
+straight to long-lived staleness (restart time zero) is selected once, when
+its routes are promoted. Other address families re-select every retained key.
+A prefix that is not re-selected sends no best-changed route event. The FIB
+still reads its candidates again, because a stale path can leave an
+equal-cost set. Tests:
+[`restart_entry.rs`](../../crates/rib/src/manager/tests/restart_entry.rs).
+
 **The teardown turn.** A `PeerDown` with no surviving session ends any
 GR or LLGR retention immediately, even if the peer reconnected but has not
 sent End-of-RIB. A restart that leaves no family to retain follows the same
@@ -1588,7 +1622,7 @@ delivers routes, frees private tables or does both.
 | End-of-RIB hold and conditional-advertisement timers | Run only if their expiry sends nothing |
 | Dirty resync, owed rows, initial replays, and first-group registration or publication | Wait, except that an active single-best first-group build gets one private discovery or repair page after each retirement page and each route chunk of an admitted UPDATE. Per-client-best builds wait for the departure and can be restarted by a large one |
 | End-of-RIB for the job's families | If the job delivers routes, waits until it ends, including any private pages after the last withdrawal. A job that only frees private tables holds no family, but marker retries still wait |
-| Session changes, commands and other primary messages | Stay in queue order behind the job |
+| Session changes, commands and other primary messages | Stay in queue order behind the job. A small UPDATE can pass the departing neighbor's own deletion cleanup |
 
 This hold has no fixed time limit, but the job cannot starve. Its detached
 tables cannot grow, and each private page except the last spends all 1,024
@@ -1757,6 +1791,8 @@ them bounds how long a turn takes.
   ([`tests/stalled_receiver_oracle.rs`](../../crates/rib/src/manager/tests/stalled_receiver_oracle.rs)),
   and a selection hold against a reference model
   ([`tests/selection_deferral_oracle.rs`](../../crates/rib/src/manager/tests/selection_deferral_oracle.rs)).
+  A [TLA+ model](../../formal/update-groups/README.md) checks the records
+  that update groups keep for this.
 - **A withdrawal names a route the receiver holds.** The update-group
   oracle checks it in every interval, and the refresh tests named under
   [Refresh, ORF and RT-Constrain](#refresh-orf-and-rt-constrain) check it

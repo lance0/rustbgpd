@@ -8,7 +8,7 @@ use rustbgpd_wire::{Afi, Safi};
 use tracing::info;
 
 use super::RibManager;
-use super::helpers::{LlgrPeerConfig, gauge_val};
+use super::helpers::{LlgrPeerConfig, gauge_val, prefix_family};
 use super::initial_member_replay::{PacedFallbackCause, PacedJob};
 use crate::route::BgpLsFamily;
 use crate::update::{GrRetentionFamilyState, GrRetentionPhase};
@@ -405,7 +405,13 @@ impl RibManager {
         let retained: Vec<(Afi, Safi)> = gr_families.iter().chain(&llgr_only).copied().collect();
 
         let original_rows = self.with_selection_readiness(|manager| {
-            manager.mark_gr_retention_with_readiness(peer, &retained, peer_notification_gr, inherit)
+            manager.mark_gr_retention_with_readiness(
+                peer,
+                &retained,
+                &llgr_only,
+                peer_notification_gr,
+                inherit,
+            )
         });
         // No RTC membership rebuild here even when routes were deleted:
         // `clear_outbound_peer_state` below drops this peer's
@@ -485,12 +491,34 @@ impl RibManager {
         self.llgr_peer_config.insert(peer, config);
     }
 
+    /// Whether every receiver exports the stored Loc-RIB winner, so a route
+    /// that loses selection reaches none of them. A per-client-best table
+    /// under construction ranks the losers too.
+    pub(super) fn receivers_export_only_winners(&self) -> bool {
+        self.peer_per_client_best.is_empty()
+            && self.peer_orr_vantage.is_empty()
+            && !self.group_ribs.values().any(|group| group.per_client_best)
+            && !self.loc_rib.tracks_registration_candidates()
+            && !self
+                .peer_add_path_send_families
+                .keys()
+                .any(|&receiver| self.peer_has_any_add_path_send(receiver))
+    }
+
     /// GR entry's retention work under the changing-count readiness owner
     /// the caller holds: mark the retained families stale, withdraw the
-    /// rest, and re-select every affected key. Each walk checkpoints every
-    /// visited route (vacant unicast slots included), removal and transfer;
-    /// the affected sets are reserved from the table sizes they are drawn
-    /// from.
+    /// rest, and re-select every key whose result can change. Each walk
+    /// checkpoints every visited route (vacant unicast slots included),
+    /// removal and transfer; the affected sets are reserved from the table
+    /// sizes they are drawn from.
+    ///
+    /// Staleness only makes this peer's routes worse, and nothing but
+    /// selection, reads and BMP looks at it. Two kinds of unicast prefix
+    /// therefore keep their winner and everything already advertised, and
+    /// skip selection and distribution: one whose only path is this peer's,
+    /// and, when every receiver exports only winners, one another peer
+    /// already wins. The caller promotes `llgr_only` families right after
+    /// this mark, which re-selects their routes once with the final flags.
     #[expect(
         clippy::too_many_lines,
         reason = "one GR-entry owner covers all seven family tables, selection and cleanup"
@@ -499,6 +527,7 @@ impl RibManager {
         &mut self,
         peer: PeerId,
         retained: &[(Afi, Safi)],
+        llgr_only: &[(Afi, Safi)],
         retain_gr_stale: bool,
         inherit: Option<u32>,
     ) -> usize {
@@ -729,9 +758,42 @@ impl RibManager {
             }
         }
 
+        // BMP Loc-RIB monitoring reports each winner's staleness. A
+        // selection hold freezes the stored winner, and its release
+        // re-selects only the keys recorded here.
+        let may_skip = self.bmp_tx.is_none()
+            && self
+                .selection_deferral
+                .as_ref()
+                .is_none_or(|deferral| !deferral.may_hold());
+        #[cfg(test)]
+        let may_skip = may_skip && !self.full_restart_entry;
+        let only_winners = may_skip && self.receivers_export_only_winners();
+        let mut skipped = false;
         if let Some(rib) = self.ribs.get(&peer) {
+            let one_path_each = rib.has_one_path_per_unicast_prefix();
             for route in rib.iter_slots().inspect(|_| inventory()).flatten() {
-                affected.insert(route.prefix);
+                let prefix = &route.prefix;
+                if may_skip {
+                    let promoted_next =
+                        route.is_stale && llgr_only.contains(&prefix_family(prefix));
+                    let only_path = !promoted_next
+                        && self.unicast_prefix_peers.only_announcer(prefix, peer)
+                        && (one_path_each || rib.iter_prefix(prefix).nth(1).is_none());
+                    if only_path {
+                        self.loc_rib.copy_winner_staleness(route);
+                    }
+                    let not_winner = only_winners
+                        && self
+                            .loc_rib
+                            .get(prefix)
+                            .is_some_and(|best| best.peer != peer);
+                    if promoted_next || only_path || not_winner {
+                        skipped = true;
+                        continue;
+                    }
+                }
+                affected.insert(*prefix);
             }
             for route in rib.iter_flowspec().inspect(|_| inventory()) {
                 if retained.contains(&route.family()) {
@@ -797,11 +859,17 @@ impl RibManager {
             crate::orr::rebuild_growth::record(name, reserved, capacity);
         }
 
-        if !affected.is_empty() {
+        if skipped || !affected.is_empty() {
             // Retained rows turned stale or others were withdrawn. A
             // `PeerUp` advanced the versions first; `PeerGracefulRestart`
             // stamps again after its deferred advance.
             self.stamp_received_write(peer);
+        }
+        if skipped && affected.is_empty() {
+            // Distribution wakes the FIB for any other key. A stale route
+            // leaves the equal-cost set of a fresh winner.
+            self.fib_candidate_changes_tx
+                .send_modify(|generation| *generation = generation.wrapping_add(1));
         }
         let mut changed = self.recompute_best(&affected);
         self.distribute_changes(&changed, &affected);
@@ -1604,13 +1672,17 @@ impl RibManager {
     /// LLST still identifies paths subject to RFC 9494 §4.2. After resolving
     /// omitted waiter families, sweep only LLGR paths for any remaining
     /// omissions. The new session has neither synchronized nor timed out.
-    pub(super) fn remove_unlisted_llgr_paths(&mut self, peer: PeerId, listed: &[(Afi, Safi)]) {
+    pub(super) fn remove_unlisted_llgr_paths(
+        &mut self,
+        peer: PeerId,
+        listed: impl Fn((Afi, Safi)) -> bool,
+    ) {
         let omitted: Vec<_> = self
             .llgr_stale_deadlines
             .for_peer(peer)
             .iter()
             .map(|&((_, afi, safi), _)| (afi, safi))
-            .filter(|family| !listed.contains(family))
+            .filter(|family| !listed(*family))
             .collect();
         if omitted.is_empty() {
             return;
