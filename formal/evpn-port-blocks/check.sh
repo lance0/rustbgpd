@@ -56,6 +56,9 @@ reject lost-is-done Releases 's/\[\] OTHER -> "lost"$/[] OTHER -> "yes"/'
 reject stop-from-memory OnlyOurs 's/sent == \/\\ snap.full \/\\ (/sent == \/\\ (/'
 reject stop-forgets-lost CleanStop 's/(r.conf = "block" \\\/ r.unc)/(r.conf = "block")/'
 reject failure-stays ReadySettles 's/unknown \/\\ r.fail/r.fail/'
+reject hidden-starts Steady 's/\\\/ unknown \/\\ r.fail/\\\/ unknown \/\\ (r.fail \\\/ ~Shown(sn))/'
+# The same, but only while a write is without a reply.
+reject hidden-lost Steady 's/\\\/ unknown \/\\ r.fail/\\\/ unknown \/\\ (r.fail \\\/ (r.unc \/\\ ~Shown(sn)))/'
 
 # Not a fault: the documented window between the last read and the write.
 reject allowed-window NoWindow 's/^INVARIANT OnlyOurs/INVARIANT NoWindow/'

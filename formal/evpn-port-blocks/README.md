@@ -19,7 +19,7 @@ Two refusals in a row count as final here, three in the daemon. The recipe fails
 | `OnlyOurs` | The daemon writes only to a port that its list shows in a bridge where the segment binds the port, or where it did last |
 | `CleanStop` | After a clean stop with a complete list and an accepted write, no block of the daemon is left |
 | `HonestReady` | An instance is not reported as Ready while its non-forwarder's port floods as far as the daemon can know: the last list with its flags showed it, or a block failed and no list has shown the flags |
-| `Steady` | An incomplete list ends no reported failure. It starts none if the port's flags were right when last seen or written and no write is without a reply |
+| `Steady` | An incomplete list ends no reported failure. It starts none for a port that it hides, nor if the port's flags were right when last seen or written and no write is without a reply |
 | `ReadSoon` | If an incomplete list leaves a reported failure, the next list is read soon |
 | `Blocks` | Once the outside stands still, five complete passes block a non-forwarder's port |
 | `Opens` | In the same way, a forwarder's port ends open, unless another program set its flood flags |
@@ -57,6 +57,7 @@ The recipe edits temporary copies of the model and checks only the named invaria
 | A clean stop with an incomplete list restores from memory | `OnlyOurs` |
 | A clean stop ignores a block without a reply | `CleanStop` |
 | A reported failure never ends | `ReadySettles` |
+| An incomplete list that hides the port starts a failure, always or only while a write is without a reply | `Steady` |
 
 ## Left out
 

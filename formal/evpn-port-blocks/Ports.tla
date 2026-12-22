@@ -196,12 +196,13 @@ StillFloods(sn, op, res) ==
     /\ sn.want \in NonForwarder
     /\ IF Shown(sn) THEN sn.at # Foreign /\ Last(sn, op, res) \in {"open", "failed"}
        ELSE ~sn.full /\ g.flooding
-\* An incomplete list ends no failure. It starts none if the flags were right
-\* when last seen and no write is without a reply.
+\* An incomplete list ends no failure. It starts none for a port that it hides,
+\* nor if the flags were right when last seen and no write is without a reply.
 Flaps(sn, before, after) ==
     /\ ~sn.full /\ sn.want \in {"block", "open"} /\ before.fail # after.fail
     /\ \/ before.fail
-       \/ Desired(sn) \in {"none", Latest(g.last, sn)} /\ ~after.unc
+       \/ Desired(sn) = "none"
+       \/ Desired(sn) = Latest(g.last, sn) /\ ~after.unc
 \* A write needs a list that shows the port in a bridge where the segment is
 \* bound, or where it was bound last.
 Trespass(sn, sent) == sent /\ Desired(sn) = "none" /\ (~Shown(sn) \/ sn.at \notin g.bound)
