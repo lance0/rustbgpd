@@ -352,3 +352,44 @@ and reported `ABORT_FAILED`/`AUTO_REVERT_FAILED`. For the unattended
 auto-revert this is the outcome that actually reverts. A rollback that fails
 before any runtime effect, or whose publication fails after a complete
 restore, still leaves the transaction pending with the failed status.
+
+## Amendment (2026-12-21): the prior file and the prior running config are separate
+
+A SIGHUP can accept a file that holds a restart-required edit. The accepted
+config then has the new value while the running config keeps the old one. The
+transaction path recorded one prior snapshot, taken from the running config, and
+used it both for the live rollback and for the file. Abort, timeout auto-revert
+and the boot revert therefore wrote a file without the waiting edit. A gNMI
+`Set` built its candidate from the running config and wrote that candidate, with
+the same result.
+
+The two are now kept apart. A confirmed apply records the accepted config, which
+goes into the revert journal and is written back by abort, timeout and boot
+revert, and the running config, which the live rollback plans and applies. A
+gNMI `Set` applies its operations to both: the running result is planned and
+applied, and the accepted result is written. After either, the edit is still in
+the file and in the accepted config, and it still waits for a restart. A boot
+revert is itself that restart, so the daemon then runs with the edit. The
+written file follows the row order of the accepted file, not that of the running
+config, which a reload can change.
+
+A `Set` can leave the running config as it is and still change the accepted
+result, for example when it deletes a neighbor that waits for a restart, or that
+a partly applied reload left only in the file. A transaction without a running
+change writes nothing, so this `Set` is refused with `FAILED_PRECONDITION`
+instead of reporting success. The comparison is the planner's own, so formatting and row order do not count.
+
+An accepted edit can name a file, such as `token_file`, that disappears later,
+and then the accepted config no longer validates. A revert must not depend on
+it. The accepted config is validated when the confirmed transaction starts and
+again at abort or timeout; if it fails or does not answer in time, the journal
+or the written file takes the running config, and a warning names the dropped
+edits. The file can still disappear after that check. If the config bridge then
+rejects the accepted config at staging, before any effect, the revert stages the
+running config once instead. No other failure is retried. One such check runs at
+a time, so a file system that does not answer holds at most one thread. A boot
+revert has only the journal, so it still refuses to start if the file
+disappeared after the transaction began.
+
+A native `ApplyConfigTransaction` or a history rollback still writes the document
+that the caller supplied or selected. The journal format is unchanged.

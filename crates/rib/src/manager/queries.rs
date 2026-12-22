@@ -3895,7 +3895,8 @@ impl RibManager {
         let target_is_rr_client = self.peer_is_rr_client.get(&peer).copied().unwrap_or(false);
         let peer_asn = self.peer_asn.get(&peer).copied();
         let peer_group = self.peer_group.get(&peer).map(String::as_str);
-        let conditional = self.conditional_gate(peer, true);
+        let export_pol = self.export_policy_for(peer);
+        let conditional = self.conditional_gate(peer, true, export_pol);
 
         // Same resolved-vantage gate as live distribution: an ORR peer
         // whose vantage did not resolve falls back to the standard
@@ -3974,7 +3975,7 @@ impl RibManager {
                 orf,
                 conditional.as_ref(),
                 add_path_send_max,
-                self.export_policy_for(peer),
+                export_pol,
                 orr_ctx,
                 per_client_best,
                 source.or(frozen_source),
@@ -4026,7 +4027,7 @@ impl RibManager {
             self.cluster_id,
             sendable,
             llgr,
-            self.export_policy_for(peer),
+            export_pol,
             orf,
             conditional.as_ref(),
             &mut memo,
@@ -4523,7 +4524,7 @@ impl RibManager {
                 let llgr = self.peer_advertised_llgr_families.get(&peer_addr);
                 // The live gate: `None` while every attached definition
                 // advertises, the same verdicts otherwise.
-                let conditional = self.conditional_gate(peer_addr, false);
+                let conditional = self.conditional_gate(peer_addr, false, export_pol);
                 let mut filtered: Vec<&crate::route::Route> = all_candidates
                     .iter()
                     .filter(|route| crate::srv6::unicast_eligible(route))
@@ -4619,7 +4620,21 @@ impl RibManager {
                     if ConditionalGate::evaluate(conditional.as_ref(), &ctx).suppresses() {
                         continue;
                     }
-                    let result = evaluate_chain(export_pol, &ctx);
+                    let result = match (
+                        conditional.as_ref().and_then(ConditionalGate::export_frame),
+                        export_pol,
+                    ) {
+                        (Some(frame), Some(chain)) => {
+                            frame
+                                .evaluate_with_attribution(
+                                    chain.compiled(),
+                                    &ctx,
+                                    Some(chain.hit_counters()),
+                                )
+                                .0
+                        }
+                        _ => evaluate_chain(export_pol, &ctx),
+                    };
                     if result.action != PolicyAction::Permit {
                         continue;
                     }

@@ -24,7 +24,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rustbgpd_policy::sets::PrefixSetEntry;
-use rustbgpd_policy::{PolicyAction, PolicyChain, RouteContext};
+use rustbgpd_policy::{
+    PinnedFrame, PolicyAction, PolicyChain, PolicyEvaluation, PolicyResult, RouteContext,
+};
 use rustbgpd_wire::{Afi, Prefix, Safi};
 use tokio::time::Instant;
 use tracing::info;
@@ -1538,7 +1540,12 @@ impl RibManager {
     /// attached or every attached definition is advertising, so a peer in
     /// steady state evaluates no predicate. Explain always gets the attached
     /// entries, with their condition rendered.
-    pub(super) fn conditional_gate(&self, peer: PeerId, explain: bool) -> Option<ConditionalGate> {
+    pub(super) fn conditional_gate(
+        &self,
+        peer: PeerId,
+        explain: bool,
+        export: Option<&PolicyChain>,
+    ) -> Option<ConditionalGate> {
         let names = self.attached_names(peer)?;
         let entries: Vec<GateEntry> = names
             .iter()
@@ -1573,7 +1580,20 @@ impl RibManager {
         {
             return None;
         }
-        Some(ConditionalGate { entries })
+        // Pin once per peer pass, before any predicate, hit count or explain
+        // attribution. A refresh can then affect only the next pass.
+        let predicates = entries.iter().map(|entry| {
+            if entry.applied == AppliedConditionalState::Advertise {
+                return None;
+            }
+            Some(entry.definition.as_ref()?.advertise_policy.compiled())
+        });
+        let frames = PinnedFrame::pin_group(
+            &std::iter::once(export.map(PolicyChain::compiled)).chain(predicates),
+        );
+        #[cfg(test)]
+        super::slice_timing::record_work("conditional_dataset_frames", frames.len());
+        Some(ConditionalGate { entries, frames })
     }
 
     /// Explain rendering of the condition behind a definition's applied
@@ -1816,6 +1836,9 @@ pub(super) struct GateEntry {
 /// Decision 4): its attached definitions in configured order.
 pub(super) struct ConditionalGate {
     entries: Vec<GateEntry>,
+    /// Empty for dataset-free decisions. Otherwise export first, then
+    /// one slot per entry in attachment order, including inactive entries.
+    frames: Vec<PinnedFrame>,
 }
 
 /// One candidate's gate outcome.
@@ -1831,7 +1854,32 @@ pub(super) enum ConditionalVerdict<'g> {
     EvalError(&'g GateEntry, rustbgpd_policy::EvalError),
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Publish after one advertise policy has decided, before the next walk.
+    pub(super) static AFTER_ADVERTISE_POLICY: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 impl ConditionalGate {
+    pub(super) fn export_frame(&self) -> Option<&PinnedFrame> {
+        self.frames.first()
+    }
+
+    /// Live export keeps the installed chain's counters. Ungated peers
+    /// use the ordinary policy walk without constructing any frames here.
+    pub(super) fn evaluate_export(
+        gate: Option<&Self>,
+        export: Option<&PolicyChain>,
+        ctx: &RouteContext<'_>,
+    ) -> (PolicyResult, PolicyEvaluation) {
+        if let (Some(frame), Some(chain)) = (gate.and_then(Self::export_frame), export) {
+            frame.evaluate_with_attribution(chain.compiled(), ctx, Some(chain.hit_counters()))
+        } else {
+            rustbgpd_policy::evaluate_chain_with_attribution(export, ctx)
+        }
+    }
+
     /// Whether a predicate the gate may evaluate reads the AS-path string.
     pub(super) fn requires_as_path_string(gate: Option<&Self>) -> bool {
         gate.is_some_and(|gate| {
@@ -1855,17 +1903,22 @@ impl ConditionalGate {
         let Some(gate) = gate else {
             return ConditionalVerdict::NotAttached;
         };
-        for entry in &gate.entries {
+        for (index, entry) in gate.entries.iter().enumerate() {
             if entry.applied == AppliedConditionalState::Advertise {
                 continue;
             }
             let Some(definition) = &entry.definition else {
                 return ConditionalVerdict::Suppressed(entry);
             };
-            let (_, evaluation) = definition
-                .advertise_policy
-                .compiled()
-                .evaluate_with_attribution(ctx);
+            let chain = definition.advertise_policy.compiled();
+            let (_, evaluation) = match gate.frames.get(index + 1) {
+                Some(frame) => frame.evaluate_with_attribution(chain, ctx, None),
+                None => chain.evaluate_with_attribution(ctx),
+            };
+            #[cfg(test)]
+            if let Some(publish) = AFTER_ADVERTISE_POLICY.take() {
+                publish();
+            }
             if let Some(error) = evaluation.eval_error {
                 return ConditionalVerdict::EvalError(entry, error);
             }

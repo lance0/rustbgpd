@@ -25,7 +25,10 @@ Part of [rustbgpd](https://github.com/lance0/rustbgpd).
   `<file_prefix>` dumps, deleting the oldest after each successful publish;
   unset keeps every dump
 - **Durable atomic writes** — sync the completed temp file before rename,
-  then sync the output directory; failed writes clean up their temp file
+  then sync the output directory; failed writes clean up their temp file.
+  An existing dump of the same name is never replaced: the new dump fails
+  instead, so use one writer per directory. Where file names are limited to
+  255 bytes, `file_prefix` can be at most 220 bytes, or 217 with gzip
 - **NH synthesis** — IPv4 routes get NEXT_HOP attribute, IPv6 get
   MP_REACH_NLRI, RFC 8950 IPv4-with-IPv6-NH get MP_REACH_NLRI
 - **TABLE_DUMP_V2 reader** — `SnapshotReader` parses `PEER_INDEX_TABLE` +

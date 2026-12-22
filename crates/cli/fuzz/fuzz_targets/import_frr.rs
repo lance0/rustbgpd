@@ -1,0 +1,12 @@
+#![no_main]
+
+#[allow(dead_code)]
+#[path = "../importer_support.rs"]
+mod support;
+
+use libfuzzer_sys::fuzz_target;
+use rustbgpctl::importer::SourceFormat;
+
+fuzz_target!(|data: &[u8]| {
+    support::exercise(SourceFormat::Frr, "fuzz-frr.conf", data);
+});

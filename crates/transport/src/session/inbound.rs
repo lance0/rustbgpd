@@ -3180,7 +3180,7 @@ impl PeerSession {
             return;
         }
         self.normalize_scoped_link_local_next_hops(&mut parsed);
-        // draft-ietf-sidrops-aspa-verification-33 §5.1: rustbgpd applies the
+        // draft-ietf-sidrops-aspa-verification-34 §5.1: rustbgpd applies the
         // RFC 4271 §6.3 first-AS check before ASPA verification and treats a
         // mismatch with the negotiated eBGP neighbor AS as withdraw (RFC 7606). For
         // an RFC 6793 OLD peer, `parse_revised` has already reconstructed the

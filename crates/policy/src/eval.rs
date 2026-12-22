@@ -130,7 +130,7 @@ pub(crate) type PinnedDatasets = [Option<Arc<DatasetSnapshot>>; MAX_UNIT_DATASET
 /// Caller-owned `(evaluated, matched)` per-term coverage grids.
 type CoverageGrids<'a> = (&'a mut [Vec<u64>], &'a mut [Vec<u64>]);
 
-/// One chain's dataset snapshots for the duration of a dry run.
+/// One chain's dataset snapshots for a dry run or a multi-chain decision.
 #[derive(Debug)]
 pub struct PinnedFrame(Option<PinnedDatasets>);
 
@@ -141,10 +141,58 @@ impl PinnedFrame {
     #[must_use]
     pub fn pin_all<const N: usize>(chains: [&CompiledChain; N]) -> [Self; N] {
         crate::datasets::consistent(|publishing| {
-            chains.map(|chain| {
-                Self((!chain.datasets.is_empty()).then(|| chain.pin_datasets_at(publishing)))
-            })
+            chains.map(|chain| Self::pin_at(chain, publishing))
         })
+    }
+
+    fn pin_at(chain: &CompiledChain, publishing: bool) -> Self {
+        Self((!chain.datasets.is_empty()).then(|| chain.pin_datasets_at(publishing)))
+    }
+
+    /// Pin a variable number of walks under one publication version. Preserve
+    /// empty slots for inactive predicates: dataset IDs are local to a chain.
+    /// If no walk uses datasets, skip both allocation and version reads.
+    #[must_use]
+    pub fn pin_group<'a>(
+        chains: &(impl Iterator<Item = Option<&'a CompiledChain>> + Clone),
+    ) -> Vec<Self> {
+        if !chains
+            .clone()
+            .flatten()
+            .any(|chain| !chain.datasets.is_empty())
+        {
+            return Vec::new();
+        }
+        let mut frames = Vec::new();
+        crate::datasets::consistent(|publishing| {
+            frames.clear();
+            frames.extend(
+                chains
+                    .clone()
+                    .map(|chain| chain.map_or(Self(None), |chain| Self::pin_at(chain, publishing))),
+            );
+        });
+        frames
+    }
+
+    /// Walk the chain this frame was pinned for, optionally counting live
+    /// hits. A publication can retry pinning, never the counted walk.
+    #[must_use]
+    pub fn evaluate_with_attribution(
+        &self,
+        chain: &CompiledChain,
+        ctx: &RouteContext<'_>,
+        hits: Option<&PolicyHitCounters>,
+    ) -> (PolicyResult, PolicyEvaluation) {
+        let mut fuel = MAX_EVAL_COST;
+        let pinned = self.0.as_ref().unwrap_or(&NO_DATASETS);
+        let (result, evaluation, _) = if let Some(hits) = hits {
+            hits.evals.fetch_add(1, Ordering::Relaxed);
+            chain.walk::<true, true, false>(ctx, Some(hits), &mut fuel, pinned)
+        } else {
+            chain.walk::<false, true, false>(ctx, None, &mut fuel, pinned)
+        };
+        (result, evaluation)
     }
 }
 
@@ -1461,9 +1509,32 @@ impl CompiledChain {
         Option<&str>,
         Vec<ValidationDimension>,
     ) {
-        let mut fuel: u64 = MAX_EVAL_COST;
-        let (result, evaluation, term) =
-            self.evaluate_fueled::<false, true, true>(ctx, None, &mut fuel);
+        self.evaluate_with_deny_attribution_in(ctx, None)
+    }
+
+    /// As [`Self::evaluate_with_deny_attribution`], using this chain's
+    /// frame from a multi-chain decision when supplied.
+    #[must_use]
+    pub fn evaluate_with_deny_attribution_in(
+        &self,
+        ctx: &RouteContext<'_>,
+        frame: Option<&PinnedFrame>,
+    ) -> (
+        PolicyResult,
+        PolicyEvaluation,
+        Option<&str>,
+        Vec<ValidationDimension>,
+    ) {
+        let mut fuel = MAX_EVAL_COST;
+        let (result, evaluation, term) = match frame {
+            Some(frame) => self.walk::<false, true, true>(
+                ctx,
+                None,
+                &mut fuel,
+                frame.0.as_ref().unwrap_or(&NO_DATASETS),
+            ),
+            None => self.evaluate_fueled::<false, true, true>(ctx, None, &mut fuel),
+        };
         let mut tested = Vec::new();
         if let Some(term) = term.filter(|term| {
             evaluation.eval_error.is_none() && matches!(term.action, TermAction::Deny)
@@ -1544,9 +1615,22 @@ impl CompiledChain {
         hits: Option<&PolicyHitCounters>,
         fuel: &mut u64,
     ) -> (PolicyResult, PolicyEvaluation, Option<&Term>) {
-        // LAN-305: pin dataset generations ONCE for the whole walk.
         let pinned_frame = self.pin_datasets();
-        let pinned = pinned_frame.as_ref().unwrap_or(&NO_DATASETS);
+        self.walk::<COUNT, ATTR, TERM>(
+            ctx,
+            hits,
+            fuel,
+            pinned_frame.as_ref().unwrap_or(&NO_DATASETS),
+        )
+    }
+
+    fn walk<const COUNT: bool, const ATTR: bool, const TERM: bool>(
+        &self,
+        ctx: &RouteContext<'_>,
+        hits: Option<&PolicyHitCounters>,
+        fuel: &mut u64,
+        pinned: &PinnedDatasets,
+    ) -> (PolicyResult, PolicyEvaluation, Option<&Term>) {
         let mut accumulated = RouteModifications::default();
         for (policy_index, policy) in self.policies.iter().enumerate() {
             let policy_hits = if COUNT {
