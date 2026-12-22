@@ -2923,13 +2923,28 @@ async fn drain_outbound(
     updates
 }
 
+/// `family`'s route goes out, in an update before its End-of-RIB.
+fn assert_sent_before_eor(
+    updates: &[OutboundRouteUpdate],
+    family: (Afi, Safi),
+    carries_route: impl Fn(&OutboundRouteUpdate) -> bool,
+) {
+    let route = updates.iter().position(carries_route);
+    let eor = updates.iter().position(|u| u.end_of_rib.contains(&family));
+    assert!(
+        route.is_some() && eor.is_some() && route < eor,
+        "{family:?}: route in update {route:?}, End-of-RIB in update {eor:?}"
+    );
+}
+
 /// While RT-Constrain selection is deferred (RFC 4724 restarting speaker),
 /// received interest does not rebuild membership until the deferral is
 /// released. The peer's RT-Constrain End-of-RIB that completes the deferral
-/// must therefore release the held VPN End-of-RIB only after the release
-/// has rebuilt membership and emitted the VPN routes it admits.
+/// must therefore release the held VPN and EVPN End-of-RIB only after the
+/// release has rebuilt membership and emitted the routes it admits. The peer
+/// shares its VPN table with an update group and holds EVPN on its own.
 #[tokio::test(start_paused = true)]
-async fn rtc_eor_completing_selection_deferral_sends_vpn_routes_before_eor() {
+async fn rtc_eor_completing_selection_deferral_sends_routes_before_eor() {
     // The selection-deferral roster binds only a stamped session.
     const SESSION: u64 = 1;
     let rtc = (Afi::Ipv4, Safi::RtConstrain);
@@ -2948,6 +2963,8 @@ async fn rtc_eor_completing_selection_deferral_sends_vpn_routes_before_eor() {
     let source = Ipv4Addr::new(10, 0, 0, 1);
     let route = make_vpn_rib_route_with_rts(source, 60, vec![rt(100)]);
     let key = route.key();
+    let evpn = with_ext_communities(make_evpn_imet(source, 100), vec![rt(100)]);
+    let evpn_key = evpn.key();
 
     tx.send(registering_peer_up(peer_v4(source), 0))
         .await
@@ -2960,7 +2977,10 @@ async fn rtc_eor_completing_selection_deferral_sends_vpn_routes_before_eor() {
     })
     .await
     .unwrap();
+    evpn_routes_received_from(&tx, source, evpn).await;
 
+    let mut families = vpn_rtc_sendable();
+    families.extend(evpn_sendable());
     tx.send(RibUpdate::SetPeerGracefulRestartContext {
         peer: peer_v4(target),
         session_id: SESSION,
@@ -2985,7 +3005,7 @@ async fn rtc_eor_completing_selection_deferral_sends_vpn_routes_before_eor() {
         peer_router_id: Ipv4Addr::UNSPECIFIED,
         outbound_tx: out_tx,
         export_policy: None,
-        sendable_families: vpn_rtc_sendable(),
+        sendable_families: families,
         is_ebgp: true,
         route_reflector_client: false,
         orr_vantage: None,
@@ -3003,12 +3023,13 @@ async fn rtc_eor_completing_selection_deferral_sends_vpn_routes_before_eor() {
     })
     .await
     .unwrap();
+    let gated = [VPN_FAMILIES[0], (Afi::L2Vpn, Safi::Evpn)];
     let before = drain_outbound(&tx, &mut out_rx).await;
     assert!(
-        before
-            .iter()
-            .all(|u| u.vpn_announce.is_empty() && !u.end_of_rib.contains(&VPN_FAMILIES[0])),
-        "nothing VPN may go out while RT-Constrain selection is deferred"
+        before.iter().all(|u| u.vpn_announce.is_empty()
+            && u.evpn_announce.is_empty()
+            && gated.iter().all(|family| !u.end_of_rib.contains(family))),
+        "nothing VPN or EVPN may go out while RT-Constrain selection is deferred"
     );
 
     tx.send(RibUpdate::EndOfRib {
@@ -3020,18 +3041,12 @@ async fn rtc_eor_completing_selection_deferral_sends_vpn_routes_before_eor() {
     .await
     .unwrap();
     let after = drain_outbound(&tx, &mut out_rx).await;
-    let announced_at = after
-        .iter()
-        .position(|u| u.vpn_announce.iter().any(|r| r.key() == key))
-        .expect("the released membership admits the VPN route");
-    let eor_at = after
-        .iter()
-        .position(|u| u.end_of_rib.contains(&VPN_FAMILIES[0]))
-        .expect("the RT-Constrain End-of-RIB releases the held VPN End-of-RIB");
-    assert!(
-        announced_at < eor_at,
-        "the VPN route (update {announced_at}) must precede its End-of-RIB (update {eor_at})"
-    );
+    assert_sent_before_eor(&after, gated[0], |u| {
+        u.vpn_announce.iter().any(|r| r.key() == key)
+    });
+    assert_sent_before_eor(&after, gated[1], |u| {
+        u.evpn_announce.iter().any(|r| r.key() == evpn_key)
+    });
 
     drop(tx);
     handle.await.unwrap();

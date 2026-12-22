@@ -1,0 +1,1520 @@
+//! Random histories of clients that fall behind.
+//!
+//! A client whose writer is full misses withdrawals. The RIB then owes them,
+//! and every event that replaces or completes the pending resync must pay
+//! them. Each history runs one real actor under a paused clock, with four
+//! clients whose bounded queues are read only now and then, while routes,
+//! policies, groups, limits and sessions change around them.
+//!
+//! Once all is quiet, each client's table, built only from the envelopes it
+//! read, must equal what the same client gets on a new session with an empty
+//! table. No envelope may withdraw a key it also announces, or name one key
+//! twice. A withdrawal of a key the client never held is allowed: the RIB
+//! sends those when it lacks a complete record of the client's table.
+//!
+//! The stalled-receiver oracle compares every step with a client that never
+//! falls behind, and rejects such surplus withdrawals; this one covers the
+//! configurations and events where they are allowed.
+//!
+//! `BEHIND_CLIENT_SEEDS=FIRST..END` selects the seeds and
+//! `BEHIND_CLIENT_THREADS` the worker count. A failure is shrunk by deleting
+//! operations and printed with its configuration.
+//!
+//! Not modeled: graceful restart, ORF, BGP-LS, received Add-Path and
+//! next-hop resolution. The tables are too small for paged replays, paged
+//! resyncs and paged refreshes, so those run in one turn here. A client under an outbound limit may keep any
+//! allowed prefixes, so only their number and values are checked.
+
+use rustbgpd_policy::{
+    NeighborSetMatch, Policy, PolicyAction, PolicyChain, RouteModifications, sets::PrefixSetEntry,
+};
+use rustbgpd_wire::RouteRefreshSubtype;
+
+use super::update_groups::deny_statement;
+use super::*;
+use crate::update::{
+    OutboundPrefixLimitConfig, OutboundPrefixLimitPair, OutboundRouteUpdate,
+    PeerExportPolicyReplacement,
+};
+
+const RS_ASN: u32 = 65_000;
+/// Peers `0..CLIENTS` are the clients; the last two only supply routes.
+const CLIENTS: usize = 4;
+const PEERS: usize = 6;
+const PREFIXES: u8 = 64;
+/// Distinct keys of every family other than IPv4 unicast.
+const FEW: u8 = 4;
+const TICK: Duration = Duration::from_millis(1010);
+const QUIET_ROUNDS: usize = 3;
+const MAX_ROUNDS: usize = 256;
+/// Several of these fail when a forced refresh or a regroup drops the
+/// withdrawals of routes that RFC 7947 control hides.
+const DEFAULT_SEEDS: u64 = 600;
+
+/// splitmix64.
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, bound: u64) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (z ^ (z >> 31)) % bound
+    }
+
+    fn pick<T: Copy>(&mut self, from: &[T]) -> T {
+        from[self.index(from.len())]
+    }
+
+    fn byte(&mut self, bound: u8) -> u8 {
+        u8::try_from(self.below(u64::from(bound))).unwrap()
+    }
+
+    fn index(&mut self, bound: usize) -> usize {
+        usize::try_from(self.below(bound as u64)).unwrap()
+    }
+
+    fn one_in(&mut self, n: u64) -> bool {
+        self.below(n) == 0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Fam {
+    V4,
+    V6,
+    Vpn,
+    Labeled,
+    FlowSpec,
+    Evpn,
+    Rtc,
+}
+
+impl Fam {
+    const ALL: [Self; 7] = [
+        Self::V4,
+        Self::V6,
+        Self::Vpn,
+        Self::Labeled,
+        Self::FlowSpec,
+        Self::Evpn,
+        Self::Rtc,
+    ];
+
+    fn afi_safi(self) -> (Afi, Safi) {
+        match self {
+            Self::V4 => (Afi::Ipv4, Safi::Unicast),
+            Self::V6 => (Afi::Ipv6, Safi::Unicast),
+            Self::Vpn => (Afi::Ipv4, Safi::MplsVpn),
+            Self::Labeled => (Afi::Ipv4, Safi::LabeledUnicast),
+            Self::FlowSpec => (Afi::Ipv4, Safi::FlowSpec),
+            Self::Evpn => (Afi::L2Vpn, Safi::Evpn),
+            Self::Rtc => (Afi::Ipv4, Safi::RtConstrain),
+        }
+    }
+
+    fn of(family: (Afi, Safi)) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|fam| fam.afi_safi() == family)
+            .expect("a modeled family")
+    }
+
+    fn keys(self) -> u8 {
+        if self == Self::V4 { PREFIXES } else { FEW }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is an independent input of the registration"
+)]
+struct Client {
+    capacity: usize,
+    rs: bool,
+    per_client_best: bool,
+    /// Zero sends one path.
+    add_path: u32,
+    enhanced: bool,
+    /// Bit set of [`Fam::ALL`]; IPv4 unicast is always on.
+    families: u8,
+    policy: u8,
+    limit: u8,
+    conditional: bool,
+}
+
+impl Client {
+    fn families(&self) -> Vec<Fam> {
+        Fam::ALL
+            .into_iter()
+            .enumerate()
+            .filter(|(bit, _)| self.families & (1 << bit) != 0)
+            .map(|(_, fam)| fam)
+            .collect()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Config {
+    clients: [Client; CLIENTS],
+    ibgp: bool,
+    /// Bytes for records of what a behind client holds; `None` is the
+    /// daemon's own limit.
+    proof_limit: Option<usize>,
+    /// Table size from which first group builds and registrations are paced;
+    /// `None` keeps the daemon's own thresholds. A replay of a joined member
+    /// needs more than 1,024 rows, which these tables never have.
+    paced_from: Option<usize>,
+    credit: Option<usize>,
+    settle_ms: u64,
+}
+
+/// What a route carries besides its key: a preference and who may not see it.
+type Body = (u8, u8);
+
+#[derive(Clone, Debug)]
+enum Op {
+    /// One UPDATE that announces and withdraws key ranges.
+    Update {
+        peer: usize,
+        fam: Fam,
+        announce: (u8, u8),
+        body: Body,
+        withdraw: (u8, u8),
+    },
+    Down(usize),
+    /// A new session; ends the current one first.
+    Up(usize),
+    /// Read some envelopes, or all of them.
+    Read(usize, Option<u8>),
+    Tick,
+    /// Wait for the actor to finish the operations sent so far.
+    Sync,
+    Refresh(usize),
+    RouteRefresh(usize, Fam),
+    Policy(usize, u8),
+    /// One reload that gives every live client the same policy.
+    Reload(u8),
+    Slow(usize, bool),
+    Condition(bool),
+    Attach(usize, bool),
+    Limit(usize, u8),
+}
+
+fn addr(peer: usize) -> Ipv4Addr {
+    Ipv4Addr::new(10, 77, 0, u8::try_from(peer).unwrap() + 1)
+}
+
+fn id(peer: usize) -> PeerId {
+    peer_v4(addr(peer))
+}
+
+fn asn(peer: usize) -> u32 {
+    64_600 + u32::try_from(peer).unwrap()
+}
+
+fn v4(index: u8) -> Ipv4Prefix {
+    Ipv4Prefix::new(Ipv4Addr::new(10, 200, index, 0), 24)
+}
+
+fn v6(index: u8) -> Prefix {
+    Prefix::V6(Ipv6Prefix::new(
+        Ipv6Addr::new(0x2001, 0xdb8, u16::from(index), 0, 0, 0, 0, 0),
+        48,
+    ))
+}
+
+/// The prefix whose presence opens the conditional advertisement.
+fn condition() -> Ipv4Prefix {
+    Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 251), 32)
+}
+
+fn range((first, count): (u8, u8), keys: u8) -> impl Iterator<Item = u8> {
+    (0..count.min(keys)).map(move |n| (first + n) % keys)
+}
+
+fn attributes(config: &Config, peer: usize, (pref, hide): Body) -> Vec<PathAttribute> {
+    let path = if config.ibgp {
+        vec![]
+    } else {
+        vec![AsPathSegment::AsSequence(vec![asn(peer)])]
+    };
+    let mut attributes = vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath { segments: path }),
+        PathAttribute::LocalPref(100 * (u32::from(pref) + 1)),
+        PathAttribute::ExtendedCommunities(vec![rt(u16::from(pref))]),
+    ];
+    // `0:ASN` hides the route from one client, `0:RS_ASN` from all of them.
+    let hidden: Vec<u32> = (0..=CLIENTS)
+        .filter(|bit| hide & (1 << bit) != 0)
+        .map(|bit| if bit == CLIENTS { RS_ASN } else { asn(bit) })
+        .collect();
+    if !hidden.is_empty() {
+        attributes.push(PathAttribute::Communities(hidden));
+    }
+    attributes
+}
+
+/// One received UPDATE for one family.
+#[expect(clippy::too_many_lines, reason = "one arm per family")]
+fn update(
+    config: &Config,
+    peer: usize,
+    session_id: u64,
+    fam: Fam,
+    announce: &[(u8, Body)],
+    withdraw: &[u8],
+) -> RibUpdate {
+    macro_rules! rows {
+        ($make:expr) => {
+            announce
+                .iter()
+                .map(|&(index, body)| {
+                    let mut row = $make(index, body);
+                    row.attributes = AttrSet::new(attributes(config, peer, body));
+                    row.origin_type = if config.ibgp {
+                        crate::route::RouteOrigin::Ibgp
+                    } else {
+                        crate::route::RouteOrigin::Ebgp
+                    };
+                    row
+                })
+                .collect::<Vec<_>>()
+        };
+    }
+    let source = addr(peer);
+    let unicast = |prefix| {
+        let mut row = make_route_with_lp(v4(0), source, 100);
+        row.prefix = prefix;
+        row.peer_router_id = session_router_id(IpAddr::V4(source));
+        if matches!(prefix, Prefix::V6(_)) {
+            row.next_hop = IpAddr::V6(source.to_ipv6_mapped());
+        }
+        row
+    };
+    let rule = |index| {
+        let mut row = make_flowspec_route(source);
+        row.rule.components = vec![rustbgpd_wire::FlowSpecComponent::DestinationPrefix(
+            rustbgpd_wire::FlowSpecPrefix::V4(v4(index)),
+        )];
+        row
+    };
+    // One key per tag, whoever announces it.
+    let imet = |index: u8| {
+        let mut row = make_evpn_imet(addr(PEERS), u32::from(index));
+        row.peer = id(peer);
+        row.next_hop = IpAddr::V4(source);
+        row.peer_router_id = source;
+        row
+    };
+    let label = |(pref, _): Body| 100 + u32::from(pref);
+    let mut message = lifecycle::test_session_routes_received(id(peer), session_id, vec![]);
+    let RibUpdate::RoutesReceived {
+        announced,
+        withdrawn,
+        flowspec_announced,
+        flowspec_withdrawn,
+        evpn_announced,
+        evpn_withdrawn,
+        ..
+    } = &mut message
+    else {
+        unreachable!()
+    };
+    match fam {
+        Fam::V4 | Fam::V6 => {
+            let prefix = |index| match fam {
+                Fam::V4 => Prefix::V4(v4(index)),
+                _ => v6(index),
+            };
+            *announced = rows!(|index, _| unicast(prefix(index)));
+            *withdrawn = withdraw.iter().map(|&index| (prefix(index), 0)).collect();
+        }
+        Fam::FlowSpec => {
+            *flowspec_announced = rows!(|index, _| rule(index));
+            *flowspec_withdrawn = withdraw
+                .iter()
+                .map(|&index| rule(index).selection_key())
+                .collect();
+        }
+        Fam::Evpn => {
+            *evpn_announced = rows!(|index, _| imet(index));
+            *evpn_withdrawn = withdraw.iter().map(|&index| imet(index).key()).collect();
+        }
+        Fam::Vpn => {
+            return RibUpdate::VpnRoutesReceived {
+                peer: id(peer),
+                session_id,
+                announced: rows!(|index, body| make_vpn_rib_route(source, index, label(body), 100)),
+                withdrawn: withdraw
+                    .iter()
+                    .map(|&index| make_vpn_rib_route(source, index, 100, 100).key())
+                    .collect(),
+            };
+        }
+        Fam::Labeled => {
+            return RibUpdate::LabeledRoutesReceived {
+                peer: id(peer),
+                session_id,
+                announced: rows!(|index, body| {
+                    make_labeled_rib_route(source, index, label(body), 100)
+                }),
+                withdrawn: withdraw
+                    .iter()
+                    .map(|&index| make_labeled_rib_route(source, index, 100, 100).key())
+                    .collect(),
+            };
+        }
+        Fam::Rtc => {
+            let interest = |index: u8| make_rtc_rib_route(source, u16::from(index), 100);
+            return RibUpdate::RtcRoutesReceived {
+                peer: id(peer),
+                session_id,
+                announced: rows!(|index, _| interest(index)),
+                withdrawn: withdraw
+                    .iter()
+                    .map(|&index| interest(index).key())
+                    .collect(),
+            };
+        }
+    }
+    message
+}
+
+const POLICIES: u8 = 6;
+
+fn policy(variant: u8) -> Option<PolicyChain> {
+    let chain = |entries, default_action| {
+        Some(PolicyChain::new(vec![Policy {
+            entries,
+            default_action,
+        }]))
+    };
+    let modify = |modifications| {
+        let mut statement = deny_statement(v4(0));
+        statement.prefix = None;
+        statement.action = PolicyAction::Permit;
+        statement.modifications = modifications;
+        vec![statement]
+    };
+    match variant {
+        0 => None,
+        1 => chain(vec![], PolicyAction::Deny),
+        2 => chain(
+            (0..PREFIXES)
+                .step_by(2)
+                .map(|index| deny_statement(v4(index)))
+                .collect(),
+            PolicyAction::Permit,
+        ),
+        3 => chain(
+            modify(RouteModifications {
+                communities_add: vec![0xfde9_0007],
+                ..Default::default()
+            }),
+            PolicyAction::Deny,
+        ),
+        // Without the control communities the shared row no longer shows
+        // which clients they hide it from.
+        4 => chain(
+            modify(RouteModifications {
+                communities_remove: (0..CLIENTS).map(asn).collect(),
+                ..Default::default()
+            }),
+            PolicyAction::Deny,
+        ),
+        // Depends on the client, so it cannot share a group.
+        _ => {
+            let mut statement = deny_statement(v4(0));
+            statement.match_neighbor_set = Some(NeighborSetMatch {
+                addresses: vec![],
+                remote_asns: vec![asn(0)],
+                peer_groups: vec![],
+            });
+            chain(vec![statement], PolicyAction::Permit)
+        }
+    }
+}
+
+fn conditional_set(
+    attached: [bool; CLIENTS],
+    settle_ms: u64,
+) -> crate::ConditionalAdvertisementSet {
+    let name: Arc<str> = Arc::from("gate");
+    let mut statements: Vec<_> = (0..PREFIXES / 2)
+        .map(|index| deny_statement(v4(index)))
+        .collect();
+    for statement in &mut statements {
+        statement.action = PolicyAction::Permit;
+    }
+    crate::ConditionalAdvertisementSet {
+        definitions: vec![crate::ConditionalAdvertisement {
+            name: name.clone(),
+            advertise_policy: PolicyChain::new(vec![Policy {
+                entries: statements,
+                default_action: PolicyAction::Deny,
+            }]),
+            advertise_if: crate::ConditionalAdvertiseIf::Present,
+            condition_prefixes: vec![PrefixSetEntry::exact(Prefix::V4(condition()))],
+            condition_policy: None,
+            settle_time: Duration::from_millis(settle_ms),
+            retiring: false,
+        }],
+        attachments: (0..CLIENTS)
+            .filter(|&client| attached[client])
+            .map(|client| (IpAddr::V4(addr(client)).into(), vec![name.clone()]))
+            .collect(),
+    }
+}
+
+/// A family, its key rendered once, and the path ID.
+type Key = (Fam, String, u32);
+type Table = BTreeMap<Key, String>;
+
+/// One session and the table its peer built from the envelopes it read.
+struct Link {
+    rx: mpsc::Receiver<OutboundRouteUpdate>,
+    session_id: u64,
+    enhanced: bool,
+    held: Table,
+    /// Keys an open RFC 7313 refresh window has not replaced yet.
+    unreplaced: BTreeMap<Fam, BTreeSet<Key>>,
+}
+
+fn unicast_key(prefix: Prefix, path_id: u32) -> Key {
+    let fam = match prefix {
+        Prefix::V4(_) => Fam::V4,
+        Prefix::V6(_) => Fam::V6,
+    };
+    (fam, prefix.to_string(), path_id)
+}
+
+/// An envelope's withdrawn keys and announced rows.
+fn rows(update: &OutboundRouteUpdate) -> (Vec<Key>, Vec<(Key, String)>) {
+    let mut withdrawn: Vec<Key> = update
+        .unicast_withdrawals()
+        .map(|&(prefix, path_id)| unicast_key(prefix, path_id))
+        .collect();
+    let mut announced = Vec::new();
+    for (i, row) in update.announce.iter().enumerate() {
+        if update.announces(i) {
+            let next_hop = update.next_hop_override.get(i).cloned().flatten();
+            let attributes = row.attributes.to_vec();
+            announced.push((
+                unicast_key(row.prefix, row.path_id),
+                format!("{} {} {attributes:?} {next_hop:?}", row.peer, row.next_hop),
+            ));
+        }
+    }
+    macro_rules! family {
+        ($fam:expr, $announce:ident, $withdraw:ident, |$row:ident| $key:expr, $extra:expr) => {
+            withdrawn.extend(
+                update
+                    .$withdraw
+                    .iter()
+                    .map(|key| ($fam, format!("{key:?}"), 0)),
+            );
+            announced.extend(update.$announce.iter().map(|$row| {
+                let attributes = $row.attributes.to_vec();
+                (
+                    ($fam, format!("{:?}", $key), 0),
+                    format!("{} {attributes:?} {:?}", $row.peer, $extra),
+                )
+            }));
+        };
+    }
+    family!(
+        Fam::Vpn,
+        vpn_announce,
+        vpn_withdraw,
+        |row| row.key(),
+        (row.next_hop, &row.nlri.labels)
+    );
+    family!(
+        Fam::Labeled,
+        labeled_announce,
+        labeled_withdraw,
+        |row| row.key(),
+        (row.next_hop, &row.nlri.labels)
+    );
+    family!(
+        Fam::FlowSpec,
+        flowspec_announce,
+        flowspec_withdraw,
+        |row| row.selection_key(),
+        ()
+    );
+    family!(
+        Fam::Evpn,
+        evpn_announce,
+        evpn_withdraw,
+        |row| row.key(),
+        row.next_hop
+    );
+    family!(
+        Fam::Rtc,
+        rtc_announce,
+        rtc_withdraw,
+        |row| row.key(),
+        row.next_hop
+    );
+    (withdrawn, announced)
+}
+
+impl Link {
+    /// Read up to `limit` envelopes and return how many there were.
+    fn read(&mut self, limit: Option<u8>) -> Result<usize, String> {
+        let mut read = 0;
+        while limit.is_none_or(|limit| read < usize::from(limit)) {
+            let Ok(update) = self.rx.try_recv() else {
+                break;
+            };
+            read += 1;
+            self.apply(&update)?;
+        }
+        Ok(read)
+    }
+
+    fn marked(&self, update: &OutboundRouteUpdate, kind: RouteRefreshSubtype) -> Vec<Fam> {
+        update
+            .refresh_markers
+            .iter()
+            // Transport drops the markers toward an RFC 2918 peer.
+            .filter(|marker| self.enhanced && marker.2 == kind)
+            .map(|&(afi, safi, _)| Fam::of((afi, safi)))
+            .collect()
+    }
+
+    fn apply(&mut self, update: &OutboundRouteUpdate) -> Result<(), String> {
+        for fam in self.marked(update, RouteRefreshSubtype::BoRR) {
+            let keys = self.held.keys().filter(|key| key.0 == fam);
+            let keys = keys.cloned().collect();
+            self.unreplaced.insert(fam, keys);
+        }
+        let (withdrawn, announced) = rows(update);
+        let mut named = BTreeSet::new();
+        for key in withdrawn.iter().chain(announced.iter().map(|row| &row.0)) {
+            if !named.insert(key) {
+                return Err(format!("conflict: one envelope names {key:?} twice"));
+            }
+        }
+        for key in &withdrawn {
+            self.held.remove(key);
+        }
+        for (key, value) in announced {
+            if let Some(keys) = self.unreplaced.get_mut(&key.0) {
+                keys.remove(&key);
+            }
+            self.held.insert(key, value);
+        }
+        for fam in self.marked(update, RouteRefreshSubtype::EoRR) {
+            for key in self.unreplaced.remove(&fam).unwrap_or_default() {
+                self.held.remove(&key);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Each key's paths. RFC 7911 path IDs are opaque, so they do not compare.
+fn paths(table: &Table) -> BTreeMap<(Fam, &str), Vec<&str>> {
+    let mut paths = BTreeMap::<_, Vec<_>>::new();
+    for ((fam, key, _), value) in table {
+        paths
+            .entry((*fam, key.as_str()))
+            .or_default()
+            .push(value.as_str());
+    }
+    for values in paths.values_mut() {
+        values.sort_unstable();
+    }
+    paths
+}
+
+struct Reload {
+    policy: u8,
+    pending: Vec<PeerId>,
+    cost: Option<crate::update::PacedMemberCost>,
+}
+
+struct Harness {
+    config: Config,
+    tx: mpsc::Sender<RibUpdate>,
+    actor: tokio::task::JoinHandle<()>,
+    sessions: Vec<Option<Link>>,
+    next_session: u64,
+    routes: [BTreeMap<(Fam, u8), Body>; PEERS],
+    policies: [u8; CLIENTS],
+    limits: [u8; CLIENTS],
+    attached: [bool; CLIENTS],
+    condition: bool,
+    txn: u64,
+    reload: Option<Reload>,
+    /// The final sessions have room for everything.
+    unbounded: bool,
+    /// Operations on a client that was behind.
+    behind: usize,
+}
+
+impl Harness {
+    async fn new(config: Config) -> Self {
+        let (tx, rx) = mpsc::channel(512);
+        let cluster = config.ibgp.then_some(Ipv4Addr::new(192, 0, 2, 1));
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, cluster, BgpMetrics::new());
+        // The outcome must not depend on the host's speed.
+        manager.flush_poll_budget = Duration::MAX;
+        manager.outbound_row_credit_override = config.credit;
+        if let Some(limit) = config.proof_limit {
+            manager.pending_group_admitted.set_test_daemon_limit(limit);
+        }
+        if let Some(rows) = config.paced_from {
+            manager.first_group_build_min_routes = rows;
+            manager.initial_dump_defer_min_routes = rows;
+            manager.initial_member_replays.min_routes = Some(rows);
+        }
+        let actor = tokio::spawn(manager.run());
+        let mut harness = Self {
+            config,
+            tx,
+            actor,
+            sessions: (0..PEERS).map(|_| None).collect(),
+            next_session: 1,
+            routes: Default::default(),
+            policies: config.clients.map(|client| client.policy),
+            limits: config.clients.map(|client| client.limit),
+            attached: config.clients.map(|client| client.conditional),
+            condition: false,
+            txn: 0,
+            reload: None,
+            unbounded: false,
+            behind: 0,
+        };
+        harness.install_limits().await;
+        harness.install_conditions().await;
+        for peer in (0..PEERS).rev() {
+            harness.up(peer).await;
+        }
+        harness
+    }
+
+    async fn send(&self, update: RibUpdate) {
+        self.tx.send(update).await.expect("RIB actor alive");
+    }
+
+    async fn ask<T>(&self, command: impl FnOnce(oneshot::Sender<T>) -> RibUpdate) -> T {
+        let (reply, response) = oneshot::channel();
+        self.send(command(reply)).await;
+        response.await.expect("RIB actor alive")
+    }
+
+    async fn sync(&self) {
+        self.ask(|reply| RibUpdate::QueryBestRoutes {
+            deadline: full_snapshot_query_deadline(),
+            reply,
+        })
+        .await;
+    }
+
+    /// Whether the RIB accepted the limits; it refuses to go below a
+    /// client's usage.
+    async fn install_limits(&mut self) -> bool {
+        self.txn += 1;
+        let txn = self.txn;
+        let limited = (0..CLIENTS).filter(|&client| self.limits[client] != 0);
+        let neighbors = limited.map(|client| {
+            let limits = OutboundPrefixLimitPair {
+                ipv4: std::num::NonZeroU32::new(u32::from(self.limits[client])),
+                ipv6: None,
+            };
+            (id(client).endpoint().expect("a live peer"), limits)
+        });
+        let config = OutboundPrefixLimitConfig {
+            neighbors: neighbors.collect(),
+            ..Default::default()
+        };
+        let prepared = self
+            .ask(|reply| RibUpdate::PrepareOutboundPrefixLimits { txn, config, reply })
+            .await;
+        if prepared.is_err() {
+            return false;
+        }
+        self.ask(|reply| RibUpdate::ApplyOutboundPrefixLimits {
+            txn,
+            activate: true,
+            reply,
+        })
+        .await
+        .expect("a prepared edit applies");
+        true
+    }
+
+    async fn install_conditions(&self) {
+        let set = conditional_set(self.attached, self.config.settle_ms);
+        self.ask(|reply| RibUpdate::InstallConditionalAdvertisements {
+            set,
+            prior_gates: BTreeMap::new(),
+            swapping_datasets: vec![],
+            reply,
+        })
+        .await;
+    }
+
+    async fn down(&mut self, peer: usize) {
+        // The dying session discards its queue.
+        if let Some(session) = self.sessions[peer].take() {
+            self.send(RibUpdate::PeerDown {
+                peer: id(peer),
+                session_id: session.session_id,
+            })
+            .await;
+        }
+    }
+
+    async fn up(&mut self, peer: usize) {
+        self.down(peer).await;
+        let session_id = self.next_session;
+        self.next_session += 1;
+        let client = self.config.clients.get(peer).copied();
+        let families = client.map_or_else(|| Fam::ALL.to_vec(), |client| client.families());
+        let enhanced = client.is_some_and(|client| client.enhanced);
+        let capacity = match client {
+            Some(client) if !self.unbounded => client.capacity,
+            _ => 4096,
+        };
+        let (tx, rx) = mpsc::channel(capacity);
+        let mut up = lifecycle::test_peer_up(id(peer), session_id, tx);
+        let RibUpdate::PeerUp {
+            peer_asn,
+            peer_router_id,
+            export_policy,
+            sendable_families,
+            is_ebgp,
+            route_reflector_client,
+            per_client_best,
+            add_path_send_families,
+            ..
+        } = &mut up
+        else {
+            unreachable!()
+        };
+        *peer_asn = if self.config.ibgp { RS_ASN } else { asn(peer) };
+        *peer_router_id = addr(peer);
+        *sendable_families = families.iter().map(|fam| fam.afi_safi()).collect();
+        *is_ebgp = !self.config.ibgp;
+        *route_reflector_client = self.config.ibgp;
+        if let Some(client) = client {
+            *export_policy = policy(self.policies[peer]);
+            *per_client_best = client.per_client_best;
+            if client.add_path != 0 {
+                let unicast = families
+                    .iter()
+                    .filter(|fam| matches!(fam, Fam::V4 | Fam::V6));
+                *add_path_send_families =
+                    add_path_limits(unicast.map(|fam| fam.afi_safi()), client.add_path);
+            }
+        }
+        for mut update in reconnect_registration(id(peer), session_id, up) {
+            match &mut update {
+                RibUpdate::SetPeerRsControl { rs_control_asn, .. } => {
+                    *rs_control_asn = client.is_some_and(|client| client.rs).then_some(RS_ASN);
+                }
+                RibUpdate::SetPeerGracefulRestartContext {
+                    peer_enhanced_refresh,
+                    ..
+                } => *peer_enhanced_refresh = enhanced,
+                _ => {}
+            }
+            self.send(update).await;
+        }
+        self.sessions[peer] = Some(Link {
+            rx,
+            session_id,
+            enhanced,
+            held: Table::new(),
+            unreplaced: BTreeMap::new(),
+        });
+        let mut tables = BTreeMap::<Fam, Vec<(u8, Body)>>::new();
+        for (&(fam, index), &body) in &self.routes[peer] {
+            tables.entry(fam).or_default().push((index, body));
+        }
+        for (fam, table) in tables {
+            self.send(update(&self.config, peer, session_id, fam, &table, &[]))
+                .await;
+        }
+        for fam in families {
+            let (afi, safi) = fam.afi_safi();
+            self.send(RibUpdate::EndOfRib {
+                peer: id(peer),
+                session_id,
+                afi,
+                safi,
+            })
+            .await;
+        }
+        if peer == PEERS - 1 {
+            self.set_condition(self.condition).await;
+        }
+    }
+
+    /// The last source supplies the condition's prefix.
+    async fn set_condition(&mut self, present: bool) {
+        self.condition = present;
+        let Some(session) = &self.sessions[PEERS - 1] else {
+            return;
+        };
+        let mut row = make_route_with_lp(condition(), addr(PEERS - 1), 100);
+        row.attributes = AttrSet::new(attributes(&self.config, PEERS - 1, (0, 0)));
+        let rows = if present { vec![row] } else { vec![] };
+        let mut update =
+            lifecycle::test_session_routes_received(id(PEERS - 1), session.session_id, rows);
+        if let RibUpdate::RoutesReceived { withdrawn, .. } = &mut update
+            && !present
+        {
+            withdrawn.push((Prefix::V4(condition()), 0));
+        }
+        self.send(update).await;
+    }
+
+    async fn reload_step(&mut self) {
+        let Some(reload) = self.reload.take() else {
+            return;
+        };
+        let replacements = replacements(&reload.pending, reload.policy);
+        let outcome = self
+            .ask(|reply| RibUpdate::ApplyPacedExportPolicies {
+                replacements,
+                cost: reload.cost,
+                reply,
+            })
+            .await
+            .expect("a paced policy command applies");
+        if !outcome.pending.is_empty() {
+            self.reload = Some(Reload {
+                pending: outcome.pending,
+                cost: outcome.cost,
+                ..reload
+            });
+        }
+    }
+
+    /// The peer manager runs one configuration change at a time.
+    async fn finish_reload(&mut self) {
+        while self.reload.is_some() {
+            self.reload_step().await;
+        }
+    }
+
+    async fn receive(
+        &mut self,
+        peer: usize,
+        fam: Fam,
+        announce: (u8, u8),
+        body: Body,
+        withdraw: (u8, u8),
+    ) {
+        let Some(session) = &self.sessions[peer] else {
+            return;
+        };
+        let client = self.config.clients.get(peer);
+        if client.is_some_and(|client| !client.families().contains(&fam)) {
+            return;
+        }
+        let announced: Vec<_> = range(announce, fam.keys())
+            .map(|index| (index, body))
+            .collect();
+        let withdrawn: Vec<_> = range(withdraw, fam.keys())
+            .filter(|index| !announced.iter().any(|row| row.0 == *index))
+            .filter(|index| self.routes[peer].contains_key(&(fam, *index)))
+            .collect();
+        if announced.is_empty() && withdrawn.is_empty() {
+            return;
+        }
+        let session_id = session.session_id;
+        let message = update(&self.config, peer, session_id, fam, &announced, &withdrawn);
+        for index in withdrawn {
+            self.routes[peer].remove(&(fam, index));
+        }
+        for (index, body) in announced {
+            self.routes[peer].insert((fam, index), body);
+        }
+        self.send(message).await;
+    }
+
+    #[expect(clippy::too_many_lines, reason = "one match arm per operation")]
+    async fn apply(&mut self, op: &Op) -> Result<(), String> {
+        if let Op::Refresh(client)
+        | Op::RouteRefresh(client, _)
+        | Op::Policy(client, _)
+        | Op::Slow(client, _)
+        | Op::Attach(client, _)
+        | Op::Limit(client, _) = *op
+        {
+            if self.sessions[client].is_none() {
+                return Ok(());
+            }
+            self.behind += usize::from(self.dirty(client).await);
+        }
+        match *op {
+            Op::Update {
+                peer,
+                fam,
+                announce,
+                body,
+                withdraw,
+            } => self.receive(peer, fam, announce, body, withdraw).await,
+            Op::Down(peer) => self.down(peer).await,
+            Op::Up(peer) => self.up(peer).await,
+            Op::Read(client, limit) => {
+                if let Some(session) = &mut self.sessions[client] {
+                    session.read(limit)?;
+                }
+            }
+            Op::Tick => {
+                self.reload_step().await;
+                self.tick().await?;
+            }
+            Op::Sync => self.sync().await,
+            Op::Refresh(client) => {
+                let _ = self
+                    .ask(|reply| RibUpdate::RefreshPeerOutbound {
+                        peer: id(client),
+                        reply,
+                        done: None,
+                    })
+                    .await;
+            }
+            Op::RouteRefresh(client, fam) => {
+                let session = self.sessions[client].as_ref().expect("a live client");
+                if self.config.clients[client].families().contains(&fam) {
+                    let (afi, safi) = fam.afi_safi();
+                    self.send(RibUpdate::RouteRefreshRequest {
+                        peer: id(client),
+                        session_id: session.session_id,
+                        afi,
+                        safi,
+                        queued: Arc::default(),
+                    })
+                    .await;
+                }
+            }
+            Op::Policy(client, variant) => {
+                self.finish_reload().await;
+                self.policies[client] = variant;
+                let replaced = self
+                    .ask(|reply| RibUpdate::ReplacePeerExportPolicy {
+                        peer: id(client),
+                        expected_registration: None,
+                        export_policy: policy(variant),
+                        reply,
+                    })
+                    .await;
+                // A registration that still waits takes the recorded policy.
+                assert!(matches!(
+                    replaced,
+                    Ok(()) | Err(crate::update::RibCommandError::NotFound(_))
+                ));
+            }
+            Op::Reload(variant) => {
+                self.finish_reload().await;
+                self.policies = [variant; CLIENTS];
+                let live: Vec<_> = (0..CLIENTS)
+                    .filter(|&client| self.sessions[client].is_some())
+                    .map(id)
+                    .collect();
+                if live.is_empty() {
+                    return Ok(());
+                }
+                let replacements = replacements(&live, variant);
+                let pending = self
+                    .ask(
+                        |reply| RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+                            replacements,
+                            reply,
+                        },
+                    )
+                    .await
+                    .expect("live peers take the reload");
+                if !pending.is_empty() {
+                    self.reload = Some(Reload {
+                        policy: variant,
+                        pending,
+                        cost: None,
+                    });
+                }
+            }
+            Op::Slow(client, slow) => {
+                let session = self.sessions[client].as_ref().expect("a live client");
+                self.send(RibUpdate::PeerSlowState {
+                    peer: id(client),
+                    session_id: session.session_id,
+                    slow,
+                })
+                .await;
+            }
+            Op::Condition(present) => self.set_condition(present).await,
+            Op::Attach(client, attached) => {
+                self.finish_reload().await;
+                self.attached[client] = attached;
+                self.install_conditions().await;
+            }
+            Op::Limit(client, limit) => {
+                self.finish_reload().await;
+                let previous = std::mem::replace(&mut self.limits[client], limit);
+                if !self.install_limits().await {
+                    self.limits[client] = previous;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn dirty(&self, peer: usize) -> bool {
+        self.ask(|reply| RibUpdate::TestQueryPeerOutboundDirty {
+            peer: id(peer),
+            reply,
+        })
+        .await
+    }
+
+    /// Pass one resync interval. The sources always keep up.
+    async fn tick(&mut self) -> Result<(), String> {
+        tokio::time::advance(TICK).await;
+        self.sync().await;
+        self.sync().await;
+        for source in self.sessions[CLIENTS..].iter_mut().flatten() {
+            source.read(None)?;
+        }
+        Ok(())
+    }
+
+    /// Whether the RIB owes no live client anything.
+    async fn clean(&self) -> bool {
+        let live = (0..CLIENTS).filter(|&client| self.sessions[client].is_some());
+        for client in live {
+            let owed = self
+                .ask(|reply| RibUpdate::TestQueryPeerOutboundOwed {
+                    peer: id(client),
+                    reply,
+                })
+                .await;
+            if self.dirty(client).await
+                || owed.resync
+                || owed.live_operation
+                || !owed.refresh.is_empty()
+                || !owed.owed.is_empty()
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    async fn settle(&mut self) -> Result<(), String> {
+        self.finish_reload().await;
+        let mut quiet = 0;
+        for _ in 0..MAX_ROUNDS {
+            let mut read = 0;
+            for session in self.sessions.iter_mut().flatten() {
+                read += session.read(None)?;
+            }
+            self.tick().await?;
+            quiet = if read == 0 && self.clean().await {
+                quiet + 1
+            } else {
+                0
+            };
+            if quiet == QUIET_ROUNDS {
+                return Ok(());
+            }
+        }
+        Err(format!("liveness: not quiet after {MAX_ROUNDS} rounds"))
+    }
+
+    async fn check(&mut self) -> Result<(), String> {
+        self.settle().await?;
+        let limits = std::mem::take(&mut self.limits);
+        let mut held = Vec::new();
+        for (client, session) in self.sessions[..CLIENTS].iter().enumerate() {
+            let Some(session) = session else { continue };
+            if !session.unreplaced.is_empty() {
+                return Err(format!("window: client {client}'s refresh never ended"));
+            }
+            held.push((client, session.held.clone()));
+        }
+        // Every client gets a new session, on groups built again.
+        for client in 0..CLIENTS {
+            self.down(client).await;
+        }
+        assert!(self.install_limits().await, "no client is left to refuse");
+        self.unbounded = true;
+        for &(client, _) in &held {
+            self.up(client).await;
+        }
+        self.settle().await?;
+        for (client, held) in &held {
+            let fresh = self.sessions[*client].as_ref().expect("reconnected");
+            compare(held, &fresh.held, usize::from(limits[*client]))
+                .map_err(|(kind, what)| format!("{kind}: client {client} {what}"))?;
+        }
+        Ok(())
+    }
+}
+
+/// Zero is no limit on the IPv4 prefixes.
+fn compare(held: &Table, fresh: &Table, limit: usize) -> Result<(), (&'static str, String)> {
+    let (held, fresh) = (paths(held), paths(fresh));
+    for (key, value) in &held {
+        match fresh.get(key) {
+            None => return Err(("stale", format!("keeps {key:?} {value:?}"))),
+            Some(want) if want != value => {
+                return Err(("outdated", format!("has {key:?} {value:?}, not {want:?}")));
+            }
+            Some(_) => {}
+        }
+    }
+    for (key, value) in &fresh {
+        if !held.contains_key(key) && (limit == 0 || key.0 != Fam::V4) {
+            return Err(("missing", format!("lacks {key:?} {value:?}")));
+        }
+    }
+    let count = |table: &BTreeMap<(Fam, &str), Vec<&str>>| {
+        table.keys().filter(|key| key.0 == Fam::V4).count()
+    };
+    let (count, want) = (count(&held), count(&fresh).min(limit));
+    if limit != 0 && count != want {
+        return Err(("limit", format!("has {count} prefixes, not {want}")));
+    }
+    Ok(())
+}
+
+fn replacements(peers: &[PeerId], variant: u8) -> Vec<PeerExportPolicyReplacement> {
+    peers
+        .iter()
+        .map(|&peer| PeerExportPolicyReplacement {
+            peer,
+            export_policy: policy(variant),
+            original_registration: None,
+        })
+        .collect()
+}
+
+fn random_client(rng: &mut Rng) -> Client {
+    Client {
+        capacity: rng.pick(&[1, 1, 2, 3, 6]),
+        rs: !rng.one_in(4),
+        per_client_best: rng.one_in(5),
+        add_path: rng.pick(&[0, 0, 0, 0, 2, 8]),
+        enhanced: rng.one_in(2),
+        families: if rng.one_in(2) { 1 } else { 1 | rng.byte(128) },
+        policy: rng.pick(&[0, 0, 0, 0, 0, 1, 2, 3, 4, 5]),
+        limit: rng.pick(&[0, 0, 0, 0, 0, 0, 10, 50]),
+        conditional: rng.one_in(8),
+    }
+}
+
+fn random_config(rng: &mut Rng) -> Config {
+    let mut clients = std::array::from_fn(|_| random_client(rng));
+    let ibgp = rng.one_in(6);
+    for other in 1..CLIENTS {
+        // Members of one group.
+        if rng.one_in(2) {
+            clients[other] = Client {
+                capacity: clients[other].capacity,
+                ..clients[0]
+            };
+        }
+    }
+    for client in &mut clients {
+        client.rs &= !ibgp;
+        client.per_client_best &= !ibgp && client.add_path == 0;
+    }
+    Config {
+        clients,
+        ibgp,
+        proof_limit: rng.pick(&[None, None, Some(0), Some(0), Some(0), Some(0), Some(8192)]),
+        paced_from: rng.pick(&[None, Some(1), Some(1), Some(32)]),
+        credit: rng.pick(&[None, None, Some(16)]),
+        settle_ms: rng.pick(&[0, 2500]),
+    }
+}
+
+fn random_range(rng: &mut Rng) -> (u8, u8) {
+    (rng.byte(PREFIXES), rng.pick(&[1, 1, 2, 8, 64, 64]))
+}
+
+/// The client and the family that most operations aim at.
+#[derive(Clone, Copy)]
+struct Aim {
+    victim: usize,
+    fam: Fam,
+}
+
+fn random_update(rng: &mut Rng, config: &Config, Aim { victim, fam }: Aim) -> Op {
+    let peer = if rng.one_in(6) {
+        rng.index(CLIENTS)
+    } else {
+        rng.pick(&[CLIENTS, CLIENTS + 1])
+    };
+    let fam = if rng.one_in(3) {
+        rng.pick(&config.clients[victim].families())
+    } else {
+        fam
+    };
+    let hide = match rng.below(6) {
+        0..=2 => 0,
+        3 => 1 << victim,
+        4 => 1 << rng.byte(5),
+        _ => rng.byte(32),
+    };
+    let body = (rng.byte(3), hide);
+    let withdraws = rng.one_in(3);
+    Op::Update {
+        peer,
+        fam,
+        announce: if withdraws && !rng.one_in(3) {
+            (0, 0)
+        } else {
+            random_range(rng)
+        },
+        body,
+        withdraw: if withdraws { random_range(rng) } else { (0, 0) },
+    }
+}
+
+/// Something other than a route change that may complete `client`'s resync.
+fn random_event(rng: &mut Rng, config: &Config, client: usize) -> Op {
+    match rng.below(16) {
+        0..=2 => Op::Refresh(client),
+        3..=4 => Op::RouteRefresh(client, rng.pick(&config.clients[client].families())),
+        5..=8 => Op::Policy(client, rng.byte(POLICIES)),
+        9 => Op::Reload(rng.byte(POLICIES)),
+        10..=11 => Op::Slow(client, !rng.one_in(3)),
+        12 => Op::Condition(rng.one_in(2)),
+        13 => Op::Attach(client, rng.one_in(2)),
+        _ => Op::Limit(client, rng.pick(&[0, 5, 20, 40, 80])),
+    }
+}
+
+fn random_op(rng: &mut Rng, config: &Config, aim: Aim) -> Op {
+    let source = rng.pick(&[CLIENTS, CLIENTS + 1]);
+    let other = rng.index(CLIENTS);
+    match rng.below(40) {
+        0..=11 => random_update(rng, config, aim),
+        12..=14 => Op::Down(source),
+        15 => Op::Up(source),
+        16 => Op::Down(other),
+        17 => Op::Up(other),
+        18 => Op::Read(
+            rng.pick(&[other, aim.victim]),
+            rng.pick(&[None, Some(1), Some(2)]),
+        ),
+        19..=20 => Op::Tick,
+        21..=26 => Op::Sync,
+        27..=29 => random_event(rng, config, other),
+        _ => random_event(rng, config, aim.victim),
+    }
+}
+
+/// Fill the victim's queue, change routes behind it, then let events act.
+fn staged_ops(rng: &mut Rng, config: &Config, aim: Aim) -> Vec<Op> {
+    let mut ops = Vec::new();
+    let peer = rng.pick(&[CLIENTS, CLIENTS + 1]);
+    let first = rng.byte(PREFIXES);
+    for turn in 0..=config.clients[aim.victim].capacity {
+        ops.push(Op::Update {
+            peer,
+            fam: Fam::V4,
+            announce: (first, 2),
+            // Always the best route, and always a new one.
+            body: (3 + u8::from(turn % 2 == 0), 0),
+            withdraw: (0, 0),
+        });
+        ops.push(Op::Sync);
+    }
+    for _ in 0..=rng.below(3) {
+        let source = rng.pick(&[CLIENTS, CLIENTS + 1]);
+        ops.push(match rng.below(6) {
+            0..=1 => Op::Down(source),
+            // Still the best route, but no longer for the victim.
+            2 => Op::Update {
+                peer: source,
+                fam: Fam::V4,
+                announce: random_range(rng),
+                body: (4, 1 << aim.victim),
+                withdraw: (0, 0),
+            },
+            _ => random_update(rng, config, aim),
+        });
+        if rng.one_in(2) {
+            ops.push(Op::Sync);
+        }
+    }
+    for _ in 0..=rng.below(5) {
+        ops.push(match rng.below(8) {
+            // Room again, but the resync is still due.
+            0 => Op::Read(aim.victim, rng.pick(&[None, Some(1)])),
+            1 => random_update(rng, config, aim),
+            2 => random_op(rng, config, aim),
+            _ => random_event(rng, config, aim.victim),
+        });
+    }
+    ops
+}
+
+fn history(seed: u64) -> (Config, Vec<Op>) {
+    let mut rng = Rng(seed);
+    let config = random_config(&mut rng);
+    let victim = rng.index(CLIENTS);
+    let fam = if rng.one_in(2) {
+        rng.pick(&config.clients[victim].families())
+    } else {
+        Fam::V4
+    };
+    let aim = Aim { victim, fam };
+    let mut ops = Vec::new();
+    // Without an RT-Constrain interest a client gets no VPN routes.
+    for client in 0..CLIENTS {
+        if !rng.one_in(4) {
+            ops.push(Op::Update {
+                peer: client,
+                fam: Fam::Rtc,
+                announce: (0, FEW),
+                body: (0, 0),
+                withdraw: (0, 0),
+            });
+        }
+    }
+    ops.extend((0..=rng.below(6)).map(|_| random_update(&mut rng, &config, aim)));
+    // Start most histories with every client up to date.
+    if !rng.one_in(6) {
+        for _ in 0..3 {
+            ops.push(Op::Tick);
+            ops.extend((0..CLIENTS).map(|client| Op::Read(client, None)));
+        }
+    }
+    if rng.one_in(3) {
+        let count = 4 + rng.below(20);
+        ops.extend((0..count).map(|_| random_op(&mut rng, &config, aim)));
+    } else {
+        ops.extend(staged_ops(&mut rng, &config, aim));
+    }
+    (config, ops)
+}
+
+/// How many operations found their client behind, or what went wrong.
+fn run(config: Config, ops: &[Op]) -> Result<usize, String> {
+    let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .expect("a paused runtime");
+        runtime.block_on(async {
+            let mut harness = Box::pin(Harness::new(config)).await;
+            for op in ops {
+                harness.apply(op).await?;
+            }
+            harness.check().await?;
+            let Harness {
+                tx, actor, behind, ..
+            } = harness;
+            drop(tx);
+            actor.await.expect("the actor ends cleanly");
+            Ok(behind)
+        })
+    }));
+    checked.unwrap_or_else(|panic| {
+        let text = panic
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| panic.downcast_ref::<&str>().map(ToString::to_string));
+        Err(format!("panic: {}", text.unwrap_or_default()))
+    })
+}
+
+/// The failure's kind, which shrinking must keep.
+fn kind(reason: &str) -> &str {
+    reason.split(':').next().unwrap_or(reason)
+}
+
+/// Delete operations, in halving chunks, while the history still fails.
+fn shrink(config: Config, mut ops: Vec<Op>, reason: &str) -> Vec<Op> {
+    let mut chunk = ops.len().div_ceil(2).max(1);
+    loop {
+        let before = ops.len();
+        let mut start = 0;
+        while start < ops.len() {
+            let mut fewer = ops.clone();
+            fewer.drain(start..(start + chunk).min(ops.len()));
+            if run(config, &fewer).is_err_and(|error| kind(&error) == kind(reason)) {
+                ops = fewer;
+            } else {
+                start += chunk;
+            }
+        }
+        if chunk == 1 && ops.len() == before {
+            return ops;
+        }
+        chunk = chunk.div_ceil(2);
+    }
+}
+
+fn seeds() -> std::ops::Range<u64> {
+    let Ok(range) = std::env::var("BEHIND_CLIENT_SEEDS") else {
+        return 0..DEFAULT_SEEDS;
+    };
+    let (first, end) = range.split_once("..").expect("FIRST..END");
+    first.parse().unwrap()..end.parse().unwrap()
+}
+
+#[test]
+fn clients_that_fell_behind_end_with_a_new_sessions_table() {
+    let seeds = seeds();
+    let threads = std::env::var("BEHIND_CLIENT_THREADS").map_or(2, |n| n.parse().unwrap());
+    let next = std::sync::atomic::AtomicU64::new(seeds.start);
+    let behind = std::sync::atomic::AtomicUsize::new(0);
+    let failures = std::sync::Mutex::new(Vec::new());
+    let relaxed = std::sync::atomic::Ordering::Relaxed;
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                loop {
+                    let seed = next.fetch_add(1, relaxed);
+                    if seed >= seeds.end {
+                        break;
+                    }
+                    let (config, ops) = history(seed);
+                    match run(config, &ops) {
+                        Ok(count) => {
+                            behind.fetch_add(count, relaxed);
+                        }
+                        Err(reason) => failures.lock().unwrap().push((seed, reason)),
+                    }
+                }
+            });
+        }
+    });
+    let (histories, behind) = (seeds.end - seeds.start, behind.into_inner());
+    let mut failures = failures.into_inner().unwrap();
+    failures.sort();
+    eprintln!(
+        "{} histories, {} failed, {} operations on a client that was behind",
+        histories,
+        failures.len(),
+        behind
+    );
+    for (seed, reason) in &failures {
+        eprintln!("seed {seed}: {reason}");
+    }
+    if let Some((seed, reason)) = failures.first() {
+        let (config, ops) = history(*seed);
+        let ops = shrink(config, ops, reason);
+        let reason = run(config, &ops).expect_err("the shrunk history fails");
+        panic!("seed {seed}: {reason}\n{config:#?}\n{ops:#?}");
+    }
+    // A default run that never catches a client behind checks nothing.
+    assert!(histories < DEFAULT_SEEDS || behind as u64 > histories / 2);
+}
