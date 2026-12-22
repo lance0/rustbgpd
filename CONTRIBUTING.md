@@ -126,6 +126,10 @@ The recipes intentionally expose their direct commands:
 - `just check-gr` checks the [stale-route retention model](formal/gr/README.md)
   for Graceful Restart and LLGR with TLC. It is also optional, requires Java
   and takes two to three minutes.
+- `just check-evpn-port-blocks` checks the
+  [EVPN port block model](formal/evpn-port-blocks/README.md) with TLC: which
+  bridge ports the reconciler blocks, and which ones it opens again. It is
+  also optional, requires Java and takes about two minutes.
 - `just check-paced-work` checks the [paced RIB model](formal/paced-work/README.md)
   with TLC, including completion under sustained input. It requires Java.
 - `just check-reload-model` checks the [reload generation model](formal/reload/README.md)

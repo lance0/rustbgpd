@@ -82,6 +82,10 @@ check-gr:
 check-df-election:
     bash formal/df-election/check.sh
 
+# Check which bridge port blocks the EVPN reconciler sets, keeps and removes in TLC.
+check-evpn-port-blocks:
+    bash formal/evpn-port-blocks/check.sh
+
 # Check paced RIB event ordering, recovery and progress under continuous input.
 check-paced-work:
     bash formal/paced-work/check.sh
