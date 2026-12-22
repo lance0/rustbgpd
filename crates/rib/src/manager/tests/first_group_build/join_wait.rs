@@ -57,6 +57,31 @@ fn feed(index: usize) -> RibUpdate {
     test_routes_received(peer_v4(OTHER), vec![route(prefixes(slot)[0], OTHER, pref)])
 }
 
+/// The `index`-th message of a feed that replaces one `FlowSpec` rule at a
+/// time. The actor never applies two of these as one distribution pass, so a
+/// route batch opens and closes on alternate turns.
+fn flowspec_feed(index: usize) -> RibUpdate {
+    let mut rule = make_flowspec_route(OTHER);
+    let pref = 200 + u32::try_from(index).unwrap();
+    AttrSet::edit(&mut rule.attributes, |attrs| {
+        attrs.push(PathAttribute::LocalPref(pref));
+    });
+    let mut update = test_routes_received(peer_v4(OTHER), vec![]);
+    let RibUpdate::RoutesReceived {
+        flowspec_announced, ..
+    } = &mut update
+    else {
+        unreachable!()
+    };
+    flowspec_announced.push(rule);
+    update
+}
+
+/// Single routes and `FlowSpec` rules in turn. No two messages share a pass.
+fn mixed_feed(index: usize) -> RibUpdate {
+    [feed, flowspec_feed][index % 2](index / 2)
+}
+
 #[derive(Debug, Default)]
 struct Fed {
     /// Feed messages sent when the first table page was worked on.
@@ -71,6 +96,7 @@ struct Fed {
 /// Run the actor with its input channel refilled before every poll until the
 /// clients that `awaited` counts have their tables or `messages` were sent.
 async fn feed_joiners(
+    message: fn(usize) -> RibUpdate,
     pages: u16,
     per_client: bool,
     clients: Vec<Vec<RibUpdate>>,
@@ -100,7 +126,7 @@ async fn feed_joiners(
         while let Some(input) = &tx {
             if sent == messages || fed.end.iter().flatten().count() == awaited {
                 tx = None;
-            } else if input.try_send(feed(sent)).is_ok() {
+            } else if input.try_send(message(sent)).is_ok() {
                 sent += 1;
             } else {
                 break;
@@ -140,6 +166,7 @@ async fn a_paged_join_completes_while_input_never_pauses() {
     for (pages, per_client) in [(4, false), (16, false), (4, true)] {
         let (up, rx) = peer_up(receiver(1), 1, per_client);
         let fed = Box::pin(feed_joiners(
+            feed,
             pages,
             per_client,
             vec![vec![up]],
@@ -159,30 +186,33 @@ async fn a_paged_join_completes_while_input_never_pauses() {
     assert!(started.iter().all(|&at| at == started[0]), "{started:?}");
 }
 
-// A BGP Role keeps a grouped table out of the paged replay, so that client
+// A client whose BGP Role can block routes gets its table in one turn, so it
 // still waits for the queue to drain. It must not hold back one behind it.
 #[tokio::test]
 async fn a_one_turn_join_waits_for_the_queue_without_blocking_a_paged_one() {
-    let (role, rx) = peer_up(receiver(1), 1, false);
-    let context = RibUpdate::SetPeerExportContext {
-        peer: receiver(1),
-        session_id: 1,
-        local_role: Some(rustbgpd_wire::BgpRole::RouteServer),
-    };
-    let (up, paged) = peer_up(receiver(2), 1, false);
-    let mut receivers = [rx, paged];
-    let fed = Box::pin(feed_joiners(
-        4,
-        false,
-        vec![vec![context, role], vec![up]],
-        &mut receivers,
-        1,
-        20_000,
-    ))
-    .await;
-    eprintln!("{fed:?}");
-    assert!(fed.end[1].is_some(), "{fed:?}");
-    assert_eq!(fed.first[0], None, "{fed:?}");
+    for feed in [feed, flowspec_feed, mixed_feed] {
+        let (role, rx) = peer_up(receiver(1), 1, false);
+        let context = RibUpdate::SetPeerExportContext {
+            peer: receiver(1),
+            session_id: 1,
+            local_role: Some(rustbgpd_wire::BgpRole::Customer),
+        };
+        let (up, paged) = peer_up(receiver(2), 1, false);
+        let mut receivers = [rx, paged];
+        let fed = Box::pin(feed_joiners(
+            feed,
+            4,
+            false,
+            vec![vec![context, role], vec![up]],
+            &mut receivers,
+            1,
+            20_000,
+        ))
+        .await;
+        eprintln!("{fed:?}");
+        assert!(fed.end[1].is_some(), "{fed:?}");
+        assert_eq!(fed.first[0], None, "{fed:?}");
+    }
 }
 
 // Fifty clients return at once, each with a route to import. The others must
@@ -279,6 +309,113 @@ async fn one_client_joins_per_64_busy_turns_and_only_between_batches() {
     assert_eq!(joined(&manager), [true, false]);
     busy_turns(&mut manager, 1);
     assert_eq!(joined(&manager), [true, true]);
+}
+
+// Batches open and close in step with the turns a live replay and the queue
+// share. Neither may be left with only the turns inside a batch.
+#[tokio::test]
+async fn a_counted_client_joins_beside_a_live_replay() {
+    for offset in [0, 1] {
+        let (mut manager, _tx, _incumbent, mut joiners) = waiting(BOUND);
+        assert_eq!(joined(&manager), [true, false]);
+        manager.initial_member_replays.registration_behind_turns = BEHIND_TURNS_BEFORE_SEAL;
+        let mut turn = |manager: &mut RibManager| {
+            if !manager.service_initial_member_replay() {
+                busy_turns(manager, 1);
+            }
+            while joiners.iter_mut().any(|rx| rx.try_recv().is_ok()) {}
+        };
+        for _ in 0..offset {
+            manager.handle_update(flowspec_feed(10));
+            turn(&mut manager);
+            drain_route_chunks(&mut manager);
+        }
+        for index in 0..2 {
+            manager.handle_update(flowspec_feed(index));
+            assert!(!manager.pending_route_batches.is_empty());
+            turn(&mut manager);
+            drain_route_chunks(&mut manager);
+            assert!(manager.pending_route_batches.is_empty());
+            turn(&mut manager);
+        }
+        assert!(manager.is_initial_member_replay(receiver(1)), "still live");
+        assert_eq!(joined(&manager), [true, true], "offset={offset}");
+    }
+}
+
+/// Two live replays of one group, the first of them at the front.
+fn two_replays() -> (RibManager, mpsc::Sender<RibUpdate>, Received, [Received; 2]) {
+    let (mut manager, tx, incumbent, joiners) = waiting(BOUND);
+    busy_turns(&mut manager, BOUND);
+    assert_eq!(joined(&manager), [true, true]);
+    (manager, tx, incumbent, joiners)
+}
+
+// The first client has only End-of-RIB left. The turns between batches must
+// not all go to the client that still has its whole table to send.
+#[tokio::test]
+async fn end_of_rib_does_not_wait_for_another_clients_table() {
+    for offset in [0, 1] {
+        let (mut manager, _tx, _incumbent, mut joiners) = waiting(BOUND);
+        manager.handle_update(flowspec_feed(0));
+        for _ in 0..100 {
+            manager.service_initial_member_replay();
+            while joiners[0].try_recv().is_ok() {}
+        }
+        drain_route_chunks(&mut manager);
+        busy_turns(&mut manager, BOUND);
+        assert_eq!(joined(&manager), [true, true]);
+        let mut turn = |manager: &mut RibManager| {
+            manager.wake_initial_member_replay();
+            assert!(manager.service_initial_member_replay());
+            while joiners.iter_mut().any(|rx| rx.try_recv().is_ok()) {}
+        };
+        for index in 0..offset + 4 {
+            manager.handle_update(flowspec_feed(index));
+            turn(&mut manager);
+            drain_route_chunks(&mut manager);
+            if index >= offset {
+                turn(&mut manager);
+            }
+        }
+        assert!(!manager.is_initial_member_replay(receiver(1)), "{offset}");
+        assert!(manager.is_initial_member_replay(receiver(2)), "{offset}");
+    }
+}
+
+// Every other turn finds changes that are not in the group table yet, so no
+// replay can use it. Two clients must share the turns that are left.
+#[tokio::test]
+async fn two_replays_share_the_turns_between_batches() {
+    let (mut manager, _tx, _incumbent, mut joiners) = two_replays();
+    let mut rows = [0; 2];
+    let mut ended = false;
+    for index in 0..100 {
+        // Two chunks: the first leaves its one change undistributed.
+        let routes = (0..1_025)
+            .map(|slot| {
+                let pref = if slot == 0 { 200 + index } else { 50 };
+                route(prefixes(slot)[0], OTHER, pref)
+            })
+            .collect();
+        manager.handle_update(test_routes_received(peer_v4(OTHER), routes));
+        assert!(manager.process_next_route_chunk());
+        assert!(manager.unicast_distribution_pending());
+        assert!(manager.service_initial_member_replay());
+        drain_route_chunks(&mut manager);
+        assert!(manager.service_initial_member_replay());
+        for (rx, rows) in joiners.iter_mut().zip(&mut rows) {
+            while let Ok(update) = rx.try_recv() {
+                *rows += update.announce.len();
+                ended |= !update.end_of_rib.is_empty();
+            }
+        }
+        if ended {
+            break;
+        }
+    }
+    assert!(ended);
+    assert!(rows.iter().all(|&rows| rows > 0), "{rows:?}");
 }
 
 #[tokio::test]
