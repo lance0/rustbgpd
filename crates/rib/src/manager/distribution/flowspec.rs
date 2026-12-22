@@ -655,6 +655,20 @@ impl RibManager {
         })
     }
 
+    /// Whether the received rule selected for `key` before the hold still has
+    /// an eligible row at its source. As for unicast, the selected row stays
+    /// as it was: changed attributes wait for the release, like another
+    /// source's rule. Unlike unicast, a rule its source withdrew leaves at
+    /// once, because a filter must not outlast the source that asked for it.
+    fn keeps_held_flowspec_winner(&self, key: &FlowSpecKey) -> bool {
+        self.loc_rib.get_flowspec(key).is_some_and(|winner| {
+            self.ribs
+                .get(&winner.peer)
+                .and_then(|rib| rib.get_flowspec(&winner.key()))
+                .is_some_and(|row| self.flowspec_validation.eligible(row, &self.loc_rib))
+        })
+    }
+
     fn select_validated_flowspec_keys(
         &mut self,
         affected: &HashSet<FlowSpecKey>,
@@ -699,7 +713,10 @@ impl RibManager {
             // local rule is looked up directly (injection always uses path
             // id 0, and local rules are always eligible), so replaying a
             // received table during deferral costs O(1) per key, not a scan.
-            let candidates: Vec<&FlowSpecRoute> = if self.selection_deferred(key.family()) {
+            // A received rule selected before the hold stays until its source
+            // drops it, so a source that re-sends its table withdraws nothing.
+            let held = self.selection_deferred(key.family());
+            let candidates: Vec<&FlowSpecRoute> = if held {
                 let local = FlowSpecRouteKey {
                     afi: key.afi,
                     rd: key.rd,
@@ -719,6 +736,9 @@ impl RibManager {
                     &checkpoint,
                 )
             };
+            if held && candidates.is_empty() && self.keeps_held_flowspec_winner(key) {
+                continue;
+            }
             let did_change = self
                 .loc_rib
                 .recompute_flowspec(key.clone(), candidates.into_iter());
