@@ -470,15 +470,26 @@ if needed. Any other session keeps its own Adj-RIB-Out.
     accepting. A lone founder with nothing else waiting
     leaves route input and timers flowing; once growth stops, the build
     finishes with exact routes and one End-of-RIB per family.
-  - *Changes to existing routes.* A joining client can wait for its table
-    and End-of-RIB even without table growth. In an [actor test](../../formal/paced-work/README.md#what-the-actor-did-under-finite-input),
-    back-to-back UPDATEs of 1,024 routes (about 265,000 changes/s) kept a
-    first-group build and another group's initial replay sharing turns
-    without finishing. Alternating changes to losing paths on two prefixes
-    with 1,024 paths each delayed a per-client-best build at 333 changes/s
-    with fixed gaps or about 1,000/s with random gaps. These rates apply
-    only to this test on this machine. Both builds and the replay finish
-    once the input eases.
+  - *Changes to existing routes.* A joining client can reach Established
+    but still be waiting for its first table and End-of-RIB. The delay
+    does not cause the client to receive a wrong route. Two patterns can
+    keep the RIB busy even when the table stays the same size:
+    - The first build for one group shares turns with another group's
+      initial replay. A steady stream of densely packed UPDATEs can
+      add a page of changes for each page the RIB finishes.
+      In an [actor test](../../formal/paced-work/README.md#what-the-actor-did-under-finite-input),
+      back-to-back UPDATEs of 1,024 routes delayed both groups at about
+      265,000 changes/s.
+    - With per-client best, a peer can keep changing a few prefixes
+      where route-server controls hide most paths from the client.
+      The RIB must rank the paths again even if the overall winner stays
+      the same. Alternating changes to two prefixes with 1,024 paths each
+      delayed the first table at about 333 changes/s with fixed gaps or
+      1,000/s with random gaps.
+
+    Once the changes slow enough for the RIB to catch up, the clients
+    receive the rest of their tables and End-of-RIB. These rates are
+    estimates for the test setup, not thresholds for a live session.
 - *One-turn build.* Every other grouped session takes `ensure_group_table`:
   a walk of the whole Loc-RIB that stages every family the group owns.
   That includes grouped sessions with a configured role,
@@ -1204,8 +1215,13 @@ changed sessions to the RIB, which moves them by one of three paths.
   started, which can be lower than the routes it has since been sent, and
   `prefixes_sent_pending` does not flag it. General RIB reads
   wait for commit. The RIB accounts for changed winners before publishing
-  the destination. Inventory comparison, membership and outbound commit
-  still run together, and the batch replies after that work finishes.
+  the destination. Inventory comparison, membership changes and outbound
+  commit still run in one shared turn. In that turn the RIB also updates
+  each client's record of denied routes. The work grows with the number
+  of clients times the number of changed denials per client. With 2,048
+  changed denials per client, one test counted about 60,000 checkpoints
+  for the shared work plus 52,000 per client. These counts measure work,
+  not elapsed time. The batch replies after the turn finishes.
   An occupied destination already has its table, and an authoritative batch
   adopts a prepared table handed over from a classified single-group clean
   fallback instead of rebuilding it, retiring an emptied source table in pages
