@@ -356,4 +356,25 @@ mod tests {
             Err(DecodeError::InvalidLength { length: 36, .. })
         ));
     }
+
+    #[test]
+    fn rejects_no_auth_length_field_with_enough_trailing_bytes() {
+        let mut bytes = sample().encode().to_vec();
+        bytes[3] = 36;
+        bytes.resize(36, 0);
+        assert!(matches!(
+            ControlPacket::decode(&bytes),
+            Err(DecodeError::InvalidLength { length: 36, .. })
+        ));
+    }
+
+    #[test]
+    fn encode_preserves_other_flags_when_auth_bit_is_set() {
+        let mut pkt = sample();
+        pkt.auth_present = true;
+        let bytes = pkt.encode();
+        assert_eq!(bytes[1] >> 6, 3, "state bits stay set");
+        assert_eq!(bytes[1] & 0x20, 0x20, "poll bit stays set");
+        assert_eq!(bytes[1] & 0x04, 0x04, "auth bit is set");
+    }
 }

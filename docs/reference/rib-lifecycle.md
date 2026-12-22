@@ -1017,6 +1017,26 @@ each such receiver's sent FlowSpec rules once, including VPN FlowSpec.
 A group member that lost its position but stayed clean can skip that
 check if its remaining record shows no FlowSpec changes pending.
 
+For a group member already resending unicast in pages, shutdown compares
+the keys admitted to its writer with the routes the member can still
+receive. It queues missing routes' withdrawals behind any page already
+queued, without waiting for that page or sending the rest of the table.
+This covers a withdrawal even before the first page of `refresh-out` or
+a graceful shutdown resend. Until the resend finishes its first pass,
+the RIB also checks whether each retained route still fits the writer's
+message limit. It withdraws a route that the shutdown community makes
+too large. The comparison walks the member's saved keys, including
+positions it no longer holds. No further resync pages start after the
+close flush, even if the writer returns credit.
+
+The RIB batches message-size checks but still walks each receiver's
+saved keys in one turn. With 400,000 IPv4 routes per receiver and 64
+attribute sets, a shared-host shutdown test before the first page took
+1.06 seconds for eight pending resends and 7.97 seconds for 63. In the
+latter case the daemon's five-second wait can expire before the RIB
+queues withdrawals for the last receivers. The refresher waits for up
+to eight completions at once, but a timeout leaves the resend running.
+
 The work in this turn grows with the sum of the sent tables checked,
 not the number of rules in the Loc-RIB. There is no row limit for
 FlowSpec. The 4,096-row limit below counts live routes, not hash buckets:
@@ -1077,6 +1097,35 @@ against what it holds.
   a lost admitted-key proof, an outbound prefix limit, a regroup that still
   owes withdrawals, or 64 paced replays already running. A reconcile that
   falls back after it starts counts once. A selection hold is not counted.
+
+**Graceful shutdown and `refresh-out`.** A graceful shutdown toggle or
+`rbgp neighbor PEER refresh-out` resends even unchanged routes. For a
+settled, writable unicast group member eligible for the paged resync
+above, the RIB first records the keys the member holds, then resends in
+pages. The first step can still walk the whole group table. Other peers'
+updates can run between pages. A route that no longer fits after adding
+the graceful shutdown community is withdrawn. There is no new End-of-RIB.
+A single-family resend scans the group's own slots, including holes, and
+tracks changes for that family. Recovery after a rewind or a group move
+can still scan the full Loc-RIB. Repeating unchanged pages does not
+restart an unrelated advertised-route listing.
+
+`refresh-out` acknowledges acceptance, not delivery. Even a healthy
+member counts as a pending resync while its paged resend runs.
+The toggle returns after the sessions acknowledge it. Its background
+refresher submits one request at a time. It waits for up to eight
+accepted replays at once, each for at most five seconds. When all eight
+waits are active, the next request waits for any one to finish. A full
+channel, session teardown or handoff to recovery ends a wait early.
+A timeout logs the neighbor without canceling the resend. Stalled replays
+still occupy RIB slots. Direct refreshes leave the last of 64 slots and
+room for one full receiver record for new sessions. When either would
+run out, the refresh uses the whole-table path and increments
+`bgp_rib_paced_fallback_total` for `grouped_resync` with reason
+`replay_cap` or `proof_budget`.
+
+A mixed-family session or one with an outbound prefix limit still uses the whole-table path.
+Peer ROUTE-REFRESH and `replay-out` are separate operations.
 
 Before an ordinary pass changes a group's unicast table, it records the
 previously admitted keys for clean members whose writers are full. For one

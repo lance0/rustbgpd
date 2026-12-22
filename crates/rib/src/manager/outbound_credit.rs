@@ -252,6 +252,7 @@ impl RibManager {
             self.discard_prepared_export_destination();
         }
         self.owing_close_flush();
+        self.initial_member_replays.stop_resyncs();
     }
 
     /// Forget idle credit of peers no longer registered (a deleted

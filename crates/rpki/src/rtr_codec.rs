@@ -1316,4 +1316,98 @@ mod tests {
         assert_eq!(consumed, 8);
         assert_eq!(pdu, RtrPdu::CacheResponse { session_id: 42 });
     }
+
+    #[test]
+    fn prefix_decoder_rejects_out_of_range_ipv4_and_ipv6_lengths() {
+        let mut ipv4 = Vec::new();
+        RtrPdu::Ipv4Prefix {
+            flags: 1,
+            prefix_len: 24,
+            max_len: 24,
+            prefix: Ipv4Addr::new(10, 0, 0, 0),
+            asn: 65001,
+        }
+        .encode(&mut ipv4)
+        .unwrap();
+        ipv4[10] = 33;
+        assert_eq!(RtrPdu::decode(&ipv4), Err(RtrDecodeError::InvalidPrefix));
+
+        let mut ipv6_base = Vec::new();
+        RtrPdu::Ipv6Prefix {
+            flags: 1,
+            prefix_len: 24,
+            max_len: 24,
+            prefix: "2001:db8::".parse().unwrap(),
+            asn: 65002,
+        }
+        .encode(&mut ipv6_base)
+        .unwrap();
+        for (prefix_len, max_len) in [(129, 128), (24, 129), (24, 16)] {
+            let mut buf = ipv6_base.clone();
+            buf[9] = prefix_len;
+            buf[10] = max_len;
+            assert_eq!(
+                RtrPdu::decode(&buf),
+                Err(RtrDecodeError::InvalidPrefix),
+                "prefix_len={prefix_len} max_len={max_len}"
+            );
+        }
+    }
+
+    #[test]
+    fn error_report_large_text_decodes_all_length_octets() {
+        let pdu = RtrPdu::ErrorReport {
+            code: 2,
+            pdu: vec![1, 2],
+            text: "x".repeat(65_536),
+        };
+        assert_eq!(roundtrip(&pdu), pdu);
+    }
+
+    #[test]
+    fn aspa_provider_asns_use_all_four_octets() {
+        let pdu = RtrPdu::Aspa {
+            flags: 1,
+            customer_asn: 65_001,
+            provider_asns: vec![4_200_000_001, 0x0102_0304],
+        };
+        assert_eq!(roundtrip(&pdu), pdu);
+    }
+
+    #[test]
+    fn router_key_accepts_valid_long_form_der_lengths() {
+        let mut one_octet = vec![0x30, 0x81, 0x80];
+        one_octet.extend(vec![0xa5; 128]);
+        let mut two_octets = vec![0x30, 0x82, 0x01, 0x04];
+        two_octets.extend(vec![0x5a; 260]);
+        let four_octets = vec![0x30, 0x84, 0, 0, 0, 1, 0x00];
+
+        for spki in [one_octet, two_octets, four_octets] {
+            let frame = router_key_frame(RTR_VERSION, &spki);
+            let (pdu, consumed) =
+                RtrPdu::decode(&frame).expect("valid long-form DER length must decode");
+            assert_eq!(consumed, frame.len());
+            assert!(
+                matches!(pdu, RtrPdu::RouterKey { spki: got, .. } if got == spki),
+                "{spki:02x?}"
+            );
+        }
+    }
+
+    #[test]
+    fn router_key_rejects_malformed_der_length_headers() {
+        let indefinite_short = vec![0x30, 0x80];
+        let mut indefinite_long = vec![0x30, 0x80];
+        indefinite_long.extend(vec![0xa5; 128]);
+        let too_many_length_octets = vec![0x30, 0x85, 0, 0, 0, 0, 0];
+
+        for spki in [indefinite_short, indefinite_long, too_many_length_octets] {
+            let frame = router_key_frame(RTR_VERSION, &spki);
+            assert_eq!(
+                RtrPdu::decode(&frame),
+                Err(RtrDecodeError::InvalidLength),
+                "{spki:02x?}"
+            );
+        }
+    }
 }

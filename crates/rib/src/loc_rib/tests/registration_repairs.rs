@@ -37,7 +37,7 @@ fn candidate_only_changes_belong_to_the_per_client_best_founder() {
     let affected = std::collections::HashSet::from([prefix]);
     assert!(loc.recompute(prefix, [&route].into_iter()));
     loc.start_registration_scan();
-    loc.start_member_replay_scan(route.peer);
+    loc.start_member_replay_scan(route.peer, None);
 
     loc.record_registration_candidate_changes(&affected);
     assert!(!loc.registration_candidate_queued(&prefix));
@@ -264,25 +264,26 @@ fn registration_keeps_up_with_a_full_page_of_changes_on_sixteen_turns_in_sevente
 fn member_replay_tracks_changed_keys_and_keeps_each_cursor_independent() {
     let (mut loc, mut routes) = discovered_winners(2 * REGISTRATION_PAGE_SIZE);
     let [a, b] = [1, 2].map(|n| crate::PeerId::from_ipv4(Ipv4Addr::new(192, 0, 2, n)));
-    loc.start_member_replay_scan(a);
-    let first = loc.take_member_replay_page(a);
+    let table = crate::adj_rib_out::AdjRibOut::new(a);
+    loc.start_member_replay_scan(a, None);
+    let first = loc.take_member_replay_page(a, &table);
     assert_eq!(first.bucket_visits, REGISTRATION_PAGE_SIZE);
     let prefix = first.keys[0];
     let route = routes.iter_mut().find(|r| r.prefix == prefix).unwrap();
     route.next_hop = Ipv4Addr::new(198, 51, 100, 1).into();
     assert!(loc.recompute(prefix, [&*route].into_iter()));
 
-    loc.start_member_replay_scan(b);
+    loc.start_member_replay_scan(b, None);
     assert!(loc.recompute(prefix, std::iter::empty()));
-    let a_page = loc.take_member_replay_page(a);
+    let a_page = loc.take_member_replay_page(a, &table);
     assert_eq!(a_page.keys, [prefix]);
     assert!(a_page.displaced.is_empty());
     loc.stop_member_replay_scan(a);
     // Finishing a different member does not consume this member's repair.
-    let discovery = loc.take_member_replay_page(b);
+    let discovery = loc.take_member_replay_page(b, &table);
     assert_eq!(discovery.bucket_visits, REGISTRATION_PAGE_SIZE);
     assert!(!discovery.keys.contains(&prefix));
-    let repair = loc.take_member_replay_page(b);
+    let repair = loc.take_member_replay_page(b, &table);
     assert_eq!(repair.keys, [prefix]);
     assert!(repair.displaced.is_empty());
     loc.stop_member_replay_scan(b);
@@ -292,18 +293,18 @@ fn member_replay_tracks_changed_keys_and_keeps_each_cursor_independent() {
     assert!(loc.registration_scans.is_none());
 
     // Replacing the session under the same peer begins a fresh discovery.
-    loc.start_member_replay_scan(a);
+    loc.start_member_replay_scan(a, None);
     assert_eq!(
         loc.member_replay_scan_status(a),
         RegistrationScanStatus::Scanning
     );
-    let page = loc.take_member_replay_page(a);
+    let page = loc.take_member_replay_page(a, &table);
     assert_eq!(page.bucket_visits, REGISTRATION_PAGE_SIZE);
     assert_eq!(page.repairs, 0);
     assert!(!page.keys.contains(&prefix));
     let surviving = page.keys[0];
     loc.record_targeted_replay_changes(&[a].into(), &[], &[surviving].into());
-    let repair = loc.take_member_replay_page(a);
+    let repair = loc.take_member_replay_page(a, &table);
     assert_eq!(repair.keys, [surviving]);
     assert_eq!(repair.repairs, 1);
 }

@@ -15,7 +15,7 @@
 
 mod limits;
 mod owned_state;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
@@ -63,6 +63,17 @@ const SHUTDOWN_CLEANUP_TIMEOUT: Duration =
 // long enough for peers to re-establish and re-announce a still-desired
 // blackhole, which re-claims the row and exempts it.
 const ADOPTION_REAP_DEFERRAL: Duration = Duration::from_secs(500);
+/// Linux can leave a live route out of a dump while routes before it are
+/// deleted, and it does not report that. So a receipted row counts as gone
+/// only after this many dumps in a row without it, each at least
+/// [`MISS_SPACING`] after the one before. Under heavy route changes up to one
+/// dump in four leaves a row out.
+const MAX_MISSES: u8 = 5;
+const MISS_SPACING: Duration = Duration::from_secs(20);
+/// Dumps at shutdown for a row that the first one does not show. If none
+/// shows it, its receipt stays for the next start.
+const SHUTDOWN_DUMPS: u8 = 3;
+const SHUTDOWN_DUMP_PAUSE: Duration = Duration::from_millis(500);
 
 /// Test / operational escape hatch for the ADR-0079 blackhole
 /// adoption-reap deferral. When set to a valid `u64` number of
@@ -220,6 +231,13 @@ impl AdoptionSweep {
     }
 }
 
+/// A receipted row that the last complete dump did not show.
+struct MissedRow {
+    /// Dumps in a row without the row that count toward [`MAX_MISSES`].
+    misses: u8,
+    counted_at: tokio::time::Instant,
+}
+
 /// One kernel request whose reply never arrived. A pass stops kernel work
 /// after it, so at most one can be pending; the next fresh dump settles it
 /// before any ownership receipt is released. An install carries the source
@@ -247,6 +265,9 @@ struct ReconcilerState {
     limits: limits::InstallLimits,
     /// The pass-stopping request whose outcome only a fresh dump can settle.
     unconfirmed: Option<UnconfirmedRequest>,
+    /// The rows of `owned` and `adoption.pending` that the last complete dump
+    /// did not show. They keep their receipts.
+    missed: HashMap<Prefix, MissedRow>,
 }
 
 impl ReconcilerState {
@@ -266,11 +287,19 @@ impl ReconcilerState {
                 config.install_burst,
             ),
             unconfirmed: None,
+            missed: HashMap::new(),
         }
     }
 
-    fn active_count(&self) -> usize {
+    /// Rows that hold a slot under the active cap. A missing one still does:
+    /// it can be in the kernel until its receipt is released.
+    fn held_count(&self) -> usize {
         self.owned.len() + self.adoption.pending.len()
+    }
+
+    /// Rows that the last dump showed, for the metric.
+    fn active_count(&self) -> usize {
+        self.held_count().saturating_sub(self.missed.len())
     }
 }
 
@@ -924,45 +953,16 @@ async fn reconcile_once_with_shutdown<F>(
     };
 
     // A request whose reply was lost keeps its receipt but is not confirmed;
-    // this fresh snapshot is the first evidence that can settle it. Settle
-    // before the startup sweep: the sweep prunes a receipted prefix whose
-    // row vanished, and a second release by settlement would then disable
-    // ownership.
+    // this fresh snapshot is the first evidence that can settle it.
     settle_unconfirmed(state, &presences);
 
     if !state.adoption.swept && state.ownership.available {
-        let retained: BTreeSet<Prefix> = state
-            .ownership
-            .prefixes
-            .iter()
-            .copied()
-            // A row claimed while an earlier sweep could not publish stays
-            // receipted even if it has since vanished: drift or withdrawal
-            // handling releases it like any other owned row.
-            .filter(|prefix| {
-                presences.get(prefix) == Some(&KernelRoutePresence::Marker)
-                    || state.owned.contains_key(prefix)
-            })
-            .collect();
-        // A pending adoption whose row vanished or turned foreign before
-        // this retry is no longer ours. Pending must stay within ownership,
-        // or the reap's release of it would disable ownership.
-        state
-            .adoption
-            .pending
-            .retain(|prefix| retained.contains(prefix));
-        state.ownership.prefixes.clone_from(&retained);
-        // A failed prune is retried by the next pass's sweep, but the
-        // retained rows are adopted either way: they still count against
-        // the active cap, show in status and stay reapable. A row claimed
-        // while an earlier sweep could not publish is already owned;
-        // queueing it would reap it after a withdrawal.
-        state.adoption.swept = state.ownership.flush();
-        for prefix in retained
-            .into_iter()
-            .filter(|prefix| !state.owned.contains_key(prefix))
-        {
-            if state.adoption.pending.insert(prefix) {
+        state.adoption.swept = true;
+        for &prefix in &state.ownership.prefixes {
+            // A row that this dump does not show can still be there.
+            if state.adoption.pending.insert(prefix)
+                && presences.get(&prefix) == Some(&KernelRoutePresence::Marker)
+            {
                 metrics.record_blackhole_discard_adopted();
                 info!(
                     %prefix,
@@ -971,17 +971,10 @@ async fn reconcile_once_with_shutdown<F>(
             }
         }
     }
+    count_missed_rows(state, &presences, &desired);
 
-    let mut kernel_unresponsive = withdraw_undesired(
-        fib,
-        metrics,
-        state,
-        &desired,
-        &presences,
-        &mut statuses,
-        shutdown,
-    )
-    .await;
+    let mut kernel_unresponsive =
+        withdraw_undesired(fib, metrics, state, &desired, &mut statuses, shutdown).await;
 
     for candidate in derived {
         if !candidate.installable {
@@ -1042,37 +1035,13 @@ async fn reconcile_once_with_shutdown<F>(
                     continue;
                 }
                 KernelRoutePresence::Absent => {
-                    if !state.ownership.remove(candidate.prefix) {
-                        statuses.push(ownership_unavailable_status(&candidate));
-                        continue;
-                    }
-                    state.owned.remove(&candidate.prefix);
                     warn!(
                         prefix = %candidate.prefix,
                         peer = %candidate.route.peer,
-                        "daemon-owned BLACKHOLE discard route disappeared from kernel; reinstalling"
+                        "daemon-owned BLACKHOLE discard route is missing from the kernel dump; reinstalling"
                     );
                 }
-                KernelRoutePresence::Foreign => {
-                    if !state.ownership.remove(candidate.prefix) {
-                        statuses.push(ownership_unavailable_status(&candidate));
-                        continue;
-                    }
-                    state.owned.remove(&candidate.prefix);
-                    warn!(
-                        prefix = %candidate.prefix,
-                        peer = %candidate.route.peer,
-                        "daemon-owned BLACKHOLE discard route was replaced by a foreign kernel route"
-                    );
-                    statuses.push(BlackholeStatus {
-                        prefix: candidate.prefix,
-                        peer: candidate.route.peer.addr(),
-                        peer_interface: candidate.route.peer_interface(),
-                        state: BlackholeState::Failed,
-                        reason: "foreign_route_exists".to_string(),
-                    });
-                    continue;
-                }
+                KernelRoutePresence::Foreign => {}
             }
         }
 
@@ -1122,11 +1091,16 @@ async fn reconcile_once_with_shutdown<F>(
                 continue;
             }
             KernelRoutePresence::Absent => {
-                if state.ownership.prefixes.contains(&candidate.prefix)
-                    && !state.ownership.remove(candidate.prefix)
-                {
-                    statuses.push(ownership_unavailable_status(&candidate));
-                    continue;
+                // Install at once, but keep the receipt of the missing row:
+                // the kernel refuses the install if that row is still there.
+                if state.ownership.prefixes.contains(&candidate.prefix) {
+                    state.owned.insert(
+                        candidate.prefix,
+                        OwnedBlackhole {
+                            peer: candidate.route.peer.addr(),
+                            peer_interface: candidate.route.peer_interface(),
+                        },
+                    );
                 }
                 state.adoption.pending.remove(&candidate.prefix);
             }
@@ -1172,6 +1146,8 @@ async fn reconcile_once_with_shutdown<F>(
             shutdown,
         )
         .await;
+        // An install that did not succeed says nothing about the old row.
+        state.ownership.prefixes.extend(state.missed.keys());
     }
     if !kernel_unresponsive && !shutdown.is_cancelled() {
         reap_or_report_adopted(
@@ -1199,13 +1175,10 @@ async fn reconcile_once_with_shutdown<F>(
     status_tx.send_replace(statuses);
 }
 
-/// Settle the one request whose acknowledgement was lost against the pass's
-/// fresh snapshot. A marker row means the kernel applied an install (the
-/// prefix becomes owned) and that a delete did not take effect (ownership
-/// stays); an absent or foreign row means an install never landed, or a
-/// delete took effect, so the receipt and owned row are released. Without a
-/// snapshot this never runs and neither the receipt nor the kernel is
-/// touched.
+/// Settle the one request whose acknowledgement was lost, now that a fresh
+/// snapshot exists: an install becomes an owned row, and a delete leaves the
+/// row owned. If the snapshot does not show the row, [`count_missed_rows`]
+/// decides, as for any other owned row.
 fn settle_unconfirmed(
     state: &mut ReconcilerState,
     presences: &HashMap<Prefix, KernelRoutePresence>,
@@ -1213,53 +1186,61 @@ fn settle_unconfirmed(
     let Some(pending) = state.unconfirmed.take() else {
         return;
     };
-    let prefix = pending.prefix();
-    let presence = presences
-        .get(&prefix)
-        .copied()
-        .unwrap_or(KernelRoutePresence::Absent);
-    match (pending, presence) {
-        (UnconfirmedRequest::Install(prefix, source), KernelRoutePresence::Marker) => {
-            state.owned.insert(prefix, source);
-            info!(
-                %prefix,
-                "fresh kernel snapshot confirmed an unacknowledged BLACKHOLE install"
-            );
+    info!(
+        prefix = %pending.prefix(),
+        presence = ?presences.get(&pending.prefix()),
+        "fresh kernel snapshot settles an unacknowledged BLACKHOLE request"
+    );
+    if let UnconfirmedRequest::Install(prefix, source) = pending {
+        state.owned.insert(prefix, source);
+    }
+}
+
+/// Track the receipted rows that a complete dump did not show, and release the
+/// ones that count as gone. A foreign row at the prefix proves no more than an
+/// empty place: the dump can leave out our row beside it.
+///
+/// A wanted prefix without any row is not counted. Its install in this pass
+/// tells whether the row is gone.
+fn count_missed_rows(
+    state: &mut ReconcilerState,
+    presences: &HashMap<Prefix, KernelRoutePresence>,
+    desired: &HashSet<Prefix>,
+) {
+    let mut missed = std::mem::take(&mut state.missed);
+    if !state.ownership.available {
+        return;
+    }
+    let now = tokio::time::Instant::now();
+    for prefix in state.ownership.prefixes.clone() {
+        let foreign = match presences.get(&prefix) {
+            Some(KernelRoutePresence::Marker) => continue,
+            Some(KernelRoutePresence::Foreign) => true,
+            Some(KernelRoutePresence::Absent) | None => false,
+        };
+        let mut row = missed.remove(&prefix).unwrap_or(MissedRow {
+            misses: 0,
+            counted_at: now,
+        });
+        if !foreign && desired.contains(&prefix) {
+            row.misses = 0;
+        } else if row.misses == 0 || now >= row.counted_at + MISS_SPACING {
+            row.misses += 1;
+            row.counted_at = now;
         }
-        (
-            UnconfirmedRequest::Install(prefix, _),
-            KernelRoutePresence::Absent | KernelRoutePresence::Foreign,
-        ) => {
-            state.ownership.remove(prefix);
-            info!(
-                %prefix,
-                "fresh kernel snapshot cleared an unacknowledged BLACKHOLE install"
-            );
+        if row.misses < MAX_MISSES {
+            state.missed.insert(prefix, row);
+            continue;
         }
-        (UnconfirmedRequest::Remove(prefix), KernelRoutePresence::Marker) => {
-            info!(
-                %prefix,
-                "fresh kernel snapshot found the unacknowledged BLACKHOLE delete still present"
-            );
-        }
-        (
-            UnconfirmedRequest::Remove(prefix),
-            KernelRoutePresence::Absent | KernelRoutePresence::Foreign,
-        ) => {
-            if state.ownership.remove(prefix) {
-                state.owned.remove(&prefix);
-                // An unknown reap delete also owns this pending adoption;
-                // releasing only the receipt would make the retried reap
-                // release it again and disable ownership.
-                state.adoption.pending.remove(&prefix);
-                info!(
-                    %prefix,
-                    "fresh kernel snapshot cleared an unacknowledged BLACKHOLE delete"
-                );
-            } else {
-                state.unconfirmed = Some(UnconfirmedRequest::Remove(prefix));
-            }
-        }
+        state.ownership.remove(prefix);
+        state.owned.remove(&prefix);
+        state.adoption.pending.remove(&prefix);
+        warn!(
+            %prefix,
+            foreign,
+            dumps = MAX_MISSES,
+            "BLACKHOLE discard route is gone from the kernel; releasing ownership without delete"
+        );
     }
 }
 
@@ -1338,9 +1319,9 @@ where
 ///
 /// Only candidates that could be installed are written ahead: as many as
 /// the active cap still allows, and no more than the receipt can hold, in
-/// admission order. The rest are refused as `active_limit_exceeded` and
-/// retried next pass, which is also when a slot freed by a failed install
-/// is used.
+/// admission order. A prefix that the receipt names already has its place
+/// under both. The rest are refused as `active_limit_exceeded` and retried
+/// next pass, which is also when a slot freed by a failed install is used.
 #[expect(
     clippy::too_many_lines,
     reason = "write-ahead bound, admission, shutdown cancellation and install outcomes stay in one ordered pass"
@@ -1349,7 +1330,7 @@ async fn install_eligible<F>(
     fib: &mut F,
     metrics: &BgpMetrics,
     state: &mut ReconcilerState,
-    mut eligible: Vec<Candidate>,
+    candidates: Vec<Candidate>,
     statuses: &mut Vec<BlackholeStatus>,
     current_rejected: &mut HashSet<RejectedBlackhole>,
     shutdown: &CancellationToken,
@@ -1358,21 +1339,26 @@ where
     F: BlackholeFib,
 {
     let receipt_room = owned_state::MAX_PREFIXES.saturating_sub(state.ownership.prefixes.len());
-    let ahead = state
+    let mut room = state
         .limits
-        .headroom(state.active_count())
-        .unwrap_or(usize::MAX)
-        .min(receipt_room)
-        .min(eligible.len());
-    for candidate in eligible.split_off(ahead) {
-        reject_for_limit(
-            state,
-            metrics,
-            statuses,
-            current_rejected,
-            &candidate,
-            "active_limit_exceeded",
-        );
+        .headroom(state.held_count())
+        .map_or(receipt_room, |headroom| headroom.min(receipt_room));
+    let mut eligible = Vec::new();
+    for candidate in candidates {
+        let new_row = usize::from(!state.ownership.prefixes.contains(&candidate.prefix));
+        if new_row <= room {
+            room -= new_row;
+            eligible.push(candidate);
+        } else {
+            reject_for_limit(
+                state,
+                metrics,
+                statuses,
+                current_rejected,
+                &candidate,
+                "active_limit_exceeded",
+            );
+        }
     }
     if eligible.is_empty() {
         return false;
@@ -1408,10 +1394,13 @@ where
             }
             return false;
         }
-        if let Err(reason) = state
-            .limits
-            .admit(state.active_count(), tokio::time::Instant::now())
-        {
+        // A missing row takes its own slot again, also above the cap.
+        let held = if state.owned.contains_key(&candidate.prefix) {
+            0
+        } else {
+            state.held_count()
+        };
+        if let Err(reason) = state.limits.admit(held, tokio::time::Instant::now()) {
             state.ownership.prefixes.remove(&candidate.prefix);
             reject_for_limit(
                 state,
@@ -1435,6 +1424,7 @@ where
                         peer_interface: candidate.route.peer_interface(),
                     },
                 );
+                state.missed.remove(&candidate.prefix);
                 metrics.record_blackhole_discard_installed();
                 info!(
                     prefix = %candidate.prefix,
@@ -1513,26 +1503,37 @@ where
     false
 }
 
-/// Remove owned rows no longer desired, reporting failed removals.
+/// Remove owned rows no longer desired, reporting failed removals. Only a row
+/// that the pass's dump showed may be deleted: Linux IPv6 can apply the delete
+/// to another program's row.
 async fn withdraw_undesired<F>(
     fib: &mut F,
     metrics: &BgpMetrics,
     state: &mut ReconcilerState,
     desired: &HashSet<Prefix>,
-    presences: &HashMap<Prefix, KernelRoutePresence>,
     statuses: &mut Vec<BlackholeStatus>,
     shutdown: &CancellationToken,
 ) -> bool
 where
     F: BlackholeFib,
 {
-    let undesired = state
-        .owned
-        .keys()
-        .copied()
-        .filter(|prefix| !desired.contains(prefix))
-        .collect();
-    let (to_remove, _) = partition_by_marker_presence(state, undesired, presences, "withdraw");
+    let mut to_remove = Vec::new();
+    for (&prefix, installed) in &state.owned {
+        if desired.contains(&prefix) {
+            continue;
+        }
+        if !state.missed.contains_key(&prefix) {
+            to_remove.push(prefix);
+            continue;
+        }
+        statuses.push(BlackholeStatus {
+            prefix,
+            peer: installed.peer,
+            peer_interface: installed.peer_interface.clone(),
+            state: BlackholeState::Failed,
+            reason: "remove_deferred".to_string(),
+        });
+    }
     if to_remove.is_empty() {
         return false;
     }
@@ -1600,16 +1601,6 @@ where
         }
     }
     kernel_unresponsive
-}
-
-fn ownership_unavailable_status(candidate: &Candidate) -> BlackholeStatus {
-    BlackholeStatus {
-        prefix: candidate.prefix,
-        peer: candidate.route.peer.addr(),
-        peer_interface: candidate.route.peer_interface(),
-        state: BlackholeState::Failed,
-        reason: "ownership_state_unavailable".to_string(),
-    }
 }
 
 enum Removal {
@@ -1787,58 +1778,6 @@ fn ensure_receipts_present(ownership: &mut OwnershipState, prefixes: &[Prefix]) 
     true
 }
 
-/// Partition `prefixes` against a fresh kernel dump so only prefixes still
-/// backed by our marker row are sent to `fib.remove`. Absent or foreign rows
-/// (for example an IPv6 unicast `proto bgp metric 1024` route that replaced a
-/// discard) release ownership without issuing `RTM_DELROUTE`.
-fn partition_by_marker_presence(
-    state: &mut ReconcilerState,
-    prefixes: Vec<Prefix>,
-    presences: &HashMap<Prefix, KernelRoutePresence>,
-    context: &'static str,
-) -> (Vec<Prefix>, bool) {
-    if prefixes.is_empty() || !state.ownership.available {
-        return (prefixes, false);
-    }
-    if !ensure_receipts_present(&mut state.ownership, &prefixes) {
-        return (Vec::new(), false);
-    }
-    let mut to_remove = Vec::with_capacity(prefixes.len());
-    let mut released_without_delete = false;
-    for prefix in prefixes {
-        match presences
-            .get(&prefix)
-            .copied()
-            .unwrap_or(KernelRoutePresence::Absent)
-        {
-            KernelRoutePresence::Marker => to_remove.push(prefix),
-            KernelRoutePresence::Foreign => {
-                if state.ownership.remove(prefix) {
-                    state.owned.remove(&prefix);
-                    released_without_delete = true;
-                    warn!(
-                        %prefix,
-                        context,
-                        "preserving foreign kernel route; releasing BLACKHOLE ownership without delete"
-                    );
-                }
-            }
-            KernelRoutePresence::Absent => {
-                if state.ownership.remove(prefix) {
-                    state.owned.remove(&prefix);
-                    released_without_delete = true;
-                    info!(
-                        %prefix,
-                        context,
-                        "BLACKHOLE discard route already absent in kernel; releasing ownership"
-                    );
-                }
-            }
-        }
-    }
-    (to_remove, released_without_delete)
-}
-
 /// Reap adopted-but-unclaimed rows after the deferral, or surface them
 /// as pending so a crash leftover is never invisible to the status
 /// surfaces while it keeps discarding traffic.
@@ -1863,53 +1802,43 @@ async fn reap_or_report_adopted<F>(
     if adoption.pending.is_empty() {
         return;
     }
+    let mut adopted = Vec::new();
     if !ownership.available {
         for &prefix in &adoption.pending {
             if desired.contains(&prefix) || owned.contains_key(&prefix) {
                 continue;
             }
-            upsert_blackhole_status(
-                statuses,
-                adopted_failure_status(prefix, "ownership_state_unavailable"),
-            );
+            adopted.push(adopted_failure_status(
+                prefix,
+                "ownership_state_unavailable",
+            ));
         }
+        replace_statuses(statuses, adopted);
         return;
     }
     let reapable = tokio::time::Instant::now() >= adoption.reap_after;
     let mut reap = Vec::new();
     for prefix in adoption.pending.clone() {
-        if desired.contains(&prefix) || owned.contains_key(&prefix) {
-            // Claimed (or about to be) — never reap a desired prefix.
+        if owned.contains_key(&prefix) {
             adoption.pending.remove(&prefix);
             continue;
         }
-        match presences
-            .get(&prefix)
-            .copied()
-            .unwrap_or(KernelRoutePresence::Absent)
-        {
-            KernelRoutePresence::Marker => {}
-            KernelRoutePresence::Absent | KernelRoutePresence::Foreign => {
-                // The row vanished or a non-marker route now occupies the
-                // prefix. Either way, the adopted marker is no longer ours
-                // to report or reap.
-                if ownership.remove(prefix) {
-                    adoption.pending.remove(&prefix);
-                }
-                continue;
-            }
+        if desired.contains(&prefix) {
+            continue;
+        }
+        // The row can still be there, so say that it waits for a later dump.
+        if presences.get(&prefix) != Some(&KernelRoutePresence::Marker) {
+            adopted.push(adopted_failure_status(prefix, "remove_deferred"));
+            continue;
         }
         if !reapable {
-            upsert_blackhole_status(
-                statuses,
-                BlackholeStatus {
-                    prefix,
-                    peer: unspecified_peer(prefix),
-                    peer_interface: None,
-                    state: BlackholeState::Installed,
-                    reason: "adopted_pending_reap".to_string(),
-                },
-            );
+            adopted.push(BlackholeStatus {
+                prefix,
+                peer: unspecified_peer(prefix),
+                peer_interface: None,
+                state: BlackholeState::Installed,
+                reason: "adopted_pending_reap".to_string(),
+            });
             continue;
         }
         reap.push(prefix);
@@ -1930,25 +1859,23 @@ async fn reap_or_report_adopted<F>(
                 );
             }
             Removal::KernelFailed => {
-                upsert_blackhole_status(statuses, adopted_failure_status(prefix, "reap_failed"));
+                adopted.push(adopted_failure_status(prefix, "reap_failed"));
             }
             Removal::Unknown => {
-                upsert_blackhole_status(statuses, adopted_failure_status(prefix, "remove_unknown"));
+                adopted.push(adopted_failure_status(prefix, "remove_unknown"));
             }
             Removal::Unresponsive => {
-                upsert_blackhole_status(
-                    statuses,
-                    adopted_failure_status(prefix, "kernel_unresponsive"),
-                );
+                adopted.push(adopted_failure_status(prefix, "kernel_unresponsive"));
             }
             Removal::OwnershipUnavailable => {
-                upsert_blackhole_status(
-                    statuses,
-                    adopted_failure_status(prefix, "ownership_state_unavailable"),
-                );
+                adopted.push(adopted_failure_status(
+                    prefix,
+                    "ownership_state_unavailable",
+                ));
             }
         }
     }
+    replace_statuses(statuses, adopted);
 }
 
 fn adopted_failure_status(prefix: Prefix, reason: &str) -> BlackholeStatus {
@@ -1961,15 +1888,15 @@ fn adopted_failure_status(prefix: Prefix, reason: &str) -> BlackholeStatus {
     }
 }
 
-fn upsert_blackhole_status(statuses: &mut Vec<BlackholeStatus>, status: BlackholeStatus) {
-    if let Some(existing) = statuses
-        .iter_mut()
-        .find(|existing| existing.prefix == status.prefix)
-    {
-        *existing = status;
-    } else {
-        statuses.push(status);
-    }
+/// Add the rows of `new`, in place of any earlier row for the same prefix.
+fn replace_statuses(statuses: &mut Vec<BlackholeStatus>, new: Vec<BlackholeStatus>) {
+    let replaced: HashSet<Prefix> = new.iter().map(|status| status.prefix).collect();
+    statuses.retain(|status| {
+        #[cfg(test)]
+        tests::STATUS_ROWS_READ.set(tests::STATUS_ROWS_READ.get() + 1);
+        !replaced.contains(&status.prefix)
+    });
+    statuses.extend(new);
 }
 
 /// Adopted rows have no announcing peer; status rows use the
@@ -2095,10 +2022,10 @@ where
     drain_owned_until(fib, metrics, state, deadline).await;
 }
 
-/// Shutdown cleanup under one absolute deadline. A single kernel dump gates
-/// marker verification for both families; if it fails or the deadline
-/// expires, every owned row stays receipted and no delete is sent. Remaining
-/// deletes are capped by the same deadline.
+/// Shutdown cleanup under one absolute deadline. A kernel dump gates every
+/// delete; if it fails or the deadline expires, every remaining row stays
+/// receipted. A row that no dump shows stays receipted too, and the next start
+/// reads the kernel again.
 async fn drain_owned_until<F>(
     fib: &mut F,
     metrics: &BgpMetrics,
@@ -2107,32 +2034,49 @@ async fn drain_owned_until<F>(
 ) where
     F: BlackholeFib,
 {
+    for dumps in 1..=SHUTDOWN_DUMPS {
+        if drain_shown(fib, metrics, state, deadline).await {
+            break;
+        }
+        if dumps < SHUTDOWN_DUMPS {
+            let next = tokio::time::Instant::now() + SHUTDOWN_DUMP_PAUSE;
+            tokio::time::sleep_until(next.min(deadline)).await;
+        }
+    }
+    metrics.set_blackhole_discard_active(state.active_count());
+}
+
+/// Delete the owned rows that one dump shows. Returns false if another dump
+/// can help: this one was complete, but it left out an owned row.
+async fn drain_shown<F>(
+    fib: &mut F,
+    metrics: &BgpMetrics,
+    state: &mut ReconcilerState,
+    deadline: tokio::time::Instant,
+) -> bool
+where
+    F: BlackholeFib,
+{
     // A delete whose outcome is unknown must be settled by a fresh snapshot,
     // not retried at shutdown: a retry could clear the receipt for a row the
     // first request already removed.
-    let mut owned = Vec::new();
-    for &prefix in state.owned.keys() {
-        if state
-            .unconfirmed
-            .as_ref()
-            .is_some_and(|pending| pending.prefix() == prefix)
-        {
-            continue;
-        }
-        owned.push(prefix);
-    }
+    let unconfirmed = state.unconfirmed.as_ref().map(UnconfirmedRequest::prefix);
+    let mut owned: Vec<Prefix> = state
+        .owned
+        .keys()
+        .copied()
+        .filter(|prefix| Some(*prefix) != unconfirmed)
+        .collect();
     owned.sort_unstable();
     if owned.is_empty() {
-        metrics.set_blackhole_discard_active(state.active_count());
-        return;
+        return true;
     }
     if tokio::time::Instant::now() >= deadline {
         warn!(
             remaining_routes = owned.len(),
             "no BLACKHOLE shutdown drain budget left; keeping owned receipts"
         );
-        metrics.set_blackhole_discard_active(state.active_count());
-        return;
+        return true;
     }
 
     let dump = match tokio::time::timeout_at(deadline, fib.dump()).await {
@@ -2154,38 +2098,33 @@ async fn drain_owned_until<F>(
                 remaining_routes = owned.len(),
                 "failed to dump kernel routes before BLACKHOLE shutdown drain; keeping owned receipts"
             );
-            metrics.set_blackhole_discard_active(state.active_count());
-            return;
+            return true;
         }
     };
-    let (to_remove, released_without_delete) =
-        partition_by_marker_presence(state, owned, &presences, "shutdown_drain");
-    if to_remove.is_empty() {
-        if released_without_delete {
-            if receipt_io_fits_before(Some(deadline)) {
-                state.ownership.flush();
-            } else {
-                warn!(
-                    "BLACKHOLE shutdown deadline left too little time to publish the ownership receipt; keeping the previous receipt"
-                );
-            }
-        }
-        metrics.set_blackhole_discard_active(state.active_count());
-        return;
+    let (shown, missing): (Vec<_>, Vec<_>) = owned
+        .into_iter()
+        .partition(|prefix| presences.get(prefix) == Some(&KernelRoutePresence::Marker));
+    if !missing.is_empty() {
+        info!(
+            missing_routes = missing.len(),
+            "the shutdown dump does not show every BLACKHOLE discard route; keeping the receipts of the missing ones"
+        );
     }
     let (removals, unknown) =
-        remove_then_release_with_deadline(fib, metrics, &mut state.ownership, to_remove, deadline)
+        remove_then_release_with_deadline(fib, metrics, &mut state.ownership, shown, deadline)
             .await;
+    let finished = missing.is_empty() || unknown.is_some();
     if let Some(prefix) = unknown {
         state.unconfirmed = Some(UnconfirmedRequest::Remove(prefix));
     }
     for (prefix, removal) in removals {
         if matches!(removal, Removal::Removed) {
             state.owned.remove(&prefix);
+            state.missed.remove(&prefix);
             metrics.record_blackhole_discard_withdrawn();
         }
     }
-    metrics.set_blackhole_discard_active(state.active_count());
+    finished
 }
 
 #[derive(Debug)]
@@ -2336,6 +2275,7 @@ impl LinuxBlackholeFib {
         op: DiscardOp,
     ) -> Result<(), BlackholeFibError> {
         use netlink_packet_route::RouteNetlinkMessage;
+        use netlink_packet_route::route::RouteAttribute;
         use rtnetlink::packet_core::{
             NLM_F_ACK, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REQUEST, NetlinkMessage,
         };
@@ -2344,7 +2284,7 @@ impl LinuxBlackholeFib {
             Ok(handle) => handle,
             Err(error) => return Err(BlackholeFibError::Known(error)),
         };
-        let route = build_blackhole_route(prefix);
+        let mut route = build_blackhole_route(prefix);
         let message = match op {
             DiscardOp::Install => {
                 let mut message = NetlinkMessage::from(RouteNetlinkMessage::NewRoute(route));
@@ -2352,6 +2292,12 @@ impl LinuxBlackholeFib {
                 message
             }
             DiscardOp::Remove => {
+                // The IPv6 delete ignores the route type. Linux puts every
+                // IPv6 discard on the loopback device, so naming it spares
+                // another program's row on any other device.
+                if matches!(prefix, Prefix::V6(_)) {
+                    route.attributes.push(RouteAttribute::Oif(LOOPBACK_IFINDEX));
+                }
                 let mut message = NetlinkMessage::from(RouteNetlinkMessage::DelRoute(route));
                 message.header.flags = NLM_F_REQUEST | NLM_F_ACK;
                 message
@@ -2520,6 +2466,10 @@ impl From<crate::netlink_request::DumpError> for BlackholeFibError {
     }
 }
 
+/// Linux gives `lo` this index in every network namespace.
+#[cfg(target_os = "linux")]
+const LOOPBACK_IFINDEX: u32 = 1;
+
 #[cfg(target_os = "linux")]
 fn build_blackhole_route(prefix: Prefix) -> netlink_packet_route::route::RouteMessage {
     use netlink_packet_route::AddressFamily;
@@ -2643,6 +2593,7 @@ pub(super) mod tests {
     use rustbgpd_rib::RouteEvent;
     use rustbgpd_rib::route::RouteOrigin;
     use rustbgpd_wire::{Ipv4Prefix, Ipv6Prefix, Origin, PathAttribute};
+    use std::collections::BTreeSet;
     use std::net::{Ipv4Addr, Ipv6Addr};
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
@@ -2651,13 +2602,22 @@ pub(super) mod tests {
         atomic::{AtomicUsize, Ordering},
     };
 
+    thread_local! {
+        /// Status rows that a pass compared with the adopted prefixes.
+        pub(super) static STATUS_ROWS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     /// Fake kernel: `installed` holds marker rows (ours or crash
     /// leftovers — the dump cannot tell), `foreign` holds non-marker
     /// rows for the same table.
     #[derive(Default)]
     pub(super) struct FakeFib {
         installed: HashSet<Prefix>,
+        /// Another program's rows, at the daemon's own metric.
         foreign: HashSet<Prefix>,
+        /// Live discards that the next dumps leave out, as Linux can when
+        /// other rows change while it lists them.
+        omit_dumps: HashMap<Prefix, usize>,
         fail_install: HashMap<Prefix, String>,
         fail_remove: HashMap<Prefix, String>,
         fail_dump: Option<String>,
@@ -2737,9 +2697,15 @@ pub(super) mod tests {
                 if let Some(error) = &self.fail_dump {
                     return Err(BlackholeFibError::Known(error.clone()));
                 }
+                let omitted: HashSet<Prefix> = self.omit_dumps.keys().copied().collect();
+                self.omit_dumps.retain(|_, dumps| {
+                    *dumps -= 1;
+                    *dumps > 0
+                });
                 let mut entries: Vec<KernelRouteEntry> = self
                     .installed
                     .iter()
+                    .filter(|prefix| !omitted.contains(prefix))
                     .map(|prefix| KernelRouteEntry {
                         prefix: *prefix,
                         marker: true,
@@ -2780,6 +2746,11 @@ pub(super) mod tests {
                 assert!(receipt_names(self.receipt_path.as_deref(), prefix));
                 if let Some(error) = self.fail_install.get(&prefix) {
                     return Err(BlackholeFibError::Known(error.clone()));
+                }
+                // `NLM_F_EXCL`: Linux refuses a second row at the same metric,
+                // no matter who owns the first one.
+                if self.installed.contains(&prefix) || self.foreign.contains(&prefix) {
+                    return Err(BlackholeFibError::Known("File exists".to_string()));
                 }
                 if let Some((delay, notify)) = slow_install {
                     notify.notify_one();
@@ -2827,7 +2798,10 @@ pub(super) mod tests {
                 if hang {
                     std::future::pending::<()>().await;
                 }
-                self.installed.remove(&prefix);
+                // The IPv6 delete ignores the route type.
+                if !self.installed.remove(&prefix) && matches!(prefix, Prefix::V6(_)) {
+                    self.foreign.remove(&prefix);
+                }
                 if let Some(log) = &self.op_log {
                     log.lock().unwrap().push(format!("removed:{prefix}"));
                 }
@@ -2947,7 +2921,7 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn guarded_churn_cleans_absent_owned_before_deferring_repair() {
+    async fn guarded_churn_keeps_a_missing_owned_row_while_its_repair_waits() {
         let prefix = v4(32);
         let new_prefix = v4_host(2);
         let withdrawn = v4_host(3);
@@ -3018,9 +2992,9 @@ pub(super) mod tests {
 
         assert_eq!(
             state.owned.keys().copied().collect::<HashSet<_>>(),
-            HashSet::from([adopted])
+            HashSet::from([prefix, adopted])
         );
-        assert!(!state.ownership.prefixes.contains(&prefix));
+        assert!(state.ownership.prefixes.contains(&prefix));
         assert!(!state.ownership.prefixes.contains(&withdrawn));
         assert!(state.ownership.prefixes.contains(&adopted));
         assert!(state.adoption.pending.is_empty());
@@ -3537,6 +3511,7 @@ pub(super) mod tests {
                 config.install_burst,
             ),
             unconfirmed: None,
+            missed: HashMap::new(),
         };
         reconcile_once(config, &rib_tx, fib, metrics, &status_tx, &mut state).await;
         *owned = state.owned;
@@ -4867,7 +4842,7 @@ pub(super) mod tests {
 
     /// An unanswered delete is not retried on evidence that cannot settle it:
     /// neither a degraded pass after a known dump failure nor shutdown drain
-    /// may issue the delete again. Only a fresh snapshot releases ownership.
+    /// may issue the delete again. Only fresh dumps release ownership.
     #[tokio::test(start_paused = true)]
     async fn unanswered_remove_waits_for_a_fresh_dump_before_any_retry() {
         let prefix = v4_host(81);
@@ -4910,20 +4885,17 @@ pub(super) mod tests {
 
         fib.fail_dump = None;
         fib.installed.remove(&prefix);
-        bounded_pass(&mut state, &mut fib, Vec::new())
-            .await
-            .expect("the settling pass must complete");
+        miss_until_released(&mut state, &mut fib, Vec::new()).await;
         assert!(state.owned.is_empty());
-        assert!(state.ownership.prefixes.is_empty());
         assert_eq!(
             fib.remove_calls,
             vec![prefix],
-            "the fresh snapshot settled it without another delete"
+            "fresh dumps settled it without another delete"
         );
     }
 
-    /// An unknown reap delete keeps its pending adoption. A fresh dump that
-    /// shows the row gone must release the receipt and the pending row
+    /// An unknown reap delete keeps its pending adoption. Once the row
+    /// counts as gone, the receipt and the pending row must be released
     /// together: a retried reap that found the receipt already clear would
     /// disable ownership for every later install.
     #[tokio::test(start_paused = true)]
@@ -4949,9 +4921,7 @@ pub(super) mod tests {
         assert!(state.ownership.prefixes.contains(&leftover));
 
         fib.installed.remove(&leftover);
-        bounded_pass(&mut state, &mut fib, Vec::new())
-            .await
-            .expect("the settling pass must complete");
+        miss_until_released(&mut state, &mut fib, Vec::new()).await;
         assert!(state.adoption.pending.is_empty());
         assert!(state.ownership.prefixes.is_empty());
         assert!(
@@ -4967,81 +4937,6 @@ pub(super) mod tests {
             (BlackholeState::Installed, "installed")
         );
         assert!(state.owned.contains_key(&new));
-    }
-
-    /// A lost reap ACK while the startup prune is still incomplete. The
-    /// retried prune sees the row already gone and drops the receipt
-    /// before settlement runs; settlement's second release then disables
-    /// ownership. The unknown delete must be settled from the fresh dump
-    /// before the sweep, for both an absent row and a foreign replacement.
-    #[tokio::test(start_paused = true)]
-    async fn lost_reap_ack_during_incomplete_sweep_keeps_ownership_available() {
-        for became_foreign in [false, true] {
-            let live = v4_host(84);
-            let absent = v4_host(85);
-            let new = v4_host(86);
-            let (_dir, ownership) = ownership_with_receipt(&[live, absent]);
-            ownership
-                .store
-                .as_ref()
-                .unwrap()
-                .fail_next_writes
-                .store(1, Ordering::Relaxed);
-            // A real deferral that has already elapsed: the live leftover
-            // is reapable as soon as the first pass sees it.
-            let reap_after = tokio::time::Instant::now() + Duration::from_secs(1);
-            let mut state = ReconcilerState::new(enabled(), reap_after, ownership);
-            let mut fib = FakeFib::default();
-            fib.installed.insert(live);
-            fib.hang_remove.insert(live);
-            tokio::time::advance(Duration::from_secs(2)).await;
-
-            let statuses = bounded_pass(&mut state, &mut fib, Vec::new())
-                .await
-                .expect("an unanswered reap must not stall the pass");
-            assert!(!state.adoption.swept, "the prune write must fail first");
-            assert_eq!(state.adoption.pending, [live].into());
-            assert_eq!(
-                reason_of(&statuses, live),
-                (BlackholeState::Failed, "remove_unknown")
-            );
-            assert!(state.ownership.prefixes.contains(&live));
-
-            // The delete took effect. The fresh dump shows the row absent
-            // or replaced by a foreign row.
-            fib.installed.remove(&live);
-            if became_foreign {
-                fib.foreign.insert(live);
-            }
-            bounded_pass(&mut state, &mut fib, Vec::new())
-                .await
-                .expect("the settling pass must complete");
-            assert!(state.adoption.swept);
-            assert!(
-                state.ownership.available,
-                "foreign={became_foreign}: the retried prune disabled ownership"
-            );
-            assert!(state.adoption.pending.is_empty());
-            assert!(state.ownership.prefixes.is_empty());
-            assert_eq!(
-                fib.remove_calls,
-                vec![live],
-                "the settled delete must not be retried"
-            );
-            if became_foreign {
-                assert!(fib.foreign.contains(&live), "a foreign row was deleted");
-            }
-
-            let statuses = bounded_pass(&mut state, &mut fib, blackholed(&[new]))
-                .await
-                .expect("the install pass must complete");
-            assert_eq!(
-                reason_of(&statuses, new),
-                (BlackholeState::Installed, "installed"),
-                "foreign={became_foreign}: ownership stayed disabled"
-            );
-            assert!(state.owned.contains_key(&new));
-        }
     }
 
     #[tokio::test]
@@ -5354,7 +5249,8 @@ pub(super) mod tests {
         )
         .await;
 
-        assert!(owned.is_empty());
+        // One dump does not prove that our row is gone.
+        assert!(owned.contains_key(&prefix));
         assert_eq!(fib.install_calls.len(), 0);
         assert_eq!(statuses[0].state, BlackholeState::Failed);
         assert_eq!(statuses[0].reason, "foreign_route_exists");
@@ -5505,11 +5401,9 @@ pub(super) mod tests {
     #[tokio::test]
     async fn adoption_claims_marker_row_for_desired_prefix() {
         let prefix = v4(32);
-        let stale = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 9), 32));
         let mut fib = FakeFib::default();
         fib.installed.insert(prefix); // crash leftover with our marker
-        fib.foreign.insert(stale);
-        fib.receipt = Some([prefix, stale].into());
+        fib.receipt = Some([prefix].into());
         let metrics = BgpMetrics::with_registry(Registry::new());
         let mut owned = HashMap::new();
         let mut rejected = HashSet::new();
@@ -5727,93 +5621,30 @@ pub(super) mod tests {
         assert!(adoption.pending.is_empty());
     }
 
-    /// If an adopted row disappears before the reap deadline expires,
-    /// the pending adoption record is stale and must be cleared without
-    /// issuing a delete for a row the dump no longer shows.
-    #[tokio::test]
-    async fn adopted_pending_row_disappearing_clears_without_reap() {
-        let prefix = v4(32);
-        let mut fib = FakeFib::default();
-        fib.installed.insert(prefix);
-        let metrics = BgpMetrics::with_registry(Registry::new());
-        let mut owned = HashMap::new();
-        let mut rejected = HashSet::new();
-        let mut adoption = deferred_adoption();
+    /// An adopted row that disappears, or that another program replaces, is
+    /// never deleted, also after the reap deadline. The daemon forgets it.
+    #[tokio::test(start_paused = true)]
+    async fn adopted_pending_row_that_is_gone_clears_without_reap() {
+        for replaced in [false, true] {
+            let prefix = v6(128);
+            let mut fib = FakeFib::default();
+            fib.installed.insert(prefix);
+            let mut state = state_with_receipt([prefix]);
+            let statuses = pass(&mut state, &mut fib, Vec::new()).await;
+            assert_eq!(statuses[0].reason, "adopted_pending_reap");
+            assert!(state.adoption.pending.contains(&prefix));
 
-        let statuses = reconcile_for_test_with_adoption(
-            Vec::new(),
-            &mut fib,
-            &mut owned,
-            &mut rejected,
-            &metrics,
-            &mut adoption,
-        )
-        .await;
-        assert_eq!(statuses[0].reason, "adopted_pending_reap");
-        assert!(adoption.pending.contains(&prefix));
+            fib.installed.remove(&prefix);
+            if replaced {
+                fib.foreign.insert(prefix);
+            }
+            state.adoption.reap_after = tokio::time::Instant::now();
+            miss_until_released(&mut state, &mut fib, Vec::new()).await;
 
-        fib.installed.remove(&prefix);
-        adoption.reap_after = tokio::time::Instant::now();
-        let statuses = reconcile_for_test_with_adoption(
-            Vec::new(),
-            &mut fib,
-            &mut owned,
-            &mut rejected,
-            &metrics,
-            &mut adoption,
-        )
-        .await;
-
-        assert_eq!(fib.remove_calls.len(), 0);
-        assert!(adoption.pending.is_empty());
-        assert_eq!(statuses.len(), 0);
-        let reaped = plain_counter_value(&metrics, "bgp_blackhole_discard_reaped_total");
-        assert!(reaped.abs() < f64::EPSILON, "got {reaped}");
-    }
-
-    /// If a foreign row replaces an adopted marker before the reap
-    /// deadline, the marker is gone and the daemon must forget the
-    /// pending adoption instead of deleting the replacement.
-    #[tokio::test]
-    async fn adopted_pending_row_replaced_by_foreign_clears_without_reap() {
-        let prefix = v4(32);
-        let mut fib = FakeFib::default();
-        fib.installed.insert(prefix);
-        let metrics = BgpMetrics::with_registry(Registry::new());
-        let mut owned = HashMap::new();
-        let mut rejected = HashSet::new();
-        let mut adoption = deferred_adoption();
-
-        let statuses = reconcile_for_test_with_adoption(
-            Vec::new(),
-            &mut fib,
-            &mut owned,
-            &mut rejected,
-            &metrics,
-            &mut adoption,
-        )
-        .await;
-        assert_eq!(statuses[0].reason, "adopted_pending_reap");
-        assert!(adoption.pending.contains(&prefix));
-
-        fib.installed.remove(&prefix);
-        fib.foreign.insert(prefix);
-        adoption.reap_after = tokio::time::Instant::now();
-        let statuses = reconcile_for_test_with_adoption(
-            Vec::new(),
-            &mut fib,
-            &mut owned,
-            &mut rejected,
-            &metrics,
-            &mut adoption,
-        )
-        .await;
-
-        assert_eq!(fib.remove_calls.len(), 0);
-        assert!(adoption.pending.is_empty());
-        assert_eq!(statuses.len(), 0);
-        let reaped = plain_counter_value(&metrics, "bgp_blackhole_discard_reaped_total");
-        assert!(reaped.abs() < f64::EPSILON, "got {reaped}");
+            assert_eq!(fib.remove_calls, []);
+            assert_eq!(fib.foreign.contains(&prefix), replaced);
+            assert!(state.adoption.pending.is_empty());
+        }
     }
 
     /// Foreign (non-marker) kernel rows are never adopted, never reaped,
@@ -5844,7 +5675,7 @@ pub(super) mod tests {
         assert!(adopted.abs() < f64::EPSILON, "got {adopted}");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn withdraw_undesired_does_not_delete_foreign_ipv6_replacement_route() {
         let prefix = v6(128);
         let (dir, _pinned, ownership) = durable_ownership(owned_state::FaultPoint::None);
@@ -5864,7 +5695,7 @@ pub(super) mod tests {
         fib.installed.remove(&prefix);
         fib.foreign.insert(prefix);
 
-        pass(&mut state, &mut fib, Vec::new()).await;
+        miss_until_released(&mut state, &mut fib, Vec::new()).await;
 
         assert!(
             fib.remove_calls.is_empty(),
@@ -5877,7 +5708,7 @@ pub(super) mod tests {
         assert_eq!(receipt_file(dir.path()), "");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn drain_owned_does_not_delete_foreign_ipv6_replacement_route() {
         let prefix = v6(128);
         let (dir, _pinned, ownership) = durable_ownership(owned_state::FaultPoint::None);
@@ -5902,9 +5733,9 @@ pub(super) mod tests {
         );
         assert!(fib.dump_calls >= 2);
         assert!(fib.foreign.contains(&prefix));
-        assert_eq!(state.owned.len(), 0);
-        assert_eq!(state.ownership.prefixes.len(), 0);
-        assert_eq!(receipt_file(dir.path()), "");
+        // The dumps can have left out our row beside the foreign one.
+        assert!(state.ownership.prefixes.contains(&prefix));
+        assert_ne!(receipt_file(dir.path()), "");
     }
 
     #[tokio::test(start_paused = true)]
@@ -6094,7 +5925,7 @@ pub(super) mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn drain_owned_does_not_delete_foreign_ipv4_replacement_route() {
         let prefix = v4(32);
         let (dir, _pinned, ownership) = durable_ownership(owned_state::FaultPoint::None);
@@ -6118,9 +5949,9 @@ pub(super) mod tests {
             fib.remove_calls
         );
         assert!(fib.foreign.contains(&prefix));
-        assert_eq!(state.owned.len(), 0);
-        assert_eq!(state.ownership.prefixes.len(), 0);
-        assert_eq!(receipt_file(dir.path()), "");
+        // The dumps can have left out our row beside the foreign one.
+        assert!(state.ownership.prefixes.contains(&prefix));
+        assert_ne!(receipt_file(dir.path()), "");
     }
 
     /// Shutdown cleanup shares one deadline across the in-flight request
@@ -7034,7 +6865,7 @@ pub(super) mod tests {
     /// path, and a drain that empties the receipt publishes through the
     /// unlink path, so each fault point fires where it can. A restart then
     /// forgets the receipted prefixes that have no row.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn receipt_write_failure_keeps_discard_removable() {
         use owned_state::FaultPoint::{DirectorySync, FileSync, Rename, Unlink, Write};
         let (gone, kept, refused) = (v4_host(1), v4_host(2), v4_host(3));
@@ -7089,7 +6920,10 @@ pub(super) mod tests {
                 reapable_adoption().reap_after,
                 OwnershipState::load(Some(pinned)),
             );
-            pass(&mut restarted, &mut fib, Vec::new()).await;
+            for _ in 0..MAX_MISSES {
+                pass(&mut restarted, &mut fib, Vec::new()).await;
+                tokio::time::advance(MISS_SPACING).await;
+            }
             assert!(fib.installed.is_empty(), "{fault:?}: restart left a row");
             assert!(restarted.ownership.available && restarted.ownership.prefixes.is_empty());
         }
@@ -7119,80 +6953,6 @@ pub(super) mod tests {
             reason_of(&statuses, prefix),
             (BlackholeState::Failed, "ownership_state_unavailable")
         );
-    }
-
-    /// A startup sweep that cannot publish leaves a live receipted row for
-    /// the candidate loop to claim. When publication recovers, the retried
-    /// sweep must not queue that owned row for reaping: after a withdrawal
-    /// the reap would find it unowned and disable ownership.
-    #[tokio::test]
-    async fn failed_sweep_does_not_queue_claimed_row_for_reap() {
-        let (live, orphan) = (v4_host(1), v4_host(2));
-        let (_dir, pinned, _) = durable_ownership(owned_state::FaultPoint::None);
-        let (store, empty) = owned_state::OwnedStateStore::load(Arc::clone(&pinned)).unwrap();
-        store
-            .replace(&empty, &BTreeSet::from([live, orphan]))
-            .unwrap();
-        let mut ownership = OwnershipState::load(Some(pinned));
-        ownership.store.as_mut().unwrap().fault = owned_state::FaultPoint::Write;
-        let mut state = ReconcilerState::new(enabled(), reapable_adoption().reap_after, ownership);
-        let mut fib = FakeFib::default();
-        fib.installed.insert(live);
-
-        let statuses = pass(&mut state, &mut fib, blackholed(&[live])).await;
-        assert!(!state.adoption.swept);
-        assert_eq!(
-            reason_of(&statuses, live),
-            (BlackholeState::Installed, "adopted")
-        );
-
-        receipt_store(&mut state).fault = owned_state::FaultPoint::None;
-        pass(&mut state, &mut fib, Vec::new()).await;
-        assert!(state.adoption.swept);
-        assert!(state.ownership.available, "the reap disabled ownership");
-        assert!(fib.installed.is_empty());
-        assert_eq!(fib.remove_calls, vec![live]);
-        assert!(receipt_on_disk(&mut state).is_empty());
-    }
-
-    /// A row claimed while a failed sweep is still pending can vanish
-    /// before the retry. The retried sweep keeps its prefix, so drift
-    /// handling releases and reinstalls it instead of finding an owned row
-    /// the receipt no longer names and disabling ownership.
-    #[tokio::test]
-    async fn claimed_row_that_vanishes_before_sweep_retry_stays_owned() {
-        let (live, orphan) = (v4_host(1), v4_host(2));
-        let (_dir, pinned, _) = durable_ownership(owned_state::FaultPoint::None);
-        let (store, empty) = owned_state::OwnedStateStore::load(Arc::clone(&pinned)).unwrap();
-        store
-            .replace(&empty, &BTreeSet::from([live, orphan]))
-            .unwrap();
-        let mut ownership = OwnershipState::load(Some(pinned));
-        ownership.store.as_mut().unwrap().fault = owned_state::FaultPoint::Write;
-        let mut state = ReconcilerState::new(enabled(), reapable_adoption().reap_after, ownership);
-        let mut fib = FakeFib::default();
-        fib.installed.insert(live);
-
-        pass(&mut state, &mut fib, blackholed(&[live])).await;
-        assert!(!state.adoption.swept && state.owned.contains_key(&live));
-        fib.installed.remove(&live);
-        receipt_store(&mut state).fault = owned_state::FaultPoint::None;
-
-        let statuses = pass(&mut state, &mut fib, blackholed(&[live])).await;
-        assert!(
-            state.ownership.available,
-            "ownership disabled on the vanished row"
-        );
-        assert_eq!(
-            fib.install_calls,
-            vec![live],
-            "the vanished row was not repaired"
-        );
-        assert_eq!(
-            reason_of(&statuses, live),
-            (BlackholeState::Installed, "installed")
-        );
-        assert_eq!(receipt_on_disk(&mut state), [live].into());
     }
 
     /// Ownership with a receipt that already names `prefixes`, as a previous
@@ -7228,94 +6988,6 @@ pub(super) mod tests {
         assert!(
             fib.install_calls.is_empty(),
             "a row was installed after receipt authority was lost"
-        );
-    }
-
-    /// An unclaimed adopted row that vanishes, or turns foreign, between a
-    /// failed startup prune and its retry leaves the retried prune's
-    /// ownership. Its pending adoption must go with it: the reap would
-    /// otherwise release a prefix ownership no longer names and disable
-    /// every later install and withdrawal until restart.
-    #[tokio::test]
-    async fn adopted_row_lost_before_prune_retry_keeps_mutations_enabled() {
-        for became_foreign in [false, true] {
-            let (leftover, absent, new) = (v4_host(1), v4_host(2), v4_host(3));
-            let (_dir, ownership) = ownership_with_receipt(&[leftover, absent]);
-            ownership
-                .store
-                .as_ref()
-                .unwrap()
-                .fail_next_writes
-                .store(1, Ordering::Relaxed);
-            // Deferred: the reap releases a vanished pending row whether or
-            // not the deferral has passed, and the first pass keeps the
-            // live leftover.
-            let mut state =
-                ReconcilerState::new(enabled(), deferred_adoption().reap_after, ownership);
-            let mut fib = FakeFib::default();
-            fib.installed.insert(leftover);
-
-            pass(&mut state, &mut fib, Vec::new()).await;
-            assert!(!state.adoption.swept, "the prune write must fail first");
-            assert_eq!(state.adoption.pending, [leftover].into());
-
-            fib.installed.remove(&leftover);
-            if became_foreign {
-                fib.foreign.insert(leftover);
-            }
-            pass(&mut state, &mut fib, Vec::new()).await;
-            assert!(state.adoption.swept);
-            assert!(
-                state.ownership.available,
-                "foreign={became_foreign}: the stale pending row disabled ownership"
-            );
-            assert!(state.adoption.pending.is_empty());
-            assert!(receipt_on_disk(&mut state).is_empty());
-            assert!(fib.remove_calls.is_empty(), "a row was deleted");
-
-            let statuses = pass(&mut state, &mut fib, blackholed(&[new])).await;
-            assert_eq!(fib.install_calls, vec![new]);
-            assert_eq!(
-                reason_of(&statuses, new),
-                (BlackholeState::Installed, "installed")
-            );
-            assert_eq!(receipt_on_disk(&mut state), [new].into());
-        }
-    }
-
-    /// A startup prune that fails still adopts the live receipted rows, so
-    /// they count against the active cap. Here the prune write fails and
-    /// the write-ahead in the same pass would succeed; with `max_active = 1`
-    /// the leftover row must keep the new candidate out.
-    #[tokio::test]
-    async fn failed_prune_still_counts_adopted_rows_against_the_cap() {
-        let (live, absent, new) = (v4_host(1), v4_host(2), v4_host(3));
-        let (_dir, ownership) = ownership_with_receipt(&[live, absent]);
-        ownership
-            .store
-            .as_ref()
-            .unwrap()
-            .fail_next_writes
-            .store(1, Ordering::Relaxed);
-        let config = capped(1);
-        let mut state = ReconcilerState::new(config, deferred_adoption().reap_after, ownership);
-        let mut fib = FakeFib::default();
-        fib.installed.insert(live);
-
-        let statuses = pass_with(config, &mut state, &mut fib, blackholed(&[new])).await;
-        assert!(!state.adoption.swept);
-        assert_eq!(
-            fib.installed,
-            [live].into(),
-            "a second row was installed past max_active"
-        );
-        assert_eq!(
-            reason_of(&statuses, new),
-            (BlackholeState::Rejected, "active_limit_exceeded")
-        );
-        assert_eq!(
-            reason_of(&statuses, live),
-            (BlackholeState::Installed, "adopted_pending_reap")
         );
     }
 
@@ -7409,6 +7081,158 @@ pub(super) mod tests {
             "the failing candidate kept the last receipt slot"
         );
         assert_eq!(state.ownership.prefixes.len(), owned_state::MAX_PREFIXES);
+    }
+
+    /// A full receipt refuses only prefixes that it does not name yet. A
+    /// wanted discard that vanished from the kernel is installed again.
+    #[tokio::test]
+    async fn full_receipt_still_repairs_a_missing_discard() {
+        let (new, vanished) = (v4_host(1), v4_host(2));
+        let filler = (1..owned_state::MAX_PREFIXES).map(|i| {
+            let i = u32::try_from(i).unwrap();
+            Prefix::V4(Ipv4Prefix::new(Ipv4Addr::from(0x0a00_0000 + i), 32))
+        });
+        let mut state = ReconcilerState::new(
+            enabled(),
+            deferred_adoption().reap_after,
+            OwnershipState::ephemeral(filler.chain([vanished])),
+        );
+        state.adoption.swept = true;
+        assert_eq!(state.ownership.prefixes.len(), owned_state::MAX_PREFIXES);
+        let mut fib = FakeFib::default();
+
+        let statuses = pass(&mut state, &mut fib, blackholed(&[new, vanished])).await;
+        assert_eq!(fib.installed, [vanished].into());
+        assert_eq!(
+            reason_of(&statuses, vanished),
+            (BlackholeState::Installed, "installed")
+        );
+        assert_eq!(
+            reason_of(&statuses, new),
+            (BlackholeState::Rejected, "active_limit_exceeded")
+        );
+        assert_eq!(state.ownership.prefixes.len(), owned_state::MAX_PREFIXES);
+    }
+
+    /// A discard left by the previous run stays visible while the dumps leave
+    /// it out, and is deleted by the first dump that shows it.
+    #[tokio::test(start_paused = true)]
+    async fn unclaimed_leftover_that_a_dump_leaves_out_is_reported() {
+        let prefix = v4_host(1);
+        let mut state = state_with_receipt([prefix]);
+        let mut fib = FakeFib::default();
+        fib.installed.insert(prefix);
+        fib.omit_dumps.insert(prefix, 2);
+        tokio::time::advance(state.adoption.reap_after - tokio::time::Instant::now()).await;
+        for _ in 0..2 {
+            let statuses = pass(&mut state, &mut fib, Vec::new()).await;
+            assert_eq!(
+                reason_of(&statuses, prefix),
+                (BlackholeState::Failed, "remove_deferred")
+            );
+            assert_eq!(fib.remove_calls, []);
+        }
+        pass(&mut state, &mut fib, Vec::new()).await;
+        assert_eq!(fib.remove_calls, [prefix]);
+        assert!(state.ownership.prefixes.is_empty());
+    }
+
+    /// A crash after the receipt write and before the installs leaves a
+    /// receipt whose rows are all missing. Reporting them reads each earlier
+    /// status row once, however many there are.
+    /// Mutation-red: a search of the rows for each prefix reads 500 of them per
+    /// prefix at 1,000, and more with every prefix added.
+    #[tokio::test]
+    async fn missing_receipt_rows_are_reported_with_flat_work_per_prefix() {
+        for count in [1_000_u32, 8_000] {
+            let prefixes: Vec<Prefix> = (0..count)
+                .map(|i| Prefix::V4(Ipv4Prefix::new(Ipv4Addr::from(0x0a00_0000 + i), 32)))
+                .collect();
+            // Every second prefix already has a row: an iBGP route asks for it.
+            let routes = prefixes.iter().step_by(2).map(|&prefix| {
+                route(
+                    prefix,
+                    RouteOrigin::Ibgp,
+                    vec![rustbgpd_wire::COMMUNITY_BLACKHOLE],
+                )
+            });
+            let mut state = state_with_receipt(prefixes.iter().copied());
+            STATUS_ROWS_READ.set(0);
+            let statuses = pass(&mut state, &mut FakeFib::default(), routes.collect()).await;
+            assert_eq!(statuses.len(), prefixes.len());
+            assert!(
+                statuses.iter().all(|row| row.reason == "remove_deferred"),
+                "each missing row replaces the rejected one"
+            );
+            assert_eq!(STATUS_ROWS_READ.get(), prefixes.len() / 2);
+        }
+    }
+
+    /// The pause between two shutdown dumps ends with the cleanup deadline.
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_dump_pause_ends_at_the_deadline() {
+        let prefix = v4_host(1);
+        let mut state = state_with_receipt([]);
+        let mut fib = FakeFib::default();
+        pass(&mut state, &mut fib, blackholed(&[prefix])).await;
+        fib.omit_dumps.insert(prefix, 1);
+        let deadline = tokio::time::Instant::now() + SHUTDOWN_DUMP_PAUSE / 5;
+        drain_owned_until(&mut fib, &BgpMetrics::new(), &mut state, deadline).await;
+        assert!(tokio::time::Instant::now() <= deadline + Duration::from_millis(1));
+        assert_eq!(state.ownership.prefixes, [prefix].into());
+    }
+
+    /// A dump leaves out the discard that fills the cap while another prefix
+    /// waits, also when it shows another program's route beside the discard or
+    /// the discard is no longer wanted. It keeps its slot, or the kernel would
+    /// hold two.
+    #[tokio::test(start_paused = true)]
+    async fn skipped_row_keeps_its_slot_under_the_cap() {
+        for (old, new, beside_foreign, withdrawn) in [
+            (1, 2, false, false),
+            (2, 1, false, false),
+            (1, 2, true, false),
+            (1, 2, false, true),
+        ] {
+            let (old, new) = (v4_host(old), v4_host(new));
+            let mut fib = FakeFib::default();
+            let mut state = ReconcilerState::new(
+                capped(1),
+                tokio::time::Instant::now() + Duration::from_hours(1),
+                OwnershipState::ephemeral([]),
+            );
+            pass_with(capped(1), &mut state, &mut fib, blackholed(&[old])).await;
+            fib.omit_dumps.insert(old, 1);
+            if beside_foreign {
+                fib.foreign.insert(old);
+            }
+            let wanted = if withdrawn { vec![new] } else { vec![old, new] };
+            let statuses = pass_with(capped(1), &mut state, &mut fib, blackholed(&wanted)).await;
+            assert_eq!(
+                fib.installed,
+                [old].into(),
+                "foreign {beside_foreign}, withdrawn {withdrawn}"
+            );
+            assert_eq!(
+                reason_of(&statuses, new),
+                (BlackholeState::Rejected, "active_limit_exceeded")
+            );
+        }
+    }
+
+    /// Rows from before the cap was lowered are installed again above it.
+    /// Their slots would otherwise block one another for good.
+    #[tokio::test]
+    async fn vanished_rows_above_the_cap_are_repaired() {
+        let rows = [v4_host(1), v4_host(2)];
+        let mut state = ReconcilerState::new(
+            capped(1),
+            deferred_adoption().reap_after,
+            OwnershipState::ephemeral(rows),
+        );
+        let mut fib = FakeFib::default();
+        pass_with(capped(1), &mut state, &mut fib, blackholed(&rows)).await;
+        assert_eq!(fib.installed, rows.into());
     }
 
     /// While the receipt cannot be written ahead, new installs are refused
@@ -7527,7 +7351,7 @@ pub(super) mod tests {
     /// Removals are written behind: the kernel row goes first. A crash
     /// before the receipt drop leaves a receipted prefix with no row, which
     /// the next start forgets without touching the kernel.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn crash_after_delete_forgets_receipted_prefix() {
         let prefix = v4(32);
         let (dir, pinned, ownership) = durable_ownership(owned_state::FaultPoint::None);
@@ -7557,10 +7381,9 @@ pub(super) mod tests {
             OwnershipState::load(Some(pinned)),
         );
         assert!(restarted.ownership.prefixes.contains(&prefix));
-        let statuses = pass(&mut restarted, &mut fib, Vec::new()).await;
-        assert!(statuses.is_empty(), "{statuses:?}");
+        miss_until_released(&mut restarted, &mut fib, Vec::new()).await;
         assert_eq!(fib.remove_calls, vec![prefix]);
-        assert!(restarted.ownership.available && restarted.ownership.prefixes.is_empty());
+        assert!(restarted.ownership.available);
         assert!(receipt_on_disk(&mut restarted).is_empty());
     }
 
@@ -7625,6 +7448,434 @@ pub(super) mod tests {
             "nodad",
         ]);
         true
+    }
+
+    fn enabled_config() -> BlackholeConfig {
+        BlackholeConfig {
+            enabled: true,
+            ..BlackholeConfig::default()
+        }
+    }
+
+    fn discard_route(prefix: Prefix) -> Route {
+        route(
+            prefix,
+            RouteOrigin::Ebgp,
+            vec![rustbgpd_wire::COMMUNITY_BLACKHOLE],
+        )
+    }
+
+    /// Runs one pass with `omitted` left out of its kernel dump.
+    async fn pass_with_omission(
+        routes: Vec<Route>,
+        fib: &mut FakeFib,
+        state: &mut ReconcilerState,
+        omitted: Option<Prefix>,
+    ) -> Vec<BlackholeStatus> {
+        let (status_tx, status_rx) = watch::channel(Vec::new());
+        fib.omit_dumps.extend(omitted.map(|prefix| (prefix, 1)));
+        reconcile_once(
+            enabled_config(),
+            &rib_with_routes(routes),
+            fib,
+            &BgpMetrics::with_registry(Registry::new()),
+            &status_tx,
+            state,
+        )
+        .await;
+        status_rx.borrow().clone()
+    }
+
+    fn state_with_receipt(receipt: impl IntoIterator<Item = Prefix>) -> ReconcilerState {
+        ReconcilerState::new(
+            enabled_config(),
+            tokio::time::Instant::now() + Duration::from_hours(1),
+            OwnershipState::ephemeral(receipt),
+        )
+    }
+
+    /// One dump that leaves out a live discard must not end ownership of it:
+    /// the row would discard traffic for good once BGP withdraws the prefix.
+    #[tokio::test]
+    async fn wanted_discard_left_out_of_one_dump_is_still_withdrawn_later() {
+        let prefix = v6(128);
+        let mut fib = FakeFib::default();
+        let mut state = state_with_receipt([]);
+        pass_with_omission(vec![discard_route(prefix)], &mut fib, &mut state, None).await;
+        assert!(fib.installed.contains(&prefix));
+
+        pass_with_omission(
+            vec![discard_route(prefix)],
+            &mut fib,
+            &mut state,
+            Some(prefix),
+        )
+        .await;
+        let statuses =
+            pass_with_omission(vec![discard_route(prefix)], &mut fib, &mut state, None).await;
+        eprintln!("status after a complete dump: {statuses:?}");
+        pass_with_omission(Vec::new(), &mut fib, &mut state, None).await;
+        drain_owned(
+            &mut fib,
+            &BgpMetrics::with_registry(Registry::new()),
+            &mut state,
+        )
+        .await;
+        assert!(
+            fib.installed.is_empty(),
+            "the withdrawn discard is still in the kernel without an owner"
+        );
+    }
+
+    #[tokio::test]
+    async fn withdrawn_discard_left_out_of_one_dump_is_still_deleted() {
+        let prefix = v6(128);
+        let mut fib = FakeFib::default();
+        let mut state = state_with_receipt([]);
+        pass_with_omission(vec![discard_route(prefix)], &mut fib, &mut state, None).await;
+
+        pass_with_omission(Vec::new(), &mut fib, &mut state, Some(prefix)).await;
+        pass_with_omission(Vec::new(), &mut fib, &mut state, None).await;
+        assert!(
+            fib.installed.is_empty(),
+            "the withdrawn discard is still in the kernel without an owner"
+        );
+    }
+
+    #[tokio::test]
+    async fn crash_leftover_left_out_of_the_first_dump_is_still_adopted() {
+        let prefix = v6(128);
+        let mut fib = FakeFib::default();
+        fib.installed.insert(prefix);
+        let mut state = state_with_receipt([prefix]);
+
+        pass_with_omission(Vec::new(), &mut fib, &mut state, Some(prefix)).await;
+        pass_with_omission(Vec::new(), &mut fib, &mut state, None).await;
+        assert!(
+            state.ownership.prefixes.contains(&prefix),
+            "the leftover discard is still in the kernel without a receipt"
+        );
+    }
+
+    /// Runs passes until the daemon gives up the receipts of the rows that no
+    /// dump shows. None of the dumps before may end ownership.
+    async fn miss_until_released(
+        state: &mut ReconcilerState,
+        fib: &mut FakeFib,
+        routes: Vec<Route>,
+    ) {
+        for _ in 1..MAX_MISSES {
+            assert!(
+                !pass(state, fib, routes.clone()).await.iter().any(|status| {
+                    state.missed.contains_key(&status.prefix)
+                        && status.state == BlackholeState::Installed
+                })
+            );
+            assert!(!state.missed.is_empty(), "ownership ended too early");
+            tokio::time::advance(MISS_SPACING).await;
+        }
+        pass(state, fib, routes).await;
+        assert!(state.missed.is_empty() && state.ownership.prefixes.is_empty());
+    }
+
+    /// The daemon keeps a withdrawn discard until a dump shows it, beside
+    /// another program's row or alone, and then deletes only its own row.
+    #[tokio::test(start_paused = true)]
+    async fn withdrawn_discard_is_deleted_once_a_dump_shows_it() {
+        for beside_foreign in [false, true] {
+            let prefix = v6(128);
+            let mut fib = FakeFib::default();
+            let mut state = state_with_receipt([]);
+            pass(&mut state, &mut fib, blackholed(&[prefix])).await;
+            if beside_foreign {
+                fib.foreign.insert(prefix);
+            }
+
+            let dumps = usize::from(MAX_MISSES) - 1;
+            fib.omit_dumps.insert(prefix, dumps);
+            for _ in 0..dumps {
+                let statuses = pass(&mut state, &mut fib, Vec::new()).await;
+                assert_eq!(
+                    reason_of(&statuses, prefix),
+                    (BlackholeState::Failed, "remove_deferred")
+                );
+                assert_eq!(fib.remove_calls, []);
+                tokio::time::advance(MISS_SPACING).await;
+            }
+            let statuses = pass(&mut state, &mut fib, Vec::new()).await;
+            assert!(statuses.is_empty() && fib.installed.is_empty());
+            assert!(state.ownership.prefixes.is_empty());
+            assert_eq!(fib.foreign.contains(&prefix), beside_foreign);
+        }
+    }
+
+    /// Dumps in quick succession count once, a failed dump does not count, and
+    /// a dump that shows the row starts the count again.
+    #[tokio::test(start_paused = true)]
+    async fn only_spaced_complete_dumps_in_a_row_count_as_misses() {
+        let prefix = v6(128);
+        let mut fib = FakeFib::default();
+        let mut state = state_with_receipt([]);
+        pass(&mut state, &mut fib, blackholed(&[prefix])).await;
+
+        fib.omit_dumps.insert(prefix, 100);
+        for _ in 0..100 {
+            pass(&mut state, &mut fib, Vec::new()).await;
+            tokio::time::advance(Duration::from_millis(1)).await;
+        }
+        assert_eq!(state.missed[&prefix].misses, 1);
+
+        fib.fail_dump = Some("netlink dump down".to_string());
+        for _ in 0..MAX_MISSES {
+            tokio::time::advance(MISS_SPACING).await;
+            pass(&mut state, &mut fib, Vec::new()).await;
+        }
+        assert_eq!(state.missed[&prefix].misses, 1);
+        fib.fail_dump = None;
+
+        // The withdrawal cannot finish, so the row is seen but stays.
+        fib.fail_remove.insert(prefix, "busy".to_string());
+        pass(&mut state, &mut fib, Vec::new()).await;
+        assert!(state.missed.is_empty() && fib.installed.contains(&prefix));
+        fib.omit_dumps.insert(prefix, 1);
+        pass(&mut state, &mut fib, Vec::new()).await;
+        assert_eq!(state.missed[&prefix].misses, 1);
+    }
+
+    /// An operator's `ip route del` of a wanted discard is repaired in the next
+    /// pass, also under a cap that the lost row filled.
+    #[tokio::test]
+    async fn deleted_wanted_discard_is_reinstalled_in_the_next_pass() {
+        let prefix = v6(128);
+        let mut fib = FakeFib::default();
+        let mut state = ReconcilerState::new(
+            capped(1),
+            tokio::time::Instant::now() + Duration::from_hours(1),
+            OwnershipState::ephemeral([]),
+        );
+        pass_with(capped(1), &mut state, &mut fib, blackholed(&[prefix])).await;
+        fib.installed.remove(&prefix);
+        let statuses = pass_with(capped(1), &mut state, &mut fib, blackholed(&[prefix])).await;
+        assert_eq!(
+            reason_of(&statuses, prefix),
+            (BlackholeState::Installed, "installed")
+        );
+        assert!(fib.installed.contains(&prefix) && state.missed.is_empty());
+    }
+
+    /// The kernel refuses the install of a wanted discard while any row is at
+    /// its key. That proves nothing, so the discard is not shown as installed
+    /// and its receipt stays, however long the dumps leave it out.
+    #[tokio::test(start_paused = true)]
+    async fn refused_install_keeps_the_receipt_of_a_missing_discard() {
+        let prefix = v6(128);
+        let mut fib = FakeFib::default();
+        let mut state = state_with_receipt([prefix]);
+        fib.installed.insert(prefix);
+        let dumps = 2 * usize::from(MAX_MISSES);
+        fib.omit_dumps.insert(prefix, dumps + 1);
+        for _ in 0..dumps {
+            let statuses = pass(&mut state, &mut fib, blackholed(&[prefix])).await;
+            assert_eq!(
+                reason_of(&statuses, prefix),
+                (BlackholeState::Failed, "File exists")
+            );
+            tokio::time::advance(MISS_SPACING).await;
+        }
+        pass(&mut state, &mut fib, Vec::new()).await;
+        assert!(state.owned.contains_key(&prefix) && state.ownership.available);
+        pass(&mut state, &mut fib, Vec::new()).await;
+        assert!(fib.installed.is_empty() && state.ownership.prefixes.is_empty());
+    }
+
+    /// If no dump at shutdown shows the discard, the next start still has its
+    /// receipt and deletes the row.
+    #[tokio::test(start_paused = true)]
+    async fn discard_missing_from_every_shutdown_dump_is_deleted_after_the_restart() {
+        let prefix = v6(128);
+        let mut fib = FakeFib::default();
+        let mut state = state_with_receipt([]);
+        pass(&mut state, &mut fib, blackholed(&[prefix])).await;
+        fib.omit_dumps
+            .insert(prefix, usize::from(SHUTDOWN_DUMPS) + 1);
+        let started = tokio::time::Instant::now();
+        drain_owned(
+            &mut fib,
+            &BgpMetrics::with_registry(Registry::new()),
+            &mut state,
+        )
+        .await;
+        assert!(started.elapsed() < SHUTDOWN_CLEANUP_TIMEOUT);
+        assert!(fib.remove_calls.is_empty() && fib.installed.contains(&prefix));
+
+        let mut restarted = state_with_receipt(state.ownership.prefixes);
+        restarted.adoption.reap_after = tokio::time::Instant::now();
+        pass(&mut restarted, &mut fib, Vec::new()).await;
+        assert!(fib.installed.contains(&prefix), "the first dump omits it");
+        pass(&mut restarted, &mut fib, Vec::new()).await;
+        assert!(fib.installed.is_empty() && restarted.ownership.prefixes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn shutdown_dump_that_leaves_out_a_discard_keeps_its_receipt() {
+        let prefix = v6(128);
+        let mut fib = FakeFib::default();
+        let mut state = state_with_receipt([]);
+        pass_with_omission(vec![discard_route(prefix)], &mut fib, &mut state, None).await;
+
+        fib.omit_dumps.insert(prefix, 1);
+        drain_owned(
+            &mut fib,
+            &BgpMetrics::with_registry(Registry::new()),
+            &mut state,
+        )
+        .await;
+        assert!(
+            fib.installed.is_empty() || state.ownership.prefixes.contains(&prefix),
+            "the discard stays in the kernel and the next start has no receipt for it"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn real_pass(
+        fib: &mut LinuxBlackholeFib,
+        state: &mut ReconcilerState,
+        rib: &mpsc::Sender<RibUpdate>,
+    ) {
+        let (status_tx, _status_rx) = watch::channel(Vec::new());
+        let metrics = BgpMetrics::with_registry(Registry::new());
+        reconcile_once(enabled_config(), rib, fib, &metrics, &status_tx, state).await;
+    }
+
+    /// Privileged netns proof: on a real kernel, unrelated IPv6 route changes
+    /// in the main table must not cost the daemon its discard route.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn netns_blackhole_discard_survives_unrelated_route_churn() {
+        use std::fmt::Write as _;
+
+        const STABLE: usize = 4_000;
+        const CHURNED: usize = 1_000;
+        const PASSES: usize = 100;
+        const WITHDRAWALS: usize = 20;
+        if !enter_blackhole_netns("netns_blackhole_discard_survives_unrelated_route_churn") {
+            return;
+        }
+        let batch = |name: &str, verb: &str, base: usize, count: usize| {
+            let mut text = String::new();
+            for i in base..base + count {
+                writeln!(
+                    text,
+                    "route {verb} 2001:db8:{:x}:{:x}::/64 dev bh0 metric 50",
+                    0x100 + i / 256,
+                    i % 256
+                )
+                .unwrap();
+            }
+            let path = std::env::temp_dir().join(format!("bh-{}-{name}", std::process::id()));
+            std::fs::write(&path, text).unwrap();
+            path.to_str().unwrap().to_string()
+        };
+        // The churned rows sort before the stable ones, the stable ones
+        // before the discard.
+        let add = batch("add", "add", 0, CHURNED);
+        let del = batch("del", "del", 0, CHURNED);
+        let stable = batch("stable", "add", CHURNED, STABLE);
+        ip_cmd(&["-6", "-batch", &stable]);
+        let victim: Ipv6Addr = "2001:db8:ffff::66".parse().unwrap();
+        let prefix = Prefix::V6(Ipv6Prefix::new(victim, 128));
+
+        let mut fib = LinuxBlackholeFib::connect(BgpMetrics::with_registry(Registry::new()))
+            .expect("netlink connect");
+        let mut state = state_with_receipt([]);
+        let rib = rib_with_routes(vec![discard_route(prefix)]);
+        real_pass(&mut fib, &mut state, &rib).await;
+        assert!(state.owned.contains_key(&prefix));
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let churn = {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    ip_cmd(&["-6", "-batch", &add]);
+                    ip_cmd(&["-6", "-batch", &del]);
+                }
+            })
+        };
+        let mut missed = 0;
+        let mut lost = 0;
+        for _ in 0..PASSES {
+            real_pass(&mut fib, &mut state, &rib).await;
+            missed += usize::from(!state.missed.is_empty());
+            lost += usize::from(!state.owned.contains_key(&prefix));
+        }
+        // The passes follow one another at once, so a withdrawal waits for a
+        // dump that shows the row, however many leave it out.
+        let withdrawn = rib_with_routes(Vec::new());
+        let mut withdrawal_passes = 0;
+        for _ in 0..WITHDRAWALS {
+            for rib in [&rib, &withdrawn] {
+                loop {
+                    withdrawal_passes += 1;
+                    real_pass(&mut fib, &mut state, rib).await;
+                    assert!(withdrawal_passes < 100 * WITHDRAWALS);
+                    if state.missed.is_empty() {
+                        break;
+                    }
+                }
+            }
+            lost += usize::from(!state.ownership.prefixes.is_empty());
+        }
+        stop.store(true, Ordering::SeqCst);
+        churn.join().unwrap();
+        eprintln!(
+            "{missed} of {PASSES} dumps left out the route; {WITHDRAWALS} withdrawals took {withdrawal_passes} passes"
+        );
+        let row = ip_cmd(&["-6", "route", "show", "2001:db8:ffff::66/128"]);
+        assert!(
+            lost == 0 && row.is_empty(),
+            "ownership was wrong {lost} times; after the withdrawal the kernel still has: {row}"
+        );
+    }
+
+    /// Privileged netns proof: the IPv6 delete ignores the route type, but it
+    /// spares another program's unicast row with the discard's protocol and
+    /// metric, both beside the discard and without it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn netns_blackhole_discard_delete_spares_a_unicast_row_at_its_metric() {
+        if !enter_blackhole_netns(
+            "netns_blackhole_discard_delete_spares_a_unicast_row_at_its_metric",
+        ) {
+            return;
+        }
+        let text = "2001:db8::66/128";
+        ip_cmd(&[
+            "-6", "route", "add", text, "dev", "bh0", "proto", "bgp", "metric", "1024",
+        ]);
+        ip_cmd(&[
+            "-6",
+            "route",
+            "append",
+            "blackhole",
+            text,
+            "proto",
+            "bgp",
+            "metric",
+            "1024",
+        ]);
+        let show = || ip_cmd(&["-6", "route", "show", text]);
+        let mut fib = LinuxBlackholeFib::connect(BgpMetrics::with_registry(Registry::new()))
+            .expect("netlink connect");
+        assert!(show().contains("blackhole"));
+        for _ in 0..2 {
+            fib.remove(v6(128)).await.expect("delete");
+            let rows = show();
+            assert!(
+                !rows.contains("blackhole") && rows.contains("dev bh0"),
+                "rows after the delete: {rows}"
+            );
+        }
     }
 
     /// Privileged netns proof: a foreign route at another metric beside
@@ -7918,8 +8169,8 @@ pub(super) mod tests {
             !owned_rows.contains("blackhole"),
             "owned IPv4 discard stranded at shutdown: {owned_rows}"
         );
-        assert!(state.owned.is_empty());
-        assert!(state.ownership.prefixes.is_empty());
+        // No read showed the first discard, so its receipt stays.
+        assert_eq!(state.ownership.prefixes, [foreign].into());
     }
 
     #[cfg(target_os = "linux")]
@@ -8003,7 +8254,7 @@ pub(super) mod tests {
             "2048",
         ]);
         pass(&mut state, &mut fib, Vec::new()).await;
-        assert!(!state.owned.contains_key(&v6_prefix));
+        assert!(state.missed.contains_key(&v6_prefix));
         let v6_rows = ip_cmd(&["-6", "route", "show", "table", "main", v6_text]);
         assert!(
             v6_rows
