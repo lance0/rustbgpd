@@ -399,8 +399,7 @@ fn neighbor_line(model: &mut Model, line: usize, text: &str, rest: &str, af: Opt
             model,
             line,
             text.to_owned(),
-            "TCP connect-retry timer is outside the structural subset; rustbgpd uses its own \
-             connect-retry backoff — carry over by hand if needed",
+            "rustbgpd has no setting for the TCP connect-retry timer; it uses its own backoff",
         ),
         ["timers", keepalive, hold] => {
             if let Ok(hold_secs) = hold.parse::<u16>() {
