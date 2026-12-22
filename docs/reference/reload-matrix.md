@@ -945,7 +945,7 @@ targets without changing the binding does not trigger this restriction.
 
 | Section | Class | Notes |
 |---|---|---|
-| `[[fib_tables]]` | reload-applied | Hot-applies to the running ADR-0061 FIB reconciler on SIGHUP (add/remove a table; change `allowed_neighbors` / `allowed_peer_groups` / `max_routes` / ECMP caps / `families`). Snapshot advances only after the actor acks. Starting FIB from an empty config (reconciler not spawned) still requires a restart. |
+| `[[fib_tables]]` | reload-applied | Hot-applies to the running ADR-0061 FIB reconciler on SIGHUP (add/remove a table; change `allowed_neighbors` / `allowed_peer_groups` / `max_routes` / ECMP caps / `families`). Snapshot advances only after the actor acks. If the kernel refuses to withdraw a route from a removed table or a removed address family, the daemon puts the previous tables back, fences itself (`known_divergence`) and exits 70, which ends every BGP session. Fix rows that `rbgp rib fib` shows as `failed` before you remove a table or a family. Starting FIB from an empty config (reconciler not spawned) still requires a restart. |
 | `[global] install_blackhole_discard` (FIB-side) | restart-required | See `[global]` above. |
 
 ## `[[bfd_profiles]]`

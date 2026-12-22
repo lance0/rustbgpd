@@ -1046,6 +1046,13 @@ The new recipe runs the daemon as uid/gid 999 and restricts the container
 filesystem: the config and state directories must be owned by that uid. The
 unit file also changed, so replace it before restarting.
 
+The commands below use the default host directories, `/etc/rustbgpd` and
+`/var/lib/rustbgpd`. If your environment file sets `RUSTBGPD_CONFIG_DIR` or
+`RUSTBGPD_STATE_DIR`, use those host directories in every `chown` instead. A
+custom state directory left as root-owned `0700` worked with the old recipe,
+but uid 999 cannot open it and the daemon refuses to start. Keep a copy of the
+installed unit file if you changed it.
+
 For a systemd-supervised container, follow these steps in order:
 
 1. Stop the service:
@@ -1076,7 +1083,8 @@ For a systemd-supervised container, follow these steps in order:
      /etc/default/rustbgpd-container
    ```
 
-4. Give the config and state directories to uid/gid 999:
+4. Give the config and state directories to uid/gid 999. Replace the paths if
+   you override them:
 
    ```sh
    sudo chown -R 999:999 /etc/rustbgpd /var/lib/rustbgpd
@@ -1141,7 +1149,8 @@ For a systemd-supervised container, follow these steps in order:
    `docker logs rustbgpd`.
 
 If you run `docker run` by hand instead of the unit, stop and remove the old
-container, run the step 4 `chown`, and start the new
+container, run the step 4 `chown` on the host directories you mount, and
+start the new
 [host-network command](#host-networking-and-privileged-bgp-ports) with the
 new image tag; there is no environment file or unit to install.
 
@@ -1193,17 +1202,22 @@ a systemd-supervised host-network container:
      /etc/rustbgpd/rustbgpd-container.env
    ```
 
-3. Return the config and state directories to root ownership:
+3. Return the config and state directories to root ownership. If the
+   environment file sets `RUSTBGPD_CONFIG_DIR` or `RUSTBGPD_STATE_DIR`, use
+   those host directories instead:
 
    ```sh
    sudo chown -R root:root /etc/rustbgpd /var/lib/rustbgpd
    ```
 
-4. Restore the v0.88.0 unit file from the v0.88.0 source tag (the v0.88.0
-   tarball has no such file), or reverse the line changes in step 5 above
-   (remove the setpriv flags/capabilities and `--entrypoint`, set
-   `--user=root`, and point `EnvironmentFile` back to
-   `/etc/rustbgpd/rustbgpd-container.env`):
+4. Put back the unit file you ran before. If you have no copy, install the one
+   from the v0.88.0 source tag (the v0.88.0 tarball has no such file), or
+   reverse the line changes in step 5 above (remove the setpriv
+   flags/capabilities and `--entrypoint`, set `--user=root`, and point
+   `EnvironmentFile` back to `/etc/rustbgpd/rustbgpd-container.env`). The
+   stock unit grants only `NET_BIND_SERVICE`. If the daemon programs routes or
+   interfaces, or uses interface-only neighbors, add `--cap-add=NET_ADMIN` or
+   `--cap-add=NET_RAW` to its `docker run` command again:
 
    ```sh
    curl -fsSL -o rustbgpd-container.service \
@@ -1227,9 +1241,10 @@ a systemd-supervised host-network container:
    ```
 
    For a manual `docker run` deployment, stop the container,
-   run the step 3 `chown`, and use the v0.88.0 root `docker run` command
+   run the step 3 `chown` on the host directories you mount, and use the
+   v0.88.0 root `docker run` command
    (`--user=root --cap-drop=ALL --cap-add=NET_BIND_SERVICE`, without
-   `setpriv`).
+   `setpriv`), with the `NET_ADMIN` or `NET_RAW` capability you used before.
 
 ### systemd-supervised host-network container
 
