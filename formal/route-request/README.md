@@ -1,0 +1,92 @@
+# Which routes a neighbor requested
+
+A neighbor can narrow its request while its first table is still in the
+writer. The sender has to withdraw what the neighbor received, even if a
+shared table still contains those routes. It also has to send the table before
+its completion marker: a Graceful Restart helper deletes any routes still
+stale at End-of-RIB.
+
+Run `just check-route-request` from the repository root. This optional local
+check needs Bash, Java and GNU coreutils. The [runner](../tlc.sh) checks the
+pinned TLA+ tools 1.7.4 jar before use. Set `TLA2TOOLS_JAR` to use a local copy.
+
+## What the receiver sees
+
+The [model](RouteRequest.tla) has two eligible keys and one that export
+policy denies. A key stands for a prefix or a route with a distinct Route
+Target. A request can match either eligible key, neither, or everything.
+A full match also tests that the denied route stays out.
+
+`adj` records what the writer accepted. `wire` changes only when the neighbor
+reads the one-slot queue. Until then, further changes accumulate for resync.
+The marker names the table at admission, not a later table. A helper keeps
+old routes stale across a reconnect. Begin-of-Route-Refresh (BoRR) marks the
+current view stale again. Announcements refresh those rows and withdrawals
+remove them. End-of-RIB or End-of-Route-Refresh (EoRR) sweeps the rest. The
+check observes missing withdrawals before the sweep can hide them.
+
+| Run | Interleavings |
+|---|---|
+| `orf` | Fresh client or helper, with or without our selection hold. `DEFER` installs a list without opening the gate. A changed prefix uses it. `IMMEDIATE` and plain refresh request the table. Remove-all installs permit-all in either mode. |
+| `late` | A withheld unicast family becomes sendable before or after selection or replay grace ends. An already completed empty table does not need another initial marker just because the family can now send. |
+| `rtc` | Our RT-Constrain selection is deferred independently of VPN export. A peer's completion cancels its 60-second cap and waits for membership publication. Without completion the cap releases the marker for the current view. |
+| `group` | Two VPN clients share a changing policy table. Each changes its own membership. The first may stall, including between its initial data and marker. The second already completed its first table and reads each admission immediately. |
+| `flap` | Reconnect between plain and filtered sessions, losing unread messages and the old filter but retaining the receiver's actual rows as stale. |
+
+`Exact` compares a settled receiver with the request and policy. With `DEFER`,
+untouched prefixes still reflect the last evaluation, not a full resend that
+the peer has not requested. `Closed` checks the initial gate even before
+settlement. `Withdrawn` checks the record for a missed membership withdrawal,
+the admitted view after repair, and explicit removal inside a refresh.
+`Ordered` checks permission to release, the live rows at each marker and the
+initial End-of-RIB before a bracketed refresh.
+
+`Completes` checks bounded progress from every reachable state after local
+holds and any required timer have ended. Drain an unread slot and grant a
+successful table and marker admission. The receiver must then have its
+initial End-of-RIB without another peer event, even if it never sends its
+membership, filter or refresh. This assumes timer service, release of local
+holds and a reader that resumes. It does not prove scheduling fairness.
+
+## Negative controls
+
+Each control changes one decision. The [script](check.sh) requires TLC exit
+12 and the named invariant violation. A timeout or unrelated failure fails
+the recipe.
+
+| Change | Expected violation |
+|---|---|
+| Open on `DEFER` (`b13ef1e4e`) | `Closed` |
+| Send an empty initial marker to a helper still waiting for its ORF table (`5c1bd9326`) | `Ordered` |
+| Expire a completed RTC wait before selection publishes membership (`13eba380b`) | `Ordered` |
+| Forget the table wait on a late unlock during a hold (`9524d7ea7`) | `Ordered` |
+| Use a sibling's membership when projecting the shared table | `Exact` |
+| Forget a withdrawal while the writer is full and resync is already due | `Withdrawn` |
+| Send EoRR before refresh announcements | `Ordered` |
+| Keep waiting for a silent RTC peer after timeout | `Completes` |
+
+## Action map and limits
+
+TLC checks the model, not the implementation. The map is manual. Paths below
+are relative to `crates/rib/src/manager/` unless they start with `crates/`.
+
+| Action | Rust path |
+|---|---|
+| `Open`, `Unlock` | `peer_lifecycle.rs` registers initial ORF and RT membership holds and sends the initial table. `update_groups.rs::handle_peer_family_sendable` preserves a held marker before regrouping. |
+| `Membership`, `Stage`, `Change` | `mod.rs::set_rt_membership` captures the old view. `update_groups.rs::apply_rtc_membership_delta_to_grouped_member` records keys leaving membership in `pending_extra_withdraws` for a dirty member. |
+| `Complete`, `Expire`, `Release` | `mod.rs::rtc_membership_complete`, `expire_eor_holds`, `release_orf_eor_hold`; `eor_hold.rs::rt_membership_completed_while_deferred`; `selection_deferral.rs` rebuilds membership before `publish_rebuilt_rt_memberships`. |
+| `Defer`, `Touch`, `Request` | `distribution/mod.rs::handle_peer_orf_update`, `distribution/unicast.rs` and `route_refresh.rs::send_route_refresh_response_with_readiness`. The first response can supply the initial table instead of sending BoRR. |
+| `Queue`, `Read` | `route_refresh.rs` stages explicit withdrawals against the real advertised view. `eor_hold.rs` retains refused markers. `crates/transport/src/session/outbound.rs::send_route_update_slice` orders frames. The receiving table is an independent observer. |
+
+VPN filters the shared table per member. EVPN uses the same membership test
+but a private view with RTC. Labeled unicast uses neither gate. Only IPv4 and
+IPv6 unicast negotiate Address-Prefix ORF; those sessions do not share the
+filtered table. See the [protocol notes](../../docs/reference/rfc-notes.md).
+
+The runs explore finite states without a bound on the number of inputs.
+The model collapses filter syntax, RT matching, best path selection and wire
+encoding into key sets. It separates data from a refused initial marker but
+not packets within one admitted operation. It covers Enhanced Route Refresh,
+not legacy marker variants. It omits collisions, retained inbound RTC paths,
+the restarting peer's RTC exemption, Add-Path, overlapping families and
+resource limits beyond writer refusal. It does not model time in seconds.

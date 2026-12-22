@@ -122,6 +122,10 @@ check-bfd:
 check-update-groups:
     bash formal/update-groups/check.sh
 
+# Check what a peer receives behind RT-Constrain and ORF gates in TLC.
+check-route-request:
+    bash formal/route-request/check.sh
+
 # Check how one connection to a neighbor takes over from another in TLC.
 check-session-takeover:
     bash formal/session-takeover/check.sh
