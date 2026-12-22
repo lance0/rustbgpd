@@ -51,7 +51,7 @@ finishes the unit it is in, and one unit can be a whole table.
 | BGP Role `route_server_client`, `customer` or `peer`, which can withhold a route | Table build and initial table together in **one turn**; not measured | As plain; not measured | Resync **one turn**; not measured | As plain; not measured | As plain if nothing is OTC-blocked; not measured | As plain; not measured | As plain. Role shape not measured |
 | Route-server per-client best | Cold policy-free eBGP unicast group build, with no role or with `route_server` or `provider`, and initial table **paced**; with export policy, initial table **one turn** | Window; per-client ranking not measured | Policy-free eBGP: as plain. With export policy: resync **one turn**. Not measured | One turn per request, never shared | Shared cohort **one turn**; other members **paced** by command; not measured | **paced** between batches, as plain; a crowded prefix alone | Selection **paced** above 1,024 unicast slots, otherwise one turn. Large fanout uses narrow key pages |
 | Kept private: ORF, ORR, conditional advertisement, peer-context policy, slow-peer isolation | Initial table **one turn** per receiver; not measured | Window; work grows with receivers | **paced** row cursor; fallback resync one turn | One turn per request | Members **paced** by command, a whole-table resync each; not measured | **paced** row cursor | Large fanout **paced**. Private single-best measured |
-| Add-Path send | As kept private; not measured | As kept private | As kept private; not measured with several paths | One turn per request | As kept private | As kept private; not measured with several paths | Large fanout uses narrow key pages. Not measured |
+| Add-Path send | Initial unicast table **paced** from 10,000 routes; with an outbound prefix limit, as kept private. Not measured | As kept private | As kept private; not measured with several paths | One turn per request | As kept private | As kept private; not measured with several paths | Large fanout uses narrow key pages. Not measured |
 | Dual-stack (IPv4 and IPv6 unicast) | As its row above; one table holds both families | As its row above | As above, per family | Per family | As its row above | Each family released separately | Selection as its row above; separate unicast pages per AFI |
 | Unicast plus EVPN or VPN | Table build and initial table together in **one turn**; not measured | EVPN fanout in **bounded turns**; later input waits for it | EVPN and private VPN **paced** cursor; grouped VPN: member resync one turn | One turn; RT change walks the group VPN table | Members **paced** by command; not measured | Unicast as plain; VPN and EVPN selection one turn, private rows by cursor | Large unicast fanout **paced**. EVPN and VPN selection in teardown turn. Last member's group output **paced**, including VPN and per-client best paths, unless the group owns EVPN routes |
 | Labeled unicast | Initial table one turn; not measured | One message at a time; not measured | **paced** cursor per AFI; fallback resync one turn | One turn; not measured | Members **paced** by command; not measured | Selection one turn; rows by cursor; not timed | Labeled routes in teardown turn. Not measured |
@@ -95,7 +95,8 @@ How to read the rows:
 - Most row-cursor tests use single-path private receivers. An Add-Path
   receiver takes the same cursor, keyed by prefix; one that is sent every
   path of a prefix takes one prefix (VPN: one key) a step in the labeled
-  and VPN tests. No Add-Path cursor has been timed.
+  and VPN tests. The pages of its unicast initial table are the exception:
+  they hold up to 1,024 prefixes. No Add-Path cursor has been timed.
 - Rows combine. A dual-stack route-server client with export policy reads
   the export-policy row (and the per-client-best row if that is set), with
   the dual-stack row for what is per family.
@@ -110,6 +111,12 @@ What backs each **paced** and **bounded turns** mark:
   2,209 ms to 0.60 ms. The same receipt times the single-turn initial
   replay for that policy-free shape. The group-shareable export-policy row
   uses the work-count and synchronous-result tests described below.
+- *Comes up, Add-Path send.* `an_add_path_first_table_reads_one_page_per_step`
+  in [`tests/add_path_first_table.rs`](../../crates/rib/src/manager/tests/add_path_first_table.rs)
+  counts the candidate paths each step of the drain reads: at most one page of
+  1,024 prefixes, at 4,096 and 8,192 routes and with 8 and 32 clients joining
+  together. An actor poll runs steps until about 25 ms are spent, so it can
+  read several pages. Work counts, not timings.
 - *Steady state.* The read-gate test named under
   [Steady state](#steady-state) and the window thresholds. It bounds the
   input ahead of another peer's update, not the cost of one pass, so the
@@ -333,7 +340,7 @@ flowchart TD
     U -->|"small or quiet RIB"| J
     W --> J["Register"]
     J -->|"grouped"| E["Join update group"]
-    J -->|"private"| V["Own table, one turn"]
+    J -->|"private"| V["Own table: Add-Path send in pages at 10,000+ routes, others one turn"]
     E --> F["First member: build group table"]
     E -->|"later member or queued joiner"| T
     F --> N["Eligible single-best or policy-free per-client-best unicast: paced turns. Other shapes: in the replay turn"]
@@ -351,8 +358,9 @@ per-client best, first member of its group)
 is deferred on any large RIB, busy or quiet, and builds the group table
 in paced turns that run between queued input. A later member skips the
 build. Every session then gets its table, in pages if it takes the paged
-replay below and otherwise in one turn; for a first member
-that did not take the paced build, that is the same turn as the build.
+replay or the paged Add-Path table below and otherwise in one turn; for a
+first member that did not take the paced build, that is the same turn as the
+build.
 
 **Registration.** The transport sends `PeerUp` with the negotiated families
 and the session's outbound channel. `register_active_session` in
@@ -560,8 +568,8 @@ if needed. Any other session keeps its own Adj-RIB-Out.
   build and the replay together. Not measured for those shapes.
 
 **Initial table.** `send_initial_table` replays the group table (or, for a
-private receiver, walks the Loc-RIB). Unless the paged replay below
-applies, it commits the result in one turn:
+private receiver, walks the Loc-RIB). Unless the paged replay or the paged
+Add-Path table below applies, it commits the result in one turn:
 its own turn after a paced build, the registration turn otherwise. It is
 a whole-table operation: one per peer at a time, not charged against the
 receiver's row credit ([`outbound_credit.rs`](../../crates/rib/src/outbound_credit.rs)).
@@ -700,8 +708,34 @@ holds under [Restart](#restart)).
   and
   [`rs_cohort_work.rs`](../../crates/rib/src/manager/tests/first_group_build/rs_cohort_work.rs)
   count each poll's replay work.
-- Not measured: the paged initial table's turn length at one million routes
-  for a per-client-best member or a rejoining route-server cohort, and the
+- Paged Add-Path table: a client that is sent several paths per prefix
+  (Add-Path send for IPv4 or IPv6 unicast) keeps its own table. From 10,000
+  routes that table goes out in pages of up to 1,024 prefixes. An actor poll
+  sends pages for about 25 ms, then other peers' updates get a turn. The client
+  owes the table as a receiver that fell behind does
+  ([Receiver falls behind](#receiver-falls-behind)): each page is an ordinary
+  update charged to its row credit. Changes to the table wait in the shared
+  change log and follow the last page. End-of-RIB follows those. Other families go out in the registration turn.
+  Clients that join together are served in join order: the oldest one that
+  can take rows gets the next page. One that stops reading is passed over
+  until it reads again. Clients that owe other routes keep their turns.
+  A client that waits for its first page cannot fall behind the change log.
+  A ROUTE-REFRESH is answered after End-of-RIB. An export-policy change or
+  another resync of the client starts the pages over and sends its other
+  families at once. An operator's outbound refresh does the same and also sends
+  the rows of earlier pages again. The table goes out in one turn instead after
+  eight such restarts, after a resync of a client that got an outbound prefix
+  limit or has another family under a restart selection hold, when the client
+  falls behind the cap of the change log, or when inserts moved the Loc-RIB's
+  buckets under one pass of the scan 64 times. An unfinished outbound refresh is
+  part of that turn.
+  `bgp_rib_paced_fallback_total` counts each one. A client with an outbound
+  prefix limit, or one whose table waits for its ORF or for a restart
+  selection hold, still gets it in one turn. Tests:
+  [`add_path_first_table.rs`](../../crates/rib/src/manager/tests/add_path_first_table.rs).
+- Not measured: the paged Add-Path table, the paged initial table's turn
+  length at one million routes for a per-client-best member or a rejoining
+  route-server cohort, and the
   initial table at one million routes
   for any shape outside the paged replay.
 
