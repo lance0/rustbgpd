@@ -141,6 +141,9 @@ The recipes intentionally expose their direct commands:
   [config transaction model](formal/config-transaction/README.md) with TLC:
   commit-confirm, the restart journal and failures at any step. It is also
   optional, requires Java and takes about two minutes.
+- `just check-rtr` checks the [RPKI-to-Router model](formal/rtr/README.md) with
+  TLC: version fallback, resets, expiry and the merge of several caches. It is
+  also optional, requires Java and takes about a minute.
 - `just test-ignored` runs the `#[ignore]`d receipts that need no privileges,
   extra environment, or release build: the RIB sizing harnesses, the extended
   update-group fault corpus, the policy-set allocation receipts, the

@@ -102,6 +102,10 @@ check-neighbor-run-state:
 check-config-transaction:
     bash formal/config-transaction/check.sh
 
+# Check RPKI-to-Router cache sessions and the merge of their records in TLC.
+check-rtr:
+    bash formal/rtr/check.sh
+
 # Check the pinned developer tooling versions.
 check-devtools:
     python3 scripts/check_developer_tooling.py --self-test
