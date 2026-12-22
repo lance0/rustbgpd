@@ -710,9 +710,13 @@ holds under [Restart](#restart)).
   Clients that join together are served in join order: the oldest one that
   can take rows gets the next page. One that stops reading is passed over
   until it reads again. Clients that owe other routes keep their turns.
-  A ROUTE-REFRESH is answered after End-of-RIB. An export-policy change, an
-  operator's outbound refresh or another resync of the client sends the rest
-  of the table in one turn. So does falling behind the cap of the change log.
+  A ROUTE-REFRESH is answered after End-of-RIB. An export-policy change or
+  another resync of the client starts the pages over and sends its other
+  families at once. An operator's outbound refresh does the same and also
+  sends the rows of earlier pages again. After eight such restarts the next one
+  sends the table in one turn. So does a resync after the
+  client got an outbound prefix limit, or falling behind the cap of the change
+  log.
   `bgp_rib_paced_fallback_total` counts each one. A client with an outbound
   prefix limit, or one whose table waits for its ORF or for a restart
   selection hold, still gets it in one turn. Tests:

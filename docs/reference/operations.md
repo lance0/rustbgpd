@@ -2566,7 +2566,7 @@ RIB checks competing paths for that prefix against the same tables.
 | `cause` | Meaning |
 |---------|---------|
 | `group_changed` | The member's group, or the group table the job builds, changed under it |
-| `already_dirty` | An existing dirty mark made the member restart its replay or hand it to resync. For a client with Add-Path send, a resync, for example after an export-policy change, sent the rest of its initial table |
+| `already_dirty` | An existing dirty mark made the member restart its replay or hand it to resync. For a client with Add-Path send, a resync, for example after an export-policy change, started the pages of its initial table over, or sent the table in one turn if the client got an outbound prefix limit meanwhile |
 | `scan_repair_limit` | More rows changed behind the job's scan than its repair log holds (4,096) |
 | `cohort_lag` | A joiner fell 64 pages behind the Loc-RIB scan it shares with the other joiners of its group, because its writer stayed full while theirs drained, and left that scan |
 | `change_outside_scan` | A change reached the member outside its scan's repair scope |

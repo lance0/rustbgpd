@@ -76,6 +76,14 @@ impl Client {
     }
 }
 
+/// Candidate paths read so far on this thread.
+fn candidate_paths_read() -> usize {
+    super::super::slice_timing::group_work()
+        .get("first_pcb_gathered")
+        .copied()
+        .unwrap_or(0)
+}
+
 /// Join `clients` at once. Every client receives its exact table, then one
 /// End-of-RIB, and no part of it falls back to another path. Returns the most
 /// candidate paths one actor poll read, and how many tables' worth of paths
@@ -91,12 +99,7 @@ async fn join_at_once(routes: usize, clients: u8) -> (usize, f64) {
             .unwrap();
         receivers.push((outbound_rx, Client::default()));
     }
-    let read = || {
-        super::super::slice_timing::group_work()
-            .get("first_pcb_gathered")
-            .copied()
-            .unwrap_or(0)
-    };
+    let read = candidate_paths_read;
     let started = read();
     let mut peak = 0;
     let mut finished = Vec::new();
@@ -548,6 +551,33 @@ impl Rig {
     fn withdraw(&mut self, source: u8, indices: impl Iterator<Item = usize>) {
         withdraw(&mut self.manager, source, indices);
     }
+
+    /// Reload the client's export policy with one that denies `denied`.
+    fn reload(&mut self, denied: &[usize]) {
+        let denied: Vec<_> = denied.iter().map(|&i| Prefix::V4(prefix(i))).collect();
+        self.policy = Some(deny_prefixes_chain(&denied));
+        let (reply, mut result) = oneshot::channel();
+        self.manager
+            .handle_update(RibUpdate::ReplacePeerExportPolicy {
+                peer: self.peer,
+                expected_registration: None,
+                export_policy: self.policy.clone(),
+                reply,
+            });
+        result.try_recv().unwrap().unwrap();
+        self.read();
+    }
+
+    /// An operator's outbound refresh.
+    fn refresh(&mut self) {
+        let (reply, mut result) = oneshot::channel();
+        self.manager.handle_update(RibUpdate::RefreshPeerOutbound {
+            peer: self.peer,
+            reply,
+        });
+        result.try_recv().unwrap().unwrap();
+        self.read();
+    }
 }
 
 fn withdraw(manager: &mut RibManager, source: u8, indices: impl Iterator<Item = usize>) {
@@ -605,43 +635,32 @@ fn a_paged_table_ends_under_steady_changes() {
     rig.assert_as_one_turn(LIMIT);
 }
 
-/// An export-policy reload and an operator's refresh send the rest of the
-/// table in one turn, and count why.
+/// An export-policy reload and an operator's refresh start the pages over.
+/// Neither reads the table in its own turn.
 #[test]
-fn a_resync_ends_a_paged_table_with_its_cause() {
+fn a_resync_restarts_a_paged_table() {
     let mut rig = Rig::paged();
-    let denied: Vec<_> = (0..TABLE)
-        .step_by(3)
-        .map(|index| Prefix::V4(prefix(index)))
-        .collect();
-    let (reply, mut result) = oneshot::channel();
-    rig.manager
-        .handle_update(RibUpdate::ReplacePeerExportPolicy {
-            peer: rig.peer,
-            expected_registration: None,
-            export_policy: Some(deny_prefixes_chain(&denied)),
-            reply,
-        });
-    result.try_recv().unwrap().unwrap();
-    rig.read();
+    let read = candidate_paths_read();
+    let denied: Vec<_> = (0..TABLE).step_by(3).collect();
+    rig.reload(&denied);
+    assert!(rig.open());
+    assert_eq!(candidate_paths_read(), read);
+    assert_eq!(rig.markers, 0);
     rig.finish();
-    assert_eq!(rig.markers, 1);
     assert_eq!(rig.rows.len(), (TABLE - denied.len()) * LIMIT as usize);
-    let denied: HashSet<_> = denied.into_iter().collect();
-    assert!(rig.rows.keys().all(|(prefix, _)| !denied.contains(prefix)));
     assert_paced_fallbacks(
         &rig.manager.metrics,
         &[("initial_replay", "already_dirty", 1.0)],
     );
+    rig.assert_as_one_turn(LIMIT);
 
     let mut rig = Rig::paged();
-    let (reply, mut result) = oneshot::channel();
-    rig.manager.handle_update(RibUpdate::RefreshPeerOutbound {
-        peer: rig.peer,
-        reply,
-    });
-    result.try_recv().unwrap().unwrap();
-    rig.read();
+    let read = candidate_paths_read();
+    rig.refresh();
+    assert!(rig.open());
+    assert_eq!(candidate_paths_read(), read);
+    // The refresh sends the rows of the first page again too.
+    rig.rows.clear();
     rig.finish();
     assert_paced_fallbacks(
         &rig.manager.metrics,
@@ -650,8 +669,110 @@ fn a_resync_ends_a_paged_table_with_its_cause() {
     rig.assert_as_one_turn(LIMIT);
 }
 
+/// A resync before the first page starts nothing over.
+#[test]
+fn a_resync_ahead_of_the_first_page_changes_nothing() {
+    let mut rig = Rig::join(1, LIMIT);
+    rig.reload(&[1, 2, 3]);
+    rig.refresh();
+    assert!(rig.manager.loc_rib.first_table_unread(rig.peer));
+    rig.finish();
+    assert_paced_fallbacks(&rig.manager.metrics, &[]);
+    rig.assert_as_one_turn(LIMIT);
+}
+
+/// Reloads that arrive faster than the pages do not hold the table back: the
+/// ninth is one turn.
+#[test]
+fn repeated_reloads_finish_a_paged_table() {
+    let mut rig = Rig::paged();
+    for reload in 1..=9 {
+        rig.reload(&[reload, reload + 7]);
+        assert_eq!(rig.open(), reload < 9, "reload {reload}");
+        rig.tick();
+    }
+    rig.finish();
+    assert_paced_fallbacks(
+        &rig.manager.metrics,
+        &[
+            ("initial_replay", "already_dirty", 8.0),
+            ("initial_replay", "lag", 1.0),
+        ],
+    );
+    rig.assert_as_one_turn(LIMIT);
+}
+
+/// A resync sends the client's other families at once and leaves its unicast
+/// rows, and their End-of-RIB, to the pages.
+#[test]
+fn a_resync_of_another_family_keeps_the_table_paged() {
+    const EVPN: (Afi, Safi) = (Afi::L2Vpn, Safi::Evpn);
+    let (_tx, rx) = mpsc::channel(1);
+    let mut manager = seeded(rx, TABLE);
+    let source = Ipv4Addr::new(10, 0, 0, 1);
+    let mut update = test_routes_received(peer_v4(source), Vec::new());
+    let RibUpdate::RoutesReceived { evpn_announced, .. } = &mut update else {
+        unreachable!()
+    };
+    evpn_announced.push(make_evpn_imet(source, 7));
+    manager.handle_update(update);
+    drain_route_chunks(&mut manager);
+    let peer = peer_v4(Ipv4Addr::new(10, 0, 1, 1));
+    let (outbound_tx, mut output) = mpsc::channel(4096);
+    let mut registration = add_path_peer_up(1, LIMIT, outbound_tx);
+    let RibUpdate::PeerUp {
+        sendable_families, ..
+    } = &mut registration
+    else {
+        unreachable!()
+    };
+    *sendable_families = vec![V4, EVPN];
+    manager.handle_update(registration);
+    assert!(manager.loc_rib.first_table_open(peer));
+    let (mut rows, mut evpn, mut markers) = (HashSet::new(), 0, Vec::new());
+    let mut read = |manager: &mut RibManager| {
+        manager.resync_dirty_peers_bounded();
+        while let Ok(update) = output.try_recv() {
+            rows.extend(
+                update
+                    .announce
+                    .iter()
+                    .map(|route| (route.prefix, route.path_id)),
+            );
+            evpn += update.evpn_announce.len();
+            markers.extend(update.end_of_rib.iter().copied());
+        }
+        (rows.len(), evpn, markers.clone())
+    };
+    assert_eq!(read(&mut manager).1, 1);
+    manager.mark_outbound_dirty(peer);
+    // Dirty, so that the resync may carry markers, and forced, so that it
+    // sends the EVPN route again.
+    let (reply, mut result) = oneshot::channel();
+    manager.handle_update(RibUpdate::RefreshPeerOutbound { peer, reply });
+    result.try_recv().unwrap().unwrap();
+    let (rows, evpn, markers) = read(&mut manager);
+    assert_eq!(evpn, 2);
+    assert!(!manager.dirty_peers.contains(&peer), "resynced");
+    assert!(manager.loc_rib.first_table_open(peer));
+    assert!(
+        rows < TABLE && markers == [EVPN],
+        "{rows} rows, {markers:?}"
+    );
+    while manager.owing(peer).is_some() {
+        read(&mut manager);
+    }
+    let (rows, _, markers) = read(&mut manager);
+    assert_eq!(rows, TABLE * LIMIT as usize);
+    assert_eq!(markers, [EVPN, V4]);
+    assert_paced_fallbacks(
+        &manager.metrics,
+        &[("initial_replay", "forced_resync", 1.0)],
+    );
+}
+
 /// A restart selection hold of a family the client is not sent leaves its
-/// table alone: a resync during the hold ends it like any other.
+/// table alone: a resync during the hold restarts it like any other.
 #[test]
 fn a_hold_of_another_family_leaves_the_table_alone() {
     const V6: (Afi, Safi) = (Afi::Ipv6, Safi::Unicast);
@@ -698,6 +819,40 @@ fn a_hold_of_another_family_leaves_the_table_alone() {
     rig.manager.handle_update(registration);
     assert!(rig.manager.selection_deferred(V6));
     rig.manager.mark_outbound_dirty(rig.peer);
+    rig.tick();
+    assert!(rig.open() && rig.rows.len() < TABLE);
+    rig.finish();
+    assert_paced_fallbacks(
+        &rig.manager.metrics,
+        &[("initial_replay", "already_dirty", 1.0)],
+    );
+    rig.assert_as_one_turn(LIMIT);
+}
+
+/// A prefix limit set amid the table caps the pages behind it. A resync under
+/// a limit is one turn.
+#[test]
+fn a_new_prefix_limit_caps_a_paged_table() {
+    let mut rig = Rig::paged();
+    let cap = TABLE - 100;
+    super::local_route_export::install_prefix_limits(
+        &mut rig.manager,
+        1,
+        rig.peer,
+        u32::try_from(cap).unwrap(),
+    );
+    rig.tick();
+    assert!(rig.open());
+    rig.finish();
+    let prefixes: HashSet<_> = rig.rows.keys().map(|(prefix, _)| prefix).collect();
+    assert_eq!((prefixes.len(), rig.markers), (cap, 1));
+    assert_paced_fallbacks(&rig.manager.metrics, &[]);
+
+    let mut rig = Rig::paged();
+    let cap = u32::try_from(TABLE).unwrap();
+    super::local_route_export::install_prefix_limits(&mut rig.manager, 1, rig.peer, cap);
+    rig.reload(&[1, 2, 3]);
+    assert!(!rig.open());
     rig.finish();
     assert_paced_fallbacks(
         &rig.manager.metrics,
@@ -983,25 +1138,8 @@ fn random_events_between_pages_leave_an_exact_table() {
                     safi: Safi::Unicast,
                     queued: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 }),
-                9 => {
-                    let (reply, _) = oneshot::channel();
-                    rig.manager.handle_update(RibUpdate::RefreshPeerOutbound {
-                        peer: rig.peer,
-                        reply,
-                    });
-                }
-                10 => {
-                    let denied: Vec<_> = indices.map(|i| Prefix::V4(prefix(i))).collect();
-                    rig.policy = Some(deny_prefixes_chain(&denied));
-                    let (reply, _) = oneshot::channel();
-                    rig.manager
-                        .handle_update(RibUpdate::ReplacePeerExportPolicy {
-                            peer: rig.peer,
-                            expected_registration: None,
-                            export_policy: rig.policy.clone(),
-                            reply,
-                        });
-                }
+                9 => rig.refresh(),
+                10 => rig.reload(&indices.collect::<Vec<_>>()),
                 _ => {}
             }
             rig.read();

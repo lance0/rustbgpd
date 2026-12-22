@@ -1383,6 +1383,8 @@ pub(super) struct OwingDrain {
     pub(super) close: bool,
     /// A reserved slot of the operation the drain joins (an absorption).
     pub(super) slot: Option<OutboundSlot>,
+    /// Send unicast rows the receiver already holds again.
+    pub(super) resend: bool,
     pub(super) unicast: HashSet<Prefix>,
     pub(super) labeled: FastSet<Prefix>,
     pub(super) vpn: FastSet<VpnRouteKey>,
@@ -1404,6 +1406,7 @@ impl OwingDrain {
             budget,
             close: false,
             slot: None,
+            resend: false,
             unicast: HashSet::new(),
             labeled: FastSet::default(),
             vpn: FastSet::default(),
@@ -1542,6 +1545,39 @@ impl RibManager {
         if self.loc_rib.stop_first_table_scan(peer) {
             self.note_paced_fallback(PacedJob::InitialReplay, cause, peer);
         }
+    }
+
+    /// Whether a resync of `peer` leaves its unicast rows to the pages of its
+    /// first table. They start over, so that they carry what the resync is
+    /// for: `force` sends the rows it already holds again. Otherwise the
+    /// resync sends the rest of the table in one turn.
+    pub(super) fn restart_first_table(&mut self, peer: PeerId, force: bool) -> bool {
+        if !self.loc_rib.first_table_open(peer) {
+            return false;
+        }
+        let cause = if force {
+            PacedFallbackCause::ForcedResync
+        } else {
+            PacedFallbackCause::AlreadyDirty
+        };
+        // A client that never was in a group has no regroup residue. Only a
+        // whole resync settles a prefix limit set since the join.
+        debug_assert!(!self.pending_extra_withdraws.contains_key(&peer));
+        if self.outbound_prefix_limits.contains_key(&peer) {
+            self.end_first_table(peer, cause);
+            return false;
+        }
+        // Resyncs that arrive faster than the pages end in one turn, as they
+        // do for a grouped member's replay.
+        let limit = super::initial_member_replay::MAX_REARMS;
+        let Some(read) = self.loc_rib.restart_first_table(peer, force, limit) else {
+            self.end_first_table(peer, PacedFallbackCause::Lag);
+            return false;
+        };
+        if read {
+            self.note_paced_fallback(PacedJob::InitialReplay, cause, peer);
+        }
+        true
     }
 
     /// Start `peer`'s first table in pages, in the send of a fresh
@@ -2120,18 +2156,16 @@ impl RibManager {
     /// (possibly evicted); release enrolls a fresh walk of all winners.
     pub(super) fn owing_resync_covered(&mut self, peer: PeerId) {
         self.settle_limit_inventory(peer, None);
-        // A first table has no family that a restart selection may hold.
-        let cause = if self.force_outbound_peers.contains(&peer) {
-            PacedFallbackCause::ForcedResync
-        } else {
-            PacedFallbackCause::AlreadyDirty
-        };
-        self.end_first_table(peer, cause);
+        let first_table = self.loc_rib.first_table_open(peer);
         let Some(mut owing) = self.take_owing(peer) else {
             return;
         };
         let cursors = OwedFamily::CURSORS.map(|family| owing.is_whole(family));
         for family in OwedFamily::ALL {
+            if family.is_unicast() && first_table {
+                // The resync left these rows to the pages.
+                continue;
+            }
             if family.is_flowspec()
                 || !family.afi_safis().iter().any(|&afi_safi| {
                     self.selection_deferred(afi_safi) || self.owed_release_open(afi_safi)
@@ -3044,6 +3078,7 @@ impl RibManager {
         let popped = keys.len();
         let budget = Self::owing_step_budget(family, popped, budget);
         let mut drain = OwingDrain::keyed(peer, family, budget, keys.clone());
+        drain.resend = family.is_unicast() && self.loc_rib.first_table_resends(peer);
         self.distribute_owing_drain(&mut drain);
         match drain.outcome {
             Some(Ok(())) => {
