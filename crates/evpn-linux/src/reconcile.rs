@@ -1222,6 +1222,9 @@ struct ActorState {
     /// that this actor wrote end with the port's stay in that bridge. See
     /// [`Self::forget_moved_ports`].
     last_bum_ports: BTreeMap<u32, Option<(String, u32)>>,
+    /// Flood flags of each port as last shown by a link list or set by this
+    /// actor since then. An incomplete list can lack them.
+    bum_known_flags: BTreeMap<u32, crate::bum_filter::ObservedBumPortFlags>,
     /// IP-VRF routes as last reported. The next read is compared with them.
     last_ip_vrf_routes: HashMap<IpVrfId, Vec<LocalIpRouteObservation>>,
     /// Complete reads in a row that left a route out without an answer from
@@ -1506,6 +1509,7 @@ impl ActorState {
             epoch: Instant::now(),
             last_bum_plan: BTreeMap::new(),
             last_bum_ports: BTreeMap::new(),
+            bum_known_flags: BTreeMap::new(),
             last_ip_vrf_routes: HashMap::new(),
             missed_reads: BTreeMap::new(),
             last_route_lookup: None,
@@ -2570,15 +2574,6 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 hidden_blocked_ports(&intent.bum_enforcement, &snapshot, &undecided),
                 snapshot.link_dump_incomplete,
             );
-            let now_ms = self.state.now_ms();
-            let retry = &mut self.state.inventory_retry;
-            // Only a complete list ends a reported failure, so read again soon.
-            let kept = snapshot.link_dump_incomplete && !self.state.vlan_bum_failures.is_empty();
-            if undecided.is_empty() && !kept {
-                retry.record_success(InventoryRead::BumPorts);
-            } else {
-                retry.record_failure(InventoryRead::BumPorts, now_ms);
-            }
         }
 
         let port_names: BTreeMap<u32, &str> = snapshot
@@ -3055,7 +3050,6 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         self.record_vlan_bum(
             &intent,
             &snapshot,
-            &port_names,
             &applied,
             (&flooding, &undecided, &refused),
             &mut bum_enforcement,
@@ -8506,7 +8500,6 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         &mut self,
         intent: &DataplaneIntent,
         snapshot: &KernelSnapshot,
-        names: &BTreeMap<u32, &str>,
         applied: &[AppliedOp],
         (flooding, undecided, refused): (
             &BTreeSet<SegmentService>,
@@ -8518,6 +8511,16 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         use rustbgpd_evpn::BumEnforcementReadiness::NotReady;
         if !self.config.apply_bum_enforcement {
             return;
+        }
+        let known = &mut self.state.bum_known_flags;
+        if !snapshot.link_dump_incomplete {
+            known.clear();
+        }
+        for port in snapshot.bridge_ports.values() {
+            let (old, new) = (known.entry(port.ifindex).or_default(), port.flood_flags);
+            old.unicast_flood = new.unicast_flood.or(old.unicast_flood);
+            old.multicast_flood = new.multicast_flood.or(old.multicast_flood);
+            old.broadcast_flood = new.broadcast_flood.or(old.broadcast_flood);
         }
         let mut failures = std::mem::take(&mut self.state.vlan_bum_failures);
         let mut unknown: BTreeSet<_> = undecided.iter().map(|&(_, vni)| vni).collect();
@@ -8540,7 +8543,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 && row.ce_port_ifindexes.iter().any(|port| {
                     let enforced = row.action == rustbgpd_evpn::BumForwardingAction::Suppress
                         || refused.contains(port);
-                    !self.bum_port_settled(*port, desired, enforced, snapshot, names, applied)
+                    !self.bum_port_settled(*port, desired, enforced, applied)
                 })
             {
                 row.readiness = NotReady {
@@ -8574,45 +8577,54 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             }
             failures.insert(row.vni, reason.clone());
         }
+        for op in applied {
+            if let DataplaneOpKind::SetBumPortFlags { ifindex } = op.kind {
+                let written = self.state.last_bum_plan.get(&ifindex).copied();
+                let written = written.unwrap_or(crate::BumPortFlags::allow_all());
+                let written = crate::bum_filter::ObservedBumPortFlags::from_flags(written);
+                self.state.bum_known_flags.insert(ifindex, written);
+            }
+        }
+        // Only a complete list ends a reported failure, so read again soon.
+        let kept = snapshot.link_dump_incomplete && !failures.is_empty();
         self.state.vlan_bum_failures = failures;
+        let now_ms = self.state.now_ms();
+        let retry = &mut self.state.inventory_retry;
+        if undecided.is_empty() && !kept {
+            retry.record_success(InventoryRead::BumPorts);
+        } else {
+            retry.record_failure(InventoryRead::BumPorts, now_ms);
+        }
     }
 
-    /// Whether `port` has the `desired` flood flags. A complete list that shows
-    /// them is proof, also if the kernel refused to set them and somebody else
-    /// did. An incomplete list starts a failure only if it shows a wrong flag.
-    /// The first write of a plan counts at once, because the flags in
-    /// `snapshot` are older. A port seen flooding again does not count until a
-    /// later pass sees it suppressed, not even if this pass wrote its flags:
-    /// another program may keep turning flooding on. Other observed flags are
-    /// the operator's choice where they are not `enforced`, see
+    /// Whether `port` has the `desired` flood flags. Known flags are proof, also
+    /// if the kernel refused to set them and somebody else did. Otherwise the
+    /// daemon must have set them. The first write of a plan counts at once,
+    /// because the known flags are older. A port seen flooding again does not
+    /// count until a later pass sees it suppressed, not even if this pass wrote
+    /// its flags: another program may keep turning flooding on. Other known
+    /// flags are the operator's choice where they are not `enforced`, see
     /// [`Self::bum_ports_to_rewrite`].
     fn bum_port_settled(
         &self,
         port: u32,
         desired: crate::BumPortFlags,
         enforced: bool,
-        snapshot: &KernelSnapshot,
-        names: &BTreeMap<u32, &str>,
         applied: &[AppliedOp],
     ) -> bool {
         let state = &self.state;
-        let name = names.get(&port);
-        let observed = name.map(|name| snapshot.bridge_ports[*name].flood_flags);
-        let wrong = observed.is_some_and(|flags| flags.contradicts(desired));
-        if snapshot.link_dump_incomplete && !wrong {
-            return true;
-        }
         if state.bum_unconfirmed.contains(&port) {
             return false;
         }
-        if !snapshot.link_dump_incomplete && observed.is_some_and(|flags| flags.matches(desired)) {
+        let known = state.bum_known_flags.get(&port);
+        if known.is_some_and(|flags| flags.matches(desired)) {
             return true;
         }
         if state.last_bum_plan.get(&port) != Some(&desired) {
             return false;
         }
         let written = DataplaneOpKind::SetBumPortFlags { ifindex: port };
-        !(enforced && wrong)
+        !(enforced && known.is_some_and(|flags| flags.contradicts(desired)))
             || !state.bum_rewrite_counts.contains_key(&port)
                 && applied.iter().any(|op| op.kind == written)
     }
@@ -19207,11 +19219,13 @@ mod accepted_probe_tests {
     /// has no instance and thus no vote.
     #[tokio::test(start_paused = true)]
     async fn vlan_bum_undecided_port_does_not_mask_a_known_failure() {
-        for (vids, reason) in [
-            (&[10, 20][..], None),
-            (&[10, 20], Some("not confirmed")),
-            (&[1, 10], Some("VLAN 1 ")),
-            (&[10, 20, 30], Some("VLAN 30 ")),
+        // The list may lack the flood flags of the other port.
+        for (vids, flags_shown, reason) in [
+            (&[10, 20][..], true, None),
+            (&[10, 20], false, Some("not confirmed")),
+            (&[10, 20], true, Some("not confirmed")),
+            (&[1, 10], true, Some("VLAN 1 ")),
+            (&[10, 20, 30], true, Some("VLAN 30 ")),
         ] {
             let mut f = VlanBumFixture::new(true);
             f.vlans(7, vids);
@@ -19220,8 +19234,10 @@ mod accepted_probe_tests {
             f.handle.set_link_dump_incomplete(true);
             let flags = crate::BumPortFlags::allow_all();
             let flags = crate::bum_filter::ObservedBumPortFlags::from_flags(flags);
-            f.handle
-                .set_bridge_port_with_flags("host", 8, Some(3), flags);
+            if flags_shown {
+                f.handle
+                    .set_bridge_port_with_flags("host", 8, Some(3), flags);
+            }
             if reason == Some("not confirmed") {
                 f.handle.inject_failure_other(
                     Some(DataplaneOp::SetBumPortFlags {
@@ -19329,6 +19345,60 @@ mod accepted_probe_tests {
                 .matches(crate::BumPortFlags::allow_all())
         );
         task.abort();
+    }
+
+    /// An incomplete list is the first to show that a suppressed port floods
+    /// again, and allows no write. The daemon reads again soon, not only with
+    /// the next periodic pass.
+    #[tokio::test(start_paused = true)]
+    async fn vlan_bum_first_failure_on_an_incomplete_list_is_read_again_soon() {
+        let mut f = VlanBumFixture::new(false);
+        f.pass(true).await;
+        let flags = crate::BumPortFlags::allow_all();
+        let flags = crate::bum_filter::ObservedBumPortFlags::from_flags(flags);
+        f.handle.set_bridge_port_with_flags("ce", 7, Some(3), flags);
+        f.handle.set_link_dump_incomplete(true);
+        f.pass(false).await;
+        let state = &f.actor.state;
+        let due = state.inventory_retry.earliest_due().expect("no new read");
+        assert!(due > state.now_ms());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        f.handle.set_link_dump_incomplete(false);
+        f.pass(false).await;
+        assert!(!f.floods("ce"));
+        assert_eq!(f.actor.state.inventory_retry.earliest_due(), None);
+    }
+
+    /// A port could not be blocked. Its segment goes and returns before the
+    /// next try is due, and an incomplete list lacks the port's flags. The
+    /// failure is still known, whether or not a list ever showed the flags.
+    #[tokio::test(start_paused = true)]
+    async fn vlan_bum_failed_block_is_still_known_to_a_returning_segment() {
+        for flags_shown in [false, true] {
+            let mut f = VlanBumFixture::new(false);
+            if flags_shown {
+                let flags = crate::BumPortFlags::allow_all();
+                let flags = crate::bum_filter::ObservedBumPortFlags::from_flags(flags);
+                f.handle.set_bridge_port_with_flags("ce", 7, Some(3), flags);
+            }
+            f.handle.inject_failure_other(
+                Some(DataplaneOp::SetBumPortFlags {
+                    ifindex: 7,
+                    flags: crate::BumPortFlags::suppress_all(),
+                }),
+                "write failed",
+            );
+            f.pass(false).await;
+            f.handle.set_bridge_port("ce", 7, Some(3));
+            f.handle.set_link_dump_incomplete(true);
+            let segments = f.intent.borrow().bum_enforcement.clone();
+            f.intent
+                .send_modify(|intent| Arc::make_mut(intent).bum_enforcement = Arc::default());
+            f.pass(true).await;
+            f.intent
+                .send_modify(|intent| Arc::make_mut(intent).bum_enforcement = segments);
+            f.pass(false).await;
+        }
     }
 
     /// Another program keeps turning flooding on. The instance stays down
