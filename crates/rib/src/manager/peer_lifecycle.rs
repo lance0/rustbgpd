@@ -2159,9 +2159,8 @@ impl RibManager {
         }
     }
 
-    /// A later session than the carry's is registered, clean, and past its
-    /// initial registration.
-    fn helper_stale_exempt_current(&self, peer: PeerId) -> bool {
+    /// A later session than the carry's is registered.
+    fn helper_stale_session_replaced(&self, peer: PeerId) -> bool {
         self.outbound_peers.get(&peer).is_some_and(|current| {
             self.helper_stale_exempt.get(&peer).is_some_and(|carried| {
                 !carried
@@ -2169,8 +2168,30 @@ impl RibManager {
                     .upgrade()
                     .is_some_and(|ended| ended.same_channel(current))
             })
-        }) && !self.dirty_peers.contains(&peer)
+        })
+    }
+
+    /// [`Self::helper_stale_session_replaced`], and the later session is
+    /// clean and past its initial registration.
+    fn helper_stale_exempt_current(&self, peer: PeerId) -> bool {
+        self.helper_stale_session_replaced(peer)
+            && !self.dirty_peers.contains(&peer)
             && !self.pending_initial_registrations.contains(&peer)
+    }
+
+    /// The later session did not negotiate `family`, so the helper drops its
+    /// stale rows itself (RFC 4724 §4.2). A negotiated family this session
+    /// withholds from export still takes withdrawals.
+    fn helper_stale_family_absent(&self, peer: PeerId, family: (Afi, Safi)) -> bool {
+        self.helper_stale_session_replaced(peer)
+            && self
+                .peer_sendable_families
+                .get(&peer)
+                .is_some_and(|sendable| !sendable.contains(&family))
+            && !self
+                .registered_withheld_families(peer)
+                .iter()
+                .any(|(withheld, _)| *withheld == family)
     }
 
     /// A settled set must be walked again: an ORF gate one of its keys
@@ -2201,16 +2222,12 @@ impl RibManager {
 
     /// No held End-of-RIB can need `family`'s carried keys at `peer` any
     /// more: neither a selection gate nor a grace window can hold it, the
-    /// current session did not negotiate it (RFC 4724 §4.2: the helper then
-    /// drops its stale rows), or it is not held and the current session has
-    /// sent it, which purges the rows the helper kept.
+    /// current session did not negotiate the family, or it is not held and
+    /// the current session has sent it, which purges the rows the helper
+    /// kept.
     fn helper_stale_family_retired(&self, peer: PeerId, family: (Afi, Safi)) -> bool {
         !self.helper_stale_family_may_hold(peer, family)
-            || (self.helper_stale_exempt_current(peer)
-                && self
-                    .peer_sendable_families
-                    .get(&peer)
-                    .is_some_and(|sendable| !sendable.contains(&family)))
+            || self.helper_stale_family_absent(peer, family)
             || (!self.eor_withheld(peer, family)
                 && self.helper_stale_exempt_current(peer)
                 && !self
@@ -2233,14 +2250,8 @@ impl RibManager {
         if !self.peer_export_encoders.contains_key(&peer) {
             return false;
         }
-        self.outbound_peers.get(&peer).is_some_and(|current| {
-            self.helper_stale_exempt.get(&peer).is_some_and(|carried| {
-                !carried
-                    .ended
-                    .upgrade()
-                    .is_some_and(|ended| ended.same_channel(current))
-            })
-        }) && (!self.dirty_peers.contains(&peer) || self.selection_partial_caught_up(peer))
+        self.helper_stale_session_replaced(peer)
+            && (!self.dirty_peers.contains(&peer) || self.selection_partial_caught_up(peer))
             && !self.pending_initial_registrations.contains(&peer)
             && self.helper_stale_exempt.get(&peer).is_some_and(|carried| {
                 carried_families(&carried.keys)

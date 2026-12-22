@@ -230,9 +230,13 @@ fn learn(manager: &mut RibManager, flowspec_announced: Vec<FlowSpecRoute>) {
 }
 
 fn end_session(manager: &mut RibManager, family: (Afi, Safi)) {
+    end_session_id(manager, SESSION, family);
+}
+
+fn end_session_id(manager: &mut RibManager, session_id: u64, family: (Afi, Safi)) {
     manager.handle_update(RibUpdate::PeerGracefulRestart {
         peer: peer_v4(OBSERVER),
-        session_id: SESSION,
+        session_id,
         restart_time: 120,
         stale_routes_time: 360,
         gr_families: vec![family],
@@ -762,4 +766,112 @@ async fn only_client_flap(
         gr_families,
     );
     (rx, rules, [live.selection_key()], tx)
+}
+
+/// A second session loss before the client reads the withdrawal: the third
+/// session sends it again.
+#[tokio::test]
+async fn flowspec_withdrawal_dropped_by_a_second_flap_is_resent() {
+    let injected = rule(PLAIN, 1, crate::PeerId::LOCAL);
+    let (family, key) = (injected.family(), injected.selection_key());
+    let mut manager = holding_manager(family);
+    let (_old_tx, mut old_rx, _) = connect(&mut manager, SESSION, family, false, false);
+    let _waiter = connect_waiter_for(&mut manager, WAITER, &[family]);
+    let mut rules = Rules::new();
+    inject(&mut manager, injected);
+    read(&mut old_rx, &mut rules, family, &[]);
+    end_session(&mut manager, family);
+    remove(&mut manager, PLAIN, key).await;
+    let (_second_tx, second_rx, _) = connect(&mut manager, SESSION + 1, family, false, false);
+    manager.resync_dirty_peers_bounded();
+    assert!(
+        manager.helper_stale_exempt.is_empty(),
+        "the second session queued the withdrawal"
+    );
+    drop(second_rx);
+    end_session_id(&mut manager, SESSION + 1, family);
+    let (_third_tx, mut third_rx, _) = connect(&mut manager, SESSION + 2, family, false, false);
+    settle(&mut manager, &mut third_rx, &mut rules, family, &[]);
+    assert!(manager.selection_deferred(family));
+    assert!(rules.is_empty(), "{rules:?}");
+}
+
+/// A returned client that caught up behind a hold is still dirty. It gets no
+/// withdrawal for a family it did not negotiate again.
+#[tokio::test]
+async fn caught_up_client_without_the_family_gets_no_flowspec_withdrawal() {
+    let injected = rule(PLAIN, 1, crate::PeerId::LOCAL);
+    let (family, key) = (injected.family(), injected.selection_key());
+    let both = [FAMILY, family];
+    let mut manager = RibManager::new(
+        mpsc::channel(8).1,
+        dummy_query_rx(),
+        None,
+        None,
+        BgpMetrics::new(),
+    )
+    .with_selection_deferral(SelectionDeferralConfig {
+        timeout: Duration::from_secs(60),
+        waiters: vec![SelectionDeferralWaiterConfig {
+            peer: peer_v4(WAITER).into(),
+            families: both.to_vec(),
+        }],
+    });
+    let client = peer_v4(OBSERVER);
+    let (_old_tx, _old_rx, _) = connect_with(&mut manager, SESSION, &both, false, true, None);
+    inject(&mut manager, injected);
+    end_session(&mut manager, family);
+    remove(&mut manager, PLAIN, key).await;
+    let (_new_tx, mut new_rx, occupied) =
+        connect_with(&mut manager, SESSION + 1, &[FAMILY], true, true, None);
+    assert!(manager.dirty_peers.contains(&client));
+    let _waiter = connect_waiter_for(&mut manager, WAITER, &both);
+    drop(occupied);
+    for _ in 0..4 {
+        manager.resync_dirty_peers_bounded();
+        while let Ok(update) = new_rx.try_recv() {
+            assert_eq!(update.flowspec_withdraw, []);
+        }
+    }
+    assert!(manager.dirty_peers.contains(&client) && manager.selection_partial_caught_up(client));
+    assert!(manager.helper_stale_exempt.is_empty());
+}
+
+/// A family that is negotiated but withheld from export, as IPv6 without a
+/// usable next hop, still takes withdrawals.
+#[test]
+fn withheld_family_still_withdraws_a_deleted_rtbh_from_a_returning_helper() {
+    const V6: (Afi, Safi) = (Afi::Ipv6, Safi::Unicast);
+    let mut manager = holding_manager(V6);
+    let (_old_tx, mut old_rx, _) = connect(&mut manager, SESSION, V6, false, false);
+    let _waiter = connect_waiter_for(&mut manager, WAITER, &[V6]);
+    let key = inject_v6_rtbh(&mut manager, "2001:db8:1::2");
+    let mut rib = PeerRib::new();
+    apply(&mut old_rx, &mut rib, None);
+    assert!(rib.contains_key(&key));
+    end_session(&mut manager, V6);
+    let (reply, mut result) = oneshot::channel();
+    manager.handle_update(RibUpdate::WithdrawInjected {
+        prefix: key.0,
+        path_id: 0,
+        allow_missing: false,
+        owner: String::new(),
+        override_owner: false,
+        reply,
+    });
+    assert!(result.try_recv().unwrap().unwrap().removed);
+    manager.handle_update(RibUpdate::SetPeerWithheldFamilies {
+        peer: peer_v4(OBSERVER),
+        session_id: SESSION + 1,
+        families: vec![(V6, crate::ExactExportErrorCode::MissingIpv6NextHop)],
+    });
+    let (_new_tx, mut new_rx, _) =
+        connect_with(&mut manager, SESSION + 1, &[FAMILY], false, true, None);
+    for _ in 0..4 {
+        manager.resync_dirty_peers_bounded();
+        apply(&mut new_rx, &mut rib, None);
+    }
+    assert!(manager.selection_deferred(V6));
+    assert!(!rib.contains_key(&key), "{rib:?}");
+    assert!(manager.helper_stale_exempt.is_empty());
 }
