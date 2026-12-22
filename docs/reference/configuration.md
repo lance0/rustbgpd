@@ -3375,10 +3375,9 @@ complete:
 
 - A change of the import policy, or of a dataset or RPKI or ASPA data it
   matches on, runs over the kept routes, and no ROUTE-REFRESH is sent for the
-  family. The peer sends nothing again, and a
-  peer without the Route Refresh capability can change its import policy while
-  it stays connected, as long as every negotiated family is IPv4 or IPv6
-  unicast.
+  family. The peer sends nothing again. The import policy of a peer without the
+  Route Refresh capability can then change while it stays connected, as long as
+  every negotiated family is IPv4 or IPv6 unicast.
 - `rbgp rib received PEER --pre-policy` lists what the peer sends.
 - `rbgp policy compare --direction import` compares a candidate import policy
   with the installed one before it is applied.
@@ -3405,12 +3404,14 @@ without the setting, and a peer that cannot do one refuses the change.
 reason and the command that completes it; see the
 [list of reasons](api.md#list-a-peers-pre-policy-routes).
 
-**Memory.** A kept route costs about 208 bytes besides its attributes, which
-the session keeps once per distinct set. A family keeps at most as many routes
-as its received-prefix limit, or 2,097,152 without one (about 415 MiB); above
-that the family's kept routes are dropped, a warning is logged and the session
-goes on without them. `bgp_import_retained_routes{peer}` counts the routes a
-session keeps and is absent while the setting is off.
+**Memory.** A kept route costs about 210 bytes besides its attributes, which
+the session keeps once per distinct set; 1.2 million routes from one peer added
+about 240 MiB in a test. Re-evaluating them makes no further copy. A family
+keeps at most as many routes as its received-prefix limit, or 2,097,152 without
+one (about 420 MiB); above that the family's kept routes are dropped, a warning
+is logged and the session goes on without them.
+`bgp_import_retained_routes{peer}` counts the routes a session keeps and is
+absent while the setting is off.
 
 Turning the setting on or off by reload does not reset the session. Turning it
 off frees the kept routes, after any re-evaluation still under way. With

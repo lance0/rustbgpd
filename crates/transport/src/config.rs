@@ -1066,8 +1066,8 @@ pub struct TransportConfig {
     /// received-prefix limit, or 2,097,152 routes without one. With Add-Path
     /// receive that limit is multiplied by the per-prefix path limit, and an
     /// unlimited path count allows at least 2,097,152 routes. A kept route
-    /// costs about 208 bytes besides its attributes, so an unlimited family
-    /// can reach about 415 MiB per session; set a received-prefix limit.
+    /// costs about 210 bytes besides its attributes, so an unlimited family
+    /// can reach about 420 MiB per session; set a received-prefix limit.
     /// Not reachable from the configuration file yet.
     pub retain_pre_policy: bool,
     /// Emit RFC 8671 post-policy Adj-RIB-Out BMP route monitoring for

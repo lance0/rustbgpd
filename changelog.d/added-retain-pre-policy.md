@@ -7,7 +7,7 @@
   `rbgp rib received PEER --pre-policy` lists them, and
   `rbgp policy compare --direction import` compares an import policy before
   it is applied. The setting is off by default, outside the v1 inventory and
-  applied without a session reset. A kept route costs about 208 bytes besides
+  applied without a session reset. A kept route costs about 210 bytes besides
   its attributes, so set a received-prefix limit with it. The new
   `bgp_import_retained_routes{peer}` metric counts the kept routes. See
   [the configuration reference](../docs/reference/configuration.md#keep-pre-policy-routes-retain_pre_policy).
