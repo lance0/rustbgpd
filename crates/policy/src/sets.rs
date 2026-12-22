@@ -1910,6 +1910,212 @@ mod tests {
         assert!(!set.contains_ext(&ExtendedCommunity::ORIGIN_VALIDATION_VALID));
     }
 
+    #[test]
+    fn length_bounds_accept_equal_ge_le_and_prefix_boundaries() {
+        assert!(check_length_bounds(24, 32, Some(24), Some(24)).is_ok());
+        assert!(check_length_bounds(0, 32, Some(0), Some(0)).is_ok());
+        assert!(check_length_bounds(32, 32, None, Some(32)).is_ok());
+        assert!(check_length_bounds(24, 32, Some(25), Some(24)).is_err());
+        assert!(check_length_bounds(24, 32, Some(23), None).is_err());
+    }
+
+    #[test]
+    fn prefix_entry_wrapper_and_changed_roots_report_member_differences() {
+        let old_prefix = v4([10, 0, 0, 0], 8);
+        let new_prefix = v4([192, 168, 0, 0], 16);
+        let exact = entry(old_prefix, None, None);
+        assert!(exact.matches(old_prefix));
+        assert!(!exact.matches(v4([10, 200, 0, 0], 16)));
+        assert!(!exact.matches(new_prefix));
+        let gated = entry(old_prefix, Some(16), Some(24));
+        assert!(!gated.matches(old_prefix));
+        assert!(gated.matches(v4([10, 200, 0, 0], 20)));
+
+        let old = PrefixSet::new([exact]);
+        let next = PrefixSet::new([exact, entry(new_prefix, None, None)]);
+        let changed: Vec<_> = old.changed_roots(&next).collect();
+        assert!(changed.contains(&None));
+        assert!(changed.contains(&Some(new_prefix)));
+        let removed: Vec<_> = next.changed_roots(&old).collect();
+        assert!(removed.contains(&None));
+        assert!(removed.contains(&Some(new_prefix)));
+    }
+
+    #[test]
+    fn community_pattern_guards_and_kind_queries_are_exact() {
+        use rustbgpd_wire::{ExtendedCommunity, LargeCommunity};
+
+        let large_pattern = CommunityPattern::Large {
+            global_admin: CommunityField::exact(64_496),
+            local_data1: range(0, u32::MAX),
+            local_data2: range(0, u32::MAX),
+        };
+        let patterns = CommunityPatterns::new([large_pattern.clone()]).unwrap();
+        assert!(!patterns.has_standard());
+        assert!(PatternIndex::<2>::default().is_empty());
+        let mut nonempty = PatternIndex::<2>::default();
+        nonempty.insert(Some(1), [CommunityField::exact(1); 2]);
+        assert!(!nonempty.is_empty());
+
+        let both_standard = CommunityPatterns::new([
+            CommunityPattern::Standard {
+                asn: CommunityField::exact(1),
+                value: range(0, 0xFFFF),
+            },
+            CommunityPattern::Standard {
+                asn: range(0, 0xFFFF),
+                value: CommunityField::exact(2),
+            },
+        ])
+        .unwrap();
+        assert!(both_standard.has_standard());
+
+        let rt = ExtendedCommunity::new((0x02 << 48) | (64_496 << 32) | 7);
+        let ro = ExtendedCommunity::new((0x03 << 48) | (64_497 << 32) | 8);
+        let rt_pattern = CommunityPattern::RouteTarget {
+            global: CommunityField::exact(64_496),
+            local: range(0, u32::MAX),
+        };
+        let ro_pattern = CommunityPattern::RouteOrigin {
+            global: CommunityField::exact(64_497),
+            local: range(0, u32::MAX),
+        };
+        let rt_set = CommunitySet::with_patterns([], [rt_pattern]);
+        let ro_set = CommunitySet::with_patterns([], [ro_pattern]);
+        let large_set = CommunitySet::with_patterns([], [large_pattern]);
+        let rt_ctx = RouteContext {
+            extended_communities: std::slice::from_ref(&rt),
+            ..empty_ctx()
+        };
+        let ro_ctx = RouteContext {
+            extended_communities: std::slice::from_ref(&ro),
+            ..empty_ctx()
+        };
+        let lc = LargeCommunity::new(64_496, 1, 2);
+        let large_ctx = RouteContext {
+            large_communities: std::slice::from_ref(&lc),
+            ..empty_ctx()
+        };
+        assert!(rt_set.matches(&rt_ctx));
+        assert!(rt_set.matches_kind(&rt_ctx, crate::ir::CommunityAttribute::Extended));
+        assert!(ro_set.matches(&ro_ctx));
+        assert!(ro_set.matches_kind(&ro_ctx, crate::ir::CommunityAttribute::Extended));
+        assert!(large_set.matches(&large_ctx));
+        assert!(large_set.matches_kind(&large_ctx, crate::ir::CommunityAttribute::Large));
+        assert!(large_set.has_kind(crate::ir::CommunityAttribute::Large));
+        assert!(!large_set.has_kind(crate::ir::CommunityAttribute::Standard));
+        assert!(!large_set.has_kind(crate::ir::CommunityAttribute::Extended));
+        assert!(!rt_set.has_kind(crate::ir::CommunityAttribute::Standard));
+        assert!(!rt_set.has_kind(crate::ir::CommunityAttribute::Large));
+        assert!(rt_set.has_kind(crate::ir::CommunityAttribute::Extended));
+        assert!(ro_set.has_kind(crate::ir::CommunityAttribute::Extended));
+    }
+
+    #[test]
+    fn exact_community_members_cover_each_kind_and_both_extended_forms() {
+        use rustbgpd_wire::{ExtendedCommunity, LargeCommunity};
+
+        let rt = ExtendedCommunity::new((0x02 << 48) | (64_496 << 32) | 7);
+        let ro = ExtendedCommunity::new((0x03 << 48) | (64_497 << 32) | 8);
+        let raw = ExtendedCommunity::new(0xdead_beef_0000_0001);
+        let large = LargeCommunity::new(64_496, 1, 2);
+        let standard = (64_496 << 16) | 9;
+
+        let cases = [
+            (
+                CommunityMatch::RouteTarget {
+                    global: 64_496,
+                    local: 7,
+                },
+                RouteContext {
+                    extended_communities: std::slice::from_ref(&rt),
+                    ..empty_ctx()
+                },
+                crate::ir::CommunityAttribute::Extended,
+            ),
+            (
+                CommunityMatch::RouteOrigin {
+                    global: 64_497,
+                    local: 8,
+                },
+                RouteContext {
+                    extended_communities: std::slice::from_ref(&ro),
+                    ..empty_ctx()
+                },
+                crate::ir::CommunityAttribute::Extended,
+            ),
+            (
+                CommunityMatch::ExactExt(raw.as_u64()),
+                RouteContext {
+                    extended_communities: std::slice::from_ref(&raw),
+                    ..empty_ctx()
+                },
+                crate::ir::CommunityAttribute::Extended,
+            ),
+            (
+                CommunityMatch::LargeCommunity {
+                    global_admin: 64_496,
+                    local_data1: 1,
+                    local_data2: 2,
+                },
+                RouteContext {
+                    large_communities: std::slice::from_ref(&large),
+                    ..empty_ctx()
+                },
+                crate::ir::CommunityAttribute::Large,
+            ),
+            (
+                CommunityMatch::Standard { value: standard },
+                RouteContext {
+                    communities: std::slice::from_ref(&standard),
+                    ..empty_ctx()
+                },
+                crate::ir::CommunityAttribute::Standard,
+            ),
+        ];
+        for (criterion, route, kind) in cases {
+            let set = CommunitySet::new([criterion]);
+            assert!(set.matches(&route), "{criterion:?}");
+            assert!(set.matches_kind(&route, kind), "{criterion:?}");
+            assert!(set.has_kind(kind), "{criterion:?}");
+        }
+    }
+
+    #[test]
+    fn community_key_and_as_path_equality_distinguish_members() {
+        use rustbgpd_wire::ExtendedCommunity;
+
+        let first = ExtendedCommunity::new(0x0000_0001_0000_0002);
+        let second = ExtendedCommunity::new(0x0000_0002_0000_0001);
+        let set = CommunitySet::new([
+            CommunityMatch::ExactExt(second.as_u64()),
+            CommunityMatch::ExactExt(first.as_u64()),
+        ]);
+        assert_eq!(
+            set.criteria(),
+            [
+                CommunityMatch::ExactExt(first.as_u64()),
+                CommunityMatch::ExactExt(second.as_u64()),
+            ]
+        );
+        assert!(set.contains_ext(&first));
+        assert!(set.contains_ext(&second));
+
+        let mut store = SetStore::new();
+        let a = store
+            .compile_as_path_set(vec!["^65000$".to_string()])
+            .unwrap();
+        let b = store
+            .compile_as_path_set(vec!["^65001$".to_string()])
+            .unwrap();
+        assert_ne!(*a, *b);
+        assert_eq!(*a, *a.clone());
+        let again = store
+            .compile_as_path_set(vec!["^65000$".to_string()])
+            .unwrap();
+        assert!(Arc::ptr_eq(&a, &again));
+    }
+
     fn empty_ctx() -> RouteContext<'static> {
         RouteContext {
             prefix: None,
