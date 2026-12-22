@@ -1031,7 +1031,7 @@ async fn synchronous_expiry_frontier_seal_yields_before_optional_retirement() {
         negotiated_llgr_families: vec![],
     })
     .unwrap();
-    tx.try_send(RibUpdate::BeginClose).unwrap();
+    tx.try_send(RibUpdate::test_begin_close()).unwrap();
 
     let metrics = manager.metrics.rib_actor_slice_recorder();
     let suspended = Arc::clone(&manager.actor_suspended);

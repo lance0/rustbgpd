@@ -37,11 +37,14 @@ use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
 
+use rustbgpd_policy::datasets::{DatasetData, DatasetSnapshot};
 use rustbgpd_policy::{NextHopAction, PolicyAction, PolicyChain, chain_default_permit_label};
 use rustbgpd_wire::{Afi, BgpRole, LargeCommunity, Prefix, Safi, VpnAddressFamily, VpnRouteKey};
 use tracing::{debug, info, warn};
 
 use super::distribution::OutboundCommitBatch;
+use super::flowspec_validation::prefix_covers;
+use crate::adj_rib_in::AdjRibIn;
 use crate::attr_set::AttrSet;
 use crate::fast_hash::{AddrMap, FastMap, FastState, ShardedMap};
 
@@ -4680,7 +4683,7 @@ impl RibManager {
     /// probes, a handle the swap does not name, an intervening publication,
     /// families other than unicast and VPN, a deferred VPN selection, and
     /// conditional advertisement.
-    fn dataset_swap_bound(
+    pub(in crate::manager) fn dataset_swap_bound(
         &self,
         peers: &[PeerId],
         swaps: &[DatasetSwap],
@@ -4716,7 +4719,9 @@ impl RibManager {
             }
             changed.push((Arc::clone(&swap.prior), current));
         }
-        // The walks below checkpoint once per visited slot or route.
+        let roots = self.dataset_lookup_roots(&changed);
+        // Comparing the lists checkpoints once per entry; the lookups and
+        // walks below once per root and per visited prefix, slot or route.
         let differs = |prefix: Prefix, as_path: Option<&rustbgpd_wire::AsPath>| {
             let origin = as_path.and_then(rustbgpd_wire::AsPath::origin_asn);
             changed.iter().any(|(prior, current)| {
@@ -4731,13 +4736,24 @@ impl RibManager {
             let route_differs = |route: &&Route| differs(route.prefix, route.as_path());
             let vpn_differs = |route: &&VpnRibRoute| differs(route.inner_prefix(), route.as_path());
             for rib in self.ribs.values() {
-                prefixes.extend(
-                    rib.iter_slots()
-                        .inspect(|_| self.replacement_checkpoint(false))
-                        .flatten()
-                        .filter(route_differs)
-                        .map(|route| route.prefix),
-                );
+                if let Some(roots) = &roots {
+                    for root in roots {
+                        self.replacement_checkpoint(false);
+                        prefixes.extend(
+                            rib.prefixes_within(root)
+                                .inspect(|_| self.replacement_checkpoint(false))
+                                .filter(|prefix| differs(*prefix, None)),
+                        );
+                    }
+                } else {
+                    prefixes.extend(
+                        rib.iter_slots()
+                            .inspect(|_| self.replacement_checkpoint(false))
+                            .flatten()
+                            .filter(route_differs)
+                            .map(|route| route.prefix),
+                    );
+                }
                 vpn.extend(
                     rib.iter_vpn_slots()
                         .inspect(|_| self.replacement_checkpoint(false))
@@ -4746,13 +4762,15 @@ impl RibManager {
                         .map(|route| route.key().nlri_key),
                 );
             }
-            prefixes.extend(
-                self.loc_rib
-                    .iter()
-                    .inspect(|_| self.replacement_checkpoint(false))
-                    .filter(route_differs)
-                    .map(|route| route.prefix),
-            );
+            if roots.is_none() {
+                prefixes.extend(
+                    self.loc_rib
+                        .iter()
+                        .inspect(|_| self.replacement_checkpoint(false))
+                        .filter(route_differs)
+                        .map(|route| route.prefix),
+                );
+            }
             vpn.extend(
                 self.loc_rib
                     .iter_vpn()
@@ -4766,6 +4784,51 @@ impl RibManager {
             prefixes,
             vpn,
         })
+    }
+
+    /// The prefixes to look under for the unicast routes `changed` can
+    /// affect, none covering another, or `None` when the candidate and
+    /// Loc-RIB walk must run. A lookup reads route prefixes alone, so every
+    /// changed dataset must be a prefix set, and it reads Adj-RIB-In alone,
+    /// so every best route must still have a candidate there: a held
+    /// selection can keep one whose last candidate has left. Looking under
+    /// more roots than the walk has rows would cost more than the walk.
+    pub(in crate::manager) fn dataset_lookup_roots(
+        &self,
+        changed: &[(Arc<DatasetSnapshot>, Arc<DatasetSnapshot>)],
+    ) -> Option<Vec<Prefix>> {
+        if self.selection_deferred_any() || self.release_owns_selection() {
+            return None;
+        }
+        let rows = self.loc_rib.len()
+            + self
+                .ribs
+                .values()
+                .map(AdjRibIn::unicast_slot_count)
+                .sum::<usize>();
+        let limit = rows / self.ribs.len().max(1);
+        let mut roots = Vec::new();
+        for (prior, current) in changed {
+            let (DatasetData::Prefix(prior), DatasetData::Prefix(current)) =
+                (&prior.data, &current.data)
+            else {
+                return None;
+            };
+            roots.extend(
+                prior
+                    .changed_roots(current)
+                    .inspect(|_| self.replacement_checkpoint(false))
+                    .flatten()
+                    .take(limit + 1),
+            );
+            if roots.len() > limit {
+                return None;
+            }
+        }
+        // A covering prefix sorts before everything under it.
+        roots.sort_unstable();
+        roots.dedup_by(|root, kept| prefix_covers(*kept, *root));
+        Some(roots)
     }
 
     /// The peers a dataset re-evaluation of `peers` must reach (every
@@ -6283,9 +6346,9 @@ fn classify_effective_distribution_mode(
 
 /// What a dataset swap provably changes: the re-evaluation targets and
 /// the unicast prefixes and VPN identities whose export verdict differs.
-struct DatasetSwapBound {
+pub(in crate::manager) struct DatasetSwapBound {
     targets: HashSet<PeerId>,
-    prefixes: HashSet<Prefix>,
+    pub(in crate::manager) prefixes: HashSet<Prefix>,
     vpn: HashSet<VpnRouteKey>,
 }
 

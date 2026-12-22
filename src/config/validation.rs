@@ -771,8 +771,10 @@ impl Config {
         self.validate_inner(true)
     }
 
-    /// Validate in-memory mutations that preserve the accepted gRPC credentials.
-    /// Loads, reloads, and full config candidates must use `validate` instead.
+    /// Validate without reading credential files: in-memory mutations that
+    /// preserve the accepted gRPC credentials, and configs that `validate` has
+    /// accepted before. Loads, reloads, and new config candidates must use
+    /// `validate` instead.
     pub(crate) fn validate_structure(&self) -> Result<(), ConfigError> {
         self.validate_inner(false)
     }
@@ -4813,7 +4815,7 @@ pub(crate) mod credential_read_probe {
         });
     }
 
-    pub(super) fn hold(path: &str) {
+    pub(in crate::config) fn hold(path: &str) {
         PROBE.with(|probe| {
             let mut probe = probe.borrow_mut();
             if probe

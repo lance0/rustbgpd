@@ -1320,7 +1320,6 @@ impl PeerManager {
                 {
                     return;
                 }
-                self.learn_dynamic_remote_asn(&peer_key, peer_asn);
                 if let Some(pending) = self
                     .peers
                     .get(&peer_key)
@@ -1350,6 +1349,7 @@ impl PeerManager {
                     .get(&peer_key)
                     .is_some_and(|m| m.session_id() == session_id)
                 {
+                    self.learn_remote_asn(&peer_key, peer_asn);
                     self.retained_dynamic_open_from(&peer_key, peer_asn);
                 }
             }
@@ -1611,14 +1611,16 @@ impl PeerManager {
                         },
                     )
                 };
+                // A session that ran on after its peer was disabled must not
+                // arm the restart: the disable stands.
                 let (pending, restart_seconds) =
                     self.peers
                         .get_mut(&peer_key)
                         .map_or((None, None), |managed| {
-                            managed.enabled = false;
+                            let was_enabled = std::mem::replace(&mut managed.enabled, false);
                             (
                                 managed.pending_inbound.take(),
-                                managed.max_prefix_restart_seconds,
+                                (managed.max_prefix_restart_seconds).filter(|_| was_enabled),
                             )
                         });
                 if self.peers.contains_key(&peer_key) {
@@ -1847,10 +1849,10 @@ impl PeerManager {
             session_id,
             role,
             peer_addr,
-            peer_asn,
             old,
             new,
             teardown_cause,
+            ..
         } = notification;
         let (session_id, role) = (*session_id, *role);
         let Some(peer_key) = self.peer_key_for_session(session_id) else {
@@ -1867,9 +1869,6 @@ impl PeerManager {
             debug!(peer = %peer_addr, session_id, ?role, "ignoring stale StateChanged lifecycle notification");
             return;
         }
-        if let Some(peer_asn) = *peer_asn {
-            self.learn_dynamic_remote_asn(&peer_key, peer_asn);
-        }
         self.note_unnumbered_session_state(&peer_key, *old, *new);
         self.publish_state_lifecycle_event(&peer_key, role, *old, *new, teardown_cause.as_deref());
     }
@@ -1881,11 +1880,13 @@ impl PeerManager {
         }
     }
 
-    fn learn_dynamic_remote_asn(&mut self, peer_key: &PeerKey, peer_asn: u32) {
+    /// Record the AS in the OPEN of `peer_key`'s session. A collision
+    /// candidate's counts only once it is that session.
+    fn learn_remote_asn(&mut self, peer_key: &PeerKey, peer_asn: u32) {
         let Some(managed) = self.peers.get_mut(peer_key).filter(|_| peer_asn != 0) else {
             return;
         };
-        if managed.is_dynamic && managed.remote_asn == 0 {
+        if managed.is_dynamic && managed.remote_asn != peer_asn {
             managed.remote_asn = peer_asn;
             managed.transport_config.peer.remote_asn = peer_asn;
             managed.transport_config.peer.remote_asn_external = false;

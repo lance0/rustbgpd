@@ -995,6 +995,9 @@ pub struct KernelSnapshot {
     /// Per-bridge link info, indexed by bridge name. Used by the probe
     /// pass; the diff function itself does not read this.
     pub links: BTreeMap<String, KernelLinkInfo>,
+    /// BUM uses bridge membership even when there is no single fixed VNI.
+    /// Keep it separate from the legacy FDB and peer-sync port index.
+    pub(crate) bum_vlans: BTreeMap<String, BumVlans>,
     /// VXLAN links by name. Used by ADR-0091 managed-netdev status and
     /// lifecycle to classify desired VXLAN rows and rustbgpd-stamped VXLAN
     /// orphans independently of bridge readiness.
@@ -1017,7 +1020,22 @@ pub struct KernelSnapshot {
     pub link_dump_incomplete: bool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct BumVlans {
+    pub ports: Vec<u32>,
+    pub configured: BTreeSet<u16>,
+    /// VNI -> (bridge VID, VXLAN ifindex) for unambiguous targets only.
+    pub targets: BTreeMap<u32, (u16, u32)>,
+    pub stale: bool,
+}
+
 impl KernelSnapshot {
+    pub(crate) fn hold_bum_port(&self, port: u32) -> bool {
+        self.bum_vlans
+            .values()
+            .any(|v| v.stale && v.ports.contains(&port))
+    }
+
     /// Empty snapshot.
     #[must_use]
     pub fn new() -> Self {

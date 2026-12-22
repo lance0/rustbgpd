@@ -175,6 +175,36 @@ async fn explicit_disable_consumes_pending_max_prefix_restart() {
     assert!(!mgr.peers.get(&key(addr)).unwrap().enabled);
 }
 
+/// A disabled session that has not taken its stop yet can still breach. The
+/// peer latches without a countdown that would start it again.
+#[tokio::test(start_paused = true)]
+async fn breach_after_an_explicit_disable_arms_no_restart() {
+    let mut mgr = test_peer_manager();
+    let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 74));
+    let counters = Arc::new(FakePeerCounters::default());
+    let handle = fake_peer_handle(addr, SessionState::Established, None, counters.clone());
+    insert_test_managed_peer(&mut mgr, addr, handle, false);
+    let managed = mgr.peers.get_mut(&key(addr)).unwrap();
+    managed.max_prefix_restart_seconds = Some(30);
+
+    mgr.disable_peer(key(addr), None).await.unwrap();
+    mgr.handle_session_notification(SessionNotification::MaxPrefixExceeded {
+        session_id: 1,
+        role: rustbgpd_transport::SessionRole::Primary,
+        peer_addr: addr,
+        count: 501,
+        bound: 500,
+        family: Some((Afi::Ipv4, Safi::Unicast)),
+        received: false,
+        path_limit: false,
+    })
+    .await;
+    assert!(mgr.max_prefix_latches[&key(addr)].deadline.is_none());
+    tokio::time::advance(Duration::from_secs(31)).await;
+    mgr.handle_due_max_prefix_restarts().await;
+    assert!(!mgr.peers[&key(addr)].enabled);
+}
+
 /// Load-bearing dynamic-range fence: deleting the accepting range must remove
 /// remaining-time visibility immediately. Omitting delete-time invalidation
 /// leaves the old deadline armed and this assertion red.

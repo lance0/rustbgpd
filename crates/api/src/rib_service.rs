@@ -3127,7 +3127,7 @@ fn scoped_route_to_proto(route: &Route, best: bool, peers: &PeerScope) -> proto:
     }
 }
 
-fn route_to_proto(route: &Route, best: bool) -> proto::Route {
+pub(crate) fn route_to_proto(route: &Route, best: bool) -> proto::Route {
     let mut origin = 0u32;
     let mut as_path = Vec::new();
     // Effective LOCAL_PREF: the attribute value when present, otherwise
