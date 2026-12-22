@@ -19,12 +19,16 @@
 //!   is a barrier, and a new kind is a barrier until it is listed. Context
 //!   of a live session is a barrier too: it changes what later exports see
 //!   without resyncing earlier ones, or resends a table;
+//! - a deleted neighbor's final cleanup (`PeerDeleted`, `ReleasePeer`) is
+//!   passable only behind that neighbor's own session change parked ahead, or
+//!   while its departure is running. It resets the same state as a session
+//!   end, and the rest of its work names only the deleted handle;
 //! - on a large table the message may instead pass queued unicast refresh
 //!   requests and independent routes, but not session changes as well. The
 //!   original request and its coalescing flag stay parked until dispatch;
 //! - none of its prefixes appears in a route message ahead, so cross-source
 //!   order on a shared prefix holds;
-//! - no `PeerUp` or `PeerDown` ahead belongs to a session whose Adj-RIB-In
+//! - no `PeerUp`, `PeerDown` or cleanup ahead belongs to a peer whose Adj-RIB-In
 //!   holds one of its prefixes. Such a message resets that table, which can
 //!   withdraw the winning path for the prefix without naming it, and a
 //!   receiver would then see a different UPDATE sequence.
@@ -109,6 +113,8 @@ enum Parked<'a> {
     /// Session context, naming the session it belongs to.
     Context(PeerId, u64),
     Refresh(PeerId),
+    /// A deleted neighbor's final cleanup.
+    Cleanup(PeerId),
     /// Everything else: nothing behind it may pass.
     Barrier,
 }
@@ -131,6 +137,9 @@ fn classify(update: &RibUpdate, shape: RouteInput) -> Parked<'_> {
             safi: rustbgpd_wire::Safi::Unicast,
             ..
         } => Parked::Refresh(*peer),
+        RibUpdate::PeerDeleted { peer, .. } | RibUpdate::ReleasePeer { peer } => {
+            Parked::Cleanup(*peer)
+        }
         RibUpdate::PeerFamilySendable {
             peer, session_id, ..
         }
@@ -224,7 +233,7 @@ fn route_rows(update: &RibUpdate, shape: RouteInput) -> usize {
 struct Ahead {
     /// Counted session and route messages, by session.
     sessions: FastMap<PeerId, usize>,
-    /// Counted `PeerUp` and `PeerDown` messages, by session.
+    /// Counted `PeerUp`, `PeerDown` and cleanup messages, by session.
     resets: FastMap<PeerId, usize>,
     /// Refreshes can mix with independent route input, not with the
     /// bring-up/teardown lane. Both still count against their own session.
@@ -256,11 +265,14 @@ impl Ahead {
     /// not registered: `live` says whether the session it names is
     /// registered now, and a parked `PeerUp` ahead says it soon will be. A
     /// context change of a live session takes effect for later exports
-    /// without resyncing earlier ones, so nothing may pass it.
+    /// without resyncing earlier ones, so nothing may pass it. A cleanup is
+    /// passable only behind its peer's own session change, or while that peer
+    /// is `departing`.
     fn count(
         &mut self,
         update: &RibUpdate,
         shape: RouteInput,
+        departing: Option<PeerId>,
         live: &impl Fn(PeerId, u64) -> bool,
     ) -> bool {
         match classify(update, shape) {
@@ -281,13 +293,18 @@ impl Ahead {
                 *self.sessions.entry(peer).or_default() += 1;
                 *self.resets.entry(peer).or_default() += 1;
             }
+            Parked::Cleanup(peer) if departing == Some(peer) || self.resets.contains_key(&peer) => {
+                self.session_changes += 1;
+                *self.sessions.entry(peer).or_default() += 1;
+                *self.resets.entry(peer).or_default() += 1;
+            }
             Parked::Context(peer, session)
                 if !live(peer, session) && !self.resets.contains_key(&peer) =>
             {
                 self.session_changes += 1;
                 *self.sessions.entry(peer).or_default() += 1;
             }
-            Parked::Context(..) | Parked::Barrier => {
+            Parked::Context(..) | Parked::Cleanup(_) | Parked::Barrier => {
                 self.barriers += 1;
                 return false;
             }
@@ -310,7 +327,7 @@ impl Ahead {
                 self.refreshes -= 1;
                 forget(&mut self.sessions, &peer);
             }
-            Parked::Reset(peer) => {
+            Parked::Reset(peer) | Parked::Cleanup(peer) => {
                 self.session_changes -= 1;
                 forget(&mut self.sessions, &peer);
                 forget(&mut self.resets, &peer);
@@ -575,7 +592,12 @@ impl ParkedPrimaries {
     /// Uncounted entries are a run at the head (returned heads) and a run
     /// at the tail (the newest messages), so only those two runs are
     /// visited: the cost is the entries counted, not the deque's length.
-    fn count_parked(&mut self, keep: usize, live: &impl Fn(PeerId, u64) -> bool) {
+    fn count_parked(
+        &mut self,
+        keep: usize,
+        departing: Option<PeerId>,
+        live: &impl Fn(PeerId, u64) -> bool,
+    ) {
         if self.uncounted <= keep {
             return;
         }
@@ -596,7 +618,10 @@ impl ParkedPrimaries {
             #[cfg(test)]
             COUNT_VISITS.set(COUNT_VISITS.get() + 1);
             let entry = &mut self.entries[at];
-            entry.indexed = if self.ahead.count(&entry.update, entry.shape, live) {
+            entry.indexed = if self
+                .ahead
+                .count(&entry.update, entry.shape, departing, live)
+            {
                 Indexed::Counted
             } else {
                 Indexed::Barrier
@@ -615,10 +640,11 @@ impl ParkedPrimaries {
     fn decide_tail(
         &mut self,
         ribs: &HashMap<PeerId, AdjRibIn>,
+        departing: Option<PeerId>,
         live: &impl Fn(PeerId, u64) -> bool,
         work: &mut usize,
     ) -> bool {
-        self.count_parked(1, live);
+        self.count_parked(1, departing, live);
         let ahead = self.entries.len() - 1;
         for entry in self.entries.iter_mut().take(ahead) {
             // A long run of refreshes needs no prefix checks. Once the
@@ -673,13 +699,15 @@ impl ParkedPrimaries {
     /// message is only counted, and its rows are hashed when a small UPDATE
     /// from a session with nothing parked arrives behind it. Nothing is read
     /// while the head is itself a small UPDATE, which is not worth passing.
-    /// `live` says whether a session is registered now. On small tables a
+    /// `live` says whether a session is registered now; `departing` is the
+    /// source of the running departure. On small tables a
     /// refresh stops the search before we hash any routes on its account.
     pub(super) fn read_ahead(
         &mut self,
         rx: &mut mpsc::Receiver<RibUpdate>,
         ribs: &HashMap<PeerId, AdjRibIn>,
         large_table: bool,
+        departing: Option<PeerId>,
         live: &impl Fn(PeerId, u64) -> bool,
     ) -> usize {
         self.peek(rx);
@@ -693,7 +721,7 @@ impl ParkedPrimaries {
         // A previously admitted owner can return a head while a candidate
         // waits. Restore the head's counts before checking which lane applies.
         if self.candidate.is_some() || self.tail_pending {
-            self.count_parked(1, live);
+            self.count_parked(1, departing, live);
             if !large_table && self.crosses_refresh() {
                 return 0;
             }
@@ -704,7 +732,7 @@ impl ParkedPrimaries {
             && work < INSPECT_WORK_PER_SEAM
         {
             if self.tail_pending {
-                if !self.decide_tail(ribs, live, &mut work) {
+                if !self.decide_tail(ribs, departing, live, &mut work) {
                     break;
                 }
                 continue;
@@ -712,7 +740,7 @@ impl ParkedPrimaries {
             if self.entries.len() >= PARK_LIMIT || rx.is_empty() {
                 break;
             }
-            self.count_parked(0, live);
+            self.count_parked(0, departing, live);
             if self.ahead.barriers > 0
                 || (self.crosses_refresh() && (!large_table || self.ahead.session_changes != 0))
                 || self.ahead.parked_rows >= PARK_ROW_LIMIT

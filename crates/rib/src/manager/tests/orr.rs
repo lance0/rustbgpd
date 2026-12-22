@@ -1412,6 +1412,84 @@ async fn bgpls_withdrawal_of_all_links_reverts_orr_peers_to_standard_best() {
 
 /// A client that establishes AFTER the routes and topology are in place
 /// gets its per-vantage best in the initial table dump.
+/// The deleted neighbor supplied the topology that places an ORR client's
+/// vantage. An UPDATE that passes its cleanup is ranked as in arrival order.
+#[tokio::test(start_paused = true)]
+async fn an_update_passing_a_topology_suppliers_cleanup_ranks_as_in_arrival_order() {
+    use super::inbound_overtake::{deletion::cleanup, overtakes};
+    let feed = peer_v4(ORR_FEED);
+    let mut tables = Vec::new();
+    for strict in [true, false] {
+        let (tx, rx) = mpsc::channel(64);
+        let cluster = Some(Ipv4Addr::new(10, 255, 0, 1));
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, cluster, BgpMetrics::new());
+        manager.parked.strict_fifo = strict;
+        for source in [ORR_SRC_X, ORR_SRC_Y] {
+            register_orr_source(&tx, source).await;
+        }
+        tx.try_send(registering_peer_up(feed, 0)).unwrap();
+        feed_square_topology(&tx, ORR_FEED).await;
+        let own = (0..12_000)
+            .map(|index| {
+                make_route(
+                    Ipv4Prefix::new(Ipv4Addr::from(0x0a09_0000 + index), 32),
+                    ORR_FEED,
+                )
+            })
+            .collect();
+        announce_unicast(&tx, ORR_FEED, own).await;
+        let x = ibgp_route(orr_prefix(), ORR_SRC_X, orr_nh_x());
+        announce_unicast(&tx, ORR_SRC_X, vec![x]).await;
+        let (out, mut client) = mpsc::channel(4_096);
+        let mut up = registering_peer_up(peer_v4(Ipv4Addr::new(10, 0, 0, 3)), 0);
+        if let RibUpdate::PeerUp {
+            outbound_tx,
+            is_ebgp,
+            route_reflector_client,
+            orr_vantage,
+            sendable_families,
+            ..
+        } = &mut up
+        {
+            *outbound_tx = out;
+            *is_ebgp = false;
+            *route_reflector_client = true;
+            *orr_vantage = Some(vantage_at_node_b());
+            *sendable_families = ipv4_sendable();
+        }
+        tx.try_send(up).unwrap();
+        while let Ok(update) = manager.rx.try_recv() {
+            manager.handle_update(update);
+            drain_route_chunks(&mut manager);
+        }
+        manager.handle_update(RibUpdate::PeerDown {
+            peer: feed,
+            session_id: 0,
+        });
+        for update in cleanup(feed) {
+            tx.try_send(update).unwrap();
+        }
+        let y = ibgp_route(orr_prefix(), ORR_SRC_Y, orr_nh_y());
+        announce_unicast(&tx, ORR_SRC_Y, vec![y]).await;
+        let actor = tokio::spawn(manager.run_actor());
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        drop(tx);
+        let manager = actor.await.unwrap();
+        let passed: f64 = overtakes(&manager).iter().map(|(_, count)| count).sum();
+        assert!(
+            (passed > 0.0) != strict,
+            "{passed} overtakes, strict: {strict}"
+        );
+        let table: BTreeMap<_, _> = drain_final_unicast(&mut client)
+            .into_iter()
+            .map(|(key, route)| (key, route.next_hop))
+            .collect();
+        tables.push(table);
+    }
+    assert!(tables[0].contains_key(&orr_prefix_key()));
+    assert_eq!(tables[0], tables[1]);
+}
+
 #[tokio::test]
 async fn orr_client_initial_dump_gets_vantage_best() {
     let (tx, handle) = orr_rr_manager().await;
