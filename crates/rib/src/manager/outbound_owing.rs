@@ -2478,6 +2478,15 @@ impl RibManager {
     /// Owe `peer` the keys of the next page of its first table, once it was
     /// sent the last. Returns whether a page was read.
     fn take_first_table_page(&mut self, peer: PeerId) -> bool {
+        // Growth moves buckets a few times. Compaction could go on moving them,
+        // and later joins wait behind this one: use the scan's shared budget.
+        if self.loc_rib.first_table_rewinds(peer)
+            >= super::first_group_build::BEHIND_TURNS_BEFORE_SEAL
+        {
+            self.end_first_table(peer, PacedFallbackCause::Lag);
+            self.mark_outbound_dirty(peer);
+            return false;
+        }
         let Some(owing) = self.owing(peer) else {
             return false;
         };

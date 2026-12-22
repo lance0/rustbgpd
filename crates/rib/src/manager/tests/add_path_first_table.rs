@@ -1,6 +1,8 @@
-//! An Add-Path client's first table is sent in pages: no actor poll reads
-//! more than one page of prefixes, however large the table and however many
-//! clients join together.
+//! An Add-Path client's first table is sent in pages: no step of the drain
+//! reads more than one page of prefixes, however large the table and however
+//! many clients join together. In production an actor poll runs steps until
+//! about 25 ms are spent. These tests set that budget to zero, so that a poll
+//! is one step.
 
 use std::future::{Future, poll_fn};
 use std::task::Poll;
@@ -21,7 +23,7 @@ fn prefix(index: usize) -> Ipv4Prefix {
 }
 
 /// A manager holding `routes` prefixes with [`SOURCES`] paths each. One actor
-/// poll runs one unit of work, so the counts do not depend on the host.
+/// poll runs one step, so the counts do not depend on the host.
 fn seeded(rx: mpsc::Receiver<RibUpdate>, routes: usize) -> RibManager {
     let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
     manager.initial_dump_defer_min_routes = 1;
@@ -78,8 +80,8 @@ impl Client {
 
 /// Join `clients` at once. Every client receives its exact table, then one
 /// End-of-RIB, and no part of it falls back to another path. Returns the most
-/// candidate paths one actor poll read, and how many tables' worth of paths
-/// were read by the time half the clients had theirs.
+/// candidate paths one step read, and how many tables' worth of paths were
+/// read by the time half the clients had theirs.
 async fn join_at_once(routes: usize, clients: u8) -> (usize, f64) {
     let (tx, rx) = mpsc::channel(usize::from(clients));
     let manager = seeded(rx, routes);
@@ -129,17 +131,22 @@ async fn join_at_once(routes: usize, clients: u8) -> (usize, f64) {
         assert_eq!(prefixes.len(), routes);
     }
     assert_paced_fallbacks(&metrics, &[]);
+    // Every client's table was read once: the counter counts.
+    assert_eq!(
+        read() - started,
+        usize::from(clients) * routes * usize::from(SOURCES)
+    );
     #[expect(clippy::cast_precision_loss, reason = "small test counts")]
     let median_tables =
         finished[usize::from(clients) / 2 - 1] as f64 / (routes * usize::from(SOURCES)) as f64;
     (peak, median_tables)
 }
 
-/// No poll reads more than one page, however large the table and however many
+/// No step reads more than one page, however large the table and however many
 /// clients join. The tables go out in join order: half the clients have
 /// theirs after half the work, as when each goes out in one turn.
 #[tokio::test(start_paused = true)]
-async fn an_add_path_first_table_reads_one_page_per_poll() {
+async fn an_add_path_first_table_reads_one_page_per_step() {
     let page = REGISTRATION_PAGE_SIZE * usize::from(SOURCES);
     let mut joins = Vec::new();
     for (pages, clients) in [(4, 8), (4, 32), (8, 8)] {
@@ -151,8 +158,8 @@ async fn an_add_path_first_table_reads_one_page_per_poll() {
         joins
             .iter()
             .all(|&(_, clients, peak, tables)| peak <= page && tables <= f64::from(clients) / 2.0),
-        "(routes, clients, most paths in a poll, tables read by the median finish), \
-         at most {page} paths a poll and in join order: {joins:?}"
+        "(routes, clients, most paths in a step, tables read by the median finish), \
+         at most {page} paths a step and in join order: {joins:?}"
     );
 }
 
@@ -706,6 +713,37 @@ fn a_hold_of_another_family_leaves_the_table_alone() {
     rig.assert_as_one_turn(LIMIT);
 }
 
+/// Inserts that keep moving the Loc-RIB's buckets start the scan's shard over.
+/// Once that spent the scan's budget the table goes out in one turn, and the
+/// clients behind it get theirs.
+#[test]
+fn a_table_whose_buckets_keep_moving_ends_in_one_turn() {
+    use crate::manager::first_group_build::BEHIND_TURNS_BEFORE_SEAL;
+    let mut rig = Rig::paged();
+    let (outbound_tx, mut behind) = mpsc::channel(4096);
+    rig.manager
+        .handle_update(add_path_peer_up(2, LIMIT, outbound_tx));
+    let peer = rig.peer;
+    let rewinds = |rig: &mut Rig, count| rig.manager.loc_rib.set_first_table_rewinds(peer, count);
+    rewinds(&mut rig, BEHIND_TURNS_BEFORE_SEAL - 1);
+    rig.tick();
+    assert!(rig.open());
+    for _ in 0..4 {
+        rewinds(&mut rig, BEHIND_TURNS_BEFORE_SEAL);
+        rig.tick();
+        if !rig.open() {
+            break;
+        }
+    }
+    assert!(!rig.open(), "the scan goes on");
+    rig.finish();
+    assert_paced_fallbacks(&rig.manager.metrics, &[("initial_replay", "lag", 1.0)]);
+    let sent: Vec<_> = std::iter::from_fn(|| behind.try_recv().ok()).collect();
+    let rows: usize = sent.iter().map(|update| update.announce.len()).sum();
+    assert_eq!(rows, TABLE * LIMIT as usize);
+    rig.assert_as_one_turn(LIMIT);
+}
+
 /// A client that leaves or reconnects takes its scan with it. The new
 /// session gets a whole table of its own.
 #[test]
@@ -874,11 +912,20 @@ fn a_stopped_reader_falls_back_once_the_change_log_passes_it() {
 #[test]
 fn an_uncapped_table_is_not_sent_a_prefix_at_a_time() {
     let mut rig = Rig::join(1, u32::MAX);
-    let mut updates = 0;
+    assert!(
+        rig.open() && rig.rows.is_empty(),
+        "nothing went out at once"
+    );
+    let (mut updates, mut rows, mut markers) = (0, 0, 0);
     while rig.manager.owing(rig.peer).is_some() {
         rig.manager.resync_dirty_peers_bounded();
-        updates += std::iter::from_fn(|| rig.output.try_recv().ok()).count();
+        while let Ok(update) = rig.output.try_recv() {
+            updates += 1;
+            rows += update.announce.len();
+            markers += update.end_of_rib.len();
+        }
     }
+    assert_eq!((rows, markers), (TABLE * usize::from(SOURCES), 1));
     let pages = 2 * TABLE / REGISTRATION_PAGE_SIZE;
     assert!(updates <= 2 * pages + 2, "{updates} updates");
 }
