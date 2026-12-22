@@ -330,31 +330,27 @@ async fn source_that_flaps_before_its_end_of_rib_is_waited_for_again() {
 #[tokio::test(start_paused = true)]
 async fn source_that_flaps_after_the_limit_is_not_waited_for() {
     let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
-    // The first round only registers the log line. A line another test's
-    // thread registers later, without a subscriber, stays off for this one.
     for (elapsed, sent, named) in [
-        (LIMIT, vec![V4], None),
-        (LIMIT, vec![V4], Some(vec![X.to_string()])),
-        (LIMIT.checked_sub(MS).unwrap(), vec![], Some(vec![])),
+        (LIMIT, vec![V4], vec![X.to_string()]),
+        (LIMIT.checked_sub(MS).unwrap(), vec![], vec![]),
     ] {
         let mut manager = planned(vec![source(X, &[V4])]);
         let mut helper = up(&mut manager, HELPER, 1, helper_only());
         let _x = up(&mut manager, X, 1, open(&[V4]));
         after(&mut manager, elapsed).await;
         assert_eq!(eors(&mut manager, &mut helper), []);
-        let subscriber = CaptureSubscriber {
+        captured.lock().unwrap().clear();
+        let capture = CaptureSubscriber {
             level: tracing::Level::WARN,
             events: Arc::clone(&captured),
-        };
-        captured.lock().unwrap().clear();
-        tracing::subscriber::with_default(subscriber, || {
-            tracing::callsite::rebuild_interest_cache();
-            down(&mut manager, X, 1);
-        });
+        }
+        .scoped();
+        down(&mut manager, X, 1);
+        drop(capture);
         let events = captured.lock().unwrap();
         let neighbors = |event: &CapturedFields| event.0.get("neighbors").cloned();
         let logged: Vec<_> = events.iter().filter_map(neighbors).collect();
-        assert!(named.is_none_or(|named| logged == named), "{events:?}");
+        assert_eq!(logged, named, "{events:?}");
         assert_eq!(eors(&mut manager, &mut helper), sent);
     }
 }
