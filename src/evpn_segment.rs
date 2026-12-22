@@ -2077,7 +2077,9 @@ fn decode_df_election_extcomm(attrs: &[PathAttribute]) -> Option<(u32, bool, DfA
     // subtype 0x06, carrying RSV(3 bits), DF Alg(5 bits), bitmap(16
     // bits), and algorithm-specific trailing bytes. Decode is
     // best-effort — unrecognized extcomms fall back to defaults at
-    // the call site.
+    // the call site. So do several DF Election extcomms on one route,
+    // which RFC 8584 §2.2 reads as the default algorithm.
+    let mut decoded = None;
     for attr in attrs {
         let Some(ecs) = attr.extended_communities() else {
             continue;
@@ -2089,11 +2091,13 @@ fn decode_df_election_extcomm(attrs: &[PathAttribute]) -> Option<(u32, bool, DfA
                     .preference
                     .map_or(crate::config::DEFAULT_DF_PREFERENCE, u32::from);
                 let dont_preempt = (df.capabilities & 0x8000) != 0;
-                return Some((pref, dont_preempt, alg));
+                if decoded.replace((pref, dont_preempt, alg)).is_some() {
+                    return None;
+                }
             }
         }
     }
-    None
+    decoded
 }
 
 fn type4_es_extcomms(
@@ -7992,5 +7996,18 @@ mod tests {
             }]
         );
         actor.finish().await;
+    }
+
+    /// RFC 8584 section 2.2: several DF Election communities on one route
+    /// mean the default algorithm without capabilities.
+    #[test]
+    fn repeated_df_election_communities_mean_the_default_algorithm() {
+        let attrs = [PathAttribute::ExtendedCommunities(vec![
+            ExtendedCommunity::df_election(2, 0x8000, Some(200)),
+            ExtendedCommunity::df_election(1, 0, None),
+        ])];
+        let algorithm = decode_df_election_extcomm(&attrs)
+            .map_or(DfAlgorithm::DefaultModulo, |(_, _, algorithm)| algorithm);
+        assert_eq!(algorithm, DfAlgorithm::DefaultModulo);
     }
 }
