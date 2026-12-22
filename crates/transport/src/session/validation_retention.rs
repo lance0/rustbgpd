@@ -1191,7 +1191,7 @@ impl PeerSession {
         let count = self
             .validation_retention
             .as_ref()
-            .filter(|store| store.rule == RetentionRule::All)
+            .filter(|_| self.config.retain_pre_policy)
             .map(|store| store.held(Afi::Ipv4) + store.held(Afi::Ipv6));
         if count == self.retained_routes_published
             || self.retained_routes_published.is_none()
