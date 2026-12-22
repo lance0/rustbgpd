@@ -8525,8 +8525,19 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             return;
         }
         let mut failures = std::mem::take(&mut self.state.vlan_bum_failures);
-        let undecided: BTreeSet<_> = undecided.iter().map(|&(_, vni)| vni).collect();
-        failures.retain(|vni, _| undecided.contains(vni));
+        let mut unknown: BTreeSet<_> = undecided.iter().map(|&(_, vni)| vni).collect();
+        if snapshot.link_dump_incomplete {
+            // The list can lack a port unnoticed, unless the segment acts only
+            // on the port that it names.
+            unknown.extend(rows.iter().filter_map(|row| {
+                let entry = intent.bum_enforcement.get(row.esi, row.vni)?;
+                let port = entry.port.as_ref();
+                let port = port.and_then(|name| snapshot.bridge_ports.get(name));
+                let own = port.is_some_and(|port| row.ce_port_ifindexes == [port.ifindex]);
+                (!own).then_some(row.vni)
+            }));
+        }
+        failures.retain(|vni, _| unknown.contains(vni));
         for row in rows {
             if intent
                 .instances
@@ -18975,6 +18986,32 @@ mod accepted_probe_tests {
                 .matches(crate::BumPortFlags::allow_all())
         }
 
+        /// Take a port out of the lists.
+        fn hide(&self, name: &str, ifindex: u32) {
+            let shown = self.handle.kernel_snapshot();
+            self.handle.remove_bridge_port(name);
+            let mut links = shown.links;
+            let rows = &mut links.get_mut("br100").unwrap().port_vlan_inventory;
+            rows.retain(|row| row.ifindex != ifindex);
+            self.handle.set_links(links);
+            let mut vlans = shown.bum_vlans["br100"].clone();
+            vlans.ports.retain(|&port| port != ifindex);
+            self.handle
+                .set_vlan_bum_fixture("br100", vlans, Self::mac());
+        }
+
+        /// The segment of VLAN 10 names no interface: it covers both ports.
+        fn unbind(&self) {
+            self.intent.send_modify(|intent| {
+                Arc::make_mut(&mut Arc::make_mut(intent).bum_enforcement).insert(
+                    rustbgpd_evpn::EthernetSegmentIdentifier::new([1; 10]),
+                    vni(100),
+                    rustbgpd_evpn::DfRole::NonDf,
+                    "br100".into(),
+                );
+            });
+        }
+
         fn vlans(&self, port: u32, vids: &[u16]) {
             let mut links = self.handle.kernel_snapshot().links;
             let link = links.get_mut("br100").unwrap();
@@ -19100,16 +19137,7 @@ mod accepted_probe_tests {
         f.segment(3, 100, NonDf, "host");
         f.pass(true).await;
         let shown = f.handle.kernel_snapshot();
-
-        f.handle.remove_bridge_port("host");
-        let mut links = shown.links.clone();
-        let rows = &mut links.get_mut("br100").unwrap().port_vlan_inventory;
-        rows.retain(|row| row.ifindex != 8);
-        f.handle.set_links(links);
-        let mut vlans = shown.bum_vlans["br100"].clone();
-        vlans.ports.retain(|&port| port != 8);
-        f.handle
-            .set_vlan_bum_fixture("br100", vlans, VlanBumFixture::mac());
+        f.hide("host", 8);
         f.handle.set_link_dump_incomplete(true);
         for (role, ready) in [(NonDf, true), (Df, false), (NonDf, false)] {
             f.segment(1, 200, role, "ce");
@@ -19137,27 +19165,40 @@ mod accepted_probe_tests {
         assert_eq!(f.actor.state.inventory_retry.earliest_due(), None);
     }
 
+    /// A segment without an interface covers two ports. The list lacks the one
+    /// with a conflict, and nothing in it says so.
+    #[tokio::test(start_paused = true)]
+    async fn vlan_bum_unbound_segment_keeps_a_failure_on_an_unseen_port() {
+        let mut f = VlanBumFixture::new(true);
+        f.vlans(7, &[10, 20]);
+        f.vlans(8, &[10]);
+        f.unbind();
+        f.pass(false).await;
+        f.hide("ce", 7);
+        f.handle.set_link_dump_incomplete(true);
+        f.pass(false).await;
+        // A complete list proves that the port is gone.
+        f.handle.set_link_dump_incomplete(false);
+        f.pass(true).await;
+        f.handle.set_link_dump_incomplete(true);
+        f.pass(true).await;
+    }
+
     /// The vote of VLAN 20 on one port of a segment may be hidden. A failed
     /// write on its other port is known, and so is a conflict with a VLAN that
     /// has no instance and thus no vote.
     #[tokio::test(start_paused = true)]
     async fn vlan_bum_undecided_port_does_not_mask_a_known_failure() {
         for (vids, reason) in [
-            ([10, 20], None),
-            ([10, 20], Some("not confirmed")),
-            ([1, 10], Some("VLAN 1 ")),
+            (&[10, 20][..], None),
+            (&[10, 20], Some("not confirmed")),
+            (&[1, 10], Some("VLAN 1 ")),
+            (&[10, 20, 30], Some("VLAN 30 ")),
         ] {
             let mut f = VlanBumFixture::new(true);
-            f.vlans(7, &vids);
+            f.vlans(7, vids);
             f.vlans(8, &[10]);
-            f.intent.send_modify(|intent| {
-                Arc::make_mut(&mut Arc::make_mut(intent).bum_enforcement).insert(
-                    rustbgpd_evpn::EthernetSegmentIdentifier::new([1; 10]),
-                    vni(100),
-                    rustbgpd_evpn::DfRole::NonDf,
-                    "br100".into(),
-                );
-            });
+            f.unbind();
             f.handle.set_link_dump_incomplete(true);
             if reason == Some("not confirmed") {
                 f.handle.inject_failure_other(

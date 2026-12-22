@@ -288,9 +288,11 @@ impl BumResolution {
             // Configured VLANs without a vote on this port must still
             // forward. A bound AC also owns its non-EVPN VLANs (often 1).
             let conflict = forward.or_else(|| {
-                members.iter().copied().find(|vid| {
-                    !suppress.contains(vid) && (!bound || vlans.configured.contains(vid))
-                })
+                // One without an instance first: its need is certain.
+                let needs = members.difference(&suppress).copied();
+                needs
+                    .filter(|vid| !bound || vlans.configured.contains(vid))
+                    .min_by_key(|vid| vlans.configured.contains(vid))
             });
             let Some(vid) = conflict else {
                 self.extra_vlans.extend(
