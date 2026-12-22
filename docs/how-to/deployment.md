@@ -113,6 +113,7 @@ share/systemd/rustbgpd.service          hardened systemd unit
 share/systemd/rustbgpd@.service         opt-in per-handle systemd unit
 share/systemd/rustbgpd-dataplane.conf   opt-in CAP_NET_ADMIN drop-in
 share/systemd/rustbgpd-unnumbered.conf  opt-in CAP_NET_RAW drop-in
+share/systemd/rustbgpd-container.service host-network container unit
 share/monitoring/rustbgpd-overview.json Grafana overview dashboard
 share/monitoring/rustbgpd-evpn.json     Alpha EVPN Grafana dashboard
 share/monitoring/rustbgpd-alerts.yml    Prometheus alert rules
@@ -358,7 +359,10 @@ sudo systemctl enable --now rustbgpd
 The kernel-dataplane capability drop-in ships as documentation at
 `/usr/share/doc/rustbgpd/examples/rustbgpd-dataplane.conf`; copy it
 into `/etc/systemd/system/rustbgpd.service.d/` only for deployments
-that program the kernel (see below). `/etc/rustbgpd` is packaged as
+that program the kernel (see below). The host-network container unit ships
+as documentation at
+`/usr/share/doc/rustbgpd/examples/rustbgpd-container.service`.
+`/etc/rustbgpd` is packaged as
 `0750 rustbgpd:rustbgpd` (owned by the service user, with no group or
 other write) because the commit-confirmed v3 journal requires a private
 daemon-owned parent directory (`uid == euid`, `mode & 0o022 == 0`), and
@@ -1070,21 +1074,31 @@ For a systemd-supervised container, follow these steps in order:
    sudo chown -R 999:999 /etc/rustbgpd /var/lib/rustbgpd
    ```
 
-5. Install the new unit file. The release tarball and packages do not carry
-   this example; take `examples/systemd/rustbgpd-container.service` from the
-   rustbgpd source tree at the release tag you are installing, or from a
-   source checkout of that tag. For example, with `<release-tag>` set to that
-   tag:
+5. Install the new unit file. From v0.89.0 the release tarball carries it at
+   `share/systemd/rustbgpd-container.service` (the `.deb` and `.rpm` also ship
+   it as documentation at
+   `/usr/share/doc/rustbgpd/examples/rustbgpd-container.service`). Extract
+   that file from the tarball you are installing and install it; the example
+   below uses `rustbgpd-linux-amd64.tar.gz`:
+
+   ```sh
+   tmp=$(mktemp -d)
+   tar -xzf rustbgpd-linux-amd64.tar.gz -C "$tmp" \
+     share/systemd/rustbgpd-container.service
+   sudo install -m 0644 "$tmp/share/systemd/rustbgpd-container.service" \
+     /etc/systemd/system/rustbgpd-container.service
+   rm -rf "$tmp"
+   ```
+
+   The source tag remains the alternative: install
+   `examples/systemd/rustbgpd-container.service` from a checkout of the
+   release tag, or fetch it directly with `<release-tag>` set to that tag:
 
    ```sh
    sudo curl -fsSL -o /etc/systemd/system/rustbgpd-container.service \
      https://raw.githubusercontent.com/lance0/rustbgpd/<release-tag>/examples/systemd/rustbgpd-container.service
    sudo chmod 0644 /etc/systemd/system/rustbgpd-container.service
    ```
-
-   From a checkout of that tag, use
-   `sudo install -m 0644 examples/systemd/rustbgpd-container.service /etc/systemd/system/rustbgpd-container.service`
-   instead.
 
    If you edited the old installed unit instead of replacing it, change
    `EnvironmentFile=/etc/rustbgpd/rustbgpd-container.env` to
@@ -1170,9 +1184,10 @@ a systemd-supervised host-network container:
    sudo chown -R root:root /etc/rustbgpd /var/lib/rustbgpd
    ```
 
-4. Restore the v0.88.0 unit file from the v0.88.0 source tag, or reverse the
-   line changes in step 5 above (remove the setpriv flags/capabilities and
-   `--entrypoint`, set `--user=root`, and point `EnvironmentFile` back to
+4. Restore the v0.88.0 unit file from the v0.88.0 source tag (the v0.88.0
+   tarball has no such file), or reverse the line changes in step 5 above
+   (remove the setpriv flags/capabilities and `--entrypoint`, set
+   `--user=root`, and point `EnvironmentFile` back to
    `/etc/rustbgpd/rustbgpd-container.env`):
 
    ```sh

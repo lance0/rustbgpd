@@ -1,9 +1,10 @@
 ### Upgrade notes
 
 - The host-network container unit file changed and must be replaced before
-  restarting: install `examples/systemd/rustbgpd-container.service` from the
-  release tag's source tree (the publication tarball and packages omit this
-  example). The new unit reads `/etc/default/rustbgpd-container` and starts
+  restarting: from v0.89.0 install `share/systemd/rustbgpd-container.service`
+  from the release tarball, or `examples/systemd/rustbgpd-container.service`
+  from the release tag's source tree; the v0.88.0 tarball has no such file.
+  The new unit reads `/etc/default/rustbgpd-container` and starts
   the container as root only to hand over to uid/gid 999 with `setpriv`. Stop
   the service, move `/etc/rustbgpd/rustbgpd-container.env` to
   `/etc/default/rustbgpd-container` (`root:root`, mode 0644), remove the old
