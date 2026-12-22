@@ -121,10 +121,6 @@ pub struct ChainStatementTrace {
 /// path. `None` / empty chains return `Permit` with no steps, matching
 /// `evaluate_chain_with_attribution`'s implicit-permit contract.
 #[must_use]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one walk mirroring the live chain walk member by member; splitting would decouple them"
-)]
 pub fn explain_chain_statements(
     chain: Option<&PolicyChain>,
     ctx: &RouteContext<'_>,
@@ -136,6 +132,16 @@ pub fn explain_chain_statements(
         };
     };
 
+    // The trace walks donor tables separately, unlike the merged live
+    // chain. A publication between members invalidates the entire trace.
+    crate::datasets::consistent(|_| trace_chain(chain, ctx))
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one walk mirroring the live chain walk member by member; splitting would decouple them"
+)]
+fn trace_chain(chain: &PolicyChain, ctx: &RouteContext<'_>) -> ChainStatementTrace {
     let mut steps = Vec::new();
     // LAN-303: the trace walk meters loop fuel exactly like the live
     // evaluation — one budget across the whole chain walk.

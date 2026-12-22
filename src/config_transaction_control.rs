@@ -793,7 +793,7 @@ impl ConfigTransactionController {
     }
 
     #[cfg(test)]
-    async fn apply(
+    pub(crate) async fn apply(
         self,
         request: proto::ApplyConfigTransactionRequest,
     ) -> Result<proto::ConfigTransactionApplyResponse, ConfigTransactionApplyError> {
@@ -1323,7 +1323,7 @@ impl ConfigTransactionController {
     }
 
     #[cfg(test)]
-    async fn confirm(
+    pub(crate) async fn confirm(
         self,
         request: proto::ConfirmConfigTransactionRequest,
     ) -> Result<proto::ConfirmConfigTransactionResponse, ConfigTransactionApplyError> {
@@ -1398,7 +1398,7 @@ impl ConfigTransactionController {
     }
 
     #[cfg(test)]
-    async fn abort(
+    pub(crate) async fn abort(
         self,
         request: proto::AbortConfigTransactionRequest,
     ) -> Result<proto::AbortConfigTransactionResponse, ConfigTransactionApplyError> {

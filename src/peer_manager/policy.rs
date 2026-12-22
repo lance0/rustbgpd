@@ -5419,9 +5419,10 @@ impl PeerManager {
 
     /// Apply a live-impact transaction that may include static neighbors and
     /// dynamic ranges. Dynamic ranges are expanded inside the peer manager
-    /// against the accepted-range attribution captured on each live dynamic
-    /// peer, then the full concrete target list is committed by the existing
-    /// rollback-capable resolved-policy snapshot path.
+    /// to the live dynamic peers of their groups
+    /// ([`Self::dynamic_policy_deltas`]), then the full concrete target list
+    /// is committed by the existing rollback-capable resolved-policy snapshot
+    /// path.
     pub(super) async fn apply_policy_impact_snapshot(
         &mut self,
         static_targets: Vec<ResolvedPeerPolicy>,
@@ -5478,81 +5479,44 @@ impl PeerManager {
                 Some(target)
             })
             .collect();
-        let mut dynamic_targets = self
-            .resolve_dynamic_policy_targets(dynamic_ranges)
-            .map_err(PolicySnapshotApplyError::NoEffect)?;
-        targets.append(&mut dynamic_targets);
+        if !dynamic_ranges.is_empty() {
+            let groups: BTreeSet<_> = (dynamic_ranges.iter())
+                .map(|range| range.peer_group.as_str())
+                .collect();
+            targets.extend(
+                self.dynamic_policy_deltas(&self.current_config, |group| groups.contains(group))
+                    .map_err(PolicySnapshotFailure::into_apply_error)?,
+            );
+        }
         Ok(targets)
     }
 
-    fn resolve_dynamic_policy_targets(
+    /// The live dynamic members of the groups `in_scope` admits whose chains
+    /// are not the ones `config` gives them. A range has no policy of its own
+    /// and its members can outlive it, so a member is found by the group it
+    /// was accepted into. One whose session settings wait for a reconnect
+    /// keeps its chains until then.
+    pub(super) fn dynamic_policy_deltas(
         &self,
-        dynamic_ranges: &[DynamicRangeTarget],
-    ) -> Result<Vec<ResolvedPeerPolicy>, String> {
-        if dynamic_ranges.is_empty() {
+        config: &Config,
+        in_scope: impl Fn(&str) -> bool,
+    ) -> Result<Vec<ResolvedPeerPolicy>, PolicySnapshotFailure> {
+        let mut members: Vec<PeerKey> = (self.peers.iter())
+            .filter(|(_, managed)| {
+                managed.is_dynamic && managed.peer_group.as_deref().is_some_and(&in_scope)
+            })
+            .map(|(peer, _)| peer.clone())
+            .collect();
+        if members.is_empty() {
             return Ok(Vec::new());
         }
-
-        let mut peer_keys: Vec<PeerKey> = self.peers.keys().cloned().collect();
-        peer_keys.sort();
-        let mut targets = Vec::new();
-        for peer_key in peer_keys {
-            let Some(managed) = self.peers.get(&peer_key) else {
-                continue;
-            };
-            if !managed.is_dynamic {
-                continue;
-            }
-            let Some(accepted) = managed.accepted_dynamic_range.as_ref() else {
-                continue;
-            };
-            let Some(target_range) = dynamic_ranges.iter().find(|target| {
-                target.addr == accepted.addr
-                    && target.prefix_len == accepted.prefix_len
-                    && target.peer_group == accepted.peer_group
-            }) else {
-                continue;
-            };
-            let Some(group) = self
-                .current_config
-                .peer_groups
-                .get(&target_range.peer_group)
-            else {
-                return Err(format!(
-                    "dynamic range {}/{} references missing peer_group {:?}",
-                    target_range.addr, target_range.prefix_len, target_range.peer_group
-                ));
-            };
-            let resolved = self
-                .current_config
-                .resolve_dynamic_neighbor(
-                    peer_key.address,
-                    managed.remote_asn,
-                    &managed.description,
-                    group,
-                    &target_range.peer_group,
-                    // `managed.remote_asn` is the ASN learned from OPEN, which
-                    // may have replaced an accept-any range's sentinel. Feed
-                    // the pinned classification back in so a range-targeted
-                    // edit cannot re-resolve a governed session as iBGP.
-                    managed.rfc8212_external,
-                )
-                .map_err(|error| {
-                    format!(
-                        "failed to resolve dynamic peer {} for range {}/{}: {error}",
-                        peer_key, target_range.addr, target_range.prefix_len
-                    )
-                })?;
-            if managed.dynamic_policy_deferred(&self.current_config, false) {
-                continue;
-            }
-            targets.push(ResolvedPeerPolicy {
-                address: peer_key.address,
-                interface: peer_key.interface.clone(),
-                import_policy: resolved.import_policy,
-                export_policy: resolved.export_policy,
-            });
-        }
+        members.sort();
+        let mut targets = self.resolve_catalog_targets(config, members, None)?;
+        targets.retain(|target| {
+            let peer = PeerKey::new(target.address, target.interface.clone());
+            !self.peers[&peer]
+                .policy_settled(target.import_policy.as_ref(), target.export_policy.as_ref())
+        });
         Ok(targets)
     }
 
@@ -9500,16 +9464,18 @@ impl PeerManager {
             {
                 return failure.into_owned_outcome();
             }
-            let policy_priors = match self.apply_interface_only_policy_deltas(&next_config).await {
+            // The cohort carries the group's dynamic members.
+            let policy_priors = match self
+                .apply_group_policy_deltas(&next_config, Vec::new())
+                .await
+            {
                 Ok(priors) => priors,
                 Err(failure) => return failure.into_owned_outcome(),
             };
             let outcome = self
                 .apply_peer_group_hot_change(event, next_config, &name, cohort)
                 .await;
-            return self
-                .settle_interface_only_policies(policy_priors, outcome)
-                .await;
+            return self.settle_group_policies(policy_priors, outcome).await;
         }
 
         // Install before the first live policy edit or delete/re-add. A
@@ -9607,9 +9573,22 @@ impl PeerManager {
             targets.push(Self::peer_manager_config_from_resolved(resolved, false));
         }
 
-        // ADR-0142: interface-only members that will not rebind take their
-        // new chains live first; a static-member failure puts them back.
-        let policy_priors = match self.apply_interface_only_policy_deltas(&next_config).await {
+        // Interface-only members that will not rebind (ADR-0142) and dynamic
+        // members with nothing to reconnect for take their new chains live
+        // first; a static-member failure puts them back.
+        let dynamic_members = match &event {
+            ConfigEvent::SetPeerGroup { name, .. } => {
+                match self.dynamic_policy_deltas(&next_config, |group| group == name) {
+                    Ok(members) => members,
+                    Err(failure) => return failure.into_owned_outcome(),
+                }
+            }
+            _ => Vec::new(),
+        };
+        let policy_priors = match self
+            .apply_group_policy_deltas(&next_config, dynamic_members)
+            .await
+        {
             Ok(priors) => priors,
             Err(failure) => return failure.into_owned_outcome(),
         };
@@ -9631,9 +9610,7 @@ impl PeerManager {
         let priors = match reshaped {
             Ok(priors) => priors,
             Err(outcome) => {
-                return self
-                    .settle_interface_only_policies(policy_priors, outcome)
-                    .await;
+                return self.settle_group_policies(policy_priors, outcome).await;
             }
         };
 
@@ -9649,17 +9626,19 @@ impl PeerManager {
             self.sync_dynamic_max_prefix_restart_for_group(name);
         }
         self.reconcile_stale_dynamic_max_prefix_restarts();
-        self.publish_policy_config_event(&event, priors.len());
+        // The two sets are disjoint: the reshape skips both kinds of member
+        // that took their policies above.
+        self.publish_policy_config_event(&event, policy_priors.len() + priors.len());
         OwnedCatalogMutationOutcome::Success
     }
 
     /// Every exit of a typed peer-group edit between
-    /// [`Self::apply_interface_only_policy_deltas`] and adopting the
+    /// [`Self::apply_group_policy_deltas`] and adopting the
     /// candidate goes through here. A
-    /// failure gives the interface-only members their prior chains back: a
+    /// failure gives the members it moved their prior chains back: a
     /// clean rejection becomes compensated, since the deltas had an effect,
     /// and a failed restore or an already ambiguous outcome is ambiguous.
-    async fn settle_interface_only_policies(
+    async fn settle_group_policies(
         &mut self,
         priors: Vec<ResolvedPeerPolicy>,
         outcome: OwnedCatalogMutationOutcome,
@@ -9671,14 +9650,14 @@ impl PeerManager {
                 let reads = OperatorReadAdmission::Fenced {
                     reason: "an ambiguous peer-group edit can leave a numbered member's session and stored settings disagreeing",
                 };
-                self.restore_interface_only_policies(priors, reads).await;
+                self.restore_group_policies(priors, reads).await;
                 return OwnedCatalogMutationOutcome::CompensationAmbiguous(error);
             }
             OwnedCatalogMutationOutcome::RejectedNoEffect(error)
             | OwnedCatalogMutationOutcome::FullyCompensated(error) => error,
         };
         if self
-            .restore_interface_only_policies(priors, OperatorReadAdmission::Served)
+            .restore_group_policies(priors, OperatorReadAdmission::Served)
             .await
         {
             OwnedCatalogMutationOutcome::FullyCompensated(error)

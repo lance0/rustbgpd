@@ -13,6 +13,7 @@ use super::*;
 use crate::outbound_credit::CHUNK_ROWS;
 use crate::route::FlowSpecKey;
 
+mod close_eviction;
 mod flowspec_cursor;
 mod forced_hold;
 mod refresh_barrier;

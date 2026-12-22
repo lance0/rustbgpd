@@ -18,7 +18,7 @@ test-support = []
 
 [dependencies]
 # Generation-pinned dataset snapshot handles (LAN-305): evaluation
-# pins with one wait-free load (ADR-0103 Decision 7 bans locks there).
+# pins a coherent frame without locking (ADR-0103 Decision 7).
 arc-swap.workspace = true
 # `.rpol` frontend: lexer + diagnostics (logos: MIT OR Apache-2.0; ariadne: MIT).
 ariadne = "0.6"

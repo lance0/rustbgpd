@@ -19,9 +19,8 @@
 //!   recompiling or replacing any chain** (Decision 8.5: programs
 //!   validate against shape, not content).
 //! - [`DatasetSnapshot`] — an immutable `(generation, data)` pair.
-//!   Generations are monotonic per handle. An evaluation pins each
-//!   referenced snapshot once at walk start (`crate::eval`), so one
-//!   route never observes two generations of the same dataset.
+//!   Generations are monotonic per handle. An evaluation pins its
+//!   referenced snapshots as one set at walk start (`crate::eval`).
 //! - [`DatasetBindings`] — the name → handle map a compile resolves
 //!   dataset references through (built by the daemon config from
 //!   `[policy.datasets]`, or by in-language `test` block overrides).
@@ -41,7 +40,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
 
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use sha2::{Digest, Sha256};
 
 use crate::sets::{AsnSet, CommunitySet, PrefixSet};
@@ -186,9 +185,8 @@ pub struct DatasetStatus {
 }
 
 /// The long-lived shared cell for one dataset: compiled chains hold
-/// `Arc<DatasetHandle>` in their dataset tables, and evaluation pins
-/// the current snapshot with one wait-free load (ADR-0103 Decision 7:
-/// no lock acquisition on the evaluation path).
+/// `Arc<DatasetHandle>` in their dataset tables. Evaluation takes no
+/// lock, even when a publisher stops between two stores.
 ///
 /// Writer discipline: swaps are performed by a single owner (the
 /// daemon's config apply/reload path, serialized by the reload guard);
@@ -198,6 +196,7 @@ pub struct DatasetHandle {
     name: Arc<str>,
     kind: DatasetKind,
     current: ArcSwap<DatasetSnapshot>,
+    prior: ArcSwapOption<DatasetSnapshot>,
     /// Which contents this handle follows, fixed for its life. Ordinary loads
     /// share one source, so loading a file again never makes a chain differ.
     /// A copy or successor that can hold other contents beside a live handle
@@ -212,6 +211,37 @@ pub struct DatasetHandle {
 /// The source every ordinary load shares; copies and successors draw above it.
 const LOADED_SOURCE: u64 = 0;
 static NEXT_SOURCE: AtomicU64 = AtomicU64::new(LOADED_SOURCE + 1);
+
+// A chain can combine handles from different registries. Serialize only
+// their publication, never evaluation. While the version is odd, every
+// changing handle still serves its prior snapshot. The even transition
+// commits the entire set, including for readers arriving mid-publication.
+static PUBLISH: Mutex<()> = Mutex::new(());
+static VERSION: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn consistent<T>(mut read: impl FnMut(bool) -> T) -> T {
+    loop {
+        let version = VERSION.load(Ordering::Acquire);
+        let result = read(version & 1 != 0);
+        // Keep all snapshot loads before the validating version read.
+        std::sync::atomic::fence(Ordering::Acquire);
+        if VERSION.load(Ordering::Relaxed) == version {
+            return result;
+        }
+    }
+}
+
+#[cfg(feature = "test-support")]
+thread_local! {
+    /// One-shot interleaving after a store, before publication completes.
+    #[doc(hidden)]
+    pub static AFTER_DATASET_STORE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static AFTER_DATASET_PIN: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
 
 impl DatasetHandle {
     /// A new handle at generation 1.
@@ -230,6 +260,7 @@ impl DatasetHandle {
                 generation: 1,
                 data,
             }),
+            prior: ArcSwapOption::empty(),
             source: LOADED_SOURCE,
             retiring: false,
             last_error: Mutex::new(None),
@@ -246,6 +277,7 @@ impl DatasetHandle {
             name: Arc::clone(&self.name),
             kind: self.kind,
             current: ArcSwap::new(snapshot),
+            prior: ArcSwapOption::empty(),
             source,
             retiring: false,
             last_error: Mutex::new(None),
@@ -309,13 +341,26 @@ impl DatasetHandle {
         self.kind
     }
 
-    /// Pin the current snapshot: one wait-free atomic load. This is
-    /// the per-walk pinning primitive (ADR-0103 Decision 8.5) — the
-    /// evaluator calls it once per referenced dataset at walk start
-    /// and probes only the pinned `Arc` thereafter.
+    /// Pin one published snapshot. Chain evaluations validate the entire
+    /// frame instead of each slot separately.
     #[must_use]
     pub fn pin(&self) -> Arc<DatasetSnapshot> {
-        self.current.load_full()
+        consistent(|publishing| self.pin_at(publishing))
+    }
+
+    pub(crate) fn pin_at(&self, publishing: bool) -> Arc<DatasetSnapshot> {
+        let snapshot = if publishing {
+            self.prior
+                .load_full()
+                .unwrap_or_else(|| self.current.load_full())
+        } else {
+            self.current.load_full()
+        };
+        #[cfg(test)]
+        if let Some(run) = AFTER_DATASET_PIN.take() {
+            run();
+        }
+        snapshot
     }
 
     /// Swap in `data` if it differs from the current snapshot's,
@@ -330,19 +375,68 @@ impl DatasetHandle {
     /// If `data`'s kind differs from the handle's — kind changes are
     /// config transactions that build a fresh handle, never a swap.
     pub fn refresh(&self, data: DatasetData) -> Option<u64> {
-        assert_eq!(data.kind(), self.kind, "dataset kind is fixed per handle");
-        self.last_error
-            .lock()
-            .expect("dataset error mutex never poisoned")
-            .take();
-        let current = self.current.load();
-        if current.data == data {
-            return None;
-        }
-        let generation = current.generation + 1;
-        self.current
-            .store(Arc::new(DatasetSnapshot { generation, data }));
+        let next = self.prepare(data)?;
+        let generation = next.generation;
+        Self::publish(&[(self, next)]);
         Some(generation)
+    }
+
+    fn prepare(&self, data: DatasetData) -> Option<Arc<DatasetSnapshot>> {
+        assert_eq!(data.kind(), self.kind, "dataset kind is fixed per handle");
+        self.clear_error();
+        let current = self.current.load();
+        (current.data != data).then(|| {
+            Arc::new(DatasetSnapshot {
+                generation: current.generation + 1,
+                data,
+            })
+        })
+    }
+
+    /// As [`Self::refresh`], once per distinct handle under the same
+    /// single-owner rule. Return changed handles only after the whole set
+    /// is visible. No data comparisons, error locks or logging under PUBLISH.
+    ///
+    /// # Panics
+    /// If any supplied data has the wrong kind for its handle.
+    pub fn refresh_batch(
+        updates: impl IntoIterator<Item = (Arc<Self>, DatasetData)>,
+    ) -> impl Iterator<Item = (Arc<Self>, u64)> {
+        let next: Vec<_> = updates
+            .into_iter()
+            .filter_map(|(handle, data)| {
+                let snapshot = handle.prepare(data)?;
+                Some((handle, snapshot))
+            })
+            .collect();
+        Self::publish(&next);
+        next.into_iter()
+            .map(|(handle, snapshot)| (handle, snapshot.generation))
+    }
+
+    fn publish(next: &[(impl std::borrow::Borrow<Self>, Arc<DatasetSnapshot>)]) {
+        if next.is_empty() {
+            return;
+        }
+        let _writer = PUBLISH.lock().expect("dataset publication never panics");
+        for (handle, _) in next {
+            let handle = handle.borrow();
+            handle.prior.store(Some(handle.current.load_full()));
+        }
+        VERSION.fetch_add(1, Ordering::AcqRel);
+        for (handle, snapshot) in next {
+            handle.borrow().current.store(Arc::clone(snapshot));
+            #[cfg(feature = "test-support")]
+            if let Some(run) = AFTER_DATASET_STORE.take() {
+                run();
+            }
+        }
+        VERSION.fetch_add(1, Ordering::Release);
+        // Clear only after the even transition. A reader still at the odd
+        // version that finds no `prior` takes `current`, which is already new.
+        for (handle, _) in next {
+            handle.borrow().prior.store(None);
+        }
     }
 
     /// Record a refresh failure: the current snapshot stays in place
@@ -395,7 +489,7 @@ impl DatasetHandle {
     /// If the error mutex is poisoned (unreachable, as above).
     #[must_use]
     pub fn status(&self) -> DatasetStatus {
-        let snapshot = self.current.load();
+        let snapshot = self.pin();
         DatasetStatus {
             name: self.name.to_string(),
             kind: self.kind,
@@ -427,7 +521,7 @@ impl DatasetHandle {
                 return Err(TryLockError::Poisoned(std::sync::PoisonError::new(())));
             }
         };
-        let snapshot = self.current.load();
+        let snapshot = self.pin();
         Ok(DatasetStatus {
             name: self.name.to_string(),
             kind: self.kind,

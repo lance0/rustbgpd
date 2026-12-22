@@ -4225,7 +4225,7 @@ fn pinned_walk_decides_like_the_recording_walk() {
              term b { prepend as peer 3; accept }
          }",
     );
-    let frame = crate::DatasetPins::default().frame(&chain);
+    let [frame] = crate::PinnedFrame::pin_all([&chain]);
     for ctx in [
         prepend_ctx(Some(65010), None),
         prepend_ctx(None, None),
@@ -7251,6 +7251,140 @@ policy peer-guard {
         ));
         let bindings = bindings_for(&[Arc::clone(&customers), bogons, tags]);
         (customers, bindings)
+    }
+
+    /// First read sees the ASN in the left set. A complete publication
+    /// then moves it to the right set. Only a torn walk can accept.
+    #[test]
+    fn dataset_publication_between_pins_restarts_the_entire_walk() {
+        let file = RpolFile::parse(
+            "dataset asn-set left
+             dataset asn-set right
+             policy both {
+                term match-both { if route.origin-as in left && route.origin-as in right { accept } }
+                term rest { reject }
+             }",
+        )
+        .unwrap();
+        let mut ctx = route_ctx(v4(10, 0, 0, 0, 24), &[], RpkiValidation::NotFound);
+        ctx.origin_asn = Some(64500);
+        for walk in ["live", "dry-run", "explain"] {
+            let handles = [asn_handle("left", &[64500]), asn_handle("right", &[64500])];
+            let chain = file
+                .compile_policy_bound("both", &[], &mut SetStore::new(), &bindings_for(&handles))
+                .unwrap()
+                .unwrap();
+            assert_eq!(chain.evaluate(&ctx).action, PolicyAction::Permit);
+            let first = Arc::clone(&chain.datasets[0].handle);
+            let second = Arc::clone(&chain.datasets[1].handle);
+            let data = |asn| DatasetData::Asn(AsnSet::new([asn]));
+            second.refresh(data(64501)).unwrap();
+            let policy = crate::PolicyChain::from_named(vec![crate::NamedPolicy::from_rpol(
+                "both".to_owned(),
+                Arc::new(chain),
+            )]);
+            let ir = policy.compiled();
+            crate::datasets::AFTER_DATASET_PIN.set(Some(Box::new(move || {
+                drop(DatasetHandle::refresh_batch([
+                    (first, data(64501)),
+                    (second, data(64500)),
+                ]));
+            })));
+            let action = match walk {
+                "live" => policy.evaluate(&ctx).action,
+                "dry-run" => {
+                    let [frame] = crate::PinnedFrame::pin_all([ir]);
+                    ir.evaluate_pinned(&ctx, &frame).action
+                }
+                _ => crate::explain_chain_statements(Some(&policy), &ctx).action,
+            };
+            assert_eq!(action, PolicyAction::Deny, "{walk}");
+            assert!(crate::datasets::AFTER_DATASET_PIN.take().is_none());
+            assert_eq!(policy.evaluate(&ctx).action, PolicyAction::Deny);
+        }
+    }
+
+    /// Each member pins its own table in the trace. The first accepts on the
+    /// old contents, and the second would accept on the new ones.
+    #[test]
+    fn explain_restarts_when_a_publication_lands_between_members() {
+        let left = asn_handle("left", &[64500]);
+        let right = asn_handle("right", &[]);
+        let bindings = bindings_for(&[Arc::clone(&left), Arc::clone(&right)]);
+        let member = |set: &str| {
+            let source = format!(
+                "dataset asn-set {set}
+                 policy p {{ term one {{ if route.origin-as in {set} {{ accept }} }} term rest {{ reject }} }}"
+            );
+            let chain = RpolFile::parse(&source)
+                .unwrap()
+                .compile_policy_bound("p", &[], &mut SetStore::new(), &bindings)
+                .unwrap()
+                .unwrap();
+            crate::NamedPolicy::from_rpol(set.to_owned(), Arc::new(chain))
+        };
+        let policy = crate::PolicyChain::from_named(vec![member("left"), member("right")]);
+        let mut ctx = route_ctx(v4(10, 0, 0, 0, 24), &[], RpkiValidation::NotFound);
+        ctx.origin_asn = Some(64500);
+        // Publish on the second member's pin, after the first has decided.
+        crate::datasets::AFTER_DATASET_PIN.set(Some(Box::new(move || {
+            crate::datasets::AFTER_DATASET_PIN.set(Some(Box::new(move || {
+                drop(DatasetHandle::refresh_batch([
+                    (left, DatasetData::Asn(AsnSet::new([]))),
+                    (right, DatasetData::Asn(AsnSet::new([64500]))),
+                ]));
+            })));
+        })));
+        let action = crate::explain_chain_statements(Some(&policy), &ctx).action;
+        assert_eq!(action, PolicyAction::Deny);
+        assert!(crate::datasets::AFTER_DATASET_PIN.take().is_none());
+    }
+
+    #[test]
+    fn dry_run_retries_both_frames_when_only_one_handle_is_shared() {
+        let left = asn_handle("left", &[64500]);
+        let right = asn_handle("right", &[64501]);
+        let bindings = bindings_for(&[Arc::clone(&left), Arc::clone(&right)]);
+        let compile = |source| {
+            RpolFile::parse(source)
+                .unwrap()
+                .compile_policy_bound("p", &[], &mut SetStore::new(), &bindings)
+                .unwrap()
+                .unwrap()
+        };
+        let installed = compile(
+            "dataset asn-set left
+             policy p { term one { if route.origin-as in left { accept } } term rest { reject } }",
+        );
+        let candidate = compile(
+            "dataset asn-set left
+             dataset asn-set right
+             policy p {
+                term both { if route.origin-as in left && route.origin-as in right { accept } }
+                term rest { reject }
+             }",
+        );
+        // Publish on the second pin, after the installed frame is complete.
+        // Reusing its old left alongside the new right would permit 64500.
+        crate::datasets::AFTER_DATASET_PIN.set(Some(Box::new(move || {
+            crate::datasets::AFTER_DATASET_PIN.set(Some(Box::new(move || {
+                drop(DatasetHandle::refresh_batch([
+                    (left, DatasetData::Asn(AsnSet::new([64501]))),
+                    (right, DatasetData::Asn(AsnSet::new([64500]))),
+                ]));
+            })));
+        })));
+        let [before, after] = crate::PinnedFrame::pin_all([&installed, &candidate]);
+        let mut ctx = route_ctx(v4(10, 0, 0, 0, 24), &[], RpkiValidation::NotFound);
+        ctx.origin_asn = Some(64500);
+        assert_eq!(
+            candidate.evaluate_pinned(&ctx, &after).action,
+            PolicyAction::Deny
+        );
+        assert_eq!(
+            installed.evaluate_pinned(&ctx, &before).action,
+            PolicyAction::Deny
+        );
     }
 
     #[test]
@@ -12854,7 +12988,6 @@ mod typed_parameter_round_three {
 
 mod done {
     use super::*;
-    use crate::eval::DatasetPins;
     use crate::{NamedPolicy, PolicyChain, explain_chain_statements};
 
     const PROGRAM: &str = "
@@ -12919,7 +13052,7 @@ mod done {
                     med == 7 && origin_asn.is_none()
                 );
                 assert_eq!(ir.evaluate_with_deny_attribution(&ctx).0, expected);
-                let frame = DatasetPins::default().frame(ir);
+                let [frame] = crate::PinnedFrame::pin_all([ir]);
                 assert_eq!(ir.evaluate_pinned(&ctx, &frame), expected);
                 let mut hits = ir.zero_term_hits();
                 assert_eq!(ir.evaluate_recording_hits(&ctx, &mut hits), expected);
