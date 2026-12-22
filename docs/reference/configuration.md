@@ -486,8 +486,8 @@ daemon then logs a warning and forgets the row without a delete, also if a
 foreign route has taken its place. A withdrawn row that waits for this, or an
 unclaimed one from an earlier run, shows `failed/remove_deferred`. A wanted row
 that is missing is installed again at once, and its receipt stays until the
-kernel accepts it. Missing rows do not
-count toward the active cap or the active metric. Before each destructive delete batch, it also verifies that the durable receipt still
+kernel accepts it. A missing row leaves the active metric, but keeps its slot
+under the active cap until its receipt is gone. Before each destructive delete batch, it also verifies that the durable receipt still
 matches the last accepted or attempted set; a receipt that disappeared,
 changed, or is unreadable fail-stops the batch as `ownership_state_unavailable`
 without sending any delete. The receipt is written at most once for the pass's
@@ -495,8 +495,7 @@ installs, once for each batch of removals, and once to drop candidates that
 were not installed. A crash at any point therefore leaves every daemon row
 receipted. Only candidates that can be installed are written ahead: no more
 than the active cap still allows, and no more new prefixes than fit the
-receipt's limit of 1,000,000. Missing rows that are still wanted come first,
-then the rest in admission order. Candidates without a place report
+receipt's limit of 1,000,000, in admission order. The rest report
 `rejected/active_limit_exceeded` and retry on the next pass. Before installing,
 the daemon reads the receipt back, so it never installs on the strength of a
 receipt that was deleted or changed outside it. Restart adopts only
