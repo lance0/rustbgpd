@@ -1529,11 +1529,19 @@ and the abort, timeout or startup revert of a confirmed transaction. The
 running value does not change before the restart.
 
 If such an edit names a file, for example `token_file`, and that file is missing
-or invalid when a confirmed transaction starts, or at any point of its abort or
-timeout before the file is written, the revert still runs. It writes the running
-config, and a warning names the edits that it drops from the config file. If the
-file disappears in the confirm window and the daemon also restarts in it, the
-start is refused; put the file back and start the daemon again.
+or invalid when a confirmed transaction starts or when its abort or timeout
+begins, the revert still runs. It writes the running config, and a warning names
+the edits that it drops from the config file. If the file disappears in the
+confirm window and the daemon also restarts in it, the start is refused; put the
+file back and start the daemon again.
+
+A credential file that the running config itself names can also be missing at an
+abort or timeout. The revert then restores the previous config as it was. A
+warning names the file, because the daemon refuses to start with this config
+until the file is back. An edit that waits for a restart stays in the file. If
+that edit names a second missing file, the edit can stay too; the next start
+then names each file in turn. If the file system does not answer, the revert
+goes ahead after at most ten seconds and drops the waiting edit.
 
 `rbgp config apply` and `rbgp config rollback` are different: they write the
 document that you supply or select. A document that contains the waiting edit is

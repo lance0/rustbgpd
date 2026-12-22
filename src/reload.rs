@@ -18181,6 +18181,65 @@ remote_asn = 65002
             .unwrap();
     }
 
+    /// A revert that drops an edit writes a config whose credential file the
+    /// accepted config does not name. The bridge must stage it without a lookup
+    /// of that file, which can wait for a file system that does not answer.
+    #[test]
+    fn config_bridge_stages_a_revert_without_looking_up_credential_files() {
+        use rustbgpd_api::peer_types::ConfigEvent;
+
+        let token = "/dead-mount/token";
+        let table = "[global.telemetry.grpc_uds]\n";
+        let running = baseline_toml().replace(table, &format!("{table}token_file = \"{token}\"\n"));
+        assert_ne!(running, baseline_toml());
+        let (events, observed) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        let bridge = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let accepted = Config::load_toml_with_diagnostics(baseline_toml(), "accepted");
+                let accepted = AcceptedConfigSnapshot::from_config_for_test(accepted.unwrap());
+                let (event_tx, event_rx) = mpsc::channel(1);
+                let (replace_tx, replace_rx) = mpsc::channel(1);
+                let (mutation_tx, mut mutation_rx) = mpsc::channel(1);
+                let (accepted_tx, _accepted_rx) = watch::channel(accepted);
+                let bridge = tokio::spawn(run_config_bridge_accepted(
+                    event_rx,
+                    replace_rx,
+                    mutation_tx,
+                    accepted_tx,
+                ));
+                crate::config::credential_read_probe::arm(token.into(), events.clone(), held);
+                let (ack, _outcome) = oneshot::channel();
+                event_tx
+                    .send(ConfigEvent::ConfigTransactionCommitted {
+                        candidate_toml: running,
+                        principal: None,
+                        ack: Some(ConfigPersistAck::immediate(ack)),
+                    })
+                    .await
+                    .unwrap();
+                let staged =
+                    tokio::time::timeout(std::time::Duration::from_secs(10), mutation_rx.recv());
+                let ConfigMutation::ReplaceConfigAck(document, _) = staged.await.unwrap().unwrap()
+                else {
+                    panic!("the bridge must stage the document");
+                };
+                assert!(document.normalized_toml().contains(token));
+                events.send("staged").unwrap();
+                drop((mutation_rx, event_tx, replace_tx));
+                bridge.await.unwrap();
+            });
+        });
+        let first = observed.recv_timeout(std::time::Duration::from_secs(20));
+        let _ = release.send(());
+        bridge.join().unwrap();
+        assert_eq!(first, Ok("staged"));
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "the bridge fixture spells out one complete resolved neighbor literal inline"

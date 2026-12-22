@@ -424,7 +424,7 @@ pub(crate) struct CandidateSourceLimits {
     /// config file (it can hold inline secrets) and its credential files.
     /// The packaged layout keeps them in the same directory as the policy.
     /// Canonical as of accept and kept across API commits
-    /// ([`Self::inherit`]); each load adds what `credential_files` resolve to
+    /// ([`Self::for_commit`]); each load adds what `credential_files` resolve to
     /// by then ([`Self::for_load`]). Nothing removes an entry before the next
     /// accepted reload.
     protected_files: Vec<PathBuf>,
@@ -474,22 +474,18 @@ impl CandidateSourceLimits {
         limits
     }
 
-    /// Carry what `accepted` resolved into limits rebuilt for an API commit
-    /// on top of it: its roots as they were, and every file it protected in
-    /// addition to those resolved now. A commit reloads no credential, so a
-    /// file the accepted config protected can still be the live one after
-    /// its symlink was rotated.
-    fn inherit(&mut self, accepted: &Self) {
-        self.configured_roots.clone_from(&accepted.configured_roots);
-        self.roots.clone_from(&accepted.roots);
-        self.root_files.clone_from(&accepted.root_files);
-        for file in &accepted.protected_files {
-            if !self.protected_files.contains(file) {
-                self.protected_files.push(file.clone());
-            }
+    /// The limits of an API commit on top of these: the same roots and
+    /// protected files, and the credential files that `config` names. A commit
+    /// reloads no credential, so a file the accepted config protected can still
+    /// be the live one after its symlink was rotated. No path is resolved: a
+    /// file system that does not answer must not stop the commit, and
+    /// [`Self::for_load`] resolves the credential paths for each load.
+    fn for_commit(&self, config: &Config) -> Self {
+        Self {
+            source_file_target: config.source_file_target.clone(),
+            credential_files: config.grpc_credential_files().map(str::to_string).collect(),
+            ..self.clone()
         }
-        self.protected_identities
-            .clone_from(&accepted.protected_identities);
     }
 
     /// Whether `dir` is, or lies under, a root accepted as a directory.
@@ -1450,7 +1446,11 @@ impl Config {
             .file_path
             .iter()
             .cloned()
-            .chain(self.grpc_credential_files().map(PathBuf::from))
+            .chain(self.grpc_credential_files().map(|path| {
+                #[cfg(test)]
+                credential_read_probe::hold(path);
+                PathBuf::from(path)
+            }))
             .filter_map(canonical)
             .chain(
                 self.source_file_target
@@ -6217,8 +6217,11 @@ pub fn diff_config_with(
     }
     pin_managed_netdevs(&mut reload_new, old);
     // SIGHUP validates before the RFC 8212 posture pin; mirror that order so
-    // `--diff` refuses exactly what the reload refuses.
-    let reload_validation_error = reload_new.validate().err().map(|error| error.to_string());
+    // `--diff` refuses exactly what the reload refuses. Callers load `new` with
+    // full validation and no pin above changes a credential field, so the
+    // credential files are not read again: the peer manager compares on its own
+    // task, which must not wait for a file system.
+    let reload_validation_error = (reload_new.validate_structure().err()).map(|e| e.to_string());
     pin_rfc8212_posture_startup_only(&mut reload_new, old);
     let neighbor_diff = diff_neighbors(&old.neighbors, &reload_new.neighbors);
 
@@ -6652,7 +6655,7 @@ fn configured_peer_group_tcp_mss(config: &Config) -> BTreeMap<String, u16> {
         .collect()
 }
 
-fn tcp_mss_restart_required_changed(old: &Config, new: &Config) -> bool {
+pub(crate) fn tcp_mss_restart_required_changed(old: &Config, new: &Config) -> bool {
     static_tcp_mss_changed(old, new) || unnumbered::interface_only_tcp_mss_changed(old, new)
 }
 
