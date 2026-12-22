@@ -50,8 +50,9 @@ pub(in crate::manager) struct ReleasePcb<S = Vec<Path>> {
 pub(in crate::manager) type FirstGroupSelection = ReleasePcb<PagedPaths>;
 
 impl FirstGroupSelection {
-    /// The owner invalidated a policy-free, role-free first group. Its only
-    /// unbounded scratch is the ranked inventory and its partial fallback.
+    /// The owner invalidated a first group without a policy or a role that
+    /// blocks routes. Its only unbounded scratch is the ranked inventory and
+    /// its partial fallback.
     pub(in crate::manager) fn retire(&mut self, budget: &mut usize) -> bool {
         debug_assert!(self.rows.policy_filtered.is_empty() && self.otc_blocked.is_empty());
         debug_assert!(self.evals.is_empty());
