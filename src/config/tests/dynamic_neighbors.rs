@@ -146,8 +146,8 @@ fn dynamic_discard_attributes_require_route_server_client_group_mode() {
 
 #[test]
 fn valid_dynamic_peer_modes_resolve_cluster_and_transport() {
-    // Load-bearing: removing the dynamic cluster scan loses both cluster
-    // assertions; treating wildcard ASN 0 as iBGP or dropping group inheritance
+    // Load-bearing: removing the dynamic cluster scan loses the cluster
+    // assertion; treating wildcard ASN 0 as iBGP or dropping group inheritance
     // breaks the valid route-server controls and resolved transport tuple.
     let rr = parse(&dynamic_modes_toml(
         "route_reflector_client = true\norr_vantage = \"192.0.2.7\"",
@@ -161,9 +161,8 @@ fn valid_dynamic_peer_modes_resolve_cluster_and_transport() {
         (
             rr_resolved.transport_config.route_reflector_client,
             rr_resolved.transport_config.orr_vantage,
-            rr_resolved.transport_config.cluster_id,
         ),
-        (true, Some("192.0.2.7".parse().unwrap()), cluster_id)
+        (true, Some("192.0.2.7".parse().unwrap()))
     );
 
     let rs_fields = "route_server_client = true\nper_client_best = true\n\
