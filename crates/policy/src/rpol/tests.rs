@@ -16504,3 +16504,20 @@ fn route_type_local_and_gated_empty_branch_keep_meaning() {
     ctx.local_pref = Some(100);
     assert_eq!(chain.evaluate(&ctx).action, PolicyAction::Permit);
 }
+
+#[test]
+fn control_flow_and_duplicate_cross_kind_sets_are_rejected() {
+    let mut store = SetStore::new();
+    for source in [
+        "policy p { term t { break accept } }",
+        "policy p { term t { continue accept } }",
+        "asn-set dup { 64500 }\ncommunity-set dup { 65000:1 }\npolicy p { term t { accept } }",
+        "policy p(ip: ip) { term t { if route.med == ip { accept } } }",
+        "prefix-set ps { 10.0.0.0/8 }\npolicy p { term t { for x in ps { accept } } }",
+    ] {
+        assert!(
+            compile_rpol(source, &mut store).is_err(),
+            "source must be rejected: {source}"
+        );
+    }
+}

@@ -3674,20 +3674,24 @@ mod tests {
         use super::{charge_merge, staged_entries};
         use crate::ir::CommunityAttribute;
 
-        let mut target = RouteModifications::default();
-        target.communities_add = vec![1, 2];
-        target.communities_remove = vec![3, 4, 5];
-        target.extended_communities_add = vec![ExtendedCommunity::new(1); 3];
-        target.extended_communities_remove = vec![ExtendedCommunity::new(2); 2];
-        target.large_communities_add = vec![LargeCommunity::new(1, 1, 1)];
-        target.large_communities_remove = vec![LargeCommunity::new(2, 1, 1); 4];
-        let mut new = RouteModifications::default();
-        new.communities_remove = vec![9];
-        new.communities_add = vec![8];
-        new.extended_communities_remove = vec![ExtendedCommunity::new(9)];
-        new.extended_communities_add = vec![ExtendedCommunity::new(8)];
-        new.large_communities_remove = vec![LargeCommunity::new(9, 1, 1)];
-        new.large_communities_add = vec![LargeCommunity::new(8, 1, 1)];
+        let target = RouteModifications {
+            communities_add: vec![1, 2],
+            communities_remove: vec![3, 4, 5],
+            extended_communities_add: vec![ExtendedCommunity::new(1); 3],
+            extended_communities_remove: vec![ExtendedCommunity::new(2); 2],
+            large_communities_add: vec![LargeCommunity::new(1, 1, 1)],
+            large_communities_remove: vec![LargeCommunity::new(2, 1, 1); 4],
+            ..RouteModifications::default()
+        };
+        let new = RouteModifications {
+            communities_remove: vec![9],
+            communities_add: vec![8],
+            extended_communities_remove: vec![ExtendedCommunity::new(9)],
+            extended_communities_add: vec![ExtendedCommunity::new(8)],
+            large_communities_remove: vec![LargeCommunity::new(9, 1, 1)],
+            large_communities_add: vec![LargeCommunity::new(8, 1, 1)],
+            ..RouteModifications::default()
+        };
 
         let mut fuel = 15;
         charge_merge(&mut fuel, Some(&target), &new).unwrap();
@@ -3722,6 +3726,8 @@ mod tests {
 
     #[test]
     fn honor_tail_context_and_live_walk_read_staged_markers() {
+        use crate::sets::SetStore;
+
         let mut route = ctx(None);
         route.communities = &[1];
         let policy = CompiledPolicy {
@@ -3732,15 +3738,16 @@ mod tests {
             prepend_bound: 0,
             static_loop_iterations: 0,
         };
-        let mut staged = RouteModifications::default();
-        staged.communities_add = vec![7];
+        let staged = RouteModifications {
+            communities_add: vec![7],
+            ..RouteModifications::default()
+        };
         assert_eq!(
             super::honor_tail_context(&policy, &route, Some(&staged)),
             Some(vec![1, 7])
         );
         assert!(super::honor_tail_context(&policy, &route, None).is_none());
 
-        use crate::sets::SetStore;
         let mut store = SetStore::new();
         let mut chain = crate::rpol::compile_rpol(
             "policy add-marker { term t { add community 65000:7; accept } }\n\
@@ -3900,6 +3907,6 @@ mod tests {
             evaluation.eval_error.unwrap().kind,
             super::EvalErrorKind::DivideByZero
         );
-        assert!(tested.is_empty());
+        assert_eq!(tested.len(), 0);
     }
 }

@@ -1511,6 +1511,8 @@ mod tests {
 
     #[test]
     fn same_open_file_and_work_markers_and_mode_guard() {
+        use std::os::unix::fs::PermissionsExt;
+
         let (dir, _target, config) = fixture();
         let a = File::open(&config).unwrap();
         let b = File::open(&config).unwrap();
@@ -1527,7 +1529,6 @@ mod tests {
         assert_eq!(work.reads, 1);
         assert_eq!(work.source_stats, 1);
 
-        use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
         let guard = set_mode(dir.path(), 0o711);
         assert_eq!(

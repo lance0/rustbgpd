@@ -2285,6 +2285,10 @@ mod validation_posture_tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exhaustive validation truth-table matrix"
+    )]
     fn validation_truth_tables_preserve_faults_and_budget_edges() {
         let all = TRUTH_FALSE | TRUTH_TRUE | TRUTH_FAULT;
         let mut visits = 0;

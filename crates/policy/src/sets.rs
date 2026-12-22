@@ -1950,7 +1950,7 @@ mod tests {
             local_data1: range(0, u32::MAX),
             local_data2: range(0, u32::MAX),
         };
-        let patterns = CommunityPatterns::new([large_pattern.clone()]).unwrap();
+        let patterns = CommunityPatterns::new([large_pattern]).unwrap();
         assert!(!patterns.has_standard());
         assert!(PatternIndex::<2>::default().is_empty());
         let mut nonempty = PatternIndex::<2>::default();
@@ -1976,12 +1976,12 @@ mod tests {
             global: CommunityField::exact(64_496),
             local: range(0, u32::MAX),
         };
-        let ro_pattern = CommunityPattern::RouteOrigin {
+        let origin_pattern = CommunityPattern::RouteOrigin {
             global: CommunityField::exact(64_497),
             local: range(0, u32::MAX),
         };
         let rt_set = CommunitySet::with_patterns([], [rt_pattern]);
-        let ro_set = CommunitySet::with_patterns([], [ro_pattern]);
+        let ro_set = CommunitySet::with_patterns([], [origin_pattern]);
         let large_set = CommunitySet::with_patterns([], [large_pattern]);
         let rt_ctx = RouteContext {
             extended_communities: std::slice::from_ref(&rt),
