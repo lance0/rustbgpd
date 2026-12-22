@@ -5906,6 +5906,13 @@ list, then exit. It accepts no live changes. SIGHUP logs the restart requirement
 and leaves the runtime unchanged. If you delete all tables at runtime instead,
 the reconciler stays idle and accepts new tables without a restart.
 
+**Settle a pending commit-confirm before you upgrade from a release that
+accepted `metric = 0`.** If the retained prior config still holds `metric = 0`,
+the upgraded daemon stops at startup with "v3 commit-confirm boot authority is
+invalid or unavailable" and changes nothing on disk: start the previous release
+to recover the prior and end the transaction, set a nonzero metric, then upgrade
+again.
+
 **gRPC / CLI runtime CRUD** (same lifecycle rules as SIGHUP): `RibService`
 exposes `SetFibTable` (create-or-replace by name — the request carries the full
 table definition, not a patch), `DeleteFibTable`, and `ListFibTables`, surfaced
