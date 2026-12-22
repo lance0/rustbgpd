@@ -1278,9 +1278,14 @@ impl RibManager {
             } else {
                 let retained = self.retained_stale_count(peer);
                 self.enter_llgr_phase(peer, &gr_families, &llgr_config, page_topology);
-                self.prune_exact_export_rejections();
-                if self.retained_stale_count(peer) < retained {
+                let left = self.retained_stale_count(peer);
+                if left < retained {
                     refused.get_or_insert(PacedFallbackCause::IneligibleShape);
+                }
+                // Promotion alone ends no prefix. With none left, an earlier
+                // restart may have deleted the routes.
+                if left < retained || left == 0 {
+                    self.prune_exact_export_rejections();
                 }
             }
             if let Some(cause) = refused {

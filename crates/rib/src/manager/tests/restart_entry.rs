@@ -550,3 +550,55 @@ fn a_restart_without_long_lived_time_forgets_refused_routes() {
     }
     assert!(kept.is_empty(), "(private, second end, rows): {kept:?}");
 }
+
+/// A restart timer that only promotes routes keeps every prefix, also when a
+/// client's best path moves to a backup, so it reads no client's refusals.
+#[test]
+fn a_promotion_that_keeps_every_route_reads_no_refusals() {
+    for backup in [false, true] {
+        let mut manager = new_manager();
+        let refused: HashSet<_> = (0..8)
+            .map(|row| crate::update::ExactExportKey::Unicast(Prefix::V4(prefix(row)), 0))
+            .collect();
+        let mut out = Vec::new();
+        for index in 0..4 {
+            let encoder = MockExactExportEncoder::accepting(41);
+            encoder.set_profile(41, refused.clone());
+            manager.handle_update(RibUpdate::SetPeerExportEncoder {
+                peer: peer_v4(client(index)),
+                session_id: 1,
+                encoder,
+            });
+            let (tx, rx) = mpsc::channel(4096);
+            let mut up = peer_up(client(index), 1, Receives::Winner, tx);
+            let RibUpdate::PeerUp {
+                negotiated_llgr_families,
+                ..
+            } = &mut up
+            else {
+                unreachable!()
+            };
+            // Any other client is not offered a long-lived stale route.
+            *negotiated_llgr_families = ipv4_sendable();
+            manager.handle_update(up);
+            out.push(rx);
+        }
+        announce(&mut manager, SOURCE, rows(SOURCE, 8, 200));
+        if backup {
+            announce(&mut manager, OTHER, rows(OTHER, 8, 100));
+        }
+        manager.handle_update(pages::then_long_lived());
+        drain_source_departure(&mut manager);
+        assert_eq!(manager.peer_unexportable.len(), 4);
+        manager.test_exact_export_full_prune_calls = 0;
+        manager.test_exact_export_liveness_reads = 0;
+        manager.sweep_gr_stale(peer_v4(SOURCE));
+        let stale = manager.ribs[&peer_v4(SOURCE)].retained_stale_count();
+        let prunes = manager.test_exact_export_full_prune_calls;
+        let reads = manager.test_exact_export_liveness_reads;
+        assert_eq!((stale, prunes, reads), (8, 0, 0), "{backup}");
+        for index in 0..4 {
+            assert_eq!(manager.peer_unexportable[&peer_v4(client(index))], refused);
+        }
+    }
+}
