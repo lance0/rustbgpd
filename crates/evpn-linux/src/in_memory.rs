@@ -2701,7 +2701,10 @@ impl InMemoryHandle {
 
     /// Replace the fake link inventory wholesale.
     pub fn set_links(&self, links: BTreeMap<String, KernelLinkInfo>) {
-        self.state.lock().expect("poisoned").kernel.set_links(links);
+        let kernel = &mut self.state.lock().expect("poisoned").kernel;
+        // As in a kernel read, a bridge that is not shown has no VLAN rows.
+        kernel.bum_vlans.retain(|name, _| links.contains_key(name));
+        kernel.set_links(links);
     }
 
     /// Supply slaves of kinds not modelled as VXLAN links.

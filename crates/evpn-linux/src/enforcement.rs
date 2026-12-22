@@ -118,7 +118,8 @@ pub(crate) struct BumResolution {
     /// Services on VLAN-aware bridges that want suppression on such a port.
     pub flooding: BTreeSet<EvpnInstanceId>,
     /// Services on VLAN-aware bridges whose ports or votes the lists of this
-    /// pass may not show. Their ports are left as they are.
+    /// pass may not show, or whose bridge they lack. Their ports are left as
+    /// they are.
     pub undecided: BTreeSet<EvpnInstanceId>,
     pub extra_vlans: BTreeSet<(u32, u16)>,
 }
@@ -229,17 +230,18 @@ pub(crate) fn resolve_bum_enforcement(
     result
 }
 
-/// Rows on VLAN-aware bridges that are not ready while an old VLAN row or a
-/// missing link can be the reason.
+/// Rows on VLAN-aware or missing bridges that are not ready while an old VLAN
+/// row or a missing link can be the reason.
 fn undecided_services(
     rows: &[BumEnforcementStatus],
     snapshot: &KernelSnapshot,
 ) -> BTreeSet<EvpnInstanceId> {
     rows.iter()
         .filter(|row| row.readiness != BumEnforcementReadiness::Ready)
-        .filter(|row| {
-            let vlans = snapshot.bum_vlans.get(&row.bridge);
-            vlans.is_some_and(|vlans| vlans.stale || snapshot.link_dump_incomplete)
+        .filter(|row| match snapshot.bum_vlans.get(&row.bridge) {
+            Some(vlans) => vlans.stale || snapshot.link_dump_incomplete,
+            // The list can lack the bridge itself.
+            None => snapshot.link_dump_incomplete && !snapshot.link_name_exists(&row.bridge),
         })
         .map(|row| row.vni)
         .collect()

@@ -6394,7 +6394,10 @@ prevents suppression.
 
 A refused or unconfirmed action makes the affected instance `NotReady` for
 as long as the conflict lasts. `rbgp evpn instances` shows it as `not-ready`
-with a reason that starts with `BUM:`. The bridge itself still works, so
+with a reason that starts with `BUM:`. An instance without a segment has no
+action and stays `Ready`: if it loses flooded frames on a shared trunk, check
+`evpn_current_apply_failures{kind="bum_port"}` for a failed write that should
+have enabled flooding. The bridge itself still works, so
 the instance keeps its SVI MAC route, its known-unicast FDB rows and its
 routing. An instance whose VLAN is on no CE port has nothing to suppress and
 stays `Ready`. So does one whose port is confirmed blocked by a single-active
