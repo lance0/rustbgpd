@@ -1400,4 +1400,19 @@ mod tests {
         assert_eq!(bounded.omitted, 300);
         assert!(bounded.rows[0].authorizes);
     }
+
+    #[test]
+    fn canonical_v6_clears_host_bits() {
+        let entry = VrpEntry {
+            prefix: IpAddr::V6("2001:db8::1".parse().unwrap()),
+            prefix_len: 64,
+            max_len: 128,
+            origin_asn: 65001,
+        };
+        assert_eq!(
+            entry.clone().canonical().prefix,
+            IpAddr::V6("2001:db8::".parse().unwrap())
+        );
+        assert_eq!(entry.canonical().prefix_len, 64);
+    }
 }

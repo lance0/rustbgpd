@@ -156,4 +156,11 @@ mod tests {
         put_indexed_tlv(&mut buf, RM_TLV_TIMESTAMP, 7, &[0xFF]);
         assert_eq!(&buf[..], &[0x00, 0x07, 0x00, 0x01, 0x00, 0x07, 0xFF]);
     }
+
+    #[test]
+    fn group_tlv_forces_g_bit_when_group_index_has_it() {
+        let mut buf = BytesMut::new();
+        put_group_tlv(&mut buf, INDEX_G_BIT | 0x000B, &[1, 2]);
+        assert_eq!(&buf[4..6], &[0x80, 0x0B]);
+    }
 }
