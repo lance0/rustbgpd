@@ -368,6 +368,7 @@ neighbor; the interface is empty for a numbered neighbor:
 | `RouteEvent` | `peer_interface`, `previous_peer_interface`, `target_peer_interface` |
 | `EvpnRouteEvent` | `peer_interface`, `previous_peer_interface` |
 | `EvpnRouteEntry` (listed, explained and event rows), `ExplainEvpnExport` | `peer_interface` |
+| `VpnRouteEntry`, `LabeledRouteEntry`, `RtcRouteEntry`, `BgpLsRouteEntry`, `FlowSpecRouteEntry` | `peer_interface` |
 | `ExplainEvpnRouteResponse` | `received_from_interface` (beside `received_from`) |
 | `ExplainSrv6Argument` | `scope_peer_interface` (beside `scope_peer`) |
 | `RouteSourceIdentity` | `peer_interface` |
@@ -409,12 +410,11 @@ link-local address keep their counters under their own scope.
 EVPN route events retain both peers' interfaces when recorded, including after
 a neighbor moves or is deleted. Scoped event filters match that recorded
 identity; dataplane and BFD filters use the interface in their payload.
-EVPN route rows and explanations report the neighbor's address and interface
-as of the RIB read that built the reply; the rows in an EVPN route event carry
-the event's recorded pair.
-VPN, labeled, RTC, BGP-LS and FlowSpec route entries still report a bare
-address with no interface. Those entries do not distinguish neighbors sharing
-an address; use a scoped peer view when selecting one neighbor.
+EVPN, VPN, labeled, RTC, BGP-LS and FlowSpec route rows, EVPN explanations and
+the source neighbor in a VPN or labeled `ExplainAdvertisedRoute` report the
+neighbor's address and interface as of the RIB read that built the reply. An
+unpaged `ListFlowSpecRoutes` reply (`page_size` 0) resolves both when it is
+sent. The rows in an EVPN route event carry the event's recorded pair.
 
 **Selectors.** Every request field that selects a neighbor by address requires
 the scope of a link-local address: `fe80::1%eth0` in the address field, or the

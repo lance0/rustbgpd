@@ -4828,6 +4828,9 @@ message FlowSpecRouteEntry {
   // restart stale phase.
   // Live in advertised views: page_version does not fence this flag.
   bool llgr_stale = 16;
+  // Interface of the scoped (IPv6 link-local) neighbor named by peer_address;
+  // empty for a numbered neighbor.
+  string peer_interface = 17;
 }
 
 message AddFlowSpecRequest {
@@ -5549,6 +5552,9 @@ message BgpLsRouteEntry {
   uint32 path_id = 15;
   // Raw BGP-LS Attribute path attribute payload (type 29), when present.
   bytes bgp_ls_attribute = 16;
+  // Interface of the scoped (IPv6 link-local) neighbor named by peer_address;
+  // empty for a numbered neighbor.
+  string peer_interface = 17;
 }
 
 // VPNv4/VPNv6 route entry in the RIB (RFC 4364 / RFC 4659, SAFI 128).
@@ -5581,6 +5587,9 @@ message VpnRouteEntry {
   uint32 path_id = 13;
   // Present only when the retained route has a Prefix-SID path attribute.
   PrefixSidView prefix_sid = 14;
+  // Interface of the scoped (IPv6 link-local) neighbor named by peer_address;
+  // empty for a numbered neighbor.
+  string peer_interface = 15;
 }
 
 // IPv4/IPv6 labeled-unicast route entry in the RIB (RFC 8277, SAFI 4).
@@ -5607,6 +5616,9 @@ message LabeledRouteEntry {
   // Live in advertised views: page_version does not fence this flag.
   bool llgr_stale = 10;
   uint32 path_id = 11;
+  // Interface of the scoped (IPv6 link-local) neighbor named by peer_address;
+  // empty for a numbered neighbor.
+  string peer_interface = 12;
 }
 
 // RT-Constrain route entry in the RIB (RFC 4684, AFI 1 / SAFI 132): a
@@ -5633,6 +5645,9 @@ message RtcRouteEntry {
   // Live in advertised views: page_version does not fence this flag.
   bool llgr_stale = 10;
   uint32 path_id = 11;
+  // Interface of the scoped (IPv6 link-local) neighbor named by peer_address;
+  // empty for a numbered neighbor.
+  string peer_interface = 12;
 }
 
 // Family-specific page views. Received is accepted post-policy input;

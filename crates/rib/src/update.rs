@@ -1857,8 +1857,9 @@ pub struct ExplainAdvertisedRoute {
     /// ladder selects a route, and for other families.
     pub route_path_id: Option<u32>,
     /// Interface of `route_peer` when it is a scoped (IPv6 link-local)
-    /// neighbor, from the selected unicast route's recorded source
-    /// provenance. `None` for numbered peers and other families.
+    /// neighbor: a unicast route's recorded source provenance, or the
+    /// neighbor's own interface for a VPN or labeled route. `None` for
+    /// numbered peers.
     pub route_peer_interface: Option<Arc<str>>,
     /// Selected best route type.
     pub route_type: Option<rustbgpd_policy::RouteType>,

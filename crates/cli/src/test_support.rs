@@ -113,6 +113,7 @@ fn sample_bgpls_route(peer_filter: &str) -> server_proto::BgpLsRouteEntry {
         } else {
             canonical_ip_or_original(peer_filter)
         },
+        peer_interface: String::new(),
         as_path: vec![64512],
         communities: vec![],
         extended_communities: vec![],
