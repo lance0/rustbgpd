@@ -1669,9 +1669,10 @@ the next begins. A page takes whole prefixes, so one with more paths than that
 has a page of its own. No read sees a half-marked table, because reads of the
 family and of the neighbor's state wait for the last page, which also sets
 `bgp_gr_stale_routes`. Routes that go straight to long-lived staleness take
-that state, and leave if tagged `NO_LLGR`, in their page. The same pages promote a table whose restart timer ends while the
-source is still away. What may run between two pages is listed under *What a
-live departure job holds*. In particular:
+that state, and leave if tagged `NO_LLGR`, in their page. The same pages
+promote a table whose restart timer ends while the source is still away. What
+may run between two pages is listed under *What a live departure job holds*.
+In particular:
 
 - An UPDATE that shares a prefix with the source's table waits until the job
   ends, also when the page of that prefix is past or keeps its result.
@@ -1783,6 +1784,15 @@ arrived within 50 ms. The corresponding VPN figures were under 10 ms and
 within 82 ms. These figures cover cleanup only.
 [Teardown implementation](../../crates/rib/src/manager/peer_lifecycle.rs)
 and [cleanup receipt](../perf/peer-teardown-cleanup-readiness-7ff33596-2026-10-16.md).
+
+A client keeps a record of each route it was refused at export. A paged
+departure ends the records of its own unicast and FlowSpec routes. For a
+client with more than 1,024 records, each page looks up its own prefixes, so
+the work does not grow with the records. The other clients' records are read
+after the last page, up to about 1,024 per turn. The pages look up nothing
+while a selection hold is active, or if that would cost more than a page
+allows, which takes a neighbor that sent many paths for one prefix. Then each
+turn after the last page reads all records of one such client.
 
 **Delivery after source loss.** Paged source input also pages delivery. For other sources the actor adds the counts of affected
 unicast prefixes and FlowSpec keys and multiplies by the outbound peer count

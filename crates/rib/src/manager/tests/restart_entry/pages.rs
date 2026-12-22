@@ -14,7 +14,7 @@ const SOURCE_JOB: &str = "source_departure";
 
 /// What the checks read after each actor turn.
 #[derive(Clone, Copy)]
-struct Turn {
+pub(super) struct Turn {
     paging: bool,
     /// The source's rows, those GR-stale, and those retained in all.
     rows: [usize; 3],
@@ -73,9 +73,9 @@ fn observe(manager: &RibManager) {
 }
 
 /// The actor run by hand, one poll at a time.
-struct Driven {
+pub(super) struct Driven {
     actor: std::pin::Pin<Box<dyn Future<Output = Box<RibManager>>>>,
-    end: Option<Box<RibManager>>,
+    pub(super) end: Option<Box<RibManager>>,
     /// Prefixes selected, rows staged and rows promoted: most in one poll,
     /// and in all.
     peak: [usize; 3],
@@ -84,7 +84,7 @@ struct Driven {
 }
 
 impl Driven {
-    fn new(mut manager: RibManager) -> (mpsc::Sender<RibUpdate>, Self) {
+    pub(super) fn new(mut manager: RibManager) -> (mpsc::Sender<RibUpdate>, Self) {
         let (tx, rx) = mpsc::channel(64);
         manager.rx = rx;
         manager.actor_turn_check = Some(observe);
@@ -99,7 +99,7 @@ impl Driven {
         (tx, driven)
     }
 
-    async fn poll(&mut self) -> Turn {
+    pub(super) async fn poll(&mut self) -> Turn {
         let staged = || group_work().get("group_staged_key").copied().unwrap_or(0);
         let before = [selection_work(), staged(), TURN.get().promoted()];
         let result = std::future::poll_fn(|cx| Poll::Ready(self.actor.as_mut().poll(cx))).await;
@@ -829,7 +829,7 @@ async fn rejections_read(clients: u32, full: bool, end: RibUpdate) -> usize {
         .map(|index| join(&mut manager, index, Receives::Winner))
         .collect();
     announce(&mut manager, SOURCE, rows(SOURCE, 4096, 100));
-    let rejected: Vec<_> = (10_000..10_100)
+    let rejected: Vec<_> = (10_000..11_500)
         .map(|row| make_route(prefix(row), OTHER))
         .collect();
     let keys: Vec<_> = rejected

@@ -1082,51 +1082,56 @@ impl RibManager {
             };
             // Until the matching outbound page has compared its old state, a
             // rejected-only identity still suppresses a wire withdrawal.
-            if manager.source_departure.is_none() {
-                manager.retire_exact_export_rejections(
-                    rib.iter_slots()
-                        .inspect(|slot| {
-                            if slot.is_none() {
-                                vacancy();
-                            }
-                        })
-                        .flatten()
-                        .map(|route| ExactExportKey::Unicast(route.prefix, route.path_id))
-                        .chain(
-                            rib.iter_flowspec()
-                                .map(|route| ExactExportKey::FlowSpec(route.selection_key())),
-                        )
-                        .chain(
-                            rib.iter_evpn()
-                                .map(|route| ExactExportKey::Evpn(route.key())),
-                        )
-                        .chain(
-                            rib.iter_bgpls()
-                                .map(|route| ExactExportKey::BgpLs(route.key())),
-                        )
-                        .chain(
-                            rib.iter_vpn_slots()
-                                .inspect(|slot| {
-                                    if slot.is_none() {
-                                        vacancy();
-                                    }
-                                })
-                                .flatten()
-                                .map(|route| ExactExportKey::Vpn(route.key())),
-                        )
-                        .chain(
-                            rib.iter_labeled_slots()
-                                .inspect(|slot| {
-                                    if slot.is_none() {
-                                        vacancy();
-                                    }
-                                })
-                                .flatten()
-                                .map(|route| ExactExportKey::Labeled(route.key())),
-                        )
-                        .chain(rib.iter_rtc().map(|route| ExactExportKey::Rtc(route.key()))),
-                );
-            }
+            // The departure therefore ends its own families' refusals.
+            let delivered = fanout_refusal.is_some() || manager.source_departure.is_none();
+            manager.retire_exact_export_rejections(
+                delivered
+                    .then(|| {
+                        rib.iter_slots()
+                            .inspect(|slot| {
+                                if slot.is_none() {
+                                    vacancy();
+                                }
+                            })
+                            .flatten()
+                            .map(|route| ExactExportKey::Unicast(route.prefix, route.path_id))
+                            .chain(
+                                rib.iter_flowspec()
+                                    .map(|route| ExactExportKey::FlowSpec(route.selection_key())),
+                            )
+                    })
+                    .into_iter()
+                    .flatten()
+                    .chain(
+                        rib.iter_evpn()
+                            .map(|route| ExactExportKey::Evpn(route.key())),
+                    )
+                    .chain(
+                        rib.iter_bgpls()
+                            .map(|route| ExactExportKey::BgpLs(route.key())),
+                    )
+                    .chain(
+                        rib.iter_vpn_slots()
+                            .inspect(|slot| {
+                                if slot.is_none() {
+                                    vacancy();
+                                }
+                            })
+                            .flatten()
+                            .map(|route| ExactExportKey::Vpn(route.key())),
+                    )
+                    .chain(
+                        rib.iter_labeled_slots()
+                            .inspect(|slot| {
+                                if slot.is_none() {
+                                    vacancy();
+                                }
+                            })
+                            .flatten()
+                            .map(|route| ExactExportKey::Labeled(route.key())),
+                    )
+                    .chain(rib.iter_rtc().map(|route| ExactExportKey::Rtc(route.key()))),
+            );
             let mut retire = || {
                 super::replacement_readiness_checkpoint_at(
                     &readiness,
