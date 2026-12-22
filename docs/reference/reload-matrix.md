@@ -372,8 +372,8 @@ transactions or commit-confirm rollback.
   `rbgp config last-reload` list the peer under unapplied operations as
   `neighbors.stop <peer>`, the log warns that its session has not taken the
   stop yet, and `rbgp doctor` warns while the session is up. The receipt
-  records the moment the reload settled and does not change when the session
-  stops; `rbgp neighbor <addr>` shows that.
+  is not updated when the session stops later; `rbgp neighbor <addr>` shows
+  that.
 - Clearing `admin_down` does not acknowledge a max-prefix latch, a
   session-crash latch or a dampening capacity block, whether the reload
   applies in place or rebuilds the session. The cleared key is recorded, but

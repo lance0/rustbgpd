@@ -13,4 +13,5 @@
   See [Enable / disable a peer](../docs/reference/operations.md#enable--disable-a-peer).
 - A max-prefix breach by a session that was still closing after an explicit
   disable no longer schedules the automatic restart that enabled the neighbor
-  again.
+  again. If a reload set `admin_down` and is then undone, the restart is
+  scheduled as before.

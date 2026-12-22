@@ -994,6 +994,7 @@ impl PeerManager {
             }
         }
         self.metrics.record_policy_generation_loaded();
+        (receipt.stops_pending).retain(|peer| self.peers.late_stop_pending(peer));
         self.publish_reload_generation_events(&prior_config, receipt.policy_updated);
         info!(%receipt, "reload generation applied");
         ReloadGenerationOutcome::Applied(receipt)

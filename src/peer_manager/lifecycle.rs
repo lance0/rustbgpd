@@ -1007,7 +1007,18 @@ impl PeerManager {
         enabled.sort_unstable();
         let mut due = Vec::new();
         for peer in enabled {
-            let latch = &self.max_prefix_latches[&peer];
+            // The change can have disabled the peer before its breach was
+            // handled, which arms no restart. That disable is undone.
+            let restart_seconds = (self.peers.get(&peer))
+                .and_then(|managed| managed.max_prefix_restart_seconds)
+                .map(|seconds| std::time::Duration::from_secs(seconds.into()));
+            let latch = self
+                .max_prefix_latches
+                .get_mut(&peer)
+                .expect("only latched peers are kept");
+            if latch.deadline.is_none() {
+                latch.deadline = restart_seconds.map(|delay| tokio::time::Instant::now() + delay);
+            }
             if let Some(watch) = watches.get(&peer).filter(|watch| watch.candidate_only)
                 && latch.source_session_id == watch.session_id
                 && self.peers.get(&peer).map(ManagedPeer::session_id) == Some(watch.session_id)
@@ -1021,6 +1032,7 @@ impl PeerManager {
                 report.stopped(&peer, latch, format_args!(""));
             }
         }
+        self.recompute_next_max_prefix_restart_deadline();
         if !due.is_empty() {
             self.restart_max_prefix_peers(due, tokio::time::Instant::now(), Some(&mut report))
                 .await;
@@ -1102,6 +1114,20 @@ impl PeerManager {
                         "restart blocked"
                     };
                     report.stopped(&peer, latch, format_args!(": {reason}"));
+                }
+                continue;
+            }
+
+            // The Start, or a later BFD release, must not overtake a stop that
+            // still waits for room. The timer looks again; it does not wait.
+            if self.peers.late_stop_pending(&peer) {
+                if let Some(latch) = self.max_prefix_latches.get_mut(&peer) {
+                    if let Some(report) = rollback.as_deref_mut() {
+                        let reason = "its session has not taken an earlier stop yet";
+                        report.stopped(&peer, latch, format_args!(": {reason}"));
+                    } else {
+                        latch.deadline = Some(attempt_deadline);
+                    }
                 }
                 continue;
             }
@@ -4386,8 +4412,8 @@ impl PeerManager {
                 )));
             }
             Err(_elapsed) => {
-                if let Some(late) = self.peers.late_stop_mut(&peer)
-                    && late.as_ref().is_none_or(JoinHandle::is_finished)
+                if !self.peers.late_stop_pending(&peer)
+                    && let Some(late) = self.peers.late_stop_mut(&peer)
                 {
                     *late = Some(tokio::spawn(async move { drop(stop.await) }));
                 }

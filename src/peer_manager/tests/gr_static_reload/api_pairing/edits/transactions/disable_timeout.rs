@@ -375,7 +375,11 @@ struct Dialing {
 }
 
 async fn dialing() -> Dialing {
-    let (mut mgr, _rib_tx, rib_task) = manager_with_rib();
+    let (mgr, _rib_tx, rib_task) = manager_with_rib();
+    dialing_on(mgr, rib_task).await
+}
+
+async fn dialing_on(mut mgr: PeerManager, rib_task: tokio::task::JoinHandle<()>) -> Dialing {
     let listener = TcpListener::bind((SOURCE, 0)).await.unwrap();
     let (commands, _) = insert_dialing_source_with_retry(&mut mgr, &listener, 1);
     commands.send(PeerCommand::Start).await.unwrap();
@@ -568,4 +572,204 @@ async fn shutdown_does_not_wait_for_a_late_stop_or_lose_its_cease() {
     // A session that never takes a command is aborted without a Cease, with
     // or without a stop in line.
     assert_eq!(ceases, [Some(6), Some(6), None]);
+}
+
+const REMOVED: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 9));
+const LAST: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 10));
+
+/// The dialing neighbor, with one automatic restart `restart_seconds` after a
+/// prefix breach, and two more neighbors for a reload to edit after it.
+async fn dialing_with_restart(restart_seconds: u32) -> Dialing {
+    let mut config = static_config(90);
+    config
+        .neighbors
+        .all_mut()
+        .next()
+        .unwrap()
+        .max_prefix_restart_seconds = std::num::NonZeroU32::new(restart_seconds);
+    for address in [REMOVED, LAST] {
+        let mut other = static_config(90).neighbors[0].clone();
+        other.address = address.to_string();
+        config.neighbors.push(other);
+    }
+    let (mgr, _rib_tx, rib_task) = manager_with_rib_for(config);
+    let mut d = dialing_on(mgr, rib_task).await;
+    let source = d.mgr.peers.get_mut(&key(SOURCE)).unwrap();
+    source.max_prefix_restart_seconds = Some(restart_seconds);
+    for address in [REMOVED, LAST] {
+        let _ = install_reset_recording_peer_at(&mut d.mgr, &key(address), true, 0, None);
+    }
+    d
+}
+
+fn breach(mgr: &PeerManager) -> SessionNotification {
+    SessionNotification::MaxPrefixExceeded {
+        session_id: mgr.peers[&key(SOURCE)].session_id(),
+        role: rustbgpd_transport::SessionRole::Primary,
+        peer_addr: SOURCE,
+        count: 501,
+        bound: 500,
+        family: Some((Afi::Ipv4, Safi::Unicast)),
+        received: false,
+        path_limit: false,
+    }
+}
+
+/// Reload with `admin_down` on the dialing neighbor and `edit` on the others.
+/// A later neighbor fails, so the reload is undone.
+async fn undone_reload(mgr: &mut PeerManager, edit: impl FnOnce(&mut Config)) -> String {
+    let mut next = admin_down(mgr.current_config.clone());
+    edit(&mut next);
+    let actions = plan_reload_peer_actions(&mgr.current_config, &next).unwrap();
+    let reload = mgr.apply_reload_generation(next, actions, PreparedDatasetGeneration::default());
+    match Box::pin(reload).await {
+        ReloadGenerationOutcome::FullyCompensated(reason) => reason,
+        outcome => panic!("{outcome:?}"),
+    }
+}
+
+/// Serve the due restarts, as the run loop does, until none is armed.
+async fn serve_restarts(mgr: &mut PeerManager) {
+    while let Some(due) = mgr.max_prefix_restart_wake() {
+        tokio::time::sleep_until(due).await;
+        mgr.handle_due_max_prefix_restarts().await;
+    }
+}
+
+/// An undone reload restores the countdown of an earlier breach, while its
+/// stop is still in line. The restart must not overtake that stop.
+#[tokio::test]
+async fn restored_restart_does_not_overtake_a_late_stop() {
+    for strict_bfd in [false, true] {
+        let mut d = dialing_with_restart(1).await;
+        d.mgr.handle_session_notification(breach(&d.mgr)).await;
+        assert!(ends(&mut d.session).await);
+        let armed = d.mgr.max_prefix_restart_wake().expect("a countdown");
+        if strict_bfd {
+            let (desired, _) = watch::channel(crate::bfd_runtime::BfdRuntimeConfig::default());
+            let (_, states) = crate::bfd_runtime::state_change_channel();
+            let params = crate::peer_manager::tests::bfd::bfd_params(SOURCE, true);
+            d.mgr = d
+                .mgr
+                .with_bfd_coupling(desired, states, HashMap::from([(SOURCE, params)]));
+        }
+
+        let slots = d.commands.reserve_many(d.commands.max_capacity()).await;
+        d.mgr.inject_hot_update_refusals.insert(key(LAST));
+        undone_reload(&mut d.mgr, |next| {
+            let last = next.neighbors.all_mut().last().unwrap();
+            last.description = Some("edited".into());
+        })
+        .await;
+        assert_eq!(d.mgr.max_prefix_restart_wake(), Some(armed));
+
+        tokio::time::sleep_until(armed).await;
+        let mut restart = Box::pin(d.mgr.handle_due_max_prefix_restarts());
+        let waits = futures::poll!(&mut restart).is_pending();
+        if strict_bfd {
+            assert!(!waits);
+            drop(restart);
+            drop(slots);
+            bfd_up(&mut d.mgr).await;
+        } else {
+            drop(slots);
+            if waits {
+                restart.await;
+            } else {
+                drop(restart);
+            }
+        }
+        serve_restarts(&mut d.mgr).await;
+        bfd_up(&mut d.mgr).await;
+        assert!(d.mgr.peers[&key(SOURCE)].enabled);
+        let _session = dialed_handshake(&d.listener).await;
+        await_dialed_established(&d.commands).await;
+        d.rib_task.abort();
+    }
+}
+
+/// BFD reports the neighbor up; without BFD this does nothing.
+async fn bfd_up(mgr: &mut PeerManager) {
+    let Some(coupling) = &mgr.bfd_coupling else {
+        return;
+    };
+    let up = crate::bfd_runtime::BfdStateChange {
+        revision: coupling.configured[&SOURCE].revision,
+        state: rustbgpd_bfd::SessionState::Up,
+        diagnostic: rustbgpd_bfd::Diagnostic::None,
+        ..crate::peer_manager::tests::bfd::down_ack(SOURCE)
+    };
+    mgr.handle_bfd_state_change(up).await;
+}
+
+/// A breach is handled while a reload has the neighbor disabled. Once the
+/// reload is undone, the neighbor gets its automatic restart as before.
+#[tokio::test]
+async fn breach_during_an_undone_admin_down_keeps_the_automatic_restart() {
+    let mut d = dialing_with_restart(1).await;
+    let notice = breach(&d.mgr);
+    d.mgr.session_notify_tx.send(notice).unwrap();
+    d.mgr.inject_reconfigure_failures.insert(key(LAST), 0);
+    let reason = undone_reload(&mut d.mgr, |next| {
+        next.neighbors
+            .retain(|neighbor| neighbor.address != REMOVED.to_string());
+        next.neighbors.all_mut().last().unwrap().hold_time = Some(45);
+    })
+    .await;
+    assert!(ends(&mut d.session).await);
+    assert!(!d.mgr.peers[&key(SOURCE)].enabled);
+    assert!(
+        reason.contains("127.0.0.7 stopped by its prefix limit")
+            && reason.contains("timed restart still scheduled"),
+        "{reason}"
+    );
+    serve_restarts(&mut d.mgr).await;
+    assert!(d.mgr.peers[&key(SOURCE)].enabled);
+    let _session = dialed_handshake(&d.listener).await;
+    await_dialed_established(&d.commands).await;
+    d.rib_task.abort();
+}
+
+/// The stop leaves its place in line while the reload still edits the next
+/// neighbor, so the receipt does not list it.
+#[tokio::test]
+async fn reload_receipt_omits_a_stop_taken_before_it_settles() {
+    let mut d = dialing_with_restart(1).await;
+    let mut slots = Vec::new();
+    for _ in 0..d.commands.max_capacity() {
+        slots.push(d.commands.clone().reserve_owned().await.unwrap());
+    }
+    let source = d.commands.clone();
+    let (next_session, mut edits) = mpsc::channel(8);
+    let task = tokio::spawn(async move {
+        while let Some(command) = edits.recv().await {
+            if let PeerCommand::UpdateRuntimeConfig { reply, .. } = command {
+                slots.clear();
+                while PeerHandle::query_state_with(source.clone(), Duration::from_secs(1))
+                    .await
+                    .is_none_or(|state| state.fsm_state != SessionState::Idle)
+                {
+                    tokio::task::yield_now().await;
+                }
+                reply.send(Ok(false)).unwrap();
+            }
+        }
+        Ok(())
+    });
+    let handle = PeerHandle::from_parts(next_session, task);
+    insert_test_managed_peer(&mut d.mgr, LAST, handle, false);
+
+    let mut next = admin_down(d.mgr.current_config.clone());
+    next.neighbors.all_mut().last().unwrap().max_prefixes = Some(1_000);
+    let actions = plan_reload_peer_actions(&d.mgr.current_config, &next).unwrap();
+    let datasets = PreparedDatasetGeneration::default();
+    let started = tokio::time::Instant::now();
+    let outcome = Box::pin(d.mgr.apply_reload_generation(next, actions, datasets)).await;
+    let ReloadGenerationOutcome::Applied(receipt) = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(started.elapsed() >= Duration::from_millis(500), "timed out");
+    assert_eq!(receipt.stops_pending, []);
+    assert!(ends(&mut d.session).await);
+    d.rib_task.abort();
 }
