@@ -8204,6 +8204,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         }
     }
 
+    /// A port that is seen suppressed can suppress, so its refusals no longer
+    /// count, also if the reply to the write was lost or another program set
+    /// the flags.
+    ///
     /// A refusal is about the state that the port had to take. Once the port
     /// must take another one, forget it, whether or not that needs a write:
     /// the refused state never took effect, so there may be nothing to undo.
@@ -8227,7 +8231,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             flags.get(ifindex).copied().or(unplanned)
         };
         self.state.bum_refusals.retain(|ifindex, _| {
-            flags(ifindex).is_none_or(|flags| flags == BumPortFlags::suppress_all())
+            let suppress = BumPortFlags::suppress_all();
+            let mut ports = snapshot.bridge_ports.values();
+            flags(ifindex).is_none_or(|flags| flags == suppress)
+                && !ports.any(|port| port.ifindex == *ifindex && port.flood_flags.matches(suppress))
         });
         self.state.bum_permanent_failures.retain(|&ifindex, op| {
             flags(&ifindex)
@@ -20202,6 +20209,36 @@ mod accepted_probe_tests {
                     tokio::time::advance(Duration::from_secs(10)).await;
                 }
             }
+        }
+    }
+
+    /// Refusals before the port was seen suppressed do not count, whether the
+    /// reply to that write was lost or another program set the flags.
+    #[tokio::test(start_paused = true)]
+    async fn observed_suppression_does_not_use_up_the_attempts() {
+        use crate::bum_filter::{BumPortFlags, ObservedBumPortFlags};
+        for lost_reply in [true, false] {
+            let (mut actor, handle) = confirmed_bum_port(rustbgpd_evpn::DfRole::NonDf).await;
+            show_port(&handle, Some("eth2"));
+            handle.inject_failure_kernel_too_old(Some(suppress_eth2()));
+            actor.reconcile_once_for_test().await;
+            tokio::time::advance(Duration::from_secs(10)).await;
+            if lost_reply {
+                handle.inject_lost_reply(suppress_eth2(), true);
+                actor.reconcile_once_for_test().await;
+                assert_eq!(actor.bum_unconfirmed_ifindexes(), [10]);
+                tokio::time::advance(Duration::from_secs(10)).await;
+            } else {
+                let flags = ObservedBumPortFlags::from_flags(BumPortFlags::suppress_all());
+                report_flood_flags(&handle, flags);
+            }
+            let writes = handle.apply_count();
+            actor.reconcile_once_for_test().await;
+            assert_eq!(handle.apply_count(), writes, "{lost_reply}");
+            assert!(eth2_is_suppressed(&handle));
+
+            show_port(&handle, Some("eth2"));
+            assert_eq!(refused_writes(&mut actor, &handle).await, 3, "{lost_reply}");
         }
     }
 
