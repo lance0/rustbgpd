@@ -4956,7 +4956,7 @@ fn resolved_session_change(
 pub(crate) fn transport_session_change(
     mut probe: rustbgpd_transport::TransportConfig,
     next: &rustbgpd_transport::TransportConfig,
-    applies_export_knobs: bool,
+    applies_hot_knobs: bool,
 ) -> Option<ReloadPeerActionKind> {
     // Forwarding responsibility is read when the next OPEN is emitted. Its
     // snapshot/source identity is not a reason to reconfigure a session.
@@ -4968,20 +4968,15 @@ pub(crate) fn transport_session_change(
     probe.reject_retention_enabled = next.reject_retention_enabled;
     probe.reject_retention_capacity = next.reject_retention_capacity;
     let knobs_unchanged = probe == *next;
-    probe.max_prefixes = next.max_prefixes;
-    probe.max_prefixes_ipv4 = next.max_prefixes_ipv4;
-    probe.max_prefixes_ipv6 = next.max_prefixes_ipv6;
-    probe.max_prefixes_received_ipv4 = next.max_prefixes_received_ipv4;
-    probe.max_prefixes_received_ipv6 = next.max_prefixes_received_ipv6;
-    probe.max_prefixes_family = next.max_prefixes_family;
-    probe.max_prefix_action = next.max_prefix_action;
     probe.max_prefix_warning_percent = next.max_prefix_warning_percent;
     probe.gr_stale_routes_time = next.gr_stale_routes_time;
     probe.gr_peer_restart_time_max = next.gr_peer_restart_time_max;
     probe.gr_eor_grace_time = next.gr_eor_grace_time;
     // A mixed group edit skips the dynamic hot cohort. Even after a later
-    // reshape restores the original session, its export knobs can be behind.
-    if applies_export_knobs {
+    // reshape restores the original session, its limits and export settings
+    // can still be behind. A warning threshold alone cannot change admission.
+    if applies_hot_knobs {
+        rustbgpd_transport::handle::ImportLimits::from(next).apply(&mut probe);
         probe.local_ipv6_nexthop = next.local_ipv6_nexthop;
         probe.remove_private_as = next.remove_private_as;
     }
@@ -8286,9 +8281,19 @@ fn conditional_advertisement_changes(old: &Config, new: &Config) -> Vec<String> 
 /// steps. Equal final settings can hide an intermediate change (e.g. moving
 /// AS stripping from a group to a member). Compare raw edits across the
 /// entire candidate, without trying to prove two edits affect disjoint peers.
-fn sequential_export_conflict(old: &Config, new: &Config) -> bool {
-    let mut policy = diff_policy(&old.policy, &new.policy).has_changes();
+fn sequential_policy_conflict(old: &Config, new: &Config) -> Option<&'static str> {
+    let diff = diff_policy(&old.policy, &new.policy);
+    let mut policy = diff.has_changes();
     let mut settings = false;
+    // A catalog edit can move an import chain before the group or neighbor
+    // step. An export-only named definition does not affect admission.
+    let changed = |name: &String| diff.definitions_changed.binary_search(name).is_ok();
+    let mut imports = diff.import_chain_changed
+        || diff.rpol_changed
+        || diff.datasets_changed
+        || !diff.neighbor_sets_changed.is_empty()
+        || old.policy.import_chain.iter().any(changed);
+    let mut limits = false;
     // Neighbor and PeerGroupConfig share these fields in the schema. An
     // absent record has no explicit overrides or policy attachments.
     macro_rules! compare {
@@ -8317,7 +8322,29 @@ fn sequential_export_conflict(old: &Config, new: &Config) -> bool {
                 || a.add_path != b.add_path
                 || a.llgr_stale_time != b.llgr_stale_time;
             if policy && settings {
-                return true;
+                return Some("export settings");
+            }
+            imports |= a.import_policy != b.import_policy
+                || a.import_policy_chain != b.import_policy_chain
+                || a.import_policy_chain.iter().any(changed);
+            limits |= a.max_prefixes != b.max_prefixes
+                || a.max_prefixes_ipv4_unicast != b.max_prefixes_ipv4_unicast
+                || a.max_prefixes_ipv6_unicast != b.max_prefixes_ipv6_unicast
+                || a.max_prefixes_received_ipv4_unicast != b.max_prefixes_received_ipv4_unicast
+                || a.max_prefixes_received_ipv6_unicast != b.max_prefixes_received_ipv6_unicast
+                || a.max_prefixes_l3vpn_ipv4_unicast != b.max_prefixes_l3vpn_ipv4_unicast
+                || a.max_prefixes_l3vpn_ipv6_unicast != b.max_prefixes_l3vpn_ipv6_unicast
+                || a.max_prefixes_ipv4_labeled_unicast != b.max_prefixes_ipv4_labeled_unicast
+                || a.max_prefixes_ipv6_labeled_unicast != b.max_prefixes_ipv6_labeled_unicast
+                || a.max_prefixes_l2vpn_evpn != b.max_prefixes_l2vpn_evpn
+                || a.max_prefixes_ipv4_flowspec != b.max_prefixes_ipv4_flowspec
+                || a.max_prefixes_ipv6_flowspec != b.max_prefixes_ipv6_flowspec
+                || a.max_prefixes_rtc != b.max_prefixes_rtc
+                || a.max_prefixes_linkstate != b.max_prefixes_linkstate
+                || a.max_prefixes_linkstate_vpn != b.max_prefixes_linkstate_vpn
+                || a.max_prefix_action != b.max_prefix_action;
+            if imports && limits {
+                return Some("inbound prefix limits");
             }
         }};
     }
@@ -8355,7 +8382,7 @@ fn sequential_export_conflict(old: &Config, new: &Config) -> bool {
     for prior in previous.into_values() {
         compare!(prior, &empty);
     }
-    false
+    None
 }
 
 /// Reject a sequential-route candidate whose changes cannot be applied
@@ -8391,10 +8418,10 @@ pub fn reject_unappliable_sequential_reload(
         reason.push_str(" changed together with ");
         reason.push_str(&families);
     }
-    if sequential_export_conflict(old, &pinned) {
+    if let Some(settings) = sequential_policy_conflict(old, &pinned) {
         blocked.push(format!(
-            "sequential reload changes both policy and export settings; reload {families} \
-             separately, then reload the policy and export settings together"
+            "sequential reload changes both policy and {settings}; reload {families} \
+             separately, then reload the policy and {settings} together"
         ));
     }
     if blocked.is_empty() {

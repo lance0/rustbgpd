@@ -1801,6 +1801,92 @@ pub(super) fn mode_config(action: crate::config::MaxPrefixAction) -> TransportCo
     config
 }
 
+async fn lower_with_import(session: &mut PeerSession) {
+    let mut negotiated = negotiated_session(65002, false);
+    negotiated.peer_route_refresh = true;
+    install_test_negotiated_session(session, negotiated);
+    for index in 1..=3 {
+        session
+            .process_update(ipv4_announce(v4_prefix(index), 0, false))
+            .await;
+    }
+    let mut limits = crate::handle::ImportLimits::from(&session.config);
+    limits.max_prefixes_ipv4 = Some(1);
+    let (reply, done) = oneshot::channel();
+    let flow = session
+        .handle_command(PeerCommand::UpdateImportPolicy {
+            policy: Some(Box::new(PolicyChain::new(vec![Policy {
+                entries: vec![],
+                default_action: PolicyAction::Permit,
+            }]))),
+            install: crate::ImportPolicyInstall::Change,
+            limits: Some(Box::new(limits)),
+            reply,
+        })
+        .await;
+    assert!(flow.is_continue());
+    done.await.unwrap().unwrap();
+    assert_eq!(session.known_unicast_v4, 3);
+    assert!(!session.stop_requested);
+}
+
+#[tokio::test]
+async fn import_replay_cannot_reuse_a_drained_shutdown_slot() {
+    let (mut session, _rib, mut notices, _peer) =
+        notifying_session(mode_config(MaxPrefixAction::Shutdown)).await;
+    lower_with_import(&mut session).await;
+    session
+        .process_update(ipv4_withdraw(v4_prefix(1), 0, false))
+        .await;
+    assert_eq!(session.known_unicast_v4, 2);
+    assert!(notices.try_recv().is_err());
+    session
+        .process_update(ipv4_announce(v4_prefix(4), 0, false))
+        .await;
+    assert!(matches!(
+        notices.try_recv(),
+        Ok(SessionNotification::MaxPrefixExceeded {
+            count: 3,
+            bound: 1,
+            received: false,
+            ..
+        })
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn silent_import_replay_still_enforces_shutdown() {
+    let (mut session, _rib, mut notices, _peer) =
+        notifying_session(mode_config(MaxPrefixAction::Shutdown)).await;
+    lower_with_import(&mut session).await;
+    // Isolate the replay timer from the shorter negotiated hold timer.
+    session.timers.stop_all();
+    let (commands, rx) = mpsc::channel(4);
+    session.commands = rx;
+    let actor = tokio::spawn(async move { session.run().await });
+    let deadline = rustbgpd_rib::ERR_REFRESH_TIMEOUT;
+    tokio::time::advance(deadline.checked_sub(Duration::from_secs(1)).unwrap()).await;
+    let state = crate::PeerHandle::query_state_with(commands.clone(), Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert_eq!(state.fsm_state, SessionState::Established);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let notice = tokio::time::timeout(Duration::from_secs(1), notices.recv())
+        .await
+        .unwrap();
+    assert!(matches!(
+        notice,
+        Some(SessionNotification::MaxPrefixExceeded {
+            count: 3,
+            bound: 1,
+            received: false,
+            ..
+        })
+    ));
+    drop(commands);
+    actor.await.unwrap().unwrap();
+}
+
 /// Mutant: dropping the per-scope latch warns on every UPDATE; never
 /// re-arming the latch warns once per session instead of once per crossing;
 /// evaluating the threshold as a teardown breaks the `read_half` assertion.

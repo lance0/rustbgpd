@@ -417,6 +417,7 @@ async fn policy_changes_apply_to_a_session_held_for_the_fleet_bound() {
     let (reply, mut import_reply) = oneshot::channel();
     let flow = sessions[0]
         .handle_command(PeerCommand::UpdateImportPolicy {
+            limits: None,
             policy: None,
             install: crate::ImportPolicyInstall::Change,
             reply,
@@ -476,6 +477,7 @@ async fn import_changes_are_refused_when_the_channel_is_also_full() {
     let policy = Some(deny_export_to_peer_group("members"));
     let (reply, mut import_reply) = oneshot::channel();
     let import = PeerCommand::UpdateImportPolicy {
+        limits: None,
         policy: policy.clone().map(Box::new),
         install: crate::ImportPolicyInstall::Change,
         reply,

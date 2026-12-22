@@ -443,6 +443,16 @@ impl PeerManager {
                 };
             }
         }
+        // The snapshot can fail before any runtime-config step. Give its
+        // own compensation both sides of every coupled import install.
+        for (next, _) in &resolved.hot {
+            let peer = PeerKey::new(next.address, next.interface.clone());
+            if !resolved.retiring.contains(&peer)
+                && let Some(pair) = self.peers[&peer].pair_limits(next)
+            {
+                self.paired_import_limits.insert(peer, pair);
+            }
+        }
         let outcome = Box::pin(self.apply_resolved_generation(
             candidate,
             resolved,
@@ -453,6 +463,7 @@ impl PeerManager {
             dependents,
         ))
         .await;
+        self.paired_import_limits.clear();
         // On ambiguity the owner fences: never reopen a possibly mixed pair.
         if held
             && !matches!(outcome, ReloadGenerationOutcome::CompensationAmbiguous(_))
@@ -516,6 +527,17 @@ impl PeerManager {
                     .any(|policy| reads_changing_dataset(policy.compiled(), changed))
             })
         };
+        // A change in dataset contents alone can widen the import policy.
+        // Bind it to the limit install only for import readers, not exporters.
+        if resolved.hot.iter().any(|(next, prior)| {
+            super::lifecycle::import_limits(next) != super::lifecycle::import_limits(prior)
+                && next
+                    .import_policy
+                    .as_ref()
+                    .is_some_and(|chain| reads_changing_dataset(chain.compiled(), changed))
+        }) {
+            return true;
+        }
         let settings = self.hot_export_holds(resolved.hot.iter().map(|(next, _)| next), true);
         let installed = &self.conditional_advertisements;
         self.peers.iter().any(|(peer, managed)| {
@@ -750,6 +772,11 @@ impl PeerManager {
                     config.import_policy = managed.import_policy.as_ref().map(PolicyChain::share);
                     config.export_policy = managed.export_policy.as_ref().map(PolicyChain::share);
                 }
+            }
+            if self.paired_import_limits.contains_key(&peer) {
+                // Undo of unrelated knobs precedes the policy restore. Keep
+                // the candidate limits until that restore takes both back.
+                super::lifecycle::copy_import_limits(&mut prior, &next);
             }
             let latch = self.max_prefix_latches.get(&peer).cloned();
             match self

@@ -5,7 +5,7 @@ use super::{
 };
 use crate::config::PrefixLimitFamily;
 use crate::handle::{
-    ImportPolicyInstall, MaxPrefixState, PeerCommandError, WarmCheckpointSessionState,
+    ImportLimits, ImportPolicyInstall, MaxPrefixState, PeerCommandError, WarmCheckpointSessionState,
 };
 
 struct TcpAoSessionAddOnlyPlan {
@@ -180,6 +180,49 @@ fn sorted_family_limits<T>(
 }
 
 impl PeerSession {
+    fn install_import_limits(&mut self, limits: ImportLimits, with_policy: bool) {
+        let prior = ImportLimits::from(&self.config);
+        if prior == limits {
+            return;
+        }
+        let received_was_tracked = [
+            (Afi::Ipv4, self.config.max_prefixes_received_ipv4.is_some()),
+            (Afi::Ipv6, self.config.max_prefixes_received_ipv6.is_some()),
+        ];
+        if self.max_prefix_metric_lease.active {
+            for family in PrefixLimitFamily::ALL {
+                if limits.max_prefixes_family.get(family).is_none()
+                    && self.config.max_prefixes_family.get(family).is_some()
+                {
+                    self.metrics.remove_max_prefix_capacity(
+                        &self.peer_label,
+                        family.label(),
+                        "accepted",
+                    );
+                }
+            }
+        }
+        limits.apply(&mut self.config);
+        if with_policy {
+            self.allow_import_replay_excess();
+        } else {
+            self.import_excess = None;
+        }
+        for (afi, was_tracked) in received_was_tracked {
+            let tracked = match afi {
+                Afi::Ipv4 => limits.max_prefixes_received_ipv4.is_some(),
+                _ => limits.max_prefixes_received_ipv6.is_some(),
+            };
+            if was_tracked && !tracked {
+                self.drop_received_tracking(afi);
+            } else if !was_tracked && tracked {
+                self.request_family_reannouncement(
+                    (afi, Safi::Unicast),
+                    "received-prefix bound enabled",
+                );
+            }
+        }
+    }
     /// The existing reconnect timer owns accepted starts until the previous
     /// epoch's held RIB messages are admitted; a later stop cancels it.
     async fn start_after_rib_admission(&mut self) {
@@ -2144,6 +2187,7 @@ impl PeerSession {
             }
             PeerCommand::UpdateImportPolicy {
                 policy,
+                limits,
                 install,
                 reply,
             } => {
@@ -2182,7 +2226,14 @@ impl PeerSession {
                     }
                 }
                 self.install_import_policy(policy);
-                let _ = reply.send(Ok(()));
+                if let Some(limits) = limits {
+                    // No await (or UPDATE) between these two publications.
+                    self.install_import_limits(*limits, changes_chain);
+                    let _ = reply.send(Ok(()));
+                    self.enforce_max_prefix_limits(false).await;
+                } else {
+                    let _ = reply.send(Ok(()));
+                }
                 ControlFlow::Continue(())
             }
             PeerCommand::EndRetainedThrough {
@@ -2288,45 +2339,19 @@ impl PeerSession {
                 // outbound routes after this swap, except when this command
                 // queues the IPv6 unlock's own resync and no other export
                 // knob changed.
-                let received_was_tracked = [
-                    (Afi::Ipv4, self.config.max_prefixes_received_ipv4.is_some()),
-                    (Afi::Ipv6, self.config.max_prefixes_received_ipv6.is_some()),
-                ];
-                self.config.max_prefixes = max_prefixes;
-                self.config.max_prefixes_ipv4 = max_prefixes_ipv4;
-                self.config.max_prefixes_ipv6 = max_prefixes_ipv6;
-                self.config.max_prefixes_received_ipv4 = max_prefixes_received_ipv4;
-                self.config.max_prefixes_received_ipv6 = max_prefixes_received_ipv6;
-                if self.max_prefix_metric_lease.active {
-                    for family in PrefixLimitFamily::ALL {
-                        if max_prefixes_family.get(family).is_none()
-                            && self.config.max_prefixes_family.get(family).is_some()
-                        {
-                            self.metrics.remove_max_prefix_capacity(
-                                &self.peer_label,
-                                family.label(),
-                                "accepted",
-                            );
-                        }
-                    }
-                }
-                self.config.max_prefixes_family = max_prefixes_family;
-                self.config.max_prefix_action = max_prefix_action;
-                self.config.max_prefix_warning_percent = max_prefix_warning_percent;
-                for (afi, was_tracked) in received_was_tracked {
-                    let tracked = match afi {
-                        Afi::Ipv4 => max_prefixes_received_ipv4.is_some(),
-                        _ => max_prefixes_received_ipv6.is_some(),
-                    };
-                    if was_tracked && !tracked {
-                        self.drop_received_tracking(afi);
-                    } else if !was_tracked && tracked {
-                        self.request_family_reannouncement(
-                            (afi, Safi::Unicast),
-                            "received-prefix bound enabled",
-                        );
-                    }
-                }
+                self.install_import_limits(
+                    ImportLimits {
+                        max_prefixes,
+                        max_prefixes_ipv4,
+                        max_prefixes_ipv6,
+                        max_prefixes_received_ipv4,
+                        max_prefixes_received_ipv6,
+                        max_prefixes_family,
+                        max_prefix_action,
+                        max_prefix_warning_percent,
+                    },
+                    false,
+                );
                 self.config.gr_stale_routes_time = gr_stale_routes_time;
                 self.config.gr_peer_restart_time_max = gr_peer_restart_time_max;
                 let previous_local_ipv6_nexthop = self.config.local_ipv6_nexthop;

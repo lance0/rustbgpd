@@ -155,6 +155,7 @@ async fn live_policy_change_precedes_the_read_behind_it() {
     let (reply, mut installed) = oneshot::channel();
     commands
         .try_send(PeerCommand::UpdateImportPolicy {
+            limits: None,
             policy: Some(Box::new(PolicyChain::new(vec![Policy {
                 entries: vec![],
                 default_action: PolicyAction::Deny,

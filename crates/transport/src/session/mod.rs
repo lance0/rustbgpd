@@ -713,6 +713,8 @@ pub(crate) struct PeerSession {
     /// Per-scope warning latch: set when usage crosses the warning threshold,
     /// cleared when it falls back under, so each crossing warns once.
     max_prefix_warned: [bool; MaxPrefixScope::ALL.len()],
+    /// Only allocated while replay drains a pre-existing accepted excess.
+    import_excess: Option<Box<ImportExcess>>,
     /// Per-scope warning crossings queued for the peer manager and not yet
     /// received: a crossing while one is queued adds to it, so at most one
     /// warning per scope is queued.
@@ -904,6 +906,14 @@ pub(crate) struct PeerSession {
     /// RFC 9324 store; `Some` only while `local_revalidation` is on and the
     /// import chain matches RPKI or ASPA state.
     validation_retention: Option<validation_retention::ValidationRetention>,
+}
+
+/// A joint import edit can lower the bound below the count *before* the
+/// newly denied routes replay. The allowance only shrinks and never covers
+/// received prefixes (which are counted before policy).
+struct ImportExcess {
+    ceiling: [usize; MaxPrefixScope::ALL.len()],
+    expires: Pin<Box<Sleep>>,
 }
 
 /// One exceeded max-prefix bound: the offending count, the configured
@@ -1684,6 +1694,9 @@ impl PeerSession {
     /// disabled). Runs at every
     /// accounting boundary before the capacity gauges are published.
     fn reconcile_max_prefix_modes(&mut self) {
+        if self.import_excess.is_some() {
+            self.reduce_import_replay_excess();
+        }
         let percent = self.max_prefix_warning_percent();
         let mut recovered_families: Vec<(Afi, Safi)> = Vec::new();
         for scope in MaxPrefixScope::ALL {
@@ -1876,6 +1889,63 @@ impl PeerSession {
         self.max_prefix_metric_lease.reap();
     }
 
+    /// Replay may drain accepted routes inherited from the prior policy.
+    /// Received counts precede policy evaluation and get no allowance.
+    fn allow_import_replay_excess(&mut self) {
+        if self.config.max_prefix_action != MaxPrefixAction::Shutdown {
+            self.import_excess = None;
+            return;
+        }
+        let mut ceiling = [0; MaxPrefixScope::ALL.len()];
+        for scope in MaxPrefixScope::ALL {
+            let (usage, bound) = self.max_prefix_scope_usage(scope);
+            if !matches!(
+                scope,
+                MaxPrefixScope::Ipv4Received | MaxPrefixScope::Ipv6Received
+            ) && bound.is_some_and(|max| usage > max as usize)
+            {
+                ceiling[scope.index()] = usage;
+            }
+        }
+        if ceiling.iter().all(|&n| n == 0) {
+            self.import_excess = None;
+        } else if let Some(existing) = &mut self.import_excess {
+            // Another edit must not indefinitely postpone enforcement.
+            existing.ceiling = ceiling;
+        } else {
+            self.import_excess = Some(Box::new(ImportExcess {
+                ceiling,
+                expires: Box::pin(tokio::time::sleep(rustbgpd_rib::ERR_REFRESH_TIMEOUT)),
+            }));
+        }
+    }
+
+    fn reduce_import_replay_excess(&mut self) {
+        let Some(mut excess) = self.import_excess.take() else {
+            return;
+        };
+        for scope in MaxPrefixScope::ALL {
+            let ceiling = &mut excess.ceiling[scope.index()];
+            if *ceiling != 0 {
+                let (usage, bound) = self.max_prefix_scope_usage(scope);
+                *ceiling = if bound.is_some_and(|max| usage > max as usize) {
+                    (*ceiling).min(usage)
+                } else {
+                    0
+                };
+            }
+        }
+        if excess.ceiling.iter().any(|&n| n != 0) {
+            self.import_excess = Some(excess);
+        }
+    }
+
+    fn replay_covers(&self, scope: MaxPrefixScope, usage: usize) -> bool {
+        self.import_excess
+            .as_ref()
+            .is_some_and(|excess| usage <= excess.ceiling[scope.index()])
+    }
+
     /// First exceeded max-prefix bound, checked in a fixed order: the
     /// legacy aggregate `max_prefixes` (all counted families), then
     /// `max_prefixes_ipv4`, then `max_prefixes_ipv6` (unique unicast
@@ -1886,6 +1956,7 @@ impl PeerSession {
         if include_aggregate
             && let Some(max) = self.config.max_prefixes
             && self.known_prefix_count() > max as usize
+            && !self.replay_covers(MaxPrefixScope::Aggregate, self.known_prefix_count())
         {
             return Some(MaxPrefixViolation {
                 count: self.known_prefix_count(),
@@ -1897,6 +1968,7 @@ impl PeerSession {
         }
         if let Some(max) = self.config.max_prefixes_ipv4
             && self.known_unicast_v4 > max as usize
+            && !self.replay_covers(MaxPrefixScope::Ipv4, self.known_unicast_v4)
         {
             return Some(MaxPrefixViolation {
                 count: self.known_unicast_v4,
@@ -1908,6 +1980,7 @@ impl PeerSession {
         }
         if let Some(max) = self.config.max_prefixes_ipv6
             && self.known_unicast_v6 > max as usize
+            && !self.replay_covers(MaxPrefixScope::Ipv6, self.known_unicast_v6)
         {
             return Some(MaxPrefixViolation {
                 count: self.known_unicast_v6,
@@ -1942,13 +2015,14 @@ impl PeerSession {
         PrefixLimitFamily::ALL.into_iter().find_map(|family| {
             let max = self.config.max_prefixes_family.get(family)?;
             let count = self.family_prefix_usage(family);
-            (count > max as usize).then(|| MaxPrefixViolation {
-                count,
-                bound: max,
-                family: Some(family.afi_safi()),
-                received: false,
-                path_limit: false,
-            })
+            (count > max as usize && !self.replay_covers(MaxPrefixScope::Family(family), count))
+                .then(|| MaxPrefixViolation {
+                    count,
+                    bound: max,
+                    family: Some(family.afi_safi()),
+                    received: false,
+                    path_limit: false,
+                })
         })
     }
 
@@ -2445,6 +2519,7 @@ impl PeerSession {
         self.path_receive_limit_logged = [false; PATH_CAP_FAMILIES.len()];
         self.rejected_only_v4 = 0;
         self.rejected_only_v6 = 0;
+        self.import_excess = None;
         self.max_prefix_warned = [false; MaxPrefixScope::ALL.len()];
         self.max_prefix_blocking = [false; MaxPrefixScope::ALL.len()];
         self.unicast_announcement_withheld = false;
@@ -2887,6 +2962,7 @@ impl PeerSession {
             rejected_only_v4: 0,
             rejected_only_v6: 0,
             max_prefix_warned: [false; MaxPrefixScope::ALL.len()],
+            import_excess: None,
             max_prefix_warning_crossings: Default::default(),
             max_prefix_blocking: [false; MaxPrefixScope::ALL.len()],
             unicast_announcement_withheld: false,
@@ -3841,6 +3917,7 @@ impl PeerSession {
                 writer_join,
                 bmp_repair_timer,
                 refresh_accounting_timer,
+                import_excess,
                 slow_peer_timer,
                 pending_replay,
                 writer_completed,
@@ -3976,6 +4053,17 @@ impl PeerSession {
                 () = poll_timer(bmp_repair_timer) => {
                     self.bmp_repair_timer = None;
                     self.retry_bmp_stream_repair();
+                }
+
+                // Basic refresh has no end marker. Enforce even when the
+                // peer sends nothing after a joint policy/limit change.
+                () = async {
+                    if let Some(excess) = import_excess {
+                        excess.expires.as_mut().await;
+                    }
+                }, if import_excess.is_some() => {
+                    self.import_excess = None;
+                    self.enforce_max_prefix_limits(true).await;
                 }
 
                 // RFC 7313 refresh-accounting timeout. The RIB owns its own
