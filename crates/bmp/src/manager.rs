@@ -4751,7 +4751,7 @@ mod tests {
             let _ = ended_rx.await;
         })
         .await
-        .expect("cancelled dump task did not stop");
+        .expect("canceled dump task did not stop");
     }
 
     #[test]
