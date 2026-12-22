@@ -2350,10 +2350,15 @@ from a peer group or taken from arouteserver's general limit is judged like any
 other.
 
 `--clients-yml` prints the suggestions as arouteserver `clients.yml` entries.
-Merge each `max_prefix` block into the client's existing entry; a client limit
-there takes precedence over PeeringDB and the general limit. Suggestions
-arouteserver cannot hold (the aggregate, other families, a second counting
-stage, or a neighbor that is not a route-server client) are listed in comments.
+Add the keys to the client's existing `max_prefix` block and keep its other
+keys: replacing the block drops a client's own `action` and `restart_after`. A
+client limit takes precedence over PeeringDB and the general limit.
+
+`count_rejected_routes` covers both address families, including one that has no
+limit in rustbgpd but gets one from PeeringDB or the general limit. A client
+whose IPv4 and IPv6 limits use different counting stages is therefore left out.
+Comments name every suggestion left out and why; the aggregate, other families
+and neighbors that are not route-server clients have no place in the file.
 
 ### SRv6 service route is visible but cannot be selected
 

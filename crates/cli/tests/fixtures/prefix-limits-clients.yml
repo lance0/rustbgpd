@@ -1,6 +1,7 @@
 # Suggested limits: twice the current count, and at least 100 above it.
 # They come from one reading; compare them with each client's peak first.
-# Merge each max_prefix block into the client's existing entry.
+# Add these keys to the client's existing max_prefix block and keep its other
+# keys, such as action. count_rejected_routes covers both address families.
 clients:
   - asn: 4242
     ip: "192.0.2.11"

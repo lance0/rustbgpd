@@ -269,53 +269,63 @@ fn render_table(rows: &[Row]) -> String {
 }
 
 /// Suggestions as arouteserver `clients.yml` entries. arouteserver holds one
-/// IPv4 and one IPv6 unicast limit per client and one counting stage for both,
-/// so any suggestion outside that shape is named in a comment instead.
+/// IPv4 and one IPv6 unicast limit per client and one counting stage for both.
+/// A suggestion outside that shape is named in a comment instead, and so is
+/// every suggestion of a client whose limits use both stages: writing one
+/// stage would change how its other limit counts.
 fn render_clients_yml(rows: &[Row]) -> String {
     let mut entries = String::new();
     let mut omitted = String::new();
-    // The client being written, and its counting stage.
-    let mut open: Option<(&str, &str)> = None;
-    for row in rows {
-        let (Some(suggested), Some(family), Some(stage)) =
-            (row.suggested_limit, &row.family, &row.stage)
-        else {
-            continue;
+    for client in rows.chunk_by(|a, b| a.neighbor == b.neighbor) {
+        let mut stages = client
+            .iter()
+            .filter(|row| row.family.as_deref().and_then(limit_key).is_some())
+            .map(|row| row.stage.as_deref());
+        let stage = stages.next().flatten();
+        let refused = if !client[0].route_server_client
+            || client[0].remote_asn == 0
+            || client[0].address.is_empty()
+            || !client[0].interface.is_empty()
+        {
+            Some("not a route-server client with a fixed address and AS number")
+        } else if stages.any(|other| other != stage) {
+            Some(
+                "the client's limits use both counting stages, and arouteserver has one for \
+                 both families",
+            )
+        } else {
+            None
         };
-        let key = match family.as_str() {
-            "ipv4_unicast" => Some("limit_ipv4"),
-            "ipv6_unicast" => Some("limit_ipv6"),
-            _ => None,
-        }
-        .filter(|_| {
-            row.route_server_client
-                && row.remote_asn != 0
-                && !row.address.is_empty()
-                && row.interface.is_empty()
-                && open.is_none_or(|(neighbor, open_stage)| {
-                    neighbor != row.neighbor || open_stage == stage
-                })
-        });
-        let Some(key) = key else {
+        let mut limits = String::new();
+        for row in client {
+            let (Some(suggested), Some(family)) = (row.suggested_limit, &row.family) else {
+                continue;
+            };
+            let reason = match (refused, limit_key(family)) {
+                (None, Some(key)) => {
+                    let _ = writeln!(limits, "          {key}: {suggested}");
+                    continue;
+                }
+                (Some(reason), _) => reason,
+                (None, None) => "arouteserver has no such limit",
+            };
             let _ = writeln!(
                 omitted,
-                "# Not included: {} {family} ({stage}), suggested {suggested}",
-                row.neighbor
+                "# Not included: {} {family} ({}), suggested {suggested}: {reason}",
+                row.neighbor,
+                number(row.stage.as_ref()),
             );
-            continue;
-        };
-        if open.is_none_or(|(neighbor, _)| neighbor != row.neighbor) {
-            open = Some((&row.neighbor, stage));
+        }
+        if !limits.is_empty() {
             let _ = write!(
                 entries,
                 "  - asn: {}\n    ip: \"{}\"\n    cfg:\n      filtering:\n        max_prefix:\n          \
-                 count_rejected_routes: {}\n",
-                row.remote_asn,
-                row.address,
-                stage == "received"
+                 count_rejected_routes: {}\n{limits}",
+                client[0].remote_asn,
+                client[0].address,
+                stage == Some("received")
             );
         }
-        let _ = writeln!(entries, "          {key}: {suggested}");
     }
     let clients = if entries.is_empty() {
         "clients: []\n".to_string()
@@ -325,8 +335,19 @@ fn render_clients_yml(rows: &[Row]) -> String {
     format!(
         "# Suggested limits: {MARGIN}.\n\
          # They come from one reading; compare them with each client's peak first.\n\
-         # Merge each max_prefix block into the client's existing entry.\n{omitted}{clients}"
+         # Add these keys to the client's existing max_prefix block and keep its other\n\
+         # keys, such as action. count_rejected_routes covers both address families.\n\
+         {omitted}{clients}"
     )
+}
+
+/// The arouteserver key for a family's limit.
+fn limit_key(family: &str) -> Option<&'static str> {
+    match family {
+        "ipv4_unicast" => Some("limit_ipv4"),
+        "ipv6_unicast" => Some("limit_ipv6"),
+        _ => None,
+    }
 }
 
 pub(crate) async fn run(
@@ -501,12 +522,11 @@ mod tests {
 
     #[test]
     fn clients_yml_omits_what_arouteserver_cannot_express() {
-        let mixed = neighbor(
+        let member = neighbor(
             "192.0.2.1",
             &[
                 ("aggregate", "accepted", 400, 50_000),
                 ("ipv4_unicast", "accepted", 400, 50_000),
-                ("ipv4_unicast", "received", 500, 50_000),
             ],
         );
         let mut transit = neighbor("192.0.2.2", &[("ipv4_unicast", "accepted", 400, 50_000)]);
@@ -515,15 +535,14 @@ mod tests {
         any_asn.config.as_mut().unwrap().remote_asn = 0;
         let mut scoped = neighbor("fe80::1", &[("ipv6_unicast", "accepted", 400, 50_000)]);
         scoped.config.as_mut().unwrap().interface = "eth0".to_string();
-        let text = render_clients_yml(&rows(&[mixed, transit, any_asn, scoped]));
+        let text = render_clients_yml(&rows(&[member, transit, any_asn, scoped]));
         assert!(
             text.ends_with(
                 "\
-# Not included: 192.0.2.1 aggregate (accepted), suggested 800
-# Not included: 192.0.2.1 ipv4_unicast (received), suggested 1000
-# Not included: 192.0.2.2 ipv4_unicast (accepted), suggested 800
-# Not included: 192.0.2.3 ipv4_unicast (accepted), suggested 800
-# Not included: fe80::1%eth0 ipv6_unicast (accepted), suggested 800
+# Not included: 192.0.2.1 aggregate (accepted), suggested 800: arouteserver has no such limit
+# Not included: 192.0.2.2 ipv4_unicast (accepted), suggested 800: not a route-server client with a fixed address and AS number
+# Not included: 192.0.2.3 ipv4_unicast (accepted), suggested 800: not a route-server client with a fixed address and AS number
+# Not included: fe80::1%eth0 ipv6_unicast (accepted), suggested 800: not a route-server client with a fixed address and AS number
 clients:
   - asn: 64500
     ip: \"192.0.2.1\"
@@ -537,5 +556,55 @@ clients:
             "{text}"
         );
         assert!(render_clients_yml(&[]).ends_with("\nclients: []\n"));
+    }
+
+    /// arouteserver has one counting stage per client. A limit that keeps its
+    /// value must keep its stage too, so it counts here without a suggestion.
+    #[test]
+    fn clients_yml_leaves_out_a_client_with_two_counting_stages() {
+        for (high, high_stage, other, other_stage) in [
+            ("ipv4_unicast", "received", "ipv6_unicast", "accepted"),
+            ("ipv4_unicast", "accepted", "ipv6_unicast", "received"),
+            ("ipv6_unicast", "received", "ipv4_unicast", "accepted"),
+            ("ipv6_unicast", "accepted", "ipv4_unicast", "received"),
+        ] {
+            // The unchanged limit, above and below its own count of 100.
+            for limit in [150, 50] {
+                let peer = neighbor(
+                    "192.0.2.1",
+                    &[
+                        (high, high_stage, 400, 50_000),
+                        (other, other_stage, 100, limit),
+                    ],
+                );
+                let text = render_clients_yml(&rows(&[peer]));
+                assert!(
+                    text.ends_with(&format!(
+                        "# Not included: 192.0.2.1 {high} ({high_stage}), suggested 800: the \
+                         client's limits use both counting stages, and arouteserver has one for \
+                         both families\nclients: []\n"
+                    )),
+                    "{text}"
+                );
+            }
+            // The same stage, or no limit, on the other family changes nothing.
+            for bounds in [
+                &[
+                    (high, high_stage, 400, 50_000),
+                    (other, high_stage, 100, 150),
+                ][..],
+                &[(high, high_stage, 400, 50_000)],
+            ] {
+                let text = render_clients_yml(&rows(&[neighbor("192.0.2.1", bounds)]));
+                let limit = high.replace("_unicast", "");
+                assert!(
+                    text.ends_with(&format!(
+                        "count_rejected_routes: {}\n          limit_{limit}: 800\n",
+                        high_stage == "received"
+                    )),
+                    "{text}"
+                );
+            }
+        }
     }
 }
