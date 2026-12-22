@@ -421,6 +421,8 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
   before it is replaced is kept too, and the inbound connection is closed
   without a NOTIFICATION. The same happens if that session does not confirm
   within 500 ms that it can be replaced, since it may have established.
+- The [TLA+ takeover model](../../formal/session-takeover/README.md) checks
+  how the manager replaces one session with another while both can still act.
 - If the configured session's state cannot be read within the peer-query
   deadline when the inbound connection's OPEN arrives, it is treated as
   possibly Established: it keeps its connection and the inbound one is

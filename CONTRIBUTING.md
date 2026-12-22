@@ -154,6 +154,10 @@ The recipes intentionally expose their direct commands:
 - `just check-update-groups` checks the [update group model](formal/update-groups/README.md)
   with TLC: what each client has been sent when it falls behind, reconnects or
   changes groups. It is also optional, requires Java and takes about a minute.
+- `just check-session-takeover` checks the
+  [model of session takeover](formal/session-takeover/README.md) with TLC:
+  collisions, early reconnects, range members and retained routes. It is also
+  optional, requires Java and takes a little more than a minute.
 - `just test-ignored` runs the `#[ignore]`d receipts that need no privileges,
   extra environment, or release build: the RIB sizing harnesses, the extended
   update-group fault corpus, the policy-set allocation receipts, the
