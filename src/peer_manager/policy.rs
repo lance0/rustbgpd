@@ -663,8 +663,10 @@ impl PolicySnapshotFailure {
 
     /// The settlement outcome this failure reports to an owned caller.
     pub(super) fn into_owned_outcome(self) -> OwnedCatalogMutationOutcome {
-        // The reply carries only the closed failure code; the message names
-        // the peers and the remedy, so the daemon log keeps it.
+        // This error is only the closed failure code; the message names the
+        // peers and the remedy, so the daemon log keeps it. After a clean
+        // rollback, a reload or peer-group edit appends the neighbors its
+        // prefix limits stopped (`finish_limit_rollback`).
         warn!(
             error = self.code.as_str(),
             reason = %self.message,
@@ -8198,10 +8200,18 @@ impl PeerManager {
         event: ConfigEvent,
         affected_peers: Option<Vec<PeerKey>>,
     ) -> OwnedCatalogMutationOutcome {
+        // Policy-only SetPeerGroup edits take the snapshot path, not the
+        // hot cohort, but can still shut down a member during refresh.
+        let enabled =
+            matches!(event, ConfigEvent::SetPeerGroup { .. }).then(|| self.enabled_before_change());
         self.begin_import_retention_scope();
         // Keep the refresh state out of every command-dispatch poll frame.
         let outcome = Box::pin(self.apply_policy_change_owned_inner(event, affected_peers)).await;
-        self.finish_catalog_import_retention(outcome).await
+        if let Some(enabled) = enabled {
+            Box::pin(self.finish_group_change(enabled, outcome)).await
+        } else {
+            self.finish_catalog_import_retention(outcome).await
+        }
     }
 
     /// Settle a catalog edit's collected claims at its own commit point.
@@ -8514,7 +8524,7 @@ impl PeerManager {
         Ok(applied)
     }
 
-    fn resolve_catalog_targets(
+    pub(super) fn resolve_catalog_targets(
         &self,
         next_config: &Config,
         peers: impl IntoIterator<Item = PeerKey>,
@@ -8528,6 +8538,10 @@ impl PeerManager {
         // peers to their captured priors; a compound rollback failure is surfaced
         // and may leave the existing per-peer retry intent armed.
         let resolve_started = Instant::now();
+        // Callers may pass the peer table's hash order. Members apply in this
+        // order, so sort it: a refused edit then always reaches the same ones.
+        let mut peers: Vec<PeerKey> = peers.into_iter().collect();
+        peers.sort_unstable();
         let mut targets: Vec<ResolvedPeerPolicy> = Vec::new();
         let mut stores = crate::config::ChunkedSetStore::default();
         for peer_key in peers {
@@ -9319,6 +9333,7 @@ impl PeerManager {
         affected_peers: Vec<PeerKey>,
         listener_converged: bool,
     ) -> OwnedCatalogMutationOutcome {
+        let enabled = self.enabled_before_change();
         self.begin_import_retention_scope();
         // The body clones the running configuration onto its own stack frame;
         // boxing it keeps every caller's future under clippy's size ceiling.
@@ -9331,7 +9346,30 @@ impl PeerManager {
         ))
         .await;
         self.peers.end_batch(batch);
-        self.finish_catalog_import_retention(result).await
+        Box::pin(self.finish_group_change(enabled, result)).await
+    }
+
+    async fn finish_group_change(
+        &mut self,
+        enabled: Vec<PeerKey>,
+        result: OwnedCatalogMutationOutcome,
+    ) -> OwnedCatalogMutationOutcome {
+        let mut outcome = self.finish_catalog_import_retention(result).await;
+        Box::pin(self.finish_limit_rollback(
+            enabled,
+            match &mut outcome {
+                OwnedCatalogMutationOutcome::FullyCompensated(
+                    CatalogMutationError::FailedPrecondition(message)
+                    | CatalogMutationError::Internal(message)
+                    | CatalogMutationError::Invalid(message)
+                    | CatalogMutationError::NotFound(message)
+                    | CatalogMutationError::RestartRequired(message),
+                ) => Some(message),
+                _ => None,
+            },
+        ))
+        .await;
+        outcome
     }
 
     #[expect(
@@ -9741,7 +9779,7 @@ impl PeerManager {
             ..Default::default()
         };
         for (next, prior) in cohort {
-            let peer = PeerKey::new(next.address, next.interface.clone());
+            let peer = self.capture_limit_rollback(&next);
             let latch = self.max_prefix_latches.get(&peer).cloned();
             let Err(error) = self
                 .hot_update_peer_in_place(

@@ -987,6 +987,8 @@ pub struct PeerManager {
     /// config reconciliation until explicit enable or one configured restart
     /// attempt reaches its deadline; a failed attempt remains latched down.
     max_prefix_latches: HashMap<PeerKey, MaxPrefixLatch>,
+    /// Tightened shutdown limits, only for the duration of a hot cohort.
+    limit_rollback: BTreeMap<PeerKey, lifecycle::LimitRollback>,
     /// Session-task crashes per neighbor, owned by the manager for the same
     /// reason: they outlive each session, and a latched entry keeps the
     /// neighbor disabled until explicit enable.
@@ -2448,6 +2450,7 @@ impl PeerManager {
             deferred_rib: DeferredRibUpdates::default(),
             dampening_control_failed: false,
             max_prefix_latches: HashMap::new(),
+            limit_rollback: BTreeMap::new(),
             session_crashes: HashMap::new(),
             bmp_excluded: BTreeSet::new(),
             next_max_prefix_restart_deadline: None,
