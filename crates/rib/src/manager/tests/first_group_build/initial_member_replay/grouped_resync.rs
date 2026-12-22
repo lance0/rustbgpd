@@ -8,6 +8,8 @@ use crate::loc_rib::REGISTRATION_PAGE_SIZE;
 use crate::manager::tests::update_groups::{community_chain, deny_statement};
 use crate::update::{RoutePageError, RouteQueryScope};
 
+mod clean_force;
+mod forced_oracle;
 mod queue_ownership;
 
 /// Keys a proof mutation touches, counted per commit.

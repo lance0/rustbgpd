@@ -558,6 +558,7 @@ async fn candidate_churn_produces_minimal_deltas() {
     tx.send(RibUpdate::RefreshPeerOutbound {
         peer: client,
         reply: reply_tx,
+        done: None,
     })
     .await
     .unwrap();

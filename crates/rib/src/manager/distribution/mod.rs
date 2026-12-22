@@ -755,6 +755,12 @@ impl OutboundCommitBatch<'_> {
         self.shared_withdraw.as_deref().unwrap_or(&self.withdraw)
     }
 
+    /// O(1): the batch withdraws nothing and announces only keys the member
+    /// already holds, so only an exact-export overlay change is visible.
+    pub(in crate::manager) fn replay_page_unchanged(&self, prior_len: usize) -> bool {
+        self.unicast_withdrawals().is_empty() && self.unicast.announce.len() == prior_len
+    }
+
     pub(in crate::manager) fn retire_with(
         &mut self,
         checkpoint: &mut impl FnMut(),
@@ -1166,7 +1172,7 @@ impl SharedUnicastProbeCache {
 }
 
 #[inline(never)]
-fn probe_exact_export_announcements(
+pub(super) fn probe_exact_export_announcements(
     peer: PeerId,
     snapshot: &dyn crate::update::ExactExportSnapshot,
     candidates: &[crate::update::ExactExportCandidate<'_>],
@@ -8368,8 +8374,8 @@ impl RibManager {
                 // Queued is not delivered: a session ending first leaves an
                 // exempt row it withdrew stale at a GR helper, and this table
                 // will no longer name it. Read its provenance before the commit.
-                let queued_exempt_withdrawals: Vec<(Prefix, u32)> = if hold_active {
-                    withdraw
+                let queued_exempt_withdrawals: Vec<super::ExemptKey> = if hold_active {
+                    let unicast = withdraw
                         .iter()
                         .inspect(|_| checkpoint())
                         .filter(|(prefix, path_id)| {
@@ -8377,8 +8383,17 @@ impl RibManager {
                                 .local_export_source(prefix, *path_id)
                                 .is_some_and(|source| source.deferral_exempt)
                         })
-                        .copied()
-                        .collect()
+                        .map(|&key| key.into());
+                    let rules = flowspec_withdraw
+                        .iter()
+                        .inspect(|_| checkpoint())
+                        .filter(|key| {
+                            rib_out
+                                .get_flowspec(key)
+                                .is_some_and(|route| route.peer == LOCAL_PEER)
+                        })
+                        .map(|key| key.clone().into());
+                    unicast.chain(rules).collect()
                 } else {
                     Vec::new()
                 };
@@ -12420,6 +12435,7 @@ impl RibManager {
         &mut self,
         peer: PeerId,
         reply: tokio::sync::oneshot::Sender<Result<(), RibCommandError>>,
+        done: Option<tokio::sync::oneshot::Sender<()>>,
     ) {
         if !self.outbound_peers.contains_key(&peer) {
             let _ = reply.send(Err(RibCommandError::not_found(format!(
@@ -12445,9 +12461,11 @@ impl RibManager {
             self.mark_outbound_dirty(peer);
         }
         self.set_selection_partial_caught_up(peer, false);
-        self.force_outbound_peers.insert(peer);
-        self.refresh_eor_retry(peer);
-        self.distribute_scoped_resync([peer], HashMap::new(), false);
+        if !self.try_paged_refresh(peer, done) {
+            self.force_outbound_peers.insert(peer);
+            self.refresh_eor_retry(peer);
+            self.distribute_scoped_resync([peer], HashMap::new(), false);
+        }
         let _ = reply.send(Ok(()));
     }
 
@@ -15148,6 +15166,14 @@ impl RibManager {
                         self.note_outbound_staging(peer);
                     }
                     let resync = is_dirty || is_force;
+                    let first_table_paged =
+                        resync && member_of.is_none() && self.restart_first_table(peer, is_force);
+                    // This resync covers a forced one that pages had not
+                    // finished, unless it leaves the rows to them.
+                    let is_force =
+                        is_force || (is_dirty && !first_table_paged && self.owes_resend(peer));
+                    // A drain can send unicast rows again without a resync.
+                    let resend = is_force || drain.as_deref().is_some_and(|drain| drain.resend);
                     if is_dirty && pass_kind == DistributionPass::EvictionRecovery(peer) {
                         eviction_started = Some(std::time::Instant::now());
                     }
@@ -15202,7 +15228,9 @@ impl RibManager {
                     let group_resync_assembles = group_resync_rows.is_some();
                     // Unicast has no whole-family drain: a receiver that
                     // owes it whole reads a row cursor, as keyed steps.
-                    let mut effective_prefixes: Cow<'_, HashSet<Prefix>> = if resync {
+                    let mut effective_prefixes: Cow<'_, HashSet<Prefix>> = if first_table_paged {
+                        Cow::Owned(HashSet::new())
+                    } else if resync {
                         let checkpoint = || self.replacement_checkpoint(false);
                         // A grouped resync does not stage per prefix. Project the
                         // two large tables onto the diagnostic keys instead of
@@ -16039,8 +16067,10 @@ impl RibManager {
                         // export view, so an empty filtered inventory is
                         // authoritative. An uninvolved sibling in the same
                         // empty-input pass was not re-evaluated: preserve its
-                        // retained policy-denial inventory.
-                        if resync {
+                        // retained policy-denial inventory. So are the rows a
+                        // resync left to the pages of a first table, which
+                        // compare them with that inventory.
+                        if resync && !first_table_paged {
                             self.clear_policy_filtered_routes_for_peer(peer);
                         }
                         // Resync flags must clear here too — otherwise a
@@ -16575,7 +16605,7 @@ impl RibManager {
                                 policy_stats,
                                 target_peer_label,
                                 &mut unicast,
-                                is_force,
+                                resend,
                                 &mut || checkpoint(),
                             );
                             super::extend_policy_filtered_routes_from_scratch(
@@ -16632,7 +16662,7 @@ impl RibManager {
                                 policy_stats,
                                 target_peer_label,
                                 &mut unicast,
-                                is_force,
+                                resend,
                                 &mut || checkpoint(),
                             );
                             super::extend_policy_filtered_routes_from_scratch(
@@ -16673,7 +16703,7 @@ impl RibManager {
                                 policy_stats,
                                 target_peer_label,
                                 &mut unicast,
-                                is_force,
+                                resend,
                                 &mut || checkpoint(),
                             );
                             super::extend_policy_filtered_routes_from_scratch(
@@ -16711,7 +16741,7 @@ impl RibManager {
                                 conditional.as_ref(),
                                 &mut export_memo,
                                 &mut unicast,
-                                is_force,
+                                resend,
                                 &mut || checkpoint(),
                             );
                             super::extend_policy_filtered_routes_from_scratch(
@@ -17422,7 +17452,7 @@ impl RibManager {
                                     local_sources: unicast.local_sources,
                                     clean_sibling_delta,
                                     otc_blocked: unicast.pcb_otc_blocked,
-                                    force_unicast_replay: is_force,
+                                    force_unicast_replay: resend,
                                     staged_departure_group: member_of.filter(|gid| {
                                         RELEASING
                                             && self.source_departure.is_some()
@@ -17610,12 +17640,9 @@ impl RibManager {
                             }
                         }
                     } else {
-                        // Removing a blocked first choice can leave its already-sent
-                        // alternate unchanged. Clear the remembered edge for the next block.
-                        if member_of.is_none()
-                            && per_client_best
-                            && self.peer_otc_blocked.contains_key(&peer)
-                        {
+                        // A blocked path can leave while the paths already sent stay as
+                        // they are. Clear the remembered edge for the next block.
+                        if member_of.is_none() && self.peer_otc_blocked.contains_key(&peer) {
                             self.reconcile_peer_otc_blocked(peer, &effective_prefixes, Vec::new());
                         }
                         super::retire_vec(&mut unicast.withdraw, &mut || {

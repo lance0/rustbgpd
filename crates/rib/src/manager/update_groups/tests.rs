@@ -4302,7 +4302,7 @@ fn pcb_force_refresh_reannounces_lane_substitution() {
     let mut m = staging_manager();
     let mut rx = register_pcb_member(&mut m, MEMBER, replay_group(None));
     let (reply_tx, _reply_rx) = tokio::sync::oneshot::channel();
-    m.handle_refresh_peer_outbound(MEMBER, reply_tx);
+    m.handle_refresh_peer_outbound(MEMBER, reply_tx, None);
     let (announced, withdrawn) = folded_outbound(&mut rx);
     assert_eq!(
         announced.keys().copied().collect::<HashSet<_>>(),
@@ -4378,7 +4378,7 @@ fn pcb_force_prior_covers_substituted_slot_for_exact_rejection() {
     });
     let mut rx = register_pcb_member(&mut m, MEMBER, replay_group(None));
     let (reply_tx, _reply_rx) = tokio::sync::oneshot::channel();
-    m.handle_refresh_peer_outbound(MEMBER, reply_tx);
+    m.handle_refresh_peer_outbound(MEMBER, reply_tx, None);
     let (announced, withdrawn) = folded_outbound(&mut rx);
     assert_eq!(
         announced.keys().copied().collect::<Vec<_>>(),

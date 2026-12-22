@@ -1791,6 +1791,28 @@ impl GroupRibOut {
         }
     }
 
+    /// Visit the staged rows RFC 7947 control hides from `member`, found
+    /// through the control index. None for a member without control.
+    fn visit_suppressed_rows(
+        &self,
+        member: PeerId,
+        checkpoint: impl FnMut(),
+        mut visit: impl FnMut((Prefix, u32)),
+    ) {
+        let Some(&rs_control) = self.rs_members.get(&member) else {
+            return;
+        };
+        self.visit_rs_member_keys(rs_control, checkpoint, |key| {
+            if self.adv_entry(member, &key.0, key.1).is_some()
+                && self
+                    .adv_entry_for(member, &key.0, key.1, Some(rs_control))
+                    .is_none()
+            {
+                visit(key);
+            }
+        });
+    }
+
     fn rs_posting_count(&self, (rs, member): (u32, u32)) -> usize {
         let named = |asn| self.rs_named.get(&asn).map_or(0, PolicyRows::len);
         self.rs_all.len() + named(member) + if rs == member { 0 } else { named(rs) }
@@ -2252,6 +2274,35 @@ impl GroupRibOut {
     ) -> Option<AdvEntry<'_>> {
         self.adv_entry_for(member, prefix, path_id, rs_control)
             .filter(|entry| !super::distribution::otc_egress_blocked(entry.route, self.local_role))
+    }
+
+    pub(in crate::manager) fn rewritten_entry_route(
+        &self,
+        entry: AdvEntry<'_>,
+        rs: (u32, u32),
+    ) -> Route {
+        let (_, large) = self.source_control_for_route(entry.route, entry.source_attrs);
+        let mut route = entry.route.clone();
+        super::distribution::rs_control::rs_control_route_rewrite(&mut route, large, Some(rs));
+        route
+    }
+
+    /// A retained key can still require withdrawal if the writer's new
+    /// profile rejects the announcement (e.g. GSHUT exceeds its ceiling).
+    pub(in crate::manager) fn entry_fits_writer(
+        &self,
+        entry: AdvEntry<'_>,
+        rs: Option<(u32, u32)>,
+        writer: &dyn crate::update::ExactExportSnapshot,
+    ) -> bool {
+        let rewritten = rs.map(|rs| self.rewritten_entry_route(entry, rs));
+        let route = rewritten.as_ref().unwrap_or(entry.route);
+        writer
+            .probe_announcement(crate::update::ExactExportCandidate::Unicast {
+                route,
+                next_hop_override: entry.nh,
+            })
+            .is_ok()
     }
 
     fn staged_entry<'a>(
@@ -5587,7 +5638,7 @@ impl RibManager {
             let keys: Vec<_> = group_ledger
                 .iter()
                 .inspect(|_| self.replacement_checkpoint(false))
-                .copied()
+                .cloned()
                 .collect();
             self.record_hold_exempt_withdrawn(
                 super::HoldWithdrawOwner::Peer(peer),

@@ -158,6 +158,7 @@ async fn cold_server_with(prefix_count: u16, paths_per_prefix: u32, reconcile: b
             tx.try_send(RibUpdate::RefreshPeerOutbound {
                 peer,
                 reply: sender,
+                done: None,
             })
             .unwrap();
             cx.waker().wake_by_ref();

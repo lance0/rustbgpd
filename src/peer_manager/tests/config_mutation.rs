@@ -977,7 +977,7 @@ async fn hot_update_peer_refreshes_outbound_for_export_affecting_knobs() {
     let (seen_tx, mut seen_rx) = mpsc::channel(8);
     tokio::spawn(async move {
         while let Some(update) = rib_rx.recv().await {
-            if let RibUpdate::RefreshPeerOutbound { peer, reply } = update {
+            if let RibUpdate::RefreshPeerOutbound { peer, reply, .. } = update {
                 seen_tx.send(peer).await.unwrap();
                 let _ = reply.send(Ok(()));
             }
@@ -1040,7 +1040,7 @@ async fn hot_update_queues_outbound_refresh_only_after_the_knob_ack() {
     let (refreshes_tx, mut refreshes) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         while let Some(update) = rib_rx.recv().await {
-            if let RibUpdate::RefreshPeerOutbound { peer, reply } = update {
+            if let RibUpdate::RefreshPeerOutbound { peer, reply, .. } = update {
                 let _ = refreshes_tx.send(peer);
                 let _ = reply.send(Ok(()));
             }

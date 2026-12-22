@@ -340,6 +340,7 @@ impl Receiver {
         manager.handle_update(RibUpdate::RefreshPeerOutbound {
             peer: self.peer,
             reply,
+            done: None,
         });
         result.try_recv().unwrap().unwrap();
         self.write();
@@ -1937,7 +1938,11 @@ fn an_operator_refresh_mid_evpn_walk_resyncs_once_and_drops_the_cursor() {
     receivers[0].wire.sent.clear();
     let builds = manager.adj_rib_out_commit_stats.resync_builds;
     let (reply, mut answer) = oneshot::channel();
-    manager.handle_update(RibUpdate::RefreshPeerOutbound { peer, reply });
+    manager.handle_update(RibUpdate::RefreshPeerOutbound {
+        peer,
+        reply,
+        done: None,
+    });
     assert!(matches!(answer.try_recv(), Ok(Ok(()))));
     assert!(!manager.dirty_peers.contains(&peer), "forced, not dirty");
     assert_eq!(manager.adj_rib_out_commit_stats.resync_builds - builds, 1);
@@ -2573,6 +2578,7 @@ fn evicted_group_members_meet_a_regroup_and_refreshes_before_their_units() {
     manager.handle_update(RibUpdate::RefreshPeerOutbound {
         peer: forced,
         reply,
+        done: None,
     });
     assert!(matches!(answer.try_recv(), Ok(Ok(()))));
     receivers[3].write();
@@ -3448,6 +3454,7 @@ fn only_a_dirty_resync_that_ends_clean_inside_an_evpn_hold_waits() {
     manager.handle_update(RibUpdate::RefreshPeerOutbound {
         peer: forced,
         reply,
+        done: None,
     });
     assert!(matches!(answer.try_recv(), Ok(Ok(()))));
     assert_eq!(manager.adj_rib_out_commit_stats.resync_builds - builds, 1);
