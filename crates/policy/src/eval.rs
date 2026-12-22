@@ -3643,4 +3643,263 @@ mod tests {
         }
         assert!(found > 0, "policy eval-error fixture has input series");
     }
+
+    #[test]
+    fn both_prefers_left_for_two_non_fail_closed_errors() {
+        use super::EvalErrorKind;
+        use crate::ir::ValueField;
+
+        assert_eq!(
+            super::both::<(), ()>(
+                Err(EvalErrorKind::AbsentField(ValueField::OriginAs)),
+                Err(EvalErrorKind::AbsentField(ValueField::PeerAsn)),
+            ),
+            Err(EvalErrorKind::AbsentField(ValueField::OriginAs))
+        );
+    }
+
+    #[test]
+    fn term_hits_reports_shape_matched_counts_and_absent_indices() {
+        let chain = single_term_chain(MatchExpr::True, Vec::new());
+        let counters = super::PolicyHitCounters::for_chain(&chain);
+        assert_eq!(counters.term_hits(0, 0), Some(0));
+        assert_eq!(counters.term_hits(1, 0), None);
+        assert_eq!(counters.term_hits(0, 1), None);
+    }
+
+    #[test]
+    fn community_charge_and_staged_counts_cover_all_three_kinds() {
+        use rustbgpd_wire::{ExtendedCommunity, LargeCommunity};
+
+        use super::{charge_merge, staged_entries};
+        use crate::ir::CommunityAttribute;
+
+        let mut target = RouteModifications::default();
+        target.communities_add = vec![1, 2];
+        target.communities_remove = vec![3, 4, 5];
+        target.extended_communities_add = vec![ExtendedCommunity::new(1); 3];
+        target.extended_communities_remove = vec![ExtendedCommunity::new(2); 2];
+        target.large_communities_add = vec![LargeCommunity::new(1, 1, 1)];
+        target.large_communities_remove = vec![LargeCommunity::new(2, 1, 1); 4];
+        let mut new = RouteModifications::default();
+        new.communities_remove = vec![9];
+        new.communities_add = vec![8];
+        new.extended_communities_remove = vec![ExtendedCommunity::new(9)];
+        new.extended_communities_add = vec![ExtendedCommunity::new(8)];
+        new.large_communities_remove = vec![LargeCommunity::new(9, 1, 1)];
+        new.large_communities_add = vec![LargeCommunity::new(8, 1, 1)];
+
+        let mut fuel = 15;
+        charge_merge(&mut fuel, Some(&target), &new).unwrap();
+        assert_eq!(fuel, 0);
+        let mut short = 14;
+        assert_eq!(
+            charge_merge(&mut short, Some(&target), &new),
+            Err(super::EvalErrorKind::FuelExhausted)
+        );
+        assert_eq!(staged_entries(&target, CommunityAttribute::Standard), 5);
+        assert_eq!(staged_entries(&target, CommunityAttribute::Extended), 5);
+        assert_eq!(staged_entries(&target, CommunityAttribute::Large), 5);
+    }
+
+    #[test]
+    fn large_community_admin_remove_accepts_the_exact_bound() {
+        use rustbgpd_wire::LargeCommunity;
+
+        use super::{MAX_LARGE_COMMUNITIES_PER_ROUTE, exec_remove_large_community_admin};
+
+        let max = usize::try_from(MAX_LARGE_COMMUNITIES_PER_ROUTE).unwrap();
+        let communities = vec![LargeCommunity::new(65_000, 1, 2); max];
+        let mut route = ctx(None);
+        route.large_communities = &communities;
+        let mut continued = None;
+        let mut fuel = u64::MAX;
+        assert_eq!(
+            exec_remove_large_community_admin(65_000, &route, &mut continued, &mut fuel),
+            Ok(true)
+        );
+    }
+
+    #[test]
+    fn honor_tail_context_and_live_walk_read_staged_markers() {
+        let mut route = ctx(None);
+        route.communities = &[1];
+        let policy = CompiledPolicy {
+            name: Some(Arc::from("tail")),
+            terms: Vec::new(),
+            default_action: PolicyAction::Deny,
+            source: PolicySource::HonorTail { marker: Some(7) },
+            prepend_bound: 0,
+            static_loop_iterations: 0,
+        };
+        let mut staged = RouteModifications::default();
+        staged.communities_add = vec![7];
+        assert_eq!(
+            super::honor_tail_context(&policy, &route, Some(&staged)),
+            Some(vec![1, 7])
+        );
+        assert!(super::honor_tail_context(&policy, &route, None).is_none());
+
+        use crate::sets::SetStore;
+        let mut store = SetStore::new();
+        let mut chain = crate::rpol::compile_rpol(
+            "policy add-marker { term t { add community 65000:7; accept } }\n\
+             policy tail { term t { if route.communities has 65000:7 { accept } } term miss { reject } }",
+            &mut store,
+        )
+        .unwrap();
+        let marker = (65_000_u32 << 16) | 7;
+        assert_eq!(chain.policies.len(), 2);
+        assert_eq!(chain.policies[0].name.as_deref(), Some("add-marker"));
+        assert_eq!(chain.policies[1].name.as_deref(), Some("tail"));
+        chain.policies[1].source = PolicySource::HonorTail {
+            marker: Some(marker),
+        };
+        let route = ctx(None);
+        assert_eq!(
+            chain.evaluate(&route).action,
+            PolicyAction::Permit,
+            "live walk must read the staged marker"
+        );
+        let mut evaluated = vec![vec![0_u64; 1], vec![0_u64; 2]];
+        let mut matched = vec![vec![0_u64; 1], vec![0_u64; 2]];
+        assert_eq!(
+            chain
+                .evaluate_recording_coverage(&route, &mut evaluated, &mut matched)
+                .action,
+            PolicyAction::Permit,
+            "coverage walk must read the staged marker"
+        );
+    }
+
+    #[test]
+    fn exact_prepend_bound_is_permitted_in_live_and_recording_walks() {
+        use crate::engine::{AsPathPrepend, MAX_PREPEND_ASNS};
+
+        let mods = RouteModifications {
+            as_path_prepend: vec![AsPathPrepend::asn(
+                65_000,
+                u8::try_from(MAX_PREPEND_ASNS).unwrap(),
+            )],
+            ..RouteModifications::default()
+        };
+        let chain = CompiledChain {
+            policies: vec![CompiledPolicy {
+                name: Some(Arc::from("prepend")),
+                terms: vec![Term {
+                    name: None,
+                    guard: MatchExpr::True,
+                    action: TermAction::Permit(mods),
+                }],
+                default_action: PolicyAction::Deny,
+                source: PolicySource::Toml,
+                prepend_bound: 0,
+                static_loop_iterations: 0,
+            }],
+            ..CompiledChain::empty()
+        };
+        let route = ctx(None);
+        assert_eq!(chain.evaluate(&route).action, PolicyAction::Permit);
+        let mut evaluated = vec![vec![0_u64; 1]];
+        let mut matched = vec![vec![0_u64; 1]];
+        assert_eq!(
+            chain
+                .evaluate_recording_coverage(&route, &mut evaluated, &mut matched)
+                .action,
+            PolicyAction::Permit
+        );
+    }
+
+    #[test]
+    fn resolve_computed_ignores_zero_count_staged_prepends() {
+        use crate::engine::{AsPathPrepend, PrependAs, PrependAsn};
+
+        let chain = CompiledChain::empty();
+        let route = ctx(None);
+        let mods = RouteModifications {
+            as_path_prepend: vec![
+                AsPathPrepend::asn(111, 0),
+                AsPathPrepend {
+                    asn: PrependAsn::Computed(PrependAs::PathFirst),
+                    count: 1,
+                },
+            ],
+            ..RouteModifications::default()
+        };
+        assert_eq!(
+            chain.resolve_computed(&mods, &route, &[], None),
+            Err(super::EvalErrorKind::AbsentPrependOperand(
+                PrependAs::PathFirst
+            ))
+        );
+    }
+
+    #[test]
+    fn bind_error_names_binding_and_deny_error_reports_no_tested_dimension() {
+        use crate::ir::{ArithOp, TermAction, ValueCmpNode, ValueCmpOp, ValueExpr};
+
+        let divide = || ValueExpr::Binary {
+            op: ArithOp::Div,
+            lhs: Box::new(ValueExpr::Const(1)),
+            rhs: Box::new(ValueExpr::Const(0)),
+        };
+        let bind_chain = CompiledChain {
+            policies: vec![CompiledPolicy {
+                name: Some(Arc::from("p")),
+                terms: vec![Term {
+                    name: Some("bind-term".to_string()),
+                    guard: MatchExpr::True,
+                    action: TermAction::Bind {
+                        slot: 0,
+                        name: "x".into(),
+                        expr: divide(),
+                    },
+                }],
+                default_action: PolicyAction::Deny,
+                source: PolicySource::Toml,
+                prepend_bound: 0,
+                static_loop_iterations: 0,
+            }],
+            ..CompiledChain::empty()
+        };
+        let (_, evaluation, _, _) = bind_chain.evaluate_with_deny_attribution(&ctx(None));
+        let error = evaluation
+            .eval_error
+            .expect("bind divide-by-zero must fail");
+        assert_eq!(error.kind, super::EvalErrorKind::DivideByZero);
+        assert_eq!(error.policy.as_deref(), Some("p"));
+        assert_eq!(error.term.as_deref(), Some("bind-term (let x)"));
+
+        let guard = MatchExpr::And(vec![
+            MatchExpr::RpkiIs(RpkiValidation::Invalid),
+            MatchExpr::ValueCmp(Box::new(ValueCmpNode {
+                op: ValueCmpOp::Eq,
+                lhs: divide(),
+                rhs: ValueExpr::Const(1),
+            })),
+        ]);
+        let deny_chain = CompiledChain {
+            policies: vec![CompiledPolicy {
+                name: Some(Arc::from("p")),
+                terms: vec![Term {
+                    name: Some("deny-error".to_string()),
+                    guard,
+                    action: TermAction::Deny,
+                }],
+                default_action: PolicyAction::Deny,
+                source: PolicySource::Toml,
+                prepend_bound: 0,
+                static_loop_iterations: 0,
+            }],
+            ..CompiledChain::empty()
+        };
+        let mut invalid = ctx(None);
+        invalid.validation_state = RpkiValidation::Invalid;
+        let (_, evaluation, _, tested) = deny_chain.evaluate_with_deny_attribution(&invalid);
+        assert_eq!(
+            evaluation.eval_error.unwrap().kind,
+            super::EvalErrorKind::DivideByZero
+        );
+        assert!(tested.is_empty());
+    }
 }
