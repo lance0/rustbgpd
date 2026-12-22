@@ -3866,6 +3866,12 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                                 }
                             }
                             FailureClass::Permanent => {
+                                // A drift check runs a refused group install
+                                // again, so its first failure was logged.
+                                let repeated = matches!(op, DataplaneOp::InstallL3FdbNhg { .. })
+                                    && l3_key.is_some_and(|key| {
+                                        self.state.l3_retry.next_due_for(key).is_some()
+                                    });
                                 if let Some(key) = l3_key {
                                     // Drop from the transient schedule
                                     // so we don't double-tick; the
@@ -3879,12 +3885,16 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                                         self.state.l3_permanent_failures.insert(key, op.clone());
                                     }
                                 }
-                                if restore.is_none() {
+                                if repeated {
+                                    tracing::debug!(?op, error = %e, "L3 op is still refused");
+                                } else if restore.is_none() {
                                     tracing::warn!(
                                         ?class,
                                         error = %e,
                                         ?op,
-                                        "L3 op failed permanently; suppressed until op shape changes"
+                                        "L3 op failed permanently; suppressed until op shape \
+                                         changes, or until the next periodic check for \
+                                         nexthop-group installs"
                                     );
                                 }
                             }
@@ -5015,7 +5025,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         if any_l3_nhg_perm_failure {
             tracing::warn!(
                 adopted = self.state.adopted_l3_unreferenced.len(),
-                "L3 adoption cleanup blocked: L3 FDB-NHG op(s) permanently suppressed; adopted IDs retained until suppression clears"
+                "L3 adoption cleanup blocked: L3 FDB-NHG op(s) permanently suppressed; \
+                 adopted IDs retained while each periodic check retries installs"
             );
             return false;
         }
@@ -5494,6 +5505,19 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         if self.state.permanent_failures.len() < refused {
             self.state.nhg_refusals_due = Some(Instant::now());
         }
+        // L3 ops run after this check, so refused installs run in this same
+        // pass. The due retry entry marks a repeated refusal, which logs at
+        // debug.
+        let now_ms = self.state.now_ms();
+        let l3_retry = &mut self.state.l3_retry;
+        self.state.l3_permanent_failures.retain(|key, op| {
+            let refused_group = matches!(op, DataplaneOp::InstallL3FdbNhg { .. });
+            if refused_group {
+                l3_retry.record_failure(*key, now_ms);
+                l3_retry.make_due(*key, now_ms);
+            }
+            !refused_group
+        });
         true
     }
 
@@ -5923,12 +5947,6 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             {
                 Ok(()) => {
                     self.state.fdb_nhg_drift_since_report.groups_replaced += 1;
-                    // Re-creating a deleted group unblocks any prefix whose
-                    // `InstallL3FdbNhg` was permanently suppressed while the
-                    // group ID was missing from the kernel.
-                    self.state.l3_permanent_failures.retain(
-                        |k, _| !matches!(k, L3OpKey::Group { group_key, .. } if group_key == key),
-                    );
                     tracing::info!(
                         id = *g_id,
                         ?key,
@@ -12542,21 +12560,6 @@ where
     }
 }
 
-/// The kernel's EINVAL for an L3 nexthop member, group, or row can mean
-/// that a prerequisite object disappeared after the last read. Treat it as
-/// transient so the existing backoff retries it; a persistent EINVAL is
-/// bounded by the same schedule instead of a tight loop.
-fn retry_l3_nhg_kernel_error(error: crate::error::DataplaneError) -> crate::error::DataplaneError {
-    match error {
-        crate::error::DataplaneError::InvalidArgument(detail) => {
-            crate::error::DataplaneError::Other(format!(
-                "kernel rejected an L3 nexthop operation: {detail}"
-            ))
-        }
-        other => other,
-    }
-}
-
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -12608,7 +12611,7 @@ where
             if let Err(e) = dataplane.add_nexthop_member(id, *ip).await {
                 failed_nexthop_add(state, id, &e);
                 rollback_l3_partial_install(state, &new_members, None);
-                return Err(retry_l3_nhg_kernel_error(e));
+                return Err(e);
             }
             state.l3_groups.record_member_install(*ip, id);
             new_members.push((*ip, id));
@@ -12635,7 +12638,7 @@ where
         if old_members != new_members_set {
             if let Err(e) = dataplane.add_nexthop_group(id, &member_ids).await {
                 rollback_l3_partial_install(state, &new_members, None);
-                return Err(retry_l3_nhg_kernel_error(e));
+                return Err(e);
             }
             let removed = state
                 .l3_groups
@@ -12663,7 +12666,7 @@ where
         if let Err(e) = dataplane.add_nexthop_group(id, &member_ids).await {
             failed_nexthop_add(state, id, &e);
             rollback_l3_partial_install(state, &new_members, None);
-            return Err(retry_l3_nhg_kernel_error(e));
+            return Err(e);
         }
         state
             .l3_groups
@@ -12706,7 +12709,7 @@ where
         } else {
             rollback_l3_partial_install(state, &new_members, new_group);
         }
-        return Err(retry_l3_nhg_kernel_error(e));
+        return Err(e);
     }
     lookup_cache.record_written(
         l3vxlan_ifindex,

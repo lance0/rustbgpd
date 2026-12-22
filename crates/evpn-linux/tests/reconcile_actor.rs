@@ -14030,50 +14030,40 @@ mod rekey_vrf;
 #[path = "reconcile_actor/l3_nhg_withdrawal.rs"]
 mod l3_nhg_withdrawal;
 
-/// A kernel EINVAL for the L3 FDB-NHG row is retried on the normal
-/// schedule; a permanent rejection must not hammer the kernel, and it
-/// installs as soon as the kernel accepts the row.
+/// The kernel refuses the L3 FDB-NHG row of every router MAC. Each drift
+/// check writes once per router MAC in its own pass, however many are
+/// refused, and they install after the kernel accepts the rows.
 #[tokio::test(start_paused = true)]
-async fn l3_nhg_row_invalid_argument_backs_off_and_recovers() {
-    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
-    h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_status());
-    h.handle.set_l3vxlan_ifindex(l3_vrf_id(), L3_IFINDEX);
-    h.handle
-        .set_l3_fdb_nhg_row_invalid_argument(Some(l3_r2_mac(0)));
-    h.intent_tx
-        .send(l3_intent(1, l3_ip_vrfs(), l3_r2_table(1, 1, true)))
-        .unwrap();
-    let _ = wait_for_generation(&mut h, 1).await;
-    let key = (L3_IFINDEX, l3_r2_mac(0));
-    assert!(!h.handle.l3_vxlan_fdb().contains_key(&key));
-    let before = h.handle.install_l3_fdb_nhg_row_calls();
-    for _ in 0..60 {
-        tokio::time::advance(Duration::from_secs(1)).await;
-        for _ in 0..4 {
-            tokio::task::yield_now().await;
-        }
-        let _ = h.try_drain_reports().await;
+async fn refused_l3_nhg_rows_run_once_per_drift_check() {
+    async fn wait(h: &mut Harness, seconds: u64) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
+        while let Ok(Some(_)) = tokio::time::timeout_at(deadline, h.report_rx.recv()).await {}
     }
-    let writes = h.handle.install_l3_fdb_nhg_row_calls() - before;
-    assert!(
-        (4..=20).contains(&writes),
-        "EINVAL retries must use backoff, not a tight loop: {writes} writes in 60 s"
-    );
-
-    h.handle.set_l3_fdb_nhg_row_invalid_argument(None);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    while !h.handle.l3_vxlan_fdb().contains_key(&key) {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "row did not install after the rejection cleared"
+    const CHECKS: u64 = 5;
+    for router_macs in [1, 50] {
+        let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+        h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_status());
+        h.handle.set_l3vxlan_ifindex(l3_vrf_id(), L3_IFINDEX);
+        let rows = router_macs as usize;
+        // The first write and each of its retries consume one refusal.
+        h.handle.reject_l3_fdb_nhg_rows(6 * rows);
+        let table = l3_r2_table(router_macs, 2, true);
+        h.intent_tx.send(l3_intent(1, l3_ip_vrfs(), table)).unwrap();
+        wait(&mut h, 5).await;
+        let passes = h.handle.snapshot_dump_calls();
+        let writes = h.handle.install_l3_fdb_nhg_row_calls();
+        wait(&mut h, CHECKS * 60).await;
+        assert_eq!(h.handle.snapshot_dump_calls() - passes, CHECKS);
+        assert_eq!(
+            h.handle.install_l3_fdb_nhg_row_calls() - writes,
+            CHECKS * u64::from(router_macs)
         );
-        tokio::time::advance(Duration::from_secs(1)).await;
-        for _ in 0..4 {
-            tokio::task::yield_now().await;
-        }
-        let _ = h.try_drain_reports().await;
+        assert!(h.handle.l3_vxlan_fdb().is_empty());
+        wait(&mut h, 60).await;
+        assert_eq!(h.handle.l3_vxlan_fdb().len(), rows);
+        assert_eq!(h.handle.l3_routes().len(), 2 * rows);
+        h.shutdown().await;
     }
-    h.shutdown().await;
 }
 
 #[tokio::test(start_paused = true)]
