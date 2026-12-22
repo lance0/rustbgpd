@@ -357,7 +357,13 @@ fn live_jobs() -> usize {
     ALIVE.get().0.iter().filter(|alive| **alive).count()
 }
 
-/// Counts the polls of the actor.
+/// More turns than any history takes. While a client reads nothing its table
+/// is tried again every 10 ms, for up to 200,000 turns until the retained
+/// routes expire.
+const MOST_TURNS: u32 = 1_000_000;
+
+/// Counts the polls of the actor, and stops one that never goes idle: while
+/// it can run, paused time stands still and no timeout fires.
 struct Turns<F>(Pin<Box<F>>);
 
 impl<F: Future> Future for Turns<F> {
@@ -365,6 +371,10 @@ impl<F: Future> Future for Turns<F> {
 
     fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<F::Output> {
         TURN.set(TURN.get() + 1);
+        assert!(
+            TURN.get() < MOST_TURNS,
+            "still running after too many turns"
+        );
         self.0.as_mut().poll(context)
     }
 }
@@ -1040,10 +1050,33 @@ impl Outcome {
     }
 }
 
-/// Run one side of `history`. Returns its tables once it settled, and after
-/// every retained route that did not come back expired.
+/// Run one side of `history`. The actor has stopped when this returns, so the
+/// next run finds the counters unused.
 async fn run(history: &History, paged: bool) -> Result<[Outcome; 2], String> {
-    let (mut side, actor) = Side::new(history, paged);
+    let (side, mut actor) = Side::new(history, paged);
+    let result = tokio::select! {
+        // A panic of the actor is reported before what follows from it.
+        biased;
+        stopped = &mut actor => {
+            return Err(stopped.map_or_else(
+                |error| format!("actor: {error}"),
+                |_| "the actor stopped".to_owned(),
+            ));
+        }
+        result = drive(side, history, paged) => result,
+    };
+    if result.is_err() {
+        actor.abort();
+        let _ = actor.await;
+    } else {
+        actor.await.map_err(|error| format!("actor: {error}"))?;
+    }
+    result
+}
+
+/// Returns the tables once the history settled, and after every retained
+/// route that did not come back expired.
+async fn drive(mut side: Side, history: &History, paged: bool) -> Result<[Outcome; 2], String> {
     side.settle().await?;
     for (event, gap) in &history.events {
         side.apply(event).await;
@@ -1082,8 +1115,6 @@ async fn run(history: &History, paged: bool) -> Result<[Outcome; 2], String> {
     tokio::time::sleep(Duration::from_secs(2_000)).await;
     side.settle().await?;
     let expired = side.outcome().await?;
-    drop(side);
-    actor.await.map_err(|error| format!("actor: {error}"))?;
     Ok([settled, expired])
 }
 
