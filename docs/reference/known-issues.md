@@ -379,7 +379,7 @@ resolved.
 ## Resolved
 
 - **A new client could receive routes from before a dataset refresh
-  (fixed on main after v0.88.0).** From v0.85.0 through v0.88.0, this
+  (fixed in v0.89.0).** From v0.85.0 through v0.88.0, this
   could happen when a dataset changed after the RIB finished a shared
   export table that used it but before the first client joined. The
   refresh could report success yet the next client could receive a newly

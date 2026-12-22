@@ -332,14 +332,19 @@ build](../soaks/soak-rs-flagship-24h-2026-12-20.md#one-hour-release-build-run)
 then passed the same 22 gates, with 6 reloads and 2 trips; it is too short to
 judge memory growth.
 
-v0.89.0 (release date pending) adds separate BGP-LS and BGP-LS VPN limits.
-It corrects how gNMI reports stale sessions, how `rbgp doctor` checks BGP
-listeners and how FlowSpec listings represent any-bit matches. A peer reset
-no longer counts as a protocol error. Reloaded policy diagnostics take
-effect when the neighbor next establishes a session. Before restarting,
-check the [upgrade notes](../../CHANGELOG.md) for Linux FIB metrics and
-local gRPC socket permissions. The `rustbgpd-rpki` 0.12.1 patch fixes RTR
-fallback to v1. The 24-hour route-server soak receipt is pending.
+v0.89.0 (release date pending) adds separate BGP-LS and BGP-LS VPN limits,
+renders ASPA verification for ARouteServer users and explains which hop makes
+a path ASPA-invalid. ASPA Valid and Unknown paths now tie before `LOCAL_PREF`.
+A reload no longer briefly sends a route that both the old and the new
+configuration deny, and repeated graceful restarts keep or drop retained
+routes the same way whichever session arrives first. Strict BFD also holds
+unfinished handshakes. gNMI reports stale sessions as unknown, and FlowSpec
+listings show any-bit matches. The host-network container recipe now runs the
+daemon as uid 999. Before restarting, read the
+[upgrade notes](../../CHANGELOG.md) for Linux FIB metrics, that container
+recipe and the local gRPC socket permissions. The release needs
+`rustbgpd-wire` 0.30.1 and `rustbgpd-rpki` 0.12.1. The 24-hour route-server
+soak receipt is pending.
 
 Under the [release checklist](release-checklist.md#flagship-operating-proof), a
 qualifying 24-hour management-load soak on the selected candidate is what a
