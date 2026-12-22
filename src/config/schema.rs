@@ -2697,9 +2697,9 @@ pub struct BfdConfig {
     pub enabled: bool,
     /// RFC 5882 strict mode: when true, new BGP connections and unfinished
     /// handshakes are held until the BFD session is Up or the peer reports
-    /// AdminDown. Default false — BGP may establish first, and a later BFD-down
+    /// `AdminDown`. Default false — BGP may establish first, and a later BFD-down
     /// tears it down faster than the hold timer. Enabling strict mode on reload
-    /// can stop BGP until BFD is Up or the peer reports AdminDown.
+    /// can stop BGP until BFD is Up or the peer reports `AdminDown`.
     #[serde(default)]
     pub strict: bool,
     /// RFC 5883 multihop mode. The session runs over UDP/4784 instead of
