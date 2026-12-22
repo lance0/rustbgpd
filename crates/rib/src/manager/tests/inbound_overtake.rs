@@ -1561,6 +1561,128 @@ async fn counting_parked_messages_is_linear_in_the_messages_read() {
     assert!(take_count_visits() <= 3);
 }
 
+/// Empty registrations need no table probes even at and beyond the reset
+/// limit. They still fence their own routes and any subsequent live context.
+#[test]
+fn cold_reconnect_proof_skips_only_empty_registrations() {
+    for peers in [64, 65, 100] {
+        let (tx, mut manager, _) = fleet(0, 0);
+        for index in 0..peers {
+            tx.try_send(registering_peer_up(peer_v4(source(index)), 1))
+                .unwrap();
+        }
+        tx.try_send(rows(source(0), 1, 1)).unwrap();
+        tx.try_send(rows(OTHER, 2, 1)).unwrap();
+        let work =
+            manager
+                .parked
+                .read_ahead(&mut manager.rx, &manager.ribs, false, None, &|_, _| false);
+        assert_eq!(work, 1, "only the parked route is hashed");
+        let passed = manager.parked.take_candidate().unwrap();
+        assert_eq!(passed.session_peer(), Some(peer_v4(OTHER)));
+        assert_eq!(manager.parked.len(), usize::from(peers) + 1);
+        tx.try_send(RibUpdate::SetPeerExportContext {
+            peer: peer_v4(source(0)),
+            session_id: 1,
+            local_role: None,
+        })
+        .unwrap();
+        tx.try_send(rows(OTHER, 3, 1)).unwrap();
+        assert!(matches!(
+            manager.take_overtake(RibInboundOvertakeSeam::Drain),
+            Overtake::Keep
+        ));
+        assert_eq!(
+            manager.rx.len(),
+            1,
+            "live context behind PeerUp is a barrier"
+        );
+    }
+}
+
+#[tokio::test]
+async fn cold_reconnect_probes_gr_retention_and_topology_suppliers() {
+    let peer = peer_v4(source(0));
+    for topology in [false, true] {
+        let (tx, mut manager, _) = fleet(1, 0);
+        if topology {
+            manager.handle_update(RibUpdate::BgpLsRoutesReceived {
+                peer,
+                session_id: 0,
+                announced: crate::orr::fixtures::square_topology(source(0)),
+                withdrawn: vec![],
+            });
+            assert!(manager.ribs[&peer].bgpls_len() > 0);
+        } else {
+            manager.handle_update(rows(source(0), 11, 1));
+            drain_route_chunks(&mut manager);
+            manager.handle_update(RibUpdate::PeerGracefulRestart {
+                peer,
+                session_id: 0,
+                restart_time: 90,
+                stale_routes_time: 120,
+                gr_families: vec![(Afi::Ipv4, Safi::Unicast)],
+                peer_notification_gr: false,
+                peer_llgr_capable: false,
+                peer_llgr_families: vec![],
+                llgr_stale_time: 0,
+            });
+            assert!(
+                manager
+                    .loc_rib
+                    .get(&Prefix::V4(prefix(11)))
+                    .unwrap()
+                    .is_stale
+            );
+        }
+        tx.try_send(registering_peer_up(peer_v4(source(1)), 1))
+            .unwrap();
+        tx.try_send(registering_peer_up(peer, 1)).unwrap();
+        tx.try_send(rows(OTHER, 11, 1)).unwrap();
+        assert!(matches!(
+            manager.take_overtake(RibInboundOvertakeSeam::Drain),
+            Overtake::Read
+        ));
+        assert!(manager.parked.candidate().is_none());
+    }
+}
+
+#[test]
+fn cold_reconnect_mixed_resets_keep_the_probe_limit() {
+    let peer = peer_v4(source(0));
+    for reset in [
+        down(source(0)),
+        RibUpdate::PeerDeleted {
+            peer,
+            label: None,
+            keep_series: true,
+        },
+    ] {
+        let (tx, mut manager, _) = fleet(0, 0);
+        for index in 0..65 {
+            tx.try_send(registering_peer_up(peer_v4(source(index)), 1))
+                .unwrap();
+        }
+        tx.try_send(reset).unwrap();
+        tx.try_send(rows(OTHER, 11, 1)).unwrap();
+        assert!(matches!(
+            manager.take_overtake(RibInboundOvertakeSeam::Drain),
+            Overtake::Keep
+        ));
+        assert!(manager.parked.candidate().is_none());
+    }
+
+    // A route in front of PeerUp may populate the currently absent table.
+    let (tx, mut manager, _) = fleet(1, 0);
+    tx.try_send(rows(source(0), 11, 17)).unwrap();
+    tx.try_send(registering_peer_up(peer, 1)).unwrap();
+    tx.try_send(rows(OTHER, 100, 1)).unwrap();
+    let work = manager
+        .parked
+        .read_ahead(&mut manager.rx, &manager.ribs, false, None, &|_, _| false);
+    assert_eq!(work, 18, "17 hashes plus one reset check");
+}
+
 /// The table probes of the final check are charged to the seam's budget
 /// before they run: 32,768 parked rows fill one seam, and the probes of a
 /// 16-row UPDATE against 64 parked session ends wait for the next.
