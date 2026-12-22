@@ -94,6 +94,10 @@ check-reload-model:
 check-neighbor-run-state:
     bash formal/neighbor-run-state/check.sh
 
+# Check config transactions and commit-confirm recovery across crashes in TLC.
+check-config-transaction:
+    bash formal/config-transaction/check.sh
+
 # Check the pinned developer tooling versions.
 check-devtools:
     python3 scripts/check_developer_tooling.py --self-test
