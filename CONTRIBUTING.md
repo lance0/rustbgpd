@@ -116,6 +116,9 @@ The recipes intentionally expose their direct commands:
 - `just check-bestpath` checks the [best-path model](formal/bestpath/README.md)
   in Lean and replays its cases through `rustbgpd-rib`. This optional local
   check requires elan.
+- `just check-aspa` checks the [ASPA path verification model](formal/aspa/README.md)
+  in Lean and replays its cases through `rustbgpd-rpki`. This optional local
+  check requires elan.
 - `just check-wire` checks the [Lean contracts for wire rules](formal/wire/README.md)
   and compares `rustbgpd-wire` with their models. This optional local check
   requires Lean 4.
