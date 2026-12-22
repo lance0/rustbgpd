@@ -2737,8 +2737,8 @@ struct HelperStaleExempt {
     /// family to family.
     keys: BTreeSet<ExemptKey>,
     /// The last flush withdrew everything it could: each remaining key waits
-    /// for a route change on its prefix or for an ORF gate in `orf_blocked`,
-    /// and a later flush re-checks only those, so neither the resync timer
+    /// for a route change, a gate or a session that can encode a withdrawal.
+    /// A later flush re-checks only those, so neither the resync timer
     /// nor an unrelated distribution pass walks the set again. Cleared when
     /// a flush cannot finish: a full writer, or a skipped set whose prefixes
     /// changed. The resync timer then runs until a flush settles it.
