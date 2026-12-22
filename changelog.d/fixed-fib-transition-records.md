@@ -1,21 +1,12 @@
 ### Fixed
 
-- Tightened Linux unicast FIB transition-receipt recovery in `src/fib_runtime.rs`:
-  - `load_owned_state` now schedules transitional withdrawal only for tables
-    unique to one persisted generation (not tables shared across both
-    generations, so an offline table removal after an earlier runtime edit
-    drops ownership per ADR-0079 instead of actively withdrawing kernel rows)
-    and drops empty retired tables from `transition_tables` and `tables_to_dump`.
-  - A subsequent runtime table edit now preserves transition signatures for
-    tables with unfinished withdrawals until their owned and in-flight rows
-    settle.
-  - Startup with an empty `[[fib_tables]]` list now runs a recovery-only drain
-    when `fib-owned.json` contains an unfinished runtime transition (`N -> 0`,
-    `0 -> N`, or a rolled-back `N -> 0`), while keeping offline last-table
-    removals and empty-config startup behavior unchanged.
-  - Persisted owned-state now records an optional `transition_empty` marker
-    when the other generation of a runtime table change was empty, preserving
-    forward and backward compatibility with v5 receipt files.
-  - Legacy persisted transition signatures with `metric = 0` are dropped
-    (preserving `fib-owned.json.stale`) instead of scheduled for withdrawal,
-    avoiding wildcard IPv4 `RTM_DELROUTE` deletion across unrelated metrics.
+- After an interrupted Linux unicast FIB table change, rustbgpd retries
+  outstanding withdrawals even if another table change follows. It leaves
+  routes in tables shared by both recorded configurations alone if you
+  remove those tables offline.
+- Starting with no FIB tables now finishes withdrawals only when the last
+  recorded change was to or from an empty table list. Removing all tables
+  offline after a change between two nonempty lists leaves the routes alone.
+- Rustbgpd leaves old routes recorded with metric zero in place and saves
+  the old record as `fib-owned.json.stale`. On Linux, deleting an IPv4 route
+  with metric zero could remove a route with a different metric.
