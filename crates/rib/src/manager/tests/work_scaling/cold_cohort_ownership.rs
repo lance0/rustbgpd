@@ -414,8 +414,14 @@ async fn handed_back_late_refusal_retires_rejected_rows_in_pages() {
     use std::num::NonZeroU64;
 
     let (_tx, mut manager) = manager();
-    let old = tagged(OLD);
-    let mut outputs = members(&mut manager, 2, false, Some(&old));
+    // Keep the same source control rule on both sides of the action
+    // change, but strip it from the exported attributes.
+    let mut old = tagged(OLD);
+    old.policies[0].policy.entries[0]
+        .modifications
+        .communities_remove
+        .push(0xFDE9);
+    let mut outputs = members(&mut manager, 2, true, Some(&old));
     for rx in &mut outputs {
         assert_wire(rx, &BTreeSet::new(), None, None, 1);
     }
@@ -432,7 +438,11 @@ async fn handed_back_late_refusal_retires_rejected_rows_in_pages() {
 
     let pending = [member(0), member(1)];
     let source = manager.grouped_member_of(member(0)).unwrap();
-    let target = late_refusal(last);
+    let mut target = late_refusal(last);
+    target.policies[0].policy.entries[0]
+        .modifications
+        .communities_remove
+        .push(0xFDE9);
     let batch_id = NonZeroU64::new(808).unwrap();
 
     // Prepare the destination with the first `count - 1` routes, then announce
@@ -450,16 +460,20 @@ async fn handed_back_late_refusal_retires_rejected_rows_in_pages() {
     manager.handle_update(RibUpdate::RoutesReceived {
         peer: external(),
         session_id: 0,
-        announced: vec![make_route(
-            match last {
-                Prefix::V4(v4) => v4,
-                Prefix::V6(_) => unreachable!(),
-            },
-            match external().addr() {
-                IpAddr::V4(v4) => v4,
-                IpAddr::V6(_) => unreachable!(),
-            },
-        )],
+        announced: vec![{
+            let Prefix::V4(prefix) = last else {
+                unreachable!()
+            };
+            let IpAddr::V4(addr) = external().addr() else {
+                unreachable!()
+            };
+            let mut route = make_route(prefix, addr);
+            // A control rule on this row prevents clean action suppression.
+            AttrSet::edit(&mut route.attributes, |attrs| {
+                attrs.push(PathAttribute::Communities(vec![0xFDE9]));
+            });
+            route
+        }],
         withdrawn: vec![],
         flowspec_announced: vec![],
         flowspec_withdrawn: vec![],
