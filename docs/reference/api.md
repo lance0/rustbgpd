@@ -385,6 +385,10 @@ neighbor; the interface is empty for a numbered neighbor:
 | `TcpAoKeyState` | `peer_interface` (the owning neighbor's interface for a link-local key address) |
 | `BgpProtocolError`, `ResourceLimitError` (reserved `ErrorDetail` shapes, not populated today) | `peer_interface` |
 
+`OrrVantageStatusEntry.peers` is a list of peer strings rather than a
+`peer_address` field, so it carries the scope inside the string: a link-local
+peer appears as `fe80::1%eth0` and a numbered peer as its bare address.
+
 Route rows and route events report the interface recorded when the route was
 learned or the event was recorded, not the current neighbor inventory. The
 record lives in a per-process table of session contexts; if that table ever
@@ -2150,7 +2154,7 @@ route changes through `EventService.WatchEvents`.
 | `ListBestEvpnRoutes` | Bounded selected EVPN best pages with source/RD/MAC/ESI/VNI filters; scoped RR-only for Types 1–5, with all-types and Type 6 calls outside v1 |
 | `ListOrrTopologyNodes` | Scoped RR-only: bounded pages of RFC 9107 ORR topology nodes built from the BGP-LS Adj-RIB-In union |
 | `ListOrrTopologyLinks` | Scoped RR-only: bounded pages of RFC 9107 ORR topology links — IGP adjacencies, link addresses, and metrics (the SPF input) |
-| `ListOrrStatus` | RFC 9107 ORR per-vantage status — configured vantages, their resolved topology nodes, and the peers bound to them |
+| `ListOrrStatus` | RFC 9107 ORR per-vantage status — configured vantages, their resolved topology nodes, and the peers bound to them (link-local peers scoped as `fe80::1%eth0`) |
 | `ListBlackholeDiscards` | RFC 7999 BLACKHOLE kernel-discard install status when `[global] honor_blackhole = true` and `[global] install_blackhole_discard = true` |
 | `ListFibRoutes` | ADR-0061 general unicast Linux FIB route status for configured `[[fib_tables]]` |
 | `ListFibTables` | List the committed `[[fib_tables]]` and whether the FIB reconciler was started with an open command channel; `UNAVAILABLE` if that channel has closed. Served without querying the reconciler, so `runtime_available = true` is not a responsiveness guarantee (`sensitive_read`) |
@@ -3486,7 +3490,12 @@ family tokens. `rbgp topology nodes` and `rbgp topology links` walk every
 page and keep their JSON arrays. Both methods require `sensitive_read`.
 
 The whole-graph `ListTopologyNodes` and `ListTopologyLinks` have been removed.
-`ListOrrStatus` stays unpaged: configured vantages bound its size.
+`ListOrrStatus` stays unpaged: configured vantages bound its size. Its
+`vantages[].peers` lists each Established peer bound to the vantage, with a
+link-local neighbor scoped as `fe80::1%eth0` and a numbered neighbor as its
+bare address ([scoped neighbor identity](#scoped-neighbor-identity)).
+`rbgp orr` prints the same strings in its `Peers` column and in `--json`
+output.
 
 ### List BLACKHOLE discard status
 
@@ -4962,11 +4971,12 @@ local rule, leased or not
 While deferral holds the FlowSpec family, only local rules are selection
 candidates: a re-injected rule is selected and sent to Established peers at
 once, and a peer whose session comes up later gets it in its initial table.
-Rules received from peers wait for the deferral to release. So does the
-family's End-of-RIB, so a Graceful Restart helper keeps the stale rules from
-the previous session until then. When deferral releases, the ordinary FlowSpec
-best-path order chooses between a local rule and a received rule with the
-same key; a received rule that wins replaces the local one on the wire, and
+Rules received from peers wait for the deferral to release, except that a rule
+already advertised when the deferral started stays while its source has it and
+the peer may have it. The family's End-of-RIB also waits, so a Graceful Restart
+helper keeps the stale rules from the previous session until then. When
+deferral releases, the ordinary FlowSpec best-path order chooses between a
+local rule and a received rule with the same key; a received rule that wins replaces the local one on the wire, and
 the local rule then reads `selected: false` and `not_selected`.
 
 `DeleteFlowSpec` removes only a rule added through `AddFlowSpec`; it never

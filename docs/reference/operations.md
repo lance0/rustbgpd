@@ -5863,7 +5863,9 @@ topology inputs are present, the stable
 `orr_topology_input_diagnostics` reason is explicitly aggregate and
 non-decisive; it does not replace the winner's decisive interior-cost reason.
 `rbgp orr` always prints a `Topology inputs:` aggregate line; JSON and
-`ListOrrStatus` expose the same five counters. For negotiated IPv4/IPv6
+`ListOrrStatus` expose the same five counters. Bound peers in the `Peers`
+column and in `vantages[].peers` use the scoped label for link-local
+neighbors (`fe80::1%eth0`). For negotiated IPv4/IPv6
 unicast Add-Path send, `--source-peer` plus `--source-path-id` makes export
 explain follow one exact Adj-RIB-In path through eligibility, policy, the
 `add_path_send_max` cut and its outbound path ID, OTC/exact-wire checks, and

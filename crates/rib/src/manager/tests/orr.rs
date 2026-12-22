@@ -158,7 +158,7 @@ async fn peer_up_registers_orr_vantage_and_teardown_clears() {
     assert_eq!(status.vantages.len(), 1);
     assert_eq!(status.vantages[0].vantage, vantage_at_node_a());
     assert!(status.vantages[0].resolved);
-    assert_eq!(status.vantages[0].peers, vec![client.addr()]);
+    assert_eq!(status.vantages[0].peers, [client.endpoint().unwrap()]);
     assert_eq!(status.topology_nodes, 4);
     assert_eq!(status.topology_links, 4);
     assert_eq!(status.input_diagnostics.included_default, 4);
@@ -273,14 +273,14 @@ async fn orr_status_reports_resolved_and_unresolved_vantages() {
     assert_eq!(resolved.router_id_hex, format!("00000000000{A:x}"));
     // From A the square reaches A, X, and Y — never B.
     assert_eq!(resolved.reachable_nodes, 3);
-    assert_eq!(resolved.peers, vec![client1.addr()]);
+    assert_eq!(resolved.peers, [client1.endpoint().unwrap()]);
 
     let unresolved = &status.vantages[1];
     assert_eq!(unresolved.vantage, outside);
     assert!(!unresolved.resolved);
     assert_eq!(unresolved.node_key_hex.len(), 0);
     assert_eq!(unresolved.reachable_nodes, 0);
-    assert_eq!(unresolved.peers, vec![client2.addr()]);
+    assert_eq!(unresolved.peers, [client2.endpoint().unwrap()]);
 
     assert!(
         (gauge_metric_value(&metrics, "bgp_orr_unresolved_vantages", &[]) - 1.0).abs()

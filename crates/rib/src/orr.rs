@@ -1454,9 +1454,9 @@ pub struct OrrVantageStatus {
     pub router_id_hex: String,
     /// Nodes reachable from the vantage's SPF (0 when unresolved).
     pub reachable_nodes: u32,
-    /// Peers bound to this vantage (established RR clients configured
-    /// with it).
-    pub peers: Vec<IpAddr>,
+    /// Established RR clients bound to this vantage, ordered by address
+    /// and then by interface for peers sharing a link-local address.
+    pub peers: Vec<crate::PeerEndpoint>,
 }
 
 pub(crate) fn hex(bytes: &[u8]) -> String {

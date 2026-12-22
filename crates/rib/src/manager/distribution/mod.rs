@@ -5937,8 +5937,8 @@ impl RibManager {
                         self.selection_deferred(prefix_family(&route.prefix))
                             && !self.unicast_export_deferral_exempt(route, &mut unicast_deferral_exemptions)
                     })
-                // A deferred FlowSpec Loc-RIB holds only injected rules, so
-                // their announces and withdrawals pass; a received rule here
+                // Injected FlowSpec rules pass, and so do withdrawals. Staging
+                // drops learned rules (`hold_learned_flowspec`), so one here
                 // would be a selection leak.
                 || batch
                     .flowspec_announce
@@ -8371,10 +8371,9 @@ impl RibManager {
                     rib_out.reserve_rtc_with(additional, &mut checkpoint);
                     tick(None, true);
                 }
-                // Queued is not delivered: a session ending first leaves an
-                // exempt row it withdrew stale at a GR helper, and this table
-                // will no longer name it. Read its provenance before the commit.
-                let queued_exempt_withdrawals: Vec<super::ExemptKey> = if hold_active {
+                // Neither a withdrawal nor a replacement proves the helper
+                // read it. Save the displaced exemption before losing its source.
+                let mut queued_exempt_withdrawals: Vec<super::ExemptKey> = if hold_active {
                     let unicast = withdraw
                         .iter()
                         .inspect(|_| checkpoint())
@@ -8427,7 +8426,13 @@ impl RibManager {
                 }
                 for route in &flowspec_announce {
                     tick(Some("family_commit"), false);
-                    rib_out.insert_flowspec(route.clone());
+                    if let Some(old) = rib_out.replace_flowspec(route.clone())
+                        && hold_active
+                        && old.peer == LOCAL_PEER
+                        && route.peer != LOCAL_PEER
+                    {
+                        queued_exempt_withdrawals.push(old.selection_key().into());
+                    }
                 }
                 for key in &flowspec_withdraw {
                     tick(Some("family_commit"), false);
@@ -8514,12 +8519,17 @@ impl RibManager {
                         .filter(|route| announce_source_exclusion != Some(route.peer))
                     {
                         checkpoint();
-                        rib_out.set_local_export_source(
-                            (route.prefix, route.path_id),
-                            committed_local_sources
-                                .get(&(route.prefix, route.path_id))
-                                .copied(),
-                        );
+                        let key = (route.prefix, route.path_id);
+                        let source = committed_local_sources.get(&key).copied();
+                        if hold_active
+                            && !source.is_some_and(|s| s.deferral_exempt)
+                            && rib_out
+                                .local_export_source(&key.0, key.1)
+                                .is_some_and(|s| s.deferral_exempt)
+                        {
+                            queued_exempt_withdrawals.push(key.into());
+                        }
+                        rib_out.set_local_export_source(key, source);
                     }
                 }
                 queued_exempt_withdrawals
@@ -16788,27 +16798,26 @@ impl RibManager {
                             &mut export_memo,
                             &mut || checkpoint(),
                         );
-                        fs_announce.retain(|route| {
-                            checkpoint();
-                            if route.peer == LOCAL_PEER
-                                || !self.selection_deferral.as_ref().is_some_and(|selection| {
-                                    selection.selection_deferred(route.family())
-                                })
+                        Self::hold_learned_flowspec(
+                            self.selection_deferral.as_ref(),
+                            rib_out,
+                            &mut fs_announce,
+                            &mut fs_withdraw,
+                            &mut || checkpoint(),
+                        );
+                        if resync {
+                            // The resync can follow a policy change, which can
+                            // bar this peer from a rule that a settled carry
+                            // still protects.
+                            if let Some(carried) = self.helper_stale_exempt.get_mut(&peer)
+                                && matches!(
+                                    carried.keys.last(),
+                                    Some(super::ExemptKey::FlowSpec(..))
+                                )
                             {
-                                return true;
+                                carried.settled = false;
                             }
-                            // A held learned rule cannot replace the injected
-                            // rule this peer still has: withdraw that one now.
-                            let key = route.selection_key();
-                            if rib_out
-                                .get_flowspec(&key)
-                                .is_some_and(|old| old.peer == LOCAL_PEER)
-                            {
-                                fs_withdraw.push(key);
-                            }
-                            false
-                        });
-                        if !resync {
+                        } else {
                             // A drain sends what the peer lacks: a rule it
                             // already holds unchanged is not announced again.
                             fs_announce.retain(|route| {

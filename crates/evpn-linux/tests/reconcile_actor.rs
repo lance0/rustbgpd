@@ -14129,6 +14129,7 @@ async fn withheld_l3_nhg_rows_add_no_passes() {
 #[tokio::test(start_paused = true)]
 async fn skipped_l3_nhg_row_of_a_shared_router_mac_adds_no_passes() {
     const CHECKS: u64 = 5;
+    let (capture, _guards) = capture_logs("op");
     let mut h = spawn_l3_group_harness();
     h.handle.reject_l3_fdb_nhg_rows(1_000_000);
     let both = l3_r2_table(1, 2, true);
@@ -14157,6 +14158,92 @@ async fn skipped_l3_nhg_row_of_a_shared_router_mac_adds_no_passes() {
     assert_eq!(h.handle.l3_vxlan_fdb().len(), 1);
     assert_eq!(h.handle.l3_routes().len(), 2);
     h.shutdown().await;
+    // The skipped install is still known as one that was refused before.
+    let lines = capture.lines.lock().unwrap();
+    let recovered = lines
+        .iter()
+        .filter(|(_, line)| line.contains("InstallL3FdbNhg") && line.contains("recovered after"));
+    assert_eq!(recovered.count(), 2);
+}
+
+/// A check clears a refusal, but the write is then withheld or skipped. An
+/// earlier run's group, which may still have a row that no dump shows, stays
+/// until the write lands or is no longer wanted. The next check deletes it.
+#[tokio::test(start_paused = true)]
+async fn withheld_l3_nhg_row_keeps_the_group_of_an_earlier_run() {
+    use rustbgpd_evpn_linux::dataplane::{KernelNexthop, KernelNexthopKind};
+    use rustbgpd_evpn_linux::nh_id_alloc::{L3_NHG_TAG, L3_VTEP_NH_TAG};
+    let (member, group) = (L3_VTEP_NH_TAG | 40, L3_NHG_TAG | 40);
+    for (withheld_by, ends_by) in [
+        ("foreign row", "write"),
+        ("foreign row", "withdrawal"),
+        ("foreign row", "single-homed route"),
+        ("unreadable inventory", "write"),
+        ("unreadable inventory", "withdrawal"),
+        ("refused sibling", "write"),
+        ("refused sibling", "withdrawal"),
+    ] {
+        let case = format!("{withheld_by}, {ends_by}");
+        let mut h = spawn_l3_group_harness();
+        h.handle.reject_l3_fdb_nhg_rows(1_000_000);
+        // The second prefix is skipped whenever the first one is refused.
+        let prefixes = if withheld_by == "refused sibling" {
+            2
+        } else {
+            1
+        };
+        h.intent_tx
+            .send(l3_intent(1, l3_ip_vrfs(), l3_r2_table(1, prefixes, true)))
+            .unwrap();
+        drain_reports_for(&mut h, 5).await;
+        for (id, kind) in [
+            (
+                member,
+                KernelNexthopKind::Member {
+                    gateway: ipa("10.0.0.2"),
+                },
+            ),
+            (
+                group,
+                KernelNexthopKind::Group {
+                    member_ids: vec![member],
+                },
+            ),
+        ] {
+            h.handle.pre_load_nexthop_op(KernelNexthop { id, kind });
+        }
+        match withheld_by {
+            "foreign row" => {
+                h.handle
+                    .pre_load_l3_vxlan_fdb(L3_IFINDEX, l3_r2_mac(0), ipa("10.9.9.9"), false);
+            }
+            "unreadable inventory" => h.handle.set_ip_vrf_probe_unknown(true),
+            _ => {}
+        }
+        drain_reports_for(&mut h, 300).await;
+        assert!(h.handle.nexthop_ops().contains_key(&group), "{case}");
+
+        h.handle.set_ip_vrf_probe_unknown(false);
+        match ends_by {
+            "write" => {
+                h.handle.reject_l3_fdb_nhg_rows(0);
+                let _ = h.handle.force_remove_l3_vxlan_fdb(L3_IFINDEX, l3_r2_mac(0));
+            }
+            "withdrawal" => h
+                .intent_tx
+                .send(l3_intent(2, l3_ip_vrfs(), RemoteIpPrefixTable::new()))
+                .unwrap(),
+            _ => h
+                .intent_tx
+                .send(l3_intent(2, l3_ip_vrfs(), l3_r2_table(1, 1, false)))
+                .unwrap(),
+        }
+        drain_reports_for(&mut h, 125).await;
+        let nexthops = h.handle.nexthop_ops();
+        assert!(!nexthops.contains_key(&group), "{case}");
+        assert!(!nexthops.contains_key(&member), "{case}");
+        h.shutdown().await;
+    }
 }
 
 /// The first refusal of an L3 row warns, also when an earlier attempt failed
