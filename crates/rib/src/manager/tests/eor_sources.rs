@@ -1096,6 +1096,41 @@ struct Live {
     survivor: bool,
 }
 
+impl Live {
+    /// Each family's marker was sent once if nothing holds it, else never.
+    fn check_markers(&mut self, rules: &Rules, context: &str) {
+        let helper = self.open.gr.is_some() && !self.open.restarting;
+        let sent = queued_eors(&mut self.output);
+        for (index, family) in MODEL_FAMILIES.iter().enumerate() {
+            self.marked[index] += sent.iter().filter(|sent| *sent == family).count();
+            let held = helper && !rules.0[index].is_empty();
+            assert_eq!(
+                self.marked[index],
+                usize::from(!held),
+                "{context}: {family:?}: {rules:?}"
+            );
+        }
+    }
+}
+
+fn random_open(roll: &mut impl FnMut(usize) -> usize) -> Open {
+    Open {
+        gr: match roll(8) {
+            0 => None,
+            1 => Some(vec![]),
+            _ => Some(
+                MODEL_FAMILIES
+                    .into_iter()
+                    .filter(|_| roll(4) != 0)
+                    .collect(),
+            ),
+        },
+        restarting: roll(6) == 0,
+        enhanced_refresh: roll(2) == 0,
+        families: MODEL_FAMILIES.to_vec(),
+    }
+}
+
 /// Random histories against [`Rules`]: every session gets each family's
 /// End-of-RIB exactly once, as soon as nobody is awaited, and none before.
 #[tokio::test(start_paused = true)]
@@ -1130,21 +1165,7 @@ async fn random_histories_send_each_marker_once_and_on_time() {
             let sessions = live.entry(peer).or_default();
             match roll(10) {
                 0..=2 if sessions.len() < 2 => {
-                    let open = Open {
-                        gr: match roll(8) {
-                            0 => None,
-                            1 => Some(vec![]),
-                            _ => Some(
-                                MODEL_FAMILIES
-                                    .into_iter()
-                                    .filter(|_| roll(4) != 0)
-                                    .collect(),
-                            ),
-                        },
-                        restarting: roll(6) == 0,
-                        enhanced_refresh: roll(2) == 0,
-                        families: MODEL_FAMILIES.to_vec(),
-                    };
+                    let open = random_open(&mut roll);
                     let output = up(&mut manager, peer, step + 1, open.clone());
                     rules.arrives(peer, &open, false);
                     sessions.push(Live {
@@ -1196,19 +1217,9 @@ async fn random_histories_send_each_marker_once_and_on_time() {
             manager.assert_eor_settled();
             for (peer, sessions) in &mut live {
                 // A replaced session and a failed-back one follow other rules.
-                let Some(session) = sessions.last_mut().filter(|last| !last.survivor) else {
-                    continue;
-                };
-                let helper = session.open.gr.is_some() && !session.open.restarting;
-                let sent = queued_eors(&mut session.output);
-                for (index, family) in MODEL_FAMILIES.iter().enumerate() {
-                    session.marked[index] += sent.iter().filter(|sent| *sent == family).count();
-                    let held = helper && !rules.0[index].is_empty();
-                    assert_eq!(
-                        session.marked[index],
-                        usize::from(!held),
-                        "seed {seed}, step {step}: {family:?} toward {peer}: {rules:?}"
-                    );
+                if let Some(session) = sessions.last_mut().filter(|last| !last.survivor) {
+                    let context = format!("seed {seed}, step {step}, toward {peer}");
+                    session.check_markers(&rules, &context);
                 }
             }
         }
