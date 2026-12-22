@@ -6,7 +6,7 @@
 //! exactly which bridge / VXLAN / CE-facing ports would be targeted
 //! before we choose the concrete Linux primitive.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rustbgpd_evpn::{
     BumEnforcementEntry, BumEnforcementReadiness, BumEnforcementStatus, BumEnforcementTable,
@@ -25,13 +25,17 @@ fn row_ports<'a>(
     snapshot: &KernelSnapshot,
     bridge: &KernelLinkInfo,
 ) -> Result<Vec<u32>, &'a str> {
+    let ports = snapshot
+        .bum_vlans
+        .get(&entry.bridge)
+        .map_or(&bridge.ce_port_ifindexes, |v| &v.ports);
     let Some(name) = &entry.port else {
-        return Ok(bridge.ce_port_ifindexes.clone());
+        return Ok(ports.clone());
     };
     match snapshot.bridge_ports.get(name) {
-        Some(port) if bridge.ce_port_ifindexes.contains(&port.ifindex) => Ok(vec![port.ifindex]),
+        Some(port) if ports.contains(&port.ifindex) => Ok(vec![port.ifindex]),
         None if snapshot.link_dump_incomplete && !snapshot.link_name_exists(name) => Err(name),
-        _ => Ok(bridge.ce_port_ifindexes.clone()),
+        _ => Ok(ports.clone()),
     }
 }
 
@@ -45,7 +49,22 @@ fn enforced_ports<'a>(
     bridge: &KernelLinkInfo,
 ) -> Result<Vec<u32>, &'a str> {
     let mut ports = row_ports(entry, snapshot, bridge)?;
-    if entry.drained {
+    if let Some(vlans) = snapshot.bum_vlans.get(&entry.bridge) {
+        // A drained row gives way in the same per-port vote as an
+        // elected non-DF. Only a VLAN carried on this port can veto it.
+        ports.retain(|port| {
+            vlans
+                .targets
+                .get(&entry.vni.as_u32())
+                .is_some_and(|&(vid, _)| {
+                    bridge.port_vlan_inventory.iter().any(|p| {
+                        p.ifindex == *port
+                            && !p.is_vxlan
+                            && crate::snapshot::vlan_rows_contain(&p.vlans, vid)
+                    })
+                })
+        });
+    } else if entry.drained {
         for other in intent.iter().filter(|other| {
             other.esi != entry.esi
                 && other.bridge == entry.bridge
@@ -84,9 +103,25 @@ pub fn build_bum_enforcement_status(
     intent: &BumEnforcementTable,
     snapshot: &KernelSnapshot,
 ) -> Vec<BumEnforcementStatus> {
-    intent
+    resolve_bum_enforcement(intent, snapshot).rows
+}
+
+#[derive(Default)]
+pub(crate) struct BumResolution {
+    pub rows: Vec<BumEnforcementStatus>,
+    pub refused: BTreeSet<u32>,
+    pub extra_vlans: BTreeSet<(u32, u16)>,
+}
+
+pub(crate) fn resolve_bum_enforcement(
+    intent: &BumEnforcementTable,
+    snapshot: &KernelSnapshot,
+) -> BumResolution {
+    let mut votes = BTreeMap::<u32, Vec<usize>>::new();
+    let rows = intent
         .iter()
-        .map(|entry| {
+        .enumerate()
+        .map(|(index, entry)| {
             let Some(link) = snapshot.links.get(&entry.bridge) else {
                 return BumEnforcementStatus {
                     esi: entry.esi,
@@ -102,9 +137,22 @@ pub fn build_bum_enforcement_status(
                 };
             };
 
-            let vxlan_ifindex = link.vxlan.as_ref().map(|v| v.ifindex);
-            let ports = enforced_ports(intent, entry, snapshot, link);
-            let readiness = if link.vxlan.is_none() {
+            let vlans = snapshot.bum_vlans.get(&entry.bridge);
+            let vxlan_ifindex = if let Some(vlans) = vlans {
+                vlans
+                    .targets
+                    .get(&entry.vni.as_u32())
+                    .map(|&(_, port)| port)
+            } else {
+                link.vxlan.as_ref().map(|v| v.ifindex)
+            };
+            let mut ports = enforced_ports(intent, entry, snapshot, link);
+            let readiness = if vlans.is_some_and(|v| v.stale || snapshot.link_dump_incomplete) {
+                ports = Ok(Vec::new());
+                BumEnforcementReadiness::NotReady {
+                    reason: format!("bridge {} VLAN inventory incomplete", entry.bridge),
+                }
+            } else if vxlan_ifindex.is_none() {
                 BumEnforcementReadiness::NotReady {
                     reason: format!(
                         "bridge {} has no unique VXLAN port for VNI {}",
@@ -112,7 +160,7 @@ pub fn build_bum_enforcement_status(
                         entry.vni.as_u32()
                     ),
                 }
-            } else if link.ce_port_ifindexes.is_empty() {
+            } else if vlans.is_none() && link.ce_port_ifindexes.is_empty() {
                 BumEnforcementReadiness::NotReady {
                     reason: format!("bridge {} has no CE-facing ports", entry.bridge),
                 }
@@ -122,6 +170,13 @@ pub fn build_bum_enforcement_status(
                         "interrupted link dump does not show {name}, which may be a port of \
                          bridge {}",
                         entry.bridge
+                    ),
+                }
+            } else if vlans.is_some() && ports.as_ref().is_ok_and(Vec::is_empty) {
+                BumEnforcementReadiness::NotReady {
+                    reason: format!(
+                        "bridge {} has no matching CE port for VNI {}",
+                        entry.bridge, entry.vni
                     ),
                 }
             } else if ports.as_ref().is_ok_and(Vec::is_empty) {
@@ -135,6 +190,12 @@ pub fn build_bum_enforcement_status(
                 BumEnforcementReadiness::Ready
             };
 
+            let ce_port_ifindexes = ports.unwrap_or_default();
+            if vlans.is_some() {
+                for &port in &ce_port_ifindexes {
+                    votes.entry(port).or_default().push(index);
+                }
+            }
             BumEnforcementStatus {
                 esi: entry.esi,
                 vni: entry.vni,
@@ -142,11 +203,82 @@ pub fn build_bum_enforcement_status(
                 action: entry.action,
                 bridge: entry.bridge.clone(),
                 vxlan_ifindex,
-                ce_port_ifindexes: ports.unwrap_or_default(),
+                ce_port_ifindexes,
                 readiness,
             }
         })
-        .collect()
+        .collect();
+    let mut result = BumResolution {
+        rows,
+        ..Default::default()
+    };
+    for (port, indices) in votes {
+        result.check_port(intent, snapshot, port, &indices);
+    }
+    result
+}
+
+impl BumResolution {
+    fn check_port(
+        &mut self,
+        intent: &BumEnforcementTable,
+        snapshot: &KernelSnapshot,
+        port: u32,
+        indices: &[usize],
+    ) {
+        let first = &self.rows[indices[0]];
+        let bridge = &snapshot.links[&first.bridge];
+        let vlans = &snapshot.bum_vlans[&first.bridge];
+        let mut suppress = BTreeSet::new();
+        let mut bound = true;
+        let mut forward = None;
+        for &i in indices {
+            let row = &self.rows[i];
+            let vid = vlans.targets[&row.vni.as_u32()].0;
+            if row.action == BumForwardingAction::Allow {
+                forward = Some(vid);
+            } else {
+                suppress.insert(vid);
+                bound &= intent
+                    .get(row.esi, row.vni)
+                    .and_then(|e| e.port.as_ref())
+                    .and_then(|name| snapshot.bridge_ports.get(name))
+                    .is_some_and(|p| p.ifindex == port);
+            }
+        }
+        if suppress.is_empty() {
+            return;
+        }
+        let reason = if let Some(members) = crate::snapshot::peer_sync_vlan_members(bridge, port) {
+            // Configured VLANs without a vote on this port must still
+            // forward. A bound AC also owns its non-EVPN VLANs (often 1).
+            let conflict = forward.or_else(|| {
+                members.iter().copied().find(|vid| {
+                    !suppress.contains(vid) && (!bound || vlans.configured.contains(vid))
+                })
+            });
+            let Some(vid) = conflict else {
+                self.extra_vlans.extend(
+                    members
+                        .difference(&vlans.configured)
+                        .map(|&vid| (port, vid)),
+                );
+                return;
+            };
+            format!("VLAN {vid} needs flooding; flood flags are port-wide")
+        } else {
+            "VLAN membership is ambiguous".into()
+        };
+        self.refused.insert(port);
+        for &i in indices {
+            let row = &mut self.rows[i];
+            // Keep any safe dedicated ports even on a partially refused row.
+            row.ce_port_ifindexes.retain(|&p| p != port);
+            row.readiness = BumEnforcementReadiness::NotReady {
+                reason: format!("bridge {} CE port {port}: {reason}", row.bridge),
+            };
+        }
+    }
 }
 
 #[cfg(test)]

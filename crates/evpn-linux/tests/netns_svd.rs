@@ -1188,6 +1188,225 @@ impl Actor {
 }
 
 #[tokio::test]
+async fn vlan_bum_requires_one_action_per_ce_port() {
+    const NAME: &str = "vlan_bum_requires_one_action_per_ce_port";
+    if !netns_gate() {
+        return;
+    }
+    if std::env::var("RUSTBGPD_NETNS_INNER").as_deref() == Ok(NAME) {
+        return check_vlan_bum().await;
+    }
+    let ns = NetnsFixture::create("svd-bum");
+    setup_svd_topology(&ns);
+    ns.exec(
+        "ip",
+        &[
+            "link",
+            "set",
+            "brvlan",
+            "type",
+            "bridge",
+            "mcast_snooping",
+            "0",
+        ],
+    );
+    for port in ["src10", "src20", "ce", "ce20", "host"] {
+        let peer = format!("{port}x");
+        ns.exec(
+            "ip",
+            &["link", "add", port, "type", "veth", "peer", "name", &peer],
+        );
+        ns.exec("ip", &["link", "set", port, "master", "brvlan"]);
+        ns.exec("ip", &["link", "set", port, "up"]);
+        ns.exec("ip", &["link", "set", &peer, "up"]);
+    }
+    for vid in ["10", "20"] {
+        for port in ["ce", "host", &format!("src{vid}")] {
+            ns.exec("bridge", &["vlan", "add", "vid", vid, "dev", port]);
+        }
+        ns.exec(
+            "bridge",
+            &[
+                "fdb",
+                "replace",
+                "02:00:00:00:00:99",
+                "dev",
+                "ce",
+                "master",
+                "static",
+                "vlan",
+                vid,
+            ],
+        );
+    }
+    ns.exec("bridge", &["vlan", "add", "vid", "1", "dev", "ce"]);
+    ns.exec(
+        "bridge",
+        &[
+            "fdb",
+            "replace",
+            "02:00:00:00:00:98",
+            "dev",
+            "host",
+            "master",
+            "static",
+            "vlan",
+            "10",
+        ],
+    );
+    let status = Command::new("ip")
+        .args(["netns", "exec", &ns.name])
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", "--nocapture", NAME])
+        .env("RUSTBGPD_NETNS_INNER", NAME)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+// The known unicast is sent last to the same egress queue. Receiving it
+// proves the path works even when the three flooded frames are suppressed.
+fn check_flood(vid: &str, receiver: &str, expected: &str) {
+    run(
+        "python3",
+        &[
+            "-c",
+            r"
+import socket, struct, sys
+vid, receiver, expected = sys.argv[1:]
+def packet(dev):
+    s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3))
+    s.bind((dev, 0))
+    s.settimeout(2)
+    return s
+tx, rx = packet('src' + vid + 'x'), packet(receiver)
+known = '020000000098' if receiver == 'hostx' else '020000000099'
+destinations = ['ffffffffffff', '01005e010101', '020000000011', known]
+for dst in destinations:
+    tx.send(bytes.fromhex(dst + '0200000000038100') + struct.pack('!HH', int(vid), 0x88b5) + b'x'*50)
+seen = []
+while destinations[-1] not in seen:
+    frame = rx.recv(2048)
+    if frame.endswith(b'x'*50):
+        seen.append(frame[:6].hex())
+assert seen == (destinations if expected == 'allow' else destinations[-1:]), (vid, receiver, expected, seen)
+",
+            vid,
+            receiver,
+            expected,
+        ],
+    );
+}
+
+async fn check_vlan_bum() {
+    use rustbgpd_evpn::{BumEnforcementReadiness, DfRole, InstanceState};
+
+    let mut cfg = ReconcileActorConfig::for_tests();
+    cfg.apply_bum_enforcement = false;
+    let table = table_with_svd_instances();
+    let mut actor = Actor::start_with(&table, cfg).await;
+    let mut intent = DataplaneIntent {
+        generation: 1,
+        instances: Arc::new(table.clone()),
+        ..DataplaneIntent::empty()
+    };
+    let esi = EthernetSegmentIdentifier::new([1; 10]);
+    for raw in [100, 200] {
+        Arc::make_mut(&mut intent.bum_enforcement)
+            .insert(esi, vni(raw), DfRole::NonDf, "brvlan".into())
+            .port = Some("ce".into());
+    }
+    actor.intents.send(Arc::new(intent.clone())).unwrap();
+    let report = wait_for_generation(&mut actor.reports, 1).await;
+    assert_eq!(report.instance_status.len(), 2);
+    for row in report.instance_status {
+        assert_eq!(row.state, InstanceState::Ready);
+    }
+    check_flood("10", "cex", "allow");
+    actor.stop().await;
+
+    // The former daemon was killed with the trunk suppressed.
+    bridge("link set dev ce flood off mcast_flood off bcast_flood off");
+    check_flood("20", "cex", "suppress");
+    cfg.apply_bum_enforcement = true;
+    let mut actor = Actor::start_with(&table, cfg).await;
+    for (generation, first, second) in [
+        (1, DfRole::NonDf, DfRole::Df),
+        (2, DfRole::NonDf, DfRole::NonDf),
+        (3, DfRole::NonDf, DfRole::Df),
+        (4, DfRole::NonDf, DfRole::Df),
+        (5, DfRole::Df, DfRole::NonDf),
+        (6, DfRole::Df, DfRole::NonDf),
+    ] {
+        if generation == 4 {
+            bridge("vlan del dev ce vid 20");
+            bridge("vlan add dev ce20 vid 20");
+            bridge("fdb replace 02:00:00:00:00:99 dev ce20 master static vlan 20");
+        } else if generation == 6 {
+            bridge("link set dev ce20 flood on mcast_flood on bcast_flood on");
+        }
+        intent.generation = generation;
+        intent.bum_enforcement = Arc::default();
+        for (raw, role) in [(100, first), (200, second)] {
+            let port = if generation >= 4 && raw == 200 {
+                "ce20"
+            } else {
+                "ce"
+            };
+            let segment = if port == "ce20" {
+                EthernetSegmentIdentifier::new([2; 10])
+            } else {
+                esi
+            };
+            Arc::make_mut(&mut intent.bum_enforcement)
+                .insert(segment, vni(raw), role, "brvlan".into())
+                .port = Some(port.into());
+        }
+        actor.intents.send(Arc::new(intent.clone())).unwrap();
+        let report = wait_for_generation(&mut actor.reports, generation).await;
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert_eq!(report.instance_status.len(), 2);
+        assert_eq!(report.bum_enforcement.len(), 2);
+        for row in &report.instance_status {
+            if matches!(generation, 1 | 3) {
+                assert_eq!(row.state, InstanceState::NotReady);
+                assert!(row.message.as_ref().unwrap().contains("port-wide"));
+            } else {
+                assert_eq!(row.state, InstanceState::Ready, "{row:?}");
+            }
+        }
+        for row in &report.bum_enforcement {
+            assert_eq!(
+                row.readiness == BumEnforcementReadiness::Ready,
+                !matches!(generation, 1 | 3),
+                "{row:?}"
+            );
+        }
+        match generation {
+            2 => {
+                check_flood("10", "cex", "suppress");
+                check_flood("20", "cex", "suppress");
+                check_flood("10", "hostx", "allow");
+            }
+            1 | 3 => {
+                check_flood("10", "cex", "allow");
+                check_flood("20", "cex", "allow");
+            }
+            4 => {
+                check_flood("10", "cex", "suppress");
+                check_flood("20", "ce20x", "allow");
+            }
+            _ => {
+                check_flood("10", "cex", "allow");
+                check_flood("20", "ce20x", "suppress");
+            }
+        }
+    }
+    actor.stop().await;
+    check_flood("20", "ce20x", "allow");
+}
+
+#[tokio::test]
 async fn wanted_mac_with_only_a_bridge_row_is_installed() {
     if !netns_gate() {
         eprintln!("skipping: set EVPN_LINUX_NETNS=1 to run privileged netns test");
