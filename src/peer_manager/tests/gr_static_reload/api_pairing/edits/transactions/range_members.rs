@@ -398,7 +398,8 @@ async fn a_collision_loser_does_not_name_the_members_as() {
 }
 
 /// A reload that changes the discard list resets a member whose range an
-/// earlier change narrowed.
+/// earlier change narrowed. Until the old session ends, queries name the
+/// range that accepted it.
 #[tokio::test]
 async fn a_reload_resets_a_member_of_a_narrowed_range() {
     let mut config = range_config("permit-all");
@@ -428,6 +429,8 @@ async fn a_reload_resets_a_member_of_a_narrowed_range() {
         matches!(outcome, ReloadGenerationOutcome::Applied(_)),
         "{outcome:?}"
     );
+    let info = f.mgr.get_peer_info(&key(SOURCE)).await.unwrap();
+    assert_eq!(info.accepted_dynamic_range.unwrap().prefix_len, 24);
     ended(socket).await;
     f.rib_task.abort();
 }

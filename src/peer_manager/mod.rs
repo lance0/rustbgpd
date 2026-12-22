@@ -857,6 +857,8 @@ struct ManagedPeerState {
     /// the live matcher changes later, giving transaction planning a stable
     /// target key for established dynamic sessions.
     accepted_dynamic_range: Option<AcceptedDynamicRange>,
+    /// The range that accepts this dynamic member again after a queued reset.
+    next_dynamic_range: Option<AcceptedDynamicRange>,
     /// Tracks unfired Route Refresh intent across calls. Set in any
     /// of three places that can leave a refresh undelivered:
     /// (1) `soft_reset_in` returned Err (session not reachable for
@@ -916,6 +918,12 @@ struct ManagedPeerState {
 }
 
 impl ManagedPeerState {
+    /// The range this dynamic member belongs to once its session ends: its
+    /// retained routes, drain and admin state carry over to that range.
+    fn carry_over_range(&self) -> Option<&AcceptedDynamicRange> {
+        (self.next_dynamic_range.as_ref()).or(self.accepted_dynamic_range.as_ref())
+    }
+
     /// Whether this peer already runs `import`/`export` with no follow-up
     /// owed. A reload generation and an honor-knob re-drive retarget exactly
     /// the peers for which this is false.

@@ -891,6 +891,7 @@ impl PeerManager {
                             }
                         },
                         accepted_dynamic_range: Some(accepted_dynamic_range),
+                        next_dynamic_range: None,
                         pending_refresh: false,
                         pending_export_apply: false,
                         advertise_graceful_shutdown,

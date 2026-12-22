@@ -2151,6 +2151,7 @@ impl PeerManager {
                         last_error: None,
                     },
                     accepted_dynamic_range: None,
+                    next_dynamic_range: None,
                     pending_refresh: false,
                     pending_export_apply: false,
                     advertise_graceful_shutdown,
@@ -3324,10 +3325,8 @@ impl PeerManager {
         for ((peer_key, range), signaled) in matched.into_iter().zip(signaled) {
             match signaled {
                 Ok(()) => {
-                    // Its retained routes and drain carry over to the next
-                    // session by range, so name the one that will accept it.
                     if let Some(managed) = self.peers.get_mut(&peer_key) {
-                        managed.accepted_dynamic_range = Some(range);
+                        managed.next_dynamic_range = Some(range);
                     }
                     info!(
                         peer = %peer_key,
