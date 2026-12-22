@@ -22970,7 +22970,7 @@ async fn discarding_a_paced_preparation_retires_its_hold_withdrawals() {
     drain_route_chunks(&mut manager);
     assert!(removed.try_recv().unwrap().unwrap().removed);
     let owner = super::super::HoldWithdrawOwner::Group(gid);
-    assert!(manager.hold_exempt_withdrawn[&owner].contains(&(prefix, 0)));
+    assert!(manager.hold_exempt_withdrawn[&owner].contains(&(prefix, 0).into()));
 
     manager.handle_update(RibUpdate::DiscardPreparedExportPolicyDestination {
         prepared_batch: None,

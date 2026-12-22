@@ -5616,7 +5616,7 @@ impl RibManager {
             let keys: Vec<_> = group_ledger
                 .iter()
                 .inspect(|_| self.replacement_checkpoint(false))
-                .copied()
+                .cloned()
                 .collect();
             self.record_hold_exempt_withdrawn(
                 super::HoldWithdrawOwner::Peer(peer),
