@@ -1950,6 +1950,73 @@ mod tests {
         }
     }
 
+    /// `pages` full pages of routes in each family.
+    fn both_families(pages: usize) -> ValidationRetention {
+        let prefixes: Vec<_> = (0..u32::try_from(pages * REPLAY_CHUNK).unwrap())
+            .flat_map(|index| {
+                [
+                    Prefix::V4(Ipv4Prefix::new(Ipv4Addr::from(index), 32)),
+                    Prefix::V6(Ipv6Prefix::new(
+                        std::net::Ipv6Addr::from(u128::from(index)),
+                        128,
+                    )),
+                ]
+            })
+            .collect();
+        store(&prefixes)
+    }
+
+    /// Two families that are asked for again and again share the turns.
+    ///
+    /// Mutant: IPv4 first in every turn, which leaves IPv6 one page per pass.
+    #[test]
+    fn the_families_take_turns() {
+        const PAGES: usize = 3;
+        let mut store = both_families(PAGES);
+        let mut ended = HashSet::new();
+        for _ in 0..2 * PAGES + 2 {
+            store.start_walk(Afi::Ipv4);
+            store.start_walk(Afi::Ipv6);
+            ended.extend(store.take_chunk(REPLAY_CHUNK).1);
+        }
+        assert_eq!(ended.len(), 2);
+    }
+
+    /// A lookup under way is owed work: a second change adds to it, and a
+    /// family that overflows asks the peer for its routes again.
+    ///
+    /// Mutants: the second change dropped; an unfinished lookup not counted.
+    #[test]
+    fn a_change_during_a_lookup_loses_nothing() {
+        let vrp = |addr: IpAddr, prefix_len| {
+            ValidationDelta::Rpki(Some(Arc::from(vec![rustbgpd_rpki::VrpEntry {
+                prefix: addr,
+                prefix_len,
+                max_len: 32,
+                origin_asn: 1,
+            }])))
+        };
+        let v4_table = vrp(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+        let mut twice = both_families(2);
+        twice.enqueue(&v4_table);
+        assert!(twice.scan.is_some());
+        twice.enqueue(&vrp("::".parse().unwrap(), 0));
+        let mut seen = HashSet::new();
+        while twice.has_pending() {
+            for (_, _, keys) in twice.take_chunk(REPLAY_CHUNK).0 {
+                seen.extend(keys.into_iter().map(|(key, _)| key));
+            }
+        }
+        assert_eq!(seen.len(), 4 * REPLAY_CHUNK);
+
+        let mut dropped = both_families(2);
+        dropped.enqueue(&v4_table);
+        // The routes found so far have been replayed; the rest have not.
+        dropped.pending.clear();
+        dropped.queued.clear();
+        assert_eq!(dropped.overflow_family(Afi::Ipv4).owed, [Afi::Ipv4]);
+    }
+
     /// Finding what a validation change covers is bounded per turn like the
     /// replay itself, whatever the change and however much of the table it
     /// covers. Everything covered is replayed in the end.
