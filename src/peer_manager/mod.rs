@@ -3392,7 +3392,11 @@ impl PeerManager {
                 self.finish_snapshot_stage();
                 self.sessions_before_commit = self.next_session_id;
                 self.reconcile_stale_dynamic_max_prefix_restarts();
+                // Members the transaction resets run the old import policy
+                // until then. One that ends first must still be claimed.
+                let until_reset = self.retention.claim_on_retirement.clone();
                 let result = boxed(|| self.commit_import_retention()).await;
+                self.retention.claim_on_retirement = until_reset;
                 let _ = reply.send(result.map_err(|failure| failure.code));
             }
             PeerManagerCommand::RuntimeConfigSnapshot { reply } => {
@@ -3445,13 +3449,19 @@ impl PeerManager {
                 purge_ranges,
                 reply,
             } => {
-                let outcome = self
+                let mut outcome = self
                     .bounce_dynamic_peers_for_ranges(
                         &ranges,
                         &purge_ranges,
                         self.sessions_before_commit,
                     )
                     .await;
+                // A member that ended after the commit never got the reset:
+                // withdraw what it left behind.
+                self.retention.claim_on_retirement.clear();
+                if let Err(unsettled) = boxed(|| self.settle_snapshot_imports()).await {
+                    outcome.not_withdrawn = unsettled;
+                }
                 let _ = reply.send(outcome);
             }
             PeerManagerCommand::StageFibTables { tables, reply } => {
@@ -4133,7 +4143,7 @@ impl PeerManager {
                         self.metrics.record_policy_generation_loaded();
                             let result = boxed(|| self.settle_snapshot_imports()).await;
                             if let Some(ack) = ack {
-                                let _ = ack.send(result);
+                                let _ = ack.send(result.map_err(|failed| failed.join("; ")));
                             }
                         }
                         Some(InternalCommand::PlanAcceptedTransactionConfig {

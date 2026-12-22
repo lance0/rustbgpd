@@ -1,0 +1,49 @@
+[global]
+asn = 65500
+router_id = "10.255.0.1"
+listen_port = 179
+ebgp_requires_policy = true
+
+[global.telemetry]
+prometheus_addr = "127.0.0.1:9179"
+log_format = "json"
+
+# Local automation uses the implicit owner-only UDS and local-operator principal.
+
+# Remote mitigation-platform access over TCP. Under tier a TCP listener needs
+# a bearer token + matching principal (or native mTLS); create the token file
+# first, then uncomment.
+# use-case-remote-tcp:begin
+# [global.telemetry.grpc_tcp]
+# enabled = true
+# address = "127.0.0.1:50051"
+# token_file = "/etc/rustbgpd/grpc-token"
+# principal = "mitigation-platform"
+# [security.grpc.roles]
+# mitigation-platform = "operator"
+# use-case-remote-tcp:end
+
+[policy]
+import_chain = ["reject-edge-routes"]
+export_chain = ["distribute-mitigation"]
+
+[policy.definitions.reject-edge-routes]
+default_action = "deny"
+
+[policy.definitions.distribute-mitigation]
+default_action = "permit"
+
+# Edge routers that enforce FlowSpec rules
+[[neighbors]]
+address = "10.0.0.1"
+remote_asn = 65001
+description = "edge-router-1"
+families = ["ipv4_unicast", "ipv4_flowspec", "ipv6_flowspec"]
+hold_time = 30
+
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65001
+description = "edge-router-2"
+families = ["ipv4_unicast", "ipv4_flowspec", "ipv6_flowspec"]
+hold_time = 30

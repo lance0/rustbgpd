@@ -14712,3 +14712,17 @@ async fn a_lost_policy_rollback_reaches_the_snapshot_restore() {
     });
     assert!(failed.await);
 }
+
+#[test]
+fn an_unconfirmed_withdrawal_is_not_reported_as_an_unconfirmed_reset() {
+    let bounce = DynamicPeerBounceOutcome {
+        not_withdrawn: vec!["127.0.0.7: no answer".to_string()],
+        ..Default::default()
+    };
+    let [sentence] = &not_reset(&bounce)[..] else {
+        panic!("one sentence");
+    };
+    assert!(sentence.contains("routes of 1 dynamic session(s) that ended"));
+    assert!(sentence.contains("127.0.0.7: no answer"), "{sentence}");
+    assert!(!sentence.contains("old config"), "{sentence}");
+}
