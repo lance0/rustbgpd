@@ -505,8 +505,12 @@ async fn enhanced_refresh_window_sweeps_unreplayed_retained_input() {
     )
     .await;
     assert_eq!(f.rib_routes(), (vec![], vec![]));
-    // EoRR without a replay: the peer stopped announcing it.
+    // EoRR without a replay: even before reclamation it cannot come back.
     f.session.end_refresh_accounting(Afi::Ipv4, Safi::Unicast);
+    f.revalidate(vrps(vec![vrp(INVALID, 65002)]), ValidationDelta::Rpki(None))
+        .await;
+    assert_eq!(f.rib_routes(), (vec![], vec![]));
+    f.session.advance_retention(false).await;
     assert_eq!(f.retained(INVALID), None);
 }
 

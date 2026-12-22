@@ -779,12 +779,13 @@ async fn random_input_matches_a_reference_and_complete_means_exact() {
     let mut changed = 0;
     let mut dropped_denials = 0;
     let mut sweeping = 0;
+    let mut rollovers = 0;
     let shapes = [Limits::None, Limits::Ceiling, Limits::Block, Limits::Live]
         .into_iter()
         .flat_map(|limits| [(limits, false), (limits, true)])
         .flat_map(|(limits, add_path)| [(limits, add_path, false), (limits, add_path, true)])
         .cycle();
-    for (seed, (limits, add_path, local_revalidation)) in (0..48_u64).zip(shapes) {
+    for (seed, (limits, add_path, local_revalidation)) in (0..96_u64).zip(shapes) {
         let mut f = fixture_with(model_vrps(), tagged_or_invalid_deny(), |config| {
             config.local_revalidation = local_revalidation;
             config.retain_pre_policy = true;
@@ -814,6 +815,7 @@ async fn random_input_matches_a_reference_and_complete_means_exact() {
         let mut rng = Rng(seed);
         let mut enabled = true;
         let mut model = Reference::pair();
+        let mut last_window = [false; 2];
 
         for step in 0..600 {
             let family = usize::try_from(rng.below(2)).unwrap();
@@ -907,6 +909,15 @@ async fn random_input_matches_a_reference_and_complete_means_exact() {
                 }
                 70..=76 => {
                     f.session.begin_refresh_accounting(afi, Safi::Unicast);
+                    if std::mem::take(&mut last_window[family]) {
+                        // Rollover starts this family empty, even if it was
+                        // complete. Only the new window can prove coverage.
+                        let store = f.session.validation_retention.as_ref().unwrap();
+                        assert_eq!(store.held(afi), 0, "{context}: rollover");
+                        assert_eq!(store.coverage(afi), Coverage::Refilling, "{context}");
+                        model[family].lose();
+                        rollovers += 1;
+                    }
                     model[family].window = Some(Window {
                         stale: model[family].standing.keys().copied().collect(),
                         clean: enabled,
@@ -930,6 +941,13 @@ async fn random_input_matches_a_reference_and_complete_means_exact() {
                     negotiate(&mut f.session, true, add_path);
                     enter_test_fsm_established(&mut f.session);
                     model = Reference::pair();
+                    // With both rules available and no overflow, this store
+                    // survives toggles until the next reset.
+                    if local_revalidation && limits == Limits::None {
+                        let store = f.session.validation_retention.as_mut().unwrap();
+                        store.start_at_last_window();
+                        last_window = [true; 2];
+                    }
                 }
                 90..=92 => {
                     let mut denials = 0;
@@ -1014,10 +1032,12 @@ async fn random_input_matches_a_reference_and_complete_means_exact() {
                 assert!(f.session.validation_retention.is_none(), "{context}");
                 continue;
             }
+            let mut rejects = 0;
             for (family, reference) in model.iter().enumerate() {
                 let state = coverage(&f.session, [Afi::Ipv4, Afi::Ipv6][family]);
                 let kept = stored(&f.session, family);
                 for (key, &(med, accepted)) in &kept {
+                    rejects += usize::from(!accepted);
                     let standing = reference.standing.get(key).copied();
                     assert_eq!(
                         standing.map(|(med, verdict)| (med, verdict == Verdict::Accepted)),
@@ -1074,6 +1094,8 @@ async fn random_input_matches_a_reference_and_complete_means_exact() {
                 let known = [f.session.known_unicast_v4, f.session.known_unicast_v6][family];
                 assert_eq!(accepted.len(), known, "{context}: accepted in Adj-RIB-In");
             }
+            let store = f.session.validation_retention.as_ref().unwrap();
+            assert_eq!(store.len().1, rejects, "{context}: live reject charge");
         }
     }
     for state in [
@@ -1088,6 +1110,7 @@ async fn random_input_matches_a_reference_and_complete_means_exact() {
             "{state:?} was hardly exercised: {seen:?}"
         );
     }
+    assert!(rollovers > 20, "only {rollovers} window rollovers");
     assert!(sweeping > 1000, "only {sweeping} steps inside a sweep");
     assert!(replays > 50, "only {replays} replays ran");
     assert!(

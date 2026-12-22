@@ -33,9 +33,8 @@
 //! neither rule's scope. The store belongs to one connection: routes the RIB
 //! keeps across a graceful restart are never in it.
 //!
-//! Under that rule a refresh window costs nothing to open and is swept in
-//! pages ([`RefreshSweep`]). The validation rule still snapshots every
-//! identity when a window opens and sweeps them all in the turn that ends it.
+//! Both rules open and close refresh windows without walking the retained
+//! routes. [`RefreshSweep`] reclaims the expired input in pages.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -67,8 +66,8 @@ pub const VALIDATION_REJECT_LIMIT: usize = 65_536;
 /// limit bounds them: about twice a full IPv4 table.
 const PRE_POLICY_CEILING: usize = 1 << 21;
 
-/// Routes replayed, or visited by a refresh sweep, per run-loop turn, so
-/// reads, timers and commands interleave with either.
+/// Routes per replay turn or refresh sweep page. A large incoming UPDATE
+/// can pay for more than one page before adding its own rows.
 pub(super) const REPLAY_CHUNK: usize = 4096;
 
 /// Retained route identity: `(prefix, path_id)`; `path_id` is 0 without
@@ -164,7 +163,7 @@ pub(super) enum Coverage {
     Overflowed,
 }
 
-/// One family's RFC 7313 windows under [`RetentionRule::All`]. A route carries
+/// One family's RFC 7313 windows under either rule. A route carries
 /// the number of the window it last arrived in, so opening a window is an
 /// increment. Ending one makes the routes that did not arrive in it dead; the
 /// run loop removes those a page at a time.
@@ -185,6 +184,9 @@ struct RefreshSweep {
     ended: u32,
     /// Routes that arrived in `window`.
     current: usize,
+    /// Rejects charged to the session, and the subset re-sent this window.
+    rejected: usize,
+    current_rejected: usize,
     /// Routes older than `ended`: gone from the peer, not yet removed.
     dead: usize,
     /// Where the next page starts.
@@ -195,6 +197,7 @@ impl RefreshSweep {
     fn open(&mut self) {
         self.window += 1;
         self.current = 0;
+        self.current_rejected = 0;
     }
 
     fn is_open(&self) -> bool {
@@ -213,8 +216,16 @@ impl RefreshSweep {
 
     /// A held route is leaving the store.
     fn forget(&mut self, route: &RetainedRoute) {
-        self.dead -= usize::from(self.is_dead(route));
-        self.current -= usize::from(!self.is_stale(route));
+        if self.is_dead(route) {
+            self.dead -= 1;
+            return;
+        }
+        let rejected = usize::from(!route.accepted());
+        self.rejected -= rejected;
+        if !self.is_stale(route) {
+            self.current -= 1;
+            self.current_rejected -= rejected;
+        }
     }
 }
 
@@ -290,23 +301,15 @@ pub(super) struct ValidationRetention {
     routes: [Routes; 2],
     /// [`RetentionRule::All`] bound on `routes`, refreshed by each UPDATE.
     ceilings: [usize; 2],
-    /// Retained rejects per family.
-    rejected: [usize; 2],
-    /// [`RetentionRule::ValidationDependent`] bound on `rejected`.
+    /// [`RetentionRule::ValidationDependent`] bound on live rejects across families.
     reject_limit: usize,
     attrs: AttrInternTable,
-    /// RFC 7313 windows under [`RetentionRule::All`], indexed by
-    /// [`family_index`].
+    /// RFC 7313 windows indexed by [`family_index`].
     sweeps: [RefreshSweep; 2],
     /// Queued re-evaluation had the last turn, so a sweep has the next.
     sweep_next: bool,
     /// The family the last sweep page visited; the other goes first.
     swept: usize,
-    /// RFC 7313 windows under [`RetentionRule::ValidationDependent`]:
-    /// identities held before `BoRR` and not yet re-sent. They are dropped at
-    /// `EoRR` and never replayed while pending, so local re-evaluation cannot
-    /// resurrect a route the peer stopped announcing.
-    refresh_stale: HashMap<Afi, HashSet<RetainedKey>>,
     /// Whole-family re-evaluation, indexed by [`family_index`].
     walks: [Option<Walk>; 2],
     /// The family the last walk page visited; the other goes first.
@@ -336,13 +339,11 @@ impl ValidationRetention {
             coverage: [coverage; 2],
             routes: Default::default(),
             ceilings: [PRE_POLICY_CEILING; 2],
-            rejected: [0; 2],
             reject_limit: VALIDATION_REJECT_LIMIT,
             attrs: AttrInternTable::new(),
             sweeps: Default::default(),
             sweep_next: false,
             swept: 1,
-            refresh_stale: HashMap::new(),
             walks: [None; 2],
             walked: 1,
             scan: None,
@@ -394,34 +395,14 @@ impl ValidationRetention {
                 kept => kept,
             };
         }
-        for (afi, stale) in std::mem::take(&mut self.refresh_stale) {
-            // The open window ends under this rule, in pages. Which routes
-            // it already re-sent is not carried over: the family is partial,
-            // and enabling the setting asks for a whole refresh.
-            self.open_window(afi);
-            free_off_task(stale.len(), stale);
-        }
         if rule == RetentionRule::ValidationDependent {
-            for ((routes, rejected), sweep) in self
-                .routes
-                .iter_mut()
-                .zip(&mut self.rejected)
-                .zip(&mut self.sweeps)
-            {
+            for (routes, sweep) in self.routes.iter_mut().zip(&mut self.sweeps) {
                 routes.retain(|_, route| {
-                    if sweep.is_dead(route) {
-                        // The sweep removes it. Until then a dead reject must
-                        // not count against this rule's budget.
-                        *rejected -= usize::from(!route.accepted());
-                        route.verdict = RetainedVerdict::Accepted;
-                        return true;
-                    }
-                    let kept = route.verdict != RetainedVerdict::Denied;
-                    if !kept {
-                        *rejected -= 1;
+                    if route.verdict == RetainedVerdict::Denied {
                         sweep.forget(route);
+                        return false;
                     }
-                    kept
+                    true
                 });
             }
             self.attrs.gc();
@@ -447,20 +428,12 @@ impl ValidationRetention {
     fn overflow_family(&mut self, afi: Afi) -> RetentionOverflow {
         let family = family_index(afi);
         self.coverage[family] = Coverage::Overflowed;
-        self.rejected[family] = 0;
         self.sweeps[family] = RefreshSweep::default();
         self.generation += 1;
         let routes = std::mem::take(&mut self.routes[family]);
         // The intern table goes too, or the family's attribute sets would
         // outlive it. The other family's routes keep the sets they hold.
-        free_off_task(
-            routes.len(),
-            (
-                routes,
-                std::mem::take(&mut self.attrs),
-                self.refresh_stale.remove(&afi),
-            ),
-        );
+        free_off_task(routes.len(), (routes, std::mem::take(&mut self.attrs)));
         let walk = self.walks[family].take();
         let looked_up = self.scan.as_ref().is_some_and(|scan| scan.reaches(afi));
         let queued = self.pending.len();
@@ -551,6 +524,48 @@ impl ValidationRetention {
             return;
         };
         self.swept = family;
+        self.sweep_family_page(family, limit);
+    }
+
+    /// Even if peer input wins every turn, a family holds at most twice its
+    /// peak live rows, including the dead rows awaiting reclamation.
+    ///
+    /// Since the oldest remaining dead row expired, the cursor has not made
+    /// a lap. For A additions it visited at least 3A rows, at most the old
+    /// table plus A. Thus A <= half the old table; only rows live just before
+    /// that expiry and these additions can still be present.
+    pub(super) fn sweep_before_update(&mut self, evaluated: &[EvaluatedRoute]) {
+        if !self.sweeping() {
+            return;
+        }
+        let mut counts = [0_usize; 2];
+        for (key, retain) in evaluated {
+            let family = family_index(prefix_afi(key.0));
+            // A revival adds a live row, but a buffer of replacements for
+            // one live key must not drain the table before the next command.
+            let sweep = &self.sweeps[family];
+            if retain.is_some()
+                && sweep.dead > 0
+                && self.routes[family]
+                    .get(key)
+                    .is_none_or(|route| sweep.is_dead(route))
+            {
+                counts[family] += 1;
+            }
+        }
+        for (family, count) in counts.into_iter().enumerate() {
+            if count == 0 {
+                continue;
+            }
+            let mut budget = REPLAY_CHUNK.max(3 * count);
+            while budget > 0 && self.sweeps[family].dead > 0 {
+                // A short page wraps the cursor; spend the balance at the start.
+                budget -= self.sweep_family_page(family, budget.min(REPLAY_CHUNK));
+            }
+        }
+    }
+
+    fn sweep_family_page(&mut self, family: usize, limit: usize) -> usize {
         let sweep = &self.sweeps[family];
         let start = sweep.cursor.map_or(Bound::Unbounded, Bound::Excluded);
         let mut visited = 0;
@@ -573,13 +588,14 @@ impl ValidationRetention {
         for key in dead {
             self.remove(&key);
         }
+        visited
     }
 
-    /// Retained identities, and how many of them are rejects.
+    /// Physical identities (including sweep work) and live, charged rejects.
     pub(super) fn len(&self) -> (usize, usize) {
         (
             self.routes.iter().map(Routes::len).sum(),
-            self.rejected.iter().sum(),
+            self.sweeps.iter().map(|sweep| sweep.rejected).sum(),
         )
     }
 
@@ -600,6 +616,15 @@ impl ValidationRetention {
     #[cfg(test)]
     pub(super) fn coverage(&self, afi: Afi) -> Coverage {
         self.coverage[family_index(afi)]
+    }
+
+    #[cfg(test)]
+    pub(super) fn start_at_last_window(&mut self) {
+        for (sweep, routes) in self.sweeps.iter_mut().zip(&self.routes) {
+            assert!(routes.is_empty() && !sweep.is_open());
+            sweep.window = u32::MAX;
+            sweep.ended = u32::MAX;
+        }
     }
 
     #[cfg(test)]
@@ -625,17 +650,11 @@ impl ValidationRetention {
     /// Forget an identity: withdrawn, re-announced, or rejected for a reason
     /// no validation change can reverse. Returns whether it was retained.
     pub(super) fn remove(&mut self, key: &RetainedKey) -> bool {
-        for stale in self.refresh_stale.values_mut() {
-            stale.remove(key);
-        }
         let family = family_index(prefix_afi(key.0));
         let Some(route) = self.routes[family].remove(key) else {
             return false;
         };
         self.generation += 1;
-        if !route.accepted() {
-            self.rejected[family] -= 1;
-        }
         self.sweeps[family].forget(&route);
         self.attrs.release(&route.attrs);
         true
@@ -694,13 +713,15 @@ impl ValidationRetention {
             }
             _ => {}
         }
-        if !accepted {
-            self.rejected[family] += 1;
-        }
         // The same announcement again is no change to a reader.
         self.generation = generation + u64::from(!unchanged);
-        self.sweeps[family].current += 1;
-        let window = self.sweeps[family].window;
+        let sweep = &mut self.sweeps[family];
+        sweep.current += 1;
+        if !accepted {
+            sweep.rejected += 1;
+            sweep.current_rejected += 1;
+        }
+        let window = sweep.window;
         self.routes[family].insert(
             key,
             RetainedRoute {
@@ -921,15 +942,11 @@ impl ValidationRetention {
             keys.push(key);
         }
         for key in keys {
-            let awaiting_refresh = self
-                .refresh_stale
-                .values()
-                .any(|stale| stale.contains(&key));
             let sweep = &self.sweeps[family_index(prefix_afi(key.0))];
             let Some(route) = self
                 .family(&key)
                 .get(&key)
-                .filter(|route| !awaiting_refresh && !sweep.is_stale(route))
+                .filter(|route| !sweep.is_stale(route))
             else {
                 continue;
             };
@@ -950,40 +967,24 @@ impl ValidationRetention {
         (groups, walked)
     }
 
-    /// Number the window that opens for a family under [`RetentionRule::All`].
-    /// Out of numbers, the family starts over empty: the peer is re-sending
-    /// it, which also answers for any queued re-evaluation.
-    fn open_window(&mut self, afi: Afi) {
-        let family = family_index(afi);
-        if self.sweeps[family].window == u32::MAX {
-            self.overflow_family(afi);
-            self.coverage[family] = Coverage::Missing;
-        }
-        self.sweeps[family].open();
-    }
-
-    /// Open an RFC 7313 window for one unicast AFI. On an incomplete store
-    /// the window starts rebuilding that family. An overflowed family is
-    /// empty, so under [`RetentionRule::All`] it refills, or overflows again.
+    /// Open an RFC 7313 window. An incomplete family starts rebuilding,
+    /// except that validation-reject overflow lasts until session reset.
     pub(super) fn begin_refresh(&mut self, afi: Afi) {
-        if self.rule == RetentionRule::All {
-            self.open_window(afi);
-        }
-        let coverage = &mut self.coverage[family_index(afi)];
-        match *coverage {
-            Coverage::Overflowed if self.rule == RetentionRule::ValidationDependent => return,
-            Coverage::Overflowed | Coverage::Missing | Coverage::Partial(_) => {
-                *coverage = Coverage::Refilling;
-            }
-            Coverage::Refilling | Coverage::Complete => {}
-        }
-        if self.rule == RetentionRule::All {
+        let family = family_index(afi);
+        if self.coverage[family] == Coverage::Overflowed
+            && self.rule == RetentionRule::ValidationDependent
+        {
             return;
         }
-        let stale: HashSet<_> = self.routes[family_index(afi)].keys().copied().collect();
-        #[cfg(test)]
-        REFRESH_VISITS.set(REFRESH_VISITS.get() + stale.len());
-        self.refresh_stale.insert(afi, stale);
+        // Out of numbers, start empty: the peer is re-sending this family,
+        // which also answers for any queued re-evaluation.
+        if self.sweeps[family].window == u32::MAX {
+            self.overflow_family(afi);
+        }
+        self.sweeps[family].open();
+        if self.coverage[family] != Coverage::Complete {
+            self.coverage[family] = Coverage::Refilling;
+        }
     }
 
     /// Close the window: identities the peer did not re-send are gone. A
@@ -997,17 +998,13 @@ impl ValidationRetention {
     /// the peer did not finish.
     pub(super) fn end_refresh(&mut self, afi: Afi, unicast: &[Afi], timed_out: bool) {
         let family = family_index(afi);
-        let stale = self.refresh_stale.remove(&afi);
-        if stale.is_none() && !self.sweeps[family].is_open() {
+        let sweep = &mut self.sweeps[family];
+        if !sweep.is_open() {
             return;
         }
-        for key in stale.into_iter().flatten() {
-            self.remove(&key);
-        }
-        // Open under `All`, also when the rule has changed since.
-        let sweep = &mut self.sweeps[family];
         sweep.ended = sweep.window;
         sweep.dead = self.routes[family].len() - sweep.current;
+        sweep.rejected = sweep.current_rejected;
         if self.coverage[family] != Coverage::Refilling {
             return;
         }
@@ -1028,7 +1025,10 @@ impl ValidationRetention {
 
     #[cfg(test)]
     pub(super) fn awaiting_refresh(&self, key: &RetainedKey) -> bool {
-        self.refresh_stale.values().any(|stale| stale.contains(key))
+        let sweep = &self.sweeps[family_index(prefix_afi(key.0))];
+        self.family(key)
+            .get(key)
+            .is_some_and(|route| sweep.is_stale(route) && !sweep.is_dead(route))
     }
 
     /// Whether an ended refresh left this retained identity to be removed.
@@ -1050,7 +1050,6 @@ impl Drop for ValidationRetention {
             (
                 std::mem::take(&mut self.routes),
                 std::mem::take(&mut self.attrs),
-                std::mem::take(&mut self.refresh_stale),
                 std::mem::take(&mut self.pending),
                 std::mem::take(&mut self.queued),
             ),
@@ -1814,6 +1813,8 @@ mod tests {
             .unwrap();
         assert!(!store.awaiting_refresh(&(a, 0)));
         store.end_refresh(Afi::Ipv4, &[Afi::Ipv4, Afi::Ipv6], false);
+        assert!(store.is_dead(&(b, 0)));
+        store.sweep_page(REPLAY_CHUNK);
         assert!(store.retained(&(a, 0)).is_some());
         assert!(store.retained(&(b, 0)).is_none());
         assert!(store.retained(&(c, 0)).is_some());
@@ -1862,8 +1863,8 @@ mod tests {
         assert!(store.retained(&(a, 0)).is_some());
     }
 
-    /// The same start-over when an open window changes hands: the peer opened
-    /// it under the validation rule, after the numbers ran out.
+    /// A rule change inside the first window after rollover does not prove
+    /// full pre-policy coverage.
     #[test]
     fn taking_over_an_open_window_respects_the_last_window_number() {
         let mut store = store(&[v4([192, 0, 2, 0], 24)]);
@@ -1904,7 +1905,7 @@ mod tests {
             put(&mut store, 2, accepted).unwrap();
             store.begin_refresh(Afi::Ipv4);
             store.end_refresh(Afi::Ipv4, &[Afi::Ipv4], false);
-            assert_eq!((store.held(Afi::Ipv4), store.len()), (0, (2, 1)));
+            assert_eq!((store.held(Afi::Ipv4), store.len()), (0, (2, 0)));
             store
         };
 
