@@ -560,10 +560,11 @@ Before enabling it:
   `ActivationPolicy=manual` on them in systemd-networkd and leave them
   unmanaged by NetworkManager; do not toggle them with `ip link`.
 - Run `rustbgpd --release-core-isolation --runtime-state-dir DIR` after
-  every daemon exit. Both shipped systemd units (`rustbgpd.service` and
+  every daemon exit. The host systemd units (`rustbgpd.service` and
   `rustbgpd@.service`) do this with `ExecStopPost=-` so a helper failure is
   recorded in the journal (and kept in the receipt) without restarting a
-  cleanly stopped daemon; under a supervisor without a stop hook, run it
+  cleanly stopped daemon. The container unit (`rustbgpd-container.service`)
+  does not; there, or under a supervisor without a stop hook, run it
   yourself.
 
 See [`[evpn_core_isolation]`](../reference/configuration.md#evpn_core_isolation)

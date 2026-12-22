@@ -309,24 +309,33 @@ A rendered refresh — changed IRR data, a member joining or leaving with its
 route. SIGHUP applies it as one runtime generation: unchanged members keep
 their sessions, and a failure part-way restores the prior member set,
 policies, and datasets and rejects the reload (a restore that cannot be proven
-[fences the daemon](../how-to/settlement-watchdog.md) instead). A candidate whose TOML,
-policy, or dataset files fail to load at SIGHUP is rejected before any effect.
-Either way the daemon keeps serving its previous configuration while the
-candidate stays installed on disk, and the next refresh signals it again.
-Member joins and leaves take the same route when the member has an MD5
-session password, and in fleets that render GTSM (`ttl_security = true`) for every member. The daemon installs the
-joining member's listener MD5 key or GTSM selector before it adds the
-session, and withdraws a leaving member's entry only after the session is
-gone. If the reload fails, the prior entries return. Changing the
-password or GTSM setting of a member that stays, in the same refresh as
-dataset changes, is rejected before any effect: apply that edit in its own
-reload.
-The one rendered knob outside the generation is `honor_graceful_shutdown`
-(from `graceful_shutdown.enabled`): a refresh that flips it together with
-member or IRR-data changes is rejected before any effect, so make that site
-change when nothing else changes, or restart. The
-[SIGHUP reload routes](../reference/reload-matrix.md#sighup-reload-routes)
-table lists every combination.
+[fences the daemon](../how-to/settlement-watchdog.md) instead). A candidate
+whose TOML, policy, or dataset files fail to load at SIGHUP is rejected before
+any effect. Either way the daemon keeps serving its previous configuration
+while the candidate stays installed on disk, and the next refresh signals it
+again. Member joins and leaves take the same route when the member has an MD5
+session password, and in fleets that render GTSM (`ttl_security = true`) for
+every member. The daemon installs the joining member's listener MD5 key or
+GTSM selector before it adds the session, and withdraws a leaving member's
+entry only after the session is gone. If the reload fails, the prior entries
+return. Changing the password or GTSM setting of a member that stays, in the
+same refresh as dataset changes, is rejected before any effect: apply that
+edit in its own reload. One rendered knob is refused when mixed with a
+generation: `honor_graceful_shutdown` (from `graceful_shutdown.enabled`): a
+refresh that flips it together with member or IRR-data changes is rejected
+before any effect, so make that site change when nothing else changes, or
+restart. The [SIGHUP reload
+routes](../reference/reload-matrix.md#sighup-reload-routes) table lists every
+combination.
+
+Rendered `[rpki]` changes need a daemon restart. They come from enabling RPKI
+or ASPA for the site, from changing `--rtr-cache`, and from the first member
+that rejects ASPA-invalid routes, which adds `local_revalidation = true`.
+SIGHUP applies the rest of the refresh, keeps the running `[rpki]` values and
+lists them as pending in `rbgp config last-reload`. See
+[`[rpki]` in the reload matrix](../reference/reload-matrix.md#rpki-bmp-mrt).
+Turning on `local_revalidation` also raises memory use, because the daemon
+retains the input it re-checks.
 
 Run the loop at the cadence your IRR data actually changes —
 arouteserver deployments typically refresh every 6–24 hours, and the

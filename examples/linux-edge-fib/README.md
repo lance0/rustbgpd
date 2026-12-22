@@ -55,8 +55,10 @@ that failed. The shipped `BgpFibPlanningStalled` alert fires at three. See
 [General Unicast FIB](../../docs/reference/operations.md#general-unicast-fib).
 
 `max_routes` is a guardrail, not a selection policy. When the eligible count
-exceeds the cap, rustbgpd freezes the table for that pass: existing owned rows
-stay in place and new growth is rejected as `route_limit_exceeded`.
+exceeds the cap, rustbgpd freezes the table for that pass: owned rows that are
+still eligible stay in place, owned rows that stop being eligible are removed,
+and new routes and replacements are held back. Held-back candidates report
+`route_limit_exceeded`.
 
 ## Related
 

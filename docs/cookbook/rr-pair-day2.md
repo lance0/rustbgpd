@@ -95,7 +95,13 @@ The diff annotates each changed field. Two classes matter here:
   (`rbgp neighbor --wide` prefix counts on the peer RR).
 
 Mixing a hot edit and a reset edit on one neighbor applies both through
-one session rebuild.
+one session rebuild. One combination is rejected with no effect: an
+`md5_password` or `ttl_security` edit, or a TCP-AO rotation, together with both
+a policy change and an export setting change such as `remove_private_as`, even
+when the edits are on different peers. Reload the authentication change first,
+then the policy and export settings. `rustbgpd --diff` prints the route a
+candidate takes; see
+[SIGHUP reload routes](../reference/reload-matrix.md#sighup-reload-routes).
 
 `[rpki]`, `[bmp]` and `[mrt]` edits are restart-required: SIGHUP keeps the
 running values, `rbgp config diff` keeps naming the edited field (for example

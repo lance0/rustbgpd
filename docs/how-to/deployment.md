@@ -345,7 +345,9 @@ declarative `sysusers.d` file). A starter config lands at
 overwritten on upgrade) — the [minimal profile](../../examples/minimal/config.toml)
 with its state paths set to `/var/lib/rustbgpd`. Version-matched monitoring
 payloads land under `/usr/share/doc/rustbgpd/monitoring/`. The gRPC protocol
-schema lands at `/usr/share/rustbgpd/proto/rustbgpd.proto`; the route-server
+schema lands at `/usr/share/rustbgpd/proto/rustbgpd.proto`; the BIRD, FRR and
+GoBGP snapshot adapters for `rbgp diff advertised` land under
+`/usr/share/rustbgpd/ribsnap/` and need Python 3; the route-server
 and route-reflector starter files land under
 `/usr/share/doc/rustbgpd/examples/route-server/` and
 `/usr/share/doc/rustbgpd/examples/route-reflector/`. Then:
@@ -1320,8 +1322,8 @@ docker run --rm \
 `--cap-add=NET_RAW` and `+net_raw` matter when the config uses interface-only
 neighbor discovery: the preflight's `--check` probes a raw socket, and
 `--cap-drop=ALL` alone makes it exit 1 there — the same requirement the
-daemon's own container run carries for those neighbors (see
-[kernel dataplane privileges](#kernel-dataplane-opt-in-privilege-drop-in)).
+daemon's own container run carries for those neighbors (see [interface-only
+neighbor privileges](#interface-only-neighbors-opt-in-privilege-drop-in)).
 Configs with only statically addressed neighbors can drop `NET_RAW` from a
 preflight copy of the recipe. Configs that program the kernel also add
 `--cap-add=NET_ADMIN` and `+net_admin` to all three `setpriv` capability
@@ -1628,7 +1630,7 @@ scaling out.
    A check that finds nothing to flag prints `config OK`. A check that
    flags something still exits 0, but the summary reads
    `config VALID, <n> WARNING(S) — NOT a clean check` and the warnings are
-   framed on stderr above it. The warnings identify: a configured eBGP neighbor
+   framed on stderr above it. Common warnings are: a configured eBGP neighbor
    or dynamic range with no explicit policy in a direction (unfiltered when
    `[global] ebgp_requires_policy` is off, carrying no routes in that
    direction when it is on); an RFC 8212 posture still inherited from legacy
@@ -1638,7 +1640,8 @@ scaling out.
    sets a positive `tls_expiry_warning_seconds`, a TLS certificate whose
    notAfter falls inside that window. None is rejected — a permit-all
    route server is a legitimate configuration — but none should reach
-   production unnoticed.
+   production unnoticed. The full list is under
+   [Starting the daemon](../reference/operations.md#starting-the-daemon).
 
 4. **First start.**
 
@@ -1694,7 +1697,7 @@ scaling out.
    rbgp neighbor 10.0.0.2
    ```
 
-If all six steps work end-to-end, your install is sound. Scale from
+If all seven steps work end-to-end, your install is sound. Scale from
 there: add more peers, add policy chains, wire BMP / gNMI / MRT
 according to your needs.
 
