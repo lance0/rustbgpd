@@ -390,7 +390,8 @@ For a valid RFC 8317 composite, decoding checks only the generic 3-octet
 receiver-label prefix framing; it does not interpret the underlying transmit
 identifier semantics.
 
-The enriched fence tests separately prove all six rows' outcomes, BGP-LS
-opaque behavior, typed PMSI behavior and wrong-class handling, and unchanged
-synthetic unassigned handling. Everything outside this executable slice remains
-explicitly `pending follow-up audit`.
+The enriched fence tests separately prove the outcome of every code in the
+[assigned class fence](#assigned-class-fence), BGP-LS opaque behavior, typed
+PMSI behavior and wrong-class handling, and unchanged synthetic unassigned
+handling. Everything outside this executable slice remains explicitly
+`pending follow-up audit`.

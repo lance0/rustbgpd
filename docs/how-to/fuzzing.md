@@ -70,11 +70,13 @@ Requires the reviewed nightly in `fuzz/rust-nightly.txt` and cargo-fuzz 0.13.2
 ```sh
 rustup toolchain install "$(cat fuzz/rust-nightly.txt)"
 just fuzz-list
+mkdir -p crates/wire/fuzz/corpus/encode_update
 just fuzz wire encode_update fuzz/corpus/encode_update fuzz/seeds/encode_update -- -max_total_time=300 -max_len=4096
 ```
 
 The recipe selects the pinned toolchain and changes to the target's owning
-crate. Corpus and artifact paths are relative to that crate. Choose another
+crate. Corpus and artifact paths are relative to that crate, and libFuzzer
+needs the corpus directory to exist. Choose another
 crate and target from `just fuzz-list`, with its appropriate input bound.
 
 Without just, select the same toolchain and seed the fuzz lockfiles from the
@@ -85,6 +87,7 @@ export RUSTUP_TOOLCHAIN="$(cat fuzz/rust-nightly.txt)"
 fuzz/seed-fuzz-lockfiles.sh
 cd crates/wire
 cargo fuzz list
+mkdir -p fuzz/corpus/encode_update
 cargo fuzz run encode_update fuzz/corpus/encode_update fuzz/seeds/encode_update -- -max_total_time=300 -max_len=4096
 ```
 

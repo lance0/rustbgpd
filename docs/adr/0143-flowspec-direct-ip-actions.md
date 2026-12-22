@@ -10,6 +10,10 @@
 > packet-level traffic diversion remain separate work, as described under
 > [Compatibility and remaining work](#compatibility-and-remaining-work).
 
+> **Amended 2026-12-21.** The draft cited below was published as
+> [RFC 10085](https://www.rfc-editor.org/rfc/rfc10085.html) in December 2026.
+> The types and copy bit used here are unchanged.
+
 ## Context
 
 A controller diverting traffic to a scrubber needs a target IP address.

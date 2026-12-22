@@ -938,7 +938,8 @@ capacity and per-family Paths-Limit state; it does not separately expose raw
 Birdwatcher's `rejected_routes_retained`. Peer-group detail counts inline
 policies, omits the raw Paths-Limit preference and never prints `md5_password`;
 `has_md5_password` is the presence indicator. Global status omits the API's
-policy-load timestamp, which remains available through the API and metrics;
+policy-load timestamp, which remains available through the API and metrics, and
+`bound_listeners`, which the API and the `rbgp doctor` bundle report;
 health reports the running daemon's `daemon_version` (`null` when the daemon
 reports none). Explain views preserve their existing outer identity and
 outcome-dependent null/omitted fields. Rejected
@@ -962,9 +963,9 @@ Use `rbgp -j --json-version 2 neighbor` for a versioned neighbor document:
 `summary` and neighbor actions too. Version 1 is refused on these commands
 because `prefixes_sent` now accepts `null`. Use `--json-version 2` for
 `flowspec` listings too: it reports `rbgp-json/2.0` and omits the legacy
-`components` field; `--json-version 1` remains available at 1.6 and keeps
+`components` field; `--json-version 1` remains available at 1.7 and keeps
 `components`. Other supported commands still use `--json-version 1` and report
-version 1.6. In either version, `data` contains the plain `-j` result,
+version 1.7. In either version, `data` contains the plain `-j` result,
 including empty arrays and bounded-list metadata, except that FlowSpec version
 2 omits `components`.
 The version describes the CLI JSON representation, not the daemon version.
@@ -987,6 +988,10 @@ resolved name); `stale` and `llgr_stale` to EVPN and FlowSpec route rows
 rows when a dataset change superseded the trace; and
 `notification_graceful_restart` to `neighbor`'s negotiated session object,
 reporting whether both sides advertised RFC 8538 notification support.
+Version 1.7 adds `best_aspa_invalid_hop` and `candidates[].aspa_invalid_hop` to
+the best-path explanations of `rib --explain` and `rib lookup`. They name the
+customer and the excluded provider when the current ASPA table proves the
+failing hop of an accepted route, and are omitted otherwise.
 Version 2.0 omits `components` from `flowspec` rows (selected, received, and
 advertised), leaving `component_details`, and lets `neighbor` and `summary`
 report `rib_status` with a nullable `prefixes_sent`.

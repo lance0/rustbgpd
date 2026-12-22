@@ -347,7 +347,7 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
   impossible single-route UPDATE.
 - FlowSpec identity is `(AFI, RD, rule)` throughout Adj-RIB-In, Loc-RIB,
   Adj-RIB-Out, recompute, distribution, refresh, and withdrawal. The RD is
-  absent for global rules (SAFI 133) and present for IPv4 VPN rules
+  absent for global rules (SAFI 133) and present for IPv4 and IPv6 VPN rules
   (SAFI 134), so the same components in global scope and in each RD are
   distinct rules. AFI is never inferred from an optional destination-prefix
   component: legal destination-less IPv4 and IPv6 rules remain distinct.
@@ -1208,8 +1208,8 @@ AFI (2 bytes) | SAFI (1) | Withdrawn Routes (variable)
   unicast was negotiated on the session.
 
 The current typed MP decoder supports IPv4/IPv6 unicast, IPv4/IPv6 FlowSpec,
-L2VPN EVPN, BGP-LS/BGP-LS VPN, VPNv4/VPNv6, IPv4/IPv6 labeled-unicast, and
-IPv4 RT-Constrain. This is an implementation boundary, not a claim to support
+IPv4/IPv6 VPN FlowSpec, L2VPN EVPN, BGP-LS/BGP-LS VPN, VPNv4/VPNv6,
+IPv4/IPv6 labeled-unicast, and IPv4 RT-Constrain. This is an implementation boundary, not a claim to support
 every [IANA AFI/SAFI assignment](https://www.iana.org/assignments/address-family-numbers/address-family-numbers.xhtml).
 
 ### AFI/SAFI Negotiation
@@ -1390,7 +1390,7 @@ not a replay-complete signal, so on its own the window closes the observed
 gap only when replay completes before release. Controllers listed in
 `gr_eor_replay_owners` signal `MarkReplayComplete` for the current
 incarnation after replaying; End-of-RIB is then released once every listed
-controller has signalled, so the window closes the gap when every listed
+controller has signaled, so the window closes the gap when every listed
 controller signals before the deadline.
 
 When `warm_cache_checkpoint_on_shutdown = true`, a successful bounded
@@ -2017,9 +2017,11 @@ or finite.
   The peer's receive capability is not an inbound admission requirement.
 - Labeled IPv4 (AFI 1 / SAFI 4) follows the IPv4-unicast rules with tuple
   1/4/2, which rustbgpd does not advertise, so the tuple is never negotiated.
-  A labeled-IPv4 route with an IPv6 next hop, whether received that way or
-  given one by an export `set next-hop`, is withheld at export and counted in
+  A labeled-IPv4 route received with an IPv6 next hop is withheld at export
+  and counted in
   `bgp_exact_export_rejections_total{reason="ipv4_requires_extended_next_hop"}`.
+  Export `set next-hop` never applies to labeled-unicast routes, and a binding
+  that could reach them is rejected at config load.
   Inbound, a 16- or 32-octet labeled-IPv4 next hop resets the session as
   described below for IPv4 unicast; 1/1/2 does not stand in for 1/4/2.
   Earlier releases sent and accepted these routes without the capability.
@@ -2085,12 +2087,12 @@ or finite.
   and a hung connect.
 - ASPA over RTR v2 uses 8210bis replacement semantics: announce replaces
   the customer's provider set; withdraw removes the customer ASN.
-- Strict acceptance limits (8210bis-27): per-PDU length is capped at
+- Strict acceptance limits (8210bis-31): per-PDU length is capped at
   65,535 octets (§5 — an over-limit length field is corrupt framing,
   Error Report code 0); outgoing Error Reports embed at least `min(8,
   buffered)` octets of the offending frame so the 8210bis §5.8 four-octet
   minimum holds even when a corrupt length field is below 4; Error Code 10
-  (Transport Error on transaction timeout) is emitted only on RTR v2 sessions
+  (Transport Failure, on transaction timeout) is emitted only on RTR v2 sessions
   per 8210bis §12; negotiated-v2 IPv4 and IPv6 Prefix PDUs must carry
   canonical network addresses (nonzero host bits draw code 0 with the
   offending frame, close the session, flush that cache's held data, and publish
@@ -2113,7 +2115,8 @@ or finite.
   announce/withdraw merges — so detecting either would require a
   parallel active-record index in the client. Duplicate announcements
   and withdrawals of unknown records are normalized silently instead of
-  failing the session.
+  failing the session. 8210bis-31 §12 says a receiver SHOULD report these
+  errors but may instead ignore the PDU.
 - Deviation: when the router itself detects a fatal error in a cache's PDUs,
   it drops the session but keeps that cache's last accepted data until a full
   table replaces it or the §6 expire interval passes. This covers the Error
@@ -2196,7 +2199,7 @@ or finite.
   RFC 9324 and keep Route Refresh.
 - ASPA: the normative MUSTs in Sections 4 and 5 name ROV. ASPA appears in
   Section 3 and in Section 4's ordering requirement as a future RPKI-based
-  policy; the ASPA verification draft (Section 5.7 of -28) points to
+  policy; the ASPA verification draft (Section 5.7 of -34) points to
   RFC 9324 for keeping ASPA-invalid routes. The opt-in store covers ASPA on
   that basis. See [ASPA conformance](aspa-conformance.md).
 
@@ -2486,7 +2489,7 @@ or finite.
   increment, transition to Idle — **without** sending a NOTIFICATION.
   §4.3 makes the NOTIFICATION optional ("if … doing so will not delay"
   the teardown); the socket is by definition not draining, and a
-  cancelled `write_all` may have left a partial PDU on the wire, so
+  canceled `write_all` may have left a partial PDU on the wire, so
   injecting one could corrupt framing. FRR/OpenBGPd attempt a
   best-effort code-8 NOTIFICATION here; we deliberately do not.
 - **Local reporting (§4.3 required log, §5/§9 error code):** `warn` log
@@ -2859,8 +2862,8 @@ or finite.
   all-active ESI overlay-index Type 5 receive with route-level ECMP plus
   L3VXLAN FDB-NHG programming. Remaining EVPN work is outside the core
   overlay-index shape: Linux softswitch local-bias
-  limits, true shared-VNI / non-zero Ethernet Tag service, managed netdev
-  ergonomics, and service-provider route families.
+  limits, multihomed VLAN-aware bundle members, locally assigned VNIs, Type 5
+  routes with a non-zero Ethernet Tag, and service-provider route families.
 
 ---
 
@@ -2947,9 +2950,9 @@ or finite.
   overlay-index Type 5 receive, and all-active ESI overlay-index Type 5
   receive with route-level ECMP plus L3VXLAN FDB-NHG programming. Remaining
   EVPN work is outside the core overlay-index shape: runtime mixed-edit
-  tails, Linux softswitch local-bias limits, true shared-VNI / non-zero
-  Ethernet Tag service, managed netdev ergonomics, and service-provider
-  route families.
+  tails, Linux softswitch local-bias limits, multihomed VLAN-aware bundle
+  members, locally assigned VNIs, Type 5 routes with a non-zero Ethernet Tag,
+  and service-provider route families.
 
 ---
 

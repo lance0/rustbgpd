@@ -261,7 +261,9 @@ explicit owner decision under the project's pre-1.0 alpha stability posture
 deployments: for them the migration is deleting the `[security.grpc]` block.
 A stuck operator keeps a named-principal setup working with three lines —
 `enforcement = "tier"` plus a `[security.grpc.roles]` entry mapping the
-listener's `principal`; the rejection message carries the exact paste block.
+listener's `principal`. The error for `legacy` itself has no migration text.
+Once that value is removed, a listener that still lacks a principal or role
+entry is rejected with a message that includes the TOML to add.
 [`docs/reference/security.md`](security.md) covers deployment hardening for this surface,
 and [ADR-0064](../adr/0064-grpc-authorization.md) records the tier model itself and
 which of its slices remain open.
@@ -517,8 +519,11 @@ If a `tcp_ao` key is configured on a host where the primitive fails,
 listener setup aborts startup, and active-open setup rejects that connect
 attempt without falling back to unauthenticated TCP. Dynamic-range keys are
 config-file-only: runtime range CRUD rejects protected ranges and overlaps.
-SIGHUP can append a non-preferred successor generation; selection,
-deprecation, deletion, and protected-owner CRUD are not exposed.
+SIGHUP can append a non-preferred successor. A later SIGHUP can select it and
+deprecate its predecessor, and a still later one can delete deprecated keys
+that are neither Current nor RNext. Each reload performs only one of these
+steps. Key edits or reordering and protected-owner CRUD require a restart, and
+no RPC exposes key rotation.
 `tcp_ao_detail` carries human-readable probe detail alongside it, populated only
 when `tcp_ao_support` is `TCP_AO_SUPPORT_UNSUPPORTED` or
 `TCP_AO_SUPPORT_PROBE_FAILED`, and empty otherwise.
@@ -1084,8 +1089,10 @@ runtime mutation. Ordinary unconfirmed Apply remains available.
 (Each value is prefixed `CONFIG_TRANSACTION_CONFIRMATION_STATUS_` in the proto.)
 Confirmed lifecycle transitions are also exposed through the bounded Prometheus
 counter `bgp_config_transaction_lifecycle_total{operation, outcome}`:
-`operation` is `confirm`, `abort`, or `auto_revert`; `outcome` is `success` or
-`failure`. The metric deliberately does not include `confirm_id`, candidate
+`operation` is `confirm`, `abort`, `auto_revert`, or `boot_revert` (an
+unconfirmed transaction reverted at daemon startup, counted only as `success`);
+`outcome` is `success` or `failure`. The metric deliberately does not include
+`confirm_id`, candidate
 TOML, peer labels, or error strings.
 
 Apply a pure full-set `[[fib_tables]]` transaction:
@@ -2074,7 +2081,7 @@ route changes through `EventService.WatchEvents`.
 | `ListBlackholeDiscards` | RFC 7999 BLACKHOLE kernel-discard install status when `[global] honor_blackhole = true` and `[global] install_blackhole_discard = true` |
 | `ListFibRoutes` | ADR-0061 general unicast Linux FIB route status for configured `[[fib_tables]]` |
 | `ListFibTables` | List the committed `[[fib_tables]]` and whether the FIB reconciler was started with an open command channel; `UNAVAILABLE` if that channel has closed. Served without querying the reconciler, so `runtime_available = true` is not a responsiveness guarantee (`sensitive_read`) |
-| `SetFibTable` | Create-or-replace a `[[fib_tables]]` entry by name (upsert; full definition, not a patch) at runtime; hot-applies through the reconciler and persists. Requires the reconciler running (≥1 table at startup) else `FAILED_PRECONDITION` (`mutating`) |
+| `SetFibTable` | Create-or-replace a `[[fib_tables]]` entry by name (upsert; full definition, not a patch) at runtime; `metric` must be 1 through 4294967295 (0, which is also what an omitted field sends, returns `INVALID_ARGUMENT`); hot-applies through the reconciler and persists. Requires the reconciler running (≥1 table at startup) else `FAILED_PRECONDITION` (`mutating`) |
 | `DeleteFibTable` | Remove a `[[fib_tables]]` entry by name at runtime; `NOT_FOUND` if absent (`mutating`) |
 | `ListRouteEvents` | Recent unicast route add / withdraw / best-change / export-policy-filtered event history from the bounded in-memory RIB ring |
 
@@ -2231,7 +2238,9 @@ through one RPC shape.
 Use a live stream when you need a tail, `ListRouteEvents` when you need recent
 route context after the fact, and status RPCs for current ownership/readiness
 state. `WatchEvents` does not replay `ListRouteEvents`; clients that need both
-context and a live tail should query history first, then subscribe.
+context and a live tail should open `WatchEvents` first, then call
+`ListRouteEvents`, and skip live route events whose `event_id` the history
+already returned.
 
 ### List received routes (Adj-RIB-In)
 
@@ -2760,7 +2769,7 @@ no forwarding or enforcement guarantee for any action.
 returns `INVALID_ARGUMENT`, because two values of one action interfere
 (RFC 8955 §7.7). Traffic-rate-bytes and traffic-rate-packets are distinct
 types and may be combined. `redirect` and `redirect_ip` may repeat with
-distinct values: the redirect-to-IP draft load-shares across several target
+distinct values: RFC 10085 load-shares across several target
 addresses and selects the highest-valued of several VRF redirects. An
 identical typed action given twice, including the same `redirect_ip` address
 and copy bit, returns `INVALID_ARGUMENT`. A `traffic_rate` or
@@ -2788,8 +2797,7 @@ addresses must be IP literals; unspecified, multicast and IPv4 broadcast
 addresses, hostnames, CIDRs and scoped literals return `INVALID_ARGUMENT`
 before mutation. Originated reserved bits are zero; received reserved bits
 are ignored by the typed projection and retained raw. This follows
-[draft-ietf-idr-flowspec-redirect-ip-16](https://datatracker.ietf.org/doc/html/draft-ietf-idr-flowspec-redirect-ip-16),
-which is still an Internet-Draft. Neither the existing VRF `redirect` action
+[RFC 10085](https://www.rfc-editor.org/rfc/rfc10085). Neither the existing VRF `redirect` action
 nor the legacy next-hop-based `0x0800` encoding is an alias for this action.
 
 Pin controller stubs to a release that implements these fields: an older
@@ -4437,7 +4445,7 @@ routes and rules in one RIB turn, logs a WARN line with the counts and the
 lag from the deadline, and counts it in
 `bgp_injection_lease_expiries_total{owner}`.
 
-| Rule | Behaviour |
+| Rule | Behavior |
 |---|---|
 | `owner` | 1-64 bytes of `[A-Za-z0-9._-]`, else `INVALID_ARGUMENT` |
 | `lease_seconds` | 5-3600, else `INVALID_ARGUMENT` |
@@ -4672,7 +4680,7 @@ against that. They are part of the
 [v1 contract](v1-stable-contract.md#guarded-flowspec-mutations), which pins
 their API shape only.
 
-| RPC | Behaviour |
+| RPC | Behavior |
 |---|---|
 | `IssueMutationWindow(owner, window_seconds)` | Issues a window living `window_seconds` (1..=120). An owner holds at most 64 live windows and the daemon 4,096; past either cap the call is `RESOURCE_EXHAUSTED` |
 | `AddGuardedFlowSpec(rule, lease, window, admission_revision)` | A leased FlowSpec add, checked against the window when it commits. The owner's deadline becomes `max(current, min(now + lease_seconds, window expiry))`: the add caps any extension at its window but keeps a later deadline set earlier, which the new rule then shares. `admission_revision` is a nonzero client-chosen value stored with the rule |
@@ -4775,7 +4783,7 @@ still apply.
 | Result | Meaning |
 |--------|---------|
 | OK `RELEASED` | This owner was the last one awaited; the replay grace hold was released. Other convergence gates still apply. |
-| OK `RECORDED` | Recorded; `awaiting` lists the listed owners that have not signalled |
+| OK `RECORDED` | Recorded; `awaiting` lists the listed owners that have not signaled |
 | OK `NOT_EXPECTED` | The owner is not in `gr_eor_replay_owners`; nothing changed (logged at WARN) |
 | OK `NOT_HOLDING` | No End-of-RIB is held: a cold boot, no window configured, or the window already ended. Nothing is released; the signal is still recorded for this incarnation |
 | `FAILED_PRECONDITION`, `ErrorInfo` reason `INCARNATION_MISMATCH` | `I` is not the current incarnation: the daemon restarted. Nothing changed; read `I` again and replay again |
@@ -4978,7 +4986,7 @@ enforcement guarantees.
 The [pinned GoBGP qualification](../artifacts/interop/vpn-flowspec-qualification-20261106/README.md)
 covers RD/RT preservation, replacement, withdrawal, family isolation and
 239/240-byte NLRI framing. Nonzero IPv6 prefix offsets do not interoperate
-with GoBGP 4.11.0: its codec uses the full prefix length instead of the
+with GoBGP 4.11.0 or 4.12.0: its codec uses the full prefix length instead of the
 RFC 8956 pattern length. Offset-zero IPv6 and IPv4 checks passed; router
 installation and forwarding remain unqualified.
 
@@ -5228,9 +5236,9 @@ Daemon lifecycle, health checks, and metrics.
 |-----|-------------|
 | `CheckLiveness` | Empty authenticated request; Read tier. A response means only the gRPC handler answered, without actor readiness or topology. Its one field, `incarnation`, is drawn at random at daemon start (the lease `incarnation`) and changes on every start. Outside the narrow v1 contract; older servers return `UNIMPLEMENTED`, or an `incarnation` of zero. |
 | `GetHealth` | Returns health status, uptime, active peers, total routes; core actor probes are bounded by the same 200 ms deadline as HTTP `/readyz` |
-| `GetMetrics` | Returns Prometheus metrics as text; returns `DEADLINE_EXCEEDED` when the wait for the shared one-at-a-time render exceeds 5 s; the render itself is not cancelled |
+| `GetMetrics` | Returns Prometheus metrics as text; returns `DEADLINE_EXCEEDED` when the wait for the shared one-at-a-time render exceeds 5 s; the render itself is not canceled |
 | `Shutdown` | Initiates graceful shutdown |
-| `TriggerMrtDump` | Triggers an on-demand MRT TABLE_DUMP_V2 dump; bounded server-side to 30 minutes (`DEADLINE_EXCEEDED`), cancelling an unfinished queued or in-flight dump while leaving an already-published file committed |
+| `TriggerMrtDump` | Triggers an on-demand MRT TABLE_DUMP_V2 dump; bounded server-side to 30 minutes (`DEADLINE_EXCEEDED`), canceling an unfinished queued or in-flight dump while leaving an already-published file committed |
 
 ### Health check
 
@@ -5371,6 +5379,7 @@ semantics used by both `ApplyEvpnRuntime` and SIGHUP reload.
 | `GetIpVrf`          | Detail view of a single IP-VRF including the seven readiness predicates (`not_ready_reasons`) when `readiness_state != Ready` and scoped remote Type 5 projection-drop counts |
 | `ListDuplicateMacQuarantines` | List at most 4096 active duplicate-MAC local-origin quarantine keys from one actor-published snapshot, ordered by VNI and raw MAC. `omitted` is exact and `complete` is true exactly when no rows were omitted. |
 | `ClearDuplicateMacQuarantine` | Clear one RFC 7432 §15.1 duplicate-MAC local-origin quarantine by `(vni, mac)`. Returns `cleared=false` when no active quarantine exists; read-only listeners reject it. |
+| `SetEthernetSegmentDrain` | Add or remove the `operator` drain reason on one configured Ethernet Segment (ADR-0084); see [Drain or undrain an Ethernet Segment](#drain-or-undrain-an-ethernet-segment) |
 | `ApplyEvpnRuntime` | Validate or apply a full candidate EVPN runtime model through the ADR-0063 coordinator. `validate_only=true` returns the plan without mutation; no-op applies succeed. Supported live changes include single L2VNI/IP-VRF/Ethernet-Segment add/delete/redefine, additive build-up, atomic tenant teardown, `ip_vrf` relink, and decomposable mixed edits ordered as deletes -> redefines -> `ip_vrf` relinks -> adds. A binding-only or `[evpn_core_isolation]`-only change returns `COMMITTED` with the EVPN model generation unchanged, and plans report `bindings_changed`; a dry run names what would be updated after the shape or step verdict. L2VNI add/delete republishes the current instance table to the segment actor so later ES add/redefine can bind a VNI added at runtime, including the first segment on a daemon started without one; ES-member L2VNI redefine rebuilds the segment actor's Type 1/4 routes from the candidate instance snapshot. L3VNI/device/table IP-VRF identity changes remain restart-required by design. Unsupported dependency cycles fail closed before commit; mid-sequence convergence failures stop after already committed generations; unrestored failures pin the coordinator and increment `evpn_runtime_decomposed_fail_stops_total`. |
 
 No per-instance create or delete RPC exists; instance changes go through
@@ -5394,8 +5403,9 @@ mixed edits. The
 mixed-edit decomposer applies primitive commits in a fixed order — deletes,
 redefines, `ip_vrf` relinks, then adds — so operators may observe multiple
 runtime generations for one SIGHUP or `ApplyEvpnRuntime` request. ES
-add/redefine can reference a member VNI added by an earlier live L2VNI add when
-the segment actor is already running; ES-member L2VNI redefine rebuilds Type 4 /
+add/redefine can reference a member VNI added by an earlier live L2VNI add,
+including the first segment on a daemon started without one; ES-member L2VNI
+redefine rebuilds Type 4 /
 EAD-per-ES / EAD-per-EVI routes from the candidate instance snapshot while
 retaining the stable ESI label. L3VNI/device/table IP-VRF identity changes
 remain restart-required by design. Unsupported dependency cycles fail closed
@@ -5795,9 +5805,9 @@ L3VNI/device/table identity, a single Ethernet Segment add/delete/redefine,
 additive build-up, an atomic tenant teardown, or an `ip_vrf` relink
 against the committed model; the response
 carries the committed generation and outcome. L3VNI/device/table IP-VRF identity changes remain restart-required by design.
-Unsupported dependency cycles, an ES referencing an unknown member VNI, or an ES
-apply with no running segment actor are rejected with `FAILED_PRECONDITION`
-before commit; decomposable mixed edits may commit multiple generations and
+Unsupported dependency cycles or an ES referencing an unknown member VNI are
+rejected with `FAILED_PRECONDITION` before commit; decomposable mixed edits may
+commit multiple generations and
 fail-stop on a later primitive convergence failure as described above.
 
 ---

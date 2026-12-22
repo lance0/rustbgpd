@@ -1746,7 +1746,7 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .find(|contract| contract["id"] == "rbgp-json/1.6")
+            .find(|contract| contract["id"] == "rbgp-json/1.7")
             .unwrap();
         for payload in [
             serde_json::json!([]),
@@ -1760,13 +1760,13 @@ mod tests {
                 format!("{}\n", serde_json::to_string_pretty(&payload).unwrap()).as_bytes()
             );
             let mut bytes = Vec::new();
-            write_json_document(&mut bytes, &payload, Some("1.6")).unwrap();
+            write_json_document(&mut bytes, &payload, Some("1.7")).unwrap();
             let document: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            assert_json_shape(&document, contract, "rbgp-json/1.6");
+            assert_json_shape(&document, contract, "rbgp-json/1.7");
             assert_eq!(
                 document,
                 serde_json::json!({
-                    "format": "rbgp-json", "format_version": "1.6", "data": payload
+                    "format": "rbgp-json", "format_version": "1.7", "data": payload
                 })
             );
         }

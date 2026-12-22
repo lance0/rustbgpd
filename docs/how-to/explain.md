@@ -384,6 +384,13 @@ comparison to look at next.
 
 ### Check ASPA evidence
 
+For an accepted ASPA-invalid route, `rbgp rib --prefix P --explain` prints the
+customer and excluded provider below the winner or candidate, or
+`no proven hop`. JSON uses `best_aspa_invalid_hop` and
+`candidates[].aspa_invalid_hop`.
+See [Explain a best-path
+decision](../reference/operations.md#explain-a-best-path-decision).
+
 For an ASPA rejection shown by `rbgp rib received PEER --rejected`, use
 `rbgp rpki aspa CUSTOMER_ASN` to inspect the reported customer's merged
 provider set. To check the path against today's data, run

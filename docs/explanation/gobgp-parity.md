@@ -128,7 +128,7 @@ releases rather than carried forward from older measurements.
 | Peer CRUD | Yes | Yes | Add/Delete/List/Enable/Disable |
 | Peer groups | Yes | Yes | `PeerGroupService` + neighbor membership RPCs |
 | Dynamic neighbors (prefix-based) | Yes | Yes | `[[dynamic_neighbors]]` config plus runtime `AddDynamicNeighbor` / `DeleteDynamicNeighbor` / `ListDynamicNeighbors` (add/delete tier `mutating`, persisted to TOML); overlapping ranges resolve by longest-prefix-match |
-| Path add/delete | Yes | Yes | IPv4 + IPv6. The client-owned path retry, owner, and owner-close primitives proposed in [osrg/gobgp#3947](https://github.com/osrg/gobgp/issues/3947) are not in v4.12.0; linked indexing PRs [#3923](https://github.com/osrg/gobgp/pull/3923) and [#3924](https://github.com/osrg/gobgp/pull/3924) remain open, while the API-context fix [#3912](https://github.com/osrg/gobgp/pull/3912) merged for v4.12.0; the v4.12.0 [proto](https://github.com/osrg/gobgp/blob/v4.12.0/proto/api/gobgp.proto#L306-L358) carries no request-ID or owner fields |
+| Path add/delete | Yes | Yes | IPv4 + IPv6. The client-owned path retry, owner, and owner-close primitives proposed in [osrg/gobgp#3947](https://github.com/osrg/gobgp/issues/3947) are not in v4.12.0; of the linked indexing PRs, [#3923](https://github.com/osrg/gobgp/pull/3923) merged after v4.12.0 and [#3924](https://github.com/osrg/gobgp/pull/3924) remains open, while the API-context fix [#3912](https://github.com/osrg/gobgp/pull/3912) merged for v4.12.0; the v4.12.0 [proto](https://github.com/osrg/gobgp/blob/v4.12.0/proto/api/gobgp.proto#L306-L358) carries no request-ID or owner fields |
 | Streaming path injection | Yes | No | AddPathStream |
 | List paths (Adj-In/Loc/Adj-Out) | Yes | Yes | |
 | Watch events (streaming) | Yes | Yes | WatchEvents |
@@ -203,13 +203,13 @@ releases rather than carried forward from older measurements.
 | ORIGIN | Yes | Yes | |
 | MED | Yes | Yes | Always compared, whatever the neighboring AS |
 | eBGP over iBGP | Yes | Yes | |
-| CLUSTER_LIST length | Yes | Yes | RFC 4456 §9 |
-| ORIGINATOR_ID | Yes | Yes | RFC 4456 §9 |
+| CLUSTER_LIST length | No | Yes | RFC 4456 §9; GoBGP v4.12.0 checks it for loops, but its [path comparison](https://github.com/osrg/gobgp/blob/v4.12.0/internal/pkg/table/destination.go#L440-L540) does not read it |
+| ORIGINATOR_ID | No | Yes | RFC 4456 §9; the GoBGP router-ID step compares the advertising peer's ID |
 | Lowest peer tiebreaker | Yes | Yes | |
-| Stale route demotion | Yes | Yes | GR step 0 |
-| RPKI preference | Yes | Yes | Step 0.5: Valid > NotFound > Invalid |
+| Stale route demotion | LLGR only | Yes | Step 0; rustbgpd also ranks ordinary GR-stale routes below fresh ones |
+| RPKI preference | No | Yes | Step 0.5: Valid > NotFound > Invalid; GoBGP applies RPKI state through policy conditions |
 | Optimal Route Reflection (RFC 9107) | No | **Yes** | Per-client interior-cost tiebreak from a configured vantage, SPF over the BGP-LS-sourced topology (ADR-0095, M76) |
-| AIGP | Yes | No | |
+| AIGP | No | No | GoBGP carries the attribute but does not compare it |
 | Multipath/ECMP | Yes | Yes | Classic unicast FIB ECMP ships via ADR-0066: `[[fib_tables]].maximum_paths`, per-class `maximum_paths_ebgp` / `maximum_paths_ibgp`, homogeneous eBGP or iBGP groups, and kernel `RTA_MULTIPATH` install. `[global].multipath_relax` provides FRR-style AS_PATH-length grouping; ADR-0068 adds Link Bandwidth weighted multipath. Add-Path multi-path send and EVPN aliasing ECMP also ship |
 
 ## Use-Case Scope
@@ -222,7 +222,7 @@ their notes define the scope behind each verdict.
 A first-class target deployment. Weighted toward what matters:
 
 - **Address families:** IPv4+IPv6 unicast and FlowSpec cover this deployment scope
-- **Best-path:** AIGP remains the only missing listed step and is rarely used at IXes
+- **Best-path:** AIGP is the only listed step that rustbgpd does not implement. It is rarely used at IXes, and GoBGP does not compare it either
 - **Core protocol:** GR helper + restarting speaker, LLGR, Notification GR, Enhanced RR, Add-Path, and Extended Nexthop all landed
 - **Policy:** covers peer-aware matching (neighbor sets, route type, MED/`LOCAL_PREF` comparison, exact next-hop match), community match/set, and AS_PATH regex/prepend
 - **Add-Path send:** critical for route servers, fully implemented with multi-path
@@ -233,7 +233,7 @@ A first-class target deployment. Weighted toward what matters:
 - **Config persistence + SIGHUP reload:** gRPC mutations survive restart; live neighbor reconciliation
 - **Operator packaging:** systemd unit, example configs, operations guide, release checklist, container image CI
 
-**Remaining gaps for IX RS parity:** no material control-plane gaps remain for the target deployment. Remaining work is operator polish: CLI integration tests and other non-protocol hardening.
+**Remaining gaps for IX RS parity:** no material control-plane gaps remain for the target deployment. Remaining work is operator polish and other non-protocol hardening.
 
 ### General-Purpose BGP Speaker
 
@@ -274,9 +274,8 @@ capability in `bgp.go`). The
 remaining ORF tail is send-side/client behavior, where rustbgpd
 would push filters to its own upstreams, but that is demand-shaped rather than
 a route-server parity blocker. Otherwise no material control-plane gaps remain;
-remaining work is operator polish: CLI integration tests, bulk policy-edit
-ergonomics, and production packaging hardening rather than missing protocol
-capability.
+remaining work is operator polish, such as bulk policy-edit ergonomics and
+production packaging hardening, rather than missing protocol capability.
 
 ### DC Fabric / Whitebox BGP Speaker
 
@@ -314,9 +313,10 @@ scope:
    per-table caps, ECMP, per-class caps, `multipath_relax`, Link Bandwidth
    weighted multipath, and link-local gateway support, but rustbgpd is still not
    a full routing-suite backend or redistribution manager.
-4. **EVPN standards tail** — VXLAN local-bias split-horizon, true
-   non-zero-Ethernet-Tag / shared-VNI service, managed netdev ergonomics,
-   EVPN over MPLS/PBB, SMET service procedures, and route types 7–11.
+4. **EVPN standards tail** — VXLAN local-bias split-horizon, multi-homing and
+   locally assigned VNIs for VLAN-aware bundle members, Type 5 routes with a
+   non-zero Ethernet Tag, EVPN over MPLS/PBB, SMET service procedures, and
+   route types 7–11.
 5. **Send-side ORF** — Outbound Route Filtering (RFC 5291) for client-side
    use, demand-shaped after the receive-side route-server path. This is
    operational polish rather than a blocker for the current route-server

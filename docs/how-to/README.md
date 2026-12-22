@@ -9,6 +9,7 @@ Follow a procedure for a specific task.
 - [Deployment](deployment.md) — Install, validate, reload, and upgrade a daemon.
 - [Explain route decisions](explain.md) — Find why a route was selected, rejected, or advertised.
 - [Compare advertised routes](ribdiff.md) — Compare a shadow route server with the incumbent.
+- [Migrate GoBGP gRPC clients](migrate-gobgp-grpc-clients.md) — Port route injection, RIB queries, event streams, and FlowSpec rules.
 - [Settlement watchdog](settlement-watchdog.md) — Recover when configuration settlement cannot be proved.
 - [EVPN VTEP setup](evpn-vtep-setup.md) — Prepare bridge, VXLAN, and VRF interfaces.
 - [EVPN VTEP troubleshooting](evpn-vtep-troubleshooting.md) — Diagnose the bidirectional VTEP dataplane.

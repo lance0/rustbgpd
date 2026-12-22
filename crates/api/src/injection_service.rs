@@ -2646,9 +2646,9 @@ fn push_typed_flowspec_actions(
 }
 
 /// RFC 8955 §7.7: two actions of one type interfere, and a receiver picks
-/// one of them. Redirects are exempt: draft-ietf-idr-flowspec-redirect-ip
-/// §2.2 load-shares across several target-IP actions and picks the
-/// highest-valued of several VRF redirects.
+/// one of them. Redirects are exempt: RFC 10085 §2.2 load-shares across
+/// several target-IP actions and picks the highest-valued of several VRF
+/// redirects.
 fn reject_repeated_flowspec_actions(actions: &[proto::FlowSpecAction]) -> Result<(), Status> {
     let mut seen = 0_u8;
     for inner in actions.iter().filter_map(|action| action.action.as_ref()) {
