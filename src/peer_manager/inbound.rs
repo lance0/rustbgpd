@@ -1891,9 +1891,7 @@ impl PeerManager {
     /// End a primary that was read as Idle, unless its own dial has established
     /// since: RFC 4271 §6.8 keeps that session, and `true` is returned. One that
     /// does not answer in time may be Established, so it is kept too, as in
-    /// [`Self::retire_primary_for_promotion`]. One that refuses while its own
-    /// messages wait for a full RIB mailbox counts as Idle; its replacement
-    /// ends it.
+    /// [`Self::retire_primary_for_promotion`].
     async fn keep_primary_established_since_idle(&mut self, peer_key: &PeerKey) -> bool {
         let Some(primary) = self.peers.get(peer_key) else {
             return false;
@@ -1910,11 +1908,15 @@ impl PeerManager {
                 info!(peer = %peer_key.address, "primary established before its replacement, dropping inbound");
                 true
             }
-            Err(error @ rustbgpd_transport::PeerCommandError::TimedOut { .. }) => {
+            Ok(true)
+            | Err(
+                rustbgpd_transport::PeerCommandError::SessionExited
+                | rustbgpd_transport::PeerCommandError::ReplyDropped,
+            ) => false,
+            Err(error) => {
                 warn!(peer = %peer_key.address, %error, "primary did not confirm it can be replaced, dropping inbound");
                 true
             }
-            _ => false,
         }
     }
 

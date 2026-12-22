@@ -10,3 +10,6 @@
   it has established is kept too.
   **Operator-visible:** a neighbor that connects just as the daemon redials
   it no longer goes down again right after it came up.
+- A neighbor's second connection now takes over when its first one fails while
+  the RIB is too busy to accept the first session's end. The daemon closed the
+  second connection too, and the neighbor had to connect again.
