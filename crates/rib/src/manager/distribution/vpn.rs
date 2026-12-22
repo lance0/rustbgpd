@@ -811,6 +811,9 @@ impl RibManager {
     /// after the endpoint and path identifier, matching a full rescan. Every
     /// other caller passes `None` and each key is selected from all of its
     /// stored paths.
+    ///
+    /// `restage` names affected keys to stage into the update groups even if
+    /// their winner did not change. Only a selection release passes it.
     #[expect(
         clippy::too_many_lines,
         reason = "VPN recompute keeps the candidate choice, loc-rib selection and the Loc-RIB tap together"
@@ -819,6 +822,7 @@ impl RibManager {
         &mut self,
         affected: &HashSet<VpnRibRouteKey>,
         source: Option<super::ReceiveSource>,
+        restage: Option<&HashSet<VpnRouteKey>>,
     ) {
         let readiness = self.replacement_readiness.clone();
         let mut checkpoint = || {
@@ -980,6 +984,12 @@ impl RibManager {
                 self.loc_rib.family_lens().vpn,
             );
         }
+        changed_keys.extend(
+            restage
+                .into_iter()
+                .flatten()
+                .inspect(|_| self.replacement_checkpoint_at("selection_vpn", false)),
+        );
         self.distribute_vpn_changes(&changed_keys, &affected_nlri, None);
         super::super::retire_hash_set(&mut changed_keys, &mut checkpoint);
         super::super::retire_hash_set(&mut affected_nlri, &mut checkpoint);
