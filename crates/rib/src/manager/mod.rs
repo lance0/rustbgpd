@@ -1560,10 +1560,10 @@ pub struct RibManager {
     /// on resync success.
     pending_extra_withdraws: HashMap<PeerId, update_groups::ExtraWithdraws>,
     /// Exempt (RTBH, host or injected `FlowSpec`) keys withdrawn or replaced
-    /// while End-of-RIB may be held (a selection gate or replay grace): per
-    /// update group and per receiver. A session that ends before the change
-    /// reaches the peer leaves that row stale at a GR helper. The group table or
-    /// Adj-RIB-Out no longer names it. Bounded per owner by
+    /// while End-of-RIB may be held (a selection gate, replay grace or an
+    /// awaited source): per update group and per receiver. A session that ends
+    /// before the change reaches the peer leaves that row stale at a GR helper.
+    /// The group table or Adj-RIB-Out no longer names it. Bounded per owner by
     /// [`HELPER_STALE_EXEMPT_LIMIT`]; retired once nothing can hold that
     /// End-of-RIB.
     hold_exempt_withdrawn: BTreeMap<HoldWithdrawOwner, BTreeSet<ExemptKey>>,
