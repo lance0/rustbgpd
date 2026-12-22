@@ -800,6 +800,9 @@ pub struct DynamicPeerBounceOutcome {
     /// would accept them into it again, each with what it kept:
     /// `"<peer> (policy)"`.
     pub kept: Vec<String>,
+    /// Members that ended before their reset, whose routes the changed import
+    /// policy withdraws, but the RIB did not confirm it (`"<peer>: <error>"`).
+    pub not_withdrawn: Vec<String>,
 }
 
 impl DynamicPeerBounceOutcome {
@@ -813,6 +816,12 @@ impl DynamicPeerBounceOutcome {
     #[must_use]
     pub fn failure_list(&self) -> String {
         first_ten(&self.failures, "; ")
+    }
+
+    /// The first ten [`Self::not_withdrawn`], and how many more there are.
+    #[must_use]
+    pub fn not_withdrawn_list(&self) -> String {
+        first_ten(&self.not_withdrawn, "; ")
     }
 }
 

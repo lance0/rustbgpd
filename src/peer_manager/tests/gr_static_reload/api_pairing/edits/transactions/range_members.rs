@@ -331,11 +331,15 @@ async fn a_transaction_leaves_a_member_accepted_after_its_commit_alone() {
 
 /// Another connection from the member, past the daemon's OPEN.
 async fn connect(mgr: &mut PeerManager) -> TcpStream {
+    connect_from(mgr, SOURCE).await
+}
+
+async fn connect_from(mgr: &mut PeerManager, address: IpAddr) -> TcpStream {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let socket = TcpStream::connect(listener.local_addr().unwrap());
     let (socket, accepted) = tokio::join!(socket, listener.accept());
     let mut socket = socket.unwrap();
-    mgr.handle_inbound(accepted.unwrap().0, sock(SOURCE), None, None)
+    mgr.handle_inbound(accepted.unwrap().0, sock(address), None, None)
         .await;
     let open = read_bgp_message(&mut socket, &mut BytesMut::new()).await;
     assert!(matches!(open, Message::Open(_)));
@@ -598,9 +602,13 @@ async fn a_reset_reaches_the_routes_of_a_member_that_dropped_after_the_commit() 
             let end = f.mgr.peers[&key(SOURCE)]
                 .handle()
                 .session_end_retention_state();
-            while !end.get().theirs {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
+            let ended = async {
+                while !end.get().theirs {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            let ended = tokio::time::timeout(Duration::from_secs(5), ended);
+            ended.await.expect("the session ends");
             if retired_first {
                 await_back_to_idle(&mut f.mgr, session).await;
                 assert!(!f.mgr.peers.contains_key(&key(SOURCE)), "{case}");
@@ -628,5 +636,69 @@ async fn a_reset_reaches_the_routes_of_a_member_that_dropped_after_the_commit() 
             assert_eq!(kept, usize::from(!import_changes), "{case}");
             f.rib_task.abort();
         }
+    }
+}
+
+/// A reset compares an edited `.rpol` import policy with the installed one
+/// once, however many members run it. So does the report of the members that
+/// no range accepts.
+#[tokio::test]
+async fn a_reset_compiles_the_import_policies_once_for_all_members() {
+    let dir = tempfile::tempdir().unwrap();
+    let rpol = dir.path().join("import.rpol");
+    let load = |action: &str| {
+        std::fs::write(
+            &rpol,
+            format!("policy inbound {{ term any {{ {action} }} }}"),
+        )
+        .unwrap();
+        let files = format!("[policy]\nrpol_files = [{rpol:?}]\n[global]");
+        let base = BASE.replacen("[global]", &files, 1);
+        let path = dir.path().join("rustbgpd.toml");
+        let toml = format!(
+            r#"{base}
+[peer_groups.edge]
+import_policy_chain = ["inbound"]
+export_policy_chain = ["permit-all"]
+
+[[dynamic_neighbors]]
+prefix = "127.0.0.0/24"
+remote_asn = {SOURCE_ASN}
+peer_group = "edge"
+"#
+        );
+        std::fs::write(&path, tier_authorized_uds_test_config(&toml)).unwrap();
+        Config::load_with_diagnostics(path.to_str().unwrap()).unwrap()
+    };
+    let compiles = || rustbgpd_policy::engine::CHAIN_COMPILES.get();
+    for (members, range_left) in [(8, true), (32, true), (8, false), (32, false)] {
+        let (mut mgr, _rib_tx, rib_task) = manager_with_rib_for(load("accept"));
+        let mut clients = Vec::new();
+        for host in 1..=members {
+            let address = IpAddr::V4(Ipv4Addr::new(127, 0, 0, host));
+            clients.push(connect_from(&mut mgr, address).await);
+        }
+        mgr.current_config = load("reject");
+        if !range_left {
+            mgr.delete_dynamic_range("127.0.0.0/24").unwrap();
+        }
+        let ranges = [rustbgpd_api::peer_types::DynamicRangeTarget {
+            addr: "127.0.0.0".parse().unwrap(),
+            prefix_len: 24,
+            peer_group: "edge".into(),
+        }];
+        let before = compiles();
+        let settled = if range_left {
+            let outcome = mgr
+                .bounce_dynamic_peers_for_ranges(&ranges, &[], u64::MAX)
+                .await;
+            outcome.signaled
+        } else {
+            mgr.members_left_running(|_| true).len()
+        };
+        let work = compiles() - before;
+        assert_eq!(settled, usize::from(members));
+        assert_eq!(work, 2, "{members} members: the old and the new policy");
+        rib_task.abort();
     }
 }

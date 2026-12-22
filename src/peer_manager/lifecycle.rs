@@ -3244,23 +3244,40 @@ impl PeerManager {
             })
             .collect();
         members.sort_by_key(|(peer, _)| *peer);
+        // Whether the policies differ, decided once for each group, AS and
+        // installed policies: the comparison can compile both.
+        let mut compared = Vec::new();
         let kept: Vec<String> = members
             .into_iter()
             .filter_map(|(peer, managed)| {
                 let config = &self.current_config;
                 let session = managed.dynamic_session_change(config, false).is_some();
-                let policy = config
-                    .effective_policy_for_neighbor_in(
-                        &Self::synthetic_policy_neighbor(peer.address, managed),
-                        managed.rfc8212_external,
-                        stores.next_store(),
-                    )
-                    .map_or(true, |mut next| {
-                        let (import, export) = (&managed.import_policy, &managed.export_policy);
-                        retain_installed_policy(import.as_ref(), &mut next.import);
-                        retain_installed_policy(export.as_ref(), &mut next.export);
-                        next.import != *import || next.export != *export
-                    });
+                let installed = (&managed.import_policy, &managed.export_policy);
+                let member = (
+                    &managed.peer_group,
+                    managed.remote_asn,
+                    managed.transport_config.peer.remote_asn_external,
+                    managed.rfc8212_external,
+                );
+                let same = |(seen, ran, _): &&(_, _, bool)| *seen == member && *ran == installed;
+                let policy = if let Some((.., differs)) = compared.iter().find(same) {
+                    *differs
+                } else {
+                    let differs = config
+                        .effective_policy_for_neighbor_in(
+                            &Self::synthetic_policy_neighbor(peer.address, managed),
+                            managed.rfc8212_external,
+                            stores.next_store(),
+                        )
+                        .map_or(true, |mut next| {
+                            let (import, export) = installed;
+                            retain_installed_policy(import.as_ref(), &mut next.import);
+                            retain_installed_policy(export.as_ref(), &mut next.export);
+                            next.import != *import || next.export != *export
+                        });
+                    compared.push((member, installed, differs));
+                    differs
+                };
                 let kept = match (policy, session) {
                     (true, true) => "policy and session settings",
                     (true, false) => "policy",
@@ -3373,20 +3390,31 @@ impl PeerManager {
             "peer-group configuration change",
         );
         let mut signals = Vec::with_capacity(matched.len());
-        // The import policy each range gives its members, compiled once.
-        let mut next_imports = std::collections::HashMap::new();
+        // Whether the next import policy differs, decided once for each range
+        // and installed policy: the comparison can compile both.
+        let mut compared = Vec::new();
         for (peer_key, range) in &matched {
             let managed = &self.peers[peer_key];
-            let next_import = next_imports
-                .entry((range.addr, range.prefix_len, managed.rfc8212_external))
-                .or_insert_with(|| {
-                    self.resolve_next_accept(peer_key, managed)
-                        .map(|next| next.import_policy)
+            let same = |(seen, installed, _): &&(_, &Option<_>, bool)| {
+                *seen == (range.addr, range.prefix_len, managed.rfc8212_external)
+                    && **installed == managed.import_policy
+            };
+            let import_changes = if let Some((.., changes)) = compared.iter().find(same) {
+                *changes
+            } else {
+                let next = self.resolve_next_accept(peer_key, managed);
+                let changes = next.is_none_or(|mut next| {
+                    let installed = managed.import_policy.as_ref();
+                    retain_installed_policy(installed, &mut next.import_policy);
+                    next.import_policy != managed.import_policy
                 });
-            let import_changes = next_import.clone().is_none_or(|mut next| {
-                retain_installed_policy(managed.import_policy.as_ref(), &mut next);
-                next != managed.import_policy
-            });
+                compared.push((
+                    (range.addr, range.prefix_len, managed.rfc8212_external),
+                    &managed.import_policy,
+                    changes,
+                ));
+                changes
+            };
             // Retention would keep routes the next import policy may reject.
             let purge_routes = import_changes
                 || purge_ranges.contains(&(
