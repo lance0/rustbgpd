@@ -563,7 +563,11 @@ fn refresh_request(manager: &mut RibManager, peer: PeerId, session_id: u64, fami
 
 fn force_resync(manager: &mut RibManager, peer: PeerId) {
     let (reply, _response) = oneshot::channel();
-    manager.handle_update(RibUpdate::RefreshPeerOutbound { peer, reply });
+    manager.handle_update(RibUpdate::RefreshPeerOutbound {
+        peer,
+        reply,
+        done: None,
+    });
 }
 
 /// T2. A stalled private peer never holds two whole-table operations: its
@@ -2051,9 +2055,13 @@ async fn deferred_whole_table_work_runs_soon_after_the_latch_drops() {
     let eor = out_rx.recv().await.unwrap();
     assert!(table.latch.is_some() && eor.end_of_rib.len() == 1);
     let (reply, response) = oneshot::channel();
-    tx.send(RibUpdate::RefreshPeerOutbound { peer, reply })
-        .await
-        .unwrap();
+    tx.send(RibUpdate::RefreshPeerOutbound {
+        peer,
+        reply,
+        done: None,
+    })
+    .await
+    .unwrap();
     let _ = response.await;
     assert!(out_rx.try_recv().is_err(), "deferred behind the held dump");
     drop((table, eor));
@@ -2303,9 +2311,13 @@ async fn deferred_work_runs_soon_after_the_latch_drops_under_ingest() {
     tx.send(actor_peer_up(peer, out_tx)).await.unwrap();
     let dump = (out_rx.recv().await.unwrap(), out_rx.recv().await.unwrap());
     let (reply, response) = oneshot::channel();
-    tx.send(RibUpdate::RefreshPeerOutbound { peer, reply })
-        .await
-        .unwrap();
+    tx.send(RibUpdate::RefreshPeerOutbound {
+        peer,
+        reply,
+        done: None,
+    })
+    .await
+    .unwrap();
     let _ = response.await;
     tx.send(RibUpdate::RoutesReceived {
         session_id: 0,

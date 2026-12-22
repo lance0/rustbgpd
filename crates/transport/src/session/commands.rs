@@ -1541,6 +1541,7 @@ impl PeerSession {
                 Some(crate::NegotiatedSessionState {
                     bmp_peer_up_pending: self.bmp_peer_up_pending(),
                     local_address: self.export_encoder.snapshot().local_addr(),
+                    import_next_hop_self: self.pre_policy_next_hop_self(),
                     hold_time: negotiated.hold_time,
                     keepalive_interval: negotiated.keepalive_interval,
                     remote_router_id: negotiated.peer_router_id,
@@ -1910,7 +1911,6 @@ impl PeerSession {
                 }
                 PeerCommand::ShutdownUnlessEstablished { reply, ticket }
                 | PeerCommand::ShutdownUnlessConnected { reply, ticket }
-                | PeerCommand::CollisionDumpUnlessEstablished { reply, ticket }
                 | PeerCommand::CloseForGracefulRestart { reply, ticket }
                     if !kept =>
                 {
@@ -1923,6 +1923,9 @@ impl PeerSession {
                 }
                 // Reads, bounded refresh/revalidation scheduling, promotion,
                 // and terminal commands retain their actual acknowledgements.
+                // So does a conditional collision dump: its caller replaces
+                // this session at once, and one that kept running could
+                // redial and establish before that.
                 _ => {}
             }
         }
@@ -2049,7 +2052,7 @@ impl PeerSession {
                 self.local_notification_teardown = false;
                 info!(peer = %self.peer_label, "purge reset requested");
                 let reason = rustbgpd_wire::notification::encode_shutdown_communication(
-                    "path-attribute discard configuration changed",
+                    "inbound route configuration changed",
                 );
                 self.drive_fsm(Event::AdministrativeReset {
                     reason: Some(reason),

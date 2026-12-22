@@ -220,8 +220,10 @@ A policy transaction reaches the live dynamic sessions of an affected group,
 except those whose session settings wait for a reconnect. That includes a
 session whose range has since been narrowed, replaced or removed, as long as a
 `[[dynamic_neighbors]]` range still uses the group. Once none does, a
-transaction leaves the session on the policy it runs until it reconnects; a
-targeted policy or peer-group RPC still updates it. Dynamic-range
+transaction leaves the session on the policy it runs and
+[names it in the reply](#which-dynamic-members-are-reset); a targeted policy or
+peer-group RPC, or a reload that changes only policy, still updates it.
+Dynamic-range
 peer-group reassignments and mixed policy/session effective-impact candidates
 remain rejected even though SIGHUP can hot-reconcile some of those shapes
 best-effort.
@@ -231,8 +233,11 @@ best-effort.
 A config transaction that changes a peer group's session settings resets the
 group's live dynamic members. So does a `discard_path_attributes` change,
 through `SetPeerGroup` or SIGHUP as well; that reset also withdraws the
-member's routes. The ranges configured now decide, not the range that accepted
-the member:
+member's routes. So does a transaction's reset if the group's import policy
+changed, because the old policy accepted them. A policy with another name counts
+as a change, even if its rules are the same. Any other reset lets graceful
+restart retain them. The ranges configured now decide, not the range that
+accepted the member:
 
 - A member is reset if the range that covers its address now, by longest
   match, uses its peer group and accepts its AS number. That includes a member
@@ -241,25 +246,44 @@ the member:
   covers it, a range of another group does, or the range takes another AS. A
   range with `remote_asn = 0` takes any AS except the local one when its group
   sets `route_server_client`, `role`, `next_hop_ownership` or
-  `remove_private_as`. The member
-  keeps its old session settings and policy until its session ends. The reply
-  to the transaction gives the number of these members and names up to ten.
-  `SetPeerGroup` has an empty reply, so there, and on SIGHUP, the daemon logs a
-  warning with the same content. If no range uses the group at all, nothing is
-  reset and neither message appears.
+  `remove_private_as`. A member that has only just connected also stays up if
+  its AS number is not known yet and the range might not take it.
 - A disabled member has no session to reset. Neither has a disconnected member
   whose routes graceful restart retains; those routes stay until it reconnects
-  or the restart timers expire. Both take the new settings on their next
+  or the restart timers expire, unless the transaction also changed the import
+  policy, which withdraws them. Both take the new settings on their next
   accepted connection.
 
-To move a member that was left up to the new settings, configure a range that
-accepts it, then reset its session.
+A member that stays up because no range would accept it into its group again
+keeps what the change did not reach until its session ends. That includes a
+member of a group that no range uses any more. The daemon reports it whenever a
+change to what its group gives its members leaves it behind, with what it kept:
+`policy`, `session settings`, or `policy and session settings`.
+
+- The reply to a config transaction gives the number of these members and names
+  up to ten.
+- `rbgp reload` and `rbgp config last-reload` list each under unapplied
+  operations as `neighbors.left_running <peer> (<what it kept>)`. The reload is
+  still `complete`.
+- If the peer manager does not answer the check in time, the reply says that
+  the daemon could not check, or the reload lists
+  `neighbors.left_running unknown (check not completed)`. The commit or reload
+  stands.
+- The daemon also logs a warning in every case. For `SetPeerGroup`,
+  `DeletePeerGroup` and a gNMI `Set`, whose replies have no field for this, only
+  the log names the members.
+
+To move such a member to the new settings, configure a range that accepts it,
+then reset its session. You can also end its session; it can then come back into
+its group only if a range accepts it.
 
 An abort or automatic rollback of a confirmed transaction resets members by the
-same rules. If it leaves members up, or cannot confirm the reset of some, the
-abort's reply and the recorded outcome in `GetConfigTransactionStatus` say so and
-name up to ten of each. A member whose reset was not confirmed may still run its
-old settings until it reconnects.
+same rules. If it leaves members up that do not run the restored config, or
+cannot confirm the reset of some, the abort's reply and the recorded outcome in
+`GetConfigTransactionStatus` say so and name up to ten of each. A member that the
+transaction left alone usually runs the restored config already, and is then not
+named. A member whose reset was not confirmed may still run its old settings
+until it reconnects.
 
 Identical peer-group or peer-group-membership mutations are treated as runtime
 no-ops: they return success without publishing a policy event or rebuilding
@@ -468,7 +492,7 @@ transactions or commit-confirm rollback.
 | `prefix_orf_receive` | live (effective next session) | RFC 5291/5292 Address-Prefix ORF receive capability — advertised in OPEN. Like `add_path`/`role`, a toggle is reconciled by the ReconcilePeers delete/re-add path and takes effect on the next session; an established session keeps whatever ORF it negotiated. Reported by `describe_neighbor_changes`; a transaction-model edit is a supported `[[neighbors]] modify`. |
 | `disable_ipv4_unicast` | live (effective next session) | IPv6-only peering: drops IPv4 unicast from the advertised MultiProtocol capability and suppresses the RFC 4760 §8 implicit-IPv4 fallback — both OPEN-time properties, so a toggle takes effect on the next session. Rejected at load when the effective `families` resolve to `ipv4_unicast` only. |
 | `link_local_next_hop` | live (effective next session) | Experimental Link-Local Next Hop capability 77, advertised in OPEN. A toggle is reconciled by the ReconcilePeers delete/re-add path and takes effect on the next session. Rejected at load unless the neighbor is interface-bound IPv6 link-local. |
-| `remove_private_as` | live | When a generation also changes export policy, new advertisements wait for both the policy and the export settings (`remove_private_as`, `local_ipv6_nexthop`). Already queued updates use the prior settings. Routes already advertised are re-emitted in the background, one peer at a time. |
+| `remove_private_as` | live | When a generation also changes export policy, new advertisements wait for both the policy and the export settings (`remove_private_as`, `local_ipv6_nexthop`). Already queued updates use the prior settings. The background refresher re-emits advertised routes and waits for up to eight replays at once. |
 | `retain_pre_policy` | live | Hot-applied; no session reset. Turned on for a connected peer, the kept routes are complete once a route refresh with an end marker (RFC 7313) has re-sent them, which the daemon requests, or after the session resets. Until then import policy changes use Route Refresh. Turned off, the kept routes are freed after any re-evaluation still under way. See [the setting](configuration.md#keep-pre-policy-routes-retain_pre_policy). |
 | `discard_path_attributes` | live (purge session reset) | Effective-list changes purge-reset the primary and any inbound collision candidate before rebuilding the static peer. Ordinary GR retention is bypassed: Cease/4 is sent normally, or RFC 8538 Cease/9 wraps Administrative Reset when Notification GR is negotiated. Previously accepted routes disappear before the replacement session can relearn them. None and an explicit empty list are effective-equivalent. |
 | `add_path` | live (effective next session) | RFC 7911 Add-Path send/receive modes and experimental Paths-Limit `receive_max` are negotiated in OPEN. On SIGHUP the reconciler rebuilds the session immediately; a lowered receive cap starts with fresh path accounting on the replacement session. |
@@ -803,7 +827,7 @@ own `ERROR` and `blackhole_fib_discard_changed`), and `ebgp_requires_policy`
 
 | Field | Class | Notes |
 |---|---|---|
-| root `config_epoch` | restart-required | ADR-0119 semantic epoch. Omission means epoch 1. A SIGHUP reports and pins raw/effective/source drift with the RFC 8212 boolean tuple. Epoch 2 with an omitted boolean resolves to the activated secure default: effective `true`, source `epoch_2_default`. Exception: a SIGHUP of a file carrying exactly the canonical form of the running tuple (the explicit effective epoch and boolean the daemon writes after a runtime mutation) keeps the running tuple without logging an `ERROR`, because the effective posture did not change. A partial edit or a changed effective value is still pinned and logged. |
+| root `config_epoch` | restart-required | ADR-0119 semantic epoch. Omission means epoch 1. A SIGHUP reports and pins raw/effective/source drift with the RFC 8212 boolean tuple. Epoch 2 with an omitted boolean resolves to the activated secure default: effective `true`, source `epoch_2_default`. Exception: a SIGHUP of a file carrying exactly the canonical form of the running tuple (the explicit effective epoch and boolean the daemon writes after a runtime mutation) keeps the running tuple without logging an `ERROR`, because the effective posture did not change; `--diff` shows it as information only and a config plan of it is `noop`. A partial edit or a changed effective value is still pinned and logged. |
 | `asn` | restart-required | Identity. |
 | `router_id` | restart-required | Identity. Advertised in every OPEN. |
 | `listen_port` | restart-required | The listen socket is created at startup. |
@@ -811,7 +835,7 @@ own `ERROR` and `blackhole_fib_discard_changed`), and `ebgp_requires_policy`
 | `cluster_id` | restart-required | RFC 4456 cluster identity; affects every iBGP advertisement. With no explicit value, the effective id is derived from `router_id` while any static or dynamic iBGP client is configured; adding the first such client through SIGHUP keeps the running RR mode and reports `cluster_id (derived)` on every reload, and a runtime edit that would derive it returns `FAILED_PRECONDITION`. |
 | `honor_graceful_shutdown` | live | Hot-applied by `reload.rs`. Re-evaluates the GShut LOCAL_PREF de-preference against existing Adj-RIB-In on toggle. Best-effort fan-out; see [Honor-knob partial apply](#honor-knob-partial-apply). |
 | `honor_blackhole` | live (with FIB-discard caveat) | Hot-applied when `[global] install_blackhole_discard` is false. When the FIB-discard reconciler is configured (`install_blackhole_discard = true` and the FIB table is set up), `honor_blackhole` is **restart-required** — toggling it would change the discard-spawn-gate decision made at startup. Logged as `ERROR` during reload in that case. Best-effort fan-out; see [Honor-knob partial apply](#honor-knob-partial-apply). |
-| `ebgp_requires_policy` | restart-required | ADR-0112/0119 RFC 8212 enforcement mode and raw-presence verdict. Pinned with `config_epoch` as one startup tuple: a SIGHUP reports value or representation drift in `--diff` and the v1 transaction rejection, logs an `ERROR`, and keeps the running import/export treatment and source verdict at startup. Exception: a SIGHUP of a file carrying exactly the canonical form of the running tuple (the explicit effective epoch and boolean the daemon writes after a runtime mutation) keeps the running tuple without logging an `ERROR`, because the effective posture did not change. A partial edit or a changed effective value is still pinned and logged. |
+| `ebgp_requires_policy` | restart-required | ADR-0112/0119 RFC 8212 enforcement mode and raw-presence verdict. Pinned with `config_epoch` as one startup tuple: a SIGHUP reports value or representation drift in `--diff` and the v1 transaction rejection, logs an `ERROR`, and keeps the running import/export treatment and source verdict at startup. Exception: a SIGHUP of a file carrying exactly the canonical form of the running tuple (the explicit effective epoch and boolean the daemon writes after a runtime mutation) keeps the running tuple without logging an `ERROR`, because the effective posture did not change; `--diff` shows it as information only and a config plan of it is `noop`. A partial edit or a changed effective value is still pinned and logged. |
 | `install_blackhole_discard` | restart-required | The RFC 7999 kernel-discard reconciler spawns once at startup. |
 | `allow_blackhole_broad_prefixes` | restart-required | Same — feeds the discard-spawn gate. |
 | `blackhole_discard_max_active` | restart-required | The reconciler captures the active-discard cap at startup; SIGHUP pins the running value. |

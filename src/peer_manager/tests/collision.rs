@@ -570,6 +570,10 @@ async fn inbound_state_query_timeout_keeps_existing_session() {
         .expect("inbound socket must be closed promptly")
         .expect("clean EOF expected");
     assert_eq!(read, 0, "inbound connection must be dropped, got data");
+    assert_eq!(
+        inbound_drop_metric(&mgr.metrics, "session_state_unknown"),
+        Some(1.0)
+    );
 }
 
 /// Companion to `inbound_state_query_timeout_keeps_existing_session`:
@@ -1945,6 +1949,65 @@ async fn collision_primary_established_during_resolution_keeps_primary() {
     );
 }
 
+/// An inbound connection finds the primary Idle, but the primary's own dial
+/// establishes before the manager replaces it. RFC 4271 section 6.8 keeps the
+/// Established session, so the inbound connection is closed instead.
+#[tokio::test]
+async fn primary_established_before_its_inbound_replacement_is_kept() {
+    let (mut mgr, _rib_tx, _rib_rx) = replacement_residual_manager(SessionState::Idle);
+    let peer_addr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let primary = Arc::new(FakePeerCounters::default());
+    primary
+        .established_before_dump
+        .store(true, Ordering::SeqCst);
+    let kept = mgr.peers[&key(peer_addr)].session_id();
+    let handle = fake_peer_handle(peer_addr, SessionState::Idle, None, primary.clone());
+    mgr.peers.replace_handle(&key(peer_addr), handle, kept);
+
+    let (server, mut client) = super::inbound_admission::localhost_inbound_stream().await;
+    mgr.handle_inbound(server, sock(peer_addr), None, None)
+        .await;
+
+    assert_eq!(primary.collision_dump.load(Ordering::SeqCst), 0);
+    assert_eq!(primary.shutdown.load(Ordering::SeqCst), 0);
+    assert_eq!(mgr.peers[&key(peer_addr)].session_id(), kept);
+    let mut buf = [0; 1];
+    let read = tokio::time::timeout(Duration::from_secs(5), client.read(&mut buf)).await;
+    assert_eq!(
+        read.unwrap().unwrap(),
+        0,
+        "the inbound connection is closed"
+    );
+}
+
+/// The primary answered Idle but is then busy past the reply deadline for its
+/// conditional end, as behind a shared encode, and may have established. It is
+/// kept, and the inbound connection is closed.
+#[tokio::test]
+async fn primary_too_busy_to_confirm_its_inbound_replacement_is_kept() {
+    let (mut mgr, _rib_tx, _rib_rx) = replacement_residual_manager(SessionState::Idle);
+    let peer_addr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let primary = Arc::new(FakePeerCounters::default());
+    primary.hold_retirement.store(true, Ordering::SeqCst);
+    let kept = mgr.peers[&key(peer_addr)].session_id();
+    let handle = fake_peer_handle(peer_addr, SessionState::Idle, None, primary.clone());
+    mgr.peers.replace_handle(&key(peer_addr), handle, kept);
+
+    let (server, mut client) = super::inbound_admission::localhost_inbound_stream().await;
+    mgr.handle_inbound(server, sock(peer_addr), None, None)
+        .await;
+
+    assert_eq!(mgr.peers[&key(peer_addr)].session_id(), kept);
+    assert_eq!(primary.shutdown.load(Ordering::SeqCst), 0);
+    let mut buf = [0; 1];
+    let read = tokio::time::timeout(Duration::from_secs(5), client.read(&mut buf)).await;
+    assert_eq!(
+        read.unwrap().unwrap(),
+        0,
+        "the inbound connection is closed"
+    );
+}
+
 /// The primary is busy past the manager's reply deadline for the dump. The
 /// manager keeps it and closes the candidate, and the timed-out dump must
 /// then never act: a primary that reads it later keeps running, so the
@@ -2421,6 +2484,16 @@ async fn collision_loser_is_closed_from_open_confirm_without_keepalive() {
 /// (Connection Collision Resolution), never Cease 6/2 (Administrative Shutdown).
 #[tokio::test]
 async fn timed_out_primary_query_after_back_to_idle_closes_candidate_with_cease7() {
+    Box::pin(timed_out_primary_query_closes_candidate(false)).await;
+}
+
+/// The same, when the query that times out resolves the candidate's OPEN.
+#[tokio::test]
+async fn timed_out_primary_query_at_open_closes_candidate_with_cease7() {
+    Box::pin(timed_out_primary_query_closes_candidate(true)).await;
+}
+
+async fn timed_out_primary_query_closes_candidate(at_open: bool) {
     let (_cmd_tx, cmd_rx) = mpsc::channel(16);
     let (rib_tx, mut rib_rx) = mpsc::channel(64);
     let mut mgr = PeerManager::new(
@@ -2446,14 +2519,13 @@ async fn timed_out_primary_query_after_back_to_idle_closes_candidate_with_cease7
     let mut client = accept_real_candidate(&mut mgr, peer_addr).await;
 
     let mut buf = BytesMut::with_capacity(4096);
-    let _ = candidate_open_exchange(&mut mgr, &mut client, &mut buf).await;
+    let open = candidate_open_exchange(&mut mgr, &mut client, &mut buf).await;
     assert_eq!(
         pending_candidate_state(&mgr, peer_addr).await,
         SessionState::OpenConfirm
     );
 
-    // Replace the primary with a stalled state-query handle so BackToIdle's
-    // backoff query times out and drops the candidate via NotificationRetirement.
+    // Replace the primary with a handle that never answers a state query.
     let session_id = mgr.peers[&key(peer_addr)].session_id();
     let (accept_handle, _) = mgr
         .peers
@@ -2461,18 +2533,26 @@ async fn timed_out_primary_query_after_back_to_idle_closes_candidate_with_cease7
         .unwrap();
     let _ = accept_handle.shutdown().await;
 
-    mgr.handle_session_notification(SessionNotification::BackToIdle {
-        session_id,
-        role: rustbgpd_transport::SessionRole::Primary,
-        peer_addr,
-    })
-    .await;
+    let notification = if at_open {
+        open
+    } else {
+        SessionNotification::BackToIdle {
+            session_id,
+            role: rustbgpd_transport::SessionRole::Primary,
+            peer_addr,
+        }
+    };
+    mgr.handle_session_notification(notification).await;
 
     assert!(
         mgr.peers
             .get(&key(peer_addr))
             .is_some_and(|m| m.pending_inbound.is_none() && m.session_id() == session_id),
         "primary keeps ownership when its state query times out"
+    );
+    assert_eq!(
+        inbound_drop_metric(&mgr.metrics, "session_state_unknown"),
+        Some(1.0)
     );
     let msg = tokio::time::timeout(
         Duration::from_secs(2),
@@ -4926,12 +5006,13 @@ async fn residual_peer_up(rib_rx: &mut mpsc::Receiver<RibUpdate>, expected: u64)
 }
 
 /// The primary establishes after the candidate is accepted, then its TCP
-/// fails behind a full RIB mailbox. The candidate's export-policy sync cannot
-/// complete while that mailbox is full, so the manager refuses promotion at
-/// the sync, before it claims the candidate or asks the primary to retire,
-/// and closes the candidate before it can register beside the old primary.
+/// fails behind a full RIB mailbox. The candidate is the neighbor's only live
+/// connection, so it is promoted. Its registration waits until the RIB has the
+/// primary's end, and names the primary.
+/// Mutation-red: when the primary refuses to end while its `PeerDown` waits
+/// for the RIB, the manager keeps it and closes the candidate.
 #[tokio::test]
-async fn full_rib_refuses_candidate_promotion_at_the_candidate_sync() {
+async fn full_rib_promotes_the_candidate_over_an_idle_primary() {
     let (mut mgr, rib_tx, mut rib_rx) = replacement_residual_manager(SessionState::Idle);
     let peer = key(IpAddr::V4(Ipv4Addr::LOCALHOST));
     let mut primary = accept_residual_connection(&mut mgr).await;
@@ -4975,14 +5056,36 @@ async fn full_rib_refuses_candidate_promotion_at_the_candidate_sync() {
     drop(primary);
     let idle = residual_notification(&mut mgr, primary_id, true).await;
     mgr.handle_session_notification(idle).await;
-    assert_eq!(mgr.peers[&peer].session_id(), primary_id);
+    assert_eq!(mgr.peers[&peer].session_id(), candidate_id);
     assert!(mgr.peers[&peer].pending_inbound.is_none());
     mgr.handle_session_notification(candidate_open).await;
-    while let Ok(update) = rib_rx.try_recv() {
-        assert!(
-            !matches!(update, RibUpdate::PeerUp { session_id, .. } if session_id == candidate_id)
-        );
-    }
+
+    let mut primary_ended = false;
+    let supersedes = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let update = match rib_rx.recv().await.unwrap() {
+                RibUpdate::LateSessionEnd(end) => *end,
+                update => update,
+            };
+            match update {
+                RibUpdate::PeerDown { session_id, .. } if session_id == primary_id => {
+                    primary_ended = true;
+                }
+                RibUpdate::PeerUp {
+                    session_id,
+                    supersedes,
+                    ..
+                } if session_id == candidate_id => {
+                    return supersedes.map(std::num::NonZeroU64::get);
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the promoted candidate registers once the RIB drains");
+    assert!(primary_ended, "the RIB has the primary's end first");
+    assert_eq!(supersedes, Some(primary_id));
 }
 
 /// Forward the manager's RIB traffic to a real RIB through the first update

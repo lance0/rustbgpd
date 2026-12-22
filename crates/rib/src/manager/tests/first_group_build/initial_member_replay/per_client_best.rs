@@ -6,6 +6,7 @@
 use rustbgpd_policy::{Policy, PolicyAction, PolicyChain};
 
 mod cohort;
+mod owed_withdrawal;
 
 use super::*;
 use crate::manager::tests::lifecycle::test_session_routes_received;
@@ -858,6 +859,7 @@ fn a_reconcile_repairs_a_slot_that_moves_without_a_best_change() {
         paced.manager.handle_update(RibUpdate::RefreshPeerOutbound {
             peer: receiver(1),
             reply,
+            done: None,
         });
         for _ in 0..1024 {
             if paced.manager.initial_member_replay_sweeping(receiver(1)) || !paced.replaying() {

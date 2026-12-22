@@ -90,6 +90,7 @@ fn force(m: &mut RibManager) {
     m.handle_update(RibUpdate::RefreshPeerOutbound {
         peer: peer_v4(TARGET),
         reply,
+        done: None,
     });
     response.try_recv().unwrap().unwrap();
 }

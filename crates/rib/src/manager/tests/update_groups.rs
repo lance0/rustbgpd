@@ -8746,7 +8746,7 @@ fn force_resync_with_full_channel_defers_until_drained(ungrouped: bool) {
     manager.adj_rib_out_commit_stats = AdjRibOutCommitStats::default();
     let drops = counter_metric_value(&manager.metrics, "bgp_outbound_route_drops_total", &[]);
     let (ack_tx, _response) = oneshot::channel();
-    manager.handle_refresh_peer_outbound(stuck, ack_tx);
+    manager.handle_refresh_peer_outbound(stuck, ack_tx, None);
     assert_eq!(manager.adj_rib_out_commit_stats.resync_builds, 0);
     assert!(manager.force_outbound_peers.contains(&stuck));
     assert!(manager.dirty_peers.contains(&stuck));
@@ -8845,7 +8845,7 @@ fn clean_force_resync_waits_for_capacity_before_first_build() {
     assert!(manager.outbound_channel_full(peer));
     manager.adj_rib_out_commit_stats = AdjRibOutCommitStats::default();
     let (ack_tx, _response) = oneshot::channel();
-    manager.handle_refresh_peer_outbound(peer, ack_tx);
+    manager.handle_refresh_peer_outbound(peer, ack_tx, None);
     assert_eq!(manager.adj_rib_out_commit_stats.resync_builds, 0);
     assert!(manager.force_outbound_peers.contains(&peer));
     assert!(manager.dirty_peers.contains(&peer));
@@ -8877,7 +8877,7 @@ fn empty_forced_view_clears_after_capacity_returns() {
         .collect();
     manager.adj_rib_out_commit_stats = AdjRibOutCommitStats::default();
     let (reply, _response) = oneshot::channel();
-    manager.handle_refresh_peer_outbound(peer, reply);
+    manager.handle_refresh_peer_outbound(peer, reply, None);
     assert_eq!(manager.adj_rib_out_commit_stats.resync_builds, 0);
     assert!(manager.force_outbound_peers.contains(&peer));
     assert!(manager.dirty_peers.contains(&peer));
@@ -9030,7 +9030,7 @@ fn forced_resync_does_not_outlive_registration(end: ForcedSessionEnd, ungrouped:
         permits.push(permit);
     }
     let (reply, _response) = oneshot::channel();
-    manager.handle_refresh_peer_outbound(stuck, reply);
+    manager.handle_refresh_peer_outbound(stuck, reply, None);
     assert!(manager.force_outbound_peers.contains(&stuck));
 
     let mut next_rx = match end {
@@ -22294,7 +22294,7 @@ fn grouped_force_restores_denials_and_otc_when_the_export_table_is_empty() {
     manager.pending_otc_blocked.remove(&peer);
 
     let (reply, mut result) = oneshot::channel();
-    manager.handle_refresh_peer_outbound(peer, reply);
+    manager.handle_refresh_peer_outbound(peer, reply, None);
     result.try_recv().unwrap().unwrap();
     assert!(manager.policy_filtered_routes[&peer].contains_key(&Prefix::V4(denied)));
     assert_eq!(
@@ -22334,8 +22334,9 @@ fn grouped_force_streams_ordered_denials_when_the_scope_ties() {
     while output.try_recv().map(delivered).is_ok() {}
     assert_eq!(manager.policy_filtered_routes[&peer].len(), 32);
     let (reply, mut result) = oneshot::channel();
-    let ((), work) =
-        super::grouped_move_work::measured(|| manager.handle_refresh_peer_outbound(peer, reply));
+    let ((), work) = super::grouped_move_work::measured(|| {
+        manager.handle_refresh_peer_outbound(peer, reply, None);
+    });
     result.try_recv().unwrap().unwrap();
     let sent = output.try_recv().map(delivered).unwrap();
     assert_eq!(sent.announce.len(), 1);
@@ -22366,7 +22367,7 @@ fn grouped_force_replays_the_table_without_enumerating_the_loc_rib() {
         let (reply, mut result) = oneshot::channel();
         let (answers, work) = super::grouped_move_work::measured(|| {
             super::ingest_readiness::count_answered_readiness(&mut manager, ready, |manager| {
-                manager.handle_refresh_peer_outbound(peer, reply);
+                manager.handle_refresh_peer_outbound(peer, reply, None);
             })
         });
         result.try_recv().unwrap().unwrap();
@@ -22969,7 +22970,7 @@ async fn discarding_a_paced_preparation_retires_its_hold_withdrawals() {
     drain_route_chunks(&mut manager);
     assert!(removed.try_recv().unwrap().unwrap().removed);
     let owner = super::super::HoldWithdrawOwner::Group(gid);
-    assert!(manager.hold_exempt_withdrawn[&owner].contains(&(prefix, 0)));
+    assert!(manager.hold_exempt_withdrawn[&owner].contains(&(prefix, 0).into()));
 
     manager.handle_update(RibUpdate::DiscardPreparedExportPolicyDestination {
         prepared_batch: None,

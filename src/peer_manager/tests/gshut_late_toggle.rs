@@ -41,7 +41,7 @@ fn spawn_rib_tap(real_tx: mpsc::Sender<RibUpdate>) -> RibTap {
                 staged = Some(Arc::clone(encoder));
             }
             let is_up = matches!(update, RibUpdate::PeerUp { .. });
-            if let RibUpdate::RefreshPeerOutbound { peer, reply } = update {
+            if let RibUpdate::RefreshPeerOutbound { peer, reply, done } = update {
                 let (rtx, rx) = oneshot::channel();
                 let ref_tx = ref_tx.clone();
                 tokio::spawn(async move {
@@ -50,7 +50,11 @@ fn spawn_rib_tap(real_tx: mpsc::Sender<RibUpdate>) -> RibTap {
                     }
                     ref_tx.send_modify(|n| *n += 1);
                 });
-                update = RibUpdate::RefreshPeerOutbound { peer, reply: rtx };
+                update = RibUpdate::RefreshPeerOutbound {
+                    peer,
+                    reply: rtx,
+                    done,
+                };
             }
             if real_tx.send(update).await.is_err() {
                 break;
@@ -387,7 +391,7 @@ async fn graceful_shutdown_claimed_at_deadline_queues_refresh() {
     }
     reply.send(Ok(())).unwrap();
     toggle.await.unwrap().1.expect("claimed command settles");
-    let Some(RibUpdate::RefreshPeerOutbound { peer, reply }) = rib_rx.recv().await else {
+    let Some(RibUpdate::RefreshPeerOutbound { peer, reply, .. }) = rib_rx.recv().await else {
         panic!("expected RefreshPeerOutbound");
     };
     assert_eq!(peer, PeerId::from_addr(PEER_ADDR));

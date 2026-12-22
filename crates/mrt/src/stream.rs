@@ -600,4 +600,49 @@ mod tests {
         );
         assert_eq!(bytes, [] as [u8; 0]);
     }
+
+    #[test]
+    fn run_push_advances_first_sequence_and_reads_large_records() {
+        let dir = private_tempdir();
+        let mut output = StreamingDump::new(&config(dir.path(), false)).unwrap();
+        let mut runs = EvpnRuns::default();
+        let cancelled = AtomicBool::new(false);
+        runs.push(run_file(&[]), &mut output, &cancelled).unwrap();
+        runs.push(run_file(&[]), &mut output, &cancelled).unwrap();
+        assert_eq!(runs.levels[0][0].first, 0);
+        assert_eq!(runs.levels[0][1].first, 1);
+        for _ in 0..6 {
+            runs.push(run_file(&[]), &mut output, &cancelled).unwrap();
+        }
+        assert_eq!(runs.levels.len(), 2);
+        assert!(runs.levels[0].is_empty());
+        assert_eq!(runs.levels[1].len(), 1);
+        assert_eq!(runs.levels[1][0].first, 0);
+
+        let mut first = fixture(0, 1, 7).1;
+        let nlri_end = 21 + usize::from(first[20]);
+        let attr_offset = nlri_end + 8;
+        let resize = |record: &mut Vec<u8>, total: usize| {
+            assert!(record.len() < total);
+            record.resize(total, 0);
+            record[8..12].copy_from_slice(&u32::try_from(total - 12).unwrap().to_be_bytes());
+            let attr_len = total - attr_offset - 2;
+            record[attr_offset..attr_offset + 2]
+                .copy_from_slice(&u16::try_from(attr_len).unwrap().to_be_bytes());
+        };
+        let mut second = first.clone();
+        resize(&mut first, 20_000);
+        resize(&mut second, 50_000);
+        let bytes = [first, second].concat();
+        let mut reader = RunReader::new(run_file(&bytes)).unwrap();
+        assert!(reader.next().unwrap().is_some());
+        assert!(reader.next().unwrap().is_some());
+        assert!(reader.next().unwrap().is_none());
+        assert_eq!(reader.record.len(), 50_000);
+        assert!(
+            reader.record.capacity() < 60_000,
+            "second record must not reserve the prior record length too: {}",
+            reader.record.capacity()
+        );
+    }
 }

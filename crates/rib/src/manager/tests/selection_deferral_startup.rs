@@ -789,3 +789,219 @@ fn local_vpn_flowspec_is_eligible_during_selection_deferral() {
         "End-of-RIB waits for the release"
     );
 }
+
+/// When a learned rule arrives for the injected rule's key.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Learned {
+    Never,
+    BeforeInjection,
+    AfterRemoval,
+}
+
+#[derive(Clone, Copy, Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is an independent axis of the test matrix"
+)]
+struct RemovedFlowSpec {
+    afi: Afi,
+    vpn: bool,
+    learned: Learned,
+    private: bool,
+    leased: bool,
+    removed_in_hold: bool,
+    /// Spent row credit blocks the client instead of a full writer.
+    spent_credit: bool,
+}
+
+/// The rule a client holds, by its source, while the hold is on and after it.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one history from injection to release, read in order"
+)]
+async fn removed_flowspec_rule(case: RemovedFlowSpec) -> [Option<PeerId>; 2] {
+    const CREDIT: usize = 8;
+    fn read(rx: &mut mpsc::Receiver<OutboundRouteUpdate>, wire: &mut Option<PeerId>) {
+        for update in drain(rx) {
+            if !update.flowspec_withdraw.is_empty() {
+                *wire = None;
+            }
+            if let Some(route) = update.flowspec_announce.first() {
+                *wire = Some(route.peer);
+            }
+        }
+    }
+    fn settle(
+        manager: &mut RibManager,
+        rx: &mut mpsc::Receiver<OutboundRouteUpdate>,
+        wire: &mut Option<PeerId>,
+    ) {
+        for _ in 0..8 {
+            read(rx, wire);
+            if !manager.resync_tick_pending() {
+                break;
+            }
+            manager.resync_dirty_peers_bounded();
+        }
+        read(rx, wire);
+    }
+
+    let mut learned = make_flowspec_route(SOURCE);
+    learned.afi = case.afi;
+    if case.afi == Afi::Ipv6 {
+        learned.rule.components = vec![rustbgpd_wire::FlowSpecComponent::DestinationPrefix(
+            rustbgpd_wire::FlowSpecPrefix::V6(rustbgpd_wire::Ipv6PrefixOffset {
+                prefix: Ipv6Prefix::new("2001:db8:44::".parse().unwrap(), 64),
+                offset: 0,
+            }),
+        )];
+    }
+    learned.rd = case.vpn.then_some(rustbgpd_wire::RouteDistinguisher([
+        0, 0, 0xfb, 0xf4, 0, 0, 0, 40,
+    ]));
+    let mut injected = learned.clone();
+    injected.peer = LOCAL_PEER;
+    injected.origin_type = crate::route::RouteOrigin::Local;
+    injected.peer_router_id = Ipv4Addr::UNSPECIFIED;
+    injected.attributes = AttrSet::new(vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath { segments: vec![] }),
+        PathAttribute::LocalPref(200),
+    ]);
+    let family = learned.family();
+    // The unicast family gives the client an update group.
+    let families = [(Afi::Ipv4, Safi::Unicast), family];
+    let (_tx, rx) = mpsc::channel(8);
+    let mut manager = RibManager::new(
+        rx,
+        dummy_query_rx(),
+        None,
+        Some(Ipv4Addr::new(10, 255, 0, 254)),
+        BgpMetrics::new(),
+    )
+    .with_selection_deferral(SelectionDeferralConfig {
+        timeout: Duration::from_secs(60),
+        waiters: vec![SelectionDeferralWaiterConfig {
+            peer: peer_v4(WAITER).into(),
+            families: vec![family],
+        }],
+    })
+    .with_outbound_row_credit(CREDIT);
+    let client = Ipv4Addr::new(192, 0, 2, 5);
+    let mut client_rx = connect(&mut manager, client, 15, &families, false, case.private);
+    let grouped = manager.grouped_member_of(peer_v4(client)).is_some();
+    assert_eq!(grouped, !case.private, "{case:?}");
+    let _source_rx = connect(
+        &mut manager,
+        SOURCE,
+        SOURCE_SESSION,
+        &families,
+        false,
+        false,
+    );
+    let learn = |manager: &mut RibManager, at| {
+        if case.learned == at {
+            manager.handle_update(received(vec![], vec![learned.clone()]));
+            drain_route_chunks(manager);
+        }
+    };
+    let mut wire = None;
+    learn(&mut manager, Learned::BeforeInjection);
+    if case.leased {
+        let (reply, mut response) = oneshot::channel();
+        manager.handle_inject_leased_flowspec(injected.clone(), "owner", 5, reply);
+        response.try_recv().unwrap().unwrap();
+    } else {
+        let (reply, mut response) = oneshot::channel();
+        manager.handle_inject_flowspec(injected.clone(), reply);
+        response.try_recv().unwrap().unwrap();
+    }
+    settle(&mut manager, &mut client_rx, &mut wire);
+    assert_eq!(wire, Some(LOCAL_PEER), "{case:?}");
+
+    let mut full = Vec::new();
+    let charge = case.spent_credit.then(|| {
+        let credit = manager.outbound_credit_handle(peer_v4(client));
+        crate::outbound_credit::OutboundCharge::new(&credit, CREDIT)
+    });
+    if !case.spent_credit {
+        let writer = manager.outbound_peers[&peer_v4(client)].clone();
+        full.extend(std::iter::from_fn(|| {
+            writer.clone().try_reserve_owned().ok()
+        }));
+    }
+    let mut waiter_rx = None;
+    if case.removed_in_hold {
+        waiter_rx = Some(connect(&mut manager, WAITER, 11, &[family], true, false));
+    }
+    if case.leased {
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let (expired, _) = manager.injection_leases().take_expired();
+        assert_eq!(expired.len(), 1);
+        manager.handle_expire_injection_leases(&expired);
+    } else {
+        let (reply, mut response) = oneshot::channel();
+        let key = injected.selection_key();
+        manager.handle_withdraw_flowspec(key, false, "", false, None, reply);
+        response.try_recv().unwrap().unwrap();
+    }
+    learn(&mut manager, Learned::AfterRemoval);
+    let _waiter_rx =
+        waiter_rx.unwrap_or_else(|| connect(&mut manager, WAITER, 11, &[family], true, false));
+    assert!(manager.selection_deferred(family));
+    // Until the withdrawal is queued, the listing still shows the rule.
+    let listed = manager.collect_advertised_flowspec(peer_v4(client), None, || false);
+    assert_eq!(listed.unwrap()[0].peer, LOCAL_PEER, "{case:?}");
+
+    drop((full, charge));
+    settle(&mut manager, &mut client_rx, &mut wire);
+    let in_hold = wire;
+    manager.handle_update(RibUpdate::EndOfRib {
+        peer: peer_v4(WAITER),
+        session_id: 11,
+        afi: family.0,
+        safi: family.1,
+    });
+    assert!(!manager.selection_deferred(family));
+    settle(&mut manager, &mut client_rx, &mut wire);
+    [in_hold, wire]
+}
+
+/// A client with a full writer still holds an injected `FlowSpec` rule when
+/// the rule is deleted, or its lease expires, before or during the hold. It
+/// gets the withdrawal inside the hold even if a learned rule for the same key
+/// waits there, and the learned rule at the release.
+#[tokio::test(start_paused = true)]
+async fn removed_flowspec_rule_leaves_a_slow_client_inside_the_hold() {
+    let mut failed = Vec::new();
+    for (afi, vpn) in [
+        (Afi::Ipv4, false),
+        (Afi::Ipv6, false),
+        (Afi::Ipv4, true),
+        (Afi::Ipv6, true),
+    ] {
+        for learned in [
+            Learned::Never,
+            Learned::BeforeInjection,
+            Learned::AfterRemoval,
+        ] {
+            for bits in 0..16 {
+                let case = RemovedFlowSpec {
+                    afi,
+                    vpn,
+                    learned,
+                    private: bits & 1 != 0,
+                    leased: bits & 2 != 0,
+                    removed_in_hold: bits & 4 != 0,
+                    spent_credit: bits & 8 != 0,
+                };
+                let released = (learned != Learned::Never).then(|| peer_v4(SOURCE));
+                let actual = removed_flowspec_rule(case).await;
+                if actual != [None, released] {
+                    failed.push(format!("{case:?}: {actual:?}"));
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}

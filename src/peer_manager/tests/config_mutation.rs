@@ -977,7 +977,7 @@ async fn hot_update_peer_refreshes_outbound_for_export_affecting_knobs() {
     let (seen_tx, mut seen_rx) = mpsc::channel(8);
     tokio::spawn(async move {
         while let Some(update) = rib_rx.recv().await {
-            if let RibUpdate::RefreshPeerOutbound { peer, reply } = update {
+            if let RibUpdate::RefreshPeerOutbound { peer, reply, .. } = update {
                 seen_tx.send(peer).await.unwrap();
                 let _ = reply.send(Ok(()));
             }
@@ -1040,7 +1040,7 @@ async fn hot_update_queues_outbound_refresh_only_after_the_knob_ack() {
     let (refreshes_tx, mut refreshes) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         while let Some(update) = rib_rx.recv().await {
-            if let RibUpdate::RefreshPeerOutbound { peer, reply } = update {
+            if let RibUpdate::RefreshPeerOutbound { peer, reply, .. } = update {
                 let _ = refreshes_tx.send(peer);
                 let _ = reply.send(Ok(()));
             }
@@ -1807,7 +1807,7 @@ async fn bounce_dynamic_peers_signals_only_matching_enabled_dynamic_sessions() {
     assert_eq!(outcome.signaled, 1, "{outcome:?}");
     assert!(outcome.failures.is_empty(), "{outcome:?}");
     // Its own range accepts it, and is not one of those that changed.
-    assert!(outcome.kept.is_empty(), "{outcome:?}");
+    assert_eq!(mgr.members_left_running(|_| true), [] as [String; 0]);
     wait_counter(&matched_counters.stop_for_reconnect, 1).await;
     for counters in [&static_counters, &other_range_counters, &disabled_counters] {
         assert_eq!(counters.stop_for_reconnect.load(Ordering::SeqCst), 0);
@@ -1884,7 +1884,7 @@ async fn dynamic_purge_keeps_a_member_whose_as_its_group_no_longer_accepts() {
     let group = mgr.current_config.peer_groups.get_mut("ix-members");
     group.unwrap().route_server_client = Some(true);
     let mut members = Vec::new();
-    // The last has not sent its OPEN yet.
+    // The last has not sent its OPEN yet, and will refuse one from the local AS.
     for (session_id, asn) in (11..).zip([65030, 65001, 0]) {
         let addr = IpAddr::V4(Ipv4Addr::new(10, 30, 0, u8::try_from(session_id).unwrap()));
         let counters = Arc::new(FakePeerCounters::default());
@@ -1899,7 +1899,9 @@ async fn dynamic_purge_keeps_a_member_whose_as_its_group_no_longer_accepts() {
             16,
             "ix-members",
         );
-        mgr.peers.get_mut(&key(addr)).unwrap().remote_asn = asn;
+        let member = mgr.peers.get_mut(&key(addr)).unwrap();
+        member.remote_asn = asn;
+        member.transport_config.peer.remote_asn_external = asn == 0;
         members.push(counters);
     }
 

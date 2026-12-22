@@ -1199,7 +1199,9 @@ a second for a peer with its own export policy. Served at each boundary
   the restored one during a rollback). A neighbor held down by BFD has its
   session replaced but not started until BFD is Up. The third crash in ten
   minutes latches the neighbor. A max-prefix breach stops the session and
-  latches the neighbor. An OPEN collision is resolved.
+  latches the neighbor. An OPEN collision is resolved. The exception is a
+  crash during the rollback of a change to that neighbor's import policy,
+  listed below.
 
 The bound is on what a boundary takes from each queue, not on what a served
 event's handler drains: session up and down events are taken whole, and a
@@ -1216,6 +1218,10 @@ These still wait until the walk or rollback has ended:
 - The removal of a dynamic neighbor whose session went idle or whose task
   ended. It stays in the peer table, so a rollback can restore it, and is
   removed right after.
+- The replacement of a static neighbor whose session task crashed while its
+  changed import policy was being rolled back. Only the session that ran the
+  rejected policy can show that the prior one is back, so it is replaced
+  right after the rollback, on the prior policy.
 - During a SIGHUP reload, a BFD Up and every other BFD change that would
   release a held session: the session is started once the reload has
   committed or rolled back. A policy change made over gRPC serves BFD Up
@@ -1310,7 +1316,11 @@ For `known_partial`, applied identities come from acknowledged reload operations
 and unapplied identities are planned operations that failed or were not reached.
 A `complete` reload can list `neighbors.stop <peer>` there: the reload disabled
 that neighbor, but its session had not taken the stop yet
-([Administrative state](reload-matrix.md#administrative-state)).
+([Administrative state](reload-matrix.md#administrative-state)). It can also
+list `neighbors.left_running <peer> (<what it kept>)`: a dynamic neighbor that no
+range would accept into its peer group again keeps its old policy, session
+settings or both
+([Which dynamic members are reset](reload-matrix.md#which-dynamic-members-are-reset)).
 One aggregate generation apply is one operation; startup-pinned fields and
 no-ops are absent. Each list retains
 at most 32 identities and reports total and omitted counts. Recovery-fenced
@@ -3042,8 +3052,9 @@ Ordinary Idle removal and config-rollback reaping return a slot; a terminal
 max-prefix peer retained disabled for explicit recovery still owns one, and so
 does an idle peer kept for graceful restart retention until it is deleted
 (see [`dynamic_neighbor_limit`](configuration.md#global) for the bound).
-`bgp_inbound_connections_dropped_total` breaks accept-path drops down by a
-bounded `reason` vocabulary (ADR-0120): `unconfigured` (source matched no
+`bgp_inbound_connections_dropped_total` breaks inbound connection drops, on
+accept or later while the connection competes with an existing session, down by
+a bounded `reason` vocabulary (ADR-0120): `unconfigured` (source matched no
 static neighbor and no dynamic range, including a link-local connection that
 an interface-only neighbor refused to learn on its interface), `rate_limited` (the opt-in
 `[inbound_admission]` per-source token bucket was empty),
@@ -3052,17 +3063,21 @@ slots are occupied), and
 `notification_backoff` (a configured neighbor dialled in while its session
 waited out an escalated NOTIFICATION reconnect wait; see
 [Debugging a session that won't establish](#debugging-a-session-that-wont-establish)),
-and `rib_cleanup_pending` (a deleted neighbor's RIB cleanup was still waiting
+`rib_cleanup_pending` (a deleted neighbor's RIB cleanup was still waiting
 for room in a full RIB mailbox: a connection that would create a new RIB
 identity, a new dynamic neighbor or a collision candidate beside one kept for
 graceful restart, is refused until it drains, and so is any connection under
 the deleted neighbor's own `peer` label, including an interface-only neighbor
 learned from an inbound connection; the neighbor reconnects on its own timer),
-and `bfd_unavailable` (a `[[dynamic_neighbors]]` range runs BFD but the new
+`bfd_unavailable` (a `[[dynamic_neighbors]]` range runs BFD but the new
 session's BFD session could not be registered without waiting on the BFD
 actor, because a BFD membership change was in progress or the range's socket
-family is not open; the peer retries).
-The metric HELP text lists the same six canonical `reason` values.
+family is not open; the peer retries), and `session_state_unknown` (the
+neighbor's existing session did not answer a state query within 100 ms, for
+example because it was busy; it may be Established, so it is kept and the new
+connection is dropped on accept, when its OPEN arrives, or after the
+existing session reported that it went idle; the peer retries).
+The metric HELP text lists the same seven canonical `reason` values.
 There is deliberately no per-source label — source cardinality is unbounded
 exactly under the floods these drops account for.
 The WARN lines for unknown-source, unmatched link-local, dynamic-limit and
@@ -3086,7 +3101,7 @@ name it.
 | `bgp_dynamic_neighbor_slots_limit` | Effective process-global `dynamic_neighbor_limit` |
 | `bgp_dynamic_neighbor_slots_headroom` | Saturating `limit - used`; at zero, a new matching address is rejected unless a retained neighbor kept only because it may hold our routes can be evicted |
 | `bgp_dynamic_neighbor_retained_until_timestamp_seconds{peer,range,retention}` | An idle dynamic neighbor that keeps its slot for graceful restart retention, with the accepted `range`. `retention="its_routes"` while the RIB retains its routes, valued at the RIB's next GR or LLGR deadline (or the next re-check, at most 30 seconds away, when the RIB reports no timer armed); `retention="our_routes"` while it may retain ours, valued at the latest it can. Unix seconds. A neighbor kept for both has both series. Until a retention check first answers, `its_routes` is valued at the time of the first check, and stays at that value while the RIB does not answer. A value already past is awaiting the neighbor's next check, which removes or renews it; until then a past `its_routes` value still holds the slot. Absent while a reconnect from the address is live, and removed when the neighbor is deleted. `rbgp doctor` reports these as `dynamic_neighbors.retained` |
-| `bgp_inbound_connections_dropped_total{reason}` | Accept-path inbound connection drops by bounded reason: `unconfigured`, `rate_limited` (ADR-0120 `[inbound_admission]`), `dynamic_limit`, `notification_backoff` (a configured neighbor held by its escalated NOTIFICATION reconnect wait), `rib_cleanup_pending` (a deleted neighbor's RIB cleanup was waiting for RIB mailbox room), or `bfd_unavailable` (a BFD range's new session could not register its BFD session without waiting). All six series are exported at 0 from startup |
+| `bgp_inbound_connections_dropped_total{reason}` | Inbound connection drops, on accept or later while competing with an existing session, by bounded reason: `unconfigured`, `rate_limited` (ADR-0120 `[inbound_admission]`), `dynamic_limit`, `notification_backoff` (a configured neighbor held by its escalated NOTIFICATION reconnect wait), `rib_cleanup_pending` (a deleted neighbor's RIB cleanup was waiting for RIB mailbox room), `bfd_unavailable` (a BFD range's new session could not register its BFD session without waiting), or `session_state_unknown` (the neighbor's existing session did not answer a state query in time and was kept). All seven series are exported at 0 from startup |
 | `bgp_bmp_identity_conflicts_total{outcome}` | Neighbors admitted at a link-local address another BMP-monitored neighbor holds: `refused` before the session starts, or `excluded` from BMP when every collector sets `on_identity_conflict = "exclude"`. Both series are exported at 0 from startup |
 | `bgp_bmp_identity_excluded_neighbors` | Neighbors whose sessions currently report nothing to BMP for an identity conflict |
 | `bgp_import_retained_routes{peer}` | IPv4 and IPv6 unicast routes the session keeps under [`retain_pre_policy`](configuration.md#keep-pre-policy-routes-retain_pre_policy), accepted or rejected by import policy. About 210 bytes each besides their attributes. 0 while the session is down or after a family passed its ceiling; absent while the setting is off, also when `[rpki] local_revalidation` keeps routes. |
@@ -4992,6 +5007,12 @@ exportable routes through the live export path
 the session. Useful when a peer is suspected of having missed or dropped
 advertisements and you want to reconverge it without a flap.
 
+While a large unicast resend runs in pages, a ROUTE-REFRESH request from
+that peer waits for the resend to finish. This also applies to a resend
+after a graceful shutdown toggle. As during a paged initial table, the
+RIB can refuse `replay-out` even when the writer has room. Retry
+`replay-out` after the resend; the peer need not repeat its request.
+
 ### Replay outbound unicast with a completion boundary
 
 ```bash
@@ -5976,12 +5997,14 @@ that times out keeps its setting and is reported as a failure; run the command
 again to apply it now, otherwise the neighbor gets it when its session is set
 up again. The re-emission of routes already in `AdjRibOut`, which puts the
 change on the wire without waiting for an unrelated RIB event, follows in the
-background: one peer at a time, each after the RIB finished the previous one,
-so the peers' own route updates are not held behind every replay. A reload or
+background. The refresher waits for the RIB to accept each request before
+submitting the next. It waits for up to eight replays at once. After five
+seconds it logs the peer and frees that wait slot without canceling the
+replay. A reload or
 `SetPeerGroup` that changes `remove_private_as` or `local_ipv6_nexthop` queues
 its peers' re-emission on the same queue once each session accepts the new
 value. Each time that queue empties the daemon logs `forced outbound refreshes
-complete` with `refreshed`, `skipped` (peers not Established) and `failed`
+accepted` with `refreshed` (accepted), `skipped` (peers not Established) and `failed`
 counts; a failed refresh also logs a warning naming the peer. Receiver-side
 verification is still required to prove delivery.
 

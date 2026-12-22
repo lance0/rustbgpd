@@ -1741,6 +1741,92 @@ md5_password = "new-secret"
     assert!(!diff.diff_json.contains("new-secret"));
 }
 
+/// A runtime edit saves the file with the epoch and boolean spelled out while
+/// the running config keeps them omitted. Planning or diffing that file must
+/// report no change, and an edit on top must name only itself.
+#[tokio::test]
+async fn plan_and_diff_of_the_daemon_saved_file_report_no_change() {
+    let base = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+"#;
+    for toml in [
+        base.to_string(),
+        format!("config_epoch = 2\n{base}"),
+        base.replace(
+            "listen_port = 179",
+            "listen_port = 179\nebgp_requires_policy = true",
+        ),
+    ] {
+        let current = load_test_config(&toml);
+        let saved = crate::config::persisted_config_document(&current).unwrap();
+        assert!(saved.contains("config_epoch = "), "{saved}");
+        assert!(saved.contains("ebgp_requires_policy = "), "{saved}");
+        let (_tx, rx) = mpsc::channel(4);
+        let (_internal_tx, internal_rx) = mpsc::channel(1);
+        let (rib_tx, mut rib_rx) = mpsc::channel(4);
+        let mut mgr = PeerManager::new_with_config(
+            rx,
+            internal_rx,
+            65001,
+            Ipv4Addr::new(10, 0, 0, 1),
+            None,
+            None,
+            BgpMetrics::new(),
+            rib_tx,
+            None,
+            None,
+            current,
+        );
+        let responder = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Some(RibUpdate::QueryUpdateGroupSnapshot { reply }) = rib_rx.recv().await
+                else {
+                    panic!("plan snapshot query missing");
+                };
+                reply
+                    .send(rustbgpd_rib::UpdateGroupSnapshot { peers: Vec::new() })
+                    .unwrap();
+            }
+        });
+
+        let diff = mgr.diff_runtime_config(&saved).unwrap();
+        assert!(!diff.has_any_changes, "{toml}: {}", diff.human_text);
+
+        let plan = mgr
+            .plan_config_transaction(&saved, None, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            plan.status,
+            rustbgpd_api::peer_types::RuntimeConfigTransactionStatus::Noop,
+            "{toml}: {}",
+            plan.human_text
+        );
+        assert_eq!(
+            plan.runtime_snapshot_token,
+            plan.post_commit_runtime_snapshot_token
+        );
+
+        let edited = saved.replace("listen_port = 179", "listen_port = 1179");
+        let plan = mgr
+            .plan_config_transaction(&edited, None, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            plan.restart_required_sections,
+            ["[global]", "[global].listen_port"],
+            "{toml}"
+        );
+        responder.await.unwrap();
+    }
+}
+
 /// ADR-0119 activated cell through the runtime transaction seams. With a live
 /// epoch-2/omitted config (effective `true`, source `epoch_2_default`):
 ///

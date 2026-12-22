@@ -129,10 +129,18 @@ The recipes intentionally expose their direct commands:
 - `just check-gr` checks the [stale-route retention model](formal/gr/README.md)
   for Graceful Restart and LLGR with TLC. It is also optional, requires Java
   and takes two to three minutes.
+- `just check-evpn-port-blocks` checks the
+  [EVPN port block model](formal/evpn-port-blocks/README.md) with TLC: which
+  bridge ports the reconciler blocks, and which ones it opens again. It is
+  also optional, requires Java and takes about two minutes.
 - `just check-paced-work` checks the [paced RIB model](formal/paced-work/README.md)
   with TLC, including completion under sustained input. It requires Java.
 - `just check-reload-model` checks the [reload generation model](formal/reload/README.md)
   with TLC. It is also optional, requires Java and takes about two minutes.
+- `just check-fib-ownership` checks two
+  [models of who owns a kernel route](formal/fib-ownership/README.md) with
+  TLC: other programs' routes, crashes, lost replies and incomplete reads. It
+  is also optional, requires Java and takes a little more than a minute.
 - `just check-neighbor-run-state` checks the
   [model of when one neighbor may run](formal/neighbor-run-state/README.md)
   with TLC: enable and disable, prefix-limit stops, BFD and reload rollback.
@@ -150,6 +158,10 @@ The recipes intentionally expose their direct commands:
 - `just check-update-groups` checks the [update group model](formal/update-groups/README.md)
   with TLC: what each client has been sent when it falls behind, reconnects or
   changes groups. It is also optional, requires Java and takes about a minute.
+- `just check-session-takeover` checks the
+  [model of session takeover](formal/session-takeover/README.md) with TLC:
+  collisions, early reconnects, range members and retained routes. It is also
+  optional, requires Java and takes a little more than a minute.
 - `just test-ignored` runs the `#[ignore]`d receipts that need no privileges,
   extra environment, or release build: the RIB sizing harnesses, the extended
   update-group fault corpus, the policy-set allocation receipts, the

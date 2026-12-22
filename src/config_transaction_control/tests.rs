@@ -1912,7 +1912,8 @@ async fn fake_typed_transaction_manager_actor(
             rx.close();
         }
         match command {
-            InternalCommand::SequentialCatalogDelete { .. } => {
+            InternalCommand::PendingStops { .. }
+            | InternalCommand::SequentialCatalogDelete { .. } => {
                 panic!("unexpected sequential reload deletion")
             }
             InternalCommand::PlanTransactionConfig {
@@ -2153,6 +2154,7 @@ async fn fake_snapshot_peer_manager_recording_bounces_and_purges(
                 ranges,
                 purge_ranges,
                 reply,
+                ..
             } => {
                 let signaled = ranges.len();
                 bounce_calls.lock().await.push(ranges);
@@ -2285,6 +2287,20 @@ import_policy_chain = ["f"]
     ))
 }
 
+/// Run a transaction with the `save` that answers its file event. A refused
+/// transaction sends no such event and ends without the save.
+pub(crate) async fn with_save<T>(
+    transaction: impl Future<Output = T>,
+    save: impl Future<Output = ()>,
+) -> T {
+    let mut transaction = Box::pin(transaction);
+    tokio::pin!(save);
+    tokio::select! {
+        result = &mut transaction => result,
+        () = &mut save => transaction.await,
+    }
+}
+
 /// Exercise the actual planner, stage, apply and persistence boundary with a
 /// peer manager whose dynamic session has already gone idle.
 pub(crate) async fn apply_live_policy_test_transaction(
@@ -2319,7 +2335,7 @@ pub(crate) async fn apply_live_policy_test_transaction(
             ack.fail_write("test refused persistence");
         }
     };
-    let (result, ()) = tokio::join!(apply, save);
+    let result = with_save(apply, save).await;
     if persist {
         let response = result.unwrap();
         assert!(response.human_text.contains("live policy-impact"));
@@ -2377,7 +2393,7 @@ where
             "test refused persistence".to_string(),
         ));
     };
-    let (result, ()) = tokio::join!(apply, save);
+    let result = with_save(apply, save).await;
     result.unwrap_err()
 }
 
@@ -2708,6 +2724,10 @@ async fn fake_live_policy_peer_manager(
                             reset_sessions: Vec::new(),
                         }),
                 );
+            }
+            PeerManagerCommand::BounceDynamicRangePeers { ranges, reply, .. } => {
+                assert!(ranges.is_empty(), "a policy change resets no member");
+                let _ = reply.send(DynamicPeerBounceOutcome::default());
             }
             _ => panic!("unexpected peer-manager command in live-policy transaction test"),
         }
@@ -4470,7 +4490,8 @@ families = ["ipv4_unicast"]
     tokio::spawn(async move {
         while let Some(command) = internal_rx.recv().await {
             match command {
-                InternalCommand::SequentialCatalogDelete { .. } => {
+                InternalCommand::PendingStops { .. }
+                | InternalCommand::SequentialCatalogDelete { .. } => {
                     panic!("unexpected sequential reload deletion")
                 }
                 InternalCommand::PlanTransactionConfig {
@@ -14711,4 +14732,46 @@ async fn a_lost_policy_rollback_reaches_the_snapshot_restore() {
         rollback_live_policy_and_snapshot(&live, &internal, Vec::new(), token, error).await
     });
     assert!(failed.await);
+}
+
+#[test]
+fn an_unconfirmed_withdrawal_is_not_reported_as_an_unconfirmed_reset() {
+    let bounce = DynamicPeerBounceOutcome {
+        not_withdrawn: vec!["127.0.0.7: no answer".to_string()],
+        ..Default::default()
+    };
+    let [sentence] = &not_reset(&bounce)[..] else {
+        panic!("one sentence");
+    };
+    assert!(sentence.contains("routes of 1 dynamic session(s) that ended"));
+    assert!(sentence.contains("127.0.0.7: no answer"), "{sentence}");
+    assert!(!sentence.contains("old config"), "{sentence}");
+}
+
+/// The report of the members left running resets nothing, so it does not hold
+/// a durable commit open, and an answer that never comes is not success.
+#[tokio::test(start_paused = true)]
+async fn a_missing_member_report_is_named_and_does_not_hold_the_commit() {
+    for (capacity, closed) in [(1, false), (8, false), (8, true)] {
+        let (tx, mut rx) = mpsc::channel(capacity);
+        if capacity == 1 {
+            let (reply, _) = oneshot::channel();
+            tx.try_send(PeerManagerCommand::CommitConfigSnapshotStage { reply })
+                .unwrap();
+        }
+        if closed {
+            rx.close();
+        }
+        let report = send_bounce_dynamic_range_peers(&tx, vec![], vec![], vec!["edge".into()]);
+        let outcome = tokio::time::timeout(Duration::from_secs(60), report)
+            .await
+            .expect("the report has its own bound");
+        let sentences = not_reset(&outcome);
+        assert!(
+            sentences
+                .iter()
+                .any(|sentence| sentence.contains("could not check")),
+            "{sentences:?}"
+        );
+    }
 }

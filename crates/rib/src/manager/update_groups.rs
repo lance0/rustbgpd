@@ -232,8 +232,8 @@ pub(super) struct GroupKey {
     /// classifier keeps VPN/RTC per-client-best combinations on the
     /// per-peer fallback with the existing `per_client_best` reason.
     per_client_best: bool,
-    /// Exact set of families the peer advertised LLGR for (RFC 9494
-    /// export-restriction input), sorted raw `(afi, safi)` values.
+    /// Families eligible for LLGR-stale export (RFC 9494 §4.3),
+    /// sorted raw `(afi, safi)` values.
     llgr_families: Vec<(u16, u8)>,
 }
 
@@ -2252,6 +2252,35 @@ impl GroupRibOut {
     ) -> Option<AdvEntry<'_>> {
         self.adv_entry_for(member, prefix, path_id, rs_control)
             .filter(|entry| !super::distribution::otc_egress_blocked(entry.route, self.local_role))
+    }
+
+    pub(in crate::manager) fn rewritten_entry_route(
+        &self,
+        entry: AdvEntry<'_>,
+        rs: (u32, u32),
+    ) -> Route {
+        let (_, large) = self.source_control_for_route(entry.route, entry.source_attrs);
+        let mut route = entry.route.clone();
+        super::distribution::rs_control::rs_control_route_rewrite(&mut route, large, Some(rs));
+        route
+    }
+
+    /// A retained key can still require withdrawal if the writer's new
+    /// profile rejects the announcement (e.g. GSHUT exceeds its ceiling).
+    pub(in crate::manager) fn entry_fits_writer(
+        &self,
+        entry: AdvEntry<'_>,
+        rs: Option<(u32, u32)>,
+        writer: &dyn crate::update::ExactExportSnapshot,
+    ) -> bool {
+        let rewritten = rs.map(|rs| self.rewritten_entry_route(entry, rs));
+        let route = rewritten.as_ref().unwrap_or(entry.route);
+        writer
+            .probe_announcement(crate::update::ExactExportCandidate::Unicast {
+                route,
+                next_hop_override: entry.nh,
+            })
+            .is_ok()
     }
 
     fn staged_entry<'a>(
@@ -5587,7 +5616,7 @@ impl RibManager {
             let keys: Vec<_> = group_ledger
                 .iter()
                 .inspect(|_| self.replacement_checkpoint(false))
-                .copied()
+                .cloned()
                 .collect();
             self.record_hold_exempt_withdrawn(
                 super::HoldWithdrawOwner::Peer(peer),

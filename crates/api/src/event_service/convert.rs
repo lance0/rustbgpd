@@ -91,16 +91,26 @@ pub fn evpn_event_to_bgp_event(event: &rustbgpd_rib::EvpnRouteEvent) -> proto::B
         _ => "changed",
     };
     let summary = format!("EVPN route {action} type={route_type} key={route_key}");
-    // The bodies' handles may have moved since; render the event's addresses.
-    let body = |route: &rustbgpd_rib::EvpnRibRoute, address: &str| proto::EvpnRouteEntry {
-        peer_address: address.to_string(),
-        ..evpn_route_to_proto(route)
+    let interface =
+        |name: &Option<std::sync::Arc<str>>| name.as_deref().unwrap_or_default().to_string();
+    let peer_interface = interface(&event.peer_interface);
+    let previous_peer_interface = interface(&event.previous_peer_interface);
+    // The bodies' handles may have moved since; render the event's neighbors.
+    let body = |route: &rustbgpd_rib::EvpnRibRoute, address: &str, interface: &str| {
+        proto::EvpnRouteEntry {
+            peer_address: address.to_string(),
+            peer_interface: interface.to_string(),
+            ..evpn_route_to_proto(route)
+        }
     };
-    let route = event.best.as_ref().map(|route| body(route, &peer_address));
+    let route = event
+        .best
+        .as_ref()
+        .map(|route| body(route, &peer_address, &peer_interface));
     let previous_route = event
         .previous_best
         .as_ref()
-        .map(|route| body(route, &previous_peer_address));
+        .map(|route| body(route, &previous_peer_address, &previous_peer_interface));
     let payload = proto::EvpnRouteEvent {
         event_type: event_type as i32,
         peer_address: peer_address.clone(),
@@ -112,16 +122,8 @@ pub fn evpn_event_to_bgp_event(event: &rustbgpd_rib::EvpnRouteEvent) -> proto::B
         route,
         previous_route,
         reason: summary.clone(),
-        peer_interface: event
-            .peer_interface
-            .as_deref()
-            .unwrap_or_default()
-            .to_string(),
-        previous_peer_interface: event
-            .previous_peer_interface
-            .as_deref()
-            .unwrap_or_default()
-            .to_string(),
+        peer_interface,
+        previous_peer_interface,
     };
 
     proto::BgpEvent {
@@ -381,9 +383,13 @@ mod tests {
             panic!("EVPN payload expected");
         };
         assert_eq!(payload.peer_address, "192.0.2.1");
-        assert_eq!(payload.route.unwrap().peer_address, "192.0.2.1");
+        let route = payload.route.unwrap();
+        assert_eq!(route.peer_address, "192.0.2.1");
+        assert_eq!(route.peer_interface, "eth0");
         assert_eq!(payload.previous_peer_address, "192.0.2.2");
-        assert_eq!(payload.previous_route.unwrap().peer_address, "192.0.2.2");
+        let previous = payload.previous_route.unwrap();
+        assert_eq!(previous.peer_address, "192.0.2.2");
+        assert_eq!(previous.peer_interface, "eth1");
         assert_eq!(payload.peer_interface, "eth0");
         assert_eq!(payload.previous_peer_interface, "eth1");
     }

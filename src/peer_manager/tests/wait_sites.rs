@@ -2598,9 +2598,9 @@ fn wait_call_sites(file: &str, source: &str) -> BTreeMap<String, usize> {
 const BARE_RIB_WAIT_FNS: &[(&str, usize, &str)] = &[
     (
         "lifecycle.rs::run_outbound_refresher",
-        1,
-        "a detached task, not the actor: it owns no manager state, and the run loop keeps \
-         serving readiness while it waits for each outbound refresh",
+        2,
+        "a detached task, not the actor: it waits for RIB acceptance and overlaps up to \
+         eight bounded replay completion waits while the manager keeps serving readiness",
     ),
     (
         "configured_owners.rs::send_configured_owners",
@@ -2791,6 +2791,11 @@ const SESSION_SWEEP_SITES: &[(&str, usize, &str)] = &[
         2,
         "one conditional retirement, 500 ms: a primary can answer QueryState during a \
          shared encode while holding the collision dump or GR close behind it",
+    ),
+    (
+        "inbound.rs::keep_primary_established_since_idle",
+        1,
+        "one conditional collision dump of a primary just read as Idle, 500 ms",
     ),
     (
         "lifecycle.rs::apply_hot_update",

@@ -157,7 +157,9 @@ boolean: epoch-less omission becomes `config_epoch = 1` plus
 operator file does not rewrite its bytes.
 
 A supported config transaction with a real non-posture mutation atomically materializes the exact unchanged
-effective posture (legacy omission becomes epoch 1 plus explicit false; epoch-2 omission becomes epoch 2 plus explicit true). Posture-only, effective-value, or partial materialization changes are rejected.
+effective posture (legacy omission becomes epoch 1 plus explicit false; epoch-2 omission becomes epoch 2 plus explicit true). Effective-value and partial materialization changes are rejected.
+A file whose only difference from the running config is that materialized pair,
+such as the file rustbgpd itself saved, plans as `noop`.
 Boot, SIGHUP, and general diff candidates remain source-preserving; targeted CRUD is unchanged.
 
 Linux operators can make the representation change explicitly, offline and in
@@ -475,37 +477,48 @@ prefixes this daemon may have installed. It is a superset of the daemon's
 kernel discard rows at every instant: each reconcile pass writes its install
 candidates into the receipt before installing them, checks a fresh kernel
 route dump for our marker (`RTPROT_BGP` + `RTN_BLACKHOLE`, at metric 1024 for
-IPv6) before withdrawing or reaping rows, and releases ownership without
-deleting when a row is already absent or replaced by a foreign route. Before
-each destructive delete batch, it also verifies that the durable receipt still
+IPv6) before withdrawing or reaping rows, and deletes only rows that the dump
+shows. One dump does not prove that a row is gone, because Linux can leave a
+live route out while other routes are deleted. The receipt therefore stays
+until five dumps in a row lack the marker row, each at least 20 seconds after
+the one before. With the 30-second pass this takes about two minutes. The
+daemon then logs a warning and forgets the row without a delete, also if a
+foreign route has taken its place. A withdrawn row that waits for this, or an
+unclaimed one from an earlier run, shows `failed/remove_deferred`. A wanted row
+that is missing is installed again at once, and its receipt stays until the
+kernel accepts it. A missing row leaves the active metric, but keeps its slot
+under the active cap until its receipt is gone. Before each destructive delete batch, it also verifies that the durable receipt still
 matches the last accepted or attempted set; a receipt that disappeared,
 changed, or is unreadable fail-stops the batch as `ownership_state_unavailable`
 without sending any delete. The receipt is written at most once for the pass's
 installs, once for each batch of removals, and once to drop candidates that
 were not installed. A crash at any point therefore leaves every daemon row
 receipted. Only candidates that can be installed are written ahead: no more
-than the active cap still allows, and no more than the receipt's limit of
-1,000,000 prefixes, in admission order. The rest report
+than the active cap still allows, and no more new prefixes than fit the
+receipt's limit of 1,000,000, in admission order. The rest report
 `rejected/active_limit_exceeded` and retry on the next pass. Before installing,
 the daemon reads the receipt back, so it never installs on the strength of a
 receipt that was deleted or changed outside it. Restart adopts only
-receipt∩marker and forgets receipted prefixes that have no marker row;
-unreceipted marker-identical rows remain foreign. Unclaimed receipt rows stay
+receipt∩marker and forgets receipted prefixes that have no marker row after
+the same five dumps; unreceipted marker-identical rows remain foreign. Unclaimed receipt rows stay
 `adopted_pending_reap` until the 500 s deferral expires.
 
 If a kernel route dump fails, removals wait for the next event or 30-second
 periodic reconcile pass and remain visible in status as `failed/dump_failed`.
 An install whose reply is lost stays visible as `failed/install_unknown` until
-a fresh dump settles it, including after a failed dump, while the active count
-continues to track only confirmed owned and adopted-pending rows.
+a fresh dump, including after a failed dump. It then counts as owned, present
+or missing like any other row.
 Shutdown cleanup is bounded and best effort within one five-second shutdown
-deadline covering an in-flight request, the drain's kernel read, and deletes.
+deadline covering an in-flight request, the drain's kernel reads, and deletes.
 It cancels any in-flight reconcile dump and retires its socket, runs one
 kernel route dump for both families, and deletes only rows confirmed as our
-marker. If that read fails or times out, every owned row stays in the
-ownership receipt and no delete is sent; remaining deletes are capped by the
-same deadline, and anything not cleaned stays named in the receipt. A
-replacement between the dump and delete remains possible.
+marker. If the dump lacks an owned row, it reads up to two more times. A row
+that no dump shows, and every row after a failed read, stays in the ownership
+receipt without a delete; remaining deletes are capped by the same deadline,
+and anything not cleaned stays named in the receipt. The next start reads
+again. A replacement between the dump and delete remains possible. The IPv6
+delete ignores the route type but names the loopback device, so it cannot take
+a unicast route on another device.
 
 A failed receipt write (for example a full disk) refuses that pass's new
 installs as `failed/receipt_write_failed` and retries on the next pass.
@@ -523,8 +536,8 @@ replacement by an identical marker remains the value-identity limit.
 BLACKHOLE-marked best route the daemon has observed: `installed`
 (`installed` / `owned` / `adopted` / `adopted_pending_reap`), `rejected`
 (`broad_prefix` / `not_ebgp` / `active_limit_exceeded` / `install_rate_limited`), or `failed` (`foreign_route_exists`,
-`dump_failed`, `install_unknown`, `remove_unknown`, `kernel_unresponsive`,
-`remove_failed`, `reap_failed`, `ownership_state_unavailable`,
+`dump_failed`, `install_unknown`, `remove_unknown`, `remove_deferred`,
+`kernel_unresponsive`, `remove_failed`, `reap_failed`, `ownership_state_unavailable`,
 `receipt_write_failed`, or the kernel install error). The same surface is available as JSON with
 `rbgp -j rib blackholes`. Adoption and reaping are counted by
 `bgp_blackhole_discard_adopted_total` and
@@ -550,6 +563,18 @@ are startup-only in this slice because the kernel-discard reconciler is
 spawned once at daemon boot. A SIGHUP that edits those fields logs an error
 and pins the live config snapshot back until restart. When FIB discard is not
 configured, `honor_blackhole` remains hot-applied through the peer manager.
+
+Turning off `honor_blackhole` or `install_blackhole_discard` does not remove
+the discard rows that a crash or an incomplete stop left behind: with either
+one off at startup, nothing reads the receipt. Stop the daemon cleanly before
+you change them, then check that no row is left with
+`ip -4 route show table main type blackhole proto bgp` and
+`ip -6 route show table main type blackhole proto bgp`. If there is one that
+`blackhole-owned.json` names, delete it:
+`ip -4 route del blackhole 203.0.113.66/32 proto bgp`, or
+`ip -6 route del blackhole 2001:db8::66/128 dev lo proto bgp metric 1024`.
+Keep `dev lo`: without it, Linux can delete another program's IPv6 route with
+that prefix, protocol, and metric.
 
 The `"BLACKHOLE"` alias is accepted everywhere `match_community`,
 `set_community_add`, and `set_community_remove` parse community values, so
@@ -676,12 +701,14 @@ Adj-RIB-In afterwards depends on negotiated Route Refresh, so a fleet-wide
 transition must not hide inside a SIGHUP. A reload that changes the field logs
 an `ERROR`, keeps the running value at the startup value, and reports the
 candidate as restart-required; `rustbgpd --diff` and the v1 runtime
-configuration transaction name representation-only epoch/presence changes as
+configuration transaction name partial epoch/presence changes as
 well as `[global].ebgp_requires_policy`, rather than only the `[global]`
 section. The v1 transaction rejects such a candidate outright instead of
 persisting or partly adopting it. A runtime mutation rewrites the file with the
-explicit effective epoch and boolean; reloading that unedited file keeps the
-running tuple and logs nothing, because the effective posture did not change.
+explicit effective epoch and boolean. The effective posture did not change, so
+reloading that unedited file keeps the running tuple and logs nothing,
+`rbgp config plan` reports no changes, and `rustbgpd --diff` and
+`rbgp config diff` print the tuple transition as information only.
 
 ---
 
@@ -3044,6 +3071,14 @@ stale time is purged when its GR phase ends, or at session down if the GR
 capability does not list it. There is no per-family LLGR switch (see
 [RFC notes](rfc-notes.md#rfc-9494-5--per-afisafi-configuration)).
 
+A peer that advertises both GR and LLGR can receive `LLGR_STALE` routes
+from other peers for every negotiated family, even with an empty LLGR list.
+An LLGR capability without GR is ignored. On reconnect, omitting a family
+from the LLGR list removes its long-lived stale routes immediately. Listing
+it with a zero time leaves the original timer running until End-of-RIB or
+expiry. If both times are zero for that family and the session drops again
+before End-of-RIB, rustbgpd withdraws all its routes from that peer at once.
+
 The effective LLGR stale time is `min(local llgr_stale_time, peer's per-family minimum)`.
 If that timer expires during replay, rustbgpd removes unrefreshed routes.
 Refreshed routes stay usable, but another reset before the family synchronizes
@@ -4006,9 +4041,11 @@ Drops are counted in
 drop sites and are recorded even while the limiter is disabled, and
 `notification_backoff` counts the NOTIFICATION reconnect-backoff hold, and
 `rib_cleanup_pending` counts connections refused while a deleted neighbor's
-RIB cleanup waits for RIB mailbox room, and `bfd_unavailable` counts
+RIB cleanup waits for RIB mailbox room, `bfd_unavailable` counts
 dynamic-range connections refused because their BFD session could not be
-registered without waiting. See
+registered without waiting, and `session_state_unknown` counts connections
+dropped because the neighbor's existing session did not answer a state query
+in time. See
 `docs/reference/operations.md` for the metric reference.
 
 ---
@@ -5898,8 +5935,14 @@ routes in the kernel. This conservative rule avoids
 replacing or deleting FRR/BIRD routes in the same table and metric.
 If another writer changes a row while rustbgpd owns it, the next reconcile
 reports `owned_route_drifted`, releases ownership, and preserves the live
-kernel row. The unicast FIB never claims a route that uses a nexthop
-object (`nhid`), even when Linux also lists the gateway rustbgpd recorded.
+kernel row. Linux can leave a live route out of a dump while other routes are
+deleted. If a dump shows another route but not the recorded one, the daemon
+first reads up to two more times, half a second apart. If another writer
+deletes a wanted row, the next reconcile installs it again. While fast route
+changes put that off in a table with `max_routes` or `allowed_peer_groups`,
+status shows `rejected/route_churn_deferred`. The unicast FIB never claims a
+route that uses a nexthop object (`nhid`), even when Linux also lists the
+gateway rustbgpd recorded.
 
 Linux can keep multiple IPv4 routes with the same table, metric and prefix.
 Rustbgpd checks every such route against its recorded BGP next hops. When
@@ -5912,8 +5955,12 @@ the same request. These checks use the last kernel dump and do not serialize
 changes another writer makes to the same prefix between the dump and the write.
 
 **Shutdown and table retirement.** The daemon waits up to five seconds for
-the general FIB worker. A large table or a delayed kernel reply can leave
-routes forwarding after a clean stop. Once the drain starts, the warning
+the general FIB worker. It deletes the recorded rows that a kernel dump shows,
+and reads up to two more times if a recorded row is missing. A row that no
+dump shows stays in the owned state for the next start, and the warning below
+counts it. The daemon sends no delete for it, because the same request could
+remove another program's route. A large table or a delayed
+kernel reply can leave routes forwarding after a clean stop. Once the drain starts, the warning
 reports `remaining_owned_rows`: rows still owned at the cutoff, including
 any unconfirmed delete. This is not a fresh kernel count. If the worker
 has not entered the drain, the count is unavailable. With a readable
@@ -5981,6 +6028,13 @@ A recovery worker may finish an interrupted change to or from an empty table
 list, then exit. It accepts no live changes. SIGHUP logs the restart requirement
 and leaves the runtime unchanged. If you delete all tables at runtime instead,
 the reconciler stays idle and accepts new tables without a restart.
+
+**Settle a pending commit-confirm before you upgrade from a release that
+accepted `metric = 0`.** If the retained prior config still holds `metric = 0`,
+the upgraded daemon stops at startup with "v3 commit-confirm boot authority is
+invalid or unavailable" and changes nothing on disk: start the previous release
+to recover the prior and end the transaction, set a nonzero metric, then upgrade
+again.
 
 **gRPC / CLI runtime CRUD** (same lifecycle rules as SIGHUP): `RibService`
 exposes `SetFibTable` (create-or-replace by name — the request carries the full

@@ -8,7 +8,6 @@ use super::intake::operation;
 use std::collections::{BTreeSet, VecDeque};
 
 use rustbgpd_policy::{PolicyChain, PolicyHitCounters};
-use rustbgpd_wire::Prefix;
 use smallvec::{SmallVec, smallvec};
 use tokio::sync::mpsc;
 
@@ -219,6 +218,16 @@ impl FirstGroupPolicy {
 }
 
 impl FirstGroupBuild {
+    /// A joining member has no published table yet. Its scan already
+    /// repairs changes from live input. A writer or a different destination
+    /// waiting for this slot must keep its original admission order.
+    pub(super) fn allows_overtake(&self) -> bool {
+        matches!(self.phase, FirstGroupPhase::Scanning(Some(_)))
+            && self.pcb.is_none()
+            && self.writer.is_none()
+            && !self.other_destination_waits
+    }
+
     pub(super) fn paced_job(&self) -> PacedJob {
         if self.reload.is_some() {
             PacedJob::ReloadBuild
@@ -267,7 +276,7 @@ pub(super) struct DetachedDestination {
     pub(super) gid: usize,
     group: OptionalGroupRetirement,
     pub(super) interned_policy: Option<rustbgpd_policy::PolicyChain>,
-    withdrawn: BTreeSet<(Prefix, u32)>,
+    withdrawn: BTreeSet<super::ExemptKey>,
     /// The old source of a committed policy transition. A later policy
     /// command waits until its remaining pages release the slot.
     transition_source: bool,

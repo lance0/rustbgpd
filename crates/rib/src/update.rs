@@ -1857,8 +1857,9 @@ pub struct ExplainAdvertisedRoute {
     /// ladder selects a route, and for other families.
     pub route_path_id: Option<u32>,
     /// Interface of `route_peer` when it is a scoped (IPv6 link-local)
-    /// neighbor, from the selected unicast route's recorded source
-    /// provenance. `None` for numbered peers and other families.
+    /// neighbor: a unicast route's recorded source provenance, or the
+    /// neighbor's own interface for a VPN or labeled route. `None` for
+    /// numbered peers.
     pub route_peer_interface: Option<Arc<str>>,
     /// Selected best route type.
     pub route_type: Option<rustbgpd_policy::RouteType>,
@@ -2056,6 +2057,9 @@ pub struct ExplainSrv6Argument {
 /// Bounded exact-key EVPN selection and optional export snapshot.
 #[derive(Debug, Clone)]
 pub struct ExplainEvpnRoute {
+    /// The peer table as of this reply, for rendering its handles after the
+    /// RIB moves on.
+    pub peer_scope: PeerScope,
     pub key: EvpnRouteKey,
     pub received_from: Option<PeerId>,
     /// Retained accepted source route; absence is not import-rejection history.
@@ -3630,12 +3634,9 @@ pub enum RibUpdate {
         /// entries (RFC 5291/5292). Initial advertisement for these families is
         /// gated until the peer sends a ROUTE-REFRESH (RFC 5291 §6).
         negotiated_orf_recv: Vec<(Afi, Safi)>,
-        /// Families for which the peer advertised the Long-Lived Graceful
-        /// Restart capability (RFC 9494). LLGR-stale routes must not be
-        /// advertised to an eBGP peer whose family is absent from this
-        /// list (RFC 9494 §4.3 export restriction); iBGP peers take the
-        /// §4.6 `NO_EXPORT` + `LOCAL_PREF`-0 form instead, applied in
-        /// transport.
+        /// Eligible for LLGR-stale export: all negotiated families when
+        /// the peer sent both GR and LLGR, none otherwise (RFC 9494 §§4.3–4.6).
+        /// The actual tuples for rejoin are in `SetPeerGracefulRestartContext`.
         negotiated_llgr_families: Vec<(Afi, Safi)>,
     },
     /// A negotiated family that the session withheld from `PeerUp`'s
@@ -4703,8 +4704,11 @@ pub enum RibUpdate {
     RefreshPeerOutbound {
         /// The target peer.
         peer: PeerId,
-        /// Response channel for success/failure.
+        /// Acknowledges acceptance, not completion of a paged resend.
         reply: oneshot::Sender<Result<(), RibCommandError>>,
+        /// Optional pacing signal for the background refresher. Dropped
+        /// when the replay finishes, parks on a full queue or hands back.
+        done: Option<oneshot::Sender<()>>,
     },
     /// Peer sent us a ROUTE-REFRESH — re-advertise our Loc-RIB for this family.
     RouteRefreshRequest {

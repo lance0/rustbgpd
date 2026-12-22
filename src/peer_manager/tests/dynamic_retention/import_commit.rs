@@ -704,12 +704,12 @@ async fn failed_publish_rollback_withdraws_the_later_suppliers_candidate_route()
 
 #[tokio::test]
 async fn failed_publish_rollback_keeps_routes_when_a_member_went_down_before_apply() {
-    check_pre_apply_disconnect(false).await;
+    Box::pin(check_pre_apply_disconnect(false)).await;
 }
 
 #[tokio::test]
 async fn failed_publish_rollback_keeps_routes_when_idle_arrives_between_restores() {
-    check_pre_apply_disconnect(true).await;
+    Box::pin(check_pre_apply_disconnect(true)).await;
 }
 
 async fn check_pre_apply_disconnect(retire_between_restores: bool) {
@@ -1239,7 +1239,7 @@ async fn reconnect_registering_before_commit_keeps_its_fresh_route() {
 #[tokio::test]
 async fn commit_keeps_only_the_new_prefix_even_after_a_second_disconnect() {
     for (eor, disconnect) in [(false, false), (false, true), (true, true)] {
-        reconnect_before_commit(eor, disconnect).await;
+        Box::pin(reconnect_before_commit(eor, disconnect)).await;
     }
 }
 

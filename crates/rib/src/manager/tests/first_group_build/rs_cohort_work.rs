@@ -421,7 +421,11 @@ async fn mixed_replay_preserves_private_withdrawals_and_forced_refresh() {
             // Transport adds GSHUT after export, so the RIB must resend even
             // an unchanged rule that arrived after registration.
             let (reply, result) = oneshot::channel();
-            manager.handle_update(RibUpdate::RefreshPeerOutbound { peer, reply });
+            manager.handle_update(RibUpdate::RefreshPeerOutbound {
+                peer,
+                reply,
+                done: None,
+            });
             result.await.unwrap().unwrap();
         } else {
             manager.handle_update(other_route_input(|update| {

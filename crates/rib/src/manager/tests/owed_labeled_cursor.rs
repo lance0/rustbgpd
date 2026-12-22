@@ -879,7 +879,11 @@ fn a_labeled_cursor_ends_with_its_session_and_a_resync_covers_it() {
         let steps = manager.adj_rib_out_commit_stats.owed_drain_steps;
         if forced {
             let (reply, mut result) = oneshot::channel();
-            manager.handle_update(RibUpdate::RefreshPeerOutbound { peer, reply });
+            manager.handle_update(RibUpdate::RefreshPeerOutbound {
+                peer,
+                reply,
+                done: None,
+            });
             result.try_recv().unwrap().unwrap();
         } else {
             manager.mark_outbound_dirty(peer);

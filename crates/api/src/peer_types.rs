@@ -796,9 +796,15 @@ pub struct DynamicPeerBounceOutcome {
     /// Per-peer signaling failures (`"<peer>: <error>"`). These peers keep
     /// their running config until they reconnect.
     pub failures: Vec<String>,
-    /// Members of an affected group left running because no configured range
-    /// would accept them into it again.
+    /// Members of a changed group left running because no configured range
+    /// would accept them into it again, each with what it kept:
+    /// `"<peer> (policy)"`.
     pub kept: Vec<String>,
+    /// Members that ended before their reset, whose routes the changed import
+    /// policy withdraws, but the RIB did not confirm it (`"<peer>: <error>"`).
+    pub not_withdrawn: Vec<String>,
+    /// The check for [`Self::kept`] got no answer, so there may be some.
+    pub unchecked: bool,
 }
 
 impl DynamicPeerBounceOutcome {
@@ -812,6 +818,12 @@ impl DynamicPeerBounceOutcome {
     #[must_use]
     pub fn failure_list(&self) -> String {
         first_ten(&self.failures, "; ")
+    }
+
+    /// The first ten [`Self::not_withdrawn`], and how many more there are.
+    #[must_use]
+    pub fn not_withdrawn_list(&self) -> String {
+        first_ten(&self.not_withdrawn, "; ")
     }
 }
 
@@ -1299,9 +1311,9 @@ pub enum PeerManagerCommand {
     },
     /// Gracefully reset the live dynamic sessions that the given
     /// `[[dynamic_neighbors]]` ranges would accept again now, so they
-    /// re-accept under the committed runtime config. A group member that no
-    /// configured range would accept into its group again stays up and is
-    /// named in the outcome.
+    /// re-accept under the committed runtime config. A member of `groups`
+    /// that no configured range would accept into its group again stays up
+    /// and is named in the outcome if it does not run the committed config.
     ///
     /// The dynamic counterpart of [`PeerManagerCommand::ApplyPeerReshapeSnapshot`]:
     /// an accepted dynamic peer cannot be delete/re-added (it exists only
@@ -1320,6 +1332,9 @@ pub enum PeerManagerCommand {
         ranges: Vec<DynamicRangeTarget>,
         /// Subset that must purge GR-retained routes rather than gracefully stop.
         purge_ranges: Vec<DynamicRangeTarget>,
+        /// Every peer group whose dynamic members' settings or policies the
+        /// commit changed, whether or not a range uses it.
+        groups: Vec<String>,
         /// Reply returns the per-peer signaling outcome.
         reply: oneshot::Sender<DynamicPeerBounceOutcome>,
     },
