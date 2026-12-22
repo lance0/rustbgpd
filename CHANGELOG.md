@@ -505,6 +505,9 @@ may choose different paths during the upgrade.
   attribute and next-hop changes. `rbgp policy stats` reports a failed
   SIGHUP dataset read or parse (up to 512 bytes). The old snapshot stays
   active. An accepted reload clears the error even if the data is unchanged.
+- `-j --json-version 1` documents now report `format_version` 1.7, because
+  best-path explanations gained the ASPA hop fields. Check the major version,
+  not an exact `1.6`. Neighbor and FlowSpec documents stay at 2.0.
 - `rbgp doctor` and `GetValidationPolicyPosture` report iBGP sessions as
   `NOT_APPLICABLE` for ASPA instead of counting them as missing a policy.
   A fleet with only iBGP sessions stays yellow for ASPA.
