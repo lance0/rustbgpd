@@ -154,6 +154,9 @@ pub struct BumEnforcementEntry {
     /// The only port the row covers, by kernel link name. `None` covers
     /// every CE-facing port of [`Self::bridge`].
     pub port: Option<String>,
+    /// The segment is drained. Its row gives way on a port where another
+    /// segment forwards.
+    pub drained: bool,
 }
 
 /// Desired whole-port attachment-circuit gate for one single-active
@@ -265,6 +268,7 @@ impl BumEnforcementTable {
                 action: BumForwardingAction::from_df_role(role),
                 bridge,
                 port: None,
+                drained: false,
             },
         );
     }
@@ -283,6 +287,7 @@ impl BumEnforcementTable {
         self.insert(esi, vni, DfRole::NonDf, bridge);
         if let Some(entry) = self.entries.get_mut(&BumEnforcementKey { esi, vni }) {
             entry.port = interface;
+            entry.drained = true;
         }
     }
 

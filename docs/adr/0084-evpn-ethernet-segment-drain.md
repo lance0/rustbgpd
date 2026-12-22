@@ -215,9 +215,15 @@ drain reason and through the recovery delay:
   CE-facing port of the member's bridge, the drain suppresses nothing.
 - Without an `interface`, the drain suppresses BUM frames on every CE-facing
   port of the bridge, as an elected non-DF does.
-- A drained single-active segment with an `interface` also keeps its port
-  blocked, as before.
-- If a drained and a forwarding segment share a port, suppression wins.
+- Two segments may name the same `interface` when their VNIs are VLANs of one
+  bridge. Linux flood flags cover the whole port, not one VLAN, so a drained
+  segment does not suppress a port while this PE is DF for a VNI of another
+  segment there. The CE can then receive BUM frames of the drained VLANs twice,
+  but the other segment loses none. Drain both segments, or give each its own
+  port, to avoid that. A lost link drains both. VLANs on the port that belong
+  to no segment do lose BUM frames, as on an elected non-DF.
+- A drained single-active segment with an `interface` still blocks its whole
+  port for all traffic, as before. That includes another segment on that port.
 - Suppression ends when the segment is elected DF again after the last drain
   reason and the DF wait. A daemon that starts with the link down writes it
   again, whatever flags the port still has.
