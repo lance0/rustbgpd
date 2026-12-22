@@ -60,12 +60,17 @@ held='s/Holds = .*/Holds = {"b"}/;s/Passive = .*/Passive = {"b"}/;s/Retimes = .*
 
 # Nothing but timer changes and losses, one event more.
 timers="$(only '"lose"');s/Restarts = .*/Restarts = {}/;s/Admins = .*/Admins = {}/;s/Budget = 2/Budget = 3/"
+# Packets overtake each other. The two properties that then do not hold are
+# not checked.
+overtaken="$(only '"late"');s/Retimes = .*/Retimes = {}/;s/Restarts = .*/Restarts = {}/"
+overtaken+=';/^INVARIANT NoFalseDown/d;/^INVARIANT SlowerWhenAllowed/d'
 
 start accept losses '' Deliver Transmit Timeout Tick Restart Shutdown Enable Retime Lose Cut Mend
 start accept timers "$timers" Retime Lose
 start accept repeats "$(only '"repeat", "forge"');s/Retimes = .*/Retimes = {}/" Repeat Forge
 start accept demand "$(only '"cut"');s/Demands = .*/Demands = {\"b\"}/" Verify
 start accept held "$held" Hold Release
+start accept overtaken "$overtaken" Overtake ArriveLate
 start accept settles "$settles"
 start accept settles-held "$held;$settles"
 
@@ -76,6 +81,7 @@ start reject handshake-timeout FailureOfUp '"report-previous"'
 start reject one-admin-down ShutdownIsNotFailure '"repeat-admin-down"'
 start reject forged-down NoFalseDown '"known-sender"' "$(only '"forge"')"
 start reject unreported-cause OneEvent '"report-cause"'
+start reject late-up ShutdownIsNotFailure '"keep-shutdown"' "$overtaken"
 
 # Made-up faults for the other rules.
 start reject old-discriminator Settles '"forget-discriminator"' "$held;$settles"

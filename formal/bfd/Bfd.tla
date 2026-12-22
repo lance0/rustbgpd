@@ -84,7 +84,8 @@ After(s, got) ==
 \* to send.
 OnPacket(e, s, p) ==
     LET read == [s EXCEPT !.rdisc = p.my, !.rmin = p.rx, !.rdes = p.des,
-                    !.rst = IF e \in Demands THEN p.st ELSE @, !.radmin = p.st = "AdminDown"]
+                    !.rst = IF e \in Demands THEN p.st ELSE @,
+                    !.radmin = p.st = "AdminDown" \/ (@ /\ p.st = "Up" /\ Rule("keep-shutdown"))]
         polled == IF p.f /\ s.poll THEN [InUse(read) EXCEPT !.poll = FALSE] ELSE read
         moved == [polled EXCEPT !.st = After(s, p.st)]
         next == CASE moved.st = s.st -> moved
@@ -337,11 +338,11 @@ Spec == Init /\ [][Next]_vars /\ []<><<left' = left>>_vars
 
 \* ---- Properties ----
 
-\* What the peer manager reads as a failure of the path: a loss of Up, or the
-\* end of the other end's administrative shutdown without a new handshake.
+\* What the peer manager reads as a failure of the path: a loss of Up. An `Up`
+\* after AdminDown used to give a Down event from Down, which also counted.
 Failure(ev) ==
     /\ ev.now = "Down" /\ ~ev.admin
-    /\ ev.was = "Up" \/ ev.was = ev.now \/ ~Rule("report-previous")
+    /\ ev.was = "Up" \/ (ev.was = ev.now /\ ~Rule("keep-shutdown")) \/ ~Rule("report-previous")
 Reported(e) == out[e] # <<>>
 Failed(e) == Reported(e) /\ \E i \in 1..Len(out[e][1].evs) : Failure(out[e][1].evs[i])
 
@@ -354,8 +355,8 @@ NoFalseDown == \A e \in Ends :
 \* A shutdown that the path let through is never reported as a failure.
 ShutdownIsNotFailure == \A e \in Ends :
     Failed(e) /\ end[Peer(e)].st = "AdminDown" => g.broken
-\* A failure is reported only when BGP could rely on the session.
-FailureOfUp == \A e \in Ends : Failed(e) => out[e][1].was = "Up" \/ out[e][1].by
+\* A failure is reported only when the session was Up.
+FailureOfUp == \A e \in Ends : Failed(e) => out[e][1].was = "Up"
 \* One event for each change of the state or of the cause, and none without.
 OneEvent == \A e \in Ends : Reported(e) =>
     out[e][1].evs = IF out[e][1].was # out[e][1].to.now \/ out[e][1].by # out[e][1].to.admin

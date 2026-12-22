@@ -23,7 +23,7 @@ The rules come from RFC 5880.
 
 Both ends follow `rustbgpd-bfd`. The second one may also do what rustbgpd never does itself, because a peer may: change its timers while Up, hold the session down with a requested interval of zero, take the passive role, and use Demand mode.
 
-A packet takes less than one tick. It may be lost or repeated, a direction may go dead and come back, and a sender on the link may forge a packet. Each end may restart with a new discriminator, or shut BFD down and enable it again.
+A packet takes less than one tick. It may be lost, repeated or, in one run, overtaken by later packets, a direction may go dead and come back, and a sender on the link may forge a packet. Each end may restart with a new discriminator, or shut BFD down and enable it again.
 
 | Property | Meaning |
 |---|---|
@@ -34,7 +34,7 @@ A packet takes less than one tick. It may be lost or repeated, a direction may g
 | `SlowUnlessUp` | Unless it is Up, an end neither uses nor advertises an interval below one second. |
 | `PollOnlyWhenUp` | An end polls only while it is Up. No packet is both a Poll and a Final. |
 | `ShutdownIsNotFailure` | If the path works, the other end's shutdown is never reported as a failure, even if one packet is lost. |
-| `FailureOfUp` | A failure is reported only if the session was Up, or if the other end's shutdown permitted BGP without it. |
+| `FailureOfUp` | A failure is reported only if the session was Up. |
 | `OneEvent` | Each change of the state, or of the shutdown as its cause, gives exactly one event with the old and the new state. Nothing else gives one. |
 
 The model ends at the event. What the peer manager does with it is not covered here.
@@ -45,12 +45,13 @@ The model ends at the event. What the peer manager does with it is not covered h
 | `timers`: timer changes and losses only | 3 | 376,656 |
 | `repeats`: repeated and forged packets, restarts and shutdowns between two rustbgpd ends | 2 | 826,327 |
 | `demand`: the other end uses Demand mode; no single losses | 2 | 551,684 |
+| `overtaken`: one packet arrives after any number of later ones; shutdowns between two rustbgpd ends | 2 | 1,239,851 |
 | `held`: the other end is passive and may hold the session down | 2 | 226,068 |
 | `settles`, `settles-held`: `Settles` for `losses` and `held` | 2 | as above |
 
 There is no trace-length cutoff, and the recipe fails if any action is never taken. Two ticks stand for the one-second floor and for a slow interval, one tick for the configured interval.
 
-The recipe then removes one rule at a time through `Dropped`. TLC must report the named property and exit with status 12, or 13 for `Settles`, so a parse error, a timeout or another violation fails the run. The first six were shipped bugs:
+The recipe then removes one rule at a time through `Dropped`. TLC must report the named property and exit with status 12, or 13 for `Settles`, so a parse error, a timeout or another violation fails the run. The first seven were shipped bugs:
 
 | Rule removed | Violates |
 |---|---|
@@ -60,6 +61,7 @@ The recipe then removes one rule at a time through `Dropped`. TLC must report th
 | AdminDown repeats for a detection time | `ShutdownIsNotFailure` |
 | An end in Init or Up accepts a zero Your Discriminator only from the end that it knows | `NoFalseDown` |
 | A shutdown that arrives while the session is already Down is reported | `OneEvent` |
+| An `Up` that arrives after AdminDown does not end the shutdown | `ShutdownIsNotFailure` |
 | A timeout forgets the other end's discriminator | `Settles` |
 | An end that is not Up slows to one packet per second | `SlowUnlessUp` |
 | A slower interval waits for the Final | `SlowerWhenAllowed`, `NoFalseDown` |
@@ -89,7 +91,7 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 
 ## Left out
 
-- Packets that overtake each other. An `Up` that arrives after the same end's AdminDown is reported as a failure of the path, so `ShutdownIsNotFailure` fails with `Faults = {"late"}`. An overtaken Down or Init can also take a session down or up; the RFC gives the receiver no way to tell.
+- `NoFalseDown` and `SlowerWhenAllowed` when packets overtake each other. An overtaken Down or Init can take a session down or up, and the RFC gives the receiver no way to tell.
 - Demand mode at our end. rustbgpd answers Polls but ignores the Demand bit: it keeps sending periodic packets where §6.8.6 tells it to stop. That costs packets and nothing else.
 - Jitter. The model sends as late as the interval allows. With a multiplier of 1 the RFC requires more jitter than rustbgpd applies, but the configuration accepts 2 or more.
 - An end that enables BFD again before its AdminDown has got through. The new session ends the old one's packets, so the other end may time out and report a failure.
