@@ -5,48 +5,73 @@ model=formal/reload/Reload
 # shellcheck source=formal/tlc.sh
 source formal/tlc.sh
 
-# run_tlc NAME CFG-EDIT MODEL-EDIT
+# Two TLC runs at a time. Job control gives each its own process group, so an
+# interrupted recipe stops them.
+set -m
+stop() {
+    for job in $(jobs -rp); do kill -- "-$job" || true; done
+    rm -rf "$work"
+}
+trap stop EXIT
+failed=0
+pids=()
+start() {
+    while (($(jobs -rp | wc -l) >= 2)); do wait -n || true; done
+    "$@" &
+    pids+=($!)
+}
+
+# run_tlc MODULE NAME CFG-EDIT MODEL-EDIT, in a directory of its own.
 run_tlc() {
-    sed "$2" $model.cfg >"$work/Reload.cfg"
-    sed "$3" $model.tla >"$work/Reload.tla"
-    (cd "$work" && timeout 300s java -Djava.io.tmpdir="$work" -Xmx768m -XX:+UseParallelGC -cp "$jar" \
-        tlc2.TLC -workers 2 -cleanup -coverage 60 -config Reload.cfg Reload) >"$work/$1.log" 2>&1
+    mkdir "$work/$2"
+    sed "$3" "formal/reload/$1.cfg" >"$work/$2/$1.cfg"
+    sed "$4" "formal/reload/$1.tla" >"$work/$2/$1.tla"
+    (cd "$work/$2" && timeout --foreground 300s java -Djava.io.tmpdir="$work/$2" -Xmx768m -XX:+UseParallelGC \
+        -XX:ParallelGCThreads=2 -cp "$jar" tlc2.TLC -workers 4 -cleanup -coverage 60 -config "$1.cfg" "$1") \
+        >"$work/$2/log" 2>&1
 }
+# accept MODULE NAME CFG-EDIT [ACTION...]. Coverage counts every action of
+# Next as new:generated; each ACTION must have been taken.
 accept() {
-    run_tlc "$1" "$2" '' || { cat "$work/$1.log"; echo "$1: failed" >&2; exit 1; }
-    echo "Passed: $1"
-    grep -E 'distinct states found, 0 states|Finished in' "$work/$1.log"
+    local log=$work/$2/log
+    run_tlc "$1" "$2" "$3" '' || { cat "$log"; echo "$2: failed" >&2; exit 1; }
+    for action in "${@:4}"; do
+        grep -Eq "^<$action line .*>: [0-9]+:[1-9][0-9]*$" "$log" ||
+            { echo "$2: $action was never taken" >&2; exit 1; }
+    done
+    echo "Passed: $2, $(grep -Eo '[0-9]+ distinct states' "$log" | tail -1), $(grep -Eo 'Finished in .* at' "$log")"
 }
-accept two-sessions ''
-accept two-reloads 's/{a, b}/{a}/;/^SYMMETRY/d;s/MaxGen = 1/MaxGen = 2/'
-
-# Coverage counts every action of Next as new:generated.
-for action in Begin Reject TakeHold OpenGate InstallChain Publish HotUpdate RemovePeer \
-    ReplacePeer AddPeer Advance Commit CloseGate Fail UndoSession UndoFails UndoContents UndoAdvance \
-    Release FailStop Down Reconnect Accept Rebind; do
-    grep -Eq "^<$action line .*>: [0-9]+:[1-9][0-9]*$" "$work/two-sessions.log" ||
-        { echo "$action: never taken" >&2; exit 1; }
-done
-echo 'Every action was taken'
-
-# reject NAME INVARIANT CFG-EDIT MODEL-EDIT checks that invariant alone. A
-# parse error, timeout or other violation is not a counterexample to it. TLC
+# reject MODULE NAME INVARIANT CFG-EDIT MODEL-EDIT checks that invariant alone.
+# A parse error, timeout or other violation is not a counterexample to it. TLC
 # 1.7.4 returns 12 for a safety violation.
 reject() {
-    local status=0
-    run_tlc "$1" "/^INVARIANT/{/ $2\$/!d};$3" "$4" || status=$?
-    if [[ -n $4 ]] && cmp -s "$work/Reload.tla" $model.tla; then
-        echo "$1: the edit changed nothing" >&2
+    local status=0 log=$work/$2/log
+    run_tlc "$1" "$2" "/^INVARIANT/{/ $3\$/!d};$4" "$5" || status=$?
+    if [[ -n $5 ]] && cmp -s "$work/$2/$1.tla" "formal/reload/$1.tla"; then
+        echo "$2: the edit changed nothing" >&2
         exit 1
     fi
-    if [[ $status != 12 ]] || ! grep -Fxq "Error: Invariant $2 is violated." "$work/$1.log"; then
-        cat "$work/$1.log"
-        echo "$1: expected $2 counterexample (exit 12), got exit $status" >&2
+    if [[ $status != 12 ]] || ! grep -Fxq "Error: Invariant $3 is violated." "$log"; then
+        cat "$log"
+        echo "$2: expected $3 counterexample (exit 12), got exit $status" >&2
         exit 1
     fi
-    echo "Counterexample: $1 ($2)"
+    echo "Counterexample: $2 ($3)"
 }
-drop() { reject "without-$1" "$2" "s/Dropped = {}/Dropped = {\"$1\"}/" ''; }
+
+one='s/{a, b}/{a}/;/^SYMMETRY/d'
+two_reloads="$one;s/MaxGen = 1/MaxGen = 2/"
+start accept Reload two-sessions '' \
+    Begin Reject TakeHold OpenGate InstallChain Publish HotUpdate RemovePeer ReplacePeer AddPeer \
+    Advance Commit CloseGate Fail UndoSession UndoFails UndoContents UndoAdvance \
+    Release FailStop Down Reconnect Accept Rebind
+start accept Reload two-reloads "$two_reloads"
+start accept Datasets one-dataset-set '' \
+    Reload Lock Save Odd Store Even Clear Start LoadPrior LoadCurrent Finish Retry
+
+# The faults below need one session, unless they name a wider bound.
+# drop RULE INVARIANT [CFG-EDIT]
+drop() { start reject Reload "without-$1-$2" "$2" "${3-$one};s/Dropped = {}/Dropped = {\"$1\"}/" ''; }
 drop continuing-unchanged Paired
 drop continuing-unchanged NoFlap
 drop retiring-gate Paired
@@ -61,40 +86,29 @@ drop stop-when-stuck Loaded
 drop stop-when-stuck Paired
 # The order before these rules: one gate, installed first and restored first,
 # and contents always stored into the live handle.
-reject former-order Paired 's/Dropped = {}/Dropped = {"continuing-unchanged", "retiring-gate", "both-gates", "rebind-keeps-gate", "gate-restored-last", "contents-after-sessions"}/' ''
+start reject Reload former-order Paired "$one;"'s/Dropped = {}/Dropped = {"continuing-unchanged", "retiring-gate", "both-gates", "rebind-keeps-gate", "gate-restored-last", "contents-after-sessions"}/' ''
 
-reject no-hold-for-live-settings Paired '' 's/^HotHolds == .*/HotHolds == {}/'
-reject rebind-not-deferred Paired '' 's/<<sess\[s\].knob, sess\[s\].shape>> # <<c.knob, c.shape>> ->/FALSE ->/'
-reject waiting-port-misjudged Paired 's/{a, b}/{a}/;/^SYMMETRY/d;s/MaxGen = 1/MaxGen = 2/' \
-    's/<<sess\[s\].knob, sess\[s\].shape>> # <<c.knob, c.shape>> ->/<<old.knob, old.shape>> # <<c.knob, c.shape>> ->/'
-reject dynamic-not-deferred Paired '' '/^Plan(/i\NoDefer == FALSE
+# fault NAME INVARIANT MODEL-EDIT [CFG-EDIT]
+fault() { start reject Reload "$1" "$2" "${4-$one}" "$3"; }
+fault no-hold-for-live-settings Paired 's/^HotHolds == .*/HotHolds == {}/'
+fault rebind-not-deferred Paired 's/<<sess\[s\].knob, sess\[s\].shape>> # <<c.knob, c.shape>> ->/FALSE ->/'
+fault waiting-port-misjudged Paired \
+    's/<<sess\[s\].knob, sess\[s\].shape>> # <<c.knob, c.shape>> ->/<<old.knob, old.shape>> # <<c.knob, c.shape>> ->/' "$two_reloads"
+fault dynamic-not-deferred Paired '/^Plan(/i\NoDefer == FALSE
 s/\[\] Deferred(s, c, hotGroup) ->/[] NoDefer ->/'
-reject hold-ends-on-reconnect Paired '' "/^Reconnect(s)/,/^\$/{s/up = TRUE\\]/&  \\/\\\\ holds' = holds \\\\ {s}/;s/gate, holds, swap/gate, swap/}"
-reject release-before-unwind Paired '' "/^Fail ==/,/^\$/{s/outcome' = \"undone\"/& \\/\\\\ holds' = {}/;s/plan, holds, swap/plan, swap/}"
-reject unwind-skips-settings RolledBack '' 's/phase = "undoHot" -> .*/phase = "undoHot" -> FALSE/'
-reject addition-forgotten Applied '' 's/old.roster -> "add"$/old.roster -> "none"/'
-reject hold-kept HoldReleased '' "s/holds' = {}/holds' = holds/"
-reject unwind-stalls Progress '' 's/^    \/\\ pc \\in Unwinding \/\\ todo = {}/    \/\\ pc \\in Unwinding \\ {"undoAdd"} \/\\ todo = {}/'
+fault hold-ends-on-reconnect Paired "/^Reconnect(s)/,/^\$/{s/up = TRUE\\]/&  \\/\\\\ holds' = holds \\\\ {s}/;s/gate, holds, swap/gate, swap/}"
+fault release-before-unwind Paired "/^Fail ==/,/^\$/{s/outcome' = \"undone\"/& \\/\\\\ holds' = {}/;s/plan, holds, swap/plan, swap/}"
+fault unwind-skips-settings RolledBack 's/phase = "undoHot" -> .*/phase = "undoHot" -> FALSE/'
+fault addition-forgotten Applied 's/old.roster -> "add"$/old.roster -> "none"/'
+fault hold-kept HoldReleased "s/holds' = {}/holds' = holds/"
+fault unwind-stalls Progress 's/^    \/\\ pc \\in Unwinding \/\\ todo = {}/    \/\\ pc \\in Unwinding \\ {"undoAdd"} \/\\ todo = {}/'
 
-# Known counterexample: datasets are published and read one handle at a time.
-# Storing or loading both at once is not enough on its own; both are needed.
-datasets() {
-    local status=0
-    sed "s/PublishTogether = .*/PublishTogether = $1/;s/PinTogether = .*/PinTogether = $2/" \
-        formal/reload/Datasets.cfg >"$work/Datasets.cfg"
-    cp formal/reload/Datasets.tla "$work/"
-    (cd "$work" && timeout 60s java -Djava.io.tmpdir="$work" -Xmx256m -cp "$jar" \
-        tlc2.TLC -workers 1 -cleanup -config Datasets.cfg Datasets) >"$work/datasets.log" 2>&1 || status=$?
-    if [[ $status != "$3" ]] || { [[ $3 == 12 ]] &&
-        ! grep -Fxq 'Error: Invariant OneVersion is violated.' "$work/datasets.log"; }; then
-        cat "$work/datasets.log"
-        echo "datasets $1 $2: expected exit $3, got $status" >&2
-        exit 1
-    fi
-}
-datasets FALSE FALSE 12
-echo 'Known counterexample: two datasets changed in place (OneVersion)'
-datasets TRUE FALSE 12
-datasets FALSE TRUE 12
-datasets TRUE TRUE 0
-echo 'Passed: publishing and reading both datasets together'
+# Two reloads of the datasets are enough for every fault.
+datasets() { start reject Datasets "datasets-without-$1" "$2" "s/MaxReload = 3/MaxReload = 2/;s/Dropped = {}/Dropped = {\"$1\"}/" ''; }
+for rule in one-set one-frame prior save-before-odd clear-after-even clear recheck counting-version; do
+    datasets "$rule" OneVersion
+done
+datasets read-while-odd NeverWaits
+
+for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+exit "$failed"

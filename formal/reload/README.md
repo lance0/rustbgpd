@@ -1,8 +1,8 @@
 # Reload generation model
 
-Run `just check-reload-model` from the repository root to check the [reload model](Reload.tla). It asks one question: while a reload replaces export policy, dataset contents, conditional advertisements and session settings in separate steps, can a live session ever export under a mix of the old and new configuration? This is a local check, not a CI gate.
+Run `just check-reload-model` from the repository root to check the [reload model](Reload.tla) and the smaller [dataset model](Datasets.tla). The first asks one question: while a reload replaces export policy, dataset contents, conditional advertisements and session settings in separate steps, can a live session ever export under a mix of the old and new configuration? This is a local check, not a CI gate.
 
-Use Java (tested with OpenJDK 21), Bash and GNU coreutils. The recipe downloads TLA+ tools 1.7.4 once and verifies the pinned SHA-256, or uses `TLA2TOOLS_JAR` offline with the same check. Each TLC run has two workers, a 768 MiB heap and a 300-second timeout. The whole recipe takes about ten minutes.
+Use Java (tested with OpenJDK 21), Bash and GNU coreutils. The recipe downloads TLA+ tools 1.7.4 once and verifies the pinned SHA-256, or uses `TLA2TOOLS_JAR` offline with the same check. Two TLC runs go at a time, each with four workers, a 768 MiB heap and a 300-second timeout. The whole recipe takes about two minutes on a machine with eight free cores.
 
 ## What is checked
 
@@ -20,7 +20,7 @@ Each session runs one tuple: export chain, the dataset contents its chain and it
 
 TLC explores two sessions through one reload (6,090,967 distinct states, up to swapping the two) and one session through two reloads (7,880,868). The recipe fails if any action is never taken. These are the only bounds; there is no trace-length cutoff.
 
-The recipe then removes one rule at a time, through `Dropped` or by editing a temporary copy. It checks only the named invariant, and TLC must report it and exit with status 12, so a parse error, a timeout or another violation fails the run.
+The recipe then removes one rule at a time, through `Dropped` or by editing a temporary copy. It checks only the named invariant, and TLC must report it and exit with status 12, so a parse error, a timeout or another violation fails the run. One session is enough to find every one of these faults, so these runs use that bound.
 
 | Rule removed | Violates |
 |---|---|
@@ -45,9 +45,28 @@ The recipe then removes one rule at a time, through `Dropped` or by editing a te
 | Hold is released at the end | `HoldReleased` |
 | Rollback continues past the added sessions | `Progress` |
 
-## Known counterexample
+## Datasets that change together
 
-[Datasets](Datasets.tla) models two datasets that change in place in one reload. The code publishes one handle after another, and an evaluation loads them one after another, so a policy that reads both can combine the old contents of one with the new contents of the other. A route that both configurations deny can then be announced until the refresh that follows withdraws it. TLC must report the `OneVersion` violation. It must also report one when only the publication or only the load covers both datasets, and none when both do. When the code changes, update the module and require it to pass.
+`Reload` gives dataset contents one version that changes in a single step. [Datasets](Datasets.tla) checks that step for a policy that reads two datasets. A reload or its rollback publishes all the datasets it changes as one set: it saves each prior snapshot, makes a shared version odd, stores the new snapshots, makes the version even and clears the priors. An evaluation loads the version, one snapshot per dataset and the version again. Under an odd version it uses the priors, and it starts over if the version moved.
+
+| Invariant | Meaning |
+|---|---|
+| `OneVersion` | A finished evaluation read the contents of one configuration, and none older than the one in place when it started. |
+| `NeverWaits` | An evaluation can take a step in every state, so a publication that stops halfway does not block it. |
+
+TLC explores one evaluation against three reloads (339,744 distinct states). Each reload changes any of the two datasets and a third that the policy does not read. With two reloads, each of these faults must be found:
+
+| Rule removed | Violates |
+|---|---|
+| A reload publishes its datasets as one set, not one after another | `OneVersion` |
+| An evaluation validates its datasets together, not one by one | `OneVersion` |
+| An evaluation uses the priors under an odd version | `OneVersion` |
+| Priors are saved before the version becomes odd | `OneVersion` |
+| Priors are cleared only after the version is even again | `OneVersion` |
+| Priors are cleared at all | `OneVersion` |
+| An evaluation checks the version again after its loads | `OneVersion` |
+| The version counts publications instead of only marking one | `OneVersion` |
+| An evaluation may start under an odd version | `NeverWaits` |
 
 ## Action map
 
@@ -62,8 +81,7 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 | `OpenGate` | `conditional_set_with_bindings`, `pair_gates` and `install_conditional_advertisements` in `src/peer_manager/conditional.rs` |
 | `InstallChain` | `apply_resolved_policy_snapshot_nested` in `src/peer_manager/policy.rs` |
 | `Frozen` | `retirement_copy` in `crates/policy/src/datasets.rs` |
-| `Publish`, and `Publish` in `Datasets` | `PreparedDatasetGeneration::publish` and `StagedDatasetCommit::commit` in `src/config/mod.rs` |
-| `Pin` in `Datasets` | `pin_datasets` in `crates/policy/src/eval.rs` |
+| `Publish` | `PreparedDatasetGeneration::publish` and `StagedDatasetCommit::commit` in `src/config/mod.rs` |
 | `HotUpdate` | `hot_update_peer_in_place_owned_inner` in `src/peer_manager/lifecycle.rs` |
 | `RemovePeer` | `detach_peer_for_delete` and `delete_detached_peers` in `src/peer_manager/lifecycle.rs` |
 | `ReplacePeer` | `apply_peer_reshape_snapshot_classified` in `src/peer_manager/lifecycle.rs` |
@@ -74,6 +92,10 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 | `FailStop` | `ReloadGenerationOutcome::CompensationAmbiguous` |
 | `Down`, `Reconnect`, `Accept` | session events outside the generation |
 | `Rebind` | `run_due_reconciles` in `src/peer_manager/mod.rs`; `reconcile_unnumbered` and `install_binding_gate` in `src/peer_manager/unnumbered.rs` |
+| `Reload` in `Datasets` | `StagedDatasetCommit::commit` and `DatasetRollback::restore` in `src/config/mod.rs`; `DatasetHandle::refresh_batch` in `crates/policy/src/datasets.rs` |
+| `Lock`, `Save`, `Odd`, `Store`, `Even`, `Clear` in `Datasets` | `DatasetHandle::publish` in `crates/policy/src/datasets.rs` |
+| `Start`, `Finish`, `Retry` in `Datasets` | `consistent` in `crates/policy/src/datasets.rs`; `CompiledChain::pin_datasets` in `crates/policy/src/eval.rs` |
+| `LoadPrior`, `LoadCurrent` in `Datasets` | `DatasetHandle::pin_at` in `crates/policy/src/datasets.rs` |
 
 ## Left out
 
@@ -82,6 +104,7 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 - Catalog edits, config transactions and peer group changes, which use the same gate-then-chain order.
 - Condition observation and settle time of conditional advertisements. The gate is one versioned value plus the contents that its `advertise_policy` or `condition_policy` reads. After contents change in place, the code keeps a condition's last decision until it observes the condition again and `settle_time` passes; the model applies the new contents at once.
 - Batching of the policy walk. Sessions take their chains one at a time in any order, which allows every batch order.
-- Several datasets changing in one reload. `Reload` gives contents one version that changes in a single step; see the known counterexample above.
+- Contents that change in place between two evaluations for one export. The code evaluates each conditional advertisement and the export chain separately, and each reads its own set of datasets. If a publication lands between them, a route that both configurations hold back can be sent until the refresh after the reload withdraws it. `Reload` publishes contents to a session's gate and chain in a single step and does not show this.
+- Memory ordering. `Datasets` makes every load and store atomic and visible at once; it checks the order of the steps, not the fences in the code.
 - A closing gate install that fails and is retried later. The code keeps both gates until the retry; the model closes them before the generation ends.
 - Time, and progress under a RIB that never replies.
