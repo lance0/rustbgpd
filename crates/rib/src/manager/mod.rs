@@ -7504,7 +7504,10 @@ impl RibManager {
                     }
                 });
             }
-            RibUpdate::BeginClose => self.begin_outbound_close(),
+            RibUpdate::BeginClose { reply } => {
+                self.begin_outbound_close();
+                let _ = reply.send(());
+            }
             RibUpdate::InjectEvpn {
                 route,
                 origin,

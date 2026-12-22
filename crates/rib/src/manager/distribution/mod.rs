@@ -14755,8 +14755,8 @@ impl RibManager {
                     {
                         self.set_selection_partial_caught_up(peer, false);
                     }
-                    // A drain never runs a peer's resync: its callers skip
-                    // dirty and forced peers.
+                    // A drain never runs a peer's resync, even when the
+                    // close flush checks a dirty receiver's sent rows.
                     // A parked member or a dirty ungrouped ORR peer waiting
                     // for its resync tick still has exact Adj-RIB-Out
                     // admission. For a dirty ORR peer in an ordinary change
