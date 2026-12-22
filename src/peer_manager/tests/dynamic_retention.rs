@@ -82,11 +82,24 @@ fn manager_on_metrics(rib_tx: mpsc::Sender<RibUpdate>, metrics: BgpMetrics) -> P
 }
 
 /// Accept `addr` through the real inbound path. Returns the client end,
-/// which must stay open.
+/// which must stay open. When the peer's session answers the state query too
+/// late, the manager drops the connection; connect again then, as a peer does.
 async fn accept_at(mgr: &mut PeerManager, addr: IpAddr) -> TcpStream {
-    let (server, client) = localhost_inbound_stream().await;
-    mgr.handle_inbound(server, sock(addr), None, None).await;
-    client
+    let sessions = |mgr: &PeerManager| {
+        mgr.peers.get(&key(addr)).map(|member| {
+            let candidate = member.pending_inbound.as_ref();
+            (member.session_id(), candidate.map(|c| c.session_id))
+        })
+    };
+    loop {
+        let before = sessions(mgr);
+        let started = tokio::time::Instant::now();
+        let (server, client) = localhost_inbound_stream().await;
+        mgr.handle_inbound(server, sock(addr), None, None).await;
+        if started.elapsed() < super::super::PEER_QUERY_TIMEOUT || sessions(mgr) != before {
+            return client;
+        }
+    }
 }
 
 async fn accept(mgr: &mut PeerManager) -> TcpStream {
@@ -1007,12 +1020,13 @@ async fn helper_only_member_is_retained_from_its_sessions_own_end() {
 
 /// The member's OPEN from `asn`: graceful restart for IPv4 unicast with the
 /// N bit, so its end is a restart whether its transport fails or its hold
-/// timer expires (RFC 8538), and a 3 s hold time.
+/// timer expires (RFC 8538). The members here send no `KEEPALIVE` once
+/// Established, so the hold time outlasts a pause of the test.
 fn restarting_open(asn: u32) -> OpenMessage {
     OpenMessage {
         version: 4,
         my_as: u16::try_from(asn).unwrap(),
-        hold_time: 3,
+        hold_time: 90,
         bgp_identifier: Ipv4Addr::new(10, 0, 0, 2),
         capabilities: vec![
             Capability::MultiProtocol {
@@ -1146,7 +1160,9 @@ pub(super) async fn member_with_held_end() -> (
     let fleet = rustbgpd_rib::ingest_budget::FleetIngest::with_rows(HELD_ROWS);
     let mut mgr = manager_on(rib_tx.clone()).with_fleet_ingest(fleet.clone());
     let mut client = accept(&mut mgr).await;
-    establish_restarting(&mut mgr, &mut client).await;
+    let mut open = restarting_open(MEMBER_ASN);
+    open.hold_time = 3;
+    establish_with_open(&mut mgr, &mut client, MEMBER, open).await;
     let peer = mgr.peers[&key(MEMBER)]
         .transport_config
         .rib_peer
