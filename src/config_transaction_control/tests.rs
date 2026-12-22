@@ -1912,7 +1912,8 @@ async fn fake_typed_transaction_manager_actor(
             rx.close();
         }
         match command {
-            InternalCommand::SequentialCatalogDelete { .. } => {
+            InternalCommand::PendingStops { .. }
+            | InternalCommand::SequentialCatalogDelete { .. } => {
                 panic!("unexpected sequential reload deletion")
             }
             InternalCommand::PlanTransactionConfig {
@@ -2285,6 +2286,20 @@ import_policy_chain = ["f"]
     ))
 }
 
+/// Run a transaction with the `save` that answers its file event. A refused
+/// transaction sends no such event and ends without the save.
+pub(crate) async fn with_save<T>(
+    transaction: impl Future<Output = T>,
+    save: impl Future<Output = ()>,
+) -> T {
+    let mut transaction = Box::pin(transaction);
+    tokio::pin!(save);
+    tokio::select! {
+        result = &mut transaction => result,
+        () = &mut save => transaction.await,
+    }
+}
+
 /// Exercise the actual planner, stage, apply and persistence boundary with a
 /// peer manager whose dynamic session has already gone idle.
 pub(crate) async fn apply_live_policy_test_transaction(
@@ -2319,7 +2334,7 @@ pub(crate) async fn apply_live_policy_test_transaction(
             ack.fail_write("test refused persistence");
         }
     };
-    let (result, ()) = tokio::join!(apply, save);
+    let result = with_save(apply, save).await;
     if persist {
         let response = result.unwrap();
         assert!(response.human_text.contains("live policy-impact"));
@@ -2377,7 +2392,7 @@ where
             "test refused persistence".to_string(),
         ));
     };
-    let (result, ()) = tokio::join!(apply, save);
+    let result = with_save(apply, save).await;
     result.unwrap_err()
 }
 
@@ -4470,7 +4485,8 @@ families = ["ipv4_unicast"]
     tokio::spawn(async move {
         while let Some(command) = internal_rx.recv().await {
             match command {
-                InternalCommand::SequentialCatalogDelete { .. } => {
+                InternalCommand::PendingStops { .. }
+                | InternalCommand::SequentialCatalogDelete { .. } => {
                     panic!("unexpected sequential reload deletion")
                 }
                 InternalCommand::PlanTransactionConfig {
@@ -14711,4 +14727,18 @@ async fn a_lost_policy_rollback_reaches_the_snapshot_restore() {
         rollback_live_policy_and_snapshot(&live, &internal, Vec::new(), token, error).await
     });
     assert!(failed.await);
+}
+
+#[test]
+fn an_unconfirmed_withdrawal_is_not_reported_as_an_unconfirmed_reset() {
+    let bounce = DynamicPeerBounceOutcome {
+        not_withdrawn: vec!["127.0.0.7: no answer".to_string()],
+        ..Default::default()
+    };
+    let [sentence] = &not_reset(&bounce)[..] else {
+        panic!("one sentence");
+    };
+    assert!(sentence.contains("routes of 1 dynamic session(s) that ended"));
+    assert!(sentence.contains("127.0.0.7: no answer"), "{sentence}");
+    assert!(!sentence.contains("old config"), "{sentence}");
 }

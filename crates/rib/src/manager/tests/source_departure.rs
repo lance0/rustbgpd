@@ -368,6 +368,11 @@ pub(in crate::manager) fn max_selection_work() -> usize {
     MAX_SELECTION.get()
 }
 
+/// Prefixes submitted to selection on this thread so far.
+pub(in crate::manager) fn selection_work() -> usize {
+    INPUT_WORK.get()[1]
+}
+
 pub(in crate::manager) fn count_selection(prefixes: usize) {
     let [visits, selected] = INPUT_WORK.get();
     INPUT_WORK.set([visits, selected + prefixes]);
