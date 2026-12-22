@@ -994,6 +994,26 @@ async fn confirmed_end_clears_a_dormant_retained_rollback_mark() {
     rib.abort();
 }
 
+/// A restore whose retained-route settlement fails leaves imports unknown, so
+/// the conditional gates stay as installed.
+#[tokio::test]
+async fn failed_import_settlement_in_a_restore_fences_conditional_gates() {
+    let (mut mgr, _, rib) = fixture().await;
+    let _client = accept(&mut mgr).await;
+    let staged = mgr.current_config.clone();
+    let rollback = mgr
+        .stage_transaction_config(staged, crate::peer_manager::TransactionConfigScope::Full)
+        .await
+        .unwrap();
+    let retained = mgr.retained_dynamic.get_mut(&key(MEMBER)).unwrap();
+    retained.theirs = true;
+    retained.rollback_purge = true;
+    mgr.rib_tx = mpsc::channel(1).0;
+    mgr.restore_transaction_config(rollback).await.unwrap_err();
+    assert!(mgr.conditional_reconcile_fenced);
+    rib.abort();
+}
+
 #[tokio::test]
 async fn failed_publish_keeps_routes_when_the_import_policy_did_not_change() {
     let (mut mgr, _, rib) = manager_with_rib();

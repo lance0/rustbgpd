@@ -4635,6 +4635,9 @@ pub enum RibUpdate {
     InstallConditionalAdvertisements {
         /// The complete set to install.
         set: crate::ConditionalAdvertisementSet,
+        /// Displaced configured names and their private copies. Preserve
+        /// the prior applied decisions until the closing install.
+        prior_gates: std::collections::BTreeMap<Arc<str>, Arc<str>>,
         /// Datasets the same generation publishes after this install. A new
         /// or changed definition whose `condition_policy` reads one is held
         /// until the re-observation after the publish.

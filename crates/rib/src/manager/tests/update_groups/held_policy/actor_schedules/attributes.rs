@@ -107,6 +107,7 @@ fn leave_group(m: &mut RibManager, peer: PeerId, order: Order) {
                         .into_iter()
                         .collect(),
                 },
+                prior_gates: std::collections::BTreeMap::new(),
                 swapping_datasets: vec![],
                 reply,
             });

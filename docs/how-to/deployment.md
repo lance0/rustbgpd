@@ -113,6 +113,7 @@ share/systemd/rustbgpd.service          hardened systemd unit
 share/systemd/rustbgpd@.service         opt-in per-handle systemd unit
 share/systemd/rustbgpd-dataplane.conf   opt-in CAP_NET_ADMIN drop-in
 share/systemd/rustbgpd-unnumbered.conf  opt-in CAP_NET_RAW drop-in
+share/systemd/rustbgpd-container.service host-network container unit
 share/monitoring/rustbgpd-overview.json Grafana overview dashboard
 share/monitoring/rustbgpd-evpn.json     Alpha EVPN Grafana dashboard
 share/monitoring/rustbgpd-alerts.yml    Prometheus alert rules
@@ -358,7 +359,10 @@ sudo systemctl enable --now rustbgpd
 The kernel-dataplane capability drop-in ships as documentation at
 `/usr/share/doc/rustbgpd/examples/rustbgpd-dataplane.conf`; copy it
 into `/etc/systemd/system/rustbgpd.service.d/` only for deployments
-that program the kernel (see below). `/etc/rustbgpd` is packaged as
+that program the kernel (see below). The host-network container unit ships
+as documentation at
+`/usr/share/doc/rustbgpd/examples/rustbgpd-container.service`.
+`/etc/rustbgpd` is packaged as
 `0750 rustbgpd:rustbgpd` (owned by the service user, with no group or
 other write) because the commit-confirmed v3 journal requires a private
 daemon-owned parent directory (`uid == euid`, `mode & 0o022 == 0`), and
@@ -377,7 +381,9 @@ disables `rustbgpd` and every `rustbgpd@` instance before the binaries are
 deleted, so the unit's `ExecStopPost` still releases any EVPN core-isolation
 links. The stop is graceful and withdraws the daemon's routes from its peers.
 `/var/lib/rustbgpd` and the `rustbgpd` user are kept; `purge` also deletes
-`/etc/rustbgpd/config.toml` on Debian and Ubuntu.
+`/etc/rustbgpd/config.toml` on Debian and Ubuntu. On RPM systems, removal
+renames an edited config to `/etc/rustbgpd/config.toml.rpmsave`; rename it back
+if you install the package again and want to keep it.
 
 ### Switching from a tarball install to the package
 
@@ -1035,20 +1041,111 @@ access, with no symlinks or untrusted writable ancestors; see
 [Unix socket path integrity](../reference/security.md#unix-socket-path-integrity).
 
 **Upgrading from the root host-network recipe.** Earlier host-network
-guidance required a root-owned state directory. Stop the old container. If
-you used the systemd unit with `/etc/rustbgpd/rustbgpd-container.env`, move
-that file out of the daemon-owned tree first, then make both host directories
-and the config file owned by uid/gid 999 before starting the new recipe:
+guidance required a root-owned state directory and ran the container as root.
+The new recipe runs the daemon as uid/gid 999 and restricts the container
+filesystem: the config and state directories must be owned by that uid. The
+unit file also changed, so replace it before restarting.
 
-```sh
-sudo install -d -m 0755 /etc/default
-sudo install -o root -g root -m 0644 /etc/rustbgpd/rustbgpd-container.env \
-  /etc/default/rustbgpd-container
-sudo rm /etc/rustbgpd/rustbgpd-container.env
-sudo chown -R 999:999 /etc/rustbgpd /var/lib/rustbgpd
-```
+For a systemd-supervised container, follow these steps in order:
 
-The same ownership then works for bridge and host networking.
+1. Stop the service:
+
+   ```sh
+   sudo systemctl stop rustbgpd-container
+   ```
+
+2. Move the environment file out of `/etc/rustbgpd`, keeping it root-owned:
+
+   ```sh
+   sudo install -d -m 0755 /etc/default
+   sudo install -o root -g root -m 0644 \
+     /etc/rustbgpd/rustbgpd-container.env /etc/default/rustbgpd-container
+   ```
+
+3. Remove the old environment file:
+
+   ```sh
+   sudo rm /etc/rustbgpd/rustbgpd-container.env
+   ```
+
+   Then set `RUSTBGPD_IMAGE` in `/etc/default/rustbgpd-container` to the
+   release you are installing. Image tags omit the leading `v`:
+
+   ```sh
+   sudo sed -i 's|^RUSTBGPD_IMAGE=.*|RUSTBGPD_IMAGE=ghcr.io/lance0/rustbgpd:<version>|' \
+     /etc/default/rustbgpd-container
+   ```
+
+4. Give the config and state directories to uid/gid 999:
+
+   ```sh
+   sudo chown -R 999:999 /etc/rustbgpd /var/lib/rustbgpd
+   ```
+
+5. Install the new unit file. From v0.89.0 the release tarball carries it at
+   `share/systemd/rustbgpd-container.service` (the `.deb` and `.rpm` also ship
+   it as documentation at
+   `/usr/share/doc/rustbgpd/examples/rustbgpd-container.service`). Extract
+   that file from the tarball you are installing and install it; the example
+   below uses `rustbgpd-linux-amd64.tar.gz`:
+
+   ```sh
+   tmp=$(mktemp -d)
+   tar -xzf rustbgpd-linux-amd64.tar.gz -C "$tmp" \
+     share/systemd/rustbgpd-container.service
+   sudo install -m 0644 "$tmp/share/systemd/rustbgpd-container.service" \
+     /etc/systemd/system/rustbgpd-container.service
+   rm -rf "$tmp"
+   ```
+
+   The source tag remains the alternative: install
+   `examples/systemd/rustbgpd-container.service` from a checkout of the
+   release tag, or fetch it directly with `<release-tag>` set to that tag:
+
+   ```sh
+   curl -fsSL -o rustbgpd-container.service \
+     https://raw.githubusercontent.com/lance0/rustbgpd/<release-tag>/examples/systemd/rustbgpd-container.service &&
+     sudo install -m 0644 rustbgpd-container.service /etc/systemd/system/
+   ```
+
+   If you edited the old installed unit instead of replacing it, change
+   `EnvironmentFile=/etc/rustbgpd/rustbgpd-container.env` to
+   `EnvironmentFile=/etc/default/rustbgpd-container`; change
+   `--user=root` to `--user=0:0` and add `--cap-add=SETUID`,
+   `--cap-add=SETGID`, `--cap-add=SETPCAP`, and
+   `--cap-add=DAC_OVERRIDE`; then add `--entrypoint=/usr/bin/setpriv` and
+   insert `--reuid=999 --regid=999 --clear-groups --inh-caps=-all,+net_bind_service --ambient-caps=-all,+net_bind_service --bounding-set=-all,+net_bind_service --no-new-privs --`
+   immediately before `rustbgpd ${RUSTBGPD_CONFIG_FILE}`. Keep any local
+   additions such as `NET_ADMIN`/`NET_RAW` in both the `--cap-add` flags and
+   all three `setpriv` capability lists as described below.
+
+6. Reload systemd so it reads the replaced unit, then start the service:
+
+   ```sh
+   sudo systemctl daemon-reload
+   sudo systemctl start rustbgpd-container
+   ```
+
+7. Check that the daemon runs as uid/gid 999 and retained only the capabilities
+   the recipe grants (default control-plane recipe):
+
+   ```sh
+   docker exec rustbgpd sh -c \
+     'grep -E "^(Uid|Gid|CapEff|NoNewPrivs)" /proc/1/status'
+   ```
+
+   Expect `Uid: 999`, `Gid: 999`, `CapEff: 0000000000000400` (`0x400`,
+   `NET_BIND_SERVICE`), and `NoNewPrivs: 1`. Add the `NET_ADMIN` (`0x1400`)
+   and `NET_RAW` (`0x2400`) bits if you enabled those recipes below. If it
+   does not start, check `journalctl -u rustbgpd-container` and
+   `docker logs rustbgpd`.
+
+If you run `docker run` by hand instead of the unit, stop and remove the old
+container, run the step 4 `chown`, and start the new
+[host-network command](#host-networking-and-privileged-bgp-ports) with the
+new image tag; there is no environment file or unit to install.
+
+The same uid-999 ownership then works for bridge and host networking.
 
 The recipe does not change the host's low-port sysctl; if changing
 `net.ipv4.ip_unprivileged_port_start` is part of a separately managed host
@@ -1068,6 +1165,71 @@ container and `+net_raw` in all three `setpriv` capability lists, even when
 `router_advertisements = false`. Its daemon capability sets contain exactly
 `NET_BIND_SERVICE|NET_RAW` (`0x2400`). Add both when both apply. Static
 link-local neighbors with an explicit address do not need `NET_RAW`.
+
+**Going back to v0.88.0.** The v0.88.0 unit reads the old environment file and
+runs the container as root (`--user=root`). It cannot read the uid-999-owned
+`0600` config produced by the new recipe and does not use `setpriv`. To revert
+a systemd-supervised host-network container:
+
+1. Stop the service:
+
+   ```sh
+   sudo systemctl stop rustbgpd-container
+   ```
+
+2. Restore the old environment file from the new location and remove the new
+   file:
+
+   ```sh
+   sudo install -o root -g root -m 0644 \
+     /etc/default/rustbgpd-container /etc/rustbgpd/rustbgpd-container.env
+   sudo rm /etc/default/rustbgpd-container
+   ```
+
+   Then select the v0.88.0 image, or the newer one starts again:
+
+   ```sh
+   sudo sed -i 's|^RUSTBGPD_IMAGE=.*|RUSTBGPD_IMAGE=ghcr.io/lance0/rustbgpd:0.88.0|' \
+     /etc/rustbgpd/rustbgpd-container.env
+   ```
+
+3. Return the config and state directories to root ownership:
+
+   ```sh
+   sudo chown -R root:root /etc/rustbgpd /var/lib/rustbgpd
+   ```
+
+4. Restore the v0.88.0 unit file from the v0.88.0 source tag (the v0.88.0
+   tarball has no such file), or reverse the line changes in step 5 above
+   (remove the setpriv flags/capabilities and `--entrypoint`, set
+   `--user=root`, and point `EnvironmentFile` back to
+   `/etc/rustbgpd/rustbgpd-container.env`):
+
+   ```sh
+   curl -fsSL -o rustbgpd-container.service \
+     https://raw.githubusercontent.com/lance0/rustbgpd/v0.88.0/examples/systemd/rustbgpd-container.service &&
+     sudo install -m 0644 rustbgpd-container.service /etc/systemd/system/
+   ```
+
+5. Reload systemd and start the v0.88.0 image:
+
+   ```sh
+   sudo systemctl daemon-reload
+   sudo systemctl start rustbgpd-container
+   ```
+
+   Check that `rbgp --version` in the container reports 0.88.0 and that the
+   daemon runs as uid 0:
+
+   ```sh
+   docker exec rustbgpd rbgp --version
+   docker exec rustbgpd grep -E "^(Uid|Gid)" /proc/1/status
+   ```
+
+   For a manual `docker run` deployment, stop the container,
+   run the step 3 `chown`, and use the v0.88.0 root `docker run` command
+   (`--user=root --cap-drop=ALL --cap-add=NET_BIND_SERVICE`, without
+   `setpriv`).
 
 ### systemd-supervised host-network container
 

@@ -22232,6 +22232,7 @@ fn conditional_attachment_regroup_answers_readiness_while_retiring_the_group_tab
                     .into_iter()
                     .collect(),
             },
+            prior_gates: std::collections::BTreeMap::new(),
             swapping_datasets: vec![],
             reply,
         });

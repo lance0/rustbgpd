@@ -7393,6 +7393,66 @@ policy peer-guard {
         assert!(!chain.references_dataset("bogons"));
     }
 
+    /// The source is fixed when a handle is created: loading a file again
+    /// never changes chain identity, while a chain that can read other
+    /// contents beside the live handle never compares equal to it. A rebound
+    /// chain with the same rules keeps counting; any other change does not.
+    #[test]
+    fn chain_identity_follows_the_dataset_source() {
+        let file = RpolFile::parse(DATASET_POLICY).expect("clean rpol");
+        let chain = |policy: &str, handle: &Arc<DatasetHandle>| {
+            let (_, mut bindings) = full_bindings();
+            bindings.insert(Arc::clone(handle));
+            let body = file
+                .compile_policy_bound(policy, &[], &mut SetStore::new(), &bindings)
+                .expect("policy exists")
+                .expect("bindings complete");
+            crate::PolicyChain::from_named(vec![crate::NamedPolicy::from_rpol(
+                policy.to_string(),
+                Arc::new(body),
+            )])
+        };
+        let other = || DatasetData::Asn(AsnSet::new([64999]));
+        let live = asn_handle("customers", &[64500]);
+        let installed = chain("origin-guard", &live);
+        let hits = installed.hit_counters().id();
+        let keeps = |mut next: crate::PolicyChain| {
+            next.continue_counters(&installed);
+            next.hit_counters().id() == hits
+        };
+
+        let again = asn_handle("customers", &[64999]);
+        let staged = Arc::new(live.staged(other()));
+        assert_eq!(installed, chain("origin-guard", &again));
+        assert_eq!(installed, chain("origin-guard", &staged));
+
+        let next = Arc::new(live.successor(other()));
+        assert_eq!((next.pin().generation, live.pin().generation), (2, 1));
+        let retiring = Arc::new(live.retirement_copy());
+        for apart in [&next, &retiring, &Arc::new(live.successor(other()))] {
+            assert_ne!(installed, chain("origin-guard", apart));
+        }
+        assert_ne!(
+            chain("origin-guard", &next),
+            chain("origin-guard", &retiring)
+        );
+        // A later file load is staged against the running handle.
+        assert_eq!(
+            chain("origin-guard", &next),
+            chain("origin-guard", &Arc::new(next.staged(other())))
+        );
+
+        assert!(keeps(chain("origin-guard", &next)));
+        assert!(
+            !keeps(chain("origin-guard", &again)),
+            "a reinstall starts anew"
+        );
+        assert!(
+            !keeps(chain("peer-guard", &next)),
+            "another policy starts anew"
+        );
+    }
+
     /// A swap of a handle is bounded by route keys only while every probe
     /// of it reads `route.prefix` or `route.origin-as`; a peer-ASN or
     /// community probe of the same handle is not.

@@ -1283,6 +1283,7 @@ pub(super) async fn conditional_capture() -> ConditionalAdvertisementCapture {
     rib_tx
         .send(RibUpdate::InstallConditionalAdvertisements {
             set: rustbgpd_rib::ConditionalAdvertisementSet::default(),
+            prior_gates: std::collections::BTreeMap::new(),
             swapping_datasets: Vec::new(),
             reply,
         })

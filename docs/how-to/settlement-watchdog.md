@@ -676,6 +676,10 @@ detached), with a few semantics of its own:
   re-applied the prior chains as a forward edit, put the candidate back on
   such a failure, and reported `ABORT_FAILED` or `AUTO_REVERT_FAILED` with the
   candidate still running.
+- **A commit-confirmed rollback waits for a busy RIB.** When it changes a
+  conditional advertisement and the RIB queue stays full, an abort, gNMI
+  cancel or auto-revert waits for room, for up to the 30-minute settlement
+  budget, where a new apply is refused after a few seconds.
 - **What changed versus the pre-watchdog daemon:** a reload whose
   acknowledgements are lost, or whose reconcile result is not
   authoritative, now fences and exits 70 instead of logging an error
