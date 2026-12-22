@@ -8664,7 +8664,7 @@ impl RibManager {
             self.decrement_refresh_stale_count(peer, afi, safi, count);
         }
         self.update_peer_refresh_metrics(peer);
-        self.recompute_and_distribute_vpn(&affected, Some(source));
+        self.recompute_and_distribute_vpn(&affected, Some(source), None);
         if !affected.is_empty() {
             self.defer_attr_gc(displaced);
             self.sync_attr_intern_gauge();
@@ -8678,7 +8678,7 @@ impl RibManager {
     /// to the next-best candidate (or are withdrawn downstream), mirroring
     /// the unicast/FlowSpec/EVPN/BGP-LS recompute + distribution pattern.
     fn recompute_vpn_keys(&mut self, affected: &HashSet<crate::route::VpnRibRouteKey>) {
-        self.recompute_and_distribute_vpn(affected, None);
+        self.recompute_and_distribute_vpn(affected, None, None);
     }
 
     fn handle_labeled_routes_received(
