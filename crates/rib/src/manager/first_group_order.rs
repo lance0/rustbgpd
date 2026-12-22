@@ -298,7 +298,9 @@ impl RibManager {
 
     /// A unicast End-of-RIB sweeps only its own peer's stale routes, as if
     /// that peer had withdrawn them. A selection deferral is what makes it
-    /// matter to other sessions.
+    /// matter to other sessions: the teardown can re-arm one. It cannot
+    /// lengthen the wait for returning route sources (`eor_sources`), and an
+    /// ended source that still owes its End-of-RIB stays in that wait.
     fn marker_passes_retained_end(&self, next: &RibUpdate) -> bool {
         matches!(
             next,

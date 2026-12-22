@@ -615,3 +615,46 @@ async fn a_stale_sweep_that_passes_a_waiting_session_end_leaves_the_same_tables(
         }
     }
 }
+
+// After a planned restart our own End-of-RIB waits for returning sources. A
+// source that ends stays awaited until its end is handled, so another
+// source's End-of-RIB that passes the end releases nothing early.
+#[tokio::test]
+async fn end_of_rib_that_passes_a_session_end_does_not_cut_the_wait_for_its_source() {
+    let client = receiver(1);
+    for ending_is_done in [false, true] {
+        for passes in [false, true] {
+            let (manager, primary, _receivers) = cold_build_with_policy_members(1_024, 1);
+            let source = |peer: PeerId| crate::SelectionDeferralWaiterConfig {
+                peer: peer.into(),
+                families: vec![V4],
+            };
+            let now = tokio::time::Instant::now();
+            let mut manager = manager.with_eor_source_wait(
+                [source(client), source(peer_v4(OTHER))],
+                now,
+                now + Duration::from_secs(90),
+            );
+            if ending_is_done {
+                manager.eor_source_synced(client, V4);
+            }
+            let _policy_reply = clear_policy(&mut manager, client);
+            primary.try_send(down(client)).unwrap();
+            if passes {
+                primary.try_send(end_of_rib(V4)).unwrap();
+            }
+            while manager.drain_ready_updates().await {}
+            assert_eq!(waiting(&manager), 1);
+            assert_eq!(
+                manager.eor_sources_awaited(Some(V4)),
+                !(passes && ending_is_done)
+            );
+            settle(&mut manager).await;
+            if !passes {
+                manager.handle_update(end_of_rib(V4));
+            }
+            // As in strict order: only a source that was done leaves the wait.
+            assert_eq!(manager.eor_sources_awaited(Some(V4)), !ending_is_done);
+        }
+    }
+}
