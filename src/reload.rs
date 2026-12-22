@@ -4,7 +4,7 @@
 //! `main.rs`: gRPC config-event persistence, restart-required field pinning,
 //! and ordered peer-manager reconciliation.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -474,7 +474,15 @@ impl SighupReloadTrace {
 
 pub(crate) type SighupReloadTraceHandle = Arc<Mutex<SighupReloadTrace>>;
 
-fn neighbor_trace_target(neighbor: &config::Neighbor) -> String {
+#[cfg(test)]
+thread_local! {
+    static NEIGHBOR_KEYS_PARSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The runtime key of a validated neighbor. Parses the address.
+fn neighbor_peer_key(neighbor: &config::Neighbor) -> rustbgpd_api::peer_types::PeerKey {
+    #[cfg(test)]
+    NEIGHBOR_KEYS_PARSED.set(NEIGHBOR_KEYS_PARSED.get() + 1);
     rustbgpd_api::peer_types::PeerKey::new(
         neighbor
             .address
@@ -482,7 +490,10 @@ fn neighbor_trace_target(neighbor: &config::Neighbor) -> String {
             .expect("validated neighbor address"),
         neighbor.interface.clone(),
     )
-    .to_string()
+}
+
+fn neighbor_trace_target(neighbor: &config::Neighbor) -> String {
+    neighbor_peer_key(neighbor).to_string()
 }
 
 #[derive(Clone)]
@@ -3253,17 +3264,7 @@ async fn reload_config_with_tcp_ao_recorded_inner(
                     trace.plan("neighbors.hot_update", neighbor_trace_target(neighbor));
                 }
                 for neighbor in diff.added.iter().chain(&rebuild_changed) {
-                    trace.plan(
-                        "neighbors.reconcile",
-                        rustbgpd_api::peer_types::PeerKey::new(
-                            neighbor
-                                .address
-                                .parse()
-                                .expect("validated neighbor address"),
-                            neighbor.interface.clone(),
-                        )
-                        .to_string(),
-                    );
+                    trace.plan("neighbors.reconcile", neighbor_trace_target(neighbor));
                 }
                 for peer in &diff.removed {
                     trace.plan("neighbors.reconcile", peer.to_string());
@@ -4573,6 +4574,15 @@ async fn reload_config_with_tcp_ao_recorded_inner(
                             RuntimeConfigFenceReason::KnownDivergence,
                         );
                     }
+                    // One reply carries every effect, so one pass over each
+                    // list applies them all to the snapshot.
+                    let desired: HashMap<_, _> = new_config
+                        .neighbors
+                        .iter()
+                        .map(|neighbor| (neighbor_peer_key(neighbor), neighbor))
+                        .collect();
+                    let mut settled = HashSet::new();
+                    let mut installed = Vec::new();
                     for effect in &reconcile.effects {
                         progress.mark_accepted_effect();
                         let key = match effect {
@@ -4590,30 +4600,18 @@ async fn reload_config_with_tcp_ao_recorded_inner(
                             "neighbors.reconcile"
                         };
                         progress.record_applied(effect_bucket, key.to_string());
-                        working_config.neighbors.retain(|neighbor| {
-                            rustbgpd_api::peer_types::PeerKey::new(
-                                neighbor
-                                    .address
-                                    .parse()
-                                    .expect("validated neighbor address"),
-                                neighbor.interface.clone(),
-                            ) != *key
-                        });
+                        settled.insert(key);
                         if matches!(
                             effect,
                             PeerReconcileEffect::Added(_) | PeerReconcileEffect::Replaced(_)
-                        ) && let Some(neighbor) = new_config.neighbors.iter().find(|neighbor| {
-                            rustbgpd_api::peer_types::PeerKey::new(
-                                neighbor
-                                    .address
-                                    .parse()
-                                    .expect("validated neighbor address"),
-                                neighbor.interface.clone(),
-                            ) == *key
-                        }) {
-                            working_config.neighbors.push(neighbor.clone());
+                        ) {
+                            installed.extend(desired.get(key).copied().cloned());
                         }
                     }
+                    working_config
+                        .neighbors
+                        .retain(|neighbor| !settled.contains(&neighbor_peer_key(neighbor)));
+                    working_config.neighbors.extend(installed);
                     for failure in &reconcile.failures {
                         warn!(
                             bucket = "neighbors.reconcile",
@@ -10347,6 +10345,106 @@ hold_time = 90
             .collect();
         assert_eq!(unapplied, [("neighbors.stop", "10.0.0.2")]);
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// A rebuild that halts leaves exactly the settled neighbors in the
+    /// partial snapshot, and settling one more neighbor costs the same with
+    /// any number of them.
+    #[tokio::test]
+    async fn halted_rebuild_settles_each_neighbor_with_constant_work() {
+        use std::fmt::Write as _;
+        let config = |rows: &[(usize, &str)]| {
+            let mut toml = "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\n\
+                 listen_port = 179\n[global.telemetry]\nprometheus_addr = \"127.0.0.1:9179\"\n\
+                 log_format = \"json\"\n"
+                .to_string();
+            for (row, secret) in rows {
+                write!(
+                    toml,
+                    "[[neighbors]]\naddress = \"10.0.1.{row}\"\nremote_asn = 65002\n\
+                     md5_password = \"{secret}\"\n"
+                )
+                .unwrap();
+            }
+            load_config_from_toml("halted-rebuild", &toml)
+        };
+        let mut work = Vec::new();
+        for count in [8, 16, 32] {
+            // The first neighbor is removed, the second fails, the third loses
+            // its old session only, and one more is added.
+            let old: Vec<_> = (1..=count).map(|row| (row, "old")).collect();
+            let new: Vec<_> = (2..=count + 1).map(|row| (row, "new")).collect();
+            let key = |row| {
+                rustbgpd_api::peer_types::PeerKey::new(
+                    format!("10.0.1.{row}").parse().unwrap(),
+                    None,
+                )
+            };
+            let effects = std::iter::once(PeerReconcileEffect::Removed(key(1)))
+                .chain([PeerReconcileEffect::RemovedForFailedReplacement(key(3))])
+                .chain((4..=count).map(|row| PeerReconcileEffect::Replaced(key(row))))
+                .chain([PeerReconcileEffect::Added(key(count + 1))])
+                .collect();
+            let failure = rustbgpd_api::peer_types::ReconcileFailure {
+                kind: rustbgpd_api::peer_types::ReconcileFailureKind::ChangeRemove,
+                peer: key(2),
+                error: "injected".into(),
+            };
+            let (peer_mgr_tx, mut peer_mgr_rx) = mpsc::channel(8);
+            let actor = tokio::spawn(async move {
+                let command = peer_mgr_rx.recv().await.unwrap();
+                let PeerManagerCommand::ReconcilePeers { reply, .. } = command else {
+                    panic!("unexpected {}", cmd_tag(&command));
+                };
+                let outcome = rustbgpd_api::peer_types::PeerReconcileOutcome {
+                    effects,
+                    failures: vec![failure],
+                    ..Default::default()
+                };
+                reply.send(outcome).unwrap();
+            });
+            NEIGHBOR_KEYS_PARSED.set(0);
+            let outcome = reload_config_with_tcp_ao_recorded(
+                SighupReloadPlan {
+                    running_cluster_id: None,
+                    baseline_runtime: config(&old),
+                    desired: AcceptedConfigSnapshot::from_config_for_test(config(&new)),
+                    honor_redrive: HonorRedrive::default(),
+                },
+                None,
+                None,
+                &peer_mgr_tx,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await;
+            work.push(NEIGHBOR_KEYS_PARSED.get());
+            actor.await.unwrap();
+            let SighupReloadOutcome::Acknowledged(authority) = outcome else {
+                panic!("a halted rebuild yields partial authority: {outcome:?}");
+            };
+            assert!(matches!(
+                authority.completion,
+                SighupCompletion::KnownPartial { .. }
+            ));
+            let settled: Vec<_> = authority
+                .runtime
+                .neighbors
+                .iter()
+                .map(|n| (n.address.clone(), n.md5_password.clone().unwrap()))
+                .collect();
+            let expected: Vec<_> = std::iter::once((2, "old"))
+                .chain((4..=count + 1).map(|row| (row, "new")))
+                .map(|(row, secret)| (format!("10.0.1.{row}"), secret.to_string()))
+                .collect();
+            assert_eq!(settled, expected);
+        }
+        assert_eq!(work[2] - work[1], 2 * (work[1] - work[0]), "{work:?}");
     }
 
     #[tokio::test]
