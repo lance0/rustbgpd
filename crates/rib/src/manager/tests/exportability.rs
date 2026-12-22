@@ -3922,7 +3922,9 @@ impl UnindexedRejectionFamily {
     }
     fn expected_visits(self) -> u64 {
         match self {
-            Self::FlowSpec | Self::BgpLs => 128,
+            // Without a path ID the keyed probe settles every rule.
+            Self::FlowSpec => 0,
+            Self::BgpLs => 128,
             // 2 sources * 64 remaining rows plus the local default RTC row in `LOCAL_PEER`.
             Self::Rtc => 129,
         }
@@ -3978,11 +3980,11 @@ fn assert_targeted_unindexed_rejection_retirement_flat(family: UnindexedRejectio
     let expected = family.expected_visits();
     assert_eq!(
         visits8, expected,
-        "retiring 8 dead identities should visit every received row once"
+        "retiring 8 dead identities should visit every received row at most once"
     );
     assert_eq!(
         visits32, expected,
-        "retiring 32 dead identities should visit every received row once"
+        "retiring 32 dead identities should visit every received row at most once"
     );
     assert_eq!(
         visits8, visits32,

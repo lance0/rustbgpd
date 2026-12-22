@@ -6,7 +6,7 @@ use super::super::selection_deferral_dirty_rtbh::{WAITER, manager_with_dormant_w
 use super::pages::Driven;
 use super::*;
 use crate::manager::ROUTES_RECEIVED_CHUNK_SIZE as PAGE;
-use crate::manager::source_departure::QUIET_PAGE_RECEIVER_KEYS;
+use crate::manager::source_departure::{QUIET_PAGE_RECEIVER_KEYS, set_quiet_unit_costs};
 use crate::update::ExactExportKey;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -71,11 +71,14 @@ async fn departure_reads(
     })
     .unwrap();
     drop(tx);
+    // On a clock that stands still, only the kind of a unit ends a quiet run.
+    set_quiet_unit_costs(Some([Duration::ZERO; 2]));
     let mut peak = 0;
     while driven.end.is_none() {
         driven.poll().await;
         peak = peak.max(reads.swap(0, Ordering::Relaxed));
     }
+    set_quiet_unit_costs(None);
     let manager = driven.end.unwrap();
     assert_eq!(manager.loc_rib.len(), stay as usize);
     for index in 0..clients {
@@ -129,6 +132,88 @@ async fn a_departure_reads_a_bounded_part_of_the_refusals_in_each_turn() {
     assert!(
         read.iter().all(|(.., peak, limit)| peak <= limit),
         "(receives, grouped, live, clients, refused, rows, most in one turn, allowed): {read:?}"
+    );
+}
+
+/// Entries and rows read for the refusals in the longest poll, `FlowSpec` rows
+/// read in all, and polls that read any, if a source with `rules` rules leaves
+/// that each of `clients` clients refused. Another source keeps `stay` rules.
+async fn rule_departure_reads(clients: u32, rules: u32, stay: u32) -> (usize, u64, usize) {
+    let mut manager = new_manager();
+    let _out: Vec<_> = (0..clients)
+        .map(|index| join(&mut manager, index, Receives::Winner))
+        .collect();
+    let gone = rows(SOURCE, 2048, 100);
+    announce(&mut manager, SOURCE, gone);
+    announce(
+        &mut manager,
+        OTHER,
+        vec![make_route(prefix(100_000), OTHER)],
+    );
+    for (source, ids) in [(SOURCE, 0..rules), (OTHER, rules..rules + stay)] {
+        let rib = manager.ribs.get_mut(&peer_v4(source)).unwrap();
+        for id in ids {
+            rib.insert_flowspec(UnindexedRejectionFamily::flowspec_route(source, id));
+        }
+    }
+    for index in 0..clients {
+        // The last refused rule stays.
+        for id in 0..=rules {
+            let rule = UnindexedRejectionFamily::flowspec_route(SOURCE, id);
+            let key = ExactExportKey::FlowSpec(rule.selection_key());
+            manager.set_exact_export_rejection(peer_v4(client(index)), key, true);
+        }
+    }
+    let reads = Arc::new(AtomicUsize::new(0));
+    manager.replacement_readiness_test_hook = Some(Arc::new({
+        let reads = Arc::clone(&reads);
+        move |stage| {
+            let read = usize::from(stage == "exact_rejection_retirement");
+            reads.fetch_add(read, Ordering::Relaxed);
+        }
+    }));
+    let visits = |manager: &RibManager| {
+        (manager.test_exact_export_liveness_row_visits).load(Ordering::Relaxed)
+    };
+    let before = visits(&manager);
+    let (tx, mut driven) = Driven::new(manager);
+    tx.try_send(RibUpdate::PeerDown {
+        peer: peer_v4(SOURCE),
+        session_id: 1,
+    })
+    .unwrap();
+    drop(tx);
+    // On a clock that stands still, only the kind of a unit ends a quiet run.
+    set_quiet_unit_costs(Some([Duration::ZERO; 2]));
+    let (mut peak, mut polls) = (0, 0);
+    while driven.end.is_none() {
+        driven.poll().await;
+        let read = reads.swap(0, Ordering::Relaxed);
+        peak = peak.max(read);
+        polls += usize::from(read > 0);
+    }
+    set_quiet_unit_costs(None);
+    let manager = driven.end.unwrap();
+    for index in 0..clients {
+        assert_eq!(manager.peer_unexportable[&peer_v4(client(index))].len(), 1);
+    }
+    (peak, visits(&manager) - before, polls)
+}
+
+/// After the last page each turn reads the refusals of one large client, also
+/// if nothing waits and the units are fast. No turn reads the rules that stay.
+#[tokio::test(start_paused = true)]
+async fn refused_rules_are_read_one_large_client_per_turn_without_the_rules_that_stay() {
+    let mut read = Vec::new();
+    for (clients, stay) in [(8, 1024), (32, 1024), (32, 16_384)] {
+        let (peak, rows, polls) = rule_departure_reads(clients, 1025, stay).await;
+        read.push((clients, stay, peak, rows, polls));
+    }
+    assert!(
+        (read.iter()).all(|&(clients, _, peak, rows, polls)| {
+            peak <= 6 * PAGE && rows == 0 && polls >= clients as usize
+        }),
+        "(clients, rules that stay, most read in one turn, rule rows read, turns): {read:?}"
     );
 }
 

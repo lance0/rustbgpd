@@ -199,6 +199,8 @@ pub(super) struct RefusalCleanup {
     /// The other clients. After the last page a turn prunes whole sets, up to
     /// about [`super::ROUTES_RECEIVED_CHUNK_SIZE`] entries.
     others: Option<Vec<PeerId>>,
+    /// The unit that just ran read refusals.
+    read: bool,
 }
 
 impl RefusalCleanup {
@@ -795,6 +797,14 @@ impl RibManager {
         })
     }
 
+    /// Whether the last unit read refusals, for a page or a batch of clients.
+    /// Such a unit ends a quiet run, however fast it was.
+    pub(super) fn take_departure_refusal_read(&mut self) -> bool {
+        self.source_departure
+            .as_mut()
+            .is_some_and(|work| std::mem::take(&mut work.refusals.read))
+    }
+
     pub(super) fn advance_source_departure(&mut self) {
         if self.departure_input_page_due() {
             let started = std::time::Instant::now();
@@ -927,6 +937,7 @@ impl RibManager {
             uncounted: lost,
             path_id_max,
             others: None,
+            read: false,
         }
     }
 
@@ -937,10 +948,11 @@ impl RibManager {
         let Page::Unicast(delivered) = page else {
             return;
         };
-        let work = self.source_departure.as_ref().expect("active departure");
+        let work = self.source_departure.as_mut().expect("active departure");
         if work.refusals.looked_up.is_empty() || work.kept_every_route() {
             return;
         }
+        work.refusals.read = true;
         self.with_replacement_readiness(|manager| {
             let readiness = manager.replacement_readiness.clone();
             let work = manager.source_departure.as_ref().expect("active departure");
@@ -983,6 +995,7 @@ impl RibManager {
             );
         }
         let work = self.source_departure.as_mut().expect("active departure");
+        work.refusals.read = true;
         let RefusalCleanup {
             looked_up, others, ..
         } = &mut work.refusals;
