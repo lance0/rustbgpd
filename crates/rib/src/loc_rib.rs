@@ -73,8 +73,6 @@ struct FirstTable {
     /// Its place in join order.
     place: u64,
     restarts: u16,
-    /// Send rows the client already holds again.
-    resend: bool,
     scan: RegistrationScan,
 }
 
@@ -889,20 +887,10 @@ impl LocRib {
             .is_some_and(|table| table.restarts == 0 && table.scan.unread())
     }
 
-    /// Whether `peer`'s first table sends rows again that it already holds.
-    pub(crate) fn first_table_resends(&self, peer: PeerId) -> bool {
-        self.first_table(peer).is_some_and(|table| table.resend)
-    }
-
     /// Read `peer`'s first table from its start again. `None` when it was
     /// restarted `limit` times, else whether pages were read since the last
     /// start.
-    pub(crate) fn restart_first_table(
-        &mut self,
-        peer: PeerId,
-        resend: bool,
-        limit: u16,
-    ) -> Option<bool> {
+    pub(crate) fn restart_first_table(&mut self, peer: PeerId, limit: u16) -> Option<bool> {
         let scans = self.registration_scans.as_mut()?;
         let table = scans.first_tables.get_mut(&peer)?;
         let read = !table.scan.unread();
@@ -913,7 +901,6 @@ impl LocRib {
             table.restarts += 1;
             table.scan = RegistrationScan::default();
         }
-        table.resend |= resend;
         Some(read)
     }
 
@@ -921,6 +908,13 @@ impl LocRib {
     /// it read a shard from its start again.
     pub(crate) fn first_table_rewinds(&self, peer: PeerId) -> u16 {
         self.first_table(peer).map_or(0, |table| table.scan.rewinds)
+    }
+
+    /// Whether `peer`'s first table has pages to read.
+    #[cfg(test)]
+    pub(crate) fn first_table_pages_left(&self, peer: PeerId) -> bool {
+        self.first_table(peer)
+            .is_some_and(|table| !table.scan.discovery_finished)
     }
 
     #[cfg(test)]

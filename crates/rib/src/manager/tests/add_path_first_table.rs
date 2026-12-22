@@ -412,6 +412,7 @@ struct Rig {
     /// Rows an operator's refresh has still to send again.
     unsent: HashSet<(Prefix, u32)>,
     policy: Option<PolicyChain>,
+    families: Vec<(Afi, Safi)>,
 }
 
 const TABLE: usize = 4 * REGISTRATION_PAGE_SIZE;
@@ -431,8 +432,55 @@ impl Rig {
             answers: 0,
             unsent: HashSet::new(),
             policy: None,
+            families: vec![V4],
         };
         rig.connect(1, limit);
+        rig
+    }
+
+    /// A client that is sent `families`, amid a selection hold of `held`.
+    fn hold(held: (Afi, Safi), families: &[(Afi, Safi)]) -> Self {
+        let waiter = peer_v4(Ipv4Addr::new(192, 0, 2, 83));
+        let mut rig = Self::join(usize::MAX, LIMIT);
+        rig.manager.handle_update(RibUpdate::PeerDown {
+            peer: rig.peer,
+            session_id: 1,
+        });
+        rig.manager = rig
+            .manager
+            .with_selection_deferral(SelectionDeferralConfig {
+                timeout: Duration::from_secs(60),
+                waiters: vec![SelectionDeferralWaiterConfig {
+                    peer: waiter.into(),
+                    families: vec![held],
+                }],
+            });
+        rig.manager.initial_member_replays.min_routes = Some(1);
+        rig.families = families.to_vec();
+        rig.connect(1, LIMIT);
+        rig.manager
+            .handle_update(RibUpdate::SetPeerGracefulRestartContext {
+                peer: waiter,
+                session_id: 1,
+                peer_restart_state: false,
+                peer_gr_helper: true,
+                peer_restart_time: 120,
+                peer_gr_families: vec![held],
+                peer_enhanced_refresh: true,
+                peer_llgr_families: vec![],
+                local_llgr_stale_time: 0,
+            });
+        let (outbound_tx, _output) = mpsc::channel(64);
+        let mut registration = test_peer_up(waiter, 1, outbound_tx);
+        let RibUpdate::PeerUp {
+            sendable_families, ..
+        } = &mut registration
+        else {
+            unreachable!()
+        };
+        *sendable_families = vec![held];
+        rig.manager.handle_update(registration);
+        assert!(rig.manager.selection_deferred(held));
         rig
     }
 
@@ -456,6 +504,7 @@ impl Rig {
         let RibUpdate::PeerUp {
             session_id,
             export_policy,
+            sendable_families,
             ..
         } = &mut registration
         else {
@@ -463,6 +512,7 @@ impl Rig {
         };
         *session_id = session;
         export_policy.clone_from(&self.policy);
+        sendable_families.clone_from(&self.families);
         self.manager.handle_update(registration);
         (self.output, self.rows, self.markers) = (output, BTreeMap::new(), 0);
         (self.answers, self.unsent) = (0, HashSet::new());
@@ -492,7 +542,8 @@ impl Rig {
             }
             // The answer to a route refresh carries its own.
             if update.refresh_markers.is_empty() {
-                self.markers += update.end_of_rib.len();
+                let unicast = |family: &&(Afi, Safi)| **family == V4;
+                self.markers += update.end_of_rib.iter().filter(unicast).count();
             }
         }
     }
@@ -526,7 +577,7 @@ impl Rig {
     }
 
     /// The client got one End-of-RIB and holds what one turn would send it
-    /// now. A path keeps the ID it was first sent with, so IDs can differ.
+    /// now, with the same denied paths on record. A path keeps the ID it was first sent with, so IDs can differ.
     fn assert_as_one_turn(&mut self, limit: u32) {
         let held = |rows: &Rows| {
             let mut held: Vec<_> = rows
@@ -539,6 +590,7 @@ impl Rig {
         assert_eq!(self.markers, 1, "one End-of-RIB");
         assert_eq!(self.unsent.len(), 0, "rows a refresh did not send again");
         let rows = held(&self.rows);
+        let denied = records(&self.manager, self.peer, &[]).denied;
         self.manager.initial_member_replays.min_routes = Some(usize::MAX);
         self.manager.handle_update(RibUpdate::PeerDown {
             peer: self.peer,
@@ -547,6 +599,8 @@ impl Rig {
         self.connect(9, limit);
         assert!(!self.open());
         let one_turn = held(&self.rows);
+        let one_turn_denied = records(&self.manager, self.peer, &[]).denied;
+        assert!(denied == one_turn_denied, "denied paths on record");
         assert!(
             rows == one_turn,
             "{} rows, one turn sends {}",
@@ -814,49 +868,9 @@ fn a_resync_of_another_family_keeps_the_table_paged() {
 /// table alone: a resync during the hold restarts it like any other.
 #[test]
 fn a_hold_of_another_family_leaves_the_table_alone() {
-    const V6: (Afi, Safi) = (Afi::Ipv6, Safi::Unicast);
-    let waiter = peer_v4(Ipv4Addr::new(192, 0, 2, 83));
-    let mut rig = Rig::join(usize::MAX, LIMIT);
-    rig.manager.handle_update(RibUpdate::PeerDown {
-        peer: rig.peer,
-        session_id: 1,
-    });
-    rig.manager = rig
-        .manager
-        .with_selection_deferral(SelectionDeferralConfig {
-            timeout: Duration::from_secs(60),
-            waiters: vec![SelectionDeferralWaiterConfig {
-                peer: waiter.into(),
-                families: vec![V6],
-            }],
-        });
-    rig.manager.initial_member_replays.min_routes = Some(1);
-    rig.connect(1, LIMIT);
+    let mut rig = Rig::hold((Afi::Ipv6, Safi::Unicast), &[V4]);
     rig.tick();
     assert!(rig.open());
-    rig.manager
-        .handle_update(RibUpdate::SetPeerGracefulRestartContext {
-            peer: waiter,
-            session_id: 1,
-            peer_restart_state: false,
-            peer_gr_helper: true,
-            peer_restart_time: 120,
-            peer_gr_families: vec![V6],
-            peer_enhanced_refresh: true,
-            peer_llgr_families: vec![],
-            local_llgr_stale_time: 0,
-        });
-    let (outbound_tx, _output) = mpsc::channel(64);
-    let mut registration = test_peer_up(waiter, 1, outbound_tx);
-    let RibUpdate::PeerUp {
-        sendable_families, ..
-    } = &mut registration
-    else {
-        unreachable!()
-    };
-    *sendable_families = vec![V6];
-    rig.manager.handle_update(registration);
-    assert!(rig.manager.selection_deferred(V6));
     rig.manager.mark_outbound_dirty(rig.peer);
     rig.tick();
     assert!(rig.open() && rig.rows.len() < TABLE);
@@ -1075,7 +1089,7 @@ fn past_a_client_that_does_not_read(channel: usize) {
 /// Stop reading while the table keeps replacing its prefixes, until the client
 /// falls off the change log.
 fn fall_off_the_change_log(rig: &mut Rig) {
-    let spent = crate::OutboundCharge::new(
+    let _spent = crate::OutboundCharge::new(
         &rig.manager.outbound_credit_handle(rig.peer),
         rig.manager.outbound_row_credit(),
     );
@@ -1184,6 +1198,62 @@ fn a_fallback_finishes_an_outbound_refresh() {
         rig.assert_as_one_turn(LIMIT);
     }
     assert_eq!(lost, [0; 5], "rows the refresh did not send again");
+}
+
+/// A route that leaves amid the pages of an outbound refresh and comes back as
+/// it was behind them is sent again too, from the change log.
+#[test]
+fn an_outbound_refresh_covers_a_route_that_came_back() {
+    let mut rig = Rig::paged();
+    rig.tick();
+    rig.refresh();
+    let gone = 0..64;
+    for source in 1..=SOURCES {
+        rig.withdraw(source, gone.clone());
+    }
+    let mut ticks = 0;
+    while rig.manager.loc_rib.first_table_pages_left(rig.peer) {
+        ticks += 1;
+        assert!(ticks < 40);
+        rig.tick();
+    }
+    for source in 1..=SOURCES {
+        let address = Ipv4Addr::new(10, 0, 0, source);
+        let routes = gone.clone().map(|index| make_route(prefix(index), address));
+        rig.manager
+            .handle_update(test_routes_received(peer_v4(address), routes.collect()));
+        drain_route_chunks(&mut rig.manager);
+    }
+    assert!(rig.open() && !rig.unsent.is_empty());
+    rig.finish();
+    rig.assert_as_one_turn(LIMIT);
+}
+
+/// A resync that a restart selection hold of another family keeps open would
+/// hold the pages back until the release. The table goes out in its turn.
+#[test]
+fn a_resync_under_a_hold_of_another_family_is_one_turn() {
+    const VPN: (Afi, Safi) = (Afi::Ipv4, Safi::MplsVpn);
+    for force in [false, true] {
+        let mut rig = Rig::hold(VPN, &[V4, VPN]);
+        rig.tick();
+        assert!(rig.open());
+        assert!(rig.manager.selection_resync_held(rig.peer));
+        if force {
+            rig.refresh();
+        } else {
+            rig.reload(&[1, 2, 3]);
+        }
+        rig.finish();
+        assert!(rig.manager.selection_deferred(VPN));
+        let cause = if force {
+            "forced_resync"
+        } else {
+            "already_dirty"
+        };
+        assert_paced_fallbacks(&rig.manager.metrics, &[("initial_replay", cause, 1.0)]);
+        rig.assert_as_one_turn(LIMIT);
+    }
 }
 
 /// Pages that start over under the same policy report no denied path twice.

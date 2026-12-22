@@ -15113,6 +15113,10 @@ impl RibManager {
                     let resync = is_dirty || is_force;
                     let first_table_paged =
                         resync && member_of.is_none() && self.restart_first_table(peer, is_force);
+                    // This resync covers a forced one that pages had not
+                    // finished, unless it leaves the rows to them.
+                    let is_force =
+                        is_force || (is_dirty && !first_table_paged && self.owes_resend(peer));
                     // A drain can send unicast rows again without a resync.
                     let resend = is_force || drain.as_deref().is_some_and(|drain| drain.resend);
                     if is_dirty && pass_kind == DistributionPass::EvictionRecovery(peer) {
@@ -16008,8 +16012,10 @@ impl RibManager {
                         // export view, so an empty filtered inventory is
                         // authoritative. An uninvolved sibling in the same
                         // empty-input pass was not re-evaluated: preserve its
-                        // retained policy-denial inventory.
-                        if resync {
+                        // retained policy-denial inventory. So are the rows a
+                        // resync left to the pages of a first table, which
+                        // compare them with that inventory.
+                        if resync && !first_table_paged {
                             self.clear_policy_filtered_routes_for_peer(peer);
                         }
                         // Resync flags must clear here too — otherwise a
