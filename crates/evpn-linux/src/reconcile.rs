@@ -2600,7 +2600,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // Gated behind the same `apply_bum_enforcement` knob as the
         // flood flags — both are Gate 8b DF dataplane enforcement.
         for name in &ac_resolution.unresolved {
-            if self.state.warned_unresolved_ac_gates.insert(name.clone()) {
+            // An incomplete dump can leave out a port that is still there.
+            if !snapshot.link_dump_incomplete
+                && self.state.warned_unresolved_ac_gates.insert(name.clone())
+            {
                 tracing::warn!(
                     interface = name.as_str(),
                     "single-active AC gate: bound interface is not a bridge port; \
@@ -19110,6 +19113,7 @@ mod accepted_probe_tests {
             vec![10],
             "partial dump omitting a port must not drop ac_gate_unconfirmed"
         );
+        assert!(ac_actor.state.warned_unresolved_ac_gates.is_empty());
         assert_eq!(h_ac.apply_count(), 1);
 
         h_ac.set_bridge_port("eth2", 10, Some(crate::ac_gate::BR_STATE_DISABLED));
