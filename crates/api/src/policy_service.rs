@@ -3433,7 +3433,7 @@ fn render_modification_changes(
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use rustbgpd_rib::PeerId;
     use std::sync::{Arc, Mutex};
 
@@ -3441,6 +3441,7 @@ pub(crate) mod tests {
     use crate::import_roster::ImportRosterPublisher;
     use crate::peer_types::{CatalogMutationError, PolicyAsPathPrependConfig};
     use crate::proto::policy_service_server::PolicyService as PolicyServiceRpc;
+    use crate::test_support::{installed_rpol_chain, installed_rpol_chain_bound};
     use rustbgpd_rib::AttrSet;
     use tokio::sync::mpsc::error::TryRecvError;
     use tokio::sync::oneshot;
@@ -6588,51 +6589,7 @@ policy client-x {
 
     const COMPARE_PEER: &str = "198.51.100.77";
 
-    /// The chain a config resolve installs from `source`: each member an
-    /// `.rpol`-backed `NamedPolicy`, compiled with live hit counters.
-    pub(crate) fn installed_rpol_chain(
-        source: &str,
-        members: &[&str],
-    ) -> rustbgpd_policy::PolicyChain {
-        installed_rpol_chain_bound(source, members, &[])
-    }
-
-    /// [`installed_rpol_chain`] with live dataset bindings `(name, entries)`.
-    fn installed_rpol_chain_bound(
-        source: &str,
-        members: &[&str],
-        datasets: &[(&str, &str)],
-    ) -> rustbgpd_policy::PolicyChain {
-        let file = rustbgpd_policy::rpol::RpolFile::parse(source).unwrap();
-        let declared: std::collections::HashMap<_, _> = file.dataset_decls().collect();
-        let mut bindings = rustbgpd_policy::datasets::DatasetBindings::new();
-        for (name, entries) in datasets {
-            let kind = declared[name];
-            bindings.insert(Arc::new(rustbgpd_policy::datasets::DatasetHandle::new(
-                name,
-                kind,
-                rustbgpd_policy::rpol::parse_dataset_text(entries, kind).unwrap(),
-            )));
-        }
-        let mut store = rustbgpd_policy::sets::SetStore::new();
-        let chain = rustbgpd_policy::PolicyChain::from_named(
-            members
-                .iter()
-                .map(|name| {
-                    let mut compiled = file
-                        .compile_policy_bound(name, &[], &mut store, &bindings)
-                        .unwrap()
-                        .unwrap();
-                    compiled.local_asn = Some(COMPARE_LOCAL_ASN);
-                    rustbgpd_policy::NamedPolicy::from_rpol((*name).to_string(), Arc::new(compiled))
-                })
-                .collect(),
-        );
-        let _ = chain.hit_counters();
-        chain
-    }
-
-    const COMPARE_LOCAL_ASN: u32 = 64_500;
+    const COMPARE_LOCAL_ASN: u32 = crate::test_support::RPOL_LOCAL_ASN;
 
     /// One route per class the fixture separates: a bogon, a customer
     /// route, a blocked route and an ordinary route.

@@ -12785,10 +12785,10 @@ mod tests {
         let m = BgpMetrics::new();
         populate_all_peer_families(&m, "10.0.0.1");
         populate_all_peer_families(&m, "10.0.0.2");
-        // 93 peer-labeled series; state transitions, EVPN discard types
+        // 94 peer-labeled series; state transitions, EVPN discard types
         // and dynamic-neighbor retentions hold two each, while exact
         // state and down-reason vocabularies materialize six rows each.
-        assert_eq!(series_for_peer(&m, "10.0.0.1").len(), 93);
+        assert_eq!(series_for_peer(&m, "10.0.0.1").len(), 94);
 
         m.reap_peer_series("10.0.0.1");
 

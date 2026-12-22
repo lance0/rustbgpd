@@ -667,3 +667,47 @@ pub(crate) fn assert_only_filler_delivered(rx: &mut mpsc::Receiver<PeerManagerCo
     ));
     assert!(rx.try_recv().is_err(), "the owned command was delivered");
 }
+
+/// Local ASN of the chains [`installed_rpol_chain`] compiles.
+pub(crate) const RPOL_LOCAL_ASN: u32 = 64_500;
+
+/// The chain a config resolve installs from `source`: each member an
+/// `.rpol`-backed `NamedPolicy`, compiled with live hit counters.
+pub(crate) fn installed_rpol_chain(source: &str, members: &[&str]) -> rustbgpd_policy::PolicyChain {
+    installed_rpol_chain_bound(source, members, &[])
+}
+
+/// [`installed_rpol_chain`] with live dataset bindings `(name, entries)`.
+pub(crate) fn installed_rpol_chain_bound(
+    source: &str,
+    members: &[&str],
+    datasets: &[(&str, &str)],
+) -> rustbgpd_policy::PolicyChain {
+    let file = rustbgpd_policy::rpol::RpolFile::parse(source).unwrap();
+    let declared: std::collections::HashMap<_, _> = file.dataset_decls().collect();
+    let mut bindings = rustbgpd_policy::datasets::DatasetBindings::new();
+    for (name, entries) in datasets {
+        let kind = declared[name];
+        bindings.insert(Arc::new(rustbgpd_policy::datasets::DatasetHandle::new(
+            name,
+            kind,
+            rustbgpd_policy::rpol::parse_dataset_text(entries, kind).unwrap(),
+        )));
+    }
+    let mut store = rustbgpd_policy::sets::SetStore::new();
+    let chain = rustbgpd_policy::PolicyChain::from_named(
+        members
+            .iter()
+            .map(|name| {
+                let mut compiled = file
+                    .compile_policy_bound(name, &[], &mut store, &bindings)
+                    .unwrap()
+                    .unwrap();
+                compiled.local_asn = Some(RPOL_LOCAL_ASN);
+                rustbgpd_policy::NamedPolicy::from_rpol((*name).to_string(), Arc::new(compiled))
+            })
+            .collect(),
+    );
+    let _ = chain.hit_counters();
+    chain
+}

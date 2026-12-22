@@ -359,8 +359,8 @@ mod tests {
     use super::*;
     use crate::authz::AuthTier;
     use crate::policy_service::PolicyService;
-    use crate::policy_service::tests::installed_rpol_chain;
     use crate::proto::policy_service_server::PolicyService as Rpc;
+    use crate::test_support::installed_rpol_chain;
 
     const PEER: &str = "192.0.2.1";
 
