@@ -6105,17 +6105,20 @@ async fn run<T>(
     }
 
     // EVPN SVI-MAC origination (RFC 9135 §6.1) — gated on any
-    // instance setting `advertise_svi_mac = true`. Subscribes to the
-    // dataplane handle's report broadcast and originates a Type 2
+    // instance setting `advertise_svi_mac = true`. Reads the dataplane
+    // handle's SVI report stream and originates a Type 2
     // for each Ready bridge's own MAC. `evpn_svi::spawn` returns
     // `None` when no instance opts in, so RR-only and SVI-MAC-off
     // deployments incur zero cost.
     let evpn_svi_shutdown = tokio_util::sync::CancellationToken::new();
-    let evpn_svi_handle = if let Some(handle) = evpn_dataplane_handle.as_ref() {
+    let evpn_svi_handle = if let Some(reports) = evpn_dataplane_handle
+        .as_mut()
+        .and_then(|handle| handle.svi_reports.take())
+    {
         evpn_svi::spawn(
             &evpn_instances,
             rib_tx.clone(),
-            handle.subscribe_reports(),
+            reports,
             metrics.clone(),
             evpn_originated_local_mac_counts.clone(),
             evpn_svi_shutdown.clone(),
@@ -6270,8 +6273,10 @@ async fn run<T>(
         },
         evpn_dataplane::EvpnDataplaneHandle::l2_remote_route_drop_counts_receiver,
     );
-    if let Some(handle) = evpn_dataplane_handle.as_ref() {
-        let mut reports = handle.subscribe_reports();
+    if let Some(mut reports) = evpn_dataplane_handle
+        .as_mut()
+        .and_then(|handle| handle.status_reports.take())
+    {
         let metrics_for_routes = metrics.clone();
         tokio::spawn(async move {
             let mut managed_netdev_metric_labels = BTreeSet::new();
