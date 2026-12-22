@@ -1644,20 +1644,19 @@ fn publish_bum_enforcement_snapshot(
     let Some(tx) = &runtime.bum_enforcement_tx else {
         return;
     };
-    let mut table = build_bum_enforcement_table(&runtime.instances, by_esi);
-    // RFC 8584 §2.1: a segment that is down is not the forwarder. Without a
-    // row the dataplane would restore flooding, while the drained PE still
-    // receives BUM frames through its Type 3 route.
-    for (&esi, state) in by_esi {
-        for &vni in &state.config.member_vnis {
-            if !state.last_roles.contains_key(&vni)
-                && let Some(bridge) = runtime.instances.get(vni).and_then(|i| i.bridge.clone())
-            {
-                let binding = runtime.es_link_bindings.get(&esi);
-                table.insert_drained(esi, vni, bridge, binding.map(|b| b.interface.clone()));
-            }
+    let mut table = build_bum_enforcement_table(&runtime.instances, by_esi, |esi| {
+        // Keep a retiring segment on its old port until its teardown ends, as
+        // for its AC gate below.
+        if retained.is_some_and(|retained| !retained.contains(&esi)) {
+            return tx
+                .borrow()
+                .iter()
+                .find(|row| row.esi == esi)
+                .and_then(|row| row.port.clone());
         }
-    }
+        let binding = runtime.es_link_bindings.get(&esi);
+        binding.map(|binding| binding.interface.clone())
+    });
     populate_ac_gates(
         &mut table,
         &runtime.es_link_bindings,
@@ -1916,34 +1915,23 @@ where
 fn build_bum_enforcement_table(
     instances: &EvpnInstanceTable,
     by_esi: &HashMap<EthernetSegmentIdentifier, SegmentState>,
+    port: impl Fn(EthernetSegmentIdentifier) -> Option<String>,
 ) -> BumEnforcementTable {
-    build_bum_enforcement_table_from_roles(
-        instances,
-        by_esi.iter().flat_map(|(&esi, state)| {
-            state
-                .last_roles
-                .iter()
-                .map(move |(&vni, &role)| (esi, vni, role))
-        }),
-    )
-}
-
-fn build_bum_enforcement_table_from_roles<I>(
-    instances: &EvpnInstanceTable,
-    roles: I,
-) -> BumEnforcementTable
-where
-    I: IntoIterator<Item = (EthernetSegmentIdentifier, EvpnInstanceId, DfRole)>,
-{
     let mut table = BumEnforcementTable::new();
-    for (esi, vni, role) in roles {
-        let Some(inst) = instances.get(vni) else {
-            continue;
-        };
-        let Some(bridge) = inst.bridge.as_ref() else {
-            continue;
-        };
-        table.insert(esi, vni, role, bridge.clone());
+    for (&esi, state) in by_esi {
+        for &vni in &state.config.member_vnis {
+            let Some(bridge) = instances.get(vni).and_then(|inst| inst.bridge.clone()) else {
+                continue;
+            };
+            // Only a drained segment has no role. RFC 8584 §2.1: a segment
+            // that is down is not the forwarder. Without a row the dataplane
+            // would restore flooding, while the drained PE still receives BUM
+            // frames through its Type 3 route.
+            let role = state.last_roles.get(&vni).copied();
+            let row = table.insert(esi, vni, role.unwrap_or(DfRole::NonDf), bridge);
+            row.port = port(esi);
+            row.drained = role.is_none();
+        }
     }
     table
 }
@@ -3800,11 +3788,11 @@ mod tests {
         instances.insert(instance(100)).unwrap();
         instances.insert(instance(200)).unwrap();
         let id = esi(7);
+        let mut state = segment_state(id);
+        state.config.member_vnis = [100, 200, 300].map(vni).into();
+        state.last_roles = [(vni(100), DfRole::Df), (vni(200), DfRole::NonDf)].into();
 
-        let table = build_bum_enforcement_table_from_roles(
-            &instances,
-            [(id, vni(100), DfRole::Df), (id, vni(200), DfRole::NonDf)],
-        );
+        let table = build_bum_enforcement_table(&instances, &[(id, state)].into(), |_| None);
 
         assert_eq!(table.len(), 2);
         assert_eq!(table.get(id, vni(100)).unwrap().bridge, "br100");
@@ -3821,8 +3809,9 @@ mod tests {
         inst.bridge = None;
         instances.insert(inst).unwrap();
 
-        let table =
-            build_bum_enforcement_table_from_roles(&instances, [(esi(7), vni(100), DfRole::NonDf)]);
+        let mut state = segment_state(esi(7));
+        state.config.member_vnis = [vni(100)].into();
+        let table = build_bum_enforcement_table(&instances, &[(esi(7), state)].into(), |_| None);
         assert!(table.is_empty());
     }
 
@@ -7131,7 +7120,9 @@ mod tests {
                     .expect("retiring segment keeps its old AC gate");
                 assert_eq!(gate.interface, "es0");
                 assert_eq!(gate.state, AcGateState::Blocked);
-                assert_eq!(table.get(esi(1), vni(101)).unwrap().role, DfRole::NonDf);
+                let row = table.get(esi(1), vni(101)).unwrap();
+                assert_eq!(row.role, DfRole::NonDf);
+                assert_eq!(row.port.as_deref(), Some("es0"));
                 reply.send(Ok(())).unwrap();
             }
             if replace {
@@ -7144,6 +7135,8 @@ mod tests {
                 let table = actor.bum.borrow().clone();
                 assert_eq!(table.ac_gate(esi(1)).unwrap().interface, "es1");
                 assert!(table.ac_gates().all(|gate| gate.interface != "es0"));
+                let row = table.get(esi(1), vni(105)).unwrap();
+                assert_eq!(row.port.as_deref(), Some("es1"));
                 actor.injected.push(route.key());
                 reply.send(Ok(())).unwrap();
                 actor.routes_reply().await.send(Vec::new()).unwrap();
@@ -7858,16 +7851,19 @@ mod tests {
         assert_eq!(rib.inject_count(), 3, "no re-inject under stale fields");
     }
 
-    /// Answer every request of the actor for `time`. `injected` then holds
-    /// the routes that are advertised.
-    async fn answer_for(actor: &mut DfWaitActor, time: Duration, routes: &[EvpnRibRoute]) {
+    /// Answer every request of the actor for `time` and count its candidate
+    /// queries. `injected` then holds the routes that are advertised.
+    async fn answer_for(actor: &mut DfWaitActor, time: Duration, routes: &[EvpnRibRoute]) -> usize {
+        let mut queries = 0;
         let _ = tokio::time::timeout(time, async {
             loop {
                 let update = actor.rib_rx.recv().await.unwrap();
+                queries += usize::from(matches!(update, RibUpdate::QueryEvpnRoutes { .. }));
                 answer(actor, update, routes);
             }
         })
         .await;
+        queries
     }
 
     fn answer(actor: &mut DfWaitActor, update: RibUpdate, routes: &[EvpnRibRoute]) {
@@ -7949,8 +7945,9 @@ mod tests {
         assert_ne!(esi_of_key(&key), Some(first));
         assert!(control.replace_drained_esis(drained_set(&[])));
         held.send(Ok(())).unwrap();
-        // Longer than the boot limit and several periodic sweeps.
-        answer_for(&mut actor, Duration::from_secs(90), &[]).await;
+        // No timer runs out: the change itself must finish the start.
+        let queries = answer_for(&mut actor, Duration::from_millis(1), &[]).await;
+        assert_eq!(queries, 3, "other segment, first tick and the change");
         let routes: Vec<_> = actor
             .injected
             .iter()
@@ -7970,7 +7967,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn drain_undone_behind_another_segment_starts_an_unsent_segment() {
         // Segments start in map order, which varies between actors. Only one
-        // order reproduces the fault, so try enough of them.
+        // order skips the drained segment, so try until both were seen. In the
+        // other order that segment also makes a query of its own.
+        let mut seen = BTreeSet::new();
         for _ in 0..32 {
             let mut actor = two_segment_actor();
             let control = actor.handle.runtime_control();
@@ -7984,8 +7983,12 @@ mod tests {
             assert_eq!(esi_of_key(&key), Some(esi(2)));
             assert!(control.replace_drained_esis(drained_set(&[])));
             held.send(Ok(())).unwrap();
-            answer_for(&mut actor, Duration::from_secs(90), &[]).await;
-            actor.assert_role(DfRole::Df);
+            let queries = answer_for(&mut actor, Duration::from_millis(1), &[]).await;
+            assert!(
+                (3..=4).contains(&queries),
+                "other segment, first tick and the change: {queries}"
+            );
+            seen.insert(queries);
             assert!(
                 actor
                     .injected
@@ -7994,8 +7997,12 @@ mod tests {
                 "designated forwarder without a Type 4 route: {:?}",
                 actor.injected
             );
+            // The wait ends before the first ten-second sweep.
+            answer_for(&mut actor, Duration::from_secs(5), &[]).await;
+            actor.assert_role(DfRole::Df);
             actor.finish().await;
         }
+        assert_eq!(seen, [3, 4].into(), "both start orders");
     }
 
     /// A binding change during the first member's acknowledgement stops the
@@ -8020,7 +8027,8 @@ mod tests {
             Arc::make_mut(bindings).get_mut(&esi(1)).unwrap().interface = "es-new".into();
         });
         held.send(Ok(())).unwrap();
-        answer_for(&mut actor, Duration::from_secs(90), &remote).await;
+        let queries = answer_for(&mut actor, Duration::from_millis(1), &remote).await;
+        assert_eq!(queries, 1, "the change alone");
         let members: BTreeSet<_> = actor
             .injected
             .iter()
@@ -8031,7 +8039,7 @@ mod tests {
     }
 
     /// What the dataplane does with the actor's table on bridge br101, which
-    /// has the segment's port es0 (10) and a port of another host (11).
+    /// has the segment's port es0 (10) and a port of a single-homed host (11).
     fn flood_plan(actor: &DfWaitActor) -> Vec<rustbgpd_evpn_linux::BumPortFlagPlan> {
         use rustbgpd_evpn_linux::{
             KernelLinkInfo, KernelSnapshot, build_bum_enforcement_status, compute_flag_plan,
@@ -8073,7 +8081,7 @@ mod tests {
                 assert!(control.replace_segments(Arc::new(segments)));
                 answer_for(&mut actor, Duration::from_secs(40), &remote).await;
                 let before = flood_plan(&actor);
-                assert_eq!(before, [port(10, elected), port(11, elected)]);
+                assert_eq!(before, [port(10, elected)], "only the segment's port");
 
                 assert!(control.replace_drained_esis(drained_set(&[esi(1)])));
                 answer_for(&mut actor, Duration::from_secs(40), &remote).await;

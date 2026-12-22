@@ -6,7 +6,7 @@
   received broadcast, unknown-unicast and multicast frames from the drained PE
   and from the new designated forwarder (DF). The port now stays suppressed
   until the segment is elected DF again, also if the daemon restarts while the
-  link is down. With an `interface`, a drain suppresses that port alone.
-  Without one, it suppresses every CE-facing port of the bridge, so prefer the
-  binding if other hosts share the bridge. `rbgp evpn es list` shows drained
-  members as `role=nondf bum=suppress`.
+  link is down. `rbgp evpn es list` shows drained members as
+  `role=nondf bum=suppress`. This does not yet cover bridges with several VXLAN
+  ports or one VXLAN device for several VNIs, where the daemon writes no flood
+  flags.

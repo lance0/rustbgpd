@@ -266,10 +266,12 @@ these causes:
 
 ### Access port still suppresses flooding after a crash
 
-If an Ethernet Segment port was non-DF when rustbgpd stopped, Linux keeps
-its bridge-port flood flags. If the segment or port binding was removed
-before restart, rustbgpd no longer manages that port and cannot tell who
-set its flags. This is separate from a missing zero-MAC VXLAN flood row.
+If an Ethernet Segment port was non-DF or drained when rustbgpd was killed,
+Linux keeps its bridge-port flood flags. If the segment or port binding was
+removed before restart, rustbgpd no longer manages that port and cannot tell
+who set its flags. The same holds for the other ports of the bridge if the
+segment got its `interface` binding in between. A clean stop restores
+flooding. This is separate from a missing zero-MAC VXLAN flood row.
 
 Inspect the affected access port with `bridge -d link show dev "$port"`.
 If it has left EVPN management **and its intended policy allows all three

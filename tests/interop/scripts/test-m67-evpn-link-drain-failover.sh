@@ -76,6 +76,7 @@
 # BUM flood flags on the same port: a drained PE is not the forwarder
 # (RFC 8584 §2.1), so its AC port must suppress all three flood classes
 # from the drain, through the hold-off, until it wins an election again.
+# Another port of a non-DF PE's bridge keeps flooding.
 #
 # Usage:
 #   docker build --target dev -t rustbgpd:dev .
@@ -152,12 +153,12 @@ OPERATOR_TOKEN_FILE="/etc/rustbgpd/grpc-operator.token"
 # Shared helpers live in test-lib.sh; M67-specific assertions stay below.
 # ---------------------------------------------------------------------------
 
-# The three flood flags of a PE's AC bridge port must all become $2
-# (on|off) within 15 seconds. $1 = container, $3 = label.
+# The three flood flags of a PE's bridge port must all become $2 (on|off)
+# within 15 seconds. $1 = container, $3 = label, $4 = port (default: the AC).
 assert_ac_flood() {
-    local container=$1 want=$2 label=$3 flags=""
+    local container=$1 want=$2 label=$3 port=${4:-$AC_IF} flags=""
     for _ in $(seq 1 30); do
-        flags=$(docker exec "$container" bridge -d link show dev "$AC_IF" 2>/dev/null \
+        flags=$(docker exec "$container" bridge -d link show dev "$port" 2>/dev/null \
             | grep -oE '\b(flood|mcast_flood|bcast_flood) (on|off)' | sort | tr '\n' ' ') || true
         if [ "$flags" = "bcast_flood $want flood $want mcast_flood $want " ]; then
             ok "$label (flooding $want)"
@@ -312,6 +313,11 @@ assert_ac_gate "$PE1" forwarding "pe1 (DF) AC port forwarding"
 
 assert_ac_flood "$PE1" on "pe1 (DF) AC port floods BUM"
 assert_ac_flood "$PE2" off "pe2 (NonDF) AC port suppresses BUM"
+# A second access port on pe2's bridge, for a single-homed host. Phase 3
+# checks its flags after pe2 has gone through another role change.
+docker exec "$PE2" sh -c "ip link show sh0 >/dev/null 2>&1 \
+    || ip link add sh0 type dummy && ip link set sh0 master $BRIDGE up" \
+    || fail "could not add a single-homed port to pe2"
 
 log "[phase 1] vtep RIB: segment route classes from both PEs"
 for peer in "$PE1_IP" "$PE2_IP"; do
@@ -601,6 +607,8 @@ log "[phase 3] single-active AC gate re-engages after the revert: demoted pe2 bl
 assert_ac_gate "$PE2" disabled "pe2 (demoted NonDF) AC port re-blocked"
 assert_ac_gate "$PE1" forwarding "pe1 (re-elected DF) AC port forwarding"
 assert_ac_flood "$PE1" on "pe1 (re-elected DF) AC port floods BUM again"
+assert_ac_flood "$PE2" off "pe2 (demoted NonDF) AC port suppresses BUM again"
+assert_ac_flood "$PE2" on "pe2 (demoted NonDF) single-homed port keeps its BUM" sh0
 
 log "[phase 3] CE maintenance-exit broadcast (pe1's AC re-learn stimulus, M66 pattern)"
 ce_recovery_broadcast

@@ -11,20 +11,22 @@ use rustbgpd_evpn::{
     BumForwardingAction,
 };
 
-use crate::snapshot::KernelSnapshot;
+use crate::snapshot::{KernelLinkInfo, KernelSnapshot};
 
-/// Whether `entry` applies to `ifindex`, a CE-facing port of its bridge.
-fn row_applies_to_port(
+/// The ports of `bridge` that `entry` applies to: the segment's own port if it
+/// is one of them, and otherwise every CE-facing port.
+fn row_ports(
     entry: &BumEnforcementEntry,
     snapshot: &KernelSnapshot,
-    ifindex: u32,
-) -> bool {
-    entry.port.as_ref().is_none_or(|name| {
-        snapshot
-            .bridge_ports
-            .get(name)
-            .is_some_and(|port| port.ifindex == ifindex)
-    })
+    bridge: &KernelLinkInfo,
+) -> Vec<u32> {
+    let bound = entry
+        .port
+        .as_ref()
+        .and_then(|name| snapshot.bridge_ports.get(name))
+        .map(|port| port.ifindex)
+        .filter(|ifindex| bridge.ce_port_ifindexes.contains(ifindex));
+    bound.map_or_else(|| bridge.ce_port_ifindexes.clone(), |port| vec![port])
 }
 
 /// Whether another segment forwards on `ifindex`. Flood flags cover all VLANs
@@ -33,13 +35,14 @@ fn other_segment_forwards(
     intent: &BumEnforcementTable,
     drained: &BumEnforcementEntry,
     snapshot: &KernelSnapshot,
+    bridge: &KernelLinkInfo,
     ifindex: u32,
 ) -> bool {
     intent.iter().any(|other| {
         other.esi != drained.esi
             && other.bridge == drained.bridge
             && other.action == BumForwardingAction::Allow
-            && row_applies_to_port(other, snapshot, ifindex)
+            && row_ports(other, snapshot, bridge).contains(&ifindex)
     })
 }
 
@@ -69,12 +72,10 @@ pub fn build_bum_enforcement_status(
             };
 
             let vxlan_ifindex = link.vxlan.as_ref().map(|v| v.ifindex);
-            let mut ce_port_ifindexes = link.ce_port_ifindexes.clone();
-            ce_port_ifindexes.retain(|&port| row_applies_to_port(entry, snapshot, port));
-            let applicable = ce_port_ifindexes.len();
+            let mut ce_port_ifindexes = row_ports(entry, snapshot, link);
             if entry.drained {
                 ce_port_ifindexes
-                    .retain(|&port| !other_segment_forwards(intent, entry, snapshot, port));
+                    .retain(|&port| !other_segment_forwards(intent, entry, snapshot, link, port));
             }
             let readiness = if link.vxlan.is_none() {
                 BumEnforcementReadiness::NotReady {
@@ -84,21 +85,16 @@ pub fn build_bum_enforcement_status(
                         entry.vni.as_u32()
                     ),
                 }
-            } else if applicable > 0 && ce_port_ifindexes.is_empty() {
+            } else if link.ce_port_ifindexes.is_empty() {
                 BumEnforcementReadiness::NotReady {
-                    reason: format!(
-                        "another segment forwards on the CE-facing ports of bridge {}",
-                        entry.bridge
-                    ),
+                    reason: format!("bridge {} has no CE-facing ports", entry.bridge),
                 }
             } else if ce_port_ifindexes.is_empty() {
                 BumEnforcementReadiness::NotReady {
-                    reason: match &entry.port {
-                        Some(port) => {
-                            format!("{port} is not a CE-facing port of bridge {}", entry.bridge)
-                        }
-                        None => format!("bridge {} has no CE-facing ports", entry.bridge),
-                    },
+                    reason: format!(
+                        "another segment forwards on the same port of bridge {}",
+                        entry.bridge
+                    ),
                 }
             } else {
                 BumEnforcementReadiness::Ready
@@ -190,13 +186,10 @@ mod tests {
         assert_eq!(rows[0].readiness, BumEnforcementReadiness::Ready);
     }
 
-    /// A drain suppresses the port of its segment and no other port of the
-    /// bridge. A binding that names no port of the bridge changes nothing.
-    #[test]
-    fn drained_row_covers_the_bound_port_alone() {
+    fn two_port_bridge() -> KernelSnapshot {
         let mut snapshot = KernelSnapshot::new();
         snapshot.insert_link(KernelLinkInfo {
-            bridge_name: "br100".to_string(),
+            bridge_name: "br0".to_string(),
             vxlan: Some(KernelVxlanInfo {
                 ifindex: 200,
                 up: true,
@@ -208,75 +201,79 @@ mod tests {
             ..KernelLinkInfo::default()
         });
         snapshot.insert_bridge_port("bond0", 10, Some(3));
-        snapshot.insert_bridge_port("eth1", 11, Some(3));
+        snapshot.insert_bridge_port("bond1", 11, Some(3));
         // A port of another bridge.
         snapshot.insert_bridge_port("eth2", 12, Some(3));
+        snapshot
+    }
+
+    fn suppressed_ports(rows: &[BumEnforcementStatus]) -> Vec<u32> {
+        crate::compute_flag_plan(rows)
+            .into_iter()
+            .filter(|plan| plan.flags == crate::BumPortFlags::suppress_all())
+            .map(|plan| plan.ifindex)
+            .collect()
+    }
+
+    /// A row covers its segment's port and no other port of the bridge. An
+    /// interface that is not a port of the bridge selects every port.
+    #[test]
+    fn row_covers_the_bound_port_alone() {
+        let snapshot = two_port_bridge();
         for (interface, ports) in [
             (Some("bond0"), vec![10]),
-            (Some("eth2"), vec![]),
-            (Some("gone"), vec![]),
+            (Some("eth2"), vec![10, 11]),
+            (Some("gone"), vec![10, 11]),
             (None, vec![10, 11]),
         ] {
-            let mut table = BumEnforcementTable::new();
-            table.insert_drained(
-                esi(1),
-                vni(100),
-                "br100".to_string(),
-                interface.map(str::to_string),
-            );
-            let rows = build_bum_enforcement_status(&table, &snapshot);
-            let suppressed: Vec<_> = crate::compute_flag_plan(&rows)
-                .into_iter()
-                .filter(|plan| plan.flags == crate::BumPortFlags::suppress_all())
-                .map(|plan| plan.ifindex)
-                .collect();
-            assert_eq!(suppressed, ports, "{interface:?}");
-            assert_eq!(
-                rows[0].readiness == BumEnforcementReadiness::Ready,
-                !ports.is_empty(),
-                "{interface:?}"
-            );
+            for (role, drained) in [
+                (DfRole::Df, false),
+                (DfRole::NonDf, false),
+                (DfRole::NonDf, true),
+            ] {
+                let mut table = BumEnforcementTable::new();
+                let row = table.insert(esi(1), vni(100), role, "br0".to_string());
+                row.port = interface.map(str::to_string);
+                row.drained = drained;
+                let rows = build_bum_enforcement_status(&table, &snapshot);
+                assert_eq!(rows[0].readiness, BumEnforcementReadiness::Ready);
+                assert_eq!(rows[0].ce_port_ifindexes, ports, "{interface:?}");
+                let suppressed = if role.is_df() { vec![] } else { ports.clone() };
+                assert_eq!(suppressed_ports(&rows), suppressed, "{interface:?}");
+            }
         }
     }
 
     /// Flood flags cover every VLAN of a port. A drained segment must not cut
-    /// the VLAN that another segment forwards on the same port.
+    /// the VLAN that another segment forwards on the same port, but a
+    /// forwarder on another port does not end the suppression.
     #[test]
-    fn drained_row_gives_way_to_a_forwarding_segment() {
-        let mut snapshot = KernelSnapshot::new();
-        snapshot.insert_link(KernelLinkInfo {
-            bridge_name: "br0".to_string(),
-            vlan_filtering: true,
-            vxlan: Some(KernelVxlanInfo {
-                ifindex: 200,
-                up: true,
-                vni: 200,
-                local_ip: ip("10.0.0.1"),
-                learning_disabled: Some(true),
-            }),
-            ce_port_ifindexes: vec![10],
-            ..KernelLinkInfo::default()
-        });
-        snapshot.insert_bridge_port("bond0", 10, Some(3));
-        for interface in [None, Some("bond0".to_string())] {
-            for (role, flags) in [
-                (DfRole::Df, crate::BumPortFlags::allow_all()),
-                (DfRole::NonDf, crate::BumPortFlags::suppress_all()),
-            ] {
-                let mut table = BumEnforcementTable::new();
-                table.insert_drained(esi(1), vni(100), "br0".to_string(), interface.clone());
-                table.insert(esi(2), vni(200), role, "br0".to_string());
-                let rows = build_bum_enforcement_status(&table, &snapshot);
-                assert_eq!(
-                    crate::compute_flag_plan(&rows),
-                    [crate::BumPortFlagPlan { ifindex: 10, flags }],
-                    "{interface:?} {role:?}"
-                );
-                assert_eq!(
-                    rows[0].readiness == BumEnforcementReadiness::Ready,
-                    role == DfRole::NonDf
-                );
-            }
+    fn drained_row_gives_way_on_a_shared_port_only() {
+        let snapshot = two_port_bridge();
+        let named = |name: &str| Some(name.to_string());
+        for (drained, other, other_role, suppressed) in [
+            (named("bond0"), named("bond0"), DfRole::Df, vec![]),
+            (named("bond0"), named("bond1"), DfRole::Df, vec![10]),
+            (named("bond0"), None, DfRole::Df, vec![]),
+            (None, named("bond1"), DfRole::Df, vec![10]),
+            (named("bond0"), named("bond0"), DfRole::NonDf, vec![10]),
+        ] {
+            let mut table = BumEnforcementTable::new();
+            let row = table.insert(esi(1), vni(100), DfRole::NonDf, "br0".to_string());
+            row.port.clone_from(&drained);
+            row.drained = true;
+            table
+                .insert(esi(2), vni(200), other_role, "br0".to_string())
+                .port
+                .clone_from(&other);
+            let rows = build_bum_enforcement_status(&table, &snapshot);
+            let case = format!("{drained:?} {other:?} {other_role:?}");
+            assert_eq!(suppressed_ports(&rows), suppressed, "{case}");
+            assert_eq!(
+                rows[0].readiness == BumEnforcementReadiness::Ready,
+                !suppressed.is_empty(),
+                "{case}"
+            );
         }
     }
 

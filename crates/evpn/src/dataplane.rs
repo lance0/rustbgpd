@@ -151,8 +151,9 @@ pub struct BumEnforcementEntry {
     /// dataplane resolves this into VXLAN + CE-facing port identity
     /// at reconcile time.
     pub bridge: String,
-    /// The only port the row covers, by kernel link name. `None` covers
-    /// every CE-facing port of [`Self::bridge`].
+    /// The segment's `interface`, by kernel link name. The row covers that
+    /// port alone if it is a port of [`Self::bridge`], and otherwise every
+    /// CE-facing port of the bridge.
     pub port: Option<String>,
     /// The segment is drained. Its row gives way on a port where another
     /// segment forwards.
@@ -250,45 +251,28 @@ impl BumEnforcementTable {
         Self::default()
     }
 
-    /// Insert or replace one `(ESI, VNI)` row.
+    /// Insert or replace one `(ESI, VNI)` row, without a port and not drained.
+    /// The caller can set both on the returned row.
     pub fn insert(
         &mut self,
         esi: EthernetSegmentIdentifier,
         vni: EvpnInstanceId,
         role: DfRole,
         bridge: String,
-    ) {
-        let key = BumEnforcementKey { esi, vni };
-        self.entries.insert(
-            key,
-            BumEnforcementEntry {
-                esi,
-                vni,
-                role,
-                action: BumForwardingAction::from_df_role(role),
-                bridge,
-                port: None,
-                drained: false,
-            },
-        );
-    }
-
-    /// Insert the row of a drained segment, which is never the designated
-    /// forwarder. With an `interface` binding it covers that port alone: a
-    /// drain, or the lost link behind it, can last for days, and the other
-    /// ports of the bridge must keep receiving BUM frames.
-    pub fn insert_drained(
-        &mut self,
-        esi: EthernetSegmentIdentifier,
-        vni: EvpnInstanceId,
-        bridge: String,
-        interface: Option<String>,
-    ) {
-        self.insert(esi, vni, DfRole::NonDf, bridge);
-        if let Some(entry) = self.entries.get_mut(&BumEnforcementKey { esi, vni }) {
-            entry.port = interface;
-            entry.drained = true;
-        }
+    ) -> &mut BumEnforcementEntry {
+        let entry = BumEnforcementEntry {
+            esi,
+            vni,
+            role,
+            action: BumForwardingAction::from_df_role(role),
+            bridge,
+            port: None,
+            drained: false,
+        };
+        self.entries
+            .entry(BumEnforcementKey { esi, vni })
+            .insert_entry(entry)
+            .into_mut()
     }
 
     /// Number of rows.

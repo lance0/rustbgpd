@@ -209,24 +209,35 @@ A drained segment is now non-DF for every member VNI
 ([RFC 8584 §2.1](https://www.rfc-editor.org/rfc/rfc8584#section-2.1)), for each
 drain reason and through the recovery delay:
 
-- With an `interface`, the drain suppresses BUM frames on that port alone. The
-  other CE-facing ports of the bridge flood, because a lost link can last for
-  days and must not cut BUM frames to single-homed hosts. If the name is not a
-  CE-facing port of the member's bridge, the drain suppresses nothing.
-- Without an `interface`, the drain suppresses BUM frames on every CE-facing
-  port of the bridge, as an elected non-DF does.
-- Two segments may name the same `interface` when their VNIs are VLANs of one
-  bridge. Linux flood flags cover the whole port, not one VLAN, so a drained
-  segment does not suppress a port while this PE is DF for a VNI of another
-  segment there. The CE can then receive BUM frames of the drained VLANs twice,
-  but the other segment loses none. Drain both segments, or give each its own
-  port, to avoid that. A lost link drains both. VLANs on the port that belong
-  to no segment do lose BUM frames, as on an elected non-DF.
+- An elected and a drained segment use the same port rule. If the segment's
+  `interface` is a port of the member's bridge, only that port is suppressed.
+  Single-homed hosts on other ports keep their BUM frames, during a lost link
+  that lasts for days and also while another PE is DF.
+- Without an `interface`, or if it is not itself a port of that bridge, every
+  CE-facing port of the bridge is suppressed. One such case is a bond whose
+  VLAN subinterface is the bridge port.
+- Linux flood flags cover the whole port, not one VLAN. If two segments share
+  a port, a drained one does not suppress it while this PE is DF for the other,
+  because the other would lose BUM frames too. The CE can then receive frames
+  of the drained VLANs twice. A segment without a usable `interface` counts as
+  sharing every CE-facing port. VLANs on a suppressed port that belong to no
+  segment lose their BUM frames.
 - A drained single-active segment with an `interface` still blocks its whole
   port for all traffic, as before. That includes another segment on that port.
 - Suppression ends when the segment is elected DF again after the last drain
   reason and the DF wait. A daemon that starts with the link down writes it
   again, whatever flags the port still has.
+
+Two limits are older than this amendment and remain:
+
+- The daemon writes no flood flags on a bridge that has several VXLAN ports, or
+  one VXLAN device shared by several VNIs. A drained segment there keeps
+  flooding, and so does an elected non-DF. Draining every segment on the port
+  does not help. Taking its link down does.
+- Linux keeps the flags when the daemon is killed. If the segment is removed
+  from the configuration before the next start, the daemon no longer manages
+  the port, and it stays suppressed. See
+  [the recovery steps](../how-to/evpn-vtep-troubleshooting.md#access-port-still-suppresses-flooding-after-a-crash).
 
 `apply_bum_enforcement = false` still leaves all ports alone.
 
