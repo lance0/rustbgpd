@@ -66,7 +66,7 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
 - The `NO_EXPORT` gate deliberately outranks RFC 9494 LLGR export eligibility:
   a route RECEIVED already carrying `NO_EXPORT` (the upstream §4.6 stale form
   is `LLGR_STALE` + `NO_EXPORT`) is suppressed toward eBGP peers in honor mode
-  even where the peer advertised the LLGR capability for the family. RFC 1997
+  even where the peer advertised the LLGR capability. RFC 1997
   is a MUST; LLGR eligibility only makes a stale route *deliverable*, it does
   not override the community's egress restriction.
 - The same predicate covers single-best plus Add-Path for unicast, VPN, and
@@ -1655,10 +1655,10 @@ capability is retained and enters the LLGR phase immediately: its routes
 become LLGR-stale, receive the `LLGR_STALE` community, and are swept at that
 family's Long-Lived Stale Time. Families in both capabilities run the GR phase
 first, unless the peer's Restart Time is zero: then every family skips it.
-A peer that sends a GR capability with an empty family list plus LLGR
-is LLGR-capable when at least one family has a non-zero Long-Lived Stale Time,
-and RFC 8538 Notification GR applies to its retention too. A family with both a
-zero Restart Time and a zero Long-Lived Stale Time gets no retention ("none of
+With an empty GR family list, only families with a positive Long-Lived
+Stale Time qualify for retention. RFC 8538 Notification GR applies to
+that retention too. A family with both a zero Restart Time and a zero
+Long-Lived Stale Time gets no retention ("none of
 these procedures would apply"). FRR's default helper-mode OPEN (a GR
 capability with no families and an LLGR capability with a zero stale time)
 therefore gets no route retention from rustbgpd. Notification GR is negotiated
@@ -1667,6 +1667,13 @@ still receives Hard Reset for protective max-prefix and BFD teardown. The
 Hard Reset encapsulates the original Cease reason and its data, preventing
 the helper from retaining rustbgpd's routes after protective teardown.
 An LLGR capability without any GR capability is ignored.
+
+Export depends on the neighbor's capabilities, not its retention timers.
+A peer that sent both GR and LLGR can receive `LLGR_STALE` routes in any
+negotiated family (§4.3), even with no LLGR tuples (§3.1), without the
+`NO_EXPORT` and zero `LOCAL_PREF` applied to non-LLGR iBGP peers (§4.6).
+On reconnect, listing the family with a zero time leaves its original
+LLGR timer running until synchronization or expiry (§4.2).
 
 On re-establishment, a family already in the LLGR phase whose tuple the new
 LLGR capability omits, or whose new OPEN has no LLGR capability (or no GR

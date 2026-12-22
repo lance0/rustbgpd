@@ -1007,11 +1007,8 @@ pub struct RibManager {
     /// export-disposition walk's policy version so a paged walk detects such
     /// a change between pages.
     export_settings_generation: u64,
-    /// Families for which each registered outbound peer advertised the
-    /// Long-Lived Graceful Restart capability (RFC 9494). Gates the
-    /// export of LLGR-stale routes: absent family + eBGP target =
-    /// suppress (§4.3); absent family + iBGP target = advertise with
-    /// `NO_EXPORT` and `LOCAL_PREF` 0, rewritten in transport (§4.6).
+    /// Negotiated families eligible for LLGR-stale export. Without both
+    /// capabilities, suppress on eBGP (§4.3) and rewrite on iBGP (§4.6).
     peer_advertised_llgr_families: HashMap<PeerId, Vec<(Afi, Safi)>>,
     /// Whether each registered outbound peer is eBGP (true) or iBGP (false).
     peer_is_ebgp: HashMap<PeerId, bool>,
