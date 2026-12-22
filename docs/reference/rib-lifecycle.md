@@ -275,10 +275,10 @@ table, and hands updates to each session over a bounded channel.
     9117 FlowSpec validation, because a rule's feasibility depends on
     covering and more-specific unicast prefixes. The lane also stays closed
     while a planned restart's selection deferral may still hold a family,
-    and when more than 64 sessions need reset checks. The actor skips
-    those checks only if every queued reset is a session-up with no
-    retained input and no routes queued ahead of it. A session's own
-    UPDATEs still wait for its setup.
+    and while more than 64 of the peers with a queued session-up,
+    session-down or cleanup have received routes in the RIB. A peer without
+    any, such as a client that reconnects after its routes were withdrawn,
+    does not count. Its own UPDATEs still wait for its setup.
   - **The trade:** the small UPDATEs served between queued departures each
     cost one distribution pass, so in a 50-member simultaneous flap on a
     700-member server the withdrawals reach surviving members later at the

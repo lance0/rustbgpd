@@ -1149,13 +1149,16 @@ async fn an_update_for_a_key_the_live_departure_owes_keeps_fifo() {
 
 /// Sixty-five session ends are parked, the last one of a session that holds
 /// prefix P, then a small UPDATE for P. Beyond [`RESET_SESSIONS_LIMIT`]
-/// sessions nothing is checked and nothing passes.
+/// sessions with a table nothing is checked and nothing passes.
 #[tokio::test(start_paused = true)]
 async fn nothing_passes_more_session_ends_than_the_lane_checks() {
     use crate::manager::parked_primaries::RESET_SESSIONS_LIMIT;
     let ends = u8::try_from(RESET_SESSIONS_LIMIT).unwrap() + 1;
     let (tx, mut manager, log) = fleet(ends + 1, 2);
     manager.handle_update(rows(source(ends), 500_000, 1));
+    for index in 1..ends {
+        manager.handle_update(rows(source(index), 600_000 + u32::from(index), 1));
+    }
     drain_route_chunks(&mut manager);
     let mut queue = vec![rows(source(0), 0, MEMBER_ROWS)];
     queue.extend((1..=ends).map(|index| down(source(index))));
@@ -1561,10 +1564,10 @@ async fn counting_parked_messages_is_linear_in_the_messages_read() {
     assert!(take_count_visits() <= 3);
 }
 
-/// Empty registrations need no table probes even at and beyond the reset
+/// Resets of peers without a table need no table probes, even beyond the
 /// limit. They still fence their own routes and any subsequent live context.
 #[test]
-fn cold_reconnect_proof_skips_only_empty_registrations() {
+fn cold_reconnect_resets_without_a_table_are_not_probed() {
     for peers in [64, 65, 100] {
         let (tx, mut manager, _) = fleet(0, 0);
         for index in 0..peers {
@@ -1577,7 +1580,8 @@ fn cold_reconnect_proof_skips_only_empty_registrations() {
             manager
                 .parked
                 .read_ahead(&mut manager.rx, &manager.ribs, false, None, &|_, _| false);
-        assert_eq!(work, 1, "only the parked route is hashed");
+        let resets = usize::from(peers);
+        assert_eq!(work, resets + 1, "a lookup per reset and one hashed row");
         let passed = manager.parked.take_candidate().unwrap();
         assert_eq!(passed.session_peer(), Some(peer_v4(OTHER)));
         assert_eq!(manager.parked.len(), usize::from(peers) + 1);
@@ -1648,39 +1652,50 @@ async fn cold_reconnect_probes_gr_retention_and_topology_suppliers() {
 }
 
 #[test]
-fn cold_reconnect_mixed_resets_keep_the_probe_limit() {
-    let peer = peer_v4(source(0));
-    for reset in [
-        down(source(0)),
-        RibUpdate::PeerDeleted {
-            peer,
-            label: None,
-            keep_series: true,
-        },
-    ] {
-        let (tx, mut manager, _) = fleet(0, 0);
-        for index in 0..65 {
-            tx.try_send(registering_peer_up(peer_v4(source(index)), 1))
-                .unwrap();
+fn only_resets_of_peers_with_a_table_count_toward_the_probe_limit() {
+    use crate::manager::parked_primaries::RESET_SESSIONS_LIMIT;
+    let limit = u8::try_from(RESET_SESSIONS_LIMIT).unwrap();
+    for (tables, passes) in [(0, true), (limit, true), (limit + 1, false)] {
+        // The sources with a table end, some are deleted, and all come back,
+        // behind the routes of a client that is already up.
+        let (tx, mut manager, _) = fleet(102, 0);
+        for index in 0..tables {
+            manager.handle_update(rows(source(index), u32::from(index), 1));
         }
-        tx.try_send(reset).unwrap();
-        tx.try_send(rows(OTHER, 11, 1)).unwrap();
-        assert!(matches!(
-            manager.take_overtake(RibInboundOvertakeSeam::Drain),
-            Overtake::Keep
-        ));
-        assert!(manager.parked.candidate().is_none());
+        drain_route_chunks(&mut manager);
+        tx.try_send(rows(source(101), 500, 17)).unwrap();
+        for index in 0..100 {
+            let peer = peer_v4(source(index));
+            if index < tables {
+                tx.try_send(down(source(index))).unwrap();
+            }
+            if index % 8 == 0 && index < tables {
+                tx.try_send(RibUpdate::PeerDeleted {
+                    peer,
+                    label: None,
+                    keep_series: true,
+                })
+                .unwrap();
+            }
+            tx.try_send(registering_peer_up(peer, 1)).unwrap();
+        }
+        tx.try_send(rows(OTHER, 1_000, 1)).unwrap();
+        manager
+            .parked
+            .read_ahead(&mut manager.rx, &manager.ribs, false, None, &|_, _| false);
+        assert_eq!(manager.parked.candidate().is_some(), passes, "{tables}");
     }
 
-    // A route in front of PeerUp may populate the currently absent table.
+    // A route ahead of a reset may give the peer the table it clears.
     let (tx, mut manager, _) = fleet(1, 0);
     tx.try_send(rows(source(0), 11, 17)).unwrap();
-    tx.try_send(registering_peer_up(peer, 1)).unwrap();
-    tx.try_send(rows(OTHER, 100, 1)).unwrap();
-    let work = manager
+    tx.try_send(registering_peer_up(peer_v4(source(0)), 1))
+        .unwrap();
+    tx.try_send(rows(OTHER, 11, 1)).unwrap();
+    manager
         .parked
         .read_ahead(&mut manager.rx, &manager.ribs, false, None, &|_, _| false);
-    assert_eq!(work, 18, "17 hashes plus one reset check");
+    assert!(manager.parked.candidate().is_none());
 }
 
 /// The table probes of the final check are charged to the seam's budget
@@ -1692,6 +1707,11 @@ async fn table_probes_are_reserved_within_the_seam_budget() {
     const TABLES: u8 = 32;
     let ends = u8::try_from(RESET_SESSIONS_LIMIT).unwrap();
     let (tx, mut manager, _log) = fleet(TABLES + ends, 2);
+    for index in 0..ends {
+        let row = 800_000 + u32::from(index);
+        manager.handle_update(rows(source(TABLES + index), row, 1));
+    }
+    drain_route_chunks(&mut manager);
     for index in 0..TABLES {
         tx.try_send(rows(source(index), u32::from(index) * 2_000, 1_024))
             .unwrap();
@@ -1710,7 +1730,7 @@ async fn table_probes_are_reserved_within_the_seam_budget() {
     let second = manager
         .parked
         .read_ahead(&mut manager.rx, &manager.ribs, false, None, &noop);
-    assert_eq!(second, usize::from(ends) * OVERTAKE_ROWS);
+    assert_eq!(second, usize::from(ends) * (OVERTAKE_ROWS + 1));
     assert!(manager.parked.candidate().is_some());
 }
 

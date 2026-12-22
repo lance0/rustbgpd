@@ -529,7 +529,16 @@ async fn cold_reconnect_burst_admits_an_unrelated_update_before_publication() {
     use crate::manager::tests::lifecycle::{session_peer_up, test_session_routes_received};
 
     let mut costs = Vec::new();
-    for clients in [8, 32, 64, 65, 100] {
+    // Without and with routes of their own behind each registration.
+    for (clients, own_routes) in [
+        (8, 0),
+        (32, 0),
+        (64, 0),
+        (65, 0),
+        (100, 0),
+        (65, 1),
+        (100, 4),
+    ] {
         let (mut manager, _, mut expected) = fixture(4096);
         let (tx, rx) = mpsc::channel(1024);
         manager.rx = rx;
@@ -561,6 +570,14 @@ async fn cold_reconnect_burst_admits_an_unrelated_update_before_publication() {
                     tx.try_send(message).unwrap();
                 }
             }
+            if own_routes > 0 {
+                // They lose to the table's, like the last member's below.
+                let routes = (1..=own_routes)
+                    .map(|at| route(prefixes(at)[0], MEMBER(index), 50))
+                    .collect();
+                tx.try_send(test_session_routes_received(peer, 1, routes))
+                    .unwrap();
+            }
         }
         let marker = prefixes(u16::MAX)[0];
         // A losing alternative leaves the founder's view independent of
@@ -591,7 +608,7 @@ async fn cold_reconnect_burst_admits_an_unrelated_update_before_publication() {
             .enumerate()
             .find_map(|(i, &work)| work.map(|w| (i, w - before)))
             .unwrap();
-        costs.push((clients, ahead, work));
+        costs.push((clients, own_routes, ahead, work));
         expected.insert(marker, (peer_v4(OTHER), 190));
         assert_initial(&mut founder, &expected, &DUAL).await;
         drop(tx);
@@ -604,11 +621,11 @@ async fn cold_reconnect_burst_admits_an_unrelated_update_before_publication() {
         );
         assert_paced_fallbacks_where(&manager.metrics, |job| job == "first_group_build", &[]);
     }
-    eprintln!("clients, setup dispatches, discovery buckets: {costs:?}");
+    eprintln!("clients, own routes, setup dispatches, discovery buckets: {costs:?}");
     assert!(
         costs
             .iter()
-            .all(|&(_, ahead, work)| ahead < 8 && work <= 8 * PAGE),
+            .all(|&(_, _, ahead, work)| ahead < 8 && work <= 8 * PAGE),
         "{costs:?}"
     );
 }
