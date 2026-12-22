@@ -10,7 +10,9 @@
   **Operator-visible:** routes stranded by an older version stay. List them
   with `ip route show table main type blackhole proto bgp` and
   `ip -6 route show table main type blackhole proto bgp`, compare them with
-  `rbgp rib blackholes`, and delete the ones that are not wanted.
+  `rbgp rib blackholes`, and delete the ones that are not wanted with
+  `ip -4 route del blackhole PREFIX proto bgp` or
+  `ip -6 route del blackhole PREFIX dev lo proto bgp metric 1024`.
 - Removing an IPv6 blackhole route no longer deletes another program's
   `proto bgp` unicast route with the same prefix and metric 1024. The Linux
   delete ignores the route type, so the daemon now names the loopback device.

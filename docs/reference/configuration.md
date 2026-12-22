@@ -481,9 +481,10 @@ live route out while other routes are deleted. The receipt therefore stays
 until five dumps in a row lack the marker row, each at least 20 seconds after
 the one before. With the 30-second pass this takes about two minutes. The
 daemon then logs a warning and forgets the row without a delete, also if a
-foreign route has taken its place. A withdrawn row that waits for this shows
-`failed/remove_deferred`. A wanted row that is missing is installed again at
-once, and its receipt stays until the kernel accepts it. Missing rows do not
+foreign route has taken its place. A withdrawn row that waits for this, or an
+unclaimed one from an earlier run, shows `failed/remove_deferred`. A wanted row
+that is missing is installed again at once, and its receipt stays until the
+kernel accepts it. Missing rows do not
 count toward the active cap or the active metric. Before each destructive delete batch, it also verifies that the durable receipt still
 matches the last accepted or attempted set; a receipt that disappeared,
 changed, or is unreadable fail-stops the batch as `ownership_state_unavailable`
@@ -491,8 +492,9 @@ without sending any delete. The receipt is written at most once for the pass's
 installs, once for each batch of removals, and once to drop candidates that
 were not installed. A crash at any point therefore leaves every daemon row
 receipted. Only candidates that can be installed are written ahead: no more
-than the active cap still allows, and no more than the receipt's limit of
-1,000,000 prefixes, in admission order. The rest report
+than the active cap still allows, and no more new prefixes than fit the
+receipt's limit of 1,000,000. Missing rows that are still wanted come first,
+then the rest in admission order. Candidates without a place report
 `rejected/active_limit_exceeded` and retry on the next pass. Before installing,
 the daemon reads the receipt back, so it never installs on the strength of a
 receipt that was deleted or changed outside it. Restart adopts only
@@ -569,7 +571,9 @@ you change them, then check that no row is left with
 `ip -6 route show table main type blackhole proto bgp`. If there is one that
 `blackhole-owned.json` names, delete it:
 `ip -4 route del blackhole 203.0.113.66/32 proto bgp`, or
-`ip -6 route del blackhole 2001:db8::66/128 proto bgp metric 1024`.
+`ip -6 route del blackhole 2001:db8::66/128 dev lo proto bgp metric 1024`.
+Keep `dev lo`: without it, Linux can delete another program's IPv6 route with
+that prefix, protocol, and metric.
 
 The `"BLACKHOLE"` alias is accepted everywhere `match_community`,
 `set_community_add`, and `set_community_remove` parse community values, so

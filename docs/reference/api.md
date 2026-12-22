@@ -3491,9 +3491,9 @@ Returns one row per currently observed best route carrying the RFC 7999
 `ownership_state_unavailable`, `receipt_write_failed`, `dump_failed`,
 `install_unknown`, `remove_unknown`, `remove_deferred`, `kernel_unresponsive`,
 `remove_failed`, `reap_failed`, or the kernel install error string.
-`remove_deferred` marks a withdrawn route that the last kernel dump did not
-show; the daemon deletes it when a later dump does, or forgets it after five
-dumps without it.
+`remove_deferred` marks a withdrawn route, or an unclaimed one from a previous
+run, that the last kernel dump did not show; the daemon deletes it when a later
+dump does, or forgets it after five dumps without it.
 `receipt_write_failed` marks an install refused because the ownership receipt
 could not be written ahead of it; the next pass retries. Both limit reasons are retryable and may
 transition to installed when active capacity or a token becomes available.
