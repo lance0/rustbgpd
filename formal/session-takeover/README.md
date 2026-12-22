@@ -65,6 +65,7 @@ Each run removes one or two rules through `Dropped` and must fail with the named
 | A range member's AS number comes from the OPEN of its own session, not of a candidate | `OwnAs` |
 | A range member's session is taken over only under the settings it runs | `TakesEdit` |
 | Enabling a disabled range member removes it, since nothing dials it | `Recovers` |
+| A session read as Idle ends at the manager's question, also while its own messages wait for a full RIB mailbox | `KeepsEstablished` |
 | Waiting notices are handled before a session is replaced | `TakesEdit` |
 | A candidate that gets no verdict gives up | `NothingStuck` |
 | The RIB takes routes and End-of-RIB only from the registered session | `RibAgrees` |
@@ -91,7 +92,7 @@ TLC checks the model, not the Rust code. This table was made by hand from readin
 | `Quiesce` | `quiesce_retiring_session` |
 | `Learn` | `learn_remote_asn` |
 | `Remove`, `Retain` | `prepare_dynamic_notification_retirement`; `retain_dynamic_identity`, `resume_retained_dynamic` |
-| `NoAnswer`, `ReleaseLost` | the timeouts of those calls |
+| `NoAnswer`, `ReleaseLost` | the timeouts of those calls, and a refusal while the session's own messages wait for a full RIB mailbox |
 | `Disable`, `Enable` | `disable_peer`, `enable_peer` |
 | `EditInPlace`, `EditAndReset` | a policy or runtime setting sent to the primary; `bounce_dynamic_peers_for_ranges` |
 | `Command` | `handle_remaining_command`, `manual_stop` in `session/commands.rs` |
@@ -110,7 +111,6 @@ Manager functions are in `src/peer_manager`, session functions in `crates/transp
 
 ## What the model leaves out
 
-- A session that cannot answer the manager because its own messages wait for a full RIB mailbox. It refuses at once, and the manager then keeps an open candidate out, or replaces a session it had read as Idle, even if that session has come up since. A session that only fails to answer in time is kept, and that is in the model.
 - Real time. The manager's calls wait up to 500 ms, a candidate for its verdict 10 s; the model lets each end early at any point.
 - What decides a collision. The comparison of BGP Identifiers and AS numbers is one unknown that stays the same; the [session model](../fsm/README.md) covers the exchange itself.
 - Families, End-of-RIB per family and long-lived retention: see the [graceful restart model](../gr/README.md). The neighbor here has one table, announced once for each session.

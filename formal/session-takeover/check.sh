@@ -81,6 +81,7 @@ start reject takeover-keeps-old-settings TakesEdit '"compare-settings"' "$member
 start reject enabled-member-stays Recovers '"remove-enabled"' "$member"
 
 # Made-up faults for the other rules.
+start reject idle-primary-refused-its-end KeepsEstablished '"end-while-full"' "$(events '"arrive", "lose", "full"')"
 start reject reset-not-seen TakesEdit '"drain-first"' "$member"
 start reject candidate-waits-forever NothingStuck '"verdict-timer"'
 start reject any-session-speaks RibAgrees '"check-session"'

@@ -269,7 +269,8 @@ Accept ==
 Recheck ==   \* and the start of replace_with_inbound
     /\ Doing("recheck") /\ Free(s) /\ Answers(s.m.pri)
     /\ LET n == New(s) p == Top.i
-           end == IF Rule("replace-idle") /\ Alive(s, p) THEN Exit(Popped, p) ELSE Popped
+           ends == Rule("replace-idle") /\ (s.ses[p].held = <<>> \/ Rule("end-while-full"))
+           end == IF ends /\ Alive(s, p) THEN Exit(Popped, p) ELSE Popped
            y == [end EXCEPT !.ses[n] = [Spawn(s, "idle", "free") EXCEPT !.stop = TRUE], !.m.pri = n]
        IN IF s.m.pri = 0 THEN Step("Recheck", Do(Popped, <<Task("accept", 0, "", 0)>>))
           ELSE IF s.m.pri # p \/ ~s.m.on \/ (Pri = "up" /\ Rule("replace-idle")) THEN Step("Recheck", Popped)
