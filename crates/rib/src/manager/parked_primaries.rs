@@ -95,9 +95,10 @@ const _: () = assert!(
         && crate::ingest_budget::FLEET_INGEST_ROUTES <= INSPECT_WORK_PER_SEAM
         && crate::ingest_budget::FLEET_INGEST_ROUTES <= PARK_ROW_LIMIT
 );
-/// Sessions with a parked `PeerUp` or `PeerDown` that a candidate is checked
-/// against, at [`OVERTAKE_ROWS`] lookups each. With more of them parked,
-/// nothing passes until they drain.
+/// Peers with a parked reset and a table that a candidate is checked
+/// against, at [`OVERTAKE_ROWS`] lookups each. An UPDATE behind more of them
+/// is not a candidate. A reset of a peer without a table, such as a client
+/// that reconnects after its routes were withdrawn, does not count.
 pub(super) const RESET_SESSIONS_LIMIT: usize = 64;
 
 /// What a parked message is to the messages behind it.
@@ -303,6 +304,16 @@ impl Ahead {
         true
     }
 
+    /// The tables the parked resets will clear. A peer without one has
+    /// nothing to check: routes that would give it one are parked ahead and
+    /// indexed, or are its own behind the reset.
+    fn tables<'a>(
+        &'a self,
+        ribs: &'a HashMap<PeerId, AdjRibIn>,
+    ) -> impl Iterator<Item = &'a AdjRibIn> {
+        self.resets.keys().filter_map(|peer| ribs.get(peer))
+    }
+
     /// Undo [`Self::count`] of a message that was not a barrier.
     fn uncount(&mut self, update: &RibUpdate, shape: RouteInput) {
         match classify(update, shape) {
@@ -374,7 +385,6 @@ impl Ahead {
         self.barriers == 0
             && (1..=OVERTAKE_ROWS).contains(&(announced.len() + withdrawn.len()))
             && !self.sessions.contains_key(&peer)
-            && self.resets.len() <= RESET_SESSIONS_LIMIT
     }
 
     /// Whether `update`, which [`Self::could_pass`], shares no prefix with a
@@ -401,17 +411,15 @@ impl Ahead {
         {
             return (false, 0);
         }
-        let held = self.resets.keys().any(|reset| {
-            ribs.get(reset).is_some_and(|rib| {
-                // Optimal route reflection ranks every prefix by BGP-LS.
-                rib.bgpls_len() > 0
-                    || prefixes(announced, withdrawn)
-                        .any(|prefix| rib.iter_prefix(&prefix).next().is_some())
-            })
+        let held = self.tables(ribs).any(|rib| {
+            // Optimal route reflection ranks every prefix by BGP-LS.
+            rib.bgpls_len() > 0
+                || prefixes(announced, withdrawn)
+                    .any(|prefix| rib.iter_prefix(&prefix).next().is_some())
         });
         (
             !held,
-            self.resets.len() * (announced.len() + withdrawn.len()),
+            self.tables(ribs).count() * (announced.len() + withdrawn.len()),
         )
     }
 }
@@ -631,8 +639,19 @@ impl ParkedPrimaries {
         work: &mut usize,
     ) -> bool {
         self.count_parked(1, live);
+        // One lookup per peer with a parked reset, charged below once the
+        // rows ahead are hashed: those may need a whole seam.
+        let resets = self.ahead.resets.len();
+        let tables = self.ahead.tables(ribs).count();
+        if tables > RESET_SESSIONS_LIMIT {
+            *work += resets;
+            self.tail_pending = false;
+            return true;
+        }
         let ahead = self.entries.len() - 1;
-        for entry in self.entries.iter_mut().take(ahead) {
+        // The rows not hashed yet are a returned head's and the newest ones.
+        for at in (0..ahead.min(1)).chain((1..ahead).rev()) {
+            let entry = &mut self.entries[at];
             // A long run of refreshes needs no prefix checks. Once the
             // index covers every parked row, later candidates reuse it.
             if self.ahead.hashed_rows == self.ahead.parked_rows {
@@ -663,10 +682,10 @@ impl ParkedPrimaries {
             self.tail_pending = false;
             return true;
         };
-        // Worst case: every row of the tail against every reset session and
-        // the departure.
-        let tables = self.ahead.resets.len() + usize::from(departure.is_some());
-        let probes = tables * route_rows(&tail.update, tail.shape);
+        // Worst case: every row of the tail against every table to be reset
+        // and the departure.
+        let tables = tables + usize::from(departure.is_some());
+        let probes = resets + tables * route_rows(&tail.update, tail.shape);
         if *work > 0 && *work + probes > INSPECT_WORK_PER_SEAM {
             return false;
         }
@@ -675,7 +694,7 @@ impl ParkedPrimaries {
         // must wait for the departure is not chosen.
         let commutes = departure.is_none_or(|work| work.independent(&tail.update, tail.shape));
         let (passes, lookups) = self.ahead.passes(&tail.update, tail.shape, ribs);
-        *work += lookups;
+        *work += resets + lookups;
         if departure.is_some() {
             *work += route_rows(&tail.update, tail.shape);
         }
