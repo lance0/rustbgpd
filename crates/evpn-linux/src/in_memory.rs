@@ -513,6 +513,9 @@ impl Dataplane for InMemoryDataplane {
         for inst in instances.iter() {
             if let Some(probe) = state.probes.get(inst.id) {
                 probes.insert(inst.id, probe.clone());
+                if let Some(mac) = state.probes.bridge_mac(inst.id) {
+                    probes.set_bridge_mac(inst.id, mac);
+                }
             }
             probes.set_target_resolved(inst.id, overrides.get(&inst.id).copied().unwrap_or(true));
         }
@@ -2698,7 +2701,10 @@ impl InMemoryHandle {
 
     /// Replace the fake link inventory wholesale.
     pub fn set_links(&self, links: BTreeMap<String, KernelLinkInfo>) {
-        self.state.lock().expect("poisoned").kernel.set_links(links);
+        let kernel = &mut self.state.lock().expect("poisoned").kernel;
+        // As in a kernel read, a bridge that is not shown has no VLAN rows.
+        kernel.bum_vlans.retain(|name, _| links.contains_key(name));
+        kernel.set_links(links);
     }
 
     /// Supply slaves of kinds not modelled as VXLAN links.
@@ -2740,6 +2746,22 @@ impl InMemoryHandle {
             .expect("poisoned")
             .probes
             .insert(vni, probe);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_vlan_bum_fixture(
+        &self,
+        bridge: &str,
+        vlans: crate::snapshot::BumVlans,
+        mac: MacAddress,
+    ) {
+        let mut state = self.state.lock().expect("poisoned");
+        for &vni in vlans.targets.keys() {
+            state
+                .probes
+                .set_bridge_mac(EvpnInstanceId::new(vni).unwrap(), mac);
+        }
+        state.kernel.bum_vlans.insert(bridge.to_owned(), vlans);
     }
 
     /// Set whether the instance probe resolves a bridge-attached VXLAN target.
