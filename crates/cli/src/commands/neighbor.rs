@@ -147,7 +147,7 @@ pub(crate) fn scope_address(address: &mut String, interface: &str) {
 }
 
 /// `address` in the scoped `fe80::1%eth0` form when `interface` is set.
-fn scoped_address(address: &str, interface: &str) -> String {
+pub(crate) fn scoped_address(address: &str, interface: &str) -> String {
     let mut address = address.to_string();
     scope_address(&mut address, interface);
     address

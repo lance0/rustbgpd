@@ -1087,6 +1087,8 @@ pub struct TestPolicyResult {
     pub term_hits: Vec<PolicyHitLine>,
     pub diffs: Vec<PolicyDiffLine>,
     pub rejected_routes: Vec<PolicyRejectedLine>,
+    /// Samples were cut to bound the response; the counts are complete.
+    pub samples_truncated: bool,
     pub evaluated_limit: u32,
     pub scope_note: String,
 }
@@ -1573,6 +1575,7 @@ impl RustbgpdMcp {
                 prefix: format!("{}/{}", route.prefix, route.prefix_length),
                 peer: route.peer,
             }).collect(),
+            samples_truncated: response.samples_truncated,
             evaluated_limit: limit,
             scope_note: "Import evaluates only retained post-policy Adj-RIB-In; routes previously rejected are absent, so a candidate that would newly admit them cannot be measured here. Export evaluates Loc-RIB best routes. Counts cover at most evaluated_limit routes.".into(),
         }))

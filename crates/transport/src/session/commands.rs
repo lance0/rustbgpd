@@ -1541,6 +1541,7 @@ impl PeerSession {
                 Some(crate::NegotiatedSessionState {
                     bmp_peer_up_pending: self.bmp_peer_up_pending(),
                     local_address: self.export_encoder.snapshot().local_addr(),
+                    import_next_hop_self: self.pre_policy_next_hop_self(),
                     hold_time: negotiated.hold_time,
                     keepalive_interval: negotiated.keepalive_interval,
                     remote_router_id: negotiated.peer_router_id,

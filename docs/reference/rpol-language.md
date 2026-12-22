@@ -2540,6 +2540,10 @@ Changes (up to 2):
   Inspect currently rejected routes with
   `rbgp rib received PEER --rejected`, which keeps only the most recent
   rejections per peer (`[policy.reject_retention]`).
+  `next-hop self` stands for the address import installs on the source
+  neighbor's session, so a route that already has it does not count as
+  modified. Without an Established session that address is unknown, and the
+  write counts as a change.
 - `--direction export` evaluates Loc-RIB best routes, with `--neighbor`
   setting the peer context guards see (`peer.address`, `peer.asn`,
   `peer.group`).
@@ -2548,7 +2552,8 @@ Changes (up to 2):
 - `--limit N` caps how many routes are evaluated (`N` ≥ 1; `--limit 0` is
   a usage error); `--all`, the default, evaluates every route.
   `--show-changes N` caps the before/after attribute diff samples
-  (`N` ≤ 1000).
+  (`N` ≤ 1000). Diffs and rejected routes together stop at about 3 MiB; the
+  output says so, and the counts stay complete.
 - The daemon runs at most two `policy test` and `policy compare` requests at
   once per API listener and refuses more with `RESOURCE_EXHAUSTED`. A walk
   that runs longer than 60 s stops with `DEADLINE_EXCEEDED` and reports how
