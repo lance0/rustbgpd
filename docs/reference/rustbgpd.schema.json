@@ -288,7 +288,7 @@
           "type": "string"
         },
         "strict": {
-          "description": "RFC 5882 strict mode: when true, the BGP session is not allowed to reach\nEstablished until the BFD session is Up. Default false — BGP may\nestablish first, and a later BFD-down tears it down faster than the hold\ntimer. Enabling strict mode on reload can stop BGP until BFD is Up.",
+          "description": "RFC 5882 strict mode: when true, new BGP connections and unfinished\nhandshakes are held until the BFD session is Up or the peer reports\n`AdminDown`. Default false — BGP may establish first, and a later BFD-down\ntears it down faster than the hold timer. Enabling strict mode on reload\ncan stop BGP until BFD is Up or the peer reports `AdminDown`.",
           "type": "boolean",
           "default": false
         }

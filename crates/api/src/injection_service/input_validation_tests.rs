@@ -165,8 +165,8 @@ fn one_flowspec_action_of_each_type_is_accepted() {
         }),
         Action::TrafficMarking(proto::FlowSpecTrafficMarking { dscp: 46 }),
         // Several distinct redirects of either kind are allowed:
-        // draft-ietf-idr-flowspec-redirect-ip §2.2 load-shares across
-        // target-IP actions and picks the highest-valued VRF redirect.
+        // RFC 10085 §2.2 load-shares across target-IP actions and picks
+        // the highest-valued VRF redirect.
         Action::Redirect(proto::FlowSpecRedirect {
             route_target: "65000:1".into(),
         }),

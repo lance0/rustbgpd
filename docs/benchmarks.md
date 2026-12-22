@@ -233,14 +233,12 @@ in `tests/soak/README.md` under "Host mutex"; exporting
 
 ## Running
 
-**Do not run a bare `cargo bench`.** The workspace root is a non-virtual
-workspace (`[package] rustbgpd` alongside `[workspace]`) with no
-`default-members`, so Cargo selects only the root package. Its sole
-`[[bench]]` target, `fib_projection`, is `bench-internals`-gated, which
-leaves the auto-discovered `src/lib.rs` libtest harness as the one thing that
-runs — and it declares no benchmarks. `cargo bench` at the root therefore
-measures nothing. `cargo bench --workspace` is not a substitute either: seven
-targets are standalone CLIs rather than criterion harnesses and reject
+**Do not run a bare `cargo bench`.** The root workspace sets
+`default-members`, so Cargo selects the benches of every default member. The
+run stops with an error at `snapshot_allocation`, which needs a mode argument,
+and it skips the `bench-internals`-gated targets of the root and transport
+packages. `cargo bench --workspace` is not a substitute either: six targets
+are standalone CLIs rather than criterion harnesses and do not take
 criterion's flags.
 
 Run each target explicitly with `-p <crate> --bench <name>`. Twenty-one exist.
@@ -1034,8 +1032,12 @@ At 256 peers this reduces the overhead relative to the permissive control from
 64-route IPv4 first-advertise burst, not a resync or full-table measurement.
 
 The reuse cache lives for one distribution pass, requires the same group and
-pointer-identical shared unicast payload slices, and retains at most eight
-wire-equivalence cohorts per group. Transport proves equivalence by full
+pointer-identical shared unicast payload slices. The build measured here
+retained at most eight wire-equivalence cohorts per group. Since v0.89.0 the
+limit is 128 per payload variant (256 per group) for policy transitions, and
+eight per payload variant (16 per group) for ordinary grouped updates and
+initial replay; `bgp_rib_paced_fallback_total` counts a full cache as
+`cause="probe_cache_cap"`. Transport proves equivalence by full
 normalized session-profile equality excluding only owner, generation, and the
 message ceiling; the target re-applies its own ceiling and generation. Only
 cardinality-correct all-success batches are retained. Default-refusing
@@ -1285,7 +1287,7 @@ allocation instead of one copy per route or per peer.
 | Rich (8 attrs, 5-ASN+SET path, 5 communities, ORIGINATOR_ID, CLUSTER_LIST) | 1056 B | 128 B | 1184 B |
 
 The stale heap figures above are per unique attribute set. In the current
-layout, each stored route has a 112-byte `Route` body, including its
+layout, each stored route has a 104-byte `Route` body, including its
 `Arc<AttrSet>` pointer; routes with identical attributes share the separate
 attribute-set allocation.
 
@@ -1941,8 +1943,8 @@ comparison is therefore four-way. Root cause and retained evidence are in the
 [receipt](perf/competitive-bgperf2-2026-07.md#openbgpd-could-not-be-collected--harness-defect-not-a-daemon-result).
 The [IXP receipt matrix](perf/ixp-matrix-2026-07.md) carries a head-to-head
 OpenBGPD comparison through a different harness (700 clients × 400,400
-routes, policy reload; the current same-night rows against OpenBGPD 9.3 are in
-the [v0.80.0 cross-daemon receipt](perf/cross-daemon-v0800-2026-10.md)), and the
+routes, policy reload; the current same-day rows against OpenBGPD 9.3 are in
+the [v0.84.0 cross-daemon receipt](perf/cross-daemon-v0840-2026-11.md)), and the
 IRR-scale reload receipts retain their separate OpenBGPD comparison:
 
 | IRR-scale filter reload (320 members × 183,040 generated prefixes, 0%/10%/50% received-view overlap) | rustbgpd v0.80.0 | BIRD 3.3.3 | OpenBGPD 9.3 |
@@ -2041,9 +2043,11 @@ API remains responsive rather than blocking behind thousands of queued route
 updates.
 
 The July comparison-summary ranking is removed. Its historical raw rows remain
-in the table above. Current comparative claims rest on the counterbalanced
-v0.68.0 campaign under [Results](#results), which used cell-scoped samplers and
-pinned builds.
+in the table above. Current comparative claims rest on the v0.84.0 campaign
+of 2026-11-22 (three shuffled repetitions,
+[receipt](perf/competitive-bgperf2-v0840-2026-11.md)) under
+[Results](#results). The counterbalanced v0.68.0 campaign there is the
+earlier record.
 
 Historical progression of these figures across releases is in [Optimization
 History (end-to-end, bgperf2 2p/100k)](#optimization-history-end-to-end-bgperf2-2p100k)
@@ -2144,12 +2148,15 @@ Measurement environment: AMD Ryzen Threadripper 7970X (32 cores /
 
 End-to-end system benchmarks use [bgperf2](https://github.com/netenglabs/bgperf2),
 a Docker-based BGP benchmarking harness. bgperf2 lives outside the rustbgpd repo.
-The current v0.68.0 campaign pinned
+The current v0.84.0 campaign ran 60 cells in three shuffled repetitions on
+[bgperf2 `68b7402`](https://github.com/lance0/bgperf2/commit/68b74022f73952ba2a112eb87b01ce0487b893bf);
+its [receipt](perf/competitive-bgperf2-v0840-2026-11.md) records the images,
+source revisions and seeds. The earlier v0.68.0 campaign pinned
 [bgperf2 `d0449574`](https://github.com/lance0/bgperf2/commit/d0449574c10966218377ad4ca30da5fc3d783d5c),
 the target images and source revisions in its
 [receipt](perf/competitive-bgperf2-v0680-2026-08.md), and four balanced target
-orders. The commands below reproduce individual cells after those pins are
-matched; they are not the unpublished 80-cell batch orchestration and must not
+orders. The commands below reproduce individual cells after a campaign's pins
+are matched; they are not either campaign's batch orchestration and must not
 be presented as a reproduction of its medians or ordering controls.
 
 ### Prerequisites

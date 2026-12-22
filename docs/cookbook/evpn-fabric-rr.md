@@ -96,6 +96,12 @@ auto-accept range over the VTEP loopback subnet — the
 `[peer_groups]` + `[[dynamic_neighbors]]` shape; swap the families for
 `["l2vpn_evpn"]`.
 
+Set `max_prefixes_l2vpn_evpn` on each leaf or its peer group, above the leaf's
+normal EVPN route count. `rbgp doctor` warns for each enabled EVPN client that
+has neither this limit nor an aggregate `max_prefixes`. With the default
+action, exceeding the limit tears the session down; see the
+[neighbor options](../reference/configuration.md#neighbors).
+
 ## Verify
 
 ```console

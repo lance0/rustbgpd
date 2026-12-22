@@ -119,7 +119,8 @@ reports skipped FlowSpec families and exits 2. The output can pass
 Use `ipv4_flowspec` and `ipv6_flowspec` for global rules. For VPN rules,
 add `l3vpn_ipv4_flowspec` or `l3vpn_ipv6_flowspec` and run the
 [capability probe](../reference/api.md#vpn-flowspec-controller-api) for each.
-Translate policy by hand too.
+Translate policy by hand too. If your controller calls the GoBGP API directly,
+see [Migrate GoBGP gRPC clients](../how-to/migrate-gobgp-grpc-clients.md).
 
 On sessions that only send mitigations, deny all imports as in
 `reject-edge-routes` below. Otherwise a peer can win the same global rule

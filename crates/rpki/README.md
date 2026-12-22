@@ -13,7 +13,10 @@ newer. Release-by-release crate changes are recorded in the
   validation plus a deterministic, 256-row-bounded covering-VRP diagnostic.
 - **RTR client** — an asynchronous client that prefers the ASPA-capable
   protocol v2 shape and falls back to RFC 8210 version 1 when the cache
-  explicitly rejects v2. Version 2 rejects IPv4 and IPv6 Prefix PDUs with
+  rejects v2, or when it closes the connection or answers at a lower version
+  before accepting v2. After a fallback it tries v2 again at the first refresh
+  at least one hour later; a refused probe returns to v1 and keeps the held
+  data. Version 2 rejects IPv4 and IPv6 Prefix PDUs with
   nonzero host bits as corrupt data; RFC 8210 v1 continues to accept those
   host bits. Prefix PDUs with a wrong PDU length (the fixed 20- or 32-octet
   sizes) or an invalid prefix-length or max-length share the same fatal code-0
@@ -71,7 +74,7 @@ published wire crate, so depend on the wire version this release pairs with:
 ```toml
 [dependencies]
 rustbgpd-rpki = "0.12.1"
-rustbgpd-wire = "0.30.0"
+rustbgpd-wire = "0.30.1"
 ```
 
 To build against a source checkout instead, take both crates from the same
@@ -129,7 +132,8 @@ RTR cache connections use plain TCP by default; an embedding daemon can open the
 through its own dialer (`RtrClient::with_dialer`) to install TCP MD5 or TCP-AO
 before connect. TLS and SSH transports are not implemented.
 Transactions are bounded by time, record count, and byte count; validated data
-is retained across reconnects until replacement or expiry.
+is retained across reconnects until replacement or expiry. A corrupt Prefix PDU
+or a fatal Error Report from the cache flushes that cache's data at once.
 
 ## Public API boundary
 
@@ -140,7 +144,8 @@ The crate-root facade exports the primary application surface:
 - `AspaInvalidHop`, `AspaVerificationResult`, and `ValidationSnapshot`
 - `rpki_origin`, which resolves the RFC 6811 §2 origin ASN of an `AS_PATH`
 - `RtrClient`, `RtrClientConfig`, `VrpUpdate`, `RTR_EXPIRE_MAX_SECS`,
-  `RecordBudget`, `DEFAULT_MAX_CACHE_RECORDS`, and `DEFAULT_MAX_TOTAL_RECORDS`
+  `RecordBudget`, `RecordLimitKind`, `DEFAULT_MAX_CACHE_RECORDS`, and
+  `DEFAULT_MAX_TOTAL_RECORDS`
 - `CacheInventoryAttachment`, `CacheUpdateHandle`, `CacheQueryHandle`,
   `CacheList`, `CacheState`, `AcceptedCacheState`, and `CacheQueryError`,
   which connect `RtrClient`s to a `VrpManager` and serve its atomic
@@ -177,6 +182,7 @@ Starting with `0.3.0`, these public enums have explicit evolution contracts:
 | `rtr_codec::RtrEncodeError` | `#[non_exhaustive]` | Encoding diagnostics can grow. |
 | `rtr_client::RtrError` | `#[non_exhaustive]` | Client failure diagnostics can grow. |
 | `aspa::ProviderAuth` | Exhaustive | A lookup finds a provider, finds a non-provider, or lacks an attestation. |
+| `RecordLimitKind` | Exhaustive | A refused transfer exceeded either the per-cache cap or the shared total. |
 | `VrpUpdate` | Exhaustive | A cache's change is a full table, a serial delta, or the removal of its data. No constructor or channel takes it. |
 
 The four attributes are on enums, not their variants. Existing unit, tuple,

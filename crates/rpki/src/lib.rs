@@ -32,8 +32,9 @@
 //!   a full resynchronization via Reset Query — never a splice.
 //! - **Data retention** — validated VRPs and ASPAs are retained through
 //!   disconnect, reconnect, version fallback, and Cache Reset. They are
-//!   dropped only when a full replacement completes or the expire
-//!   interval passes without a fresh End of Data.
+//!   dropped when a full replacement completes, when the expire
+//!   interval passes without a fresh End of Data, or at once after a
+//!   corrupt Prefix PDU or a fatal Error Report from the cache.
 //! - **ASPA (v2)** — 8210bis replacement semantics: an announce replaces
 //!   the customer ASN's entire provider set; a withdraw (empty provider
 //!   set on the wire) removes the customer ASN.
@@ -148,7 +149,7 @@ impl ValidationSnapshot {
 
     /// Validate a route's `AS_PATH` against the ASPA table.
     ///
-    /// Per `draft-ietf-sidrops-aspa-verification-33` §6.2, ASPA
+    /// Per `draft-ietf-sidrops-aspa-verification-34` §6.2, ASPA
     /// verification is applied only to `{AFI 1 (IPv4), SAFI 1 (Unicast)}`
     /// and `{AFI 2 (IPv6), SAFI 1 (Unicast)}`. For any other family this
     /// returns `Unknown` immediately without consulting the table — the

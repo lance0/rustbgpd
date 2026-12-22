@@ -757,6 +757,608 @@ fn confirm_then_sigkill_retains_new_config_and_leaves_no_journal() {
     daemon.assert_still_running();
 }
 
+impl Lab {
+    /// Edit a restart-required field in the config file and reload: the
+    /// daemon accepts the file and keeps running the old value.
+    fn accept_edit_that_waits_for_a_restart(&self, daemon: &Daemon) {
+        self.edit_and_reload(
+            daemon,
+            "listen_port = 0",
+            "listen_port = 0\nworker_threads = 3",
+            "[global].worker_threads",
+        );
+        self.assert_edit_waits("after the reload");
+    }
+
+    /// Replace `from` in the config file and reload until `config
+    /// last-reload` mentions `reported`.
+    fn edit_and_reload(&self, daemon: &Daemon, from: &str, to: &str, reported: &str) {
+        let before = std::fs::read_to_string(&self.config_path).unwrap();
+        let edited = before.replace(from, to);
+        assert_ne!(edited, before);
+        std::fs::write(&self.config_path, edited).unwrap();
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(daemon.child.id().cast_signed()),
+            nix::sys::signal::Signal::SIGHUP,
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let output = rbgp(&self.grpc_addr, &["--json", "config", "last-reload"]);
+            if String::from_utf8_lossy(&output.stdout).contains(reported) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "reload did not report the waiting edit: {output:?}"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// The edit is in the file and in the accepted config that history
+    /// records, the daemon still runs without it, and it is the only
+    /// difference between the two.
+    fn assert_edit_waits(&self, context: &str) {
+        use sha2::Digest as _;
+
+        let no_rows = serde_json::json!([]);
+        let file = std::fs::read(&self.config_path).unwrap();
+        let text = String::from_utf8(file.clone()).unwrap();
+        assert!(
+            text.contains("worker_threads = 3"),
+            "{context}: the file lost the edit that waits for a restart:\n{text}"
+        );
+        assert_eq!(
+            self.effective()["global"].get("worker_threads"),
+            None,
+            "{context}: the edit must not take effect before a restart"
+        );
+        let diff = self.config_answer("diff");
+        assert_eq!(
+            diff["global_changes"].as_array().map(Vec::len),
+            Some(1),
+            "{context}: {diff}"
+        );
+        assert_eq!(diff["global_changes"][0]["field"], "worker_threads");
+        assert_eq!(diff["reload_applied"]["neighbors"]["changed"], no_rows);
+        assert_eq!(diff["reload_applied"]["neighbors"]["added"], no_rows);
+        assert_eq!(diff["reload_applied"]["neighbors"]["removed"], no_rows);
+        // A write by the daemon records the document it wrote.
+        if text.starts_with("# This file is maintained by rustbgpd.") {
+            let history = rbgp_json(&self.grpc_addr, &["--json", "config", "history"]);
+            assert_eq!(
+                history["entries"][0]["sha256"],
+                hex(&sha2::Sha256::digest(&file)),
+                "{context}: history must record the written file: {history}"
+            );
+        }
+    }
+
+    /// `config diff` or `config plan` for the config file. Both exit nonzero
+    /// when the file differs from the running config.
+    fn config_answer(&self, command: &str) -> serde_json::Value {
+        let output = rbgp(
+            &self.grpc_addr,
+            &[
+                "--json",
+                "config",
+                command,
+                self.config_path.to_str().unwrap(),
+            ],
+        );
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|e| panic!("{e}: {output:?}"))
+    }
+
+    fn wait_for_auto_revert(&self) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let status = rbgp_json(&self.grpc_addr, &["--json", "config", "status"]);
+            if status["confirmation"]["status"] == "auto_reverted" {
+                break;
+            }
+            assert!(Instant::now() < deadline, "no auto-revert: {status}");
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// Accept an edit that names a token file and waits for a restart.
+    fn accept_listener_with_token_file(&self, daemon: &Daemon) -> PathBuf {
+        let token = self.dir.join("token");
+        self.write_token(&token);
+        let listener = format!(
+            "[global.telemetry.grpc_tcp]\naddress = \"127.0.0.1:0\"\ntoken_file = \"{}\"\n\
+             principal = \"rustbgpd://operator/commit-confirm-test\"\n\n",
+            token.display()
+        );
+        self.edit_and_reload(
+            daemon,
+            "[peer_groups.ix-members]",
+            &format!("{listener}[peer_groups.ix-members]"),
+            "complete",
+        );
+        token
+    }
+
+    fn write_token(&self, token: &Path) {
+        std::fs::write(token, "0123456789abcdef0123456789abcdef\n").unwrap();
+        std::fs::set_permissions(token, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    fn effective(&self) -> serde_json::Value {
+        rbgp_json(&self.grpc_addr, &["--json", "config", "effective"])
+    }
+
+    /// Restart on the file as it is. The new run must be the config that
+    /// `daemon` runs plus the edit, and nothing else.
+    fn restart_takes_only_the_edit(&self, mut daemon: Daemon) -> Daemon {
+        let mut expected = self.effective();
+        expected["global"]["worker_threads"] = 3.into();
+        daemon.child.kill().unwrap();
+        daemon.child.wait().unwrap();
+        let restarted = self.spawn("restarted.stderr.log");
+        assert_eq!(self.effective(), expected);
+        restarted
+    }
+
+    /// One gNMI Set over the daemon's Unix socket that must succeed. It sets
+    /// the `peer-as` of `neighbor`.
+    fn gnmi_set(
+        &self,
+        neighbor: Option<&str>,
+        commit: Option<(&str, rustbgpd_api::gnmi_ext::commit::Action)>,
+    ) {
+        let update = neighbor.map(|address| peer_as(address, 65010));
+        self.try_gnmi_set(Vec::new(), update.into_iter().collect(), commit)
+            .expect("gNMI Set must succeed");
+    }
+
+    fn try_gnmi_set(
+        &self,
+        delete: Vec<rustbgpd_api::gnmi::Path>,
+        update: Vec<rustbgpd_api::gnmi::Update>,
+        commit: Option<(&str, rustbgpd_api::gnmi_ext::commit::Action)>,
+    ) -> Result<(), tonic::Status> {
+        use rustbgpd_api::{gnmi, gnmi_ext};
+
+        let extension = commit
+            .map(|(id, action)| gnmi_ext::Extension {
+                ext: Some(gnmi_ext::extension::Ext::Commit(gnmi_ext::Commit {
+                    id: id.to_string(),
+                    action: Some(action),
+                })),
+            })
+            .into_iter()
+            .collect();
+        let address = self.grpc_addr.clone();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async move {
+                let channel = tonic::transport::Endpoint::from_shared(address)
+                    .unwrap()
+                    .timeout(Duration::from_secs(30))
+                    .connect()
+                    .await
+                    .unwrap();
+                gnmi::g_nmi_client::GNmiClient::new(channel)
+                    .set(gnmi::SetRequest {
+                        delete,
+                        update,
+                        extension,
+                        ..Default::default()
+                    })
+                    .await
+                    .map(|_| ())
+            })
+    }
+}
+
+/// The gNMI path of a neighbor, or of a leaf below it.
+fn neighbor_path(address: &str, leaf: &[&str]) -> rustbgpd_api::gnmi::Path {
+    let elem = |name: &str, key: &[(&str, &str)]| rustbgpd_api::gnmi::PathElem {
+        name: name.to_string(),
+        key: key
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+            .collect(),
+    };
+    rustbgpd_api::gnmi::Path {
+        elem: [
+            elem("network-instances", &[]),
+            elem("network-instance", &[("name", "DEFAULT")]),
+            elem("protocols", &[]),
+            elem("protocol", &[("identifier", "BGP"), ("name", "BGP")]),
+            elem("bgp", &[]),
+            elem("neighbors", &[]),
+            elem("neighbor", &[("neighbor-address", address)]),
+        ]
+        .into_iter()
+        .chain(leaf.iter().map(|name| elem(name, &[])))
+        .collect(),
+        ..Default::default()
+    }
+}
+
+fn set_neighbor(
+    address: &str,
+    leaf: &str,
+    value: rustbgpd_api::gnmi::typed_value::Value,
+) -> rustbgpd_api::gnmi::Update {
+    rustbgpd_api::gnmi::Update {
+        path: Some(neighbor_path(address, &["config", leaf])),
+        val: Some(rustbgpd_api::gnmi::TypedValue { value: Some(value) }),
+        ..Default::default()
+    }
+}
+
+fn peer_as(address: &str, asn: u64) -> rustbgpd_api::gnmi::Update {
+    let value = rustbgpd_api::gnmi::typed_value::Value::UintVal(asn);
+    set_neighbor(address, "peer-as", value)
+}
+
+#[test]
+fn abort_keeps_a_file_edit_that_waits_for_a_restart() {
+    let temp = tempfile::tempdir().expect("failed to create temp dir");
+    let lab = lab(temp.path());
+    let daemon = lab.spawn("daemon.stderr.log");
+    lab.accept_edit_that_waits_for_a_restart(&daemon);
+    let before = lab.effective();
+    // `config apply` takes the document as given, so it refuses this one.
+    let plan = lab.config_answer("plan");
+    assert_eq!(plan["status"], "rejected", "{plan}");
+
+    lab.apply_confirmed(&daemon, "pending-edit", "600");
+    let abort = rbgp_json(
+        &lab.grpc_addr,
+        &["--json", "config", "abort", "pending-edit"],
+    );
+    assert_eq!(abort["confirmation"]["status"], "aborted", "{abort}");
+    lab.assert_no_v3_authority("abort must consume v3 authority");
+    lab.assert_edit_waits("after the abort");
+    assert_eq!(lab.effective(), before);
+    lab.restart_takes_only_the_edit(daemon);
+}
+
+#[test]
+fn timeout_auto_revert_keeps_a_file_edit_that_waits_for_a_restart() {
+    let temp = tempfile::tempdir().expect("failed to create temp dir");
+    let lab = lab(temp.path());
+    let daemon = lab.spawn("daemon.stderr.log");
+    lab.accept_edit_that_waits_for_a_restart(&daemon);
+    let before = lab.effective();
+
+    lab.apply_confirmed(&daemon, "pending-edit", "2");
+    lab.wait_for_auto_revert();
+    lab.assert_edit_waits("after the auto-revert");
+    assert_eq!(lab.effective(), before);
+}
+
+/// A waiting edit can name a file that disappears. That must not keep the
+/// unconfirmed change live, so the edit is dropped from the file instead.
+#[test]
+fn live_revert_drops_a_waiting_edit_that_no_longer_validates() {
+    for (seconds, abort) in [("600", true), ("2", false)] {
+        let temp = tempfile::tempdir().expect("failed to create temp dir");
+        let lab = lab(temp.path());
+        let daemon = lab.spawn("daemon.stderr.log");
+        let before = lab.effective();
+        let token = lab.accept_listener_with_token_file(&daemon);
+        lab.apply_confirmed(&daemon, "gone", seconds);
+        std::fs::remove_file(token).unwrap();
+        if abort {
+            rbgp_json(&lab.grpc_addr, &["--json", "config", "abort", "gone"]);
+        } else {
+            lab.wait_for_auto_revert();
+        }
+        assert_eq!(lab.effective(), before);
+        lab.assert_no_v3_authority("the revert must finish");
+        let file = std::fs::read_to_string(&lab.config_path).unwrap();
+        assert!(!file.contains("token_file"), "{file}");
+        assert!(!file.contains("192.0.2.0/24"), "{file}");
+        let log = daemon.stderr();
+        assert!(log.contains("no longer validates"), "{log}");
+        assert!(
+            log.contains("grpc_tcp"),
+            "the warning names the edit: {log}"
+        );
+        daemon.sigkill();
+        let _daemon = lab.spawn("restarted.stderr.log");
+        assert_eq!(lab.effective(), before);
+    }
+}
+
+/// The journal never holds a file that cannot start when the transaction
+/// begins. If the named file disappears later, the start refuses until it is
+/// back.
+#[test]
+fn boot_revert_with_a_waiting_edit_that_names_a_missing_file() {
+    for gone_before in [true, false] {
+        let temp = tempfile::tempdir().expect("failed to create temp dir");
+        let lab = lab(temp.path());
+        let daemon = lab.spawn("daemon.stderr.log");
+        let before = lab.effective();
+        let token = lab.accept_listener_with_token_file(&daemon);
+        if gone_before {
+            std::fs::remove_file(&token).unwrap();
+        }
+        lab.apply_confirmed(&daemon, "gone", "600");
+        if !gone_before {
+            std::fs::remove_file(&token).unwrap();
+        }
+        daemon.sigkill();
+        if !gone_before {
+            let candidate = std::fs::read(&lab.config_path).unwrap();
+            let output = Command::new(env!("CARGO_BIN_EXE_rustbgpd"))
+                .arg(&lab.config_path)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            assert!(lab.locator_path.exists());
+            assert_eq!(std::fs::read(&lab.config_path).unwrap(), candidate);
+            lab.write_token(&token);
+        }
+        let _daemon = lab.spawn("restarted.stderr.log");
+        lab.assert_no_v3_authority("the start must revert the transaction");
+        let file = std::fs::read_to_string(&lab.config_path).unwrap();
+        assert_eq!(file.contains("token_file"), !gone_before, "{file}");
+        assert_eq!(
+            lab.effective()["dynamic_neighbors"],
+            before["dynamic_neighbors"]
+        );
+    }
+}
+
+#[test]
+fn boot_revert_keeps_a_file_edit_that_waits_for_a_restart() {
+    let temp = tempfile::tempdir().expect("failed to create temp dir");
+    let lab = lab(temp.path());
+    let daemon = lab.spawn("first.stderr.log");
+    lab.accept_edit_that_waits_for_a_restart(&daemon);
+    let mut expected = lab.effective();
+    expected["global"]["worker_threads"] = 3.into();
+
+    lab.apply_confirmed(&daemon, "pending-edit", "600");
+    daemon.sigkill();
+    let _daemon = lab.spawn("second.stderr.log");
+    lab.assert_no_v3_authority("boot revert must consume v3 authority");
+    // The start that reverts the transaction is also the restart that the
+    // edit was waiting for.
+    let on_disk = std::fs::read_to_string(&lab.config_path).unwrap();
+    assert!(on_disk.contains("worker_threads = 3"), "{on_disk}");
+    assert_eq!(lab.effective(), expected);
+}
+
+#[test]
+fn gnmi_set_keeps_a_file_edit_that_waits_for_a_restart() {
+    let temp = tempfile::tempdir().expect("failed to create temp dir");
+    let lab = lab(temp.path());
+    let daemon = lab.spawn("daemon.stderr.log");
+    lab.accept_edit_that_waits_for_a_restart(&daemon);
+
+    for address in ["203.0.113.1", "203.0.113.2"] {
+        lab.gnmi_set(Some(address), None);
+        lab.assert_edit_waits(address);
+    }
+    let neighbors = lab.effective()["neighbors"].clone();
+    assert_eq!(neighbors.as_array().map(Vec::len), Some(2), "{neighbors}");
+
+    // The same Set again changes nothing and still succeeds.
+    let file = std::fs::read(&lab.config_path).unwrap();
+    lab.gnmi_set(Some("203.0.113.1"), None);
+    assert_eq!(std::fs::read(&lab.config_path).unwrap(), file);
+    lab.restart_takes_only_the_edit(daemon);
+}
+
+/// The running neighbor has no `tcp_mss` until a restart. A Set that deletes
+/// and recreates the neighbor changes nothing that runs, but it would remove
+/// the edit from the file.
+#[test]
+fn gnmi_set_is_refused_when_it_would_change_only_the_file() {
+    let temp = tempfile::tempdir().expect("failed to create temp dir");
+    let lab = lab(temp.path());
+    let daemon = lab.spawn("daemon.stderr.log");
+    let recreate = || {
+        lab.try_gnmi_set(
+            vec![neighbor_path("203.0.113.1", &[])],
+            vec![peer_as("203.0.113.1", 65010)],
+            None,
+        )
+    };
+    lab.gnmi_set(Some("203.0.113.1"), None);
+    // Nothing waits yet, so the same request succeeds.
+    recreate().unwrap();
+    lab.edit_and_reload(
+        &daemon,
+        "remote_asn = 65010",
+        "remote_asn = 65010\ntcp_mss = 1400",
+        "tcp_mss",
+    );
+    let running = lab.effective();
+    assert_eq!(running["neighbors"][0].get("tcp_mss"), None, "{running}");
+    let file = std::fs::read(&lab.config_path).unwrap();
+
+    // This Set changes neither the running config nor the file.
+    lab.gnmi_set(Some("203.0.113.1"), None);
+    let error = recreate().expect_err("the file would keep a field that the Set removes");
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error}");
+    assert!(error.message().contains("nothing was changed"), "{error}");
+    assert_eq!(std::fs::read(&lab.config_path).unwrap(), file);
+    assert_eq!(lab.effective(), running);
+}
+
+/// A new neighbor with `tcp_mss` is in the accepted file only, until a
+/// restart. Deleting it alone is refused. Together with a running change, a
+/// Set writes both, and a canceled one restores both.
+#[test]
+fn gnmi_set_deletes_a_neighbor_that_waits_for_a_restart_only_with_a_running_change() {
+    use rustbgpd_api::gnmi_ext::{CommitCancel, CommitRequest, commit::Action};
+
+    let temp = tempfile::tempdir().expect("failed to create temp dir");
+    let lab = lab(temp.path());
+    let mut daemon = lab.spawn("daemon.stderr.log");
+    let held = || vec![neighbor_path("203.0.113.9", &[])];
+    let file = || std::fs::read_to_string(&lab.config_path).unwrap();
+    lab.gnmi_set(Some("203.0.113.1"), None);
+    lab.edit_and_reload(
+        &daemon,
+        "[[neighbors]]",
+        "[[neighbors]]\naddress = \"203.0.113.9\"\nremote_asn = 65010\ntcp_mss = 1400\n\n\
+         [[neighbors]]",
+        "tcp_mss",
+    );
+    // The daemon writes the file itself, so its bytes can be compared below.
+    lab.gnmi_set(Some("203.0.113.2"), None);
+    let before = (file(), lab.effective());
+    assert!(before.0.contains("203.0.113.9"), "{}", before.0);
+    assert!(
+        !before.1.to_string().contains("203.0.113.9"),
+        "{}",
+        before.1
+    );
+
+    let error = lab
+        .try_gnmi_set(held(), Vec::new(), None)
+        .expect_err("the neighbor would come back at the restart");
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error}");
+    assert!(error.message().contains("nothing was changed"), "{error}");
+    assert_eq!((file(), lab.effective()), before);
+
+    let assert_both_changed = |context: &str| {
+        let (file, running) = (file(), lab.effective().to_string());
+        assert!(file.contains("203.0.113.3"), "{context}: {file}");
+        assert!(!file.contains("203.0.113.9"), "{context}: {file}");
+        assert!(running.contains("203.0.113.3"), "{context}: {running}");
+    };
+    let commit = Action::Commit(CommitRequest::default());
+    lab.try_gnmi_set(
+        held(),
+        vec![peer_as("203.0.113.3", 65010)],
+        Some(("both", commit)),
+    )
+    .unwrap();
+    assert_both_changed("in the confirm window");
+    lab.gnmi_set(None, Some(("both", Action::Cancel(CommitCancel {}))));
+    assert_eq!((file(), lab.effective()), before, "after the cancel");
+
+    lab.try_gnmi_set(held(), vec![peer_as("203.0.113.3", 65010)], None)
+        .unwrap();
+    assert_both_changed("after the plain Set");
+    let running = lab.effective();
+    daemon.child.kill().unwrap();
+    daemon.child.wait().unwrap();
+    let _daemon = lab.spawn("restarted.stderr.log");
+    assert_eq!(lab.effective(), running, "after the restart");
+}
+
+/// Both the running config and the accepted file must accept a Set. A refusal
+/// by either leaves no trace.
+#[test]
+fn gnmi_set_refused_by_the_file_or_the_running_config_changes_nothing() {
+    use rustbgpd_api::gnmi_ext::{CommitRequest, commit::Action};
+
+    let temp = tempfile::tempdir().expect("failed to create temp dir");
+    let lab = lab(temp.path());
+    let base = std::fs::read_to_string(&lab.config_path).unwrap();
+    let group = "[peer_groups.rs]\nroute_server_client = true\n";
+    std::fs::write(&lab.config_path, base + group).unwrap();
+    let daemon = lab.spawn("daemon.stderr.log");
+    lab.edit_and_reload(&daemon, "asn = 65001", "asn = 65050", "[global].asn");
+    let state = || {
+        (
+            std::fs::read_to_string(&lab.config_path).unwrap(),
+            lab.effective(),
+            rbgp_json(&lab.grpc_addr, &["--json", "config", "history"]),
+        )
+    };
+    let before = state();
+    let set = |asn, commit| {
+        let group = rustbgpd_api::gnmi::typed_value::Value::StringVal("rs".to_string());
+        let update = vec![
+            peer_as("203.0.113.1", asn),
+            set_neighbor("203.0.113.1", "peer-group", group),
+        ];
+        lab.try_gnmi_set(Vec::new(), update, commit)
+    };
+    // A route-server client must be eBGP. 65001 is the running ASN, 65050 the
+    // one that waits in the file.
+    for asn in [65001, 65050] {
+        for confirmed in [false, true] {
+            let commit = confirmed.then(|| ("no", Action::Commit(CommitRequest::default())));
+            let error = set(asn, commit).unwrap_err();
+            let reason = format!("local asn {asn}");
+            assert!(error.message().contains(&reason), "{error}");
+            assert_eq!(state(), before);
+            lab.assert_no_v3_authority("a refused Set must leave no authority");
+        }
+    }
+    set(65010, None).unwrap();
+    let (file, running, _) = state();
+    assert!(file.contains("asn = 65050") && file.contains("203.0.113.1"));
+    assert_eq!(running["global"]["asn"], 65001);
+}
+
+/// A reload that applied only in part leaves its other edits in the accepted
+/// file. A Set and a cancel keep them there, and none starts to run.
+#[test]
+fn gnmi_set_after_a_partial_reload_keeps_the_edits_that_do_not_run() {
+    use rustbgpd_api::gnmi_ext::{CommitCancel, CommitRequest, commit::Action};
+
+    let temp = tempfile::tempdir().expect("failed to create temp dir");
+    let lab = lab(temp.path());
+    let daemon = lab.spawn("daemon.stderr.log");
+    lab.edit_and_reload(
+        &daemon,
+        "[global.telemetry]\n",
+        "honor_graceful_shutdown = true\n\n\
+         [[evpn_instances]]\nvni = 100\nrd = \"65000:100\"\n\
+         route_targets = [\"65000:100\"]\nlocal_vtep_ip = \"10.0.0.1\"\n\n[global.telemetry]\n",
+        "known_partial",
+    );
+    let evpn = lab.effective()["evpn_instances"].clone();
+    let diff = lab.config_answer("diff");
+    assert_eq!(
+        diff["reload_applied"]["evpn_instances_changed"], true,
+        "{diff}"
+    );
+
+    lab.gnmi_set(Some("203.0.113.1"), None);
+    let accepted = std::fs::read_to_string(&lab.config_path).unwrap();
+    assert!(accepted.contains("vni = 100"), "{accepted}");
+    assert_eq!(lab.effective()["evpn_instances"], evpn);
+    assert_eq!(lab.config_answer("diff"), diff);
+
+    let commit = Action::Commit(CommitRequest::default());
+    lab.gnmi_set(Some("203.0.113.2"), Some(("one", commit)));
+    lab.gnmi_set(None, Some(("one", Action::Cancel(CommitCancel {}))));
+    assert_eq!(std::fs::read_to_string(&lab.config_path).unwrap(), accepted);
+    assert_eq!(lab.config_answer("diff"), diff);
+}
+
+#[test]
+fn confirmed_gnmi_set_keeps_a_file_edit_that_waits_for_a_restart() {
+    use rustbgpd_api::gnmi_ext::{CommitCancel, CommitConfirm, CommitRequest, commit::Action};
+
+    let temp = tempfile::tempdir().expect("failed to create temp dir");
+    let lab = lab(temp.path());
+    let daemon = lab.spawn("daemon.stderr.log");
+    lab.accept_edit_that_waits_for_a_restart(&daemon);
+    let before = lab.effective();
+    let request = || Action::Commit(CommitRequest::default());
+
+    lab.gnmi_set(Some("203.0.113.1"), Some(("first", request())));
+    lab.assert_edit_waits("in the confirm window");
+    lab.gnmi_set(None, Some(("first", Action::Cancel(CommitCancel {}))));
+    lab.assert_edit_waits("after the cancel");
+    assert_eq!(lab.effective(), before);
+
+    lab.gnmi_set(Some("203.0.113.1"), Some(("second", request())));
+    lab.gnmi_set(None, Some(("second", Action::Confirm(CommitConfirm {}))));
+    lab.assert_edit_waits("after the confirm");
+    lab.restart_takes_only_the_edit(daemon);
+}
+
 #[test]
 fn in_process_timeout_auto_revert_consumes_journal() {
     let temp = tempfile::tempdir().expect("failed to create temp dir");

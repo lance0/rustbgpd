@@ -1,5 +1,7 @@
 # Migrate GoBGP gRPC clients to rustbgpd
 
+> **Document class: CURRENT.** This maintained page reflects the project as it is now; dated sections remain bounded to their stated scope.
+
 Keep the key for each route or rule your controller writes. You will need
 that key to withdraw it. For reconciliation, read the locally injected
 entries, including those that lost best-path selection.
