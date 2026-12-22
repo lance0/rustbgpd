@@ -1603,7 +1603,7 @@ impl PeerManager {
                 } else {
                     let counted = if received { "received" } else { "accepted" };
                     family.map_or_else(
-                        || format!("max-prefix limit exceeded: {count} accepted, bound {bound}"),
+                        || format!("aggregate max-prefix limit exceeded: {count} accepted, bound {bound}"),
                         |(afi, safi)| {
                             format!(
                                 "max-prefix limit exceeded for {afi:?}/{safi:?}: {count} {counted}, bound {bound}"
@@ -1630,6 +1630,19 @@ impl PeerManager {
                     error.clone(),
                     restart_seconds,
                 );
+                if let Some(watch) = self.limit_rollback.get_mut(&peer_key) {
+                    // Another terminal incident must never be lifted with this one.
+                    // Settlement checks the latch's source and the current
+                    // primary against the session captured before the edit.
+                    watch.candidate_only =
+                        installed && !path_limit && watch.covers(family, received, bound, count);
+                    // Disabling drains BFD here or on generation abort. Save
+                    // a failure already handled before this breach so a static
+                    // neighbor still waits for a fresh permit on rollback.
+                    watch.bfd_failure = self.bfd_coupling.as_ref().is_some_and(|coupling| {
+                        coupling.held_down.get(&peer_addr) == Some(&super::bfd::BfdHold::Failure)
+                    });
+                }
                 self.set_bfd_peer_disabled(peer_addr, true);
 
                 let stop_primary = self
