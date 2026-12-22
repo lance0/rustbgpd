@@ -1170,6 +1170,9 @@ pub struct PeerManager {
     /// applies never open one; honor fan-outs consult it so they cannot drain
     /// a transaction they run inside.
     import_retention_scope: Option<policy::ImportRetentionScope>,
+    /// Only during an owned edit: limits moving with a chain, not separately
+    /// in the later runtime-config step.
+    paired_import_limits: BTreeMap<PeerKey, lifecycle::ImportLimitPair>,
     /// How often an edit waited for room in the RIB's queue.
     #[cfg(test)]
     rib_room_checks: usize,
@@ -2500,6 +2503,7 @@ impl PeerManager {
             pending_import_retention: BTreeSet::new(),
             outstanding_import_retention: BTreeSet::new(),
             import_retention_scope: None,
+            paired_import_limits: BTreeMap::new(),
             #[cfg(test)]
             rib_room_checks: 0,
             dynamic_ranges: Self::parse_dynamic_ranges(&current_config),

@@ -69,6 +69,7 @@ async fn an_import_purge_joins_the_sessions_rib_queue_behind_its_graceful_restar
     let (reply, reply_rx) = oneshot::channel();
     let flow = session
         .handle_command(PeerCommand::UpdateImportPolicy {
+            limits: None,
             policy: Some(Box::new(deny_chain())),
             install: crate::ImportPolicyInstall::Change,
             reply,
@@ -163,6 +164,7 @@ async fn a_purged_retention_cannot_end_a_later_connections_routes() {
     let (reply, reply_rx) = oneshot::channel();
     let _ = session
         .handle_command(PeerCommand::UpdateImportPolicy {
+            limits: None,
             policy: Some(Box::new(deny_chain())),
             install: crate::ImportPolicyInstall::Change,
             reply,
@@ -222,6 +224,7 @@ async fn an_equal_import_install_binds_no_purge_claim() {
     let (reply, reply_rx) = oneshot::channel();
     let _ = session
         .handle_command(PeerCommand::UpdateImportPolicy {
+            limits: None,
             policy: current,
             install: crate::ImportPolicyInstall::Change,
             reply,
@@ -267,6 +270,7 @@ async fn an_established_install_owes_only_refreshable_families() {
         let (reply, reply_rx) = oneshot::channel();
         let flow = session
             .handle_command(PeerCommand::UpdateImportPolicy {
+                limits: None,
                 policy: Some(Box::new(deny_chain())),
                 install: crate::ImportPolicyInstall::Change,
                 reply,
@@ -568,6 +572,7 @@ async fn restore_of_inherited_retention_requires_an_ordered_end() {
     let (reply, answer) = oneshot::channel();
     let _ = session
         .handle_command(PeerCommand::UpdateImportPolicy {
+            limits: None,
             policy: Some(Box::new(deny_chain())),
             install: crate::ImportPolicyInstall::Restore,
             reply,
@@ -591,6 +596,7 @@ async fn install_change(session: &mut PeerSession, policy: Option<PolicyChain>) 
     let (reply, reply_rx) = oneshot::channel();
     let flow = session
         .handle_command(PeerCommand::UpdateImportPolicy {
+            limits: None,
             policy: policy.map(Box::new),
             install: crate::ImportPolicyInstall::Change,
             reply,
@@ -653,6 +659,7 @@ async fn a_restore_while_established_requires_its_own_replay() {
     let (reply, reply_rx) = oneshot::channel();
     let flow = session
         .handle_command(PeerCommand::UpdateImportPolicy {
+            limits: None,
             policy: prior.map(Box::new),
             install: crate::ImportPolicyInstall::Restore,
             reply,
@@ -1083,6 +1090,7 @@ async fn a_restore_before_a_drop_withholds_retention_until_replay() {
     let (reply, reply_rx) = oneshot::channel();
     let flow = session
         .handle_command(PeerCommand::UpdateImportPolicy {
+            limits: None,
             policy: prior.map(Box::new),
             install: crate::ImportPolicyInstall::Restore,
             reply,
@@ -1117,6 +1125,7 @@ async fn a_restore_keeps_an_older_committed_installs_debt() {
     let (reply, reply_rx) = oneshot::channel();
     let flow = session
         .handle_command(PeerCommand::UpdateImportPolicy {
+            limits: None,
             policy: Some(Box::new(deny_chain())),
             install: crate::ImportPolicyInstall::Restore,
             reply,
@@ -1179,6 +1188,7 @@ async fn a_withheld_replay_drop_releases_the_captured_rollback_read() {
     let (reply, reply_rx) = oneshot::channel();
     let flow = session
         .handle_command(PeerCommand::UpdateImportPolicy {
+            limits: None,
             policy: Some(Box::new(deny_chain())),
             install: crate::ImportPolicyInstall::Restore,
             reply,

@@ -254,6 +254,7 @@ async fn operator_reads_hold_behind_a_mutation_or_close_at_the_seam() {
     let (generation, prefix) = seed_denied_route(&mut member).await;
     let (reply, mut ack) = oneshot::channel();
     member.handle_read_during_wait(PeerCommand::UpdateImportPolicy {
+        limits: None,
         policy: None,
         install: crate::handle::ImportPolicyInstall::Restore,
         reply,
