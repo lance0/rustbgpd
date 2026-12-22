@@ -1386,6 +1386,21 @@ gates. See
 [Injected FlowSpec During Selection Deferral](#injected-flowspec-during-selection-deferral)
 and [Injected Unicast During Selection Deferral](#injected-unicast-during-selection-deferral).
 
+Selection does not wait for a neighbor that has not returned, but End-of-RIB
+does. RFC 4724 §4.1 lets the restarting speaker complete its initial update
+for a family once its peers have sent End-of-RIB; with a source still away,
+that update is not complete, and §4.2 has the helper remove what it is
+missing. After a planned restart, End-of-RIB for a family toward helpers
+[waits](configuration.md#planned-restart-wait-for-returning-neighbors) until
+every configured Graceful Restart neighbor of the family has sent its own: 30
+seconds from process start for one without a session, the marker deadline for
+one with a session. Routes and withdrawals do not wait. End-of-RIB
+toward a receiver with Restart State does not wait for missing sources,
+because that receiver's own selection waits for it (§4.1), and neither does
+the RT-Constrain End-of-RIB, because it can gate a peer's VPN routes (RFC 4684
+§6). Every other hold on End-of-RIB still applies to both. A ROUTE-REFRESH
+from a helper is answered after the held End-of-RIB (RFC 7313 §4).
+
 RFC 4724 has the restarting speaker send End-of-RIB once its initial update is
 complete. With the opt-in
 [`gr_eor_grace_time`](configuration.md#planned-restart-end-of-rib-grace-window),
@@ -1528,8 +1543,9 @@ that negotiated RT-Constrain with an empty membership and is not itself
 restarting, the VPN and EVPN markers wait for the peer's RT-Constrain
 End-of-RIB for up to 60 seconds; see
 [RFC 4684](#rfc-4684--rt-constrain-membership-matching). After a planned
-restart, a neighbor with `gr_eor_grace_time` gets its markers when that window
-ends (see §4.1 above).
+restart, a helper gets a family's marker once the configured Graceful Restart
+neighbors have returned and sent theirs, and one with `gr_eor_grace_time` not
+before that window ends (see §4.1 above).
 
 ### Metrics
 
