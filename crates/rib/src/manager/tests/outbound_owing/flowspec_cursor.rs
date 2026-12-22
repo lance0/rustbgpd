@@ -18,7 +18,7 @@ use crate::route::{FlowSpecKey, FlowSpecRoute};
 use crate::test_support::{make_flowspec_route, peer_v4};
 
 const SRC: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
-const FAMILIES: [(Afi, Safi); 4] = [
+pub(super) const FAMILIES: [(Afi, Safi); 4] = [
     (Afi::Ipv4, Safi::FlowSpec),
     (Afi::Ipv6, Safi::FlowSpec),
     (Afi::Ipv4, Safi::FlowSpecVpn),
@@ -27,7 +27,7 @@ const FAMILIES: [(Afi, Safi); 4] = [
 
 type Table = HashMap<FlowSpecKey, std::sync::Arc<AttrSet>>;
 
-fn rule(family: (Afi, Safi), index: u32, variant: u32) -> FlowSpecRoute {
+pub(super) fn rule(family: (Afi, Safi), index: u32, variant: u32) -> FlowSpecRoute {
     let mut route = make_flowspec_route(SRC);
     route.afi = family.0;
     route.peer = peer_v4(SRC);
@@ -181,7 +181,11 @@ fn connect(manager: &mut RibManager, host: u8, family: (Afi, Safi)) -> Receiver 
     }
 }
 
-fn send(manager: &mut RibManager, announced: Vec<FlowSpecRoute>, withdrawn: Vec<FlowSpecKey>) {
+pub(super) fn send(
+    manager: &mut RibManager,
+    announced: Vec<FlowSpecRoute>,
+    withdrawn: Vec<FlowSpecKey>,
+) {
     manager.handle_update(RibUpdate::RoutesReceived {
         session_id: 0,
         peer: peer_v4(SRC),

@@ -13,6 +13,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 
+mod edits;
+
 const BASE: &str = r#"
 [global]
 asn = 65001

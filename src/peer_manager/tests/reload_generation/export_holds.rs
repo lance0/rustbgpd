@@ -295,6 +295,9 @@ async fn deferred_dynamic_session_keeps_its_pair_through_api_edits() {
         assert_success(&harness.mgr.apply_policy_change_owned(event, None).await);
         assert_eq!(installs() == (0, 0), deferred, "policy edit");
 
+        // As a transaction does, stage the definition, then target the range.
+        let definitions = &mut harness.mgr.current_config.policy.definitions;
+        definitions.get_mut("both").unwrap().default_action = "permit".into();
         let range = DynamicRangeTarget {
             addr: "10.9.0.0".parse().unwrap(),
             prefix_len: 24,

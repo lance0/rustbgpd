@@ -14673,7 +14673,12 @@ impl RibManager {
                         break 'member;
                     }
                     let member_of = self.grouped_member_of(peer);
-                    if self.is_initial_member_replay(peer) {
+                    // The shutdown flush does not wait for a unicast replay or
+                    // release that will not end, except for unicast rows.
+                    let closing_rows = drain.as_deref().is_some_and(|drain| {
+                        drain.close && drain.family.has_cursor() && !drain.family.is_unicast()
+                    });
+                    if self.is_initial_member_replay(peer) && !closing_rows {
                         // A source departure stages ordinary group deltas, and its
                         // Loc-RIB writes are already in the member's scan. Other
                         // release passes also admit rows missed during a hold.
@@ -14716,7 +14721,7 @@ impl RibManager {
                         self.retry_evpn_recovery_reset(peer);
                         break 'member;
                     }
-                    if self.selection_release_resync_pending(peer) {
+                    if self.selection_release_resync_pending(peer) && !closing_rows {
                         if self.unicast_pass_reaches(peer, best_changed, all_affected) {
                             // Keep withdrawals missed while shared staging
                             // advanced the desired table until the final resync.
@@ -16920,7 +16925,8 @@ impl RibManager {
                             }
                             moved
                         });
-                        fs_announce.retain(|route| fs_withdraw.contains(&route.selection_key()));
+                        // One path per rule: none is both withdrawn and announced.
+                        fs_announce.clear();
                         bgpls_announce.retain(|route| bgpls_withdraw.contains(&route.key()));
                         rtc_announce.retain(|route| rtc_withdraw.contains(&route.key()));
                     }

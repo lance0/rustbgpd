@@ -2904,6 +2904,11 @@ impl PolicyFilteredBucket {
         let mut incoming: Vec<_> = current.iter().inspect(|_| checkpoint()).copied().collect();
         allocation_checkpoint();
         incoming.sort_unstable_by(|left, right| {
+            // The comparison count follows the set's random iteration order,
+            // so tests tell it apart from work that is the same on every run.
+            #[cfg(test)]
+            checkpoint_with_summary_reader(readiness, Some("policy_filtered_sort"), false, live);
+            #[cfg(not(test))]
             checkpoint();
             left.prefix.cmp(&right.prefix)
         });
