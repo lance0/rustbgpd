@@ -46,7 +46,7 @@
 
 use std::process::Command;
 
-use rustbgpd_evpn_linux::{BumPortFlags, Dataplane, DataplaneOp, LinuxDataplane};
+use rustbgpd_evpn_linux::{BumPortFlags, Dataplane, DataplaneError, DataplaneOp, LinuxDataplane};
 
 fn netns_gate() -> bool {
     std::env::var("EVPN_LINUX_NETNS").as_deref() == Ok("1")
@@ -202,4 +202,23 @@ async fn linux_dataplane_set_bum_port_flags_round_trip() {
     })
     .await
     .expect("SetBumPortFlags suppress_all");
+
+    // The veth peer is in no bridge. The reconciler relies on this answer to
+    // retry a port that left its bridge just before the write.
+    let ifindex = std::fs::read_to_string("/sys/class/net/ce-tap/ifindex")
+        .expect("read ce-tap ifindex")
+        .trim()
+        .parse()
+        .expect("parse ifindex");
+    let err = dp
+        .apply(&DataplaneOp::SetBumPortFlags {
+            ifindex,
+            flags: BumPortFlags::suppress_all(),
+        })
+        .await
+        .expect_err("a port outside a bridge has no flood flags");
+    assert!(
+        matches!(err, DataplaneError::KernelTooOld { .. }),
+        "got {err:?}"
+    );
 }
