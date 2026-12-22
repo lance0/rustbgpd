@@ -2325,10 +2325,9 @@ impl PeerSession {
             && self.negotiated.as_ref().is_some_and(|n| {
                 (self.inherited_stale_replay || n.peer_restart_state)
                     && (n.peer_gr_families.iter().any(|f| (f.afi, f.safi) == family)
-                        || (n.peer_llgr_capable
-                            && n.peer_llgr_families
-                                .iter()
-                                .any(|f| (f.afi, f.safi) == family)))
+                        || n.peer_llgr_families
+                            .iter()
+                            .any(|f| (f.afi, f.safi) == family))
             })
     }
 

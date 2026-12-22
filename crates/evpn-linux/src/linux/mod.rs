@@ -667,9 +667,7 @@ impl Dataplane for LinuxDataplane {
                 },
             );
         }
-        for (name, port) in &cache.bridge_ports_by_name {
-            snap.insert_bridge_port_with_flags(name, port.ifindex, port.state, port.flood_flags);
-        }
+        snap.bridge_ports.extend(cache.bridge_ports_by_name.clone());
         Ok(snap)
     }
 
@@ -2129,14 +2127,7 @@ mod port_write_deadline_tests {
                     },
                 );
             }
-            for (name, port) in &cache.bridge_ports_by_name {
-                snap.insert_bridge_port_with_flags(
-                    name,
-                    port.ifindex,
-                    port.state,
-                    port.flood_flags,
-                );
-            }
+            snap.bridge_ports.extend(cache.bridge_ports_by_name.clone());
             Ok(snap)
         }
 

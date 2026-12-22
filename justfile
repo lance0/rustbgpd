@@ -86,6 +86,10 @@ check-gr:
 check-df-election:
     bash formal/df-election/check.sh
 
+# Check which bridge port blocks the EVPN reconciler sets, keeps and removes in TLC.
+check-evpn-port-blocks:
+    bash formal/evpn-port-blocks/check.sh
+
 # Check paced RIB event ordering, recovery and progress under continuous input.
 check-paced-work:
     bash formal/paced-work/check.sh
@@ -113,6 +117,10 @@ check-bfd:
 # Check what each member of an update group has been sent in TLC.
 check-update-groups:
     bash formal/update-groups/check.sh
+
+# Check how one connection to a neighbor takes over from another in TLC.
+check-session-takeover:
+    bash formal/session-takeover/check.sh
 
 # Check the pinned developer tooling versions.
 check-devtools:

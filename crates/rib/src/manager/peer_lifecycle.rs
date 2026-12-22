@@ -2663,7 +2663,9 @@ impl RibManager {
                     supersedes.and_then(|retired| self.record_retiring_supplier(peer, retired));
                 let original_rows = self.with_selection_readiness(|manager| {
                     // PeerUp carries no terminal cause. N alone cannot establish a graceful end.
-                    manager.mark_gr_retention_with_readiness(peer, &retained, false, inherit)
+                    manager.mark_gr_retention_with_readiness(
+                        peer, &retained, &llgr_only, false, inherit,
+                    )
                 });
                 self.settle_ended_session_retention(
                     peer,
@@ -2940,7 +2942,6 @@ impl RibManager {
         let sendable_families = record.sendable_families.clone();
         let negotiated_orf_recv = record.negotiated_orf_recv.clone();
         let gr_context = record.gr_context.clone();
-        let negotiated_llgr_families = record.negotiated_llgr_families.clone();
         let is_ebgp = record.is_ebgp;
         let route_reflector_client = record.route_reflector_client;
         let local_role = record.local_role;
@@ -3030,6 +3031,16 @@ impl RibManager {
         // check needs the staged OPEN context; without it nothing is removed.
         // The F bit is not consulted (see rfc-notes, "All GR Families
         // Retained").
+        // Export eligibility is peer-wide. Only the OPEN tuples decide
+        // which of this peer's own stale families survive re-establishment.
+        let lists_llgr = |family| {
+            gr_context.as_ref().is_some_and(|context| {
+                context
+                    .peer_llgr_families
+                    .iter()
+                    .any(|f| (f.afi, f.safi) == family)
+            })
+        };
         let (gr_omitted, llgr_omitted): (Vec<_>, Vec<_>) = gr_context
             .as_ref()
             .map(|context| {
@@ -3046,7 +3057,7 @@ impl RibManager {
                     .get(&peer)
                     .into_iter()
                     .flatten()
-                    .filter(|family| !negotiated_llgr_families.contains(family))
+                    .filter(|family| !lists_llgr(**family))
                     .copied()
                     .collect();
                 (gr_omitted, llgr_omitted)
@@ -3094,8 +3105,7 @@ impl RibManager {
             info!(%peer, stale_routes_time = srt, "peer re-established during LLGR — waiting for End-of-RIB");
         }
         for &(afi, safi) in &gr_omitted {
-            let keep_llgr = negotiated_llgr_families.contains(&(afi, safi))
-                && !llgr_omitted.contains(&(afi, safi));
+            let keep_llgr = lists_llgr((afi, safi)) && !llgr_omitted.contains(&(afi, safi));
             if keep_llgr {
                 info!(%peer, ?afi, ?safi, "re-established session omits a retained family from GR but still lists it for LLGR — removing only its GR-stale routes");
                 self.remove_unrefreshed_gr_family_keeping_llgr(peer, afi, safi);
@@ -3112,7 +3122,7 @@ impl RibManager {
             self.remove_unrefreshed_stale_family(peer, afi, safi);
         }
         if gr_context.is_some() {
-            self.remove_unlisted_llgr_paths(peer, &negotiated_llgr_families);
+            self.remove_unlisted_llgr_paths(peer, lists_llgr);
         }
         if self.cluster_id.is_some()
             && previous_client.is_some_and(|old| old != route_reflector_client)

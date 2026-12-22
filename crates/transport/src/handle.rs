@@ -29,7 +29,7 @@ use crate::config::TransportConfig;
 use crate::error::TransportError;
 use crate::session::PeerSession;
 use crate::session::import_decision_cache::{AllPathMatchLimitExceeded, ImportExplainReply};
-use crate::session::pre_policy::{PrePolicyPage, PrePolicyReader};
+use crate::session::pre_policy::{PrePolicyNextHopSelf, PrePolicyPage, PrePolicyReader};
 use crate::session::rejected_routes::RejectedRoutesReply;
 
 /// Why a [`PeerCommand::UpdateImportPolicy`] is sent.
@@ -1071,10 +1071,11 @@ pub enum PeerCommand {
     /// dump. RFC 4271 §6.8: an Established connection wins a collision, so a
     /// primary that established while the manager resolved the collision is
     /// kept. Replies `Ok(false)` and keeps running when Established; otherwise
-    /// replies `Ok(true)` and ends as [`Self::CollisionDump`] does. While RIB
-    /// admission is held, a dump is refused before it happens.
+    /// replies `Ok(true)` and ends as [`Self::CollisionDump`] does, also
+    /// while RIB admission is held: the held messages are still delivered,
+    /// after the reply.
     CollisionDumpUnlessEstablished {
-        /// Whether the session was dumped, or why retirement was refused.
+        /// Whether the session was dumped.
         reply: oneshot::Sender<Result<bool, PeerCommandError>>,
         /// Withdrawn by a caller whose wait ended: the command is then a
         /// no-op.
@@ -1499,6 +1500,8 @@ pub struct NegotiatedSessionState {
     /// Cached local IP address for the current connection. Absent when
     /// the established export profile could not read it.
     pub local_address: Option<IpAddr>,
+    /// What `next-hop self` in import policy installs on this session.
+    pub import_next_hop_self: PrePolicyNextHopSelf,
     /// Negotiated Hold Time in seconds.
     pub hold_time: u16,
     /// Negotiated KEEPALIVE cadence in seconds, including zero when the
@@ -3656,7 +3659,8 @@ impl PeerHandle {
 
     /// Dump the session as a collision loser unless it is Established
     /// ([`PeerCommand::CollisionDumpUnlessEstablished`]). Outcomes as for
-    /// [`Self::shutdown_unless_established_timeout`].
+    /// [`Self::shutdown_unless_established_timeout`], except that held RIB
+    /// admission does not refuse it.
     ///
     /// # Errors
     ///
