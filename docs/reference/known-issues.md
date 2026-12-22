@@ -365,6 +365,10 @@ resolved.
   withdrawn-in-hold keys per peer or update group; keys past that limit are
   not recorded, so a deleted RTBH among them stays at the helper until
   its family's End-of-RIB. IPv4 and IPv6 share the per-helper allowance.
+  Injected FlowSpec rules use the same tracking and allowance. A deleted or
+  expired rule is withdrawn even when a received rule has the same match: the
+  received rule then follows at selection release, as for a client that
+  stayed connected.
   When a group stages local routes during the paged build for its first
   receiver, it visits its current exempt IPv4 keys before its IPv6 keys
   when collecting the carry. IPv4 can fill the remaining allowance.

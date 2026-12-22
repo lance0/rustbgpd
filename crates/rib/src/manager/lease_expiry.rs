@@ -360,6 +360,7 @@ impl RibManager {
         }
         if !flowspec.is_empty() {
             self.recompute_and_distribute_flowspec(&flowspec);
+            self.recheck_helper_stale_flowspec(&flowspec);
         }
         self.retire_exact_export_rejections(retired);
     }

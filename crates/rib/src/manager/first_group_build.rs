@@ -8,7 +8,6 @@ use super::intake::operation;
 use std::collections::{BTreeSet, VecDeque};
 
 use rustbgpd_policy::{PolicyChain, PolicyHitCounters};
-use rustbgpd_wire::Prefix;
 use smallvec::{SmallVec, smallvec};
 use tokio::sync::mpsc;
 
@@ -267,7 +266,7 @@ pub(super) struct DetachedDestination {
     pub(super) gid: usize,
     group: OptionalGroupRetirement,
     pub(super) interned_policy: Option<rustbgpd_policy::PolicyChain>,
-    withdrawn: BTreeSet<(Prefix, u32)>,
+    withdrawn: BTreeSet<super::ExemptKey>,
     /// The old source of a committed policy transition. A later policy
     /// command waits until its remaining pages release the slot.
     transition_source: bool,

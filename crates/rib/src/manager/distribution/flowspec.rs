@@ -350,6 +350,7 @@ impl RibManager {
             let mut fs_affected = HashSet::new();
             fs_affected.insert(key);
             self.recompute_and_distribute_flowspec(&fs_affected);
+            self.recheck_helper_stale_flowspec(&fs_affected);
             let _ = reply.send(Ok(crate::update::InjectedRemoval { removed: true, tag }));
             return true;
         }
