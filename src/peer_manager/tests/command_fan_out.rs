@@ -523,46 +523,70 @@ async fn gshut_refreshes_interleave_with_later_route_updates() {
     );
 }
 
-/// Acceptance starts the pacing window. A held page cannot prevent a
-/// later neighbor from getting the toggle, even with channel space left.
+/// One stopped reader leaves seven slots for the rest of the fleet.
 #[tokio::test(start_paused = true)]
 async fn gshut_paces_healthy_replays_but_moves_past_a_stalled_writer() {
     let (mut mgr, mut rx, _tx) = gshut_manager_with_rib_queue();
+    for i in 1..=8 {
+        let addr = IpAddr::V4(Ipv4Addr::new(127, 0, 1, i));
+        insert_test_managed_peer(&mut mgr, addr, acking_gshut_session(), false);
+    }
     mgr.set_graceful_shutdown(None, true).await.unwrap();
-    let Some(RibUpdate::RefreshPeerOutbound {
-        peer: first,
-        reply,
-        done: Some(held),
-    }) = rx.recv().await
-    else {
-        panic!("first refresh missing");
+    let mut open = Vec::new();
+    let mut seen = HashSet::new();
+    for i in 0..11 {
+        settle().await;
+        if open.len() == 8 {
+            assert!(rx.is_empty(), "request {i} exceeded the window");
+            if i == 10 {
+                tokio::time::advance(Duration::from_secs(4)).await;
+                settle().await;
+                assert!(rx.is_empty(), "released a wait too early");
+                tokio::time::advance(Duration::from_secs(1)).await;
+            } else {
+                // Keep the first page held. Any other completion makes room.
+                open.pop().unwrap();
+            }
+            settle().await;
+        }
+        let Ok(RibUpdate::RefreshPeerOutbound {
+            peer,
+            reply,
+            done: Some(done),
+        }) = rx.try_recv()
+        else {
+            panic!("missing refresh {i}");
+        };
+        assert!(seen.insert(peer));
+        reply.send(Ok(())).unwrap();
+        if i == 10 {
+            assert!(open.iter().all(oneshot::Sender::is_closed));
+            open.clear();
+        }
+        open.push(done);
+    }
+    settle().await;
+    assert!(!open[0].is_closed());
+    drop(mgr);
+    settle().await;
+    assert!(open[0].is_closed(), "wait outlived the refresher");
+}
+
+#[tokio::test(start_paused = true)]
+async fn refresh_out_returns_on_acceptance_without_waiting_for_replay() {
+    let (mut mgr, mut rx, _tx) = gshut_manager_with_rib_queue();
+    let start = tokio::time::Instant::now();
+    let respond = async {
+        let Some(RibUpdate::RefreshPeerOutbound { reply, done, .. }) = rx.recv().await else {
+            panic!("refresh missing");
+        };
+        reply.send(Ok(())).unwrap();
+        done
     };
-    reply.send(Ok(())).unwrap();
-    settle().await;
-    tokio::time::advance(Duration::from_secs(4)).await;
-    settle().await;
-    assert!(rx.is_empty(), "did not pace a healthy replay");
-    tokio::time::advance(Duration::from_secs(1)).await;
-    settle().await;
-    let Ok(RibUpdate::RefreshPeerOutbound {
-        peer: second,
-        reply,
-        done: Some(done),
-    }) = rx.try_recv()
-    else {
-        panic!("stalled replay blocked the next peer");
-    };
-    assert_ne!(first, second);
-    assert!(held.is_closed());
-    reply.send(Ok(())).unwrap();
-    settle().await;
-    assert!(rx.is_empty());
-    drop(done);
-    settle().await;
-    assert!(matches!(
-        rx.try_recv(),
-        Ok(RibUpdate::RefreshPeerOutbound { peer, .. }) if peer != first && peer != second
-    ));
+    let peer = key(GSHUT_HEALTHY[0]);
+    let (result, _replay_still_running) = tokio::join!(mgr.refresh_outbound(peer), respond);
+    result.unwrap();
+    assert_eq!(start.elapsed(), Duration::ZERO);
 }
 
 /// The toggle never waits on the RIB: one that never answers neither delays

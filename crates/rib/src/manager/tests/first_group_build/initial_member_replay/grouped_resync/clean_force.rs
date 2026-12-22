@@ -348,10 +348,101 @@ async fn below_threshold_close_after_a_missed_withdrawal() {
     };
     for full in [false, true] {
         let ordinary = close(false, full);
-        eprintln!("below threshold full={full} withdrawals={ordinary:?}");
-        if !full {
-            assert_eq!(ordinary, 1);
-        }
+        // Shutdown doesn't run a dirty peer's unicast resync, even when
+        // the channel has reopened (rib-lifecycle.md, Shutdown).
+        assert_eq!(ordinary, usize::from(!full));
         assert_eq!(close(true, full), ordinary);
+    }
+}
+
+#[test]
+fn acceptance_does_not_wait_for_a_session_holding_its_first_page() {
+    for one_turn in [true, false] {
+        let (mut m, _tx, mut rx, _) = settled(8);
+        m.initial_member_replays.resync_in_one_turn = one_turn;
+        // `request` requires acceptance before the first page.
+        let mut done = request(&mut m, receiver(1));
+        // The synchronous control emits the entire table in one envelope.
+        let mut held = None;
+        for _ in 0..16 {
+            if held.is_none() {
+                held = rx.try_recv().ok();
+            }
+            m.wake_initial_member_replay();
+            m.advance_pending_initial_registration();
+            m.resync_dirty_peers_bounded();
+        }
+        assert!(held.is_some());
+        let expected = if one_turn {
+            TryRecvError::Closed
+        } else {
+            TryRecvError::Empty
+        };
+        assert_eq!(done.try_recv(), Err(expected), "one_turn={one_turn}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn pacing_signal_follows_rewinds_and_ends_with_the_writer_or_manager() {
+    enum Exit {
+        SecondForce,
+        Lag,
+        WriterGone,
+        Close,
+    }
+    for exit in [Exit::SecondForce, Exit::Lag, Exit::WriterGone, Exit::Close] {
+        let (mut m, _tx, mut rx, _) = settled(4);
+        let peer = receiver(1);
+        let mut done = request(&mut m, peer);
+        let page = first_page(&mut m, &mut rx);
+        assert_eq!(done.try_recv(), Err(TryRecvError::Empty));
+        match exit {
+            Exit::SecondForce => {
+                let mut second = request(&mut m, peer);
+                assert_eq!(second.try_recv(), Err(TryRecvError::Closed));
+                assert_eq!(done.try_recv(), Err(TryRecvError::Empty));
+                drop(page);
+                for _ in 0..64 {
+                    while rx.try_recv().is_ok() {}
+                    m.wake_initial_member_replay();
+                    m.advance_pending_initial_registration();
+                    if !m.is_initial_member_replay(peer) {
+                        break;
+                    }
+                }
+                assert!(!m.is_initial_member_replay(peer));
+            }
+            Exit::Lag => {
+                drop(page);
+                for _ in 0..64 {
+                    if !m.is_initial_member_replay(peer) {
+                        break;
+                    }
+                    drop(request(&mut m, peer));
+                    while rx.try_recv().is_ok() {}
+                    m.wake_initial_member_replay();
+                    m.advance_pending_initial_registration();
+                }
+                assert_paced_fallbacks(
+                    &m.metrics,
+                    &[
+                        ("grouped_resync", "forced_resync", 8.0),
+                        ("grouped_resync", "lag", 1.0),
+                    ],
+                );
+            }
+            Exit::WriterGone => {
+                drop(rx);
+                drop(page);
+                m.wake_initial_member_replay();
+                m.advance_pending_initial_registration();
+            }
+            Exit::Close => {
+                let end = run_shutdown(m, ShutdownSignal::BeginClose, vec![]);
+                drop(page);
+                drop(end);
+            }
+        }
+        assert_eq!(done.try_recv(), Err(TryRecvError::Closed));
     }
 }

@@ -1009,10 +1009,12 @@ the graceful shutdown community is withdrawn. There is no new End-of-RIB.
 `refresh-out` acknowledges acceptance, not delivery. Even a healthy
 member counts as a pending resync while its paged resend runs.
 The toggle returns after the sessions acknowledge it. Its background
-refresher waits up to five seconds per accepted replay. A full channel,
-session teardown or handoff to recovery ends the wait early. On timeout
-it logs the neighbor and continues with the next one without canceling
-the resend. Stalled replays still occupy slots. With all 64 slots in use,
+refresher submits one request at a time. It waits for up to eight
+accepted replays at once, each for at most five seconds. When all eight
+waits are active, the next request waits for any one to finish. A full
+channel, session teardown or handoff to recovery ends a wait early.
+A timeout logs the neighbor without canceling the resend. Stalled replays
+still occupy RIB slots. With all 64 slots in use,
 the next eligible refresh uses the whole-table path and increments
 `bgp_rib_paced_fallback_total` for `grouped_resync` / `replay_cap`.
 

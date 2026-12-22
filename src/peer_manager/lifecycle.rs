@@ -342,7 +342,7 @@ impl OutboundRefresher {
         self.wake.notify_one();
     }
 
-    /// Peers waiting for a refresh, not counting one in flight.
+    /// Peers waiting for a refresh, not counting requests already sent.
     #[cfg(test)]
     pub(super) fn waiting(&self) -> usize {
         lock_refresh_queue(&self.queue).pending.len()
@@ -355,21 +355,19 @@ impl Drop for OutboundRefresher {
     }
 }
 
-/// Drain forced outbound refreshes one peer at a time: each
-/// `RefreshPeerOutbound` is sent only after the RIB answered the one before,
-/// so the RIB's FIFO lane carries at most one request ahead of the sessions'
-/// route updates. A separate bounded wait keeps healthy paged resends serial
-/// without letting a stalled writer stop the queue. Requests for a peer
-/// already waiting are merged; the replay
-/// reads the peer's state when the RIB runs it, so one is enough. A peer the
-/// RIB no longer has registered for outbound updates (deleted, or not yet
-/// Established) is skipped: its next `PeerUp` emits fresh. Each time the
-/// queue empties, one log line counts what it refreshed and what failed.
+// Overlap slow writers without starting a whole fleet of paged resends at once.
+const OUTBOUND_REFRESH_WINDOW: usize = 8;
+
+/// Wait for acceptance before sending the next request, so the RIB's FIFO
+/// carries at most one request ahead of the sessions' route updates. Only
+/// the completion waits overlap. Dropping the refresher aborts those waits,
+/// not the replays the RIB already accepted.
 async fn run_outbound_refresher(
     rib_tx: tokio::sync::mpsc::Sender<RibUpdate>,
     queue: std::sync::Arc<std::sync::Mutex<OutboundRefreshQueue>>,
     wake: std::sync::Arc<tokio::sync::Notify>,
 ) {
+    let mut waits = tokio::task::JoinSet::new();
     let (mut refreshed, mut skipped, mut failed) = (0_usize, 0_usize, 0_usize);
     loop {
         let next = lock_refresh_queue(&queue).pop();
@@ -377,7 +375,7 @@ async fn run_outbound_refresher(
             if refreshed + skipped + failed > 0 {
                 info!(
                     refreshed,
-                    skipped, failed, "forced outbound refreshes complete"
+                    skipped, failed, "forced outbound refreshes accepted"
                 );
                 (refreshed, skipped, failed) = (0, 0, 0);
             }
@@ -385,7 +383,7 @@ async fn run_outbound_refresher(
             continue;
         };
         let (reply, response) = oneshot::channel();
-        let (done, completion) = oneshot::channel();
+        let (done, mut completion) = oneshot::channel();
         if rib_tx
             .send(RibUpdate::RefreshPeerOutbound {
                 peer,
@@ -400,11 +398,17 @@ async fn run_outbound_refresher(
         match response.await {
             Ok(Ok(())) => {
                 refreshed += 1;
-                if tokio::time::timeout(super::RIB_REPLY_TIMEOUT, completion)
-                    .await
-                    .is_err()
-                {
-                    warn!(%peer, "outbound replay still pending; continuing with the next peer");
+                // A synchronous resend has already released its signal.
+                if completion.try_recv() == Err(oneshot::error::TryRecvError::Empty) {
+                    let deadline = tokio::time::Instant::now() + super::RIB_REPLY_TIMEOUT;
+                    waits.spawn(async move {
+                        if tokio::time::timeout_at(deadline, completion).await.is_err() {
+                            warn!(%peer, "outbound replay still pending; releasing refresh slot");
+                        }
+                    });
+                    if waits.len() == OUTBOUND_REFRESH_WINDOW {
+                        waits.join_next().await;
+                    }
                 }
             }
             Ok(Err(RibCommandError::NotFound(_))) => skipped += 1,
@@ -4444,11 +4448,10 @@ impl PeerManager {
     ///    `AdjRibOut` so the wire form updates without waiting for an
     ///    unrelated RIB event. Because timed-out commands are withdrawn, a
     ///    live session never activates the new setting without entering this
-    ///    step. The outbound refresher sends them one at a
-    ///    time, each after the RIB answered the previous one, so a session's
-    ///    route updates queue between the replays rather than behind all of
-    ///    them. The reply does not wait for them: refresh failures are
-    ///    logged, not returned.
+    ///    step. The refresher waits for each acceptance before submitting
+    ///    the next request, but can wait for several replays to finish at
+    ///    once. The toggle reply does not wait for them: refresh failures
+    ///    are logged, not returned.
     ///
     /// `Some(peer)` for a missing peer surfaces as `SetGshutError::PeerNotFound`
     /// so callers can distinguish that from a session failure.
