@@ -1,0 +1,18 @@
+# Suggested limits: twice the current count, and at least 100 above it.
+# They come from one reading; compare them with each client's peak first.
+# Merge each max_prefix block into the client's existing entry.
+clients:
+  - asn: 4242
+    ip: "192.0.2.11"
+    cfg:
+      filtering:
+        max_prefix:
+          count_rejected_routes: true
+          limit_ipv4: 800
+  - asn: 197000
+    ip: "2001:db8:0:1::22"
+    cfg:
+      filtering:
+        max_prefix:
+          count_rejected_routes: false
+          limit_ipv6: 160

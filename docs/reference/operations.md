@@ -2304,6 +2304,57 @@ paths separately. All capacity families are
 removed when the session goes down and republished from fresh actor state on
 reconnect; GR-retained RIB rows therefore never appear as live session usage.
 
+### Prefix limits far above real use
+
+A limit far above what a neighbor sends does not stop a leak. This happens when
+the number comes from PeeringDB, a peer group or a generator default rather
+than from the session. `rbgp neighbor prefix-limits` compares every finite
+inbound limit with the count it is enforced against, and suggests a lower one:
+
+```text
+$ rbgp neighbor prefix-limits
+Neighbor    Family        Counted   Count  Limit   Ratio  Suggested  Note
+192.0.2.11  ipv4_unicast  received    400  50000  125.0x        800  limit is more than 10 times the count
+192.0.2.12  ipv4_unicast  accepted      3    100   33.3x          -
+192.0.2.13  ipv4_unicast  accepted      -  50000       -          -  no suggestion: session is down
+```
+
+`Counted` is the limit's `stage`: `received` limits count routes before import
+policy, `accepted` limits after it. The command is read-only. Name a neighbor
+(`rbgp neighbor 192.0.2.11 prefix-limits`) to see only that one.
+
+The suggestion is twice the current count and at least 100 above it. It is
+shown only when it is below the limit; the command never suggests a higher
+limit, because a count close to its limit can be a leak. The factor of two is
+a rustbgpd choice. It uses one reading, so compare it with the neighbor's peak
+in `bgp_max_prefix_usage` before you lower a limit: under the default
+`shutdown` action, a limit below current usage tears the session down.
+
+A limit is high when it is more than ten times the count, with counts below
+100 treated as 100, so a limit of 1,000 or less is never high. In JSON the
+result is `status`:
+
+| `status` | Meaning | `suggested_limit` | In `rbgp doctor` |
+|---|---|---|---|
+| `ok` | The limit is not high | when below the limit | no |
+| `high` | The limit is high | yes | yes |
+| `few_routes` | The limit is high, but fewer than 10 routes are counted | yes | no |
+| `no_routes` | The session is up and no routes are counted | no | no |
+| `just_established` | The session has been up for less than 5 minutes | no | no |
+| `session_down` | The session is not Established; `count` is absent | no | no |
+| `unavailable` | The session did not answer; `count` is absent | no | no |
+| `no_limit` | No finite inbound limit; `family`, `stage` and `limit` are absent | no | no |
+
+The daemon reports the limit in force, not where it was set. A limit inherited
+from a peer group or taken from arouteserver's general limit is judged like any
+other.
+
+`--clients-yml` prints the suggestions as arouteserver `clients.yml` entries.
+Merge each `max_prefix` block into the client's existing entry; a client limit
+there takes precedence over PeeringDB and the general limit. Suggestions
+arouteserver cannot hold (the aggregate, other families, a second counting
+stage, or a neighbor that is not a route-server client) are listed in comments.
+
 ### SRv6 service route is visible but cannot be selected
 
 An accepted route with a semantically unusable applicable SRv6 Service TLV
@@ -3437,6 +3488,11 @@ editable Prometheus rule, not daemon configuration. Unlimited and disconnected
 scopes cannot fire because their limit series is absent. After a teardown,
 the `BgpMaxPrefixLimitExceeded` counter alert pages on the breach and resolves
 10 minutes later; `BgpMaxPrefixLatched` holds while the peer stays latched.
+
+The shipped `BgpMaxPrefixLimitTooHigh` example alert applies the
+[high-limit test](#prefix-limits-far-above-real-use) to the highest usage of
+the last 30 days. Prometheus keeps 15 days by default; with a shorter retention
+the rule uses the samples it has.
 
 ### Event Streams
 
@@ -4580,6 +4636,13 @@ on one family does not satisfy the check for another. Static,
 API-added, and accepted dynamic peers are checked. iBGP, route-reflector clients, down sessions, and stale snapshots
 are excluded; the check also requires the daemon's global ASN and peer
 configuration to be available. This advisory warning retains exit status 0.
+
+`peers.high_prefix_limits` is yellow when an inbound prefix limit is more than
+ten times the count it is enforced against, so a large route leak could stay
+under it. One check covers the daemon: its detail gives the number of such
+limits and names the three with the highest ratio. See
+[Prefix limits far above real use](#prefix-limits-far-above-real-use) for what
+is left out. This advisory warning retains exit status 0.
 
 `peer.<scoped-address>.evpn_prefix_bound` is yellow for an enabled iBGP
 neighbor or route-reflector client whose configuration (or negotiated session)

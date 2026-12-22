@@ -1206,3 +1206,32 @@ groups:
             stacked on this binding and is excluded from the uplink signal.
             See the daemon log and rbgp doctor
             evpn.es.{{ $labels.interface }}.core_isolation.
+
+  # A separate group: a 30-day range is costly to read, and the answer changes
+  # slowly, so evaluate it hourly rather than at the default interval.
+  - name: rustbgpd-prefix-limits
+    interval: 1h
+    rules:
+      - alert: BgpMaxPrefixLimitTooHigh
+        # The doctor check peers.high_prefix_limits against the 30-day peak:
+        # the limit is more than 10 times the peak, peaks below 100 count as
+        # 100, and a peer that never reached 10 routes is left out. Both
+        # thresholds are project choices. Usage and limit are absent while the
+        # session is down, so the hold restarts when a peer returns.
+        expr: >-
+          bgp_max_prefix_limit
+          > 10 * clamp_min(max_over_time(bgp_max_prefix_usage[30d]), 100)
+          and max_over_time(bgp_max_prefix_usage[30d]) >= 10
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: >-
+            Peer {{ $labels.peer }} max-prefix {{ $labels.family }}
+            ({{ $labels.stage }}) limit is far above use
+          description: >-
+            The {{ $labels.family }} ({{ $labels.stage }}) max-prefix limit of
+            {{ $labels.peer }} on {{ $labels.instance }} is {{ $value }}, more
+            than 10 times the highest usage of the last 30 days. A large route
+            leak could stay under it. rbgp neighbor prefix-limits suggests a
+            lower value.

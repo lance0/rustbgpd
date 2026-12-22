@@ -5608,6 +5608,9 @@ async fn run_with_deadlines(
                             rib_partial,
                         });
                     }
+                    if let Some(detail) = super::prefix_limits::high_limit_detail(&neighbors) {
+                        reporter.record("peers.high_prefix_limits", CheckStatus::Warn, detail)?;
+                    }
                     if interface_only && let Some(check) = ra_socket_check(&unnumbered) {
                         reporter.record(check.name, check.status, check.detail)?;
                     }
