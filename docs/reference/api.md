@@ -1222,7 +1222,8 @@ by contract: a failed transaction never flaps a dynamic peer, and a session
 that could not be signaled keeps its running config until it reconnects
 (reported in the apply response, never silently swallowed). A member that no
 configured range would accept into its group again is left up on its running
-config; the response counts these members and names up to ten
+config; the response counts these members and names up to ten, unless no range
+uses the group any more
 ([which members are reset](reload-matrix.md#which-dynamic-members-are-reset)).
 Reassigning a
 range to a different peer group remains a `[[dynamic_neighbors]]` record edit
