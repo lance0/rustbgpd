@@ -570,6 +570,10 @@ async fn inbound_state_query_timeout_keeps_existing_session() {
         .expect("inbound socket must be closed promptly")
         .expect("clean EOF expected");
     assert_eq!(read, 0, "inbound connection must be dropped, got data");
+    assert_eq!(
+        inbound_drop_metric(&mgr.metrics, "session_state_unknown"),
+        Some(1.0)
+    );
 }
 
 /// Companion to `inbound_state_query_timeout_keeps_existing_session`:
@@ -2421,6 +2425,16 @@ async fn collision_loser_is_closed_from_open_confirm_without_keepalive() {
 /// (Connection Collision Resolution), never Cease 6/2 (Administrative Shutdown).
 #[tokio::test]
 async fn timed_out_primary_query_after_back_to_idle_closes_candidate_with_cease7() {
+    Box::pin(timed_out_primary_query_closes_candidate(false)).await;
+}
+
+/// The same, when the query that times out resolves the candidate's OPEN.
+#[tokio::test]
+async fn timed_out_primary_query_at_open_closes_candidate_with_cease7() {
+    Box::pin(timed_out_primary_query_closes_candidate(true)).await;
+}
+
+async fn timed_out_primary_query_closes_candidate(at_open: bool) {
     let (_cmd_tx, cmd_rx) = mpsc::channel(16);
     let (rib_tx, mut rib_rx) = mpsc::channel(64);
     let mut mgr = PeerManager::new(
@@ -2446,14 +2460,13 @@ async fn timed_out_primary_query_after_back_to_idle_closes_candidate_with_cease7
     let mut client = accept_real_candidate(&mut mgr, peer_addr).await;
 
     let mut buf = BytesMut::with_capacity(4096);
-    let _ = candidate_open_exchange(&mut mgr, &mut client, &mut buf).await;
+    let open = candidate_open_exchange(&mut mgr, &mut client, &mut buf).await;
     assert_eq!(
         pending_candidate_state(&mgr, peer_addr).await,
         SessionState::OpenConfirm
     );
 
-    // Replace the primary with a stalled state-query handle so BackToIdle's
-    // backoff query times out and drops the candidate via NotificationRetirement.
+    // Replace the primary with a handle that never answers a state query.
     let session_id = mgr.peers[&key(peer_addr)].session_id();
     let (accept_handle, _) = mgr
         .peers
@@ -2461,18 +2474,26 @@ async fn timed_out_primary_query_after_back_to_idle_closes_candidate_with_cease7
         .unwrap();
     let _ = accept_handle.shutdown().await;
 
-    mgr.handle_session_notification(SessionNotification::BackToIdle {
-        session_id,
-        role: rustbgpd_transport::SessionRole::Primary,
-        peer_addr,
-    })
-    .await;
+    let notification = if at_open {
+        open
+    } else {
+        SessionNotification::BackToIdle {
+            session_id,
+            role: rustbgpd_transport::SessionRole::Primary,
+            peer_addr,
+        }
+    };
+    mgr.handle_session_notification(notification).await;
 
     assert!(
         mgr.peers
             .get(&key(peer_addr))
             .is_some_and(|m| m.pending_inbound.is_none() && m.session_id() == session_id),
         "primary keeps ownership when its state query times out"
+    );
+    assert_eq!(
+        inbound_drop_metric(&mgr.metrics, "session_state_unknown"),
+        Some(1.0)
     );
     let msg = tokio::time::timeout(
         Duration::from_secs(2),

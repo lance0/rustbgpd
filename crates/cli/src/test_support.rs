@@ -113,6 +113,7 @@ fn sample_bgpls_route(peer_filter: &str) -> server_proto::BgpLsRouteEntry {
         } else {
             canonical_ip_or_original(peer_filter)
         },
+        peer_interface: String::new(),
         as_path: vec![64512],
         communities: vec![],
         extended_communities: vec![],
@@ -3532,6 +3533,7 @@ impl rustbgpd_api::proto::policy_service_server::PolicyService for MockPolicySer
                 installed_changes: vec!["local_pref unset -> 200".to_string()],
                 candidate_changes: vec!["local_pref unset -> 300".to_string()],
                 path_id: 7,
+                peer_interface: String::new(),
             }],
             ..Default::default()
         }))

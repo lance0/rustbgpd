@@ -24,7 +24,23 @@ async fn lost_withdrawal_names_the_peer_and_retries_on_unchanged_sighup() {
     }
 }
 
+/// Connect as the member and announce one route. The manager drops the
+/// connection when a session answers its state query too late; connect again
+/// then, as a peer does.
 async fn connect(tx: &mpsc::Sender<PeerManagerCommand>, prefix: u8) -> TcpStream {
+    loop {
+        let started = tokio::time::Instant::now();
+        if let Some(client) = try_connect(tx, prefix).await {
+            return client;
+        }
+        assert!(
+            started.elapsed() >= super::super::super::super::PEER_QUERY_TIMEOUT,
+            "the connection was dropped without a late state reply"
+        );
+    }
+}
+
+async fn try_connect(tx: &mpsc::Sender<PeerManagerCommand>, prefix: u8) -> Option<TcpStream> {
     let (stream, mut client) = localhost_inbound_stream().await;
     tx.send(PeerManagerCommand::AcceptInbound {
         stream,
@@ -35,18 +51,25 @@ async fn connect(tx: &mpsc::Sender<PeerManagerCommand>, prefix: u8) -> TcpStream
     .await
     .unwrap();
     let mut buf = BytesMut::new();
+    if !matches!(client.peek(&mut [0]).await, Ok(1)) {
+        return None;
+    }
     assert!(matches!(
         read_bgp_message(&mut client, &mut buf).await,
         Message::Open(_)
     ));
     send_bgp_message(&mut client, &Message::Open(restarting_open(MEMBER_ASN))).await;
-    assert!(matches!(
-        read_bgp_message(&mut client, &mut buf).await,
-        Message::Keepalive
-    ));
+    if !matches!(client.peek(&mut [0]).await, Ok(1)) {
+        return None;
+    }
+    match read_bgp_message(&mut client, &mut buf).await {
+        Message::Keepalive => {}
+        Message::Notification(_) => return None,
+        other => panic!("expected KEEPALIVE: {other:?}"),
+    }
     send_bgp_message(&mut client, &Message::Keepalive).await;
     announce_burst(&mut client, prefix, 1).await;
-    client
+    Some(client)
 }
 
 async fn sighup(
@@ -269,7 +292,17 @@ async fn refused_then_retired(graceful: bool, case: AfterRefusal) {
         assert!(ends.is_empty());
         assert_eq!(retention(&real, peer).await.stale_routes, 2);
     }
-    let retry = sighup(&tx, &internal, &mut runtime, &desired, &mut redrive).await;
+    let mut started = tokio::time::Instant::now();
+    let mut retry = sighup(&tx, &internal, &mut runtime, &desired, &mut redrive).await;
+    // An idle session that answered its state query too late still owes a
+    // refresh, which the next reload clears.
+    while started.elapsed() >= super::super::super::super::PEER_QUERY_TIMEOUT
+        && matches!(retry, SighupCompletion::KnownPartial { .. })
+    {
+        assert_partial(&retry, graceful, "route refresh owed");
+        started = tokio::time::Instant::now();
+        retry = sighup(&tx, &internal, &mut runtime, &desired, &mut redrive).await;
+    }
     assert!(matches!(retry, SighupCompletion::Complete), "{retry:?}");
     assert_eq!(redrive, HonorRedrive::default());
     if case == AfterRefusal::Revert {

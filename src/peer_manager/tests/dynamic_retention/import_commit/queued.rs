@@ -103,6 +103,26 @@ async fn honor_waits_for_the_queued_supplier_even_when_open_learned_the_local_as
     }
 }
 
+async fn honor_step(
+    mgr: &mut PeerManager,
+    graceful: bool,
+) -> Result<(), rustbgpd_api::peer_types::HonorKnobPartial> {
+    let (reply, result) = oneshot::channel();
+    let command = if graceful {
+        PeerManagerCommand::SetHonorGracefulShutdown {
+            enabled: true,
+            reply,
+        }
+    } else {
+        PeerManagerCommand::SetHonorBlackhole {
+            enabled: true,
+            reply,
+        }
+    };
+    let _ = Box::pin(mgr.dispatch_command(command)).await;
+    result.await.unwrap()
+}
+
 async fn queued_honor(local: bool, graceful: bool) {
     let (mut mgr, real, rib) = manager_with_rib();
     let mut config = load_test_config(CONFIG);
@@ -125,22 +145,22 @@ async fn queued_honor(local: bool, graceful: bool) {
     );
     until_retention(&real, peer, |_, r| r.stale_routes == 1).await;
     for retry in [false, true] {
-        let (reply, result) = oneshot::channel();
-        let command = if graceful {
-            PeerManagerCommand::SetHonorGracefulShutdown {
-                enabled: true,
-                reply,
-            }
-        } else {
-            PeerManagerCommand::SetHonorBlackhole {
-                enabled: true,
-                reply,
-            }
-        };
-        let _ = Box::pin(mgr.dispatch_command(command)).await;
-        let result = result.await.unwrap();
+        let mut started = tokio::time::Instant::now();
+        let mut result = honor_step(&mut mgr, graceful).await;
         assert_eq!(ends.try_recv(), Ok((peer, id)), "{result:?}");
         if retry {
+            // The withdrawal is confirmed. A session that answered its state
+            // query too late still owes a refresh, which the next step clears.
+            while started.elapsed() >= super::super::super::super::PEER_QUERY_TIMEOUT
+                && let Err(partial) = &result
+            {
+                assert_eq!(
+                    partial.failed,
+                    [(key(MEMBER), "route refresh owed".to_string())]
+                );
+                started = tokio::time::Instant::now();
+                result = honor_step(&mut mgr, graceful).await;
+            }
             result.unwrap();
         } else {
             let partial = result.unwrap_err();

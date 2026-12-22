@@ -103,6 +103,7 @@ async fn rd_output_round_trips_evpn_explain_exact_selector() {
                 .clone();
             reply
                 .send(rustbgpd_rib::update::ExplainEvpnRoute {
+                    peer_scope: rustbgpd_rib::PeerScope::default(),
                     key,
                     received_from: None,
                     best: Some(route),
