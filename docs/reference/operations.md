@@ -1506,8 +1506,15 @@ rename.
     [fences and exits 70](#runtime-config-settlement-fail-stop). The
     supervisor restarts it from the edited file.
 
+A persisted FIB-table mutation also refuses with `FAILED_PRECONDITION` while
+the accepted config file's `[[fib_tables]]` differ from the running FIB
+reconciler, for example after a SIGHUP adopted the file but its FIB step was
+rejected. The error names the differing tables; nothing is changed. Another
+SIGHUP retries the FIB step, or restart rustbgpd if it still cannot apply it.
+
 Either way, `rbgp doctor` reports `daemon.config_freshness.<pid>` yellow until a
-SIGHUP adopts the edit. After that, mutations write the file again.
+SIGHUP adopts the edit. Once no pending edit or FIB-table mismatch remains,
+mutations write the file again.
 If you replace the file just after a successful daemon rename, the marker
 still records the daemon's write. A different modification time on the
 replacement warns of a pending edit even if the save finished before the

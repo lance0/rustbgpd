@@ -5898,6 +5898,13 @@ the committed table set, and reports whether the reconciler was started with an
 open command channel (it does not query the reconciler, so this is not a
 responsiveness check).
 
+If the accepted config file holds `[[fib_tables]]` changes that are not
+running in the reconciler — for example when a SIGHUP adopted the file but its
+FIB step was rejected — `SetFibTable` and `DeleteFibTable` refuse with
+`FAILED_PRECONDITION`, naming the differing tables, instead of overwriting the
+pending edit; nothing is applied or written. Retry SIGHUP to apply the
+accepted tables, or restart rustbgpd if the reconciler cannot apply them.
+
 **Config transactions** (ADR-0076): `ConfigService.PlanConfigTransaction` can
 validate a complete candidate TOML and return an optimistic runtime snapshot
 token; `ApplyConfigTransaction` commits one pure runtime family at a time:

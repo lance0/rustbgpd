@@ -23,12 +23,13 @@
 //!   join handle the request future awaits; a canceled gRPC call cannot split a
 //!   successful apply from its persistence.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::config::FibTableConfig;
+use crate::config::{Config, FibTableConfig};
 use crate::fib_runtime::{FibRuntimeCommand, OwnedFibReplaceOutcome};
 use rustbgpd_api::health_probe::DaemonGate;
 use rustbgpd_api::peer_types::ConfigPersistCommitOutcome;
@@ -229,6 +230,7 @@ async fn mutate(
     let kind = mutation.kind();
     let operation_name = mutation.operation_label();
     let peer_mgr_tx = deps.peer_mgr_tx.clone();
+    let accepted_rx = deps.accepted_rx.clone();
     let config_mutation_gate = deps.config_mutation_gate.clone();
     let local_forwarding_state = deps.local_forwarding_state.clone();
     let body = move |owned: Option<OwnedRuntimeConfigOperation>| async move {
@@ -239,6 +241,7 @@ async fn mutate(
             fib_cmd_tx,
             peer_mgr_tx,
             mutation,
+            accepted_rx,
             persist_permit,
             local_forwarding_state,
         )
@@ -531,6 +534,7 @@ async fn owned_fib_mutation_body(
     fib_cmd_tx: mpsc::Sender<FibRuntimeCommand>,
     peer_mgr_tx: mpsc::Sender<PeerManagerCommand>,
     mutation: Mutation,
+    accepted_rx: Option<watch::Receiver<Arc<crate::config::AcceptedConfigSnapshot>>>,
     persist_permit: mpsc::OwnedPermit<ConfigEvent>,
     local_forwarding_state: Option<Arc<crate::forwarding_state::ForwardingState>>,
 ) -> OwnedRuntimeConfigOutcome<proto::ListFibTablesResponse, OwnedFibControlError> {
@@ -559,6 +563,14 @@ async fn owned_fib_mutation_body(
             ));
         }
     };
+    if let Some(rx) = &accepted_rx {
+        let accepted = rx.borrow();
+        if let Some(message) = accepted_fib_tables_mismatch(accepted.config_ref(), &previous) {
+            return OwnedRuntimeConfigOutcome::CleanNoEffect(Err(
+                FibTableControlError::FailedPrecondition(message).into(),
+            ));
+        }
+    }
     let candidate = match apply_mutation(previous.clone(), mutation) {
         Ok(candidate) => candidate,
         Err(error) => return OwnedRuntimeConfigOutcome::CleanNoEffect(Err(error.into())),
@@ -728,6 +740,88 @@ pub(crate) async fn read_current_tables(
     })
     .await
     .map_err(|_| actor_error("FIB reconciler did not answer GetTables in time".to_string()))?
+}
+
+fn normalized_fib_table_for_comparison(table: &FibTableConfig) -> FibTableConfig {
+    let mut table = table.clone();
+    let base_paths = table.maximum_paths.unwrap_or(1);
+    if table.maximum_paths == Some(1) {
+        table.maximum_paths = None;
+    }
+    if base_paths <= 1 {
+        if table.maximum_paths_ebgp == Some(1) {
+            table.maximum_paths_ebgp = None;
+        }
+        if table.maximum_paths_ibgp == Some(1) {
+            table.maximum_paths_ibgp = None;
+        }
+    }
+    table
+}
+
+fn accepted_fib_tables_mismatch(accepted: &Config, running: &[FibTableConfig]) -> Option<String> {
+    // Fast path for the normal state: the committed config and the reconciler
+    // agree. Comparing the parsed tables also treats defaults written out in
+    // TOML exactly like omitted defaults.
+    if accepted.fib_tables == running {
+        return None;
+    }
+    // Use the config planner's own diff, with equivalent table order and
+    // explicit multipath defaults normalized, so neither is a difference.
+    let mut accepted_view = accepted.clone();
+    for table in &mut accepted_view.fib_tables {
+        *table = normalized_fib_table_for_comparison(table);
+    }
+    accepted_view
+        .fib_tables
+        .sort_by(|left, right| left.name.cmp(&right.name));
+    let mut running_view = accepted_view.clone();
+    running_view.fib_tables = running
+        .iter()
+        .map(normalized_fib_table_for_comparison)
+        .collect();
+    running_view
+        .fib_tables
+        .sort_by(|left, right| left.name.cmp(&right.name));
+    if !crate::config::diff_config(&accepted_view, &running_view).fib_tables_changed {
+        return None;
+    }
+    let accepted_by_name: BTreeMap<&str, &FibTableConfig> = accepted_view
+        .fib_tables
+        .iter()
+        .map(|table| (table.name.as_str(), table))
+        .collect();
+    let running_by_name: BTreeMap<&str, &FibTableConfig> = running_view
+        .fib_tables
+        .iter()
+        .map(|table| (table.name.as_str(), table))
+        .collect();
+    let names: BTreeSet<&str> = accepted_by_name
+        .keys()
+        .chain(running_by_name.keys())
+        .copied()
+        .collect();
+    let mut differences = Vec::new();
+    for name in names {
+        match (accepted_by_name.get(name), running_by_name.get(name)) {
+            (Some(accepted_table), Some(running_table)) if accepted_table != running_table => {
+                differences.push(format!("{name} (differs)"));
+            }
+            (Some(_), None) => differences.push(format!("{name} (accepted file only)")),
+            (None, Some(_)) => differences.push(format!("{name} (running only)")),
+            _ => {}
+        }
+    }
+    let details = if differences.is_empty() {
+        "table set differs".to_string()
+    } else {
+        differences.join(", ")
+    };
+    Some(format!(
+        "the accepted config file's [[fib_tables]] differ from the running FIB reconciler: \
+         {details}; nothing was changed. Retry SIGHUP to apply the accepted [[fib_tables]] \
+         edit, or restart rustbgpd if the reload cannot apply it."
+    ))
 }
 
 fn apply_mutation(
@@ -1624,6 +1718,7 @@ families = ["ipv4_unicast"]
             fib_tx,
             peer_tx,
             Mutation::Upsert(candidate),
+            None,
             permit,
             Some(forwarding.clone()),
         )
@@ -1782,6 +1877,7 @@ families = ["ipv4_unicast"]
                             fib_tx,
                             peer_tx,
                             Mutation::Upsert(table("core", 1001)),
+                            None,
                             permit,
                             None,
                         )
@@ -2001,6 +2097,278 @@ families = ["ipv4_unicast"]
     }
 
     #[test]
+    fn accepted_fib_tables_mismatch_ignores_order_defaults_and_no_waiting_edit() {
+        let accepted: Config = toml::from_str(
+            r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[[fib_tables]]
+name = "edge"
+table_id = 100
+metric = 200
+families = ["ipv4_unicast", "ipv6_unicast"]
+allowed_peer_groups = []
+allowed_neighbors = []
+maximum_paths = 1
+
+[[fib_tables]]
+name = "core"
+table_id = 101
+metric = 200
+families = ["ipv4_unicast"]
+allowed_peer_groups = []
+allowed_neighbors = []
+maximum_paths = 1
+maximum_paths_ebgp = 1
+maximum_paths_ibgp = 1
+"#,
+        )
+        .unwrap();
+        let running: Config = toml::from_str(
+            r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[[fib_tables]]
+name = "core"
+table_id = 101
+metric = 200
+families = ["ipv4_unicast"]
+
+[[fib_tables]]
+name = "edge"
+table_id = 100
+metric = 200
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            accepted_fib_tables_mismatch(&accepted, &running.fib_tables),
+            None,
+            "row order and explicit defaults must not refuse"
+        );
+        assert_eq!(
+            accepted_fib_tables_mismatch(&running, &running.fib_tables),
+            None,
+            "an accepted config matching the reconciler must not refuse"
+        );
+        let mut changed = running.fib_tables.clone();
+        changed[0].metric = 250;
+        let message = accepted_fib_tables_mismatch(&accepted, &changed).unwrap();
+        assert!(message.contains("core (differs)"), "{message}");
+        assert!(!message.contains("edge ("), "{message}");
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one fixture exercises accepted-versus-running tables through persistence, peer-manager and FIB stubs"
+    )]
+    #[tokio::test]
+    async fn fib_table_mutation_accepts_reordered_default_written_accepted_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            crate::test_support::tier_authorized_uds_test_config(
+                r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[[fib_tables]]
+name = "edge"
+table_id = 100
+metric = 200
+families = ["ipv4_unicast", "ipv6_unicast"]
+allowed_peer_groups = []
+allowed_neighbors = []
+maximum_paths = 1
+
+[[fib_tables]]
+name = "core"
+table_id = 101
+metric = 200
+families = ["ipv4_unicast"]
+allowed_peer_groups = []
+allowed_neighbors = []
+maximum_paths = 1
+maximum_paths_ebgp = 1
+maximum_paths_ibgp = 1
+"#,
+            ),
+        )
+        .unwrap();
+        let accepted = Arc::new(AcceptedConfigSnapshot::load(&config_path, None).unwrap());
+        let (_accepted_tx, accepted_rx) = watch::channel(accepted);
+        let running: Config = toml::from_str(
+            r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[[fib_tables]]
+name = "core"
+table_id = 101
+metric = 200
+families = ["ipv4_unicast"]
+
+[[fib_tables]]
+name = "edge"
+table_id = 100
+metric = 200
+"#,
+        )
+        .unwrap();
+        let running_tables = running.fib_tables.clone();
+        let mut expected_candidate = running_tables.clone();
+        expected_candidate.push(table("new", 1003));
+
+        let (fib_tx, mut fib_rx) = mpsc::channel(2);
+        tokio::spawn(async move {
+            let FibRuntimeCommand::GetTables { reply } = fib_rx.recv().await.unwrap() else {
+                panic!("expected GetTables")
+            };
+            reply.send(running_tables).unwrap();
+            let FibRuntimeCommand::OwnedReplaceTables { tables, reply } =
+                fib_rx.recv().await.unwrap()
+            else {
+                panic!("expected OwnedReplaceTables")
+            };
+            assert_eq!(tables, expected_candidate);
+            let _ = reply.send(OwnedFibReplaceOutcome::Applied);
+        });
+        let (peer_tx, mut peer_rx) = mpsc::channel(2);
+        tokio::spawn(async move {
+            while let Some(command) = peer_rx.recv().await {
+                match command {
+                    PeerManagerCommand::StageFibTables { reply, .. } => {
+                        let _ = reply.send(Ok(()));
+                    }
+                    PeerManagerCommand::SetFibTablesSnapshot { reply, .. } => {
+                        let _ = reply.send(());
+                    }
+                    _ => panic!("unexpected peer-manager command"),
+                }
+            }
+        });
+        let (config_tx, mut config_rx) = mpsc::channel(1);
+        let permit = config_tx.reserve_owned().await.unwrap();
+        tokio::spawn(async move {
+            let ConfigEvent::FibTablesReplaced { ack: Some(ack), .. } =
+                config_rx.recv().await.unwrap()
+            else {
+                panic!("expected staged FIB event")
+            };
+            let ConfigPersistAck::Staged { staged, commit } = ack else {
+                panic!("expected staged FIB persistence")
+            };
+            staged.send(Ok(())).unwrap();
+            let reply = commit.await.unwrap();
+            reply
+                .send(ConfigPersistCommitOutcome::PublishedDurable)
+                .unwrap();
+        });
+
+        let outcome = owned_fib_mutation_body(
+            None,
+            None,
+            "test FIB Set",
+            fib_tx,
+            peer_tx,
+            Mutation::Upsert(table("new", 1003)),
+            Some(accepted_rx),
+            permit,
+            None,
+        )
+        .await;
+        assert!(
+            matches!(outcome, OwnedRuntimeConfigOutcome::PublishedDurable(_)),
+            "equivalent accepted and running tables must not refuse"
+        );
+    }
+
+    #[tokio::test]
+    async fn fib_table_mutation_without_reconciler_fails_before_mismatch_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            crate::test_support::tier_authorized_uds_test_config(
+                r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[[fib_tables]]
+name = "edge2"
+table_id = 101
+metric = 200
+"#,
+            ),
+        )
+        .unwrap();
+        let accepted = Arc::new(AcceptedConfigSnapshot::load(&config_path, None).unwrap());
+        let (_accepted_tx, accepted_rx) = watch::channel(accepted);
+        let (peer_tx, mut peer_rx) = mpsc::channel(1);
+        let (config_tx, mut config_rx) = mpsc::channel(1);
+        let deps = Arc::new(FibTableControlDeps {
+            local_forwarding_state: None,
+            fib_cmd_tx: None,
+            peer_mgr_tx: peer_tx,
+            rib_tx: None,
+            config_tx: Some(config_tx),
+            lock: RuntimeConfigCoordinator::new(),
+            config_mutation_gate: None,
+            startup_tables: vec![table("edge", 100)],
+            confirm_journal_path: None,
+            config_history_dir: None,
+            accepted_rx: Some(accepted_rx),
+        });
+        let error = mutate(
+            deps,
+            (RuntimeConfigSettlementWatchdog::new(), DaemonGate::new()),
+            Mutation::Upsert(table("core", 1001)),
+        )
+        .await
+        .expect_err("a stopped FIB reconciler cannot accept CRUD");
+        assert!(
+            matches!(&error, FibTableControlError::FailedPrecondition(message)
+                if message.contains("FIB reconciler is unavailable")
+                    && message.contains("restart rustbgpd")),
+            "{error:?}"
+        );
+        assert!(
+            !error.to_string().contains("accepted config file"),
+            "the reconciler-off error must not be the pending-edit mismatch refusal: {error}"
+        );
+        assert!(peer_rx.try_recv().is_err());
+        assert!(config_rx.try_recv().is_err());
+    }
+
+    #[test]
     fn proto_empty_families_defaults_to_both_unicast() {
         // proto3 repeated has no presence, so an empty `families` is "omitted"
         // and must default like TOML rather than be rejected by validation.
@@ -2026,6 +2394,10 @@ families = ["ipv4_unicast"]
         assert_eq!(cfg.families, vec!["ipv6_unicast"]);
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one end-to-end fixture covers the rejected reload edit, both CRUD refusals, and a SIGHUP retry"
+    )]
     #[tokio::test]
     async fn rejected_reload_fib_edit_survives_a_later_fib_table_set() {
         use rustbgpd_api::gnmi_dialout::{DialoutManager, GnmiService};
@@ -2089,7 +2461,6 @@ families = ["ipv4_unicast"]
         let initial: Config = Config::load_with_diagnostics(config_path.to_str().unwrap()).unwrap();
         let old_table = initial.fib_tables[0].clone();
         let new_table = table("edge2", 101);
-        let core = table("core", 1002);
         let initial_accepted = Arc::new(AcceptedConfigSnapshot::load(&config_path, None).unwrap());
 
         let (event_tx, event_rx) = mpsc::channel::<ConfigEvent>(16);
@@ -2130,6 +2501,7 @@ families = ["ipv4_unicast"]
         let (peer_tx, mut peer_rx) = mpsc::channel::<PeerManagerCommand>(16);
         let _peer_task = tokio::spawn(async move {
             let mut publication = None;
+            let mut next_receipt = 0u64;
             while let Some(command) = peer_rx.recv().await {
                 match command {
                     PeerManagerCommand::SequentialHonor {
@@ -2143,7 +2515,8 @@ families = ["ipv4_unicast"]
                         match operation {
                             ConfiguredOwnerPublicationOperation::Begin => {
                                 assert!(publication.is_none());
-                                let receipt = ConfiguredOwnerPublicationReceipt(1);
+                                next_receipt += 1;
+                                let receipt = ConfiguredOwnerPublicationReceipt(next_receipt);
                                 publication = Some(receipt);
                                 let _ = reply.send(Ok(receipt));
                             }
@@ -2166,36 +2539,44 @@ families = ["ipv4_unicast"]
         });
         let (internal_tx, mut internal_rx) = mpsc::channel::<InternalCommand>(4);
         let _internal_task = tokio::spawn(async move {
-            let Some(InternalCommand::ReplaceConfigSnapshot {
-                config,
-                ack: Some(ack),
-                ..
-            }) = internal_rx.recv().await
-            else {
-                panic!("expected runtime snapshot adoption");
-            };
-            assert_eq!(config.fib_tables, vec![table("edge", 100)]);
-            let _ = ack.send(Ok(()));
+            let mut expected = vec![table("edge", 100)];
+            while let Some(command) = internal_rx.recv().await {
+                let InternalCommand::ReplaceConfigSnapshot {
+                    config,
+                    ack: Some(ack),
+                    ..
+                } = command
+                else {
+                    panic!("expected runtime snapshot adoption");
+                };
+                if config.fib_tables == vec![table("edge2", 101)] {
+                    expected = vec![table("edge2", 101)];
+                }
+                assert_eq!(config.fib_tables, expected);
+                let _ = ack.send(Ok(()));
+            }
         });
 
         let (fib_tx, mut fib_rx) = mpsc::channel::<FibRuntimeCommand>(8);
         let _fib_task = tokio::spawn(async move {
-            let mut reload_attempt = true;
+            let mut running = vec![table("edge", 100)];
+            let mut reload_attempts = 0usize;
             while let Some(command) = fib_rx.recv().await {
                 match command {
-                    FibRuntimeCommand::OwnedReplaceTables { tables, reply } if reload_attempt => {
-                        reload_attempt = false;
-                        assert_eq!(tables, vec![table("edge2", 101)]);
-                        let _ = reply.send(OwnedFibReplaceOutcome::RejectedNoEffect(
-                            "simulated FIB reconcile failure".to_string(),
-                        ));
-                    }
                     FibRuntimeCommand::OwnedReplaceTables { tables, reply } => {
-                        assert_eq!(tables, vec![table("edge", 100), table("core", 1002)]);
-                        let _ = reply.send(OwnedFibReplaceOutcome::Applied);
+                        assert_eq!(tables, vec![table("edge2", 101)]);
+                        if reload_attempts == 0 {
+                            reload_attempts += 1;
+                            let _ = reply.send(OwnedFibReplaceOutcome::RejectedNoEffect(
+                                "simulated FIB reconcile failure".to_string(),
+                            ));
+                        } else {
+                            running = tables;
+                            let _ = reply.send(OwnedFibReplaceOutcome::Applied);
+                        }
                     }
                     FibRuntimeCommand::GetTables { reply } => {
-                        let _ = reply.send(vec![table("edge", 100)]);
+                        let _ = reply.send(running.clone());
                     }
                 }
             }
@@ -2275,10 +2656,10 @@ families = ["ipv4_unicast"]
             None,
         )
         .await;
-        assert!(matches!(
-            finalized,
-            OwnedRuntimeConfigOutcome::AcknowledgedAuthority(_)
-        ));
+        let runtime_after_partial = match finalized {
+            OwnedRuntimeConfigOutcome::AcknowledgedAuthority(authority) => authority.runtime,
+            _ => panic!("expected acknowledged authority after the partial reload"),
+        };
         assert!(operation.try_settle());
         drop(guard);
         assert_eq!(
@@ -2294,7 +2675,7 @@ families = ["ipv4_unicast"]
                 peer_mgr_tx: peer_tx.clone(),
                 rib_tx: None,
                 config_tx: Some(event_tx.clone()),
-                lock: runtime_config_lock,
+                lock: runtime_config_lock.clone(),
                 config_mutation_gate: None,
                 startup_tables: vec![old_table.clone()],
                 confirm_journal_path: None,
@@ -2312,11 +2693,22 @@ families = ["ipv4_unicast"]
         )
         .with_fib_table_control(AuthTier::OperatorOnly, Some(control));
 
-        let result = service
-            .set_fib_table(Request::new(proto::SetFibTableRequest {
-                table: Some(config_to_proto(&core)),
-            }))
-            .await;
+        for rpc in [MutationRpc::Set, MutationRpc::Delete] {
+            let result = rpc.call(&service).await;
+            let status =
+                result.expect_err("FIB CRUD must refuse while the accepted edit is pending");
+            assert_eq!(status.code(), Code::FailedPrecondition, "{status:?}");
+            let message = status.message();
+            assert!(
+                message.contains("edge (running only)")
+                    && message.contains("edge2 (accepted file only)"),
+                "refusal must name the differing tables: {message}"
+            );
+            assert!(
+                message.contains("SIGHUP") && message.contains("restart rustbgpd"),
+                "refusal must give actionable advice: {message}"
+            );
+        }
         let written = Config::load_with_diagnostics(config_path.to_str().unwrap()).unwrap();
         let written_names: Vec<&str> = written.fib_tables.iter().map(|t| t.name.as_str()).collect();
         let accepted_names: Vec<String> = accepted_rx
@@ -2326,13 +2718,84 @@ families = ["ipv4_unicast"]
             .iter()
             .map(|t| t.name.clone())
             .collect();
-        assert!(
-            written_names.contains(&"edge2"),
-            "later FIB-table Set erased the rejected reload edit from the file: \
-             result={result:?}, accepted={accepted_names:?}, file={written_names:?}"
+        assert_eq!(written_names, vec!["edge2"], "{accepted_names:?}");
+
+        // The advice works: another SIGHUP retries the FIB step even though the
+        // file already is the accepted snapshot, and applies the edit.
+        let second_publication = dispatch_configured_owner_publication(
+            &peer_tx,
+            OWNER_PUBLICATION_TIMEOUT,
+            None,
+            ConfiguredOwnerPublicationOperation::Begin,
+        )
+        .await
+        .begin_result()
+        .unwrap();
+        let prior_accepted = accepted_rx.borrow().clone();
+        let desired2 = Arc::new(
+            AcceptedConfigSnapshot::load_for_reload(
+                &config_path,
+                &prior_accepted,
+                &runtime_after_partial.policy.dataset_bindings,
+            )
+            .unwrap(),
         );
-        if result.is_ok() {
-            assert!(written_names.contains(&"core"));
-        }
+        assert_eq!(desired2.config_ref().fib_tables, vec![new_table.clone()]);
+        let (operation2, guard2) = watchdog.register_owned(
+            RuntimeConfigOperationKind::Sighup,
+            runtime_config_lock.clone(),
+            runtime_config_lock.acquire().await.unwrap(),
+            DaemonGate::new(),
+            None,
+            None,
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        );
+        let trace2 = Arc::new(std::sync::Mutex::new(SighupReloadTrace::default()));
+        let outcome2 = reload_config_with_tcp_ao_recorded(
+            SighupReloadPlan {
+                running_cluster_id: None,
+                baseline_runtime: runtime_after_partial,
+                desired: desired2,
+                honor_redrive: crate::reload::HonorRedrive::default(),
+            },
+            None,
+            initial.global.telemetry.grpc_uds.as_ref(),
+            &peer_tx,
+            Some(&internal_tx),
+            None,
+            Some(&fib_tx),
+            None,
+            None,
+            None,
+            Some(Arc::clone(&trace2)),
+        )
+        .await;
+        let authority2 = match outcome2 {
+            SighupReloadOutcome::Acknowledged(authority) => authority,
+            other => panic!("expected acknowledged SIGHUP retry, got {other:?}"),
+        };
+        assert!(matches!(authority2.completion, SighupCompletion::Complete));
+        assert_eq!(authority2.runtime.fib_tables, vec![new_table.clone()]);
+        let finalized2 = finalize_sighup_authority(
+            &operation2,
+            &peer_tx,
+            second_publication,
+            authority2,
+            &internal_tx,
+            &bridge_replace_tx,
+            &dialout,
+            None,
+        )
+        .await;
+        assert!(matches!(
+            finalized2,
+            OwnedRuntimeConfigOutcome::AcknowledgedAuthority(_)
+        ));
+        assert!(operation2.try_settle());
+        drop(guard2);
+        assert_eq!(
+            accepted_rx.borrow().config_ref().fib_tables,
+            vec![new_table.clone()]
+        );
     }
 }
