@@ -102,6 +102,10 @@ check-config-transaction:
 check-rtr:
     bash formal/rtr/check.sh
 
+# Check two BFD ends on a lossy path, and what they report, in TLC.
+check-bfd:
+    bash formal/bfd/check.sh
+
 # Check the pinned developer tooling versions.
 check-devtools:
     python3 scripts/check_developer_tooling.py --self-test
