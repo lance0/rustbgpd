@@ -194,8 +194,10 @@
       {"path": "DynamicNeighborConfig.bfd", "classification": "outside_v1"},
       {"path": "Neighbor.bfd", "classification": "outside_v1"},
       {"path": "Neighbor.interface", "classification": "outside_v1"},
+      {"path": "Neighbor.retain_pre_policy", "classification": "outside_v1"},
       {"path": "Neighbor.tcp_ao", "classification": "outside_v1"},
-      {"path": "PeerGroupConfig.bfd", "classification": "outside_v1"}
+      {"path": "PeerGroupConfig.bfd", "classification": "outside_v1"},
+      {"path": "PeerGroupConfig.retain_pre_policy", "classification": "outside_v1"}
     ]
   },
   "grpc": {

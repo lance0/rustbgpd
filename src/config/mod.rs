@@ -2797,6 +2797,7 @@ fn config_field_impact(field: &str) -> Option<(ConfigFieldImpact, &'static str)>
         | "gr_stale_routes_time"
         | "local_ipv6_nexthop"
         | "remove_private_as"
+        | "retain_pre_policy"
         | "log_level"
         | "import_policy"
         | "export_policy"
@@ -3061,6 +3062,7 @@ pub fn describe_neighbor_changes(old: &Neighbor, new: &Neighbor) -> Vec<FieldCha
     cmp_field!(next_hop_ownership);
     cmp_field!(interpret_rfc1997);
     cmp_field!(accept_origin_validation_state);
+    cmp_field!(retain_pre_policy);
     cmp_field!(rs_control_communities);
     cmp_field!(role);
     cmp_field!(strict_role);
@@ -3219,6 +3221,7 @@ fn neighbor_runtime_equal(old: &Neighbor, new: &Neighbor) -> bool {
         && old.next_hop_ownership == new.next_hop_ownership
         && old.interpret_rfc1997 == new.interpret_rfc1997
         && old.accept_origin_validation_state == new.accept_origin_validation_state
+        && old.retain_pre_policy == new.retain_pre_policy
         && old.rs_control_communities == new.rs_control_communities
         && old.role == new.role
         && old.strict_role == new.strict_role
@@ -4376,6 +4379,12 @@ impl Config {
                     .or_else(|| group.and_then(|g| g.accept_origin_validation_state))
                     .unwrap_or(false),
             );
+            neighbor.retain_pre_policy = Some(
+                neighbor
+                    .retain_pre_policy
+                    .or_else(|| group.and_then(|g| g.retain_pre_policy))
+                    .unwrap_or(false),
+            );
             neighbor.rs_control_communities = Some(
                 neighbor
                     .rs_control_communities
@@ -4937,7 +4946,7 @@ pub(crate) struct ReloadPeerAction {
 /// at establishment, so they are neither a reshape nor a hot update. The
 /// hot-applied set is what the peer manager updates in place: the max-prefix
 /// family, the GR stale/restart timers, `local_ipv6_nexthop`,
-/// `remove_private_as`, the description, and the max-prefix restart
+/// `remove_private_as`, `retain_pre_policy`, the description, and the max-prefix restart
 /// hold-down. A peer-group reassignment is a reshape even when the resolved
 /// transport config is unchanged.
 fn resolved_session_change(
@@ -4985,6 +4994,7 @@ pub(crate) fn transport_session_change(
         rustbgpd_transport::handle::ImportLimits::from(next).apply(&mut probe);
         probe.local_ipv6_nexthop = next.local_ipv6_nexthop;
         probe.remove_private_as = next.remove_private_as;
+        probe.retain_pre_policy = next.retain_pre_policy;
     }
     probe.fast_external_failover = next.fast_external_failover;
     if probe != *next {
@@ -8020,6 +8030,7 @@ pub fn describe_peer_group_changes(
     cmp_field!(next_hop_ownership);
     cmp_field!(interpret_rfc1997);
     cmp_field!(accept_origin_validation_state);
+    cmp_field!(retain_pre_policy);
     cmp_field!(rs_control_communities);
     cmp_field!(role);
     cmp_field!(strict_role);
@@ -8092,6 +8103,7 @@ pub fn copy_peer_group_file_only_fields(target: &mut PeerGroupConfig, source: &P
         next_hop_ownership,
         interpret_rfc1997,
         accept_origin_validation_state,
+        retain_pre_policy,
         rs_control_communities,
         role,
         strict_role,
@@ -8162,6 +8174,7 @@ pub fn copy_peer_group_file_only_fields(target: &mut PeerGroupConfig, source: &P
     target.next_hop_ownership = next_hop_ownership;
     target.interpret_rfc1997 = interpret_rfc1997;
     target.accept_origin_validation_state = accept_origin_validation_state;
+    target.retain_pre_policy = retain_pre_policy;
     target.rs_control_communities = rs_control_communities;
     target.role = role;
     target.strict_role = strict_role;

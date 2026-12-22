@@ -1387,6 +1387,10 @@ impl Config {
             .accept_origin_validation_state
             .or_else(|| group.and_then(|g| g.accept_origin_validation_state))
             .unwrap_or(false);
+        transport.retain_pre_policy = neighbor
+            .retain_pre_policy
+            .or_else(|| group.and_then(|g| g.retain_pre_policy))
+            .unwrap_or(false);
         // RFC 7947 §2.3.2 control communities default on for
         // route-server clients (the standard IXP posture) and off for
         // everyone else; set explicitly to override either default.
@@ -1566,6 +1570,7 @@ impl Config {
             next_hop_ownership: None,
             interpret_rfc1997: None,
             accept_origin_validation_state: None,
+            retain_pre_policy: None,
             rs_control_communities: None,
             role: None,
             strict_role: None,

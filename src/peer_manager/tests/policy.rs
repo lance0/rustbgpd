@@ -149,6 +149,7 @@ async fn dataset_refresh_distinguishes_partial_delivery_from_lost_acknowledgemen
             .soft_reset_in_reporting_delivery(
                 key(peer),
                 vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)],
+                true,
             )
             .await
             .expect_err("scripted refresh failure");
@@ -3004,7 +3005,9 @@ fn revalidating_peer_handle(
                     revalidate.fetch_add(1, Ordering::SeqCst);
                     let _ = reply.send(answer.clone());
                 }
-                PeerCommand::SendRouteRefresh { afi, safi, reply } => {
+                PeerCommand::SendRouteRefresh {
+                    afi, safi, reply, ..
+                } => {
                     route_refresh.lock().unwrap().push((afi, safi));
                     let _ = reply.send(Ok(()));
                 }
@@ -3119,7 +3122,9 @@ async fn local_revalidation_refreshes_a_peer_with_an_unfired_policy_refresh() {
                 | PeerCommand::UpdateExportPolicy { reply, .. } => {
                     let _ = reply.send(Ok(()));
                 }
-                PeerCommand::SendRouteRefresh { afi, safi, reply } => {
+                PeerCommand::SendRouteRefresh {
+                    afi, safi, reply, ..
+                } => {
                     // The policy-change refresh fails; later ones are sent.
                     if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
                         let _ = reply.send(Err(PeerCommandError::NotEstablished));

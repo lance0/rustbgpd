@@ -36,7 +36,8 @@ use crate::session::rejected_routes::RejectedRoutesReply;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImportPolicyInstall {
     /// A forward change. An Established session that did not negotiate Route
-    /// Refresh refuses a chain that differs from the one it holds with
+    /// Refresh, and does not keep all its input under `retain_pre_policy`,
+    /// refuses a chain that differs from the one it holds with
     /// [`PeerCommandError::RouteRefreshUnsupported`]: the routes it already
     /// accepted could never be re-evaluated, and every UPDATE judged under
     /// the new chain would stay accepted after a rollback. The check runs in
@@ -53,11 +54,12 @@ pub enum ImportPolicyInstall {
 
 impl ImportPolicyInstall {
     /// Whether a session refuses this install: a [`Self::Change`] to a
-    /// different chain on an Established session whose peer did not
-    /// negotiate Route Refresh.
+    /// different chain on an Established session whose routes can be neither
+    /// requested again nor replayed from kept input
+    /// ([`NegotiatedSessionState::import_replay_available`]).
     #[must_use]
-    pub fn refused(self, established: bool, peer_route_refresh: bool, changes_chain: bool) -> bool {
-        self == Self::Change && established && !peer_route_refresh && changes_chain
+    pub fn refused(self, established: bool, replay_available: bool, changes_chain: bool) -> bool {
+        self == Self::Change && established && !replay_available && changes_chain
     }
 }
 
@@ -870,6 +872,10 @@ pub enum PeerCommand {
         afi: Afi,
         /// Subsequent Address Family Identifier.
         safi: Safi,
+        /// Import policy or its data changed: run the input
+        /// `retain_pre_policy` keeps through it again instead, if that covers
+        /// the family. False asks the peer in any case.
+        replay_retained: bool,
         /// Reply channel for success/failure.
         reply: oneshot::Sender<Result<(), PeerCommandError>>,
     },
@@ -1510,6 +1516,10 @@ pub struct NegotiatedSessionState {
     /// `SendRouteRefresh` command against this session can be delivered rather
     /// than rejected as `RouteRefreshUnsupported`.
     pub peer_route_refresh: bool,
+    /// Whether a new import chain can be applied to the routes already
+    /// received: the peer supports Route Refresh, or `retain_pre_policy` keeps
+    /// all of them.
+    pub import_replay_available: bool,
     /// Whether the peer advertised Enhanced Route Refresh (RFC 7313).
     pub peer_enhanced_route_refresh: bool,
     /// Whether the peer advertised Extended Messages (RFC 8654).
@@ -1687,6 +1697,10 @@ struct FamilyReplay {
 enum ReplayProgress {
     Awaiting,
     EnhancedWindow,
+    /// The session is running its own kept input through the chain. A peer
+    /// refresh that starts meanwhile takes over: the walk skips what the peer
+    /// has yet to re-send.
+    Local,
     Basic {
         // The writer stamps only this install's request after a successful write.
         sent: Arc<OnceLock<Instant>>,
@@ -2009,6 +2023,8 @@ impl RetainedConnectionState {
             .find(|entry| entry.family == (afi, safi))?;
         let sent = match &replay.progress {
             ReplayProgress::Basic { sent, .. } => Arc::clone(sent),
+            // Its own proof is stronger than a quiet window.
+            ReplayProgress::Local => return None,
             ReplayProgress::Awaiting | ReplayProgress::EnhancedWindow => {
                 let sent = Arc::new(OnceLock::new());
                 replay.progress = ReplayProgress::Basic {
@@ -2073,15 +2089,7 @@ impl RetainedConnectionState {
     /// opened after the family's current chain was installed can prove it;
     /// one already open at the install replayed under the previous chain.
     pub(crate) fn begin_import_replay_window(&self, afi: Afi, safi: Safi) {
-        let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if let ImportClaim::Replay(claim) = &mut current.claim
-            && let Some(replay) = claim
-                .live_roster()
-                .iter_mut()
-                .find(|replay| replay.family == (afi, safi))
-        {
-            replay.progress = ReplayProgress::EnhancedWindow;
-        }
+        self.set_replay_progress(afi, safi, |_| Some(ReplayProgress::EnhancedWindow));
     }
 
     /// A family's replay window closed in RIB order: the peer's `EoRR`
@@ -2092,6 +2100,56 @@ impl RetainedConnectionState {
     /// install proves nothing. When no committed obligation remains and the
     /// live roster is empty, the claim clears.
     pub(crate) fn end_import_replay_window(&self, afi: Afi, safi: Safi) {
+        self.settle_import_replay(afi, safi, |progress| {
+            matches!(progress, ReplayProgress::EnhancedWindow)
+        });
+    }
+
+    /// The session starts running a family's kept input through the chain in
+    /// force. That input covers every row the RIB holds from this peer.
+    pub(crate) fn begin_local_import_replay(&self, afi: Afi, safi: Safi) {
+        self.set_replay_progress(afi, safi, |_| Some(ReplayProgress::Local));
+    }
+
+    /// All of the family's kept input went through, ahead of any later end of
+    /// this connection.
+    pub(crate) fn end_local_import_replay(&self, afi: Afi, safi: Safi) {
+        self.settle_import_replay(afi, safi, |progress| {
+            matches!(progress, ReplayProgress::Local)
+        });
+    }
+
+    /// The kept input went before all of it was replayed: the peer owes it.
+    pub(crate) fn abandon_local_import_replay(&self, afi: Afi, safi: Safi) {
+        self.set_replay_progress(afi, safi, |progress| {
+            matches!(progress, ReplayProgress::Local).then_some(ReplayProgress::Awaiting)
+        });
+    }
+
+    fn set_replay_progress(
+        &self,
+        afi: Afi,
+        safi: Safi,
+        next: impl FnOnce(&ReplayProgress) -> Option<ReplayProgress>,
+    ) {
+        let mut current = self.lock_ref();
+        if let ImportClaim::Replay(claim) = &mut current.claim
+            && let Some(replay) = claim
+                .live_roster()
+                .iter_mut()
+                .find(|replay| replay.family == (afi, safi))
+            && let Some(next) = next(&replay.progress)
+        {
+            replay.progress = next;
+        }
+    }
+
+    fn settle_import_replay(
+        &self,
+        afi: Afi,
+        safi: Safi,
+        proved: impl FnOnce(&ReplayProgress) -> bool,
+    ) {
         let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let settled = match &mut current.claim {
             ImportClaim::Replay(claim) => {
@@ -2102,7 +2160,7 @@ impl RetainedConnectionState {
                 else {
                     return;
                 };
-                if !matches!(roster[index].progress, ReplayProgress::EnhancedWindow) {
+                if !proved(&roster[index].progress) {
                     return;
                 }
                 roster.remove(index);
@@ -3893,6 +3951,7 @@ impl PeerHandle {
             .send(PeerCommand::SendRouteRefresh {
                 afi,
                 safi,
+                replay_retained: false,
                 reply: reply_tx,
             })
             .await
@@ -3953,11 +4012,12 @@ impl PeerHandle {
         safi: Safi,
         deadline: Duration,
     ) -> Result<(), PeerCommandError> {
-        Self::send_route_refresh_with(self.commands.clone(), afi, safi, deadline).await
+        Self::send_route_refresh_with(self.commands.clone(), afi, safi, false, deadline).await
     }
 
     /// Driver-side variant of [`Self::send_route_refresh_timeout`] that takes
     /// an owned command sender, so several sessions' requests can run at once.
+    /// `replay_retained` is that field of [`PeerCommand::SendRouteRefresh`].
     ///
     /// # Errors
     ///
@@ -3966,6 +4026,7 @@ impl PeerHandle {
         commands: mpsc::Sender<PeerCommand>,
         afi: Afi,
         safi: Safi,
+        replay_retained: bool,
         deadline: Duration,
     ) -> Result<(), PeerCommandError> {
         match tokio::time::timeout(deadline, async move {
@@ -3974,6 +4035,7 @@ impl PeerHandle {
                 .send(PeerCommand::SendRouteRefresh {
                     afi,
                     safi,
+                    replay_retained,
                     reply: reply_tx,
                 })
                 .await

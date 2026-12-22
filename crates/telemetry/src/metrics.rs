@@ -1192,6 +1192,7 @@ struct BgpMetricsInner {
     peer_slow: PeerGaugeVec,
     bmp_stream_diverged: PeerGaugeVec,
     rejected_routes_retained: PeerGaugeVec,
+    import_retained_routes: PeerGaugeVec,
     rejected_route_retention_evictions: PeerCounterVec,
     import_explain_cache_evictions: PeerCounterVec,
     rfc8212_missing_import_policy: PeerGaugeVec,
@@ -1940,6 +1941,17 @@ impl BgpMetrics {
             Opts::new(
                 "bmp_stream_diverged",
                 "1 while BMP Peer Up is pending or a dropped Route Monitoring event requires a peer-state reset.",
+            ),
+            &["peer"],
+        )
+        .expect("valid metric definition");
+
+        let import_retained_routes = PeerGaugeVec::new(
+            Opts::new(
+                "bgp_import_retained_routes",
+                "IPv4 and IPv6 unicast routes a neighbor sent that the \
+                 session keeps under retain_pre_policy, accepted or \
+                 rejected. Absent while the setting is off.",
             ),
             &["peer"],
         )
@@ -4112,6 +4124,9 @@ impl BgpMetrics {
             .register(Box::new(rejected_routes_retained.clone()))
             .expect("metric not already registered");
         registry
+            .register(Box::new(import_retained_routes.clone()))
+            .expect("metric not already registered");
+        registry
             .register(Box::new(rejected_route_retention_evictions.clone()))
             .expect("metric not already registered");
         registry
@@ -4829,6 +4844,7 @@ impl BgpMetrics {
             peer_slow,
             bmp_stream_diverged,
             rejected_routes_retained,
+            import_retained_routes,
             rejected_route_retention_evictions,
             import_explain_cache_evictions,
             rfc8212_missing_import_policy,
@@ -5302,6 +5318,7 @@ impl BgpMetrics {
         self.0.peer_slow.reap_peer(peer);
         self.0.bmp_stream_diverged.reap_peer(peer);
         self.0.rejected_routes_retained.reap_peer(peer);
+        self.0.import_retained_routes.reap_peer(peer);
         self.0.rejected_route_retention_evictions.reap_peer(peer);
         self.0.import_explain_cache_evictions.reap_peer(peer);
         self.0.rfc8212_missing_import_policy.reap_peer(peer);
@@ -6066,6 +6083,21 @@ impl BgpMetrics {
             .rejected_routes_retained
             .with_label_values(&[peer])
             .set(i64::try_from(count).unwrap_or(i64::MAX));
+    }
+
+    /// Set how many pre-policy routes a session keeps
+    /// (`bgp_import_retained_routes`), or drop the series when it keeps none
+    /// because the setting is off.
+    pub fn set_import_retained_routes(&self, peer: &str, count: Option<usize>) {
+        let gauge = &self.0.import_retained_routes;
+        match count {
+            Some(count) => gauge
+                .with_label_values(&[peer])
+                .set(i64::try_from(count).unwrap_or(i64::MAX)),
+            None => {
+                gauge.reap_peer(peer);
+            }
+        }
     }
 
     /// Read a peer's retained rejected-route gauge. Test/diagnostic
@@ -12533,6 +12565,7 @@ mod tests {
         m.set_peer_slow(peer, true);
         m.set_bmp_stream_diverged(peer, true);
         m.set_rejected_routes_retained(peer, 4);
+        m.set_import_retained_routes(peer, Some(4));
         m.record_rejected_route_eviction(peer);
         m.record_import_explain_cache_evictions(peer, 1);
         m.set_rfc8212_missing_policy(peer, true, true);
@@ -13459,7 +13492,7 @@ mod tests {
     // left unpopulated; this list plus the struct doc comment is the
     // practical ceiling. The metric-consumer check refuses a raw vec
     // with a peer label.
-    const PEER_LABELED_FAMILIES: [&str; 80] = [
+    const PEER_LABELED_FAMILIES: [&str; 81] = [
         "bfd_session_flaps_total",
         "bfd_session_up",
         "bgp_add_path_receive_limit_attempts_total",
@@ -13477,6 +13510,7 @@ mod tests {
         "bgp_gr_timer_expired_total",
         "bgp_hold_timer_rearmed_pending_input_total",
         "bgp_import_explain_cache_evictions_total",
+        "bgp_import_retained_routes",
         "bgp_inbound_rib_backpressure_total",
         "bgp_max_prefix_blocked_total",
         "bgp_max_prefix_blocking",

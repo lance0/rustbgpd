@@ -1,0 +1,13 @@
+### Added
+
+- Set `retain_pre_policy = true` on a neighbor or peer group to keep the IPv4
+  and IPv6 unicast routes it sends as they were before import policy. While
+  the kept routes are complete, an import policy or dataset change runs over
+  them without a ROUTE-REFRESH, also for a peer that does not support one;
+  `rbgp rib received PEER --pre-policy` lists them, and
+  `rbgp policy compare --direction import` compares an import policy before
+  it is applied. The setting is off by default, outside the v1 inventory and
+  applied without a session reset. A kept route costs about 208 bytes besides
+  its attributes, so set a received-prefix limit with it. The new
+  `bgp_import_retained_routes{peer}` metric counts the kept routes. See
+  [the configuration reference](../docs/reference/configuration.md#keep-pre-policy-routes-retain_pre_policy).

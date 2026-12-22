@@ -411,6 +411,7 @@ async fn refresh(session: &mut PeerSession, safi: Safi) -> Result<(), PeerComman
         .handle_command(PeerCommand::SendRouteRefresh {
             afi: Afi::Ipv4,
             safi,
+            replay_retained: false,
             reply,
         })
         .await;

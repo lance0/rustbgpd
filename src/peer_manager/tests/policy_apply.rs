@@ -70,7 +70,9 @@ fn sequenced_policy_state_handle(
                     restoring = install == rustbgpd_transport::ImportPolicyInstall::Restore;
                     let _ = reply.send(Ok(()));
                 }
-                PeerCommand::SendRouteRefresh { afi, safi, reply } => {
+                PeerCommand::SendRouteRefresh {
+                    afi, safi, reply, ..
+                } => {
                     if reply.send(Ok(())).is_ok()
                         && restoring
                         && let Some(acks) = &old_refresh

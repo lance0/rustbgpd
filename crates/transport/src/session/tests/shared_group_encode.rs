@@ -4213,6 +4213,7 @@ async fn shared_group_elected_encoder_answers_route_refresh_before_stream_termin
                 .try_send(PeerCommand::SendRouteRefresh {
                     afi: Afi::Ipv4,
                     safi: Safi::Unicast,
+                    replay_retained: false,
                     reply,
                 })
                 .unwrap();
@@ -4320,6 +4321,7 @@ async fn shared_group_elected_encoder_keeps_mutation_before_later_route_refresh(
         .try_send(PeerCommand::SendRouteRefresh {
             afi: Afi::Ipv4,
             safi: Safi::Unicast,
+            replay_retained: false,
             reply,
         })
         .unwrap();

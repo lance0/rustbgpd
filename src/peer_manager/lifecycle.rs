@@ -1152,6 +1152,7 @@ impl PeerManager {
             fast_external_failover: tc.fast_external_failover,
             interpret_rfc1997: tc.interpret_rfc1997,
             accept_origin_validation_state: tc.accept_origin_validation_state,
+            retain_pre_policy: tc.retain_pre_policy,
             rs_control_communities: tc.rs_control_communities,
             remove_private_as: tc.remove_private_as,
             discard_path_attributes: tc.discard_path_attributes.clone(),
@@ -2394,6 +2395,7 @@ impl PeerManager {
                     && ImportLimits::from(tc) != import_limits(&config))
                     || tc.gr_stale_routes_time != config.gr_stale_routes_time
                     || tc.gr_peer_restart_time_max != config.gr_peer_restart_time_max
+                    || tc.retain_pre_policy != config.retain_pre_policy
                     || export_knobs_changed,
                 export_knobs_changed,
                 tc.remove_private_as != config.remove_private_as,
@@ -2468,7 +2470,7 @@ impl PeerManager {
                         gr_peer_restart_time_max: config.gr_peer_restart_time_max,
                         local_ipv6_nexthop: config.local_ipv6_nexthop,
                         remove_private_as: config.remove_private_as,
-                        retain_pre_policy: managed.transport_config.retain_pre_policy,
+                        retain_pre_policy: config.retain_pre_policy,
                     },
                     // A refusal leaves the whole update without effect only
                     // when this is its first step. Once the session took the
@@ -2586,6 +2588,7 @@ impl PeerManager {
         managed.transport_config.gr_peer_restart_time_max = config.gr_peer_restart_time_max;
         managed.transport_config.local_ipv6_nexthop = config.local_ipv6_nexthop;
         managed.transport_config.remove_private_as = config.remove_private_as;
+        managed.transport_config.retain_pre_policy = config.retain_pre_policy;
         managed.transport_config.fast_external_failover = config.fast_external_failover;
         managed
             .transport_config
@@ -4191,7 +4194,7 @@ impl PeerManager {
         peer: PeerKey,
         families: Vec<(Afi, Safi)>,
     ) -> Result<(), PeerLifecycleError> {
-        self.soft_reset_in_reporting_delivery(peer, families)
+        self.soft_reset_in_reporting_delivery(peer, families, false)
             .await
             .map_err(|failure| failure.error)
     }
@@ -4407,17 +4410,25 @@ impl PeerManager {
     /// Families are requested sequentially, so a failure is not proof that
     /// nothing was asked for. Policy rollback and the `SoftResetIn` status need
     /// to know the difference.
+    ///
+    /// `replay_retained` is for a change of import policy or its data: a
+    /// session that keeps all its input re-evaluates that instead. An
+    /// operator's soft reset always asks the peer, because that is also how
+    /// incomplete input is made whole.
     pub(super) async fn soft_reset_in_reporting_delivery(
         &mut self,
         peer: PeerKey,
         families: Vec<(Afi, Safi)>,
+        replay_retained: bool,
     ) -> Result<(), SoftResetFailure> {
-        let target = self.soft_reset_target(&peer)?;
+        let mut target = self.soft_reset_target(&peer)?;
+        target.replay_retained = replay_retained;
         self.await_session_sweep(target.send(families, None)).await
     }
 
     /// What an inbound soft reset of `peer` needs, owned, so many peers'
-    /// requests can run at once.
+    /// requests can run at once. It may use input the session keeps; see
+    /// [`Self::soft_reset_in_reporting_delivery`].
     pub(super) fn soft_reset_target(
         &self,
         peer: &PeerKey,
@@ -4433,6 +4444,7 @@ impl PeerManager {
             address: peer.address,
             commands: managed.handle().commands_sender(),
             configured_families: managed.transport_config.peer.families.clone(),
+            replay_retained: true,
         })
     }
 }
@@ -4443,6 +4455,7 @@ pub(super) struct SoftResetTarget {
     address: std::net::IpAddr,
     commands: tokio::sync::mpsc::Sender<PeerCommand>,
     configured_families: Vec<(Afi, Safi)>,
+    replay_retained: bool,
 }
 
 impl SoftResetTarget {
@@ -4469,6 +4482,7 @@ impl SoftResetTarget {
                 self.commands.clone(),
                 *afi,
                 *safi,
+                self.replay_retained,
                 deadline.map_or(PEER_LIFECYCLE_COMMAND_TIMEOUT, |end| {
                     end.saturating_duration_since(tokio::time::Instant::now())
                 }),

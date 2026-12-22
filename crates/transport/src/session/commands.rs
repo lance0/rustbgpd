@@ -374,13 +374,26 @@ impl PeerSession {
     /// outbound state: the request goes on the writer's priority channel and
     /// changes nothing an outbound encode or replay reads, so owned work
     /// answers it inline when it reaches the head of the held commands.
+    /// `replay_retained` lets kept input that covers the family stand in for
+    /// the peer; the run loop replays it.
     pub(super) fn answer_route_refresh(
         &mut self,
         afi: Afi,
         safi: Safi,
+        replay_retained: bool,
     ) -> Result<(), PeerCommandError> {
         if self.fsm.state() != SessionState::Established {
             return Err(PeerCommandError::NotEstablished);
+        }
+        if replay_retained && self.config.retain_pre_policy {
+            // Ahead of the capability: kept input can change the policy of a
+            // peer without it, which then has nothing in this family.
+            if !self.negotiated_families().contains(&(afi, safi)) {
+                return Err(PeerCommandError::FamilyNotNegotiated { afi, safi });
+            }
+            if self.replay_retained_family((afi, safi)) {
+                return Ok(());
+            }
         }
         // A family that is never requested needs no capability.
         if requests_route_refresh((afi, safi))
@@ -1535,6 +1548,7 @@ impl PeerSession {
                     families,
                     add_path_receive_families,
                     peer_route_refresh: negotiated.peer_route_refresh,
+                    import_replay_available: self.import_replay_available(),
                     peer_enhanced_route_refresh: negotiated.peer_enhanced_route_refresh,
                     peer_extended_message: negotiated.peer_extended_message,
                     outbound_max_message_bytes: self.outbound_max_message_len(),
@@ -2182,8 +2196,13 @@ impl PeerSession {
                 self.start_outbound_replay(reply).await;
                 ControlFlow::Continue(())
             }
-            PeerCommand::SendRouteRefresh { afi, safi, reply } => {
-                let _ = reply.send(self.answer_route_refresh(afi, safi));
+            PeerCommand::SendRouteRefresh {
+                afi,
+                safi,
+                replay_retained,
+                reply,
+            } => {
+                let _ = reply.send(self.answer_route_refresh(afi, safi, replay_retained));
                 ControlFlow::Continue(())
             }
             PeerCommand::RevalidateImport { delta, reply } => {
@@ -2204,9 +2223,7 @@ impl PeerSession {
                 }
                 if install.refused(
                     self.fsm.state() == SessionState::Established,
-                    self.negotiated
-                        .as_ref()
-                        .is_some_and(|negotiated| negotiated.peer_route_refresh),
+                    self.import_replay_available(),
                     changes_chain,
                 ) {
                     let _ = reply.send(Err(PeerCommandError::RouteRefreshUnsupported));

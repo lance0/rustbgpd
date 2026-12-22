@@ -1917,8 +1917,8 @@ older serving daemon cannot answer. CLI:
 
 `ListPrePolicyRoutes` answers "what does this peer send, before my import
 policy". The session keeps the routes only when `retain_pre_policy` is on for
-the neighbor. No configuration key turns it on yet, so every neighbor
-currently answers `retention_enabled: false`.
+the neighbor ([configuration](configuration.md#keep-pre-policy-routes-retain_pre_policy)), and
+answers `retention_enabled: false` otherwise.
 
 ```bash
 grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \

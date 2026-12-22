@@ -908,6 +908,8 @@ pub(crate) struct PeerSession {
     /// on, or `local_revalidation` is and the import chain matches RPKI or
     /// ASPA state.
     validation_retention: Option<validation_retention::ValidationRetention>,
+    /// `bgp_import_retained_routes` as this session last set it.
+    retained_routes_published: Option<usize>,
 }
 
 /// A joint import edit can lower the bound below the count *before* the
@@ -3066,6 +3068,7 @@ impl PeerSession {
             import_policy_counters: None,
             local_revalidation,
             validation_retention,
+            retained_routes_published: None,
         }
     }
 
@@ -3940,6 +3943,7 @@ impl PeerSession {
                 && self.pending_outbound.is_none();
             let revalidating = self.revalidation_pending() && !input_parked;
             let sweeping = self.retention_sweeping();
+            self.publish_retained_routes();
             // Whatever is ready runs between two units of retention work; with
             // nothing ready, the worker thread serves other tasks.
             let after_retention = std::mem::take(&mut retention_ran);

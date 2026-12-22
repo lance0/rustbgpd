@@ -264,6 +264,9 @@ pub(super) struct ValidationRetention {
     /// `EoRR` and never replayed while pending, so local re-evaluation cannot
     /// resurrect a route the peer stopped announcing.
     refresh_stale: HashMap<Afi, HashSet<RetainedKey>>,
+    /// Whole-family re-evaluation after an import policy change, in key order:
+    /// where the next chunk starts. It needs no memory per route.
+    walks: [Option<Bound<RetainedKey>>; 2],
     /// Identities a delta covered and the run loop has not replayed yet.
     pending: VecDeque<RetainedKey>,
     queued: HashSet<RetainedKey>,
@@ -292,6 +295,7 @@ impl ValidationRetention {
             sweep_next: false,
             swept: 1,
             refresh_stale: HashMap::new(),
+            walks: [None; 2],
             pending: VecDeque::new(),
             queued: HashSet::new(),
         }
@@ -406,23 +410,16 @@ impl ValidationRetention {
                 self.refresh_stale.remove(&afi),
             ),
         );
+        let walk = self.walks[family].take();
         let queued = self.pending.len();
         self.pending.retain(|key| prefix_afi(key.0) != afi);
         self.queued.retain(|key| prefix_afi(key.0) != afi);
         RetentionOverflow {
-            owed: (self.pending.len() < queued)
+            owed: (walk.is_some() || self.pending.len() < queued)
                 .then_some(afi)
                 .into_iter()
                 .collect(),
         }
-    }
-
-    /// Families with queued re-evaluation work.
-    fn queued_families(&self) -> Vec<Afi> {
-        [Afi::Ipv4, Afi::Ipv6]
-            .into_iter()
-            .filter(|&afi| self.pending.iter().any(|key| prefix_afi(key.0) == afi))
-            .collect()
     }
 
     /// Equal versions hold the same input.
@@ -470,7 +467,7 @@ impl ValidationRetention {
 
     /// Whether queued re-evaluation work remains.
     pub(super) fn has_pending(&self) -> bool {
-        !self.pending.is_empty()
+        !self.pending.is_empty() || self.walks.iter().any(Option::is_some)
     }
 
     /// Whether an ended refresh window left routes to remove.
@@ -731,22 +728,52 @@ impl ValidationRetention {
         queued
     }
 
-    /// Pop up to `limit` queued identities; those still retained are grouped
+    /// Re-evaluate one family from its first route on. A walk already under way
+    /// starts over: what it passed went through an older import chain.
+    fn start_walk(&mut self, afi: Afi) {
+        self.walks[family_index(afi)] = Some(Bound::Unbounded);
+    }
+
+    /// The next `limit` identities the family walks visit.
+    fn walk_page(&mut self, limit: usize) -> Vec<RetainedKey> {
+        let mut page = Vec::new();
+        for (routes, walk) in self.routes.iter().zip(&mut self.walks) {
+            let Some(start) = *walk else {
+                continue;
+            };
+            let before = page.len();
+            page.extend(
+                routes
+                    .range((start, Bound::Unbounded))
+                    .take(limit - before)
+                    .map(|(key, _)| *key),
+            );
+            if page.len() == limit {
+                *walk = page.last().copied().map(Bound::Excluded);
+                break;
+            }
+            *walk = None;
+        }
+        page
+    }
+
+    /// Take up to `limit` identities, those of a walk first and queued ones
+    /// after; those still retained are grouped
     /// into one synthetic UPDATE per (attribute set, reach). An identity
     /// withdrawn or replaced since it was queued replays its current input or
     /// nothing; one still awaiting the peer's refresh replay is skipped.
     fn take_chunk(&mut self, limit: usize) -> Vec<ReplayGroup> {
         let mut groups: Vec<ReplayGroup> = Vec::new();
         let mut index: HashMap<(*const AttrSet, RetainedReach), usize> = HashMap::new();
-        let mut taken = 0;
-        while taken < limit {
-            let Some(key) = self.pending.pop_front() else {
-                break;
-            };
-            // Every popped identity counts, replayed or skipped, so one turn
-            // stays bounded even when most of the queue is skipped.
-            taken += 1;
+        // Every identity taken counts, replayed or skipped, so one turn stays
+        // bounded even when most of the queue is skipped.
+        let mut keys = self.walk_page(limit);
+        let queued = self.pending.len().min(limit - keys.len());
+        for key in self.pending.drain(..queued) {
             self.queued.remove(&key);
+            keys.push(key);
+        }
+        for key in keys {
             let awaiting_refresh = self
                 .refresh_stale
                 .values()
@@ -985,6 +1012,26 @@ impl PeerSession {
         ImportRevalidation::Local { refresh_families }
     }
 
+    /// Bring `bgp_import_retained_routes` up to date. A setting that is off
+    /// has no series, and a session yet to be Established leaves the one of
+    /// the session it may replace alone.
+    pub(super) fn publish_retained_routes(&mut self) {
+        let count = self
+            .validation_retention
+            .as_ref()
+            .filter(|store| store.rule == RetentionRule::All)
+            .map(|store| store.held(Afi::Ipv4) + store.held(Afi::Ipv6));
+        if count == self.retained_routes_published
+            || self.retained_routes_published.is_none()
+                && self.fsm.state() != SessionState::Established
+        {
+            return;
+        }
+        self.metrics
+            .set_import_retained_routes(&self.peer_label, count);
+        self.retained_routes_published = count;
+    }
+
     /// Whether the run loop has a refresh sweep to advance. It sends nothing,
     /// so it also runs while input is parked.
     pub(super) fn retention_sweeping(&self) -> bool {
@@ -1021,6 +1068,7 @@ impl PeerSession {
         let Some(store) = self.validation_retention.as_mut() else {
             return;
         };
+        let walking = store.walks;
         for (reach, attrs, keys) in store.take_chunk(REPLAY_CHUNK) {
             let times: RetainedTimes = keys.iter().copied().collect();
             let mut attributes = attrs.to_vec();
@@ -1082,6 +1130,21 @@ impl PeerSession {
             if self.fsm.state() != SessionState::Established {
                 return;
             }
+        }
+        let walks = self
+            .validation_retention
+            .as_ref()
+            .map_or([None; 2], |store| store.walks);
+        for afi in [Afi::Ipv4, Afi::Ipv6] {
+            let family = family_index(afi);
+            if walking[family].is_some() && walks[family].is_none() {
+                self.gr_retained_connection
+                    .end_local_import_replay(afi, Safi::Unicast);
+            }
+        }
+        if !self.config.retain_pre_policy {
+            // It may have been turned off while this work was queued.
+            self.apply_configured_retention();
         }
     }
 
@@ -1223,7 +1286,18 @@ impl PeerSession {
     /// already received: the store stays incomplete (Route Refresh fallback)
     /// until an RFC 7313 window has rebuilt every unicast family, or the
     /// session resets.
+    ///
+    /// The setting turned off lets queued re-evaluation finish first: a peer
+    /// without Route Refresh cannot send the input again.
     pub(super) fn apply_retention_rule(&mut self, rule: Option<RetentionRule>) {
+        let leaves_all = rule != Some(RetentionRule::All)
+            && self
+                .validation_retention
+                .as_ref()
+                .is_some_and(|store| store.rule == RetentionRule::All);
+        if leaves_all && self.revalidation_pending() {
+            return;
+        }
         let established = self.fsm.state() == SessionState::Established;
         let Some(rule) = rule else {
             self.validation_retention = None;
@@ -1239,6 +1313,14 @@ impl PeerSession {
         }
     }
 
+    pub(super) fn apply_configured_retention(&mut self) {
+        self.apply_retention_rule(Self::retention_rule(
+            self.config.retain_pre_policy,
+            self.local_revalidation,
+            self.import_policy.as_ref(),
+        ));
+    }
+
     /// Apply a live `retain_pre_policy` change. On an Established session only
     /// a completed RFC 7313 window makes the input whole, so ask for one; a
     /// peer without it cannot prove where a replay ends.
@@ -1246,19 +1328,7 @@ impl PeerSession {
         if std::mem::replace(&mut self.config.retain_pre_policy, retain) == retain {
             return;
         }
-        let queued = self
-            .validation_retention
-            .as_ref()
-            .map(ValidationRetention::queued_families)
-            .unwrap_or_default();
-        self.apply_retention_rule(Self::retention_rule(
-            retain,
-            self.local_revalidation,
-            self.import_policy.as_ref(),
-        ));
-        if self.validation_retention.is_none() {
-            self.refresh_unicast_after_overflow(&queued);
-        }
+        self.apply_configured_retention();
         if let Some(store) = self.validation_retention.as_mut().filter(|_| retain) {
             // The RPKI rule may have kept the store, but readers see the
             // setting start over.
@@ -1304,6 +1374,51 @@ impl PeerSession {
         all.then_some(RetainedVerdict::Denied)
     }
 
+    /// Whether the kept input of one family is everything its Adj-RIB-In was
+    /// made from, so import policy can run over it again without the peer.
+    /// Anything less would leave routes on an older chain's result.
+    pub(super) fn retained_input_covers(&self, family: (Afi, Safi)) -> bool {
+        self.config.retain_pre_policy
+            && self.fsm.state() == SessionState::Established
+            && self.negotiated_unicast().contains(&family)
+            && !self.rib_may_retain(family)
+            && self
+                .validation_retention
+                .as_ref()
+                .is_some_and(|store| store.gap(family.0).is_none())
+    }
+
+    /// Whether every accepted route can be evaluated again under a new import
+    /// chain: the peer can send it again, or it is kept.
+    pub(super) fn import_replay_available(&self) -> bool {
+        self.negotiated.as_ref().is_some_and(|n| {
+            n.peer_route_refresh
+                || self.config.retain_pre_policy
+                    && self
+                        .negotiated_families()
+                        .iter()
+                        .filter(|&&family| super::commands::requests_route_refresh(family))
+                        .all(|&family| self.retained_input_covers(family))
+        })
+    }
+
+    /// Run the kept input of one family through import policy again, in
+    /// chunks from the run loop. Returns false, with nothing queued, when that
+    /// input does not cover the family: only the peer can replay it then.
+    pub(super) fn replay_retained_family(&mut self, family: (Afi, Safi)) -> bool {
+        if !self.retained_input_covers(family) {
+            return false;
+        }
+        let (afi, safi) = family;
+        if let Some(store) = self.validation_retention.as_mut() {
+            store.start_walk(afi);
+        }
+        self.gr_retained_connection
+            .begin_local_import_replay(afi, safi);
+        info!(peer = %self.peer_label, ?afi, "re-evaluating retained routes instead of a route refresh");
+        true
+    }
+
     pub(super) fn negotiated_unicast(&self) -> Vec<(Afi, Safi)> {
         self.negotiated_families()
             .iter()
@@ -1317,6 +1432,10 @@ impl PeerSession {
     fn refresh_unicast_after_overflow(&mut self, owed: &[Afi]) {
         let mut families = self.negotiated_unicast();
         families.retain(|(afi, _)| owed.contains(afi));
+        for &(afi, safi) in &families {
+            self.gr_retained_connection
+                .abandon_local_import_replay(afi, safi);
+        }
         let refresh_capable = self
             .negotiated
             .as_ref()
@@ -1612,6 +1731,48 @@ mod tests {
         }
         assert_eq!((room.held(Afi::Ipv4), room.len()), (2, (2, 1)));
         assert_eq!((room.gap(Afi::Ipv4), room.attrs.len()), (None, 1));
+    }
+
+    /// A walk visits each route once, a page a turn, and queues nothing,
+    /// whatever the size of the table.
+    #[test]
+    fn a_walk_is_paged_and_needs_no_queue() {
+        for routes in [10_000_u32, 100_000] {
+            let mut store = ValidationRetention::new(RetentionRule::All, true);
+            for index in 0..routes {
+                let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::from(index), 32));
+                let attrs = store.intern(AttrSet::new(Vec::new()));
+                store
+                    .insert(
+                        (prefix, 0),
+                        attrs,
+                        RetainedReach::Body,
+                        RetainedVerdict::Denied,
+                        ReceivedAt::now(),
+                    )
+                    .unwrap();
+            }
+            for afi in [Afi::Ipv4, Afi::Ipv6] {
+                store.start_walk(afi);
+            }
+            assert_eq!((store.pending.len(), store.queued.len()), (0, 0));
+            let mut seen = Vec::new();
+            let mut turns = 0;
+            while store.has_pending() {
+                let page: Vec<_> = store
+                    .take_chunk(REPLAY_CHUNK)
+                    .into_iter()
+                    .flat_map(|(_, _, keys)| keys)
+                    .map(|(key, _)| key)
+                    .collect();
+                assert!(page.len() <= REPLAY_CHUNK);
+                seen.extend(page);
+                turns += 1;
+            }
+            assert_eq!(turns, routes as usize / REPLAY_CHUNK + 1);
+            assert!(seen.is_sorted_by(|a, b| a < b), "each once, in order");
+            assert_eq!(seen.len(), routes as usize);
+        }
     }
 
     /// A route leaving takes its attribute set along unless a sibling uses it.

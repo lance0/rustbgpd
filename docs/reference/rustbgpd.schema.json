@@ -2570,6 +2570,13 @@
             "type": "string"
           }
         },
+        "retain_pre_policy": {
+          "description": "Keep the IPv4 and IPv6 unicast routes this neighbor sends as\nimport policy receives them, accepted or rejected. Import policy\nchanges then run over the kept routes instead of asking the\nneighbor for a route refresh, `rbgp rib received PEER\n--pre-policy` lists them, and an import policy can be compared\nbefore it is applied. Costs about 208 bytes per route besides\nits attributes. Reload does not reset the session. Default:\n`false`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "role": {
           "description": "Local BGP Role for RFC 9234 route-leak prevention. eBGP only.",
           "anyOf": [
@@ -3221,6 +3228,13 @@
           "items": {
             "type": "string"
           }
+        },
+        "retain_pre_policy": {
+          "description": "Pre-policy route retention inherited by neighbors in this group.\nSee the neighbor-level `retain_pre_policy`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "role": {
           "description": "Local BGP Role (RFC 9234) inherited by neighbors in this group.",

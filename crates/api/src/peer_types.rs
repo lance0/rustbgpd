@@ -2479,6 +2479,9 @@ pub struct PeerManagerNeighborConfig {
     /// RFC 8097 origin-validation-state extended-community opt-out for
     /// ordinary eBGP sessions (resolved; config default `false`).
     pub accept_origin_validation_state: bool,
+    /// Keep the unicast input of import policy (resolved; config default
+    /// `false`).
+    pub retain_pre_policy: bool,
     /// RFC 7947 §2.3.2 route-server control communities: per-target
     /// announce/prepend steering plus outbound scrub (resolved; config
     /// default `route_server_client`).

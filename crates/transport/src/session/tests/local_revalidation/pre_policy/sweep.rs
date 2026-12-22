@@ -7,7 +7,7 @@ use crate::session::validation_retention::{
 };
 
 /// The `index`th identity of a family, in key order.
-fn nth(afi: Afi, index: usize) -> Key {
+pub(super) fn nth(afi: Afi, index: usize) -> Key {
     let index = u32::try_from(index).unwrap();
     let prefix = if afi == Afi::Ipv4 {
         Prefix::V4(Ipv4Prefix::new(Ipv4Addr::from(0x1000_0000 + index), 32))
@@ -19,9 +19,15 @@ fn nth(afi: Afi, index: usize) -> Key {
 }
 
 /// The peer announces these identities, straight into the store.
-fn fill(session: &mut PeerSession, afi: Afi, identities: std::ops::Range<usize>) {
+pub(super) fn fill(session: &mut PeerSession, afi: Afi, identities: std::ops::Range<usize>) {
     let store = session.validation_retention.as_mut().unwrap();
-    let attrs = store.intern(rustbgpd_rib::AttrSet::new(Vec::new()));
+    let attrs = store.intern(rustbgpd_rib::AttrSet::new(vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath {
+            segments: vec![AsPathSegment::AsSequence(vec![65002])],
+        }),
+        PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 2)),
+    ]));
     for index in identities {
         store
             .insert(
@@ -35,12 +41,15 @@ fn fill(session: &mut PeerSession, afi: Afi, identities: std::ops::Range<usize>)
     }
 }
 
-fn store(f: &Fixture) -> &ValidationRetention {
+pub(super) fn store(f: &Fixture) -> &ValidationRetention {
     f.session.validation_retention.as_ref().unwrap()
 }
 
 /// Mid-sweep: `pages` pages of dead IPv4 routes, the first of them removed.
-async fn mid_sweep(pages: usize, configure: impl FnOnce(&mut TransportConfig)) -> Fixture {
+pub(super) async fn mid_sweep(
+    pages: usize,
+    configure: impl FnOnce(&mut TransportConfig),
+) -> Fixture {
     let mut f = retaining(configure).await;
     fill(&mut f.session, Afi::Ipv4, 0..pages * REPLAY_CHUNK);
     f.session.begin_refresh_accounting(V4.0, V4.1);

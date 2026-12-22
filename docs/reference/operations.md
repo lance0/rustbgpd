@@ -734,8 +734,9 @@ static neighbors' or accepted dynamic peers' resolved import/export policy
 chains; the executor re-applies those chains to live sessions and rolls them
 back if apply or persistence fails.
 Because import-chain changes are re-evaluated with Route Refresh, every impacted
-Established peer must have negotiated Route Refresh or the transaction is
-rejected without committing the candidate.
+Established peer must have negotiated Route Refresh, or keep all its routes
+under [`retain_pre_policy`](configuration.md#keep-pre-policy-routes-retain_pre_policy), or
+the transaction is rejected without committing the candidate.
 Peer-group/session reshape transactions can also rebuild affected sessions
 (for example, a peer-group `hold_time` edit inherited by existing members):
 static neighbors are reconfigured in place with captured prior peer configs and
@@ -903,7 +904,9 @@ What happens:
    skips that request during an edit or rollback. Reloads that require
    a confirmed state still stop if they cannot obtain one. A successful
    request means the session accepted it, not that the peer has finished
-   replaying its routes.
+   replaying its routes. A session that keeps all its routes under
+   [`retain_pre_policy`](configuration.md#keep-pre-policy-routes-retain_pre_policy)
+   accepts the request by re-evaluating those, and the peer is not asked.
 
    A session that missed its state query has 500 ms to accept the request,
    then one retry from two seconds of retry time that all peers of the
@@ -1047,7 +1050,7 @@ for what counts as a separate evaluation.
 The generation refreshes the union of peers whose old or candidate chains
 reference changed datasets, including dynamic peers. Export recomputation
 preserves installed chain instances and counters. Established import dependents
-must support Route Refresh. A positively down peer needs no import replay when
+must support Route Refresh or keep all their routes under `retain_pre_policy`. A positively down peer needs no import replay when
 the RIB confirms it retains no GR/LLGR routes; any remaining export registration
 is still recomputed. Unknown session state, lost acknowledgement, or unresolved
 required refresh work cannot produce a successful settlement. Import refresh
@@ -3013,6 +3016,7 @@ name it.
 | `bgp_inbound_connections_dropped_total{reason}` | Accept-path inbound connection drops by bounded reason: `unconfigured`, `rate_limited` (ADR-0120 `[inbound_admission]`), `dynamic_limit`, `notification_backoff` (a configured neighbor held by its escalated NOTIFICATION reconnect wait), `rib_cleanup_pending` (a deleted neighbor's RIB cleanup was waiting for RIB mailbox room), or `bfd_unavailable` (a BFD range's new session could not register its BFD session without waiting). All six series are exported at 0 from startup |
 | `bgp_bmp_identity_conflicts_total{outcome}` | Neighbors admitted at a link-local address another BMP-monitored neighbor holds: `refused` before the session starts, or `excluded` from BMP when every collector sets `on_identity_conflict = "exclude"`. Both series are exported at 0 from startup |
 | `bgp_bmp_identity_excluded_neighbors` | Neighbors whose sessions currently report nothing to BMP for an identity conflict |
+| `bgp_import_retained_routes{peer}` | IPv4 and IPv6 unicast routes the session keeps under [`retain_pre_policy`](configuration.md#keep-pre-policy-routes-retain_pre_policy), accepted or rejected by import policy. About 208 bytes each besides their attributes. 0 while the session is down or after a family passed its ceiling; absent while the setting is off, also when `[rpki] local_revalidation` keeps routes. |
 | `bgp_max_prefix_usage{peer,family,stage}` | Live session-actor max-prefix enforcement count. `family` is `aggregate`, `ipv4_unicast`, `ipv6_unicast`, or a non-unicast family (`l3vpn_ipv4_unicast`, `l3vpn_ipv6_unicast`, `ipv4_labeled_unicast`, `ipv6_labeled_unicast`, `l2vpn_evpn`, `ipv4_flowspec`, `ipv6_flowspec`, `rtc`, `linkstate`, `linkstate_vpn`); `stage` is `accepted` (after import policy) or `received` (before import policy, unicast only). Series are absent while the session is down, and the `received` and non-unicast family series are absent while their bound is unset |
 | `bgp_max_prefix_limit{peer,family,stage}` | Effective finite bound for the same family and stage; absent means unlimited, never zero |
 | `bgp_max_prefix_headroom{peer,family,stage}` | Saturating `limit - usage` for a finite bound; absent when unlimited or disconnected |

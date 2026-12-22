@@ -9,6 +9,7 @@ use crate::config::MaxPrefixAction;
 use crate::session::pre_policy::PrePolicyGap;
 use crate::session::validation_retention::{Coverage, VALIDATION_REJECT_LIMIT};
 
+mod replay;
 mod sweep;
 mod view;
 
@@ -82,6 +83,13 @@ impl Fixture {
     async fn finish_sweep(&mut self) {
         while self.session.retention_sweeping() {
             self.session.advance_retention(false).await;
+        }
+    }
+
+    /// Run all queued re-evaluation, as the run loop would.
+    async fn drain(&mut self) {
+        while self.session.revalidation_pending() {
+            self.session.advance_retention(true).await;
         }
     }
 
@@ -434,6 +442,7 @@ async fn switching_rules_keeps_input_but_not_unproved_completeness() {
     f.refresh_v4(&[VALID, INVALID]).await;
     f.session.begin_refresh_accounting(V6.0, V6.1);
     f.session.end_refresh_accounting(V6.0, V6.1);
+    f.drain().await;
     assert_eq!(f.retained(INVALID), Some(false));
 
     // Everything the RPKI rule needs is in the complete store. The reject no
@@ -750,9 +759,10 @@ fn stored(session: &PeerSession, family: usize) -> BTreeMap<Key, (u32, bool)> {
 
 /// Random announcements, replacements, withdrawals, routes stopped before
 /// policy, Add-Path siblings, refresh windows (finished, timed out,
-/// restarted) with their sweeps still running, session resets, live limit changes, live toggles and full
-/// replays, checked after every step against a reference that only remembers
-/// what the peer currently announces.
+/// restarted) with their sweeps still running, session resets, live limit
+/// changes, live toggles, full replays and import policy changes, checked
+/// after every step against a reference that only remembers what the peer
+/// currently announces.
 ///
 /// The property local replay depends on: a store that says Complete holds
 /// exactly the routes import policy was given that still stand. The reference
@@ -766,6 +776,7 @@ fn stored(session: &PeerSession, family: usize) -> BTreeMap<Key, (u32, bool)> {
 async fn random_input_matches_a_reference_and_complete_means_exact() {
     let mut seen = HashMap::new();
     let mut replays = 0;
+    let mut changed = 0;
     let mut dropped_denials = 0;
     let mut sweeping = 0;
     let shapes = [Limits::None, Limits::Ceiling, Limits::Block, Limits::Live]
@@ -964,6 +975,38 @@ async fn random_input_matches_a_reference_and_complete_means_exact() {
                     let after = [0, 1].map(|family| stored(&f.session, family));
                     assert_eq!(after, before, "{context}: unchanged policy moves input");
                     replays += u32::from(whole);
+
+                    // A chain that permits all, then the first one again. Only
+                    // a family without a gap runs through either. A blocking
+                    // limit could withhold what the first permits.
+                    let blocks = f.session.config.max_prefix_action == MaxPrefixAction::Block;
+                    let settled = [Afi::Ipv4, Afi::Ipv6].map(|afi| {
+                        let store = f.session.validation_retention.as_ref().unwrap();
+                        store.gap(afi).is_none()
+                    });
+                    let chains = [
+                        (import_chain(vec![]), true),
+                        (tagged_or_invalid_deny(), false),
+                    ];
+                    for (chain, permits) in chains.into_iter().filter(|_| !blocks) {
+                        f.session.install_import_policy(Some(chain));
+                        for (family, settled) in [V4, V6].into_iter().zip(settled) {
+                            assert_eq!(f.session.replay_retained_family(family), settled);
+                        }
+                        while f.session.revalidation_pending() {
+                            f.session.advance_revalidation().await;
+                        }
+                        for (family, settled) in settled.into_iter().enumerate() {
+                            let after = stored(&f.session, family);
+                            if permits && settled {
+                                assert!(after.values().all(|(_, accepted)| *accepted));
+                                changed += u32::from(after != before[family]);
+                            } else {
+                                assert_eq!(after, before[family], "{context}");
+                            }
+                        }
+                    }
+                    f.rib_routes();
                 }
                 _ => {}
             }
@@ -1047,5 +1090,9 @@ async fn random_input_matches_a_reference_and_complete_means_exact() {
     }
     assert!(sweeping > 1000, "only {sweeping} steps inside a sweep");
     assert!(replays > 50, "only {replays} replays ran");
+    assert!(
+        changed > 50,
+        "only {changed} policy changes moved a verdict"
+    );
     assert!(dropped_denials > 50, "only {dropped_denials} denials left");
 }

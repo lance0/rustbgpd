@@ -976,7 +976,9 @@ async fn soft_reset_in_skips_configured_families_the_peer_never_negotiated() {
         while let Some(cmd) = session_rx.recv().await {
             match cmd {
                 // IPv4 unicast negotiated, IPv6 unicast configured but not.
-                PeerCommand::SendRouteRefresh { afi, safi, reply } => {
+                PeerCommand::SendRouteRefresh {
+                    afi, safi, reply, ..
+                } => {
                     if (afi, safi) == (Afi::Ipv4, Safi::Unicast) {
                         counted.fetch_add(1, Ordering::SeqCst);
                         let _ = reply.send(Ok(()));
@@ -1057,7 +1059,9 @@ async fn rollback_arms_retry_when_a_partially_delivered_refresh_cannot_be_undone
                 // Both families negotiated. IPv4's request is accepted and
                 // queued; IPv6's send fails. Deliberately NOT
                 // `FamilyNotNegotiated`, which a whole-peer refresh skips.
-                PeerCommand::SendRouteRefresh { afi, safi, reply } => {
+                PeerCommand::SendRouteRefresh {
+                    afi, safi, reply, ..
+                } => {
                     if (afi, safi) == (Afi::Ipv4, Safi::Unicast) {
                         counted.fetch_add(1, Ordering::SeqCst);
                         let _ = reply.send(Ok(()));

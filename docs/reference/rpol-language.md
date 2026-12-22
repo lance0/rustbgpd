@@ -2631,9 +2631,10 @@ IPv4 and IPv6 unicast route the peer's session was given before import policy.
 Routes the installed chain rejects are evaluated too, so *newly accepted* is
 exact, unlike `policy test --direction import`:
 
-- It needs the routes that `retain_pre_policy` keeps. No configuration key
-  turns that on yet, so the command currently fails with
-  `FAILED_PRECONDITION` for every neighbor.
+- It needs the routes that
+  [`retain_pre_policy`](configuration.md#keep-pre-policy-routes-retain_pre_policy)
+  keeps. Without that setting on the neighbor the command fails with
+  `FAILED_PRECONDITION`.
 - It never reports a result over part of the input. When a compared family is
   incomplete it fails with `FAILED_PRECONDITION` and names the reason and the
   one command that completes it. `rbgp rib received PEER --pre-policy` shows
