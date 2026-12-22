@@ -111,11 +111,12 @@ What backs each **paced** and **bounded turns** mark:
   2,209 ms to 0.60 ms. The same receipt times the single-turn initial
   replay for that policy-free shape. The group-shareable export-policy row
   uses the work-count and synchronous-result tests described below.
-- *Comes up, Add-Path send.* `an_add_path_first_table_reads_one_page_per_poll`
+- *Comes up, Add-Path send.* `an_add_path_first_table_reads_one_page_per_step`
   in [`tests/add_path_first_table.rs`](../../crates/rib/src/manager/tests/add_path_first_table.rs)
-  counts the candidate paths each actor poll reads: at most one page of 1,024
-  prefixes, at 4,096 and 8,192 routes and with 8 and 32 clients joining
-  together. Work counts, not timings.
+  counts the candidate paths each step of the drain reads: at most one page of
+  1,024 prefixes, at 4,096 and 8,192 routes and with 8 and 32 clients joining
+  together. An actor poll runs steps until about 25 ms are spent, so it can
+  read several pages. Work counts, not timings.
 - *Steady state.* The read-gate test named under
   [Steady state](#steady-state) and the window thresholds. It bounds the
   input ahead of another peer's update, not the cost of one pass, so the
@@ -701,22 +702,23 @@ holds under [Restart](#restart)).
   count each poll's replay work.
 - Paged Add-Path table: a client that is sent several paths per prefix
   (Add-Path send for IPv4 or IPv6 unicast) keeps its own table. From 10,000
-  routes that table goes out in pages of up to 1,024 prefixes, with other
-  peers' updates between pages. The client owes the table as a receiver that
-  fell behind does ([Receiver falls behind](#receiver-falls-behind)): each
-  page is an ordinary update charged to its row credit. Changes to the table
-  wait in the shared change log and follow the last page. End-of-RIB follows
-  those. Other families go out in the registration turn.
+  routes that table goes out in pages of up to 1,024 prefixes. An actor poll
+  sends pages for about 25 ms, then other peers' updates get a turn. The client
+  owes the table as a receiver that fell behind does
+  ([Receiver falls behind](#receiver-falls-behind)): each page is an ordinary
+  update charged to its row credit. Changes to the table wait in the shared
+  change log and follow the last page. End-of-RIB follows those. Other families go out in the registration turn.
   Clients that join together are served in join order: the oldest one that
   can take rows gets the next page. One that stops reading is passed over
   until it reads again. Clients that owe other routes keep their turns.
   A ROUTE-REFRESH is answered after End-of-RIB. An export-policy change or
   another resync of the client starts the pages over and sends its other
   families at once. An operator's outbound refresh does the same and also
-  sends the rows of earlier pages again. After eight such restarts the next one
-  sends the table in one turn. So does a resync after the
-  client got an outbound prefix limit, or falling behind the cap of the change
-  log.
+  sends the rows of earlier pages again. The table goes out in one turn instead
+  after eight such restarts, after a resync of a client that got an outbound
+  prefix limit, when the client falls behind the cap of the change log, or when
+  inserts started the scan over 64 times. An unfinished outbound refresh is
+  part of that turn.
   `bgp_rib_paced_fallback_total` counts each one. A client with an outbound
   prefix limit, or one whose table waits for its ORF or for a restart
   selection hold, still gets it in one turn. Tests:

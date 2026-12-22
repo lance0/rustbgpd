@@ -1,6 +1,8 @@
-//! An Add-Path client's first table is sent in pages: no actor poll reads
-//! more than one page of prefixes, however large the table and however many
-//! clients join together.
+//! An Add-Path client's first table is sent in pages: no step of the drain
+//! reads more than one page of prefixes, however large the table and however
+//! many clients join together. In production an actor poll runs steps until
+//! about 25 ms are spent. These tests set that budget to zero, so that a poll
+//! is one step.
 
 use std::future::{Future, poll_fn};
 use std::task::Poll;
@@ -21,7 +23,7 @@ fn prefix(index: usize) -> Ipv4Prefix {
 }
 
 /// A manager holding `routes` prefixes with [`SOURCES`] paths each. One actor
-/// poll runs one unit of work, so the counts do not depend on the host.
+/// poll runs one step, so the counts do not depend on the host.
 fn seeded(rx: mpsc::Receiver<RibUpdate>, routes: usize) -> RibManager {
     let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
     manager.initial_dump_defer_min_routes = 1;
@@ -86,8 +88,8 @@ fn candidate_paths_read() -> usize {
 
 /// Join `clients` at once. Every client receives its exact table, then one
 /// End-of-RIB, and no part of it falls back to another path. Returns the most
-/// candidate paths one actor poll read, and how many tables' worth of paths
-/// were read by the time half the clients had theirs.
+/// candidate paths one step read, and how many tables' worth of paths were
+/// read by the time half the clients had theirs.
 async fn join_at_once(routes: usize, clients: u8) -> (usize, f64) {
     let (tx, rx) = mpsc::channel(usize::from(clients));
     let manager = seeded(rx, routes);
@@ -132,17 +134,22 @@ async fn join_at_once(routes: usize, clients: u8) -> (usize, f64) {
         assert_eq!(prefixes.len(), routes);
     }
     assert_paced_fallbacks(&metrics, &[]);
+    // Every client's table was read once: the counter counts.
+    assert_eq!(
+        read() - started,
+        usize::from(clients) * routes * usize::from(SOURCES)
+    );
     #[expect(clippy::cast_precision_loss, reason = "small test counts")]
     let median_tables =
         finished[usize::from(clients) / 2 - 1] as f64 / (routes * usize::from(SOURCES)) as f64;
     (peak, median_tables)
 }
 
-/// No poll reads more than one page, however large the table and however many
+/// No step reads more than one page, however large the table and however many
 /// clients join. The tables go out in join order: half the clients have
 /// theirs after half the work, as when each goes out in one turn.
 #[tokio::test(start_paused = true)]
-async fn an_add_path_first_table_reads_one_page_per_poll() {
+async fn an_add_path_first_table_reads_one_page_per_step() {
     let page = REGISTRATION_PAGE_SIZE * usize::from(SOURCES);
     let mut joins = Vec::new();
     for (pages, clients) in [(4, 8), (4, 32), (8, 8)] {
@@ -154,8 +161,8 @@ async fn an_add_path_first_table_reads_one_page_per_poll() {
         joins
             .iter()
             .all(|&(_, clients, peak, tables)| peak <= page && tables <= f64::from(clients) / 2.0),
-        "(routes, clients, most paths in a poll, tables read by the median finish), \
-         at most {page} paths a poll and in join order: {joins:?}"
+        "(routes, clients, most paths in a step, tables read by the median finish), \
+         at most {page} paths a step and in join order: {joins:?}"
     );
 }
 
@@ -400,6 +407,10 @@ struct Rig {
     rows: Rows,
     /// End-of-RIB markers received, apart from those of refresh answers.
     markers: usize,
+    /// Answers to a route refresh received.
+    answers: usize,
+    /// Rows an operator's refresh has still to send again.
+    unsent: HashSet<(Prefix, u32)>,
     policy: Option<PolicyChain>,
 }
 
@@ -417,6 +428,8 @@ impl Rig {
             output: mpsc::channel(1).1,
             rows: BTreeMap::new(),
             markers: 0,
+            answers: 0,
+            unsent: HashSet::new(),
             policy: None,
         };
         rig.connect(1, limit);
@@ -452,16 +465,26 @@ impl Rig {
         export_policy.clone_from(&self.policy);
         self.manager.handle_update(registration);
         (self.output, self.rows, self.markers) = (output, BTreeMap::new(), 0);
+        (self.answers, self.unsent) = (0, HashSet::new());
         self.read();
     }
 
     /// Receive everything queued.
     fn read(&mut self) {
         while let Ok(update) = self.output.try_recv() {
+            if !update.refresh_markers.is_empty() {
+                assert_eq!(self.markers, 1, "answered before End-of-RIB");
+                self.answers += 1;
+            }
             for key in update.unicast_withdrawals() {
                 assert!(self.rows.remove(key).is_some(), "{key:?} was not held");
+                self.unsent.remove(key);
             }
             for route in update.announce.iter() {
+                // The answer to a route refresh does not stand in for them.
+                if self.answers == 0 {
+                    self.unsent.remove(&(route.prefix, route.path_id));
+                }
                 self.rows.insert(
                     (route.prefix, route.path_id),
                     (route.peer, route.attributes.iter().cloned().collect()),
@@ -514,6 +537,7 @@ impl Rig {
             held
         };
         assert_eq!(self.markers, 1, "one End-of-RIB");
+        assert_eq!(self.unsent.len(), 0, "rows a refresh did not send again");
         let rows = held(&self.rows);
         self.manager.initial_member_replays.min_routes = Some(usize::MAX);
         self.manager.handle_update(RibUpdate::PeerDown {
@@ -552,10 +576,24 @@ impl Rig {
         withdraw(&mut self.manager, source, indices);
     }
 
+    /// The denied paths on record for the client, and the denials reported.
+    fn denials(&self) -> (usize, usize) {
+        let events = self.manager.route_event_history.iter();
+        let denied = crate::event::RouteEventType::PolicyFiltered;
+        (
+            records(&self.manager, self.peer, &[]).denied.len(),
+            events.filter(|event| event.event_type == denied).count(),
+        )
+    }
+
     /// Reload the client's export policy with one that denies `denied`.
     fn reload(&mut self, denied: &[usize]) {
         let denied: Vec<_> = denied.iter().map(|&i| Prefix::V4(prefix(i))).collect();
-        self.policy = Some(deny_prefixes_chain(&denied));
+        self.reload_with(deny_prefixes_chain(&denied));
+    }
+
+    fn reload_with(&mut self, policy: PolicyChain) {
+        self.policy = Some(policy);
         let (reply, mut result) = oneshot::channel();
         self.manager
             .handle_update(RibUpdate::ReplacePeerExportPolicy {
@@ -570,6 +608,8 @@ impl Rig {
 
     /// An operator's outbound refresh.
     fn refresh(&mut self) {
+        self.read();
+        (self.answers, self.unsent) = (0, self.rows.keys().copied().collect());
         let (reply, mut result) = oneshot::channel();
         self.manager.handle_update(RibUpdate::RefreshPeerOutbound {
             peer: self.peer,
@@ -641,6 +681,7 @@ fn a_paged_table_ends_under_steady_changes() {
 fn a_resync_restarts_a_paged_table() {
     let mut rig = Rig::paged();
     let read = candidate_paths_read();
+    assert!(read > 0);
     let denied: Vec<_> = (0..TABLE).step_by(3).collect();
     rig.reload(&denied);
     assert!(rig.open());
@@ -659,8 +700,6 @@ fn a_resync_restarts_a_paged_table() {
     rig.refresh();
     assert!(rig.open());
     assert_eq!(candidate_paths_read(), read);
-    // The refresh sends the rows of the first page again too.
-    rig.rows.clear();
     rig.finish();
     assert_paced_fallbacks(
         &rig.manager.metrics,
@@ -861,6 +900,37 @@ fn a_new_prefix_limit_caps_a_paged_table() {
     rig.assert_as_one_turn(LIMIT);
 }
 
+/// Inserts that keep moving the Loc-RIB's buckets start the scan's shard over.
+/// Once that spent the scan's budget the table goes out in one turn, and the
+/// clients behind it get theirs.
+#[test]
+fn a_table_whose_buckets_keep_moving_ends_in_one_turn() {
+    use crate::manager::first_group_build::BEHIND_TURNS_BEFORE_SEAL;
+    let mut rig = Rig::paged();
+    let (outbound_tx, mut behind) = mpsc::channel(4096);
+    rig.manager
+        .handle_update(add_path_peer_up(2, LIMIT, outbound_tx));
+    let peer = rig.peer;
+    let rewinds = |rig: &mut Rig, count| rig.manager.loc_rib.set_first_table_rewinds(peer, count);
+    rewinds(&mut rig, BEHIND_TURNS_BEFORE_SEAL - 1);
+    rig.tick();
+    assert!(rig.open());
+    for _ in 0..4 {
+        rewinds(&mut rig, BEHIND_TURNS_BEFORE_SEAL);
+        rig.tick();
+        if !rig.open() {
+            break;
+        }
+    }
+    assert!(!rig.open(), "the scan goes on");
+    rig.finish();
+    assert_paced_fallbacks(&rig.manager.metrics, &[("initial_replay", "lag", 1.0)]);
+    let sent: Vec<_> = std::iter::from_fn(|| behind.try_recv().ok()).collect();
+    let rows: usize = sent.iter().map(|update| update.announce.len()).sum();
+    assert_eq!(rows, TABLE * LIMIT as usize);
+    rig.assert_as_one_turn(LIMIT);
+}
+
 /// A client that leaves or reconnects takes its scan with it. The new
 /// session gets a whole table of its own.
 #[test]
@@ -1002,11 +1072,9 @@ fn past_a_client_that_does_not_read(channel: usize) {
     assert_paced_fallbacks(&manager.metrics, &[]);
 }
 
-/// A client that stops reading while the table keeps replacing its prefixes
-/// falls off the change log. The tick then resyncs it, and counts why.
-#[test]
-fn a_stopped_reader_falls_back_once_the_change_log_passes_it() {
-    let mut rig = Rig::paged();
+/// Stop reading while the table keeps replacing its prefixes, until the client
+/// falls off the change log.
+fn fall_off_the_change_log(rig: &mut Rig) {
     let spent = crate::OutboundCharge::new(
         &rig.manager.outbound_credit_handle(rig.peer),
         rig.manager.outbound_row_credit(),
@@ -1019,9 +1087,129 @@ fn a_stopped_reader_falls_back_once_the_change_log_passes_it() {
         next += REGISTRATION_PAGE_SIZE;
     }
     assert!(!rig.open());
-    drop(spent);
+}
+
+/// A client that stops reading falls off the change log. The tick then resyncs
+/// it, and counts why.
+#[test]
+fn a_stopped_reader_falls_back_once_the_change_log_passes_it() {
+    let mut rig = Rig::paged();
+    fall_off_the_change_log(&mut rig);
     rig.finish();
     assert_paced_fallbacks(&rig.manager.metrics, &[("owed_rows", "owed_row_cap", 1.0)]);
+    rig.assert_as_one_turn(LIMIT);
+}
+
+/// Whatever ends the pages of an unfinished outbound refresh passes the refresh
+/// on. The rows sent before it go out again, once with End-of-RIB, and a route
+/// refresh is answered behind that.
+#[test]
+fn a_fallback_finishes_an_outbound_refresh() {
+    use crate::manager::first_group_build::BEHIND_TURNS_BEFORE_SEAL;
+    type End = fn(&mut Rig);
+    type Causes = &'static [(&'static str, &'static str, f64)];
+    const REFRESH: (&str, &str, f64) = ("initial_replay", "forced_resync", 1.0);
+    const LAG: (&str, &str, f64) = ("initial_replay", "lag", 1.0);
+    let ends: [(End, Causes); 5] = [
+        (
+            fall_off_the_change_log,
+            &[REFRESH, ("owed_rows", "owed_row_cap", 1.0)],
+        ),
+        // A resync under a new prefix limit.
+        (
+            |rig| {
+                let limit = u32::try_from(TABLE).unwrap();
+                let peer = rig.peer;
+                super::local_route_export::install_prefix_limits(&mut rig.manager, 1, peer, limit);
+                rig.reload(&[1]);
+            },
+            &[("initial_replay", "already_dirty", 1.0), REFRESH],
+        ),
+        // More restarts than one table has.
+        (
+            |rig| {
+                for reload in 1..=8 {
+                    rig.tick();
+                    rig.reload(&[reload]);
+                }
+            },
+            &[("initial_replay", "already_dirty", 7.0), REFRESH, LAG],
+        ),
+        // Buckets that keep moving.
+        (
+            |rig| {
+                let budget = BEHIND_TURNS_BEFORE_SEAL;
+                let loc_rib = &mut rig.manager.loc_rib;
+                loc_rib.set_first_table_rewinds(rig.peer, budget);
+                rig.tick();
+            },
+            &[REFRESH, LAG],
+        ),
+        // A policy that asks who the client is changes its group key.
+        (
+            |rig| {
+                let mut policy = deny_prefixes_chain(&[Prefix::V4(prefix(1))]);
+                let entry = &mut policy.policies[0].policy.entries[0];
+                entry.match_neighbor_set = Some(rustbgpd_policy::NeighborSetMatch {
+                    addresses: vec![],
+                    remote_asns: vec![u32::MAX],
+                    peer_groups: vec![],
+                });
+                rig.reload_with(PolicyChain::from_named(policy.policies));
+            },
+            &[REFRESH, ("initial_replay", "group_changed", 1.0)],
+        ),
+    ];
+    let mut lost = Vec::new();
+    for (end, causes) in ends {
+        let mut rig = Rig::paged();
+        // Three pages, so that one more does not cover them.
+        rig.tick();
+        rig.tick();
+        rig.refresh();
+        assert!(rig.open());
+        rig.manager.handle_update(RibUpdate::RouteRefreshRequest {
+            peer: rig.peer,
+            session_id: 1,
+            afi: Afi::Ipv4,
+            safi: Safi::Unicast,
+            queued: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        });
+        end(&mut rig);
+        assert!(!rig.open(), "{causes:?}");
+        rig.finish();
+        assert!(rig.answers > 0, "{causes:?}");
+        assert_paced_fallbacks(&rig.manager.metrics, causes);
+        lost.push(std::mem::take(&mut rig.unsent).len());
+        rig.assert_as_one_turn(LIMIT);
+    }
+    assert_eq!(lost, [0; 5], "rows the refresh did not send again");
+}
+
+/// Pages that start over under the same policy report no denied path twice.
+#[test]
+fn a_restarted_table_reports_each_denial_once() {
+    let mut rig = Rig::join(usize::MAX, LIMIT);
+    rig.manager.handle_update(RibUpdate::PeerDown {
+        peer: rig.peer,
+        session_id: 1,
+    });
+    let denied: Vec<_> = (0..TABLE).step_by(8).collect();
+    let prefixes: Vec<_> = denied.iter().map(|&i| Prefix::V4(prefix(i))).collect();
+    rig.policy = Some(deny_prefixes_chain(&prefixes));
+    let (_, seen) = rig.denials();
+    rig.manager.initial_member_replays.min_routes = Some(1);
+    rig.connect(1, LIMIT);
+    rig.tick();
+    rig.tick();
+    let (_, paged) = rig.denials();
+    assert!(rig.open() && paged > seen, "the pages denied something");
+    rig.refresh();
+    assert!(rig.open());
+    rig.finish();
+    let (paths, events) = rig.denials();
+    assert_eq!(events - seen, denied.len() * usize::from(SOURCES));
+    assert_eq!(paths, events - seen, "paths on record");
     rig.assert_as_one_turn(LIMIT);
 }
 
@@ -1029,11 +1217,20 @@ fn a_stopped_reader_falls_back_once_the_change_log_passes_it() {
 #[test]
 fn an_uncapped_table_is_not_sent_a_prefix_at_a_time() {
     let mut rig = Rig::join(1, u32::MAX);
-    let mut updates = 0;
+    assert!(
+        rig.open() && rig.rows.is_empty(),
+        "nothing went out at once"
+    );
+    let (mut updates, mut rows, mut markers) = (0, 0, 0);
     while rig.manager.owing(rig.peer).is_some() {
         rig.manager.resync_dirty_peers_bounded();
-        updates += std::iter::from_fn(|| rig.output.try_recv().ok()).count();
+        while let Ok(update) = rig.output.try_recv() {
+            updates += 1;
+            rows += update.announce.len();
+            markers += update.end_of_rib.len();
+        }
     }
+    assert_eq!((rows, markers), (TABLE * usize::from(SOURCES), 1));
     let pages = 2 * TABLE / REGISTRATION_PAGE_SIZE;
     assert!(updates <= 2 * pages + 2, "{updates} updates");
 }

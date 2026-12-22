@@ -917,6 +917,18 @@ impl LocRib {
         Some(read)
     }
 
+    /// How often inserts moved the buckets under `peer`'s first table, so that
+    /// it read a shard from its start again.
+    pub(crate) fn first_table_rewinds(&self, peer: PeerId) -> u16 {
+        self.first_table(peer).map_or(0, |table| table.scan.rewinds)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_first_table_rewinds(&mut self, peer: PeerId, count: u16) {
+        let scans = self.registration_scans.as_mut().unwrap();
+        scans.first_tables.get_mut(&peer).unwrap().scan.rewinds = count;
+    }
+
     /// The next page of `peer`'s first table. The call behind the last page
     /// ends the scan, so it stays open until that page is sent.
     pub(crate) fn take_first_table_page(&mut self, peer: PeerId) -> Option<Vec<Prefix>> {
