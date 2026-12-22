@@ -52,7 +52,7 @@ out of alpha.
   VRF, and local acceptance does not prove router installation or traffic
   enforcement. Nonzero IPv6 prefix offsets use RFC 8956 pattern framing and
   do not interoperate with peers that use the older full-prefix framing,
-  including GoBGP 4.11.0 and earlier rustbgpd releases. Depending on the
+  including GoBGP 4.11.0 and 4.12.0 and earlier rustbgpd releases. Depending on the
   length and offset, a nonzero-offset rule from such a peer either fails to
   decode and resets the whole session with NOTIFICATION 3/9 every time it is
   sent, or decodes cleanly with a different, bit-shifted match (for example

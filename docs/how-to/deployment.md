@@ -345,7 +345,9 @@ declarative `sysusers.d` file). A starter config lands at
 overwritten on upgrade) — the [minimal profile](../../examples/minimal/config.toml)
 with its state paths set to `/var/lib/rustbgpd`. Version-matched monitoring
 payloads land under `/usr/share/doc/rustbgpd/monitoring/`. The gRPC protocol
-schema lands at `/usr/share/rustbgpd/proto/rustbgpd.proto`; the route-server
+schema lands at `/usr/share/rustbgpd/proto/rustbgpd.proto`; the BIRD, FRR and
+GoBGP snapshot adapters for `rbgp diff advertised` land under
+`/usr/share/rustbgpd/ribsnap/` and need Python 3; the route-server
 and route-reflector starter files land under
 `/usr/share/doc/rustbgpd/examples/route-server/` and
 `/usr/share/doc/rustbgpd/examples/route-reflector/`. Then:
@@ -1046,6 +1048,13 @@ The new recipe runs the daemon as uid/gid 999 and restricts the container
 filesystem: the config and state directories must be owned by that uid. The
 unit file also changed, so replace it before restarting.
 
+The commands below use the default host directories, `/etc/rustbgpd` and
+`/var/lib/rustbgpd`. If your environment file sets `RUSTBGPD_CONFIG_DIR` or
+`RUSTBGPD_STATE_DIR`, use those host directories in every `chown` instead. A
+custom state directory left as root-owned `0700` worked with the old recipe,
+but uid 999 cannot open it and the daemon refuses to start. Keep a copy of the
+installed unit file if you changed it.
+
 For a systemd-supervised container, follow these steps in order:
 
 1. Stop the service:
@@ -1076,7 +1085,8 @@ For a systemd-supervised container, follow these steps in order:
      /etc/default/rustbgpd-container
    ```
 
-4. Give the config and state directories to uid/gid 999:
+4. Give the config and state directories to uid/gid 999. Replace the paths if
+   you override them:
 
    ```sh
    sudo chown -R 999:999 /etc/rustbgpd /var/lib/rustbgpd
@@ -1141,7 +1151,8 @@ For a systemd-supervised container, follow these steps in order:
    `docker logs rustbgpd`.
 
 If you run `docker run` by hand instead of the unit, stop and remove the old
-container, run the step 4 `chown`, and start the new
+container, run the step 4 `chown` on the host directories you mount, and
+start the new
 [host-network command](#host-networking-and-privileged-bgp-ports) with the
 new image tag; there is no environment file or unit to install.
 
@@ -1193,17 +1204,22 @@ a systemd-supervised host-network container:
      /etc/rustbgpd/rustbgpd-container.env
    ```
 
-3. Return the config and state directories to root ownership:
+3. Return the config and state directories to root ownership. If the
+   environment file sets `RUSTBGPD_CONFIG_DIR` or `RUSTBGPD_STATE_DIR`, use
+   those host directories instead:
 
    ```sh
    sudo chown -R root:root /etc/rustbgpd /var/lib/rustbgpd
    ```
 
-4. Restore the v0.88.0 unit file from the v0.88.0 source tag (the v0.88.0
-   tarball has no such file), or reverse the line changes in step 5 above
-   (remove the setpriv flags/capabilities and `--entrypoint`, set
-   `--user=root`, and point `EnvironmentFile` back to
-   `/etc/rustbgpd/rustbgpd-container.env`):
+4. Put back the unit file you ran before. If you have no copy, install the one
+   from the v0.88.0 source tag (the v0.88.0 tarball has no such file), or
+   reverse the line changes in step 5 above (remove the setpriv
+   flags/capabilities and `--entrypoint`, set `--user=root`, and point
+   `EnvironmentFile` back to `/etc/rustbgpd/rustbgpd-container.env`). The
+   stock unit grants only `NET_BIND_SERVICE`. If the daemon programs routes or
+   interfaces, or uses interface-only neighbors, add `--cap-add=NET_ADMIN` or
+   `--cap-add=NET_RAW` to its `docker run` command again:
 
    ```sh
    curl -fsSL -o rustbgpd-container.service \
@@ -1227,9 +1243,10 @@ a systemd-supervised host-network container:
    ```
 
    For a manual `docker run` deployment, stop the container,
-   run the step 3 `chown`, and use the v0.88.0 root `docker run` command
+   run the step 3 `chown` on the host directories you mount, and use the
+   v0.88.0 root `docker run` command
    (`--user=root --cap-drop=ALL --cap-add=NET_BIND_SERVICE`, without
-   `setpriv`).
+   `setpriv`), with the `NET_ADMIN` or `NET_RAW` capability you used before.
 
 ### systemd-supervised host-network container
 
@@ -1305,8 +1322,8 @@ docker run --rm \
 `--cap-add=NET_RAW` and `+net_raw` matter when the config uses interface-only
 neighbor discovery: the preflight's `--check` probes a raw socket, and
 `--cap-drop=ALL` alone makes it exit 1 there — the same requirement the
-daemon's own container run carries for those neighbors (see
-[kernel dataplane privileges](#kernel-dataplane-opt-in-privilege-drop-in)).
+daemon's own container run carries for those neighbors (see [interface-only
+neighbor privileges](#interface-only-neighbors-opt-in-privilege-drop-in)).
 Configs with only statically addressed neighbors can drop `NET_RAW` from a
 preflight copy of the recipe. Configs that program the kernel also add
 `--cap-add=NET_ADMIN` and `+net_admin` to all three `setpriv` capability
@@ -1613,7 +1630,7 @@ scaling out.
    A check that finds nothing to flag prints `config OK`. A check that
    flags something still exits 0, but the summary reads
    `config VALID, <n> WARNING(S) — NOT a clean check` and the warnings are
-   framed on stderr above it. The warnings identify: a configured eBGP neighbor
+   framed on stderr above it. Common warnings are: a configured eBGP neighbor
    or dynamic range with no explicit policy in a direction (unfiltered when
    `[global] ebgp_requires_policy` is off, carrying no routes in that
    direction when it is on); an RFC 8212 posture still inherited from legacy
@@ -1623,7 +1640,8 @@ scaling out.
    sets a positive `tls_expiry_warning_seconds`, a TLS certificate whose
    notAfter falls inside that window. None is rejected — a permit-all
    route server is a legitimate configuration — but none should reach
-   production unnoticed.
+   production unnoticed. The full list is under
+   [Starting the daemon](../reference/operations.md#starting-the-daemon).
 
 4. **First start.**
 
@@ -1679,7 +1697,7 @@ scaling out.
    rbgp neighbor 10.0.0.2
    ```
 
-If all six steps work end-to-end, your install is sound. Scale from
+If all seven steps work end-to-end, your install is sound. Scale from
 there: add more peers, add policy chains, wire BMP / gNMI / MRT
 according to your needs.
 

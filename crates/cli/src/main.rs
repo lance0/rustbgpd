@@ -4517,7 +4517,7 @@ fn confirm(
 
 const JSON_VERSION_DEFAULT: &str = "1";
 const JSON_VERSION_2: &str = "2";
-const JSON_FORMAT_VERSION_DEFAULT: &str = "1.6";
+const JSON_FORMAT_VERSION_DEFAULT: &str = "1.7";
 const JSON_FORMAT_VERSION_2: &str = "2.0";
 
 fn is_neighbor_command_path(path: &str) -> bool {
@@ -6520,13 +6520,13 @@ mod tests {
         for (args, format_version) in [
             (
                 &["rbgp", "--json", "--json-version", "1", "global"][..],
-                "1.6",
+                "1.7",
             ),
-            (&["rbgp", "--json", "--json-version", "1", "health"], "1.6"),
-            (&["rbgp", "--json", "--json-version", "1", "rib"], "1.6"),
+            (&["rbgp", "--json", "--json-version", "1", "health"], "1.7"),
+            (&["rbgp", "--json", "--json-version", "1", "rib"], "1.7"),
             (
                 &["rbgp", "--json", "--json-version", "1", "flowspec"],
-                "1.6",
+                "1.7",
             ),
             (
                 &["rbgp", "--json", "--json-version", "2", "flowspec"],
@@ -6542,7 +6542,7 @@ mod tests {
                     "received",
                     "192.0.2.1",
                 ],
-                "1.6",
+                "1.7",
             ),
             (
                 &[
@@ -8870,10 +8870,10 @@ printf '%s\n' "${COMPREPLY[@]}"
     #[test]
     fn test_parse_route_server_documented_neighbor_add() {
         let readme = include_str!("../../../examples/route-server/README.md");
-        let marker = "`rbgp neighbor 198.51.100.4 add";
-        let start = readme.find(marker).unwrap() + 1;
-        let end = start + readme[start..].find('`').unwrap();
-        let documented = readme[start..end].replace("\\\n", " ");
+        let documented = documented_continued_command(
+            readme,
+            "rbgp neighbor 198.51.100.4 add --remote-asn 64503",
+        );
         let cli = Cli::try_parse_from(documented.split_whitespace()).unwrap();
         let Command::Neighbor {
             address: Some(address),
