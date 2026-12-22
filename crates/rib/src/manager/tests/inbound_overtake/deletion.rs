@@ -2,7 +2,9 @@
 //! no other neighbor's small UPDATE while its routes are withdrawn.
 
 use super::*;
-use crate::manager::tests::inbound_overtake_oracle::sequences;
+use crate::manager::tests::inbound_overtake_oracle::{
+    sequences, source_series, superseded_cleanup,
+};
 use crate::{PeerEndpoint, PeerId};
 
 const RECEIVERS: u16 = 32;
@@ -71,6 +73,9 @@ enum Queued {
     AfterEnd,
     /// The session end and the cleanup are queued together.
     WithEnd,
+    /// As `AfterEnd`, with a third neighbor's UPDATE between: it announces
+    /// prefixes the departure still owes.
+    BehindShared,
 }
 
 /// Departure pages opened before another neighbor's second UPDATE.
@@ -86,6 +91,9 @@ async fn pages(keys: u32, queued: Queued) -> usize {
     }
     if !matches!(queued, Queued::Disable) {
         queue.extend(cleanup(peer));
+    }
+    if let Queued::BehindShared = queued {
+        queue.push(rows(source(1), keys - 16, 16));
     }
     // Two: the first may pass before the departure has started.
     queue.extend([rows(OTHER, 900_000, 1), rows(OTHER, 900_001, 1)]);
@@ -103,7 +111,12 @@ async fn pages(keys: u32, queued: Queued) -> usize {
 #[tokio::test(start_paused = true)]
 async fn an_update_behind_a_deletion_waits_a_flat_number_of_pages() {
     let mut waits = Vec::new();
-    for queued in [Queued::Disable, Queued::AfterEnd, Queued::WithEnd] {
+    for queued in [
+        Queued::Disable,
+        Queued::AfterEnd,
+        Queued::WithEnd,
+        Queued::BehindShared,
+    ] {
         for keys in [8_192, 32_768] {
             let before = Box::pin(pages(keys, queued)).await;
             eprintln!("{queued:?}, {keys} routes: {before} departure pages before the UPDATEs");
@@ -276,4 +289,61 @@ async fn a_condition_or_prefix_limit_keeps_a_deletion_in_arrival_order() {
         .await;
         assert!(!did, "{case}");
     }
+}
+
+/// A small table is withdrawn in one turn, without a departure. The cleanup,
+/// counted behind the queued session end, stays passable afterwards; what it
+/// leaves is the same as in arrival order.
+#[tokio::test(start_paused = true)]
+async fn a_cleanup_whose_session_end_needed_no_departure_keeps_the_result() {
+    let mut seen = Vec::new();
+    for strict in [true, false] {
+        let (tx, manager, log, wires, peer) = with_neighbor(4, strict);
+        let mut queue = vec![rows(source(1), 800_000, MEMBER_ROWS), end(peer)];
+        // One shares a prefix with the deleted table.
+        queue.extend(after_cleanup(
+            peer,
+            [
+                rows(OTHER, 900_000, 1),
+                rows(source(1), 0, 1),
+                rows(OTHER, 900_001, 1),
+            ],
+        ));
+        let (manager, _) = Box::pin(run(tx, manager, &log, queue)).await;
+        assert_eq!(PAGES.get(), 0, "no departure");
+        assert!(!peer.is_live(), "the handle is released");
+        let routes: BTreeMap<_, _> = manager
+            .loc_rib
+            .iter()
+            .map(|route| (route.prefix, route.next_hop))
+            .collect();
+        let passed = overtakes(&manager).iter().any(|(_, count)| *count > 0.0);
+        assert_eq!(passed, !strict);
+        seen.push((routes, sequences(&wires[0])));
+    }
+    assert_eq!(seen[0], seen[1]);
+}
+
+/// The neighbor that took a deleted one's address keeps its gauges when an
+/// UPDATE passes the late cleanup of the old handle.
+#[tokio::test(start_paused = true)]
+async fn a_late_cleanup_leaves_the_gauges_of_the_neighbor_that_took_over() {
+    let (tx, mut manager, log, _, old) = with_neighbor(3_000, false);
+    old.supersede();
+    let new = handle(source(0));
+    manager.handle_update(end(old));
+    assert!(manager.source_departure.is_some());
+    let mut queue = vec![registering_peer_up(new, 0), rows_of(new, 950_000, 7)];
+    queue.extend(superseded_cleanup(old));
+    queue.push(rows(OTHER, 900_000, 1));
+    let (manager, _) = Box::pin(run(tx, manager, &log, queue)).await;
+    assert!(overtakes(&manager).iter().any(|(_, count)| *count > 0.0));
+    assert!(!old.is_live());
+    let series = source_series(&manager);
+    let held = series.iter().find(|(name, _)| {
+        name.starts_with("bgp_rib_prefixes ")
+            && name.contains("ipv4_unicast")
+            && name.contains(&format!("{:?}", source(0).to_string()))
+    });
+    assert_eq!(held.map(|(_, held)| held.to_string()).as_deref(), Some("7"));
 }

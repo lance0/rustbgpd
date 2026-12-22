@@ -251,8 +251,10 @@ table, and hands updates to each session over a bounded channel.
     cleanup behind its session-down. Such an UPDATE may pass that cleanup
     while the neighbor's routes are being withdrawn, or while its
     session-down is still queued ahead, under the same prefix rules. It waits
-    about as long as it would if the neighbor were only disabled. A deletion
-    outside those two cases keeps arrival order.
+    about as long as it would if the neighbor were only disabled. If it names
+    a prefix that is still to be withdrawn, it stays in the queue, and later
+    independent UPDATEs may pass it. A deletion outside those two cases keeps
+    arrival order.
   - **Queued refresh requests.** At 10,000 or more unicast prefixes in the
     Loc-RIB, one such UPDATE may also pass other peers' queued IPv4 or IPv6
     unicast ROUTE-REFRESH requests, even for the same family. It may pass

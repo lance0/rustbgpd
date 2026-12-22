@@ -83,7 +83,7 @@ fn queue(seed: u64, deletes: bool, wires: &mut [Log], stable: &mut [bool]) -> Ve
     while queue.len() < MESSAGES {
         let queued = queue.len();
         for (_, old) in replaced.extract_if(.., |(due, _)| *due <= queued) {
-            queue.extend(cleanup(old));
+            queue.extend(superseded_cleanup(old));
         }
         let at = u8::try_from(rng.below(u32::from(SOURCES))).unwrap();
         let from = source(at);
@@ -238,8 +238,22 @@ fn queue(seed: u64, deletes: bool, wires: &mut [Log], stable: &mut [bool]) -> Ve
             _ => {}
         }
     }
-    queue.extend(replaced.into_iter().flat_map(|(_, old)| cleanup(old)));
+    queue.extend(
+        replaced
+            .into_iter()
+            .flat_map(|(_, old)| superseded_cleanup(old)),
+    );
     queue
+}
+
+/// The cleanup of a handle whose address a new neighbor took over: that one
+/// owns the label's series now.
+pub(super) fn superseded_cleanup(peer: PeerId) -> [RibUpdate; 2] {
+    let [mut deleted, release] = cleanup(peer);
+    if let RibUpdate::PeerDeleted { keep_series, .. } = &mut deleted {
+        *keep_series = true;
+    }
+    [deleted, release]
 }
 
 /// `peer`'s session ends and its routes are retained.
@@ -259,7 +273,7 @@ fn restarting(peer: PeerId, session_id: u64) -> RibUpdate {
 
 /// The series that carry a source's label, with each gauge's value. Another
 /// kind reads as zero: how often it counted depends on the coalescing.
-fn source_series(manager: &RibManager) -> BTreeMap<String, f64> {
+pub(super) fn source_series(manager: &RibManager) -> BTreeMap<String, f64> {
     let labels: Vec<_> = (0..SOURCES).map(|at| source(at).to_string()).collect();
     let mut series = BTreeMap::new();
     for family in manager.metrics.registry().gather() {
@@ -399,6 +413,21 @@ async fn outcome(
     let manager = actor.await.unwrap();
     tokio::time::sleep(Duration::from_secs(1)).await;
     let passed = overtakes(&manager).iter().map(|(_, count)| count).sum();
+    if deletes {
+        // No cleanup of an earlier neighbor took a source's gauges away.
+        let series = source_series(&manager);
+        for (peer, rib) in manager.ribs.iter().filter(|(_, rib)| !rib.is_empty()) {
+            let label = format!("{:?}", peer.to_string());
+            let gauge = series.iter().find(|(name, _)| {
+                name.starts_with("bgp_rib_prefixes ")
+                    && name.contains("ipv4_unicast")
+                    && name.contains(&label)
+            });
+            let held = gauge.map(|(_, held)| held.to_string());
+            let table = Some(rib.len().to_string());
+            assert_eq!(held, table, "seed {seed}, {mode:?}: {peer}");
+        }
+    }
     let outcome = Outcome {
         loc_rib: manager
             .loc_rib

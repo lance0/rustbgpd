@@ -6097,9 +6097,9 @@ impl RibManager {
                 .is_some_and(|records| records.iter().any(|r| r.session_id == session_id))
         };
         let large_table = self.loc_rib.len() >= INITIAL_DUMP_DEFER_MIN_ROUTES;
-        let departing = self.source_departure.as_ref().map(|work| work.source);
+        let departure = self.source_departure.as_deref();
         let parked = &mut self.parked;
-        let read = parked.read_ahead(&mut self.rx, &self.ribs, large_table, departing, &live);
+        let read = parked.read_ahead(&mut self.rx, &self.ribs, large_table, departure, &live);
         let keep = if read == 0 {
             Overtake::Keep
         } else {

@@ -20,9 +20,12 @@
 //!   of a live session is a barrier too: it changes what later exports see
 //!   without resyncing earlier ones, or resends a table;
 //! - a deleted neighbor's final cleanup (`PeerDeleted`, `ReleasePeer`) is
-//!   passable only behind that neighbor's own session change parked ahead, or
-//!   while its departure is running. It resets the same state as a session
-//!   end, and the rest of its work names only the deleted handle;
+//!   passable if, when it is counted, that neighbor's own session change is
+//!   parked ahead or its departure is running. It stays passable after both
+//!   are over: it resets the same state as a session end, so the prefix and
+//!   BGP-LS checks below cover it, and the rest of its work names only the
+//!   deleted handle. The condition keeps a deletion on its own, which starts
+//!   its own departure, in arrival order;
 //! - on a large table the message may instead pass queued unicast refresh
 //!   requests and independent routes, but not session changes as well. The
 //!   original request and its coalescing flag stay parked until dispatch;
@@ -57,7 +60,7 @@ use std::collections::{HashMap, VecDeque};
 
 use tokio::sync::mpsc;
 
-use super::source_departure::KEYS_PER_PAGE;
+use super::source_departure::{KEYS_PER_PAGE, SourceDeparture};
 use crate::PeerId;
 use crate::adj_rib_in::AdjRibIn;
 use crate::fast_hash::FastMap;
@@ -268,8 +271,8 @@ impl Ahead {
     /// registered now, and a parked `PeerUp` ahead says it soon will be. A
     /// context change of a live session takes effect for later exports
     /// without resyncing earlier ones, so nothing may pass it. A cleanup is
-    /// passable only behind its peer's own session change, or while that peer
-    /// is `departing`.
+    /// passable only if counted behind its peer's own session change, or while
+    /// that peer is `departing`.
     fn count(
         &mut self,
         update: &RibUpdate,
@@ -600,12 +603,13 @@ impl ParkedPrimaries {
     fn count_parked(
         &mut self,
         keep: usize,
-        departing: Option<PeerId>,
+        departure: Option<&SourceDeparture>,
         live: &impl Fn(PeerId, u64) -> bool,
     ) {
         if self.uncounted <= keep {
             return;
         }
+        let departing = departure.map(|work| work.source);
         let end = self.entries.len() - keep;
         let mut tail = end;
         while tail > 0 && self.entries[tail - 1].indexed == Indexed::No {
@@ -645,11 +649,11 @@ impl ParkedPrimaries {
     fn decide_tail(
         &mut self,
         ribs: &HashMap<PeerId, AdjRibIn>,
-        departing: Option<PeerId>,
+        departure: Option<&SourceDeparture>,
         live: &impl Fn(PeerId, u64) -> bool,
         work: &mut usize,
     ) -> bool {
-        self.count_parked(1, departing, live);
+        self.count_parked(1, departure, live);
         let ahead = self.entries.len() - 1;
         for entry in self.entries.iter_mut().take(ahead) {
             // A long run of refreshes needs no prefix checks. Once the
@@ -682,15 +686,23 @@ impl ParkedPrimaries {
             self.tail_pending = false;
             return true;
         };
-        // Worst case: every row of the tail against every reset session.
-        let probes = self.ahead.resets.len() * route_rows(&tail.update, tail.shape);
+        // Worst case: every row of the tail against every reset session and
+        // the departure.
+        let tables = self.ahead.resets.len() + usize::from(departure.is_some());
+        let probes = tables * route_rows(&tail.update, tail.shape);
         if *work > 0 && *work + probes > INSPECT_WORK_PER_SEAM {
             return false;
         }
         self.tail_pending = false;
+        // A candidate blocks later ones until it is admitted, so one that
+        // must wait for the departure is not chosen.
+        let commutes = departure.is_none_or(|work| work.independent(&tail.update, tail.shape));
         let (passes, lookups) = self.ahead.passes(&tail.update, tail.shape, ribs);
         *work += lookups;
-        if passes {
+        if departure.is_some() {
+            *work += route_rows(&tail.update, tail.shape);
+        }
+        if passes && commutes {
             self.candidate = Some(tail.seq);
         }
         true
@@ -704,15 +716,15 @@ impl ParkedPrimaries {
     /// message is only counted, and its rows are hashed when a small UPDATE
     /// from a session with nothing parked arrives behind it. Nothing is read
     /// while the head is itself a small UPDATE, which is not worth passing.
-    /// `live` says whether a session is registered now; `departing` is the
-    /// source of the running departure. On small tables a
+    /// `live` says whether a session is registered now; `departure` is the
+    /// running one, whose table is no longer in `ribs`. On small tables a
     /// refresh stops the search before we hash any routes on its account.
     pub(super) fn read_ahead(
         &mut self,
         rx: &mut mpsc::Receiver<RibUpdate>,
         ribs: &HashMap<PeerId, AdjRibIn>,
         large_table: bool,
-        departing: Option<PeerId>,
+        departure: Option<&SourceDeparture>,
         live: &impl Fn(PeerId, u64) -> bool,
     ) -> usize {
         self.peek(rx);
@@ -726,7 +738,7 @@ impl ParkedPrimaries {
         // A previously admitted owner can return a head while a candidate
         // waits. Restore the head's counts before checking which lane applies.
         if self.candidate.is_some() || self.tail_pending {
-            self.count_parked(1, departing, live);
+            self.count_parked(1, departure, live);
             if !large_table && self.crosses_refresh() {
                 return 0;
             }
@@ -737,7 +749,7 @@ impl ParkedPrimaries {
             && work < INSPECT_WORK_PER_SEAM
         {
             if self.tail_pending {
-                if !self.decide_tail(ribs, departing, live, &mut work) {
+                if !self.decide_tail(ribs, departure, live, &mut work) {
                     break;
                 }
                 continue;
@@ -745,7 +757,7 @@ impl ParkedPrimaries {
             if self.entries.len() >= PARK_LIMIT || rx.is_empty() {
                 break;
             }
-            self.count_parked(0, departing, live);
+            self.count_parked(0, departure, live);
             if self.ahead.barriers > 0
                 || (self.crosses_refresh() && (!large_table || self.ahead.session_changes != 0))
                 || self.ahead.parked_rows >= PARK_ROW_LIMIT
