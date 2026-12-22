@@ -138,3 +138,8 @@ fn client_admitted_by_policy_drops_a_displaced_rtbh() {
 fn client_drops_an_rtbh_displaced_by_a_learned_route_in_a_held_policy_change() {
     displaced_rtbh_leaves(Shape::HeldPolicyChange, Replacement::Learned);
 }
+
+#[test]
+fn client_drops_an_rtbh_displaced_by_an_injected_route_in_a_held_policy_change() {
+    displaced_rtbh_leaves(Shape::HeldPolicyChange, Replacement::Injected);
+}
