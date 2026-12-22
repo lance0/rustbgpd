@@ -195,14 +195,6 @@ fn import_exits_nonzero_when_emitted_config_fails_check() {
             "link-local",
         ),
         (
-            SourceFormat::Frr,
-            "frr-duplicate-neighbor.conf",
-            "router bgp 64500\n bgp router-id 192.0.2.10\n \
-             neighbor 2001:0db8:0:0:0:0:0:1 remote-as 64496\n \
-             neighbor 2001:db8::1 remote-as 64497\n!\n",
-            "duplicate neighbor",
-        ),
-        (
             SourceFormat::Bird,
             "bird-duplicate-neighbor.conf",
             "router id 192.0.2.10;\n\
@@ -274,6 +266,23 @@ fn import_exits_nonzero_when_emitted_config_fails_check() {
             imported.report.warnings
         );
     }
+}
+
+/// FRR parses an address before it looks up the neighbor, so two spellings of
+/// one IPv6 address are one neighbor and the later `remote-as` wins.
+#[test]
+fn frr_spellings_of_one_address_import_as_one_neighbor() {
+    let source = "router bgp 64500\n bgp router-id 192.0.2.10\n \
+                  neighbor 2001:0db8:0:0:0:0:0:1 remote-as 64496\n \
+                  neighbor 2001:db8::1 remote-as 64497\n!\n";
+    let imported =
+        import_source(SourceFormat::Frr, "frr-one-neighbor.conf", source).expect("import");
+    let toml = &imported.config_toml;
+    assert_eq!(toml.matches("[[neighbors]]").count(), 1, "{toml}");
+    assert!(toml.contains("remote_asn = 64497"), "{toml}");
+    assert!(!toml.contains("64496"), "{toml}");
+    let (code, _stdout, stderr) = run_check(toml);
+    assert_eq!(code, Some(0), "{stderr}\n{toml}");
 }
 
 /// Identity diagnostics apply only to neighbors that survive translation.
