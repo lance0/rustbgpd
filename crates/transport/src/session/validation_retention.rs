@@ -247,6 +247,20 @@ struct DeltaScan {
     visited: usize,
 }
 
+impl DeltaScan {
+    /// Whether the rest of the lookup can still find routes of `afi`.
+    fn reaches(&self, afi: Afi) -> bool {
+        match &self.delta {
+            ValidationDelta::Rpki(Some(vrps)) => vrps[self.entry..]
+                .iter()
+                .filter_map(vrp_covering_prefix)
+                .any(|covering| prefix_afi(covering) == afi),
+            // Both families in turn, IPv4 first.
+            _ => afi == Afi::Ipv6 || self.after.is_none_or(|(last, _)| prefix_afi(last) == afi),
+        }
+    }
+}
+
 /// The overflow that just emptied the store, or one family of it.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct RetentionOverflow {
@@ -448,15 +462,20 @@ impl ValidationRetention {
             ),
         );
         let walk = self.walks[family].take();
+        let looked_up = self.scan.as_ref().is_some_and(|scan| scan.reaches(afi));
         let queued = self.pending.len();
-        self.pending.retain(|key| prefix_afi(key.0) != afi);
-        self.queued.retain(|key| prefix_afi(key.0) != afi);
+        self.drop_queued(afi);
         RetentionOverflow {
-            owed: (walk.is_some() || self.scan.is_some() || self.pending.len() < queued)
+            owed: (walk.is_some() || looked_up || self.pending.len() < queued)
                 .then_some(afi)
                 .into_iter()
                 .collect(),
         }
+    }
+
+    fn drop_queued(&mut self, afi: Afi) {
+        self.pending.retain(|key| prefix_afi(key.0) != afi);
+        self.queued.retain(|key| prefix_afi(key.0) != afi);
     }
 
     /// Equal versions hold the same input.
@@ -835,8 +854,10 @@ impl ValidationRetention {
     }
 
     /// Re-evaluate one family, from its first route on. A walk under way goes
-    /// on, and runs once more for what it has passed already.
+    /// on, and runs once more for what it has passed already. Either way it
+    /// comes past everything queued.
     fn start_walk(&mut self, afi: Afi) {
+        self.drop_queued(afi);
         let walk = self.walks[family_index(afi)].get_or_insert(Walk::START);
         walk.again |= walk.next != Bound::Unbounded;
     }
@@ -2002,12 +2023,15 @@ mod tests {
         assert!(twice.scan.is_some());
         twice.enqueue(&vrp("::".parse().unwrap(), 0));
         let mut seen = HashSet::new();
+        let mut replayed = 0;
         while twice.has_pending() {
             for (_, _, keys) in twice.take_chunk(REPLAY_CHUNK).0 {
+                replayed += keys.len();
                 seen.extend(keys.into_iter().map(|(key, _)| key));
             }
         }
         assert_eq!(seen.len(), 4 * REPLAY_CHUNK);
+        assert_eq!(replayed, seen.len(), "the walk covers what was queued");
 
         let mut dropped = both_families(2);
         dropped.enqueue(&v4_table);
@@ -2015,6 +2039,51 @@ mod tests {
         dropped.pending.clear();
         dropped.queued.clear();
         assert_eq!(dropped.overflow_family(Afi::Ipv4).owed, [Afi::Ipv4]);
+    }
+
+    /// A family owes nothing for a lookup that cannot reach it, or has passed
+    /// it.
+    ///
+    /// Mutant: any unfinished lookup counted for both families.
+    #[test]
+    fn a_lookup_is_owed_only_where_it_can_still_reach() {
+        let vrp = |addr: IpAddr| rustbgpd_rpki::VrpEntry {
+            prefix: addr,
+            prefix_len: 0,
+            max_len: 32,
+            origin_asn: 1,
+        };
+        let v4 = vrp(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        let v6 = vrp("::".parse().unwrap());
+        let rpki = |vrps: Vec<_>| ValidationDelta::Rpki(Some(vrps.into()));
+        // No route has an AS_PATH, so an ASPA lookup visits and queues nothing.
+        let aspa = || ValidationDelta::Aspa(Some(Arc::new([1].into_iter().collect())));
+        for (name, delta, pages, afi, owed) in [
+            ("IPv4 VRP", rpki(vec![v4.clone()]), 0, Afi::Ipv4, true),
+            ("IPv4 VRP", rpki(vec![v4.clone()]), 0, Afi::Ipv6, false),
+            (
+                "both",
+                rpki(vec![v4.clone(), v6.clone()]),
+                0,
+                Afi::Ipv6,
+                true,
+            ),
+            ("past IPv4", rpki(vec![v4, v6]), 2, Afi::Ipv4, false),
+            ("ASPA", aspa(), 0, Afi::Ipv4, true),
+            ("ASPA", aspa(), 0, Afi::Ipv6, true),
+            ("ASPA past IPv4", aspa(), 2, Afi::Ipv4, false),
+        ] {
+            let mut store = both_families(2);
+            store.enqueue(&delta);
+            for _ in 0..pages {
+                store.scan_page(REPLAY_CHUNK);
+            }
+            assert!(store.scan.is_some(), "{name}");
+            store.pending.clear();
+            store.queued.clear();
+            let expected: &[Afi] = if owed { &[afi] } else { &[] };
+            assert_eq!(store.overflow_family(afi).owed, expected, "{name} {afi:?}");
+        }
     }
 
     /// Finding what a validation change covers is bounded per turn like the
@@ -2081,6 +2150,7 @@ mod tests {
             store.enqueue(&delta);
             assert!(store.pending.len() <= REPLAY_CHUNK, "{name}");
             let mut seen = HashSet::new();
+            let mut total = 0;
             let mut turns = 0;
             while store.has_pending() {
                 let before = store.pending.len();
@@ -2095,11 +2165,20 @@ mod tests {
                     })
                     .sum();
                 assert!(replayed <= REPLAY_CHUNK, "{name}");
+                total += replayed;
                 assert!(store.pending.len() <= before + REPLAY_CHUNK, "{name}");
                 turns += 1;
                 assert!(turns <= most_turns, "{name}");
             }
             assert_eq!(seen.len(), covered, "{name}");
+            // Overlapping VRPs repeat a route until the lookup has visited as
+            // many routes as the table holds; one walk follows.
+            let most = if name.starts_with("a hundred") {
+                2 * covered + REPLAY_CHUNK
+            } else {
+                covered
+            };
+            assert!(total <= most, "{name}: {total} replays");
         }
     }
 

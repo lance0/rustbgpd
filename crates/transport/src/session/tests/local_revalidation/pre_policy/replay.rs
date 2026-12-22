@@ -386,6 +386,43 @@ async fn an_overflow_that_loses_a_replay_for_good_resets_the_session() {
     }
 }
 
+/// Losing one family's input is no reason to reset a session that still has
+/// everything a lookup in the other family needs.
+///
+/// Mutant: an unfinished lookup counted for both families.
+#[tokio::test]
+async fn an_overflow_in_the_family_a_lookup_does_not_reach_keeps_the_session() {
+    let mut f = table(2, |config| {
+        config.max_prefix_action = MaxPrefixAction::Warning;
+        config.max_prefixes_received_ipv6 = Some(1);
+    })
+    .await;
+    let mut negotiated = negotiated_session(65002, false);
+    negotiated.negotiated_families = vec![V4, V6];
+    install_test_negotiated_session(&mut f.session, negotiated);
+    f.session
+        .process_update(ipv6_announce(v6_prefix(1), 0))
+        .await;
+    let ipv4 = VrpEntry {
+        prefix: "0.0.0.0".parse().unwrap(),
+        prefix_len: 0,
+        max_len: 32,
+        origin_asn: 65002,
+    };
+    f.session
+        .revalidate_import(&ValidationDelta::Rpki(Some(Arc::from(vec![ipv4]))));
+    f.rib_routes();
+    f.session
+        .process_update(ipv6_announce(v6_prefix(2), 0))
+        .await;
+    assert_eq!(coverage(&f.session, Afi::Ipv6), Coverage::Overflowed);
+    f.drain().await;
+    assert_eq!(f.session.fsm.state(), SessionState::Established);
+    let mut replayed = f.rib_routes().0;
+    replayed.retain(|prefix| matches!(prefix, Prefix::V4(_)));
+    assert_eq!(replayed.len(), 2 * REPLAY_CHUNK, "the lookup went on");
+}
+
 /// Validation data that changes faster than one pass takes does not hold a
 /// policy change back, in either family: the pass under way ends, and one more
 /// follows for the data that arrived since.
