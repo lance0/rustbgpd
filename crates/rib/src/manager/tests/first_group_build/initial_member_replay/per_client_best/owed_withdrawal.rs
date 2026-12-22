@@ -1,5 +1,5 @@
-//! A forced refresh of a member that is behind must still deliver the
-//! withdrawals that member missed, not only resend its current routes.
+//! A member that is behind must still get the withdrawals it missed when a
+//! forced refresh or a move to another group replaces its pending resync.
 use super::*;
 
 // THIRD's routes, on the member's wire until the loss. SOURCE's routes for
@@ -58,6 +58,33 @@ fn deliver(
 fn feed(m: &mut RibManager, update: RibUpdate) {
     m.handle_update(update);
     drain_route_chunks(m);
+}
+
+/// Take THIRD's routes away from member 1.
+fn lose(m: &mut RibManager, loss: Loss) {
+    match loss {
+        Loss::Departure => {
+            m.handle_update(RibUpdate::PeerDown {
+                peer: peer_v4(THIRD),
+                session_id: 0,
+            });
+            drain_source_departure(m);
+        }
+        Loss::Withdrawal => {
+            let mut update = test_routes_received(peer_v4(THIRD), vec![]);
+            let RibUpdate::RoutesReceived { withdrawn, .. } = &mut update else {
+                unreachable!()
+            };
+            withdrawn.extend((0..HELD).map(|n| (prefixes(n)[0], 0)));
+            feed(m, update);
+        }
+        Loss::Retag => {
+            let rows = (0..HELD)
+                .map(|n| input(prefixes(n)[0], THIRD, 300, true))
+                .collect();
+            feed(m, test_routes_received(peer_v4(THIRD), rows));
+        }
+    }
 }
 
 /// Member 1, settled on THIRD's routes and SOURCE's visible ones.
@@ -121,29 +148,7 @@ fn forced_refresh_of_a_behind_member_delivers_its_missed_withdrawals() {
                 if order == Refresh::BeforeLoss {
                     refresh(&mut m);
                 }
-                match loss {
-                    Loss::Departure => {
-                        m.handle_update(RibUpdate::PeerDown {
-                            peer: peer_v4(THIRD),
-                            session_id: 0,
-                        });
-                        drain_source_departure(&mut m);
-                    }
-                    Loss::Withdrawal => {
-                        let mut update = test_routes_received(peer_v4(THIRD), vec![]);
-                        let RibUpdate::RoutesReceived { withdrawn, .. } = &mut update else {
-                            unreachable!()
-                        };
-                        withdrawn.extend((0..HELD).map(|n| (prefixes(n)[0], 0)));
-                        feed(&mut m, update);
-                    }
-                    Loss::Retag => {
-                        let rows = (0..HELD)
-                            .map(|n| input(prefixes(n)[0], THIRD, 300, true))
-                            .collect();
-                        feed(&mut m, test_routes_received(peer_v4(THIRD), rows));
-                    }
-                }
+                lose(&mut m, loss);
                 assert!(m.dirty_peers.contains(&peer), "{shape:?} {loss:?}");
                 let before = held.clone();
                 let recorded = m.pending_group_admitted.get(&peer).is_some();
@@ -193,5 +198,131 @@ fn forced_refresh_of_a_current_member_withdraws_nothing() {
         refresh(&mut m);
         assert_eq!(deliver(&mut rx, &mut held), [], "{shape:?}");
         assert_eq!(held, before, "{shape:?}");
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Move {
+    // To a group whose policy denies, or permits, every route.
+    Deny,
+    Permit,
+    // The same denial, through the batched transition of the whole group.
+    DenyTogether,
+    // Off the group, to the per-peer path.
+    Slow,
+}
+
+fn regroup(m: &mut RibManager, to: Move) {
+    let peer = receiver(1);
+    let policy = |default_action| {
+        Some(PolicyChain::new(vec![Policy {
+            entries: vec![],
+            default_action,
+        }]))
+    };
+    match to {
+        Move::Deny | Move::Permit => {
+            let (reply, mut done) = oneshot::channel();
+            m.handle_update(RibUpdate::ReplacePeerExportPolicy {
+                peer,
+                expected_registration: None,
+                export_policy: policy(if to == Move::Deny {
+                    PolicyAction::Deny
+                } else {
+                    PolicyAction::Permit
+                }),
+                reply,
+            });
+            done.try_recv().unwrap().unwrap();
+        }
+        Move::DenyTogether => {
+            let (reply, mut done) = oneshot::channel();
+            let gid = m.grouped_member_of(peer).unwrap();
+            let replace = |peers: Vec<PeerId>| {
+                peers
+                    .into_iter()
+                    .map(|peer| crate::update::PeerExportPolicyReplacement {
+                        peer,
+                        export_policy: policy(PolicyAction::Deny),
+                        original_registration: None,
+                    })
+                    .collect()
+            };
+            let members = m.group_ribs[&gid].members.iter().copied().collect();
+            m.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+                replacements: replace(members),
+                reply,
+            });
+            // The members the batch hands back follow one command at a time.
+            let mut pending = done.try_recv().unwrap().unwrap();
+            let mut cost = None;
+            while !pending.is_empty() {
+                let (reply, mut done) = oneshot::channel();
+                m.handle_update(RibUpdate::ApplyPacedExportPolicies {
+                    replacements: replace(pending),
+                    cost,
+                    reply,
+                });
+                let outcome = done.try_recv().unwrap().unwrap();
+                (pending, cost) = (outcome.pending, outcome.cost);
+            }
+        }
+        Move::Slow => m.handle_update(RibUpdate::PeerSlowState {
+            peer,
+            session_id: 1,
+            slow: true,
+        }),
+    }
+}
+
+#[test]
+fn regroup_of_a_behind_member_delivers_its_missed_withdrawals() {
+    for shape in SHAPES {
+        for loss in [Loss::Departure, Loss::Withdrawal, Loss::Retag] {
+            for (to, proof) in [Move::Deny, Move::Permit, Move::DenyTogether, Move::Slow]
+                .into_iter()
+                .flat_map(|to| [(to, true), (to, false)])
+            {
+                let (mut m, mut rx, mut held, _founder) = member_with_hidden_routes(shape);
+                let peer = receiver(1);
+                if !proof {
+                    m.pending_group_admitted.set_test_daemon_limit(0);
+                }
+                let writer = m.outbound_peers[&peer].clone();
+                let full: Vec<_> =
+                    std::iter::from_fn(|| writer.clone().try_reserve_owned().ok()).collect();
+                let group = m.grouped_member_of(peer);
+                lose(&mut m, loss);
+                assert!(m.dirty_peers.contains(&peer), "{shape:?} {loss:?}");
+                let before = held.clone();
+                let recorded = m.pending_group_admitted.get(&peer).is_some();
+                regroup(&mut m, to);
+                assert_ne!(m.grouped_member_of(peer), group, "{shape:?} {to:?}");
+                drop(full);
+                drain_resync_ticks(&mut m);
+                let mut withdrawn = deliver(&mut rx, &mut held);
+                assert!(!m.dirty_peers.contains(&peer));
+                let visible = match (to, shape.rs) {
+                    (Move::Deny | Move::DenyTogether, _) => VISIBLE..VISIBLE,
+                    (_, true) => NEVER_HELD..VISIBLE,
+                    // THIRD's changed routes still win where nothing hides them.
+                    (_, false) => 0..VISIBLE,
+                };
+                assert_eq!(
+                    held.keys().copied().collect::<BTreeSet<_>>(),
+                    visible.map(|n| prefixes(n)[0]).collect(),
+                    "{shape:?} {loss:?} {to:?} proof {proof}"
+                );
+                // Without that record, see the forced refresh above.
+                if recorded {
+                    withdrawn.sort_unstable();
+                    let missed: Vec<_> = before
+                        .into_keys()
+                        .filter(|prefix| !held.contains_key(prefix))
+                        .collect();
+                    assert_eq!(withdrawn, missed, "{shape:?} {loss:?} {to:?}");
+                }
+            }
+        }
     }
 }
