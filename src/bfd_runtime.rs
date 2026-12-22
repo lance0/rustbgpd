@@ -152,28 +152,23 @@ impl BfdStateChange {
     /// any real transition into `Down`/`AdminDown`, including a session that
     /// never reached `Up` (e.g. an `Init` handshake timeout). Non-strict mode
     /// follows RFC 5882 §4.2's "transitions from Up to Down": an `Init`→`Down`
-    /// handshake timeout is not a teardown. A real `Down`→`Down` ending the
-    /// remote administrative permit also restores coupling (§4.1). A level
-    /// ack (`previous == None`) never tears BGP down.
+    /// handshake timeout is not a teardown. A level ack (`previous == None`)
+    /// never tears BGP down.
     #[must_use]
     pub fn is_genuine_down(&self, strict: bool) -> bool {
         matches!(
             self.state,
             rustbgpd_bfd::SessionState::Down | rustbgpd_bfd::SessionState::AdminDown
         ) && !self.remote_admin_down
-            && self.previous.is_some_and(|previous| {
-                strict
-                    || previous == rustbgpd_bfd::SessionState::Up
-                    || (previous == self.state && previous == rustbgpd_bfd::SessionState::Down)
-            })
+            && self
+                .previous
+                .is_some_and(|previous| strict || previous == rustbgpd_bfd::SessionState::Up)
     }
 }
 
 /// A retry may pass through Init without restoring BGP's permit. Keep the
 /// origin of an undelivered loss until `Up`, remote `AdminDown` or a new
 /// revision resolves it, and deliver it as the pending change's edge.
-/// Composing arbitrary edges instead would turn Down→Init→Down into a
-/// spurious Down→Down administrative-cause change.
 struct PendingBfdChange {
     latest: BfdStateChange,
     loss_from: Option<rustbgpd_bfd::SessionState>,
@@ -841,9 +836,10 @@ fn random_discriminator() -> u32 {
 
 /// Whether a received packet changed the operator-visible BFD snapshot.
 ///
-/// Remote `AdminDown` assertion and clear can both be cause-only Down→Down
-/// changes, so comparing the local RFC 5880 state alone would leave the status
-/// watch stale even though the BGP coupling observed the new cause.
+/// A remote `AdminDown` that arrives while the session is already `Down`
+/// changes only the cause, so comparing the local RFC 5880 state alone would
+/// leave the status watch stale even though the BGP coupling observed the new
+/// cause.
 #[cfg(any(test, target_os = "linux"))]
 fn operator_status_changed(
     before_state: rustbgpd_bfd::SessionState,
@@ -6080,17 +6076,6 @@ bfd = {{ profile = "p" }}
             // second failure for a non-strict peer.
             tx.send(change(Some(Init), Down));
             assert!(!rx.try_recv().unwrap().is_genuine_down(false));
-        }
-
-        #[test]
-        fn a_bfd_remote_administrative_permit_ending_while_down_tears_down_bgp() {
-            let (tx, mut rx) = state_change_channel();
-            let mut administrative = change(Some(SessionState::Down), SessionState::Down);
-            administrative.remote_admin_down = true;
-            tx.send(administrative);
-            assert!(rx.try_recv().unwrap().permits_bgp());
-            tx.send(change(Some(SessionState::Down), SessionState::Down));
-            assert!(rx.try_recv().unwrap().is_genuine_down(false));
         }
 
         #[tokio::test]
