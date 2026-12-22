@@ -39,8 +39,8 @@ All but `Settles` are invariants. The fields `dumped`, `hollow`, `lost` and `pas
 
 | Run | Events | Distinct states |
 |---|---|---|
-| `configured-neighbor` | 3, of every kind | 564,224 |
-| `range-member` | 4, of every kind | 506,583 |
+| `configured-neighbor` | 3, of every kind | 564,108 |
+| `range-member` | 4, of every kind | 506,581 |
 | `full-mailbox` | 4: arriving and lost connections, a full RIB mailbox | 3,055,659 |
 | `late-answers` | 4: arriving and lost connections, answers that come too late | 1,544,053 |
 | `configured-neighbor-settles`, `range-member-settles` | as the first two, for `Settles` | the same |
@@ -110,7 +110,7 @@ Manager functions are in `src/peer_manager`, session functions in `crates/transp
 
 ## What the model leaves out
 
-- A session that cannot answer the manager because its own messages wait for a full RIB mailbox. It refuses at once, and the manager then keeps an open candidate out, or replaces a session it had read as Idle, even if that session has come up since.
+- A session that cannot answer the manager because its own messages wait for a full RIB mailbox. It refuses at once, and the manager then keeps an open candidate out, or replaces a session it had read as Idle, even if that session has come up since. A session that only fails to answer in time is kept, and that is in the model.
 - Real time. The manager's calls wait up to 500 ms, a candidate for its verdict 10 s; the model lets each end early at any point.
 - What decides a collision. The comparison of BGP Identifiers and AS numbers is one unknown that stays the same; the [session model](../fsm/README.md) covers the exchange itself.
 - Families, End-of-RIB per family and long-lived retention: see the [graceful restart model](../gr/README.md). The neighbor here has one table, announced once for each session.

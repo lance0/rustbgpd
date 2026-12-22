@@ -101,16 +101,18 @@ Fall(x, i, how) ==
     IN IF x.ses[i].st = "idle" THEN x ELSE Note(z, "idle", i, 0)
 
 \* The task ends. A PeerUp the mailbox never took is dropped, and only the ends
-\* behind it are still delivered (hand_off_rib_backlog).
+\* behind it are still delivered. Every end that is delivered then is a late one
+\* (hand_off_rib_backlog).
 Ends(m) == m.k \in {"down", "gr"}
+Late(q) == [k \in DOMAIN q |-> [q[k] EXCEPT !.late = @ \/ Ends(q[k])]]
 HandOff(held, i) ==
     IF ~Rule("hand-off") THEN <<>>
     ELSE IF \E n \in DOMAIN held : held[n].k = "up"
     THEN LET n == CHOOSE n \in DOMAIN held : held[n].k = "up" /\ \A k \in 1..n - 1 : held[k].k # "up"
              ends == SelectSeq(SubSeq(held, n, Len(held)), Ends)
              own == IF \E k \in DOMAIN ends : ends[k].i = i THEN ends ELSE Append(ends, Msg("down", i, 0, TRUE))
-         IN SubSeq(held, 1, n - 1) \o [k \in DOMAIN own |-> [own[k] EXCEPT !.late = TRUE]]
-    ELSE held
+         IN Late(SubSeq(held, 1, n - 1) \o own)
+    ELSE Late(held)
 Exit(x, i) ==
     LET y == IF x.ses[i].st = "up" THEN [Send(x, i, Msg("down", i, 0, TRUE)) EXCEPT !.ses[i].fin = "down"] ELSE x
     IN [y EXCEPT !.ses[i].st = "gone", !.ses[i].cmd = <<>>, !.ses[i].held = HandOff(@, i),
@@ -184,10 +186,11 @@ Resolve ==
 Back ==
     /\ Doing("back") /\ Answers(s.m.pri)
     /\ Step("Back", IF Range /\ ~Alive(s, s.m.pri) THEN Popped ELSE Promote(Popped))
-\* No answer in time: the primary stays and the candidate is closed.
+\* No answer in time: the primary stays, and the candidate or the new connection
+\* is closed.
 NoAnswer ==
-    /\ \E t \in {"resolve", "back", "sync", "take", "end", "accept"} : Doing(t)
-    /\ Event("timeout", "NoAnswer", IF Top.t = "accept" THEN Popped ELSE DropCand(Popped))
+    /\ \E t \in {"resolve", "back", "sync", "take", "end", "accept", "recheck"} : Doing(t)
+    /\ Event("timeout", "NoAnswer", IF Top.t \in {"accept", "recheck"} THEN Popped ELSE DropCand(Popped))
 
 Sync ==   \* sync_promotion_candidate
     /\ Doing("sync")
