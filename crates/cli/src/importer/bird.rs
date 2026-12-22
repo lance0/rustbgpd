@@ -194,6 +194,8 @@ struct BgpAcc {
     ipv6_limit: Option<FamilyLimit>,
     auth_present: bool,
     admin_down: Option<bool>,
+    /// At least one source channel block or statement named an unsupported family.
+    unsupported_channel: bool,
 }
 
 enum Frame {
@@ -383,6 +385,12 @@ fn bgp_open(model: &mut Model, acc: &mut BgpAcc, line: usize, header: &str) -> F
             Frame::Channel(true)
         }
         _ => {
+            if matches!(
+                words.first().copied(),
+                Some("ipv4" | "ipv6" | "vpn4" | "vpn6" | "flow4" | "flow6")
+            ) {
+                acc.unsupported_channel = true;
+            }
             let guidance = if header.contains("filter") {
                 RPOL_GUIDANCE
             } else if matches!(words.as_slice(), ["ipv4" | "ipv6", ..]) {
@@ -486,12 +494,20 @@ fn bgp_stmt(model: &mut Model, acc: &mut BgpAcc, line: usize, text: &str) {
             &format!("{}: {text}", scope(acc)),
             "set route_server_client = true on the neighbor by hand",
         ),
-        _ => skip(
-            model,
-            line,
-            &format!("{}: {text}", scope(acc)),
-            GENERIC_GUIDANCE,
-        ),
+        _ => {
+            if matches!(
+                words.first().copied(),
+                Some("ipv4" | "ipv6" | "vpn4" | "vpn6" | "flow4" | "flow6")
+            ) {
+                acc.unsupported_channel = true;
+            }
+            skip(
+                model,
+                line,
+                &format!("{}: {text}", scope(acc)),
+                GENERIC_GUIDANCE,
+            );
+        }
     }
 }
 
@@ -583,6 +599,14 @@ fn channel_stmt(model: &mut Model, stack: &mut [Frame], ipv6: bool, line: usize,
 }
 
 fn finalize_bgp(model: &mut Model, acc: BgpAcc) {
+    if acc.families.is_empty() && acc.unsupported_channel {
+        model.warnings.push(format!(
+            "{}: source names no supported ipv4/ipv6 unicast channel; rustbgpd enables default \
+             families when `families` is omitted — activate the intended families or remove the \
+             peer by hand",
+            scope(&acc)
+        ));
+    }
     if let (Some(keepalive), Some(hold)) = (acc.keepalive, acc.hold_time)
         && u32::from(keepalive) != u32::from(hold) / 3
     {

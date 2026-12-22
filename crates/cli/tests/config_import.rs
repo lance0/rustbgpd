@@ -2692,6 +2692,63 @@ import-policy-list = ["p1"]
 }
 
 #[test]
+fn bird_unsupported_only_channels_warn_about_default_families() {
+    let source = "router id 192.0.2.10;\n\
+                  protocol bgp evpn_only {\n\
+                    local as 65000;\n\
+                    neighbor 192.0.2.1 as 65001;\n\
+                    ipv4 multicast;\n\
+                  }\n";
+    let imported = import_source(SourceFormat::Bird, "bird-unsupported-family.conf", source)
+        .expect("translates");
+    let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid toml");
+    let n = &doc["neighbors"].as_array().expect("neighbors")[0];
+    assert!(n.get("families").is_none(), "{n}");
+    assert!(
+        imported.report.warnings.iter().any(|w| {
+            w.contains("protocol evpn_only")
+                && w.contains("no supported ipv4/ipv6 unicast channel")
+                && w.contains("default families")
+        }),
+        "{:?}",
+        imported.report.warnings
+    );
+    assert_eq!(imported.report.exit_code, 2);
+}
+
+#[test]
+fn gobgp_unsupported_only_afi_safis_warn_about_default_families() {
+    let source = r#"
+[global.config]
+as = 65000
+router-id = "192.0.2.10"
+
+[[neighbors]]
+[neighbors.config]
+neighbor-address = "192.0.2.1"
+peer-as = 65000
+[[neighbors.afi-safis]]
+[neighbors.afi-safis.config]
+afi-safi-name = "l2vpn-evpn"
+"#;
+    let imported = import_source(SourceFormat::Gobgp, "gobgp-unsupported-family.toml", source)
+        .expect("translates");
+    let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid toml");
+    let n = &doc["neighbors"].as_array().expect("neighbors")[0];
+    assert!(n.get("families").is_none(), "{n}");
+    assert!(
+        imported.report.warnings.iter().any(|w| {
+            w.contains("192.0.2.1")
+                && w.contains("no supported ipv4-unicast/ipv6-unicast family")
+                && w.contains("default families")
+        }),
+        "{:?}",
+        imported.report.warnings
+    );
+    assert_eq!(imported.report.exit_code, 2);
+}
+
+#[test]
 fn gobgp_afi_safi_enabled_true_clean_and_false_or_non_bool_warn() {
     let clean = r#"
 [global.config]

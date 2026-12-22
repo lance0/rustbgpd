@@ -277,6 +277,14 @@ fn global(model: &mut Model, source: &str, value: &toml::Value) {
     }
 }
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum FamilySource {
+    #[default]
+    Unspecified,
+    Supported,
+    UnsupportedOnly,
+}
+
 /// Shared shape of `[[neighbors]]` and `[[peer-groups]]` entries.
 /// `header` is the TOML array name, used to line-locate nested skipped
 /// tables (`[neighbors.apply-policy]` vs the global one).
@@ -296,6 +304,7 @@ struct Session {
     max_prefixes_ipv6_unlimited: bool,
     auth_present: bool,
     admin_down: Option<bool>,
+    family_source: FamilySource,
 }
 
 fn session(
@@ -522,6 +531,7 @@ fn afi_safi(
         return;
     };
     let Some(config_val) = table.get("config") else {
+        s.mark_unsupported_family();
         skip_key(
             model,
             source,
@@ -532,6 +542,7 @@ fn afi_safi(
         return;
     };
     let Some(config) = config_val.as_table() else {
+        s.mark_unsupported_family();
         warn_wrong_type(
             model,
             &format!("{label}: afi-safi.config"),
@@ -542,6 +553,7 @@ fn afi_safi(
         return;
     };
     let Some(name_val) = config.get("afi-safi-name") else {
+        s.mark_unsupported_family();
         skip_key(
             model,
             source,
@@ -552,6 +564,7 @@ fn afi_safi(
         return;
     };
     let Some(name) = name_val.as_str() else {
+        s.mark_unsupported_family();
         warn_wrong_type(
             model,
             &format!("{label}: afi-safi.config.afi-safi-name"),
@@ -565,6 +578,7 @@ fn afi_safi(
         "ipv4-unicast" => ("ipv4_unicast", false),
         "ipv6-unicast" => ("ipv6_unicast", true),
         other => {
+            s.mark_unsupported_family();
             skip_key(
                 model,
                 source,
@@ -576,6 +590,7 @@ fn afi_safi(
         }
     };
     s.families.push(family.to_owned());
+    s.family_source = FamilySource::Supported;
     afi_safi_config_extras(model, source, label, name, family, config);
 
     for (key, val) in table {
@@ -727,6 +742,18 @@ fn prefix_limit(
     }
 }
 
+impl Session {
+    fn mark_unsupported_family(&mut self) {
+        if self.family_source != FamilySource::Supported {
+            self.family_source = FamilySource::UnsupportedOnly;
+        }
+    }
+
+    fn has_only_unsupported_families(&self) -> bool {
+        self.family_source == FamilySource::UnsupportedOnly && self.families.is_empty()
+    }
+}
+
 fn neighbor(model: &mut Model, source: &str, idx: usize, value: &toml::Value) {
     let address_label = value
         .get("config")
@@ -735,6 +762,7 @@ fn neighbor(model: &mut Model, source: &str, idx: usize, value: &toml::Value) {
         .unwrap_or("?");
     let label = format!("neighbors[{idx}] ({address_label})");
     let s = session(model, source, "neighbors", &label, value);
+    let only_unsupported = s.has_only_unsupported_families();
     let Some(address) = s.address else {
         model.skips.push(Skip {
             line: None,
@@ -743,6 +771,13 @@ fn neighbor(model: &mut Model, source: &str, idx: usize, value: &toml::Value) {
         });
         return;
     };
+    if only_unsupported {
+        model.warnings.push(format!(
+            "{label}: source afi-safis name no supported ipv4-unicast/ipv6-unicast family; \
+             rustbgpd enables default families (or peer-group families) when `families` is \
+             omitted — activate the intended families or remove the neighbor by hand"
+        ));
+    }
     model.neighbors.push(Neighbor {
         source_line: line_of(source, &address).unwrap_or(0),
         address,
@@ -783,6 +818,7 @@ fn peer_group(model: &mut Model, source: &str, value: &toml::Value) {
         .unwrap_or("?");
     let label = format!("peer-groups ({name_label})");
     let s = session(model, source, "peer-groups", &label, value);
+    let only_unsupported = s.has_only_unsupported_families();
     if s.description.is_some() {
         model.warnings.push(format!(
             "{label}: config.description is not translated for peer groups"
@@ -796,6 +832,13 @@ fn peer_group(model: &mut Model, source: &str, value: &toml::Value) {
         });
         return;
     };
+    if only_unsupported {
+        model.warnings.push(format!(
+            "{label}: source afi-safis name no supported ipv4-unicast/ipv6-unicast family; \
+             rustbgpd enables default families when `families` is omitted — activate the intended \
+             families or remove the peer group by hand"
+        ));
+    }
     model.groups.push(Group {
         name,
         parent_group: None,
