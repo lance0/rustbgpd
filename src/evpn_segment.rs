@@ -533,9 +533,9 @@ struct SegmentRuntime {
     /// startup, election, and snapshot reapplication all skip it, so a
     /// SIGHUP/runtime snapshot republish cannot resurrect the routes.
     drained_esis: Arc<BTreeSet<EthernetSegmentIdentifier>>,
-    /// Resolved `[[ethernet_segments]].interface` bindings in the
-    /// committed config (ADR-0085 decision 1) — mirrored from the
-    /// binding watch. Bound-ness gates bias eligibility (decision 5:
+    /// Resolved `[[ethernet_segments]].interface` bindings (ADR-0085
+    /// decision 1) of the committed config and of segments that an apply
+    /// is adding — mirrored from the binding watch. Bound-ness gates bias eligibility (decision 5:
     /// unbound segments have unknowable AC health), and the bound
     /// link name is the port handle the single-active AC gate ships
     /// to the dataplane.
@@ -1300,8 +1300,9 @@ async fn drain_segment_state(
 
 /// The converger seeds Link drain and publishes the binding of a newly bound
 /// ES before the ES itself. The biased segment branch must observe both; a
-/// subsequent undrain must observe the committed binding before it originates. Apply transitions rather than assigning the set so
-/// an existing ES's pending drain still withdraws its owned routes.
+/// subsequent undrain must observe the committed binding before it originates.
+/// Apply transitions rather than assigning the set so an existing ES's pending
+/// drain still withdraws its owned routes.
 async fn refresh_segment_dependencies(
     runtime: &mut SegmentRuntime,
     by_esi: &mut HashMap<EthernetSegmentIdentifier, SegmentState>,
@@ -6111,6 +6112,8 @@ mod tests {
         coordinator: Arc<std::sync::Mutex<rustbgpd_evpn::EvpnRuntimeCoordinator>>,
         lock: Arc<tokio::sync::Mutex<()>>,
         drain: crate::evpn_es_drain::EvpnEsDrainState,
+        /// The bindings that the link coordinator would see.
+        committed: watch::Receiver<EsLinkBindings>,
     }
 
     impl HeldApply {
@@ -6145,6 +6148,7 @@ mod tests {
                 commit: tokio::sync::Notify::new(),
                 failure,
             });
+            let (committed_tx, committed) = watch::channel(actor.bindings.borrow().clone());
             let apply = Arc::new(
                 EvpnRuntimeReloadApply::new(
                     coordinator.clone(),
@@ -6152,7 +6156,8 @@ mod tests {
                     held.clone(),
                     baseline.clone(),
                 )
-                .with_es_link_bindings_publisher(Arc::new(actor.bindings.clone())),
+                .with_es_link_bindings_publisher(Arc::new(committed_tx))
+                .with_segment_link_bindings_publisher(actor.bindings.clone()),
             );
             Self {
                 apply,
@@ -6160,6 +6165,7 @@ mod tests {
                 coordinator,
                 lock,
                 drain,
+                committed,
             }
         }
     }
@@ -6221,6 +6227,7 @@ mod tests {
             coordinator,
             lock,
             drain,
+            committed,
         } = HeldApply::new(&actor, &baseline, None);
         let apply_task = apply.clone();
         let applying = tokio::spawn(async move { apply_task.apply_config(&candidate).await });
@@ -6232,7 +6239,11 @@ mod tests {
         assert_eq!(
             actor.bindings.borrow()[&esi(2)].interface,
             "es1",
-            "the binding precedes the segment"
+            "the actor's binding precedes the segment"
+        );
+        assert!(
+            !committed.borrow().contains_key(&esi(2)),
+            "binding is not committed yet"
         );
 
         // Both the seed and candidate are queued while the actor is held.
@@ -8257,6 +8268,7 @@ mod tests {
                 ["es1"],
                 "before the commit"
             );
+            assert_eq!(*rig.committed.borrow(), before, "before the commit");
 
             let undone = matches!(failure, Some(DaemonEvpnRuntimeConvergeError::Failed(_)));
             if undone {
@@ -8265,6 +8277,11 @@ mod tests {
             }
             rig.held.commit.notify_one();
             assert_eq!(applying.await.unwrap().is_err(), failure.is_some());
+            if failure.is_some() {
+                assert_eq!(*rig.committed.borrow(), before);
+            } else {
+                assert_eq!(*rig.committed.borrow(), *actor.bindings.borrow());
+            }
             answer_for(&mut actor, Duration::from_secs(40), &[]).await;
             if undone {
                 assert_eq!(suppressed_on_shared_bridge(&actor), Vec::<&str>::new());
