@@ -6040,8 +6040,8 @@ impl RibManager {
     ///
     /// The lane is closed, and nothing is read ahead, while any owner
     /// counts or holds queued primaries: an armed expiry cutoff, a captured
-    /// first-group commit frontier, a first-group build with its deferred
-    /// intents or retained session end, a staged release delivery, an owed
+    /// first-group commit frontier, any first-group work except a single-best
+    /// founder scanning without a writer or intents, a staged release delivery, an owed
     /// ORR rebuild, or an admitted route batch that has not finished. At the
     /// drain and receive seams it also stays closed until the head has been
     /// admitted once since the last overtake.
@@ -6074,7 +6074,10 @@ impl RibManager {
                 self.first_group_held_head,
                 first_group_order::HeldHead::Primary
             )
-            || self.first_group_build.is_some()
+            || self
+                .first_group_build
+                .as_ref()
+                .is_some_and(|job| !job.allows_overtake())
             || !self.first_group_deferred_intents.is_empty()
             || self.session_end_retained()
             || self.first_group_replay_due()

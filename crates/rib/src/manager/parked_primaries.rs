@@ -28,6 +28,8 @@
 //!   holds one of its prefixes. Such a message resets that table, which can
 //!   withdraw the winning path for the prefix without naming it, and a
 //!   receiver would then see a different UPDATE sequence.
+//!   A reset of a BGP-LS supplier can change ORR selection across prefixes,
+//!   so it also blocks passage.
 //!
 //! The set ahead of a parked message only shrinks (the head leaves, or
 //! returns unchanged), and a session's table gains a prefix only through its
@@ -91,9 +93,8 @@ const _: () = assert!(
         && crate::ingest_budget::FLEET_INGEST_ROUTES <= INSPECT_WORK_PER_SEAM
         && crate::ingest_budget::FLEET_INGEST_ROUTES <= PARK_ROW_LIMIT
 );
-/// Sessions with a parked `PeerUp` or `PeerDown` that a candidate is checked
-/// against, at [`OVERTAKE_ROWS`] lookups each. With more of them parked,
-/// nothing passes until they drain.
+/// Sessions whose tables a candidate can probe, at [`OVERTAKE_ROWS`]
+/// lookups each. No probes are needed if every reset is a fresh `PeerUp`.
 pub(super) const RESET_SESSIONS_LIMIT: usize = 64;
 
 /// What a parked message is to the messages behind it.
@@ -186,6 +187,8 @@ enum Indexed {
     No,
     /// Its session, kind and row count are counted. Its rows are not hashed.
     Counted,
+    /// Counted reset that prevents skipping the table checks.
+    ProbeReset,
     /// Counted, and its rows are in the prefix index.
     Hashed,
     /// Counted as a barrier and nothing else: a kind off the allowlist, a
@@ -226,6 +229,8 @@ struct Ahead {
     sessions: FastMap<PeerId, usize>,
     /// Counted `PeerUp` and `PeerDown` messages, by session.
     resets: FastMap<PeerId, usize>,
+    /// Number of reset messages not proven to be fresh registrations.
+    probe_resets: usize,
     /// Refreshes can mix with independent route input, not with the
     /// bring-up/teardown lane. Both still count against their own session.
     refreshes: usize,
@@ -249,8 +254,16 @@ fn forget<K: std::hash::Hash + Eq>(counts: &mut FastMap<K, usize>, key: &K) {
 }
 
 impl Ahead {
-    /// Count `update` for the messages behind it. Returns `false` when it
-    /// is a barrier, which is counted as nothing else.
+    /// One uncertain reset keeps the whole run on the ordinary proof.
+    fn tables_to_probe(&self) -> usize {
+        if self.probe_resets == 0 {
+            0
+        } else {
+            self.resets.len()
+        }
+    }
+
+    /// Count `update` for the messages behind it.
     ///
     /// Session context is passable only as staging for a session that has
     /// not registered: `live` says whether the session it names is
@@ -261,8 +274,9 @@ impl Ahead {
         &mut self,
         update: &RibUpdate,
         shape: RouteInput,
+        ribs: &HashMap<PeerId, AdjRibIn>,
         live: &impl Fn(PeerId, u64) -> bool,
-    ) -> bool {
+    ) -> Indexed {
         match classify(update, shape) {
             Parked::Routes {
                 peer,
@@ -280,6 +294,17 @@ impl Ahead {
                 self.session_changes += 1;
                 *self.sessions.entry(peer).or_default() += 1;
                 *self.resets.entry(peer).or_default() += 1;
+                // No table (including GR retention), no earlier queued
+                // routes to populate it, and the session count prevents
+                // later routes of this peer from getting ahead of PeerUp.
+                // Keep the reset in the map: later context must still fence.
+                if !matches!(operation(update), RibUpdate::PeerUp { .. })
+                    || self.parked_rows != 0
+                    || ribs.contains_key(&peer)
+                {
+                    self.probe_resets += 1;
+                    return Indexed::ProbeReset;
+                }
             }
             Parked::Context(peer, session)
                 if !live(peer, session) && !self.resets.contains_key(&peer) =>
@@ -289,10 +314,10 @@ impl Ahead {
             }
             Parked::Context(..) | Parked::Barrier => {
                 self.barriers += 1;
-                return false;
+                return Indexed::Barrier;
             }
         }
-        true
+        Indexed::Counted
     }
 
     /// Undo [`Self::count`] of a message that was not a barrier.
@@ -366,7 +391,7 @@ impl Ahead {
         self.barriers == 0
             && (1..=OVERTAKE_ROWS).contains(&(announced.len() + withdrawn.len()))
             && !self.sessions.contains_key(&peer)
-            && self.resets.len() <= RESET_SESSIONS_LIMIT
+            && self.tables_to_probe() <= RESET_SESSIONS_LIMIT
     }
 
     /// Whether `update`, which [`Self::could_pass`], shares no prefix with a
@@ -392,15 +417,19 @@ impl Ahead {
         {
             return (false, 0);
         }
+        if self.probe_resets == 0 {
+            return (true, 0);
+        }
         let held = self.resets.keys().any(|reset| {
             ribs.get(reset).is_some_and(|rib| {
-                prefixes(announced, withdrawn)
-                    .any(|prefix| rib.iter_prefix(&prefix).next().is_some())
+                rib.bgpls_len() != 0
+                    || prefixes(announced, withdrawn)
+                        .any(|prefix| rib.iter_prefix(&prefix).next().is_some())
             })
         });
         (
             !held,
-            self.resets.len() * (announced.len() + withdrawn.len()),
+            self.tables_to_probe() * (announced.len() + withdrawn.len()),
         )
     }
 }
@@ -561,6 +590,10 @@ impl ParkedPrimaries {
         match entry.indexed {
             Indexed::No => self.uncounted -= 1,
             Indexed::Counted => self.ahead.uncount(&entry.update, entry.shape),
+            Indexed::ProbeReset => {
+                self.ahead.probe_resets -= 1;
+                self.ahead.uncount(&entry.update, entry.shape);
+            }
             Indexed::Hashed => {
                 self.ahead.unhash(&entry.update, entry.shape);
                 self.ahead.uncount(&entry.update, entry.shape);
@@ -575,7 +608,12 @@ impl ParkedPrimaries {
     /// Uncounted entries are a run at the head (returned heads) and a run
     /// at the tail (the newest messages), so only those two runs are
     /// visited: the cost is the entries counted, not the deque's length.
-    fn count_parked(&mut self, keep: usize, live: &impl Fn(PeerId, u64) -> bool) {
+    fn count_parked(
+        &mut self,
+        keep: usize,
+        ribs: &HashMap<PeerId, AdjRibIn>,
+        live: &impl Fn(PeerId, u64) -> bool,
+    ) {
         if self.uncounted <= keep {
             return;
         }
@@ -596,11 +634,7 @@ impl ParkedPrimaries {
             #[cfg(test)]
             COUNT_VISITS.set(COUNT_VISITS.get() + 1);
             let entry = &mut self.entries[at];
-            entry.indexed = if self.ahead.count(&entry.update, entry.shape, live) {
-                Indexed::Counted
-            } else {
-                Indexed::Barrier
-            };
+            entry.indexed = self.ahead.count(&entry.update, entry.shape, ribs, live);
             self.uncounted -= 1;
         }
     }
@@ -618,7 +652,7 @@ impl ParkedPrimaries {
         live: &impl Fn(PeerId, u64) -> bool,
         work: &mut usize,
     ) -> bool {
-        self.count_parked(1, live);
+        self.count_parked(1, ribs, live);
         let ahead = self.entries.len() - 1;
         for entry in self.entries.iter_mut().take(ahead) {
             // A long run of refreshes needs no prefix checks. Once the
@@ -652,7 +686,7 @@ impl ParkedPrimaries {
             return true;
         };
         // Worst case: every row of the tail against every reset session.
-        let probes = self.ahead.resets.len() * route_rows(&tail.update, tail.shape);
+        let probes = self.ahead.tables_to_probe() * route_rows(&tail.update, tail.shape);
         if *work > 0 && *work + probes > INSPECT_WORK_PER_SEAM {
             return false;
         }
@@ -693,7 +727,7 @@ impl ParkedPrimaries {
         // A previously admitted owner can return a head while a candidate
         // waits. Restore the head's counts before checking which lane applies.
         if self.candidate.is_some() || self.tail_pending {
-            self.count_parked(1, live);
+            self.count_parked(1, ribs, live);
             if !large_table && self.crosses_refresh() {
                 return 0;
             }
@@ -712,7 +746,7 @@ impl ParkedPrimaries {
             if self.entries.len() >= PARK_LIMIT || rx.is_empty() {
                 break;
             }
-            self.count_parked(0, live);
+            self.count_parked(0, ribs, live);
             if self.ahead.barriers > 0
                 || (self.crosses_refresh() && (!large_table || self.ahead.session_changes != 0))
                 || self.ahead.parked_rows >= PARK_ROW_LIMIT
