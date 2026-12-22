@@ -1199,7 +1199,9 @@ a second for a peer with its own export policy. Served at each boundary
   the restored one during a rollback). A neighbor held down by BFD has its
   session replaced but not started until BFD is Up. The third crash in ten
   minutes latches the neighbor. A max-prefix breach stops the session and
-  latches the neighbor. An OPEN collision is resolved.
+  latches the neighbor. An OPEN collision is resolved. The exception is a
+  crash during the rollback of a change to that neighbor's import policy,
+  listed below.
 
 The bound is on what a boundary takes from each queue, not on what a served
 event's handler drains: session up and down events are taken whole, and a
@@ -1216,6 +1218,10 @@ These still wait until the walk or rollback has ended:
 - The removal of a dynamic neighbor whose session went idle or whose task
   ended. It stays in the peer table, so a rollback can restore it, and is
   removed right after.
+- The replacement of a static neighbor whose session task crashed while its
+  changed import policy was being rolled back. Only the session that ran the
+  rejected policy can show that the prior one is back, so it is replaced
+  right after the rollback, on the prior policy.
 - During a SIGHUP reload, a BFD Up and every other BFD change that would
   release a held session: the session is started once the reload has
   committed or rolled back. A policy change made over gRPC serves BFD Up
