@@ -321,10 +321,13 @@ impl LaunchIdentity {
             .map_err(PublishError::ordinary)?;
         let raw = Entry::fixed(Arc::clone(&pending), RAW_FILE_NAME);
         let metadata = Entry::fixed(Arc::clone(&pending), METADATA_FILE_NAME);
+        // This syncs the locator directory. An earlier process may have stopped
+        // between the unlink of its locator and the sync, and a locator that
+        // comes back after a power failure needs its journal.
+        locator.cleanup_stage().map_err(PublishError::ordinary)?;
         cleanup_locator_absent_residue_pinned(&pending).map_err(PublishError::ordinary)?;
         raw.cleanup_stage().map_err(PublishError::ordinary)?;
         metadata.cleanup_stage().map_err(PublishError::ordinary)?;
-        locator.cleanup_stage().map_err(PublishError::ordinary)?;
 
         let raw_identity = raw
             .publish_with(raw_bytes, PublishRole::Raw, &mut step)
@@ -1992,6 +1995,35 @@ log_format = "json"
         assert!(!failed);
         assert!(!cleanup.unwrap().cleanup());
         assert!(!fixture.metadata.exists() && !fixture.raw.exists());
+    }
+
+    /// A process killed after it unlinked the locator leaves an unlink that a
+    /// power failure can still undo. The locator would then name a journal
+    /// that is gone, and boot would refuse to start.
+    #[test]
+    fn publication_syncs_the_absent_locator_before_it_removes_residue() {
+        let fixture = fixture();
+        fixture
+            .launch
+            .publish(&fixture.state, "deploy-1", 9, &fixture.prior)
+            .unwrap();
+        fs::remove_file(fixture.launch.locator_path()).unwrap();
+        // The step that syncs the locator directory fails on this name.
+        let mut stage = fixture.launch.locator_path().into_os_string();
+        stage.push(".tmp");
+        fs::create_dir(&stage).unwrap();
+
+        fixture
+            .launch
+            .publish(&fixture.state, "deploy-2", 9, &fixture.prior)
+            .unwrap_err();
+        assert!(fixture.metadata.exists() && fixture.raw.exists());
+
+        fs::remove_dir(&stage).unwrap();
+        fixture
+            .launch
+            .publish(&fixture.state, "deploy-2", 9, &fixture.prior)
+            .unwrap();
     }
 
     #[test]

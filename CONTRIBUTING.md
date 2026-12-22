@@ -134,6 +134,10 @@ The recipes intentionally expose their direct commands:
   [model of when one neighbor may run](formal/neighbor-run-state/README.md)
   with TLC: enable and disable, prefix-limit stops, BFD and reload rollback.
   It is also optional, requires Java and takes about a minute.
+- `just check-config-transaction` checks the
+  [config transaction model](formal/config-transaction/README.md) with TLC:
+  commit-confirm, the restart journal and failures at any step. It is also
+  optional, requires Java and takes about two minutes.
 - `just test-ignored` runs the `#[ignore]`d receipts that need no privileges,
   extra environment, or release build: the RIB sizing harnesses, the extended
   update-group fault corpus, the policy-set allocation receipts, the
