@@ -35,7 +35,11 @@ Expected signals:
 - `rbgp evpn instances` lists each configured VNI, its L2 dataplane
   `readiness=ready|not-ready|unbound|unknown`, and
   `originated-local-macs=N`. A `not-ready` row includes the readiness
-  probe reason. `remote-route-drops=[ethernet_tag_mismatch=N]` means remote
+  probe reason. A reason that starts with `BUM:` means that a CE port may
+  duplicate or lose flooded frames. Known unicast and the instance's routes
+  are not affected. See
+  [which VLANs share each CE port](../reference/configuration.md#bum-flooding-on-vlan-aware-bridges).
+  `remote-route-drops=[ethernet_tag_mismatch=N]` means remote
   Type 2, Type 3 or EAD-per-EVI routes for that VNI carry another Ethernet
   Tag and are not programmed; check that every PE uses the same tag for the
   broadcast domain. A VLAN-aware bundle member also shows

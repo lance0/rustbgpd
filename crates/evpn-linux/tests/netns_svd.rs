@@ -1368,6 +1368,7 @@ async fn check_vlan_bum() {
         assert_eq!(report.instance_status.len(), 2);
         assert_eq!(report.bum_enforcement.len(), 2);
         for row in &report.instance_status {
+            assert!(row.bridge_mac.is_some(), "{row:?}");
             // VLAN 20 forwards there, so only VLAN 10 is at fault.
             if matches!(generation, 1 | 3) && row.vni == vni(100) {
                 assert_eq!(row.state, InstanceState::NotReady);

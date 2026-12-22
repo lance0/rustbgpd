@@ -738,8 +738,9 @@ pub struct InstanceDataplaneStatus {
     /// states; empty for `Ready` and `Unbound`.
     pub message: Option<String>,
     /// Linux bridge MAC address if known. `Some` only when the
-    /// dataplane has observed a `Ready` bridge with a captured
-    /// MAC; `None` for `NotReady` / `Unbound` rows or when the
+    /// bridge and VXLAN binding passed its probe, also if the row is
+    /// `NotReady` for a BUM enforcement failure alone. `None` if the
+    /// binding is not ready, for `Unbound` rows, or when the
     /// bridge has no link-layer address attached. Surfaced through
     /// the report (rather than reaching into the dataplane's
     /// `LinkCache`) so the SVI-MAC origination path stays on the
@@ -762,8 +763,8 @@ pub enum InstanceState {
     /// of this instance's owned rows. A failed inventory does not trigger
     /// cleanup. See [`InstanceDataplaneStatus::message`] for the mismatch
     /// or `not yet probed` if the current binding has no observed verdict.
-    /// A VLAN BUM enforcement failure also reports `NotReady` and
-    /// withholds the SVI MAC, but does not invalidate the FDB binding.
+    /// A VLAN BUM enforcement failure also reports `NotReady`, but does not
+    /// invalidate the FDB binding or withhold the SVI MAC.
     NotReady,
     /// Instance has `bridge = None` — never enters the dataplane
     /// reconcile loop. Visible via `ListEvpnInstances` but inert.

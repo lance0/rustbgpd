@@ -950,8 +950,6 @@ const MAX_MISSED_READS: u8 = 3;
 /// blocked before the daemon warns, and the least time between two warnings.
 const HIDDEN_PORT_PASSES: u32 = 3;
 const HIDDEN_PORT_WARN_INTERVAL: Duration = Duration::from_mins(10);
-/// Rewrites of one port in a row before the daemon warns that it keeps flooding.
-const BUM_REWRITES_BEFORE_WARNING: u32 = 3;
 /// Refused writes in a row after which a port counts as unable to suppress BUM
 /// flooding. The kernel also refuses a port that has just left its bridge. For
 /// that to use up three attempts, the port must leave within a few milliseconds
@@ -8569,10 +8567,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         self.state.vlan_bum_failures = failures;
     }
 
-    /// Whether `port` has the `desired` flood flags. A suppressed port that
-    /// floods again gets the first rewrites within a second and counts as
-    /// settled meanwhile. If it keeps flooding, it does not, not even in the
-    /// passes that write: the instance would come and go.
+    /// Whether `port` has the `desired` flood flags. The first write of a plan
+    /// counts at once, because the flags in `snapshot` are older. A port seen
+    /// flooding again does not count until a later pass sees it suppressed,
+    /// not even if this pass wrote its flags: another program may keep
+    /// turning flooding on.
     fn bum_port_settled(
         &self,
         port: u32,
@@ -8592,18 +8591,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     .flood_flags
                     .contradicts(desired)
             });
-        if !floods || snapshot.link_dump_incomplete {
-            return true;
-        }
-        match state.bum_rewrite_counts.get(&port) {
-            Some(&rewrites) => {
-                rewrites <= BUM_REWRITES_BEFORE_WARNING
-                    && !state.bum_permanent_failures.contains_key(&port)
-            }
-            None => applied
-                .iter()
-                .any(|op| op.kind == DataplaneOpKind::SetBumPortFlags { ifindex: port }),
-        }
+        let written = DataplaneOpKind::SetBumPortFlags { ifindex: port };
+        !floods
+            || !state.bum_rewrite_counts.contains_key(&port)
+                && applied.iter().any(|op| op.kind == written)
     }
 
     /// Send a report, dropping it if the daemon-side receiver has gone
@@ -8641,7 +8632,6 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             {
                 row.state = InstanceState::NotReady;
                 row.message = Some(format!("BUM: {reason}"));
-                row.bridge_mac = None;
             }
             if let Some(summary) = by_vni.get(&row.vni) {
                 row.current_apply_failure_count = summary.count;
@@ -9020,7 +9010,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         interface = name,
                         "suppressed bridge port floods again; writing its BUM flood flags again"
                     ),
-                    BUM_REWRITES_BEFORE_WARNING => tracing::warn!(
+                    3 => tracing::warn!(
                         interface = name,
                         "bridge port keeps flooding after repeated BUM flood-flag writes; \
                          another program may be changing its flags"
@@ -12100,9 +12090,8 @@ fn build_instance_status(
             };
             // Bridge MAC is only meaningful when the bridge is Ready
             // and the kernel reported a six-octet link-layer address.
-            // For NotReady / Unbound rows, leave it `None` — the SVI
-            // task uses `state == Ready && bridge_mac == Some(_)` as
-            // the precondition for origination.
+            // For NotReady / Unbound rows, leave it `None`: the SVI
+            // task originates whatever MAC the row has.
             let bridge_mac = if matches!(state, InstanceState::Ready) {
                 probes.bridge_mac(inst.id)
             } else {
@@ -18823,7 +18812,8 @@ mod accepted_probe_tests {
             let row = &report.instance_status[0];
             assert_eq!(row.vni, vni(100));
             assert_eq!(row.state == InstanceState::Ready, ready, "{row:?}");
-            assert_eq!(row.bridge_mac, ready.then(Self::mac));
+            // Flooding against the role never withdraws the SVI MAC.
+            assert_eq!(row.bridge_mac, Some(Self::mac()));
             report
         }
 
@@ -18925,19 +18915,19 @@ mod accepted_probe_tests {
         };
         f.pass(true).await;
         flood(&f);
-        f.pass(true).await;
+        f.pass(false).await;
         let due = f.actor.state.bum_rewrite.next_due_for(7).unwrap();
         flood(&f);
         f.stale(true);
-        f.pass(true).await;
+        f.pass(false).await;
         assert_eq!(f.actor.state.bum_rewrite.next_due_for(7), Some(due));
         tokio::time::advance(Duration::from_secs(10)).await;
-        f.pass(true).await;
+        f.pass(false).await;
         let state = &f.actor.state;
         assert!(state.bum_rewrite.next_due_for(7).unwrap() > state.now_ms());
         f.stale(false);
         tokio::time::advance(Duration::from_secs(10)).await;
-        f.pass(true).await;
+        f.pass(false).await;
         let port = &f.handle.kernel_snapshot().bridge_ports["ce"];
         assert!(
             port.flood_flags
@@ -18988,12 +18978,11 @@ mod accepted_probe_tests {
         }
     }
 
-    /// The state of one instance. Its SVI MAC must follow it.
+    /// The state of one instance. Its SVI MAC stays in any case.
     fn state_of(report: &DataplaneReport, id: u32) -> InstanceState {
         let mut rows = report.instance_status.iter();
         let row = rows.find(|row| row.vni == vni(id)).unwrap();
-        let ready = row.state == InstanceState::Ready;
-        assert_eq!(row.bridge_mac.is_some(), ready, "{row:?}");
+        assert!(row.bridge_mac.is_some(), "{row:?}");
         row.state
     }
 
@@ -19114,15 +19103,14 @@ mod accepted_probe_tests {
         task.abort();
     }
 
-    /// Another program keeps turning flooding on. The instance goes down once
-    /// instead of coming back with every rewrite. One rejoin changes nothing.
+    /// Another program keeps turning flooding on. The instance stays down
+    /// instead of coming back with every rewrite or incomplete list.
     #[tokio::test(start_paused = true)]
     async fn vlan_bum_flags_that_do_not_hold_do_not_flap_the_instance() {
         let mut f = VlanBumFixture::new(false);
         f.pass(true).await;
-        let mut changes = 0;
-        let mut before = InstanceState::Ready;
-        for _ in 0..100 {
+        for i in 0..100 {
+            f.handle.set_link_dump_incomplete(i % 3 == 0);
             f.handle.set_bridge_port_with_flags(
                 "ce",
                 7,
@@ -19131,12 +19119,10 @@ mod accepted_probe_tests {
                     crate::BumPortFlags::allow_all(),
                 ),
             );
-            let state = state_of(&f.run().await, 100);
-            changes += usize::from(state != before);
-            before = state;
+            f.pass(false).await;
             tokio::time::advance(Duration::from_millis(200)).await;
         }
-        assert_eq!((before, changes), (InstanceState::NotReady, 1));
+        f.handle.set_link_dump_incomplete(false);
         tokio::time::advance(Duration::from_secs(10)).await;
         f.run().await;
         f.pass(true).await;

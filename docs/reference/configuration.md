@@ -6082,7 +6082,7 @@ duplicate_mac_detection = { action = "detect", window_seconds = 180, threshold =
 | `local_vtep_ip`       | string   | yes      | --      | Source IP for VXLAN encap on this VTEP |
 | `bridge`              | string   | no       | --      | Linux bridge name for kernel reconciliation. Omit for RR-only deployments. Without `bridge_vlan`, a `Ready` L2VNI requires a non-VLAN-aware bridge with exactly one VXLAN port carrying `nolearning`; with `bridge_vlan`, it requires a traditional `vlan_filtering=1` bridge whose matching VXLAN member carries the configured VLAN |
 | `bridge_vlan`         | u32      | no       | --      | Local Linux bridge VLAN selector (`1..=4094`) for ADR-0089 VLAN-aware bridge attribution. Valid only with `bridge`; this is **not** an EVPN Ethernet Tag (routes use `ethernet_tag`, `0` for `vlan_based` rows), and FDB writes plus AF_BRIDGE local-MAC observations for this instance are scoped with `NDA_VLAN` |
-| `advertise_svi_mac`   | bool     | no       | `false` | Originate a Type 2 route for the bridge's own MAC (RFC 9135 §6.1) when the instance has a Ready bridge report |
+| `advertise_svi_mac`   | bool     | no       | `false` | Originate a Type 2 route for the bridge's own MAC (RFC 9135 §6.1) while the bridge binding is ready |
 | `sticky_macs`         | string[] | no       | `[]`    | MAC addresses whose Type 2 routes carry the RFC 7432 §15.4 sticky bit when they are originated: MACs the local kernel learns, and the SVI MAC under `advertise_svi_mac`. This is not a static FDB and originates nothing by itself; a listed MAC that is never learned locally (and is not the SVI MAC) has no effect (ADR-0056) |
 | `ip_vrf`              | string   | no       | --      | Name of an `[[evpn_ip_vrfs]]` entry to link this L2VNI to (Gate 9 IRB binding) |
 | `apply_aliasing_ecmp` | bool     | no       | `true`  | Program ADR-0059 FDB nexthop groups for multi-homed Type 2 routes (aliasing-ECMP via `NDA_NH_ID` + `NHA_FDB`). Flip to `false` to roll this L2VNI back to single-dst FDB rows at the primary VTEP. Single-homed Type 2 entries are unaffected |
@@ -6135,8 +6135,8 @@ crossings, not to applying a configuration change.
   a collect-metadata / SVD VXLAN member whose VLAN tunnel mapping ties
   that VLAN to the instance VNI. Without `bridge_vlan`, a
   `vlan_filtering=1` bridge remains `NotReady`.
-- `advertise_svi_mac = true` is inert until the instance has a Ready
-  bridge report with a bridge MAC; configs without `bridge` are accepted
+- `advertise_svi_mac = true` is inert until the dataplane reports a working
+  bridge binding with a bridge MAC; configs without `bridge` are accepted
   but originate nothing. When `local_vtep_ip` changes, the daemon's own
   gateway and host MACs do not count as remote sites, even while the old
   routes are being withdrawn. A route injected through the API with a
@@ -6371,12 +6371,13 @@ vote. It loses flooded frames too when the port is suppressed. The daemon
 warns when it first sees this combination. On an unbound port such a VLAN
 prevents suppression.
 
-A refused or unconfirmed action makes the affected instance `NotReady`
-and withdraws its SVI MAC. This does not remove known-unicast FDB rows.
-It lasts as long as the conflict. An instance whose VLAN is on no CE port
-has nothing to suppress and stays `Ready`.
-A confirmed single-active block already stops all frames, so the instance
-keeps its SVI MAC. Observe-only mode also leaves instance readiness alone.
+A refused or unconfirmed action makes the affected instance `NotReady` for
+as long as the conflict lasts. `rbgp evpn instances` shows it as `not-ready`
+with a reason that starts with `BUM:`. The bridge itself still works, so
+the instance keeps its SVI MAC route, its known-unicast FDB rows and its
+routing. An instance whose VLAN is on no CE port has nothing to suppress and
+stays `Ready`. So does one whose port is confirmed blocked by a single-active
+segment, and observe-only mode never changes instance readiness.
 If a read of the kernel's lists is incomplete, a port whose action it does
 not settle keeps its flags and the instance its state until a later read.
 
