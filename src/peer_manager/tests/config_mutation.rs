@@ -135,6 +135,8 @@ async fn compare_with_held_credential(
     let (internal, internal_rx) = mpsc::channel(4);
     manager.rx = incoming;
     manager.internal_rx = Some(internal_rx);
+    // The snapshot of a revert was made when its config was accepted.
+    let accepted = crate::config::AcceptedConfigSnapshot::from_config_for_test(candidate.clone());
     crate::config::credential_read_probe::arm(token, events.clone(), held);
     if case == "diff" {
         // The part of a `config diff` that follows the load off the actor.
@@ -172,7 +174,7 @@ async fn compare_with_held_credential(
             }
         } else {
             InternalCommand::PlanAcceptedTransactionConfig {
-                snapshot: crate::config::AcceptedConfigSnapshot::from_config_for_test(candidate),
+                snapshot: accepted,
                 expected_runtime_snapshot_token: None,
                 read_coordinator: None,
                 restore: true,

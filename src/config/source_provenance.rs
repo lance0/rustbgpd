@@ -567,8 +567,7 @@ impl AcceptedConfigSnapshot {
         // The external-source roster is unchanged, so keep the roots resolved
         // when it was accepted rather than following a later symlink swap,
         // and keep every file protected then.
-        let mut source_limits = config.candidate_source_limits();
-        source_limits.inherit(&self.source_limits);
+        let source_limits = self.source_limits.for_commit(&config);
         Ok(Arc::new(Self {
             source_limits,
             config: Arc::new(config),
@@ -582,9 +581,9 @@ impl AcceptedConfigSnapshot {
     }
 
     /// Derive the snapshot of a config transaction's document. No file that it
-    /// names is read. A new candidate had full validation when it was loaded. A
-    /// revert restores a config that already ran, and must work when a
-    /// credential file of that config is missing or does not answer.
+    /// names is read or looked up. A new candidate had full validation when it
+    /// was loaded. A revert restores a config that already ran, and must work
+    /// when a credential file of that config is missing or does not answer.
     pub(crate) fn derive_toml_without_sources(
         &self,
         content: &str,

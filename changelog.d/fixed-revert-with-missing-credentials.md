@@ -15,3 +15,7 @@
   `/readyz` failed, and the systemd watchdog restarted the daemon after five
   minutes. A new config is still checked with its files before anything changes.
   A revert waits at most ten seconds for such a file system.
+- The neighbor, dynamic-neighbor, policy and peer-group commands no longer wait
+  for a file system that holds a credential file and does not answer. The commit
+  looked up the credential paths, and one waiting commit held up every later
+  config change.

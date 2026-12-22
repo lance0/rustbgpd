@@ -407,7 +407,9 @@ before the peer manager or the bridge gets it: startup, SIGHUP, `diff`, `plan`,
 `apply`, a gNMI `Set` and a history rollback. The comparison and the bridge
 validate only the structure. A gNMI `Set` and the single-object commands cannot
 change a credential field, so the accepted document that they extend is not read
-again either.
+again either. The bridge does not look up credential paths either: a commit
+keeps the protected files of the accepted config, and each candidate load
+resolves the credential paths itself.
 
 A revert restores a config that ran before the transaction, so it goes ahead
 even if that config names a file that is missing now. The alternative is an

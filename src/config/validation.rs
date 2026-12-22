@@ -4805,7 +4805,7 @@ pub(crate) mod credential_read_probe {
         });
     }
 
-    pub(super) fn hold(path: &str) {
+    pub(in crate::config) fn hold(path: &str) {
         PROBE.with(|probe| {
             let mut probe = probe.borrow_mut();
             if probe
