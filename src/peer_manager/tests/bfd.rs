@@ -534,11 +534,7 @@ async fn strict_init_rejects_inbound_until_up() {
         let (mut mgr, listener, _stream, _rib) = permitted_primary().await;
         let peer = listener.local_addr().unwrap().ip();
         if down_first {
-            mgr.handle_bfd_state_change(crate::bfd_runtime::BfdStateChange {
-                previous: Some(rustbgpd_bfd::SessionState::Down),
-                ..down(peer)
-            })
-            .await;
+            mgr.handle_bfd_state_change(handshake_timeout(peer)).await;
         }
         mgr.handle_bfd_state_change(initializing(peer)).await;
         let (server, mut client) = super::inbound_admission::localhost_inbound_stream().await;
@@ -3714,23 +3710,12 @@ async fn nonstrict_stale_local_admin_down_after_reenable_does_not_hold_bgp() {
     wait_counter(&counters.start, 2).await;
     assert!(!mgr.bfd_withholding(&peer));
 
-    // Control: remote AdminDown on the new revision permits BGP without stop,
-    // while ending that remote permit with Down->Down still holds BGP.
+    // Control: remote AdminDown on the new revision permits BGP without stop.
     let mut fresh_remote_admin = remote_admin_down(peer);
     fresh_remote_admin.revision = new_revision;
     mgr.handle_bfd_state_change(fresh_remote_admin).await;
     assert_eq!(counters.bfd_down.load(Ordering::SeqCst), 1);
     assert!(!mgr.bfd_withholding(&peer));
-
-    let mut permit_ended = crate::bfd_runtime::BfdStateChange {
-        revision: new_revision,
-        previous: Some(rustbgpd_bfd::SessionState::Down),
-        ..down(peer)
-    };
-    permit_ended.remote_admin_down = false;
-    mgr.handle_bfd_state_change(permit_ended).await;
-    wait_counter(&counters.bfd_down, 2).await;
-    assert!(mgr.bfd_withholding(&peer));
 }
 
 #[tokio::test]

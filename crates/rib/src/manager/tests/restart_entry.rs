@@ -1,0 +1,463 @@
+//! Entering graceful restart leaves out the routes whose result cannot
+//! change: a prefix with one path, and one another peer already wins.
+//!
+//! `full_restart_entry` re-selects and distributes every retained key, which
+//! is the reference these tests compare with.
+
+use super::exportability::ReusableExactExportEncoder;
+use super::lifecycle::test_peer_up;
+use super::source_departure::selection_work;
+use super::timer_cutoffs::{llgr_end, received, restart};
+use super::*;
+use crate::manager::slice_timing::group_work;
+use rustbgpd_rpki::{VrpEntry, VrpTable};
+
+mod oracle;
+
+const SOURCE: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 1);
+const OTHER: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 2);
+const THIRD: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 3);
+const FAMILY: (Afi, Safi) = (Afi::Ipv4, Safi::Unicast);
+
+fn prefix(row: u32) -> Ipv4Prefix {
+    Ipv4Prefix::new(Ipv4Addr::from(0x0a00_0000 + (row << 8)), 24)
+}
+
+fn client(index: u32) -> Ipv4Addr {
+    Ipv4Addr::from(0xc000_0201 + index)
+}
+
+/// Every field a read or a receiver can see.
+fn seen(route: &Route) -> String {
+    format!(
+        "{} {} {} {} {:?} stale={} llgr={} {:?} {:?}",
+        route.prefix,
+        route.peer,
+        route.path_id,
+        route.next_hop,
+        route.attributes.iter().collect::<Vec<_>>(),
+        route.is_stale,
+        route.is_llgr_stale,
+        route.validation_state,
+        route.aspa_state,
+    )
+}
+
+/// How a receiver's advertisements are chosen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Receives {
+    Winner,
+    AddPath,
+    ClientBest,
+}
+
+fn peer_up(
+    address: Ipv4Addr,
+    session_id: u64,
+    receives: Receives,
+    outbound: mpsc::Sender<OutboundRouteUpdate>,
+) -> RibUpdate {
+    let mut up = test_peer_up(peer_v4(address), session_id, outbound);
+    let RibUpdate::PeerUp {
+        per_client_best,
+        add_path_send_families,
+        ..
+    } = &mut up
+    else {
+        unreachable!()
+    };
+    match receives {
+        Receives::Winner => {}
+        Receives::AddPath => *add_path_send_families = add_path_limits(ipv4_sendable(), 2),
+        Receives::ClientBest => *per_client_best = true,
+    }
+    up
+}
+
+fn new_manager() -> RibManager {
+    let (_tx, rx) = mpsc::channel(16);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    manager.outbound_row_credit_override = None;
+    super::distribution_window::untimed_window(&mut manager);
+    manager
+}
+
+fn join(
+    manager: &mut RibManager,
+    index: u32,
+    receives: Receives,
+) -> mpsc::Receiver<OutboundRouteUpdate> {
+    let address = client(index);
+    manager.handle_update(RibUpdate::SetPeerExportEncoder {
+        peer: peer_v4(address),
+        session_id: 1,
+        encoder: ReusableExactExportEncoder::new(u64::from(index) + 1, 1),
+    });
+    let (tx, rx) = mpsc::channel(4096);
+    manager.handle_update(peer_up(address, 1, receives, tx));
+    rx
+}
+
+fn announce(manager: &mut RibManager, source: Ipv4Addr, routes: Vec<Route>) {
+    register_test_peer(manager, peer_v4(source), 1);
+    manager.handle_update(received(source, 1, routes));
+    drain_route_chunks(manager);
+}
+
+fn rows(source: Ipv4Addr, count: u32, preference: u32) -> Vec<Route> {
+    (0..count)
+        .map(|row| make_route_with_lp(prefix(row), source, preference))
+        .collect()
+}
+
+/// Prefixes re-selected and rows staged by `work`.
+fn entry_work(work: impl FnOnce()) -> [usize; 2] {
+    let staged = || group_work().get("group_staged_key").copied().unwrap_or(0);
+    let before = [selection_work(), staged()];
+    work();
+    [selection_work() - before[0], staged() - before[1]]
+}
+
+fn best(manager: &RibManager, row: u32) -> &Route {
+    manager.loc_rib.get(&Prefix::V4(prefix(row))).unwrap()
+}
+
+/// Neither the table nor the client count buys any selection or staging.
+#[test]
+fn unchanged_rows_cost_no_selection_and_no_staging() {
+    let mut measured = Vec::new();
+    for other_wins in [false, true] {
+        for count in [4096, 16_384] {
+            for clients in [8, 32] {
+                let mut manager = new_manager();
+                let mut out: Vec<_> = (0..clients)
+                    .map(|index| join(&mut manager, index, Receives::Winner))
+                    .collect();
+                announce(&mut manager, SOURCE, rows(SOURCE, count, 100));
+                if other_wins {
+                    announce(&mut manager, OTHER, rows(OTHER, count, 200));
+                }
+                for rx in &mut out {
+                    while rx.try_recv().is_ok() {}
+                }
+                let wake = manager.fib_candidate_changes_tx.subscribe();
+
+                let work = entry_work(|| {
+                    manager.handle_update(restart(SOURCE, 1, 120, 360));
+                });
+                measured.push((other_wins, count, clients, work));
+
+                assert!(
+                    wake.has_changed().unwrap(),
+                    "the FIB re-reads its candidates"
+                );
+                assert!(out.iter_mut().all(|rx| rx.try_recv().is_err()));
+                let rib = &manager.ribs[&peer_v4(SOURCE)];
+                assert_eq!(rib.gr_stale_family_len(FAMILY), count as usize);
+                assert!((0..count).all(|row| best(&manager, row).is_stale != other_wins));
+            }
+        }
+    }
+    assert!(
+        measured.iter().all(|(.., work)| *work == [0, 0]),
+        "(another source wins, rows, clients, [selected, staged]): {measured:?}"
+    );
+}
+
+/// A family that skips the restart phase is re-selected once, by its
+/// promotion, and not by the mark before it. That holds for a source with
+/// the only paths and for one that wins over another.
+#[tokio::test(start_paused = true)]
+async fn direct_long_lived_stale_selects_each_row_once() {
+    let count = 4096;
+    let run = |full: bool, contested: bool| {
+        let mut manager = new_manager();
+        manager.full_restart_entry = full;
+        let _plain = join(&mut manager, 0, Receives::Winner);
+        let mut routes = rows(SOURCE, count, 100);
+        // The last row may not be kept past the restart (RFC 9494).
+        routes.last_mut().unwrap().attributes =
+            AttrSet::new(vec![PathAttribute::Communities(vec![
+                rustbgpd_wire::COMMUNITY_NO_LLGR,
+            ])]);
+        announce(&mut manager, SOURCE, routes);
+        if contested {
+            announce(&mut manager, OTHER, rows(OTHER, count, 50));
+        }
+        let [selected, _] = entry_work(|| {
+            manager.handle_update(llgr_end(SOURCE));
+        });
+        let source = peer_v4(SOURCE);
+        let deadline = manager
+            .llgr_stale_deadlines
+            .get(&(source, Afi::Ipv4, Safi::Unicast))
+            .copied();
+        assert_eq!(
+            deadline,
+            Some(tokio::time::Instant::now() + Duration::from_secs(10))
+        );
+        assert!(!manager.gr_stale_deadlines.contains_key(&source));
+        let kept = count as usize - 1;
+        let promoted = |route: &&Route| route.is_llgr_stale && route.peer == source;
+        assert_eq!(manager.ribs[&source].iter().filter(promoted).count(), kept);
+        assert_eq!(
+            manager.loc_rib.iter().filter(promoted).count(),
+            if contested { 0 } else { kept }
+        );
+        let mut table: Vec<_> = manager.loc_rib.iter().map(seen).collect();
+        table.extend(manager.ribs[&source].iter().map(seen));
+        table.sort();
+        (table, selected)
+    };
+    for contested in [false, true] {
+        let ((reference, twice), (table, once)) = (run(true, contested), run(false, contested));
+        assert_eq!(table, reference);
+        assert_eq!(
+            [twice, once],
+            [2 * count as usize, count as usize],
+            "contested={contested}"
+        );
+    }
+}
+
+/// A replacement session ends the old one inside its own registration. A
+/// received read that began before it must not continue over marked rows.
+#[test]
+fn a_replacement_stamps_rows_it_only_marked() {
+    let source = peer_v4(SOURCE);
+    let mut manager = new_manager();
+    announce(&mut manager, SOURCE, rows(SOURCE, 8, 100));
+    // An earlier restart puts the peer in retention; it has come back, and
+    // now a new session replaces that one.
+    manager.handle_update(restart(SOURCE, 1, 120, 360));
+    manager.handle_update(registering_peer_up(source, 2));
+    manager.handle_update(received(SOURCE, 2, rows(SOURCE, 8, 100)));
+    drain_route_chunks(&mut manager);
+    assert_eq!(manager.ribs[&source].gr_stale_family_len(FAMILY), 0);
+    let mut replacement = registering_peer_up(source, 3);
+    let RibUpdate::PeerUp { supersedes, .. } = &mut replacement else {
+        unreachable!()
+    };
+    *supersedes = std::num::NonZero::new(2);
+    let written = manager.ribs[&source].last_unicast_write;
+    let [selected, _] = entry_work(|| {
+        manager.handle_update(replacement);
+    });
+    assert_eq!(selected, 0);
+    assert_eq!(manager.ribs[&source].gr_stale_family_len(FAMILY), 8);
+    assert_ne!(manager.ribs[&source].last_unicast_write, written);
+}
+
+/// The three ways a stale route that was not re-selected must come back.
+#[test]
+fn a_skipped_loser_is_ranked_with_its_current_state() {
+    let table = |manager: &RibManager| (best(manager, 0).peer, best(manager, 0).is_stale);
+    let entered = || {
+        let mut manager = new_manager();
+        let out = join(&mut manager, 0, Receives::Winner);
+        announce(&mut manager, SOURCE, rows(SOURCE, 1, 100));
+        announce(&mut manager, OTHER, rows(OTHER, 1, 200));
+        let work = entry_work(|| {
+            manager.handle_update(restart(SOURCE, 1, 120, 360));
+        });
+        assert_eq!(work, [0, 0], "the loser is not re-selected");
+        assert_eq!(table(&manager), (peer_v4(OTHER), false));
+        (manager, out)
+    };
+    let sent = |out: &mut mpsc::Receiver<OutboundRouteUpdate>| {
+        let mut last = None;
+        while let Ok(update) = out.try_recv().map(delivered) {
+            for route in update.announce.iter() {
+                last = Some(route.peer);
+            }
+            if update.unicast_withdrawals().next().is_some() {
+                last = None;
+            }
+        }
+        last
+    };
+
+    // The winner leaves: the stale route takes over.
+    let (mut manager, mut out) = entered();
+    assert_eq!(sent(&mut out), Some(peer_v4(OTHER)));
+    manager.handle_update(RibUpdate::PeerDown {
+        peer: peer_v4(OTHER),
+        session_id: 1,
+    });
+    drain_source_departure(&mut manager);
+    assert_eq!(table(&manager), (peer_v4(SOURCE), true));
+    assert_eq!(sent(&mut out), Some(peer_v4(SOURCE)));
+
+    // The winner turns stale too: both are stale, so preference decides.
+    let (mut manager, mut out) = entered();
+    manager.handle_update(restart(OTHER, 1, 120, 360));
+    assert_eq!(table(&manager), (peer_v4(OTHER), true));
+    // A third, fresh route now beats both in spite of its low preference.
+    announce(&mut manager, THIRD, rows(THIRD, 1, 50));
+    assert_eq!(table(&manager), (peer_v4(THIRD), false));
+    assert_eq!(sent(&mut out), Some(peer_v4(THIRD)));
+
+    // The restarted source returns with a better path.
+    let (mut manager, mut out) = entered();
+    manager.handle_update(registering_peer_up(peer_v4(SOURCE), 2));
+    manager.handle_update(received(SOURCE, 2, rows(SOURCE, 1, 300)));
+    drain_route_chunks(&mut manager);
+    assert_eq!(table(&manager), (peer_v4(SOURCE), false));
+    assert_eq!(sent(&mut out), Some(peer_v4(SOURCE)));
+}
+
+/// A receiver that ranks the losing routes needs them re-ranked.
+#[test]
+fn receivers_that_rank_losers_keep_the_full_entry() {
+    for receives in [Receives::AddPath, Receives::ClientBest] {
+        let mut manager = new_manager();
+        let _plain = join(&mut manager, 0, Receives::Winner);
+        assert!(manager.receivers_export_only_winners());
+        let _ranks = join(&mut manager, 1, receives);
+        assert!(!manager.receivers_export_only_winners(), "{receives:?}");
+        announce(&mut manager, SOURCE, rows(SOURCE, 8, 100));
+        announce(&mut manager, OTHER, rows(OTHER, 8, 200));
+        let [selected, _] = entry_work(|| {
+            manager.handle_update(restart(SOURCE, 1, 120, 360));
+        });
+        assert_eq!(selected, 8, "{receives:?}");
+    }
+
+    // A per-client-best table can be left without a member, or still be
+    // private to its build.
+    let mut manager = new_manager();
+    let _ranks = join(&mut manager, 0, Receives::ClientBest);
+    manager.peer_per_client_best.clear();
+    assert!(!manager.receivers_export_only_winners(), "group table");
+    let mut manager = new_manager();
+    manager.loc_rib.start_registration_scan();
+    assert!(manager.receivers_export_only_winners());
+    manager.loc_rib.track_registration_candidates();
+    assert!(!manager.receivers_export_only_winners(), "private build");
+
+    let mut manager = new_manager();
+    let (tx, _rx) = mpsc::channel(16);
+    let mut up = test_peer_up(peer_v4(client(0)), 1, tx);
+    let RibUpdate::PeerUp {
+        orr_vantage,
+        is_ebgp,
+        route_reflector_client,
+        ..
+    } = &mut up
+    else {
+        unreachable!()
+    };
+    *orr_vantage = Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
+    *is_ebgp = false;
+    *route_reflector_client = true;
+    manager.handle_update(up);
+    assert!(!manager.receivers_export_only_winners());
+}
+
+/// Loc-RIB monitoring reports the winner's staleness, so it keeps the full
+/// entry.
+#[test]
+fn loc_rib_monitoring_keeps_the_full_entry() {
+    let mut manager = new_manager();
+    announce(&mut manager, SOURCE, rows(SOURCE, 8, 100));
+    let (tx, mut rx) = mpsc::channel(64);
+    manager.bmp_tx = Some(tx);
+    let [selected, _] = entry_work(|| {
+        manager.handle_update(restart(SOURCE, 1, 120, 360));
+    });
+    assert_eq!(selected, 8);
+    assert!(rx.try_recv().is_ok());
+}
+
+/// A selection hold freezes the winners it found. The entry records its rows
+/// for the release and leaves the frozen ones as they were.
+#[tokio::test(start_paused = true)]
+async fn a_selection_hold_keeps_the_full_entry() {
+    use super::selection_deferral_dirty_rtbh::{WAITER, manager_with_dormant_waiter};
+
+    let mut manager = manager_with_dormant_waiter();
+    announce(&mut manager, SOURCE, rows(SOURCE, 8, 100));
+    arm_selection_waiter(&mut manager, peer_v4(WAITER), &[FAMILY]);
+    assert!(manager.selection_deferred(FAMILY));
+    let [selected, _] = entry_work(|| {
+        manager.handle_update(restart(SOURCE, 1, 120, 360));
+    });
+    assert_eq!(selected, 8);
+    assert!((0..8).all(|row| !best(&manager, row).is_stale), "frozen");
+    tokio::time::advance(Duration::from_secs(61)).await;
+    manager.expire_selection_deferral();
+    assert!(!manager.selection_deferred(FAMILY));
+    assert!((0..8).all(|row| best(&manager, row).is_stale), "released");
+}
+
+/// A validation update publishes in pages. An entry between two pages skips
+/// the first-touch refresh of its rows; the later pages still reach them.
+#[test]
+fn an_entry_between_validation_pages_ends_with_every_verdict() {
+    let count = 3 * u32::try_from(crate::loc_rib::REGISTRATION_PAGE_SIZE).unwrap();
+    // `SOURCE` announces every row; `OTHER` half of them, winning every
+    // second one while both verdicts are equal.
+    let routes = |source: Ipv4Addr| -> Vec<Route> {
+        (0..count)
+            .filter(|row| source == SOURCE || row % 2 == 0)
+            .map(|row| {
+                let (origin, preference) = match source {
+                    SOURCE => (65_001, 150),
+                    _ if row % 4 == 0 => (65_002, 200),
+                    _ => (65_002, 100),
+                };
+                make_multipath_route(prefix(row), source, vec![64_900, origin], preference)
+            })
+            .collect()
+    };
+    // The table turns one origin valid and the other invalid.
+    let table = |origin_asn: u32| {
+        Arc::new(VrpTable::new(vec![VrpEntry {
+            prefix: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)),
+            prefix_len: 8,
+            max_len: 32,
+            origin_asn,
+        }]))
+    };
+    for (old, new) in [(65_001, 65_002), (65_002, 65_001)] {
+        for pages in [1, 2, 4] {
+            let run = |full: bool| {
+                let mut manager = new_manager();
+                manager.full_restart_entry = full;
+                let _out = join(&mut manager, 0, Receives::Winner);
+                manager.handle_rpki_cache_update(table(old), None);
+                for source in [SOURCE, OTHER] {
+                    announce(&mut manager, source, routes(source));
+                }
+                manager.start_vrp_walk(table(new), None, None);
+                for _ in 1..pages {
+                    assert!(manager.advance_validation_walk());
+                }
+                assert!(manager.validation_walk.is_some(), "the walk is still open");
+                let [selected, _] = entry_work(|| {
+                    manager.handle_update(restart(SOURCE, 1, 120, 360));
+                });
+                while manager.advance_validation_walk() {}
+                let mut table: Vec<_> = manager.loc_rib.iter().map(seen).collect();
+                for source in [SOURCE, OTHER] {
+                    table.extend(manager.ribs[&peer_v4(source)].iter().map(seen));
+                }
+                table.sort();
+                (table, selected)
+            };
+            let ((reference, all), (table, some)) = (run(true), run(false));
+            assert_eq!(all, count as usize);
+            assert!(some <= all / 2, "the entry skipped rows: {some} of {all}");
+            assert_eq!(table, reference, "new={new} pages={pages}");
+            let verdict = |row: &String, origin: u32, verdict: &str| {
+                !row.contains(&origin.to_string()) || row.contains(&format!(" {verdict} "))
+            };
+            assert!(
+                table
+                    .iter()
+                    .all(|row| verdict(row, new, "Valid") && verdict(row, old, "Invalid")),
+                "a row kept an old verdict"
+            );
+        }
+    }
+}
