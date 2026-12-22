@@ -100,6 +100,15 @@ impl RetentionPages {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn left_capacity(&self) -> usize {
+        self.left.capacity()
+    }
+
+    pub(super) fn source_left_any(&self) -> bool {
+        !self.left.is_empty()
+    }
+
     pub(super) fn source_left(&self, prefix: &Prefix) -> bool {
         self.left.binary_search(prefix).is_ok()
     }
@@ -519,7 +528,7 @@ impl RibManager {
 
         self.prune_stale_suppliers(peer);
         if !paged {
-            self.note_unpaged_retention(peer, refused, original_rows);
+            self.finish_unpaged_retention(peer, refused, original_rows);
         }
         self.metrics.set_gr_active(&peer.label(), true);
         self.publish_gr_stale_routes(peer);
@@ -998,32 +1007,27 @@ impl RibManager {
         bounds.into_iter().sum()
     }
 
-    pub(super) fn note_gr_departure_if_rows_removed(&self, peer: PeerId, original: usize) {
-        let remaining = self
-            .ribs
-            .get(&peer)
-            .map_or(0, |rib| rib.family_table_lengths().into_iter().sum());
-        if remaining < original {
-            self.note_paced_fallback(
-                PacedJob::SourceDeparture,
-                PacedFallbackCause::IneligibleShape,
-                peer,
-            );
-        }
-    }
-
-    /// Count a retention change that ran in one turn: under the reason its
-    /// large table was refused, or because it also removed rows.
-    pub(super) fn note_unpaged_retention(
-        &self,
+    /// Finish a restart entry that ran in one turn. Count it under the reason
+    /// its large table was refused, or because it also removed rows. Removed
+    /// rows can end a client's refusal, which no later turn has to look for.
+    pub(super) fn finish_unpaged_retention(
+        &mut self,
         peer: PeerId,
         refused: Option<PacedFallbackCause>,
         original_rows: usize,
     ) {
-        if let Some(cause) = refused {
+        let left: usize = self
+            .ribs
+            .get(&peer)
+            .map_or(0, |rib| rib.family_table_lengths().into_iter().sum());
+        let removed = left < original_rows;
+        if let Some(cause) =
+            refused.or_else(|| removed.then_some(PacedFallbackCause::IneligibleShape))
+        {
             self.note_paced_fallback(PacedJob::SourceDeparture, cause, peer);
-        } else {
-            self.note_gr_departure_if_rows_removed(peer, original_rows);
+        }
+        if removed {
+            self.prune_exact_export_rejections();
         }
     }
 
@@ -1117,7 +1121,7 @@ impl RibManager {
         // Another path of the source may remain where the mark removed one.
         while let Some(&prefix) = removed.get(work.removed_done) {
             visit();
-            if !fits(rib.iter_prefix(&prefix).count().max(1)) {
+            if !fits(rib.prefix_path_count(&prefix).max(1)) {
                 return affected;
             }
             work.removed_done += 1;
@@ -1147,6 +1151,10 @@ impl RibManager {
                 && rib.promote_prefix_to_llgr_stale(&prefix, &mut self.attr_intern, visit)
             {
                 if !rib.has_departing_prefix(&prefix) {
+                    if work.left.is_empty() {
+                        // Reserve once so no later page moves these entries.
+                        work.left.reserve_exact(rib.unicast_prefix_count() + 1);
+                    }
                     work.left.push(prefix);
                 }
                 affected.insert(prefix);
@@ -1249,7 +1257,8 @@ impl RibManager {
             info!(%peer, "GR timer expired — promoting to LLGR stale phase");
 
             let promoted = llgr_config.promoted_families(&gr_families);
-            let large = self.needs_paged_retention(peer);
+            // With nothing to promote the retention ends here, in one turn.
+            let large = !promoted.is_empty() && self.needs_paged_retention(peer);
             let mut refused = if !large {
                 None
             } else if self.retained_source_absent(peer) {
@@ -1268,8 +1277,10 @@ impl RibManager {
             } else {
                 let retained = self.retained_stale_count(peer);
                 self.enter_llgr_phase(peer, &gr_families, &llgr_config, page_topology);
+                // Promotion alone ends no prefix.
                 if self.retained_stale_count(peer) < retained {
                     refused.get_or_insert(PacedFallbackCause::IneligibleShape);
+                    self.prune_exact_export_rejections();
                 }
             }
             if let Some(cause) = refused {

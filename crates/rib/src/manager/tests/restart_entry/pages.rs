@@ -2,6 +2,7 @@
 //! per poll, what may run between two pages, and what is refused a page.
 
 use super::*;
+use crate::adj_rib_in::PREFIX_PATHS_READ;
 use crate::manager::ROUTES_RECEIVED_CHUNK_SIZE as PAGE;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -23,6 +24,8 @@ struct Turn {
     unrelated: bool,
     /// `THIRD`'s rows.
     third: usize,
+    /// Room for prefixes the source left.
+    left: usize,
 }
 
 impl Turn {
@@ -33,7 +36,14 @@ impl Turn {
 
 thread_local! {
     static TURN: Cell<Turn> = const {
-        Cell::new(Turn { paging: false, rows: [0; 3], followed: false, unrelated: false, third: 0 })
+        Cell::new(Turn {
+            paging: false,
+            rows: [0; 3],
+            followed: false,
+            unrelated: false,
+            third: 0,
+            left: 0,
+        })
     };
     static FOLLOWED: Cell<u32> = const { Cell::new(0) };
 }
@@ -58,6 +68,7 @@ fn observe(manager: &RibManager) {
             .is_some_and(|rib| rib.iter_prefix(&followed).next().is_some()),
         unrelated: manager.loc_rib.get(&unrelated()).is_some(),
         third: manager.ribs.get(&peer_v4(THIRD)).map_or(0, AdjRibIn::len),
+        left: manager.left_prefix_capacity(),
     });
 }
 
@@ -319,7 +330,7 @@ async fn a_small_table_is_promoted_beside_a_large_private_table() {
 }
 
 /// A restart that promotes when its timer ends.
-fn then_long_lived() -> RibUpdate {
+pub(super) fn then_long_lived() -> RibUpdate {
     let mut end = llgr_end(SOURCE);
     let RibUpdate::PeerGracefulRestart {
         restart_time,
@@ -867,4 +878,77 @@ async fn the_last_page_reads_no_rejected_route() {
         );
     }
     assert_eq!(read, [0; 8], "(8, 32 clients) x (one turn, pages)");
+}
+
+/// A page that has no room for a prefix does not read its paths to find out.
+#[tokio::test(start_paused = true)]
+async fn a_prefix_left_for_the_next_page_is_not_read() {
+    const MANY: u32 = 3000;
+    let mut manager = new_manager();
+    let _out = join(&mut manager, 0, Receives::Winner);
+    announce(&mut manager, SOURCE, rows(SOURCE, 2048, 100));
+    manager.handle_update(restart(SOURCE, 1, 120, 360));
+    drain_source_departure(&mut manager);
+    manager.handle_update(registering_peer_up(peer_v4(SOURCE), 2));
+    // Path 0 is not sent again, so the second restart removes it everywhere.
+    let routes = (0..2048).flat_map(|row| {
+        let last = if row == 1000 { MANY } else { 1 };
+        (1..=last).map(move |path_id| Route {
+            path_id,
+            ..make_route_with_lp(prefix(row), SOURCE, 100)
+        })
+    });
+    manager.handle_update(received(SOURCE, 2, routes.collect()));
+    drain_route_chunks(&mut manager);
+    let (tx, mut driven) = Driven::new(manager);
+    tx.try_send(restart(SOURCE, 2, 120, 360)).unwrap();
+    drop(tx);
+    let mut read = Vec::new();
+    while driven.end.is_none() {
+        let before = PREFIX_PATHS_READ.get();
+        driven.poll().await;
+        read.push(PREFIX_PATHS_READ.get() - before);
+    }
+    read.retain(|&paths| paths >= MANY as usize);
+    assert_eq!(
+        read.len(),
+        1,
+        "only its own page reads the prefix: {read:?}"
+    );
+}
+
+/// The list of prefixes the source left takes its room once, so no page
+/// moves the entries of those before it, and none if no route leaves.
+#[tokio::test(start_paused = true)]
+async fn the_list_of_left_prefixes_never_grows() {
+    let count = 8192;
+    for tagged_from in [0, count] {
+        let mut manager = new_manager();
+        let _out = join(&mut manager, 0, Receives::Winner);
+        let routes = rows(SOURCE, count, 100).into_iter().enumerate();
+        let routes = routes.map(|(row, route)| {
+            if row >= tagged_from as usize {
+                tagged(route, rustbgpd_wire::COMMUNITY_NO_LLGR)
+            } else {
+                route
+            }
+        });
+        announce(&mut manager, SOURCE, routes.collect());
+        let (tx, mut driven) = Driven::new(manager);
+        tx.try_send(llgr_end(SOURCE)).unwrap();
+        drop(tx);
+        let mut room = BTreeSet::new();
+        while driven.end.is_none() {
+            let turn = driven.poll().await;
+            if turn.paging && turn.left != 0 {
+                room.insert(turn.left);
+            }
+        }
+        let expected = if tagged_from == 0 {
+            vec![count as usize]
+        } else {
+            vec![]
+        };
+        assert_eq!(Vec::from_iter(room), expected);
+    }
 }

@@ -69,6 +69,10 @@ start accept RunState strict-bfd "$one;"'s/"none"/"strict"/' \
     Begin ApplyLimit ApplyHot ApplyReplace ApplyRemove ApplyAdd Commit \
     Fail UndoLimit UndoHot UndoReplace UndoRemove UndoAdd Abort Settle Finish
 start accept Restarts countdown-ends ''
+# Import rollback walk: one slot keeps the held-exit checks short.
+start accept RunState walk-import "$one;"'s/Kinds = .*/Kinds = {"import"}/;s/"none"/"none", "relaxed"/' \
+    ReAdd Take Connect Crash CrashNotice Begin ApplyImport HoldExit \
+    UndoImport Fail Abort Settle Finish
 
 # drop RULE PROPERTY [KINDS [MODE]]: the manager without that rule.
 drop() {
@@ -88,6 +92,10 @@ drop crash-latch-ends-countdown Enabled
 drop recheck-replaces-start Gated '' strict
 drop disabled-has-no-countdown OneAttempt hot
 drop disabled-has-no-countdown OneAttempt replace
+drop hold-owned-exit ExitHeld import
+drop return-held-exit ExitReturned import
+drop return-held-once ExitReturned import
+drop original-attests-undo ImportOriginal import
 
 # fault NAME PROPERTY MODEL-EDIT [CFG-EDIT]
 fault() { start reject "$1" "$2" "$one;${4-s/Kinds = .*/Kinds = {\}/}" "$3"; }

@@ -35,6 +35,45 @@ async fn only_another_peers_unicast_marker_can_be_passed() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn another_familys_marker_closes_the_lane() {
+    for afi in [Afi::Ipv4, Afi::Ipv6] {
+        for safi in [Safi::MplsVpn, Safi::FlowSpec, Safi::FlowSpecVpn] {
+            Box::pin(assert_fifo(
+                &format!("{afi:?}/{safi:?}"),
+                vec![marker(source(0), 0, (afi, safi))],
+                rows(OTHER, 10, 1),
+            ))
+            .await;
+        }
+    }
+}
+
+/// A parked marker fences every prefix its peer holds. Once it is handled,
+/// an UPDATE for another of those prefixes can pass again.
+#[tokio::test(start_paused = true)]
+async fn a_handled_marker_no_longer_fences_its_peers_prefixes() {
+    let (tx, mut manager, log) = fleet(3, 0);
+    manager.handle_update(rows(source(0), 10, 2));
+    drain_route_chunks(&mut manager);
+    log.lock().unwrap().clear();
+    tx.try_send(marker(source(0), 0, V4)).unwrap();
+    tx.try_send(rows(source(1), 500, 17)).unwrap();
+    tx.try_send(rows(OTHER, 10, 1)).unwrap();
+    // The marker is counted and refuses the first UPDATE, then leaves.
+    assert!(manager.drain_primary_unit(false).is_some());
+    assert_eq!(manager.parked.len(), 3);
+    assert!(manager.drain_primary_unit(false).is_some());
+    assert_eq!(manager.parked.len(), 2);
+    assert_eq!(log.lock().unwrap().len(), 1);
+
+    tx.try_send(rows(source(2), 11, 1)).unwrap();
+    let Overtake::Admit(passed) = manager.take_overtake(RibInboundOvertakeSeam::Drain) else {
+        panic!("the handled marker still fences its peer's prefixes");
+    };
+    assert_eq!(passed.session_peer(), Some(peer_v4(source(2))));
+}
+
+#[tokio::test(start_paused = true)]
 async fn stale_sweep_blocks_a_competing_update_but_not_an_independent_one() {
     let from = source(0);
     let peer = peer_v4(from);

@@ -63,6 +63,13 @@ const PATH_INDEX_PROMOTE_ABOVE: usize = 16;
 /// rebuilding the index on every flap.
 const PATH_INDEX_DEMOTE_AT: usize = 8;
 
+#[cfg(test)]
+thread_local! {
+    /// Paths that walks of one prefix have read.
+    pub(crate) static PREFIX_PATHS_READ: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 /// One inline path for ordinary BGP; a sorted vector for ordinary Add-Path
 /// keys; an ordered tree for retained siblings, whose count can span several
 /// LLGR sessions. The vector grows and keeps capacity like the `SmallVec` it
@@ -999,10 +1006,7 @@ impl AdjRibIn {
             // Reserve once before the first page so no later poll copies earlier keys.
             let start = retired_prefixes.len();
             if start == 0 {
-                retired_prefixes.reserve_exact(
-                    self.prefix_index.family_len(Afi::Ipv4)
-                        + self.prefix_index.family_len(Afi::Ipv6),
-                );
+                retired_prefixes.reserve_exact(self.unicast_prefix_count());
             }
             retired_prefixes.extend(self.release_prefixes_from(None).take(budget));
             for prefix in &retired_prefixes[start..] {
@@ -1406,8 +1410,11 @@ impl AdjRibIn {
 
     /// Whether no unicast prefix holds a second (Add-Path) path.
     pub(crate) fn has_one_path_per_unicast_prefix(&self) -> bool {
-        self.routes.len()
-            == self.prefix_index.family_len(Afi::Ipv4) + self.prefix_index.family_len(Afi::Ipv6)
+        self.routes.len() == self.unicast_prefix_count()
+    }
+
+    pub(crate) fn unicast_prefix_count(&self) -> usize {
+        self.prefix_index.family_len(Afi::Ipv4) + self.prefix_index.family_len(Afi::Ipv6)
     }
 
     /// Every allocated unicast slot, vacancies included, so a checkpointed
@@ -1749,6 +1756,10 @@ impl AdjRibIn {
         self.prefix_index
             .get(prefix)
             .map_or(PathIndexIter::One(None), |paths| paths.iter_after(after))
+            .inspect(|_| {
+                #[cfg(test)]
+                PREFIX_PATHS_READ.set(PREFIX_PATHS_READ.get() + 1);
+            })
             .filter_map(move |(_, handle)| self.routes.get(handle))
     }
 

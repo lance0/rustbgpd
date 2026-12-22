@@ -28,17 +28,17 @@ The model follows the crate on TCP failure (Event 18). In Connect and Active, Ru
 
 ## Action map
 
-`Deliver` applies one `Step` to one slot. The table maps those steps to [session dispatch](../../crates/fsm/src/session.rs).
+`Deliver` applies one `Step` to one slot. [`Session::handle_event`](../../crates/fsm/src/session.rs) dispatches by state. Unqualified method names below belong to `Session`.
 
 | Model input or action | Implementation |
 |---|---|
-| `Init`, `start`, ignored starts | `crates/fsm/src/session.rs:45,121,205,264,355,437,565` |
-| `retry`, `dial`, `accept`, `loss` | `crates/fsm/src/session.rs:165,176,186,226,235,245,286,416,542` |
-| `open`, `zero`, `badOpen` | `crates/fsm/src/session.rs:300`, `crates/fsm/src/negotiation.rs:35` |
-| `hold`, `tick`, stale timers | `crates/fsm/src/session.rs:110,280,371,377,480,490` |
-| `keepalive`, `update`, `refresh` | `crates/fsm/src/session.rs:389,439,502,582` |
-| `stop`, `reset`, `bfd` | `crates/fsm/src/session.rs:152,217,272,363,443,454,464,476` |
-| `notify`, `badUpdate`, `decode`, other unexpected input | `crates/fsm/src/session.rs:337,405,515,529,582,601` |
-| Release to `Idle` | `crates/fsm/src/session.rs:616,670,690` |
-| `Pending`, `Promote` | [Transport hold](../../crates/transport/src/session/fsm.rs) `:189`; [peer manager](../../src/peer_manager/inbound.rs) `:1320` |
-| `Collision`, `Resolve` ([§6.8](https://www.rfc-editor.org/rfc/rfc4271#section-6.8)) | [Peer manager](../../src/peer_manager/inbound.rs) `:1182,1192,1372,1382`; [transport](../../crates/transport/src/session/commands.rs) `:2584` |
+| `Init`, `start`, ignored starts | `new`, `handle_idle`; the other state handlers ignore starts |
+| `retry`, `dial`, `accept`, `loss` | `handle_connect`, `handle_active`, `handle_open_sent`, `handle_open_confirm`, `handle_established` |
+| `open`, `zero`, `badOpen` | `handle_open_sent`, [`validate_open`](../../crates/fsm/src/negotiation.rs) |
+| `hold`, `tick`, stale timers | `handle_open_sent`, `handle_open_confirm`, `handle_established`, `ignore_stale_timer` |
+| `keepalive`, `update`, `refresh` | `handle_open_confirm`, `handle_established`, `enter_idle_unexpected_event` |
+| `stop`, `reset`, `bfd` | The state handlers, `enter_idle_manual_stop_established`, `enter_idle_administrative_reset`, `enter_idle_bfd_down` |
+| `notify`, `badUpdate`, `decode`, other unexpected input | `handle_open_sent`, `handle_open_confirm`, `handle_established`, `enter_idle_unexpected_event`, `enter_idle_decode_error` |
+| Release to `Idle` | `transition_to`, `enter_idle_with_notification`, `enter_idle_silent` |
+| `Pending`, `Promote` | [Transport](../../crates/transport/src/session/fsm.rs): `hold_keepalive_for_collision_verdict`, `release_collision_hold`; [peer manager](../../src/peer_manager/inbound.rs): `claim_pending_inbound`, `finish_inbound_promotion` |
+| `Collision`, `Resolve` ([§6.8](https://www.rfc-editor.org/rfc/rfc4271#section-6.8)) | [Peer manager](../../src/peer_manager/inbound.rs): `resolve_collision`, `resolve_by_primary_state`; [transport](../../crates/transport/src/session/commands.rs): `collision_dump` |

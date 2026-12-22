@@ -2786,7 +2786,7 @@ impl RibManager {
                     stale_routes_time,
                 );
                 self.prune_stale_suppliers(peer);
-                self.note_unpaged_retention(peer, refused, original_rows);
+                self.finish_unpaged_retention(peer, refused, original_rows);
             }
             // Transport recreates the outbound channel whenever a session
             // ends, so one connection never registers twice.

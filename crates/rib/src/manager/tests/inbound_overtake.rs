@@ -1771,6 +1771,38 @@ async fn table_probes_are_reserved_within_the_seam_budget() {
     assert!(manager.parked.candidate(&manager.ribs, None).is_some());
 }
 
+/// A running departure's table is probed as well, so its share is reserved
+/// too: with eight units left in the seam, a 16-row UPDATE waits for the next.
+#[tokio::test(start_paused = true)]
+async fn a_running_departures_probes_are_reserved_within_the_seam_budget() {
+    use crate::manager::parked_primaries::INSPECT_WORK_PER_SEAM;
+    const TABLES: u8 = 32;
+    let (tx, mut manager, _log) = fleet(TABLES + 1, 32);
+    manager.handle_update(rows(source(TABLES), 800_000, 3_000));
+    drain_route_chunks(&mut manager);
+    manager.handle_update(down(source(TABLES)));
+    assert!(manager.source_departure.is_some());
+    for index in 0..TABLES {
+        let count = if index == 0 { 1_016 } else { 1_024 };
+        tx.try_send(rows(source(index), u32::from(index) * 2_000, count))
+            .unwrap();
+    }
+    tx.try_send(rows(OTHER, 900_000, u32::try_from(OVERTAKE_ROWS).unwrap()))
+        .unwrap();
+    let noop = |_: PeerId, _: u64| false;
+    let departure = manager.source_departure.as_deref();
+    let first = manager
+        .parked
+        .read_ahead(&mut manager.rx, &manager.ribs, false, departure, &noop);
+    assert_eq!(first, INSPECT_WORK_PER_SEAM - 8, "the probes wait");
+    assert!(manager.parked.candidate(&manager.ribs, departure).is_none());
+    let second = manager
+        .parked
+        .read_ahead(&mut manager.rx, &manager.ribs, false, departure, &noop);
+    assert_eq!(second, OVERTAKE_ROWS);
+    assert!(manager.parked.candidate(&manager.ribs, departure).is_some());
+}
+
 /// A small UPDATE parked behind the head is a route message like any other:
 /// another session's UPDATE passes it when their prefixes differ and keeps
 /// FIFO behind it when they share one. Order between two sessions on
