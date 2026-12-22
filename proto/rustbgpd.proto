@@ -6540,8 +6540,8 @@ enum EvpnInstanceReadinessState {
   EVPN_INSTANCE_READINESS_UNKNOWN = 0;
   // The ADR-0054 L2 bridge/VXLAN readiness predicates hold.
   EVPN_INSTANCE_READINESS_READY = 1;
-  // At least one L2 readiness predicate failed. See
-  // `not_ready_reason`.
+  // At least one L2 readiness predicate failed, or a CE port floods BUM
+  // frames against the instance's role. See `not_ready_reason`.
   EVPN_INSTANCE_READINESS_NOT_READY = 2;
   // The instance has no bridge binding and is intentionally outside
   // the local Linux dataplane.
@@ -6568,8 +6568,9 @@ message EvpnInstanceState {
   string bridge = 5;
   // RFC 9135 §6.1 SVI MAC origination flag. When `true`, the daemon's
   // SVI task originates a Type 2 for the bridge link-layer address
-  // (captured from the Linux dataplane) on instance-Ready and
-  // withdraws on `Ready → NotReady` or bridge MAC drift.
+  // (captured from the Linux dataplane) while the bridge and VXLAN
+  // binding is ready, and withdraws it when the binding is lost or the
+  // bridge MAC changes. A BUM flood conflict alone does not withdraw it.
   bool advertise_svi_mac = 6;
   // Number of MAC-only Type 2 routes currently locally originated by
   // this daemon for the instance and accepted by the RIB.
@@ -6579,7 +6580,7 @@ message EvpnInstanceState {
   EvpnInstanceReadinessState readiness_state = 8;
   // Populated when `readiness_state == NOT_READY`. Human-readable
   // diagnostic from the L2 readiness probe, such as a missing bridge
-  // or unsupported VLAN-aware bridge.
+  // or unsupported VLAN-aware bridge. A flood conflict starts with `BUM: `.
   string not_ready_reason = 9;
   // Optional local Linux bridge VLAN selector (`1..=4094`) configured
   // by `[[evpn_instances]].bridge_vlan`. This is a dataplane
