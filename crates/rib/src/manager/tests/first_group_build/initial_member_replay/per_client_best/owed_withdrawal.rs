@@ -55,6 +55,30 @@ fn deliver(
     withdrawn
 }
 
+/// Each route the member lost was withdrawn once, and none it keeps. Only a
+/// member without a complete record of what it holds (`recorded`) may also
+/// get withdrawals for routes it never had.
+fn assert_withdrawals(
+    mut withdrawn: Vec<Prefix>,
+    before: &BTreeMap<Prefix, PeerId>,
+    held: &BTreeMap<Prefix, PeerId>,
+    recorded: bool,
+    case: &str,
+) {
+    withdrawn.sort_unstable();
+    assert!(withdrawn.is_sorted_by(|a, b| a < b), "twice: {case}");
+    assert!(withdrawn.iter().all(|p| !held.contains_key(p)), "{case}");
+    if !recorded {
+        withdrawn.retain(|prefix| before.contains_key(prefix));
+    }
+    let missed: Vec<_> = before
+        .keys()
+        .filter(|prefix| !held.contains_key(prefix))
+        .copied()
+        .collect();
+    assert_eq!(withdrawn, missed, "{case}");
+}
+
 fn feed(m: &mut RibManager, update: RibUpdate) {
     m.handle_update(update);
     drain_route_chunks(m);
@@ -160,7 +184,7 @@ fn forced_refresh_of_a_behind_member_delivers_its_missed_withdrawals() {
                     refresh(&mut m);
                 }
                 drain_resync_ticks(&mut m);
-                let mut withdrawn = deliver(&mut rx, &mut held);
+                let withdrawn = deliver(&mut rx, &mut held);
                 assert!(!m.dirty_peers.contains(&peer));
                 assert!(!m.force_outbound_peers.contains(&peer));
                 let gid = m.grouped_member_of(peer).unwrap();
@@ -174,16 +198,8 @@ fn forced_refresh_of_a_behind_member_delivers_its_missed_withdrawals() {
                     })
                     .collect();
                 assert_eq!(held, want, "{shape:?} {loss:?} {order:?} proof {proof}");
-                // Without a complete record of what the member holds, it may
-                // also get withdrawals for routes it never had.
-                if recorded {
-                    withdrawn.sort_unstable();
-                    let missed: Vec<_> = before
-                        .into_keys()
-                        .filter(|prefix| !want.contains_key(prefix))
-                        .collect();
-                    assert_eq!(withdrawn, missed, "{shape:?} {loss:?} {order:?}");
-                }
+                let case = format!("{shape:?} {loss:?} {order:?} proof {proof}");
+                assert_withdrawals(withdrawn, &before, &held, recorded, &case);
             }
         }
     }
@@ -300,7 +316,7 @@ fn regroup_of_a_behind_member_delivers_its_missed_withdrawals() {
                 assert_ne!(m.grouped_member_of(peer), group, "{shape:?} {to:?}");
                 drop(full);
                 drain_resync_ticks(&mut m);
-                let mut withdrawn = deliver(&mut rx, &mut held);
+                let withdrawn = deliver(&mut rx, &mut held);
                 assert!(!m.dirty_peers.contains(&peer));
                 let visible = match (to, shape.rs) {
                     (Move::Deny | Move::DenyTogether, _) => VISIBLE..VISIBLE,
@@ -313,15 +329,8 @@ fn regroup_of_a_behind_member_delivers_its_missed_withdrawals() {
                     visible.map(|n| prefixes(n)[0]).collect(),
                     "{shape:?} {loss:?} {to:?} proof {proof}"
                 );
-                // Without that record, see the forced refresh above.
-                if recorded {
-                    withdrawn.sort_unstable();
-                    let missed: Vec<_> = before
-                        .into_keys()
-                        .filter(|prefix| !held.contains_key(prefix))
-                        .collect();
-                    assert_eq!(withdrawn, missed, "{shape:?} {loss:?} {to:?}");
-                }
+                let case = format!("{shape:?} {loss:?} {to:?} proof {proof}");
+                assert_withdrawals(withdrawn, &before, &held, recorded, &case);
             }
         }
     }
