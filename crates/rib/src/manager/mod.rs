@@ -23,6 +23,7 @@ mod dampening_history;
 mod distribution;
 mod eor_grace;
 mod eor_hold;
+mod eor_sources;
 mod evpn_recovery;
 mod export_chains;
 mod first_group_build;
@@ -1263,6 +1264,9 @@ pub struct RibManager {
     /// Controllers whose replay-complete signals release the grace windows
     /// early, and the ones that have signalled.
     eor_replay: eor_grace::ReplayWait,
+    /// Neighbors whose return our End-of-RIB waits for after a planned
+    /// restart; `None` once nobody is awaited.
+    eor_sources: Option<eor_sources::EorSources>,
     /// Process-start RFC 4724 route-selection gates. `None` on cold starts.
     selection_deferral: Option<selection_deferral::SelectionDeferral>,
     /// While staging, retain explicitly requested retries, including cross-family
@@ -3772,6 +3776,7 @@ impl RibManager {
             eor_grace: HashMap::new(),
             eor_grace_deadlines: graceful_restart::DeadlineMap::default(),
             eor_replay: eor_grace::ReplayWait::default(),
+            eor_sources: None,
             selection_deferral: None,
             selection_release_staging: None,
             unicast_release: selection_deferral::UnicastReleases::default(),
@@ -4499,13 +4504,14 @@ impl RibManager {
         }
     }
 
-    /// The nearest `EoR` hold deadline: an RFC 4684 §6 or ORF cap, or a grace
-    /// window.
+    /// The nearest `EoR` hold deadline: an RFC 4684 §6 or ORF cap, a grace
+    /// window, or a route-source limit.
     fn next_eor_hold_deadline(&mut self) -> Option<tokio::time::Instant> {
         [
             self.eor.next_rt_membership_cap(),
             self.orf_eor_hold.min(),
             self.next_eor_grace_deadline(),
+            self.next_eor_source_deadline(),
         ]
         .into_iter()
         .flatten()
@@ -4522,6 +4528,7 @@ impl RibManager {
     /// still holds stays owed.
     fn expire_eor_holds(&mut self, due: tokio::time::Instant) {
         self.expire_eor_grace(due);
+        self.expire_eor_sources(due);
         for peer in self.eor.rt_membership_caps_due(due) {
             info!(
                 %peer,
@@ -6636,6 +6643,7 @@ impl RibManager {
                     transitions,
                     "interface-only neighbor removed from configuration",
                 );
+                self.retire_eor_source_interface(&interface);
                 self.retire_eor_grace_interface(interface);
             }
             RibUpdate::CaptureRetainedRedial {
@@ -7409,6 +7417,7 @@ impl RibManager {
                         // deferred.
                         self.rtc_membership_complete(peer);
                     }
+                    self.eor_source_synced(peer, (afi, safi));
                 }
             }
             RibUpdate::RouteRefreshRequest {
@@ -7456,12 +7465,10 @@ impl RibManager {
                     // its refreshed membership ends with the EoRR that
                     // closes an active RTC refresh window. A stray or
                     // duplicate EoRR (ignored below) proves nothing.
-                    let rtc_refresh_completed = (afi, safi)
-                        == crate::route::RtcRibRouteKey::afi_safi()
-                        && self
-                            .refresh_in_progress
-                            .get(&peer)
-                            .is_some_and(|families| families.contains(&(afi, safi)));
+                    let refresh_completed = self
+                        .refresh_in_progress
+                        .get(&peer)
+                        .is_some_and(|families| families.contains(&(afi, safi)));
                     self.handle_end_route_refresh(peer, afi, safi);
                     if let Some(transition) =
                         self.selection_deferral_end_route_refresh(peer, session_id, (afi, safi))
@@ -7472,8 +7479,11 @@ impl RibManager {
                         );
                     }
                     // After the transition, as on the EoR path.
-                    if rtc_refresh_completed {
-                        self.rtc_membership_complete(peer);
+                    if refresh_completed {
+                        if (afi, safi) == crate::route::RtcRibRouteKey::afi_safi() {
+                            self.rtc_membership_complete(peer);
+                        }
+                        self.eor_source_synced(peer, (afi, safi));
                     }
                 }
             }

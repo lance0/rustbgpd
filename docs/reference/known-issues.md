@@ -310,12 +310,13 @@ resolved.
   route until End-of-RIB.** This applies after a planned restart, when a
   receiver that is a Graceful Restart helper flaps while End-of-RIB toward
   it is held by
-  [selection deferral](configuration.md#graceful-restart-rfc-4724) or the
-  [replay grace window](configuration.md#planned-restart-end-of-rib-grace-window).
+  [selection deferral](configuration.md#graceful-restart-rfc-4724), the
+  [wait for returning neighbors](configuration.md#planned-restart-wait-for-returning-neighbors)
+  or the [replay grace window](configuration.md#planned-restart-end-of-rib-grace-window).
   RFC 4724 §4.2 has the helper keep the ended session's routes stale until
   our End-of-RIB. rustbgpd carries the ended session's RTBH and host
   (deferral-exempt) keys to the next session and, while End-of-RIB toward
-  the helper is held by selection deferral or the replay grace window,
+  the helper is held by one of these three,
   withdraws each one that was deleted and whose prefix has no other route.
   It deliberately does not withdraw a deleted RTBH whose prefix still has
   another candidate: a local route, or one received from another peer.

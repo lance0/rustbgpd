@@ -200,7 +200,9 @@ The marker-bounded window lasts at most the maximum effective
 `gr_restart_time`, counted from shutdown (120 seconds by default). An eligible
 re-established peer missing End-of-RIB still holds selection until that
 completion or the bound. End-of-RIB follows release selection and all existing
-completion gates. `MarkReplayComplete` releases only the separate
+completion gates; toward Graceful Restart helpers it also
+[waits](configuration.md#planned-restart-wait-for-returning-neighbors) for
+configured neighbors that have not returned, up to 30 seconds from start. `MarkReplayComplete` releases only the separate
 [End-of-RIB grace window](configuration.md#planned-restart-end-of-rib-grace-window);
 it does not end selection deferral or the other convergence and refresh
 holds. Delete and lease expiry withdraw local intent during deferral without

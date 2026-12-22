@@ -433,6 +433,7 @@ impl RibManager {
             SessionTeardownDisposition::FailOver
         } else {
             self.live_sessions.remove(&peer);
+            self.eor_source_down(peer);
             SessionTeardownDisposition::TeardownActive
         }
     }
@@ -1243,6 +1244,7 @@ impl RibManager {
             self.forget_helper_stale_exempt(peer);
         }
         self.eor_grace_peer_deleted(peer, keep_series);
+        self.eor_source_deleted(peer, keep_series);
         self.pending_peer_export_context.remove_peer(peer);
         self.pending_peer_withheld_families.remove_peer(peer);
         self.pending_peer_rs_control.remove_peer(peer);
@@ -1386,7 +1388,8 @@ impl RibManager {
             return;
         }
         // Carry while our next End-of-RIB toward the peer may be held: by a
-        // selection hold, armed now or later, or by its replay grace window.
+        // selection hold, armed now or later, by its replay grace window, or
+        // by the wait for returning route sources.
         if !self.helper_stale_may_hold(peer) {
             return;
         }
@@ -1952,8 +1955,9 @@ impl RibManager {
     }
 
     /// Whether our End-of-RIB toward `peer` may still be held for some
-    /// family: a selection gate is unreleased, or a replay grace window
-    /// covers the peer. Neither, and no carry or ledger is kept for it.
+    /// family: a selection gate is unreleased, a replay grace window covers
+    /// the peer, or a route source is awaited. None of them, and no carry or
+    /// ledger is kept for it.
     pub(super) fn helper_stale_may_hold(&self, peer: PeerId) -> bool {
         self.selection_deferral
             .as_ref()
@@ -1962,6 +1966,7 @@ impl RibManager {
                 .into_iter()
                 .any(|afi| self.release_marker_pending(peer, (afi, Safi::Unicast)))
             || self.eor_grace_covers(peer, None)
+            || self.eor_sources_awaited(None)
     }
 
     /// [`Self::helper_stale_may_hold`] for any peer.
@@ -1971,6 +1976,7 @@ impl RibManager {
             .is_some_and(super::selection_deferral::SelectionDeferral::may_hold)
             || self.release_markers_active()
             || self.eor_grace_open()
+            || self.eor_sources_awaited(None)
     }
 
     /// [`Self::helper_stale_may_hold`] for one family.
@@ -1980,10 +1986,12 @@ impl RibManager {
             .is_some_and(|selection| selection.may_hold_family(family))
             || self.release_marker_pending(peer, family)
             || self.eor_grace_covers(peer, Some(family))
+            || self.eor_sources_awaited(Some(family))
     }
 
-    /// A hold source went away (a selection family released, or a grace
-    /// window ended or was removed): retire what it may have freed.
+    /// A hold source went away (a selection family released, a grace window
+    /// ended or was removed, or a family no longer waits for a route source):
+    /// retire what it may have freed.
     pub(super) fn request_helper_stale_retire(&mut self) {
         self.helper_stale_hold_ends = self.helper_stale_hold_ends.saturating_add(1);
         self.retire_helper_stale_exempt();
@@ -2221,10 +2229,10 @@ impl RibManager {
     }
 
     /// No held End-of-RIB can need `family`'s carried keys at `peer` any
-    /// more: neither a selection gate nor a grace window can hold it, the
-    /// current session did not negotiate the family, or it is not held and
-    /// the current session has sent it, which purges the rows the helper
-    /// kept.
+    /// more: no selection gate, grace window or awaited route source can
+    /// hold it, the current session did not negotiate the family, or it is
+    /// not held and the current session has sent it, which purges the rows
+    /// the helper kept.
     fn helper_stale_family_retired(&self, peer: PeerId, family: (Afi, Safi)) -> bool {
         !self.helper_stale_family_may_hold(peer, family)
             || self.helper_stale_family_absent(peer, family)
@@ -3396,6 +3404,10 @@ impl RibManager {
             "all ordinary selection waiters satisfied or excluded",
         );
         self.reselect_newly_deferred_local(&previously_deferred);
+        self.eor_source_up(
+            peer,
+            matches!(registration, ActiveSessionRegistration::CollisionFailback),
+        );
 
         // LAN-475: the initial table dump is a full O(table) staged pass on
         // the single-threaded RIB actor. A mass reconnect (e.g. tens of

@@ -22,10 +22,11 @@ const SOURCE: PeerId = peer_v4(Ipv4Addr::new(10, 0, 0, 1));
 const TARGET: PeerId = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
 const OTHER: PeerId = peer_v4(Ipv4Addr::new(10, 0, 0, 3));
 const WINDOW: Duration = Duration::from_secs(10);
-const REASONS: [EorHold; 5] = [
+const REASONS: [EorHold; 6] = [
     EorHold::Selection,
     EorHold::RtMembership,
     EorHold::Grace,
+    EorHold::RouteSources,
     EorHold::OrfTable,
     EorHold::Resync,
 ];
@@ -115,6 +116,14 @@ fn held_by(held: &[EorHold]) -> (RibManager, mpsc::Receiver<OutboundRouteUpdate>
             replay_owners: vec![],
         });
     }
+    if held.contains(&EorHold::RouteSources) {
+        let start = tokio::time::Instant::now();
+        let missing = SelectionDeferralWaiterConfig {
+            peer: OTHER.into(),
+            families: vec![FAMILY],
+        };
+        manager = manager.with_eor_source_wait([missing], start, start + WINDOW);
+    }
     if held.contains(&EorHold::Selection) {
         // The waiter's session arms the gate; the receiver never reads.
         std::mem::forget(connect(&mut manager, SOURCE, 1, FAMILY));
@@ -153,25 +162,33 @@ fn assert_holds(manager: &RibManager, expected: &[EorHold], case: &str) {
 fn poke(manager: &mut RibManager, present: &[EorHold]) {
     manager.settle_eor_now(TARGET);
     manager.retry_eor_markers_bounded();
-    let timed = |reason: &EorHold| matches!(reason, EorHold::RtMembership | EorHold::Grace);
     for reason in REASONS {
-        // The shared hold timer ends both deadline-backed reasons, so it
-        // is poked only when neither is present.
-        let timer_shared = timed(&reason) && present.iter().any(timed);
+        // The shared hold timer ends every deadline-backed reason, so it
+        // is poked only when none is present.
+        let timer_shared = timed(reason) && present.iter().copied().any(timed);
         if !present.contains(&reason) && !timer_shared {
             release(manager, reason);
         }
     }
 }
 
-/// End `reason` the way production does. The two deadline-backed reasons
-/// end through the shared hold timer.
+/// Whether the shared hold timer ends `reason`.
+fn timed(reason: EorHold) -> bool {
+    matches!(
+        reason,
+        EorHold::RtMembership | EorHold::Grace | EorHold::RouteSources
+    )
+}
+
+/// End `reason` the way production does. The deadline-backed reasons end
+/// through the shared hold timer, and the marker ticks follow it.
 fn release(manager: &mut RibManager, reason: EorHold) {
     use crate::manager::eor_hold::EorTrigger;
     match reason {
         EorHold::Selection => manager.expire_selection_deferral(),
-        EorHold::RtMembership | EorHold::Grace => {
+        EorHold::RtMembership | EorHold::Grace | EorHold::RouteSources => {
             manager.expire_eor_holds(tokio::time::Instant::now() + WINDOW);
+            manager.service_marker_release_backlog(RESYNC_PEERS_PER_TICK);
         }
         EorHold::OrfTable => manager.release_eor_orf_table(TARGET, [FAMILY], EorTrigger::Release),
         EorHold::Resync => {
@@ -186,7 +203,7 @@ fn release(manager: &mut RibManager, reason: EorHold) {
     }
 }
 
-/// Every non-empty combination of the five reasons, released one step at a
+/// Every non-empty combination of the six reasons, released one step at a
 /// time in an order that varies by combination: no marker leaves while a
 /// reason remains, whatever else is poked or expires, and exactly one
 /// leaves with the release of the last reason.
@@ -202,20 +219,20 @@ async fn a_marker_leaves_only_from_the_release_that_empties_its_hold_set() {
         let case = format!("{held:?}");
         let (mut manager, mut output) = held_by(&held);
         assert_holds(&manager, &held, &case);
-        // The timer step ends both deadline-backed reasons at once.
+        // The timer step ends every deadline-backed reason at once.
         let mut steps: Vec<Vec<EorHold>> = Vec::new();
-        let timed: Vec<EorHold> = held
+        let deadlines: Vec<EorHold> = held
             .iter()
             .copied()
-            .filter(|reason| matches!(reason, EorHold::RtMembership | EorHold::Grace))
+            .filter(|&reason| timed(reason))
             .collect();
-        if !timed.is_empty() {
-            steps.push(timed);
+        if !deadlines.is_empty() {
+            steps.push(deadlines);
         }
         steps.extend(
             held.iter()
                 .copied()
-                .filter(|reason| !matches!(reason, EorHold::RtMembership | EorHold::Grace))
+                .filter(|&reason| !timed(reason))
                 .map(|reason| vec![reason]),
         );
         let turn = mask % steps.len();
@@ -252,7 +269,7 @@ async fn a_marker_leaves_only_from_the_release_that_empties_its_hold_set() {
         assert_eq!(markers(&mut output), 0, "{case}: sent twice");
     }
 
-    // Combined holds for the five reasons absent from `REASONS` above:
+    // Combined holds for the reasons absent from `REASONS` above:
     // SourceDeparture, OwedKeys, Writer, InitialReplay (with rewind and
     // replacement session), and test-only EvpnFeed, each cleared in both orders.
     for other_first in [false, true] {

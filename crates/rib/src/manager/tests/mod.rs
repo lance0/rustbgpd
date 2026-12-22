@@ -1988,6 +1988,7 @@ mod distribution_window;
 mod eor_deferral_accounting;
 mod eor_grace;
 mod eor_hold;
+mod eor_sources;
 mod events_metrics;
 mod evpn;
 mod evpn_clean_regroup;

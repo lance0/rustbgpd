@@ -18,8 +18,8 @@
 //! The obligation stores the reasons nothing else owns: the ORF table hold,
 //! the RT-Constrain membership hold and a refused send. The other reasons
 //! are read from their owners (the selection gate, the grace window, the
-//! EVPN feed, the resync flags and the owed keys) each time, so no copy of
-//! them can go stale. Their owners call `release_eor_hold` when they clear;
+//! awaited route sources, the EVPN feed, the resync flags and the owed keys)
+//! each time, so no copy of them can go stale. Their owners call `release_eor_hold` when they clear;
 //! a test build checks after every actor turn that no marker was left ready
 //! but unsent (`assert_eor_settled`).
 
@@ -47,6 +47,9 @@ pub(super) enum EorHold {
     RtMembership,
     /// The planned-restart grace window covers the family toward a helper.
     Grace,
+    /// After a planned restart, a configured neighbor that may resend the
+    /// family's routes is not back or has not sent its End-of-RIB yet.
+    RouteSources,
     /// RFC 5291 §6: the marker follows the table the peer's first
     /// ROUTE-REFRESH unlocks.
     OrfTable,
@@ -60,17 +63,19 @@ pub(super) enum EorHold {
     /// The family owes keys that must be absorbed ahead of the marker.
     OwedKeys,
     /// A source departure still owns changes in this family, or this marker
-    /// is queued for its bounded release after the departure.
+    /// is queued for its bounded release after the departure or after the
+    /// family's last awaited route source.
     SourceDeparture,
     /// The writer refused the marker; the next offer is a resync or a tick.
     Writer,
 }
 
 impl EorHold {
-    pub(super) const ALL: [Self; 10] = [
+    pub(super) const ALL: [Self; 11] = [
         Self::Selection,
         Self::RtMembership,
         Self::Grace,
+        Self::RouteSources,
         Self::OrfTable,
         Self::InitialReplay,
         Self::EvpnFeed,
@@ -99,6 +104,7 @@ impl HoldSet {
         EorHold::Selection.bit()
             | EorHold::RtMembership.bit()
             | EorHold::Grace.bit()
+            | EorHold::RouteSources.bit()
             | EorHold::SourceDeparture.bit(),
     );
     /// The reasons an admitted resync envelope satisfies for the markers it
@@ -215,7 +221,9 @@ pub(super) struct EorObligations {
     /// Peers whose ordinary marker debt is runnable.
     /// Debt and hold ownership stay in their original records.
     retry: BTreeSet<PeerId>,
-    /// Markers whose peer was visited while departure owned its family.
+    /// Markers whose peer was visited while departure owned its family, and
+    /// those of a family that no longer waits for a route source
+    /// ([`Self::queue_released_markers`]).
     /// The terminal and subsequent marker ticks release a bounded page each.
     departure_waiters: BTreeMap<PeerId, smallvec::SmallVec<[(Afi, Safi); 2]>>,
     /// Last peer served from [`Self::departure_waiters`], for cyclic rotation.
@@ -297,6 +305,21 @@ impl EorObligations {
                 peers,
                 resynced,
             });
+        }
+    }
+
+    /// Queue every owed marker of `families` for the paged marker ticks. A
+    /// marker another reason still holds leaves with that reason instead.
+    pub(super) fn queue_released_markers(&mut self, families: &[(Afi, Safi)]) {
+        for (&peer, owed) in &self.owed {
+            for (family, _) in owed {
+                if families.contains(family) {
+                    let queued = self.departure_waiters.entry(peer).or_default();
+                    if !queued.contains(family) {
+                        queued.push(*family);
+                    }
+                }
+            }
         }
     }
 
@@ -444,6 +467,7 @@ impl RibManager {
                 self.eor.rt_membership_held(peer) && Self::rtc_gated_family(family)
             }
             EorHold::Grace => self.eor_grace_held(peer, family),
+            EorHold::RouteSources => self.eor_sources_held(peer, family),
             EorHold::OrfTable | EorHold::Writer => self.eor.stored(peer, family).contains(hold),
             EorHold::InitialReplay => self.is_initial_member_replay(peer),
             EorHold::EvpnFeed => {
@@ -691,6 +715,7 @@ impl RibManager {
             EorHold::Selection
             | EorHold::SourceDeparture
             | EorHold::Grace
+            | EorHold::RouteSources
             | EorHold::InitialReplay
             | EorHold::EvpnFeed
             | EorHold::Resync

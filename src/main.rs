@@ -1039,6 +1039,9 @@ struct PlannedRestart {
     deferral: rustbgpd_rib::SelectionDeferralConfig,
     /// End-of-RIB grace windows.
     eor_grace: rustbgpd_rib::EorGraceConfig,
+    /// The neighbors our End-of-RIB waits for; one that is shut down in the
+    /// configuration does not connect.
+    eor_sources: Vec<rustbgpd_rib::SelectionDeferralWaiterConfig>,
 }
 
 fn planned_restart(
@@ -1049,17 +1052,23 @@ fn planned_restart(
     replay_owners: &[String],
 ) -> PlannedRestart {
     let roster = || static_neighbors.iter().chain(interface_neighbors);
+    let waiter = |transport: &rustbgpd_transport::TransportConfig| {
+        rustbgpd_rib::SelectionDeferralWaiterConfig {
+            peer: planned_restart_target(transport),
+            families: planned_restart_families(transport),
+        }
+    };
     PlannedRestart {
         deferral: rustbgpd_rib::SelectionDeferralConfig {
             timeout: restart_deadline.saturating_duration_since(StdInstant::now()),
-            waiters: planned_restart_neighbors(roster())
-                .map(|transport| rustbgpd_rib::SelectionDeferralWaiterConfig {
-                    peer: planned_restart_target(transport),
-                    families: planned_restart_families(transport),
-                })
-                .collect(),
+            waiters: planned_restart_neighbors(roster()).map(waiter).collect(),
         },
         eor_grace: eor_grace_config(roster(), start_time, restart_deadline, replay_owners),
+        eor_sources: planned_restart_neighbors(
+            roster().filter(|neighbor| neighbor.admin_down.is_none()),
+        )
+        .map(waiter)
+        .collect(),
     }
 }
 
@@ -5456,7 +5465,12 @@ async fn run<T>(
         );
         rib_manager = rib_manager
             .with_selection_deferral(restart.deferral)
-            .with_eor_grace(restart.eor_grace);
+            .with_eor_grace(restart.eor_grace)
+            .with_eor_source_wait(
+                restart.eor_sources,
+                start_time,
+                tokio::time::Instant::from_std(deadline),
+            );
     } else {
         // A cold boot holds nothing, but knowing the listed controllers lets
         // a replay-complete signal answer NOT_HOLDING rather than
@@ -14863,6 +14877,40 @@ graceful_restart = false
             .map(|peer| &peer.peer)
             .collect();
         assert_eq!(grace, [&target]);
+    }
+
+    /// End-of-RIB waits for the Graceful Restart neighbors that may connect:
+    /// not for one that is shut down in the configuration, which selection
+    /// deferral ignores anyway while it has no session.
+    #[test]
+    fn planned_restart_waits_for_every_neighbor_that_is_not_shut_down() {
+        let neighbor = |address: &str, graceful_restart: bool| {
+            let mut neighbor = resolved_neighbor_with_mss(address, None);
+            neighbor.transport_config.peer.graceful_restart = graceful_restart;
+            neighbor
+        };
+        let mut shut_down = neighbor("10.0.0.3:179", true);
+        shut_down.admin_down = Some("maintenance".into());
+        let now = StdInstant::now();
+        let restart = planned_restart(
+            &[
+                neighbor("10.0.0.2:179", true),
+                shut_down,
+                neighbor("10.0.0.4:179", false),
+            ],
+            &[],
+            tokio::time::Instant::from_std(now),
+            now + Duration::from_secs(120),
+            &[],
+        );
+        let names = |waiters: &[rustbgpd_rib::SelectionDeferralWaiterConfig]| -> Vec<String> {
+            waiters
+                .iter()
+                .map(|waiter| waiter.peer.to_string())
+                .collect()
+        };
+        assert_eq!(names(&restart.eor_sources), ["10.0.0.2"]);
+        assert_eq!(names(&restart.deferral.waiters), ["10.0.0.2", "10.0.0.3"]);
     }
 
     /// When only an IPv4 neighbor has `tcp_mss = 536`, the IPv4 listener gets
