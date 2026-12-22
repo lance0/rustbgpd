@@ -70,7 +70,7 @@ def driver_text(clients, routes):
 
 class TestQualification(unittest.TestCase):
     def test_mid_cell_compiler_invalidates_memory_result(self):
-        for compiler in (None, "cargo", "rustc", "rustdoc", "clippy-driver"):
+        for compiler in (None, "cargo", "rustc", "rustdoc", "clippy-driver", "gcc", "c++", "ld.lld"):
             with self.subTest(compiler=compiler), tempfile.TemporaryDirectory() as temporary:
                 self.check_compiler_cell(Path(temporary), compiler)
 
@@ -135,6 +135,16 @@ class TestQualification(unittest.TestCase):
         self.assertEqual(result["status"], "INVALID" if compiler else "PASS")
         self.assertEqual(result.get("error"), expected_reason)
         self.assertEqual(raised, expected_reason)
+
+    def test_clean_compiler_roster_does_not_trip_timed_cell(self):
+        with patch.object(
+            Q.subprocess, "run", return_value=Mock(returncode=1, stdout="", stderr="")
+        ) as sample:
+            with Q.watch_compilers(False):
+                pass
+        sample.assert_called_once()
+        self.assertIn("gcc", Q.COMPILER_NAMES)
+        self.assertIn("ld.lld", Q.COMPILER_NAMES)
 
     def test_unavailable_compiler_roster_invalidates_only_timed_cells(self):
         with patch.object(Q.subprocess, "run", return_value=Mock(returncode=2)) as sample:

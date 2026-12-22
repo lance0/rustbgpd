@@ -387,8 +387,7 @@ struct AdjRibOutCommitStats {
     /// Owing peers visited by the owed-row trim and cap scans.
     #[cfg(test)]
     owed_peer_scans: usize,
-    /// Captures of a member's admitted keys from its group's table: two
-    /// walks of the table each, or a share of one cohort capture's two.
+    /// Proofs captured from group tables, including projection-free masks.
     #[cfg(test)]
     group_table_captures: usize,
     /// Rows those captures projected, a cohort's shared walks counted once.
