@@ -771,7 +771,7 @@ const WAIT_SITES: &[WaitSite] = &[
         completion: Completion::Finished,
     },
     WaitSite {
-        site: "lifecycle.rs::handle_due_max_prefix_restarts",
+        site: "lifecycle.rs::restart_max_prefix_peers",
         awaits: "join_all of PeerCommand::Start sends to every due peer",
         drive: Drive::MaxPrefixRestart,
         rib: RibHold::None,
@@ -2992,7 +2992,7 @@ const BARE_SESSION_WAIT_FNS: &[(&str, usize, &str)] = &[
     (
         "lifecycle.rs::send_max_prefix_start_before",
         1,
-        "handle_due_max_prefix_restarts joins all Start sends under await_with_readiness \
+        "restart_max_prefix_peers joins all Start sends under await_with_readiness \
          with one shared 500 ms deadline",
     ),
     (

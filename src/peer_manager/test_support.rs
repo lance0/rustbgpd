@@ -194,6 +194,7 @@ fn established_policy_handle(peer: IpAddr, acks: EstablishedPolicyPeerAcks) -> P
                     policy,
                     install,
                     reply,
+                    ..
                 } => {
                     acks.import_updates.fetch_add(1, Ordering::SeqCst);
                     let policy = policy.map(|chain| *chain);

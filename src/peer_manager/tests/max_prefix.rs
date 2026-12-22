@@ -1,6 +1,8 @@
 use super::*;
 use rustbgpd_rib::PeerId;
 
+mod rollback;
+
 /// Load-bearing timed-restart proof: removing the run-loop sleep, using
 /// `>=` one second early, extending on a duplicate terminal notice, or leaving
 /// the latch armed after success makes one of the exact count/deadline/status

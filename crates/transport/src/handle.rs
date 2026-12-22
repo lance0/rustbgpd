@@ -671,6 +671,56 @@ pub enum SessionLifecycleNotification {
     },
 }
 
+/// Inbound admission settings that must move with a changed import chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImportLimits {
+    /// Aggregate accepted prefixes.
+    pub max_prefixes: Option<u32>,
+    /// Accepted IPv4 unicast prefixes.
+    pub max_prefixes_ipv4: Option<u32>,
+    /// Accepted IPv6 unicast prefixes.
+    pub max_prefixes_ipv6: Option<u32>,
+    /// Received IPv4 unicast prefixes, before policy.
+    pub max_prefixes_received_ipv4: Option<u32>,
+    /// Received IPv6 unicast prefixes, before policy.
+    pub max_prefixes_received_ipv6: Option<u32>,
+    /// Accepted non-unicast prefixes.
+    pub max_prefixes_family: crate::config::FamilyPrefixLimits,
+    /// Response to a crossed bound.
+    pub max_prefix_action: crate::config::MaxPrefixAction,
+    /// Warning threshold percentage.
+    pub max_prefix_warning_percent: Option<u8>,
+}
+
+impl From<&TransportConfig> for ImportLimits {
+    fn from(config: &TransportConfig) -> Self {
+        Self {
+            max_prefixes: config.max_prefixes,
+            max_prefixes_ipv4: config.max_prefixes_ipv4,
+            max_prefixes_ipv6: config.max_prefixes_ipv6,
+            max_prefixes_received_ipv4: config.max_prefixes_received_ipv4,
+            max_prefixes_received_ipv6: config.max_prefixes_received_ipv6,
+            max_prefixes_family: config.max_prefixes_family,
+            max_prefix_action: config.max_prefix_action,
+            max_prefix_warning_percent: config.max_prefix_warning_percent,
+        }
+    }
+}
+
+impl ImportLimits {
+    /// Keep session and peer-manager configuration in sync at acknowledgement.
+    pub fn apply(self, config: &mut TransportConfig) {
+        config.max_prefixes = self.max_prefixes;
+        config.max_prefixes_ipv4 = self.max_prefixes_ipv4;
+        config.max_prefixes_ipv6 = self.max_prefixes_ipv6;
+        config.max_prefixes_received_ipv4 = self.max_prefixes_received_ipv4;
+        config.max_prefixes_received_ipv6 = self.max_prefixes_received_ipv6;
+        config.max_prefixes_family = self.max_prefixes_family;
+        config.max_prefix_action = self.max_prefix_action;
+        config.max_prefix_warning_percent = self.max_prefix_warning_percent;
+    }
+}
+
 /// Runtime knobs applied to an established peer without restarting its session.
 #[derive(Debug)]
 pub struct PeerRuntimeConfigUpdate {
@@ -832,6 +882,8 @@ pub enum PeerCommand {
     UpdateImportPolicy {
         /// New effective import policy chain (`None` = permit-all).
         policy: Option<Box<PolicyChain>>,
+        /// Changed limits for this same install, including compensation.
+        limits: Option<Box<ImportLimits>>,
         /// Whether this is a change the session may refuse.
         install: ImportPolicyInstall,
         /// Reply channel for success/failure.
@@ -4081,16 +4133,7 @@ impl PeerHandle {
         policy: Option<PolicyChain>,
         install: ImportPolicyInstall,
     ) -> Result<(), PeerCommandError> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.commands
-            .send(PeerCommand::UpdateImportPolicy {
-                policy: policy.map(Box::new),
-                install,
-                reply: reply_tx,
-            })
-            .await
-            .map_err(|_| PeerCommandError::SessionExited)?;
-        reply_rx.await.map_err(|_| PeerCommandError::ReplyDropped)?
+        Self::update_import_policy_via(self.commands.clone(), policy, install, None).await
     }
 
     /// Bounded variant of [`Self::update_import_policy`].
@@ -4110,7 +4153,8 @@ impl PeerHandle {
         install: ImportPolicyInstall,
         deadline: Duration,
     ) -> Result<(), PeerCommandError> {
-        Self::update_import_policy_with(self.commands.clone(), policy, install, deadline).await
+        Self::update_import_policy_with(self.commands.clone(), policy, install, None, deadline)
+            .await
     }
 
     /// Owned-sender variant of [`Self::update_import_policy_timeout`]. See
@@ -4124,11 +4168,12 @@ impl PeerHandle {
         commands: mpsc::Sender<PeerCommand>,
         policy: Option<PolicyChain>,
         install: ImportPolicyInstall,
+        limits: Option<ImportLimits>,
         deadline: Duration,
     ) -> Result<(), PeerCommandError> {
         match tokio::time::timeout(
             deadline,
-            Self::update_import_policy_via(commands, policy, install),
+            Self::update_import_policy_via(commands, policy, install, limits),
         )
         .await
         {
@@ -4152,11 +4197,13 @@ impl PeerHandle {
         commands: mpsc::Sender<PeerCommand>,
         policy: Option<PolicyChain>,
         install: ImportPolicyInstall,
+        limits: Option<ImportLimits>,
     ) -> Result<(), PeerCommandError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         commands
             .send(PeerCommand::UpdateImportPolicy {
                 policy: policy.map(Box::new),
+                limits: limits.map(Box::new),
                 install,
                 reply: reply_tx,
             })
