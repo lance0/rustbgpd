@@ -195,14 +195,14 @@ impl StagedDatasetCommit {
     }
 
     pub(crate) fn commit(self) {
-        for update in self.updates {
-            if let Some(generation) = update.handle.refresh(update.data) {
-                tracing::info!(
-                    dataset = %update.handle.name(),
-                    %generation,
-                    "dataset content swapped; scoped peer refresh follows"
-                );
-            }
+        let changes = self.updates.into_iter().map(|u| (u.handle, u.data));
+        for (handle, generation) in rustbgpd_policy::datasets::DatasetHandle::refresh_batch(changes)
+        {
+            tracing::info!(
+                dataset = %handle.name(),
+                %generation,
+                "dataset content swapped; scoped peer refresh follows"
+            );
         }
     }
 }
@@ -247,9 +247,7 @@ impl PreparedDatasetGeneration {
         }
     }
 
-    /// Publish the complete prepared batch without yielding to another owner.
-    /// Evaluators still pin individual datasets; this is not a global reader
-    /// snapshot or a claim that every peer observes the change simultaneously.
+    /// Publish one set per evaluation, not a simultaneous switch of all peers.
     pub(crate) fn publish(self) -> DatasetRollback {
         self.commit.commit();
         self.rollback
@@ -273,10 +271,15 @@ impl DatasetRollback {
     /// Restore all content before any asynchronous runtime compensation.
     /// Republish changed data at the next generation rather than rewinding it.
     pub(crate) fn restore(self) {
+        let changes = self
+            .priors
+            .iter()
+            .filter(|p| p.content_changed)
+            .map(|p| (Arc::clone(&p.handle), p.snapshot.data.clone()));
+        drop(rustbgpd_policy::datasets::DatasetHandle::refresh_batch(
+            changes,
+        ));
         for prior in self.priors {
-            if prior.content_changed {
-                let _ = prior.handle.refresh(prior.snapshot.data.clone());
-            }
             if let Some(error) = prior.error {
                 prior.handle.record_error(error);
             }
@@ -1020,6 +1023,7 @@ impl Config {
         use rustbgpd_policy::datasets::{DatasetBindings, DatasetHandle, DatasetKind};
 
         let mut summary = DatasetLoadSummary::default();
+        let mut direct = StagedDatasetCommit::default();
 
         // Declarations across every loaded unit: name → (kind, owner
         // path), kind conflicts rejected. Iterate registry entries
@@ -1235,12 +1239,13 @@ impl Config {
                     Ok(source_provenance::CapturedDatasetLoad::Parsed(data)),
                     DatasetBindMode::Apply,
                 ) => {
-                    if let Some(generation) = handle.refresh(data) {
-                        tracing::info!(
-                            dataset = %name,
-                            %generation,
-                            "dataset content swapped; scoped peer refresh follows"
-                        );
+                    if handle.pin().data == data {
+                        handle.clear_error();
+                    } else {
+                        direct.updates.push(StagedDatasetUpdate {
+                            handle: Arc::clone(handle),
+                            data,
+                        });
                         self.policy.dataset_events.swapped.push(name.clone());
                         summary.dataset_changed += 1;
                     }
@@ -1280,6 +1285,7 @@ impl Config {
                 }
             }
         }
+        direct.commit();
         Ok(summary)
     }
 

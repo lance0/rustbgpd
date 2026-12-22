@@ -130,41 +130,21 @@ pub(crate) type PinnedDatasets = [Option<Arc<DatasetSnapshot>>; MAX_UNIT_DATASET
 /// Caller-owned `(evaluated, matched)` per-term coverage grids.
 type CoverageGrids<'a> = (&'a mut [Vec<u64>], &'a mut [Vec<u64>]);
 
-/// Dataset snapshots pinned once for a series of dry-run evaluations, so
-/// chains that share a live handle read the same generation throughout
-/// (ADR-0103 Decision 8.5, across chains rather than within one walk).
-#[derive(Debug, Default)]
-pub struct DatasetPins(Vec<(Arc<crate::datasets::DatasetHandle>, Arc<DatasetSnapshot>)>);
-
-/// One chain's dataset snapshots, from [`DatasetPins::frame`].
+/// One chain's dataset snapshots for the duration of a dry run.
 #[derive(Debug)]
 pub struct PinnedFrame(Option<PinnedDatasets>);
 
-impl DatasetPins {
-    /// Pin `chain`'s datasets, reusing the snapshot already pinned for any
-    /// handle seen before and pinning the rest now.
+impl PinnedFrame {
+    /// Pin every chain in the comparison up front. If publication crosses
+    /// the reads, retry all frames, not just the chain that saw the change:
+    /// the chains may share only a subset of their handles.
     #[must_use]
-    pub fn frame(&mut self, chain: &CompiledChain) -> PinnedFrame {
-        if chain.datasets.is_empty() {
-            return PinnedFrame(None);
-        }
-        let mut pinned: PinnedDatasets = [const { None }; MAX_UNIT_DATASETS];
-        for (slot, binding) in pinned.iter_mut().zip(&chain.datasets) {
-            let snapshot = if let Some((_, snapshot)) = self
-                .0
-                .iter()
-                .find(|(handle, _)| Arc::ptr_eq(handle, &binding.handle))
-            {
-                Arc::clone(snapshot)
-            } else {
-                let snapshot = binding.handle.pin();
-                self.0
-                    .push((Arc::clone(&binding.handle), Arc::clone(&snapshot)));
-                snapshot
-            };
-            *slot = Some(snapshot);
-        }
-        PinnedFrame(Some(pinned))
+    pub fn pin_all<const N: usize>(chains: [&CompiledChain; N]) -> [Self; N] {
+        crate::datasets::consistent(|publishing| {
+            chains.map(|chain| {
+                Self((!chain.datasets.is_empty()).then(|| chain.pin_datasets_at(publishing)))
+            })
+        })
     }
 }
 
@@ -1539,20 +1519,23 @@ impl CompiledChain {
         (result, MAX_EVAL_COST - fuel)
     }
 
-    /// Pin every referenced dataset's current snapshot — the per-walk
-    /// pinning step (LAN-305, ADR-0103 Decision 8.5). One wait-free
-    /// load per referenced dataset; the returned frame is stack
-    /// storage. `None` when the chain references no datasets (the hot
-    /// path: one branch, nothing built).
+    /// Pin one coherent set before spending fuel or counting hits.
+    /// Dataset-free chains skip even the publication version loads.
     pub(crate) fn pin_datasets(&self) -> Option<PinnedDatasets> {
         if self.datasets.is_empty() {
             return None;
         }
+        Some(crate::datasets::consistent(|publishing| {
+            self.pin_datasets_at(publishing)
+        }))
+    }
+
+    fn pin_datasets_at(&self, publishing: bool) -> PinnedDatasets {
         let mut pinned: PinnedDatasets = [const { None }; MAX_UNIT_DATASETS];
         for (slot, binding) in pinned.iter_mut().zip(&self.datasets) {
-            *slot = Some(binding.handle.pin());
+            *slot = Some(binding.handle.pin_at(publishing));
         }
-        Some(pinned)
+        pinned
     }
 
     fn evaluate_fueled<const COUNT: bool, const ATTR: bool, const TERM: bool>(
@@ -1757,7 +1740,7 @@ impl CompiledChain {
     /// [`evaluate_recording_hits`](Self::evaluate_recording_hits) (no live
     /// counters, no evaluation-error WARN) without recording coverage,
     /// reading datasets from `frame`, pinned earlier by
-    /// [`DatasetPins::frame`] for this chain. Allocates nothing per call.
+    /// [`PinnedFrame::pin_all`] for this chain. Allocates nothing per call.
     #[must_use]
     pub fn evaluate_pinned(&self, ctx: &RouteContext<'_>, frame: &PinnedFrame) -> PolicyResult {
         self.evaluate_recording_coverage_in(ctx, None, frame.0.as_ref().unwrap_or(&NO_DATASETS))

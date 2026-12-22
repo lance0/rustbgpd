@@ -2,6 +2,7 @@
 use super::*;
 use serde_json::{Value, json};
 
+mod dataset_set;
 mod dataset_work;
 
 async fn apply_native(
