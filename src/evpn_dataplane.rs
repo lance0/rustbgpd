@@ -209,14 +209,16 @@ pub struct EvpnDataplaneHandle {
     /// Handle that compares the originator's local hosts with the kernel,
     /// taken once from the dataplane like `local_mac_rx`.
     pub local_host_reader: Option<rustbgpd_evpn_linux::LocalHostReader>,
-    /// Broadcast handle for [`DataplaneReport`] subscribers. The
-    /// log-only consumer attached at spawn time is one subscriber;
-    /// the SVI-MAC origination task gated by `advertise_svi_mac` is
-    /// another. Late subscribers do not see historical reports — the
-    /// reconcile actor re-emits a fresh `instance_status` row on
-    /// every report (including no-op passes), so a fresh subscriber
-    /// converges on the next reconcile pass without missed state.
-    pub(crate) report_tx: broadcast::Sender<DataplaneReport>,
+    // Keep the report streams open until shutdown, even if the reconcile
+    // actor ends early: the SVI-MAC task withdraws its routes on close.
+    pub(crate) _report_tx: broadcast::Sender<DataplaneReport>,
+    /// [`DataplaneReport`] stream for the status surfaces and metrics,
+    /// taken once. Both report streams are opened before the reconcile
+    /// actor starts. A stream opened later could miss the only report
+    /// until the next periodic dump, because an idle actor sends no other.
+    pub status_reports: Option<broadcast::Receiver<DataplaneReport>>,
+    /// The same stream for the SVI-MAC origination task, taken once.
+    pub svi_reports: Option<broadcast::Receiver<DataplaneReport>>,
     /// Gate 8b enforcement-intent input. The segment orchestrator
     /// publishes the latest `(ESI, VNI) -> DF role` table here; the
     /// supervisor folds it into the same [`DataplaneIntent`] watch
@@ -263,15 +265,6 @@ pub struct EvpnDataplaneTables<'a> {
 }
 
 impl EvpnDataplaneHandle {
-    /// Subscribe to the [`DataplaneReport`] broadcast. Returns a
-    /// receiver that will yield every future report from the
-    /// reconcile actor, plus a `Lagged` error if the subscriber falls
-    /// behind the broadcast's bounded buffer.
-    #[must_use]
-    pub fn subscribe_reports(&self) -> broadcast::Receiver<DataplaneReport> {
-        self.report_tx.subscribe()
-    }
-
     /// Clone the Gate 8b enforcement publisher. Consumers publish a
     /// complete table snapshot; intermediates may be coalesced by the
     /// watch channel.
@@ -348,7 +341,9 @@ impl EvpnDataplaneHandle {
             reconciler_progress: _,
             local_mac_rx: _,
             local_host_reader: _,
-            report_tx: _,
+            _report_tx: _,
+            status_reports: _,
+            svi_reports: _,
             bum_enforcement_tx: _,
             same_esi_bias_tx: _,
             evpn_instances_tx,
@@ -524,13 +519,16 @@ where
     // poll), so 64 buffers ~5 minutes of unread reports per
     // subscriber.
     let (report_mpsc_tx, mut report_mpsc_rx) = mpsc::channel::<DataplaneReport>(64);
-    let (report_broadcast_tx, _) = broadcast::channel::<DataplaneReport>(64);
+    // Open both report streams before the actor starts, so that a consumer
+    // started later still gets the first report.
+    let (report_tx, status_reports) = broadcast::channel::<DataplaneReport>(64);
+    let svi_reports = report_tx.subscribe();
 
     // Forwarder task: mpsc -> broadcast + structured log. Replaces
     // the previous log-only consumer; logging stays here so the
     // existing operator-visible warn/debug surface is unchanged.
     {
-        let report_tx = report_broadcast_tx.clone();
+        let report_tx = report_tx.clone();
         let metrics = metrics.clone();
         tokio::spawn(async move {
             let mut last_ip_prefix_install_drop_counts = BTreeMap::new();
@@ -560,8 +558,7 @@ where
                     );
                 }
                 // `send` returns Err only when there are no
-                // subscribers — common at startup, harmless. Not a
-                // signal to log.
+                // subscribers left, as at shutdown. Not a signal to log.
                 let _ = report_tx.send(report);
             }
         });
@@ -605,7 +602,9 @@ where
         reconciler_progress,
         local_mac_rx: None,
         local_host_reader: None,
-        report_tx: report_broadcast_tx,
+        _report_tx: report_tx,
+        status_reports: Some(status_reports),
+        svi_reports: Some(svi_reports),
         bum_enforcement_tx,
         same_esi_bias_tx,
         evpn_instances_tx,
@@ -2891,7 +2890,6 @@ mod tests {
         let (same_esi_bias_tx, _bias_rx) = watch::channel(Arc::new(SameEsiBiasTable::new()));
         let (_drop_counts_tx, remote_prefix_drop_counts_rx) =
             watch::channel(Arc::new(RemoteIpPrefixDropCounts::new()));
-        let (report_tx, _) = broadcast::channel::<DataplaneReport>(1);
 
         let handle = EvpnDataplaneHandle {
             supervisor_progress: rustbgpd_evpn_linux::worker_progress::WorkerProgress::default()
@@ -2903,7 +2901,9 @@ mod tests {
             actor_join: tokio::spawn(async {}),
             local_mac_rx: None,
             local_host_reader: None,
-            report_tx,
+            _report_tx: broadcast::channel(1).0,
+            status_reports: None,
+            svi_reports: None,
             bum_enforcement_tx,
             same_esi_bias_tx,
             evpn_instances_tx,
@@ -5185,7 +5185,7 @@ mod tests {
             },
             ..SupervisorConfig::default()
         };
-        let handle = spawn_with_dataplane(
+        let mut handle = spawn_with_dataplane(
             cfg,
             EvpnDataplaneTables {
                 instances: &instances,
@@ -5199,7 +5199,7 @@ mod tests {
         );
         let mut producer = handle.supervisor_progress.clone();
         let mut kernel = handle.reconciler_progress.clone();
-        let mut reports = handle.report_tx.subscribe();
+        let mut reports = handle.status_reports.take().unwrap();
         assert!(!producer.borrow().initialized);
         let (known, first_reply) = queries_rx.recv().await.unwrap();
         reply_dataplane_query(known, first_reply, 1, Vec::new());
@@ -5333,6 +5333,58 @@ mod tests {
         assert_eq!(state.evpn_dataplane_generation, Some(42));
     }
 
+    /// The daemon awaits other startup work between spawning the dataplane and
+    /// starting the report consumers. The first pass can finish in between, and
+    /// with nothing left to do the next one is a whole periodic dump away.
+    #[tokio::test(start_paused = true)]
+    async fn first_report_reaches_a_consumer_that_starts_after_it() {
+        let instances = Arc::new(local_instance_table(100, Some("br100")));
+        let ip_vrfs = Arc::new(IpVrfTable::new());
+        let managed_netdevs = Arc::new(ManagedNetdevTable::new());
+        let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(8);
+        let _rib_responder = tokio::spawn(async move {
+            while let Some(msg) = rib_rx.recv().await {
+                if let RibUpdate::QueryEvpnDataplaneRoutes {
+                    known_generation,
+                    reply,
+                } = msg
+                {
+                    reply_dataplane_query(known_generation, reply, 1, vec![]);
+                }
+            }
+        });
+        let cfg = SupervisorConfig::default();
+        let mut handle = spawn_with_dataplane(
+            cfg,
+            EvpnDataplaneTables {
+                instances: &instances,
+                ip_vrfs: &ip_vrfs,
+                managed_netdevs: &managed_netdevs,
+            },
+            rib_tx,
+            &BgpMetrics::new(),
+            CancellationToken::new(),
+            InMemoryDataplane::new(),
+        );
+
+        // One consumer sees the report for the configured instance first.
+        let mut early = handle.svi_reports.take().unwrap();
+        while early.recv().await.unwrap().intent_generation == 0 {}
+
+        let mut late = handle.status_reports.take().unwrap();
+        let seen = tokio::time::timeout(cfg.actor_config.periodic_dump / 2, async {
+            loop {
+                let report = late.recv().await.unwrap();
+                if !report.instance_status.is_empty() {
+                    break report;
+                }
+            }
+        })
+        .await
+        .expect("the instance status must not wait for the periodic dump");
+        assert_eq!(seen.instance_status[0].vni, vni(100));
+    }
+
     #[tokio::test]
     async fn supervisor_republishes_when_bum_enforcement_changes() {
         let instances = Arc::new(local_instance_table(100, Some("br100")));
@@ -5378,7 +5430,7 @@ mod tests {
         };
         let ip_vrfs = Arc::new(IpVrfTable::new());
         let managed_netdevs = Arc::new(ManagedNetdevTable::new());
-        let h = spawn_with_dataplane(
+        let mut h = spawn_with_dataplane(
             cfg,
             EvpnDataplaneTables {
                 instances: &instances,
@@ -5390,7 +5442,7 @@ mod tests {
             shutdown.clone(),
             dp,
         );
-        let mut reports = h.subscribe_reports();
+        let mut reports = h.status_reports.take().unwrap();
 
         let mut table = BumEnforcementTable::new();
         let esi = EthernetSegmentIdentifier::new([3; 10]);
