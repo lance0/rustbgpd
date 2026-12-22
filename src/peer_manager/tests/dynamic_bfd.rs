@@ -93,6 +93,7 @@ pub(super) fn lab(config: Config) -> Lab {
                 .iter()
                 .filter(|params| params.enabled)
                 .map(|params| BfdStateChange {
+                    scope_permit: None,
                     revision: params.revision,
                     peer: params.peer,
                     state: rustbgpd_bfd::SessionState::Down,
@@ -282,6 +283,7 @@ async fn bfd_down_tears_down_a_dynamic_session_and_its_end_releases_the_hold() {
     let revision = lab.member(MEMBER).unwrap().revision;
     lab.mgr
         .handle_bfd_state_change(BfdStateChange {
+            scope_permit: None,
             revision,
             peer: MEMBER,
             state: rustbgpd_bfd::SessionState::Down,
@@ -701,6 +703,7 @@ async fn a_session_ending_mid_generation_leaves_no_hold_after_an_abort() {
     let revision = lab.member(MEMBER).unwrap().revision;
     lab.mgr
         .handle_bfd_state_change(BfdStateChange {
+            scope_permit: None,
             revision,
             peer: MEMBER,
             state: rustbgpd_bfd::SessionState::Down,

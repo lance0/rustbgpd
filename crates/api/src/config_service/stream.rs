@@ -32,7 +32,9 @@ const SPOOL_PREFIX: &str = ".candidate-";
 const FRAME_VERSION: u32 = 1;
 const MAX_CHUNK_BYTES: usize = 1024 * 1024;
 const MAX_CANDIDATE_BYTES: u64 = 384 * 1024 * 1024;
-const IDLE_TIMEOUT: Duration = Duration::from_mins(1);
+/// Idle request deadline for client-streaming RPCs. Shared with gNMI's
+/// first-frame wait so a silent stream cannot hold a slot indefinitely.
+pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_mins(1);
 const MAX_LIVE_PLAN_TOKENS: usize = 256;
 const PLAN_TOKEN_TTL: Duration = Duration::from_mins(30);
 

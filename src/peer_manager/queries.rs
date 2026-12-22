@@ -46,23 +46,31 @@ impl PeerManager {
                     "static_peer"
                 },
                 managed.import_policy.as_ref(),
+                managed.remote_asn != self.local_asn,
                 &mut visits,
             ));
             remaining -= 1;
         }
 
         for ((canonical, _, _), range) in ranges.into_iter().take(remaining) {
+            let is_ebgp = range.remote_asn != self.local_asn;
             let Some((addr, prefix_len)) = canonical else {
                 scopes.push(unknown_scope(
                     range.prefix.clone(),
                     "dynamic_range",
                     "resolution_ambiguous",
+                    is_ebgp,
                 ));
                 continue;
             };
             let scope = format!("{addr}/{prefix_len}");
             let Some(group) = self.current_config.peer_groups.get(&range.peer_group) else {
-                scopes.push(unknown_scope(scope, "dynamic_range", "resolution_failed"));
+                scopes.push(unknown_scope(
+                    scope,
+                    "dynamic_range",
+                    "resolution_failed",
+                    is_ebgp,
+                ));
                 continue;
             };
             match self.current_config.resolve_dynamic_neighbor(
@@ -77,9 +85,15 @@ impl PeerManager {
                     scope,
                     "dynamic_range",
                     resolved.import_policy.as_ref(),
+                    is_ebgp,
                     &mut visits,
                 )),
-                Err(_) => scopes.push(unknown_scope(scope, "dynamic_range", "resolution_failed")),
+                Err(_) => scopes.push(unknown_scope(
+                    scope,
+                    "dynamic_range",
+                    "resolution_failed",
+                    is_ebgp,
+                )),
             }
         }
 
@@ -98,14 +112,26 @@ fn scope_snapshot(
     scope: String,
     kind: &'static str,
     chain: Option<&PolicyChain>,
+    is_ebgp: bool,
     visits: &mut usize,
 ) -> ValidationPolicyScopeSnapshot {
     ValidationPolicyScopeSnapshot {
         scope,
         kind,
         rpki_invalid: analyze(chain, ValidationDimension::Rpki, visits),
-        aspa_invalid: analyze(chain, ValidationDimension::Aspa, visits),
+        aspa_invalid: if is_ebgp {
+            analyze(chain, ValidationDimension::Aspa, visits)
+        } else {
+            not_applicable()
+        },
     }
+}
+
+fn not_applicable() -> ValidationPolicyDimensionSnapshot {
+    dimension_snapshot(
+        ValidationPolicyDisposition::NotApplicable,
+        "not_applicable_ibgp",
+    )
 }
 
 fn analyze(
@@ -141,13 +167,14 @@ fn unknown_scope(
     scope: String,
     kind: &'static str,
     reason: &'static str,
+    is_ebgp: bool,
 ) -> ValidationPolicyScopeSnapshot {
     let unknown = dimension_snapshot(ValidationPolicyDisposition::Unknown, reason);
     ValidationPolicyScopeSnapshot {
         scope,
         kind,
         rpki_invalid: unknown.clone(),
-        aspa_invalid: unknown,
+        aspa_invalid: if is_ebgp { unknown } else { not_applicable() },
     }
 }
 
@@ -171,15 +198,33 @@ fn aggregate(
         ValidationDimension::Aspa => &scope.aspa_invalid,
     });
     let mut any = false;
+    let mut any_applicable = false;
     let mut all_enforced = true;
     for row in rows {
         any = true;
-        if row.disposition == ValidationPolicyDisposition::Unenforced {
-            return dimension_snapshot(ValidationPolicyDisposition::Unenforced, "scope_unenforced");
+        match row.disposition {
+            ValidationPolicyDisposition::Unenforced => {
+                return dimension_snapshot(
+                    ValidationPolicyDisposition::Unenforced,
+                    "scope_unenforced",
+                );
+            }
+            ValidationPolicyDisposition::NotApplicable => {}
+            ValidationPolicyDisposition::Enforced => {
+                any_applicable = true;
+            }
+            ValidationPolicyDisposition::Unknown => {
+                any_applicable = true;
+                all_enforced = false;
+            }
         }
-        all_enforced &= row.disposition == ValidationPolicyDisposition::Enforced;
     }
-    if complete && any && all_enforced {
+    if complete && any && !any_applicable {
+        dimension_snapshot(
+            ValidationPolicyDisposition::NotApplicable,
+            "all_scopes_not_applicable",
+        )
+    } else if complete && any && all_enforced {
         dimension_snapshot(ValidationPolicyDisposition::Enforced, "all_scopes_enforced")
     } else {
         dimension_snapshot(

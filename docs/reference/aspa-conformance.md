@@ -64,15 +64,15 @@ lossless Adj-RIB-In retention.
   §5.2–§5.7, the -26→-27 delta was editorial, and the meaningful
   -25→-26 clarifications (consecutive-duplicate compression,
   semantic-invalid first-AS handling) are implemented and covered below.
-- **draft-ietf-sidrops-8210bis-27** (13 August 2026) — the RTR client's
-  ASPA transport is drift-checked against revision 27. PDU type assignments
+- **draft-ietf-sidrops-8210bis-31** (2 December 2026) — the RTR client's
+  ASPA transport is drift-checked against revision 31. PDU type assignments
   remain unchanged (End of Data 7, Cache Reset 8, ASPA 11), and the prior
   session-version and malformed-ASPA tightenings remain implemented. Revision
-  27 also requires a router client to reject noncanonical host bits in IPv4
-  and IPv6 Prefix PDUs; that negotiated-v2 boundary is implemented below.
-  The new paragraph labels Error Code 1 as "Corrupt Data" even though the
-  draft's registry assigns Corrupt Data to code 0, so rustbgpd follows the
-  internally consistent registry value.
+  27's noncanonical Prefix host-bit rejection remains required; that
+  negotiated-v2 boundary is implemented below. Revision 31 is editorial for
+  ASPA transport: revision 29 §5.12 already required Provider ASNs to be
+  unique, and the strictly increasing provider check enforces that
+  requirement.
 
 **Refresh trigger:** re-verify this page when either draft is
 published as an RFC, and review the revision delta whenever either
@@ -90,7 +90,7 @@ column names the receipt to re-check against the new text.
 | 4 | §5.4 | Up-ramp / down-ramp bounds computation | Implemented | Downstream validation computes `max_up_ramp` / `min_up_ramp` / `max_down_ramp` / `min_down_ramp` directly per §5.4. Upstream uses the equivalent pairwise walk; the equivalence to the §5.4 bounds form is exhaustively verified by a 69,210-case synthetic corpus with a bounds-checker reference implementation kept in-tree as a regression oracle. | `spike_bounds_equivalence_on_synthetic_corpus` in `crates/rpki/src/aspa_verify.rs` |
 | 5 | §5.5 | Upstream validation (routes from customers, lateral peers, RS, RS-clients); step 2 exempts the neighbor-AS match only on an eBGP session where the receiving router acts as an RS-client | Implemented | Full procedure. Step 2 exempts the neighbor-AS check only when this receiving speaker has the local `route_server_client` Role; eBGP sessions with any other role, with no configured role, or with `route_server_client = true` (remote member) remain checked. Outcomes pinned by unit tests including role/roleless cases and an offline subset of the NIST-BRIO ASPA demo corpus (b7.1.2), and end-to-end against FRR with an RTR v2 cache. | `validation_context` and `verify_upstream_with_context_detailed` in `crates/rpki/src/aspa_verify.rs` · `aspa_first_as_mismatch` in `crates/transport/src/session/inbound.rs` · `aspa_validation_context_exempts_only_local_route_server_client_role`, `aspa_first_as_mismatch_enforced_without_configured_role`, `aspa_first_as_mismatch_exempts_local_route_server_client_role` in `crates/transport/src/session/tests/rpki_aspa.rs` · M27 row in [interop.md](../interop.md) |
 | 6 | §5.6 | Downstream validation (routes from providers) | Implemented | Selected when the local BGP Role is `customer`; §5.4 bounds evaluation with the downstream Invalid/Unknown/Valid inequalities. Proven end-to-end: downstream-Valid and downstream-Invalid verdicts asserted over gRPC in a containerlab topology. | `verify_downstream_detailed` in `crates/rpki/src/aspa_verify.rs` · M59 row in [interop.md](../interop.md) |
-| 7 | §5.7 | Mitigation, RECOMMENDED unless overridden by local operational requirements: Invalid SHOULD be ineligible for selection and MUST be kept in Adj-RIB-In for re-evaluation; Unknown SHOULD get the same preference as Valid | **Partial** | Validation outcomes are computed, stored, revalidated on every cache update, and fully surfaced to policy and diagnostics — but selection keeps the shipped `Valid > Unknown > Invalid` ranking, Invalid stays eligible unless operator policy denies it, and there is no lossless Adj-RIB-In retention. Detailed below. | [ADR-0123](../adr/0123-aspa-v27-mitigation-and-retention.md) · `aspa_preference` in `crates/rib/src/best_path.rs` |
+| 7 | §5.7 | Mitigation, RECOMMENDED unless overridden by local operational requirements: Invalid SHOULD be ineligible for selection and MUST be kept in Adj-RIB-In for re-evaluation; Unknown SHOULD get the same preference as Valid | **Partial** | Valid and Unknown have equal preference. Invalid ranks below both but remains eligible unless policy denies it. Lossless Adj-RIB-In retention is not implemented. | [ADR-0148](../adr/0148-aspa-preference-parity.md) · `aspa_preference` in `crates/rib/src/best_path.rs` |
 | 8 | §5.8 | Route Re-evaluation: when the U-SPAS entry for a CAS is added, removed, or modified, MUST re-evaluate the AS_PATH of all affected routes (Valid, Invalid, or Unknown containing that CAS), apply the mitigation policy, and run the BGP decision process if needed | **Partial** | RTR v2 is the sole ASPA source (no local-file or static ASPA source; `[rpki]` config edits require restart). Full and incremental RTR updates, cache expiry (`Expired`), and fatal corrupt-data flush (`Disconnected { flush: true }`) publish `AspaTableUpdate`; transient disconnects (`flush: false`) retain data until replacement or expiry per RFC 8210. `RibManager::start_aspa_walk` re-evaluates every affected admitted IPv4 and IPv6 unicast route across all Add-Path `path_id`s, re-runs `recompute_best`, and re-evaluates export policy via `distribute_changes`. For ASPA-dependent import policies (including previously rejected routes), default mode requests inbound Route Refresh (`soft_reset_import_validation_dependents`), while opt-in `[rpki] local_revalidation` replays affected retained pre-policy IPv4, IPv6, and Add-Path routes locally up to 65,536 rejects per session (overflow or mid-session enable falls back to Route Refresh). Not implemented: lossless unbounded pre-policy retention; peers without Route Refresh do not re-send under default mode. | `VrpManager::stage` and `aspa_disconnect_retains_until_flush_or_expiry_and_emits_changed_customers` in `crates/rpki/src/vrp_manager.rs` · `start_aspa_walk` in `crates/rib/src/manager/vrp_validation.rs` · `aspa_delta_matches_full_rescan_on_deterministic_sequences` and `aspa_cache_update_revalidates_ipv6_add_path_and_reruns_selection` in `crates/rib/src/manager/tests/rpki.rs` · `soft_reset_import_validation_dependents` / `revalidate_import_validation_dependents` in `src/peer_manager/policy.rs` · `aspa_change_admits_and_withdraws_locally` and `aspa_change_revalidates_ipv6_and_add_path_locally` in `crates/transport/src/session/tests/local_revalidation.rs` · M84 row in [interop.md](../interop.md) |
 | 9 | §6.2 | Apply only to {IPv4, unicast} and {IPv6, unicast}; MUST NOT other families by default; edge-ingress; not applicable on iBGP | Implemented | The family gate returns Unknown for any non-unicast family; iBGP-learned unicast routes are assigned Unknown before import policy and keep that state across cache revalidation. | `ValidationSnapshot::validate_aspa` in `crates/rpki/src/lib.rs` · `validate_route_aspa` in `crates/rib/src/manager/helpers.rs` · `crates/rib/src/manager/tests/rpki.rs` |
 | 10 | §6.3 | RFC 9234 BGP Roles RECOMMENDED when ASPA validation is deployed; they help select upstream vs downstream procedures | Implemented | Roles with the OPEN cross-check are implemented; the configured local Role selects the validation direction (`customer` → downstream, all others and roleless → upstream), and the role-selected context is stored per route so revalidation replays the same direction. | `direction_for_role` in `crates/rpki/src/aspa_verify.rs` · [ADR-0071](../adr/0071-bgp-roles-otc.md) · M59 row in [interop.md](../interop.md) |
@@ -148,18 +148,16 @@ Implemented:
   it replays retained input locally for routes whose `AS_PATH`
   contains a changed customer ASN
   ([configuration](configuration.md#local-re-evaluation-rfc-9324)).
-- Best path deprioritizes Invalid: step 0.7 ranks
-  `Valid > Unknown > Invalid` between RPKI and LOCAL_PREF
-  (`crates/rib/src/best_path.rs`).
+- Best path and ECMP use `Valid = Unknown > Invalid` between RPKI
+  and LOCAL_PREF. For example, an Unknown iBGP path with LOCAL_PREF
+  200 beats an otherwise comparable Valid eBGP path with LOCAL_PREF
+  100. Policy can still match each verdict separately.
 
 Not implemented:
 
 - **Default ineligibility of Invalid.** Invalid routes remain
   selectable when no better candidate exists, unless operator policy
   denies them.
-- **Valid/Unknown preference parity.** rustbgpd ranks Valid above
-  Unknown; §5.7 says Unknown SHOULD be treated at the same preference
-  level as Valid.
 - **Lossless Adj-RIB-In retention.** §5.7 requires a route made
   ineligible to be kept for future re-evaluation (RFC 9324 records
   the same retention reasoning for drop policies). rustbgpd's
@@ -173,26 +171,20 @@ Not implemented:
   policy-rejected routes relies on inbound Route Refresh from the
   peer.
 
-This is a deliberate posture, not a gap awaiting a quick fix. As with
-RFC 8212 handling ([ADR-0112](../adr/0112-rfc-8212-ebgp-requires-policy.md),
-[ADR-0119](../adr/0119-rfc-8212-secure-default-config-epoch.md)), the
-daemon surfaces validation facts and leaves eligibility changes to
-explicit operator policy — the appropriate default for a route server,
-where rejection decisions belong to the operator and their members.
-[ADR-0123](../adr/0123-aspa-v27-mitigation-and-retention.md) accepts the
-§5.7 target and gates activation on a lossless pre-policy Adj-RIB-In
-view: Invalid ineligibility and Valid/Unknown parity will activate
-together behind that gate or not at all, because an intermediate
-ranking would create a behavior epoch without satisfying the draft's
-complete mitigation.
+[ADR-0148](../adr/0148-aspa-preference-parity.md) separates equal
+preference from default exclusion. The lossless retention requirements
+in [ADR-0123](../adr/0123-aspa-v27-mitigation-and-retention.md) still
+apply before the daemon can exclude Invalid routes by default. The
+current penalty is local: an Invalid path selected elsewhere and
+learned over iBGP arrives as Unknown.
 
-## ASPA transport over RTR v2 (draft-ietf-sidrops-8210bis-27)
+## ASPA transport over RTR v2 (draft-ietf-sidrops-8210bis-31)
 
 | # | Requirement | Status | What exists | Evidence |
 |---|-------------|--------|-------------|----------|
-| 1 | ASPA PDU (type 11) decode with §5.12 shape enforcement | Implemented | Announce requires at least one provider, strictly increasing order, no AS 0 among multiple providers; withdraw requires no provider list and PDU length exactly 12; violations draw Error Report code 9. | §5.12 tests in `crates/rpki/src/rtr_client.rs` |
+| 1 | ASPA PDU (type 11) decode with §5.12 shape enforcement | Implemented | Announce requires at least one provider, strictly increasing order (the no-duplicate Provider ASN MUST is already present in revision 29 §5.12), and no AS 0 among multiple providers; withdraw requires no provider list and PDU length exactly 12. These provider-list shape violations draw Error Report code 9. A PDU Length below 12 or not equal to 12 plus a whole number of provider ASNs fails decoding as corrupt data and draws Error Report code 0 instead. | §5.12 tests in `crates/rpki/src/rtr_client.rs` |
 | 2 | §5.12 replacement semantics | Implemented | Within one cache an announcement replaces the customer's provider set (never merges) and a withdrawal removes the customer ASN; proven live, including a valid→invalid REPLACE that a merge would have left valid. | `crates/rpki/src/aspa.rs` · M84 row in [interop.md](../interop.md) |
-| 3 | §7 version negotiation with v1 fallback | Implemented | A fresh connection probes v2 unless it resumes data held from a v1 session. An Unsupported Protocol Version error (code 4) during negotiation, or a failure before the cache accepts v2 when no v2 epoch is held, lands v1 for that attempt; with a held v2 epoch only the explicit code-4 rejection permits this downgrade. A v1 session entered by fallback reconnects to probe v2 again at its first refresh at least one hour later, so a transient failure does not keep a v2-capable cache at v1; a refused probe returns to v1 at once and resumes the held data with a Serial Query. At v1 no ASPA PDUs arrive, but held v2 ASPAs remain in that cache's table and can keep determining validation results until the v1 End of Data replaces its data or it expires; other caches can continue supplying ASPA. Proven against StayRTR (v1-only) alongside Routinator (v2) and a deterministic v2 ASPA source. | M84 row in [interop.md](../interop.md) |
+| 3 | §7 version negotiation with v1 fallback | Implemented | A fresh connection probes v2 unless it resumes data held from a v1 session. An Unsupported Protocol Version error (code 4) during negotiation, or a failure before the cache accepts v2 when no v2 epoch is held, lands v1 for that attempt; with a held v2 epoch only the explicit code-4 rejection permits this downgrade. A v1 session entered by fallback reconnects to probe v2 again at its first refresh at least one hour later, so a transient failure does not keep a v2-capable cache at v1; a refused probe returns to v1 at once. If the probe times out or otherwise fails and v1 data remains valid, the client resumes v1 and waits another hour before probing again. It uses a Serial Query unless the cache epoch was lost. At v1 no ASPA PDUs arrive, but held v2 ASPAs remain in that cache's table and can keep determining validation results until the v1 End of Data replaces its data or it expires; other caches can continue supplying ASPA. Proven against StayRTR (v1-only) alongside Routinator (v2) and a deterministic v2 ASPA source. | M84 row in [interop.md](../interop.md) |
 | 4 | Per-cache session/serial epoch with retention across resync | Implemented | Cache state is one per-cache `(version, session ID, serial)` epoch advanced only at validated End of Data; identity mismatches force a Reset Query resync while validated data (including ASPA) is retained until replaced or expired. | M84 row in [interop.md](../interop.md) · [RTR notes in rfc-notes.md](rfc-notes.md#rfc-6811--rpki-origin-validation--rfc-8210--rtr) |
 | 5 | §5.9/§5.10 canonical Prefix PDU network addresses | Implemented | Under negotiated v2, IPv4 and IPv6 Prefix PDUs with nonzero host bits are fatal corrupt data: the client sends Error Report code 0 with the offending frame, closes, flushes that cache's previously learned data, and publishes none of the incomplete transaction. RTR v1 still accepts nonzero host bits; invalid prefix-length and max-length PDUs on either version share the fatal code-0 flush disposition. | Codec boundary tables and end-to-end client test in `crates/rpki/src/rtr_codec.rs` and `crates/rpki/src/rtr_client.rs` |
 

@@ -682,6 +682,9 @@ const fn member(
 
 const MOVED: Option<&str> = Some("moved");
 const KEPT: Option<&str> = Some("kept");
+/// Changes with a reload like `MOVED` but reads no dataset, so contents that
+/// change beside it are still published in place.
+const PLAIN: Option<&str> = Some("plain");
 /// The up, export-only targets: one export pair.
 const PAIR: [&str; 3] = ["10.0.1.1", "10.0.1.2", "10.0.1.3"];
 /// An up non-target whose own Route Refresh a case can fail.
@@ -695,12 +698,12 @@ const EXPORT_RISES: &str = "10.0.3.2";
 const REPLACED: &str = "10.0.4.1";
 
 const MEMBERS: [Member; 13] = [
-    member(PAIR[0], MOVED, false, true),
-    member(PAIR[1], MOVED, false, true),
-    member(PAIR[2], MOVED, false, true),
-    member("10.0.1.4", MOVED, false, false),
-    member("10.0.1.5", MOVED, true, true),
-    member("10.0.1.6", MOVED, true, false),
+    member(PAIR[0], PLAIN, false, true),
+    member(PAIR[1], PLAIN, false, true),
+    member(PAIR[2], PLAIN, false, true),
+    member("10.0.1.4", PLAIN, false, false),
+    member("10.0.1.5", PLAIN, false, true),
+    member("10.0.1.6", PLAIN, false, false),
     member(SLOW, KEPT, false, true),
     member("10.0.2.2", KEPT, false, false),
     member(REFRESHED, KEPT, true, true),
@@ -816,7 +819,10 @@ impl RealRib {
         std::fs::write(
             fixture.dir.path().join("members.rpol"),
             format!(
-                "dataset asn-set members\n{}{}{}",
+                "dataset asn-set members\n{}{}{}\
+                 policy plain {{\n\
+                   term allowed {{ if route.prefix == {ALLOWED} {{ set med {med}; accept }} }}\n\
+                   term rest {{ reject }}\n}}\n",
                 allowed("moved", med),
                 allowed("kept", 5),
                 allowed("guard", 1)
@@ -1123,7 +1129,7 @@ impl RealRib {
                         .map(PolicyChain::compiled_shared),
                 "RIB export policy isn't OLD".to_string(),
             );
-            let med = if member.export == MOVED { 10 } else { 5 };
+            let med = if member.export == KEPT { 5 } else { 10 };
             check(
                 client.routes == BTreeMap::from([(ALLOWED, Some(med))]),
                 format!("client holds {:?}", client.routes),
@@ -1149,12 +1155,14 @@ impl RealRib {
             );
         }
         for (address, client) in &self.clients {
+            let reads =
+                |member: &Member| addr(member.address) == *address && member.export != PLAIN;
             assert_eq!(
                 client
                     .sent
                     .iter()
                     .any(|(prefix, _)| *prefix == CANDIDATE_ONLY),
-                data,
+                data && self.members.iter().any(reads),
                 "FIXTURE: {address}: candidate dataset contents"
             );
         }
@@ -1353,7 +1361,7 @@ async fn real_rib_failed_unwind() {
         );
         wrong.extend(
             rig.differences_from_old(&format!("failed unwind ambiguous={ambiguous}"), |member| {
-                ambiguous && member.export.is_some()
+                ambiguous && member.export == KEPT
             })
             .await,
         );
@@ -1414,7 +1422,7 @@ async fn real_rib_slow_dependent() {
 async fn real_rib_missed_probe_restores_export_before_the_next_dataset_change() {
     let target = PAIR[0];
     let mut rig = RealRib::start_with(vec![
-        member(target, MOVED, false, true),
+        member(target, PLAIN, false, true),
         member(SLOW, KEPT, false, true),
         member(RISES, None, true, false),
     ])
@@ -1432,12 +1440,8 @@ async fn real_rib_missed_probe_restores_export_before_the_next_dataset_change() 
         "expected the rising dependent to abort and the unwind to finish: {outcome:?}"
     );
     assert_eq!(rig.harness.export_installs(target), 2, "FIXTURE");
-    let late = session.late_state_queries.lock().unwrap().clone();
-    assert_eq!(late.len(), 1, "FIXTURE: one late probe");
-    assert!(
-        session.state_queries.load(Ordering::SeqCst) > *late.first().unwrap(),
-        "FIXTURE: the dataset step queried the peer after its late probe"
-    );
+    let late = session.late_state_queries.lock().unwrap().len();
+    assert_eq!(late, 1, "FIXTURE: one late probe");
     let wrong = rig
         .differences_from_old("after missed restore probe", |_| false)
         .await;
@@ -1451,8 +1455,9 @@ async fn real_rib_missed_probe_restores_export_before_the_next_dataset_change() 
     let pin = rig.live.pin();
     assert_eq!((pin.generation, pin.data.records()), (3, 1));
 
-    // Keep the chains and publish the other dataset contents. Both clients
-    // must now receive the previously excluded prefix under their OLD MED.
+    // Keep the chains and publish the other dataset contents. The client that
+    // reads them must now receive the previously excluded prefix, and the
+    // target keeps its OLD routes.
     let replacements = rig.policy_commands();
     let outcome = rig.reload(10, Failure::None).await;
     assert!(
@@ -1463,11 +1468,14 @@ async fn real_rib_missed_probe_restores_export_before_the_next_dataset_change() 
     let pin = rig.live.pin();
     assert_eq!((pin.generation, pin.data.records()), (4, 2));
     rig.read_clients().await;
-    for (address, med) in [(target, 10), (SLOW, 5)] {
-        assert_eq!(
-            rig.clients[&addr(address)].routes,
-            BTreeMap::from([(ALLOWED, Some(med)), (CANDIDATE_ONLY, Some(med))])
-        );
+    for (address, routes) in [
+        (target, BTreeMap::from([(ALLOWED, Some(10))])),
+        (
+            SLOW,
+            BTreeMap::from([(ALLOWED, Some(5)), (CANDIDATE_ONLY, Some(5))]),
+        ),
+    ] {
+        assert_eq!(rig.clients[&addr(address)].routes, routes);
     }
 
     let unchanged = rig.harness.mgr.current_config.clone();
@@ -1515,7 +1523,7 @@ async fn restore_after_rejection(leftover: bool) -> Vec<Vec<IpAddr>> {
             let target = rig
                 .members
                 .iter()
-                .any(|member| addr(member.address) == address && member.export == MOVED);
+                .any(|member| addr(member.address) == address && member.export == PLAIN);
             target.then_some(ResolvedPeerPolicy {
                 address,
                 interface: None,
@@ -1573,7 +1581,7 @@ async fn restore_after_rejection(leftover: bool) -> Vec<Vec<IpAddr>> {
         .members
         .iter()
         .filter(|member| leftover && member.export.is_some())
-        .filter(|member| !(member.export == MOVED && member.up))
+        .filter(|member| !(member.export == PLAIN && member.up))
         .map(|member| member.address)
         .collect();
     println!(

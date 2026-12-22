@@ -2076,6 +2076,7 @@ fn live_policy_test_manager() -> PeerManager {
 
 fn down(peer: IpAddr) -> crate::bfd_runtime::BfdStateChange {
     crate::bfd_runtime::BfdStateChange {
+        scope_permit: None,
         revision: 0,
         peer,
         state: rustbgpd_bfd::SessionState::Down,
@@ -2088,6 +2089,7 @@ fn down(peer: IpAddr) -> crate::bfd_runtime::BfdStateChange {
 /// A Down caused by the remote signaling `AdminDown` (RFC 5882 §4.1).
 fn remote_admin_down(peer: IpAddr) -> crate::bfd_runtime::BfdStateChange {
     crate::bfd_runtime::BfdStateChange {
+        scope_permit: None,
         revision: 0,
         peer,
         state: rustbgpd_bfd::SessionState::Down,
@@ -2097,8 +2099,16 @@ fn remote_admin_down(peer: IpAddr) -> crate::bfd_runtime::BfdStateChange {
     }
 }
 
+// A synthetic Up without a scripted retirement models a live actor.
+fn live_scope_permit(peer: IpAddr) -> Option<rustbgpd_transport::link::BfdPermit> {
+    static OWNER: std::sync::LazyLock<Arc<()>> = std::sync::LazyLock::new(|| Arc::new(()));
+    matches!(peer, IpAddr::V6(ip) if ip.is_unicast_link_local())
+        .then(|| rustbgpd_transport::link::BfdPermit::new(&OWNER))
+}
+
 fn up(peer: IpAddr) -> crate::bfd_runtime::BfdStateChange {
     crate::bfd_runtime::BfdStateChange {
+        scope_permit: live_scope_permit(peer),
         revision: 0,
         peer,
         state: rustbgpd_bfd::SessionState::Up,

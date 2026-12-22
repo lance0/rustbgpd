@@ -50,6 +50,7 @@ use tokio::time::{Instant, MissedTickBehavior, sleep_until};
 use tokio_util::sync::CancellationToken;
 
 mod l3_census;
+mod l3_write;
 use l3_census::{
     L3Confirm, ReceiptKey, ReceiptSource, RestoredL3, resolves_standing_route, withdrawn_l3_rows,
 };
@@ -65,7 +66,7 @@ use crate::dataplane::{Dataplane, DataplaneOp, KernelEvent, RoutePresence, SelfT
 use crate::diff::{Plan, compute_diff, peer_sync_target};
 use crate::enforcement::build_bum_enforcement_status;
 use crate::error::{DataplaneError, FailureClass, ProbeError};
-use crate::l3_adoption::{AdoptedL3VxlanFdbTarget, L3RowKey};
+use crate::l3_adoption::{AdoptedL3VxlanFdbTarget, L3RowKey, own_route_metric};
 use crate::l3_diff::L3ResolutionReceipt;
 use crate::snapshot::{
     ForeignFdbEntries, InstanceProbe, InstanceProbes, KernelFdbEntry, KernelLinkInfo,
@@ -111,15 +112,6 @@ struct AdoptedL3RouteReceipt {
     next_hop: IpAddr,
     /// Full observed gateway set.
     next_hops: Vec<IpAddr>,
-}
-
-/// Only unanswered installs during the startup adoption window need
-/// this evidence. The physical slot is already in the map key.
-#[derive(Debug)]
-enum L3Attempt {
-    Route(u32, Vec<IpAddr>),
-    Neighbor(MacAddress),
-    Fdb(AdoptedL3VxlanFdbTarget),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -910,6 +902,7 @@ enum InventoryRead {
     Snapshot,
     L2Nexthops,
     L3Nexthops,
+    L3Write,
     /// Not a failed read: the last one left routes out whose state is
     /// still open, so another one must follow.
     SkippedRoutes,
@@ -972,6 +965,14 @@ struct ActorState {
     /// schedule without one remote's backoff gating another's.
     flood_retry: RetrySchedule<(EvpnInstanceId, IpAddr)>,
     flood_permanent_failures: BTreeMap<(EvpnInstanceId, IpAddr), DataplaneOp>,
+    /// VNIs with a flood or remote-MAC failure that reported
+    /// [`DataplaneError::LinkNotFound`] because their VXLAN target was
+    /// absent. The first later probe that resolves the target clears
+    /// the VNI's remembered failures so the same operation is attempted
+    /// again. The VNI stays here while its instance is absent (there is
+    /// no probe to resolve the target) until no remembered flood or MAC
+    /// failure for it remains.
+    waiting_for_vxlan_target: BTreeSet<EvpnInstanceId>,
     /// VNIs already warned as foreign-blocked flood lists.
     warned_foreign_flood: BTreeSet<EvpnInstanceId>,
     /// ADR-0079: `extern_learn` zero-MAC flood destinations adopted from
@@ -1281,7 +1282,7 @@ struct ActorState {
     /// Rows this process gave up while it still adopts. What stands at such
     /// a key now is not the previous daemon's.
     l3_released: BTreeSet<L3RowKey>,
-    l3_attempts: BTreeMap<L3RowKey, (IpVrfId, L3Attempt)>,
+    pending_l3: Option<Box<l3_write::PendingWrite>>,
     /// When adopted-but-unclaimed L3 rows become reapable. `None`
     /// until the first adoption; never moved within a process lifetime.
     /// Every pass before this time adopts. Same rationale as
@@ -1289,6 +1290,9 @@ struct ActorState {
     /// claimed only if desired, never queued for reaping; a second crash
     /// inside the window re-adopts harmlessly in the next process).
     l3_adoption_reap_after: Option<Instant>,
+    /// Group-backed Router MACs need both a row census and a nexthop
+    /// inventory. Their window can start later, never earlier.
+    l3_nhg_reap_after: Option<Instant>,
     /// L3 adoption / reap deltas accumulated since the last
     /// [`DataplaneReport`]. Drained into the report alongside
     /// `fdb_nhg_drift_since_report` so the daemon increments
@@ -1381,6 +1385,7 @@ impl ActorState {
             inventory_retry: RetrySchedule::new(),
             flood_retry: RetrySchedule::new(),
             flood_permanent_failures: BTreeMap::new(),
+            waiting_for_vxlan_target: BTreeSet::new(),
             current_apply_failures: BTreeMap::new(),
             current_failure_sequence: 0,
             warned_foreign_flood: BTreeSet::new(),
@@ -1451,8 +1456,9 @@ impl ActorState {
             adopted_l3_fdb: BTreeMap::new(),
             adopted_l3_unreferenced: BTreeMap::new(),
             l3_released: BTreeSet::new(),
-            l3_attempts: BTreeMap::new(),
+            pending_l3: None,
             l3_adoption_reap_after: None,
+            l3_nhg_reap_after: None,
             l3_adoption_since_report: L3AdoptionCounters::default(),
             last_drift_check: None,
             drift_disabled: false,
@@ -1742,6 +1748,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         }
     }
 
+    fn inventory_missing(&self, read: InventoryRead) -> bool {
+        self.state.inventory_retry.next_due_for(read).is_some()
+    }
+
     fn observed<T>(&mut self, read: InventoryRead, result: Result<T, DataplaneError>) -> Option<T> {
         match result {
             Ok(value) => {
@@ -1893,6 +1903,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             confirm.followup = confirm.followup.filter(|due| *due > Instant::now());
         }
         self.reconcile_pass(from_periodic_tick).await;
+        self.state.warn_held_l3();
         // A blocked read can prevent later reads from running at all.
         // Advance every still-due key on every exit, including stale intent.
         self.state.inventory_retry.defer_due(self.state.now_ms());
@@ -1941,6 +1952,13 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         let probes = match self.dataplane.probe(&intent.instances).await {
             Ok(probes) => {
                 self.inventory_ready(InventoryRead::Topology);
+                let state = &mut self.state;
+                forget_resolved_vxlan_target_failures(
+                    &mut state.waiting_for_vxlan_target,
+                    &mut state.flood_permanent_failures,
+                    &mut state.permanent_failures,
+                    &probes,
+                );
                 let probes = Arc::new(probes);
                 self.state.last_probes = Arc::clone(&probes);
                 self.state.last_probed_instances = Arc::clone(&intent.instances);
@@ -2083,71 +2101,23 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             }
         }
 
-        // ADR-0059 slice 3b: one-shot startup adoption. Dump tagged
-        // nexthops from the kernel and reserve their IDs in the
-        // allocator before any `compute_diff` Pass 1b emission, so a
-        // fresh `InstallFdbNhg` can't collide with an ID left behind
-        // by a prior daemon instance (RTM_NEWNEXTHOP uses
-        // NLM_F_REPLACE semantics). On dump failure we short-circuit
-        // the reconcile pass entirely — proceeding would risk the
-        // allocator handing out an ID that's still live in the
-        // kernel. The actor will re-attempt on the next event /
-        // intent change / retry-timer tick.
+        // Reserve each tag before allocating in that layer. A rejected dump
+        // leaves the other layer and scalar forwarding available.
         if !self.state.adoption_done {
-            match self.dataplane.dump_owned_nexthops().await {
-                Ok(adopted) => {
-                    self.inventory_ready(InventoryRead::L2Nexthops);
-                    for nh in adopted {
-                        if self.quarantine_if_foreign_shape(&nh) {
+            for read in [InventoryRead::L2Nexthops, InventoryRead::L3Nexthops] {
+                let l2 = read == InventoryRead::L2Nexthops;
+                let result = if l2 {
+                    self.dataplane.dump_owned_nexthops().await
+                } else {
+                    self.dataplane.dump_owned_l3_nexthops().await
+                };
+                let adopted = match result {
+                    Ok(rows) => rows,
+                    Err(e) => {
+                        self.retry_inventory(read, &e);
+                        if e.class() == FailureClass::Permanent {
                             continue;
                         }
-                        match self.state.nh_id_alloc.reserve(nh.id) {
-                            Ok(()) => {
-                                self.state.adopted_unreferenced.insert(nh.id, nh);
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    error = %e,
-                                    id = nh.id,
-                                    "adoption: reserve failed; ignoring"
-                                );
-                            }
-                        }
-                    }
-                }
-                Err(e) => match e.class() {
-                    crate::error::FailureClass::Permanent => {
-                        // Permanent dump failure — `KernelTooOld` (kernel
-                        // < 5.8, no `NDA_NH_ID`), `PermissionDenied` (no
-                        // `CAP_NET_ADMIN`), or `InvalidArgument` (our
-                        // message shape is wrong). Mark adoption done
-                        // so the next pass doesn't re-attempt the dump,
-                        // and keep going with the rest of reconcile —
-                        // single-dst FDB, BUM enforcement, L3 ops don't
-                        // need the nexthop allocator and should still
-                        // work on unsupported kernels. FDB-NHG ops that
-                        // hit Pass 1b will fail with the same permanent
-                        // error at apply time and get permanently
-                        // suppressed per-op-shape.
-                        tracing::warn!(
-                            error = %e,
-                            "adoption: dump_owned_nexthops permanently failed; \
-                             FDB-NHG (slice 3b ECMP) disabled for this daemon instance, \
-                             other reconcile paths continue normally"
-                        );
-                        // No further adoption reads will run, including a
-                        // previously failed L3 dump.
-                        self.state
-                            .inventory_retry
-                            .record_success(InventoryRead::L2Nexthops);
-                        self.state
-                            .inventory_retry
-                            .record_success(InventoryRead::L3Nexthops);
-                        self.state.adoption_done = true;
-                    }
-                    crate::error::FailureClass::Transient
-                    | crate::error::FailureClass::Conflict => {
-                        self.retry_inventory(InventoryRead::L2Nexthops, &e);
                         // No apply this pass; keep due retries from
                         // pinning the retry timer in the past.
                         self.defer_due_retries();
@@ -2171,70 +2141,24 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         .await;
                         return;
                     }
-                },
-            }
-            if !self.state.adoption_done {
-                match self.dataplane.dump_owned_l3_nexthops().await {
-                    Ok(adopted) => {
-                        self.inventory_ready(InventoryRead::L3Nexthops);
-                        for nh in adopted {
-                            if self.quarantine_if_foreign_shape(&nh) {
-                                continue;
-                            }
-                            if self.state.adopted_l3_unreferenced.contains_key(&nh.id) {
-                                continue;
-                            }
-                            match self.state.nh_id_alloc.reserve(nh.id) {
-                                Ok(()) => {
-                                    self.state.adopted_l3_unreferenced.insert(nh.id, nh);
-                                }
-                                Err(e) => {
-                                    tracing::warn!(
-                                        error = %e,
-                                        id = nh.id,
-                                        "adoption: L3 reserve failed; ignoring"
-                                    );
-                                }
-                            }
+                };
+                self.inventory_ready(read);
+                for nh in adopted {
+                    if self.quarantine_if_foreign_shape(&nh) {
+                        continue;
+                    }
+                    match self.state.nh_id_alloc.reserve_new(nh.id) {
+                        Ok(false) => {}
+                        Ok(true) if l2 => {
+                            self.state.adopted_unreferenced.insert(nh.id, nh);
+                        }
+                        Ok(true) => {
+                            self.state.adopted_l3_unreferenced.insert(nh.id, nh);
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, id = nh.id, "adoption: reserve failed");
                         }
                     }
-                    Err(e) => match e.class() {
-                        crate::error::FailureClass::Permanent => {
-                            self.state
-                                .inventory_retry
-                                .record_success(InventoryRead::L3Nexthops);
-                            tracing::warn!(
-                                error = %e,
-                                "adoption: dump_owned_l3_nexthops permanently failed; \
-                                 L3 FDB-NHG all-active Type 5 adoption disabled for this daemon instance"
-                            );
-                        }
-                        crate::error::FailureClass::Transient
-                        | crate::error::FailureClass::Conflict => {
-                            self.retry_inventory(InventoryRead::L3Nexthops, &e);
-                            // No apply this pass; same retry-timer
-                            // hazard as the adoption return above.
-                            self.defer_due_retries();
-                            let status = build_instance_status(&intent.instances, &probes);
-                            let bum_enforcement =
-                                build_bum_enforcement_status(&intent.bum_enforcement, &snapshot);
-                            let managed_netdevs = build_managed_netdev_status(
-                                &intent.managed_netdevs,
-                                Some(&snapshot),
-                            );
-                            self.emit_report(ReconcileReportPayload {
-                                instance_status: status,
-                                applied: vec![],
-                                failed: vec![],
-                                bum_enforcement,
-                                ip_vrf_status,
-                                ip_vrf_routes,
-                                managed_netdevs,
-                            })
-                            .await;
-                            return;
-                        }
-                    },
                 }
             }
         }
@@ -2488,6 +2412,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             .iter()
             .map(|(name, port)| (port.ifindex, name.as_str()))
             .collect();
+        self.prune_missing_bridge_port_permanent_failures(&snapshot, &port_names);
         // On a complete dump, a port that replaced an earlier link under the
         // same ifindex must not inherit the old port's confirmed flags,
         // backoff, or permanent failure suppression.
@@ -2782,14 +2707,13 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // interval after that, otherwise we'd issue a second
         // `dump_owned_nexthops()` netlink call on top of the startup
         // adoption dump in the same reconcile pass.
-        let adoption_flipped_this_pass = !self.state.adoption_done && failed.is_empty() && {
-            let cleanup_ok = self.cleanup_unreferenced_adoptions(&snapshot).await;
-            if cleanup_ok {
-                self.state.adoption_done = true;
-            }
-            cleanup_ok
-        };
+        let adoption_flipped_this_pass = !self.state.adoption_done
+            && !self.inventory_missing(InventoryRead::L2Nexthops)
+            && !self.inventory_missing(InventoryRead::L3Nexthops)
+            && failed.is_empty()
+            && self.cleanup_unreferenced_adoptions(&snapshot).await;
         if adoption_flipped_this_pass {
+            self.state.adoption_done = true;
             // Seed `last_drift_check` so the gate (elapsed >=
             // periodic_dump) defers the first drift cycle by one
             // interval instead of firing immediately on top of the
@@ -2845,7 +2769,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     .reconcile_drift(
                         &snapshot,
                         intent.remote_macs.as_ref(),
-                        !intent.ip_vrfs.is_empty() && self.state.l3_adoption_reap_after.is_some(),
+                        !intent.ip_vrfs.is_empty() && self.state.l3_nhg_reap_after.is_some(),
                         &mut stale_rows,
                     )
                     .await
@@ -2866,6 +2790,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             &snapshot,
             intent.remote_macs.as_ref(),
             intent.instances.as_ref(),
+            &probes,
             !failed.is_empty(),
             &unconfirmed,
         )
@@ -3052,8 +2977,18 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 .l3_census
                 .observe(&mut self.dataplane, &scope, ReceiptSource::Written)
                 .await;
+            if self.state.pending_l3.is_some()
+                && let Some(live) = &mut l3_live
+            {
+                if !self.settle_l3(live, &intent.ip_vrfs).await {
+                    l3_live = None;
+                }
+                if self.intent_rx.borrow().generation != intent.generation {
+                    return;
+                }
+            }
             let l3_guard_failed = l3_live.is_none();
-            if l3_guard_failed {
+            if l3_guard_failed && self.state.pending_l3.is_none() {
                 tracing::warn!(
                     "L3 ownership/settlement census unavailable; skipping all L3 kernel \
                      mutations this pass (fail closed)"
@@ -3065,22 +3000,18 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     .note_missing_l3(live, &ready_l3vxlan_ifindex, &intent.ip_vrfs);
             }
 
-            if !self.state.l3_adoption_open() {
+            if !self.state.l3_nhg_adoption_open() {
                 self.state.l3_released.clear();
-                self.state.l3_attempts.clear();
             } else if !intent.ip_vrfs.is_empty() {
                 let first = self.state.l3_adoption_reap_after.is_none();
                 if let Some(dump) = &l3_live {
-                    self.state
-                        .l3_adoption_reap_after
-                        .get_or_insert(Instant::now() + self.config.l3_adoption_reap_deferral);
                     self.adopt_l3_rows(dump, &intent.ip_vrfs);
-                } else if first {
+                } else if first && self.state.pending_l3.is_none() {
                     tracing::warn!(
                         "L3 adoption dump failed; sweep deferred to a later reconcile pass"
                     );
                 }
-                if first && !self.state.adopted_l3_unreferenced.is_empty() {
+                if first && !l3_guard_failed && !self.state.adopted_l3_unreferenced.is_empty() {
                     let _ = self.cleanup_unreferenced_l3_adoptions().await;
                 }
             }
@@ -3194,9 +3125,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             if let Some(live) = &mut l3_live {
                 self.state.lookup_budget = LookupBudget::default();
                 let rows = withdrawn_l3_rows(l3_ops_to_apply);
-                if self.state.l3_adoption_open() {
-                    self.state.l3_released.extend(&rows);
-                }
+                self.state.remember_l3_releases(&rows);
                 self.confirm_skipped_l3(live, ReceiptSource::Written, rows)
                     .await;
             }
@@ -3535,7 +3464,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     router_mac,
                     ..
                 } = op
-                    && (failed_l3_group_keys.contains(group_key)
+                    && (self.inventory_missing(InventoryRead::L3Nexthops)
+                        || failed_l3_group_keys.contains(group_key)
                         || self
                             .state
                             .l3_owned
@@ -3726,37 +3656,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         }
                     }
                     Err(e) => {
-                        if matches!(e, DataplaneError::Unconfirmed(_))
-                            && self.state.l3_adoption_open()
-                            && let (Some(key), Some(vrf)) = (l3_key, l3_op_vrf_id(op))
-                        {
-                            let attempt = match op {
-                                DataplaneOp::AddRemoteIpRoute {
-                                    l3vxlan_ifindex,
-                                    next_hop,
-                                    ..
-                                } => Some(L3Attempt::Route(*l3vxlan_ifindex, vec![*next_hop])),
-                                DataplaneOp::AddRemoteIpRouteEcmp {
-                                    l3vxlan_ifindex,
-                                    next_hops,
-                                    ..
-                                } => Some(L3Attempt::Route(*l3vxlan_ifindex, next_hops.clone())),
-                                DataplaneOp::AddL3Neighbor { router_mac, .. } => {
-                                    Some(L3Attempt::Neighbor(*router_mac))
-                                }
-                                DataplaneOp::AddL3VxlanFdb { next_hop, .. } => {
-                                    Some(L3Attempt::Fdb(AdoptedL3VxlanFdbTarget::SingleDst {
-                                        dst: Some(*next_hop),
-                                    }))
-                                }
-                                // Group installs record their allocated NHID at the write.
-                                _ => None,
-                            };
-                            if let Some(value) = attempt {
-                                self.state
-                                    .l3_attempts
-                                    .insert(L3RowKey::of_op(key), (vrf, value));
-                            }
+                        if self.state.hold_l3_op(op, &l3_fdb_lookup_cache, &e) {
+                            l3_pass_had_failures = true;
+                            break;
                         }
                         let class = e.class();
                         l3_pass_had_failures = true;
@@ -3857,7 +3759,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 );
             }
 
-            if !l3_guard_failed && let Some(live) = &l3_live {
+            if self.state.pending_l3.is_none()
+                && let Some(live) = &l3_live
+            {
                 self.reconcile_l3_fdb_drift(
                     live,
                     &ready_l3vxlan_ifindex,
@@ -4034,6 +3938,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // at the start of the plan is sorted, group member updates included:
         // the removal of a managed device comes after it and must not
         // overtake the withdrawal of a row on that device.
+        let l2_blocked = self.inventory_missing(InventoryRead::L2Nexthops);
+        if l2_blocked {
+            self.state.nhg_retry.defer_due(now_ms);
+        }
         let mut ops: Vec<&DataplaneOp> = plan.ops.iter().collect();
         let is_fdb_work = |op: &&&DataplaneOp| {
             is_fdb_write(op) || matches!(op, DataplaneOp::UpdateFdbNhgMembers { .. })
@@ -4076,6 +3984,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             // ops (`AliasGroupKey`), and per-MAC FDB ops (`(VNI, MAC)`).
             // No sentinel-key collision risk.
             let permanently_suppressed = match op {
+                DataplaneOp::InstallFdbNhg { .. } | DataplaneOp::UpdateFdbNhgMembers { .. }
+                    if l2_blocked =>
+                {
+                    true
+                }
                 DataplaneOp::AddFloodFdb { vni, dst }
                 | DataplaneOp::RemoveFloodFdb { vni, dst } => check_permanent_suppression(
                     &mut self.state.flood_permanent_failures,
@@ -4372,6 +4285,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                             );
                         }
                         FailureClass::Permanent => {
+                            if matches!(&err, DataplaneError::LinkNotFound { .. })
+                                && op_waits_for_vxlan_target(op)
+                            {
+                                self.state.waiting_for_vxlan_target.insert(fdb_op_vni(op));
+                            }
                             // Record the *exact op shape* under its
                             // op-shape-aware key. Subsequent passes
                             // suppress only when the shape matches; a
@@ -4477,11 +4395,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 census_failed: false,
             };
         }
-        let has_immediate = self
-            .state
-            .pending_deletes
-            .values()
-            .any(|state| *state != PendingDeleteState::HeldByReference);
+        let has_immediate = self.state.pending_deletes.iter().any(|(&id, state)| {
+            *state != PendingDeleteState::HeldByReference
+                && (self.state.pending_l3.is_none()
+                    || !crate::nh_id_alloc::NhIdAllocator::is_l3_ours(id))
+        });
         let held_due = self
             .state
             .last_held_delete_check
@@ -4520,7 +4438,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     /// proving no FDB row or surviving nexthop group references it.
     async fn collect_unreferenced_nexthops(
         &mut self,
-        candidates: Vec<u32>,
+        mut candidates: Vec<u32>,
         adoption: bool,
     ) -> CollectOutcome {
         // The unknown row may still reference a tagged NHID that a
@@ -4533,9 +4451,14 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 census_failed: false,
             };
         }
+        let total = candidates.len();
+        if self.state.pending_l3.is_some() {
+            candidates.retain(|&id| !crate::nh_id_alloc::NhIdAllocator::is_l3_ours(id));
+        }
+        let mut ok = candidates.len() == total;
         if candidates.is_empty() {
             return CollectOutcome {
-                all_deleted: true,
+                all_deleted: ok,
                 census_ran: false,
                 census_failed: false,
             };
@@ -4556,7 +4479,6 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             crate::nh_id_alloc::NhIdAllocator::is_nhg(id)
                 || crate::nh_id_alloc::NhIdAllocator::is_l3_nhg(id)
         });
-        let mut ok = true;
         for id in groups {
             self.state.progress.checkpoint();
             if refs.fdb_ids.contains(&id) {
@@ -4643,6 +4565,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // is no collision to prevent; the object is still excluded
         // from adoption below.
         let _ = self.state.nh_id_alloc.reserve(nh.id);
+        self.state.pending_deletes.remove(&nh.id);
         self.state.adopted_unreferenced.remove(&nh.id);
         self.state.adopted_l3_unreferenced.remove(&nh.id);
         if self.state.foreign_nhids.insert(nh.id) {
@@ -4744,6 +4667,14 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         self.collect_unreferenced_nexthops(candidates, true)
             .await
             .all_deleted
+    }
+
+    fn retiring_l3_group(&self, id: u32) -> bool {
+        let pending = &self.state.pending_deletes;
+        pending.contains_key(&id)
+            || matches!(self.state.adopted_l3_unreferenced.get(&id).map(|nh| &nh.kind),
+            Some(crate::dataplane::KernelNexthopKind::Group { member_ids })
+                if member_ids.iter().any(|member| pending.contains_key(member)))
     }
 
     /// Rebuild the in-memory L3 FDB-NHG ownership map for an adopted
@@ -5052,8 +4983,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             return false;
         }
 
-        // (0) Re-dump tagged NHIDs. Mirror the startup-adoption
-        //     error-class dispatch: permanent failures (kernel too
+        // (0) Re-dump tagged NHIDs. Unlike startup, permanent failures (kernel too
         //     old, no `CAP_NET_ADMIN`, message-shape rejection)
         //     latch `drift_disabled` so subsequent reconcile passes
         //     stop attempting the dump entirely. Transient /
@@ -5067,8 +4997,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         tracing::warn!(
                             error = %e,
                             "drift: dump_owned_nexthops permanently failed; \
-                             disabling drift recovery for this daemon instance \
-                             (matches startup-adoption permanent-failure semantics)"
+                             disabling drift recovery for this daemon instance"
                         );
                         self.state.drift_disabled = true;
                         self.state.fdb_nhg_drift_since_report.drift_disabled += 1;
@@ -5347,8 +5276,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         if !self.state.adopted_unreferenced.is_empty() {
             let _ = self.cleanup_unreferenced_adoptions(snapshot).await;
         }
-        self.reconcile_l3_nhg_drift(actual_l3_by_id, allow_l3_unreferenced_cleanup)
-            .await;
+        if self.state.pending_l3.is_none() {
+            self.reconcile_l3_nhg_drift(actual_l3_by_id, allow_l3_unreferenced_cleanup)
+                .await;
+        }
         true
     }
 
@@ -5657,6 +5588,12 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 }
                 Err(e) => {
                     *l3_pass_had_failures = true;
+                    if matches!(e, DataplaneError::Unconfirmed(_)) {
+                        let target = Some(candidate.expected);
+                        self.state
+                            .hold_l3_fdb(candidate.vrf_id, key, target, lookup_cache);
+                        break;
+                    }
                     let next_due_ms = self.state.l3_retry.record_failure(op_key, l3_now_ms);
                     let retry_in_ms =
                         u32::try_from(next_due_ms.saturating_sub(l3_now_ms)).unwrap_or(u32::MAX);
@@ -5864,27 +5801,22 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
 
     /// Adopt each marked L3 row in `dump` that has no record, unless this
     /// process wrote a row at its key before.
-    fn adopt_l3_rows(&mut self, dump: &crate::l3_adoption::L3AdoptionDump, ip_vrfs: &IpVrfTable) {
+    fn adopt_l3_scalar_rows(
+        &mut self,
+        dump: &crate::l3_adoption::L3AdoptionDump,
+        ip_vrfs: &IpVrfTable,
+    ) {
         // The census may also cover retained departed
         // VRFs. Adoption stays scoped to current config:
         // a retained definition is cleanup evidence,
         // never a reason to adopt a new row.
         let current_has_vrf = |id| ip_vrfs.get_by_id(id).is_some();
-        let attempts = &self.state.l3_attempts;
         for (&(vrf_id, prefix), route) in &dump.routes {
             let key = (route.table_id, prefix);
             if current_has_vrf(vrf_id)
                 && !self.state.l3_owned.installs.contains_key(&key)
                 && !self.state.l3_released.contains(&L3RowKey::Route(key))
                 && !self.state.adopted_l3_routes.contains_key(&key)
-                && attempts
-                    .get(&L3RowKey::Route(key))
-                    .is_none_or(|(id, value)| {
-                        *id == vrf_id
-                            && matches!(value, L3Attempt::Route(device, hops)
-                        if l3_route_shape_matches(route, key.0, *device, hops)
-                            && route.metric == own_route_metric(prefix) && route.tos == 0)
-                    })
             {
                 self.state.adopted_l3_routes.insert(
                     key,
@@ -5912,9 +5844,6 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 && !self.state.l3_owned.kernel_neighbors.contains_key(&key)
                 && !self.state.l3_released.contains(&L3RowKey::Neighbor(key))
                 && !self.state.adopted_l3_neighbors.contains_key(&key)
-                && attempts.get(&L3RowKey::Neighbor(key)).is_none_or(|(id, value)| {
-                    *id == vrf_id && matches!(value, L3Attempt::Neighbor(mac) if row.router_mac == Some(*mac))
-                })
             {
                 self.state.adopted_l3_neighbors.insert(
                     key,
@@ -5932,20 +5861,40 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 );
             }
         }
+    }
+
+    fn adopt_l3_rows(&mut self, dump: &crate::l3_adoption::L3AdoptionDump, ip_vrfs: &IpVrfTable) {
+        let deadline = Instant::now() + self.config.l3_adoption_reap_deferral;
+        let ordinary = self.state.l3_adoption_open();
+        if ordinary {
+            self.state.l3_adoption_reap_after.get_or_insert(deadline);
+            self.adopt_l3_scalar_rows(dump, ip_vrfs);
+        }
+        let inventory_ready = !self.inventory_missing(InventoryRead::L3Nexthops);
+        if inventory_ready {
+            self.state.l3_nhg_reap_after.get_or_insert(deadline);
+        }
         for (&(ifindex, router_mac), &row) in &dump.l3vxlan_fdb {
             let key = (ifindex, router_mac);
             let group_key = crate::group_state::L3NhgKey::new(row.vrf_id, ifindex, router_mac);
-            let attempt = self.state.l3_attempts.get(&L3RowKey::Fdb(key));
-            if current_has_vrf(row.vrf_id)
+            if ip_vrfs.get_by_id(row.vrf_id).is_some()
                 && !self.state.l3_owned.kernel_fdb.contains_key(&key)
                 && self.state.l3_groups.group(&group_key).is_none()
                 && !self.state.l3_released.contains(&L3RowKey::Fdb(key))
                 && !self.state.adopted_l3_fdb.contains_key(&key)
-                && attempt.is_none_or(|(id, value)| {
-                    *id == row.vrf_id
-                        && matches!(value, L3Attempt::Fdb(target) if row.target == *target)
-                })
             {
+                // The drift sweep can also see a retired object. Keep it for
+                // reference-checked collection, never adopt a live receipt
+                // for it or for a group that still names a retired member.
+                let eligible = match row.target {
+                    AdoptedL3VxlanFdbTarget::NexthopGroup { nh_id } => {
+                        inventory_ready && !self.retiring_l3_group(nh_id)
+                    }
+                    AdoptedL3VxlanFdbTarget::SingleDst { .. } => ordinary,
+                };
+                if !eligible {
+                    continue;
+                }
                 self.state.adopted_l3_fdb.insert(
                     key,
                     L3ResolutionReceipt {
@@ -6048,9 +5997,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 // Group references are not scalar written rows.
                 ReceiptKey::Group(..) => continue,
             }
-            if self.state.l3_adoption_open() {
-                self.state.l3_released.insert(released);
-            }
+            self.state.remember_l3_releases(&[released]);
             self.state.foreign_since_report.owned_relinquished += 1;
         }
     }
@@ -6966,12 +6913,17 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     /// passed and this pass converged, the adopted rows that no route claimed.
     /// The first unanswered call ends the pass for all of them, and its VNI
     /// goes last in the next one, so that a silent device can't block the rest.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "leftover cleanup keeps the pass snapshot, intent, and probe evidence explicit"
+    )]
     async fn remove_leftover_fdb(
         &mut self,
         stale_rows: Vec<(FdbVlanKey, u32)>,
         snapshot: &KernelSnapshot,
         desired: &RemoteMacTable,
         instances: &EvpnInstanceTable,
+        probes: &InstanceProbes,
         pass_had_failures: bool,
         unconfirmed: &BTreeSet<FdbVlanKey>,
     ) {
@@ -7003,7 +6955,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             let stopped = self.remove_stale_rows(vni, &stale_rows).await
                 || reap
                     && (self
-                        .reap_adopted_flood(vni, snapshot, desired, instances, unconfirmed)
+                        .reap_adopted_flood(vni, snapshot, desired, instances, probes, unconfirmed)
                         .await
                         || self
                             .reap_adopted_fdb(vni, snapshot, desired, instances, unconfirmed)
@@ -7164,6 +7116,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         snapshot: &KernelSnapshot,
         desired: &RemoteMacTable,
         instances: &EvpnInstanceTable,
+        probes: &InstanceProbes,
         unconfirmed: &BTreeSet<FdbVlanKey>,
     ) -> bool {
         let candidates: Vec<_> = self
@@ -7190,6 +7143,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 self.state.adopted_flood.remove(&(vni, dst));
                 continue;
             }
+            if !probes.target_resolved(vni) {
+                continue;
+            }
             let op = DataplaneOp::RemoveFloodFdb { vni, dst };
             match self.dataplane.apply(&op).await {
                 Ok(()) => {
@@ -7209,7 +7165,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     return true;
                 }
                 Err(DataplaneError::LinkNotFound { .. }) => {
-                    self.state.adopted_flood.remove(&(vni, dst));
+                    // The target vanished after the probe. Keep the adopted
+                    // receipt so a later pass retries once the probe resolves
+                    // the target again.
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -7260,19 +7218,16 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         ready_l3vxlan_ifindex: &BTreeMap<IpVrfId, u32>,
         pass_had_failures: bool,
     ) {
+        if pass_had_failures || self.state.l3_adoption_open() {
+            return;
+        }
+        let defer_groups = self.state.l3_nhg_adoption_open();
         if self.state.adopted_l3_routes.is_empty()
             && self.state.adopted_l3_neighbors.is_empty()
-            && self.state.adopted_l3_fdb.is_empty()
+            && self.state.adopted_l3_fdb.values().all(|r| {
+                defer_groups && matches!(r.value, AdoptedL3VxlanFdbTarget::NexthopGroup { .. })
+            })
         {
-            return;
-        }
-        if pass_had_failures {
-            return;
-        }
-        let Some(reap_after) = self.state.l3_adoption_reap_after else {
-            return;
-        };
-        if Instant::now() < reap_after {
             return;
         }
         // Re-dump before removing anything: a row that vanished, lost
@@ -7352,12 +7307,13 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 continue;
             }
             let vrf_id = receipt.vrf_id;
+            let l3vxlan_ifindex = receipt.l3vxlan_ifindex;
             let op = if receipt.next_hops.len() >= 2 {
                 DataplaneOp::RemoveRemoteIpRouteEcmp {
                     vrf_id,
                     prefix,
                     table_id,
-                    l3vxlan_ifindex: receipt.l3vxlan_ifindex,
+                    l3vxlan_ifindex,
                     next_hops: receipt.next_hops.clone(),
                 }
             } else {
@@ -7365,7 +7321,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     vrf_id,
                     prefix,
                     table_id,
-                    l3vxlan_ifindex: receipt.l3vxlan_ifindex,
+                    l3vxlan_ifindex,
                     next_hop: receipt.next_hop,
                 }
             };
@@ -7379,8 +7335,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         "reaped adopted VRF route that no Type 5 re-claimed"
                     );
                 }
+                Err(e) if self.state.hold_l3_op(&op, &L3FdbLookupCache::default(), &e) => {
+                    return;
+                }
                 Err(e) => {
-                    failed_route_ifindexes.insert(receipt.l3vxlan_ifindex);
+                    failed_route_ifindexes.insert(l3vxlan_ifindex);
                     tracing::warn!(
                         error = %e,
                         vrf_id = vrf_id.as_u32(),
@@ -7442,6 +7401,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         "reaped adopted L3 neighbor that no Type 5 re-claimed"
                     );
                 }
+                Err(e) if self.state.hold_l3_op(&op, &L3FdbLookupCache::default(), &e) => {
+                    return;
+                }
                 Err(e) => {
                     tracing::warn!(
                         error = %e,
@@ -7464,6 +7426,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             }
             let receipt = self.state.adopted_l3_fdb[&(ifindex, router_mac)];
             let (vrf_id, target) = (receipt.vrf_id, receipt.value);
+            if defer_groups && matches!(target, AdoptedL3VxlanFdbTarget::NexthopGroup { .. }) {
+                continue;
+            }
             match l3_fdb_receipt_withdrawal(
                 &receipt,
                 ifindex,
@@ -7527,6 +7492,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         %router_mac,
                         "reaped adopted L3VXLAN FDB row that no Type 5 re-claimed"
                     );
+                }
+                Err(DataplaneError::Unconfirmed(_)) => {
+                    self.state
+                        .hold_l3_fdb(vrf_id, (ifindex, router_mac), None, &cache);
+                    return;
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -7994,6 +7964,43 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             | DataplaneOp::RemoveL3VxlanFdb { .. }
             | DataplaneOp::InstallL3FdbNhg { .. }
             | DataplaneOp::RemoveL3FdbNhg { .. } => {}
+        }
+    }
+
+    /// A BUM or AC-gate failure is keyed by bridge-port ifindex. Once a
+    /// complete link dump no longer contains that port, the failure cannot
+    /// describe a later port that reuses the ifindex; drop it so the new
+    /// port receives its own writes. A still-present port keeps its
+    /// suppression, so a genuinely permanent rejection is not repeated.
+    fn prune_missing_bridge_port_permanent_failures(
+        &mut self,
+        snapshot: &KernelSnapshot,
+        port_names: &BTreeMap<u32, &str>,
+    ) {
+        if self.state.bum_permanent_failures.is_empty()
+            && self.state.ac_gate_permanent_failures.is_empty()
+        {
+            return;
+        }
+        if snapshot.link_dump_incomplete {
+            return;
+        }
+        let before =
+            self.state.bum_permanent_failures.len() + self.state.ac_gate_permanent_failures.len();
+        self.state
+            .bum_permanent_failures
+            .retain(|ifindex, _| port_names.contains_key(ifindex));
+        self.state
+            .ac_gate_permanent_failures
+            .retain(|ifindex, _| port_names.contains_key(ifindex));
+        let removed = before.saturating_sub(
+            self.state.bum_permanent_failures.len() + self.state.ac_gate_permanent_failures.len(),
+        );
+        if removed > 0 {
+            tracing::debug!(
+                removed,
+                "pruned BUM/AC permanent-failure suppressions for vanished bridge ports"
+            );
         }
     }
 
@@ -8809,18 +8816,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // for both the drain plan and its census.
         let drain_intent = Arc::clone(&self.intent_rx.borrow());
         let l3_ip_vrfs = &drain_intent.ip_vrfs;
-        let l3_drain_plan = if self.state.l3_owned.is_empty() && self.state.l3_groups.is_empty() {
-            crate::l3_diff::L3Plan::default()
-        } else {
-            self.invalidate_changed_ip_vrf_status(l3_ip_vrfs);
-            crate::l3_diff::compute_l3_diff(
-                &rustbgpd_evpn::ip_vrf::RemoteIpPrefixTable::new(),
-                &self.state.l3_owned,
-                &self.state.l3_groups,
-                &std::collections::BTreeMap::new(),
-                l3_ip_vrfs.as_ref(),
-            )
-        };
+        self.invalidate_changed_ip_vrf_status(l3_ip_vrfs);
         let mut occupied_fdb = None;
 
         if self.state.owned.is_empty()
@@ -8829,7 +8825,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             && self.state.repaired_self.is_empty()
             && bum_candidates.is_empty()
             && ac_candidates.is_empty()
-            && l3_drain_plan.ops.is_empty()
+            && self.state.l3_owned.is_empty()
+            && self.state.l3_groups.is_empty()
+            && self.state.pending_l3.is_none()
             // A retained attempt may settle into an owned row below.
             && self.state.pending_fdb_attempt.is_none()
             && self.state.pending_deletes.is_empty()
@@ -9141,7 +9139,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             // the whole L3 drain is skipped (fail closed — durable markers
             // let the next startup adopt it). With no scope at all the
             // drain is withheld, never run through a fallback identity.
-            let mut l3_drain_live = if l3_drain_plan.ops.is_empty() {
+            let mut l3_drain_live = if self.state.pending_l3.is_none()
+                && self.state.l3_owned.is_empty()
+                && self.state.l3_groups.is_empty()
+            {
                 None
             } else {
                 let scope = self.state.l3_census.tables(l3_ip_vrfs);
@@ -9151,13 +9152,28 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     .await
             };
             if let Some(live) = &mut l3_drain_live {
+                self.settle_l3(live, l3_ip_vrfs).await;
+            }
+            let l3_drain_plan = if self.state.pending_l3.is_some() {
+                crate::l3_diff::L3Plan::default()
+            } else {
+                crate::l3_diff::compute_l3_diff(
+                    &rustbgpd_evpn::ip_vrf::RemoteIpPrefixTable::new(),
+                    &self.state.l3_owned,
+                    &self.state.l3_groups,
+                    &std::collections::BTreeMap::new(),
+                    l3_ip_vrfs.as_ref(),
+                )
+            };
+            if let Some(live) = &mut l3_drain_live {
                 self.state.lookup_budget = LookupBudget::default();
                 self.state.l3_confirm[ReceiptSource::Written as usize].followup = None;
                 let rows = withdrawn_l3_rows(&l3_drain_plan.ops);
                 self.confirm_skipped_l3(live, ReceiptSource::Written, rows)
                     .await;
             }
-            let mut l3_drain_withheld = !l3_drain_plan.ops.is_empty() && l3_drain_live.is_none();
+            let mut l3_drain_withheld = self.state.pending_l3.is_some()
+                || (!l3_drain_plan.ops.is_empty() && l3_drain_live.is_none());
             if l3_drain_withheld {
                 tracing::warn!(
                     "shutdown L3 ownership census unavailable; skipping L3 drain (fail closed) — \
@@ -9319,6 +9335,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 };
                 if let Err(e) = result {
                     tracing::debug!(error = %e, ?op, "L3 drain op failed");
+                    if self.state.hold_l3_op(op, &drain_cache, &e) {
+                        l3_drain_withheld = true;
+                        break;
+                    }
                 } else {
                     crate::l3_diff::record_l3_success(&mut self.state.l3_owned, op);
                 }
@@ -9387,11 +9407,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     }
                 }
             }
-            // A withheld delete, or one whose reply was lost, leaves a
-            // row that a later delete must not judge from this stale
-            // view. Never claim a clean drain: leave the GC and report
-            // the remaining rows for the next startup's adoption sweep.
-            if !fdb_drain_stopped && !l3_drain_withheld {
+            // A pending L3 write pins only L3 IDs in the collector.
+            if !fdb_drain_stopped && (!l3_drain_withheld || self.state.pending_l3.is_some()) {
                 self.state.last_held_delete_check = None;
                 let _ = self.drain_pending_deletes().await;
             }
@@ -9453,6 +9470,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             tracing::warn!(
                 remaining = self.state.owned.len(),
                 peer_sync_remaining = self.state.owned.peer_sync.len(),
+                pending_l3 = self.state.pending_l3.is_some(),
                 l3_remaining = self.state.l3_owned.installs.len(),
                 l3_neighbors_remaining = self.state.l3_owned.kernel_neighbors.len(),
                 l3_fdb_remaining = self.state.l3_owned.kernel_fdb.len(),
@@ -11826,6 +11844,9 @@ where
 /// always checks again, and an unanswered read stops further lookups.
 #[derive(Default)]
 struct L3FdbLookupCache {
+    // Populated only on the unanswered sub-operation that ends this pass.
+    switch_delete: Option<AdoptedL3VxlanFdbTarget>,
+    created: Option<(crate::group_state::L3NhgKey, u32)>,
     by_key: BTreeMap<(u32, MacAddress), crate::dataplane::L3VxlanFdbLookup>,
     failed: bool,
 }
@@ -11965,6 +11986,9 @@ where
                     .remove_l3_fdb_nhg_row(l3vxlan_ifindex, router_mac)
                     .await
                 {
+                    if matches!(e, DataplaneError::Unconfirmed(_)) {
+                        cache.switch_delete = Some(actual);
+                    }
                     return L3FdbWriteGuard::RemoveFailed(e);
                 }
                 cache
@@ -11976,13 +12000,6 @@ where
                 }
             }
         }
-    }
-}
-
-fn own_route_metric(prefix: EvpnIpPrefixValue) -> u32 {
-    match prefix {
-        EvpnIpPrefixValue::V6(_) => 1024,
-        EvpnIpPrefixValue::V4(_) => 0,
     }
 }
 
@@ -12171,7 +12188,7 @@ where
                 }
             };
             if let Err(e) = dataplane.add_nexthop_member(id, *ip).await {
-                state.nh_id_alloc.release_l3(id);
+                failed_nexthop_add(state, id, &e);
                 rollback_l3_partial_install(state, &new_members, None);
                 return Err(retry_l3_nhg_kernel_error(e));
             }
@@ -12226,7 +12243,7 @@ where
             }
         };
         if let Err(e) = dataplane.add_nexthop_group(id, &member_ids).await {
-            state.nh_id_alloc.release_l3(id);
+            failed_nexthop_add(state, id, &e);
             rollback_l3_partial_install(state, &new_members, None);
             return Err(retry_l3_nhg_kernel_error(e));
         }
@@ -12253,7 +12270,11 @@ where
             return Ok(L3NhgApplyOutcome::ForeignBlocked);
         }
         L3FdbWriteGuard::LookupFailed(e) | L3FdbWriteGuard::RemoveFailed(e) => {
-            rollback_l3_partial_install(state, &new_members, new_group);
+            if lookup_cache.switch_delete.is_some() {
+                lookup_cache.created = new_group;
+            } else {
+                rollback_l3_partial_install(state, &new_members, new_group);
+            }
             return Err(e);
         }
     }
@@ -12262,14 +12283,11 @@ where
         .install_l3_fdb_nhg_row(l3vxlan_ifindex, router_mac, group_id)
         .await
     {
-        if matches!(e, DataplaneError::Unconfirmed(_)) && state.l3_adoption_open() {
-            let value = L3Attempt::Fdb(AdoptedL3VxlanFdbTarget::NexthopGroup { nh_id: group_id });
-            state.l3_attempts.insert(
-                L3RowKey::Fdb((l3vxlan_ifindex, router_mac)),
-                (group_key.vrf_id, value),
-            );
+        if matches!(e, DataplaneError::Unconfirmed(_)) {
+            lookup_cache.created = new_group;
+        } else {
+            rollback_l3_partial_install(state, &new_members, new_group);
         }
-        rollback_l3_partial_install(state, &new_members, new_group);
         return Err(retry_l3_nhg_kernel_error(e));
     }
     lookup_cache.record_written(
@@ -12423,7 +12441,7 @@ where
                 }
             };
             if let Err(e) = dataplane.add_nexthop_member(id, *ip).await {
-                state.nh_id_alloc.release(id);
+                failed_nexthop_add(state, id, &e);
                 rollback_partial_install(state, &new_members, new_group, "install_step1_add");
                 return Err(e);
             }
@@ -12512,7 +12530,7 @@ where
             }
         };
         if let Err(e) = dataplane.add_nexthop_group(id, &member_ids).await {
-            state.nh_id_alloc.release(id);
+            failed_nexthop_add(state, id, &e);
             rollback_partial_install(state, &new_members, new_group, "install_step2_add");
             return Err(e);
         }
@@ -12632,7 +12650,7 @@ where
                 }
             };
             if let Err(e) = dataplane.add_nexthop_member(id, *ip).await {
-                state.nh_id_alloc.release(id);
+                failed_nexthop_add(state, id, &e);
                 rollback_partial_install(state, &new_members, None, "update_step1_add");
                 return Err(e);
             }
@@ -12800,6 +12818,69 @@ fn release_fdb_nhg_group_refs(
             }
         }
     }
+}
+
+/// Operations that resolve the VXLAN target for a VNI and remember a
+/// permanent failure in the flood or remote-MAC maps.
+fn op_waits_for_vxlan_target(op: &DataplaneOp) -> bool {
+    matches!(
+        op,
+        DataplaneOp::AddFloodFdb { .. }
+            | DataplaneOp::RemoveFloodFdb { .. }
+            | DataplaneOp::AddRemoteFdb { .. }
+            | DataplaneOp::UpdateRemoteFdb { .. }
+            | DataplaneOp::RemoveRemoteFdb { .. }
+            | DataplaneOp::InstallFdbNhg { .. }
+            | DataplaneOp::RemoveFdbNhg { .. }
+    )
+}
+
+/// Clear remembered flood/MAC failures for VNIs waiting on a VXLAN
+/// target once the current probe resolves that target, whether or not
+/// the instance is ready. A VNI without a probe counts as not resolved,
+/// so removing its instance keeps its failures suppressed until the
+/// instance returns. A waiting VNI leaves the set only when the target
+/// resolves or no remembered flood or MAC failure for it remains. This
+/// clears every remembered flood/MAC failure for the VNI; tracking the
+/// failure cause per key would need a second per-key map. A refusal for
+/// another reason never enters the waiting set on its own, so it stays
+/// suppressed across target changes.
+fn forget_resolved_vxlan_target_failures(
+    waiting: &mut BTreeSet<EvpnInstanceId>,
+    flood_failures: &mut BTreeMap<(EvpnInstanceId, IpAddr), DataplaneOp>,
+    mac_failures: &mut BTreeMap<(EvpnInstanceId, MacAddress), DataplaneOp>,
+    probes: &InstanceProbes,
+) -> usize {
+    let with_failures: BTreeSet<EvpnInstanceId> = flood_failures
+        .keys()
+        .map(|(vni, _)| *vni)
+        .chain(mac_failures.keys().map(|(vni, _)| *vni))
+        .collect();
+    let mut cleared = Vec::new();
+    waiting.retain(|&vni| {
+        if !with_failures.contains(&vni) {
+            return false;
+        }
+        if probes.get(vni).is_some_and(|_| probes.target_resolved(vni)) {
+            cleared.push(vni);
+            return false;
+        }
+        true
+    });
+    if cleared.is_empty() {
+        return 0;
+    }
+    let cleared: BTreeSet<EvpnInstanceId> = cleared.into_iter().collect();
+    let before = flood_failures.len() + mac_failures.len();
+    flood_failures.retain(|(vni, _), _| !cleared.contains(vni));
+    mac_failures.retain(|(vni, _), _| !cleared.contains(vni));
+    let removed = before.saturating_sub(flood_failures.len() + mac_failures.len());
+    tracing::debug!(
+        removed,
+        vnis = cleared.len(),
+        "forgot permanent failures after the VXLAN target resolved"
+    );
+    removed
 }
 
 /// Op-shape-aware permanent-failure check. Returns `true` if the
@@ -13694,6 +13775,22 @@ fn rollback_partial_install(
                 "rollback: member now referenced by surviving group; retaining"
             );
         }
+    }
+}
+
+/// A fresh ID with no reliable add result never reached FDB publication.
+/// Retire it like a withdrawn object. GC checks references and releases the
+/// slot only on delete ACK or ENOENT, including for a standalone member that
+/// the reference dump cannot distinguish from an absent one. Replacements
+/// already have an owner and must never come through here.
+fn failed_nexthop_add(state: &mut ActorState, id: u32, error: &DataplaneError) {
+    if matches!(
+        error,
+        DataplaneError::UnconfirmedNexthop(_) | DataplaneError::Io(_)
+    ) {
+        queue_pending_delete(state, id);
+    } else {
+        forget_deleted_nhid(state, id);
     }
 }
 
@@ -16138,6 +16235,380 @@ mod l3_delete_bookkeeping_tests {
         f.actor.state.l3_groups.group(&key()).unwrap().id
     }
 
+    fn held_gc() -> (Fixture, u32, u32) {
+        let mut f = fixture();
+        hold_route(&mut f, &first_route_op(route().1));
+        let state = &mut f.actor.state;
+        let l2 = state.nh_id_alloc.alloc_vtep_nh().unwrap();
+        let l3 = state.nh_id_alloc.alloc_l3_vtep_nh().unwrap();
+        for id in [l2, l3] {
+            f.handle.pre_load_nexthop_op(KernelNexthop {
+                id,
+                kind: KernelNexthopKind::Member {
+                    gateway: members()[0],
+                },
+            });
+            queue_pending_delete(state, id);
+        }
+        (f, l2, l3)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn l3_hold_does_not_accelerate_held_l2_collection() {
+        let (mut f, l2, l3) = held_gc();
+        f.actor
+            .state
+            .pending_deletes
+            .insert(l2, PendingDeleteState::HeldByReference);
+        f.actor.state.last_held_delete_check = Some(Instant::now());
+        assert!(!f.actor.drain_pending_deletes().await.census_ran);
+        assert_eq!(f.handle.fdb_nexthop_references_calls(), 0);
+        tokio::time::advance(f.actor.config.periodic_dump).await;
+        assert!(f.actor.drain_pending_deletes().await.census_ran);
+        assert_eq!(f.handle.nexthop_ops().len(), 1);
+        assert!(f.handle.nexthop_ops().contains_key(&l3));
+    }
+
+    #[tokio::test]
+    async fn l3_hold_allows_shutdown_to_collect_l2_only() {
+        let (mut f, _, l3) = held_gc();
+        f.actor.drain().await;
+        assert_eq!(f.handle.nexthop_ops().len(), 1);
+        assert!(f.handle.nexthop_ops().contains_key(&l3));
+    }
+
+    #[tokio::test]
+    async fn l3_held_prior_ipv4_cannot_be_excluded_by_a_foreign_route() {
+        let mut f = fixture();
+        hold_route(&mut f, &first_route_op(route().1));
+        let mut live = crate::L3AdoptionDump::default();
+        live.verified_scopes.insert(vrf(), (301, IFINDEX));
+        live.verified_prior_tables.insert(TABLE_ID, vrf());
+        live.prior_table_routes
+            .insert(route(), crate::l3_adoption::PriorTableRoute::Foreign);
+        assert!(!f.actor.settle_l3(&mut live, &IpVrfTable::new()).await);
+    }
+
+    fn hold_route(f: &mut Fixture, op: &DataplaneOp) {
+        assert!(f.actor.state.hold_l3_op(
+            op,
+            &L3FdbLookupCache::default(),
+            &DataplaneError::Unconfirmed(String::new())
+        ));
+    }
+
+    #[tokio::test]
+    async fn l3_held_route_needs_both_devices_gone() {
+        let mut f = fixture();
+        let mut op = first_route_op(route().1);
+        crate::l3_diff::record_l3_success(&mut f.actor.state.l3_owned, &op);
+        let DataplaneOp::AddRemoteIpRoute {
+            l3vxlan_ifindex, ..
+        } = &mut op
+        else {
+            unreachable!()
+        };
+        *l3vxlan_ifindex += 1;
+        hold_route(&mut f, &op);
+        let current = IpVrfTable::new();
+        let mut live = crate::L3AdoptionDump::default();
+        for links in [None, Some([IFINDEX].into()), Some([IFINDEX + 1].into())] {
+            live.complete_link_ifindexes = links;
+            assert!(!f.actor.settle_l3(&mut live, &current).await);
+            assert!(f.actor.state.l3_owned.installs.contains_key(&route()));
+        }
+        live.complete_link_ifindexes = Some(std::collections::BTreeSet::new());
+        assert!(f.actor.settle_l3(&mut live, &current).await);
+        assert!(!f.actor.state.l3_owned.installs.contains_key(&route()));
+    }
+
+    #[tokio::test]
+    async fn l3_held_route_ignores_other_slots_in_lookup() {
+        let mut f = fixture();
+        let current = IpVrfTable::new();
+        let prefix = EvpnIpPrefixValue::V6(rustbgpd_evpn::Ipv6Prefix::new(
+            "2001:db8::".parse().unwrap(),
+            64,
+        ));
+        let mut op = first_route_op(prefix);
+        let hop = "fd00::2".parse().unwrap();
+        let DataplaneOp::AddRemoteIpRoute { next_hop, .. } = &mut op else {
+            unreachable!()
+        };
+        *next_hop = hop;
+        hold_route(&mut f, &op);
+        for (metric, tos) in [(17, 0), (1024, 8), (1024, 0)] {
+            f.handle
+                .pre_load_l3_route_with_metric(TABLE_ID, prefix, IFINDEX, hop, true, metric, tos);
+            let mut live = crate::L3AdoptionDump::default();
+            live.verified_scopes.insert(vrf(), (TABLE_ID, IFINDEX));
+            live.vrf_ifindexes.insert(TABLE_ID, 41);
+            let exact = (metric, tos) == (1024, 0);
+            assert_eq!(
+                f.actor.settle_l3(&mut live, &current).await,
+                exact,
+                "{metric}/{tos}"
+            );
+            assert_eq!(
+                f.actor
+                    .state
+                    .l3_owned
+                    .installs
+                    .contains_key(&(TABLE_ID, prefix)),
+                exact
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn l3_unstamped_match_is_ambiguous_only_for_a_lost_unstamped_write() {
+        use DataplaneError::{Unconfirmed, UnconfirmedUnstamped};
+        let mut actor = fixture().actor;
+        let current = IpVrfTable::new();
+        let key = (IFINDEX, members()[0]);
+        let op = DataplaneOp::AddL3Neighbor {
+            vrf_id: vrf(),
+            l3vxlan_ifindex: key.0,
+            next_hop: key.1,
+            router_mac: router_mac(),
+        };
+        let mut live = crate::L3AdoptionDump::default();
+        live.verified_scopes.insert(vrf(), (TABLE_ID, IFINDEX));
+        live.foreign_neighbors.insert(key);
+        for (error, held) in [
+            (Unconfirmed(String::new()), false),
+            (UnconfirmedUnstamped(String::new()), true),
+        ] {
+            let state = &mut actor.state;
+            let prior = MacAddress::new([2, 0, 0, 0, 0, 7]);
+            crate::l3_diff::record_l3_success(&mut state.l3_owned, &op);
+            state.l3_owned.kernel_neighbors.get_mut(&key).unwrap().value = prior;
+            assert!(state.hold_l3_op(&op, &L3FdbLookupCache::default(), &error));
+            live.unstamped_neighbors.insert(key, Some(router_mac()));
+            assert_eq!(actor.settle_l3(&mut live, &current).await, !held);
+            let owned = &actor.state.l3_owned.kernel_neighbors;
+            assert_eq!(owned.contains_key(&key), held);
+            if held {
+                live.unstamped_neighbors.insert(key, Some(prior));
+                assert!(!actor.settle_l3(&mut live, &current).await);
+                assert_eq!(actor.state.l3_owned.kernel_neighbors[&key].value, prior);
+            }
+            live.unstamped_neighbors.clear(); // explicit foreign stamp
+            assert!(actor.settle_l3(&mut live, &current).await);
+            assert!(!actor.state.l3_owned.kernel_neighbors.contains_key(&key));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    mod lost_nexthop_ack {
+        use super::*;
+
+        // Separate VRFs can share the same per-VTEP objects. Use distinct
+        // table and device keys so these are new groups, never replacements.
+        async fn add(
+            f: &mut Fixture,
+            offset: u32,
+            hops: &[IpAddr],
+        ) -> Result<L3NhgApplyOutcome, DataplaneError> {
+            let ifindex = IFINDEX + offset;
+            let key = crate::group_state::L3NhgKey::new(
+                IpVrfId::new(101 + offset).unwrap(),
+                ifindex,
+                router_mac(),
+            );
+            apply_install_l3_fdb_nhg(
+                &mut f.actor.dataplane,
+                &mut f.actor.state,
+                &mut L3FdbLookupCache::default(),
+                (TABLE_ID + offset, route().1),
+                key,
+                router_mac(),
+                ifindex,
+                hops,
+            )
+            .await
+        }
+
+        async fn lose_ack(f: &mut Fixture, hops: &[IpAddr]) -> KernelNexthop {
+            let before = f.handle.nexthop_ops();
+            f.handle.lose_next_nexthop_ack();
+            assert!(
+                matches!(add(f, 1, hops).await, Err(DataplaneError::Io(e)) if e.raw_os_error() == Some(libc::ENOBUFS))
+            );
+            let mut landed = f
+                .handle
+                .nexthop_ops()
+                .into_values()
+                .filter(|nh| !before.contains_key(&nh.id));
+            let first = landed.next().expect("new nexthop landed before reply loss");
+            assert_eq!(landed.next(), None);
+            first
+        }
+
+        #[tokio::test]
+        async fn group_slot_stays_reserved_until_deletion() {
+            let mut f = fixture();
+            let [a, b] = members();
+            let c = "10.0.0.4".parse().unwrap();
+            // Warm all three members so the next two adds allocate only groups.
+            assert!(matches!(
+                add(&mut f, 2, &[a, b, c]).await,
+                Ok(L3NhgApplyOutcome::Applied)
+            ));
+            let first = lose_ack(&mut f, &[a, c]).await;
+            assert!(is_group(&f.handle, first.id));
+            let next = install(&mut f).await; // [a, b], before the pass drains GC
+            let live = f.handle.nexthop_ops();
+            assert_ne!(first.id, next, "reused {first:?} for {:?}", live[&next]);
+            assert_eq!(live.get(&first.id), Some(&first));
+        }
+
+        #[tokio::test]
+        async fn member_slot_stays_reserved_until_deletion() {
+            let mut f = fixture();
+            let other = "10.0.0.4".parse().unwrap();
+            let first = lose_ack(&mut f, &[other, members()[1]]).await;
+            assert_eq!(first.kind, KernelNexthopKind::Member { gateway: other });
+            let next = install(&mut f).await;
+            let live = f.handle.nexthop_ops();
+            let KernelNexthopKind::Group { member_ids } = &live[&next].kind else {
+                panic!("missing second group");
+            };
+            assert!(
+                !member_ids.contains(&first.id),
+                "reused {first:?} for {:?}",
+                live[&first.id]
+            );
+            assert_eq!(live.get(&first.id), Some(&first));
+        }
+
+        #[tokio::test]
+        async fn absent_adds_need_complete_gc_before_reuse() {
+            for group in [false, true] {
+                let mut f = fixture();
+                if group {
+                    f.handle.inject_add_nexthop_group_failure();
+                } else {
+                    f.handle.inject_failure_io(None);
+                }
+                assert!(add(&mut f, 0, &members()).await.is_err());
+                let pending = f.actor.state.pending_deletes.clone();
+                assert_eq!(pending.len(), if group { 3 } else { 1 });
+                let before = f.handle.nexthop_ops();
+                assert_eq!(before.len() + 1, pending.len());
+                let error = DataplaneError::Other("incomplete".into());
+                f.handle.inject_fdb_nexthop_references_failure(error);
+                assert!(f.actor.drain_pending_deletes().await.census_failed);
+                assert_eq!(f.handle.nexthop_ops(), before);
+                assert_eq!(f.actor.state.pending_deletes, pending);
+                assert!(f.actor.drain_pending_deletes().await.all_deleted);
+                install(&mut f).await;
+                f.actor.drain_pending_deletes().await;
+                let after = f.handle.nexthop_ops();
+                assert!(pending.keys().all(|id| after.contains_key(id)));
+            }
+        }
+
+        #[tokio::test]
+        async fn drift_collects_a_lost_group_without_adopting_it() {
+            let mut f = fixture();
+            f.actor.dataplane.lose_group_ack = true;
+            let result = add(&mut f, 0, &members()).await;
+            assert!(matches!(result, Err(DataplaneError::UnconfirmedNexthop(_))));
+            let before = f.handle.nexthop_ops();
+            let id = *before.keys().find(|id| is_group(&f.handle, **id)).unwrap();
+            assert_eq!(f.actor.state.pending_deletes.len(), 3);
+            let other = id + 1;
+            for nh_id in [id, other] {
+                if nh_id == other {
+                    // This group is not itself pending, only its members are.
+                    f.handle.pre_load_nexthop_op(KernelNexthop {
+                        id: other,
+                        kind: before[&id].kind.clone(),
+                    });
+                }
+                f.actor
+                    .reconcile_l3_nhg_drift(f.handle.nexthop_ops(), false)
+                    .await;
+                let mut dump = crate::L3AdoptionDump::default();
+                let target = AdoptedL3VxlanFdbTarget::NexthopGroup { nh_id };
+                let vrf_id = vrf();
+                let row = crate::l3_adoption::AdoptedL3VxlanFdb { vrf_id, target };
+                dump.l3vxlan_fdb.insert((IFINDEX, router_mac()), row);
+                f.actor
+                    .adopt_l3_rows(&dump, &super::super::l3_identity_guard_tests::current());
+                assert!(
+                    f.actor.state.adopted_l3_fdb.is_empty(),
+                    "adopted {nh_id:#x}"
+                );
+                assert!(f.actor.state.l3_groups.group(&key()).is_none());
+                if nh_id == id {
+                    f.handle.inject_del_nexthop_failure_io(id);
+                    assert!(!f.actor.drain_pending_deletes().await.all_deleted);
+                    assert_eq!(f.handle.nexthop_ops(), before);
+                }
+            }
+            f.actor
+                .reconcile_l3_nhg_drift(f.handle.nexthop_ops(), true)
+                .await;
+            assert!(f.handle.nexthop_ops().is_empty());
+            assert!(f.actor.state.pending_deletes.is_empty());
+            assert_eq!(install(&mut f).await, id);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn silent_member_does_not_block_the_next_l2_group() {
+            use netlink_sys::{AsyncSocket, TokioSocket, protocols::NETLINK_USERSOCK};
+            use rustbgpd_evpn::{EthernetSegmentIdentifier, EthernetTagId};
+            let mut f = fixture();
+            let mut peer = TokioSocket::new(NETLINK_USERSOCK).unwrap();
+            f.actor.dataplane.member_peer = Some(peer.socket_mut().bind_auto().unwrap());
+            let vni = EvpnInstanceId::new(100).unwrap();
+            let esi = EthernetSegmentIdentifier::new([1; 10]);
+            let alias = |n| crate::group_state::AliasGroupKey::new(vni, esi, EthernetTagId(n));
+            let op = |n| DataplaneOp::InstallFdbNhg {
+                vni,
+                mac: MacAddress::new([n; 6]),
+                vlan: None,
+                group_key: alias(u32::from(n)),
+                members: members().to_vec(),
+                standby: None,
+                convert_from_dst: false,
+            };
+            let mut plan = Plan::default();
+            plan.ops.extend([op(2), op(4)]);
+            let (empty, snapshot) = (RemoteMacTable::default(), KernelSnapshot::new());
+            let (rows, keys) = (SelfOnlyRows::default(), FdbKeySet::default());
+            let actor = &mut f.actor;
+            let start = Instant::now();
+            let (applied, failed) = actor
+                .apply_plan(&plan, &empty, &snapshot, &rows, &keys)
+                .await;
+            assert!((2000..=2001).contains(&start.elapsed().as_millis()));
+            assert_eq!((applied.len(), failed.len()), (1, 1));
+            let state = &mut actor.state;
+            assert!(state.pending_fdb_attempt.is_none());
+            let id = *state.pending_deletes.keys().next().unwrap();
+            let live = f.handle.nexthop_ops();
+            assert!(!live.contains_key(&id));
+            assert!(state.groups.group(&alias(4)).is_some());
+            let update = DataplaneOp::UpdateFdbNhgMembers {
+                group_key: alias(4),
+                members: vec![members()[0], "10.0.0.4".parse().unwrap()],
+                standby: None,
+            };
+            for attempt in [op(2), update] {
+                f.handle.lose_next_nexthop_ack();
+                let result = apply_nhg_op(&mut actor.dataplane, state, &attempt, false).await;
+                assert!(result.is_err());
+            }
+            assert_eq!(state.pending_deletes.len(), 3);
+            assert!(f.actor.drain_pending_deletes().await.all_deleted);
+            assert_eq!(f.handle.nexthop_ops(), live);
+            assert_eq!(f.actor.state.nh_id_alloc.alloc_vtep_nh().unwrap(), id);
+        }
+    }
+
     #[test]
     fn fdb_nexthop_status_counts_each_layer_separately() {
         use crate::nh_id_alloc::{L3_NHG_TAG, L3_VTEP_NH_TAG, NHG_TAG, VTEP_NH_TAG};
@@ -16452,7 +16923,7 @@ mod l3_identity_guard_tests {
         table
     }
 
-    fn current() -> IpVrfTable {
+    pub(super) fn current() -> IpVrfTable {
         table_with(101, TABLE_ID)
     }
 
@@ -17184,6 +17655,7 @@ mod accepted_probe_tests {
     };
 
     use super::*;
+    use crate::KernelFdbFlags;
 
     fn vni(n: u32) -> EvpnInstanceId {
         EvpnInstanceId::new(n).unwrap()
@@ -18476,6 +18948,80 @@ mod accepted_probe_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn vanished_port_drops_bum_and_ac_gate_permanent_failures_for_reused_ifindex() {
+        let dp = crate::in_memory::InMemoryDataplane::new();
+        let handle = dp.handle();
+        handle.set_links(port_test_bridge_links("br100", vec![10]));
+        handle.set_bridge_port_with_flags(
+            "eth2",
+            10,
+            Some(crate::ac_gate::BR_STATE_FORWARDING),
+            crate::bum_filter::ObservedBumPortFlags::from_flags(
+                crate::bum_filter::BumPortFlags::allow_all(),
+            ),
+        );
+        let mut bum = rustbgpd_evpn::BumEnforcementTable::new();
+        bum.insert(
+            rustbgpd_evpn::EthernetSegmentIdentifier::new([1; 10]),
+            EvpnInstanceId::new(100).unwrap(),
+            rustbgpd_evpn::DfRole::NonDf,
+            "br100".to_string(),
+        );
+        bum.set_ac_gate(
+            rustbgpd_evpn::EthernetSegmentIdentifier::new([2; 10]),
+            "eth2".to_string(),
+            rustbgpd_evpn::AcGateState::Blocked,
+        );
+        let mut intent = DataplaneIntent::empty();
+        intent.bum_enforcement = Arc::new(bum);
+        let (mut actor, _tx) = port_test_actor(dp, intent);
+        handle.inject_failure_link_not_found(DataplaneOp::SetBumPortFlags {
+            ifindex: 10,
+            flags: crate::bum_filter::BumPortFlags::suppress_all(),
+        });
+        handle.inject_failure_link_not_found(DataplaneOp::SetAcPortState {
+            ifindex: 10,
+            blocked: true,
+        });
+        actor.reconcile_once_for_test().await;
+        assert!(actor.state.bum_permanent_failures.contains_key(&10));
+        assert!(actor.state.ac_gate_permanent_failures.contains_key(&10));
+
+        handle.set_links(port_test_bridge_links("br100", Vec::new()));
+        handle.remove_bridge_port("eth2");
+        actor.reconcile_once_for_test().await;
+        assert!(
+            !actor.state.bum_permanent_failures.contains_key(&10),
+            "vanished port must not keep its BUM suppression for a later ifindex"
+        );
+        assert!(
+            !actor.state.ac_gate_permanent_failures.contains_key(&10),
+            "vanished port must not keep its AC-gate suppression for a later ifindex"
+        );
+
+        assert!(
+            handle.bum_port_flags().is_empty() && handle.ac_port_states().is_empty(),
+            "no port write may be recorded before the port returns"
+        );
+
+        handle.set_links(port_test_bridge_links("br100", vec![10]));
+        handle.set_bridge_port_with_flags(
+            "eth2",
+            10,
+            Some(crate::ac_gate::BR_STATE_FORWARDING),
+            crate::bum_filter::ObservedBumPortFlags::from_flags(
+                crate::bum_filter::BumPortFlags::allow_all(),
+            ),
+        );
+        actor.reconcile_once_for_test().await;
+        assert_eq!(
+            handle.bum_port_flags().get(&10),
+            Some(&crate::bum_filter::BumPortFlags::suppress_all())
+        );
+        assert_eq!(handle.ac_port_states().get(&10), Some(&true));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn observe_only_shutdown_emits_no_port_restore_warning() {
         use tracing::instrument::WithSubscriber as _;
 
@@ -19167,5 +19713,652 @@ mod accepted_probe_tests {
                 "CreateManagedSvdVxlan (applied={applied}) did not converge"
             );
         }
+    }
+
+    fn flood_test_actor(
+        dp: crate::in_memory::InMemoryDataplane,
+    ) -> (
+        ReconcileActor<crate::in_memory::InMemoryDataplane>,
+        tokio::sync::mpsc::Receiver<DataplaneReport>,
+        tokio::sync::watch::Sender<std::sync::Arc<DataplaneIntent>>,
+    ) {
+        let (intent_tx, intent_rx) =
+            tokio::sync::watch::channel(std::sync::Arc::new(DataplaneIntent::empty()));
+        let (report_tx, report_rx) = tokio::sync::mpsc::channel(64);
+        let mut config = ReconcileActorConfig::for_tests();
+        config.apply_bum_enforcement = true;
+        let actor = ReconcileActor::new(
+            config,
+            dp,
+            intent_rx,
+            report_tx,
+            tokio_util::sync::CancellationToken::new(),
+        );
+        (actor, report_rx, intent_tx)
+    }
+
+    fn flood_intent_with_instance(
+        intent_tx: &tokio::sync::watch::Sender<std::sync::Arc<DataplaneIntent>>,
+        present: bool,
+        generation: u64,
+    ) {
+        let mut intent = DataplaneIntent::empty();
+        intent.generation = generation;
+        if present {
+            intent.instances = Arc::new(table([instance(100, "br100")]));
+        }
+        intent_tx.send_replace(Arc::new(intent));
+    }
+    fn startup_intent(groups: u8) -> DataplaneIntent {
+        use rustbgpd_evpn::{
+            EthernetSegmentIdentifier, EthernetTagId, RemoteMacEntry, RemoteMacSource,
+        };
+        let mut intent = DataplaneIntent::empty();
+        intent.generation = 1;
+        intent.instances = Arc::new(table([instance(100, "br100")]));
+        let mut macs = RemoteMacTable::builder();
+        for n in 0..=groups {
+            macs.insert(
+                vni(100),
+                MacAddress::new([2, 0, 0, 0, 0, n]),
+                RemoteMacEntry {
+                    remote_vtep_ip: "10.0.0.2".parse().unwrap(),
+                    mobility_sequence: None,
+                    alias_vtep_ips: vec![],
+                    alias_group_key: (n != 0)
+                        .then_some((EthernetSegmentIdentifier::new([n; 10]), EthernetTagId(0))),
+                    single_active_backup_vtep_ip: (n != 0).then(|| "10.0.0.3".parse().unwrap()),
+                    source: RemoteMacSource::EvpnRibBestPath,
+                },
+            )
+            .unwrap();
+        }
+        intent.remote_macs = Arc::new(macs.build());
+        intent
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn startup_retry(replace: bool) {
+        use crate::dataplane::KernelNexthopKind;
+        let mut dp = crate::in_memory::InMemoryDataplane::new();
+        dp.lose_group_ack = true;
+        let h = dp.handle();
+        h.set_probe(vni(100), InstanceProbe::Ready);
+        let (mut actor, mut reports, tx) = flood_test_actor(dp);
+        tx.send_replace(Arc::new(startup_intent(2)));
+        actor.reconcile_once_for_test().await;
+        assert_eq!(reports.try_recv().unwrap().failed.len(), 1);
+        assert!(!actor.state.adoption_done);
+        let (key, id) = {
+            let (key, g) = actor.state.groups.iter_groups().next().unwrap();
+            (*key, g.id)
+        };
+        let active = "10.0.0.2".parse().unwrap();
+        let standby = "10.0.0.3".parse().unwrap();
+        let held = if replace { active } else { standby };
+        let held_id = actor.state.groups.vtep_nh(&held).unwrap().id;
+        if replace {
+            actor.dataplane.lose_group_ack = true;
+            let res = apply_update_fdb_nhg_members(
+                &mut actor.dataplane,
+                &mut actor.state,
+                key,
+                &[standby],
+                None,
+            )
+            .await;
+            assert!(matches!(res, Err(DataplaneError::UnconfirmedNexthop(_))));
+        }
+        let before = h.nexthop_ops();
+        assert!(
+            matches!(&before[&id].kind,KernelNexthopKind::Group {member_ids} if !member_ids.contains(&held_id))
+        );
+        // The failed add is still backing off. A clean pass runs startup cleanup.
+        actor.reconcile_once_for_test().await;
+        assert!(actor.state.adoption_done);
+        assert_eq!(actor.state.groups.vtep_nh(&held).unwrap().id, held_id);
+        assert_eq!(h.nexthop_ops().get(&held_id), Some(&before[&held_id]));
+        assert!(!actor.state.adopted_unreferenced.contains_key(&id));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn nexthop_startup_retry_preserves_standby() {
+        startup_retry(false).await;
+    }
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn nexthop_startup_retry_preserves_detached_member_after_lost_replace() {
+        startup_retry(true).await;
+    }
+
+    async fn missing_nexthop_inventory(l3: bool) {
+        use crate::dataplane::{KernelNexthop, KernelNexthopKind};
+        use crate::nh_id_alloc::{L3_VTEP_NH_TAG, VTEP_NH_TAG};
+        use rustbgpd_evpn::ip_vrf::{RemoteIpPrefixEntry, RemoteIpPrefixTable};
+        let mut dp = crate::in_memory::InMemoryDataplane::new();
+        let h = dp.handle();
+        let vrf = IpVrfId::new(101).unwrap();
+        let rmac = MacAddress::new([2, 0, 0, 0, 0, 9]);
+        h.set_probe(vni(100), InstanceProbe::Ready);
+        h.set_ip_vrf_status(
+            vrf,
+            IpVrfStatus::Ready {
+                vrf_ifindex: 41,
+                l3vxlan_ifindex: 42,
+                table_id: 201,
+                local_vtep_ip: "10.0.0.1".parse().unwrap(),
+                router_mac: MacAddress::new([2, 0, 0, 0, 0, 16]),
+            },
+        );
+        h.set_l3vxlan_ifindex(vrf, 42);
+        let mut intent = startup_intent(1);
+        intent.ip_vrfs = Arc::new(super::l3_identity_guard_tests::current());
+        let prefix = EvpnIpPrefixValue::V4(rustbgpd_evpn::Ipv4Prefix::new(
+            std::net::Ipv4Addr::new(198, 51, 100, 0),
+            24,
+        ));
+        let mut routes = RemoteIpPrefixTable::new();
+        routes.insert_resolved(
+            vrf,
+            RemoteIpPrefixEntry::all_active(
+                prefix,
+                vec!["10.0.0.2".parse().unwrap(), "10.0.0.3".parse().unwrap()],
+                101,
+                rmac,
+            )
+            .unwrap(),
+        );
+        intent.remote_ip_prefixes = Arc::new(routes);
+        // L2 allocates two members and a group first, then L3.
+        let id = if l3 {
+            L3_VTEP_NH_TAG | 4
+        } else {
+            VTEP_NH_TAG | 1
+        };
+        let old = KernelNexthop {
+            id,
+            kind: KernelNexthopKind::Member {
+                gateway: "10.0.0.99".parse().unwrap(),
+            },
+        };
+        h.pre_load_nexthop_op(old.clone());
+        if l3 {
+            dp.reject_l3_inventory = true;
+        } else {
+            h.inject_failure_kernel_too_old(None);
+        }
+        let (mut actor, _reports, tx) = flood_test_actor(dp);
+        tx.send_replace(Arc::new(intent));
+        actor.reconcile_once_for_test().await;
+        assert_eq!(h.nexthop_ops().get(&id), Some(&old));
+        assert!(h.kernel_has_fdb(vni(100), MacAddress::new([2, 0, 0, 0, 0, 0])));
+        let group = || h.kernel_fdb_nh_id(vni(100), MacAddress::new([2, 0, 0, 0, 0, 1]));
+        assert_eq!(group().is_some(), l3);
+        assert_eq!(h.kernel_has_l3_route(201, prefix), !l3);
+        let read = if l3 {
+            InventoryRead::L3Nexthops
+        } else {
+            InventoryRead::L2Nexthops
+        };
+        assert!(actor.state.inventory_retry.next_due_for(read).is_some());
+        tokio::time::advance(std::time::Duration::from_secs(10)).await;
+        actor.reconcile_once_for_test().await;
+        assert!(actor.state.inventory_retry.next_due_for(read).is_none());
+        assert!(group().is_some());
+        assert!(h.kernel_has_l3_route(201, prefix));
+        assert!(h.kernel_l3_vxlan_fdb_nh_id(42, rmac).is_some());
+        assert!(h.nexthop_ops().get(&id).is_none_or(|nh| nh == &old));
+    }
+    #[tokio::test(start_paused = true)]
+    async fn nexthop_startup_l2_rejection_blocks_only_l2_allocations() {
+        missing_nexthop_inventory(false).await;
+    }
+    #[tokio::test(start_paused = true)]
+    async fn nexthop_startup_l3_rejection_blocks_only_l3_allocations() {
+        missing_nexthop_inventory(true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn l3_nhg_restart_inventory_recovers_after_adoption_window() {
+        use crate::dataplane::{KernelNexthop, KernelNexthopKind};
+        use crate::nh_id_alloc::{L3_NHG_TAG, L3_VTEP_NH_TAG};
+        let dp = crate::in_memory::InMemoryDataplane::new();
+        let h = dp.handle();
+        let vrf = IpVrfId::new(101).unwrap();
+        let rmac = MacAddress::new([2, 0, 0, 0, 0, 9]);
+        h.set_ip_vrf_status(
+            vrf,
+            IpVrfStatus::Ready {
+                vrf_ifindex: 41,
+                l3vxlan_ifindex: 42,
+                table_id: 201,
+                local_vtep_ip: "10.0.0.1".parse().unwrap(),
+                router_mac: MacAddress::new([2, 0, 0, 0, 0, 16]),
+            },
+        );
+        h.set_l3vxlan_ifindex(vrf, 42);
+        let group = L3_NHG_TAG | 3;
+        let members = [L3_VTEP_NH_TAG | 1, L3_VTEP_NH_TAG | 2];
+        for (id, addr) in members.into_iter().zip(["10.0.0.2", "10.0.0.3"]) {
+            h.pre_load_nexthop_op(KernelNexthop {
+                id,
+                kind: KernelNexthopKind::Member {
+                    gateway: addr.parse().unwrap(),
+                },
+            });
+        }
+        h.pre_load_nexthop_op(KernelNexthop {
+            id: group,
+            kind: KernelNexthopKind::Group {
+                member_ids: members.to_vec(),
+            },
+        });
+        h.pre_load_l3_vxlan_fdb_nhg(42, rmac, group, true);
+        let (mut actor, mut reports, tx) = flood_test_actor(dp);
+        let mut intent = DataplaneIntent::empty();
+        intent.ip_vrfs = Arc::new(super::l3_identity_guard_tests::current());
+        tx.send_replace(Arc::new(intent));
+        let window = actor.config.l3_adoption_reap_deferral;
+        let scalar = MacAddress::new([2, 0, 0, 0, 0, 10]);
+        h.pre_load_l3_vxlan_fdb(42, scalar, "10.0.0.4".parse().unwrap(), true);
+        for first in [true, false] {
+            actor.dataplane.reject_l3_inventory = true;
+            actor.reconcile_once_for_test().await;
+            let counts = reports.try_recv().unwrap().l3_adoption_counters;
+            assert_eq!(counts.l3vxlan_fdb_adopted, u64::from(first));
+            assert_eq!(counts.l3vxlan_fdb_reaped, u64::from(!first));
+            assert_eq!(h.kernel_has_l3_vxlan_fdb(42, scalar), first);
+            assert_eq!(h.kernel_l3_vxlan_fdb_nh_id(42, rmac), Some(group));
+            assert_eq!(h.nexthop_ops().len(), 3);
+            tokio::time::advance(window + std::time::Duration::from_secs(1)).await;
+        }
+        // A late scalar marker must not get a new window with the group.
+        h.pre_load_l3_vxlan_fdb(42, scalar, "10.0.0.5".parse().unwrap(), true);
+        actor.reconcile_once_for_test().await;
+        let recovered = reports.try_recv().unwrap().l3_adoption_counters;
+        assert_eq!(recovered.l3vxlan_fdb_adopted, 1);
+        assert_eq!(
+            actor
+                .state
+                .l3_groups
+                .group(&crate::group_state::L3NhgKey::new(vrf, 42, rmac))
+                .unwrap()
+                .id,
+            group
+        );
+        tokio::time::advance(window).await;
+        actor.reconcile_once_for_test().await;
+        assert_eq!(
+            reports
+                .try_recv()
+                .unwrap()
+                .l3_adoption_counters
+                .l3vxlan_fdb_reaped,
+            1
+        );
+        assert_eq!(h.kernel_l3_vxlan_fdb_nh_id(42, rmac), None);
+        assert!(h.nexthop_ops().is_empty());
+        assert!(h.kernel_has_l3_vxlan_fdb(42, scalar));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn missing_vxlan_target_is_attempted_and_warned_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let vni = EvpnInstanceId::new(100).unwrap();
+        let dst: IpAddr = "10.0.0.2".parse().unwrap();
+        let op = DataplaneOp::RemoveFloodFdb { vni, dst };
+        let dp = crate::in_memory::InMemoryDataplane::new();
+        let handle = dp.handle();
+        handle.set_probe(
+            vni,
+            InstanceProbe::NotReady {
+                reason: "bridge missing".into(),
+            },
+        );
+        handle.set_probe_target_resolved(vni, false);
+        let (mut actor, mut report_rx, intent_tx) = flood_test_actor(dp);
+        flood_intent_with_instance(&intent_tx, true, 1);
+        actor.state.owned.record_flood_applied(vni, dst);
+        handle.inject_failure_link_not_found(op);
+
+        let warns = std::sync::Arc::new(AtomicUsize::new(0));
+        let dispatch = tracing::Dispatch::new(WarnCounter {
+            warns: warns.clone(),
+        });
+        let mut failed_reports = 0;
+        for pass in 0..20 {
+            tracing::dispatcher::with_default(&dispatch, || {
+                futures::executor::block_on(actor.reconcile_once_for_test());
+            });
+            while let Ok(report) = report_rx.try_recv() {
+                if !report.failed.is_empty() {
+                    failed_reports += 1;
+                }
+            }
+            assert_eq!(
+                handle.apply_count(),
+                1,
+                "pass {pass}: missing target must be attempted once"
+            );
+        }
+        assert_eq!(warns.load(Ordering::Relaxed), 1, "one warning");
+        assert_eq!(failed_reports, 1, "one failed report");
+        assert_eq!(
+            actor.state.flood_retry.next_due_for((vni, dst)),
+            None,
+            "no retry work for a permanent missing-target failure"
+        );
+        assert_eq!(actor.state.flood_permanent_failures.len(), 1);
+        assert!(actor.state.waiting_for_vxlan_target.contains(&vni));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn other_permanent_failure_stays_suppressed_when_target_changes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let vni = EvpnInstanceId::new(100).unwrap();
+        let dst: IpAddr = "10.0.0.2".parse().unwrap();
+        let op = DataplaneOp::RemoveFloodFdb { vni, dst };
+        let dp = crate::in_memory::InMemoryDataplane::new();
+        let handle = dp.handle();
+        handle.set_probe(vni, InstanceProbe::Ready);
+        handle.set_probe_target_resolved(vni, true);
+        let (mut actor, mut report_rx, intent_tx) = flood_test_actor(dp);
+        flood_intent_with_instance(&intent_tx, true, 1);
+        actor.state.owned.record_flood_applied(vni, dst);
+        handle.inject_failure_permission_denied(Some(op));
+
+        let warns = std::sync::Arc::new(AtomicUsize::new(0));
+        let dispatch = tracing::Dispatch::new(WarnCounter {
+            warns: warns.clone(),
+        });
+        for _ in 0..5 {
+            tracing::dispatcher::with_default(&dispatch, || {
+                futures::executor::block_on(actor.reconcile_once_for_test());
+            });
+            while report_rx.try_recv().is_ok() {}
+            assert_eq!(
+                handle.apply_count(),
+                1,
+                "same target keeps the unrelated refusal suppressed"
+            );
+        }
+        assert_eq!(warns.load(Ordering::Relaxed), 1);
+        assert_eq!(actor.state.flood_permanent_failures.len(), 1);
+        assert!(!actor.state.waiting_for_vxlan_target.contains(&vni));
+
+        handle.set_probe_target_resolved(vni, false);
+        tracing::dispatcher::with_default(&dispatch, || {
+            futures::executor::block_on(actor.reconcile_once_for_test());
+        });
+        handle.set_probe_target_resolved(vni, true);
+        tracing::dispatcher::with_default(&dispatch, || {
+            futures::executor::block_on(actor.reconcile_once_for_test());
+        });
+        while report_rx.try_recv().is_ok() {}
+        assert_eq!(
+            handle.apply_count(),
+            1,
+            "permission refusal stays remembered across target changes"
+        );
+        assert_eq!(actor.state.flood_permanent_failures.len(), 1);
+        assert_eq!(warns.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failure_between_identical_probes_retries_when_target_is_resolved() {
+        let vni = EvpnInstanceId::new(100).unwrap();
+        let dst: IpAddr = "10.0.0.2".parse().unwrap();
+        let op = DataplaneOp::RemoveFloodFdb { vni, dst };
+        let dp = crate::in_memory::InMemoryDataplane::new();
+        let handle = dp.handle();
+        handle.set_probe(vni, InstanceProbe::Ready);
+        handle.set_probe_target_resolved(vni, true);
+        let (mut actor, mut report_rx, intent_tx) = flood_test_actor(dp);
+        flood_intent_with_instance(&intent_tx, true, 1);
+        actor.state.owned.record_flood_applied(vni, dst);
+        handle.inject_failure_link_not_found(op);
+
+        actor.reconcile_once_for_test().await;
+        while report_rx.try_recv().is_ok() {}
+        assert_eq!(handle.apply_count(), 1);
+        assert!(actor.state.waiting_for_vxlan_target.contains(&vni));
+        assert_eq!(actor.state.flood_permanent_failures.len(), 1);
+
+        // The next probe looks exactly like the first: ready, same target
+        // resolved. The failed write itself recorded the missing target.
+        actor.reconcile_once_for_test().await;
+        while report_rx.try_recv().is_ok() {}
+        assert_eq!(handle.apply_count(), 2);
+        assert!(!actor.state.owned.owns_flood(vni, dst));
+        assert!(actor.state.waiting_for_vxlan_target.is_empty());
+        assert!(actor.state.flood_permanent_failures.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn target_back_while_not_ready_clears_waiting_failure() {
+        let vni = EvpnInstanceId::new(100).unwrap();
+        let dst: IpAddr = "10.0.0.2".parse().unwrap();
+        let op = DataplaneOp::RemoveFloodFdb { vni, dst };
+        let dp = crate::in_memory::InMemoryDataplane::new();
+        let handle = dp.handle();
+        handle.set_probe(
+            vni,
+            InstanceProbe::NotReady {
+                reason: "bridge down".into(),
+            },
+        );
+        handle.set_probe_target_resolved(vni, false);
+        let (mut actor, mut report_rx, intent_tx) = flood_test_actor(dp);
+        flood_intent_with_instance(&intent_tx, true, 1);
+        actor.state.owned.record_flood_applied(vni, dst);
+        handle.inject_failure_link_not_found(op);
+
+        actor.reconcile_once_for_test().await;
+        while report_rx.try_recv().is_ok() {}
+        assert_eq!(handle.apply_count(), 1);
+        assert!(actor.state.waiting_for_vxlan_target.contains(&vni));
+        assert_eq!(actor.state.flood_permanent_failures.len(), 1);
+
+        // Resolvable target while the instance is still NotReady.
+        handle.set_probe_target_resolved(vni, true);
+        actor.reconcile_once_for_test().await;
+        while report_rx.try_recv().is_ok() {}
+        assert_eq!(handle.apply_count(), 2);
+        assert!(!actor.state.owned.owns_flood(vni, dst));
+        assert!(actor.state.waiting_for_vxlan_target.is_empty());
+        assert!(actor.state.flood_permanent_failures.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn removing_and_restoring_instance_keeps_failed_withdrawal_waiting() {
+        let vni = EvpnInstanceId::new(100).unwrap();
+        let dst: IpAddr = "10.0.0.2".parse().unwrap();
+        let op = DataplaneOp::RemoveFloodFdb { vni, dst };
+        let dp = crate::in_memory::InMemoryDataplane::new();
+        let handle = dp.handle();
+        handle.set_probe(vni, InstanceProbe::Ready);
+        handle.set_probe_target_resolved(vni, false);
+        let (mut actor, mut report_rx, intent_tx) = flood_test_actor(dp);
+        flood_intent_with_instance(&intent_tx, true, 1);
+        actor.state.owned.record_flood_applied(vni, dst);
+        handle.inject_failure_link_not_found(op);
+
+        actor.reconcile_once_for_test().await;
+        while report_rx.try_recv().is_ok() {}
+        assert_eq!(handle.apply_count(), 1);
+        assert!(actor.state.waiting_for_vxlan_target.contains(&vni));
+        assert_eq!(actor.state.flood_permanent_failures.len(), 1);
+
+        flood_intent_with_instance(&intent_tx, false, 2);
+        for pass in 0..3 {
+            actor.reconcile_once_for_test().await;
+            while report_rx.try_recv().is_ok() {}
+            assert_eq!(
+                handle.apply_count(),
+                1,
+                "pass {pass}: removed instance keeps the remembered failure suppressed"
+            );
+            assert_eq!(actor.state.flood_permanent_failures.len(), 1);
+        }
+
+        handle.set_probe_target_resolved(vni, true);
+        flood_intent_with_instance(&intent_tx, true, 3);
+        actor.reconcile_once_for_test().await;
+        while report_rx.try_recv().is_ok() {}
+        assert_eq!(
+            handle.apply_count(),
+            2,
+            "restored instance with a resolved target retries the withdrawal"
+        );
+        assert!(!actor.state.owned.owns_flood(vni, dst));
+        assert!(actor.state.waiting_for_vxlan_target.is_empty());
+        assert!(actor.state.flood_permanent_failures.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn missing_vxlan_target_waits_for_remote_mac_failure_too() {
+        let vni = EvpnInstanceId::new(100).unwrap();
+        let dst: IpAddr = "10.0.0.2".parse().unwrap();
+        let mac = MacAddress::new([2, 0, 0, 0, 0, 1]);
+        let op = DataplaneOp::RemoveRemoteFdb {
+            vni,
+            mac,
+            vlan: None,
+            dst: Some(dst),
+            nh_id: None,
+        };
+        let dp = crate::in_memory::InMemoryDataplane::new();
+        let handle = dp.handle();
+        handle.set_probe(vni, InstanceProbe::Ready);
+        handle.set_probe_target_resolved(vni, false);
+        let (mut actor, mut report_rx, intent_tx) = flood_test_actor(dp);
+        let mut intent = DataplaneIntent::empty();
+        intent.instances = Arc::new(table([instance(100, "br100")]));
+        intent_tx.send_replace(Arc::new(intent));
+        handle.pre_load_fdb(
+            vni,
+            KernelFdbEntry {
+                mac,
+                vlan: None,
+                dst: Some(dst),
+                nh_id: None,
+                protocol: None,
+                flags: KernelFdbFlags {
+                    extern_learn: true,
+                    master: true,
+                    ..Default::default()
+                },
+            },
+        );
+        actor.state.owned.record_applied(
+            vni,
+            mac,
+            OwnedEntry {
+                vlan: None,
+                kind: OwnedEntryKind::SingleDst {
+                    dst,
+                    mobility_seq: None,
+                },
+            },
+        );
+        handle.inject_failure_link_not_found(op);
+
+        actor.reconcile_once_for_test().await;
+        while report_rx.try_recv().is_ok() {}
+        assert_eq!(handle.apply_count(), 1);
+        assert!(actor.state.waiting_for_vxlan_target.contains(&vni));
+        assert!(actor.state.permanent_failures.contains_key(&(vni, mac)));
+
+        handle.set_probe_target_resolved(vni, true);
+        actor.reconcile_once_for_test().await;
+        while report_rx.try_recv().is_ok() {}
+        assert_eq!(handle.apply_count(), 2);
+        assert!(actor.state.waiting_for_vxlan_target.is_empty());
+        assert!(actor.state.permanent_failures.is_empty());
+    }
+
+    #[test]
+    fn resolved_target_clears_flood_and_mac_failures_for_that_vni_only() {
+        let v100 = EvpnInstanceId::new(100).unwrap();
+        let v200 = EvpnInstanceId::new(200).unwrap();
+        let dst: IpAddr = "10.0.0.2".parse().unwrap();
+        let mac = MacAddress::new([2, 0, 0, 0, 0, 1]);
+        let flood_op = DataplaneOp::AddFloodFdb { vni: v100, dst };
+        let mac_op = DataplaneOp::AddRemoteFdb {
+            vni: v100,
+            mac,
+            vlan: None,
+            dst,
+        };
+        let v300 = EvpnInstanceId::new(300).unwrap();
+        let mut flood = BTreeMap::from([
+            ((v100, dst), flood_op.clone()),
+            ((v200, dst), DataplaneOp::AddFloodFdb { vni: v200, dst }),
+            ((v300, dst), DataplaneOp::AddFloodFdb { vni: v300, dst }),
+        ]);
+        let mut macs = BTreeMap::from([
+            ((v100, mac), mac_op.clone()),
+            (
+                (v200, mac),
+                DataplaneOp::AddRemoteFdb {
+                    vni: v200,
+                    mac,
+                    vlan: None,
+                    dst,
+                },
+            ),
+            (
+                (v300, mac),
+                DataplaneOp::AddRemoteFdb {
+                    vni: v300,
+                    mac,
+                    vlan: None,
+                    dst,
+                },
+            ),
+        ]);
+        let v400 = EvpnInstanceId::new(400).unwrap();
+        let mut waiting = BTreeSet::from([v100, v200, v300, v400]);
+        let mut current = InstanceProbes::new();
+        current.insert(
+            v100,
+            InstanceProbe::NotReady {
+                reason: "target back, instance down".into(),
+            },
+        );
+        current.set_target_resolved(v100, true);
+        current.insert(
+            v200,
+            InstanceProbe::NotReady {
+                reason: "target still missing".into(),
+            },
+        );
+        current.set_target_resolved(v200, false);
+        // v300 is absent from the current probe: its instance was removed.
+
+        assert_eq!(
+            forget_resolved_vxlan_target_failures(&mut waiting, &mut flood, &mut macs, &current),
+            2
+        );
+        assert_eq!(
+            waiting,
+            BTreeSet::from([v200, v300]),
+            "v300 has no probe so it counts as unresolved; v400 has no failure left"
+        );
+        assert_eq!(
+            flood.keys().copied().collect::<Vec<_>>(),
+            vec![(v200, dst), (v300, dst)]
+        );
+        assert_eq!(
+            macs.keys().copied().collect::<Vec<_>>(),
+            vec![(v200, mac), (v300, mac)]
+        );
+        assert_eq!(
+            forget_resolved_vxlan_target_failures(&mut waiting, &mut flood, &mut macs, &current),
+            0
+        );
     }
 }

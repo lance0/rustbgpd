@@ -942,24 +942,35 @@ pub async fn read_links(handle: &Handle) -> Result<Vec<LinkMessage>, DataplaneEr
     read_link_list(handle, "link", LinkMessage::default()).await
 }
 
+/// Every link, for a reader that must not miss a live one: like
+/// [`read_links`], but a list the kernel interrupted every time is an error.
+/// All of its reads can leave out the same link, and no event follows for a
+/// link that did not change.
+///
+/// # Errors
+/// As for [`read_links`], and when no list was clean.
+pub async fn read_every_link(handle: &Handle) -> Result<Vec<LinkMessage>, DataplaneError> {
+    let query = RouteNetlinkMessage::GetLink(LinkMessage::default());
+    read_list(handle, "link", query, link_row, None).await
+}
+
 async fn read_link_list(
     handle: &Handle,
     label: &str,
     query: LinkMessage,
 ) -> Result<Vec<LinkMessage>, DataplaneError> {
     let query = RouteNetlinkMessage::GetLink(query);
-    read_list(handle, label, query, link_row, fill_missing_links).await
+    read_list(handle, label, query, link_row, Some(fill_missing_links)).await
 }
 
-/// Every interface address, read like [`read_links`]: the kernel walks the
-/// same list of links, so it can leave out the addresses of a live one.
-/// Addresses from an interrupted list can repeat.
+/// Every interface address, read like [`read_every_link`]: when an address
+/// goes away during a dump, the kernel can leave out a live one.
 ///
 /// # Errors
-/// As for [`read_links`].
+/// As for [`read_every_link`].
 pub async fn read_addresses(handle: &Handle) -> Result<Vec<AddressMessage>, DataplaneError> {
     let query = RouteNetlinkMessage::GetAddress(AddressMessage::default());
-    read_list(handle, "address", query, address_row, Vec::extend).await
+    read_list(handle, "address", query, address_row, None).await
 }
 
 fn link_row(message: &RouteNetlinkMessage) -> Option<&LinkMessage> {
@@ -976,14 +987,18 @@ fn address_row(message: &RouteNetlinkMessage) -> Option<&AddressMessage> {
     }
 }
 
+/// Adds what only the earlier lists have to the newest one.
+type Fill<T> = fn(&mut Vec<T>, Vec<T>);
+
 /// Read one list up to [`LINK_READS`] times with one deadline. `fill` adds
-/// what only the earlier lists have.
+/// what only the earlier lists have. Without it, the kernel interrupting every
+/// read is an error.
 async fn read_list<T: Clone>(
     handle: &Handle,
     label: &str,
     query: RouteNetlinkMessage,
     row: fn(&RouteNetlinkMessage) -> Option<&T>,
-    fill: impl Fn(&mut Vec<T>, Vec<T>),
+    fill: Option<Fill<T>>,
 ) -> Result<Vec<T>, DataplaneError> {
     let deadline = tokio::time::Instant::now() + super::request::DUMP_TIMEOUT;
     let mut older = Vec::new();
@@ -1008,10 +1023,18 @@ async fn read_list<T: Clone>(
         if !interrupted {
             return Ok(rows);
         }
-        fill(&mut rows, older);
+        if let Some(fill) = fill {
+            fill(&mut rows, older);
+        }
         if reads == LINK_READS {
             tracing::debug!(label, reads, "kernel list kept changing");
-            return Ok(rows);
+            return if fill.is_some() {
+                Ok(rows)
+            } else {
+                Err(DataplaneError::Other(format!(
+                    "kernel interrupted {reads} {label} dumps in a row"
+                )))
+            };
         }
         reads += 1;
         older = rows;
@@ -1687,7 +1710,8 @@ fn extract_link_mac(msg: &LinkMessage) -> Option<MacAddress> {
 
 /// Extract Linux alternative interface names from
 /// `IFLA_PROP_LIST/IFLA_ALT_IFNAME`.
-fn extract_altnames(msg: &LinkMessage) -> Vec<String> {
+#[must_use]
+pub fn extract_altnames(msg: &LinkMessage) -> Vec<String> {
     let mut altnames = Vec::new();
     for attr in &msg.attributes {
         if let LinkAttribute::PropList(props) = attr {
@@ -3877,33 +3901,29 @@ mod list_read_tests {
     }
 
     #[tokio::test]
-    async fn interrupted_addresses_are_read_again_and_filled() {
-        for (addresses, expected, reads) in [
-            (
-                vec![
-                    (vec![address(1)], true),
-                    (vec![address(1), address(2)], false),
-                ],
-                vec![1, 2],
-                2,
-            ),
-            (
-                vec![(vec![address(2)], true), (vec![address(1)], true)],
-                vec![1, 2],
-                3,
-            ),
-        ] {
-            let (handle, dumps) = lists(vec![], addresses);
-            let mut read: Vec<_> = read_addresses(&handle)
-                .await
-                .unwrap()
-                .iter()
-                .map(|address| address.header.index)
-                .collect();
-            read.sort_unstable();
-            read.dedup();
-            assert_eq!((read, dumps.load(Ordering::Relaxed)), (expected, reads));
-        }
+    async fn interrupted_addresses_are_read_again() {
+        let (handle, dumps) = lists(
+            vec![],
+            vec![
+                (vec![address(1)], true),
+                (vec![address(1), address(2)], false),
+            ],
+        );
+        let read = read_addresses(&handle).await.unwrap();
+        assert_eq!((read.len(), dumps.load(Ordering::Relaxed)), (2, 2));
+    }
+
+    /// All reads can leave out the same live row, so a reader that must not
+    /// miss one gets an error instead of what the lists have in common.
+    #[tokio::test]
+    async fn lists_the_kernel_keeps_interrupting_are_not_complete() {
+        let (handle, dumps) = lists(
+            vec![(vec![link(1, "eth1")], true)],
+            vec![(vec![address(1)], true)],
+        );
+        assert!(read_every_link(&handle).await.is_err());
+        assert!(read_addresses(&handle).await.is_err());
+        assert_eq!(dumps.load(Ordering::Relaxed), 2 * LINK_READS);
     }
 
     #[tokio::test(start_paused = true)]

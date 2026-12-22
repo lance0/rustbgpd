@@ -36,7 +36,7 @@ use crate::dataplane::{
 use crate::error::DataplaneError;
 use crate::l3_adoption::{
     AdoptedL3Neighbor, AdoptedL3Route, AdoptedL3VxlanFdb, AdoptedL3VxlanFdbTarget, L3AdoptionDump,
-    L3RowKey, PriorTableRoute,
+    L3RowKey, PriorTableRoute, own_route_metric,
 };
 use crate::nh_id_alloc::NhIdAllocator;
 use crate::snapshot::{
@@ -55,6 +55,12 @@ use crate::snapshot::{
 /// independently.
 #[derive(Debug)]
 pub struct InMemoryDataplane {
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) member_peer: Option<netlink_sys::SocketAddr>,
+    #[cfg(test)]
+    pub(crate) reject_l3_inventory: bool,
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) lose_group_ack: bool,
     state: Arc<Mutex<State>>,
     events_rx: mpsc::Receiver<KernelEvent>,
     events_tx: mpsc::Sender<KernelEvent>,
@@ -113,7 +119,11 @@ struct State {
     /// Prefixes looked up, in order.
     route_lookups: Vec<EvpnIpPrefixValue>,
     snapshot_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+    l3_dump_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     probes: InstanceProbes,
+    /// Per-VNI override for whether the fake probe resolves a VXLAN
+    /// target. Absent means the fake's bridge/VXLAN target is present.
+    probe_target_resolved: BTreeMap<EvpnInstanceId, bool>,
     /// Failure injection — popped FIFO. Each entry is consumed once
     /// per matching `apply` call; once the queue empties, applies
     /// succeed normally. Tests use this to validate the actor's
@@ -191,6 +201,8 @@ struct State {
     l3_fdb_nhg_row_invalid_argument: Option<MacAddress>,
     remove_l3_fdb_nhg_row_failures: u32,
     add_nexthop_group_failures: u32,
+    #[cfg(all(test, target_os = "linux"))]
+    lose_next_nexthop_ack: bool,
     omit_l3_fdb_in_next_dump: BTreeSet<(u32, MacAddress)>,
     /// `(table_id, prefix)` routes hidden from the next adoption census
     /// while remaining in the simulated kernel.
@@ -364,6 +376,12 @@ impl InMemoryDataplane {
         // can fill it to exercise overflow handling.
         let (local_mac_tx, local_mac_rx) = mpsc::channel(1024);
         Self {
+            #[cfg(all(test, target_os = "linux"))]
+            member_peer: None,
+            #[cfg(test)]
+            reject_l3_inventory: false,
+            #[cfg(all(test, target_os = "linux"))]
+            lose_group_ack: false,
             state: Arc::new(Mutex::new(State {
                 nexthop_ops: BTreeMap::new(),
                 kernel: KernelSnapshot::new(),
@@ -378,7 +396,9 @@ impl InMemoryDataplane {
                 found_routes: BTreeSet::new(),
                 route_lookups: Vec::new(),
                 snapshot_gate: None,
+                l3_dump_gate: None,
                 probes: InstanceProbes::new(),
+                probe_target_resolved: BTreeMap::new(),
                 failures: VecDeque::new(),
                 apply_count: 0,
                 bum_port_flags: std::collections::BTreeMap::new(),
@@ -405,6 +425,8 @@ impl InMemoryDataplane {
                 l3_fdb_nhg_row_invalid_argument: None,
                 remove_l3_fdb_nhg_row_failures: 0,
                 add_nexthop_group_failures: 0,
+                #[cfg(all(test, target_os = "linux"))]
+                lose_next_nexthop_ack: false,
                 omit_l3_fdb_in_next_dump: BTreeSet::new(),
                 omit_l3_routes_in_next_census: BTreeSet::new(),
                 omit_remote_self_in_next_dump: BTreeSet::new(),
@@ -481,12 +503,19 @@ impl Default for InMemoryDataplane {
 impl Dataplane for InMemoryDataplane {
     fn probe(
         &mut self,
-        _instances: &EvpnInstanceTable,
+        instances: &EvpnInstanceTable,
     ) -> impl Future<Output = Result<InstanceProbes, crate::ProbeError>> + Send {
         let mut state = self.state.lock().expect("poisoned");
         let failed = state.probe_dump_failures > 0;
         state.probe_dump_failures = state.probe_dump_failures.saturating_sub(1);
-        let probes = state.probes.clone();
+        let mut probes = InstanceProbes::new();
+        let overrides = state.probe_target_resolved.clone();
+        for inst in instances.iter() {
+            if let Some(probe) = state.probes.get(inst.id) {
+                probes.insert(inst.id, probe.clone());
+            }
+            probes.set_target_resolved(inst.id, overrides.get(&inst.id).copied().unwrap_or(true));
+        }
         drop(state);
         async move {
             if failed {
@@ -699,8 +728,15 @@ impl Dataplane for InMemoryDataplane {
         ip_vrfs: &IpVrfTable,
         prior_tables: &BTreeMap<u32, IpVrfId>,
     ) -> impl Future<Output = Option<L3AdoptionDump>> + Send {
+        let gate = self.state.lock().expect("poisoned").l3_dump_gate.take();
         let result = self.dump_l3_adoption_candidates_inner(ip_vrfs, prior_tables);
-        async move { result }
+        async move {
+            if let Some((started, resume)) = gate {
+                let _ = started.send(());
+                let _ = resume.await;
+            }
+            result
+        }
     }
 
     fn lookup_remote_fdb(
@@ -1714,7 +1750,7 @@ impl InMemoryDataplane {
                 state.l3_routes.insert(
                     (*table_id, *prefix),
                     InMemoryL3Route {
-                        metric: l3_route_metric(*prefix),
+                        metric: own_route_metric(*prefix),
                         tos: 0,
                         l3vxlan_ifindex: *l3vxlan_ifindex,
                         next_hop: *next_hop,
@@ -1739,7 +1775,7 @@ impl InMemoryDataplane {
                 state.l3_routes.insert(
                     (*table_id, *prefix),
                     InMemoryL3Route {
-                        metric: l3_route_metric(*prefix),
+                        metric: own_route_metric(*prefix),
                         tos: 0,
                         l3vxlan_ifindex: *l3vxlan_ifindex,
                         next_hop: targets.representative_next_hop(),
@@ -1859,6 +1895,11 @@ impl InMemoryDataplane {
     ) -> Result<bool, DataplaneError> {
         let mut state = self.state.lock().expect("poisoned");
         state.l3_row_lookups.push(row);
+        if let L3RowKey::Route((table, _)) = row
+            && !live.vrf_ifindexes.contains_key(&table)
+        {
+            return Ok(false);
+        }
         if let Some(answer) = state.l3_row_lookup_answer {
             return answer
                 .map_err(|errno| DataplaneError::Io(std::io::Error::from_raw_os_error(errno)));
@@ -1914,10 +1955,12 @@ impl InMemoryDataplane {
 
         let mut out = L3AdoptionDump::default();
         for vrf in ip_vrfs.iter() {
-            if let Some(identity) = census_ip_vrf_snapshot(&state, vrf, &managed)
-                .and_then(|snapshot| crate::l3_adoption::cleanup_scope(vrf, &snapshot))
+            if let Some(snapshot) = census_ip_vrf_snapshot(&state, vrf, &managed)
+                && let Some(identity) = crate::l3_adoption::cleanup_scope(vrf, &snapshot)
             {
                 out.verified_scopes.insert(vrf.id, identity);
+                out.vrf_ifindexes
+                    .insert(identity.0, snapshot.vrf.expect("verified binding").ifindex);
             }
         }
         // An observed VRF binding wins over a status-only fixture's verdict.
@@ -2114,15 +2157,6 @@ fn destroy_netdev(state: &mut State, ifindex: u32) {
     state.l3_vxlan_fdb.retain(|&(dev, _), _| dev != ifindex);
 }
 
-/// Metric our IPv4/IPv6 first-install writes get from the kernel.
-fn l3_route_metric(prefix: EvpnIpPrefixValue) -> u32 {
-    if matches!(prefix, EvpnIpPrefixValue::V6(_)) {
-        1024
-    } else {
-        0
-    }
-}
-
 fn adopted_route(table_id: u32, row: &InMemoryL3Route) -> AdoptedL3Route {
     AdoptedL3Route {
         metric: row.metric,
@@ -2145,6 +2179,7 @@ fn collect_l3_neighbor(
 ) {
     if !row.marked {
         out.foreign_neighbors.insert(key);
+        out.unstamped_neighbors.insert(key, Some(row.router_mac));
         return;
     }
     out.neighbors.insert(
@@ -2185,12 +2220,14 @@ fn collect_l3_routes(state: &State, ip_vrfs: &IpVrfTable, out: &mut L3AdoptionDu
             if row.marked {
                 out.routes.insert((vrf.id, prefix), observed());
             } else {
+                out.check_foreign_slot(table_id, prefix, row.metric, row.tos);
                 out.foreign_routes.insert((vrf.id, prefix));
             }
         } else if out.verified_prior_tables.contains_key(&table_id) {
             let prior = if row.marked {
                 PriorTableRoute::Exact(observed())
             } else {
+                out.check_foreign_slot(table_id, prefix, row.metric, row.tos);
                 PriorTableRoute::Foreign
             };
             out.prior_table_routes.insert((table_id, prefix), prior);
@@ -2211,17 +2248,13 @@ fn take_universal_failure(state: &mut State) -> Option<DataplaneError> {
 
 /// Whether a nexthop-group FDB row write reaches the kernel, and the
 /// reply its caller sees. Those trait methods carry no op, so `is_target`
-/// compares the key with an injected lost reply or unanswered check.
+/// compares the key with the injected reply or rejection.
 fn take_row_reply(
     state: &mut State,
     is_target: impl Fn(&DataplaneOp) -> bool,
 ) -> (bool, Result<(), DataplaneError>) {
-    let lost = state.failures.iter().position(|f| {
-        matches!(
-            f.error,
-            ErrorTemplate::LostReply { .. } | ErrorTemplate::Unanswered(_)
-        ) && f.target.as_ref().is_some_and(&is_target)
-    });
+    let targeted = |f: &InjectedFailure| f.target.as_ref().is_some_and(&is_target);
+    let lost = state.failures.iter().position(targeted);
     let Some(failure) = lost.and_then(|idx| state.failures.remove(idx)) else {
         return (true, Ok(()));
     };
@@ -2240,6 +2273,13 @@ impl NexthopOps for InMemoryDataplane {
         id: u32,
         gateway: std::net::IpAddr,
     ) -> Result<(), DataplaneError> {
+        #[cfg(all(test, target_os = "linux"))]
+        if let Some(peer) = self.member_peer.take() {
+            return crate::NexthopSocket::test_peer(peer)
+                .add_fdb_member(id, gateway)
+                .await
+                .map_err(crate::linux::map_nexthop_add_error);
+        }
         let mut state = self.state.lock().expect("poisoned");
         if let Some(e) = take_universal_failure(&mut state) {
             return Err(e);
@@ -2251,6 +2291,12 @@ impl NexthopOps for InMemoryDataplane {
                 kind: KernelNexthopKind::Member { gateway },
             },
         );
+        #[cfg(all(test, target_os = "linux"))]
+        if std::mem::take(&mut state.lose_next_nexthop_ack) {
+            return Err(DataplaneError::Io(std::io::Error::from_raw_os_error(
+                libc::ENOBUFS,
+            )));
+        }
         Ok(())
     }
 
@@ -2279,6 +2325,18 @@ impl NexthopOps for InMemoryDataplane {
                 },
             },
         );
+        #[cfg(all(test, target_os = "linux"))]
+        if std::mem::take(&mut state.lose_next_nexthop_ack) {
+            return Err(DataplaneError::Io(std::io::Error::from_raw_os_error(
+                libc::ENOBUFS,
+            )));
+        }
+        #[cfg(all(test, target_os = "linux"))]
+        if std::mem::take(&mut self.lose_group_ack) {
+            return Err(DataplaneError::UnconfirmedNexthop(
+                "missing group ACK".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -2418,6 +2476,13 @@ impl NexthopOps for InMemoryDataplane {
                     .to_owned(),
             ));
         }
+        let (lands, reply) = take_row_reply(&mut state, |op| {
+            matches!(op, DataplaneOp::InstallL3FdbNhg { l3vxlan_ifindex: i, router_mac: m, .. }
+                if (*i, *m) == (l3vxlan_ifindex, router_mac))
+        });
+        if !lands {
+            return reply;
+        }
         state.l3_vxlan_fdb.insert(
             (l3vxlan_ifindex, router_mac),
             InMemoryL3VxlanFdb {
@@ -2425,7 +2490,7 @@ impl NexthopOps for InMemoryDataplane {
                 marked: true,
             },
         );
-        Ok(())
+        reply
     }
 
     async fn remove_l3_fdb_nhg_row(
@@ -2443,8 +2508,14 @@ impl NexthopOps for InMemoryDataplane {
         if let Some(e) = take_universal_failure(&mut state) {
             return Err(e);
         }
-        state.l3_vxlan_fdb.remove(&(l3vxlan_ifindex, router_mac));
-        Ok(())
+        let (lands, reply) = take_row_reply(&mut state, |op| {
+            matches!(op, DataplaneOp::RemoveL3FdbNhg { l3vxlan_ifindex: i, router_mac: m, .. }
+                if (*i, *m) == (l3vxlan_ifindex, router_mac))
+        });
+        if lands {
+            state.l3_vxlan_fdb.remove(&(l3vxlan_ifindex, router_mac));
+        }
+        reply
     }
 
     async fn dump_owned_nexthops(&mut self) -> Result<Vec<KernelNexthop>, DataplaneError> {
@@ -2472,6 +2543,12 @@ impl NexthopOps for InMemoryDataplane {
     }
 
     async fn dump_owned_l3_nexthops(&mut self) -> Result<Vec<KernelNexthop>, DataplaneError> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.reject_l3_inventory) {
+            return Err(DataplaneError::InvalidArgument(
+                "L3 inventory rejected".into(),
+            ));
+        }
         let mut state = self.state.lock().expect("poisoned");
         if std::mem::take(&mut state.l3_nexthop_dump_failure) {
             return Err(DataplaneError::Io(std::io::Error::other(
@@ -2665,6 +2742,15 @@ impl InMemoryHandle {
             .insert(vni, probe);
     }
 
+    /// Set whether the instance probe resolves a bridge-attached VXLAN target.
+    pub fn set_probe_target_resolved(&self, vni: EvpnInstanceId, resolved: bool) {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .probe_target_resolved
+            .insert(vni, resolved);
+    }
+
     /// Pause one snapshot after it captures the kernel view. The caller waits
     /// for entry, then releases it after publishing the concurrent change.
     #[must_use]
@@ -2672,6 +2758,15 @@ impl InMemoryHandle {
         let (entered, started) = oneshot::channel();
         let (release, resume) = oneshot::channel();
         self.state.lock().expect("poisoned").snapshot_gate = Some((entered, resume));
+        (started, release)
+    }
+
+    /// Pause one L3 adoption census after it captures the kernel view.
+    #[must_use]
+    pub fn gate_next_l3_dump(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, started) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        self.state.lock().expect("poisoned").l3_dump_gate = Some((entered, resume));
         (started, release)
     }
 
@@ -3172,7 +3267,7 @@ impl InMemoryHandle {
             l3vxlan_ifindex,
             next_hop,
             marked,
-            l3_route_metric(prefix),
+            own_route_metric(prefix),
             0,
         );
     }
@@ -3222,7 +3317,7 @@ impl InMemoryHandle {
         self.state.lock().expect("poisoned").l3_routes.insert(
             (table_id, prefix),
             InMemoryL3Route {
-                metric: l3_route_metric(prefix),
+                metric: own_route_metric(prefix),
                 tos: 0,
                 l3vxlan_ifindex,
                 next_hop: next_hops[0],
@@ -3640,6 +3735,12 @@ impl InMemoryHandle {
             .lock()
             .expect("poisoned")
             .remove_l3_fdb_nhg_row_failures += 1;
+    }
+
+    /// The next member or group add lands, then receiving its ACK fails.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn lose_next_nexthop_ack(&self) {
+        self.state.lock().expect("poisoned").lose_next_nexthop_ack = true;
     }
 
     /// Queue one `add_nexthop_group` failure.
@@ -4078,13 +4179,39 @@ mod tests {
 
     #[tokio::test]
     async fn probe_returns_recorded_outcomes() {
+        use rustbgpd_evpn::{EvpnInstance, RouteDistinguisher, RouteTarget};
+
         let mut dp = InMemoryDataplane::new();
         let h = dp.handle();
         h.set_probe(vni(100), InstanceProbe::Ready);
         h.set_probe(vni(200), InstanceProbe::NotReady { reason: "x".into() });
-        let probes = dp.probe(&EvpnInstanceTable::new()).await.expect("probe");
+        h.set_probe(vni(300), InstanceProbe::Ready);
+        let mut instances = EvpnInstanceTable::new();
+        for n in [100, 200] {
+            instances
+                .insert(
+                    EvpnInstance::new(
+                        vni(n),
+                        RouteDistinguisher::new([0, 0, 0, 1, 0, 0, 0, u8::try_from(n).unwrap()]),
+                        vec![RouteTarget::TwoOctetAs {
+                            asn: 65001,
+                            value: n,
+                        }],
+                        "10.0.0.1".parse().unwrap(),
+                        Some("br100".to_string()),
+                        false,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+        let probes = dp.probe(&instances).await.expect("probe");
         assert!(probes.is_ready(vni(100)));
         assert!(!probes.is_ready(vni(200)));
+        assert!(
+            probes.get(vni(300)).is_none() && !probes.target_resolved(vni(300)),
+            "a removed instance's recorded probe must not be returned"
+        );
     }
 
     #[tokio::test]

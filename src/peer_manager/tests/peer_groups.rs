@@ -35,7 +35,7 @@ pub(super) fn edge_group_definition(
     }
 }
 
-fn set_edge_hold_time_event(hold_time: u16) -> rustbgpd_api::peer_types::ConfigEvent {
+pub(super) fn set_edge_hold_time_event(hold_time: u16) -> rustbgpd_api::peer_types::ConfigEvent {
     rustbgpd_api::peer_types::ConfigEvent::SetPeerGroup {
         name: "edge".to_string(),
         definition: edge_group_definition(Some(hold_time)),
@@ -836,6 +836,10 @@ async fn owned_peer_group_reshape_reports_ambiguous_rollback_failure() {
             rustbgpd_api::peer_types::OwnedCatalogMutationOutcome::CompensationAmbiguous(_)
         ),
         "a failed restore must carry typed ambiguity"
+    );
+    assert!(
+        mgr.conditional_reconcile_fenced,
+        "the owner loop must not reconcile gates over unknown sessions"
     );
     assert_eq!(mgr.current_config, config);
     assert_eq!(mgr.peers[&key(a1)].hold_time, Some(90));

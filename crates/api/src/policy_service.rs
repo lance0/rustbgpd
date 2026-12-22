@@ -2191,11 +2191,7 @@ impl proto::policy_service_server::PolicyService for PolicyService {
         // One dataset generation for the whole comparison: a retained member
         // shares its live handle with the installed chain, so both sides must
         // read the same snapshot or a refresh mid-walk reads as a difference.
-        let mut pins = rustbgpd_policy::DatasetPins::default();
-        let frames = ComparePolicyFrames {
-            installed: pins.frame(&installed),
-            candidate: pins.frame(&candidate),
-        };
+        let frames = ComparePolicyFrames::pin(&installed, &candidate);
 
         let page = self
             .dry_run_setup_read(
@@ -2540,6 +2536,9 @@ fn posture_dimension_to_proto(
         ValidationPolicyDisposition::Enforced => proto::ValidationPolicyDisposition::Enforced,
         ValidationPolicyDisposition::Unenforced => proto::ValidationPolicyDisposition::Unenforced,
         ValidationPolicyDisposition::Unknown => proto::ValidationPolicyDisposition::Unknown,
+        ValidationPolicyDisposition::NotApplicable => {
+            proto::ValidationPolicyDisposition::NotApplicable
+        }
     };
     proto::ValidationPolicyDimensionPosture {
         disposition: disposition.into(),
@@ -2997,6 +2996,19 @@ fn exported_attributes(
 struct ComparePolicyFrames {
     installed: rustbgpd_policy::PinnedFrame,
     candidate: rustbgpd_policy::PinnedFrame,
+}
+
+impl ComparePolicyFrames {
+    fn pin(
+        installed: &rustbgpd_policy::ir::CompiledChain,
+        candidate: &rustbgpd_policy::ir::CompiledChain,
+    ) -> Self {
+        let [installed, candidate] = rustbgpd_policy::PinnedFrame::pin_all([installed, candidate]);
+        Self {
+            installed,
+            candidate,
+        }
+    }
 }
 
 /// Evaluate the installed and candidate chains over one page and count the
@@ -3484,6 +3496,7 @@ mod tests {
             ValidationPolicyDisposition::Enforced,
             ValidationPolicyDisposition::Unenforced,
             ValidationPolicyDisposition::Unknown,
+            ValidationPolicyDisposition::NotApplicable,
         ] {
             let proto = posture_dimension_to_proto(&ValidationPolicyDimensionSnapshot {
                 disposition,
@@ -6747,9 +6760,8 @@ policy client-x {
     }
 
     /// A retained member shares its live dataset handle with the installed
-    /// chain. A refresh after the installed side pinned it must not reach the
-    /// candidate side of the same comparison, or an identical replacement
-    /// reads as a difference.
+    /// chain. A refresh after setup must not reach either side of the
+    /// comparison, or an identical replacement can read as a difference.
     #[tokio::test]
     async fn compare_policy_reads_one_dataset_generation_on_both_sides() {
         const SOURCE: &str = r"
@@ -6796,8 +6808,7 @@ policy client-x {
             (Some(Arc::from("client-x")), &replacement, 0),
         ]);
 
-        let mut pins = rustbgpd_policy::DatasetPins::default();
-        let installed_frame = pins.frame(&installed);
+        let frames = ComparePolicyFrames::pin(&installed, &candidate);
         let bogons = installed
             .datasets
             .iter()
@@ -6809,10 +6820,6 @@ policy client-x {
                 .refresh(rustbgpd_policy::rpol::parse_dataset_text("", bogons.kind).unwrap())
                 .is_some()
         );
-        let frames = ComparePolicyFrames {
-            installed: installed_frame,
-            candidate: pins.frame(&candidate),
-        };
         let mut response = proto::ComparePolicyResponse::default();
         run_compare_policy_page(
             &installed,

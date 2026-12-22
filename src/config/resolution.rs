@@ -1085,10 +1085,6 @@ impl Config {
         )
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "neighbor resolution centralizes inheritance, validation, and transport projection"
-    )]
     /// With no `store`, no policy is compiled: the result carries the
     /// neighbor's settings and RFC 8212 classification but no chains, for a
     /// report that needs only [`Self::explicit_policy_presence`].
@@ -1099,6 +1095,33 @@ impl Config {
         store: Option<&mut SetStore>,
         scope_mode: LinkLocalScopeMode,
     ) -> Result<ResolvedNeighbor, ConfigError> {
+        let (mut resolved, selector) =
+            self.resolve_before_orr(neighbor, external_pinned, store, scope_mode)?;
+        if let Some(selector) = selector {
+            let vantage = match selector {
+                OrrVantage::PeerAddress => resolved.transport_config.remote_addr.ip(),
+                OrrVantage::Address(addr) => addr,
+            };
+            validate_orr_vantage_address(vantage, &self.global.router_id, &neighbor.address)
+                .map_err(|reason| ConfigError::InvalidOrrVantage { reason })?;
+            resolved.transport_config.orr_vantage = Some(vantage);
+        }
+        Ok(resolved)
+    }
+
+    // A dynamic range has an ORR selector but no peer address yet. Only
+    // comparison may use this projection without resolving the selector.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "neighbor resolution centralizes inheritance, validation, and transport projection"
+    )]
+    fn resolve_before_orr(
+        &self,
+        neighbor: &Neighbor,
+        external_pinned: bool,
+        store: Option<&mut SetStore>,
+        scope_mode: LinkLocalScopeMode,
+    ) -> Result<(ResolvedNeighbor, Option<OrrVantage>), ConfigError> {
         let router_id: Ipv4Addr = self
             .global
             .router_id
@@ -1379,35 +1402,15 @@ impl Config {
             .route_reflector_client
             .or_else(|| group.and_then(|g| g.route_reflector_client))
             .unwrap_or(false);
-        // RFC 9107 ORR: `"peer_address"` collapses here, where the peer's own
-        // address is in scope, so `TransportConfig` only ever carries a
-        // resolved IGP location. A dynamic peer reaches this through
-        // `synthetic_dynamic_neighbor`, whose `address` is the accepted
-        // peer's IP — which is what gives every dynamic peer its own vantage.
-        //
-        // Every caller resolves from a `Config` that already passed
-        // `validate()`, so the syntax error is unreachable in practice — but
-        // it is returned rather than panicked. This function is already
-        // fallible, and a future resolve path that skips validation should
-        // reject one neighbor, not take the daemon down.
-        transport.orr_vantage = neighbor
+        let selector = neighbor
             .orr_vantage
             .as_deref()
             .or_else(|| group.and_then(|g| g.orr_vantage.as_deref()))
-            .map(|raw| {
-                let vantage =
-                    parse_orr_vantage(raw).map_err(|reason| ConfigError::InvalidOrrVantage {
-                        reason: format!("neighbor {}: {reason}", neighbor.address),
-                    })?;
-                let vantage = match vantage {
-                    OrrVantage::PeerAddress => peer_addr,
-                    OrrVantage::Address(addr) => addr,
-                };
-                validate_orr_vantage_address(vantage, &self.global.router_id, &neighbor.address)
-                    .map_err(|reason| ConfigError::InvalidOrrVantage { reason })?;
-                Ok::<IpAddr, ConfigError>(vantage)
-            })
-            .transpose()?;
+            .map(parse_orr_vantage)
+            .transpose()
+            .map_err(|reason| ConfigError::InvalidOrrVantage {
+                reason: format!("neighbor {}: {reason}", neighbor.address),
+            })?;
         transport.remove_private_as = Self::resolved_remove_private_as(neighbor, group);
         transport.discard_path_attributes = neighbor
             .discard_path_attributes
@@ -1471,7 +1474,7 @@ impl Config {
                     .unwrap_or_default()
             });
 
-        Ok(ResolvedNeighbor {
+        let resolved = ResolvedNeighbor {
             transport_config: transport,
             admin_down,
             max_prefix_restart_seconds: neighbor
@@ -1486,7 +1489,8 @@ impl Config {
             export_policy: policy.export,
             peer_group: neighbor.peer_group.clone(),
             rfc8212_external: policy.external,
-        })
+        };
+        Ok((resolved, selector))
     }
 
     /// Resolve a dynamic neighbor config from a peer group.
@@ -1590,8 +1594,53 @@ impl Config {
         peer_group_name: &str,
         external_pinned: bool,
     ) -> Result<ResolvedNeighbor, ConfigError> {
-        // Build a synthetic Neighbor that references the peer group.
-        // All fields come from the group via the normal resolution path.
+        let neighbor = Self::dynamic_member(addr, remote_asn, description, group, peer_group_name);
+        self.resolve_neighbor_pinned(&neighbor, external_pinned)
+    }
+
+    /// Resolve only the accepting group's settings at this member's address.
+    /// The policy walk owns chain compilation and its shared set store.
+    pub(crate) fn dynamic_member_transport(
+        &self,
+        addr: IpAddr,
+        remote_asn: u32,
+        group_name: &str,
+    ) -> Option<TransportConfig> {
+        let group = self.peer_groups.get(group_name)?;
+        let member = Self::dynamic_member(addr, remote_asn, "", group, group_name);
+        self.resolve_neighbor_pinned_with_store(&member, false, None, LinkLocalScopeMode::Strict)
+            .ok()
+            .map(|resolved| resolved.transport_config)
+    }
+
+    pub(super) fn resolve_dynamic_range_for_comparison(
+        &self,
+        addr: IpAddr,
+        range: &super::DynamicNeighborConfig,
+        group: &PeerGroupConfig,
+    ) -> Result<(ResolvedNeighbor, Option<OrrVantage>), ConfigError> {
+        let neighbor = Self::dynamic_member(
+            addr,
+            range.remote_asn,
+            range.description.as_deref().unwrap_or_default(),
+            group,
+            &range.peer_group,
+        );
+        self.resolve_before_orr(
+            &neighbor,
+            false,
+            Some(&mut SetStore::new()),
+            LinkLocalScopeMode::Strict,
+        )
+    }
+
+    fn dynamic_member(
+        addr: IpAddr,
+        remote_asn: u32,
+        description: &str,
+        group: &PeerGroupConfig,
+        peer_group_name: &str,
+    ) -> Neighbor {
         let mut neighbor =
             Self::synthetic_dynamic_neighbor(addr, remote_asn, description, peer_group_name);
         // Only wildcard ranges need an OPEN-time eBGP check. A fixed ASN
@@ -1604,7 +1653,7 @@ impl Config {
         {
             neighbor.remote_asn = super::RemoteAsn::External;
         }
-        self.resolve_neighbor_pinned(&neighbor, external_pinned)
+        neighbor
     }
 
     #[allow(

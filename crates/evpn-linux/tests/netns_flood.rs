@@ -180,9 +180,19 @@ impl Actor {
 
     /// Publish `intent` and wait for the pass that applied it.
     async fn publish(&mut self, intent: Arc<DataplaneIntent>) {
+        let report = self.publish_report(intent).await;
+        assert!(report.failed.is_empty(), "failed ops: {:?}", report.failed);
+    }
+
+    /// Publish `intent` and return the first report at or after its
+    /// generation, allowing the pass to record a failed operation.
+    async fn publish_report(
+        &mut self,
+        intent: Arc<DataplaneIntent>,
+    ) -> rustbgpd_evpn::DataplaneReport {
         let generation = intent.generation;
         self.intent_tx.send(intent).expect("intent receiver");
-        let report = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let report = self.report_rx.recv().await.expect("report channel");
                 if report.intent_generation >= generation {
@@ -191,8 +201,7 @@ impl Actor {
             }
         })
         .await
-        .expect("timed out waiting for dataplane report");
-        assert!(report.failed.is_empty(), "failed ops: {:?}", report.failed);
+        .expect("timed out waiting for dataplane report")
     }
 
     async fn shutdown(self) {
@@ -365,6 +374,128 @@ async fn linux_reconcile_programs_imet_flood_rows_and_spares_foreign_entry() {
         !found.is_extern_learned(),
         "an append takes the whole entry"
     );
+}
+
+#[tokio::test]
+async fn recreated_bridge_removes_withdrawn_flood_row_without_restart() {
+    if !netns_gate() {
+        eprintln!("skipping: set EVPN_LINUX_NETNS=1 to run privileged netns test");
+        return;
+    }
+    let test_name = "recreated_bridge_removes_withdrawn_flood_row_without_restart";
+    if !is_inner() {
+        let ns = NetnsFixture::create("recreate");
+        ns.exec(
+            "ip",
+            &["addr", "add", &format!("{LOCAL_IP}/32"), "dev", "lo"],
+        );
+        add_fixed_vxlan(&ns, "br100", "vxlan100", "100");
+        ns.run_inner(test_name);
+        return;
+    }
+
+    let instances = [instance(100, "br100", None)];
+    let mut actor = Actor::spawn().await;
+    actor
+        .publish(flood_intent(1, &instances, &[(100, &["10.0.0.2"])]))
+        .await;
+    assert_eq!(flood_rows("vxlan100"), owned_rows(&["10.0.0.2"], None));
+
+    // With the bridge gone, the instance is NotReady while the IMET is
+    // still desired, so the actor drains the owned flood row and fails
+    // on the missing VXLAN target.
+    run("ip", &["link", "del", "br100"]);
+    let failed = actor
+        .publish_report(flood_intent(2, &instances, &[(100, &["10.0.0.2"])]))
+        .await;
+    assert!(
+        !failed.failed.is_empty(),
+        "missing VXLAN target should fail the NotReady flood drain"
+    );
+    assert_eq!(
+        flood_rows("vxlan100"),
+        owned_rows(&["10.0.0.2"], None),
+        "the failed drain leaves the SELF flood row"
+    );
+
+    // Recreate the bridge and return the instance to Ready while the
+    // same IMET is still desired.
+    run("ip", &["link", "add", "br100", "type", "bridge"]);
+    run("ip", &["link", "set", "br100", "up"]);
+    run("ip", &["link", "set", "vxlan100", "master", "br100"]);
+    run("ip", &["link", "set", "vxlan100", "up"]);
+    actor
+        .publish(flood_intent(3, &instances, &[(100, &["10.0.0.2"])]))
+        .await;
+
+    // The later IMET withdrawal must still delete the row.
+    actor
+        .publish(flood_intent(4, &instances, &[(100, &[])]))
+        .await;
+    assert_eq!(
+        flood_rows("vxlan100"),
+        BTreeSet::new(),
+        "withdrawn IMET must remove its flood row after bridge recreation"
+    );
+    actor.shutdown().await;
+}
+
+#[tokio::test]
+async fn recreated_bridge_removes_flood_row_withdrawn_while_missing() {
+    if !netns_gate() {
+        eprintln!("skipping: set EVPN_LINUX_NETNS=1 to run privileged netns test");
+        return;
+    }
+    let test_name = "recreated_bridge_removes_flood_row_withdrawn_while_missing";
+    if !is_inner() {
+        let ns = NetnsFixture::create("recreate-withdraw");
+        ns.exec(
+            "ip",
+            &["addr", "add", &format!("{LOCAL_IP}/32"), "dev", "lo"],
+        );
+        add_fixed_vxlan(&ns, "br100", "vxlan100", "100");
+        ns.run_inner(test_name);
+        return;
+    }
+
+    let instances = [instance(100, "br100", None)];
+    let mut actor = Actor::spawn().await;
+    actor
+        .publish(flood_intent(1, &instances, &[(100, &["10.0.0.2"])]))
+        .await;
+    assert_eq!(flood_rows("vxlan100"), owned_rows(&["10.0.0.2"], None));
+
+    // Withdraw the IMET while the bridge is missing: the removal is
+    // planned and fails on the missing VXLAN target.
+    run("ip", &["link", "del", "br100"]);
+    let failed = actor
+        .publish_report(flood_intent(2, &instances, &[(100, &[])]))
+        .await;
+    assert!(
+        !failed.failed.is_empty(),
+        "missing VXLAN target should fail the withdrawal while NotReady"
+    );
+    assert_eq!(
+        flood_rows("vxlan100"),
+        owned_rows(&["10.0.0.2"], None),
+        "the failed withdrawal leaves the SELF flood row"
+    );
+
+    // Return the VXLAN target to the bridge with the IMET still
+    // withdrawn. The remembered failure must not survive the return.
+    run("ip", &["link", "add", "br100", "type", "bridge"]);
+    run("ip", &["link", "set", "br100", "up"]);
+    run("ip", &["link", "set", "vxlan100", "master", "br100"]);
+    run("ip", &["link", "set", "vxlan100", "up"]);
+    actor
+        .publish(flood_intent(3, &instances, &[(100, &[])]))
+        .await;
+    assert_eq!(
+        flood_rows("vxlan100"),
+        BTreeSet::new(),
+        "withdrawal made while the bridge was missing must complete on its return"
+    );
+    actor.shutdown().await;
 }
 
 #[tokio::test]

@@ -41,6 +41,7 @@ INPUTS = (
     "docs/grafana/rustbgpd-evpn.json",
     "examples/prometheus/rustbgpd-alerts.yml",
     "examples/prometheus/rustbgpd-alerts_test.yml",
+    "examples/systemd/rustbgpd-container.service",
     "Dockerfile",
     "docs/how-to/deployment.md",
     contract.SYSTEMD_UNIT,
@@ -49,6 +50,7 @@ INPUTS = (
     *(f"examples/systemd/{name}" for name in contract.DROP_INS),
     contract.COMPOSE_FILE,
     contract.LICENSE_MAP,
+    *(source for source, _, _ in contract.PACKAGED_FILES),
 )
 MUTATIONS = (
     (
@@ -56,7 +58,7 @@ MUTATIONS = (
         "contents:\n",
         "contents:\n  - src: examples/systemd/rustbgpd-unnumbered.conf\n"
         "    dst: /etc/systemd/system/rustbgpd.service.d/rustbgpd-unnumbered.conf\n",
-        "native drop-in must ship only as an example",
+        "native systemd example must ship only as an example",
     ),
     (
         WORKFLOW,
@@ -69,6 +71,14 @@ MUTATIONS = (
         'rpm -qpR "$rpm"',
         'echo rpm -qpR "$rpm"',
         "real native package assertions",
+    ),
+    (
+        "packaging/nfpm.yaml",
+        "  - src: examples/systemd/rustbgpd-container.service\n"
+        "    dst: /usr/share/doc/rustbgpd/examples/rustbgpd-container.service",
+        "  - src: omitted-container-unit\n"
+        "    dst: /usr/share/doc/rustbgpd/examples/rustbgpd-container.service",
+        "native systemd example must ship only as an example",
     ),
     (
         WORKFLOW,
@@ -135,6 +145,12 @@ MUTATIONS = (
         "      mode: 0750\n      owner: rustbgpd\n      group: rustbgpd",
         "      mode: 0770\n      owner: rustbgpd\n      group: rustbgpd",
         "native config directory",
+    ),
+    (
+        "packaging/nfpm.yaml",
+        "  - dst: /usr/share/rustbgpd/proto\n    type: dir\n",
+        "",
+        "native packaged directories",
     ),
     (
         contract.SYSTEMD_TEMPLATE,
@@ -452,7 +468,7 @@ MUTATIONS = (
     ),
     (
         contract.SYSTEMD_CONTAINER_UNIT,
-        "--user=root",
+        "--user=0:0",
         "--user=rustbgpd",
         "systemd container unit",
     ),
@@ -482,8 +498,14 @@ MUTATIONS = (
     ),
     (
         contract.SYSTEMD_CONTAINER_UNIT,
+        "EnvironmentFile=/etc/default/rustbgpd-container",
+        "EnvironmentFile=-/etc/default/rustbgpd-container",
+        "systemd container unit",
+    ),
+    (
+        contract.SYSTEMD_CONTAINER_UNIT,
+        "EnvironmentFile=/etc/default/rustbgpd-container",
         "EnvironmentFile=/etc/rustbgpd/rustbgpd-container.env",
-        "EnvironmentFile=-/etc/rustbgpd/rustbgpd-container.env",
         "systemd container unit",
     ),
     (
@@ -496,6 +518,30 @@ MUTATIONS = (
         contract.SYSTEMD_CONTAINER_UNIT,
         "  --cap-add=NET_BIND_SERVICE \\\n",
         "",
+        "systemd container unit",
+    ),
+    (
+        contract.SYSTEMD_CONTAINER_UNIT,
+        "  --entrypoint=/usr/bin/setpriv \\\n",
+        "",
+        "systemd container unit",
+    ),
+    (
+        contract.SYSTEMD_CONTAINER_UNIT,
+        "--reuid=999 --regid=999 --clear-groups",
+        "--regid=999 --clear-groups",
+        "systemd container unit",
+    ),
+    (
+        contract.SYSTEMD_CONTAINER_UNIT,
+        "--reuid=999 --regid=999 --clear-groups",
+        "--reuid=999 --clear-groups",
+        "systemd container unit",
+    ),
+    (
+        contract.SYSTEMD_CONTAINER_UNIT,
+        "--reuid=999 --regid=999 --clear-groups",
+        "--reuid=999 --regid=999",
         "systemd container unit",
     ),
     (
@@ -566,8 +612,32 @@ MUTATIONS = (
     ),
     (
         "docs/how-to/deployment.md",
-        "docker run --rm \\\n  --user=root \\\n  --cap-drop=ALL \\\n",
-        "sudo systemctl enable --now rustbgpd-container\ndocker run --rm \\\n  --user=root \\\n  --cap-drop=ALL \\\n",
+        "docker run --rm \\\n  --user=0:0 \\\n  --cap-drop=ALL \\\n",
+        "sudo systemctl enable --now rustbgpd-container\ndocker run --rm \\\n  --user=0:0 \\\n  --cap-drop=ALL \\\n",
+        "container deployment docs",
+    ),
+    (
+        "docs/how-to/deployment.md",
+        "--cap-add=SETUID \\\n",
+        "",
+        "container deployment docs",
+    ),
+    (
+        "docs/how-to/deployment.md",
+        "     --reuid=999 --regid=999 --clear-groups \\\n",
+        "     --regid=999 --clear-groups \\\n",
+        "container deployment docs",
+    ),
+    (
+        "docs/how-to/deployment.md",
+        "     --reuid=999 --regid=999 --clear-groups \\\n",
+        "     --reuid=999 --clear-groups \\\n",
+        "container deployment docs",
+    ),
+    (
+        "docs/how-to/deployment.md",
+        "     --reuid=999 --regid=999 --clear-groups \\\n",
+        "     --reuid=999 --regid=999 \\\n",
         "container deployment docs",
     ),
     (
@@ -802,6 +872,7 @@ class ReleaseInstallContractTest(unittest.TestCase):
             contract.BINARIES
             + contract.SYSTEMD
             + tuple(item[1] for item in contract.MONITORING)
+            + tuple(item[1] for item in contract.PACKAGED_FILES)
         ):
             with self.subTest(payload=payload):
                 root = self.fixture()
@@ -837,6 +908,34 @@ class ReleaseInstallContractTest(unittest.TestCase):
                             any(repr((source, native)) in error for error in errors),
                             errors,
                         )
+
+    def test_every_packaged_file_is_in_archive_and_packages(self) -> None:
+        for source, tar, native in contract.PACKAGED_FILES:
+            for path, token, label in (
+                (RELEASE, source, "tarball package commands"),
+                (RELEASE, tar, "tarball payload assertions"),
+                ("packaging/nfpm.yaml", native, "native packaged files mappings"),
+                (WORKFLOW, native.lstrip("/"), "real native package assertions"),
+            ):
+                with self.subTest(path=path, token=token):
+                    root = self.fixture()
+                    target = root / path
+                    text = target.read_text()
+                    self.assertIn(token, text)
+                    target.write_text(text.replace(token, "removed-packaged-file"))
+                    errors = contract.check(root)
+                    self.assertTrue(
+                        any(label in error for error in errors),
+                        errors,
+                    )
+            with self.subTest(missing_source=source):
+                root = self.fixture()
+                (root / source).unlink()
+                errors = contract.check(root)
+                self.assertTrue(
+                    any(source in error for error in errors),
+                    errors,
+                )
 
     def test_every_native_binary_destination_is_exact(self) -> None:
         for binary in contract.BINARIES:

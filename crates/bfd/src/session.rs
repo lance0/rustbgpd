@@ -132,6 +132,13 @@ impl Session {
         self.remote_discriminator
     }
 
+    /// The remote's Required Min RX interval from its last accepted packet,
+    /// initialized to 1 before the peer is heard (RFC 5880 §6.8.1).
+    #[must_use]
+    pub fn remote_min_rx_interval_us(&self) -> u32 {
+        self.remote_min_rx_us
+    }
+
     /// Whether a packet with Your Discriminator zero and the given My
     /// Discriminator may select this session.
     ///

@@ -35,7 +35,7 @@ use crate::policy_admin::{
 };
 
 use super::ManagedPeerState;
-use super::conditional::ConditionalRequestError;
+use super::conditional::{ConditionalReplyWait, ConditionalRequestError};
 use super::retained_dynamic::{ImportEdit, ImportRetry};
 use super::{
     CLEAN_STATE_QUERY_WINDOW, OperatorReadAdmission, PEER_POLICY_UPDATE_TIMEOUT,
@@ -212,6 +212,23 @@ const COHORT_SETUP_PROGRESS_INTERVAL: usize = 64;
 /// Bound authoritative remainder and compensation commands. A clean
 /// transition can take the whole pair because it commits in slices.
 const PAIR_BATCH_MEMBERS: usize = 100;
+
+/// Frozen readers no longer follow publications under the same name.
+pub(super) fn changing_dataset(
+    slot: &rustbgpd_policy::ir::DatasetSlot,
+    changed: &[String],
+) -> bool {
+    !slot.handle.is_retiring() && changed.iter().any(|name| name == slot.name.as_ref())
+}
+
+pub(super) fn reads_changing_dataset(
+    chain: &rustbgpd_policy::ir::CompiledChain,
+    changed: &[String],
+) -> bool {
+    chain
+        .referenced_datasets()
+        .any(|slot| changing_dataset(slot, changed))
+}
 
 /// The union is retained even if a candidate chain stops referencing a dataset.
 /// Compensation must refresh everyone who could have evaluated either view.
@@ -965,6 +982,9 @@ pub(super) struct CleanStateQueryWindow {
     /// The neighbor this operation last gave its first IPv6 next hop, whose
     /// whole IPv6 table the RIB then sends in one turn.
     pub(super) ipv6_unlocked: Option<PeerId>,
+    /// A generation or group owns one export hold set across all members
+    /// and their restores. An individual hot update must not replace it.
+    pub(super) cohort_manages_export_holds: bool,
     /// When [`PeerManager::pace_ipv6_unlock`] stops waiting, set by the first
     /// wait of the operation.
     pub(super) unlock_pacing_ends: Option<tokio::time::Instant>,
@@ -5496,6 +5516,9 @@ impl PeerManager {
                         peer_key, target_range.addr, target_range.prefix_len
                     )
                 })?;
+            if managed.dynamic_policy_deferred(&self.current_config, false) {
+                continue;
+            }
             targets.push(ResolvedPeerPolicy {
                 address: peer_key.address,
                 interface: peer_key.interface.clone(),
@@ -6662,7 +6685,7 @@ impl PeerManager {
         let references = |chain: &Option<PolicyChain>| {
             chain
                 .as_ref()
-                .is_some_and(|chain| changed.iter().any(|name| chain.references_dataset(name)))
+                .is_some_and(|chain| reads_changing_dataset(chain.compiled(), changed))
         };
         // ADR-0137: an attached `advertise_policy`, installed or candidate,
         // is an export dependency.
@@ -6676,30 +6699,26 @@ impl PeerManager {
             let mut export = references(&managed.export_policy)
                 || self.conditional_advertise_policy_references(peer, changed)
                 || candidate_conditional.advertise_policy_references(&peer.rib_endpoint(), changed);
-            let neighbor = candidate
-                .neighbor_record(peer)
-                .map(std::borrow::Cow::into_owned)
-                .or_else(|| {
-                    managed
-                        .is_dynamic
-                        .then(|| Self::policy_resolution_neighbor(candidate, peer.address, managed))
-                });
-            if let Some(neighbor) = neighbor {
-                match candidate.effective_policy_for_neighbor_in(
-                    &neighbor,
-                    managed.rfc8212_external,
-                    stores.next_store(),
-                ) {
-                    Ok(chains) => {
-                        import |= references(&chains.import);
-                        export |= references(&chains.export);
-                    }
-                    // Generation resolution already rejected oversized chains.
-                    // Other unresolved dynamic chains stay at their prior
-                    // value, so the old references above are the full union.
-                    Err(_) if managed.is_dynamic => {}
-                    Err(error) => return Err(format!("dataset dependent {peer}: {error}")),
+            if managed.is_dynamic {
+                // Resolution already chose the actual install for this session:
+                // a new chain, a retirement pin, or no change. Re-resolving the
+                // group here would count a deferred chain as a live reader.
+                if let Ok(index) = targets.binary_search_by(|target| {
+                    (target.address, &target.interface).cmp(&(peer.address, &peer.interface))
+                }) {
+                    import |= references(&targets[index].import_policy);
+                    export |= references(&targets[index].export_policy);
                 }
+            } else if let Some(neighbor) = candidate.neighbor_record(peer) {
+                let chains = candidate
+                    .effective_policy_for_neighbor_in(
+                        &neighbor,
+                        managed.rfc8212_external,
+                        stores.next_store(),
+                    )
+                    .map_err(|error| format!("dataset dependent {peer}: {error}"))?;
+                import |= references(&chains.import);
+                export |= references(&chains.export);
             }
             if import || export {
                 dependents.push(DatasetDependent {
@@ -8389,7 +8408,7 @@ impl PeerManager {
         // Nothing precedes the install, so one that never reached the RIB is
         // a clean rejection; an unacknowledged one may have committed.
         let conditional_prior = self
-            .install_conditional_advertisements_for(next_config)
+            .install_conditional_advertisements_for(next_config, ConditionalReplyWait::Owned)
             .await
             .map_err(|error| match error {
                 ConditionalRequestError::NotDispatched(message) => {
@@ -8410,10 +8429,15 @@ impl PeerManager {
             .await
         {
             Ok(applied) => Ok(applied),
+            Err(failure) if failure.kind == PolicySnapshotFailureKind::CompensationAmbiguous => {
+                self.conditional_reconcile_fenced = true;
+                Err(failure)
+            }
             Err(failure) => {
                 if let Some(prior) = conditional_prior
                     && let Err(error) = self.restore_conditional_advertisements(prior).await
                 {
+                    self.conditional_reconcile_fenced = true;
                     return Err(PolicySnapshotFailure::ambiguous_code(
                         failure.code,
                         format!(
@@ -8509,6 +8533,9 @@ impl PeerManager {
             };
             let is_dynamic = managed.is_dynamic;
             let address = peer_key.address;
+            if managed.dynamic_policy_deferred(next_config, false) {
+                continue;
+            }
             // Static neighbors resolve from their `[[neighbors]]` record.
             // Dynamic peers have no record — resolve their chains through
             // the synthetic peer-group-backed neighbor (the honor-knob
@@ -8842,9 +8869,11 @@ impl PeerManager {
         let targets: Vec<PeerKey> = self
             .peers
             .iter()
-            .filter_map(|(peer, managed)| {
-                (managed.remote_asn != self.local_asn).then_some(peer.clone())
+            .filter(|(_, managed)| {
+                managed.remote_asn != self.local_asn
+                    && !managed.dynamic_policy_deferred(&next_config, false)
             })
+            .map(|(peer, _)| peer.clone())
             .collect();
         let targeted = targets.len();
 
@@ -9021,9 +9050,11 @@ impl PeerManager {
         let targets: Vec<PeerKey> = self
             .peers
             .iter()
-            .filter_map(|(peer, managed)| {
-                (managed.remote_asn != self.local_asn).then_some(peer.clone())
+            .filter(|(_, managed)| {
+                managed.remote_asn != self.local_asn
+                    && !managed.dynamic_policy_deferred(&next_config, false)
             })
+            .map(|(peer, _)| peer.clone())
             .collect();
         let targeted = targets.len();
 
@@ -9404,6 +9435,64 @@ impl PeerManager {
                 .await;
         }
 
+        // Install before the first live policy edit or delete/re-add. A
+        // replacement can register before the reshape returns.
+        let prior = match self
+            .install_conditional_advertisements_for(Some(&next_config), ConditionalReplyWait::Owned)
+            .await
+        {
+            Ok(prior) => prior,
+            Err(ConditionalRequestError::NotDispatched(message)) => {
+                return PolicySnapshotFailure::rejected_code(
+                    RuntimeConfigPolicyFailureCode::RibApplyRejected,
+                    message,
+                )
+                .into_owned_outcome();
+            }
+            Err(ConditionalRequestError::Unacknowledged(message)) => {
+                return OwnedCatalogMutationOutcome::CompensationAmbiguous(
+                    CatalogMutationError::internal(message),
+                );
+            }
+        };
+        let outcome = Box::pin(self.reshape_group_members(
+            event,
+            next_config,
+            affected_peers,
+            listener_converged,
+            purge_dynamic_group,
+        ))
+        .await;
+        match outcome {
+            OwnedCatalogMutationOutcome::Success => {}
+            OwnedCatalogMutationOutcome::CompensationAmbiguous(_) => {
+                self.conditional_reconcile_fenced = true;
+            }
+            OwnedCatalogMutationOutcome::RejectedNoEffect(_)
+            | OwnedCatalogMutationOutcome::FullyCompensated(_) => {
+                if let Some(prior) = prior
+                    && let Err(error) = self.restore_conditional_advertisements(prior).await
+                {
+                    self.conditional_reconcile_fenced = true;
+                    return OwnedCatalogMutationOutcome::CompensationAmbiguous(
+                        CatalogMutationError::internal(format!(
+                            "{outcome:?}; restoring conditional advertisements: {error}"
+                        )),
+                    );
+                }
+            }
+        }
+        outcome
+    }
+
+    async fn reshape_group_members(
+        &mut self,
+        event: ConfigEvent,
+        next_config: Config,
+        affected_peers: Vec<PeerKey>,
+        listener_converged: bool,
+        purge_dynamic_group: Option<String>,
+    ) -> OwnedCatalogMutationOutcome {
         // Interface-only bindings adopt membership through the port owner,
         // preserving their safety state across its rebind.
         let mut seen = BTreeSet::new();
@@ -9448,7 +9537,7 @@ impl PeerManager {
             Err(failure) => return failure.into_owned_outcome(),
         };
         let reshaped = match self
-            .apply_peer_reshape_snapshot_classified(targets, None, &mut None, listener_converged)
+            .apply_peer_reshape_snapshot_classified(targets, None, listener_converged)
             .await
         {
             PeerReshapeSnapshotOutcome::Success(priors) => Ok(priors),
@@ -9586,10 +9675,53 @@ impl PeerManager {
         group: &str,
         cohort: Vec<(PeerManagerNeighborConfig, PeerManagerNeighborConfig)>,
     ) -> OwnedCatalogMutationOutcome {
+        // One admission round trip for the cohort, not one per member.
+        // The same endpoints stay held during reverse-order compensation.
+        let holds = self.hot_export_holds(cohort.iter().map(|(next, _)| next), false);
+        let held = !holds.is_empty();
+        if held && let Err(error) = self.set_export_reload_holds(holds).await {
+            return match error {
+                PeerLifecycleError::Precondition(message) => {
+                    OwnedCatalogMutationOutcome::RejectedNoEffect(
+                        CatalogMutationError::failed_precondition(message),
+                    )
+                }
+                error => OwnedCatalogMutationOutcome::CompensationAmbiguous(
+                    CatalogMutationError::internal(error.to_string()),
+                ),
+            };
+        }
+        let outcome = Box::pin(self.apply_hot_cohort(event, next_config, group, cohort)).await;
+        if held
+            && !matches!(
+                outcome,
+                OwnedCatalogMutationOutcome::CompensationAmbiguous(_)
+            )
+            && let Err(error) = self.set_export_reload_holds(BTreeSet::new()).await
+        {
+            return OwnedCatalogMutationOutcome::CompensationAmbiguous(
+                CatalogMutationError::internal(format!(
+                    "could not release group export holds after {outcome:?}: {error}"
+                )),
+            );
+        }
+        outcome
+    }
+
+    async fn apply_hot_cohort(
+        &mut self,
+        event: ConfigEvent,
+        next_config: Config,
+        group: &str,
+        cohort: Vec<(PeerManagerNeighborConfig, PeerManagerNeighborConfig)>,
+    ) -> OwnedCatalogMutationOutcome {
         let members = cohort.len();
         let mut applied = Vec::new();
         // One retry allowance for the whole edit, its compensation included.
-        let mut window = CleanStateQueryWindow::default();
+        let mut window = CleanStateQueryWindow {
+            cohort_manages_export_holds: true,
+            ..Default::default()
+        };
         for (next, prior) in cohort {
             let peer = PeerKey::new(next.address, next.interface.clone());
             let latch = self.max_prefix_latches.get(&peer).cloned();
@@ -9772,6 +9904,14 @@ impl PeerManager {
                 )
                 .map_err(catalog_config_error)?;
             let mut next = Self::peer_manager_config_from_resolved(resolved, false);
+            if managed.dynamic_policy_deferred(next_config, true) {
+                // A later limit-only edit must not bring forward the other
+                // half of a deferred export change under the old chains.
+                next.local_ipv6_nexthop = prior.local_ipv6_nexthop;
+                next.remove_private_as = prior.remove_private_as;
+                next.import_policy = managed.import_policy.as_ref().map(PolicyChain::share);
+                next.export_policy = managed.export_policy.as_ref().map(PolicyChain::share);
+            }
             // The synthetic dynamic neighbor carries no interface; key the
             // apply on the live peer.
             next.interface.clone_from(&peer_key.interface);

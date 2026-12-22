@@ -5050,7 +5050,7 @@ async fn dynamic_bfd_socket_preflight(
 async fn reload_generation_route(
     progress: &mut SighupMutationProgress<'_>,
     current: &Config,
-    new_config: Config,
+    mut new_config: Config,
     desired_snapshot: Arc<AcceptedConfigSnapshot>,
     dialout_targets: Vec<DialoutTarget>,
     peer_mgr_internal_tx: Option<&mpsc::Sender<InternalCommand>>,
@@ -5173,6 +5173,10 @@ async fn reload_generation_route(
     match reply_rx.await {
         Ok(ReloadGenerationOutcome::Applied(receipt)) => {
             progress.record_applied("generation.apply", "[config]");
+            // The next reload stages dataset contents against the running handles.
+            if let Some(datasets) = receipt.datasets.clone() {
+                new_config.policy.dataset_bindings = datasets;
+            }
             if let Some((rib_tx, txn)) = effects.limits
                 && let Err(error) = step_result(dispatch_limit_finish(rib_tx, txn, true).await)
             {
@@ -9711,6 +9715,8 @@ hold_time = 90
         /// Refuse the ADR-0142 preflight that precedes the generation.
         PreflightRejected(&'static str),
         Applied,
+        /// Bind changed dataset contents in new handles instead of publishing.
+        AppliedWithNewHandles,
         RejectedNoEffect(&'static str),
         FullyCompensated(&'static str),
         CompensationAmbiguous(&'static str),
@@ -9755,9 +9761,9 @@ hold_time = 90
                     tags.lock().unwrap().push(internal_tag(&command));
                 }
                 let InternalCommand::ApplyReloadGeneration {
-                    candidate,
+                    mut candidate,
                     actions,
-                    datasets,
+                    mut datasets,
                     reply,
                     ..
                 } = command
@@ -9767,11 +9773,16 @@ hold_time = 90
                 let count = |kind: config::ReloadPeerActionKind| {
                     actions.iter().filter(|action| action.kind == kind).count()
                 };
-                let outcome = match script.pop_front().unwrap_or(GenerationReply::Applied) {
+                let next = script.pop_front().unwrap_or(GenerationReply::Applied);
+                let bound = matches!(next, GenerationReply::AppliedWithNewHandles).then(|| {
+                    datasets.rebind(&mut candidate);
+                    candidate.policy.dataset_bindings.clone()
+                });
+                let outcome = match next {
                     GenerationReply::PreflightRejected(_) => {
                         panic!("a preflight refusal scripted for a generation")
                     }
-                    GenerationReply::Applied => {
+                    GenerationReply::Applied | GenerationReply::AppliedWithNewHandles => {
                         drop(datasets.publish());
                         Some(ReloadGenerationOutcome::Applied(ReloadGenerationReceipt {
                             policy_updated: 0,
@@ -9779,6 +9790,7 @@ hold_time = 90
                             replaced: count(config::ReloadPeerActionKind::Replace),
                             added: count(config::ReloadPeerActionKind::Add),
                             removed: count(config::ReloadPeerActionKind::Remove),
+                            datasets: bound,
                         }))
                     }
                     GenerationReply::RejectedNoEffect(error) => {
@@ -11122,6 +11134,86 @@ import_policy_chain = ["origin-guard"]
         outcome.expect("sequential reload succeeds");
         assert_eq!(tags, vec!["ReconcilePeers(+1,-0,~1)".to_string()]);
         assert!(calls.is_empty());
+    }
+
+    #[tokio::test]
+    async fn sequential_rpol_change_cannot_precede_dynamic_rs_control() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = |auth: bool, rs: bool, action: &str| {
+            let policy = dir.path().join(format!("{action}.rpol"));
+            std::fs::write(
+                &policy,
+                format!("policy members-out {{ term all {{ {action} }} }}"),
+            )
+            .unwrap();
+            let base = if auth {
+                baseline_toml().replace("hold_time = 90", "hold_time = 90\nttl_security = true")
+            } else {
+                baseline_toml().to_owned()
+            };
+            format!(
+                r#"{base}
+[policy]
+rpol_files = [{policy:?}]
+[peer_groups.members]
+route_server_client = {rs}
+export_policy_chain = ["members-out"]
+[[dynamic_neighbors]]
+prefix = "10.9.0.0/24"
+peer_group = "members"
+remote_asn = 65030
+"#
+            )
+        };
+        let initial = config(false, false, "reject");
+        let desired = config(true, true, "accept");
+        let prior = load_config_from_toml("prior-rs", &initial);
+        let diff = config::diff_config(&prior, &load_config_from_toml("desired-rs", &desired));
+        let config::SighupReloadRoute::Rejected { reasons } = &diff.sighup_route else {
+            panic!("unexpected --diff route: {:?}", diff.sighup_route);
+        };
+        assert!(config::format_config_diff(&diff).contains(&reasons[0]));
+        let (outcome, tags, calls) =
+            drive_generation(&initial, &desired, GenerationReply::Applied).await;
+        let SighupReloadOutcome::CleanNoEffect(SighupReloadError::Failed(failure)) = outcome else {
+            panic!("expected refusal before catalog and listener changes: {outcome:?}");
+        };
+        assert_eq!(failure.bucket, "reload.preflight");
+        let message = failure.error.to_string();
+        assert!(message.contains(&reasons[0]), "{message}");
+        assert!(
+            message.contains("both policy and export settings"),
+            "{message}"
+        );
+        assert!(
+            message.contains("reload listener inbound MD5/GTSM inventory separately"),
+            "{message}"
+        );
+        assert!(
+            message.contains("reload the policy and export settings together"),
+            "{message}"
+        );
+        assert!(tags.is_empty() && calls.is_empty());
+        for (rs, action) in [(true, "reject"), (false, "accept")] {
+            let control = config(true, rs, action);
+            let (outcome, tags, calls) =
+                drive_generation(&initial, &control, GenerationReply::Applied).await;
+            outcome.expect("one half alone stays sequential");
+            assert!(calls.is_empty());
+            assert!(
+                tags.iter().any(|tag| if rs {
+                    tag.starts_with("SequentialSetPeerGroup")
+                } else {
+                    tag.starts_with("SyncRpolPolicies")
+                }),
+                "{tags:?}"
+            );
+        }
+        let together = config(false, true, "accept");
+        let (outcome, _, calls) =
+            drive_generation(&initial, &together, GenerationReply::Applied).await;
+        outcome.expect("paired edit without auth uses the generation");
+        assert_eq!(calls.len(), 1);
     }
 
     /// The sequential route applies a group edit through the `SetPeerGroup`
@@ -15936,6 +16028,32 @@ import_policy_chain = ["origin-guard"]
             &live,
             returned.policy.dataset_bindings.get("customers").unwrap()
         ));
+
+        // A generation that binds the contents in a new handle leaves the
+        // old one alone, and the runtime config adopts the one it runs.
+        std::fs::write(dir.path().join("datasets/customers.list"), "64501\n").unwrap();
+        let script = vec![GenerationReply::AppliedWithNewHandles];
+        let (internal_tx, generation) = spawn_generation_mock(script, None);
+        let returned = reload_config_generation(
+            config_path.to_str().unwrap(),
+            &returned,
+            initial.global.telemetry.grpc_tcp.as_ref(),
+            initial.global.telemetry.grpc_uds.as_ref(),
+            &peer_mgr_tx,
+            &internal_tx,
+            None,
+            None,
+        )
+        .await
+        .expect("a dataset reload with a new handle succeeds");
+        drop(internal_tx);
+        let calls = generation.await.unwrap();
+        assert_eq!(live.pin().generation, 2);
+        let adopted = returned.policy.dataset_bindings.get("customers").unwrap();
+        assert_eq!(adopted.pin().generation, 3);
+        assert_eq!(adopted.pin().data.records(), 1);
+        let ran = &calls[0].candidate.policy.dataset_bindings;
+        assert!(Arc::ptr_eq(adopted, ran.get("customers").unwrap()));
     }
 
     #[tokio::test]

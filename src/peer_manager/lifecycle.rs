@@ -1614,11 +1614,14 @@ impl PeerManager {
         let advertise_graceful_shutdown = config.restore_graceful_shutdown;
         #[cfg(test)]
         if let Some(observations) = &mut self.dataset_generations_at_peer_construction {
-            for handle in self.current_config.policy.dataset_bindings.handles() {
+            let compiled = import_policy
+                .iter()
+                .map(rustbgpd_policy::PolicyChain::compiled);
+            for slot in compiled.flat_map(rustbgpd_policy::ir::CompiledChain::referenced_datasets) {
                 observations.push((
                     peer_key.clone(),
-                    handle.name().to_string(),
-                    handle.pin().generation,
+                    slot.name.to_string(),
+                    slot.handle.pin().generation,
                 ));
             }
         }
@@ -1871,7 +1874,7 @@ impl PeerManager {
             ));
         }
         let mut effect = ReconfigurePeerFailureEffect::NoEffect;
-        self.reconfigure_peer_classified(config, &mut effect, None, &mut None)
+        self.reconfigure_peer_classified(config, &mut effect, None)
             .await
             .map_err(|error| match effect {
                 ReconfigurePeerFailureEffect::NoEffect => PeerReconfigureError::NoEffect(error),
@@ -1889,7 +1892,7 @@ impl PeerManager {
         config: PeerManagerNeighborConfig,
     ) -> Result<PeerManagerNeighborConfig, PeerLifecycleError> {
         let mut effect = ReconfigurePeerFailureEffect::NoEffect;
-        self.reconfigure_peer_classified(config, &mut effect, None, &mut None)
+        self.reconfigure_peer_classified(config, &mut effect, None)
             .await
     }
 
@@ -1928,7 +1931,6 @@ impl PeerManager {
         mut config: PeerManagerNeighborConfig,
         effect: &mut ReconfigurePeerFailureEffect,
         rollback_config: Option<&crate::config::Config>,
-        dataset_prior: &mut Option<crate::config::DatasetRollback>,
     ) -> Result<PeerManagerNeighborConfig, PeerLifecycleError> {
         let peer = PeerKey::new(config.address, config.interface.clone());
         #[cfg(any(test, debug_assertions))]
@@ -1975,9 +1977,6 @@ impl PeerManager {
             )
             .await?;
         if let Err(add_error) = self.add_peer_with_admin_state(config, false, enabled).await {
-            if let Some(prior) = dataset_prior.take() {
-                prior.restore();
-            }
             return match self
                 .restore_reconfigured_peer(
                     peer.clone(),
@@ -2008,9 +2007,6 @@ impl PeerManager {
             .apply_reconfigured_peer_state(peer.clone(), graceful_shutdown)
             .await
         {
-            if let Some(prior) = dataset_prior.take() {
-                prior.restore();
-            }
             return match self
                 .restore_reconfigured_peer(
                     peer.clone(),
@@ -2205,6 +2201,27 @@ impl PeerManager {
             && self.export_step_owed(&peer, config.export_policy.as_ref())
     }
 
+    /// Hold only endpoints whose wire profile and export decisions can both
+    /// move. A generation can also change decisions without replacing a chain.
+    pub(super) fn hot_export_holds<'a>(
+        &self,
+        targets: impl Iterator<Item = &'a PeerManagerNeighborConfig>,
+        external_change: bool,
+    ) -> BTreeSet<rustbgpd_rib::PeerEndpoint> {
+        targets
+            .filter_map(|next| {
+                let key = PeerKey::new(next.address, next.interface.clone());
+                let running = &self.peers.get(&key)?.transport_config;
+                let changes_profile = running.local_ipv6_nexthop != next.local_ipv6_nexthop
+                    || running.remove_private_as != next.remove_private_as;
+                (changes_profile
+                    && (external_change
+                        || self.export_step_owed(&key, next.export_policy.as_ref())))
+                .then(|| key.rib_endpoint())
+            })
+            .collect()
+    }
+
     /// The applier half of `Self::hot_update_peer`, without the
     /// static-only guard.
     ///
@@ -2213,10 +2230,6 @@ impl PeerManager {
     /// path reaches dynamic inheritors through here. The guard above stays
     /// on the reload entry point, where a dynamic target means the static
     /// neighbor reconcile and the managed-peer set disagree.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one linear pass: change detection, policy seam, knob apply, export refresh, bookkeeping"
-    )]
     /// `install` states whether the import chain is a forward change, which a
     /// session without Route Refresh refuses, or the restore of a captured
     /// prior (compensation), which is never refused for missing Route Refresh.
@@ -2226,6 +2239,45 @@ impl PeerManager {
     /// peers. `operator_reads` governs whether operator reads may be answered
     /// while pacing an IPv6 next-hop unlock against the RIB.
     pub(super) async fn hot_update_peer_in_place(
+        &mut self,
+        config: PeerManagerNeighborConfig,
+        install: rustbgpd_transport::ImportPolicyInstall,
+        after_policy_step: bool,
+        window: &mut super::policy::CleanStateQueryWindow,
+        operator_reads: OperatorReadAdmission,
+    ) -> Result<(), PeerLifecycleError> {
+        // A generation or group holds its entire cohort through rollback.
+        // Never replace that set with a single member's hold.
+        let held = if window.cohort_manages_export_holds {
+            false
+        } else {
+            let holds = self.hot_export_holds(std::iter::once(&config), false);
+            let held = !holds.is_empty();
+            if held {
+                self.set_export_reload_holds(holds).await?;
+            }
+            held
+        };
+        let result = self
+            .apply_hot_update(config, install, after_policy_step, window, operator_reads)
+            .await;
+        if held && matches!(result, Ok(()) | Err(PeerLifecycleError::Precondition(_))) {
+            self.set_export_reload_holds(BTreeSet::new())
+                .await
+                .map_err(|error| {
+                    PeerLifecycleError::Internal(format!(
+                        "could not release hot update export hold: {error}"
+                    ))
+                })?;
+        }
+        result
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one linear pass: change detection, policy seam, knob apply, export refresh, bookkeeping"
+    )]
+    async fn apply_hot_update(
         &mut self,
         config: PeerManagerNeighborConfig,
         install: rustbgpd_transport::ImportPolicyInstall,
@@ -2484,7 +2536,7 @@ impl PeerManager {
         targets: Vec<PeerManagerNeighborConfig>,
     ) -> Result<Vec<PeerManagerNeighborConfig>, PeerReconfigureError> {
         match self
-            .apply_peer_reshape_snapshot_classified(targets, None, &mut None, false)
+            .apply_peer_reshape_snapshot_classified(targets, None, false)
             .await
         {
             PeerReshapeSnapshotOutcome::Success(priors) => Ok(priors),
@@ -2506,14 +2558,12 @@ impl PeerManager {
         &mut self,
         targets: Vec<PeerManagerNeighborConfig>,
         rollback_config: Option<&crate::config::Config>,
-        dataset_prior: &mut Option<crate::config::DatasetRollback>,
         listener_converged: bool,
     ) -> PeerReshapeSnapshotOutcome {
         let batch = self.peers.begin_batch();
         let result = Box::pin(self.apply_peer_reshape_snapshot_unbatched(
             targets,
             rollback_config,
-            dataset_prior,
             listener_converged,
         ))
         .await;
@@ -2525,7 +2575,6 @@ impl PeerManager {
         &mut self,
         targets: Vec<PeerManagerNeighborConfig>,
         rollback_config: Option<&crate::config::Config>,
-        dataset_prior: &mut Option<crate::config::DatasetRollback>,
         listener_converged: bool,
     ) -> PeerReshapeSnapshotOutcome {
         let mut seen = BTreeSet::new();
@@ -2589,7 +2638,7 @@ impl PeerManager {
             let peer = PeerKey::new(target.address, target.interface.clone());
             let mut effect = ReconfigurePeerFailureEffect::NoEffect;
             match self
-                .reconfigure_peer_classified(target, &mut effect, rollback_config, dataset_prior)
+                .reconfigure_peer_classified(target, &mut effect, rollback_config)
                 .await
             {
                 Ok(previous) => {
@@ -2599,11 +2648,6 @@ impl PeerManager {
                 }
                 Err(error) => {
                     let had_prior_effects = !priors.is_empty();
-                    // Prior session construction must observe prior dataset
-                    // contents, including recovery owned by this inner batch.
-                    if let Some(prior) = dataset_prior.take() {
-                        prior.restore();
-                    }
                     let undo_reads = if matches!(
                         effect,
                         ReconfigurePeerFailureEffect::CompensationAmbiguous

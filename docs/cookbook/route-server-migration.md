@@ -4,6 +4,9 @@
 
 Map incumbent route-server concepts to rustbgpd.
 
+For controllers that call GoBGP directly, see
+[Migrate GoBGP gRPC clients](../how-to/migrate-gobgp-grpc-clients.md).
+
 This page maps common FRR, BIRD, OpenBGPD, and ARouteServer route-server
 concepts to rustbgpd's config and verification surfaces. Structure is
 mechanical for BIRD 2/3, FRR, and GoBGP: `rbgp config import` translates their
@@ -279,9 +282,16 @@ path-hiding settings. Most of this does not need hand-migration:
 rustbgpd config and `.rpol` filters directly from `arouteserver
 template-context` output, keeping the existing `general.yml`/`clients.yml`
 workflow — the end-to-end walkthrough is
-[ixp-filter-pipeline.md](ixp-filter-pipeline.md). The renderer refuses knobs
-it cannot map faithfully (see its README); a site relying on those, or
-hand-tuned ARouteServer output, follows the manual path:
+[ixp-filter-pipeline.md](ixp-filter-pipeline.md). Enabled ASPA verification is
+translated when `cfg.rpki_aspas.source` is `rtr` (the daemon reads ASPAs over
+RTR version 2); JSON-sourced ASPA, not-performed tagging, and a per-client
+`enabled` flag with the general switch off stay refused. With several
+candidates for one prefix, rustbgpd's ASPA best-path preference ranks Valid
+and Unknown equally, above Invalid; ARouteServer's BIRD templates add no
+equivalent preference, so the advertised best path can differ even when the
+filters agree. The renderer refuses other knobs it cannot map faithfully (see its
+README); a site relying on those, or hand-tuned ARouteServer output, follows
+the manual path:
 
 1. Export member inventory to `[[neighbors]]` rows.
 2. Convert shared prefix/community lists to `.rpol` `prefix-set` /
@@ -542,10 +552,10 @@ releases or platforms, Add-Path, non-client peers, VPN families, churn or
 scale. The [Junos trial guide](../../tests/interop/scripts/rr-vjunos-bmp-trial.md)
 repeats either with an operator-supplied image.
 
-The pinned FRR 10.7.1 and GoBGP 4.10.0 BMP exporters cannot act as the
+The pinned FRR 10.7.1 and GoBGP 4.12.0 BMP exporters cannot act as the
 incumbent: they provide received-route pre/post-policy views and a local-RIB
 view, without the required RFC 8671 Adj-RIB-Out flag.
-[GoBGP 4.10.0 source inspection](https://github.com/osrg/gobgp/blob/v4.10.0/pkg/server/bmp.go#L181-L199)
+[GoBGP 4.12.0 source inspection](https://github.com/osrg/gobgp/blob/v4.12.0/pkg/server/bmp.go#L197-L217)
 confirms that the newer pin still selects received-route and best-path
 events.
 

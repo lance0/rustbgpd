@@ -958,6 +958,37 @@ impl PeerManager {
             .collect()
     }
 
+    /// Record `key`, inserted by a fixture, as `name`'s bound peer under the
+    /// current bind-time settings, as a finished bind does.
+    #[cfg(test)]
+    pub(super) fn record_bound_port(&mut self, name: &str, key: &PeerKey) {
+        let neighbor = self.current_config.neighbors.interface_only_on(name);
+        let settings = neighbor.and_then(|n| self.current_config.bind_time_settings(n));
+        let unnumbered = self.unnumbered.get_or_insert_with(|| {
+            let (discovery, _) = RaDiscovery::recording();
+            let (_, events) = crate::ra_discovery::event_channel();
+            Box::new(Unnumbered::new(discovery, events))
+        });
+        let port = unnumbered.ports.entry(name.to_owned()).or_default();
+        port.bound = Some(key.clone());
+        port.settings = settings;
+    }
+
+    /// Compare with the running binding even if a previous rebind is still pending.
+    pub(super) fn binding_needs_replacement(
+        &self,
+        name: &str,
+        config: &crate::config::Config,
+    ) -> bool {
+        let Some(port) = self.unnumbered.as_ref().and_then(|u| u.ports.get(name)) else {
+            return false;
+        };
+        let settings = config
+            .neighbors
+            .interface_only_on(name)
+            .and_then(|neighbor| config.bind_time_settings(neighbor));
+        port.bound.is_some() && port.settings != settings
+    }
     /// Whether `peer` is an interface-only neighbor's stopped peer, whose
     /// session task has exited while its address waits on retention.
     pub(super) fn unnumbered_stopped(&self, peer: &PeerKey) -> bool {

@@ -32,17 +32,23 @@ use crate::policy_admin;
 
 use super::conditional::{ConditionalReplyWait, ConditionalRequestError};
 use super::lifecycle::PeerReshapeSnapshotOutcome;
-use super::policy::{DatasetDependent, DatasetRefreshFailure, PolicySnapshotFailureKind};
+use super::policy::{
+    DatasetDependent, DatasetRefreshFailure, PolicySnapshotFailureKind, changing_dataset,
+    reads_changing_dataset,
+};
 use super::{OperatorReadAdmission, PeerManager};
 
 /// Counts of the per-peer actions one generation applied.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct ReloadGenerationReceipt {
     pub(crate) policy_updated: usize,
     pub(crate) hot_updated: usize,
     pub(crate) replaced: usize,
     pub(crate) added: usize,
     pub(crate) removed: usize,
+    /// The dataset handles the generation runs, when it bound changed
+    /// contents to new ones instead of publishing them in place.
+    pub(crate) datasets: Option<rustbgpd_policy::datasets::DatasetBindings>,
 }
 
 impl std::fmt::Display for ReloadGenerationReceipt {
@@ -73,6 +79,9 @@ pub(crate) enum ReloadGenerationOutcome {
 /// Everything the generation resolved before touching a peer.
 struct ResolvedGeneration {
     policy_targets: Vec<ResolvedPeerPolicy>,
+    // A retiring session cannot settle an import debt for its successor.
+    // Only merge these pins after qualifying the continuing policy targets.
+    retirement_pins: Vec<ResolvedPeerPolicy>,
     /// `(next, prior)` per hot-updated peer. The prior carries the candidate
     /// policies so restoring it touches knobs only; the policy snapshot owns
     /// policy restoration.
@@ -80,6 +89,8 @@ struct ResolvedGeneration {
     replace: Vec<PeerManagerNeighborConfig>,
     remove: Vec<PeerKey>,
     add: Vec<PeerManagerNeighborConfig>,
+    /// Live sessions that keep their installed chains until they stop.
+    retiring: BTreeSet<PeerKey>,
 }
 
 /// A removed peer with the runtime state a faithful re-add needs.
@@ -93,8 +104,7 @@ struct RemovedPeer {
 #[derive(Default)]
 struct AppliedEffects {
     dataset_prior: Option<DatasetRollback>,
-    // Some, even when empty, means publication changed content. An inner
-    // reshape can consume dataset_prior but cannot settle the RIB refresh.
+    // Some, even when empty, means publication changed content.
     dataset_dependents: Option<Vec<DatasetDependent>>,
     policy_priors: Option<Vec<ResolvedPeerPolicy>>,
     prior_config: Option<Config>,
@@ -281,6 +291,8 @@ impl PeerManager {
         let outcome =
             Box::pin(self.apply_held_reload_generation(candidate, actions, datasets)).await;
         if matches!(outcome, ReloadGenerationOutcome::Applied(_)) {
+            self.finish_snapshot_stage();
+            self.staged_policy_routes_prior = None;
             self.publish_diagnostics();
         }
         // Applied static neighbors are now in the peer table; a refused
@@ -336,6 +348,7 @@ impl PeerManager {
                 }
             }
             ReloadGenerationOutcome::CompensationAmbiguous(error) => {
+                self.conditional_reconcile_fenced = true;
                 self.fence_bfd_reload().await;
                 let _ = self.end_import_retention_scope(false).await;
                 ReloadGenerationOutcome::CompensationAmbiguous(error)
@@ -355,45 +368,211 @@ impl PeerManager {
 
     /// Apply `candidate` as one owned generation. `actions` is the session
     /// plan the coordinator derived from the prior and candidate configs.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the generation keeps its six ordered phases and their failure classification in one auditable flow"
-    )]
     pub(super) async fn apply_reload_generation_inner(
         &mut self,
-        candidate: Config,
+        mut candidate: Config,
         actions: Vec<ReloadPeerAction>,
-        datasets: PreparedDatasetGeneration,
+        mut datasets: PreparedDatasetGeneration,
     ) -> ReloadGenerationOutcome {
-        let mut resolved = match self.resolve_reload_generation(&candidate, &actions) {
-            Ok(resolved) => resolved,
+        let loaded_datasets = datasets.changed_names();
+        let mut changed_datasets = loaded_datasets.clone();
+        let resolve = |candidate: &Config, changed: &[String]| {
+            let resolved = self.resolve_reload_generation(candidate, &actions, changed)?;
+            let conditional = (self.conditional_set(candidate))
+                .map_err(|error| format!("conditional advertisements: {error}"))?;
+            Ok((resolved, conditional))
+        };
+        let mut plan = resolve(&candidate, &changed_datasets);
+        // Published contents reach every reader of a live handle at once.
+        // When a session could read them beside another generation's policy,
+        // bind them to the candidate's chains instead and publish nothing.
+        if let Ok((resolved, conditional)) = &plan
+            && self.dataset_change_needs_new_handles(resolved, conditional, &changed_datasets)
+        {
+            datasets.rebind(&mut candidate);
+            changed_datasets.clear();
+            plan = resolve(&candidate, &changed_datasets);
+        }
+        let (mut resolved, conditional) = match plan {
+            Ok(plan) => plan,
             Err(error) => return ReloadGenerationOutcome::RejectedNoEffect(error),
         };
-        let conditional = match self.conditional_set(&candidate) {
-            Ok(set) => set,
-            Err(error) => {
-                return ReloadGenerationOutcome::RejectedNoEffect(format!(
-                    "conditional advertisements: {error}"
-                ));
-            }
-        };
-        let changed_datasets = datasets.changed_names();
         let dependents = match self
             .prepare_dataset_dependents(&candidate, &changed_datasets, &mut resolved.policy_targets)
             .await
         {
-            Ok(dependents) => dependents,
+            Ok(dependents) => {
+                if !resolved.retirement_pins.is_empty() {
+                    resolved
+                        .policy_targets
+                        .append(&mut resolved.retirement_pins);
+                    resolved.policy_targets.sort_unstable_by(|a, b| {
+                        (a.address, &a.interface).cmp(&(b.address, &b.interface))
+                    });
+                }
+                dependents
+            }
             Err(error) => return ReloadGenerationOutcome::RejectedNoEffect(error),
         };
+        // A chain install, dataset publication or conditional gate can send
+        // immediately. Reversing the order just exposes old policy under the
+        // new encoder instead. Keep admission closed through compensation too.
+        let external_change = self.conditional_install_uncertain
+            || conditional != self.conditional_advertisements
+            || !loaded_datasets.is_empty();
+        let mut holds =
+            self.hot_export_holds(resolved.hot.iter().map(|(next, _)| next), external_change);
+        if external_change {
+            // Gate changes resync the still-registered writer before its
+            // replacement. Hold both incarnations through apply or unwind.
+            holds.extend(resolved.replace.iter().map(|next| {
+                rustbgpd_rib::PeerEndpoint::new(next.address, next.interface.as_deref())
+            }));
+        }
+        let held = !holds.is_empty();
+        if held {
+            if let Err(failure) = self.require_rib_room(OperatorReadAdmission::Served).await {
+                return ReloadGenerationOutcome::RejectedNoEffect(failure.message);
+            }
+            if let Err(error) = self.set_export_reload_holds(holds).await {
+                return match error {
+                    rustbgpd_api::peer_types::PeerLifecycleError::Precondition(message) => {
+                        ReloadGenerationOutcome::RejectedNoEffect(message)
+                    }
+                    error => ReloadGenerationOutcome::CompensationAmbiguous(error.to_string()),
+                };
+            }
+        }
+        let outcome = Box::pin(self.apply_resolved_generation(
+            candidate,
+            resolved,
+            datasets,
+            changed_datasets,
+            &loaded_datasets,
+            conditional,
+            dependents,
+        ))
+        .await;
+        // On ambiguity the owner fences: never reopen a possibly mixed pair.
+        if held
+            && !matches!(outcome, ReloadGenerationOutcome::CompensationAmbiguous(_))
+            && let Err(error) = self.set_export_reload_holds(BTreeSet::new()).await
+        {
+            return ReloadGenerationOutcome::CompensationAmbiguous(format!(
+                "could not release export holds after {outcome:?}: {error:?}"
+            ));
+        }
+        outcome
+    }
+
+    pub(super) async fn set_export_reload_holds(
+        &mut self,
+        peers: BTreeSet<rustbgpd_rib::PeerEndpoint>,
+    ) -> Result<(), rustbgpd_api::peer_types::PeerLifecycleError> {
+        use rustbgpd_api::peer_types::PeerLifecycleError;
+        let (reply, response) = tokio::sync::oneshot::channel();
+        let update = rustbgpd_rib::RibUpdate::SetExportReloadHolds { peers, reply };
+        self.send_rib_update(update, OperatorReadAdmission::Served)
+            .await
+            .map_err(|()| {
+                PeerLifecycleError::Precondition("RIB unavailable for export reload hold".into())
+            })?;
+        self.await_with_readiness(response, OperatorReadAdmission::Served)
+            .await
+            .map_err(|_| {
+                PeerLifecycleError::Internal(
+                    "RIB dropped the export reload hold acknowledgement".into(),
+                )
+            })
+    }
+
+    /// Whether changed dataset contents must come in handles of their own.
+    /// Published in place, they would meet another generation's policy on a
+    /// session that reads them and either continues with a changed chain,
+    /// gate or export setting, or retires: its chains are pinned to the prior
+    /// contents, but its conditional advertisement is not.
+    fn dataset_change_needs_new_handles(
+        &self,
+        resolved: &ResolvedGeneration,
+        conditional: &rustbgpd_rib::ConditionalAdvertisementSet,
+        changed: &[String],
+    ) -> bool {
+        fn gate<'a>(
+            set: &'a rustbgpd_rib::ConditionalAdvertisementSet,
+            peer: &rustbgpd_rib::PeerEndpoint,
+        ) -> Vec<&'a rustbgpd_rib::ConditionalAdvertisement> {
+            let names = set.attachments.get(peer).into_iter().flatten();
+            names
+                .filter_map(|name| set.definitions.iter().find(|gate| gate.name == *name))
+                .collect()
+        }
+        if changed.is_empty() {
+            return false;
+        }
+        let gate_reads = |set, peer: &rustbgpd_rib::PeerEndpoint| {
+            gate(set, peer).into_iter().any(|gate| {
+                let condition = gate.condition_policy.as_ref();
+                (std::iter::once(&gate.advertise_policy).chain(condition))
+                    .any(|policy| reads_changing_dataset(policy.compiled(), changed))
+            })
+        };
+        let settings = self.hot_export_holds(resolved.hot.iter().map(|(next, _)| next), true);
+        let installed = &self.conditional_advertisements;
+        self.peers.iter().any(|(peer, managed)| {
+            let endpoint = peer.rib_endpoint();
+            if resolved.retiring.contains(peer) {
+                return gate_reads(installed, &endpoint);
+            }
+            let target = (resolved.policy_targets)
+                .binary_search_by(|target| {
+                    (target.address, &target.interface).cmp(&(peer.address, &peer.interface))
+                })
+                .map(|index| &resolved.policy_targets[index])
+                .ok();
+            let chains = [&managed.import_policy, &managed.export_policy];
+            let next = target.map(|target| [&target.import_policy, &target.export_policy]);
+            let moves = next.is_some_and(|next| next != chains)
+                || settings.contains(&endpoint)
+                || self.conditional_install_uncertain
+                || gate(installed, &endpoint) != gate(conditional, &endpoint);
+            moves
+                && ((chains
+                    .into_iter()
+                    .chain(next.into_iter().flatten())
+                    .flatten())
+                .any(|chain| reads_changing_dataset(chain.compiled(), changed))
+                    || gate_reads(installed, &endpoint)
+                    || gate_reads(conditional, &endpoint))
+        })
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "the generation keeps its ordered phases and their failure classification in one auditable flow"
+    )]
+    async fn apply_resolved_generation(
+        &mut self,
+        candidate: Config,
+        resolved: ResolvedGeneration,
+        datasets: PreparedDatasetGeneration,
+        changed_datasets: Vec<String>,
+        loaded_datasets: &[String],
+        conditional: rustbgpd_rib::ConditionalAdvertisementSet,
+        dependents: Vec<DatasetDependent>,
+    ) -> ReloadGenerationOutcome {
         let receipt = ReloadGenerationReceipt {
             policy_updated: resolved.policy_targets.len(),
             hot_updated: resolved.hot.len(),
             replaced: resolved.replace.len(),
             added: resolved.add.len(),
             removed: resolved.remove.len(),
+            datasets: (changed_datasets.is_empty() && !loaded_datasets.is_empty())
+                .then(|| candidate.policy.dataset_bindings.clone()),
         };
         info!(%receipt, "reload generation resolved; applying");
         let mut applied = AppliedEffects::default();
+        applied.hot_window.cohort_manages_export_holds = true;
 
         // The install holds these when their `condition_policy` reads a
         // dataset this generation swaps; the re-observation after the
@@ -410,9 +589,7 @@ impl PeerManager {
             .map(|definition| Arc::clone(&definition.name))
             .collect();
 
-        // The conditional install below is the generation's first effect, so
-        // the room its policy chains need in the RIB's queue is checked ahead
-        // of it.
+        // Unless the hold already checked, preflight before changing any gate.
         if let Err(failure) = self
             .require_rib_room_for(&resolved.policy_targets, OperatorReadAdmission::Served)
             .await
@@ -423,11 +600,9 @@ impl PeerManager {
             ));
         }
 
-        // 0. ADR-0137: conditional advertisements, before the candidate
-        //    chains can export and before any session this generation adds
-        //    or replaces can register, so no export runs under a mix of
-        //    candidate chains and prior gates. A changed definition that
-        //    reads a dataset this generation swaps keeps its prior applied
+        // 0. Attach both gates before changing any chain or registering
+        //    any new session. The commit's reconcile prunes the prior gate.
+        //    A changed definition reading a swapped dataset keeps its prior applied
         //    state until the re-observation, since the dataset handles still
         //    hold the prior contents. This is the first candidate step, so
         //    failure to dispatch leaves the prior generation in place.
@@ -566,8 +741,16 @@ impl PeerManager {
             .flatten()
             .map(|prior| PeerKey::new(prior.address, prior.interface.clone()))
             .collect();
-        for (next, prior) in resolved.hot {
+        for (mut next, mut prior) in resolved.hot {
             let peer = PeerKey::new(next.address, next.interface.clone());
+            if let Some(managed) = self.peers.get(&peer).filter(|m| m.is_dynamic) {
+                // The policy step may have pinned a retiring member's datasets.
+                // Neither the knob update nor its undo may undo that pin.
+                for config in [&mut next, &mut prior] {
+                    config.import_policy = managed.import_policy.as_ref().map(PolicyChain::share);
+                    config.export_policy = managed.export_policy.as_ref().map(PolicyChain::share);
+                }
+            }
             let latch = self.max_prefix_latches.get(&peer).cloned();
             match self
                 .hot_update_peer_in_place_owned_inner(
@@ -662,7 +845,6 @@ impl PeerManager {
                 .apply_peer_reshape_snapshot_classified(
                     resolved.replace,
                     applied.prior_config.as_ref(),
-                    &mut applied.dataset_prior,
                     false,
                 )
                 .await
@@ -726,7 +908,7 @@ impl PeerManager {
             self.sync_dynamic_max_prefix_restart_for_group(name);
         }
         self.reconcile_stale_dynamic_max_prefix_restarts();
-        for name in &changed_datasets {
+        for name in loaded_datasets {
             self.metrics.record_policy_dataset_loaded(name);
         }
         // Binding changes: an added dataset gets a loaded timestamp, a
@@ -768,6 +950,7 @@ impl PeerManager {
         &self,
         candidate: &Config,
         actions: &[ReloadPeerAction],
+        changed_datasets: &[String],
     ) -> Result<ResolvedGeneration, String> {
         // The coordinator's post-pin `validate()` bounded every named chain,
         // and nothing after it edits one. Pins applied after that validation
@@ -794,10 +977,12 @@ impl PeerManager {
 
         let mut resolved = ResolvedGeneration {
             policy_targets: Vec::new(),
+            retirement_pins: Vec::new(),
             hot: Vec::new(),
             replace: Vec::new(),
             remove: Vec::new(),
             add: Vec::new(),
+            retiring: BTreeSet::new(),
         };
         for (peer, kind) in &kinds {
             let managed = self.peers.get(peer);
@@ -853,28 +1038,51 @@ impl PeerManager {
         // Group-only hot edits must reach accepted dynamic members too. Their
         // captured accepting group determines inheritance, not today's matcher.
         // Session-shaping group edits retain the reconnect boundary.
-        let mut groups: Vec<_> = candidate.peer_groups.iter().collect();
-        groups.sort_by_key(|(name, _)| *name);
-        for (name, group) in groups {
-            let Some(prior_group) = self.current_config.peer_groups.get(name) else {
-                continue;
-            };
-            if !crate::config::peer_group_change_hot_applicable(prior_group, group) {
-                continue;
-            }
-            for (mut next, mut prior) in self
-                .peer_group_hot_cohort(candidate, name, &[])
-                .map_err(|error| error.to_string())?
-            {
-                retain_installed_policy(prior.import_policy.as_ref(), &mut next.import_policy);
-                retain_installed_policy(prior.export_policy.as_ref(), &mut next.export_policy);
-                // The generation policy snapshot owns chain restoration; the
-                // hot-update prior restores only the session's runtime knobs.
-                prior.import_policy.clone_from(&next.import_policy);
-                prior.export_policy.clone_from(&next.export_policy);
-                resolved.hot.push((next, prior));
-            }
+        let mut hot_groups: Vec<_> = candidate
+            .peer_groups
+            .iter()
+            .filter_map(|(name, group)| {
+                let prior = self.current_config.peer_groups.get(name)?;
+                crate::config::peer_group_change_hot_applicable(prior, group)
+                    .then_some(name.as_str())
+            })
+            .collect();
+        hot_groups.sort_unstable();
+        for &name in &hot_groups {
+            resolved.hot.extend(
+                self.peer_group_hot_cohort(candidate, name, &[])
+                    .map_err(|error| error.to_string())?,
+            );
         }
+
+        // Skipping a policy install alone would leave the old session reading
+        // the live handles. Give all retiring readers of each changing handle
+        // one independent pin through the ordinary rollback-capable snapshot.
+        let changing = |chain: &rustbgpd_policy::ir::CompiledChain| {
+            reads_changing_dataset(chain, changed_datasets)
+        };
+        let mut pins = BTreeMap::new();
+        let mut pin = |chain: &PolicyChain| {
+            if !changing(chain.compiled()) {
+                return chain.share();
+            }
+            let mut pinned = chain.clone();
+            for member in &mut pinned.policies {
+                if let Some(body) = &mut member.rpol
+                    && changing(body)
+                {
+                    for slot in &mut Arc::make_mut(body).datasets {
+                        if changing_dataset(slot, changed_datasets) {
+                            let copy = pins
+                                .entry(Arc::as_ptr(&slot.handle))
+                                .or_insert_with(|| Arc::new(slot.handle.retirement_copy()));
+                            slot.handle = Arc::clone(copy);
+                        }
+                    }
+                }
+            }
+            pinned
+        };
 
         // Final chains for every live peer that keeps its session, static and
         // dynamic. Replaced peers receive their chains on re-add.
@@ -882,13 +1090,33 @@ impl PeerManager {
         live.sort();
         let mut stores = crate::config::ChunkedSetStore::default();
         for peer in live {
-            if matches!(
+            let retiring = matches!(
                 kinds.get(peer),
                 Some(ReloadPeerActionKind::Replace | ReloadPeerActionKind::Remove)
-            ) {
+            );
+            let managed = &self.peers[peer];
+            let needs_pin =
+                (retiring || managed.transport_config.interface_only || managed.is_dynamic)
+                    && !changed_datasets.is_empty()
+                    && [&managed.import_policy, &managed.export_policy]
+                        .into_iter()
+                        .flatten()
+                        .any(|chain| changing(chain.compiled()));
+            let mut retirement = || {
+                needs_pin.then(|| ResolvedPeerPolicy {
+                    address: peer.address,
+                    interface: peer.interface.clone(),
+                    import_policy: managed.import_policy.as_ref().map(&mut pin),
+                    export_policy: managed.export_policy.as_ref().map(&mut pin),
+                })
+            };
+            // Publication reaches established writers before the old session
+            // stops. Keep its dataset readers on the retiring generation.
+            if retiring {
+                resolved.retiring.insert(peer.clone());
+                resolved.retirement_pins.extend(retirement());
                 continue;
             }
-            let managed = &self.peers[peer];
             let neighbor = match record(peer) {
                 Some(neighbor) => neighbor.into_owned(),
                 None if managed.is_dynamic => {
@@ -897,7 +1125,11 @@ impl PeerManager {
                 // ADR-0142: the candidate deletes or moves the interface-only
                 // neighbor that owns this bound peer. The port reconcile ends
                 // its session once the generation commits.
-                None if self.unnumbered_owner_of(peer).is_some() => continue,
+                None if self.unnumbered_owner_of(peer).is_some() => {
+                    resolved.retiring.insert(peer.clone());
+                    resolved.policy_targets.extend(retirement());
+                    continue;
+                }
                 None => {
                     return Err(format!(
                         "static peer {peer} has no neighbor record in the candidate and no removal action"
@@ -919,21 +1151,42 @@ impl PeerManager {
                         %error,
                         "reload generation: dynamic peer chains unresolvable; session keeps its prior chains"
                     );
+                    resolved.retiring.insert(peer.clone());
+                    resolved.policy_targets.extend(retirement());
                     continue;
                 }
                 Err(error) => return Err(error.to_string()),
             };
             retain_installed_policy(managed.import_policy.as_ref(), &mut chains.import);
             retain_installed_policy(managed.export_policy.as_ref(), &mut chains.export);
-            if managed.policy_settled(chains.import.as_ref(), chains.export.as_ref()) {
+            let settled = managed.policy_settled(chains.import.as_ref(), chains.export.as_ref());
+            // Its gate can read a changing dataset even when its chains do not.
+            let gated = !changed_datasets.is_empty() && managed.transport_config.interface_only;
+            if settled && !needs_pin && !gated {
                 continue;
             }
-            resolved.policy_targets.push(ResolvedPeerPolicy {
-                address: peer.address,
-                interface: peer.interface.clone(),
-                import_policy: chains.import,
-                export_policy: chains.export,
-            });
+            // Keep chains, gate and RS control paired until rebind or
+            // reconnect: `conditional_set_with_bindings` asks the same.
+            let rebind = managed.transport_config.interface_only
+                && peer
+                    .interface
+                    .as_deref()
+                    .is_some_and(|name| self.binding_needs_replacement(name, candidate));
+            let hot = managed
+                .accepted_dynamic_range
+                .as_ref()
+                .is_some_and(|range| hot_groups.binary_search(&range.peer_group.as_str()).is_ok());
+            if rebind || managed.dynamic_policy_deferred(candidate, hot) {
+                resolved.retiring.insert(peer.clone());
+                resolved.policy_targets.extend(retirement());
+            } else if !settled {
+                resolved.policy_targets.push(ResolvedPeerPolicy {
+                    address: peer.address,
+                    interface: peer.interface.clone(),
+                    import_policy: chains.import,
+                    export_policy: chains.export,
+                });
+            }
         }
         Ok(resolved)
     }
@@ -972,8 +1225,8 @@ impl PeerManager {
         }
     }
 
-    /// Restore retained priors in reverse application order. Every step is
-    /// attempted; the aggregated error names each one that failed.
+    /// Restore retained priors in reverse order. Keep both gates if any
+    /// restoration failed: a session may still run a candidate chain.
     #[expect(
         clippy::too_many_lines,
         reason = "reload unwind restores each applied phase in reverse order and gates reads on prior errors"
@@ -983,11 +1236,6 @@ impl PeerManager {
         mut applied: AppliedEffects,
     ) -> Result<(), String> {
         self.restore_bfd_reload_lookup();
-        // Restore every content pin and error before any session or policy
-        // restoration can evaluate a chain against the prior generation.
-        if let Some(prior) = applied.dataset_prior {
-            prior.restore();
-        }
         // Rebuilt peers resolve global transport settings from this snapshot.
         // Restore it before any re-add, including diagnostic retention knobs.
         if let Some(prior_config) = applied.prior_config {
@@ -999,12 +1247,6 @@ impl PeerManager {
             );
         }
         let mut failures = Vec::new();
-        // Before any re-added peer registers, so it comes back gated.
-        if let Some(prior) = applied.conditional_prior
-            && let Err(error) = self.restore_conditional_advertisements(prior).await
-        {
-            failures.push(format!("restore conditional advertisements: {error}"));
-        }
         for peer in applied.added.into_iter().rev() {
             if let Err(error) = self.delete_peer(peer.clone(), false).await {
                 failures.push(format!("delete added {peer}: {error}"));
@@ -1038,6 +1280,19 @@ impl PeerManager {
                 .await
         {
             failures.push(error.to_string());
+        }
+        // A session that could not be put back runs the candidate's settings,
+        // so the prior contents or policies beside them would be a mix. Leave
+        // it and the sessions below on the candidate, holds and both gates
+        // included: the owner fences and the daemon exits.
+        if !failures.is_empty() {
+            return Err(failures.join("; "));
+        }
+        // Restore the contents now that no session of the failed generation
+        // runs: its chains read the live handles. Rebuilt sessions hold a copy
+        // of the prior contents, so only then may the captured chains return.
+        if let Some(prior) = applied.dataset_prior {
+            prior.restore();
         }
         for (prior, latch) in applied.hot_priors.into_iter().rev() {
             let peer = PeerKey::new(prior.address, prior.interface.clone());
@@ -1089,6 +1344,14 @@ impl PeerManager {
             .await
         {
             failures.push(format!("restore dataset dependents: {error}"));
+        }
+        // Re-added peers were gated throughout. Never drop the candidate
+        // gate while a candidate chain may still be installed.
+        if failures.is_empty()
+            && let Some(prior) = applied.conditional_prior
+            && let Err(error) = self.restore_conditional_advertisements(prior).await
+        {
+            failures.push(format!("restore conditional advertisements: {error}"));
         }
         if failures.is_empty() {
             Ok(())

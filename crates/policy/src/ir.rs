@@ -142,12 +142,14 @@ pub enum DatasetProbe {
 /// declared name and kind plus the shared live handle the evaluator
 /// pins snapshots from.
 ///
-/// **Equality is (name, kind) only** — deliberately excluding the
-/// handle and its content. This is ADR-0103 Decision 5.3 ("data diffs
-/// as data"): a dataset content swap must not make the referencing
-/// chain diff as changed (no spurious live-impact classification, no
-/// counter reset), while renaming or re-kinding a dataset is a source
-/// change that honestly does.
+/// Slots compare by name, kind and the handle's source, never by content.
+/// This is ADR-0103 Decision 5.3 ("data diffs as data"): a dataset content
+/// swap must not make the referencing chain diff as changed (no spurious
+/// live-impact classification, no counter reset), while renaming or
+/// re-kinding a dataset is a source change that honestly does. The handle's
+/// source is fixed when it is created and differs only for a handle that
+/// follows other contents than the live one: a retirement copy, or a
+/// successor beside the handle it replaces.
 #[derive(Debug, Clone)]
 pub struct DatasetSlot {
     /// The declared dataset name.
@@ -162,7 +164,9 @@ pub struct DatasetSlot {
 
 impl PartialEq for DatasetSlot {
     fn eq(&self, other: &Self) -> bool {
-        self.name == other.name && self.kind == other.kind
+        self.name == other.name
+            && self.kind == other.kind
+            && self.handle.source == other.handle.source
     }
 }
 
@@ -1296,7 +1300,7 @@ pub struct CompiledChain {
     /// in the source file — only datasets some guard actually
     /// references get a slot, so this table *is* the chain's dataset
     /// dependency list (the `requires_*`-style scoping input for
-    /// swap-time refresh). Slot equality is (name, kind), never
+    /// swap-time refresh). Live slot equality is (name, kind), never
     /// content: a content swap does not change chain identity.
     pub datasets: Vec<DatasetSlot>,
     /// The local speaker's ASN, stamped at attach time by the config

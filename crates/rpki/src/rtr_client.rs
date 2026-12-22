@@ -388,8 +388,8 @@ pub struct RtrClient {
     /// Until then, Serial Notify PDUs are ignored regardless of their
     /// version field (§5.2/§7).
     negotiation_complete: bool,
-    /// When a v1 session, entered by falling back from v2, next reconnects
-    /// to probe v2 again. See [`V2_REPROBE_INTERVAL`].
+    /// The v1 fallback's next upgrade attempt. Stays armed during the
+    /// probe until v2 End of Data, even if a reset invalidates the serial.
     v2_reprobe_at: Option<TokioInstant>,
     /// Per-transaction budgets (consts in production; shrunk in tests).
     transaction_deadline: Duration,
@@ -807,22 +807,8 @@ impl RtrClient {
                 "RTR resynchronization requested by the VRP manager; next query is a Reset Query"
             );
         }
-        // Reconnect at the version the held data was validated under.
-        // Re-probing v2 while holding a v1 epoch wedges against v1-only
-        // caches (StayRTR, GoRTR): they answer the v2 query with a
-        // version-0 Error Report, which fails the version check as a
-        // decode-level mismatch, and with data held no fallback signal
-        // fires — the client would loop until the data expired and
-        // validation flapped. A downgraded cache that merely restarted
-        // must instead re-land its v1 session within one retry, with
-        // full retention.
-        //
-        // v2 upgrade policy: the preferred version is deliberately
-        // re-probed only at the epoch-less points — initial start and
-        // after data expiry (see `handle_disconnected_session`) — so a
-        // cache that later gains v2 support is still discovered without
-        // risking held data. With no epoch, keep the current (possibly
-        // downgraded) version so the v1 fallback sticks across retries.
+        // Resume at the held version except for the hourly v2 probe.
+        // Without a serial, keep the fallback version across retries.
         if let Some(epoch) = self.epoch {
             self.negotiated_version = epoch.version;
         }
@@ -939,13 +925,17 @@ impl RtrClient {
             )
     }
 
+    fn select_v1_until_reprobe(&mut self) {
+        self.negotiated_version = crate::rtr_codec::RTR_VERSION;
+        self.v2_reprobe_at = Some(TokioInstant::now() + V2_REPROBE_INTERVAL);
+    }
+
     async fn run_v1_fallback_session(&mut self) {
         info!(
             server = %self.config.server_addr,
             "RTR server does not support v2, falling back to v1 (no ASPA)"
         );
-        self.negotiated_version = crate::rtr_codec::RTR_VERSION;
-        self.v2_reprobe_at = Some(TokioInstant::now() + V2_REPROBE_INTERVAL);
+        self.select_v1_until_reprobe();
         // A v2 epoch is not valid at v1, so the next query is a full Reset
         // Query; held data and its expiry are retained until the v1 full
         // table replaces them or the expire interval passes. A v1 epoch
@@ -1046,6 +1036,7 @@ impl RtrClient {
             // support. A still-v1-only cache answers the probe with a
             // rejection, and the epoch-less fallback path re-lands v1.
             self.negotiated_version = crate::rtr_codec::RTR_VERSION_2;
+            self.v2_reprobe_at = None;
         }
         // Wake at expiry if it lands inside the retry window, so retained
         // data cannot outlive its expire interval across failed retries.
@@ -1053,6 +1044,16 @@ impl RtrClient {
             self.retry_interval.min(at.saturating_duration_since(now))
         });
         tokio::time::sleep(sleep_for).await;
+        // An upgrade can fail before connect or after Cache Response.
+        // Rearm after the retry delay: the delay itself can be an hour.
+        if self.negotiated_version == crate::rtr_codec::RTR_VERSION_2
+            && self.v2_reprobe_at.is_some()
+            && self
+                .data_expires_at
+                .is_some_and(|at| TokioInstant::now() < at)
+        {
+            self.select_v1_until_reprobe();
+        }
     }
 
     fn current_query_kind(&self) -> QueryKind {
@@ -1095,6 +1096,25 @@ impl RtrClient {
             // of buffering toward a frame that can never be legal.
             if pdu_len > MAX_PDU_LEN {
                 return Err(RtrError::Decode(RtrDecodeError::InvalidLength));
+            }
+            // IPv4 and IPv6 Prefix PDUs have fixed sizes (20 and 32
+            // octets). A wrong Length field is corrupt Prefix data even
+            // before its body arrives, so reuse the fatal Prefix
+            // disposition instead of retaining the held table as for a
+            // corrupt non-Prefix PDU. Only a frame at the negotiated
+            // version gets this check; a frame carrying another version
+            // must take the version guard below first (code 4/8 or the
+            // negotiation fallback), not be misclassified as corrupt
+            // Prefix data.
+            if parse_buf[0] == self.negotiated_version {
+                let expected_prefix_len = match parse_buf[1] {
+                    crate::rtr_codec::PDU_IPV4_PREFIX => Some(20),
+                    crate::rtr_codec::PDU_IPV6_PREFIX => Some(32),
+                    _ => None,
+                };
+                if expected_prefix_len.is_some_and(|expected| pdu_len != expected) {
+                    return Err(RtrError::Decode(RtrDecodeError::InvalidPrefix));
+                }
             }
             if parse_buf.len() < pdu_len {
                 return Ok(None);
@@ -1264,6 +1284,9 @@ impl RtrClient {
         let expires_at = now + self.expire_interval;
         self.last_end_of_data_at = Some(now);
         self.data_expires_at = Some(expires_at);
+        if self.negotiated_version == crate::rtr_codec::RTR_VERSION_2 {
+            self.v2_reprobe_at = None;
+        }
         self.epoch = Some(CacheEpoch {
             version: self.negotiated_version,
             session_id,
@@ -1539,6 +1562,15 @@ impl RtrClient {
                 RtrError::TransactionTimeout
             }
         };
+        let check_deadlines = || {
+            if expired() {
+                Err(RtrError::Expired)
+            } else if TokioInstant::now() >= deadline {
+                Err(RtrError::TransactionTimeout)
+            } else {
+                Ok(())
+            }
+        };
         let mut bytes: usize = 0;
         let mut restarts: u8 = 0;
 
@@ -1581,13 +1613,14 @@ impl RtrClient {
             let is_reset = tokio::time::timeout_at(io_deadline, self.send_query(stream, query))
                 .await
                 .map_err(|_| timed_out())??;
+            // A ready write can complete past the transaction deadline.
+            check_deadlines()?;
 
             loop {
                 while let Some(pdu) = self.next_pdu(parse_buf)? {
-                    // A ready read can carry PDUs past the captured data expiry.
-                    if expired() {
-                        return Err(RtrError::Expired);
-                    }
+                    // A ready read can carry PDUs past the captured expiry
+                    // or transaction deadline.
+                    check_deadlines()?;
                     match pdu {
                         RtrPdu::CacheResponse { session_id } => {
                             // One Cache Response opens one response. A second
@@ -1877,6 +1910,7 @@ impl RtrClient {
                                 );
                             }
 
+                            check_deadlines()?;
                             let expires_at = self.commit_end_of_data(
                                 (refresh, retry, expire),
                                 held_records,
@@ -1974,13 +2008,13 @@ impl RtrClient {
                     }
                 }
 
-                if expired() {
-                    return Err(RtrError::Expired);
-                }
+                check_deadlines()?;
                 let n = tokio::time::timeout_at(io_deadline, stream.read(read_buf))
                     .await
                     .map_err(|_| timed_out())?
                     .map_err(RtrError::Io)?;
+                // A ready read can complete past the transaction deadline.
+                check_deadlines()?;
                 if n == 0 {
                     return Err(RtrError::ConnectionClosed);
                 }
@@ -4242,6 +4276,150 @@ mod tests {
         let _ = client_handle.await;
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn silent_v2_reprobe_does_not_starve_a_working_v1_cache() {
+        use crate::rtr_codec::{RTR_VERSION, RTR_VERSION_2};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut updates) = updates(32);
+        let client = tokio::spawn(RtrClient::new(test_config(addr, 3600, 1, 4500), tx).run());
+        let (mut first, _) = listener.accept().await.unwrap();
+        assert_eq!(
+            read_pdu_with_version(&mut first).await,
+            (RTR_VERSION_2, RtrPdu::ResetQuery)
+        );
+        drop(first);
+        let (mut v1, _) = listener.accept().await.unwrap();
+        assert_eq!(
+            read_pdu_with_version(&mut v1).await,
+            (RTR_VERSION, RtrPdu::ResetQuery)
+        );
+        write_pdus_version(&mut v1, &timed_table(1, &[1], 1, 4500), RTR_VERSION).await;
+        assert!(matches!(
+            updates.recv().await,
+            Some(VrpUpdate::FullTable { .. })
+        ));
+
+        // At the hourly probe, answer v1 normally but let each v2 negotiation
+        // time out. There is room for multiple retries before the held data expires.
+        let mut probes = 0;
+        let refresh = timeout(Duration::from_secs(4600), async {
+            loop {
+                tokio::select! {
+                    update = updates.recv() => break update.unwrap(),
+                    accepted = listener.accept() => {
+                        let (mut stream, _) = accepted.unwrap();
+                        let (version, query) = read_pdu_with_version(&mut stream).await;
+                        if version == RTR_VERSION_2 {
+                            assert_eq!(query, RtrPdu::ResetQuery);
+                            probes += 1;
+                            // Keep the socket open until the client times out and closes it.
+                            stream.read_to_end(&mut Vec::new()).await.unwrap();
+                        } else {
+                            assert_eq!(version, RTR_VERSION);
+                            assert_eq!(query, RtrPdu::SerialQuery { session_id: 7, serial: 1 });
+                            write_pdus_version(&mut stream, &timed_table(2, &[2], 1, 4500), RTR_VERSION).await;
+                            break updates.recv().await.unwrap();
+                        }
+                    }
+                }
+            }
+        }).await.expect("neither a refresh nor an expiry");
+        client.abort();
+        let _ = client.await;
+        assert!(probes > 0);
+        assert!(
+            matches!(refresh, VrpUpdate::IncrementalUpdate { .. }),
+            "{probes} silent v2 probes, then {refresh:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_upgrade_rearms_v1_only_until_a_v2_table_arrives() {
+        use crate::rtr_codec::{RTR_VERSION, RTR_VERSION_2};
+        async fn next(listener: &TcpListener, version: u8, expected: RtrPdu) -> TcpStream {
+            let (mut stream, _) = timeout(Duration::from_secs(8_000), listener.accept())
+                .await
+                .expect("no reconnect")
+                .unwrap();
+            assert_eq!(
+                read_pdu_with_version(&mut stream).await,
+                (version, expected)
+            );
+            stream
+        }
+        let restart = RtrPdu::ErrorReport {
+            code: 0,
+            pdu: vec![],
+            text: "restart".into(),
+        };
+        let serial = |serial| RtrPdu::SerialQuery {
+            session_id: 7,
+            serial,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut updates) = updates(16);
+        let dials = AtomicUsize::new(0);
+        let client =
+            RtrClient::new(test_config(addr, 60, 5, 14_400), tx).with_dialer(move |addr| {
+                // Fail the first upgrade before any stream reaches the RTR client.
+                let probe = dials.fetch_add(1, Ordering::SeqCst) == 2;
+                async move {
+                    if probe {
+                        Err(std::io::ErrorKind::ConnectionRefused.into())
+                    } else {
+                        TcpStream::connect(addr).await
+                    }
+                }
+            });
+        let task = tokio::spawn(client.run());
+        let _initial = establish_v1_epoch(&listener, &mut updates, 14_400).await;
+        advance(V2_REPROBE_INTERVAL).await;
+        let mut resumed = next(&listener, RTR_VERSION, serial(100)).await;
+        write_pdus_version(
+            &mut resumed,
+            &timed_table(101, &[2], 3600, 14_400),
+            RTR_VERSION,
+        )
+        .await;
+        assert!(matches!(
+            updates.recv().await,
+            Some(VrpUpdate::IncrementalUpdate { .. })
+        ));
+
+        // The next probe gets past negotiation, then loses the serial. Even
+        // an hour-long retry must not consume the next v1 opportunity.
+        let mut probe = next(&listener, RTR_VERSION_2, RtrPdu::ResetQuery).await;
+        write_pdus(
+            &mut probe,
+            &[RtrPdu::CacheResponse { session_id: 9 }, restart.clone()],
+        )
+        .await;
+        let mut reset = next(&listener, RTR_VERSION, RtrPdu::ResetQuery).await;
+        write_pdus_version(&mut reset, &timed_table(102, &[3], 5, 14_400), RTR_VERSION).await;
+        assert!(matches!(
+            updates.recv().await,
+            Some(VrpUpdate::FullTable { .. })
+        ));
+
+        // After v2 End of Data, the upgrade is complete. A subsequent silent refresh
+        // must retry with the v2 epoch rather than return to v1.
+        let mut upgraded = next(&listener, RTR_VERSION_2, RtrPdu::ResetQuery).await;
+        write_pdus(&mut upgraded, &timed_table(103, &[4], 5, 14_400)).await;
+        assert!(matches!(
+            updates.recv().await,
+            Some(VrpUpdate::FullTable { .. })
+        ));
+        let mut retry = next(&listener, RTR_VERSION_2, serial(103)).await;
+        // Even if the v2 serial becomes unusable, resync at v2.
+        write_pdu(&mut retry, restart).await;
+        let _reset = next(&listener, RTR_VERSION_2, RtrPdu::ResetQuery).await;
+        assert!(updates.try_recv().is_err());
+        task.abort();
+        let _ = task.await;
+    }
+
     /// A v2 re-probe that the cache accepts has completed negotiation, so a
     /// corrupt Prefix PDU in its first transaction is the §12 fatal error it
     /// is anywhere else: the held v1 data is flushed. Before End of Data the
@@ -5443,6 +5621,52 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn transaction_deadline_applies_when_the_read_is_already_ready() {
+        for late in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (connected, accepted) = tokio::join!(TcpStream::connect(addr), listener.accept());
+            let (mut cache, _) = accepted.unwrap();
+            let socket = connected.unwrap().into_std().unwrap();
+            let observer = TcpStream::from_std(socket.try_clone().unwrap()).unwrap();
+            let mut stream = TcpStream::from_std(socket).unwrap();
+            let (tx, mut updates) = updates(4);
+            let mut client = RtrClient::new(test_config(addr, 60, 1, 3600), tx);
+            let mut read_buf = [0; 8192];
+            let mut parse_buf = Vec::new();
+            let fetch = client.fetch_until_end_of_data(
+                &mut stream,
+                &mut read_buf,
+                &mut parse_buf,
+                QueryKind::Reset,
+            );
+            tokio::pin!(fetch);
+            tokio::select! {
+                result = &mut fetch => panic!("finished before response: {result:?}"),
+                query = read_pdu(&mut cache) => assert_eq!(query, RtrPdu::ResetQuery),
+            }
+            // The client is parked on read. Delay its next poll and make both
+            // the timer and the read ready, without consuming the response.
+            if late {
+                advance(TRANSACTION_DEADLINE + Duration::from_secs(1)).await;
+            }
+            write_pdus(&mut cache, &timed_table(1, &[1], 1, 7200)).await;
+            assert_eq!(observer.peek(&mut [0]).await.unwrap(), 1);
+            let result = fetch.await;
+            let published = updates.try_recv().ok();
+            if late {
+                assert!(
+                    matches!(result, Err(RtrError::TransactionTimeout)) && published.is_none(),
+                    "late response: {result:?}, published: {published:?}"
+                );
+            } else {
+                result.unwrap();
+                assert!(matches!(published, Some(VrpUpdate::FullTable { .. })));
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn transaction_deadline_drops_stalled_transfer() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -6604,6 +6828,97 @@ mod tests {
         let _ = client_handle.await;
     }
 
+    /// 8210bis §7/§12: a malformed Prefix frame is classified by the version
+    /// guard first. On a negotiated-v2 session a v1 frame gets code 8 (or
+    /// code 4 for an unknown version) and retains the held data; only a
+    /// frame at the negotiated version is flush-worthy corrupt Prefix data.
+    #[tokio::test]
+    async fn wrong_version_malformed_prefix_uses_version_error_and_retains() {
+        use crate::rtr_codec::{PDU_IPV4_PREFIX, RTR_VERSION};
+
+        for (got_version, expected_code, expected_text) in [
+            (RTR_VERSION, 8, "unexpected protocol version"),
+            (3, 4, "unsupported protocol version"),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (vrp_tx, mut vrp_rx) = updates(8);
+            let client = zero_retry_client(addr, vrp_tx);
+            let client_handle = tokio::spawn(client.run());
+
+            let (mut stream, _) = listener.accept().await.unwrap();
+            establish_epoch_with_timers(&mut stream, &mut vrp_rx, 0, 3600).await;
+
+            let mut offending = vec![got_version, PDU_IPV4_PREFIX, 0, 0];
+            offending.extend_from_slice(&19u32.to_be_bytes());
+            offending.resize(19, 0xaa);
+            stream.write_all(&offending).await.unwrap();
+
+            assert_eq!(
+                read_pdu(&mut stream).await,
+                RtrPdu::ErrorReport {
+                    code: expected_code,
+                    pdu: offending,
+                    text: expected_text.to_string(),
+                }
+            );
+
+            // Retention: no flush, and the held v2 epoch resumes.
+            let (mut stream2, _) = timeout(Duration::from_secs(2), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                read_pdu(&mut stream2).await,
+                RtrPdu::SerialQuery {
+                    session_id: 7,
+                    serial: 100,
+                }
+            );
+            assert!(vrp_rx.try_recv().is_err());
+
+            client_handle.abort();
+            let _ = client_handle.await;
+        }
+    }
+
+    /// A lower-version malformed Prefix frame during negotiation is a
+    /// version refusal, not corrupt Prefix data: the client falls back to v1
+    /// without flushing held data.
+    #[tokio::test]
+    async fn lower_version_malformed_prefix_during_negotiation_falls_back() {
+        use crate::rtr_codec::{PDU_IPV4_PREFIX, RTR_VERSION, RTR_VERSION_2};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (vrp_tx, mut vrp_rx) = updates(8);
+        let client = zero_retry_client(addr, vrp_tx);
+        let client_handle = tokio::spawn(client.run());
+
+        let (mut stream, _) = listener.accept().await.unwrap();
+        assert_eq!(
+            read_pdu_with_version(&mut stream).await,
+            (RTR_VERSION_2, RtrPdu::ResetQuery)
+        );
+        let mut frame = vec![RTR_VERSION, PDU_IPV4_PREFIX, 0, 0];
+        frame.extend_from_slice(&19u32.to_be_bytes());
+        frame.resize(19, 0xaa);
+        stream.write_all(&frame).await.unwrap();
+
+        let (mut v1, _) = timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("the client did not fall back to v1 after the malformed v1 Prefix")
+            .unwrap();
+        assert_eq!(
+            read_pdu_with_version(&mut v1).await,
+            (RTR_VERSION, RtrPdu::ResetQuery)
+        );
+        assert!(vrp_rx.try_recv().is_err());
+
+        client_handle.abort();
+        let _ = client_handle.await;
+    }
+
     /// 8210bis §12 code 5: a PDU type not known by the receiver → the
     /// client sends Error Report code 5 ("Unsupported PDU Type") with
     /// the offending frame embedded, then drops the session. Held data
@@ -7413,5 +7728,121 @@ mod tests {
             ),
             Some((10, Vec::new(), "transaction stalled"))
         );
+    }
+
+    /// 8210bis §12: a Prefix PDU whose Length field does not match the
+    /// fixed 20-octet IPv4 or 32-octet IPv6 Prefix size is corrupt data
+    /// (Error Code 0), which is fatal in both RTR versions: the router
+    /// sends code 0, closes, flushes the cache's held data, and
+    /// resynchronizes with a Reset Query.
+    #[tokio::test(start_paused = true)]
+    async fn malformed_prefix_length_is_fatal_corrupt_data_and_flushes_held_table() {
+        use crate::rtr_codec::{PDU_IPV4_PREFIX, PDU_IPV6_PREFIX, RTR_VERSION, RTR_VERSION_2};
+
+        for (version, pdu_type, bad_len) in [
+            (RTR_VERSION, PDU_IPV4_PREFIX, 19usize),
+            (RTR_VERSION, PDU_IPV6_PREFIX, 31usize),
+            (RTR_VERSION_2, PDU_IPV4_PREFIX, 19usize),
+            (RTR_VERSION_2, PDU_IPV6_PREFIX, 31usize),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (vrp_tx, mut vrp_rx) = updates(8);
+            let mut client = zero_retry_client(addr, vrp_tx);
+            client.negotiated_version = version;
+            let client_handle = tokio::spawn(client.run());
+
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert_eq!(
+                read_pdu_with_version(&mut stream).await,
+                (version, RtrPdu::ResetQuery)
+            );
+            write_pdus_version(
+                &mut stream,
+                &[
+                    RtrPdu::CacheResponse { session_id: 7 },
+                    RtrPdu::Ipv4Prefix {
+                        flags: 1,
+                        prefix_len: 24,
+                        max_len: 24,
+                        prefix: Ipv4Addr::new(203, 0, 113, 0),
+                        asn: 65001,
+                    },
+                    RtrPdu::EndOfData {
+                        session_id: 7,
+                        serial: 100,
+                        refresh: 60,
+                        retry: 0,
+                        expire: 3600,
+                    },
+                ],
+                version,
+            )
+            .await;
+            let update = vrp_rx.recv().await.unwrap();
+            assert!(matches!(update, VrpUpdate::FullTable { .. }));
+
+            write_pdu_version(
+                &mut stream,
+                RtrPdu::SerialNotify {
+                    session_id: 7,
+                    serial: 101,
+                },
+                version,
+            )
+            .await;
+            assert_eq!(
+                read_pdu_with_version(&mut stream).await,
+                (
+                    version,
+                    RtrPdu::SerialQuery {
+                        session_id: 7,
+                        serial: 100,
+                    }
+                )
+            );
+
+            let mut frame = vec![version, pdu_type, 0, 0];
+            frame.extend_from_slice(&u32::try_from(bad_len).unwrap().to_be_bytes());
+            frame.resize(bad_len, 0xaa);
+            // One write so the paused clock cannot advance to the
+            // transaction deadline between Cache Response and the frame.
+            let mut response = Vec::new();
+            RtrPdu::CacheResponse { session_id: 7 }
+                .encode_with_version(&mut response, version)
+                .unwrap();
+            response.extend_from_slice(&frame);
+            stream.write_all(&response).await.unwrap();
+
+            assert_eq!(
+                read_pdu_with_version(&mut stream).await,
+                (
+                    version,
+                    RtrPdu::ErrorReport {
+                        code: 0,
+                        pdu: frame,
+                        text: "corrupt PDU".to_string(),
+                    }
+                )
+            );
+
+            let update = timeout(Duration::from_secs(2), vrp_rx.recv())
+                .await
+                .expect("malformed Prefix PDU did not flush the held table")
+                .unwrap();
+            assert_eq!(update, VrpUpdate::ServerDown { server: addr });
+
+            let (mut reconnect, _) = timeout(Duration::from_secs(2), listener.accept())
+                .await
+                .expect("client did not reconnect after the fatal Prefix PDU")
+                .unwrap();
+            assert_eq!(
+                read_pdu_with_version(&mut reconnect).await,
+                (RTR_VERSION_2, RtrPdu::ResetQuery)
+            );
+
+            client_handle.abort();
+            let _ = client_handle.await;
+        }
     }
 }

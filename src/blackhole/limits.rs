@@ -158,6 +158,7 @@ mod tests {
             BgpMetrics::with_registry(Registry::new()),
             status_tx,
             shutdown.clone(),
+            Arc::new(std::sync::OnceLock::new()),
             OwnershipState::ephemeral([]),
         ));
         (shutdown, status_rx, task)

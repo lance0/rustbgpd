@@ -380,6 +380,49 @@ fn customer_role_cohort() -> (
     (manager, peers, receivers)
 }
 
+/// A reload-held mover fails shared eligibility and is handed back to its
+/// paced command; each held member counts its own fallback, including in a
+/// mixed cohort where other members still take the shared path.
+#[test]
+fn reload_held_movers_count_ineligible_shape_per_member() {
+    let old_policy = community_chain(0xFDE8_0011);
+    let next_policy = community_chain(0xFDE8_0012);
+    for held_count in [2usize, 4] {
+        let (mut manager, peers, _receivers) =
+            direct_clean_transition_fixture(&old_policy, 4, 4, None, None);
+        let holds: std::collections::BTreeSet<_> = peers[..held_count]
+            .iter()
+            .map(|peer| peer.endpoint().expect("live peer"))
+            .collect();
+        let (reply, mut done) = oneshot::channel();
+        manager.handle_update(RibUpdate::SetExportReloadHolds {
+            peers: holds,
+            reply,
+        });
+        done.try_recv().unwrap();
+        let before = refusal_count(&manager, "ineligible_shape");
+        let deferred = manager
+            .apply_export_policy_replacements_deferring_residual(batch_replacements(
+                &peers,
+                &next_policy,
+            ))
+            .unwrap();
+        assert_eq!(
+            deferred.as_slice(),
+            &peers[..held_count],
+            "held={held_count}"
+        );
+        assert_eq!(
+            refusal_count(&manager, "ineligible_shape") - before,
+            f64::from(u32::try_from(held_count).unwrap()),
+            "held={held_count}: held members must count per member"
+        );
+        let receipt = manager.authoritative_transition_receipts.last().unwrap();
+        assert_eq!(receipt.shared_members, 4 - held_count, "held={held_count}");
+        assert_eq!(receipt.deferred_members, held_count, "held={held_count}");
+    }
+}
+
 #[test]
 fn an_unqualified_destination_key_counts_ineligible_shape() {
     let old_policy = community_chain(0xFDE8_0001);

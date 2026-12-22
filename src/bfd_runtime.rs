@@ -103,6 +103,8 @@ impl std::error::Error for BfdRuntimeConfigError {}
 /// stream, because a missed Down would leave BGP up.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BfdStateChange {
+    /// Scoped sessions alone can retire on a link reassignment.
+    pub(crate) scope_permit: Option<rustbgpd_transport::link::BfdPermit>,
     /// Configured session identity; stale notifications cannot affect replacements.
     pub revision: u64,
     /// Peer IP address.
@@ -118,9 +120,11 @@ pub struct BfdStateChange {
     pub remote_admin_down: bool,
     /// The local state this change moved from, or `None` for a **level
     /// re-report** (an "ack") emitted on reconcile rather than a real state
-    /// *transition*. The coupling treats an ack as release-only — it may
-    /// release a withheld session when BFD now permits BGP but never tears BGP
-    /// down. This re-confirms an unchanged session's current state to
+    /// *transition*. The coupling treats an ack as non-failing: it may release
+    /// a withheld session when BFD now permits BGP, and for a strict peer a
+    /// non-permitting ack may revoke admission and stop an unfinished
+    /// handshake, but it never tears an Established session down. This
+    /// re-confirms an unchanged session's current state to
     /// `PeerManager` when no new transition will arrive (startup registration,
     /// repeated enable, or session-task crash replacement), so a strict
     /// withhold can be released without trusting cached state or deadlocking.
@@ -300,19 +304,19 @@ pub struct BfdStateChangeReceiver {
 }
 
 impl BfdStateChangeReceiver {
-    /// Whether `peer` has a queued newer outcome that `defers` says must be
-    /// handled before retrying a BGP command.
+    /// A pending level can supersede a retry. Never hold the channel lock
+    /// while sending to transport.
     pub(crate) fn has_pending_where(
         &self,
         peer: IpAddr,
-        defers: impl Fn(&BfdStateChange) -> bool,
+        predicate: impl FnOnce(&BfdStateChange) -> bool,
     ) -> bool {
         self.pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&peer)
             .and_then(Option::as_ref)
-            .is_some_and(|pending| defers(&pending.latest))
+            .is_some_and(|p| predicate(&p.latest))
     }
 
     /// Receive the next (coalesced) state change, or `None` once every sender
@@ -865,6 +869,7 @@ mod linux {
         SessionState, TimerKind,
     };
     use rustbgpd_telemetry::BgpMetrics;
+    use rustbgpd_transport::LinkStateFeed;
     use socket2::{Domain, Protocol, Socket, Type};
     use tokio::io::Interest;
     use tokio::net::UdpSocket;
@@ -1060,6 +1065,7 @@ mod linux {
             state_change_tx,
             shutdown,
             reload_rx,
+            LinkStateFeed::default(),
         ))
     }
 
@@ -1077,6 +1083,7 @@ mod linux {
         state_change_tx: BfdStateChangeSender,
         shutdown: CancellationToken,
         reload_rx: mpsc::Receiver<BfdReloadCommand>,
+        links: LinkStateFeed,
     ) -> BfdRuntimeHandle {
         let prepared = prepared.unwrap_or_default();
         let task_shutdown = shutdown.clone();
@@ -1090,6 +1097,7 @@ mod linux {
                 &event_tx,
                 &state_change_tx,
                 &task_shutdown,
+                links,
             )
             .await;
         });
@@ -1099,6 +1107,7 @@ mod linux {
     /// One running session plus its provenance.
     struct Entry {
         revision: u64,
+        scope_owner: Option<std::sync::Arc<()>>,
         session: Session,
         peer: IpAddr,
         /// See [`BfdSessionParams::peer_label`].
@@ -1108,8 +1117,6 @@ mod linux {
         /// Required receive/transmit interface for an IPv6 link-local peer.
         /// Global IPv4/IPv6 sessions remain unscoped.
         scope_id: Option<u32>,
-        /// Prevalidated concrete destination; link-local addresses include the
-        /// required interface scope.
         destination: SocketAddr,
         strict: bool,
         /// RFC 5883 multihop encapsulation: selects the UDP/4784 socket pair
@@ -1123,9 +1130,73 @@ mod linux {
         /// `BfdStatus` so the operator surface (PR3) shows *why* a session is
         /// in its current state (detection timeout, `AdminDown`, ...).
         last_diagnostic: Diagnostic,
+        /// Last transmit interval armed for this session (`None` once the
+        /// FSM stops the Tx timer), retained across `admin_down_and_remove`
+        /// to schedule the RFC 5880 §6.8.16 `AdminDown` linger without
+        /// exposing session internals.
+        tx_interval_us: Option<u32>,
+        /// Local `DetectMult` advertised for this session, used to derive the
+        /// remote's detection window for the linger.
+        detect_mult: u8,
+        /// `DesiredMinTx` carried by the last packet this actor successfully
+        /// transmitted for the session, used to size the `AdminDown` linger
+        /// from what the remote actually last saw.
+        last_tx_desired_min_tx_us: Option<u32>,
+        /// The remote's Required Min RX interval as of that same last
+        /// successfully transmitted packet (RFC 5880 §6.8.4).
+        last_tx_remote_min_rx_us: Option<u32>,
         /// Per-timer epoch; bumped on (re)arm/stop so stale heap entries are
         /// recognized and skipped when they pop.
         epochs: HashMap<TimerKind, u64>,
+    }
+
+    impl Entry {
+        fn scope_permit(&self) -> Option<rustbgpd_transport::link::BfdPermit> {
+            self.scope_owner
+                .as_ref()
+                .map(rustbgpd_transport::link::BfdPermit::new)
+        }
+
+        fn retire(&mut self) -> Vec<Action> {
+            // Revoke even dequeued Up reports and already queued starts
+            // before changing the FSM, not when publishing its actions.
+            self.scope_owner = None;
+            self.session.administratively_down()
+        }
+
+        fn retire_reassigned(&mut self) -> Vec<Action> {
+            let mut stop = self.retire();
+            stop.retain(|action| !matches!(action, Action::SendPacket(_)));
+            stop
+        }
+    }
+
+    #[derive(PartialEq, Eq)]
+    enum SendOutcome {
+        Sent,
+        Dropped,
+        Reassigned,
+    }
+
+    /// A removed session's repeated `AdminDown` transmission (RFC 5880
+    /// §6.8.16). It reuses the actor timer heap and sends the captured packet
+    /// until `end_at`, then is dropped.
+    struct AdminDownLinger {
+        packet: ControlPacket,
+        peer_interface: String,
+        destination: SocketAddr,
+        multihop: bool,
+        tx_interval_us: u32,
+        end_at: Instant,
+        generation: u64,
+    }
+
+    /// Runtime-local deadline target: either a session FSM timer or an
+    /// `AdminDown` linger retransmission.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum DeadlineKind {
+        Session(TimerKind),
+        AdminDown,
     }
 
     /// A scheduled timer firing.
@@ -1133,7 +1204,7 @@ mod linux {
     struct Deadline {
         at: Instant,
         peer: IpAddr,
-        kind: TimerKind,
+        kind: DeadlineKind,
         epoch: u64,
     }
     impl PartialOrd for Deadline {
@@ -1155,19 +1226,30 @@ mod linux {
         }
     }
 
-    /// Stable ordering key for `TimerKind` (which has no `Ord`), used only as a
-    /// `Deadline` tie-breaker.
-    fn kind_key(kind: TimerKind) -> u8 {
+    /// Stable ordering key for `DeadlineKind` (whose session timer kind has no
+    /// `Ord`), used only as a `Deadline` tie-breaker.
+    fn kind_key(kind: DeadlineKind) -> u8 {
         match kind {
-            TimerKind::Tx => 0,
-            TimerKind::Detect => 1,
+            DeadlineKind::Session(TimerKind::Tx) => 0,
+            DeadlineKind::Session(TimerKind::Detect) => 1,
+            DeadlineKind::AdminDown => 2,
         }
     }
 
     struct Actor {
+        links: LinkStateFeed,
         /// `peer` metric values of every configured session, enabled or not.
         configured_peers: HashSet<String>,
         sessions: BTreeMap<IpAddr, Entry>,
+        /// Removed sessions still transmitting `AdminDown` for the remote's
+        /// detection time (RFC 5880 §6.8.16), keyed by peer so a replacement
+        /// cancels them at once. Each linger has a unique generation stamped
+        /// into its heap deadlines; stale deadlines are skipped when they fire.
+        lingering: BTreeMap<IpAddr, AdminDownLinger>,
+        /// Monotonic stamp for each new `AdminDown` linger, so deadlines left
+        /// by a retired linger cannot match a replacement linger for the same
+        /// peer.
+        next_linger_generation: u64,
         /// Allocates unique non-zero local discriminators (RFC 5880 §6.8.1).
         /// Replaces an address hash, which could collide across peers.
         discriminators: DiscriminatorAllocator,
@@ -1239,6 +1321,7 @@ mod linux {
         event_tx: &broadcast::Sender<BfdRuntimeEvent>,
         state_change_tx: &BfdStateChangeSender,
         shutdown: &CancellationToken,
+        links: LinkStateFeed,
     ) {
         let PreparedRuntime {
             single_hop,
@@ -1247,8 +1330,11 @@ mod linux {
         let ((mut rx_v4, tx_v4), (mut rx_v6, tx_v6)) = split_sockets(single_hop);
         let ((mut rx_mh_v4, tx_mh_v4), (mut rx_mh_v6, tx_mh_v6)) = split_sockets(multihop);
         let mut actor = Actor {
+            links,
             configured_peers: HashSet::new(),
             sessions: BTreeMap::new(),
+            lingering: BTreeMap::new(),
+            next_linger_generation: 0,
             discriminators: DiscriminatorAllocator::new(),
             by_discriminator: HashMap::new(),
             timers: BinaryHeap::new(),
@@ -1311,6 +1397,7 @@ mod linux {
                     actor.reconcile(&command.desired, metrics, status_tx);
                     let states = actor.sessions.values().map(|entry| {
                         state_change_tx.pending_state(entry.peer).unwrap_or(BfdStateChange {
+                            scope_permit: entry.scope_permit(),
                             revision: entry.revision, peer: entry.peer,
                             state: entry.session.state(), diagnostic: entry.last_diagnostic,
                             remote_admin_down: entry.session.remote_admin_down(), previous: None,
@@ -1408,6 +1495,7 @@ mod linux {
 
     impl Actor {
         fn start_session(&mut self, params: &BfdSessionParams, metrics: &BgpMetrics) {
+            self.lingering.remove(&params.peer);
             // A unique, non-zero, random local discriminator (RFC 5880
             // §6.8.1), so a peer cannot guess another session's from its own.
             let discr = match self.discriminators.allocate(random_discriminator) {
@@ -1436,6 +1524,7 @@ mod linux {
             };
             let entry = Entry {
                 revision: params.revision,
+                scope_owner: params.scope_id.map(|_| std::sync::Arc::new(())),
                 session,
                 peer: params.peer,
                 peer_label: params.peer_label.clone(),
@@ -1446,6 +1535,10 @@ mod linux {
                 multihop: params.multihop,
                 local_discriminator: discr,
                 last_diagnostic: Diagnostic::None,
+                tx_interval_us: None,
+                detect_mult: params.detect_mult.max(1),
+                last_tx_desired_min_tx_us: None,
+                last_tx_remote_min_rx_us: None,
                 epochs: HashMap::new(),
             };
             self.by_discriminator.insert(discr, params.peer);
@@ -1468,12 +1561,8 @@ mod linux {
             metrics: &BgpMetrics,
             status_tx: &watch::Sender<Vec<BfdStatus>>,
         ) {
-            let wanted: BTreeMap<IpAddr, &BfdSessionParams> = desired
-                .sessions
-                .iter()
-                .filter(|s| s.enabled)
-                .map(|s| (s.peer, s))
-                .collect();
+            let wanted: BTreeMap<IpAddr, &BfdSessionParams> =
+                desired.sessions.iter().map(|s| (s.peer, s)).collect();
 
             // Drain sessions no longer desired (absent or disabled).
             let stale: Vec<IpAddr> = self
@@ -1481,19 +1570,23 @@ mod linux {
                 .keys()
                 .copied()
                 .filter(|peer| {
-                    wanted
-                        .get(peer)
-                        .is_none_or(|params| self.sessions[peer].revision != params.revision)
+                    wanted.get(peer).is_none_or(|params| {
+                        !params.enabled || self.sessions[peer].revision != params.revision
+                    })
                 })
                 .collect();
             if !stale.is_empty() {
                 for peer in stale {
-                    self.admin_down_and_remove(peer, metrics);
+                    let retired = wanted.get(&peer).is_some_and(|p| p.waits_for_interface());
+                    self.admin_down_and_remove(peer, metrics, retired);
                 }
                 // Purge once before same-address replacements start: their timer
                 // epochs begin at zero and must never match a retired deadline.
-                self.timers
-                    .retain(|deadline| self.sessions.contains_key(&deadline.0.peer));
+                // Keep an AdminDown linger deadline only while its entry exists.
+                self.timers.retain(|Reverse(deadline)| match deadline.kind {
+                    DeadlineKind::Session(_) => self.sessions.contains_key(&deadline.peer),
+                    DeadlineKind::AdminDown => self.lingering.contains_key(&deadline.peer),
+                });
             }
 
             // After the retired sessions' final transitions above: a value no
@@ -1511,6 +1604,12 @@ mod linux {
 
             // Start missing sessions; refresh metadata on existing ones.
             for (peer, params) in wanted {
+                if !params.enabled {
+                    if params.waits_for_interface() {
+                        self.lingering.remove(&peer);
+                    }
+                    continue;
+                }
                 if let Some(entry) = self.sessions.get_mut(&peer) {
                     entry.strict = params.strict;
                 } else {
@@ -1527,13 +1626,15 @@ mod linux {
             // session-task crash replacement) without trusting cached state or
             // deadlocking. An actual disable→re-enable advances the revision
             // and restarts the session in Down, so strict waits for a fresh
-            // handshake. The consumer treats an ack as release-only, so
-            // re-confirming a Down (e.g. a freshly (re)started session) never
-            // tears BGP down.
+            // handshake. The consumer treats an ack as non-failing:
+            // re-confirming Up releases a withhold, while re-confirming strict
+            // Down may withhold admission and stop a handshake in progress,
+            // but it never tears an Established BGP session down.
             let acks: Vec<BfdStateChange> = self
                 .sessions
                 .values()
                 .map(|e| BfdStateChange {
+                    scope_permit: e.scope_permit(),
                     revision: e.revision,
                     peer: e.peer,
                     state: e.session.state(),
@@ -1547,19 +1648,91 @@ mod linux {
             }
         }
 
-        /// Drain one session to `AdminDown` (RFC 5880 §6.8.16 — emit the final
-        /// `AdminDown` packet so the peer goes Down promptly) and drop it.
-        fn admin_down_and_remove(&mut self, peer: IpAddr, metrics: &BgpMetrics) {
-            let actions = self
-                .sessions
-                .get_mut(&peer)
-                .map(|e| e.session.administratively_down())
-                .unwrap_or_default();
+        /// Drain one session to `AdminDown` (RFC 5880 §6.8.16) and remove it
+        /// from the active set. For a session in `Init` or `Up` with a live
+        /// negotiated Tx timer, the remote's detection window is our
+        /// `DetectMult` times max of our last transmitted `DesiredMinTx`, the
+        /// `RequiredMinRx` cached from that packet, and the remote's current
+        /// `RequiredMinRx` (a packet that raised it may not have been answered
+        /// successfully yet); if no packet has been transmitted, fall back to
+        /// the negotiated interval. The `AdminDown` packet repeats at the
+        /// greater of the negotiated interval and the current remote
+        /// `RequiredMinRx`, with normal jitter, until the window ends. If that
+        /// window is no longer than one retry interval (for example
+        /// `DetectMult` 1), extend it to two retry intervals so at least one
+        /// retry can fit before the end.
+        fn admin_down_and_remove(&mut self, peer: IpAddr, metrics: &BgpMetrics, retired: bool) {
+            let Some(entry) = self.sessions.get_mut(&peer) else {
+                return;
+            };
+            let linger = if matches!(entry.session.state(), SessionState::Init | SessionState::Up) {
+                entry.tx_interval_us.map(|tx_interval_us| {
+                    let detect_mult = u64::from(entry.detect_mult.max(1));
+                    let current_remote_min_rx_us = entry.session.remote_min_rx_interval_us();
+                    let retry_interval_us = tx_interval_us.max(current_remote_min_rx_us).max(1);
+                    let window_us = match (
+                        entry.last_tx_desired_min_tx_us,
+                        entry.last_tx_remote_min_rx_us,
+                    ) {
+                        (Some(desired_min_tx_us), Some(remote_min_rx_us)) => u64::from(
+                            desired_min_tx_us
+                                .max(remote_min_rx_us)
+                                .max(current_remote_min_rx_us),
+                        ),
+                        _ => u64::from(retry_interval_us),
+                    };
+                    let mut linger_us = detect_mult.saturating_mul(window_us);
+                    let retry_us = u64::from(retry_interval_us);
+                    if linger_us <= retry_us {
+                        linger_us = retry_us.saturating_mul(2);
+                    }
+                    (Duration::from_micros(linger_us), retry_interval_us)
+                })
+            } else {
+                None
+            };
+            let mut actions = entry.retire();
+            // Send the final packet separately: reassignment cancels the entire
+            // linger window, whereas a dropped datagram still needs retries.
+            let packet = actions
+                .extract_if(.., |a| matches!(a, Action::SendPacket(_)))
+                .next();
             self.apply(peer, actions, metrics);
-            if let Some(entry) = self.sessions.remove(&peer) {
-                // Free the discriminator and drop the demux index entry.
-                self.by_discriminator.remove(&entry.local_discriminator);
-                self.discriminators.release(entry.local_discriminator);
+            let entry = self
+                .sessions
+                .remove(&peer)
+                .expect("draining a live session");
+            self.by_discriminator.remove(&entry.local_discriminator);
+            self.discriminators.release(entry.local_discriminator);
+            let Some(Action::SendPacket(packet)) = packet else {
+                return;
+            };
+            let destination = entry.destination;
+            let multihop = entry.multihop;
+            let interface = entry.peer_interface;
+            if retired
+                || self.send_packet(peer, &interface, destination, multihop, &packet, metrics)
+                    == SendOutcome::Reassigned
+            {
+                return;
+            }
+            if let Some((duration, tx_interval_us)) = linger {
+                let now = Instant::now();
+                self.next_linger_generation = self.next_linger_generation.wrapping_add(1);
+                let generation = self.next_linger_generation;
+                self.lingering.insert(
+                    peer,
+                    AdminDownLinger {
+                        peer_interface: interface,
+                        packet,
+                        destination,
+                        multihop,
+                        tx_interval_us,
+                        end_at: now + duration,
+                        generation,
+                    },
+                );
+                self.schedule_linger(peer, now);
             }
         }
 
@@ -1628,8 +1801,8 @@ mod linux {
                 entry.session.state(),
                 entry.session.remote_admin_down(),
             );
-            self.apply(peer, actions, metrics);
-            if changed {
+            let retired = self.apply(peer, actions, metrics);
+            if changed || retired {
                 self.publish_status(status_tx);
             }
         }
@@ -1648,37 +1821,114 @@ mod linux {
                 let Some(Reverse(d)) = self.timers.pop() else {
                     break;
                 };
-                // Skip stale (cancelled or superseded) timers.
-                let Some(entry) = self.sessions.get_mut(&d.peer) else {
-                    continue;
-                };
-                if entry.epochs.get(&d.kind).copied() != Some(d.epoch) {
-                    continue;
+                match d.kind {
+                    DeadlineKind::Session(kind) => {
+                        // Skip stale (cancelled or superseded) timers.
+                        let Some(entry) = self.sessions.get_mut(&d.peer) else {
+                            continue;
+                        };
+                        if entry.epochs.get(&kind).copied() != Some(d.epoch) {
+                            continue;
+                        }
+                        let before = entry.session.state();
+                        let event = match kind {
+                            TimerKind::Tx => Event::TxTimerExpires,
+                            TimerKind::Detect => Event::DetectTimerExpires,
+                        };
+                        let actions = entry.session.handle(event);
+                        if entry.session.state() != before {
+                            any_change = true;
+                        }
+                        any_change |= self.apply(d.peer, actions, metrics);
+                    }
+                    DeadlineKind::AdminDown => {
+                        let Some(linger) = self.lingering.get(&d.peer) else {
+                            continue;
+                        };
+                        if linger.generation != d.epoch {
+                            continue;
+                        }
+                        if now >= linger.end_at {
+                            self.lingering.remove(&d.peer);
+                            continue;
+                        }
+                        if self.send_packet(
+                            d.peer,
+                            &linger.peer_interface,
+                            linger.destination,
+                            linger.multihop,
+                            &linger.packet,
+                            metrics,
+                        ) == SendOutcome::Reassigned
+                        {
+                            self.lingering.remove(&d.peer);
+                            continue;
+                        }
+                        self.schedule_linger(d.peer, now);
+                    }
                 }
-                let before = entry.session.state();
-                let event = match d.kind {
-                    TimerKind::Tx => Event::TxTimerExpires,
-                    TimerKind::Detect => Event::DetectTimerExpires,
-                };
-                let actions = entry.session.handle(event);
-                if entry.session.state() != before {
-                    any_change = true;
-                }
-                self.apply(d.peer, actions, metrics);
             }
             if any_change {
                 self.publish_status(status_tx);
             }
         }
 
+        /// Arm the next `AdminDown` retransmission for `peer`, capped at its
+        /// remote-detection-time end deadline.
+        fn schedule_linger(&mut self, peer: IpAddr, now: Instant) {
+            let (tx_interval_us, end_at, generation) = {
+                let Some(linger) = self.lingering.get(&peer) else {
+                    return;
+                };
+                (linger.tx_interval_us, linger.end_at, linger.generation)
+            };
+            let interval = self.timer_interval(TimerKind::Tx, tx_interval_us);
+            let at = (now + interval).min(end_at);
+            self.timers.push(Reverse(Deadline {
+                at,
+                peer,
+                kind: DeadlineKind::AdminDown,
+                epoch: generation,
+            }));
+        }
+
         /// A full socket drops just this datagram. Always apply the remaining
         /// actions, including the timer that schedules the next transmission.
-        fn apply(&mut self, peer: IpAddr, actions: Vec<Action>, metrics: &BgpMetrics) {
+        /// Returns whether a send retired the session on a reassigned index.
+        fn apply(&mut self, peer: IpAddr, actions: Vec<Action>, metrics: &BgpMetrics) -> bool {
+            let retired = self.apply_actions(peer, actions, metrics);
+            if retired {
+                // Stop both timers after this batch's re-arms. Report local
+                // AdminDown to the manager, but never send it on the lost link.
+                let stop = self
+                    .sessions
+                    .get_mut(&peer)
+                    .expect("active sender")
+                    .retire_reassigned();
+                self.apply_actions(peer, stop, metrics);
+            }
+            retired
+        }
+
+        fn apply_actions(
+            &mut self,
+            peer: IpAddr,
+            actions: Vec<Action>,
+            metrics: &BgpMetrics,
+        ) -> bool {
+            let mut retired = false;
             for action in actions {
                 match action {
-                    Action::SendPacket(pkt) => self.send(peer, &pkt, metrics),
+                    Action::SendPacket(pkt) => {
+                        if !retired {
+                            retired = self.send(peer, &pkt, metrics) == SendOutcome::Reassigned;
+                        }
+                    }
                     Action::StartTimer { kind, interval_us } => {
                         if let Some(entry) = self.sessions.get_mut(&peer) {
+                            if kind == TimerKind::Tx {
+                                entry.tx_interval_us = Some(interval_us);
+                            }
                             let epoch = entry.epochs.entry(kind).or_insert(0);
                             *epoch += 1;
                             let epoch = *epoch;
@@ -1686,7 +1936,7 @@ mod linux {
                             self.timers.push(Reverse(Deadline {
                                 at: Instant::now() + interval,
                                 peer,
-                                kind,
+                                kind: DeadlineKind::Session(kind),
                                 epoch,
                             }));
                             self.compact_timers();
@@ -1694,6 +1944,9 @@ mod linux {
                     }
                     Action::StopTimer { kind } => {
                         if let Some(entry) = self.sessions.get_mut(&peer) {
+                            if kind == TimerKind::Tx {
+                                entry.tx_interval_us = None;
+                            }
                             *entry.epochs.entry(kind).or_insert(0) += 1;
                         }
                     }
@@ -1746,6 +1999,7 @@ mod linux {
                         // (previous=Some(old)): the consumer may tear BGP down
                         // on a genuine Down, not just release.
                         self.state_change_tx.send(BfdStateChange {
+                            scope_permit: self.sessions[&peer].scope_permit(),
                             revision: self.sessions[&peer].revision,
                             peer,
                             state: new,
@@ -1756,6 +2010,7 @@ mod linux {
                     }
                 }
             }
+            retired
         }
 
         /// Apply jitter to transmit timers (RFC 5880 §6.8.7: 0–25% reduction).
@@ -1765,14 +2020,19 @@ mod linux {
         /// timer kind), drop them, so the heap stays within
         /// `4 × sessions + 64` under any packet rate at amortized O(1) per push.
         fn compact_timers(&mut self) {
-            if self.timers.len() <= 4 * self.sessions.len() + 64 {
+            let live = self.sessions.len() + self.lingering.len();
+            if self.timers.len() <= 4 * live + 64 {
                 return;
             }
             let sessions = &self.sessions;
-            self.timers.retain(|Reverse(deadline)| {
-                sessions
+            let lingering = &self.lingering;
+            self.timers.retain(|Reverse(deadline)| match deadline.kind {
+                DeadlineKind::Session(kind) => sessions
                     .get(&deadline.peer)
-                    .is_some_and(|entry| entry.epochs.get(&deadline.kind) == Some(&deadline.epoch))
+                    .is_some_and(|entry| entry.epochs.get(&kind) == Some(&deadline.epoch)),
+                DeadlineKind::AdminDown => lingering
+                    .get(&deadline.peer)
+                    .is_some_and(|linger| linger.generation == deadline.epoch),
             });
         }
 
@@ -1791,26 +2051,64 @@ mod linux {
             Duration::from_micros(micros.max(1))
         }
 
-        fn send(&self, peer: IpAddr, pkt: &ControlPacket, metrics: &BgpMetrics) {
+        fn send(&mut self, peer: IpAddr, pkt: &ControlPacket, metrics: &BgpMetrics) -> SendOutcome {
             let Some(entry) = self.sessions.get(&peer) else {
-                return;
+                return SendOutcome::Dropped;
             };
-            let socket = match (entry.multihop, peer.is_ipv4()) {
+            let outcome = self.send_packet(
+                peer,
+                &entry.peer_interface,
+                entry.destination,
+                entry.multihop,
+                pkt,
+                metrics,
+            );
+            if outcome == SendOutcome::Sent {
+                let entry = self
+                    .sessions
+                    .get_mut(&peer)
+                    .expect("sending for a live session");
+                entry.last_tx_desired_min_tx_us = Some(pkt.desired_min_tx_interval);
+                entry.last_tx_remote_min_rx_us = Some(entry.session.remote_min_rx_interval_us());
+            }
+            outcome
+        }
+
+        fn send_packet(
+            &self,
+            peer: IpAddr,
+            interface: &str,
+            destination: SocketAddr,
+            multihop: bool,
+            pkt: &ControlPacket,
+            metrics: &BgpMetrics,
+        ) -> SendOutcome {
+            // The monitor may already know about a rename before the manager
+            // processes it. This also covers retries and the final shutdown send.
+            if let SocketAddr::V6(addr) = destination
+                && addr.scope_id() != 0
+                && self.links.scope_reassigned(interface, addr.scope_id())
+            {
+                return SendOutcome::Reassigned;
+            }
+            let socket = match (multihop, destination.is_ipv4()) {
                 (false, true) => &self.tx_v4,
                 (false, false) => &self.tx_v6,
                 (true, true) => &self.multihop_tx_v4,
                 (true, false) => &self.multihop_tx_v6,
             };
             let Some(socket) = socket else {
-                warn!(%peer, multihop = entry.multihop, "BFD transmit skipped: no socket for the peer's address family");
-                return;
+                warn!(%peer, multihop, "BFD transmit skipped: no socket for the peer's address family");
+                return SendOutcome::Dropped;
             };
             // The same actor owns both families, both modes and all timers.
             // Never wait for one socket to become writable.
-            if let Err(error) = socket.try_send_to(&pkt.encode(), entry.destination) {
+            if let Err(error) = socket.try_send_to(&pkt.encode(), destination) {
                 metrics.record_bfd_transmit_drop();
                 debug!(%peer, %error, "BFD transmit failed");
+                return SendOutcome::Dropped;
             }
+            SendOutcome::Sent
         }
 
         fn drain(&mut self, metrics: &BgpMetrics, status_tx: &watch::Sender<Vec<BfdStatus>>) {
@@ -1819,10 +2117,25 @@ mod linux {
                 let actions = self
                     .sessions
                     .get_mut(&peer)
-                    .map(|e| e.session.administratively_down())
+                    .map(Entry::retire)
                     .unwrap_or_default();
                 self.apply(peer, actions, metrics);
             }
+            // Daemon shutdown keeps today's bounded behavior: one final
+            // AdminDown for active sessions and each lingering session, then
+            // stop without waiting out a detection time.
+            for (peer, linger) in std::mem::take(&mut self.lingering) {
+                self.send_packet(
+                    peer,
+                    &linger.peer_interface,
+                    linger.destination,
+                    linger.multihop,
+                    &linger.packet,
+                    metrics,
+                );
+            }
+            self.timers
+                .retain(|Reverse(deadline)| deadline.kind != DeadlineKind::AdminDown);
             // Clear status — the actor is gone.
             let _ = status_tx.send(Vec::new());
             info!("BFD actor drained");
@@ -2154,7 +2467,7 @@ mod linux {
     #[cfg(test)]
     mod unit {
         use super::{
-            BFD_SRC_PORT_MIN, Deadline, FamilySockets, enable_recv_ttl, kind_key,
+            BFD_SRC_PORT_MIN, Deadline, DeadlineKind, FamilySockets, enable_recv_ttl, kind_key,
             prepare_runtime_sockets, rx_socket_with, scoped_demux_target, tx_socket,
         };
         use rustbgpd_bfd::{ControlPacket, Diagnostic, SessionState, TimerKind};
@@ -2191,7 +2504,7 @@ mod linux {
             Deadline {
                 at,
                 peer: peer.parse::<IpAddr>().unwrap(),
-                kind,
+                kind: DeadlineKind::Session(kind),
                 epoch,
             }
         }
@@ -2227,8 +2540,11 @@ mod linux {
             let (event_tx, _) = broadcast::channel(8);
             let (state_change_tx, mut state_rx) = super::super::state_change_channel();
             let mut actor = Actor {
+                links: LinkStateFeed::default(),
                 configured_peers: HashSet::new(),
                 sessions: BTreeMap::new(),
+                lingering: BTreeMap::new(),
+                next_linger_generation: 0,
                 discriminators: DiscriminatorAllocator::new(),
                 by_discriminator: HashMap::new(),
                 timers: BinaryHeap::new(),
@@ -2264,7 +2580,7 @@ mod linux {
             actor.timers.push(Reverse(Deadline {
                 at: stale_at,
                 peer: first.peer,
-                kind: TimerKind::Detect,
+                kind: DeadlineKind::Session(TimerKind::Detect),
                 epoch: 1,
             }));
             let mut replacement = first;
@@ -2348,8 +2664,11 @@ mod linux {
             let (event_tx, _) = broadcast::channel(8);
             let (state_change_tx, _state_rx) = super::super::state_change_channel();
             let mut actor = Actor {
+                links: LinkStateFeed::default(),
                 configured_peers: HashSet::new(),
                 sessions: BTreeMap::new(),
+                lingering: BTreeMap::new(),
+                next_linger_generation: 0,
                 discriminators: DiscriminatorAllocator::new(),
                 by_discriminator: HashMap::new(),
                 timers: BinaryHeap::new(),
@@ -2398,6 +2717,1217 @@ mod linux {
             }
         }
 
+        async fn actor_with_receiver_params(
+            mut params: super::BfdSessionParams,
+            metrics: &rustbgpd_telemetry::BgpMetrics,
+            status_tx: &tokio::sync::watch::Sender<Vec<super::BfdStatus>>,
+        ) -> (super::Actor, std::net::UdpSocket) {
+            let receiver = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind receiver");
+            receiver
+                .set_nonblocking(true)
+                .expect("nonblocking receiver");
+            let destination = receiver.local_addr().expect("receiver address");
+            let sender = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind sender");
+            sender.set_nonblocking(true).expect("nonblocking sender");
+            let sender = tokio::net::UdpSocket::from_std(sender).expect("tokio sender");
+            sender.writable().await.expect("sender writable");
+            params.destination = destination;
+            let mut actor = socketless_actor(vec![params], metrics, status_tx);
+            actor.tx_v4 = Some(sender);
+            (actor, receiver)
+        }
+
+        async fn actor_with_receiver(
+            peer: &str,
+            metrics: &rustbgpd_telemetry::BgpMetrics,
+            status_tx: &tokio::sync::watch::Sender<Vec<super::BfdStatus>>,
+        ) -> (super::Actor, std::net::UdpSocket) {
+            actor_with_receiver_params(reload_params(peer, 1), metrics, status_tx).await
+        }
+
+        fn recv_packets(receiver: &std::net::UdpSocket) -> Vec<ControlPacket> {
+            let mut packets = Vec::new();
+            let mut buf = [0u8; 256];
+            loop {
+                match receiver.recv_from(&mut buf) {
+                    Ok((n, _)) => packets.push(
+                        ControlPacket::decode(&buf[..n]).expect("decode transmitted BFD packet"),
+                    ),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        return packets;
+                    }
+                    Err(error) => panic!("receive BFD packet: {error}"),
+                }
+            }
+        }
+
+        fn drive_session_up(
+            actor: &mut super::Actor,
+            peer: IpAddr,
+            metrics: &rustbgpd_telemetry::BgpMetrics,
+            status_tx: &tokio::sync::watch::Sender<Vec<super::BfdStatus>>,
+        ) {
+            let ours = actor.sessions[&peer].local_discriminator;
+            let packet = peer_packet(peer, ours, SessionState::Init, 300_000, 3);
+            actor.on_packet(packet, metrics, status_tx);
+            assert_eq!(
+                actor.sessions[&peer].session.state(),
+                SessionState::Up,
+                "peer packet must bring the session Up"
+            );
+        }
+
+        fn scope_snapshot(name: &str) -> std::sync::Arc<rustbgpd_transport::LinkSnapshot> {
+            scope_snapshot_at(name, 4)
+        }
+
+        fn scope_snapshot_at(
+            name: &str,
+            index: u32,
+        ) -> std::sync::Arc<rustbgpd_transport::LinkSnapshot> {
+            use rustbgpd_transport::{LinkSnapshot, LinkState};
+            use std::collections::BTreeMap;
+            std::sync::Arc::new(LinkSnapshot {
+                valid: true,
+                links: BTreeMap::from([(
+                    index,
+                    LinkState {
+                        name: name.into(),
+                        altnames: Vec::new(),
+                        admin_up: true,
+                        lower_up: true,
+                    },
+                )]),
+                ..LinkSnapshot::default()
+            })
+        }
+
+        fn scoped_loopback_params(receiver: &std::net::UdpSocket) -> super::BfdSessionParams {
+            let mut params = reload_params("fe80::2", 3);
+            params.peer_interface = "eth1".into();
+            params.scope_id = Some(4);
+            // A scoped destination with real loopback delivery, so an
+            // attempted send is observable without changing host interfaces.
+            let SocketAddr::V6(mut addr) = receiver.local_addr().unwrap() else {
+                unreachable!()
+            };
+            addr.set_scope_id(4);
+            params.destination = SocketAddr::V6(addr);
+            params
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn dequeued_up_cannot_start_strict_bgp_after_poll_retires_scope() {
+            use super::*;
+            let metrics = BgpMetrics::new();
+            let (status, _rx) = watch::channel(Vec::new());
+            let (links, rx) = watch::channel(scope_snapshot("eth1"));
+            let mut params = scoped_loopback_params(&std::net::UdpSocket::bind("[::1]:0").unwrap());
+            params.strict = true;
+            let peer = params.peer;
+            let mut actor = socketless_actor(vec![params.clone()], &metrics, &status);
+            let (tx, mut changes) = super::super::state_change_channel();
+            actor.state_change_tx = tx;
+            actor.links = LinkStateFeed::new(rx.clone(), true);
+
+            // Pause at the real FSM's Poll reply: the manager has taken Up
+            // from the channel but has not yet looked at the link snapshot.
+            let entry = actor.sessions.get_mut(&peer).unwrap();
+            let mut poll = peer_packet(
+                peer,
+                entry.local_discriminator,
+                SessionState::Init,
+                300_000,
+                3,
+            )
+            .packet;
+            poll.poll = true;
+            let mut actions = entry.session.handle(Event::PacketReceived(poll));
+            let reply = actions.pop().unwrap();
+            assert!(matches!(&reply, Action::SendPacket(pkt) if pkt.final_bit));
+            actor.apply(peer, actions, &metrics);
+            let up = changes.try_recv().unwrap();
+            assert_eq!(up.state, SessionState::Up);
+            crate::peer_manager::PeerManager::test_dequeued_bfd_up(params, rx, changes, up, || {
+                links.send_replace(scope_snapshot("other"));
+                assert!(actor.apply_actions(peer, vec![reply], &metrics));
+                let stop = actor.sessions.get_mut(&peer).unwrap().retire_reassigned();
+                assert_eq!(
+                    actor.sessions[&peer].session.state(),
+                    SessionState::AdminDown
+                );
+                links.send_replace(scope_snapshot("eth1"));
+                // Pause after retirement, before publishing the resulting actions.
+                move || {
+                    actor.apply_actions(peer, stop, &metrics);
+                }
+            })
+            .await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn conflicting_kernel_scope_does_not_repeat_retirement() {
+            use super::*;
+            let metrics = BgpMetrics::new();
+            let (status, _rx) = watch::channel(Vec::new());
+            let index = LinkStateFeed::default().resolve_interface("lo").unwrap();
+            let mut params = reload_params("fe80::2", 3);
+            params.strict = true;
+            params.peer_interface = "lo".into();
+            params.scope_id = Some(index);
+            params.destination =
+                super::super::bfd_destination(params.peer, Some(index), false).unwrap();
+            let peer = params.peer;
+            let mut actor = socketless_actor(vec![params.clone()], &metrics, &status);
+            let (tx, changes) = super::super::state_change_channel();
+            actor.state_change_tx = tx;
+            let (links, rx) = watch::channel(scope_snapshot_at("other", index));
+            actor.links = LinkStateFeed::new(rx, true);
+            tokio::time::advance(Duration::from_secs(1)).await;
+            actor.fire_due_timers(&metrics, &status);
+            assert_eq!(
+                actor.sessions[&peer].session.state(),
+                SessionState::AdminDown
+            );
+
+            crate::peer_manager::PeerManager::test_conflicting_bfd_scope(
+                params,
+                links,
+                changes,
+                |desired| {
+                    if let Some(config) = desired {
+                        actor.reconcile(config, &metrics, &status);
+                    } else {
+                        actor.fire_due_timers(&metrics, &status);
+                    }
+                    actor.state_change_tx.pending_state(peer)
+                },
+            )
+            .await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn coalesced_rename_back_restarts_transmission_on_the_same_index() {
+            use super::*;
+            let metrics = BgpMetrics::new();
+            let (status, _rx) = watch::channel(Vec::new());
+            let (links, rx) = watch::channel(scope_snapshot("eth1"));
+            let receiver = std::net::UdpSocket::bind("[::1]:0").unwrap();
+            receiver.set_nonblocking(true).unwrap();
+            let mut params = scoped_loopback_params(&receiver);
+            params.strict = true;
+            let mut actor = socketless_actor(vec![params.clone()], &metrics, &status);
+            let (tx, mut changes) = super::super::state_change_channel();
+            actor.state_change_tx = tx;
+            actor.links = LinkStateFeed::new(rx.clone(), true);
+            let sender = loopback_family_sockets(true).unwrap().tx;
+            sender.writable().await.unwrap();
+            actor.tx_v6 = Some(sender);
+
+            // Only the actor sees the intervening name. Even a same-revision
+            // reconcile before the manager reads the change must preserve it.
+            links.send_replace(scope_snapshot("other"));
+            tokio::time::advance(Duration::from_secs(1)).await;
+            actor.fire_due_timers(&metrics, &status);
+            assert_eq!(recv_packets(&receiver), []);
+            links.send_replace(scope_snapshot("eth1"));
+            actor.reconcile(
+                &BfdRuntimeConfig {
+                    sessions: vec![params.clone()],
+                },
+                &metrics,
+                &status,
+            );
+            let retired = changes.try_recv().unwrap();
+            assert_eq!(retired.state, SessionState::AdminDown);
+            crate::peer_manager::PeerManager::test_recover_bfd_scope(rx, retired, |mut command| {
+                let replacement = &mut command.desired.sessions[0];
+                assert_ne!(replacement.revision, params.revision);
+                assert_eq!(replacement.scope_id, Some(4));
+                // Route the scoped datagram to our loopback receiver.
+                replacement.destination = params.destination;
+                actor.reconcile(&command.desired, &metrics, &status);
+                command
+                    .reply
+                    .send(vec![changes.try_recv().unwrap()])
+                    .unwrap();
+            })
+            .await;
+
+            assert!(recv_packets(&receiver).is_empty(), "no old AdminDown");
+            tokio::time::advance(Duration::from_secs(1)).await;
+            actor.fire_due_timers(&metrics, &status);
+            assert_eq!(recv_packets(&receiver)[0].state, SessionState::Down);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn reassigned_scope_silences_active_and_lingering_transmissions() {
+            use super::*;
+            use std::sync::Arc;
+            #[derive(Debug)]
+            enum Case {
+                Active,
+                Lingering,
+                RemoveOnRename,
+                RemoveAfterInvalidation,
+                Waiting,
+                Replace,
+            }
+            use Case::*;
+            for case in [
+                Active,
+                Lingering,
+                RemoveOnRename,
+                RemoveAfterInvalidation,
+                Waiting,
+                Replace,
+            ] {
+                let metrics = BgpMetrics::new();
+                let (status_tx, _rx) = watch::channel(Vec::new());
+                let (links, rx) = watch::channel(scope_snapshot("eth1"));
+                let receiver = std::net::UdpSocket::bind("[::1]:0").unwrap();
+                receiver.set_nonblocking(true).unwrap();
+                let sender = loopback_family_sockets(true).unwrap().tx;
+                sender.writable().await.unwrap();
+                let mut params = scoped_loopback_params(&receiver);
+                let peer = params.peer;
+                let mut actor = socketless_actor(vec![params.clone()], &metrics, &status_tx);
+                actor.links = LinkStateFeed::new(rx, true);
+                actor.tx_v6 = Some(sender);
+                let mut packet = peer_packet(
+                    peer,
+                    actor.sessions[&peer].local_discriminator,
+                    SessionState::Init,
+                    300_000,
+                    3,
+                );
+                packet.ifindex = Some(4);
+                actor.on_packet(packet, &metrics, &status_tx);
+                assert_eq!(actor.sessions[&peer].session.state(), SessionState::Up);
+                tokio::time::advance(Duration::from_millis(300)).await;
+                actor.fire_due_timers(&metrics, &status_tx);
+                assert!(!recv_packets(&receiver).is_empty(), "live scope sends");
+                if matches!(case, Lingering) {
+                    actor.reconcile(&BfdRuntimeConfig::default(), &metrics, &status_tx);
+                    assert_eq!(recv_packets(&receiver)[0].state, SessionState::AdminDown);
+                    assert!(actor.lingering.contains_key(&peer));
+                }
+                links.send_replace(scope_snapshot("other"));
+                if matches!(case, RemoveOnRename) {
+                    actor.reconcile(&BfdRuntimeConfig::default(), &metrics, &status_tx);
+                    links.send_replace(Arc::default());
+                }
+                tokio::time::advance(Duration::from_millis(300)).await;
+                actor.fire_due_timers(&metrics, &status_tx);
+                assert!(
+                    recv_packets(&receiver).is_empty(),
+                    "timer sent after reassignment"
+                );
+                // An overrun can invalidate the snapshot after the first suppressed
+                // retry. Neither another retry nor shutdown may reuse the index.
+                links.send_replace(Arc::default());
+                match case {
+                    Active | Lingering | RemoveOnRename => {
+                        tokio::time::advance(Duration::from_millis(300)).await;
+                        actor.fire_due_timers(&metrics, &status_tx);
+                    }
+                    RemoveAfterInvalidation => {
+                        actor.reconcile(&BfdRuntimeConfig::default(), &metrics, &status_tx);
+                        assert!(!actor.lingering.contains_key(&peer));
+                    }
+                    Waiting | Replace => {
+                        if matches!(case, Waiting) {
+                            params.scope_id = Some(super::super::WAITING_INTERFACE_SCOPE);
+                            params.enabled = false;
+                        } else {
+                            links.send_replace(scope_snapshot("eth1"));
+                        }
+                        params.revision += 1;
+                        let desired = BfdRuntimeConfig {
+                            sessions: vec![params],
+                        };
+                        actor.reconcile(&desired, &metrics, &status_tx);
+                        assert!(!actor.lingering.contains_key(&peer));
+                        if matches!(case, Replace) {
+                            assert!(recv_packets(&receiver).is_empty(), "old revision sent");
+                            tokio::time::advance(Duration::from_secs(1)).await;
+                            actor.fire_due_timers(&metrics, &status_tx);
+                            assert_eq!(recv_packets(&receiver)[0].state, SessionState::Down);
+                            continue;
+                        }
+                        assert!(!actor.sessions.contains_key(&peer));
+                    }
+                }
+                let retries = recv_packets(&receiver).len();
+                actor.drain(&metrics, &status_tx);
+                let final_sends = recv_packets(&receiver).len();
+                assert_eq!((retries, final_sends), (0, 0), "{case:?} sent again");
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn admin_down_linger_repeats_after_first_packet_is_lost() {
+            use super::*;
+            let metrics = rustbgpd_telemetry::BgpMetrics::new();
+            let (status_tx, _status_rx) = tokio::sync::watch::channel(Vec::new());
+            let peer: IpAddr = "127.0.0.2".parse().unwrap();
+            let (mut actor, receiver) =
+                actor_with_receiver("127.0.0.2", &metrics, &status_tx).await;
+            drive_session_up(&mut actor, peer, &metrics, &status_tx);
+            actor.reconcile(
+                &BfdRuntimeConfig {
+                    sessions: Vec::new(),
+                },
+                &metrics,
+                &status_tx,
+            );
+            let first = recv_packets(&receiver);
+            assert_eq!(first.len(), 1, "removal sends one AdminDown immediately");
+            assert_eq!(
+                (first[0].state, first[0].diagnostic),
+                (SessionState::AdminDown, Diagnostic::AdministrativelyDown)
+            );
+            // The first AdminDown is dropped; a retry must arrive inside one
+            // detection time (3 x 300 ms).
+            tokio::time::advance(std::time::Duration::from_millis(300)).await;
+            actor.fire_due_timers(&metrics, &status_tx);
+            let retry = recv_packets(&receiver);
+            assert!(
+                !retry.is_empty(),
+                "AdminDown must repeat within one detection time"
+            );
+            assert!(retry.iter().all(|packet| {
+                packet.state == SessionState::AdminDown
+                    && packet.diagnostic == Diagnostic::AdministrativelyDown
+            }));
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn readding_session_during_admin_down_linger_cancels_it() {
+            use super::*;
+            let metrics = rustbgpd_telemetry::BgpMetrics::new();
+            let (status_tx, _status_rx) = tokio::sync::watch::channel(Vec::new());
+            let peer: IpAddr = "127.0.0.2".parse().unwrap();
+            let (mut actor, receiver) =
+                actor_with_receiver("127.0.0.2", &metrics, &status_tx).await;
+            drive_session_up(&mut actor, peer, &metrics, &status_tx);
+            actor.reconcile(
+                &BfdRuntimeConfig {
+                    sessions: Vec::new(),
+                },
+                &metrics,
+                &status_tx,
+            );
+            assert_eq!(recv_packets(&receiver).len(), 1, "initial AdminDown");
+            tokio::time::advance(std::time::Duration::from_millis(300)).await;
+            actor.fire_due_timers(&metrics, &status_tx);
+            assert!(
+                !recv_packets(&receiver).is_empty(),
+                "linger must be active before re-adding"
+            );
+
+            let mut replacement = reload_params("127.0.0.2", 2);
+            replacement.destination = receiver.local_addr().unwrap();
+            actor.reconcile(
+                &BfdRuntimeConfig {
+                    sessions: vec![replacement],
+                },
+                &metrics,
+                &status_tx,
+            );
+            assert_eq!(actor.sessions[&peer].revision, 2);
+            assert_eq!(actor.sessions[&peer].session.state(), SessionState::Down);
+            assert_eq!(actor.sessions[&peer].last_diagnostic, Diagnostic::None);
+            assert!(
+                recv_packets(&receiver).is_empty(),
+                "re-adding must not send a packet immediately"
+            );
+            let status = status_tx.borrow();
+            assert_eq!(status.len(), 1);
+            assert_eq!(status[0].state, SessionState::Down);
+            drop(status);
+
+            tokio::time::advance(std::time::Duration::from_millis(300)).await;
+            actor.fire_due_timers(&metrics, &status_tx);
+            assert!(
+                recv_packets(&receiver).is_empty(),
+                "the old linger timer must be cancelled by the new session"
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn admin_down_linger_stops_after_one_detection_time() {
+            use super::*;
+            let metrics = rustbgpd_telemetry::BgpMetrics::new();
+            let (status_tx, _status_rx) = tokio::sync::watch::channel(Vec::new());
+            let peer: IpAddr = "127.0.0.2".parse().unwrap();
+            let (mut actor, receiver) =
+                actor_with_receiver("127.0.0.2", &metrics, &status_tx).await;
+            drive_session_up(&mut actor, peer, &metrics, &status_tx);
+            actor.reconcile(
+                &BfdRuntimeConfig {
+                    sessions: Vec::new(),
+                },
+                &metrics,
+                &status_tx,
+            );
+            assert_eq!(recv_packets(&receiver).len(), 1, "initial AdminDown");
+
+            let detect_mult = 3;
+            let detection_time = std::time::Duration::from_millis(900);
+            let last_third = detection_time * 2 / 3;
+            let mut before_end = 0;
+            let mut last_third_retries = 0;
+            let mut after_end = 0;
+            for tick in 1..=150u64 {
+                tokio::time::advance(std::time::Duration::from_millis(10)).await;
+                actor.fire_due_timers(&metrics, &status_tx);
+                let elapsed = std::time::Duration::from_millis(tick * 10);
+                let packets = recv_packets(&receiver);
+                if elapsed < detection_time {
+                    before_end += packets.len();
+                    if elapsed > last_third {
+                        last_third_retries += packets.len();
+                    }
+                } else {
+                    after_end += packets.len();
+                }
+            }
+            assert!(
+                before_end >= detect_mult - 1 && before_end <= detect_mult,
+                "AdminDown retries {before_end} outside one jitter step of detect_mult {detect_mult}"
+            );
+            assert!(
+                last_third_retries > 0,
+                "AdminDown must keep retrying into the last third of the linger"
+            );
+            assert_eq!(after_end, 0, "AdminDown must stop after one detection time");
+        }
+
+        /// The remote computes its detection window from our last transmitted
+        /// packet: here the Init packet advertised a 1000 ms `DesiredMinTx`
+        /// before Init->Up lowered our Tx timer to 300 ms. Removing the
+        /// session before the first Up packet must still linger for the
+        /// remote's 3000 ms window, not the 900 ms local interval.
+        #[tokio::test(start_paused = true)]
+        async fn admin_down_linger_covers_last_transmitted_interval_before_first_up() {
+            use super::*;
+            let metrics = rustbgpd_telemetry::BgpMetrics::new();
+            let (status_tx, _status_rx) = tokio::sync::watch::channel(Vec::new());
+            let peer: IpAddr = "127.0.0.2".parse().unwrap();
+            let (mut actor, receiver) =
+                actor_with_receiver("127.0.0.2", &metrics, &status_tx).await;
+            let ours = actor.sessions[&peer].local_discriminator;
+
+            // A Down packet moves us to Init; the slow Tx timer then actually
+            // transmits our Init packet advertising 1000 ms DesiredMinTx.
+            actor.on_packet(
+                peer_packet(peer, 0, SessionState::Down, 1_000_000, 3),
+                &metrics,
+                &status_tx,
+            );
+            assert_eq!(actor.sessions[&peer].session.state(), SessionState::Init);
+            tokio::time::advance(std::time::Duration::from_millis(1_000)).await;
+            actor.fire_due_timers(&metrics, &status_tx);
+            let transmitted = recv_packets(&receiver);
+            assert_eq!(transmitted.len(), 1, "one Init packet transmitted");
+            assert_eq!(transmitted[0].state, SessionState::Init);
+            assert_eq!(transmitted[0].desired_min_tx_interval, 1_000_000);
+
+            // Peer Init brings us Up and arms the 300 ms Tx timer, but the
+            // first Up packet has not been transmitted when removal happens.
+            actor.on_packet(
+                peer_packet(peer, ours, SessionState::Init, 300_000, 3),
+                &metrics,
+                &status_tx,
+            );
+            assert_eq!(actor.sessions[&peer].session.state(), SessionState::Up);
+            assert_eq!(
+                recv_packets(&receiver).len(),
+                0,
+                "first Up packet has not been transmitted yet"
+            );
+
+            let (mut remote, _) = Session::new(SessionConfig {
+                local_discriminator: 0xdead,
+                desired_min_tx_interval_us: 300_000,
+                required_min_rx_interval_us: 300_000,
+                detect_mult: 3,
+            })
+            .expect("remote session config");
+            let _ = remote.handle(Event::PacketReceived(transmitted[0].clone()));
+            assert_eq!(remote.state(), SessionState::Up);
+
+            actor.reconcile(
+                &BfdRuntimeConfig {
+                    sessions: Vec::new(),
+                },
+                &metrics,
+                &status_tx,
+            );
+            let dropped = recv_packets(&receiver);
+            assert_eq!(dropped.len(), 1, "first AdminDown is dropped");
+            assert_eq!(dropped[0].state, SessionState::AdminDown);
+
+            let old_linger = std::time::Duration::from_millis(900);
+            let remote_detect = std::time::Duration::from_millis(3_000);
+            let mut retries = 0;
+            let mut past_old_linger = 0;
+            let mut at_or_after_remote_detect = 0;
+            let mut admin_down_at = None;
+            for tick in 1..=400u64 {
+                tokio::time::advance(std::time::Duration::from_millis(10)).await;
+                actor.fire_due_timers(&metrics, &status_tx);
+                let elapsed = std::time::Duration::from_millis(tick * 10);
+                let packets = recv_packets(&receiver);
+                retries += packets.len();
+                if elapsed > old_linger {
+                    past_old_linger += packets.len();
+                }
+                if elapsed >= remote_detect {
+                    at_or_after_remote_detect += packets.len();
+                }
+                for packet in packets {
+                    let _ = remote.handle(Event::PacketReceived(packet));
+                    if remote.state() == SessionState::Down && remote.remote_admin_down() {
+                        admin_down_at = Some(elapsed);
+                    }
+                }
+            }
+            assert!(
+                past_old_linger > 0,
+                "retries must continue past the 900 ms negotiated interval window"
+            );
+            assert!(
+                retries > 3,
+                "retries {retries} must span the remote's 3000 ms window"
+            );
+            assert_eq!(
+                at_or_after_remote_detect, 0,
+                "AdminDown must stop at the remote's 3000 ms detection window"
+            );
+            let seen = admin_down_at.expect("remote never received a surviving AdminDown retry");
+            assert!(
+                seen < remote_detect,
+                "remote observed AdminDown at {seen:?}, after its {remote_detect:?} window"
+            );
+        }
+
+        /// Local Tx 1000 ms, local mult 3, remote Tx 300 ms, remote mult 2:
+        /// our detection time is 600 ms, the remote's is 3000 ms. A lost
+        /// first `AdminDown` must retry past 600 ms and stop after 3000 ms.
+        #[tokio::test(start_paused = true)]
+        async fn asymmetric_admin_down_linger_covers_remote_detection_time() {
+            use super::*;
+            let metrics = rustbgpd_telemetry::BgpMetrics::new();
+            let (status_tx, _status_rx) = tokio::sync::watch::channel(Vec::new());
+            let peer: IpAddr = "127.0.0.2".parse().unwrap();
+            let mut params = reload_params("127.0.0.2", 1);
+            params.desired_min_tx_us = 1_000_000;
+            params.required_min_rx_us = 300_000;
+            params.detect_mult = 3;
+            let (mut actor, receiver) =
+                actor_with_receiver_params(params, &metrics, &status_tx).await;
+            let ours = actor.sessions[&peer].local_discriminator;
+            let packet = peer_packet(peer, ours, SessionState::Init, 300_000, 2);
+            actor.on_packet(packet, &metrics, &status_tx);
+            assert_eq!(actor.sessions[&peer].session.state(), SessionState::Up);
+
+            actor.reconcile(
+                &BfdRuntimeConfig {
+                    sessions: Vec::new(),
+                },
+                &metrics,
+                &status_tx,
+            );
+            assert_eq!(recv_packets(&receiver).len(), 1, "initial AdminDown");
+
+            let local_detect = std::time::Duration::from_millis(600);
+            let remote_detect = std::time::Duration::from_millis(3_000);
+            let mut retries = 0;
+            let mut after_local_detect = 0;
+            let mut last_third_retries = 0;
+            let mut at_or_after_remote_detect = 0;
+            for tick in 1..=400u64 {
+                tokio::time::advance(std::time::Duration::from_millis(10)).await;
+                actor.fire_due_timers(&metrics, &status_tx);
+                let elapsed = std::time::Duration::from_millis(tick * 10);
+                let packets = recv_packets(&receiver);
+                retries += packets.len();
+                if elapsed > local_detect {
+                    after_local_detect += packets.len();
+                }
+                if elapsed > remote_detect * 2 / 3 {
+                    last_third_retries += packets.len();
+                }
+                if elapsed >= remote_detect {
+                    at_or_after_remote_detect += packets.len();
+                }
+            }
+            assert_eq!(
+                after_local_detect, retries,
+                "first retry must not stop at our 600 ms local detection time"
+            );
+            assert!(
+                (2..=3).contains(&retries),
+                "retries {retries} outside one jitter step of DetectMult 3"
+            );
+            assert!(
+                last_third_retries > 0,
+                "linger must include a retry in the last third of the remote window"
+            );
+            assert_eq!(
+                at_or_after_remote_detect, 0,
+                "AdminDown must stop at the remote's 3000 ms detection time"
+            );
+        }
+
+        /// A receiving BFD FSM that drops the first `AdminDown` must still see
+        /// a later retry and move to remote `AdminDown` before its own 3000 ms
+        /// detection timer expires.
+        #[tokio::test(start_paused = true)]
+        async fn admin_down_retry_reaches_remote_fsm_before_detection_expiry() {
+            use super::*;
+            let metrics = rustbgpd_telemetry::BgpMetrics::new();
+            let (status_tx, _status_rx) = tokio::sync::watch::channel(Vec::new());
+            let peer: IpAddr = "127.0.0.2".parse().unwrap();
+            let mut params = reload_params("127.0.0.2", 1);
+            params.desired_min_tx_us = 1_000_000;
+            params.required_min_rx_us = 300_000;
+            params.detect_mult = 3;
+            let (mut actor, receiver) =
+                actor_with_receiver_params(params, &metrics, &status_tx).await;
+            let ours = actor.sessions[&peer].local_discriminator;
+            let packet = peer_packet(peer, ours, SessionState::Init, 300_000, 2);
+            actor.on_packet(packet, &metrics, &status_tx);
+            assert_eq!(actor.sessions[&peer].session.state(), SessionState::Up);
+
+            let (mut remote, _) = Session::new(SessionConfig {
+                local_discriminator: 0xdead,
+                desired_min_tx_interval_us: 300_000,
+                required_min_rx_interval_us: 300_000,
+                detect_mult: 2,
+            })
+            .expect("remote session config");
+            let from_local = ControlPacket {
+                diagnostic: Diagnostic::None,
+                state: SessionState::Init,
+                poll: false,
+                final_bit: false,
+                control_plane_independent: false,
+                auth_present: false,
+                demand: false,
+                multipoint: false,
+                detect_mult: 3,
+                my_discriminator: ours,
+                your_discriminator: 0xdead,
+                desired_min_tx_interval: 1_000_000,
+                required_min_rx_interval: 300_000,
+                required_min_echo_rx_interval: 0,
+            };
+            let _ = remote.handle(Event::PacketReceived(from_local));
+            assert_eq!(remote.state(), SessionState::Up);
+
+            actor.reconcile(
+                &BfdRuntimeConfig {
+                    sessions: Vec::new(),
+                },
+                &metrics,
+                &status_tx,
+            );
+            let dropped = recv_packets(&receiver);
+            assert_eq!(dropped.len(), 1, "first AdminDown is dropped");
+            assert_eq!(dropped[0].state, SessionState::AdminDown);
+
+            let remote_detect = std::time::Duration::from_millis(3_000);
+            let mut admin_down_at = None;
+            for tick in 1..=400u64 {
+                tokio::time::advance(std::time::Duration::from_millis(10)).await;
+                actor.fire_due_timers(&metrics, &status_tx);
+                let elapsed = std::time::Duration::from_millis(tick * 10);
+                for packet in recv_packets(&receiver) {
+                    let _ = remote.handle(Event::PacketReceived(packet));
+                    if remote.state() == SessionState::Down && remote.remote_admin_down() {
+                        admin_down_at = Some(elapsed);
+                    }
+                }
+                if admin_down_at.is_some() {
+                    break;
+                }
+            }
+            let seen = admin_down_at.expect("remote never received a surviving AdminDown retry");
+            assert!(
+                seen < remote_detect,
+                "remote observed AdminDown at {seen:?}, after its {remote_detect:?} window"
+            );
+        }
+
+        /// A Down packet sent before the peer is heard caches a 1 us remote
+        /// `RequiredMinRx`. If the peer's Init then raises it to 5 s and the
+        /// session is removed before our next transmit, the linger window and
+        /// retry cadence must use the newly learned value, not the stale
+        /// cached one.
+        #[tokio::test(start_paused = true)]
+        async fn admin_down_linger_uses_remote_min_rx_learned_after_bootstrap_down() {
+            use super::*;
+            let metrics = rustbgpd_telemetry::BgpMetrics::new();
+            let (status_tx, _status_rx) = tokio::sync::watch::channel(Vec::new());
+            let peer: IpAddr = "127.0.0.2".parse().unwrap();
+            let mut params = reload_params("127.0.0.2", 1);
+            params.desired_min_tx_us = 300_000;
+            params.required_min_rx_us = 300_000;
+            params.detect_mult = 3;
+            let (mut actor, receiver) =
+                actor_with_receiver_params(params, &metrics, &status_tx).await;
+            let ours = actor.sessions[&peer].local_discriminator;
+
+            tokio::time::advance(std::time::Duration::from_millis(1_000)).await;
+            actor.fire_due_timers(&metrics, &status_tx);
+            let bootstrap = recv_packets(&receiver);
+            assert_eq!(bootstrap.len(), 1, "initial bootstrap Down packet");
+            assert_eq!(bootstrap[0].state, SessionState::Down);
+            assert_eq!(
+                actor.sessions[&peer].last_tx_remote_min_rx_us,
+                Some(1),
+                "bootstrap packet cached the initial 1 us remote RequiredMinRx"
+            );
+
+            let (mut remote, _) = Session::new(SessionConfig {
+                local_discriminator: 0xdead,
+                desired_min_tx_interval_us: 300_000,
+                required_min_rx_interval_us: 5_000_000,
+                detect_mult: 3,
+            })
+            .expect("remote session config");
+            let _ = remote.handle(Event::PacketReceived(bootstrap[0].clone()));
+            assert_eq!(remote.state(), SessionState::Init);
+
+            let mut init = peer_packet(peer, ours, SessionState::Init, 300_000, 3);
+            init.packet.required_min_rx_interval = 5_000_000;
+            actor.on_packet(init, &metrics, &status_tx);
+            assert_eq!(actor.sessions[&peer].session.state(), SessionState::Up);
+            assert_eq!(
+                actor.sessions[&peer].tx_interval_us,
+                Some(5_000_000),
+                "Init raises the negotiated Tx interval to the peer's 5 s RequiredMinRx"
+            );
+
+            actor.reconcile(
+                &BfdRuntimeConfig {
+                    sessions: Vec::new(),
+                },
+                &metrics,
+                &status_tx,
+            );
+            let dropped = recv_packets(&receiver);
+            assert_eq!(dropped.len(), 1, "first AdminDown is dropped");
+            assert_eq!(dropped[0].state, SessionState::AdminDown);
+
+            let remote_detect = std::time::Duration::from_secs(15);
+            let linger_window = std::time::Duration::from_secs(15);
+            let mut retries_before_end = 0;
+            let mut at_or_after_end = 0;
+            let mut admin_down_at = None;
+            for tick in 1..=1_600u64 {
+                tokio::time::advance(std::time::Duration::from_millis(10)).await;
+                actor.fire_due_timers(&metrics, &status_tx);
+                let elapsed = std::time::Duration::from_millis(tick * 10);
+                for packet in recv_packets(&receiver) {
+                    assert_eq!(packet.state, SessionState::AdminDown);
+                    if elapsed < linger_window {
+                        retries_before_end += 1;
+                    } else {
+                        at_or_after_end += 1;
+                    }
+                    let _ = remote.handle(Event::PacketReceived(packet));
+                    if remote.state() == SessionState::Down && remote.remote_admin_down() {
+                        admin_down_at = Some((admin_down_at.unwrap_or(elapsed)).min(elapsed));
+                    }
+                }
+            }
+            assert!(
+                retries_before_end > 0,
+                "AdminDown retry must fit inside the remote's 15 s detection window"
+            );
+            assert_eq!(
+                at_or_after_end, 0,
+                "AdminDown linger must stop at the 15 s remote detection window"
+            );
+            let seen = admin_down_at.expect("remote never received a surviving AdminDown retry");
+            assert!(
+                seen < remote_detect,
+                "remote observed AdminDown at {seen:?}, after its {remote_detect:?} window"
+            );
+        }
+
+        /// A peer Poll raises `RequiredMinRx` to 5 s while our Final reply cannot
+        /// be sent, so the last successfully transmitted packet cached only
+        /// 300 ms. Removing the session before another successful send must
+        /// still use the current 5 s `RequiredMinRx` for both the linger window
+        /// and retry cadence.
+        #[tokio::test(start_paused = true)]
+        async fn admin_down_linger_covers_poll_interval_after_failed_final() {
+            use super::*;
+            let metrics = rustbgpd_telemetry::BgpMetrics::new();
+            let (status_tx, _status_rx) = tokio::sync::watch::channel(Vec::new());
+            let peer: IpAddr = "127.0.0.2".parse().unwrap();
+            let mut params = reload_params("127.0.0.2", 1);
+            params.desired_min_tx_us = 300_000;
+            params.required_min_rx_us = 300_000;
+            params.detect_mult = 3;
+            let (mut actor, receiver) =
+                actor_with_receiver_params(params, &metrics, &status_tx).await;
+            let ours = actor.sessions[&peer].local_discriminator;
+
+            tokio::time::advance(std::time::Duration::from_millis(1_000)).await;
+            actor.fire_due_timers(&metrics, &status_tx);
+            let bootstrap = recv_packets(&receiver);
+            assert_eq!(bootstrap.len(), 1, "initial bootstrap Down packet");
+
+            let (mut remote, _) = Session::new(SessionConfig {
+                local_discriminator: 0xdead,
+                desired_min_tx_interval_us: 300_000,
+                required_min_rx_interval_us: 5_000_000,
+                detect_mult: 3,
+            })
+            .expect("remote session config");
+            let _ = remote.handle(Event::PacketReceived(bootstrap[0].clone()));
+
+            let init = peer_packet(peer, ours, SessionState::Init, 300_000, 3);
+            actor.on_packet(init, &metrics, &status_tx);
+            assert_eq!(actor.sessions[&peer].session.state(), SessionState::Up);
+            tokio::time::advance(std::time::Duration::from_millis(300)).await;
+            actor.fire_due_timers(&metrics, &status_tx);
+            let up = recv_packets(&receiver);
+            assert_eq!(up.len(), 1, "first Up packet");
+            assert_eq!(up[0].state, SessionState::Up);
+            let _ = remote.handle(Event::PacketReceived(up[0].clone()));
+            assert_eq!(remote.state(), SessionState::Up);
+            assert_eq!(
+                actor.sessions[&peer].last_tx_remote_min_rx_us,
+                Some(300_000),
+                "last successful Up packet cached 300 ms RequiredMinRx"
+            );
+
+            let mut poll = peer_packet(peer, ours, SessionState::Up, 300_000, 3);
+            poll.packet.poll = true;
+            poll.packet.required_min_rx_interval = 5_000_000;
+            let tx = actor.tx_v4.take();
+            actor.on_packet(poll, &metrics, &status_tx);
+            actor.tx_v4 = tx;
+            assert_eq!(
+                actor.sessions[&peer].tx_interval_us,
+                Some(5_000_000),
+                "Poll raises the negotiated Tx interval to 5 s"
+            );
+            assert_eq!(
+                actor.sessions[&peer].last_tx_remote_min_rx_us,
+                Some(300_000),
+                "failed Final must leave the cached RequiredMinRx at 300 ms"
+            );
+
+            actor.reconcile(
+                &BfdRuntimeConfig {
+                    sessions: Vec::new(),
+                },
+                &metrics,
+                &status_tx,
+            );
+            let dropped = recv_packets(&receiver);
+            assert_eq!(dropped.len(), 1, "first AdminDown is dropped");
+            assert_eq!(dropped[0].state, SessionState::AdminDown);
+
+            let remote_detect = std::time::Duration::from_secs(15);
+            let linger_window = std::time::Duration::from_secs(15);
+            let mut retries_before_end = 0;
+            let mut at_or_after_end = 0;
+            let mut admin_down_at = None;
+            for tick in 1..=1_600u64 {
+                tokio::time::advance(std::time::Duration::from_millis(10)).await;
+                actor.fire_due_timers(&metrics, &status_tx);
+                let elapsed = std::time::Duration::from_millis(tick * 10);
+                for packet in recv_packets(&receiver) {
+                    assert_eq!(packet.state, SessionState::AdminDown);
+                    if elapsed < linger_window {
+                        retries_before_end += 1;
+                    } else {
+                        at_or_after_end += 1;
+                    }
+                    let _ = remote.handle(Event::PacketReceived(packet));
+                    if remote.state() == SessionState::Down && remote.remote_admin_down() {
+                        admin_down_at = Some((admin_down_at.unwrap_or(elapsed)).min(elapsed));
+                    }
+                }
+            }
+            assert!(
+                retries_before_end > 0,
+                "AdminDown retry must fit inside the remote's 15 s detection window"
+            );
+            assert_eq!(
+                at_or_after_end, 0,
+                "AdminDown linger must stop at the 15 s remote detection window"
+            );
+            let seen = admin_down_at.expect("remote never received a surviving AdminDown retry");
+            assert!(
+                seen < remote_detect,
+                "remote observed AdminDown at {seen:?}, after its {remote_detect:?} window"
+            );
+        }
+
+        /// With `DetectMult` 1, the remote detection window equals one retry
+        /// interval. The linger must extend itself to cover at least one
+        /// retry rather than expiring on the first scheduled retransmission.
+        #[tokio::test(start_paused = true)]
+        async fn admin_down_linger_extends_window_when_one_retry_cannot_fit() {
+            use super::*;
+            let metrics = rustbgpd_telemetry::BgpMetrics::new();
+            let (status_tx, _status_rx) = tokio::sync::watch::channel(Vec::new());
+            let peer: IpAddr = "127.0.0.2".parse().unwrap();
+            let mut params = reload_params("127.0.0.2", 1);
+            params.desired_min_tx_us = 5_000_000;
+            params.required_min_rx_us = 300_000;
+            params.detect_mult = 1;
+            let (mut actor, receiver) =
+                actor_with_receiver_params(params, &metrics, &status_tx).await;
+            let ours = actor.sessions[&peer].local_discriminator;
+
+            let mut init = peer_packet(peer, ours, SessionState::Init, 5_000_000, 1);
+            init.packet.required_min_rx_interval = 5_000_000;
+            actor.on_packet(init, &metrics, &status_tx);
+            assert_eq!(actor.sessions[&peer].session.state(), SessionState::Up);
+            assert_eq!(actor.sessions[&peer].tx_interval_us, Some(5_000_000));
+
+            actor.reconcile(
+                &BfdRuntimeConfig {
+                    sessions: Vec::new(),
+                },
+                &metrics,
+                &status_tx,
+            );
+            let now = Instant::now();
+            let linger = actor
+                .lingering
+                .get(&peer)
+                .expect("linger starts on removal");
+            assert_eq!(
+                linger.end_at.duration_since(now),
+                std::time::Duration::from_secs(10),
+                "one-retry window is extended to two retry intervals"
+            );
+            assert_eq!(linger.tx_interval_us, 5_000_000);
+            assert_eq!(recv_packets(&receiver).len(), 1, "initial AdminDown");
+
+            let linger_window = std::time::Duration::from_secs(10);
+            let mut retries_before_end = 0;
+            let mut at_or_after_end = 0;
+            for tick in 1..=1_100u64 {
+                tokio::time::advance(std::time::Duration::from_millis(10)).await;
+                actor.fire_due_timers(&metrics, &status_tx);
+                let elapsed = std::time::Duration::from_millis(tick * 10);
+                for packet in recv_packets(&receiver) {
+                    assert_eq!(packet.state, SessionState::AdminDown);
+                    if elapsed < linger_window {
+                        retries_before_end += 1;
+                    } else {
+                        at_or_after_end += 1;
+                    }
+                }
+            }
+            assert!(
+                retries_before_end > 0,
+                "DetectMult 1 must still fit one AdminDown retry before expiry"
+            );
+            assert_eq!(
+                at_or_after_end, 0,
+                "extended linger must respect its new bound"
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn shutdown_with_admin_down_linger_is_bounded() {
+            use super::*;
+            let metrics = rustbgpd_telemetry::BgpMetrics::new();
+            let (status_tx, _status_rx) = tokio::sync::watch::channel(Vec::new());
+            let peer: IpAddr = "127.0.0.2".parse().unwrap();
+            let (mut actor, receiver) =
+                actor_with_receiver("127.0.0.2", &metrics, &status_tx).await;
+            drive_session_up(&mut actor, peer, &metrics, &status_tx);
+            actor.reconcile(
+                &BfdRuntimeConfig {
+                    sessions: Vec::new(),
+                },
+                &metrics,
+                &status_tx,
+            );
+            assert_eq!(recv_packets(&receiver).len(), 1, "initial AdminDown");
+            assert!(
+                actor
+                    .timers
+                    .iter()
+                    .any(|timer| timer.0.kind == DeadlineKind::AdminDown),
+                "a future AdminDown retry must be pending before shutdown"
+            );
+            assert!(!actor.lingering.is_empty(), "linger must be active");
+
+            actor.drain(&metrics, &status_tx);
+            assert!(actor.lingering.is_empty(), "drain drops linger state");
+            assert!(
+                actor
+                    .timers
+                    .iter()
+                    .all(|timer| timer.0.kind != DeadlineKind::AdminDown),
+                "drain leaves no AdminDown deadline"
+            );
+            assert!(status_tx.borrow().is_empty(), "shutdown clears status");
+            let _ = recv_packets(&receiver);
+            tokio::time::advance(std::time::Duration::from_secs(2)).await;
+            actor.fire_due_timers(&metrics, &status_tx);
+            assert!(
+                recv_packets(&receiver).is_empty(),
+                "no AdminDown packet may follow drain"
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn required_min_rx_zero_sends_only_immediate_admin_down() {
+            use super::*;
+            let metrics = rustbgpd_telemetry::BgpMetrics::new();
+            let (status_tx, _status_rx) = tokio::sync::watch::channel(Vec::new());
+            let peer: IpAddr = "127.0.0.2".parse().unwrap();
+            let (mut actor, receiver) =
+                actor_with_receiver("127.0.0.2", &metrics, &status_tx).await;
+            drive_session_up(&mut actor, peer, &metrics, &status_tx);
+            let ours = actor.sessions[&peer].local_discriminator;
+            let mut packet = peer_packet(peer, ours, SessionState::Up, 300_000, 3);
+            packet.packet.required_min_rx_interval = 0;
+            actor.on_packet(packet, &metrics, &status_tx);
+            assert_eq!(actor.sessions[&peer].session.state(), SessionState::Up);
+
+            actor.reconcile(
+                &BfdRuntimeConfig {
+                    sessions: Vec::new(),
+                },
+                &metrics,
+                &status_tx,
+            );
+            let immediate = recv_packets(&receiver);
+            assert_eq!(immediate.len(), 1, "only the immediate AdminDown");
+            assert_eq!(immediate[0].state, SessionState::AdminDown);
+            for _ in 0..300u64 {
+                tokio::time::advance(std::time::Duration::from_millis(10)).await;
+                actor.fire_due_timers(&metrics, &status_tx);
+                assert!(
+                    recv_packets(&receiver).is_empty(),
+                    "RequiredMinRx=0 forbids periodic retries"
+                );
+            }
+            assert!(!actor.lingering.contains_key(&peer));
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn down_after_detection_expiry_sends_only_immediate_admin_down() {
+            use super::*;
+            let metrics = rustbgpd_telemetry::BgpMetrics::new();
+            let (status_tx, _status_rx) = tokio::sync::watch::channel(Vec::new());
+            let peer: IpAddr = "127.0.0.2".parse().unwrap();
+            let mut params = reload_params("127.0.0.2", 1);
+            params.desired_min_tx_us = 300_000;
+            params.required_min_rx_us = 1_000_000;
+            params.detect_mult = 3;
+            let (mut actor, receiver) =
+                actor_with_receiver_params(params, &metrics, &status_tx).await;
+            let ours = actor.sessions[&peer].local_discriminator;
+            let packet = peer_packet(peer, ours, SessionState::Init, 1_000_000, 3);
+            actor.on_packet(packet, &metrics, &status_tx);
+            assert_eq!(actor.sessions[&peer].session.state(), SessionState::Up);
+
+            tokio::time::advance(std::time::Duration::from_secs(3)).await;
+            actor.fire_due_timers(&metrics, &status_tx);
+            assert_eq!(
+                actor.sessions[&peer].session.state(),
+                SessionState::Down,
+                "session must have expired its 3 s detection timer"
+            );
+            let _ = recv_packets(&receiver);
+
+            actor.reconcile(
+                &BfdRuntimeConfig {
+                    sessions: Vec::new(),
+                },
+                &metrics,
+                &status_tx,
+            );
+            let immediate = recv_packets(&receiver);
+            assert_eq!(immediate.len(), 1, "only the immediate AdminDown");
+            assert_eq!(immediate[0].state, SessionState::AdminDown);
+            for _ in 0..400u64 {
+                tokio::time::advance(std::time::Duration::from_millis(10)).await;
+                actor.fire_due_timers(&metrics, &status_tx);
+                assert!(
+                    recv_packets(&receiver).is_empty(),
+                    "a Down session after expiry must not linger"
+                );
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn replacement_while_old_linger_deadline_is_due_sends_no_old_admin_down() {
+            use super::*;
+            let metrics = rustbgpd_telemetry::BgpMetrics::new();
+            let (status_tx, _status_rx) = tokio::sync::watch::channel(Vec::new());
+            let peer: IpAddr = "127.0.0.2".parse().unwrap();
+            let (mut actor, receiver) =
+                actor_with_receiver("127.0.0.2", &metrics, &status_tx).await;
+            drive_session_up(&mut actor, peer, &metrics, &status_tx);
+            actor.reconcile(
+                &BfdRuntimeConfig {
+                    sessions: Vec::new(),
+                },
+                &metrics,
+                &status_tx,
+            );
+            let old_admin_down = recv_packets(&receiver);
+            assert_eq!(old_admin_down.len(), 1, "initial AdminDown");
+            let old_discriminator = old_admin_down[0].my_discriminator;
+
+            // Advance past the old retry deadline without firing it.
+            tokio::time::advance(std::time::Duration::from_millis(900)).await;
+            assert!(
+                actor.timers.iter().any(|timer| {
+                    timer.0.kind == DeadlineKind::AdminDown && timer.0.at <= Instant::now()
+                }),
+                "old AdminDown deadline must be due"
+            );
+
+            let mut replacement = reload_params("127.0.0.2", 2);
+            replacement.destination = receiver.local_addr().unwrap();
+            actor.reconcile(
+                &BfdRuntimeConfig {
+                    sessions: vec![replacement],
+                },
+                &metrics,
+                &status_tx,
+            );
+            assert_eq!(actor.sessions[&peer].revision, 2);
+            assert!(actor.lingering.is_empty());
+
+            actor.fire_due_timers(&metrics, &status_tx);
+            assert!(
+                recv_packets(&receiver).is_empty(),
+                "the old due deadline must not transmit"
+            );
+            let new_discriminator = actor.sessions[&peer].local_discriminator;
+            assert_ne!(new_discriminator, old_discriminator);
+
+            tokio::time::advance(std::time::Duration::from_secs(1)).await;
+            actor.fire_due_timers(&metrics, &status_tx);
+            let first = recv_packets(&receiver);
+            assert_eq!(first.len(), 1, "replacement's first transmitted packet");
+            assert_eq!(first[0].state, SessionState::Down);
+            assert_eq!(first[0].my_discriminator, new_discriminator);
+            assert_ne!(first[0].state, SessionState::AdminDown);
+        }
+
         /// Every accepted packet re-arms the detect timer. A flood from the
         /// session's peer must not grow the timer heap one node per packet.
         #[test]
@@ -2426,7 +3956,7 @@ mod linux {
                 .timers
                 .iter()
                 .filter(|timer| {
-                    timer.0.kind == TimerKind::Detect
+                    timer.0.kind == DeadlineKind::Session(TimerKind::Detect)
                         && entry.epochs.get(&TimerKind::Detect) == Some(&timer.0.epoch)
                 })
                 .count();
@@ -2474,7 +4004,7 @@ mod linux {
             let ours = actor.sessions[&params.peer].local_discriminator;
             let live_tx = |actor: &super::Actor| {
                 actor.timers.iter().any(|timer| {
-                    timer.0.kind == TimerKind::Tx
+                    timer.0.kind == DeadlineKind::Session(TimerKind::Tx)
                         && actor.sessions[&params.peer].epochs.get(&TimerKind::Tx)
                             == Some(&timer.0.epoch)
                 })
@@ -2546,8 +4076,11 @@ mod linux {
             let (event_tx, mut event_rx) = broadcast::channel(8);
             let (state_change_tx, mut state_rx) = super::super::state_change_channel();
             let mut actor = Actor {
+                links: LinkStateFeed::default(),
                 configured_peers: HashSet::new(),
                 sessions: BTreeMap::new(),
+                lingering: BTreeMap::new(),
+                next_linger_generation: 0,
                 discriminators: DiscriminatorAllocator::new(),
                 by_discriminator: HashMap::new(),
                 timers: BinaryHeap::new(),
@@ -2637,8 +4170,11 @@ mod linux {
             let (event_tx, mut event_rx) = broadcast::channel(8);
             let (state_change_tx, _state_rx) = super::super::state_change_channel();
             let mut actor = Actor {
+                links: LinkStateFeed::default(),
                 configured_peers: HashSet::new(),
                 sessions: BTreeMap::new(),
+                lingering: BTreeMap::new(),
+                next_linger_generation: 0,
                 discriminators: DiscriminatorAllocator::new(),
                 by_discriminator: HashMap::new(),
                 timers: BinaryHeap::new(),
@@ -2768,8 +4304,11 @@ mod linux {
             let (event_tx, _event_rx) = broadcast::channel(8);
             let (state_change_tx, _state_rx) = super::super::state_change_channel();
             let mut actor = Actor {
+                links: LinkStateFeed::default(),
                 configured_peers: HashSet::new(),
                 sessions: BTreeMap::new(),
+                lingering: BTreeMap::new(),
+                next_linger_generation: 0,
                 discriminators: DiscriminatorAllocator::new(),
                 by_discriminator: HashMap::new(),
                 timers: BinaryHeap::new(),
@@ -2951,6 +4490,7 @@ mod linux {
                 state_tx,
                 CancellationToken::new(),
                 reload_rx,
+                LinkStateFeed::default(),
             );
             let timers =
                 timeout(Duration::from_secs(4), expect_poll_answer(&receiver, actor)).await;
@@ -3024,6 +4564,7 @@ mod linux {
                 states,
                 CancellationToken::new(),
                 reload_rx,
+                LinkStateFeed::default(),
             );
             status_rx.changed().await.unwrap();
             assert_eq!(status_rx.borrow().len(), 1);
@@ -3072,6 +4613,7 @@ mod linux {
                 state_tx,
                 CancellationToken::new(),
                 reload_rx,
+                LinkStateFeed::default(),
             );
             let prepared = PreparedRuntime {
                 single_hop: Some(RuntimeSockets {
@@ -3134,7 +4676,18 @@ mod linux {
 
         #[test]
         fn kind_key_is_injective() {
-            assert_ne!(kind_key(TimerKind::Tx), kind_key(TimerKind::Detect));
+            let keys = [
+                kind_key(DeadlineKind::Session(TimerKind::Tx)),
+                kind_key(DeadlineKind::Session(TimerKind::Detect)),
+                kind_key(DeadlineKind::AdminDown),
+            ];
+            assert_eq!(
+                keys.iter()
+                    .copied()
+                    .collect::<std::collections::HashSet<_>>()
+                    .len(),
+                3
+            );
         }
 
         #[test]
@@ -3308,8 +4861,11 @@ mod linux {
             let (event_tx, _) = broadcast::channel(8);
             let (state_change_tx, _state_rx) = super::super::state_change_channel();
             let mut actor = Actor {
+                links: LinkStateFeed::default(),
                 configured_peers: HashSet::new(),
                 sessions: BTreeMap::new(),
+                lingering: BTreeMap::new(),
+                next_linger_generation: 0,
                 discriminators: DiscriminatorAllocator::new(),
                 by_discriminator: HashMap::new(),
                 timers: BinaryHeap::new(),
@@ -4382,6 +5938,7 @@ bfd = {{ profile = "p" }}
 
         fn change(previous: Option<SessionState>, state: SessionState) -> BfdStateChange {
             BfdStateChange {
+                scope_permit: None,
                 revision: 0,
                 peer: ip("10.0.0.2"),
                 state,

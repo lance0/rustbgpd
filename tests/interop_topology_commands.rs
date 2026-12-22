@@ -325,6 +325,92 @@ done
     }
 }
 
+fn extract_shell_function(source: &str, name: &str) -> String {
+    let marker = format!("{name}() {{");
+    let rest = source
+        .split_once(&marker)
+        .unwrap_or_else(|| panic!("{name} missing from script"))
+        .1;
+    let end = rest
+        .find("\n}\n")
+        .unwrap_or_else(|| panic!("{name} has no closing brace"))
+        + 2;
+    format!("{name}() {{{}", &rest[..end])
+}
+
+#[test]
+fn m104_absence_predicates_require_successful_queries() {
+    let source = fs::read_to_string(interop_path(
+        "scripts/test-m104-arouteserver-current-rs-differential.sh",
+    ))
+    .unwrap();
+    let helpers = [
+        extract_shell_function(&source, "bird_lacks_from"),
+        extract_shell_function(&source, "rs_rejected_lacks"),
+    ]
+    .join("\n");
+    let output = Command::new("bash")
+        .args([
+            "-c",
+            r#"
+set -euo pipefail
+eval "$HELPERS"
+assert_status() {
+    local expected=$1
+    shift
+    local status=0
+    "$@" || status=$?
+    if [ "$status" -ne "$expected" ]; then
+        printf 'expected status %s, got %s for %s\n' \
+            "$expected" "$status" "$*" >&2
+        exit 1
+    fi
+}
+bird_route_all() { printf '%s\n' "$reply"; return "$producer_exit"; }
+producer_exit=0 reply=''
+assert_status 0 bird_lacks_from 198.51.100.0/28 64500
+reply='path [64500 64501]'
+assert_status 1 bird_lacks_from 198.51.100.0/28 64500
+reply='path [64501 ]'
+assert_status 0 bird_lacks_from 198.51.100.0/28 64500
+producer_exit=1 reply='BIRD 2.19.3 ready.'
+reply+=$'\nNetwork not found'
+assert_status 0 bird_lacks_from 198.51.100.0/28 64500
+producer_exit=1 reply=''
+assert_status 1 bird_lacks_from 198.51.100.0/28 64500
+producer_exit=1 reply='BIRD 2.19.3 ready.'
+reply+=$'\nUnable to connect to server control socket'
+assert_status 1 bird_lacks_from 198.51.100.0/28 64500
+producer_exit=7 reply=''
+assert_status 7 bird_lacks_from 198.51.100.0/28 64500
+
+rs_ctl() { printf '%s' "$reply"; return "$producer_exit"; }
+producer_exit=0
+reply='{"rejected_routes":[]}'
+assert_status 0 rs_rejected_lacks 192.0.2.1 198.51.100.0/28
+reply='{"rejected_routes":[{"prefix":"198.51.100.0/28","reason":"policy_reject"}]}'
+assert_status 1 rs_rejected_lacks 192.0.2.1 198.51.100.0/28
+reply='{"rejected_routes":[{"prefix":"198.51.100.0/28","reason":"other"}]}'
+assert_status 0 rs_rejected_lacks 192.0.2.1 198.51.100.0/28
+reply='not json'
+if rs_rejected_lacks 192.0.2.1 198.51.100.0/28; then
+    echo 'invalid JSON counted as an absence' >&2
+    exit 1
+fi
+producer_exit=7 reply='{"rejected_routes":[]}'
+assert_status 7 rs_rejected_lacks 192.0.2.1 198.51.100.0/28
+"#,
+        ])
+        .env("HELPERS", helpers)
+        .output()
+        .expect("run M104 absence predicate regression");
+    assert!(
+        output.status.success(),
+        "M104 absence predicates: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[test]
 fn route_server_cli_predicates_drain_output_and_preserve_errors() {
     for script in [
@@ -2783,6 +2869,28 @@ fn m104_current_arouteserver_differential_is_exact_and_reuses_m90_inputs() {
     let nodes = topology["topology"]["nodes"].as_mapping().unwrap();
     assert_eq!(nodes["rustbgpd"]["image"], "rustbgpd:dev");
     assert_eq!(nodes["bird"]["image"], "bird:v2.19.3-m104");
+    assert_eq!(
+        nodes["rtr"]["image"],
+        "pierky/arouteserver@sha256:1e65330ac82821004912d0fce2e2fcbe93ffd4ebbe100028c139c24e8c9142d8"
+    );
+    let rtr_binds: Vec<_> = nodes["rtr"]["binds"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(serde_yaml::Value::as_str)
+        .collect();
+    assert!(
+        rtr_binds
+            .iter()
+            .any(|bind| bind.ends_with(":/opt/rtr-v2-server.py:ro")),
+        "M104 rtr node must mount rtr-v2-server.py"
+    );
+    assert!(
+        rtr_binds
+            .iter()
+            .any(|bind| bind.ends_with(":/opt/rtr-records.json:ro")),
+        "M104 rtr node must mount the ASPA records"
+    );
     for member in ["member1", "member2", "member3"] {
         assert_eq!(
             nodes[member]["image"], "gobgp:v4.11.0-m104",
@@ -2963,6 +3071,9 @@ fn m104_current_arouteserver_differential_is_exact_and_reuses_m90_inputs() {
         "ARS_127_VERSION=\"1.27.0\"",
         "--preflight-arouteserver-1-27-image",
         "--leg-1-27",
+        "--leg-aspa",
+        "--red-proof-aspa-reject",
+        "RTR_RECORDS_JSON=/opt/rtr-records.json",
         "--red-proof-drop-client-community",
         "require_equal \"$pass\" 46",
     ] {
@@ -2978,10 +3089,13 @@ fn m104_current_arouteserver_differential_is_exact_and_reuses_m90_inputs() {
         "Run M104 1.27.0 leg (single-attempt client_community differential)",
         "M104_LEG: \"1.27\"",
         "label: M104-1.27",
+        "Run M104 ASPA leg (single-attempt upstream ASPA differential)",
+        "M104_LEG: \"aspa\"",
+        "label: M104-ASPA",
     ] {
         assert!(
             m104.contains(required),
-            "M104 workflow 1.27.0 leg lost `{required}`"
+            "M104 workflow leg lost `{required}`"
         );
     }
     for file in ["general.yml", "clients.yml", "bgpq4-stub.sh"] {
@@ -2991,6 +3105,23 @@ fn m104_current_arouteserver_differential_is_exact_and_reuses_m90_inputs() {
         assert!(
             path.is_file(),
             "missing M104 1.27.0 site file {}",
+            path.display()
+        );
+    }
+    for file in [
+        "general.yml",
+        "clients.yml",
+        "bgpq4-stub.sh",
+        "rpki_rtr_config.local",
+        "rtr-records.json",
+        "announcements.json",
+    ] {
+        let path = interop_path(&format!(
+            "m104-arouteserver-current-rs-differential/site-aspa/{file}"
+        ));
+        assert!(
+            path.is_file(),
+            "missing M104 ASPA site file {}",
             path.display()
         );
     }

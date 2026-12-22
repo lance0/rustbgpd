@@ -46,9 +46,9 @@ use arc_swap::{ArcSwap, Cache};
 /// Opaque identity of one RIB neighbor: 8 bytes, `Copy`, cheap to hash.
 ///
 /// Equality says whether two handles name the same neighbor. The derived
-/// order is a stable map order (slot index, then generation) and never a
-/// route preference: selection compares endpoints through
-/// [`PeerId::cmp_selection`].
+/// order is a stable map order (slot index, then generation): selection
+/// compares endpoints through [`PeerId::cmp_selection`] and uses this order
+/// only when two live handles share one endpoint and the path identifier.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PeerId {
     index: u32,
@@ -465,7 +465,7 @@ impl PeerId {
 
     /// Run `f` on the handle's endpoint, `None` once a released handle's
     /// slot has been reused.
-    fn with_endpoint<T>(self, f: impl FnOnce(Option<&PeerEndpoint>) -> T) -> T {
+    pub(crate) fn with_endpoint<T>(self, f: impl FnOnce(Option<&PeerEndpoint>) -> T) -> T {
         match self.pinned_v4() {
             Some(addr) => f(Some(&PeerEndpoint {
                 addr: IpAddr::V4(addr),
@@ -542,10 +542,11 @@ impl PeerId {
         self.with_endpoint(|endpoint| endpoint.and_then(|endpoint| endpoint.interface.clone()))
     }
 
-    /// The selection tie-break between two neighbors: their endpoints in
-    /// [`PeerEndpoint::cmp_selection`] order, never the handles' order.
-    /// Equal for the same handle. A handle whose slot was reused sorts
-    /// after every resolvable one.
+    /// The selection endpoint tie-break between two neighbors: their
+    /// endpoints in [`PeerEndpoint::cmp_selection`] order. Equal for the
+    /// same handle and for two live handles on one endpoint; route selection
+    /// then orders those handles by the immutable `PeerId` order. A handle
+    /// whose slot was reused sorts after every resolvable one.
     #[inline]
     #[must_use]
     pub fn cmp_selection(self, other: Self) -> Ordering {
@@ -592,6 +593,13 @@ impl PeerId {
                 .or_else(|| slot_of(&table.entries, other).map(|s| &s.endpoint));
             resolved(a, b, PeerEndpoint::cmp_selection)
         })
+    }
+
+    /// The handle's `(index, generation)` pair, matching the derived
+    /// [`Ord`] order, for explain detail only.
+    #[must_use]
+    pub(crate) fn handle_parts(self) -> (u32, u32) {
+        (self.index, self.generation.get())
     }
 
     /// The handle's bits, for process-local opaque tokens such as page
@@ -914,8 +922,10 @@ mod tests {
         assert!(!peer.rebind(endpoint("fe80::3", Some("swp1"))));
     }
 
-    /// The tie-break orders by address, then interface name bytewise, and
-    /// never by handle: allocation order does not move the winner.
+    /// The endpoint tie-break orders by address, then interface name bytewise;
+    /// allocation order does not move a winner between different endpoints.
+    /// Two handles of one endpoint are ordered by the immutable handle only
+    /// after the endpoint and path identifier tie.
     #[test]
     fn selection_order_is_endpoint_order_not_handle_order() {
         for names in [["eth1", "eth0"], ["eth0", "eth1"]] {

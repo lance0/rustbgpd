@@ -1,0 +1,8 @@
+{
+  "roas": [],
+  "aspas": [
+    {"customer": 64501, "providers": [64500]},
+    {"customer": 64502, "providers": [64501]},
+    {"customer": 64504, "providers": [64599]}
+  ]
+}

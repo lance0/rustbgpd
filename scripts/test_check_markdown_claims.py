@@ -114,6 +114,58 @@ class AddNeighborTests(unittest.TestCase):
 
 
 class RepositoryTests(unittest.TestCase):
+    def migration_inputs(self) -> tuple[str, str]:
+        guide = (checker.ROOT / checker.GOBGP_GUIDE).read_text(encoding="utf-8")
+        proto = (checker.ROOT / checker.NATIVE_PROTO).read_text(encoding="utf-8")
+        return guide, proto
+
+    def test_migration_request_drift_fails(self) -> None:
+        guide, _ = self.migration_inputs()
+        for old, new in [
+            ('"path_id":7', '"uuid":7'),
+            ("InjectionService/DeleteFlowSpec", "InjectionService/DeletePath"),
+            ("grpcurl -plaintext", "removed"),
+        ]:
+            with self.subTest(old=old):
+                self.assertTrue(checker.migration_errors(guide.replace(old, new, 1)))
+
+    def test_migration_requests_match_proto(self) -> None:
+        guide, proto = self.migration_inputs()
+        self.assertEqual(checker.migration_errors(guide, proto), [])
+
+    def test_migration_schema_drift_fails_with_unchanged_guide(self) -> None:
+        guide, proto = self.migration_inputs()
+        mutations = {
+            "rpc renamed": proto.replace(
+                "rpc AddPath(AddPathRequest)", "rpc AddPathRenamed(AddPathRequest)", 1
+            ),
+            "field renamed": proto.replace(
+                "message AddPathRequest {\n  string prefix = 1;",
+                "message AddPathRequest {\n  string prefix_renamed = 1;",
+                1,
+            ),
+            "nested field renamed": proto.replace(
+                "message FlowSpecTrafficRate {\n"
+                "  // bytes/sec; 0.0 = drop. Negative or NaN returns INVALID_ARGUMENT.\n"
+                "  float rate = 1;\n"
+                "}",
+                "message FlowSpecTrafficRate {\n"
+                "  // bytes/sec; 0.0 = drop. Negative or NaN returns INVALID_ARGUMENT.\n"
+                "  float rate_renamed = 1;\n"
+                "}",
+                1,
+            ),
+            "enum value renamed": proto.replace(
+                "ADDRESS_FAMILY_IPV4_FLOWSPEC = 3;",
+                "ADDRESS_FAMILY_IPV4_FLOWSPEC_RENAMED = 3;",
+                1,
+            ),
+        }
+        for name, changed in mutations.items():
+            self.assertNotEqual(changed, proto, name)
+            with self.subTest(schema=name):
+                self.assertTrue(checker.migration_errors(guide, changed), name)
+
     def test_repository_passes(self) -> None:
         self.assertEqual(checker.check(checker.ROOT), [])
 

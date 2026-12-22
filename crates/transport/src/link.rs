@@ -11,8 +11,8 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 use tokio::sync::watch;
 
@@ -62,6 +62,8 @@ pub struct InterfaceAddress {
 pub struct LinkState {
     /// Interface name (operator output only).
     pub name: String,
+    /// Alternative names, which the kernel looks up like `name`.
+    pub altnames: Vec<String>,
     /// `IFF_UP`.
     pub admin_up: bool,
     /// `IFF_LOWER_UP` (carrier).
@@ -104,6 +106,15 @@ impl LinkDown {
             self.ifindex,
             self.cause.as_str()
         )
+    }
+}
+
+impl LinkState {
+    /// Whether a kernel lookup of `name` finds this interface: by its name or
+    /// an alternative name, ignoring an `eth0:1` alias suffix.
+    fn answers_to(&self, name: &str) -> bool {
+        let name = name.split_once(':').map_or(name, |(device, _)| device);
+        self.name == name || self.altnames.iter().any(|altname| altname == name)
     }
 }
 
@@ -216,22 +227,72 @@ fn link_local_scope(local: SocketAddr, peer: SocketAddr) -> Option<u32> {
     }
 }
 
-/// Read handle on the monitor's snapshot plus the neighbor's live
-/// `fast_external_failover` setting, carried in the transport config. The
-/// setting is shared with the peer manager, so a hot-applied opt-out reaches
-/// a running session without a rebuild. Runtime state, not configuration:
-/// two configs compare equal on it.
+/// A scoped BFD session is the sole strong owner. Never upgrade the weak
+/// reference: a reader must not extend another reader's permission.
+#[derive(Clone, Debug)]
+pub struct BfdPermit(Weak<()>);
+
+impl BfdPermit {
+    /// Borrow the lifetime of one actor registration.
+    #[must_use]
+    pub fn new(owner: &Arc<()>) -> Self {
+        Self(Arc::downgrade(owner))
+    }
+
+    /// False from retirement onward, even if the same index is reused.
+    #[must_use]
+    pub fn live(&self) -> bool {
+        self.0.strong_count() != 0
+    }
+}
+
+impl PartialEq for BfdPermit {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+
+impl Eq for BfdPermit {}
+
+#[derive(Debug, Default)]
+struct BfdScope {
+    index: Option<u32>,
+    permit: Option<BfdPermit>,
+}
+
+impl BfdScope {
+    fn permitted(&self) -> bool {
+        self.index.is_none() || self.permit.as_ref().is_some_and(BfdPermit::live)
+    }
+}
+
+#[derive(Debug, Default)]
+struct LinkControls {
+    enabled: AtomicBool,
+    bfd_scope: Mutex<BfdScope>,
+}
+
+/// The monitor snapshot and live per-neighbor controls shared by the manager
+/// and all transport clones. Runtime state, not configuration: two configs
+/// compare equal on it.
 #[derive(Clone, Debug)]
 pub struct LinkStateFeed {
     receiver: Option<watch::Receiver<Arc<LinkSnapshot>>>,
-    enabled: Arc<AtomicBool>,
+    controls: Arc<LinkControls>,
+    // Per connection, not shared: a new registration at the same index
+    // cannot authorize an earlier accepted socket or in-flight dial.
+    opening_permit: Option<BfdPermit>,
 }
 
 impl Default for LinkStateFeed {
     fn default() -> Self {
         Self {
             receiver: None,
-            enabled: Arc::new(AtomicBool::new(true)),
+            opening_permit: None,
+            controls: Arc::new(LinkControls {
+                enabled: AtomicBool::new(true),
+                ..LinkControls::default()
+            }),
         }
     }
 }
@@ -242,7 +303,11 @@ impl LinkStateFeed {
     pub fn new(receiver: watch::Receiver<Arc<LinkSnapshot>>, enabled: bool) -> Self {
         Self {
             receiver: Some(receiver),
-            enabled: Arc::new(AtomicBool::new(enabled)),
+            opening_permit: None,
+            controls: Arc::new(LinkControls {
+                enabled: AtomicBool::new(enabled),
+                ..LinkControls::default()
+            }),
         }
     }
 
@@ -268,15 +333,67 @@ impl LinkStateFeed {
             .or_else(|| crate::socket_opts::interface_index(name))
     }
 
+    /// A complete snapshot identifies a different interface at this index.
+    /// An absent index or an invalid snapshot proves no reassignment.
+    #[must_use]
+    pub fn scope_reassigned(&self, name: &str, index: u32) -> bool {
+        self.receiver.as_ref().is_some_and(|rx| {
+            let snapshot = rx.borrow();
+            snapshot.valid
+                && snapshot
+                    .links
+                    .get(&index)
+                    .is_some_and(|link| !link.answers_to(name))
+        })
+    }
+
+    fn bfd_scope(&self) -> std::sync::MutexGuard<'_, BfdScope> {
+        self.controls
+            .bfd_scope
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// No index means unrestricted. A pinned index without a live
+    /// registration keeps the peer held.
+    pub fn set_bfd_scope(&self, index: Option<u32>, permit: Option<BfdPermit>) {
+        *self.bfd_scope() = BfdScope { index, permit };
+    }
+
+    /// A retry may release the manager's hold only while still permitted.
+    #[must_use]
+    pub fn bfd_permits_start(&self) -> bool {
+        self.bfd_scope().permitted()
+    }
+
+    /// Reject an unapproved inbound scope before replacing the primary,
+    /// and an unapproved outbound scope before dialing it.
+    #[must_use]
+    pub fn bfd_permits_scope(&self, index: u32) -> bool {
+        let scope = self.bfd_scope();
+        scope.index.is_none_or(|pin| pin == index) && scope.permitted()
+    }
+
+    pub(crate) fn capture_bfd_permit(&mut self) {
+        let permit = self.bfd_scope().permit.clone();
+        self.opening_permit = permit;
+    }
+
+    pub(crate) fn bfd_permits_open(&self, index: Option<u32>) -> bool {
+        let scope = self.bfd_scope();
+        scope.index.is_none()
+            || (scope.index == index && self.opening_permit == scope.permit && scope.permitted())
+    }
+
     /// Whether fast external failover is on for this neighbor now.
     #[must_use]
     pub fn enabled(&self) -> bool {
-        self.enabled.load(Ordering::Relaxed)
+        self.controls.enabled.load(Ordering::Relaxed)
     }
 
     /// Hot-apply the neighbor's setting to every session sharing this feed.
     pub fn set_enabled(&self, enabled: bool) {
-        self.enabled.store(enabled, Ordering::Relaxed);
+        self.controls.enabled.store(enabled, Ordering::Relaxed);
     }
 }
 
@@ -318,6 +435,7 @@ mod tests {
                 4,
                 LinkState {
                     name: "eth0".into(),
+                    altnames: Vec::new(),
                     admin_up,
                     lower_up,
                 },
@@ -347,6 +465,25 @@ mod tests {
         snapshot
             .connection_down(sock(local), sock(peer), known)
             .map(|down| down.cause)
+    }
+
+    /// Configuration accepts every name the kernel can look up. Reading one
+    /// of them as another interface would hold strict BFD for good.
+    #[test]
+    fn a_link_answers_to_every_name_the_kernel_finds_it_by() {
+        let mut links = snapshot(true, true, &[]);
+        links.links.get_mut(&4).unwrap().altnames = vec!["enp1s0".into()];
+        let (tx, rx) = watch::channel(Arc::new(links.clone()));
+        let feed = LinkStateFeed::new(rx, true);
+        for name in ["eth0", "enp1s0", "eth0:1"] {
+            assert!(!feed.scope_reassigned(name, 4), "{name}");
+        }
+        assert!(feed.scope_reassigned("eth1", 4));
+        assert!(feed.scope_reassigned("eth1:1", 4));
+        // The alternative name moved to another interface.
+        links.links.get_mut(&4).unwrap().altnames.clear();
+        tx.send_replace(Arc::new(links));
+        assert!(feed.scope_reassigned("enp1s0", 4));
     }
 
     #[test]

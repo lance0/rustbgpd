@@ -113,6 +113,9 @@ for link in "$wants/rustbgpd.service" "$wants/rustbgpd@lifecycle.service"; do
     fi
 done
 [ ! -e /usr/bin/rustbgpd ] || fail "/usr/bin/rustbgpd left behind"
+for dir in /usr/share/rustbgpd /usr/share/doc/rustbgpd; do
+    [ ! -e "$dir" ] || fail "$dir left behind after removal"
+done
 [ -d /var/lib/rustbgpd ] || fail "/var/lib/rustbgpd removed"
 
 echo "PASS: package lifecycle"

@@ -10,8 +10,8 @@ lab name phase:
     #!/usr/bin/env bash
     set -euo pipefail
     case "$1" in
-        quickstart|ixp|rr|monitoring) exec bash "labs/$1/lab.sh" "$2" ;;
-        *) echo "unknown lab: $1 (available: quickstart, ixp, rr, monitoring)" >&2; exit 2 ;;
+        quickstart|ixp|rr|monitoring|sonic) exec bash "labs/$1/lab.sh" "$2" ;;
+        *) echo "unknown lab: $1 (available: quickstart, ixp, rr, monitoring, sonic)" >&2; exit 2 ;;
     esac
 
 # Run the broad local correctness baseline in diagnostic order.
@@ -57,6 +57,30 @@ gate-ci:
 # Install the prek commit and push hooks, clearing any superseded legacy hook.
 hooks:
     prek install --overwrite
+
+# Check BGP session safety in TLC and replay its transitions through rustbgpd-fsm.
+check-fsm:
+    bash formal/fsm/check.sh
+
+# Check the best-path proofs in Lean and replay the spec's cases through rustbgpd-rib.
+check-bestpath:
+    bash formal/bestpath/check.sh
+
+# Check the Lean contracts for scalar wire rules and compare rustbgpd-wire with their models.
+check-wire:
+    bash formal/wire/check.sh
+
+# Check session control ordering and outbound progress in TLC.
+check-session-fifo:
+    bash formal/session-fifo/check.sh
+
+# Check stale-route retention across reconnects (GR and LLGR) in TLC.
+check-gr:
+    bash formal/gr/check.sh
+
+# Check paced RIB event ordering, recovery and progress under continuous input.
+check-paced-work:
+    bash formal/paced-work/check.sh
 
 # Check the pinned developer tooling versions.
 check-devtools:
@@ -198,6 +222,48 @@ gate-contract:
 fix:
     cargo clippy --fix --locked --workspace --all-targets -- -D warnings
     cargo fmt --all
+
+# Not a gate: each mutant is an incremental build plus a test run, about two
+# minutes for the daemon binary. Install with `cargo install --locked
+# cargo-mutants`, look with `--list`, then pick files with `-f` and tests after
+# the first `--`:
+#
+#     just mutants-diff origin/main -f 'src/**' -- --bin rustbgpd -- peer_manager::
+#
+#   - Without a filter every mutant runs its whole package's tests. Use one for
+#     the daemon and the RIB, and retry a survivor on wider tests before calling
+#     it a gap.
+#   - Exit codes: 0 all caught (or nothing to mutate), 2 some missed, 3 some
+#     timed out (and some may be missed too), 4 the unmutated tests fail, 5 or 6
+#     a diff problem. A timeout is not a catch: read its log for the test that
+#     failed or hung.
+#   - Results are in target/mutants.out: missed.txt, timeout.txt, caught.txt,
+#     and a build and test log per mutant under log/. The previous run moves to
+#     target/mutants.out.old.
+#   - src/config is compiled into both the library and the binary, so its
+#     mutants are listed twice.
+#   - Statement removal, macro bodies and untracked files are not covered; check
+#     those by hand.
+#   - Builds happen in a copy of the tree under $TMPDIR, several GB per job. To
+#     run each Cargo call under a lock, set CARGO to a wrapper script; time
+#     spent waiting for the lock then counts toward the test timeout.
+#
+# Mutate the Rust lines changed since `base` and list the changes no test notices; needs cargo-mutants.
+[positional-arguments]
+mutants-diff base="origin/main" *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    base="$1"
+    shift
+    mkdir -p target
+    git diff --merge-base "$base" -- '*.rs' > target/mutants.diff
+    if [ ! -s target/mutants.diff ]; then
+        echo "no Rust changes since $base"
+        exit 0
+    fi
+    # Called directly, not as `cargo mutants`, which would replace CARGO.
+    CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}" \
+        cargo-mutants mutants --workspace --in-diff target/mutants.diff --output target "$@"
 
 # Compile and run the feature-gated surfaces hosted CI checks beyond the default workspace build.
 test-feature-gated:

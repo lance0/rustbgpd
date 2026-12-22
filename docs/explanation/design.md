@@ -315,7 +315,12 @@ is never dropped. The common path follows
    after the grace and leaves recovery evidence for the next boot.
 2. Attempt the optional warm checkpoint and restart-marker publication, then
    fence EVPN runtime applies out of teardown.
-3. Ask the local-MAC, SVI-MAC, L3, and segment originators to drain, waiting up
+3. Ask the RIB to send the withdrawals its clients are still owed, waiting up
+   to five seconds for the RIB to accept the request. The RIB makes one attempt
+   per client and family and does not wait for a full channel;
+   [Receiver falls behind](../reference/rib-lifecycle.md#receiver-falls-behind)
+   lists the withdrawals this flush does not cover.
+4. Ask the local-MAC, SVI-MAC, L3, and segment originators to drain, waiting up
    to five seconds for each actor, then await the complete best-effort sweep of
    locally originated IMET routes. These peer-visible withdrawal attempts
    deliberately start before Administrative Shutdown while BGP sessions are still
@@ -326,9 +331,9 @@ is never dropped. The common path follows
    Writer-owned KEEPALIVEs keep sessions live during the bounded attempts
    independently of a session task blocked on RIB delivery
    ([ADR-0078](../adr/0078-inbound-rib-backpressure.md)).
-4. Send the sole PeerManager shutdown command, which initiates
+5. Send the sole PeerManager shutdown command, which initiates
    Cease/Administrative Shutdown (subcode 2), and await peer teardown.
-5. Drain local-only BLACKHOLE and general-FIB state, BFD sessions, and EVPN
+6. Drain local-only BLACKHOLE and general-FIB state, BFD sessions, and EVPN
    Linux dataplane state, followed by the remaining daemon services.
 
 The coordinated path does not replace Administrative Shutdown with an
@@ -443,7 +448,9 @@ Decode UPDATEs. Support IPv4 unicast NLRI. Support attributes: ORIGIN, AS_PATH (
 
 ### Milestone 2: "Decide" `[complete]`
 
-Unicast Loc-RIB best-path selection is minimal but deterministic. Its comparison function is a **total ordering**: it must never return equality for distinct paths (from distinct peers). Per-client ORR selection inserts the conditional step 5.3 into the same rule order.
+Unicast Loc-RIB best-path selection is minimal but deterministic. Its comparison function is a **total order** on distinct route identities: any two paths compare, the order is transitive, and ties are resolved by the peer endpoint, inbound Add-Path identifier, then the immutable peer handle. Two live handles of a replaced dynamic neighbor on the same endpoint therefore order deterministically rather than depending on map iteration. Per-client ORR selection inserts the conditional step 5.3 into the same rule order.
+
+A route that carries SRv6 service SIDs but none that is valid and applicable is excluded before the comparison (see [service eligibility](../reference/path-attribute-registry.md#srv6-service-eligibility)).
 
 Best-path rules (implemented), applied in order:
 
@@ -451,24 +458,30 @@ Best-path rules (implemented), applied in order:
 |------|------|
 | 0 | Fresh over GR-stale over LLGR-stale; a received `LLGR_STALE` community also puts a route in the least-preferred tier |
 | 0.5 | RPKI validation: Valid > NotFound > Invalid |
-| 0.7 | ASPA path verification: Valid > Unknown > Invalid |
+| 0.7 | ASPA path verification: Valid = Unknown > Invalid ([ADR-0148](../adr/0148-aspa-preference-parity.md)) |
 | 1 | Highest LOCAL_PREF (default 100 if absent) |
 | 2 | Shortest AS_PATH (AS_SET counts as 1, per RFC 4271 §9.1.2.2) |
 | 3 | Lowest ORIGIN (IGP < EGP < INCOMPLETE) |
-| 4 | Lowest MED (deterministic — always-compare across all peers, not just same-AS) |
-| 5 | eBGP over iBGP (only `RouteOrigin::Ebgp`; Local uses LOCAL_PREF/AS_PATH) |
+| 4 | Lowest MED (default 0 if absent), always compared across all peers, not just same-AS |
+| 5 | eBGP over iBGP (only `RouteOrigin::Ebgp`; Local ties with iBGP) |
 | 5.3 | ORR interior cost to NEXT_HOP: known over unknown, then lower cost; used only for an iBGP route-reflector client's best paths when its configured `orr_vantage` resolves in the BGP-LS topology |
 | 5.5 | Lowest effective BGP Identifier (RFC 4271 §9.1.2.2 step (f)): ORIGINATOR_ID substitutes for the advertising peer's BGP Identifier when present (RFC 4456 §9); a locally originated route has no BGP Identifier and ranks ahead of every session-learned route at this step. Explain reports `lower_originator_id` when both routes carried ORIGINATOR_ID and `lower_bgp_identifier` otherwise |
 | 5.6 | Shortest CLUSTER_LIST length (RFC 4456 §9) |
-| 6 | Lowest peer address (tiebreaker) |
+| 6 | Lowest peer address, IPv4 before IPv6; for neighbors on one link-local address, the interface name compared bytewise (reported as `lower_peer_address`) |
 | 7 | Lowest inbound Add-Path path identifier (same-peer route identity only; reported as `lower_path_id` in explain) |
+| 8 | Lowest immutable peer handle when two live handles of one neighbor share an endpoint and path identifier (reported as `lower_peer_address`, with the handle named in the detail) |
 
 Without RPKI/ASPA cache data, routes have the neutral NotFound and Unknown states. Local LLGR retention requires negotiated LLGR and a nonzero `llgr_stale_time`; a received `LLGR_STALE` community still demotes a route without local LLGR retention. Step 5.3 is absent from global Loc-RIB selection. A client without a resolved ORR vantage uses the standard best path.
 
+ASPA verification applies at eBGP ingress. An iBGP or local path is
+Unknown, so a Valid eBGP path cannot override its higher LOCAL_PREF at
+step 0.7. The same tie applies to otherwise equal ECMP candidates.
+`--explain` reports `aspa_preference` only when Invalid loses at this step.
+
 **Implementation choices (ADR-0014):**
 - `best_path_cmp()` is a standalone function, not `Ord` on `Route`. Domain-specific ordering doesn't belong as a trait impl — multiple orderings may be needed.
-- Deterministic MED (always-compare): MED is compared between any two paths, regardless of neighboring AS. Simpler and avoids ordering sensitivity. This differs from GoBGP's default, which compares MED only when both paths come from the same neighboring AS or both AS_PATHs are empty, unless `always-compare-med` is set.
-- `Route` carries `origin_type: RouteOrigin` (Ebgp/Ibgp/Local) for eBGP-over-iBGP preference (step 5) and iBGP split-horizon. Note: `Local` sorts equal to iBGP at step 5 — local routes win via LOCAL_PREF or shorter AS_PATH, not an explicit origin preference.
+- Always-compare MED: MED is compared between any two paths, regardless of neighboring AS, and there is no option to change this. Simpler and avoids ordering sensitivity. It is not the per-neighboring-AS grouping other implementations call deterministic MED. This differs from GoBGP's default, which compares MED only when both paths come from the same neighboring AS or both AS_PATHs are empty, unless `always-compare-med` is set.
+- `Route` carries `origin_type: RouteOrigin` (Ebgp/Ibgp/Local) for eBGP-over-iBGP preference (step 5) and iBGP split-horizon. Note: `Local` sorts equal to iBGP at step 5 — a local route can win earlier via LOCAL_PREF or a shorter AS_PATH, and otherwise ranks ahead of every session-learned route at step 5.5.
 - `LocRib` lives inside `RibManager` — same single-task ownership pattern, no new locks.
 - Incremental recompute: only prefixes affected by each update are re-evaluated.
 
@@ -822,7 +835,7 @@ This is the original planning matrix: the milestone (M0–M4) or early release i
 | AS_PATH attribute | 4271 §5.1.2 | M1 | FRR, BIRD | 2-byte and 4-byte |
 | NEXT_HOP attribute | 4271 §5.1.3 | M1 | FRR, BIRD | Validation per RFC |
 | LOCAL_PREF attribute | 4271 §5.1.5 | M1 | FRR, BIRD | iBGP only |
-| MED attribute | 4271 §5.1.4 | M1 | FRR, BIRD | Optional; always-compare (deterministic MED) across all peers, not configurable |
+| MED attribute | 4271 §5.1.4 | M1 | FRR, BIRD | Optional; always compared across all peers, not configurable |
 | Unknown transitive attr pass-through | 4271 §5 | M1 | FRR | Partial bit set, raw bytes preserved |
 | Best-path selection | 4271 §9.1.2 | M2 | FRR, BIRD | Total ordering, see decision rules |
 | UPDATE encoding / Adj-RIB-Out | 4271 §9.2 | M3 | FRR, BIRD | — |

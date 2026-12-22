@@ -3004,12 +3004,22 @@ async fn fdb_nhg_perm_suppressed_install_blocks_adoption_cleanup() {
         },
     });
 
-    // Inject a Permanent failure (KernelTooOld) on EVERY apply call
-    // so the first InstallFdbNhg fails permanently AND the next
-    // pass's suppressed retry leaves `failed.is_empty()`.
-    h.handle.inject_failure_kernel_too_old(None);
-    h.handle.inject_failure_kernel_too_old(None);
-    h.handle.inject_failure_kernel_too_old(None);
+    // Reject the FDB write, not the preceding ownership dumps. The next
+    // pass must honor suppression even though no new failure is reported.
+    h.handle
+        .inject_failure_kernel_too_old(Some(DataplaneOp::InstallFdbNhg {
+            vni: vni(100),
+            mac: mac(1),
+            vlan: None,
+            group_key: rustbgpd_evpn_linux::group_state::AliasGroupKey::new(
+                vni(100),
+                EthernetSegmentIdentifier::new([7; 10]),
+                EthernetTagId(0),
+            ),
+            members: vec![ipa("10.0.0.2"), ipa("10.0.0.3")],
+            standby: None,
+            convert_from_dst: false,
+        }));
 
     let mut macs = RemoteMacTable::builder();
     macs.insert(
@@ -14490,3 +14500,6 @@ mod lost_rows;
 
 #[path = "reconcile_actor/silent_cleanup.rs"]
 mod silent_cleanup;
+
+#[path = "reconcile_actor/l3_write_recovery.rs"]
+mod l3_write_recovery;

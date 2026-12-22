@@ -2184,6 +2184,8 @@ pub struct ExplainBestPath {
     /// reflection-eligible per-vantage best; other explanations report
     /// the ordinary Loc-RIB best.
     pub best: Option<Route>,
+    /// First proven ASPA failure on the winner's received path, if any.
+    pub best_aspa_invalid_hop: Option<rustbgpd_rpki::AspaInvalidHop>,
     /// Candidates with their comparison against the best route. An ORR
     /// peer scope contains the same split-horizon / reflection-eligible
     /// candidate set as live ORR distribution; other scopes retain every
@@ -2222,6 +2224,8 @@ pub struct ExplainBestPath {
 pub struct BestPathCandidate {
     /// The candidate route.
     pub route: Route,
+    /// First proven ASPA failure on the candidate's received path, if any.
+    pub aspa_invalid_hop: Option<rustbgpd_rpki::AspaInvalidHop>,
     /// Which decision step determined the ordering vs. the best route.
     pub vs_best_reason: BestPathReason,
     /// How this candidate compares to the best route.
@@ -4631,6 +4635,9 @@ pub enum RibUpdate {
     InstallConditionalAdvertisements {
         /// The complete set to install.
         set: crate::ConditionalAdvertisementSet,
+        /// Displaced configured names and their private copies. Preserve
+        /// the prior applied decisions until the closing install.
+        prior_gates: std::collections::BTreeMap<Arc<str>, Arc<str>>,
         /// Datasets the same generation publishes after this install. A new
         /// or changed definition whose `condition_policy` reads one is held
         /// until the re-observation after the publish.
@@ -4661,6 +4668,15 @@ pub enum RibUpdate {
         changed: Vec<Arc<str>>,
         /// Acknowledged once the observations are recomputed.
         reply: oneshot::Sender<crate::ConditionalAdvertisementCapture>,
+    },
+    /// Replace the reload owner's outbound admission holds. A held writer
+    /// defers to ordinary backpressure recovery until its policy and wire
+    /// profile have both been applied or restored.
+    SetExportReloadHolds {
+        /// Endpoints also cover dynamic peers still waiting for a RIB ID.
+        peers: std::collections::BTreeSet<PeerEndpoint>,
+        /// Acknowledged after the admission change, not after replay.
+        reply: oneshot::Sender<()>,
     },
     /// Explicit, bounded unicast wire replay for the named live session.
     ReplayPeerOutbound {
@@ -5446,6 +5462,7 @@ impl RibUpdate {
             | Self::PrepareExportPolicyDestination { .. }
             | Self::DiscardPreparedExportPolicyDestination { .. }
             | Self::ReevaluatePeerExportPolicies { .. }
+            | Self::SetExportReloadHolds { .. }
             | Self::InstallConditionalAdvertisements { .. }
             | Self::RestoreConditionalAdvertisements { .. }
             | Self::ReobserveConditionalAdvertisements { .. } => RibActorTurnKind::OutboundPolicy,

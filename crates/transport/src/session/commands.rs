@@ -1898,7 +1898,9 @@ impl PeerSession {
                 self.reconnect_timer = None;
                 if matches!(cmd, PeerCommand::BfdWithhold) {
                     if self.fsm.state() != SessionState::Established {
+                        self.preserve_retained_on_bfd_withhold = true;
                         self.drive_fsm(Event::BfdDown).await;
+                        self.preserve_retained_on_bfd_withhold = false;
                     }
                     return ControlFlow::Continue(());
                 }
@@ -2145,8 +2147,11 @@ impl PeerSession {
                 install,
                 reply,
             } => {
-                let policy = policy.map(|policy| *policy);
+                let mut policy = policy.map(|policy| *policy);
                 let changes_chain = policy != self.import_policy;
+                if let (Some(next), Some(installed)) = (&mut policy, &self.import_policy) {
+                    next.continue_counters(installed);
+                }
                 if install.refused(
                     self.fsm.state() == SessionState::Established,
                     self.negotiated
@@ -2564,7 +2569,7 @@ impl PeerSession {
     /// The session is Established and the peer negotiated Graceful Restart
     /// for at least one family (RFC 4724 §5), so a transport failure now
     /// retains its routes. The `SessionDown` check stays the authority.
-    fn graceful_restart_close_applies(&self) -> bool {
+    pub(super) fn graceful_restart_close_applies(&self) -> bool {
         self.fsm.state() == SessionState::Established
             && self.config.peer.graceful_restart
             && !self.received_hard_reset

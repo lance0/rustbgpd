@@ -20,10 +20,14 @@ fi
 
 LAB_DIR="$SCRIPT_DIR/../m90-differential"
 SITE_127_DIR="$SCRIPT_DIR/../m104-arouteserver-current-rs-differential/site-1.27"
+SITE_ASPA_DIR="$SCRIPT_DIR/../m104-arouteserver-current-rs-differential/site-aspa"
 MANIFEST="$LAB_DIR/announcements.json"
+MANIFEST_ASPA="$SITE_ASPA_DIR/announcements.json"
 POLICY_EXPLAIN_FRAGMENT="$LAB_DIR/policy-explain.toml"
 
 BIRD="clab-${TOPO}-bird"
+RTR="clab-${TOPO}-rtr"
+RTR_ADDR=""
 
 readonly M104_BASE_SHA="350eb813b7a2a71ccfae2084d033253e96419cea"
 readonly ARS_MANIFEST_DIGEST="sha256:ba0e9c0b541c63acf0765a08fd2e09c2bba9dc64af1f5bbdce7819e8d1c34d66"
@@ -288,7 +292,19 @@ bird_filtered_route_all() {
 }
 
 bird_has_from() { bird_route_all "${1:?}" | grep -qF "[${2:?} "; }
-bird_lacks_from() { ! bird_has_from "$1" "$2"; }
+bird_lacks_from() {
+    local output status=0
+    output=$(bird_route_all "${1:?}") || status=$?
+    if [ "$status" -ne 0 ]; then
+        # birdc reports a prefix with no route as exit 1 plus this exact
+        # message; any other failure (bad container, daemon down, bad
+        # command) must not count as an absent route.
+        [[ "$status" -eq 1 && "$output" == *"Network not found"* ]] \
+            || return "$status"
+        return 0
+    fi
+    [[ "$output" != *"[${2:?} "* ]]
+}
 
 bird_filtered_has_tags() {
     local output cause=${3:?}
@@ -316,7 +332,13 @@ rs_rejected_has() {
             '[.rejected_routes[] | select(.prefix == $p and .reason == "policy_reject")] | length > 0' \
         >/dev/null 2>&1
 }
-rs_rejected_lacks() { ! rs_rejected_has "$1" "$2"; }
+rs_rejected_lacks() {
+    local output
+    output=$(rs_ctl rib received "${1:?}" --rejected -j) || return $?
+    jq -e --arg p "${2:?}" \
+        '[.rejected_routes[] | select(.prefix == $p and .reason == "policy_reject")] | length == 0' \
+        >/dev/null 2>&1 <<<"$output"
+}
 
 rs_established_count() {
     rs_ctl neighbor -j | jq '[.[] | select(.state == "Established")] | length' 2>/dev/null || echo 0
@@ -458,30 +480,33 @@ start_daemons() {
 }
 
 inject_announcements() {
-    log "Injecting the immutable 11-row M90 corpus..."
-    local entry client ip prefix aspath
+    local manifest=${1:-$MANIFEST}
+    log "Injecting announcements from $(basename "$manifest")..."
+    local entry client ip prefix aspath communities
+    local -a args
+    local detail
     while IFS= read -r entry; do
         client=$(jq -r '.client' <<<"$entry")
         ip=$(jq -r '.ip' <<<"$entry")
         prefix=$(jq -r '.prefix' <<<"$entry")
         aspath=$(jq -r '.aspath // empty' <<<"$entry")
+        communities=$(jq -r '.communities // [] | join(",")' <<<"$entry")
+        args=(global rib add -a ipv4 "$prefix" origin igp nexthop "$ip")
+        detail=""
         if [ -n "$aspath" ]; then
-            if docker exec "$(member_container "$client")" \
-                gobgp global rib add -a ipv4 "$prefix" origin igp \
-                nexthop "$ip" aspath "$aspath"; then
-                ok "$client injected $prefix (aspath $aspath)"
-            else
-                fail "$client failed to inject $prefix (aspath $aspath)"
-            fi
-        else
-            if docker exec "$(member_container "$client")" \
-                gobgp global rib add -a ipv4 "$prefix" origin igp nexthop "$ip"; then
-                ok "$client injected $prefix"
-            else
-                fail "$client failed to inject $prefix"
-            fi
+            args+=(aspath "$aspath")
+            detail="$detail aspath $aspath"
         fi
-    done < <(jq -c '.[]' "$MANIFEST")
+        if [ -n "$communities" ]; then
+            args+=(community "$communities")
+            detail="$detail community $communities"
+        fi
+        if docker exec "$(member_container "$client")" gobgp "${args[@]}"; then
+            ok "$client injected $prefix${detail:+ (${detail# })}"
+        else
+            fail "$client failed to inject $prefix${detail:+ (${detail# })}"
+        fi
+    done < <(jq -c '.[]' "$manifest")
 }
 
 assert_accepts() {
@@ -688,6 +713,35 @@ self_test_offline_contract() {
     test -s "$SITE_127_DIR/clients.yml"
     test -s "$SITE_127_DIR/bgpq4-stub.sh"
     echo "M104 offline contract self-test passed"
+}
+
+preflight_m104_aspa_runtime_identities() {
+    preflight_m104_127_runtime_identities
+    local file rtr_script_sha rtr_records_sha ars_id
+    for file in general.yml clients.yml bgpq4-stub.sh rpki_rtr_config.local \
+        rtr-records.json announcements.json; do
+        test -s "$SITE_ASPA_DIR/$file" || {
+            echo "ERROR: missing M104 ASPA site file $SITE_ASPA_DIR/$file" >&2
+            return 1
+        }
+    done
+    ars_id=$(docker image inspect -f '{{.Id}}' "$ARS_127_IMAGE")
+    require_sleeping_image "$RTR" "$ARS_127_IMAGE" "$ars_id"
+    RTR_ADDR=$(resolve_ip "$RTR")
+    [ -n "$RTR_ADDR" ] || {
+        echo "ERROR: cannot resolve management IP for $RTR" >&2
+        return 1
+    }
+    rtr_script_sha=$(sha256sum "$SCRIPT_DIR/rtr-v2-server.py" | cut -d' ' -f1)
+    require_equal "$(container_file_sha "$RTR" /opt/rtr-v2-server.py)" \
+        "$rtr_script_sha" "RTR server mounted script SHA-256"
+    rtr_records_sha=$(sha256sum "$SITE_ASPA_DIR/rtr-records.json" | cut -d' ' -f1)
+    require_equal "$(container_file_sha "$RTR" /opt/rtr-records.json)" \
+        "$rtr_records_sha" "RTR server mounted records SHA-256"
+    require_equal "$(docker exec "$RTR" python3 -c \
+        'import sys; print(sys.version_info.major)')" 3 \
+        "RTR server Python major version"
+    log "M104 ASPA identities: source=$(git rev-parse HEAD) RTR=$ars_id addr=$RTR_ADDR:3323"
 }
 
 preflight_m104_127_runtime_identities() {
@@ -954,6 +1008,232 @@ main_1_27() {
     print_summary
 }
 
+render_aspa_configs() {
+    local red_proof=${1:-0}
+    local rpol
+    log "Rendering BIRD 2.16 target and template-context with exact ARouteServer 1.27.0 for ASPA..."
+    ARS_WORK=$(mktemp -d)
+    cp "$SITE_ASPA_DIR/general.yml" "$SITE_ASPA_DIR/clients.yml" \
+        "$SITE_ASPA_DIR/bgpq4-stub.sh" \
+        "$LAB_DIR/bogons.yml" "$LAB_DIR/arouteserver.yml" "$ARS_WORK/"
+    sed "s/192.0.2.14/$RTR_ADDR/" "$SITE_ASPA_DIR/rpki_rtr_config.local" \
+        >"$ARS_WORK/rpki_rtr_config.local"
+    mkdir -p "$ARS_WORK/cache" "$ARS_WORK/out"
+    chmod +x "$ARS_WORK/bgpq4-stub.sh"
+    chmod -R a+rwX "$ARS_WORK"
+
+    if docker run --rm -v "$ARS_WORK:/site" "$ARS_127_IMAGE" \
+        arouteserver bird --cfg /site/arouteserver.yml \
+        --target-version "$BIRD_TARGET_VERSION" \
+        --local-files-dir /etc/bird \
+        -o /site/out/bird.conf; then
+        ok "ARouteServer 1.27 ASPA BIRD 2.16 render completed"
+    else
+        fail "ARouteServer 1.27 ASPA BIRD render failed"
+        return 1
+    fi
+    if [ -s "$ARS_WORK/out/bird.conf" ] \
+        && grep -qF 'aspa table ASPA;' "$ARS_WORK/out/bird.conf" \
+        && grep -qF 'include "/etc/bird/rpki_rtr_config.local";' "$ARS_WORK/out/bird.conf" \
+        && grep -qF 'aspa_check_upstream(ASPA)' "$ARS_WORK/out/bird.conf"; then
+        ok "ASPA bird.conf has ASPA table, RTR include, and aspa_check_upstream"
+    else
+        fail "ASPA bird.conf missing expected ASPA/RTR rendering"
+        return 1
+    fi
+    docker cp "$ARS_WORK/out/bird.conf" "$BIRD":/etc/bird/bird.conf
+    docker cp "$ARS_WORK/rpki_rtr_config.local" "$BIRD":/etc/bird/rpki_rtr_config.local
+    docker exec "$BIRD" bird -p -c /etc/bird/bird.conf >/dev/null 2>&1 || {
+        echo "ERROR: exact BIRD 2.19.3 rejected the ARouteServer 1.27 ASPA config" >&2
+        return 1
+    }
+    log "Exact BIRD 2.19.3 accepted the generated ASPA config with bird -p"
+
+    if docker run --rm -v "$ARS_WORK:/site" "$ARS_127_IMAGE" \
+        arouteserver template-context --cfg /site/arouteserver.yml \
+        -o /site/out/context-sectioned.yml; then
+        ok "ARouteServer 1.27 ASPA template-context dump completed"
+    else
+        fail "ARouteServer 1.27 ASPA template-context dump failed"
+        return 1
+    fi
+    local context_path="$ARS_WORK/out/context-sectioned.yml"
+    if [ "$red_proof" = "1" ]; then
+        log "RED PROOF: setting client AS64500_1 reject_invalid=false in the rustbgpd context only..."
+        context_path="$ARS_WORK/out/context-sectioned-red.yml"
+        python3 - "$ARS_WORK/out/context-sectioned.yml" "$context_path" <<'PY'
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    text = handle.read()
+marker = "\nclients\n-------\n"
+head, tail = text.split(marker, 1)
+old = (
+    "      rpki_aspa_verification:\n"
+    "        enabled: true\n"
+    "        reject_invalid: true\n"
+)
+if old not in tail:
+    raise SystemExit("AS64500_1 ASPA block not found in template context")
+tail = tail.replace(
+    old,
+    old.replace("reject_invalid: true", "reject_invalid: false"),
+    1,
+)
+with open(sys.argv[2], "w", encoding="utf-8") as handle:
+    handle.write(head + marker + tail)
+PY
+    fi
+
+    RENDER_DIR=$(mktemp -d)
+    if cargo run --release -q -p rs-config-render -- \
+        --context "$context_path" \
+        --out-dir "$RENDER_DIR" \
+        --rtr-cache "$RTR_ADDR:3323"; then
+        ok "rs-config-render completed on ASPA 1.27 context"
+    else
+        fail "rs-config-render failed on ASPA 1.27 context"
+        return 1
+    fi
+    cat "$POLICY_EXPLAIN_FRAGMENT" >>"$RENDER_DIR/config.toml"
+    if grep -qF "address = \"$RTR_ADDR:3323\"" "$RENDER_DIR/config.toml" \
+        && [ "$(grep -c '^role = "route_server"$' "$RENDER_DIR/config.toml")" -eq 3 ] \
+        && [ "$(grep -c 'route_server_client = true' "$RENDER_DIR/config.toml")" -eq 3 ]; then
+        ok "rustbgpd ASPA config has RTR cache and route_server/upstream roles for all 3 clients"
+    else
+        fail "rustbgpd ASPA config missing RTR cache or route-server roles"
+        return 1
+    fi
+    if [ "$red_proof" != "1" ] && ! grep -qF 'term reject-aspa-invalid' \
+        "$RENDER_DIR/policy/client-as64500-1.rpol"; then
+        fail "rustbgpd ASPA client policy lacks reject-aspa-invalid"
+        return 1
+    fi
+
+    docker cp "$RENDER_DIR/config.toml" "$RUSTBGPD":/etc/rustbgpd/config.toml
+    docker cp "$RENDER_DIR/policy" "$RUSTBGPD":/etc/rustbgpd/policy
+    docker cp "$RENDER_DIR/datasets" "$RUSTBGPD":/etc/rustbgpd/datasets
+
+    if docker exec "$RUSTBGPD" /usr/local/bin/rustbgpd --check --strict \
+        /etc/rustbgpd/config.toml >/dev/null 2>&1; then
+        ok "ASPA rendered config passes rustbgpd --check --strict"
+    else
+        fail "ASPA rendered config fails rustbgpd --check --strict"
+        return 1
+    fi
+    for rpol in rs-hygiene client-as64500-1 client-as64501-1 client-as64502-1; do
+        if docker exec "$RUSTBGPD" rbgp policy check \
+            "/etc/rustbgpd/policy/${rpol}.rpol" >/dev/null 2>&1; then
+            ok "ASPA rbgp policy check ${rpol}.rpol"
+        else
+            fail "ASPA rbgp policy check ${rpol}.rpol failed"
+        fi
+    done
+}
+
+rtr_server_listening() {
+    docker exec "$RTR" sh -c 'cat /tmp/rtr-server-status.json 2>/dev/null' \
+        | jq -e '.listening == true and .version == 2 and .aspa_count == 3' \
+            >/dev/null 2>&1
+}
+
+start_rtr_server() {
+    log "Starting RTR v2 server (ASPA records)..."
+    docker exec -d "$RTR" env \
+        RTR_RECORDS_JSON=/opt/rtr-records.json RTR_EXPIRE=600 \
+        python3 /opt/rtr-v2-server.py
+    poll 20 1 "RTR v2 server is listening with 3 ASPA records" rtr_server_listening
+}
+
+rs_aspa_loaded() {
+    rs_ctl rpki caches -j | jq -e --arg addr "$RTR_ADDR:3323" \
+        '.caches[] | select(.address == $addr) | .connected == true and (.accepted.aspa_count // 0) == 3' \
+        >/dev/null 2>&1
+}
+
+bird_aspa_loaded() {
+    docker exec "$BIRD" birdc "show route table ASPA" 2>/dev/null \
+        | grep -qE '^64501[[:space:]]'
+}
+
+wait_aspa_ready() {
+    poll 30 1 "rustbgpd ASPA cache connected with 3 records" rs_aspa_loaded
+    poll 30 1 "BIRD ASPA table loaded from RTR v2" bird_aspa_loaded
+}
+
+assert_aspa_accepts() {
+    log "Asserting ASPA ACCEPT verdicts on both daemons..."
+    local entry client ip prefix proto
+    while IFS= read -r entry; do
+        client=$(jq -r '.client' <<<"$entry")
+        ip=$(jq -r '.ip' <<<"$entry")
+        prefix=$(jq -r '.prefix' <<<"$entry")
+        proto=$(jq -r '.bird_protocol' <<<"$entry")
+        poll 15 1 "BIRD accepts ASPA $prefix from $client ($proto)" \
+            bird_has_from "$prefix" "$proto"
+        poll 15 1 "rustbgpd accepts ASPA $prefix from $client ($ip)" \
+            rs_accepted_has "$ip" "$prefix"
+        if rs_rejected_lacks "$ip" "$prefix"; then
+            ok "rustbgpd rejected store clean of accepted ASPA $prefix"
+        else
+            fail "accepted ASPA $prefix also sits in rustbgpd rejected store"
+        fi
+    done < <(jq -c '.[] | select(.expect == "accept")' "$MANIFEST_ASPA")
+}
+
+assert_aspa_rejects() {
+    log "Asserting ASPA REJECT verdicts and policy terms on both daemons..."
+    local entry client ip prefix proto policy term explain
+    while IFS= read -r entry; do
+        client=$(jq -r '.client' <<<"$entry")
+        ip=$(jq -r '.ip' <<<"$entry")
+        prefix=$(jq -r '.prefix' <<<"$entry")
+        proto=$(jq -r '.bird_protocol' <<<"$entry")
+        policy=$(jq -r '.policy' <<<"$entry")
+        term=$(jq -r '.term' <<<"$entry")
+        poll 15 1 "rustbgpd rejects ASPA $prefix from $client (policy_reject)" \
+            rs_rejected_has "$ip" "$prefix"
+        if rs_accepted_lacks "$ip" "$prefix"; then
+            ok "rustbgpd accepted view clean of rejected ASPA $prefix"
+        else
+            fail "rejected ASPA $prefix leaked into rustbgpd accepted view"
+        fi
+        explain=$(rs_ctl policy explain --neighbor "$ip" --prefix "$prefix" --direction import || true)
+        if grep -qF -- "$policy" <<<"$explain" && grep -qw -- "$term" <<<"$explain"; then
+            ok "ASPA explain names $policy / $term for $prefix"
+        else
+            fail "ASPA explain does not name $policy / $term for $prefix"
+        fi
+        if bird_lacks_from "$prefix" "$proto"; then
+            ok "BIRD rejects ASPA $prefix from $client (no path via $proto)"
+        else
+            fail "BIRD accepted ASPA $prefix from $client"
+        fi
+    done < <(jq -c '.[] | select(.expect == "reject")' "$MANIFEST_ASPA")
+}
+
+main_aspa() {
+    local red_proof=${M104_ASPA_RED_PROOF:-0}
+    if [ "${1:-}" = "--red-proof-aspa-reject" ]; then
+        red_proof=1
+    fi
+    log "M104 ASPA leg — upstream-only ASPA verification differential"
+    trap cleanup_m104 EXIT
+    preflight_m104_aspa_runtime_identities
+    render_aspa_configs "$red_proof"
+    start_rtr_server
+    start_daemons
+    wait_aspa_ready
+    inject_announcements "$MANIFEST_ASPA"
+    assert_aspa_accepts
+    assert_aspa_rejects
+    assert_sessions_survived
+
+    require_equal "$pass" 40 "M104 ASPA positive ledger"
+    require_equal "$fail" 0 "M104 ASPA failure ledger"
+    print_summary
+}
+
 main() {
     log "M104 current-daemon ARouteServer route-server differential"
     trap cleanup_m104 EXIT
@@ -977,9 +1257,13 @@ case "$SELF_TEST_MODE" in
     --preflight-arouteserver-image) preflight_arouteserver_image_identity ;;
     --preflight-arouteserver-1-27-image) preflight_arouteserver_127_image_identity ;;
     --leg-1-27) main_1_27 "${@:2}" ;;
+    --leg-aspa) main_aspa "${@:2}" ;;
+    --red-proof-aspa-reject) main_aspa "$@" ;;
     --red-proof-drop-client-community) main_1_27 "$@" ;;
     *)
-        if [ "${M104_LEG:-1.23.2}" = "1.27" ] || [ "${M104_RED_PROOF_DROP_CLIENT_COMMUNITY:-0}" = "1" ]; then
+        if [ "${M104_LEG:-1.23.2}" = "aspa" ] || [ "${M104_ASPA_RED_PROOF:-0}" = "1" ]; then
+            main_aspa "$@"
+        elif [ "${M104_LEG:-1.23.2}" = "1.27" ] || [ "${M104_RED_PROOF_DROP_CLIENT_COMMUNITY:-0}" = "1" ]; then
             main_1_27 "$@"
         else
             main "$@"

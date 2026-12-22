@@ -13,8 +13,10 @@ use super::*;
 use crate::outbound_credit::CHUNK_ROWS;
 use crate::route::FlowSpecKey;
 
+mod close_eviction;
 mod flowspec_cursor;
 mod forced_hold;
+mod refresh_barrier;
 
 const SOURCE: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
 const V4: (Afi, Safi) = (Afi::Ipv4, Safi::Unicast);
@@ -4529,28 +4531,35 @@ async fn owed_keys_drain_across_poll_slices_through_the_actor() {
     handle.await.unwrap();
 }
 
-fn typed_prefix(afi: Afi, index: u8) -> Prefix {
+fn typed_prefix(afi: Afi, index: u16) -> Prefix {
     match afi {
-        Afi::Ipv4 => Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, index, 0), 24)),
+        Afi::Ipv4 => {
+            let [hi, lo] = index.to_be_bytes();
+            Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, hi, lo, 0), 24))
+        }
         Afi::Ipv6 => Prefix::V6(Ipv6Prefix::new(
-            Ipv6Addr::new(0x2001, 0xdb8, u16::from(index), 0, 0, 0, 0, 0),
+            Ipv6Addr::new(0x2001, 0xdb8, index, 0, 0, 0, 0, 0),
             48,
         )),
         _ => unreachable!("the fixture uses IP prefixes"),
     }
 }
 
-fn typed_vpn_route(afi: Afi, index: u8) -> VpnRibRoute {
-    let mut route = make_vpn_rib_route(SOURCE, index, 100, 100);
-    if let Prefix::V6(prefix) = typed_prefix(afi, index) {
-        route.nlri.prefix = VpnPrefix::v6(prefix.addr, prefix.len).unwrap();
+fn typed_vpn_route(afi: Afi, index: u16) -> VpnRibRoute {
+    let mut route = make_vpn_rib_route(SOURCE, 0, 100, 100);
+    let prefix = typed_prefix(afi, index);
+    route.nlri.prefix = match prefix {
+        Prefix::V4(p) => VpnPrefix::v4(p.addr, p.len).unwrap(),
+        Prefix::V6(p) => VpnPrefix::v6(p.addr, p.len).unwrap(),
+    };
+    if afi == Afi::Ipv6 {
         route.next_hop = IpAddr::V6("2001:db8::1".parse().unwrap());
     }
     route
 }
 
-fn typed_labeled_route(afi: Afi, index: u8) -> crate::route::LabeledRibRoute {
-    let mut route = make_labeled_rib_route(SOURCE, index, 100, 100);
+fn typed_labeled_route(afi: Afi, index: u16) -> crate::route::LabeledRibRoute {
+    let mut route = make_labeled_rib_route(SOURCE, 0, 100, 100);
     route.nlri.prefix = typed_prefix(afi, index);
     if afi == Afi::Ipv6 {
         route.next_hop = IpAddr::V6("2001:db8::1".parse().unwrap());
@@ -4558,7 +4567,7 @@ fn typed_labeled_route(afi: Afi, index: u8) -> crate::route::LabeledRibRoute {
     route
 }
 
-fn typed_key(family: (Afi, Safi), index: u8) -> super::super::outbound_owing::OwedKey {
+fn typed_key(family: (Afi, Safi), index: u16) -> super::super::outbound_owing::OwedKey {
     use super::super::outbound_owing::OwedKey;
     match family.1 {
         Safi::Unicast => OwedKey::Unicast(typed_prefix(family.0, index)),
@@ -4573,8 +4582,8 @@ fn typed_key(family: (Afi, Safi), index: u8) -> super::super::outbound_owing::Ow
 fn typed_received(
     manager: &mut RibManager,
     family: (Afi, Safi),
-    announced: &[(u8, u32)],
-    withdrawn: &[(u8, u32)],
+    announced: &[(u16, u32)],
+    withdrawn: &[(u16, u32)],
     variant: u32,
 ) {
     let attributes = |path| {

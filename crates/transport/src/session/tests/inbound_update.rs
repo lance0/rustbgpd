@@ -2296,7 +2296,7 @@ async fn check_rejected_gr_replay(outcome: ReplayOutcome) {
                 coalesced_duplicates: 0,
             };
             second
-                .process_decoded_update(Some(&frame), decoded, vec![], false)
+                .process_decoded_update(Some(&frame), decoded, vec![], false, None)
                 .await;
         }
         ReplayOutcome::ImportDeny | ReplayOutcome::ImportDenyWithoutRestartBit => {

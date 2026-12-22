@@ -1,0 +1,37 @@
+# M104 ASPA leg — arouteserver member roster (clients.yml).
+#
+# All three members reuse the M90 GoBGP configs and the canned AS-M90-ONE
+# prefix set; only member1 announces the ASPA corpus. Origin enforcement is
+# off in general.yml so paths with intermediate documentation ASNs are
+# evaluated by ASPA rather than rejected by the IRR origin check.
+clients:
+  - asn: 64500
+    ip: "192.0.2.11"
+    description: "member1 - ASPA route sender"
+    cfg:
+      filtering:
+        irrdb:
+          as_sets:
+            - "AS-M90-ONE"
+        max_prefix:
+          limit_ipv4: 100
+  - asn: 64501
+    ip: "192.0.2.12"
+    description: "member2 - ASPA peer"
+    cfg:
+      filtering:
+        irrdb:
+          as_sets:
+            - "AS-M90-ONE"
+        max_prefix:
+          limit_ipv4: 100
+  - asn: 64502
+    ip: "192.0.2.13"
+    description: "member3 - ASPA peer"
+    cfg:
+      filtering:
+        irrdb:
+          as_sets:
+            - "AS-M90-ONE"
+        max_prefix:
+          limit_ipv4: 100

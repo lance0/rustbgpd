@@ -124,7 +124,7 @@ impl RealRib {
     }
 
     async fn assert_applies(&mut self, case: &str) {
-        let outcome = self.reload(30, Failure::None).await;
+        let outcome = self.reload(20, Failure::None).await;
         assert!(
             matches!(outcome, ReloadGenerationOutcome::Applied(_)),
             "{case}: {outcome:?}"
@@ -134,7 +134,7 @@ impl RealRib {
             assert!(!self.marker(member.address), "{case}: {}", member.address);
             if member.export == MOVED {
                 let client = &self.clients[&addr(member.address)];
-                assert_eq!(client.routes, routes(30), "{case}: {}", member.address);
+                assert_eq!(client.routes, routes(20), "{case}: {}", member.address);
             }
         }
     }
@@ -145,22 +145,43 @@ fn trio() -> Vec<Member> {
         .to_vec()
 }
 
-/// The owed commands go out one by one before the contents change. The
-/// clients then move to the candidate in one shared command.
+/// The owed commands go out one by one before the contents change in place:
+/// the candidate is the policy that the sessions already run.
 #[tokio::test(start_paused = true)]
-async fn owed_commands_finish_before_the_contents_change_and_members_batch_again() {
+async fn owed_commands_finish_before_the_contents_change() {
     let mut rig = RealRib::start_with(trio()).await;
     rig.lose_policy_commands().await;
     rig.commands.lock().unwrap().clear();
     rig.assert_applies("shared batch").await;
     let pair = PAIR.map(addr);
-    assert_eq!(
-        rig.policy_commands(),
-        [vec![pair[0]], vec![pair[1]], vec![pair[2]], pair.to_vec()]
+    assert_eq!(rig.policy_commands(), pair.map(|peer| vec![peer]));
+    rig.shutdown().await;
+}
+
+/// A candidate that changes the policy too brings the contents in a new
+/// handle, so its own install settles the owed work: the lost chain never
+/// reaches a client, with either contents.
+#[tokio::test(start_paused = true)]
+async fn a_policy_change_beside_the_contents_replaces_the_owed_work() {
+    let mut rig = RealRib::start_with(trio()).await;
+    rig.lose_policy_commands().await;
+    rig.commands.lock().unwrap().clear();
+    let outcome = rig.reload(30, Failure::None).await;
+    assert!(
+        matches!(&outcome, ReloadGenerationOutcome::Applied(receipt)
+            if receipt.datasets.is_some()),
+        "{outcome:?}"
     );
-    for client in rig.clients.values() {
-        assert!(client.sent.contains(&(ALLOWED, Some(20))));
-        assert!(!client.sent.contains(&(CANDIDATE_ONLY, Some(20))));
+    rig.read_clients().await;
+    let mut moved: Vec<_> = rig.policy_commands().into_iter().flatten().collect();
+    moved.sort_unstable();
+    assert_eq!(moved, PAIR.map(addr), "one install for each client");
+    assert_eq!(rig.live.pin().generation, 1);
+    for peer in PAIR {
+        assert!(!rig.marker(peer));
+        let client = &rig.clients[&addr(peer)];
+        assert_eq!(client.routes, routes(30));
+        assert!(client.sent.iter().all(|(_, med)| *med != Some(20)));
     }
     rig.shutdown().await;
 }
@@ -181,7 +202,7 @@ async fn a_stalled_rib_refuses_the_change_and_keeps_the_work_owed() {
             None
         };
         let started = tokio::time::Instant::now();
-        let outcome = rig.reload(30, Failure::None).await;
+        let outcome = rig.reload(20, Failure::None).await;
         let limit = if full {
             PEER_POLICY_UPDATE_TIMEOUT
         } else {
@@ -238,7 +259,7 @@ async fn the_short_wait_for_room_comes_before_the_check_of_a_down_client() {
         let started = tokio::time::Instant::now();
         if owing == down {
             let full_for = 4 * PEER_POLICY_UPDATE_TIMEOUT;
-            let (outcome, ()) = tokio::join!(rig.reload(30, Failure::None), async {
+            let (outcome, ()) = tokio::join!(rig.reload(20, Failure::None), async {
                 tokio::time::sleep(full_for).await;
                 drop(slots);
             });
@@ -248,7 +269,7 @@ async fn the_short_wait_for_room_comes_before_the_check_of_a_down_client() {
             );
             assert!(started.elapsed() >= full_for, "{case}");
         } else {
-            let outcome = rig.reload(30, Failure::None).await;
+            let outcome = rig.reload(20, Failure::None).await;
             assert_eq!(started.elapsed(), PEER_POLICY_UPDATE_TIMEOUT, "{case}");
             rig.assert_refused(&case, &outcome);
             assert!(rig.marker(up), "{case}");
@@ -258,7 +279,7 @@ async fn the_short_wait_for_room_comes_before_the_check_of_a_down_client() {
                 .map(|peer| rig.harness.export_installs(peer));
             assert_eq!(after.collect::<Vec<_>>(), installs, "{case}");
             drop(slots);
-            let outcome = rig.reload(30, Failure::None).await;
+            let outcome = rig.reload(20, Failure::None).await;
             assert!(
                 matches!(outcome, ReloadGenerationOutcome::Applied(_)),
                 "{case}: {outcome:?}"
@@ -266,7 +287,9 @@ async fn the_short_wait_for_room_comes_before_the_check_of_a_down_client() {
         }
         assert!(!rig.marker(up), "{case}");
         rig.read_clients().await;
-        assert_eq!(rig.clients[&addr(up)].routes, routes(30), "{case}");
+        // Clearing the up client's marker by hand hid its lost command.
+        let med = if owing == down { 10 } else { 20 };
+        assert_eq!(rig.clients[&addr(up)].routes, routes(med), "{case}");
         rig.shutdown().await;
     }
 }
@@ -284,7 +307,7 @@ async fn only_the_owing_registration_settles_the_work() {
         if replaced {
             rig.register(last, false).await;
         }
-        let outcome = rig.reload(30, Failure::None).await;
+        let outcome = rig.reload(20, Failure::None).await;
         rig.assert_refused(&case, &outcome);
         assert_eq!(
             PAIR.map(|peer| rig.marker(peer)),
@@ -346,7 +369,7 @@ async fn an_unknown_policy_or_a_second_connection_is_refused_unsent() {
             let session_id = mgr.next_session_id;
             attach_test_pending_inbound(mgr, addr(OWING), second, session_id);
         }
-        let outcome = rig.reload(30, Failure::None).await;
+        let outcome = rig.reload(20, Failure::None).await;
         rig.assert_refused(&case, &outcome);
         assert!(PAIR.iter().all(|peer| rig.marker(peer)), "{case}");
         assert!(rig.policy_commands().is_empty(), "{case}");
@@ -368,7 +391,7 @@ async fn many_owing_clients_share_one_deadline_and_a_retry_resumes() {
     rig.lose_policy_commands().await;
     let live = rig.slow_policy_commands(Some(Duration::from_secs(1)));
     let started = tokio::time::Instant::now();
-    let outcome = rig.reload(30, Failure::None).await;
+    let outcome = rig.reload(20, Failure::None).await;
     assert_eq!(started.elapsed(), RIB_BATCH_REPLY_TIMEOUT);
     rig.assert_refused("150 clients", &outcome);
     let owing = rig

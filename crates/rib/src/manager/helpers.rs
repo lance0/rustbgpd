@@ -29,17 +29,18 @@ pub(super) fn unicast_deferral_exempt(route: &crate::route::Route) -> bool {
 /// How long to wait before retrying distribution to dirty peers.
 pub(super) const DIRTY_RESYNC_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// Per-peer LLGR configuration stored when `PeerGracefulRestart` is received.
+/// Per-peer LLGR parameters of the session whose routes are retained,
+/// stored when that session ends.
 ///
-/// The entry stays alive through the LLGR stale phase — `handle_peer_up`
-/// reads `stale_routes_time` when the peer re-establishes during LLGR, and a
-/// second GR-deadline expiry re-promotes from it. Re-establishment with a
-/// staged OPEN context re-derives the entry from the new OPEN and the new
-/// session's local `llgr_stale_time` (or removes it when the new session has
-/// no LLGR), so a late-EoR promotion never uses the dying session's
-/// parameters. It is removed at every
-/// terminal point: GR/LLGR completion on End-of-RIB, LLGR expiry sweep,
-/// the no-LLGR purge branch of the GR expiry sweep, and `handle_peer_down`.
+/// The entry lasts as long as the retention: a returning peer reads
+/// `stale_routes_time` from it, and a second GR-deadline expiry promotes by
+/// it. Re-establishment with a staged OPEN context re-derives the entry from
+/// the new OPEN and the new session's local `llgr_stale_time`, so a late-EoR
+/// promotion never uses the dying session's parameters. A session without
+/// LLGR stores an entry too, with zero `local_llgr_stale_time` or
+/// `peer_llgr_capable` false; neither allows promotion. The entry is removed
+/// when retention ends: End-of-RIB completion, GR or LLGR expiry with
+/// nothing left, and `abort_retention`.
 #[derive(Clone)]
 pub(super) struct LlgrPeerConfig {
     pub(super) peer_llgr_capable: bool,

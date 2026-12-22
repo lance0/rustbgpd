@@ -16,6 +16,7 @@ SYSTEMD = (
     "share/systemd/rustbgpd.service",
     "share/systemd/rustbgpd@.service",
     *(f"share/systemd/{name}" for name in DROP_INS),
+    "share/systemd/rustbgpd-container.service",
 )
 MONITORING = (
     (
@@ -37,6 +38,38 @@ MONITORING = (
         "examples/prometheus/rustbgpd-alerts_test.yml",
         "share/monitoring/rustbgpd-alerts_test.yml",
         "/usr/share/doc/rustbgpd/monitoring/rustbgpd-alerts_test.yml",
+    ),
+)
+PACKAGED_DIRECTORIES = (
+    "/usr/share/rustbgpd",
+    "/usr/share/rustbgpd/proto",
+    "/usr/share/rustbgpd/ribsnap",
+    "/usr/share/doc/rustbgpd",
+    "/usr/share/doc/rustbgpd/examples",
+    "/usr/share/doc/rustbgpd/examples/route-server",
+    "/usr/share/doc/rustbgpd/examples/route-reflector",
+    "/usr/share/doc/rustbgpd/monitoring",
+)
+PACKAGED_FILES = (
+    (
+        "proto/rustbgpd.proto",
+        "share/proto/rustbgpd.proto",
+        "/usr/share/rustbgpd/proto/rustbgpd.proto",
+    ),
+    (
+        "examples/route-server/config.toml",
+        "share/examples/route-server/config.toml",
+        "/usr/share/doc/rustbgpd/examples/route-server/config.toml",
+    ),
+    (
+        "examples/route-server/hygiene.rpol",
+        "share/examples/route-server/hygiene.rpol",
+        "/usr/share/doc/rustbgpd/examples/route-server/hygiene.rpol",
+    ),
+    (
+        "examples/route-reflector/config.toml",
+        "share/examples/route-reflector/config.toml",
+        "/usr/share/doc/rustbgpd/examples/route-reflector/config.toml",
     ),
 )
 SYSTEMD_UNIT = "examples/systemd/rustbgpd.service"
@@ -79,12 +112,17 @@ TEMPLATE_DIRECTIVES = {
     ("Service", "CapabilityBoundingSet"): "CAP_NET_BIND_SERVICE",
 }
 CONTAINER_EXEC_START = (
-    "/usr/bin/docker run --name=rustbgpd --rm --network=host --user=root "
-    "--cap-drop=ALL --cap-add=NET_BIND_SERVICE "
+    "/usr/bin/docker run --name=rustbgpd --rm --network=host --user=0:0 "
+    "--cap-drop=ALL --cap-add=NET_BIND_SERVICE --cap-add=SETUID "
+    "--cap-add=SETGID --cap-add=SETPCAP --cap-add=DAC_OVERRIDE "
     "--stop-timeout=1920 --ulimit=nofile=65536:524288 "
+    "--entrypoint=/usr/bin/setpriv "
     "--mount=type=bind,source=${RUSTBGPD_CONFIG_DIR},target=/etc/rustbgpd,readonly "
     "--mount=type=bind,source=${RUSTBGPD_STATE_DIR},target=/var/lib/rustbgpd "
-    "${RUSTBGPD_IMAGE} rustbgpd ${RUSTBGPD_CONFIG_FILE}"
+    "${RUSTBGPD_IMAGE} --reuid=999 --regid=999 --clear-groups "
+    "--inh-caps=-all,+net_bind_service --ambient-caps=-all,+net_bind_service "
+    "--bounding-set=-all,+net_bind_service --no-new-privs -- "
+    "rustbgpd ${RUSTBGPD_CONFIG_FILE}"
 )
 CONTAINER_DIRECTIVES = {
     ("Unit", "After"): ("docker.service network-online.target",),
@@ -101,7 +139,7 @@ CONTAINER_DIRECTIVES = {
         "RUSTBGPD_CONFIG_FILE=/etc/rustbgpd/config.toml",
     ),
     ("Service", "EnvironmentFile"): (
-        "/etc/rustbgpd/rustbgpd-container.env",
+        "/etc/default/rustbgpd-container",
     ),
     ("Service", "ExecStartPre"): (
         "/usr/bin/test x${RUSTBGPD_IMAGE} != x",
@@ -411,9 +449,23 @@ def check_container_deployment_docs(
         "net.ipv4.ip_unprivileged_port_start=0",
         "`--cap-add=NET_BIND_SERVICE` is **not sufficient**",
         "Use exactly one of these deployment paths:",
-        "`--network=host` with `--user=root`",
+        "`--network=host` with the root-to-uid-999 `setpriv` handover",
         "--cap-drop=ALL",
-        "runtime-state owner guard treats that mismatch as unsafe and refuses to start",
+        "--cap-add=SETUID",
+        "--cap-add=SETGID",
+        "--cap-add=SETPCAP",
+        "--cap-add=DAC_OVERRIDE",
+        "--entrypoint=/usr/bin/setpriv",
+        "--inh-caps=-all,+net_bind_service",
+        "--ambient-caps=-all,+net_bind_service",
+        "--bounding-set=-all,+net_bind_service",
+        "--no-new-privs --",
+        "--reuid=999 --regid=999 --clear-groups",
+        "runtime-state owner guard treats that mismatch as unsafe",
+        "sudo chown -R 999:999 /etc/rustbgpd /var/lib/rustbgpd",
+        "sudo chown root:root /etc/default/rustbgpd-container",
+        "stays root-owned and outside the uid-999 config directory",
+        "/etc/default/rustbgpd-container",
         "must be non-empty",
         "Runtime mutation",
         "status does not terminate the attached process",
@@ -448,7 +500,27 @@ def check_container_deployment_docs(
     if host is None:
         errors.append("container deployment docs: host-network recipe missing")
     else:
-        for flag in ("--user=root", "--cap-drop=ALL", "--cap-add=NET_BIND_SERVICE"):
+        if "--user=root" in host:
+            errors.append(
+                "container deployment docs: host-network recipe must use the uid-999 setpriv handover"
+            )
+        for flag in (
+            "--user=0:0",
+            "--cap-drop=ALL",
+            "--cap-add=NET_BIND_SERVICE",
+            "--cap-add=SETUID",
+            "--cap-add=SETGID",
+            "--cap-add=SETPCAP",
+            "--cap-add=DAC_OVERRIDE",
+            "--entrypoint=/usr/bin/setpriv",
+            "--inh-caps=-all,+net_bind_service",
+            "--ambient-caps=-all,+net_bind_service",
+            "--bounding-set=-all,+net_bind_service",
+            "--no-new-privs --",
+            "--reuid=999",
+            "--regid=999",
+            "--clear-groups",
+        ):
             if flag not in host:
                 errors.append(
                     f"container deployment docs: host-network recipe missing {flag!r}"
@@ -563,6 +635,9 @@ def check(root: Path) -> list[str]:
                 errors.append(f"license map: missing CDLA clause {clause!r}")
         release = read(".github/workflows/release.yml")
         read(INSTALLER)
+        for source, _, _ in PACKAGED_FILES:
+            if not read(source).strip():
+                errors.append(f"packaged source missing or empty: {source}")
         select_script(
             release,
             "installer release asset",
@@ -596,6 +671,9 @@ def check(root: Path) -> list[str]:
             exact("cp " + " ".join(path.replace("share/", "examples/") for path in SYSTEMD) + " staging/share/systemd/"),
             r"^cp docs/grafana/rustbgpd-overview\.json docs/grafana/rustbgpd-evpn\.json staging/share/monitoring/$",
             r"^cp examples/prometheus/rustbgpd-alerts\.yml examples/prometheus/rustbgpd-alerts_test\.yml staging/share/monitoring/$",
+            exact("install -Dm644 -t staging/share/proto proto/rustbgpd.proto"),
+            exact("install -Dm644 -t staging/share/examples/route-server examples/route-server/config.toml examples/route-server/hygiene.rpol"),
+            exact("install -Dm644 -t staging/share/examples/route-reflector examples/route-reflector/config.toml"),
             exact(package_tar),
         )
         require_patterns(errors, "tarball package commands", package, package_patterns)
@@ -605,7 +683,13 @@ def check(root: Path) -> list[str]:
             "tarball payload assertions",
             'entries="$(tar -tzf "dist/rustbgpd-${SUFFIX}.tar.gz")"',
         )
-        payloads = BINARIES + LICENSES + SYSTEMD + tuple(tar for _, tar, _ in MONITORING)
+        payloads = (
+            BINARIES
+            + LICENSES
+            + SYSTEMD
+            + tuple(tar for _, tar, _ in MONITORING)
+            + tuple(tar for _, tar, _ in PACKAGED_FILES)
+        )
         inventory = re.search(r"(?m)^for f in (.+); do$", assertion)
         asserted = set(inventory.group(1).split()) if inventory else set()
         missing_payloads = set(payloads) - asserted
@@ -648,13 +732,15 @@ def check(root: Path) -> list[str]:
                 nfpm,
             )
         )
-        for name in DROP_INS:
+        for name in (*DROP_INS, "rustbgpd-container.service"):
             source = f"examples/systemd/{name}"
             if not read(source).strip():
                 errors.append(f"empty systemd example: {source}")
             targets = {dst for src, dst in mappings if src == source}
             if targets != {f"/usr/share/doc/rustbgpd/examples/{name}"}:
-                errors.append(f"native drop-in must ship only as an example: {source}")
+                errors.append(
+                    f"native systemd example must ship only as an example: {source}"
+                )
         expected_monitoring = {(source, native) for source, _, native in MONITORING}
         missing_monitoring = expected_monitoring - mappings
         if missing_monitoring:
@@ -664,6 +750,12 @@ def check(root: Path) -> list[str]:
         for source, _, _ in MONITORING:
             if not (root / source).is_file() or (root / source).stat().st_size == 0:
                 errors.append(f"monitoring source missing or empty: {source}")
+        expected_packaged = {(source, native) for source, _, native in PACKAGED_FILES}
+        missing_packaged = expected_packaged - mappings
+        if missing_packaged:
+            errors.append(
+                f"native packaged files mappings missing {sorted(missing_packaged)!r}"
+            )
         license_mapping = (LICENSE_MAP, "/usr/share/doc/rustbgpd/LICENSES.md")
         if license_mapping not in mappings:
             errors.append(f"native license mapping missing {license_mapping!r}")
@@ -685,6 +777,14 @@ def check(root: Path) -> list[str]:
             errors.append(
                 "native config directory: /etc/rustbgpd must be packaged as type dir 0750 rustbgpd:rustbgpd"
             )
+        declared_directories = set(
+            re.findall(r"(?m)^  - dst: (/\S+)\n    type: dir$", nfpm)
+        )
+        missing_directories = set(PACKAGED_DIRECTORIES) - declared_directories
+        if missing_directories:
+            errors.append(
+                f"native packaged directories missing {sorted(missing_directories)!r}"
+            )
 
         select_script(
             workflow,
@@ -703,7 +803,9 @@ def check(root: Path) -> list[str]:
             "usr/share/man/man8/rustbgpd.8.gz",
             "usr/share/doc/rustbgpd/LICENSES.md",
             *(f"usr/share/doc/rustbgpd/examples/{name}" for name in DROP_INS),
+            "usr/share/doc/rustbgpd/examples/rustbgpd-container.service",
             *(dst.lstrip("/") for _, _, dst in MONITORING),
+            *(dst.lstrip("/") for _, _, dst in PACKAGED_FILES),
         )
         require_patterns(
             errors,

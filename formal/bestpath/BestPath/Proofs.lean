@@ -1,0 +1,337 @@
+import BestPath.Spec
+
+/-! Properties of the decision order, and the one case where a stronger claim
+would be false: see `same_as_med_is_cyclic`. Two handles of one endpoint are
+ordered by their handle, as `superseded_handles_order` records. -/
+
+namespace BestPath
+open Std
+
+/-! ## The comparison is a total preorder -/
+
+/-- Reflexive, oriented and transitive, for any list of steps. -/
+instance cmp_total_preorder (ss : List Step) : TransCmp (cmp ss) where
+  eq_swap {a b} := by
+    induction ss with
+    | nil => rfl
+    | cons s ss ih =>
+      simp only [cmp, Ordering.swap_then, ← ih]
+      rw [← OrientedOrd.eq_swap]
+  isLE_trans {a b c} h₁ h₂ := by
+    induction ss with
+    | nil => rfl
+    | cons s ss ih =>
+      simp only [cmp, Ordering.isLE_then_iff_or] at *
+      rcases h₁ with h₁ | ⟨h₁, k₁⟩ <;> rcases h₂ with h₂ | ⟨h₂, k₂⟩
+      · exact .inl (TransCmp.lt_trans h₁ h₂)
+      · exact .inl (TransCmp.lt_of_lt_of_eq h₁ h₂)
+      · exact .inl (TransCmp.lt_of_eq_of_lt h₁ h₂)
+      · exact .inr ⟨TransCmp.eq_trans h₁ h₂, ih k₁ k₂⟩
+
+/-- The same statement without the type class, for the real decision order. -/
+theorem order_total_preorder (f : Family) (orr : Bool) (a b c : Route) :
+    let le a b := (cmp (order f orr) a b).isLE
+    le a a ∧ (le a b ∨ le b a) ∧ (le a b → le b c → le a c) := by
+  refine ⟨ReflCmp.isLE_rfl, ?_, TransCmp.isLE_trans⟩
+  have h : cmp (order f orr) b a = (cmp (order f orr) a b).swap := OrientedCmp.eq_swap
+  simp only [h]
+  cases cmp (order f orr) a b <;> simp
+
+/-! ## The final tie-break -/
+
+theorem cmp_eq_iff (ss : List Step) (a b : Route) :
+    cmp ss a b = .eq ↔ ∀ s ∈ ss, a.key s = b.key s := by
+  induction ss with
+  | nil => simp [cmp]
+  | cons s ss ih => simp [cmp, ih]
+
+theorem Endpoint.key_injective {a b : Endpoint} (h : a.key = b.key) : a = b := by
+  obtain ⟨v6, addr, interface⟩ := a
+  obtain ⟨v6', addr', interface'⟩ := b
+  have ofNat_inj : ∀ x y : List Nat, x.map Int.ofNat = y.map Int.ofNat → x = y := fun _ _ h =>
+    (List.map_inj_right (fun _ _ h => Int.ofNat.inj h)).mp h
+  simp only [Endpoint.key, List.cons.injEq] at h
+  obtain ⟨hv, ha, hi⟩ := h
+  have hv : v6 = v6' := by cases v6 <;> cases v6' <;> simp_all
+  have ha : addr = addr' := by omega
+  subst hv ha
+  cases interface <;> cases interface' <;> simp_all
+  exact ofNat_inj _ _ hi
+
+theorem cmp_order_append (ss ts : List Step) (a b : Route) :
+    cmp (ss ++ ts) a b = (cmp ss a b).then (cmp ts a b) := by
+  induction ss with
+  | nil => rfl
+  | cons s ss ih => simp [cmp, ih, Ordering.then_assoc]
+
+/-- Only two paths with one endpoint, path identifier and handle can tie. -/
+theorem tie_same_identity {f : Family} {orr : Bool} {a b : Route}
+    (h : cmp (order f orr) a b = .eq) :
+    a.endpoint = b.endpoint ∧ a.pathId = b.pathId ∧ a.handle = b.handle := by
+  rw [cmp_eq_iff] at h
+  have hp := h .peer (by simp [order])
+  have hi := h .pathId (by simp [order])
+  have hh := h .handle (by simp [order])
+  simp only [Route.key, List.cons.injEq, and_true] at hp hi hh
+  exact ⟨Endpoint.key_injective hp, by omega, by omega⟩
+
+/-- When every earlier step ties, the endpoint decides, then the path
+identifier, then the stable handle of two live neighbors on one endpoint. -/
+theorem final_tie_break {f : Family} {orr : Bool} {a b : Route}
+    (h : ∀ s ∈ order f orr, s ≠ .peer → s ≠ .pathId → s ≠ .handle → a.key s = b.key s) :
+    cmp (order f orr) a b =
+      (compare a.endpoint.key b.endpoint.key).then
+        ((compare (a.pathId : Int) b.pathId).then (compare (a.handle : Int) b.handle)) := by
+  have split : ∃ ss, order f orr = ss ++ [.peer, .pathId, .handle] ∧
+      .peer ∉ ss ∧ .pathId ∉ ss ∧ .handle ∉ ss := by
+    refine ⟨(order f orr).dropLast.dropLast.dropLast, ?_⟩
+    cases f <;> cases orr <;> decide
+  obtain ⟨ss, hs, hp, hi, hh⟩ := split
+  have hss : cmp ss a b = .eq := (cmp_eq_iff ..).mpr fun s hm =>
+    h s (by simp [hs, hm]) (fun e => hp (e ▸ hm)) (fun e => hi (e ▸ hm))
+      (fun e => hh (e ▸ hm))
+  rw [hs, cmp_order_append, hss]
+  have single (x y : Int) : compare [x] [y] = compare x y := by
+    simp only [List.compare_eq_compareLex, List.compareLex_cons_cons, List.compareLex_nil_nil]
+    exact Ordering.then_eq
+  simp [cmp, Route.key, single]
+
+/-- For two IPv4 neighbors that is the numerically lower address. -/
+theorem lower_address_wins {f : Family} {orr : Bool} {a b : Route}
+    (h : ∀ s ∈ order f orr, s ≠ .peer → s ≠ .pathId → s ≠ .handle → a.key s = b.key s)
+    (ha : a.endpoint.v6 = b.endpoint.v6) (hlt : a.endpoint.addr < b.endpoint.addr) :
+    cmp (order f orr) a b = .lt := by
+  rw [final_tie_break h]
+  have : compare (a.endpoint.addr : Int) (b.endpoint.addr : Int) = .lt :=
+    Int.compare_eq_lt.mpr (by omega)
+  simp [Endpoint.key, List.compare_eq_compareLex, ha, this]
+
+/-- For two paths of one neighbor it is the lower path identifier. -/
+theorem lower_path_id_wins {f : Family} {orr : Bool} {a b : Route}
+    (h : ∀ s ∈ order f orr, s ≠ .peer → s ≠ .pathId → s ≠ .handle → a.key s = b.key s)
+    (he : a.endpoint = b.endpoint) (hlt : a.pathId < b.pathId) :
+    cmp (order f orr) a b = .lt := by
+  rw [final_tie_break h, he]
+  have hp : compare (a.pathId : Int) (b.pathId : Int) = .lt :=
+    Int.compare_eq_lt.mpr (by omega)
+  simp [hp]
+
+/-- Two handles of one endpoint with the same path identifier order by the
+lower stable handle. -/
+theorem lower_handle_wins {f : Family} {orr : Bool} {a b : Route}
+    (h : ∀ s ∈ order f orr, s ≠ .peer → s ≠ .pathId → s ≠ .handle → a.key s = b.key s)
+    (he : a.endpoint = b.endpoint) (hi : a.pathId = b.pathId) (hlt : a.handle < b.handle) :
+    cmp (order f orr) a b = .lt := by
+  rw [final_tie_break h, he, hi]
+  have hh : compare (a.handle : Int) (b.handle : Int) = .lt :=
+    Int.compare_eq_lt.mpr (by omega)
+  simp [hh]
+
+/-! ## Selection returns a minimum, whatever the arrival order -/
+
+def IsBest (ss : List Step) (l : List Route) (b : Route) : Prop :=
+  b ∈ l ∧ ∀ r ∈ l, (cmp ss b r).isLE
+
+theorem best_isBest {ss : List Step} {l : List Route} {b : Route} (h : best ss l = some b) :
+    IsBest ss l b := by
+  have fold : ∀ (l : List Route) (x : Route),
+      IsBest ss (x :: l) (l.foldl (fun b r => if cmp ss r b = .lt then r else b) x) := by
+    intro l
+    induction l with
+    | nil => intro x; exact ⟨by simp, by simp [ReflCmp.isLE_rfl]⟩
+    | cons y l ih =>
+      intro x
+      simp only [List.foldl_cons]
+      by_cases hlt : cmp ss y x = .lt
+      · obtain ⟨hm, hle⟩ := ih y
+        simp only [hlt, ite_true]
+        refine ⟨List.mem_cons_of_mem _ hm, fun r hr => ?_⟩
+        rcases List.mem_cons.mp hr with rfl | hr
+        · exact TransCmp.isLE_trans (hle y (by simp)) (by simp [hlt])
+        · exact hle r hr
+      · obtain ⟨hm, hle⟩ := ih x
+        simp only [hlt, ite_false]
+        refine ⟨by grind, fun r hr => ?_⟩
+        rcases List.mem_cons.mp hr with rfl | hr
+        · exact hle _ (by simp)
+        rcases List.mem_cons.mp hr with rfl | hr
+        · refine TransCmp.isLE_trans (hle x (by simp)) ?_
+          have : cmp ss x r = (cmp ss r x).swap := OrientedCmp.eq_swap
+          rw [this]
+          cases hc : cmp ss r x <;> simp_all
+        · exact hle r (by simp [hr])
+  cases l with
+  | nil => simp [best] at h
+  | cons x l => simp only [best, Option.some.injEq] at h; exact h ▸ fold l x
+
+theorem best_eq_none {ss : List Step} {l : List Route} : best ss l = none ↔ l = [] := by
+  cases l <;> simp [best]
+
+/-- Any two minima tie, so the rank of the winner never depends on order. -/
+theorem isBest_tie {ss : List Step} {l l' : List Route} {a b : Route}
+    (hm : ∀ r, r ∈ l ↔ r ∈ l') (ha : IsBest ss l a) (hb : IsBest ss l' b) :
+    cmp ss a b = .eq :=
+  OrientedCmp.isLE_antisymm (ha.2 b ((hm b).mpr hb.1)) (hb.2 a ((hm a).mp ha.1))
+
+/-- No two candidates share the same handle and path identifier. -/
+def Distinct (l : List Route) : Prop :=
+  ∀ a ∈ l, ∀ b ∈ l, a.id = b.id → a = b
+
+theorem isBest_unique {f : Family} {orr : Bool} {l : List Route} {a b : Route}
+    (hd : Distinct l) (ha : IsBest (order f orr) l a) (hb : IsBest (order f orr) l b) : a = b :=
+  have ⟨_, hi, hh⟩ := tie_same_identity (isBest_tie (fun _ => Iff.rfl) ha hb)
+  hd a ha.1 b hb.1 (Prod.ext hh hi)
+
+/-- Permuting the candidates selects the same route. -/
+theorem best_order_independent {f : Family} {orr : Bool} {l l' : List Route}
+    (hd : Distinct l) (hp : l.Perm l') : best (order f orr) l = best (order f orr) l' := by
+  cases ha : best (order f orr) l with
+  | none => rw [best_eq_none] at ha; subst ha; simp [List.nil_perm.mp hp, best]
+  | some a =>
+    cases hb : best (order f orr) l' with
+    | none => rw [best_eq_none] at hb; subst hb; simp [List.perm_nil.mp hp, best] at ha
+    | some b =>
+      have hb := best_isBest hb
+      exact congrArg some <| isBest_unique hd (best_isBest ha)
+        ⟨hp.mem_iff.mpr hb.1, fun r hr => hb.2 r (hp.mem_iff.mp hr)⟩
+
+/-! ## The stored-best shortcut -/
+
+/-- An UPDATE that leaves the stored best alone needs only the challengers: at
+least the paths it announced, at most the paths now held. Unicast passes every
+path of the sending neighbor, VPN and labeled unicast the changed paths, and a
+withdraw-only UPDATE passes none. -/
+theorem challenge_isBest {f : Family} {orr : Bool} {l ch : List Route} {u : Update} {stored : Route}
+    (hs : IsBest (order f orr) (l.filter (eligible f)) stored)
+    (hu : ¬ u.touches stored.id)
+    (hlow : ∀ r ∈ u.announce, eligible f r → r ∈ ch)
+    (hhigh : ∀ r ∈ ch, r ∈ (u.apply l).filter (eligible f)) :
+    IsBest (order f orr) ((u.apply l).filter (eligible f)) (challenge (order f orr) stored ch) := by
+  have hm : stored ∈ (u.apply l).filter (eligible f) := by
+    have := hs.1
+    simp only [Update.apply, List.mem_filter, List.mem_append] at this ⊢
+    exact ⟨.inl ⟨this.1, by simpa using hu⟩, this.2⟩
+  have hc : ∀ r ∈ (u.apply l).filter (eligible f), r ∈ l.filter (eligible f) ∨ r ∈ ch := by
+    intro r hr
+    simp only [Update.apply, List.mem_filter, List.mem_append] at hr ⊢
+    rcases hr with ⟨hr | hr, he⟩
+    · exact .inl ⟨hr.1, he⟩
+    · exact .inr (hlow r hr he)
+  unfold challenge
+  cases hb : best (order f orr) ch with
+  | none =>
+    rw [best_eq_none] at hb
+    subst hb
+    exact ⟨hm, fun r hr => hs.2 r ((hc r hr).resolve_right (by simp))⟩
+  | some c =>
+    have hb := best_isBest hb
+    by_cases hlt : cmp (order f orr) c stored = .lt
+    · simp only [hlt, ite_true]
+      refine ⟨hhigh c hb.1, fun r hr => ?_⟩
+      rcases hc r hr with hr | hr
+      · exact TransCmp.isLE_trans (by simp [hlt]) (hs.2 r hr)
+      · exact hb.2 r hr
+    · simp only [hlt, ite_false]
+      refine ⟨hm, fun r hr => ?_⟩
+      rcases hc r hr with hr | hr
+      · exact hs.2 r hr
+      · refine TransCmp.isLE_trans ?_ (hb.2 r hr)
+        have : cmp (order f orr) stored c = (cmp (order f orr) c stored).swap := OrientedCmp.eq_swap
+        rw [this]
+        cases hc : cmp (order f orr) c stored <;> simp_all
+
+/-- So the shortcut selects what a full scan selects. -/
+theorem challenge_eq_full_scan {f : Family} {orr : Bool} {l ch : List Route} {u : Update}
+    {stored : Route} (hd : Distinct (u.apply l))
+    (hs : best (order f orr) (l.filter (eligible f)) = some stored)
+    (hu : ¬ u.touches stored.id)
+    (hlow : ∀ r ∈ u.announce, eligible f r → r ∈ ch)
+    (hhigh : ∀ r ∈ ch, r ∈ (u.apply l).filter (eligible f)) :
+    best (order f orr) ((u.apply l).filter (eligible f)) =
+      some (challenge (order f orr) stored ch) := by
+  have h := challenge_isBest (best_isBest hs) hu hlow hhigh
+  cases hb : best (order f orr) ((u.apply l).filter (eligible f)) with
+  | none => rw [best_eq_none] at hb; rw [hb] at h; exact absurd h.1 (by simp)
+  | some b =>
+    refine congrArg some (isBest_unique ?_ (best_isBest hb) h)
+    exact fun a ha b hb => hd a (List.mem_filter.mp ha).1 b (List.mem_filter.mp hb).1
+
+/-! ## Where `Distinct` comes from -/
+
+def run (us : List Update) : List Route := us.foldl (fun l u => u.apply l) []
+
+/-- Any history of UPDATEs leaves distinct candidates, if no UPDATE announces a
+path twice. Two handles of one endpoint are ordered by their handle after the
+path identifier, so they need not share an endpoint assumption. -/
+theorem run_distinct {us : List Update}
+    (hu : ∀ u ∈ us, ∀ a ∈ u.announce, ∀ b ∈ u.announce, a.id = b.id → a = b) :
+    Distinct (run us) := by
+  let Known (r : Route) := ∃ u ∈ us, r ∈ u.announce
+  have step : ∀ (vs : List Update) (l : List Route), (∀ v ∈ vs, v ∈ us) →
+      (∀ r ∈ l, Known r) → (∀ a ∈ l, ∀ b ∈ l, a.id = b.id → a = b) →
+      let l' := vs.foldl (fun l u => u.apply l) l
+      (∀ r ∈ l', Known r) ∧ (∀ a ∈ l', ∀ b ∈ l', a.id = b.id → a = b) := by
+    intro vs
+    induction vs with
+    | nil => intro l _ hk hd; exact ⟨hk, hd⟩
+    | cons v vs ih =>
+      intro l hv hk hd
+      have hvm := hv v (by simp)
+      refine ih (v.apply l) (fun w hw => hv w (by simp [hw])) ?_ ?_
+      · intro r hr
+        rcases List.mem_append.mp hr with hr | hr
+        · exact hk r (List.mem_filter.mp hr).1
+        · exact ⟨v, hvm, hr⟩
+      · have clash : ∀ a ∈ l.filter (fun r => ¬ v.touches r.id), ∀ b ∈ v.announce, a.id ≠ b.id := by
+          intro a ha b hb he
+          have := (List.mem_filter.mp ha).2
+          simp only [decide_eq_true_eq] at this
+          exact this (.inr (he ▸ List.mem_map_of_mem hb))
+        intro a ha b hb he
+        rcases List.mem_append.mp ha with ha | ha <;> rcases List.mem_append.mp hb with hb | hb
+        · exact hd a (List.mem_filter.mp ha).1 b (List.mem_filter.mp hb).1 he
+        · exact absurd he (clash a ha b hb)
+        · exact absurd he.symm (clash b hb a ha)
+        · exact hu v hvm a ha b hb he
+  have ⟨_, hd⟩ := step us [] (fun _ h => h) (by simp) (by simp)
+  intro a ha b hb hid
+  exact hd a ha b hb hid
+
+/-! ## What does not hold -/
+
+private def sample : Route where
+  handle := 1; endpoint := ⟨false, 0x0a000001, none⟩; pathId := 0; kind := .ebgp; routerId := 1
+  stale := false; llgrStale := false; llgrCommunity := false; rpki := .notFound; aspa := .unknown
+  localPref := none; asPath := none; origin := none; med := none; originatorId := none
+  clusterList := none; cost := none; srv6Usable := true
+
+/-- Two live handles on one endpoint (a superseded session and its successor)
+are ordered by the immutable handle after the path identifier: the lower
+handle wins in either arrival order. -/
+theorem superseded_handles_order : ∃ a b : Route,
+    a.handle ≠ b.handle ∧ a.endpoint = b.endpoint ∧ a.pathId = b.pathId ∧ ∀ f orr,
+      cmp (order f orr) a b = .lt ∧ cmp (order f orr) b a = .gt ∧
+      best (order f orr) [a, b] = some a ∧ best (order f orr) [b, a] = some a :=
+  ⟨sample, { sample with handle := 2 }, by decide, rfl, rfl, by
+    intro f orr; cases f <;> cases orr <;> decide⟩
+
+/-- The rule rustbgpd does not implement: MED compared only between routes from
+one neighboring AS. -/
+def sameAsMedCmp (neighborAs : Route → Nat) : List Step → Route → Route → Ordering
+  | [], _, _ => .eq
+  | s :: ss, a, b =>
+    (if s = .med ∧ neighborAs a ≠ neighborAs b then .eq
+      else compare (a.key s) (b.key s)).then (sameAsMedCmp neighborAs ss a b)
+
+/-- Under that rule three routes form a cycle, so no order-independent pairwise
+selection exists. Comparing MED between all routes is what makes
+`cmp_total_preorder` true. -/
+theorem same_as_med_is_cyclic : ∃ (neighborAs : Route → Nat) (a b c : Route),
+    let lt x y := sameAsMedCmp neighborAs (order .unicast false) x y = .lt
+    lt a b ∧ lt b c ∧ lt c a :=
+  ⟨fun r => if r.handle = 2 then 65002 else 65001,
+    { sample with handle := 1, routerId := 1, med := some 10 },
+    { sample with handle := 2, routerId := 2, med := some 0 },
+    { sample with handle := 3, routerId := 3, med := some 5 }, by decide⟩
+
+end BestPath

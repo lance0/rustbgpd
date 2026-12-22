@@ -24,11 +24,12 @@ use std::net::IpAddr;
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{info, warn};
 
-use rustbgpd_transport::PeerCommand;
+use rustbgpd_transport::link::BfdPermit;
+use rustbgpd_transport::{LinkStateFeed, PeerCommand};
 
 use crate::bfd_runtime::{
     BfdReloadCommand, BfdRuntimeConfig, BfdSessionParams, BfdStateChange, BfdStateChangeReceiver,
-    PreparedRuntime, prepare_reload,
+    PreparedRuntime, WAITING_INTERFACE_SCOPE, prepare_reload,
 };
 
 use super::{OperatorReadAdmission, PeerKey, PeerManager};
@@ -41,11 +42,11 @@ pub(super) enum BfdIntent {
 }
 
 impl BfdIntent {
-    fn command(self) -> PeerCommand {
+    fn command(self, links: &LinkStateFeed) -> Option<PeerCommand> {
         match self {
-            Self::Start => PeerCommand::Start,
-            Self::Withhold => PeerCommand::BfdWithhold,
-            Self::Down => PeerCommand::BfdDown,
+            Self::Start => links.bfd_permits_start().then_some(PeerCommand::Start),
+            Self::Withhold => Some(PeerCommand::BfdWithhold),
+            Self::Down => Some(PeerCommand::BfdDown),
         }
     }
 }
@@ -514,7 +515,7 @@ impl PeerManager {
             // Before the hold is released: a retried start keys on the member.
             coupling.configured.remove(&peer);
             coupling.disabled.remove(&peer);
-            if let Err(error) = self.release_bgp_bfd_hold(peer) {
+            if let Err(error) = self.release_bgp_bfd_hold(peer, None) {
                 warn!(%peer, %error, "BFD removed: failed to (re)start session");
             }
         }
@@ -715,29 +716,32 @@ impl PeerManager {
             .map(|(peer, retry)| (*peer, *retry))
             .collect();
         for (peer, retry) in attempts {
-            let commands = self
+            let managed = self
                 .unique_peer_key_for_address(peer)
                 .and_then(|key| self.peers.get(&key))
-                .filter(|managed| managed.enabled && managed.session_id() == retry.session_id)
-                .map(|managed| managed.handle().commands_sender());
+                .filter(|managed| managed.enabled && managed.session_id() == retry.session_id);
             let coupling = self.bfd_coupling.as_mut().expect("BFD retry owns coupling");
             coupling.retry_cursor = Some(peer);
-            // Inside a generation an untaken change stays queued until it
-            // ends; only one that permits BGP supersedes a `BfdDown`.
-            if events.is_some_and(|events| {
-                events.has_pending_where(peer, |change| !down_only || change.permits_bgp())
-            }) {
-                continue;
-            }
             if retry.revision != coupling.configured.get(&peer).map(|params| params.revision) {
                 coupling.retries.remove(&peer);
                 continue;
             }
-            let Some(commands) = commands else {
+            let Some(managed) = managed else {
                 coupling.retries.remove(&peer);
                 continue;
             };
-            match commands.try_send(retry.intent.command()) {
+            // Inside a generation an untaken change stays queued until it
+            // ends; only one that permits BGP supersedes a `BfdDown`.
+            if events.is_some_and(|rx| {
+                rx.has_pending_where(peer, |change| !down_only || change.permits_bgp())
+            }) {
+                continue;
+            }
+            let Some(command) = retry.intent.command(&managed.transport_config.link_state) else {
+                coupling.retries.remove(&peer);
+                continue;
+            };
+            match managed.handle().commands_sender().try_send(command) {
                 Ok(()) => {
                     coupling.retries.remove(&peer);
                     if retry.intent == BfdIntent::Start {
@@ -756,15 +760,17 @@ impl PeerManager {
     }
 
     fn enqueue_bfd_command(&mut self, peer: IpAddr, intent: BfdIntent) -> Result<(), String> {
-        let Some(commands) = self
+        let Some(managed) = self
             .unique_peer_key_for_address(peer)
             .and_then(|key| self.peers.get(&key))
             .filter(|managed| managed.enabled)
-            .map(|managed| managed.handle().commands_sender())
         else {
             return Ok(());
         };
-        match commands.try_send(intent.command()) {
+        let Some(command) = intent.command(&managed.transport_config.link_state) else {
+            return Err(format!("BFD registration for {peer} retired before start"));
+        };
+        match managed.handle().commands_sender().try_send(command) {
             Ok(()) => Ok(()),
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 Err(format!("BFD command for {peer}: session channel closed"))
@@ -778,9 +784,31 @@ impl PeerManager {
         }
     }
 
+    // Existing transport clones can redial without asking the manager. Publish
+    // the same restriction before issuing Start or queuing a stop.
+    fn publish_bfd_scope(&self, peer: IpAddr, permit: Option<BfdPermit>) {
+        if !matches!(peer, IpAddr::V6(ip) if ip.is_unicast_link_local()) {
+            return;
+        }
+        let Some(key) = self.unique_peer_key_for_address(peer) else {
+            return;
+        };
+        let pin = self
+            .bfd_coupling
+            .as_ref()
+            .and_then(|c| c.configured.get(&peer))
+            .filter(|params| params.strict && params.matches_interface(&key))
+            .and_then(|params| params.scope_id);
+        self.peers[&key]
+            .transport_config
+            .link_state
+            .set_bfd_scope(pin, pin.and(permit));
+    }
+
     /// Gate inbound admission before retiring the candidate. Only the primary
     /// session owner can decide whether an admission hold spares its connection.
     async fn hold_bgp_for_bfd(&mut self, peer: IpAddr, intent: BfdIntent) -> Result<(), String> {
+        self.publish_bfd_scope(peer, None);
         self.cancel_bfd_retry(peer, None);
         if let Some(coupling) = self.bfd_coupling.as_mut() {
             let hold = match intent {
@@ -820,7 +848,23 @@ impl PeerManager {
         failure.map_or(Ok(()), Err)
     }
 
-    fn release_bgp_bfd_hold(&mut self, peer: IpAddr) -> Result<(), String> {
+    fn release_bgp_bfd_hold(
+        &mut self,
+        peer: IpAddr,
+        permit: Option<BfdPermit>,
+    ) -> Result<(), String> {
+        if let Some(params) = self
+            .bfd_coupling
+            .as_ref()
+            .and_then(|c| c.configured.get(&peer))
+            && params.strict
+            && params.scope_id.is_some()
+            && (self.link_check.bfd_retired.get(&peer) == Some(&params.revision)
+                || permit.as_ref().is_none_or(|p| !p.live()))
+        {
+            return Ok(());
+        }
+        self.publish_bfd_scope(peer, permit);
         self.cancel_bfd_retry(peer, None);
         if !self.bfd_withholding(&peer) {
             return Ok(());
@@ -881,7 +925,7 @@ impl PeerManager {
         // A session the rollback already started ignores a second `Start`
         // (RFC 4271 §8.2.2); a removed or disabled peer gets none.
         for peer in relaxed {
-            if let Err(error) = self.release_bgp_bfd_hold(peer) {
+            if let Err(error) = self.release_bgp_bfd_hold(peer, None) {
                 warn!(%peer, %error, "aborted reload: failed to start the session its candidate withheld");
             }
         }
@@ -906,7 +950,7 @@ impl PeerManager {
                 self.schedule_bfd_retry(peer, BfdIntent::Start);
             }
         } else if (retried || relaxed)
-            && let Err(error) = self.release_bgp_bfd_hold(peer)
+            && let Err(error) = self.release_bgp_bfd_hold(peer, None)
         {
             warn!(%peer, %error, "BFD permits BGP: failed to start the replaced session");
         }
@@ -989,6 +1033,18 @@ impl PeerManager {
                     .is_none_or(|params| !params.strict && hold != BfdHold::Failure)
                     .then_some(peer)
             })
+            .collect();
+        // An already permitted peer has no hold to release on removal or
+        // relaxation, but its running transport still has the old scope pin.
+        let unpin: Vec<_> = coupling
+            .configured
+            .values()
+            .filter(|old| {
+                old.scope_id.is_some()
+                    && old.strict
+                    && configured.get(&old.peer).is_none_or(|p| !p.strict)
+            })
+            .map(|old| old.peer)
             .collect();
         coupling.configured = configured;
         if let Some(bound) = coupling.pending_bound.take() {
@@ -1081,6 +1137,7 @@ impl PeerManager {
                         && !coupling.disabled.contains(&params.peer)
                 })
                 .map(|params| BfdStateChange {
+                    scope_permit: None,
                     revision: params.revision,
                     peer: params.peer,
                     state: rustbgpd_bfd::SessionState::Down,
@@ -1089,17 +1146,6 @@ impl PeerManager {
                     previous: None,
                 }),
         );
-        // A real Down may have arrived while this generation owned the manager.
-        // Preserve that failure hold before relaxing an initial strict gate.
-        for state in &states {
-            if coupling
-                .configured
-                .get(&state.peer)
-                .is_some_and(|params| state.is_genuine_down(params.strict))
-            {
-                released.retain(|peer| *peer != state.peer);
-            }
-        }
         let probes = std::mem::take(&mut coupling.pending_probes);
         for params in desired.sessions.iter().chain(&probes) {
             if !coupling.opened.sessions.iter().any(|old| {
@@ -1110,12 +1156,27 @@ impl PeerManager {
         }
         coupling.desired_tx.send_replace(desired);
         coupling.prior_held.clear();
+        for peer in unpin {
+            self.publish_bfd_scope(peer, None);
+        }
+        // A real Down may have arrived while this generation owned the manager.
+        // Preserve that failure hold before relaxing an initial strict gate.
+        let coupling = self.bfd_coupling.as_ref().expect("acknowledged");
+        for state in &states {
+            if coupling
+                .configured
+                .get(&state.peer)
+                .is_some_and(|params| state.is_genuine_down(params.strict))
+            {
+                released.retain(|peer| *peer != state.peer);
+            }
+        }
         // The exact actor acknowledgement settles BFD membership. BGP lifecycle
         // commands only acknowledge enqueue, not application; as in ordinary
         // BFD events, a busy peer warns and retains its gate without preventing
         // coupling for the remaining peers or recovery-fencing the daemon.
         for peer in released {
-            if let Err(error) = self.release_bgp_bfd_hold(peer) {
+            if let Err(error) = self.release_bgp_bfd_hold(peer, None) {
                 warn!(%peer, %error, "BFD permits BGP: failed to (re)start session");
             }
         }
@@ -1251,6 +1312,8 @@ impl PeerManager {
     }
 
     pub(super) fn recheck_bfd_permission(&mut self, peer: IpAddr) {
+        self.cancel_bfd_retry(peer, Some(BfdIntent::Start));
+        self.publish_bfd_scope(peer, None);
         if let Some(c) = self.bfd_coupling.as_mut() {
             c.held_down.entry(peer).or_insert(BfdHold::Recheck);
         }
@@ -1260,6 +1323,7 @@ impl PeerManager {
     /// the first BFD Up releases it through the normal `handle_bfd_state_change`
     /// up→start path. No-op when coupling is off.
     pub(super) fn mark_bfd_withheld(&mut self, peer: IpAddr) {
+        self.publish_bfd_scope(peer, None);
         self.cancel_bfd_retry(peer, Some(BfdIntent::Start));
         if let Some(c) = self.bfd_coupling.as_mut() {
             // Replacement must not downgrade a failure.
@@ -1267,12 +1331,91 @@ impl PeerManager {
         }
     }
 
+    // An enabled, current scoped session in local AdminDown has already
+    // stopped transmitting. The link watch can coalesce the rename away
+    // and back; even the same index needs a new revision.
+    fn note_bfd_retirement(&mut self, change: &BfdStateChange) {
+        if change.state == rustbgpd_bfd::SessionState::AdminDown
+            && self
+                .bfd_coupling
+                .as_ref()
+                .is_some_and(|c| c.configured[&change.peer].scope_id.is_some())
+        {
+            let prior = self
+                .link_check
+                .bfd_retired
+                .insert(change.peer, change.revision);
+            if prior != Some(change.revision)
+                && self
+                    .bfd_coupling
+                    .as_ref()
+                    .is_some_and(|c| c.bound.contains(&change.peer))
+                && let Some(key) = self.unique_peer_key_for_address(change.peer)
+                && let Some(interface) = key.interface.as_deref()
+            {
+                // Bound peers stay on the retired revision until the binding
+                // moves. Warn once here, not on every subsequent link event.
+                let links = &self.peers[&key].transport_config.link_state;
+                if let Some(index) = links.resolve_interface(interface)
+                    && links.scope_reassigned(interface, index)
+                {
+                    warn!(peer = %change.peer, %interface, index,
+                        "BFD interface index conflicts with link monitor; awaiting link update");
+                }
+            }
+            self.link_check.bfd_refresh_due = true;
+        }
+    }
+
+    fn bfd_scope_updates(&self, coupling: &BfdCoupling) -> Vec<(IpAddr, u32)> {
+        coupling
+            .configured
+            .values()
+            .filter_map(|params| {
+                let scope = params.scope_id?;
+                let retired =
+                    self.link_check.bfd_retired.get(&params.peer) == Some(&params.revision);
+                let bound = coupling.bound.contains(&params.peer);
+                if bound && !retired {
+                    return None;
+                }
+                let key = self.unique_peer_key_for_address(params.peer)?;
+                let interface = key.interface.as_deref()?;
+                let links = &self.peers.get(&key)?.transport_config.link_state;
+                // A kernel fallback can still name an index the monitor says
+                // belongs to another link. The actor would immediately retire it.
+                let current = links
+                    .resolve_interface(interface)
+                    .filter(|&index| {
+                        if !links.scope_reassigned(interface, index) {
+                            return true;
+                        }
+                        if !bound && !params.waits_for_interface() && (retired || links.scope_reassigned(interface, scope)) {
+                            warn!(peer = %params.peer, %interface, index,
+                                "BFD interface index conflicts with link monitor; awaiting link update");
+                        }
+                        false
+                    })
+                    .or_else(|| {
+                        (retired || links.scope_reassigned(interface, scope))
+                            .then_some(WAITING_INTERFACE_SCOPE)
+                    })?;
+                // A binding owns moves to a different index. We may only
+                // restart its retired session on the original endpoint.
+                if bound && current != scope {
+                    return None;
+                }
+                (retired || current != scope).then_some((params.peer, current))
+            })
+            .collect()
+    }
+
     /// Follow a recreated interface: re-resolve each scoped link-local BFD
     /// session's interface by name and, when its index changed, replace the
     /// session under a fresh revision. Driven by link-state changes,
     /// independently of TCP dialing, because strict BFD can hold a peer before
-    /// any connect attempt. A name that resolves to nothing leaves the session
-    /// as it is until it does.
+    /// any connect attempt. Missing alone changes nothing. Retire the old
+    /// revision if its index is now known to belong to another interface.
     ///
     /// The replacement is staged as a BFD membership change and settled by
     /// [`Self::commit_bfd_reload`], exactly as a reload that replaces a session:
@@ -1289,25 +1432,16 @@ impl PeerManager {
             self.schedule_bfd_scope_retry();
             return;
         }
-        let updates: Vec<(IpAddr, u32)> = coupling
-            .configured
-            .values()
-            // A binding's session follows the binding: a recreated interface
-            // retires and rebinds it, so this path never moves it as well.
-            .filter(|params| !coupling.bound.contains(&params.peer))
-            .filter_map(|params| {
-                let scope = params.scope_id?;
-                let key = self.unique_peer_key_for_address(params.peer)?;
-                let interface = key.interface.as_deref()?;
-                let current = self
-                    .peers
-                    .get(&key)?
-                    .transport_config
-                    .link_state
-                    .resolve_interface(interface)?;
-                (current != scope).then_some((params.peer, current))
-            })
-            .collect();
+        let updates = self.bfd_scope_updates(coupling);
+        self.link_check.bfd_retired.retain(|peer, revision| {
+            coupling
+                .configured
+                .get(peer)
+                .is_some_and(|p| p.revision == *revision)
+        });
+        for (peer, _) in &updates {
+            self.link_check.bfd_retired.remove(peer);
+        }
         if updates.is_empty() && self.link_check.bfd_unsettled.is_empty() {
             return;
         }
@@ -1352,14 +1486,13 @@ impl PeerManager {
             info!(
                 %peer,
                 old_scope = params.scope_id.filter(|_| !params.waits_for_interface()),
-                new_scope = ifindex,
-                "BFD link-local interface has a new index; starting its session there"
+                new_scope = (ifindex != WAITING_INTERFACE_SCOPE).then_some(ifindex),
+                "BFD link-local interface scope changed"
             );
             params.scope_id = Some(ifindex);
             params.destination = destination;
-            // The wait is over. A reload compares this field: left `false`, the
-            // next one would replace the running session.
-            params.enabled = true;
+            // Keep the same identity a reload derives for a waiting session.
+            params.enabled = !params.waits_for_interface();
             params.revision = coupling.next_revision;
             coupling.next_revision = coupling.next_revision.saturating_add(1);
             // An undelivered stop for this peer's BGP session belongs to the
@@ -1567,6 +1700,7 @@ impl PeerManager {
                 continue;
             }
             let peer = change.peer;
+            self.note_bfd_retirement(&change);
             if let Err(error) = self.hold_bgp_for_bfd(peer, BfdIntent::Down).await {
                 warn!(%peer, %error, "BFD down: failed to stop BGP session");
             } else {
@@ -1633,34 +1767,31 @@ impl PeerManager {
     /// timer and marks it held. Strict peers also require a permit for each
     /// new connection, including after the remote ends an administrative hold.
     pub(super) async fn handle_bfd_state_change(&mut self, change: BfdStateChange) {
-        if self
-            .bfd_coupling
-            .as_ref()
-            .is_some_and(|coupling| coupling.reloading)
-        {
-            return;
-        }
         let peer = change.peer;
-        let Some((hold, strict)) = self.bfd_coupling.as_ref().and_then(|coupling| {
+        let Some((hold, params)) = self.bfd_coupling.as_ref().and_then(|coupling| {
             coupling
                 .configured
                 .get(&peer)
-                .filter(|params| params.revision == change.revision)
-                .map(|params| (coupling.held_down.get(&peer).copied(), params.strict))
+                .filter(|params| {
+                    !coupling.reloading
+                        && params.revision == change.revision
+                        && !params.waits_for_interface()
+                })
+                .map(|params| (coupling.held_down.get(&peer).copied(), params))
         }) else {
             return; // not a configured BFD peer (or coupling off)
         };
+        let strict = params.strict;
 
         // Only act for a peer that is currently managed and admin-enabled. A
         // disabled/deleted peer's session is being drained on purpose (a local
         // operator action; the disable/delete lifecycle path stops BGP), so
         // ignore its changes and clear any stale hold.
-        let peer_key = self.bfd_event_peer(peer);
-        let active = peer_key
-            .as_ref()
-            .and_then(|key| self.peers.get(key))
-            .is_some_and(|p| p.enabled);
-        if !active {
+        let Some(active) = self
+            .bfd_event_peer(peer)
+            .and_then(|key| self.peers.get(&key))
+            .filter(|p| p.enabled)
+        else {
             if let Some(c) = self.bfd_coupling.as_mut() {
                 c.held_down.remove(&peer);
             }
@@ -1693,7 +1824,7 @@ impl PeerManager {
                 self.metrics.reap_peer_series(&label);
             }
             return;
-        }
+        };
 
         // RFC 5882 §4.1/§4.2: BFD permits BGP when Up or when the remote is
         // AdminDown. Release any withhold/hold and (re)start the session; leave
@@ -1704,9 +1835,23 @@ impl PeerManager {
         // session-task crash replacement); a real disable→re-enable advances
         // the revision and restarts BFD for a fresh handshake.
         if change.permits_bgp() {
-            if let Err(error) = self.release_bgp_bfd_hold(peer) {
+            // The monitor can report reassignment before we take its link event.
+            if strict
+                && hold.is_some()
+                && let Some(scope) = params.scope_id
+                && active
+                    .transport_config
+                    .link_state
+                    .scope_reassigned(&params.peer_interface, scope)
+            {
+                // Request a fresh level even if a later snapshot coalesces the move away.
+                self.link_check.bfd_unsettled.insert(peer);
+                self.cancel_bfd_retry(peer, Some(BfdIntent::Start));
+                return;
+            }
+            if let Err(error) = self.release_bgp_bfd_hold(peer, change.scope_permit) {
                 warn!(%peer, %error, "BFD permits BGP: failed to (re)start session");
-            } else if hold.is_some() {
+            } else if hold.is_some() && !self.bfd_withholding(&peer) {
                 if change.remote_admin_down {
                     info!(%peer, "BFD remote AdminDown — allowing BGP (RFC 5882 §4.1)");
                 } else {
@@ -1716,17 +1861,20 @@ impl PeerManager {
             return;
         }
 
+        self.note_bfd_retirement(&change);
         if !change.is_genuine_down(strict) {
-            // Init after remote AdminDown revokes permission to open a
-            // connection, but is not a failure of an established adjacency.
-            if strict && change.state == rustbgpd_bfd::SessionState::Init {
+            // Init after remote AdminDown and a fresh Down level report both
+            // revoke strict admission without failing an established
+            // adjacency. Send the withhold to the transport on every such
+            // report, so a surviving session cannot redial after TCP loss.
+            if strict {
                 let superseded = self.cancel_bfd_retry(peer, Some(BfdIntent::Start));
                 if (matches!(hold, None | Some(BfdHold::Recheck)) || superseded)
                     && let Err(error) = self.hold_bgp_for_bfd(peer, BfdIntent::Withhold).await
                 {
-                    warn!(%peer, %error, "BFD Init: failed to withhold new BGP sessions");
+                    warn!(%peer, %error, "BFD: failed to withhold new BGP sessions");
                 }
-            } else if strict || (change.previous.is_none() && hold == Some(BfdHold::Failure)) {
+            } else if change.previous.is_none() && hold == Some(BfdHold::Failure) {
                 self.cancel_bfd_retry(peer, Some(BfdIntent::Start));
             }
             return;

@@ -210,11 +210,15 @@ impl SessionExportProfile {
     }
 
     pub(super) fn capture(session: &PeerSession) -> Self {
-        let local_addr = session
+        let stream_local_addr = session
             .read_half
             .as_ref()
             .and_then(|half| half.local_addr().ok())
             .map(|addr| addr.ip());
+        #[cfg(test)]
+        let local_addr = session.export_local_addr_override.or(stream_local_addr);
+        #[cfg(not(test))]
+        let local_addr = stream_local_addr;
         let scoped_link_local_peer = matches!(session.peer_ip, IpAddr::V6(v6) if is_ipv6_link_local(&v6))
             && session.config.peer_interface.is_some()
             && session.config.peer_scope_id.is_some();
@@ -434,9 +438,14 @@ impl SessionExportProfile {
     }
 
     /// RFC 8950 §5: match the transport family when advertising our own
-    /// address. A socketless profile's router ID is not an IPv4 socket.
+    /// address. A socketless profile's router ID is not an IPv4 socket, and
+    /// an address the receiver rejects cannot be preferred.
     pub(super) fn prefers_ipv4_self(&self) -> bool {
-        !self.scoped_link_local_peer && matches!(self.local_addr, Some(IpAddr::V4(_)))
+        !self.scoped_link_local_peer
+            && matches!(
+                self.local_addr,
+                Some(IpAddr::V4(addr)) if rustbgpd_wire::is_valid_ipv4_nexthop(&addr)
+            )
     }
 
     fn local_extended_nexthop_ipv4(&self, local_ipv4: Option<Ipv4Addr>) -> Option<IpAddr> {

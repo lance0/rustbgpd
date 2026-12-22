@@ -1082,7 +1082,7 @@ async fn session_replacement_serves_reads_between_neighbors() {
     }
     let actor = tokio::spawn(async move {
         let _ = manager
-            .apply_peer_reshape_snapshot_classified(targets, None, &mut None, false)
+            .apply_peer_reshape_snapshot_classified(targets, None, false)
             .await;
         Box::pin(manager.run()).await;
     });
@@ -1180,7 +1180,7 @@ async fn hold_time_read_during_replacement_undo(
     let actor = tokio::spawn(async move {
         let _ = outcome_tx.send(
             manager
-                .apply_peer_reshape_snapshot_classified(targets, None, &mut None, false)
+                .apply_peer_reshape_snapshot_classified(targets, None, false)
                 .await,
         );
         Box::pin(manager.run()).await;
@@ -1401,7 +1401,7 @@ async fn reload_hot_undo_serves_reads_until_a_restore_fails() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn reload_hot_undo_fences_reads_after_a_failed_replacement_undo() {
+async fn reload_undo_ends_at_a_failed_replacement_undo() {
     let replaced = |hold_time: u16| {
         format!(
             "[[neighbors]]\naddress = \"10.42.0.100\"\nremote_asn = 65002\n\
@@ -1419,8 +1419,8 @@ async fn reload_hot_undo_fences_reads_after_a_failed_replacement_undo() {
     for addr in walk_addrs() {
         walk.insert_member(addr, spawn_controlled_session(addr, &pace));
     }
-    // Its replacement succeeds and its restore, which runs before the hot
-    // updates' undo, fails. It is down, so the injected start failure is left
+    // Its replacement succeeds and its restore fails, so the hot updates are
+    // not undone and no slow session holds a read. It is down, so the injected start failure is left
     // for the added neighbor.
     let replaced = walk_addr(100);
     let (stopped_tx, stopped) = oneshot::channel();
@@ -1437,7 +1437,7 @@ async fn reload_hot_undo_fences_reads_after_a_failed_replacement_undo() {
     let actor = spawn_reload(walk.manager, prior, candidate);
     stopped.await.unwrap();
     let wait = walk.reads.time_read(EARLY, actor).await;
-    assert!(wait >= Duration::from_secs(7), "got {wait:?}");
+    assert!(wait <= Duration::from_millis(600), "got {wait:?}");
 }
 
 const TEST_IPV6_NEXTHOP: &str = "2001:db8::1";
@@ -1780,12 +1780,12 @@ async fn ipv6_unlock_pacing_respects_reload_forward_and_undo_read_admission() {
         };
         let prior = load(&format!(
             "{}{}",
-            group_toml_with_ipv6(2, true, ""),
+            group_toml_with_ipv6(3, true, ""),
             replaced(90)
         ));
         let candidate = load(&format!(
             "{}{}{FAILING_ADDITION}",
-            group_toml_with_ipv6(2, false, ""),
+            group_toml_with_ipv6(3, false, ""),
             replaced(45)
         ));
         let (rib_tx, pacing_entered) = spawn_ipv6_pacing_rib();
@@ -1794,7 +1794,7 @@ async fn ipv6_unlock_pacing_respects_reload_forward_and_undo_read_admission() {
         walk.manager = walk.manager.with_readiness_queries(readiness_rx);
         let pace = SessionPace::default();
         let ipv6: std::net::Ipv6Addr = TEST_IPV6_NEXTHOP.parse().unwrap();
-        for index in 1..=2 {
+        for index in 1..=3 {
             let addr = walk_addr(index);
             walk.insert_member(addr, spawn_controlled_session(addr, &pace));
             walk.manager
@@ -1812,9 +1812,11 @@ async fn ipv6_unlock_pacing_respects_reload_forward_and_undo_read_admission() {
             false,
         );
         if earlier_fails {
+            // The undo runs in reverse order: member 3 restores first, and
+            // member 1 waits for member 2's unlock.
             walk.manager
-                .inject_reconfigure_failures
-                .insert(key(replaced_addr), 1);
+                .inject_hot_update_failures
+                .insert(key(walk_addr(3)), 1);
         }
         walk.manager.fail_next_peer_start = true;
         let (actor, done_rx) = spawn_reload_with_done(walk.manager, prior, candidate);
@@ -1862,9 +1864,8 @@ fn conditional_reload_toml(hold_time: u16, with_conditional: bool, extra: &str) 
     toml
 }
 
-/// Hold time observed by an operator read queued right as reload unwind
-/// finishes restoring conditional advertisements: 45 when the replacement undo
-/// serves reads, 90 when an earlier unwind failure fences it.
+/// By the time the final gate restore answers (or loses the reply),
+/// replacement undo must already have put back the prior hold time.
 async fn reload_replacement_undo_hold_time(conditional_restore_succeeds: bool) -> Option<u16> {
     let prior = load(&conditional_reload_toml(90, false, ""));
     let candidate = load(&conditional_reload_toml(45, true, FAILING_ADDITION));
@@ -1901,7 +1902,8 @@ async fn reload_replacement_undo_hold_time(conditional_restore_succeeds: bool) -
         let mut read_reply = Some(read_reply);
         while let Some(update) = rib_rx.recv().await {
             match update {
-                RibUpdate::InstallConditionalAdvertisements { .. } => {
+                RibUpdate::SetExportReloadHolds { .. }
+                | RibUpdate::InstallConditionalAdvertisements { .. } => {
                     let _ = real_rib_tx.send(update).await;
                 }
                 RibUpdate::RestoreConditionalAdvertisements { capture, reply } => {
@@ -1951,17 +1953,13 @@ async fn reload_replacement_undo_hold_time(conditional_restore_succeeds: bool) -
 }
 
 #[tokio::test(start_paused = true)]
-async fn reload_replacement_undo_fences_reads_after_failed_conditional_restore() {
-    assert_eq!(
-        reload_replacement_undo_hold_time(true).await,
-        Some(45),
-        "clean earlier unwind step keeps replacement undo serving reads"
-    );
-    assert_eq!(
-        reload_replacement_undo_hold_time(false).await,
-        Some(90),
-        "failed earlier unwind step fences replacement undo until unwind finishes"
-    );
+async fn reload_replacement_undo_precedes_conditional_restore() {
+    for acknowledged in [true, false] {
+        assert_eq!(
+            reload_replacement_undo_hold_time(acknowledged).await,
+            Some(90)
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]

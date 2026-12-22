@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
 use rustbgpd_policy::PolicyChain;
-use rustbgpd_wire::{Afi, Prefix, Safi};
+use rustbgpd_wire::{Afi, AspaValidation, Prefix, RpkiValidation, Safi};
 use tokio::sync::broadcast;
 use tracing::{debug, warn};
 
@@ -37,16 +37,63 @@ thread_local! {
     pub(super) static ROUTE_PAGE_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The advertised path ID is an outbound rank, not a received ID. Use the
-/// retained source's flags only when all its paths for this NLRI agree.
-/// Never substitute a new winner, or change an entry in the committed table.
-fn consensus(mut paths: impl Iterator<Item = (bool, bool)>) -> Option<(bool, bool)> {
-    let first = paths.next()?;
-    paths.all(|flags| flags == first).then_some(first)
+/// Stale flags follow the source peer and NLRI across all received paths.
+/// An outbound Add-Path rank is not a received path ID.
+fn consensus<T: Copy + PartialEq>(mut values: impl Iterator<Item = T>) -> Option<T> {
+    let first = values.next()?;
+    values.all(|value| value == first).then_some(first)
+}
+
+impl RibManager {
+    fn advertised_validation(
+        &self,
+        peer: PeerId,
+        row: &crate::Route,
+    ) -> Option<(RpkiValidation, AspaValidation)> {
+        let rib = self.ribs.get(&row.peer)?;
+        let source = if row.path_id == 0 {
+            // Single-best exports don't store the received ID. Prefer the
+            // same source's winner; otherwise require sibling agreement.
+            let Some(best) = self.loc_rib.get(&row.prefix).filter(|r| r.peer == row.peer) else {
+                return consensus(
+                    rib.iter_prefix(&row.prefix)
+                        .map(|r| (r.validation_state, r.aspa_state)),
+                );
+            };
+            best
+        } else {
+            let out = self.adj_ribs_out.get(&peer)?;
+            let id = if row.peer == LOCAL_PEER {
+                out.local_export_source(&row.prefix, row.path_id)?.path_id
+            } else {
+                out.received_export_source(&row.prefix, row.path_id)
+            };
+            rib.get(&row.prefix, id)?
+        };
+        Some((source.validation_state, source.aspa_state))
+    }
+
+    fn advertised_filter<'a>(
+        &'a self,
+        peer: PeerId,
+        filter: &'a RouteQueryFilter,
+    ) -> impl Fn(&crate::Route) -> bool + 'a {
+        move |route| {
+            if let Some(states) = self.advertised_validation(peer, route)
+                && states != (route.validation_state, route.aspa_state)
+            {
+                let mut row = route.clone();
+                (row.validation_state, row.aspa_state) = states;
+                filter(&row)
+            } else {
+                filter(route)
+            }
+        }
+    }
 }
 
 trait AdvertisedRow: Sized {
-    fn refresh_flags(manager: &RibManager, rows: &mut [Self]);
+    fn refresh_live_fields(manager: &RibManager, peer: PeerId, rows: &mut [Self]);
 }
 
 // Only the index and NLRI identity differ between families. A sorted page
@@ -58,7 +105,7 @@ macro_rules! advertised_row {
     };
     ($ty:ident, |$rib:ident, $row:ident| $paths:expr, $same:expr) => {
         impl AdvertisedRow for crate::route::$ty {
-            fn refresh_flags(manager: &RibManager, rows: &mut [Self]) {
+            fn refresh_live_fields(manager: &RibManager, _peer: PeerId, rows: &mut [Self]) {
                 let same_nlri: fn(&Self, &Self) -> bool = $same;
                 for ranks in rows.chunk_by_mut(|a, b| a.peer == b.peer && same_nlri(a, b)) {
                     let $row = &ranks[0];
@@ -81,9 +128,30 @@ macro_rules! advertised_row {
     };
 }
 
-advertised_row!(Route, |rib, row| rib.iter_prefix(&row.prefix), |a, b| a
-    .prefix
-    == b.prefix);
+impl AdvertisedRow for crate::route::Route {
+    fn refresh_live_fields(manager: &RibManager, peer: PeerId, rows: &mut [Self]) {
+        for ranks in rows.chunk_by_mut(|a, b| a.peer == b.peer && a.prefix == b.prefix) {
+            let first = &ranks[0];
+            let Some(rib) = manager.ribs.get(&first.peer) else {
+                continue;
+            };
+            let flags = consensus(rib.iter_prefix(&first.prefix).map(|path| {
+                (
+                    path.is_stale,
+                    path.is_llgr_stale || path.attributes.summary().llgr_stale,
+                )
+            }));
+            for row in ranks {
+                if let Some(flags) = flags {
+                    (row.is_stale, row.is_llgr_stale) = flags;
+                }
+                if let Some(states) = manager.advertised_validation(peer, row) {
+                    (row.validation_state, row.aspa_state) = states;
+                }
+            }
+        }
+    }
+}
 advertised_row!(
     VpnRibRoute,
     |rib, row| rib.iter_vpn_for_nlri(&row.nlri.key()),
@@ -106,9 +174,13 @@ pub(super) const DATAPLANE_PAGE_MAX_PREFIXES: usize = 1_000;
 pub(super) const DATAPLANE_PAGE_MAX_NEXT_HOPS: usize = 8_192;
 const DATAPLANE_PAGE_MAX_PATHS: u32 = 256;
 
-fn srv6_ineligible_candidate(route: crate::route::Route) -> BestPathCandidate {
+fn srv6_ineligible_candidate(
+    route: crate::route::Route,
+    aspa_invalid_hop: Option<rustbgpd_rpki::AspaInvalidHop>,
+) -> BestPathCandidate {
     BestPathCandidate {
         route,
+        aspa_invalid_hop,
         vs_best_reason: crate::best_path::BestPathReason::Srv6SidInvalid,
         vs_best_ordering: std::cmp::Ordering::Greater,
         advertised_path_id: 0,
@@ -665,9 +737,9 @@ thread_local! {
 }
 
 impl RibManager {
-    fn refresh_advertised_flags<R: AdvertisedRow>(&self, scope: RouteQueryScope, rows: &mut [R]) {
-        if matches!(scope, RouteQueryScope::Advertised { .. }) {
-            R::refresh_flags(self, rows);
+    fn refresh_advertised_fields<R: AdvertisedRow>(&self, scope: RouteQueryScope, rows: &mut [R]) {
+        if let RouteQueryScope::Advertised { peer } = scope {
+            R::refresh_live_fields(self, peer, rows);
         }
     }
 
@@ -739,7 +811,7 @@ impl RibManager {
                 }
                 if filter.is_none_or(|filter| filter(route)) {
                     let mut row = route.clone();
-                    AdvertisedRow::refresh_flags(self, std::slice::from_mut(&mut row));
+                    AdvertisedRow::refresh_live_fields(self, peer, std::slice::from_mut(&mut row));
                     rows.push(row);
                 }
             }
@@ -965,7 +1037,7 @@ impl RibManager {
                     page_size,
                 ),
             };
-            self.refresh_advertised_flags(scope, &mut page.routes);
+            self.refresh_advertised_fields(scope, &mut page.routes);
             page.version = version;
             Ok(page)
         });
@@ -1054,7 +1126,7 @@ impl RibManager {
                     }
                 }
             };
-            self.refresh_advertised_flags(scope, &mut page.routes);
+            self.refresh_advertised_fields(scope, &mut page.routes);
             page.version = version;
             Ok(page)
         });
@@ -1119,7 +1191,7 @@ impl RibManager {
                     key,
                 ),
             };
-            self.refresh_advertised_flags(scope, &mut page.routes);
+            self.refresh_advertised_fields(scope, &mut page.routes);
             page.version = version;
             Ok(page)
         });
@@ -1187,7 +1259,7 @@ impl RibManager {
                     key,
                 ),
             };
-            self.refresh_advertised_flags(scope, &mut page.routes);
+            self.refresh_advertised_fields(scope, &mut page.routes);
             page.version = version;
             Ok(page)
         });
@@ -1245,7 +1317,7 @@ impl RibManager {
                     flowspec_page_key,
                 ),
             };
-            self.refresh_advertised_flags(scope, &mut page.routes);
+            self.refresh_advertised_fields(scope, &mut page.routes);
             page.version = version;
             Ok(page)
         });
@@ -1468,7 +1540,7 @@ impl RibManager {
                     key,
                 ),
             };
-            self.refresh_advertised_flags(scope, &mut page.routes);
+            self.refresh_advertised_fields(scope, &mut page.routes);
             page.version = version;
             Ok(page)
         });
@@ -1638,8 +1710,14 @@ impl RibManager {
             if let Some(baseline) = self.grouped_dirty_unicast_baseline(peer) {
                 // The baseline is unordered, so each page scans it whole;
                 // it exists only until the member's next successful resync.
-                let mut page = page_routes(baseline.unicast.values(), filter, after, page_size);
-                self.refresh_advertised_flags(scope, &mut page.routes);
+                let advertised_filter = filter.map(|filter| self.advertised_filter(peer, filter));
+                let mut page = page_routes(
+                    baseline.unicast.values(),
+                    advertised_filter.as_ref(),
+                    after,
+                    page_size,
+                );
+                self.refresh_advertised_fields(scope, &mut page.routes);
                 self.advertised_next_hops(peer, &mut page.routes, Some(baseline));
                 // Advertised rows carry outbound path IDs, so they are not
                 // tagged; see `tag_injected_rows`.
@@ -1758,13 +1836,16 @@ impl RibManager {
                     page_size,
                 ),
                 RouteQueryScope::Advertised { peer } => {
+                    let advertised_filter =
+                        filter.map(|filter| self.advertised_filter(peer, filter));
+                    let row_filter = advertised_filter.as_ref();
                     match self.grouped_advertised_routes_for_prefix(peer, prefix) {
                         // RFC 7947: an rs-control member's filter sees its
                         // wire form (prepend, control-community scrub), as
                         // an ungrouped client's Adj-RIB-Out holds it. Other
                         // members filter the borrowed shared rows.
                         Some(routes) => {
-                            match filter.filter(|_| self.rs_control_context(peer).is_some()) {
+                            match row_filter.filter(|_| self.rs_control_context(peer).is_some()) {
                                 Some(filter) => {
                                     let wire_form = |route: &crate::route::Route| {
                                         let mut row = route.clone();
@@ -1776,7 +1857,7 @@ impl RibManager {
                                     };
                                     page_routes(routes, Some(&wire_form), after, page_size)
                                 }
-                                None => page_routes(routes, filter, after, page_size),
+                                None => page_routes(routes, row_filter, after, page_size),
                             }
                         }
                         None => page_routes(
@@ -1784,7 +1865,7 @@ impl RibManager {
                                 .get(&peer)
                                 .into_iter()
                                 .flat_map(|rib| rib.iter_query_prefix(prefix)),
-                            filter,
+                            row_filter,
                             after,
                             page_size,
                         ),
@@ -1880,7 +1961,7 @@ impl RibManager {
         };
         if let RouteQueryScope::Advertised { peer } = scope {
             self.rewrite_grouped_advertised_rows(peer, &mut page.routes);
-            self.refresh_advertised_flags(scope, &mut page.routes);
+            self.refresh_advertised_fields(scope, &mut page.routes);
             self.advertised_next_hops(peer, &mut page.routes, None);
         } else {
             self.tag_injected_rows(&mut page);
@@ -2030,8 +2111,7 @@ impl RibManager {
         siblings.sort_by(|a, b| {
             a.next_hop
                 .cmp(&b.next_hop)
-                .then(a.peer.cmp_selection(b.peer))
-                .then(a.path_id.cmp(&b.path_id))
+                .then(crate::best_path::peer_tiebreak((a.peer, a.path_id), (b.peer, b.path_id)).0)
         });
         let mut next_hops = Vec::new();
         let mut seen: std::collections::BTreeSet<(IpAddr, Option<u32>)> =
@@ -3271,7 +3351,7 @@ impl RibManager {
         let companion = lookup(&companion_key);
         let result = crate::srv6::inspect_argument_pair(lookup(&key), companion);
         let mut companion = companion.cloned();
-        self.refresh_advertised_flags(scope, companion.as_mut_slice());
+        self.refresh_advertised_fields(scope, companion.as_mut_slice());
         crate::update::ExplainSrv6Argument {
             companion_key,
             companion,
@@ -3365,7 +3445,7 @@ impl RibManager {
             });
         }
         let mut advertised = rib_out.get_evpn(&key).cloned();
-        AdvertisedRow::refresh_flags(self, advertised.as_mut_slice());
+        AdvertisedRow::refresh_live_fields(self, peer, advertised.as_mut_slice());
         crate::update::ExplainEvpnExport {
             peer,
             decision,
@@ -4202,6 +4282,26 @@ impl RibManager {
             explanation,
         )
     }
+
+    // One context snapshot per explanation, only if a path needs it. Never
+    // attach evidence to a different stored verdict during revalidation.
+    fn aspa_hop_explainer(
+        &self,
+    ) -> impl FnMut(&crate::route::Route) -> Option<rustbgpd_rpki::AspaInvalidHop> {
+        let mut contexts = None;
+        move |route| {
+            if route.aspa_state != rustbgpd_wire::AspaValidation::Invalid {
+                return None;
+            }
+            super::helpers::validate_route_aspa_detailed(
+                route,
+                self.aspa_table.as_deref()?,
+                contexts.get_or_insert_with(crate::route::AspaContextId::snapshot),
+            )
+            .invalid_hop
+        }
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "best-path explain assembles route, policy, and attribution in one snapshot"
@@ -4595,13 +4695,15 @@ impl RibManager {
             .map(|(peer, inbound_path_id, outbound_rank)| ((peer, inbound_path_id), outbound_rank))
             .collect();
 
+        let mut invalid_hop = self.aspa_hop_explainer();
         let candidates: Vec<BestPathCandidate> = if let Some(ref best_route) = best {
             all_candidates
                 .drain(..)
                 .filter(|c| !(c.peer == best_route.peer && c.path_id == best_route.path_id))
                 .map(|candidate| {
+                    let aspa_invalid_hop = invalid_hop(&candidate);
                     if !crate::srv6::unicast_eligible(&candidate) {
-                        return srv6_ineligible_candidate(candidate);
+                        return srv6_ineligible_candidate(candidate, aspa_invalid_hop);
                     }
                     let (ordering, reason) = compare_with_reason(&candidate, best_route);
                     let vs_best_detail = reason_detail(reason, &candidate, best_route);
@@ -4612,6 +4714,7 @@ impl RibManager {
                         .unwrap_or(0);
                     BestPathCandidate {
                         route: candidate,
+                        aspa_invalid_hop,
                         vs_best_reason: reason,
                         vs_best_ordering: ordering,
                         advertised_path_id,
@@ -4623,7 +4726,10 @@ impl RibManager {
         } else {
             all_candidates
                 .into_iter()
-                .map(srv6_ineligible_candidate)
+                .map(|route| {
+                    let hop = invalid_hop(&route);
+                    srv6_ineligible_candidate(route, hop)
+                })
                 .collect()
         };
 
@@ -4650,6 +4756,7 @@ impl RibManager {
         let explanation = ExplainBestPath {
             peer_scope: crate::PeerScope::capture(),
             prefix,
+            best_aspa_invalid_hop: best.as_ref().and_then(invalid_hop),
             best,
             candidates,
             peer,
@@ -4682,6 +4789,7 @@ impl RibManager {
         };
         let best = best.clone();
         let local_only = self.selection_deferred(prefix_family(&prefix));
+        let mut invalid_hop = self.aspa_hop_explainer();
         let candidates: Vec<BestPathCandidate> = local_only
             .then(|| self.ribs.get(&LOCAL_PEER))
             .flatten()
@@ -4697,12 +4805,14 @@ impl RibManager {
             .filter(|route| !(route.peer == best.peer && route.path_id == best.path_id))
             .cloned()
             .map(|route| {
+                let aspa_invalid_hop = invalid_hop(&route);
                 if !crate::srv6::unicast_eligible(&route) {
-                    return srv6_ineligible_candidate(route);
+                    return srv6_ineligible_candidate(route, aspa_invalid_hop);
                 }
                 let (vs_best_ordering, vs_best_reason) = best_path_cmp_with_reason(&route, &best);
                 BestPathCandidate {
                     vs_best_detail: best_path_reason_detail(vs_best_reason, &route, &best),
+                    aspa_invalid_hop,
                     multipath: multipath_eligibility(&best, &route),
                     route,
                     vs_best_reason,
@@ -4731,6 +4841,7 @@ impl RibManager {
         let explanation = ExplainBestPath {
             peer_scope: crate::PeerScope::capture(),
             prefix,
+            best_aspa_invalid_hop: invalid_hop(&best),
             best: Some(best),
             candidates,
             peer: None,

@@ -4339,8 +4339,10 @@ fn a_deferral_after_the_tombstones_retire_copies_the_withdrawals_again() {
 mod clean_transition_wire_order;
 mod cohort_capture;
 mod cold_cohort_ownership;
+mod dataset_handle_reload;
 mod held_activation;
 mod idle_pass_capture;
+mod reload_hold_resync;
 mod restore_cohort_count;
 mod retained_residue;
 mod rs_control_reload;

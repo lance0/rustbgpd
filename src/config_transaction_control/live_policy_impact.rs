@@ -9,9 +9,7 @@ use rustbgpd_api::server::ConfigTransactionApplyError;
 use rustbgpd_transport::ImportPolicyInstall;
 
 use crate::config::{Config, diff_config_with};
-use crate::peer_manager::{
-    InternalCommand, TransactionConfigRollbackToken, TransactionConfigScope,
-};
+use crate::peer_manager::{InternalCommand, TransactionConfigRollbackToken};
 
 use super::{
     ApplyFailure, RuntimeConfigMutationProgress, combine_rollback_errors,
@@ -48,7 +46,7 @@ pub(super) async fn commit_live_policy_impact_locked(
     let rollback = stage_preloaded_config_snapshot(
         peer_mgr_internal_tx,
         Box::new(candidate.clone()),
-        TransactionConfigScope::Full,
+        super::full_snapshot_scope(install),
     )
     .await?;
 
@@ -304,7 +302,7 @@ fn snapshot_apply_error(error: PolicySnapshotApplyError) -> ConfigTransactionApp
     }
 }
 
-async fn rollback_live_policy_and_snapshot(
+pub(super) async fn rollback_live_policy_and_snapshot(
     peer_mgr_tx: &mpsc::Sender<PeerManagerCommand>,
     peer_mgr_internal_tx: &mpsc::Sender<InternalCommand>,
     priors: Vec<ResolvedPeerPolicy>,
@@ -322,7 +320,11 @@ async fn rollback_live_policy_and_snapshot(
     let live_rollback = send_restore_resolved_policy_snapshot(peer_mgr_tx, priors, Vec::new())
         .await
         .map(|restored| restored.reset_sessions);
-    let snapshot_rollback = restore_preloaded_config_snapshot(peer_mgr_internal_tx, rollback).await;
+    let snapshot_rollback = restore_preloaded_config_snapshot(
+        peer_mgr_internal_tx,
+        rollback.after_live_restore(live_rollback.is_ok()),
+    )
+    .await;
     match (live_rollback, snapshot_rollback) {
         (Ok(reset_sessions), Ok(())) if reset_sessions.is_empty() && !chains_changed => original,
         // The candidate chains were re-evaluated and then restored, which

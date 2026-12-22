@@ -57,7 +57,9 @@
 //! a group member that fell behind in `W`. A position is read only
 //! through [`RibManager::live_cursor`], which has none for `W` and `D`:
 //! the drain, the list trim and its cap, the settle check, an absorption
-//! (refused as for capacity) and the shutdown flush all see no cursor.
+//! (refused as for capacity) and the shutdown flush all see no cursor. The
+//! flush compares the rows such a receiver was sent instead
+//! ([`RibManager::evicted_close_flush`]).
 //!
 //! | Event | `K`/`C` | `W` | `D` |
 //! | --- | --- | --- | --- |
@@ -1363,7 +1365,7 @@ impl OwingGate {
 pub(super) struct OwedAbsorption<'a> {
     family: OwedFamily,
     owing: &'a PeerOwing,
-    cursor: Option<(RowCursor, u64)>,
+    cursor: Option<u64>,
 }
 
 /// One drain step, a barrier's absorption or a close flush, run through the
@@ -1610,7 +1612,8 @@ impl RibManager {
         if let Some(i) = list.flow_index() {
             let rows = &self.owed_flowspec_rows[i];
             let mut units = 0;
-            for (&sequence, (rd, rule)) in rows.order.range(cursor.saturating_add(1)..) {
+            let remainder = rows.order.range(cursor.saturating_add(1)..);
+            for (index, (&sequence, (rd, rule))) in remainder.enumerate() {
                 let key = FlowSpecKey {
                     afi: drain.family.afi_safis()[0].0,
                     rd: *rd,
@@ -1620,7 +1623,21 @@ impl RibManager {
                     units += 1 + crate::outbound_credit::flowspec_extra(&key.rule);
                 }
                 drain.flowspec.insert(key);
-                if !barrier && (units >= drain.budget || drain.flowspec.len() == CHUNK_ROWS) {
+                if barrier {
+                    // Count copies, not distinct keys: the barrier drain can
+                    // already contain a rule. Keep the remainder in one operation.
+                    if (index + 1).is_multiple_of(CHUNK_ROWS) {
+                        #[cfg(test)]
+                        if let Some(observe) = &self.replacement_readiness_test_hook {
+                            observe("before_cursor_page_checkpoint");
+                        }
+                        self.replacement_checkpoint(false);
+                        #[cfg(test)]
+                        if let Some(observe) = &self.replacement_readiness_test_hook {
+                            observe("after_cursor_page_checkpoint");
+                        }
+                    }
+                } else if units >= drain.budget || drain.flowspec.len() == CHUNK_ROWS {
                     return (drain.flowspec.len(), sequence);
                 }
             }
@@ -1826,7 +1843,10 @@ impl RibManager {
         }
         let limit = self.outbound_row_credit();
         let units = self.outbound_credit[&peer].credit.units();
-        if units >= limit || self.outbound_channel_full(peer) {
+        if units >= limit
+            || self.outbound_channel_full(peer)
+            || self.eor_retry_precedes_data(peer, family.afi_safis())
+        {
             OwingGate::Owe
         } else {
             OwingGate::Stream {
@@ -2317,13 +2337,21 @@ impl RibManager {
         })
     }
 
+    /// The drain ring visits even peers that did not wake the tick. Both
+    /// scheduling and execution must leave the writer to a ready retry.
+    fn owing_drain_blocked(&self, peer: PeerId) -> bool {
+        self.dirty_peers.contains(&peer)
+            || self.force_outbound_peers.contains(&peer)
+            || self.eor_retry_precedes_data(peer, &[])
+    }
+
     /// Whether `peer` has owed work the resync tick can run: a runnable
     /// family (a whole family needs its latch free). An End-of-RIB that
     /// waits only for its family's owed keys is covered: no ORF gate and no
     /// armed selection gate holds it, so that family drains whole. Credit
     /// is not part of it: the tick polls for returned credit.
     fn owing_peer_runnable(&self, peer: PeerId) -> bool {
-        if self.dirty_peers.contains(&peer) || self.force_outbound_peers.contains(&peer) {
+        if self.owing_drain_blocked(peer) {
             return false;
         }
         let Some(owing) = self.owing(peer) else {
@@ -2430,7 +2458,7 @@ impl RibManager {
             self.drop_peer_owing(peer);
             return false;
         }
-        if self.dirty_peers.contains(&peer) || self.force_outbound_peers.contains(&peer) {
+        if self.owing_drain_blocked(peer) {
             return false;
         }
         // Spent credit holds the marker's absorption too: the family it
@@ -3502,6 +3530,82 @@ impl RibManager {
         });
     }
 
+    /// Copy straight into the drain. A key may be both in the set kept at
+    /// overflow and in the log, so count attempts across both, not set size.
+    fn copy_barrier_rows<K: Copy + Eq + Hash, S: std::hash::BuildHasher>(
+        &self,
+        target: &mut HashSet<K, S>,
+        kept: &OwedKeys<K>,
+        rows: &OwedRows<K>,
+        cursor: Option<u64>,
+    ) {
+        let suffix = cursor
+            .into_iter()
+            .flat_map(|at| rows.order.range(at.saturating_add(1)..).map(|(_, key)| key));
+        for (index, &key) in kept.iter().chain(suffix).enumerate() {
+            #[cfg(test)]
+            if let Some(observe) = &self.replacement_readiness_test_hook {
+                observe("before_barrier_insert");
+            }
+            target.insert(key);
+            if (index + 1).is_multiple_of(CHUNK_ROWS) {
+                self.replacement_checkpoint(false);
+            }
+        }
+    }
+
+    // Borrow, never pop: refusal must leave both the set and the cursor intact.
+    fn barrier_drain(&self, peer: PeerId, debt: &OwedAbsorption<'_>) -> OwingDrain {
+        let OwedAbsorption {
+            family,
+            owing,
+            cursor,
+        } = *debt;
+        let Some(list) = family.row_cursor() else {
+            return OwingDrain::whole(peer, family);
+        };
+        let mut drain = OwingDrain::new(peer, family, usize::MAX);
+        match list {
+            RowCursor::Ipv4Unicast | RowCursor::Ipv6Unicast => self.copy_barrier_rows(
+                &mut drain.unicast,
+                &owing.unicast[family.unicast_index()],
+                &self.owed_rows[list as usize],
+                cursor,
+            ),
+            RowCursor::Ipv4Labeled | RowCursor::Ipv6Labeled => self.copy_barrier_rows(
+                &mut drain.labeled,
+                &owing.labeled[list as usize - OwedFamily::LABELED_CURSOR],
+                &self.owed_rows[list as usize],
+                cursor,
+            ),
+            RowCursor::Vpnv4 | RowCursor::Vpnv6 => {
+                let i = vpn_list(list);
+                self.copy_barrier_rows(
+                    &mut drain.vpn,
+                    &owing.vpn[i],
+                    &self.owed_vpn_rows[i],
+                    cursor,
+                );
+            }
+            RowCursor::Evpn => {
+                self.copy_barrier_rows(&mut drain.evpn, &owing.evpn, &self.owed_evpn_rows, cursor);
+            }
+            RowCursor::Ipv4Flow
+            | RowCursor::Ipv6Flow
+            | RowCursor::Vpnv4Flow
+            | RowCursor::Vpnv6Flow => {
+                // FlowSpec starts at a cursor, with no explicit keys.
+                self.append_cursor(
+                    &mut drain,
+                    list,
+                    cursor.expect("owed FlowSpec cursor"),
+                    DrainScope::All,
+                );
+            }
+        }
+        drain
+    }
+
     /// Absorb `peer`'s owed state of `family` into `operation` ahead of the
     /// operation's barrier: the owed keys, or the whole family, are staged
     /// by diff into one envelope on a reserved slot. Nothing owed is a no-op.
@@ -3515,26 +3619,11 @@ impl RibManager {
         family: (Afi, Safi),
         operation: &mut OutboundOperation,
     ) -> Result<(), OutboundCommitFailure> {
-        let Some(OwedAbsorption {
-            family,
-            owing,
-            cursor,
-        }) = self.check_owed_absorption(peer, family)?
-        else {
+        let Some(debt) = self.check_owed_absorption(peer, family)? else {
             return Ok(());
         };
-        let mut drain = if owing.is_whole(family) && !family.has_cursor() {
-            OwingDrain::whole(peer, family)
-        } else {
-            // Copied, not popped: a refusal leaves the set and the cursor
-            // as they were. A cursor's remainder joins the keys.
-            let keys = owing.copy_keys(family, DrainScope::All, usize::MAX);
-            let mut drain = OwingDrain::keyed(peer, family, usize::MAX, keys);
-            if let Some((list, cursor)) = cursor {
-                self.append_cursor(&mut drain, list, cursor, DrainScope::All);
-            }
-            drain
-        };
+        let family = debt.family;
+        let mut drain = self.barrier_drain(peer, &debt);
         drain.slot = Some(
             operation
                 .slot()
@@ -3593,7 +3682,7 @@ impl RibManager {
             let pos = self
                 .live_cursor(peer, owing, list as usize)
                 .ok_or(super::outbound_credit::CREDIT_REFUSAL)?;
-            Some((list, pos))
+            Some(pos)
         } else {
             None
         };
@@ -3618,14 +3707,21 @@ impl RibManager {
     /// only announce stay owed; a whole family whose latch is busy is
     /// skipped. Nothing waits.
     pub(super) fn owing_close_flush(&mut self) {
-        let peers: Vec<PeerId> = self.owing_peers.iter().copied().collect();
+        // An eviction drops the whole record of a receiver outside a group.
+        let mut peers = self.owing_peers.clone();
+        peers.extend(&self.owed_row_evicted);
         for peer in peers {
             self.fence_owing(peer);
+            let refused = if self.owed_row_evicted.contains(&peer) {
+                self.evicted_close_flush(peer)
+            } else {
+                0
+            };
             for family in OwedFamily::ALL {
                 let Some(owing) = self.owing(peer) else {
                     break;
                 };
-                if !owing.owes(family) {
+                if !owing.owes(family) || refused & family.bit() != 0 {
                     continue;
                 }
                 // A cursor's remainder is flushed with the set and stays
@@ -3669,6 +3765,149 @@ impl RibManager {
             // Settle only freed markers; announcements left owed must not be absorbed.
             self.settle_free_eor(peer);
         }
+    }
+
+    /// The close flush of a receiver the cap evicted: its debt is gone and
+    /// the resync tick will not rebuild it, so compare the rows it was sent
+    /// with current state. A withdrawal can only be owed for one of those.
+    /// All its `FlowSpec` rules are read, since a rule kept across a restart
+    /// still filters traffic. Any other table is walked only up to
+    /// [`OWED_ROWS_SLACK`] rows, all its families counted, so a full table
+    /// never holds up shutdown. Each family has its own envelope, `FlowSpec`
+    /// first: one that is refused, as under a selection hold, stops no other.
+    /// During a unicast release a missing winner is no reason to withdraw:
+    /// the pass skips the unicast envelope because a receiver evicted outside
+    /// a group is dirty. Returns the families refused, as [`OwedFamily::bit`]s:
+    /// all of them once the channel has no room.
+    fn evicted_close_flush(&mut self, peer: PeerId) -> u16 {
+        /// The families of each Adj-RIB-Out table, `IPv4` before `IPv6`.
+        const TABLES: [&[OwedFamily]; 5] = [
+            &[
+                OwedFamily::IPV4_FLOWSPEC,
+                OwedFamily::IPV6_FLOWSPEC,
+                OwedFamily::VPNV4_FLOWSPEC,
+                OwedFamily::VPNV6_FLOWSPEC,
+            ],
+            &OwedFamily::UNICAST,
+            &[OwedFamily::IPV4_LABELED, OwedFamily::IPV6_LABELED],
+            &[OwedFamily::VPNV4, OwedFamily::VPNV6],
+            &[OwedFamily::EVPN],
+        ];
+        if self.outbound_channel_gone(peer) {
+            self.drop_gone_dirty_peer(peer);
+            return u16::MAX;
+        }
+        let mut refused = 0;
+        for table in TABLES {
+            // One owner holds the whole table.
+            if !self.owing_family_in_scope(peer, table[0]) {
+                continue;
+            }
+            let Some(sent) = self.adj_ribs_out.get(&peer) else {
+                break;
+            };
+            let rows = match table[0] {
+                OwedFamily::IPV4_UNICAST => sent.len(),
+                OwedFamily::IPV4_LABELED => sent.labeled_len(),
+                OwedFamily::VPNV4 => sent.vpn_len(),
+                OwedFamily::EVPN => sent.evpn_len(),
+                _ => sent.flowspec_len(),
+            };
+            if rows == 0 {
+                continue;
+            }
+            if rows > OWED_ROWS_SLACK && !table[0].is_flowspec() {
+                debug!(%peer, family = ?table[0], rows, "sent rows not compared at close: owed withdrawals may be unsent");
+                continue;
+            }
+            if self.close_flush_has_no_room(peer) {
+                return u16::MAX;
+            }
+            #[cfg(test)]
+            super::grouped_move_work::count("close rows walked", rows);
+            for mut drain in Self::sent_key_drains(peer, table, sent) {
+                if self.close_flush_has_no_room(peer) {
+                    return u16::MAX;
+                }
+                // Announcements it left out are still part of the lost debt,
+                // and a refused envelope changes nothing: neither is recorded.
+                self.distribute_owing_drain(&mut drain);
+                if !matches!(drain.outcome, Some(Ok(()))) {
+                    refused |= drain.family.bit();
+                }
+            }
+        }
+        refused
+    }
+
+    /// Whether `peer`'s channel can admit no envelope, counted as a refusal.
+    fn close_flush_has_no_room(&self, peer: PeerId) -> bool {
+        let full = self.outbound_channel_full(peer);
+        if full {
+            let _ = self.outbound_commit_failed(peer, OutboundCommitFailure::WriterUnavailable);
+        }
+        full
+    }
+
+    /// One close drain per family of `table` with every key `sent` holds, in
+    /// one walk. A family with no key has none. The walk goes through the
+    /// table's index: the unicast slab keeps the slots of a table that shrank.
+    /// It answers no readiness query; the drains after it do.
+    fn sent_key_drains(
+        peer: PeerId,
+        table: &[OwedFamily],
+        sent: &crate::adj_rib_out::AdjRibOut,
+    ) -> Vec<OwingDrain> {
+        let mut drains: Vec<OwingDrain> = table
+            .iter()
+            .map(|&family| {
+                let mut drain = OwingDrain::new(peer, family, usize::MAX);
+                drain.close = true;
+                drain
+            })
+            .collect();
+        match table[0] {
+            OwedFamily::IPV4_UNICAST => {
+                for (_, route) in sent.iter_unicast_in_key_order() {
+                    drains[afi_index(&route.prefix)]
+                        .unicast
+                        .insert(route.prefix);
+                }
+            }
+            OwedFamily::IPV4_LABELED => {
+                for route in sent.iter_labeled() {
+                    let prefix = route.nlri.key();
+                    drains[afi_index(&prefix)].labeled.insert(prefix);
+                }
+            }
+            OwedFamily::VPNV4 => {
+                for route in sent.iter_vpn() {
+                    let key = route.nlri.key();
+                    let index = usize::from(OwedFamily::vpn_of(&key) == OwedFamily::VPNV6);
+                    drains[index].vpn.insert(key);
+                }
+            }
+            OwedFamily::EVPN => {
+                for route in sent.iter_evpn() {
+                    drains[0].evpn.insert(route.key());
+                }
+            }
+            _ => {
+                for route in sent.iter_flowspec() {
+                    let index =
+                        usize::from(route.afi == Afi::Ipv6) + 2 * usize::from(route.rd.is_some());
+                    drains[index].flowspec.insert(route.selection_key());
+                }
+            }
+        }
+        drains.retain(|drain| {
+            !(drain.unicast.is_empty()
+                && drain.labeled.is_empty()
+                && drain.vpn.is_empty()
+                && drain.evpn.is_empty()
+                && drain.flowspec.is_empty())
+        });
+        drains
     }
 
     /// Owed state toward `peer` for tests and the oracles: every key and

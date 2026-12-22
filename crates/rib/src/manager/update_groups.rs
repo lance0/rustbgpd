@@ -2876,12 +2876,11 @@ impl RibManager {
             .is_none_or(tokio::sync::mpsc::Sender::is_closed)
     }
 
-    /// Whether `peer`'s open outbound channel has no free slot, so a send
-    /// attempted now is certain to fail.
+    /// Whether an open writer cannot admit a send, including a reload hold.
     pub(in crate::manager) fn outbound_channel_full(&self, peer: PeerId) -> bool {
         self.outbound_peers
             .get(&peer)
-            .is_some_and(|sender| sender.capacity() == 0)
+            .is_some_and(|sender| sender.capacity() == 0 || self.export_reload_held(peer))
     }
 
     pub(in crate::manager) fn group_recovery_fallback(
@@ -4876,10 +4875,6 @@ impl RibManager {
         super::retire_hash_set(&mut prefixes, &mut || self.replacement_checkpoint(false));
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "keep the export-only dataset staging, checkpointed retirement, and trailing distribution in one operation"
-    )]
     fn reevaluate_peer_export_policies_synchronously(
         &mut self,
         peers: &[PeerId],
@@ -4925,6 +4920,22 @@ impl RibManager {
                     .copied(),
             );
         }
+        self.restage_export_groups_and_resync(targets, groups);
+        Ok(())
+    }
+
+    /// Re-evaluate export inputs that changed without a best-path change.
+    /// Include every member of each named group in `targets`: capture OLD
+    /// before shared staging, then reconcile private and shared families together.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keep export staging, checkpointed retirement, and trailing distribution in one operation"
+    )]
+    pub(super) fn restage_export_groups_and_resync(
+        &mut self,
+        targets: HashSet<PeerId>,
+        groups: HashSet<usize>,
+    ) {
         let mut evpn_feeds = HashMap::new();
         for &gid in &groups {
             let Some(group) = self
@@ -5074,7 +5085,6 @@ impl RibManager {
             self.refresh_lane_gauge();
         }
         self.distribute_scoped_resync(targets, evpn_feeds, false);
-        Ok(())
     }
 
     /// Mark a peer's outbound channel dirty for the resync timer, and —

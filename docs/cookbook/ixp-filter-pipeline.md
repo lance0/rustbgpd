@@ -114,8 +114,10 @@ blackhole-cover dataset when configured), `birdwatcher-reject-communities.json`
 adapter's reject-cause map), and `render-receipt.json`
 (fingerprint, cardinalities,
 warnings). `--rtr-cache` is required whenever the context enables
-RPKI origin validation or `irrdb.use_rpki_roas_as_route_objects` — the
-context carries no cache address. The
+RPKI origin validation, `irrdb.use_rpki_roas_as_route_objects`, or
+RTR-sourced ASPA verification — the context carries no cache address. Enabled
+ASPA verification renders import rejection/state tags and the `rs-aspa-export`
+export policy; JSON-sourced ASPA and not-performed tagging remain refused. The
 renderer ships in the release tarball alongside `rustbgpd` and `rbgp`
 ([install](../how-to/deployment.md#install)); from a checkout, build it with
 `cargo build --release -p rs-config-render`.
@@ -132,9 +134,13 @@ routes, whether or not the site tags routes with it, as arouteserver's
 `scrub_communities_in()` does. A member therefore cannot pass a lookalike
 validation tag through to other clients. The same scrub covers the rest of
 upstream's inbound list that has a fixed value: the internal
-`rpki_bgp_origin_validation_valid`/`unknown`/`invalid` and
+`rpki_bgp_origin_validation_valid`/`unknown`/`invalid`,
+`rpki_aspa_verification_valid`/`unknown`/`invalid`, and
 `reject_cause_map_*` communities and every `custom_communities` entry. The
-renderer sets none of these, so the scrub only removes member-sent copies.
+renderer sets none of the RPKI origin, reject-cause-map, or custom communities,
+so those scrubs only remove member-sent copies; when ASPA verification is
+enabled it adds the configured ASPA state tags on import, and `rs-aspa-export`
+strips them on export.
 An `ext` form or a malformed value is refused, and so is a client's
 `attach_custom_communities`, which the renderer does not reproduce.
 `rejected_route_announced_by`, the other internal community with a `dyn_val`

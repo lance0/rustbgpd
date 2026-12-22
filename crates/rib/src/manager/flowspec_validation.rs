@@ -2400,4 +2400,67 @@ mod tests {
         let manager = actor.await;
         assert!(selected(&manager, &flow));
     }
+
+    /// An eBGP rule whose selected cover is a local API injection names that
+    /// local cover in the received view. `build_injected_route` writes an
+    /// empty `AS_PATH` attribute for a default injection, so this uses the real
+    /// API route shape and the local peer identity rather than the evaluator
+    /// fixture's synthetic absent path and same-peer originator.
+    ///
+    /// Break-to-red: checking the originator before the local-cover case, or
+    /// requiring an absent `AS_PATH` instead of an empty one, reports
+    /// `originator_mismatch` instead of the documented local-cover reason.
+    #[test]
+    fn api_local_cover_reports_local_covering_unicast() {
+        use rustbgpd_wire::Origin;
+
+        use crate::manager::helpers::LOCAL_PEER;
+        use crate::update::InjectOutcome;
+
+        let (tx, rx) = mpsc::channel(8);
+        let mut manager = RibManager::new(rx, mpsc::channel(1).1, None, None, BgpMetrics::new())
+            .with_flowspec_validation(65000);
+        let peer = Ipv4Addr::new(198, 51, 100, 1);
+        let mut flow = make_flowspec_route(peer);
+        flow.attributes = AttrSet::new(vec![path(65001)]);
+        crate::manager::tests::register_test_peer(&mut manager, flow.peer, 0);
+        manager.handle_update(RibUpdate::RoutesReceived {
+            session_id: 0,
+            peer: flow.peer,
+            announced: vec![],
+            withdrawn: vec![],
+            flowspec_announced: vec![flow.clone()],
+            flowspec_withdrawn: vec![],
+            evpn_announced: vec![],
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        });
+        let mut cover = make_route(Ipv4Prefix::new(Ipv4Addr::new(192, 0, 0, 0), 16), peer);
+        cover.peer = LOCAL_PEER;
+        cover.origin_type = RouteOrigin::Local;
+        cover.attributes = AttrSet::new(vec![
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath { segments: vec![] }),
+        ]);
+        let (reply, mut response) = tokio::sync::oneshot::channel();
+        manager.handle_inject_route(cover, reply);
+        assert_eq!(
+            response.try_recv().unwrap().unwrap(),
+            InjectOutcome::Created
+        );
+        for _ in 0..16 {
+            while manager.process_next_route_chunk() {}
+            if !manager.process_flowspec_validation_chunk() {
+                break;
+            }
+        }
+        let rows = manager
+            .collect_received_flowspec(flow.peer, None, || false)
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].validation, FlowSpecValidationStatus::Infeasible);
+        assert_eq!(rows[0].reason, Some("local_covering_unicast"));
+        assert!(!rows[0].pending);
+        drop(tx);
+    }
 }

@@ -373,10 +373,10 @@ if needed. Any other session keeps its own Adj-RIB-Out.
   - *Keys changed behind the walk.* They wait in a repair log of 4,096
     keys. While the log is more than half full, every build turn repairs
     instead of walking (`take_registration_page` in
-    [`loc_rib.rs`](../../crates/rib/src/loc_rib.rs)). A build turn follows
-    at most one route chunk of 1,024 keys, so sustained input that replaces,
-    withdraws, or flaps existing prefixes slows the walk without filling the
-    log or stopping the build. A paged source departure or graceful-restart
+    [`loc_rib.rs`](../../crates/rib/src/loc_rib.rs)). When a single-best
+    build has the registration turns to itself, it follows at most one route
+    chunk of 1,024 keys. Replacing, withdrawing or flapping existing prefixes
+    slows that walk without stopping it. A paged source departure or graceful-restart
     expiry gives the active build one private discovery or repair page after
     each retirement page, and after each route chunk of an UPDATE admitted
     during the departure. The build never registers a client, joins a group,
@@ -460,7 +460,7 @@ if needed. Any other session keeps its own Adj-RIB-Out.
     ([receipt](../perf/first-group-build-registration-2026-11.md): one
     iBGP route-reflector client, IPv4 unicast, in-process harness, one
     concurrent UPDATE).
-  - Not measured in time: a build under a sustained stream. A feed that
+  - *Sustained growth.* A feed that
     keeps adding new prefixes grows the Loc-RIB shards and can rewind the
     active shard's cursor on resize, postponing the first client's table
     (and that of clients waiting for the same group) until the growth stops.
@@ -470,6 +470,26 @@ if needed. Any other session keeps its own Adj-RIB-Out.
     accepting. A lone founder with nothing else waiting
     leaves route input and timers flowing; once growth stops, the build
     finishes with exact routes and one End-of-RIB per family.
+  - *Changes to existing routes.* A joining client can reach Established
+    but still be waiting for its first table and End-of-RIB. The delay
+    does not cause the client to receive a wrong route. Two patterns can
+    keep the RIB busy even when the table stays the same size:
+    - The first build for one group shares turns with another group's
+      initial replay. A steady stream of densely packed UPDATEs can
+      add a page of changes for each page the RIB finishes.
+      In an [actor test](../../formal/paced-work/README.md#what-the-actor-did-under-finite-input),
+      back-to-back UPDATEs of 1,024 routes delayed both groups at about
+      265,000 changes/s.
+    - With per-client best, a peer can keep changing a few prefixes
+      where route-server controls hide most paths from the client.
+      The RIB must rank the paths again even if the overall winner stays
+      the same. Alternating changes to two prefixes with 1,024 paths each
+      delayed the first table at about 333 changes/s with fixed gaps or
+      1,000/s with random gaps.
+
+    Once the changes slow enough for the RIB to catch up, the clients
+    receive the rest of their tables and End-of-RIB. These rates are
+    estimates for the test setup, not thresholds for a live session.
 - *One-turn build.* Every other grouped session takes `ensure_group_table`:
   a walk of the whole Loc-RIB that stages every family the group owns.
   That includes grouped sessions with a configured role,
@@ -518,11 +538,12 @@ holds under [Restart](#restart)).
   between pages. Below that threshold, the same replay applies when an
   existing group has vacant slots and more than 1,024 slots in total. A
   large withdrawal can leave such a group with very few live routes.
-  A client joining an existing single-best group can also
-  negotiate IPv4 or IPv6 FlowSpec alongside unicast if the FlowSpec
-  Loc-RIB is empty when it registers. A rule arriving during replay uses
-  normal FlowSpec delivery. This exception does not apply to building
-  the group or resynchronizing a lagging member.
+  A client joining an existing single-best group can also negotiate
+  global or VPN FlowSpec for IPv4 or IPv6 alongside unicast if the
+  Loc-RIB holds no FlowSpec rules in either scope when it registers.
+  A rule arriving during replay uses normal FlowSpec delivery. This
+  exception does not apply to building the group or resynchronizing a
+  lagging member.
   End-of-RIB follows the last page, at a route-batch
   boundary. A plain single-best member receives queued changes in order.
   If it spends eight consecutive writer turns on those changes, new changes
@@ -820,8 +841,14 @@ A step stops at 1,024 rules or when the next complete rule brings it to
 or above the free credit, whichever comes first. Large rules cost more
 on withdrawal as well as announcement. During selection deferral a
 separate position lets local changes and withdrawals through without
-skipping held changes at release. Route Refresh and operator replay
-still absorb outstanding changes before their own markers.
+skipping held changes at release. Route Refresh sends outstanding
+changes before its own markers.
+
+**Operator replay.** `rbgp neighbor PEER replay-out` sends outstanding
+unicast changes before the full tables and terminal End-of-RIBs. The
+RIB checks for readiness probes every 1,024 keys it copies from the
+owed set and the rest of the cursor. Other UPDATEs still wait for the
+replay to finish.
 
 **Whole-family drain.** BGP-LS and RT-Constrain owed whole still
 drain as one family-scoped resync per receiver under an operation latch,
@@ -859,6 +886,36 @@ counted in `bgp_rib_outbound_owing_fallback_total`.
   it is sent; its resync follows the release. A FlowSpec hold alone does
   not delay recovery: local rules and withdrawals go out during the hold.
   Received rules wait for release, then drain from a fresh inventory.
+
+**Shutdown.** Before the sessions close, the RIB makes one attempt per
+receiver and family to send the withdrawals it is owed
+(`owing_close_flush`). An evicted receiver has no list position, so the RIB
+compares the rows it was sent with what it should have now, and withdraws
+the difference, FlowSpec first
+(`begin_close_withdraws_flowspec_owed_to_an_evicted_group_member` in
+[`tests/outbound_owing/close_eviction.rs`](../../crates/rib/src/manager/tests/outbound_owing/close_eviction.rs)).
+The work grows with evicted receivers × the rows each was sent. FlowSpec is
+always compared in full. For an evicted receiver nothing is compared once
+its channel is closed or full, and a refused family is not tried again.
+These withdrawals are not sent, and the receiver drops the
+routes when its session closes, or keeps them as stale if it negotiated
+graceful restart:
+
+- any that the receiver's full channel refuses, or that its session closes
+  too early to deliver;
+- any family's, for a receiver under a policy reload hold, which admits
+  nothing until the reload settles;
+- any family's, for a receiver with an EVPN recovery reset pending;
+- any family's, for a receiver marked dirty without an eviction, which only
+  the resync tick repairs;
+- unicast, labeled unicast, VPN or EVPN, for an evicted receiver that was
+  sent more than 4,096 rows of that table (IPv4 and IPv6 counted together),
+  except the owed keys a group member kept when it was evicted;
+- a family's other than FlowSpec, while a selection hold covers that family.
+  The withdrawal of a local blackhole route is exempt and still goes out;
+- unicast, for an evicted receiver, while a unicast release is still
+  publishing;
+- BGP-LS and RT-Constrain, for a receiver evicted outside a group.
 
 Owed rows that cannot drain for a reason other than credit or channel
 space (a missing encoder, EVPN recovery, a selection gate) are dropped,
@@ -953,13 +1010,15 @@ the deferrals below applies (`handle_route_refresh_request` in
   limits and RFC 9117 validation keep arrival order across the daemon,
   as does a restart while selection can still be held.
 - The answer replays the family, from the group table for a member that
-  shares it and from the Loc-RIB for a private receiver. It first absorbs
-  the family's owed keys and the rest of its cursor into the same
-  operation, so nothing owed is left behind its markers, and it carries
-  the withdrawals the receiver is still owed for the family. With
-  enhanced refresh it sits between BoRR and EoRR, and the receiver purges
-  at EoRR what the answer did not repeat. It is one operation, not
-  charged against the credit.
+  shares it and from the Loc-RIB for a private receiver. Before the
+  refresh markers it sends the changes still owed, including withdrawals.
+  For unicast, labeled unicast, VPN and EVPN, the RIB checks for readiness
+  probes every 1,024 keys as it copies the receiver's owed keys and the
+  rest of its cursor. FlowSpec does the same every 1,024 rules. These
+  checks do not split the answer into pages or let another UPDATE run.
+  The catch-up and the answer share one operation, not charged against
+  the credit. With enhanced refresh, the replay sits between BoRR and
+  EoRR. At EoRR the receiver purges what the answer did not repeat.
 - Queued IPv4 or IPv6 unicast requests from members of one plain group,
   next to each other in the primary queue, share one replay: up to 64
   answers from one payload (`take_refresh_cohort`). A per-client-best
@@ -1156,8 +1215,13 @@ changed sessions to the RIB, which moves them by one of three paths.
   started, which can be lower than the routes it has since been sent, and
   `prefixes_sent_pending` does not flag it. General RIB reads
   wait for commit. The RIB accounts for changed winners before publishing
-  the destination. Inventory comparison, membership and outbound commit
-  still run together, and the batch replies after that work finishes.
+  the destination. Inventory comparison, membership changes and outbound
+  commit still run in one shared turn. In that turn the RIB also updates
+  each client's record of denied routes. The work grows with the number
+  of clients times the number of changed denials per client. With 2,048
+  changed denials per client, one test counted about 60,000 checkpoints
+  for the shared work plus 52,000 per client. These counts measure work,
+  not elapsed time. The batch replies after the turn finishes.
   An occupied destination already has its table, and an authoritative batch
   adopts a prepared table handed over from a classified single-group clean
   fallback instead of rebuilding it, retiring an emptied source table in pages
@@ -1315,8 +1379,10 @@ a writer that refuses it all delay it further. A marker that a full
 writer refuses is offered again one second after the first outstanding
 refusal, in a pass that offers each session once and takes its visits
 from the same eight a tick (half of them while released markers also
-wait). Unicast
-markers follow the paced unicast release above. Tests, in which every
+wait). While a refused marker is ready for retry, other private families
+on that session queue their changes instead of taking the next writer
+slot. They resume after the retry succeeds or a new hold blocks the marker.
+Unicast markers follow the paced unicast release above. Tests, in which every
 receiver gets one marker per family and none before its rows: `vpn_release_448`,
 `rebuilt_rtc_memberships_448` and
 `refused_release_markers_448_drain_at_the_backlog_cadence_once_due` in

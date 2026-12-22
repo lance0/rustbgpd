@@ -16,6 +16,51 @@ use super::{
     PeerManager, PendingInbound, TcpAoDesiredInventory,
 };
 
+impl ManagedPeerState {
+    /// A retained dynamic session takes group reshapes only on reconnect.
+    /// Compare against the running transport, not the last adopted catalog.
+    pub(super) fn dynamic_policy_deferred(
+        &self,
+        candidate: &crate::config::Config,
+        applies_export_knobs: bool,
+    ) -> bool {
+        if !self.is_dynamic {
+            return false;
+        }
+        let running = &self.transport_config;
+        let Some(mut fresh) = self.peer_group.as_deref().and_then(|group| {
+            candidate.dynamic_member_transport(running.remote_addr.ip(), self.remote_asn, group)
+        }) else {
+            return true;
+        };
+        self.retain_dynamic_identity(&mut fresh);
+        // The manager supplies these independently of group resolution.
+        fresh.peer_interface.clone_from(&running.peer_interface);
+        fresh.peer_group.clone_from(&running.peer_group);
+        fresh.cluster_id = running.cluster_id;
+        fresh.bmp_rib_out = running.bmp_rib_out;
+        crate::config::transport_session_change(fresh, running, applies_export_knobs)
+            == Some(crate::config::ReloadPeerActionKind::Replace)
+    }
+
+    fn retain_dynamic_identity(&self, fresh: &mut rustbgpd_transport::TransportConfig) {
+        let running = &self.transport_config;
+        // Learned from the OPEN, or installed beside the group's settings.
+        fresh.peer.remote_asn = running.peer.remote_asn;
+        fresh.peer.remote_asn_external = running.peer.remote_asn_external;
+        fresh
+            .accepted_dynamic_range
+            .clone_from(&running.accepted_dynamic_range);
+        fresh
+            .dampening_admission
+            .clone_from(&running.dampening_admission);
+        fresh.tcp_ao.clone_from(&running.tcp_ao);
+        fresh
+            .local_forwarding_state
+            .clone_from(&running.local_forwarding_state);
+    }
+}
+
 /// The first NOTIFICATION error still permits immediate inbound recovery.
 const INBOUND_HOLD_NOTIFICATION_STREAK: u32 = 2;
 
@@ -266,19 +311,7 @@ impl PeerManager {
         if fresh.peer.remote_asn_external && managed.remote_asn == self.local_asn {
             return false;
         }
-        // Learned from the OPEN, or installed beside the group's settings.
-        fresh.peer.remote_asn = running.peer.remote_asn;
-        fresh.peer.remote_asn_external = running.peer.remote_asn_external;
-        fresh
-            .accepted_dynamic_range
-            .clone_from(&running.accepted_dynamic_range);
-        fresh
-            .dampening_admission
-            .clone_from(&running.dampening_admission);
-        fresh.tcp_ao.clone_from(&running.tcp_ao);
-        fresh
-            .local_forwarding_state
-            .clone_from(&running.local_forwarding_state);
+        managed.retain_dynamic_identity(&mut fresh);
         fresh == *running
     }
 
@@ -502,16 +535,29 @@ impl PeerManager {
         let accepted_generation = tcp_ao_generation.unwrap_or(self.tcp_ao_generation);
         let mut peer_key = self.inbound_peer_key(peer_addr);
         if let Some(key) = &peer_key {
+            if let SocketAddr::V6(v6) = peer_addr
+                && v6.ip().is_unicast_link_local()
+                && !self.peers[key]
+                    .transport_config
+                    .link_state
+                    .bfd_permits_scope(v6.scope_id())
+            {
+                info!(%peer_addr, "BFD — dropping inbound connection on an unapproved scope");
+                return;
+            }
             self.adopt_inbound_link_local_scope(key, peer_addr);
         }
         // An unmatched source can only become a peer by dynamic acceptance or
         // interface-only learning, and both build it from `current_config`,
         // which is provisional while a transaction snapshot is staged: a
         // rollback would not undo the peer's installed policies.
-        if peer_key.is_none() && self.config_snapshot_staged {
+        // After a failed undo, learning must not replace the frozen gates
+        // with a set derived from a snapshot the live chains may not match.
+        if peer_key.is_none() && (self.config_snapshot_staged || self.conditional_reconcile_fenced)
+        {
             warn!(
                 peer = %peer_ip,
-                "dropping dynamic inbound connection while a config transaction snapshot is staged"
+                "dropping unmatched inbound connection while config is staged or fenced"
             );
             return;
         }

@@ -1,0 +1,52 @@
+[
+  {
+    "client": "member1",
+    "ip": "192.0.2.11",
+    "bird_protocol": "AS64500_1",
+    "prefix": "198.51.100.0/28",
+    "aspath": "64501 64502",
+    "expect": "accept",
+    "why": "wire AS_PATH 64500 64501 64502: 64501->64500 and 64502->64501, upstream Valid"
+  },
+  {
+    "client": "member1",
+    "ip": "192.0.2.11",
+    "bird_protocol": "AS64500_1",
+    "prefix": "198.51.100.16/28",
+    "aspath": "64503 64502",
+    "expect": "reject",
+    "policy": "client-as64500-1",
+    "term": "reject-aspa-invalid",
+    "why": "wire AS_PATH 64500 64503 64502: 64502 does not authorize 64503, upstream Invalid"
+  },
+  {
+    "client": "member1",
+    "ip": "192.0.2.11",
+    "bird_protocol": "AS64500_1",
+    "prefix": "198.51.100.32/28",
+    "aspath": "64503",
+    "expect": "accept",
+    "why": "wire AS_PATH 64500 64503: no ASPA record for 64503, upstream Unknown"
+  },
+  {
+    "client": "member1",
+    "ip": "192.0.2.11",
+    "bird_protocol": "AS64500_1",
+    "prefix": "198.51.100.48/28",
+    "aspath": "64504",
+    "expect": "reject",
+    "policy": "client-as64500-1",
+    "term": "reject-aspa-invalid",
+    "why": "wire AS_PATH 64500 64504: 64504 authorizes only 64599, so upstream Invalid while downstream/customer-cone would be Valid; both stacks use upstream"
+  },
+  {
+    "client": "member1",
+    "ip": "192.0.2.11",
+    "bird_protocol": "AS64500_1",
+    "prefix": "198.51.100.64/32",
+    "aspath": "64503 64502",
+    "communities": ["65535:666"],
+    "expect": "accept",
+    "why": "ASPA-invalid path with BLACKHOLE community: the rendered blackhole branch accepts before ASPA rejection in both stacks (a downstream check would also flag it invalid)"
+  }
+]

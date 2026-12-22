@@ -1,0 +1,20 @@
+# cargo-mutants settings; `just mutants-diff` is the entry point.
+
+# Printed text and metric plumbing: a survivor here is a wording or counter
+# change, not protocol behavior. Tracing calls need no entry, because
+# cargo-mutants never changes macro arguments.
+exclude_globs = ["crates/telemetry/**", "bench/**", "examples/**"]
+exclude_re = [
+    'impl .*\b(Debug|Display) for ',
+    # Metric label values and other fixed names. Labels built as a String stay
+    # in: some of them redact.
+    "label -> (Option<)?&'static str",
+    # Most types here have no Default, so these fail to compile and cost a full
+    # rebuild each. Operators inside the same functions are still mutated.
+    'Default::default\(\)',
+]
+
+# The automatic limit is five times the unmutated run. A short filter on a busy
+# machine needs more room than that.
+minimum_test_timeout = 60
+additional_cargo_args = ["--locked"]

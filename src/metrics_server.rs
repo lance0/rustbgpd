@@ -57,6 +57,12 @@ impl DataplaneWorkerProbe {
         if !state.initialized {
             return Some("starting");
         }
+        if state
+            .l3_held_since
+            .is_some_and(|since| since.elapsed() > self.freshness)
+        {
+            return Some("held L3 write");
+        }
         if state.observed_at.elapsed() > self.freshness {
             return Some("stale progress");
         }
@@ -1554,6 +1560,21 @@ pub(crate) mod tests {
             assert_eq!(probe.failure(), Some("stale progress"));
             worker.checkpoint();
             assert_eq!(probe.failure(), None);
+            if name == "evpn kernel" {
+                let mut held = *probe.progress.as_ref().unwrap().borrow();
+                held.l3_held_since = Some(Instant::now());
+                forward_tx.send_replace(held);
+                tokio::time::advance(freshness).await;
+                assert_eq!(forwarded.failure(), None);
+                tokio::time::advance(Duration::from_millis(1)).await;
+                held.observed_at = Instant::now();
+                forward_tx.send_replace(held);
+                let response = dataplane_response(&[forwarded]);
+                assert!(
+                    response.starts_with("HTTP/1.1 503")
+                        && response.contains("evpn kernel held L3 write")
+                );
+            }
             drop(worker);
             assert_eq!(probe.failure(), Some("closed"));
         }

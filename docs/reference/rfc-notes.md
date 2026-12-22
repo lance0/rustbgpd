@@ -451,6 +451,13 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
 - All timers modeled as inputs (not spawned internally): ConnectRetry,
   Hold, Keepalive.
 - DelayOpen timer: not implemented in v1 (RFC 4271 §8 optional).
+- TCP failure (`TcpConnection_Fails`, Event 18) in Connect or Active:
+  [RFC 4271 §8.2.2](https://www.rfc-editor.org/rfc/rfc4271#section-8.2.2)
+  specifies Idle when DelayOpen is inactive. rustbgpd instead enters or
+  stays in Active and restarts ConnectRetry with bounded, jittered backoff.
+  A peer that starts its listener a little later can connect promptly
+  without waiting through an Idle restart. The [TLA+ session model](../../formal/fsm/README.md)
+  follows this state transition, not the timing of individual retries.
 - Exponential backoff on connect retry: `base * 2^counter`, capped at
   300s, reset on ManualStart. Unlike RFC 4271 §8.2.2, a ConnectRetryTimer
   expiry in Connect (a dial that got no answer) increments the
@@ -932,8 +939,9 @@ Interpretation decisions:
 ### §5.1.4 — MULTI_EXIT_DISC (MED) Attribute
 
 - 4 bytes decoded as u32.
-- Optional non-transitive. Used in best-path step 4 (deterministic
-  always-compare mode).
+- Optional non-transitive. Used in best-path step 4, always compared
+  between any two routes whatever their neighboring AS. There is no option
+  to change this.
 
 ### §5.1.5 — LOCAL_PREF Attribute
 
@@ -990,6 +998,10 @@ Interpretation decisions:
   below), so BMP collectors receive no reason code for this step.
 - RFC 5004 (retain the existing external best path across identifier
   changes) is not implemented.
+- The [Lean best-path model](../../formal/bestpath/README.md) states the
+  unicast, VPN and labeled-unicast order, proves that selection among
+  candidates with distinct endpoints or path identifiers does not depend on
+  arrival order, and replays its cases through the RIB. It is not a CI gate.
 
 ---
 
@@ -1661,12 +1673,24 @@ LLGR capability omits, or whose new OPEN has no LLGR capability (or no GR
 capability, which makes LLGR disregarded), has its stale routes removed at
 `PeerUp` (RFC 9494 §4.2: "a specific address family is not included in the
 newly received LLGR Capability, or the LLGR and accompanying GR Capability are
-not received in the re-established session at all"). The F-bit clause is not
-implemented; see All GR Families Retained above. If End-of-RIB is still missing
-when the re-armed GR timer expires, promotion to LLGR follows the new OPEN's
-LLGR capability and Long-Lived Stale Times, not the previous session's. A
-family whose Long-Lived Stale Time is zero is purged at the end of its GR
-phase instead of being promoted.
+not received in the re-established session at all"). A route the peer refreshed
+after that phase began is GR-stale after the next session end if that session
+gave the family a positive Restart Time. Until that time runs out, the new GR
+capability decides (RFC 4724 §4.2): the route stays if that capability lists
+the family. With a zero Restart Time and a positive Long-Lived Stale Time the
+route enters the LLGR phase at once, so the new LLGR capability decides. The
+F-bit clause is not implemented; see All GR Families Retained above.
+
+If End-of-RIB is still missing when the re-armed GR timer expires, promotion to
+LLGR follows the new OPEN's LLGR capability and Long-Lived Stale Times, not the
+previous session's. A family whose Long-Lived Stale Time is zero is purged at
+the end of its GR phase instead of being promoted.
+
+When a session that gave a family zero for both times ends, the family's
+LLGR-stale routes from an earlier restart are removed too, even if their
+original timer still runs. RFC 9494 §4.2 says of that case that "none of these
+procedures would apply (...), only those of the base BGP specification", which
+includes its rule for keeping stale routes across consecutive restarts.
 
 ### RFC 9494 §5 — Per-AFI/SAFI Configuration
 
@@ -1975,9 +1999,10 @@ or finite.
   form for all IPv4 routes and withdrawals, because receivers there ignore
   IPv4 body NLRI.
 - When rustbgpd advertises its own address for IPv4 unicast (§5), it uses
-  the local IPv4 socket address on IPv4 transport. `local_ipv6_nexthop`
-  supplies that next hop only on IPv6 transport. An explicit export-policy
-  address still takes precedence.
+  the local IPv4 socket address on IPv4 transport when that address is a
+  valid BGP next hop; otherwise it uses `local_ipv6_nexthop`. On IPv6
+  transport, `local_ipv6_nexthop` supplies that next hop. An explicit
+  export-policy address still takes precedence.
 - IPv4-unicast reflection with an unchanged IPv6 next hop requires the
   recipient's Extended Next Hop receive capability (§5). Without it, export
   is suppressed rather than sending classic IPv4 NLRI without NEXT_HOP.
@@ -2070,8 +2095,9 @@ or finite.
   canonical network addresses (nonzero host bits draw code 0 with the
   offending frame, close the session, flush that cache's held data, and publish
   none of the incomplete transaction; v1 still accepts nonzero host bits, while
-  invalid prefix-length and max-length PDUs on either version share the fatal
-  code-0 flush disposition); End of
+  a wrong PDU Length (the fixed 20- or 32-octet Prefix sizes), or an invalid
+  prefix-length or max-length, draws code 0 and the same fatal flush on either
+  version); End of
   Data timers are bounded to the §6 legal
   ranges (zeros mean "not provided"; above-maximum values clamp down
   with a warning; an expire below the 600 s minimum is honored as-is,
@@ -2201,12 +2227,13 @@ or finite.
   ICMP, TCP flags, packet length, DSCP, fragment, flow label).
 - Actions via extended communities: traffic-rate, traffic-action,
   traffic-marking, redirect.
-- Typed byte- and packet-rate actions interpret and construct negative rates
-  as zero (RFC 8955 §7.1 and §7.2). As a local choice, NaN
-  and negative zero also become positive zero; positive rates, including
-  positive infinity, are preserved. This affects typed API views and
-  injection only; raw extended-community storage and reflection are
-  unchanged.
+- Typed byte- and packet-rate actions appear as zero in typed views for
+  received negative rates (RFC 8955 §7.1 and §7.2). As a local choice, NaN
+  and negative zero also appear as positive zero there; positive rates,
+  including positive infinity, are preserved. API injection refuses a rate
+  below zero or NaN, typed or in a raw `0x8006` or `0x800c` community, with
+  `INVALID_ARGUMENT` before mutation. Raw extended-community storage and
+  reflection are unchanged.
 - NH length = 0 in MP_REACH_NLRI for FlowSpec.
 - An IPv6 destination component with a non-zero offset (RFC 8956 §3.1)
   carries no destination prefix for policy, RPKI, or validation purposes:
@@ -2542,7 +2569,8 @@ or finite.
   ordering as the unicast decision process after the MAC Mobility head —
   stale flag → LOCAL_PREF → AS_PATH length → ORIGIN → MED → eBGP over
   iBGP → lowest effective BGP Identifier → shortest CLUSTER_LIST →
-  lowest peer address — so a reflector with multiple equal-AS paths
+  lowest peer address, then the stable peer handle for two live handles of
+  one endpoint — so a reflector with multiple equal-AS paths
   converges deterministically. The identifier step compares
   ORIGINATOR_ID when present and otherwise the advertising peer's BGP
   Identifier (RFC 4456 §9), the same substitution the unicast, VPN,

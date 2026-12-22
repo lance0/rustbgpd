@@ -35,6 +35,7 @@ fn snapshot(valid: bool, links: &[(&str, u32, bool)]) -> Arc<LinkSnapshot> {
                     ifindex,
                     KernelLink {
                         name: name.into(),
+                        altnames: Vec::new(),
                         admin_up: true,
                         lower_up: up,
                     },
@@ -229,19 +230,17 @@ impl Harness {
     }
 }
 
+/// The link monitor's and the recorded discovery's ends of one port.
+type PortChannels = (
+    watch::Sender<Arc<LinkSnapshot>>,
+    mpsc::UnboundedReceiver<Command>,
+);
+
 /// For the wait inventory: give `mgr` one interface-only neighbor (`swp1`)
 /// whose binding was just lost, so its next reconcile asks the RIB whether
 /// the neighbor's routes are still retained. The returned channels keep the
 /// link monitor and the recorded discovery open.
-pub(super) async fn attach_unbound_port(
-    mut mgr: PeerManager,
-) -> (
-    PeerManager,
-    (
-        watch::Sender<Arc<LinkSnapshot>>,
-        mpsc::UnboundedReceiver<Command>,
-    ),
-) {
+pub(super) async fn attach_unbound_port(mut mgr: PeerManager) -> (PeerManager, PortChannels) {
     mgr.current_config = toml::from_str(
         "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\
          [global.telemetry]\nlog_format = \"json\"\n\
@@ -249,22 +248,30 @@ pub(super) async fn attach_unbound_port(
          families = [\"ipv6_unicast\"]\n",
     )
     .unwrap();
+    let (mut mgr, channels) = attach_bound_port(mgr).await;
+    mgr.handle_discovery_event(DiscoveryEvent::BindingChanged {
+        interface: "swp1".into(),
+        previous: None,
+        current: None,
+    });
+    (mgr, channels)
+}
+
+/// Bind the interface-only neighbor on `swp1` in `mgr`'s configuration to
+/// `fe80::2%7`.
+pub(super) async fn attach_bound_port(mgr: PeerManager) -> (PeerManager, PortChannels) {
     let (links, links_rx) = watch::channel(snapshot(true, &[("swp1", 7, true)]));
     let (discovery, commands) = RaDiscovery::recording();
     let (_events_tx, events_rx) = crate::ra_discovery::event_channel();
     let mut mgr = mgr
         .with_link_failover(links_rx)
         .with_unnumbered(Unnumbered::new(discovery, events_rx));
-    for current in [Some(endpoint(2, 7)), None] {
-        mgr.handle_discovery_event(DiscoveryEvent::BindingChanged {
-            interface: "swp1".into(),
-            previous: None,
-            current,
-        });
-        if current.is_some() {
-            mgr.reconcile_unnumbered().await;
-        }
-    }
+    mgr.handle_discovery_event(DiscoveryEvent::BindingChanged {
+        interface: "swp1".into(),
+        previous: None,
+        current: Some(endpoint(2, 7)),
+    });
+    mgr.reconcile_unnumbered().await;
     (mgr, (links, commands))
 }
 
@@ -3837,6 +3844,7 @@ fn attach_bfd(h: Harness, statics: &[IpAddr]) -> (Harness, BfdSide) {
                 .iter()
                 .filter(|params| params.enabled)
                 .map(|params| crate::bfd_runtime::BfdStateChange {
+                    scope_permit: super::live_scope_permit(params.peer),
                     revision: params.revision,
                     peer: params.peer,
                     state,
@@ -3931,6 +3939,7 @@ async fn a_strict_binding_waits_for_bfd_up_on_its_own_session() {
     let new_peer = IpAddr::V6(ll(3));
     assert!(h.mgr.bfd_withholding(&new_peer));
     let up = |peer, revision| crate::bfd_runtime::BfdStateChange {
+        scope_permit: super::live_scope_permit(peer),
         revision,
         peer,
         state: rustbgpd_bfd::SessionState::Up,
@@ -3965,6 +3974,7 @@ async fn bfd_down_tears_down_a_bound_session() {
     let peer = IpAddr::V6(ll(2));
     h.mgr
         .handle_bfd_state_change(crate::bfd_runtime::BfdStateChange {
+            scope_permit: None,
             revision: bfd_revision(&h, ll(2)),
             peer,
             state: rustbgpd_bfd::SessionState::Down,
@@ -4436,7 +4446,7 @@ async fn a_binding_between_plan_and_stage_refuses_the_static_add() {
         .await
         .unwrap();
     // Mutation-red: without the recheck the stage installs the candidate.
-    let Err(error) = stage_rx.await.unwrap() else {
+    let Err(ConfigTransactionApplyError::InvalidArgument(error)) = stage_rx.await.unwrap() else {
         panic!("the stage installed a duplicate address");
     };
     assert!(error.contains("bmp_identity_conflict"), "{error}");
@@ -6161,6 +6171,141 @@ async fn a_retirement_in_the_loops_reconcile_removes_its_gate_in_the_same_step()
     );
 }
 
+/// A SIGHUP that detaches the gate and changes a bind-time setting leaves the
+/// old session bound until the port reconcile: its gate must stay with it.
+#[tokio::test]
+async fn a_rebinding_gated_neighbor_keeps_its_gate_until_its_session_is_torn_down() {
+    let mut h = harness_with(&["swp1"], &[("swp1", 7, true)], "", CONDITIONAL, None);
+    h.mgr.current_config = config_with(&format!(
+        "{}{CONDITIONAL}",
+        port_stanza(
+            "swp1",
+            "conditional_advertisements = [\"backup\"]\nroute_server_client = true\nrs_control_communities = false\n"
+        ),
+    ));
+    let mut installed = conditional_rib(&mut h, Arc::default()).await;
+    h.bind("swp1", Some(endpoint(2, 7))).await;
+    assert_eq!(
+        attached(&installed.try_recv().unwrap()),
+        [IpAddr::V6(ll(2))]
+    );
+    let candidate = config_with(&format!(
+        "{}{CONDITIONAL}",
+        port_stanza(
+            "swp1",
+            "route_server_client = true\nrs_control_communities = true\n"
+        ),
+    ));
+    let session = h.mgr.peers[&swp1_key(2)].session_id();
+    let actions =
+        crate::config::plan_reload_peer_actions(&h.mgr.current_config, &candidate).unwrap();
+    let outcome = Box::pin(h.mgr.apply_reload_generation(
+        candidate,
+        actions,
+        crate::config::PreparedDatasetGeneration::default(),
+    ))
+    .await;
+    assert!(
+        matches!(
+            outcome,
+            crate::peer_manager::generation::ReloadGenerationOutcome::Applied(_)
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(h.mgr.peers[&swp1_key(2)].session_id(), session);
+    assert!(
+        !h.mgr.peers[&swp1_key(2)]
+            .transport_config
+            .rs_control_communities
+    );
+    // A delayed port reconcile must not let the closing install detach
+    // the old session's gate, even after the policy snapshot committed.
+    h.mgr.reconcile_conditional_advertisements().await;
+    assert_eq!(
+        attached(&h.mgr.conditional_advertisements),
+        [IpAddr::V6(ll(2))]
+    );
+    while let Ok(set) = installed.try_recv() {
+        assert_eq!(attached(&set), [IpAddr::V6(ll(2))], "gate kept");
+    }
+    h.mgr.run_due_reconciles().await;
+    assert_ne!(h.mgr.peers[&swp1_key(2)].session_id(), session);
+    assert!(
+        h.mgr.peers[&swp1_key(2)]
+            .transport_config
+            .rs_control_communities
+    );
+    assert_eq!(
+        attached(&h.mgr.conditional_advertisements),
+        Vec::<IpAddr>::new()
+    );
+}
+
+/// A second reload compares a port that still awaits its rebind with the
+/// settings its session runs, not with those of the reload before. Its chain
+/// and gate then stay together until the rebind, or change together when the
+/// second reload returns to the running settings.
+#[tokio::test]
+async fn a_second_reload_keeps_a_waiting_ports_chain_and_gate_together() {
+    let config = |chain: &str, control: bool, gate: &str| {
+        config_with(&format!(
+            "{}{CONDITIONAL}",
+            port_stanza(
+                "swp1",
+                &format!(
+                    "export_policy_chain = [\"{chain}\"]\nroute_server_client = true\n\
+                     rs_control_communities = {control}\n\
+                     conditional_advertisements = [{gate}]\n"
+                ),
+            ),
+        ))
+    };
+    for returns in [false, true] {
+        let mut h = harness_with(&["swp1"], &[("swp1", 7, true)], "", CONDITIONAL, None);
+        h.mgr.current_config = config("backup-routes", false, "");
+        let _installed = conditional_rib(&mut h, Arc::default()).await;
+        h.bind("swp1", Some(endpoint(2, 7))).await;
+        let session = h.mgr.peers[&swp1_key(2)].session_id();
+        let denied = h.mgr.peers[&swp1_key(2)].export_policy.clone();
+        for candidate in [
+            config("backup-routes", true, "\"backup\""),
+            config("transit-a", !returns, "\"backup\""),
+        ] {
+            let actions =
+                crate::config::plan_reload_peer_actions(&h.mgr.current_config, &candidate).unwrap();
+            let outcome = Box::pin(h.mgr.apply_reload_generation(
+                candidate,
+                actions,
+                crate::config::PreparedDatasetGeneration::default(),
+            ))
+            .await;
+            assert!(
+                matches!(
+                    outcome,
+                    crate::peer_manager::generation::ReloadGenerationOutcome::Applied(_)
+                ),
+                "{outcome:?}"
+            );
+        }
+        let peer = &h.mgr.peers[&swp1_key(2)];
+        assert_eq!(peer.session_id(), session, "the rebind still waits");
+        assert_eq!(peer.export_policy != denied, returns, "chain");
+        assert_eq!(
+            !attached(&h.mgr.conditional_advertisements).is_empty(),
+            returns,
+            "gate"
+        );
+        h.mgr.run_due_reconciles().await;
+        let peer = &h.mgr.peers[&swp1_key(2)];
+        assert_eq!(peer.session_id() == session, returns, "rebound");
+        assert_ne!(peer.export_policy, denied);
+        assert_eq!(
+            attached(&h.mgr.conditional_advertisements),
+            [IpAddr::V6(ll(2))]
+        );
+    }
+}
+
 /// A SIGHUP that removes a bound, gated interface-only neighbor keeps its
 /// gate installed until the port reconcile tears the session down, then
 /// prunes it. Dropping the gate at the generation's config swap would let
@@ -7523,6 +7668,7 @@ async fn a_timed_out_bfd_registration_is_removed_by_retry_and_its_event_cannot_h
     );
     h.mgr
         .handle_bfd_state_change(crate::bfd_runtime::BfdStateChange {
+            scope_permit: None,
             revision: orphan_revision,
             peer,
             state: rustbgpd_bfd::SessionState::Down,
@@ -9329,4 +9475,38 @@ async fn unbound_recreated_interface_clears_stale_gtsm_selector() {
     let _ = f.tx.send(PeerManagerCommand::Shutdown).await;
     let _ = tokio::time::timeout(Duration::from_secs(2), mgr_task).await;
     listener_task.abort();
+}
+
+/// After a failed live undo the gates stay as installed until fail-stop. An
+/// inbound connection that binds another port must not reinstall the set.
+#[tokio::test]
+async fn a_fenced_manager_binds_no_inbound_neighbor() {
+    let mut h = harness_with(
+        &["swp1", "swp2"],
+        &[("swp1", 7, true), ("swp2", 8, true)],
+        "conditional_advertisements = [\"backup\"]\n",
+        CONDITIONAL,
+        None,
+    );
+    let _installed = conditional_rib(&mut h, Arc::default()).await;
+    h.bind("swp1", Some(endpoint(2, 7))).await;
+    let mut candidate = h.mgr.current_config.clone();
+    for gate in candidate.policy.conditional_advertisements.values_mut() {
+        gate.condition_prefixes[0].prefix = "198.18.0.0/15".into();
+    }
+    let token = h
+        .mgr
+        .stage_transaction_config(candidate, crate::peer_manager::TransactionConfigScope::Full)
+        .await
+        .unwrap();
+    let paired = h.mgr.conditional_advertisements.clone();
+    assert!(paired.definitions.iter().any(|d| d.retiring));
+    h.mgr
+        .restore_transaction_config(token.after_live_restore(false))
+        .await
+        .unwrap();
+    assert!(h.mgr.conditional_reconcile_fenced);
+    let _client = inbound(&mut h, 9, 8).await;
+    assert_eq!(h.peers_at(ll(9)), []);
+    assert_eq!(h.mgr.conditional_advertisements, paired);
 }

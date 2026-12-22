@@ -2011,7 +2011,7 @@ impl Serialize for JsonExplainBestPathRef<'_> {
     {
         let resp = self.0;
         let peer_scoped = !resp.peer_address.is_empty();
-        let mut len = 5;
+        let mut len = 5 + usize::from(resp.best_aspa_invalid_hop.is_some());
         if peer_scoped {
             len += 2;
         }
@@ -2032,6 +2032,9 @@ impl Serialize for JsonExplainBestPathRef<'_> {
             "best_route",
             &JsonOptionalRouteRef(resp.best_route.as_ref()),
         )?;
+        if let Some(hop) = &resp.best_aspa_invalid_hop {
+            map.serialize_entry("best_aspa_invalid_hop", hop)?;
+        }
         map.serialize_entry("best_reason", &resp.best_reason)?;
         map.serialize_entry("best_reason_detail", &resp.best_reason_detail)?;
         map.serialize_entry(
@@ -2102,13 +2105,16 @@ impl Serialize for JsonExplainCandidateRef<'_> {
         S: Serializer,
     {
         let candidate = self.candidate;
-        let mut len = 5;
+        let mut len = 5 + usize::from(candidate.aspa_invalid_hop.is_some());
         if self.peer_scoped {
             len += 1;
         }
 
         let mut map = serializer.serialize_map(Some(len))?;
         map.serialize_entry("route", &JsonOptionalRouteRef(candidate.route.as_ref()))?;
+        if let Some(hop) = &candidate.aspa_invalid_hop {
+            map.serialize_entry("aspa_invalid_hop", hop)?;
+        }
         map.serialize_entry("vs_best_reason", &candidate.vs_best_reason)?;
         map.serialize_entry("vs_best_detail", &candidate.vs_best_detail)?;
         map.serialize_entry("vs_best_ordering", &candidate.vs_best_ordering)?;
@@ -2132,6 +2138,18 @@ fn scope_explain_best_path(resp: &mut crate::proto::ExplainBestPathResponse) {
     for candidate in &mut resp.candidates {
         candidate.route.iter_mut().for_each(scope_route);
     }
+}
+
+fn print_aspa_failure(
+    route: &Route,
+    hop: Option<&crate::proto::AspaInvalidHop>,
+) -> Result<(), CliError> {
+    if let Some(hop) = hop {
+        outln!("  ASPA invalid ({hop})")?;
+    } else if route.aspa_state == "invalid" {
+        outln!("  ASPA invalid (no proven hop)")?;
+    }
+    Ok(())
 }
 
 fn print_explain_best_path(
@@ -2168,6 +2186,7 @@ fn print_explain_best_path(
             best.next_hop,
             best.as_path
         )?;
+        print_aspa_failure(best, resp.best_aspa_invalid_hop.as_ref())?;
         if resp.best_reason == "only_path" {
             if resp
                 .candidates
@@ -2191,6 +2210,10 @@ fn print_explain_best_path(
         outln!("No eligible best route")?;
     }
 
+    print_explain_candidates(resp)
+}
+
+fn print_explain_candidates(resp: &ExplainBestPathResponse) -> Result<(), CliError> {
     if resp.candidates.is_empty() {
         outln!("No candidates")?;
         return Ok(());
@@ -2209,25 +2232,6 @@ fn print_explain_best_path(
             "Multipath"
         )?;
         outln!("{}", "-".repeat(118))?;
-        for c in &resp.candidates {
-            if let Some(ref r) = c.route {
-                let advert = if c.advertised_path_id == 0 {
-                    "(filtered)".to_string()
-                } else {
-                    c.advertised_path_id.to_string()
-                };
-                outln!(
-                    "{:<18} {:<18} {:<22} {:<26} {:<8} {:<10} {}",
-                    r.peer_address,
-                    r.next_hop,
-                    c.vs_best_reason,
-                    c.vs_best_detail,
-                    c.vs_best_ordering,
-                    c.multipath,
-                    advert
-                )?;
-            }
-        }
     } else {
         outln!(
             "{:<18} {:<18} {:<22} {:<26} {:<8} Multipath",
@@ -2238,19 +2242,37 @@ fn print_explain_best_path(
             "Result"
         )?;
         outln!("{}", "-".repeat(106))?;
-        for c in &resp.candidates {
-            if let Some(ref r) = c.route {
-                outln!(
-                    "{:<18} {:<18} {:<22} {:<26} {:<8} {}",
-                    r.peer_address,
-                    r.next_hop,
-                    c.vs_best_reason,
-                    c.vs_best_detail,
-                    c.vs_best_ordering,
-                    c.multipath
-                )?;
-            }
+    }
+    for c in &resp.candidates {
+        let Some(r) = &c.route else { continue };
+        if peer_scoped {
+            let advert = if c.advertised_path_id == 0 {
+                "(filtered)".to_string()
+            } else {
+                c.advertised_path_id.to_string()
+            };
+            outln!(
+                "{:<18} {:<18} {:<22} {:<26} {:<8} {:<10} {}",
+                r.peer_address,
+                r.next_hop,
+                c.vs_best_reason,
+                c.vs_best_detail,
+                c.vs_best_ordering,
+                c.multipath,
+                advert
+            )?;
+        } else {
+            outln!(
+                "{:<18} {:<18} {:<22} {:<26} {:<8} {}",
+                r.peer_address,
+                r.next_hop,
+                c.vs_best_reason,
+                c.vs_best_detail,
+                c.vs_best_ordering,
+                c.multipath
+            )?;
         }
+        print_aspa_failure(r, c.aspa_invalid_hop.as_ref())?;
     }
     Ok(())
 }
@@ -3873,6 +3895,7 @@ mod tests {
             prefix_length,
             best_route: Some(best),
             candidates: vec![crate::proto::BestPathCandidate {
+                aspa_invalid_hop: None,
                 route: Some(alternative),
                 vs_best_reason: "higher_local_pref".to_string(),
                 vs_best_detail: "local_pref 100 < 200".to_string(),
@@ -5437,6 +5460,7 @@ mod tests {
         let mut candidate_route = route_for_json(9, "invalid");
         candidate_route.best = false;
         let resp = ExplainBestPathResponse {
+            best_aspa_invalid_hop: None,
             peer_interface: Default::default(),
             prefix: "203.0.113.0".to_string(),
             prefix_length: 24,
@@ -5448,6 +5472,7 @@ mod tests {
             best_reason_detail: "local_pref 200 > 100".to_string(),
             candidates: vec![
                 crate::proto::BestPathCandidate {
+                    aspa_invalid_hop: None,
                     route: Some(candidate_route),
                     vs_best_reason: "higher_local_pref".to_string(),
                     vs_best_detail: "local_pref 100 < 200".to_string(),
@@ -5456,6 +5481,7 @@ mod tests {
                     advertised_path_id: 2,
                 },
                 crate::proto::BestPathCandidate {
+                    aspa_invalid_hop: None,
                     route: None,
                     vs_best_reason: "only_path".to_string(),
                     vs_best_detail: String::new(),
@@ -5536,11 +5562,13 @@ mod tests {
     #[test]
     fn json_absent_best_route_emits_null_not_omitted() {
         let resp = crate::proto::ExplainBestPathResponse {
+            best_aspa_invalid_hop: None,
             peer_interface: Default::default(),
             prefix: "10.0.0.0".to_string(),
             prefix_length: 24,
             best_route: None,
             candidates: vec![crate::proto::BestPathCandidate {
+                aspa_invalid_hop: None,
                 route: None,
                 vs_best_reason: "higher_local_pref".to_string(),
                 vs_best_ordering: "worse".to_string(),
@@ -5589,11 +5617,13 @@ mod tests {
     #[test]
     fn json_global_view_omits_addpath_keys() {
         let resp = crate::proto::ExplainBestPathResponse {
+            best_aspa_invalid_hop: None,
             peer_interface: Default::default(),
             prefix: "10.0.0.0".to_string(),
             prefix_length: 24,
             best_route: None,
             candidates: vec![crate::proto::BestPathCandidate {
+                aspa_invalid_hop: None,
                 route: None,
                 vs_best_reason: "higher_local_pref".to_string(),
                 vs_best_ordering: "worse".to_string(),
@@ -5633,11 +5663,13 @@ mod tests {
     #[test]
     fn json_peer_scoped_emits_addpath_keys() {
         let resp = crate::proto::ExplainBestPathResponse {
+            best_aspa_invalid_hop: None,
             peer_interface: Default::default(),
             prefix: "10.0.0.0".to_string(),
             prefix_length: 24,
             best_route: None,
             candidates: vec![crate::proto::BestPathCandidate {
+                aspa_invalid_hop: None,
                 route: None,
                 vs_best_reason: "higher_local_pref".to_string(),
                 vs_best_ordering: "worse".to_string(),
@@ -5666,11 +5698,13 @@ mod tests {
     #[test]
     fn json_emits_tiebreaker_attribution_keys() {
         let resp = crate::proto::ExplainBestPathResponse {
+            best_aspa_invalid_hop: None,
             peer_interface: Default::default(),
             prefix: "10.0.0.0".to_string(),
             prefix_length: 24,
             best_route: None,
             candidates: vec![crate::proto::BestPathCandidate {
+                aspa_invalid_hop: None,
                 route: None,
                 vs_best_reason: "higher_local_pref".to_string(),
                 vs_best_ordering: "worse".to_string(),

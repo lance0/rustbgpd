@@ -195,14 +195,14 @@ impl StagedDatasetCommit {
     }
 
     pub(crate) fn commit(self) {
-        for update in self.updates {
-            if let Some(generation) = update.handle.refresh(update.data) {
-                tracing::info!(
-                    dataset = %update.handle.name(),
-                    %generation,
-                    "dataset content swapped; scoped peer refresh follows"
-                );
-            }
+        let changes = self.updates.into_iter().map(|u| (u.handle, u.data));
+        for (handle, generation) in rustbgpd_policy::datasets::DatasetHandle::refresh_batch(changes)
+        {
+            tracing::info!(
+                dataset = %handle.name(),
+                %generation,
+                "dataset content swapped; scoped peer refresh follows"
+            );
         }
     }
 }
@@ -229,9 +229,25 @@ impl PreparedDatasetGeneration {
             .collect()
     }
 
-    /// Publish the complete prepared batch without yielding to another owner.
-    /// Evaluators still pin individual datasets; this is not a global reader
-    /// snapshot or a claim that every peer observes the change simultaneously.
+    /// Bind `candidate` to the new contents in handles of their own and
+    /// publish nothing. Chains resolved from it afterwards read the new
+    /// contents, and installed ones keep the prior contents, so a reload
+    /// that also changes policy never runs a chain on the other
+    /// generation's data. Restoring the prior config needs no contents.
+    pub(crate) fn rebind(&mut self, candidate: &mut Config) {
+        self.rollback = DatasetRollback::default();
+        for update in std::mem::take(&mut self.commit).updates {
+            let next = update.handle.successor(update.data);
+            tracing::info!(
+                dataset = %next.name(),
+                generation = next.pin().generation,
+                "dataset content staged in a new handle for the candidate policies"
+            );
+            candidate.policy.dataset_bindings.insert(Arc::new(next));
+        }
+    }
+
+    /// Publish one set per evaluation, not a simultaneous switch of all peers.
     pub(crate) fn publish(self) -> DatasetRollback {
         self.commit.commit();
         self.rollback
@@ -255,10 +271,15 @@ impl DatasetRollback {
     /// Restore all content before any asynchronous runtime compensation.
     /// Republish changed data at the next generation rather than rewinding it.
     pub(crate) fn restore(self) {
+        let changes = self
+            .priors
+            .iter()
+            .filter(|p| p.content_changed)
+            .map(|p| (Arc::clone(&p.handle), p.snapshot.data.clone()));
+        drop(rustbgpd_policy::datasets::DatasetHandle::refresh_batch(
+            changes,
+        ));
         for prior in self.priors {
-            if prior.content_changed {
-                let _ = prior.handle.refresh(prior.snapshot.data.clone());
-            }
             if let Some(error) = prior.error {
                 prior.handle.record_error(error);
             }
@@ -1002,6 +1023,7 @@ impl Config {
         use rustbgpd_policy::datasets::{DatasetBindings, DatasetHandle, DatasetKind};
 
         let mut summary = DatasetLoadSummary::default();
+        let mut direct = StagedDatasetCommit::default();
 
         // Declarations across every loaded unit: name → (kind, owner
         // path), kind conflicts rejected. Iterate registry entries
@@ -1200,7 +1222,7 @@ impl Config {
                     // reload preflight has passed.
                     self.policy
                         .dataset_bindings
-                        .insert(Arc::new(DatasetHandle::new(name, kind, data)));
+                        .insert(Arc::new(handle.staged(data)));
                 }
                 (Some(handle), Err(reason), DatasetBindMode::Stage) => {
                     // A failed reload read retains the prior snapshot. Defer
@@ -1217,12 +1239,13 @@ impl Config {
                     Ok(source_provenance::CapturedDatasetLoad::Parsed(data)),
                     DatasetBindMode::Apply,
                 ) => {
-                    if let Some(generation) = handle.refresh(data) {
-                        tracing::info!(
-                            dataset = %name,
-                            %generation,
-                            "dataset content swapped; scoped peer refresh follows"
-                        );
+                    if handle.pin().data == data {
+                        handle.clear_error();
+                    } else {
+                        direct.updates.push(StagedDatasetUpdate {
+                            handle: Arc::clone(handle),
+                            data,
+                        });
                         self.policy.dataset_events.swapped.push(name.clone());
                         summary.dataset_changed += 1;
                     }
@@ -1262,6 +1285,7 @@ impl Config {
                 }
             }
         }
+        direct.commit();
         Ok(summary)
     }
 
@@ -4923,8 +4947,23 @@ fn resolved_session_change(
     if old.peer_group != new.peer_group {
         return Some(ReloadPeerActionKind::Replace);
     }
-    let next = &new.transport_config;
-    let mut probe = old.transport_config.clone();
+    transport_session_change(old.transport_config.clone(), &new.transport_config, true).or_else(
+        || {
+            (old.admin_down != new.admin_down
+                || old.label != new.label
+                || old.max_prefix_restart_seconds != new.max_prefix_restart_seconds)
+                .then_some(ReloadPeerActionKind::HotUpdate)
+        },
+    )
+}
+
+/// Classify the transport separately so accepted dynamic members can compare
+/// the candidate with the session they still run, even after several reloads.
+pub(crate) fn transport_session_change(
+    mut probe: rustbgpd_transport::TransportConfig,
+    next: &rustbgpd_transport::TransportConfig,
+    applies_export_knobs: bool,
+) -> Option<ReloadPeerActionKind> {
     // Forwarding responsibility is read when the next OPEN is emitted. Its
     // snapshot/source identity is not a reason to reconfigure a session.
     probe
@@ -4946,17 +4985,17 @@ fn resolved_session_change(
     probe.gr_stale_routes_time = next.gr_stale_routes_time;
     probe.gr_peer_restart_time_max = next.gr_peer_restart_time_max;
     probe.gr_eor_grace_time = next.gr_eor_grace_time;
-    probe.local_ipv6_nexthop = next.local_ipv6_nexthop;
-    probe.remove_private_as = next.remove_private_as;
+    // A mixed group edit skips the dynamic hot cohort. Even after a later
+    // reshape restores the original session, its export knobs can be behind.
+    if applies_export_knobs {
+        probe.local_ipv6_nexthop = next.local_ipv6_nexthop;
+        probe.remove_private_as = next.remove_private_as;
+    }
     probe.fast_external_failover = next.fast_external_failover;
     if probe != *next {
         return Some(ReloadPeerActionKind::Replace);
     }
-    let hot_moved = !knobs_unchanged
-        || old.admin_down != new.admin_down
-        || old.label != new.label
-        || old.max_prefix_restart_seconds != new.max_prefix_restart_seconds;
-    hot_moved.then_some(ReloadPeerActionKind::HotUpdate)
+    (!knobs_unchanged).then_some(ReloadPeerActionKind::HotUpdate)
 }
 
 /// Derive one session action per static neighbor from the complete prior and
@@ -6229,6 +6268,14 @@ pub fn diff_config_with(
         .collect();
 
     let policy = diff_policy(&old.policy, &reload_new.policy);
+    // A candidate loaded on its own holds its own dataset handles. A reload
+    // binds the running ones, so compare the chains it would run.
+    for running in old.policy.dataset_bindings.handles() {
+        let bindings = &mut reload_new.policy.dataset_bindings;
+        if (bindings.get(running.name())).is_some_and(|next| next.kind() == running.kind()) {
+            bindings.insert(Arc::clone(running));
+        }
+    }
     let effective_neighbor_impact =
         compute_effective_neighbor_impact(old, &reload_new, &peer_groups, &policy);
     let blackhole_fib_discard_changed = old.global.install_blackhole_discard
@@ -7766,8 +7813,9 @@ fn transport_ignoring_cluster_id(
 /// expands a range to its live peers by the peer's *accepted* peer group, so a
 /// reassignment cannot be live-applied to already-established sessions.)
 ///
-/// The prefix's network address is a faithful stand-in for resolution (it only
-/// picks the address family, which does not affect policy chains).
+/// The prefix selects the address family, not an actual ORR vantage. Compare
+/// the selectors: `peer_address` can vary per member even when one member's
+/// address happens to match a literal vantage.
 fn dynamic_range_effective_impact(
     old: &Config,
     new: &Config,
@@ -7795,24 +7843,14 @@ fn dynamic_range_effective_impact(
         // Both sides pass the range's own configured `remote_asn`, so the
         // accept-any sentinel already classifies the range as external and
         // nothing needs pinning here.
-        let Ok(old_resolved) = old.resolve_dynamic_neighbor(
-            addr,
-            old_range.remote_asn,
-            old_range.description.as_deref().unwrap_or_default(),
-            old_group,
-            &old_range.peer_group,
-            false,
-        ) else {
+        let Ok((old_resolved, old_vantage)) =
+            old.resolve_dynamic_range_for_comparison(addr, old_range, old_group)
+        else {
             continue;
         };
-        let Ok(new_resolved) = new.resolve_dynamic_neighbor(
-            addr,
-            new_range.remote_asn,
-            new_range.description.as_deref().unwrap_or_default(),
-            new_group,
-            &new_range.peer_group,
-            false,
-        ) else {
+        let Ok((new_resolved, new_vantage)) =
+            new.resolve_dynamic_range_for_comparison(addr, new_range, new_group)
+        else {
             continue;
         };
 
@@ -7830,8 +7868,9 @@ fn dynamic_range_effective_impact(
             .clone_from(&new_resolved.transport_config.local_forwarding_state);
         // The cluster id is the startup-fixed reflection mode, not an
         // inheritable session setting this comparison reports.
-        let transport_changed = transport_ignoring_cluster_id(&prior_transport)
-            != transport_ignoring_cluster_id(&new_resolved.transport_config);
+        let transport_changed = old_vantage != new_vantage
+            || transport_ignoring_cluster_id(&prior_transport)
+                != transport_ignoring_cluster_id(&new_resolved.transport_config);
 
         let mut reasons: Vec<String> = Vec::new();
         if import_moved {
@@ -8249,10 +8288,84 @@ fn conditional_advertisement_changes(old: &Config, new: &Config) -> Vec<String> 
     changes
 }
 
-/// Reject a sequential-route candidate whose peer-group edits include
-/// config-file-only fields that route cannot apply. Each reason names the
-/// group, its fields, and the families that selected the sequential route,
-/// so the operator can reload the two halves separately.
+/// Sequential reload publishes the catalog, groups and neighbors in separate
+/// steps. Equal final settings can hide an intermediate change (e.g. moving
+/// AS stripping from a group to a member). Compare raw edits across the
+/// entire candidate, without trying to prove two edits affect disjoint peers.
+fn sequential_export_conflict(old: &Config, new: &Config) -> bool {
+    let mut policy = diff_policy(&old.policy, &new.policy).has_changes();
+    let mut settings = false;
+    // Neighbor and PeerGroupConfig share these fields in the schema. An
+    // absent record has no explicit overrides or policy attachments.
+    macro_rules! compare {
+        ($a:expr, $b:expr) => {{
+            let (a, b) = ($a, $b);
+            policy |= a.import_policy != b.import_policy
+                || a.export_policy != b.export_policy
+                || a.import_policy_chain != b.import_policy_chain
+                || a.export_policy_chain != b.export_policy_chain
+                || a.conditional_advertisements != b.conditional_advertisements;
+            settings |= a.route_server_client != b.route_server_client
+                || a.rs_control_communities != b.rs_control_communities
+                || a.interpret_rfc1997 != b.interpret_rfc1997
+                || a.route_reflector_client != b.route_reflector_client
+                || a.orr_vantage != b.orr_vantage
+                || a.per_client_best != b.per_client_best
+                || a.local_ipv6_nexthop != b.local_ipv6_nexthop
+                || a.remove_private_as != b.remove_private_as
+                || a.send_non_transitive_extended_communities
+                    != b.send_non_transitive_extended_communities
+                || a.role != b.role
+                || a.families != b.families
+                || a.disable_ipv4_unicast != b.disable_ipv4_unicast
+                || a.link_local_next_hop != b.link_local_next_hop
+                || a.prefix_orf_receive != b.prefix_orf_receive
+                || a.add_path != b.add_path
+                || a.llgr_stale_time != b.llgr_stale_time;
+            if policy && settings {
+                return true;
+            }
+        }};
+    }
+    let empty = PeerGroupConfig::default();
+    for (name, prior) in &old.peer_groups {
+        compare!(prior, new.peer_groups.get(name).unwrap_or(&empty));
+    }
+    for (name, next) in &new.peer_groups {
+        if !old.peer_groups.contains_key(name) {
+            compare!(&empty, next);
+        }
+    }
+    let mut previous: HashMap<_, _> = old.neighbors.iter().map(|n| (neighbor_key(n), n)).collect();
+    for next in &new.neighbors {
+        if let Some(prior) = previous.remove(&neighbor_key(next)) {
+            settings |= prior.remote_asn != next.remote_asn;
+            if prior.peer_group != next.peer_group {
+                compare!(
+                    prior
+                        .peer_group
+                        .as_ref()
+                        .and_then(|g| old.peer_groups.get(g))
+                        .unwrap_or(&empty),
+                    next.peer_group
+                        .as_ref()
+                        .and_then(|g| new.peer_groups.get(g))
+                        .unwrap_or(&empty)
+                );
+            }
+            compare!(prior, next);
+        } else {
+            compare!(&empty, next);
+        }
+    }
+    for prior in previous.into_values() {
+        compare!(prior, &empty);
+    }
+    false
+}
+
+/// Reject a sequential-route candidate whose changes cannot be applied
+/// safely by independent steps. Name the families to reload separately.
 #[must_use]
 pub fn reject_unappliable_sequential_reload(
     route: SighupReloadRoute,
@@ -8279,15 +8392,21 @@ pub fn reject_unappliable_sequential_reload(
     if old.policy.route_flap_dampening != pinned.policy.route_flap_dampening {
         blocked.push("policy.route_flap_dampening".to_string());
     }
-    if blocked.is_empty() {
-        return SighupReloadRoute::Sequential { reasons };
-    }
     let families = reasons.join(", ");
-    SighupReloadRoute::Rejected {
-        reasons: blocked
-            .into_iter()
-            .map(|group| format!("{group} changed together with {families}"))
-            .collect(),
+    for reason in &mut blocked {
+        reason.push_str(" changed together with ");
+        reason.push_str(&families);
+    }
+    if sequential_export_conflict(old, &pinned) {
+        blocked.push(format!(
+            "sequential reload changes both policy and export settings; reload {families} \
+             separately, then reload the policy and export settings together"
+        ));
+    }
+    if blocked.is_empty() {
+        SighupReloadRoute::Sequential { reasons }
+    } else {
+        SighupReloadRoute::Rejected { reasons: blocked }
     }
 }
 

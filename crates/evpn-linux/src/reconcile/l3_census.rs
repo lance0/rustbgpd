@@ -28,7 +28,7 @@ pub(super) enum ReceiptSource {
 /// The dependency that must disappear before a permanent failure goes
 /// stale. A group reference is shared across tables for the same prefix;
 /// a route itself is not.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum ReceiptKey {
     Route(L3RouteKey),
     Neighbor((u32, IpAddr)),
@@ -55,7 +55,7 @@ impl From<L3OpKey> for ReceiptKey {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub(super) struct ReceiptScope {
     pub(super) owner: IpVrfId,
     pub(super) ifindex: u32,
@@ -464,6 +464,11 @@ impl ActorState {
             .l3_receipt_scopes()
             .map(|scope| (ReceiptSource::Written, scope))
             .chain(
+                self.pending_l3
+                    .as_ref()
+                    .map(|p| (ReceiptSource::Written, p.scope)),
+            )
+            .chain(
                 row_scopes(
                     &self.adopted_l3_routes,
                     &self.adopted_l3_neighbors,
@@ -490,17 +495,37 @@ impl ActorState {
             )
     }
 
-    /// Whether passes still adopt the previous daemon's L3 rows.
+    /// Whether the ordinary L3 marker window is still open.
     pub(super) fn l3_adoption_open(&self) -> bool {
         self.l3_adoption_reap_after
             .is_none_or(|deadline| Instant::now() < deadline)
+    }
+
+    pub(super) fn l3_nhg_adoption_open(&self) -> bool {
+        self.l3_nhg_reap_after
+            .is_none_or(|deadline| Instant::now() < deadline)
+    }
+
+    pub(super) fn remember_l3_releases(&mut self, rows: &[L3RowKey]) {
+        if self.l3_adoption_open() {
+            self.l3_released.extend(rows);
+        } else if self.l3_nhg_adoption_open() {
+            self.l3_released
+                .extend(rows.iter().filter(|row| matches!(row, L3RowKey::Fdb(_))));
+        }
     }
 
     pub(super) fn needs_l3_census(&self, intent: &rustbgpd_evpn::DataplaneIntent) -> bool {
         // No configured VRFs after a departure: only outstanding receipts
         // can authorize looking for more rows. Never discover new ones there.
         (!intent.ip_vrfs.is_empty()
-            && (self.l3_adoption_open() || !intent.remote_ip_prefixes.is_empty()))
+            && (self.l3_adoption_open()
+                || (self.l3_nhg_adoption_open()
+                    && self
+                        .inventory_retry
+                        .next_due_for(super::InventoryRead::L3Nexthops)
+                        .is_none())
+                || !intent.remote_ip_prefixes.is_empty()))
             || self.l3_receipt_scopes().next().is_some()
     }
 

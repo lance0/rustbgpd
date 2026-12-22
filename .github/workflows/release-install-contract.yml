@@ -15,6 +15,10 @@ on:
       - docs/grafana/**
       - docs/cookbook/ixp-filter-pipeline.md
       - docs/cookbook/monitoring-feed.md
+      - proto/rustbgpd.proto
+      - examples/route-server/config.toml
+      - examples/route-server/hygiene.rpol
+      - examples/route-reflector/config.toml
       - examples/birdwatcher-adapter/Cargo.toml
       - examples/birdwatcher-adapter/src/main.rs
       - examples/birdwatcher-adapter/README.md
@@ -58,6 +62,10 @@ on:
       - docs/grafana/**
       - docs/cookbook/ixp-filter-pipeline.md
       - docs/cookbook/monitoring-feed.md
+      - proto/rustbgpd.proto
+      - examples/route-server/config.toml
+      - examples/route-server/hygiene.rpol
+      - examples/route-reflector/config.toml
       - examples/birdwatcher-adapter/Cargo.toml
       - examples/birdwatcher-adapter/src/main.rs
       - examples/birdwatcher-adapter/README.md
@@ -171,10 +179,15 @@ jobs:
                         usr/share/doc/rustbgpd/LICENSES.md \
                         usr/share/doc/rustbgpd/examples/rustbgpd-dataplane.conf \
                         usr/share/doc/rustbgpd/examples/rustbgpd-unnumbered.conf \
+                        usr/share/doc/rustbgpd/examples/rustbgpd-container.service \
                         usr/share/doc/rustbgpd/monitoring/rustbgpd-overview.json \
                         usr/share/doc/rustbgpd/monitoring/rustbgpd-evpn.json \
                         usr/share/doc/rustbgpd/monitoring/rustbgpd-alerts.yml \
-                        usr/share/doc/rustbgpd/monitoring/rustbgpd-alerts_test.yml; do
+                        usr/share/doc/rustbgpd/monitoring/rustbgpd-alerts_test.yml \
+                        usr/share/rustbgpd/proto/rustbgpd.proto \
+                        usr/share/doc/rustbgpd/examples/route-server/config.toml \
+                        usr/share/doc/rustbgpd/examples/route-server/hygiene.rpol \
+                        usr/share/doc/rustbgpd/examples/route-reflector/config.toml; do
               test -s "$tree/$file" || { echo "missing or empty: $tree/$file" >&2; exit 1; }
             done
             adapters="$tree/usr/share/rustbgpd/ribsnap"

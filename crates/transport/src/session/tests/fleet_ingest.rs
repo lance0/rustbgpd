@@ -499,8 +499,8 @@ async fn import_changes_are_refused_when_the_channel_is_also_full() {
     drop(holder);
 }
 
-/// Detached delivery keeps each old-epoch envelope's original charge,
-/// including a fleet acquisition already armed for the first held message.
+/// Detached delivery keeps the acquisition already armed for the first
+/// held message. The next message must acquire its own share.
 #[tokio::test]
 async fn an_acquisition_armed_for_one_message_is_not_reused_by_the_next() {
     let cap = 2 * BULK;

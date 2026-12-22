@@ -1954,6 +1954,131 @@ async fn grpc_listener_restart_reclaims_watches_across_tcp_and_uds() {
     assert_eq!(event.peer_address, "127.0.0.1");
 }
 
+/// gNMI is a server-streaming RPC on the same listener lifecycle as
+/// WatchEvents: a listener restart must end subscriptions on the old
+/// connections instead of leaving an old service rendering after restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grpc_listener_restart_ends_gnmi_subscriptions() {
+    use rustbgpd_api::gnmi::{self, g_nmi_client::GNmiClient};
+    use std::collections::HashMap;
+
+    let temp = private_tempdir();
+    let config = write_config_with_metrics(temp.path(), DAEMON_CHOOSES, DAEMON_CHOOSES, Some(0));
+    let mut daemon = spawn_daemon_with_env(
+        temp.path(),
+        &config,
+        Some(("RUSTBGPD_TEST_GRPC_TCP_LISTENER_UNUSABLE_AFTER", "1")),
+    );
+    let grpc_port = wait_for_bound_grpc_port(&mut daemon);
+    let metrics_port = wait_for_logged_port_with_message(&mut daemon, "metrics server listening");
+    let uds = wait_for_owner_socket(&mut daemon, temp.path());
+    let channel = Endpoint::from_shared(uds)
+        .unwrap()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(10))
+        .connect()
+        .await
+        .unwrap();
+    let mut client = GNmiClient::new(channel);
+
+    let pe = |name: &str| gnmi::PathElem {
+        name: name.to_string(),
+        key: HashMap::new(),
+    };
+    let path = gnmi::Path {
+        #[allow(deprecated)]
+        element: Vec::new(),
+        origin: String::new(),
+        elem: vec![
+            pe("network-instances"),
+            gnmi::PathElem {
+                name: "network-instance".to_string(),
+                key: HashMap::from([("name".to_string(), "DEFAULT".to_string())]),
+            },
+            pe("protocols"),
+            gnmi::PathElem {
+                name: "protocol".to_string(),
+                key: HashMap::from([
+                    ("identifier".to_string(), "BGP".to_string()),
+                    ("name".to_string(), "BGP".to_string()),
+                ]),
+            },
+            pe("bgp"),
+            pe("global"),
+            pe("state"),
+            pe("as"),
+        ],
+        target: String::new(),
+    };
+    let request = gnmi::SubscribeRequest {
+        request: Some(gnmi::subscribe_request::Request::Subscribe(
+            gnmi::SubscriptionList {
+                prefix: None,
+                subscription: vec![gnmi::Subscription {
+                    path: Some(path),
+                    mode: gnmi::SubscriptionMode::Sample as i32,
+                    sample_interval: 1_000_000_000,
+                    suppress_redundant: false,
+                    heartbeat_interval: 0,
+                }],
+                qos: None,
+                mode: gnmi::subscription_list::Mode::Stream as i32,
+                allow_aggregation: false,
+                use_models: Vec::new(),
+                encoding: gnmi::Encoding::JsonIetf as i32,
+                updates_only: false,
+            },
+        )),
+        extension: Vec::new(),
+    };
+    let mut stream = client
+        .subscribe(tokio_stream::iter(vec![request]))
+        .await
+        .unwrap()
+        .into_inner();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match stream.message().await.unwrap() {
+                Some(response)
+                    if matches!(
+                        response.response,
+                        Some(gnmi::subscribe_response::Response::SyncResponse(true))
+                    ) =>
+                {
+                    break;
+                }
+                Some(_) => {}
+                None => panic!("gNMI subscription ended before its initial sync"),
+            }
+        }
+    })
+    .await
+    .expect("initial gNMI subscription sync timed out");
+
+    let _trigger = TcpStream::connect(("127.0.0.1", grpc_port)).expect("trigger gRPC TCP listener");
+    wait_for_metric_row(
+        &mut daemon,
+        metrics_port,
+        "bgp_management_server_crashes_total{server=\"grpc\"} 1\n",
+    );
+
+    // A 1 s sample already queued before the restart may still arrive; the
+    // stream must then end with the shutdown status well before the deadline.
+    let status = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match stream.message().await {
+                Err(status) => break status,
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("old gNMI subscription closed without the shutdown status"),
+            }
+        }
+    })
+    .await
+    .expect("old gNMI subscription kept streaming after the gRPC listener restart");
+    assert_eq!(status.code(), Code::Unavailable);
+    assert_eq!(status.message(), "gRPC server shutting down");
+}
+
 /// A gRPC listener whose socket becomes unusable ends the gRPC server, and
 /// the daemon restarts that server in place instead of shutting down. An open
 /// watch stream holds the failed listener for its whole 1 s drain grace. The

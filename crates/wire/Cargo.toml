@@ -10,9 +10,13 @@ keywords.workspace = true
 categories.workspace = true
 description = "BGP message codec — encode/decode OPEN, KEEPALIVE, UPDATE, NOTIFICATION, ROUTE-REFRESH"
 readme = "README.md"
-# Repository governance audit: it reads the workspace-level canonical registry
-# document, which is intentionally outside this published crate package.
-exclude = ["tests/path_attribute_registry.rs", "tests/notification_registry.rs"]
+# These tests read workspace files that are intentionally outside this published
+# crate package: the canonical registry documents and the formal/wire vectors.
+exclude = [
+    "tests/lean_contracts.rs",
+    "tests/notification_registry.rs",
+    "tests/path_attribute_registry.rs",
+]
 
 [features]
 # Enables allocation counters in the codec diagnostic binary. The ordinary

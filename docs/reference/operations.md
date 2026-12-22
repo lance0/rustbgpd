@@ -855,7 +855,10 @@ What happens:
    failure restores them from memory, the reload reports a clean rejection,
    the candidate file stays on
    disk for correction, and an identical retry re-derives the same plan.
-   Dataset contents move through the stable live handles; an added or
+   Dataset contents normally move in place through the live handles; when a
+   session that reads them also changes its own policy, conditional
+   advertisements or export settings, they arrive with the reinstalled chains
+   instead ([reload matrix](reload-matrix.md#sighup-reload-routes)). An added or
    removed binding rides in the candidate config, so a route-server member
    join or leave with its own datasets applies on SIGHUP and a late failure
    restores the prior binding set with the prior config. A newly declared
@@ -1032,8 +1035,11 @@ generation numbers for both publication and compensation, settles policy
 changes, then publishes the prepared batch without yielding. A changed dataset
 advances from `g` to `g + 1`; compensation restores its prior contents as
 `g + 2`, so generations never move backward. Content-equal reloads do not
-advance the dataset generation. Evaluation still pins each dataset separately;
-this does not provide an atomic snapshot across multiple datasets.
+advance the dataset generation. Each policy evaluation reads the changed
+datasets as one set, never a mix of old and new contents. Peers do not all
+switch at the same moment; see
+[refresh and observability](rpol-language.md#refresh-failure-and-observability)
+for what counts as a separate evaluation.
 
 The generation refreshes the union of peers whose old or candidate chains
 reference changed datasets, including dynamic peers. Export recomputation
@@ -1651,10 +1657,10 @@ What clients see:
 - New connections are refused during the gap. Clients reconnect to the same
   configured addresses.
 - Connections that were open when the listener failed take no new requests;
-  new requests need a new connection. A request in flight on one runs to its
-  own answer. An open server-streaming RPC such as `WatchEvents` is such a
-  request: it keeps streaming after the restart, until its client
-  disconnects or its source ends.
+  new requests need a new connection. A finite request in flight on one runs
+  to its own answer. Open server-streaming RPCs such as `WatchEvents` and gNMI
+  `POLL`/`STREAM` subscriptions end with `UNAVAILABLE` when their listener
+  shuts down, releasing their watch slots or subscription permits.
 - A caller whose connection is lost gets a transport error. A runtime-config
   mutation that had begun still runs to settlement (see
   [the settlement watchdog](../how-to/settlement-watchdog.md)); read the
@@ -2710,7 +2716,7 @@ The telemetry HTTP listener exposes these read-only paths:
 | `/metrics` | `200` Prometheus text exposition | `500` if metrics encoding fails; `503` when the scrape's wait for the render exceeds 5 s (the render itself keeps running), or at once when 56 scrapes are already in flight (waiting, rendering or writing). Scrapes alone cannot fill the 64-connection budget, so `/livez` and `/readyz` stay reachable while a render is stuck |
 | `/livez` | `200 ok` once the listener accepts connections | No actor checks. While all 64 connections are in use, the listener closes connections that have not sent their request line within 250 ms of being accepted, oldest first, so idle or slow-sending clients cannot keep `/livez` and `/readyz` waiting for a connection |
 | `/readyz` | `200 ready` when PeerManager and RIB respond within 200 ms total and the gRPC server is not being restarted | `503 not ready: <reason>`; `gRPC server is restarting` between an unexpected gRPC server exit and its restart |
-| `/dp-readyz` (opt-in alpha) | `200 dataplane workers ready` after each configured FIB/EVPN worker has completed an initial attempt and continues making progress | `404` when disabled; `503` when not configured, starting, unavailable, closed, or stale |
+| `/dp-readyz` (opt-in alpha) | `200 dataplane workers ready` after each configured FIB/EVPN worker has completed an initial attempt and continues making progress | `404` when disabled; `503` when not configured, starting, unavailable, closed, stale, or an EVPN L3 write remains unresolved for more than two dump intervals (`evpn kernel held L3 write`) |
 
 The listener runs on its own thread with a single-threaded runtime, separate
 from the daemon's `worker_threads` runtime. Accepting a connection and reading
@@ -4425,9 +4431,13 @@ by interface:
 
 `rpki.invalid_route_policy` and `aspa.invalid_route_policy` are advisory compiled-policy
 disposition proofs. Green requires a complete, nonempty response whose aggregate and every
-scope are enforced; it does not claim readiness/currentness, traffic, intent, FIB state, or
-runtime enforcement. Missing or uncertain evidence is yellow, including `UNIMPLEMENTED`
-from an older daemon, and these warnings retain exit status 0.
+applicable scope are enforced; it does not claim readiness/currentness, traffic, intent,
+FIB state, or runtime enforcement. ASPA-invalid validation is not applicable to iBGP
+scopes, so those scopes report `NOT_APPLICABLE` and do not block green when an eBGP scope
+enforces the deny. A response with only not-applicable scopes is yellow and says so,
+rather than reporting that every scope denies ASPA-invalid routes. Missing or uncertain
+evidence is yellow, including `UNIMPLEMENTED` from an older daemon, and these warnings
+retain exit status 0.
 
 Doctor treats a present max-prefix restart countdown, including `0ms`, as an
 intentional yellow hold-down rather than a stuck-session failure; stale
@@ -5713,6 +5723,14 @@ optional `reason`; it is escaped to printable ASCII and capped at 512 bytes.
 Malformed or absent communication is omitted, with malformed input retaining
 its separate warning.
 
+For an accepted ASPA-invalid route, `rbgp rib --prefix 203.0.113.0/24 --explain`
+prints the customer and excluded provider below the winner or candidate.
+The check uses the received path, which can differ from the path after import
+policy. `no proven hop` means the current table and session context do not
+identify a failing pair; a first-AS mismatch, for example, has no such pair.
+JSON omits `best_aspa_invalid_hop` or `candidates[].aspa_invalid_hop` when
+there is no pair.
+
 An RFC 9107 ORR peer's explain ranks the per-vantage candidate set the
 ORR export uses (with per-candidate cost output). When filtered or ignored
 topology inputs are present, the stable
@@ -6065,6 +6083,8 @@ header reports `orphan-nexthops`, `pending-deletes`,
 `drift-recovery-disabled`, `l3-orphan-nexthops`, and `l3-pending-deletes`
 so the periodic drift-recovery latch and the L2 and L3 (all-active
 Type 5) allocator GC backlog are visible without log scraping.
+Pending deletes include new nexthop IDs whose creation the kernel did not
+confirm. An unanswered add or delete does not free an ID for reuse.
 
 #### Inject a route from a controller
 

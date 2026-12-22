@@ -445,6 +445,148 @@ fn marker_under_churn_survives_partial_credit_and_a_full_writer() {
     assert_eq!(fallbacks(&manager), 0.0);
 }
 
+/// A slow writer frees one slot just before the data tick. Even if the
+/// sibling family can always fill it, a covered table must get its marker
+/// and resume sending the changes that came after coverage.
+#[test]
+fn refused_ipv4_marker_and_withdrawal_progress_during_ipv6_backlog() {
+    check_refused_marker(false);
+}
+
+/// A fresh IPv6 pass can also reach the writer before either timer fires.
+#[test]
+fn refused_ipv4_marker_precedes_fresh_ipv6_data() {
+    check_refused_marker(true);
+}
+
+/// Change each page just sent so the last sweep fills the writer with
+/// later versions still owed. Leave that last envelope in the channel.
+fn fill_writer_on_ipv4_sweep(
+    manager: &mut RibManager,
+    peer: PeerId,
+    rx: &mut mpsc::Receiver<OutboundRouteUpdate>,
+) -> Wire {
+    manager.flush_poll_budget = Duration::MAX;
+    let mut wire = Wire::default();
+    for variant in 1..=6 {
+        manager.resync_dirty_peers(false);
+        if manager.eor_retry_pending(peer) {
+            break;
+        }
+        let page = rx.try_recv().unwrap();
+        wire.apply(&page);
+        let changed = page
+            .announce
+            .iter()
+            .map(|sent| {
+                let mut next = route(0, variant);
+                next.prefix = sent.prefix;
+                next
+            })
+            .collect();
+        drop(page);
+        received_from(manager, changed);
+    }
+    assert!(manager.eor_retry_pending(peer));
+    assert!(manager.outbound_channel_full(peer));
+    assert!(manager.owes(peer, V4));
+    wire
+}
+
+fn check_refused_marker(return_slot_before_ipv6: bool) {
+    const V6: (Afi, Safi) = (Afi::Ipv6, Safi::Unicast);
+    let source = peer_v4(SOURCE);
+    let mut manager = manager(CREDIT).with_selection_deferral(SelectionDeferralConfig {
+        timeout: Duration::from_secs(60),
+        waiters: vec![SelectionDeferralWaiterConfig {
+            peer: source.into(),
+            families: vec![V4],
+        }],
+    });
+    manager.handle_update(RibUpdate::SetPeerGracefulRestartContext {
+        peer: source,
+        session_id: 0,
+        peer_restart_state: false,
+        peer_gr_helper: true,
+        peer_restart_time: 120,
+        peer_gr_families: vec![V4],
+        peer_enhanced_refresh: true,
+        peer_llgr_families: vec![],
+        local_llgr_stale_time: 0,
+    });
+    let dual = |registration: &mut RibUpdate| {
+        if let RibUpdate::PeerUp {
+            sendable_families, ..
+        } = registration
+        {
+            *sendable_families = dual_stack_sendable();
+        }
+    };
+    let _source_rx = up_with(&mut manager, source, 0, dual);
+    let peer = receiver(0);
+    let mut rx = up_sized(&mut manager, peer, 0, 1, dual);
+    assert_eq!(rx.try_recv().unwrap().end_of_rib, [V6]);
+    received_from(&mut manager, (0..24).map(|i| route(i, 0)).collect());
+    manager.expire_selection_deferral();
+    drain_unicast_release(&mut manager);
+    assert!(manager.owes_whole(peer, UNICAST));
+
+    let mut wire = fill_writer_on_ipv4_sweep(&mut manager, peer, &mut rx);
+    received(&mut manager, &[], &[0]);
+    if return_slot_before_ipv6 {
+        wire.write(&mut rx);
+    }
+    let sibling = (0..160)
+        .map(|i| {
+            let mut row = crate::test_support::make_v6_route(
+                Ipv6Prefix::new(Ipv6Addr::new(0x2001, 0xdb8, i, 0, 0, 0, 0, 0), 48),
+                Ipv6Addr::new(0x2001, 0xdb8, 0xffff, 0, 0, 0, 0, 1),
+            );
+            row.peer = source;
+            row.attributes = route(0, 0).attributes;
+            row
+        })
+        .collect();
+    received_from(&mut manager, sibling);
+    if !return_slot_before_ipv6 {
+        wire.write(&mut rx);
+    }
+    assert!(rx.is_empty(), "IPv6 took the returned slot before retry");
+    assert_eq!(wire.table.len(), 24);
+    assert_eq!(wire.markers, 0);
+
+    // Production runs a due data tick before a due marker retry, unlike
+    // resync_dirty_peers_bounded(), which retries markers first.
+    for turn in 0..8 {
+        manager.resync_dirty_peers(false);
+        if turn == 0 {
+            assert!(rx.is_empty(), "the data tick must leave the slot for retry");
+        }
+        manager.retry_eor_markers_bounded();
+        let markers_before = wire.markers;
+        wire.write(&mut rx);
+        assert!(wire.withdrawn.is_empty() || markers_before == 1);
+        if !wire.withdrawn.is_empty() {
+            break;
+        }
+    }
+    let v6_rows = wire
+        .table
+        .keys()
+        .filter(|p| matches!(p, Prefix::V6(_)))
+        .count();
+    assert!(manager.owes(peer, V6));
+    assert_eq!(
+        (wire.markers, wire.withdrawn.as_slice()),
+        (1, [key(0)].as_slice()),
+        "writer delivered {v6_rows} IPv6 rows while IPv4 waited"
+    );
+    let mut receivers = [Receiver { peer, rx, wire }];
+    drain(&mut manager, &mut receivers);
+    assert_eq!(receivers[0].wire.table.len(), 23 + 160);
+    assert_eq!(receivers[0].wire.markers, 1);
+}
+
 /// Another obligation on the same cursor must not inherit coverage from
 /// the first marker. A refresh during that walk consumes even the changes
 /// behind its last key, before the initial marker and then the `BoRR`.

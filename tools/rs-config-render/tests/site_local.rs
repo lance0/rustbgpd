@@ -388,41 +388,68 @@ fn cli_flag_and_fail_stale_matrix() {
 }
 
 #[test]
-/// The README's replacement for the refused `rpki_aspa_verification` option,
-/// and its variant for a site with an active IPv4 blackhole policy.
-fn readme_aspa_policies_render_and_reject_invalid_paths() {
-    let policies: Vec<&str> = include_str!("../README.md")
-        .split("```")
-        .filter_map(|block| block.strip_prefix("text\n"))
-        .filter(|block| block.starts_with("policy site-aspa {"))
-        .collect();
-    for (policy, blackhole_v4) in policies.iter().zip(["reject", "accept"]) {
-        let rendered = render_site_local(
-            &healthy_context(),
-            &opts(),
-            &input(
-                "[policy]\nimport_chain = [\"site-aspa\"]",
-                &[("aspa.rpol", policy)],
-            ),
-        )
-        .expect("the README policy is accepted");
-        let config = &rendered.files["config.toml"];
-        assert!(config.contains("\"rs-hygiene\", \"site-aspa\", \"client-as4242-1\""));
-        assert!(config.contains("[[rpki.cache_servers]]"));
-        let report = rustbgpd_policy::rpol::check_rpol(&format!(
-            "{policy}
-test invalid {{ route {{ family ipv4-unicast; prefix 203.0.113.0/24; aspa invalid }} expect site-aspa == reject }}
-test unknown {{ route {{ family ipv4-unicast; prefix 203.0.113.0/24; aspa unknown }} expect site-aspa == accept }}
-test blackhole-v4 {{ route {{ family ipv4-unicast; prefix 203.0.113.1/32; aspa invalid; communities [BLACKHOLE] }} expect site-aspa == {blackhole_v4} }}
-test blackhole-v6 {{ route {{ family ipv6-unicast; prefix 2001:db8::1/128; aspa invalid; communities [BLACKHOLE] }} expect site-aspa == reject }}
-"
-        ));
-        assert!(
-            report.is_ok(),
-            "{policy}\n{:?} {:?}",
-            report.diagnostics,
-            report.tests
-        );
-    }
-    assert_eq!(policies.len(), 2, "default and blackhole variant");
+/// Rendered ASPA verification puts `rs-aspa-export` ahead of site hooks, and
+/// reserves its generated policy name against site-local collisions.
+fn rendered_aspa_export_precedes_site_hooks_and_reserves_its_name() {
+    let mut value: serde_yaml::Value = serde_yaml::from_str(&healthy_context()).unwrap();
+    value["aspa_supported_by_target"] = true.into();
+    value["rpki_aspas"] = serde_yaml::from_str("[]").unwrap();
+    value["cfg"]["rpki_aspas"] = serde_yaml::from_str("{source: rtr}").unwrap();
+    value["cfg"]["filtering"]["rpki_aspa_verification"] =
+        serde_yaml::from_str("{enabled: true, reject_invalid: true}").unwrap();
+    value["cfg"]["communities"]["rpki_aspa_verification_valid"] =
+        serde_yaml::from_str("{std: '65500:40', lrg: '65500:1:40'}").unwrap();
+    let context = serde_yaml::to_string(&value).unwrap();
+    let rendered = render_site_local(
+        &context,
+        &opts(),
+        &input(
+            "[policy]\nexport_chain = [\"site-all\"]",
+            &[("site.rpol", "policy site-all { term t { accept } }")],
+        ),
+    )
+    .expect("ASPA with a site hook renders");
+    let config = &rendered.files["config.toml"];
+    assert!(
+        config.contains(
+            "export_policy_chain = [\"rs-aspa-export\", \"site-all\", \"rs-transparent-export\"]"
+        ),
+        "{config}"
+    );
+    assert!(config.contains("[[rpki.cache_servers]]"), "{config}");
+    assert!(
+        rendered.files["policy/rs-hygiene.rpol"].contains("policy rs-aspa-export {"),
+        "{}",
+        rendered.files["policy/rs-hygiene.rpol"]
+    );
+    let refused = match render_site_local(
+        &context,
+        &opts(),
+        &input(
+            "[policy]\nexport_chain = [\"rs-aspa-export\"]",
+            &[("site.rpol", "policy rs-aspa-export { term t { accept } }")],
+        ),
+    ) {
+        Err(RenderError::Refused(items)) => items.join("\n"),
+        other => panic!("expected generated-name refusal, got {other:?}"),
+    };
+    assert!(refused.contains("rs-aspa-export"), "{refused}");
+    let refused = match render_site_local(
+        &context,
+        &opts(),
+        &input(
+            "[policy]\nexport_chain = [\"site-add\"]",
+            &[(
+                "site.rpol",
+                "policy site-add { term t { add community 65500:40; add large-community 65500:1:40; accept } }",
+            )],
+        ),
+    ) {
+        Err(RenderError::Refused(items)) => items.join("\n"),
+        other => panic!("expected ASPA state community refusal, got {other:?}"),
+    };
+    assert!(
+        refused.contains("ASPA state community add is refused"),
+        "{refused}"
+    );
 }

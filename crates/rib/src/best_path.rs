@@ -21,16 +21,10 @@ fn rpki_preference(v: RpkiValidation) -> u8 {
     }
 }
 
-/// Numeric preference for ASPA path verification state: higher = more preferred.
-fn aspa_preference(v: AspaValidation) -> u8 {
-    match v {
-        AspaValidation::Valid => 2,
-        AspaValidation::Invalid => 0,
-        // `Unknown` — and, `AspaValidation` being non-exhaustive, any future
-        // state, which asserts neither validity nor invalidity — ranks in
-        // the middle.
-        _ => 1,
-    }
+/// Only a proven Invalid loses preference. Unknown includes iBGP and local
+/// routes, where edge verification does not apply (ADR-0148).
+fn aspa_preference(v: AspaValidation) -> bool {
+    v != AspaValidation::Invalid
 }
 
 /// Three-tier stale ranking shared by every family's ranker: fresh (0) >
@@ -161,7 +155,7 @@ pub enum BestPathReason {
     LlgrStaleCommunity,
     /// Step 0.5: RPKI validation preference (`Valid` > `NotFound` > `Invalid`).
     RpkiPreference,
-    /// Step 0.7: ASPA path verification preference (Valid > Unknown > Invalid).
+    /// Step 0.7: Valid and Unknown both outrank Invalid.
     AspaPreference,
     /// Step 1: higher `LOCAL_PREF` wins.
     HigherLocalPref,
@@ -169,7 +163,7 @@ pub enum BestPathReason {
     ShorterAsPath,
     /// Step 3: lower ORIGIN type wins (IGP < EGP < Incomplete).
     LowerOrigin,
-    /// Step 4: lower MED wins (deterministic / always-compare).
+    /// Step 4: lower MED wins (always-compare).
     LowerMed,
     /// Step 5: eBGP preferred over iBGP.
     EbgpOverIbgp,
@@ -187,7 +181,9 @@ pub enum BestPathReason {
     LowerBgpIdentifier,
     /// Step 5.6: shorter `CLUSTER_LIST` wins (RFC 4456 §9).
     ShorterClusterList,
-    /// Step 6: lower peer address.
+    /// Step 6: lower peer address. An exact endpoint tie between two live
+    /// handles of one neighbor is ordered by the immutable handle and
+    /// reported under this step, with the handle named in the detail.
     LowerPeerAddress,
     /// Step 6.1: lower inbound Add-Path identifier as a deterministic
     /// same-peer route-identity tiebreaker. RFC 7911 gives the identifier
@@ -296,19 +292,33 @@ pub fn best_path_cmp_with_reason(a: &Route, b: &Route) -> (Ordering, BestPathRea
     peer_tiebreak((a.peer, a.path_id), (b.peer, b.path_id))
 }
 
-/// The final selection step every family shares: the lower peer endpoint
+/// The final selection steps every family shares: the lower peer endpoint
 /// (numeric address, then interface name compared bytewise, so two
 /// neighbors on one link-local address order by interface), then, for two
 /// paths from the same peer, the lower inbound Add-Path identifier. The
 /// identifier has no preference semantics (RFC 7911 §2); it only makes
-/// distinct same-peer routes a total order. Never the `PeerId` order, so
-/// configuration and connection order cannot move the winner.
+/// distinct same-peer routes a total order. When two live handles of one
+/// neighbor still share the endpoint and path identifier (a replaced dynamic
+/// neighbor whose retained routes await deletion), their immutable `PeerId`
+/// order settles the tie without reading the slot's superseded flag or
+/// letting map iteration choose the winner.
 pub(crate) fn peer_tiebreak(a: (PeerId, u32), b: (PeerId, u32)) -> (Ordering, BestPathReason) {
     let cmp = a.0.cmp_selection(b.0);
     if cmp != Ordering::Equal {
         return (cmp, BestPathReason::LowerPeerAddress);
     }
-    (a.1.cmp(&b.1), BestPathReason::LowerPathId)
+    let cmp = a.1.cmp(&b.1);
+    if cmp != Ordering::Equal {
+        return (cmp, BestPathReason::LowerPathId);
+    }
+    let cmp = a.0.cmp(&b.0);
+    if cmp == Ordering::Equal {
+        // Preserve the historical reason for two identical route identities;
+        // `lower_path_id` is the tail step's equal-route label.
+        (cmp, BestPathReason::LowerPathId)
+    } else {
+        (cmp, BestPathReason::LowerPeerAddress)
+    }
 }
 
 /// The two endpoints when the peer tie-break was decided by interface: two
@@ -487,6 +497,18 @@ pub fn best_path_reason_detail(reason: BestPathReason, a: &Route, b: &Route) -> 
                 "peer {x} {} {y} (scope tie-break)",
                 cmp_symbol(&x.interface, &y.interface)
             ),
+            None if a.peer != b.peer && a.peer.endpoint() == b.peer.endpoint() => {
+                let (left, right) = (a.peer.handle_parts(), b.peer.handle_parts());
+                format!(
+                    "peer {} handle {}.{} {} {}.{} (handle tie-break)",
+                    a.peer,
+                    left.0,
+                    left.1,
+                    cmp_symbol(&left, &right),
+                    right.0,
+                    right.1
+                )
+            }
             None => format!(
                 "peer {} {} {}",
                 a.peer,
@@ -560,11 +582,11 @@ pub fn multipath_eligibility(best: &Route, other: &Route) -> MultipathEligibilit
 /// 0. Non-stale preferred over stale (RFC 4724 / RFC 9494 three-tier); a
 ///    route carrying `LLGR_STALE` is least preferred (RFC 9494 §4.3/§4.4)
 /// 0.5. RPKI validation: Valid > `NotFound` > Invalid (RFC 6811)
-/// 0.7. ASPA path verification: Valid > Unknown > Invalid
+/// 0.7. ASPA path verification: Valid = Unknown > Invalid
 /// 1. Highest `LOCAL_PREF` (default 100)
 /// 2. Shortest `AS_PATH` length (default 0)
 /// 3. Lowest ORIGIN — IGP < EGP < INCOMPLETE
-/// 4. Lowest MED (default 0; always-compare / deterministic MED)
+/// 4. Lowest MED (default 0; always-compare)
 /// 5. eBGP over iBGP
 ///    5.3. ORR interior cost (RFC 9107) — [`best_path_cmp_orr`] only;
 ///    this comparator never runs it
@@ -574,7 +596,8 @@ pub fn multipath_eligibility(best: &Route, other: &Route) -> MultipathEligibilit
 ///    of every session-learned route
 ///    5.6. Shortest `CLUSTER_LIST` length (RFC 4456 §9)
 /// 6. Lowest peer address (tiebreaker)
-///    Final identity tie: lowest inbound Add-Path identifier
+///    Final identity ties: lowest inbound Add-Path identifier, then the
+///    immutable `PeerId` order for two live handles of one endpoint
 ///    (deterministic same-peer route identity only; RFC 7911 assigns no
 ///    preference semantics).
 #[must_use]
@@ -596,7 +619,7 @@ pub(crate) fn best_path_cmp_ranked(a: &Route, rank_a: u8, b: &Route, rank_b: u8)
 /// configured vantage's interior (SPF) cost to each route's `NEXT_HOP`.
 /// Lower cost wins; a known cost beats an unknown one (RFC 9107 §3.1:
 /// an unknown metric-to-next-hop MUST be least preferred); equal or
-/// both-unknown falls through to `CLUSTER_LIST`.
+/// both-unknown falls through to the BGP Identifier step.
 #[must_use]
 pub fn best_path_cmp_orr(
     a: &Route,
@@ -630,7 +653,7 @@ fn cmp_chain(
         return cmp;
     }
 
-    // 0.7. ASPA path verification: Valid > Unknown > Invalid
+    // 0.7. ASPA path verification: Valid = Unknown > Invalid
     let cmp = aspa_preference(b.aspa_state).cmp(&aspa_preference(a.aspa_state));
     if cmp != Ordering::Equal {
         return cmp;
@@ -657,7 +680,7 @@ fn cmp_chain(
         return cmp;
     }
 
-    // 4. Lowest MED (always-compare / deterministic)
+    // 4. Lowest MED (always-compare)
     let cmp = sa.med.cmp(&sb.med);
     if cmp != Ordering::Equal {
         return cmp;
@@ -703,7 +726,8 @@ fn cmp_chain(
         return cmp;
     }
 
-    // 6. Lowest peer endpoint, then inbound Add-Path identifier.
+    // 6. Lowest peer endpoint, then inbound Add-Path identifier, then the
+    // immutable peer handle for two live handles of one endpoint.
     route_peer_tiebreak(a, b)
 }
 
@@ -724,9 +748,9 @@ fn route_peer_tiebreak(a: &Route, b: &Route) -> Ordering {
 /// never mixed; forwarding across an eBGP and an iBGP path at once is not a
 /// thing operators expect). The tiebreakers `best_path_cmp` applies below this
 /// point (BGP Identifier, `CLUSTER_LIST` length, peer address, inbound Add-Path
-/// identifier) are deliberately *not* compared: those exist precisely to pick
-/// one winner among otherwise co-equal paths, which are exactly the paths we
-/// want to bundle.
+/// identifier, and the stable handle for two live handles of one endpoint) are
+/// deliberately *not* compared: those exist precisely to pick one winner among
+/// otherwise co-equal paths, which are exactly the paths we want to bundle.
 ///
 /// `AS_PATH` is compared for **full equality** (not just length) — the
 /// conservative `maximum-paths` default (matches FRR without
@@ -1214,6 +1238,48 @@ mod tests {
         }
     }
 
+    /// Two live handles on one endpoint compare equal at the endpoint step,
+    /// then order by the immutable handle after the path identifier. ECMP
+    /// grouping deliberately stays independent of that final tie-break.
+    #[test]
+    fn two_handles_on_one_endpoint_order_by_handle_and_stay_ecmp() {
+        let endpoint = crate::PeerEndpoint::new("192.0.2.7".parse().unwrap(), None);
+        let old = PeerId::allocate(endpoint.clone());
+        let new = PeerId::allocate(endpoint);
+        let (lower, higher) = if old < new { (old, new) } else { (new, old) };
+        let mut a = base_route(Ipv4Addr::new(1, 0, 0, 1));
+        a.peer = lower;
+        let mut b = a.clone();
+        b.peer = higher;
+        assert_eq!(best_path_cmp(&a, &b), Ordering::Less);
+        assert_eq!(
+            best_path_cmp_with_reason(&a, &b),
+            (Ordering::Less, BestPathReason::LowerPeerAddress)
+        );
+        assert_eq!(
+            best_path_cmp_orr_with_reason(&b, &a, Some(10), Some(10)),
+            (Ordering::Greater, BestPathReason::LowerPeerAddress)
+        );
+        let (lx, ly) = lower.handle_parts();
+        let (hx, hy) = higher.handle_parts();
+        assert_eq!(
+            best_path_reason_detail(BestPathReason::LowerPeerAddress, &a, &b),
+            format!("peer 192.0.2.7 handle {lx}.{ly} < {hx}.{hy} (handle tie-break)")
+        );
+        assert!(multipath_equal(&a, &b, false));
+        assert!(multipath_equal(&b, &a, true));
+
+        let mut path_9 = a.clone();
+        path_9.path_id = 9;
+        let mut path_7 = b.clone();
+        path_7.path_id = 7;
+        assert_eq!(
+            best_path_cmp_with_reason(&path_9, &path_7),
+            (Ordering::Greater, BestPathReason::LowerPathId)
+        );
+        assert!(old.release() && new.release());
+    }
+
     /// RFC 4456 §9 orders the identifier comparison before `CLUSTER_LIST`
     /// length: the lower `ORIGINATOR_ID` wins despite a longer list.
     #[test]
@@ -1470,16 +1536,43 @@ mod tests {
 
     #[test]
     fn aspa_ordering_valid_unknown_invalid() {
-        // Direct ASPA ladder step: Valid > Unknown > Invalid. Same peer so
-        // only the ASPA state can decide.
-        let mut valid = base_route(Ipv4Addr::new(1, 0, 0, 1));
+        let unknown = base_route(Ipv4Addr::new(1, 0, 0, 1));
+        let mut valid = unknown.clone();
         valid.aspa_state = AspaValidation::Valid;
-        let unknown = base_route(Ipv4Addr::new(1, 0, 0, 1)); // Unknown (default)
-        let mut invalid = base_route(Ipv4Addr::new(1, 0, 0, 1));
+        assert_eq!(best_path_cmp(&valid, &unknown), Ordering::Equal);
+        assert_eq!(
+            best_path_cmp_with_reason(&valid, &unknown).0,
+            Ordering::Equal
+        );
+
+        // Invalid loses at step 0.7 even with a higher LOCAL_PREF.
+        let mut invalid = with_local_pref(unknown.clone(), 200);
         invalid.aspa_state = AspaValidation::Invalid;
-        assert_eq!(best_path_cmp(&valid, &unknown), Ordering::Less);
-        assert_eq!(best_path_cmp(&unknown, &invalid), Ordering::Less);
-        assert_eq!(best_path_cmp(&valid, &invalid), Ordering::Less);
+        for preferred in [&unknown, &valid] {
+            assert_eq!(best_path_cmp(preferred, &invalid), Ordering::Less);
+            assert_eq!(
+                best_path_cmp_with_reason(preferred, &invalid),
+                (Ordering::Less, BestPathReason::AspaPreference)
+            );
+        }
+    }
+
+    #[test]
+    fn aspa_parity_allows_ecmp_without_admitting_invalid_siblings() {
+        let mut best = base_route(Ipv4Addr::new(1, 0, 0, 1));
+        best.aspa_state = AspaValidation::Valid;
+        let mut sibling = base_route(Ipv4Addr::new(1, 0, 0, 2));
+        assert!(multipath_equal(&best, &sibling, false));
+        assert_eq!(
+            multipath_eligibility(&best, &sibling),
+            MultipathEligibility::Eligible
+        );
+        sibling.aspa_state = AspaValidation::Invalid;
+        assert!(!multipath_equal(&best, &sibling, true));
+        assert_eq!(
+            multipath_eligibility(&best, &sibling),
+            MultipathEligibility::None
+        );
     }
 
     #[test]
@@ -1498,6 +1591,40 @@ mod tests {
     fn ibgp(mut r: Route) -> Route {
         r.origin_type = RouteOrigin::Ibgp;
         r
+    }
+
+    /// ASPA does not apply to iBGP (draft-ietf-sidrops-aspa-verification-34
+    /// §6.2), so every iBGP-learned route carries `Unknown` by construction,
+    /// not for lack of attestation. That non-verdict must not outrank the
+    /// operator's `LOCAL_PREF`: a border router has to follow the iBGP exit the
+    /// operator preferred instead of its own ASPA-Valid eBGP path. The same
+    /// holds for a locally injected route.
+    #[test]
+    fn aspa_unknown_from_ibgp_or_local_origin_does_not_override_local_pref() {
+        let mut ebgp_valid = base_route(Ipv4Addr::new(1, 0, 0, 1));
+        ebgp_valid.aspa_state = AspaValidation::Valid;
+        let ibgp_preferred = with_local_pref(ibgp(base_route(Ipv4Addr::new(1, 0, 0, 2))), 200);
+        assert_eq!(ibgp_preferred.aspa_state, AspaValidation::Unknown);
+        assert_eq!(best_path_cmp(&ibgp_preferred, &ebgp_valid), Ordering::Less);
+        let (order, reason) = best_path_cmp_with_reason(&ibgp_preferred, &ebgp_valid);
+        assert_eq!(
+            best_path_reason_detail(reason, &ibgp_preferred, &ebgp_valid),
+            "local_pref 200 > 100"
+        );
+        assert_eq!(
+            (order, reason),
+            (Ordering::Less, BestPathReason::HigherLocalPref),
+            "an ASPA-Valid eBGP path beat a LOCAL_PREF 200 iBGP path"
+        );
+
+        let mut local = with_local_pref(base_route(Ipv4Addr::new(1, 0, 0, 3)), 200);
+        local.origin_type = RouteOrigin::Local;
+        assert_eq!(best_path_cmp(&local, &ebgp_valid), Ordering::Less);
+        assert_eq!(
+            best_path_cmp_with_reason(&local, &ebgp_valid),
+            (Ordering::Less, BestPathReason::HigherLocalPref),
+            "an ASPA-Valid eBGP path beat a LOCAL_PREF 200 local route"
+        );
     }
 
     /// A route that arrived carrying `LLGR_STALE` (tagged by an upstream
@@ -2121,7 +2248,7 @@ mod tests {
 
     #[test]
     fn reason_detail_missing_med_renders_as_zero() {
-        // Deterministic / always-compare MED treats an absent MED as 0
+        // Always-compare MED treats an absent MED as 0
         // (matching `Route::med()`); the detail must show that, so an
         // operator sees why a MED-less path beat a MED-carrying one.
         let no_med = base_route(Ipv4Addr::new(1, 0, 0, 1));

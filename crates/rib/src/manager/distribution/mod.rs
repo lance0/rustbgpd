@@ -5976,7 +5976,9 @@ impl RibManager {
         // its reserved slot; a complete EVPN feed sent outside one is its own
         // one-envelope operation; an envelope with private rows needs credit.
         // A sparse renewal seal (owned EVPN only) rides an ordinary delta.
-        let admission = if let Some(slot) = batch.slot.take() {
+        let admission = if self.export_reload_held(peer) {
+            Err(super::outbound_credit::CREDIT_REFUSAL)
+        } else if let Some(slot) = batch.slot.take() {
             Ok(LadderAdmission::Slot(slot))
         } else if batch
             .evpn_complete_feed
@@ -10027,6 +10029,16 @@ impl RibManager {
                         };
                     self.note_paced_fallback(PacedJob::AuthoritativeCohort, cause, peer);
                     counted_refusal = true;
+                } else if self.export_reload_held(peer) {
+                    // A reload-held member cannot take the shared path; its
+                    // handback is a per-member cohort fallback even in a
+                    // mixed cohort where other members still share.
+                    self.note_paced_fallback(
+                        PacedJob::AuthoritativeCohort,
+                        PacedFallbackCause::IneligibleShape,
+                        peer,
+                    );
+                    counted_refusal = true;
                 }
                 residual.push(peer);
                 false
@@ -13588,15 +13600,17 @@ impl RibManager {
     ///    directly, no rescan: it beats the old minimum, hence every
     ///    untouched candidate, and its own peer's other candidates by
     ///    construction. Distinct unicast candidates are totally ordered
-    ///    through peer address and, within one peer, inbound path ID, so
-    ///    there is no iteration-order tie — it IS the full scan's winner.
+    ///    through peer address, then inbound path ID, then the immutable
+    ///    peer handle for two handles on one endpoint, so there is no
+    ///    iteration-order tie — it IS the full scan's winner.
     ///    `LocRib::recompute` over the singleton keeps the change
     ///    detection identical. Only taken with the BMP Loc-RIB tap off:
     ///    BMP path-marking needs the runner-up, which requires the full
     ///    candidate enumeration anyway.
     /// 6. Challenger ties the best → only possible for the same peer/path
-    ///    identity (case 2 covers that owner) and unreachable cross-peer →
-    ///    conservative full rescan.
+    ///    identity (case 2 covers that owner); two handles on one endpoint
+    ///    are ordered by the immutable handle, so cross-peer is unreachable
+    ///    and this stays a conservative full rescan.
     pub(super) fn recompute_best_after_announce(
         &mut self,
         peer: PeerId,
@@ -14659,7 +14673,12 @@ impl RibManager {
                         break 'member;
                     }
                     let member_of = self.grouped_member_of(peer);
-                    if self.is_initial_member_replay(peer) {
+                    // The shutdown flush does not wait for a unicast replay or
+                    // release that will not end, except for unicast rows.
+                    let closing_rows = drain.as_deref().is_some_and(|drain| {
+                        drain.close && drain.family.has_cursor() && !drain.family.is_unicast()
+                    });
+                    if self.is_initial_member_replay(peer) && !closing_rows {
                         // A source departure stages ordinary group deltas, and its
                         // Loc-RIB writes are already in the member's scan. Other
                         // release passes also admit rows missed during a hold.
@@ -14702,7 +14721,7 @@ impl RibManager {
                         self.retry_evpn_recovery_reset(peer);
                         break 'member;
                     }
-                    if self.selection_release_resync_pending(peer) {
+                    if self.selection_release_resync_pending(peer) && !closing_rows {
                         if self.unicast_pass_reaches(peer, best_changed, all_affected) {
                             // Keep withdrawals missed while shared staging
                             // advanced the desired table until the final resync.
@@ -14792,16 +14811,20 @@ impl RibManager {
                     // A receiver the owed-row cap evicted is built by the
                     // resync tick alone, one receiver per unit: any other
                     // pass leaves it dirty, as when its channel has no room.
-                    // So is a dirty grouped member's whole table in a route
-                    // change event's pass, so that one event never pays for
-                    // every dirty member in one turn. Any other pass is a
-                    // resync request (a tick slice, a marker visit, a
-                    // complete EVPN feed, a caller's heal) and still builds it.
+                    // Route changes also leave dirty grouped, ORR and
+                    // reload-released receivers to the tick: one event must
+                    // not pay for a whole cohort's tables. Explicit resync
+                    // requests can still heal an individual receiver.
                     if (is_dirty && self.owed_row_evicted.contains(&peer))
                         || ((is_dirty || is_force) && self.held_rebuild_due(peer))
                         || (is_dirty
                             && change_event
-                            && (member_of.is_some() || self.peer_orr_vantage.contains_key(&peer)))
+                            && (member_of.is_some()
+                                || self.peer_orr_vantage.contains_key(&peer)
+                                || self
+                                    .dirty_since
+                                    .get(&peer)
+                                    .is_some_and(|episode| episode.reload_released)))
                         || ((is_dirty || is_force) && self.source_departure.is_some())
                     {
                         self.defer_unsent_outbound_pass(
@@ -16902,7 +16925,8 @@ impl RibManager {
                             }
                             moved
                         });
-                        fs_announce.retain(|route| fs_withdraw.contains(&route.selection_key()));
+                        // One path per rule: none is both withdrawn and announced.
+                        fs_announce.clear();
                         bgpls_announce.retain(|route| bgpls_withdraw.contains(&route.key()));
                         rtc_announce.retain(|route| rtc_withdraw.contains(&route.key()));
                     }

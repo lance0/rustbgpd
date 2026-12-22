@@ -3058,6 +3058,79 @@ fn bird_and_frr_skips_never_leak_passwords() {
 }
 
 #[test]
+fn frr_aaa_and_snmp_skips_never_leak_secrets() {
+    let tacacs = "SENTINEL-FRR-TACACS-SECRET";
+    let radius = "SENTINEL-FRR-RADIUS-SECRET";
+    let snmp = "SENTINEL-FRR-SNMP-COMMUNITY";
+    let source = format!(
+        "tacacs-server host 192.0.2.9 key {tacacs}\n\
+         radius-server host 192.0.2.9 key {radius}\n\
+         snmp-server community {snmp} ro\n\
+         snmp-server location LAB\n\
+         bgp community-list standard PUBLIC permit 65000:1\n\
+         !\n\
+         router bgp 64500\n \
+          bgp router-id 192.0.2.10\n \
+          neighbor 192.0.2.1 remote-as 64496\n\
+         !\n"
+    );
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src = dir.path().join("frr-aaa-snmp.conf");
+    std::fs::write(&src, source).expect("write source");
+    for json in [false, true] {
+        let out = dir.path().join(format!("frr-aaa-snmp.{json}.out.toml"));
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rbgp"));
+        cmd.args(["config", "import", "--format", "frr"])
+            .arg(&src)
+            .arg("--out")
+            .arg(&out);
+        if json {
+            cmd.arg("--json");
+        }
+        let output = cmd.output().expect("run rbgp config import");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{json}: {stderr}");
+        let report = if json { &stdout } else { &stderr };
+        assert!(
+            report.contains("tacacs-server host 192.0.2.9 key <redacted>"),
+            "{json}: {report}"
+        );
+        assert!(
+            report.contains("radius-server host 192.0.2.9 key <redacted>"),
+            "{json}: {report}"
+        );
+        assert!(
+            report.contains("snmp-server community <redacted>"),
+            "{json}: {report}"
+        );
+        assert!(
+            report.contains("snmp-server location LAB"),
+            "{json}: {report}"
+        );
+        assert!(
+            report.contains("bgp community-list standard PUBLIC permit 65000:1"),
+            "{json}: {report}"
+        );
+        let written = std::fs::read_to_string(&out).expect("translated config");
+        for secret in [tacacs, radius, snmp] {
+            assert!(
+                !stdout.contains(secret),
+                "{json}: secret {secret} leaked to stdout:\n{stdout}"
+            );
+            assert!(
+                !stderr.contains(secret),
+                "{json}: secret {secret} leaked to stderr:\n{stderr}"
+            );
+            assert!(
+                !written.contains(secret),
+                "{json}: secret {secret} leaked to emitted config:\n{written}"
+            );
+        }
+    }
+}
+
+#[test]
 fn limit_and_port_warnings_redact_quoted_secrets() {
     for (format, source, expected) in [
         (

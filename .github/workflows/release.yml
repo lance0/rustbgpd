@@ -166,9 +166,13 @@ jobs:
           #   share/man/man8/rustbgpd.8               daemon man page
           #   share/completions/rbgp.{bash,zsh,fish}  shell completions
           #   share/ribsnap/*.py                      snapshot adapters
+          #   share/proto/rustbgpd.proto              gRPC protocol schema
+          #   share/examples/route-server/{config.toml,hygiene.rpol} route-server starter files
+          #   share/examples/route-reflector/config.toml route-reflector starter config
           #   share/systemd/rustbgpd{,@}.service      hardened systemd units
           #   share/systemd/rustbgpd-dataplane.conf   opt-in CAP_NET_ADMIN drop-in
           #   share/systemd/rustbgpd-unnumbered.conf  opt-in CAP_NET_RAW drop-in
+          #   share/systemd/rustbgpd-container.service systemd-supervised host-network container unit
           #   share/monitoring/rustbgpd-{overview,evpn}.json Grafana dashboards
           #   share/monitoring/rustbgpd-alerts.yml    Prometheus alert rules
           #   share/monitoring/rustbgpd-alerts_test.yml promtool rule tests
@@ -191,9 +195,15 @@ jobs:
           cp LICENSE-MIT LICENSE-APACHE LICENSES.md staging/
           cp docs/reference/rustbgpd.schema.json staging/
           install -Dm755 -t staging/share/ribsnap scripts/ribsnap/*.py
+          install -Dm644 -t staging/share/proto proto/rustbgpd.proto
+          install -Dm644 -t staging/share/examples/route-server \
+            examples/route-server/config.toml examples/route-server/hygiene.rpol
+          install -Dm644 -t staging/share/examples/route-reflector \
+            examples/route-reflector/config.toml
           cp examples/systemd/rustbgpd.service examples/systemd/rustbgpd@.service \
             examples/systemd/rustbgpd-dataplane.conf \
-            examples/systemd/rustbgpd-unnumbered.conf staging/share/systemd/
+            examples/systemd/rustbgpd-unnumbered.conf \
+            examples/systemd/rustbgpd-container.service staging/share/systemd/
           cp docs/grafana/rustbgpd-overview.json \
             docs/grafana/rustbgpd-evpn.json staging/share/monitoring/
           cp examples/prometheus/rustbgpd-alerts.yml \
@@ -240,10 +250,15 @@ jobs:
                    share/ribsnap/bird2-export-to-ribsnap.py \
                    share/ribsnap/frr-advertised-to-ribsnap.py \
                    share/ribsnap/gobgp-adjout-to-ribsnap.py \
+                   share/proto/rustbgpd.proto \
+                   share/examples/route-server/config.toml \
+                   share/examples/route-server/hygiene.rpol \
+                   share/examples/route-reflector/config.toml \
                    share/systemd/rustbgpd.service \
                    share/systemd/rustbgpd@.service \
                    share/systemd/rustbgpd-dataplane.conf \
                    share/systemd/rustbgpd-unnumbered.conf \
+                   share/systemd/rustbgpd-container.service \
                    share/monitoring/rustbgpd-overview.json \
                    share/monitoring/rustbgpd-evpn.json \
                    share/monitoring/rustbgpd-alerts.yml \
