@@ -23,7 +23,9 @@ Two prefixes, two policies and two or three clients. The policies agree on one p
 | `OneEndOfRib` | Each session gets End-of-RIB once, and only when the client holds the whole table. |
 | `TableIsCurrent` | A group's table is up to date, except while a move is prepared. |
 | `NothingStuck` | While something is owed or unread, some step can go on. |
-| `WorkEnds` | Every such step leaves less to do. With `NothingStuck`, everything settles if no new event comes. |
+| `WorkEnds` | Every such step leaves less to do. |
+
+`NothingStuck` and `WorkEnds` together mean that everything settles once no new event comes, provided that the work keeps being scheduled: the RIB takes its next step whenever it has one, and each client goes on reading its queue. That is an assumption: the specification has no fairness condition for it. A client that stops reading for good stays behind until its session ends.
 
 | Run | Clients | Events | Distinct states |
 |---|---|---|---|
