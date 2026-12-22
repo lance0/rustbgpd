@@ -3823,7 +3823,9 @@ impl RibManager {
             if self.close_flush_has_no_room(peer) {
                 return u16::MAX;
             }
-            for mut drain in self.sent_key_drains(peer, table, sent) {
+            #[cfg(test)]
+            super::grouped_move_work::count("close rows walked", rows);
+            for mut drain in Self::sent_key_drains(peer, table, sent) {
                 if self.close_flush_has_no_room(peer) {
                     return u16::MAX;
                 }
@@ -3848,9 +3850,10 @@ impl RibManager {
     }
 
     /// One close drain per family of `table` with every key `sent` holds, in
-    /// one walk. A family with no key has none.
+    /// one walk. A family with no key has none. The walk goes through the
+    /// table's index: the unicast slab keeps the slots of a table that shrank.
+    /// It answers no readiness query; the drains after it do.
     fn sent_key_drains(
-        &self,
         peer: PeerId,
         table: &[OwedFamily],
         sent: &crate::adj_rib_out::AdjRibOut,
@@ -3863,15 +3866,9 @@ impl RibManager {
                 drain
             })
             .collect();
-        let checkpoint = || {
-            #[cfg(test)]
-            super::grouped_move_work::count("close rows walked", 1);
-            self.replacement_checkpoint(false);
-        };
         match table[0] {
             OwedFamily::IPV4_UNICAST => {
-                for route in sent.iter() {
-                    checkpoint();
+                for (_, route) in sent.iter_unicast_in_key_order() {
                     drains[afi_index(&route.prefix)]
                         .unicast
                         .insert(route.prefix);
@@ -3879,14 +3876,12 @@ impl RibManager {
             }
             OwedFamily::IPV4_LABELED => {
                 for route in sent.iter_labeled() {
-                    checkpoint();
                     let prefix = route.nlri.key();
                     drains[afi_index(&prefix)].labeled.insert(prefix);
                 }
             }
             OwedFamily::VPNV4 => {
                 for route in sent.iter_vpn() {
-                    checkpoint();
                     let key = route.nlri.key();
                     let index = usize::from(OwedFamily::vpn_of(&key) == OwedFamily::VPNV6);
                     drains[index].vpn.insert(key);
@@ -3894,13 +3889,11 @@ impl RibManager {
             }
             OwedFamily::EVPN => {
                 for route in sent.iter_evpn() {
-                    checkpoint();
                     drains[0].evpn.insert(route.key());
                 }
             }
             _ => {
                 for route in sent.iter_flowspec() {
-                    checkpoint();
                     let index =
                         usize::from(route.afi == Afi::Ipv6) + 2 * usize::from(route.rd.is_some());
                     drains[index].flowspec.insert(route.selection_key());
