@@ -927,6 +927,17 @@ const HIDDEN_PORT_WARN_INTERVAL: Duration = Duration::from_mins(10);
 /// of each write, and be back in the next link list each time.
 const BUM_SUPPRESS_ATTEMPTS: u32 = 3;
 
+/// Ports that must be blocked while an incomplete link list hides a link that
+/// the daemon needs for that.
+#[derive(Debug, Default)]
+struct HiddenPorts {
+    /// The number of passes in a row, for each port.
+    passes: BTreeMap<String, u32>,
+    /// Whether the daemon warned since the last complete list.
+    warned: bool,
+    /// The last warning, kept after a complete list to limit the rate.
+    warned_at: Option<Instant>,
+}
 /// Missing routes one pass may ask the kernel about.
 const MAX_ROUTE_LOOKUPS: usize = 10_000;
 /// A pass asks about no further route after this much time. The last one
@@ -1038,13 +1049,7 @@ struct ActorState {
     /// complete link list shows in its bridge (see [`BUM_SUPPRESS_ATTEMPTS`]).
     /// Only ports that such a list shows and that must suppress are here.
     bum_refusals: BTreeMap<u32, u32>,
-    /// Ports that must be blocked and that an incomplete link list hides, with
-    /// the number of passes in a row.
-    hidden_ports: BTreeMap<String, u32>,
-    /// The ports that the current warning about `hidden_ports` names.
-    hidden_ports_warned: BTreeSet<String>,
-    /// The last such warning, kept after it ended to limit the rate.
-    hidden_ports_warned_at: Option<Instant>,
+    hidden_ports: HiddenPorts,
     /// Retry schedule for single-active AC-gate `SetAcPortState`
     /// ops, keyed by AC-port ifindex. Independent from the BUM
     /// schedule even though both are ifindex-keyed — the two op
@@ -1434,9 +1439,7 @@ impl ActorState {
             bum_rewrite: RetrySchedule::new(),
             bum_rewrite_counts: BTreeMap::new(),
             bum_refusals: BTreeMap::new(),
-            hidden_ports: BTreeMap::new(),
-            hidden_ports_warned: BTreeSet::new(),
-            hidden_ports_warned_at: None,
+            hidden_ports: HiddenPorts::default(),
             ac_gate_retry: RetrySchedule::new(),
             ac_gate_permanent_failures: BTreeMap::new(),
             ac_gate_unconfirmed: BTreeMap::new(),
@@ -2451,7 +2454,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             crate::ac_gate::resolve_ac_gate_plan(&intent.bum_enforcement, &snapshot);
         self.settle_unconfirmed_ports(&snapshot, &new_bum_plan, &ac_resolution);
         if self.config.apply_bum_enforcement {
-            self.warn_about_hidden_ports(hidden_blocked_ports(&intent.bum_enforcement, &snapshot));
+            self.warn_about_hidden_ports(
+                hidden_blocked_ports(&intent.bum_enforcement, &snapshot),
+                snapshot.link_dump_incomplete,
+            );
         }
 
         let port_names: BTreeMap<u32, &str> = snapshot
@@ -8705,11 +8711,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     }
 
     /// Tell the operator that blocking cannot be applied to the `hidden` ports
-    /// while the kernel link list stays incomplete, and when that has ended.
-    fn warn_about_hidden_ports(&mut self, hidden: BTreeSet<String>) {
-        let state = &mut self.state;
-        let before = std::mem::take(&mut state.hidden_ports);
-        state.hidden_ports = hidden
+    /// while the kernel link list stays incomplete, and when it is complete.
+    fn warn_about_hidden_ports(&mut self, hidden: BTreeSet<String>, incomplete: bool) {
+        let state = &mut self.state.hidden_ports;
+        let before = std::mem::take(&mut state.passes);
+        state.passes = hidden
             .into_iter()
             .map(|port| {
                 let passes = before
@@ -8718,25 +8724,18 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 (port, passes)
             })
             .collect();
-        if state.hidden_ports.is_empty() {
-            let ports = std::mem::take(&mut state.hidden_ports_warned);
-            if !ports.is_empty() {
-                tracing::info!(
-                    ?ports,
-                    "no port that must be blocked is missing from the kernel link list any more"
-                );
-            }
-            return;
+        if !incomplete && std::mem::take(&mut state.warned) {
+            tracing::info!("kernel link list is complete again");
         }
-        let ports: BTreeSet<_> = state
-            .hidden_ports
+        let ports: Vec<_> = state
+            .passes
             .iter()
             .filter(|&(_, &passes)| passes >= HIDDEN_PORT_PASSES)
-            .map(|(port, _)| port.clone())
+            .map(|(port, _)| port)
             .collect();
         let now = Instant::now();
         let recent = state
-            .hidden_ports_warned_at
+            .warned_at
             .is_some_and(|at| now.duration_since(at) < HIDDEN_PORT_WARN_INTERVAL);
         if ports.is_empty() || recent {
             return;
@@ -8747,8 +8746,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
              not be applied or checked on these ports, so they may send duplicate broadcast \
              traffic"
         );
-        state.hidden_ports_warned = ports;
-        state.hidden_ports_warned_at = Some(now);
+        state.warned = true;
+        state.warned_at = Some(now);
     }
 
     /// Whether a refused suppression write is worth another attempt. The kernel
@@ -18696,14 +18695,14 @@ mod accepted_probe_tests {
 
     /// The link list stays incomplete and never shows `eth2`, which must be
     /// blocked, nor `eth4`, which forwards. One warning names `eth2` after
-    /// several passes in a row. It repeats at a limited rate and ends when the
-    /// port is back.
+    /// several passes in a row. It repeats at a limited rate and ends with a
+    /// complete list, also if that one lacks the port.
     #[tokio::test(start_paused = true)]
     async fn hidden_port_that_must_be_blocked_is_warned_about_at_a_limited_rate() {
         use rustbgpd_evpn::DfRole;
 
         const WARNING: &str = "kernel link list stays incomplete";
-        const RECOVERED: &str = "no port that must be blocked is missing";
+        const RECOVERED: &str = "kernel link list is complete again";
         let dp = crate::in_memory::InMemoryDataplane::new();
         let handle = dp.handle();
         let mut bum = rustbgpd_evpn::BumEnforcementTable::new();
@@ -18758,7 +18757,12 @@ mod accepted_probe_tests {
         assert_eq!(passes(2).await, (0, 0));
         assert_eq!(passes(1).await, (1, 0));
         let line = lines(WARNING).remove(0);
-        assert!(line.contains("ports={\"eth2\"}"), "{line}");
+        assert!(line.contains("ports=[\"eth2\"]"), "{line}");
+
+        // An incomplete list that shows the port does not end the warning.
+        show(&[("eth2", 10), ("eth3", 11)], true);
+        assert_eq!(passes(1).await, (1, 0));
+        show(&[("eth3", 11)], true);
 
         // Neither more passes nor a new episode warns again before the limit.
         assert_eq!(passes(100).await, (1, 0));
@@ -18772,7 +18776,7 @@ mod accepted_probe_tests {
         assert_eq!(passes(3).await, (1, 1));
         tokio::time::advance(Duration::from_mins(10)).await;
         assert_eq!(passes(3).await, (2, 1));
-        show(&[("eth2", 10), ("eth3", 11), ("eth4", 12)], false);
+        show(&[("eth3", 11)], false);
         assert_eq!(passes(2).await, (2, 2));
 
         // Without an earlier warning there is nothing to end.

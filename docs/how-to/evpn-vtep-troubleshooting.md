@@ -287,14 +287,17 @@ Do not apply this to a port still suppressed by DF election or another controlle
 
 The daemon reads the kernel's link list to find the ports that must not
 flood. If links change during a read, the list can be incomplete, and the
-daemon reads it again. This warning means that at least three passes in a row
-got an incomplete list without a port that must be blocked. `ports` names
-these ports. If the whole bridge of a segment without an `interface` is
-missing, it names the bridge.
+daemon reads it again. This warning means that three passes in a row got an
+incomplete list, and that the daemon therefore could not apply or check
+blocking on the ports in `ports`.
 
-Until the port is back in the list, the daemon cannot block it or check it.
-A port that it blocked before normally stays blocked. A new port, or one that
-left its bridge and joined again, can send broadcast, unknown-unicast and
+Those ports are affected, but need not be the ones that the list lacks. The
+missing link can be the port itself, its bridge or, for a drained segment, the
+port of another segment on the same bridge. A segment without an `interface` is
+named by its bridge, and only if that bridge is missing.
+
+A port that the daemon blocked before normally stays blocked. A new port, or one
+that left its bridge and joined again, can send broadcast, unknown-unicast and
 multicast frames that the designated forwarder sends too. `rbgp evpn es list`
 shows the wanted state, so it can still say `bum=suppress`.
 
@@ -304,10 +307,10 @@ shows the wanted state, so it can still say `bum=suppress`.
    script that creates and deletes interfaces. `ip monitor link` shows the
    changes.
 
-The warning repeats at most every ten minutes. When the port is in the list
-again, or need not be blocked any more, the daemon applies the wanted state and
-logs `no port that must be blocked is missing from the kernel link list any
-more`.
+The warning repeats at most every ten minutes. `kernel link list is complete
+again` ends it. That line says nothing about the ports themselves: the daemon
+now works with the complete list, and a port that is not in its bridge is not
+blocked. If in doubt, check the port again.
 
 If the daemon can tell from the bridge VLAN list that a link was left out, it
 rejects the read instead. It then logs `EVPN inventory read failed` with the

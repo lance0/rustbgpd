@@ -59,8 +59,9 @@ fn enforced_ports<'a>(
 }
 
 /// The ports that must be suppressed but whose suppression an interrupted
-/// link dump prevents, because it lacks a port or bridge that the daemon needs
-/// to know. A segment without its own port is listed by its bridge.
+/// link dump prevents. The link that it lacks can be the port itself, the port
+/// of another segment on the bridge, or the bridge. A segment without its own
+/// port is listed by its bridge.
 pub(crate) fn hidden_blocked_ports(
     intent: &BumEnforcementTable,
     snapshot: &KernelSnapshot,
