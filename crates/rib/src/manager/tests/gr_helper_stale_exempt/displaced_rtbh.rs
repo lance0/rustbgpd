@@ -1,7 +1,7 @@
-//! An RTBH that a client read is replaced by an ordinary route, the client
-//! drops before it reads the replacement, and the replacement goes away. The
-//! RTBH must leave the returning client inside the hold. Each test names the
-//! only record of the RTBH that its history leaves.
+//! An RTBH that a client read is replaced by an ordinary route or deleted,
+//! the client drops before it reads the change, and any replacement goes
+//! away. The RTBH must leave the returning client inside the hold. Each
+//! test names the only record of the RTBH that its history leaves.
 
 use super::*;
 
@@ -15,6 +15,8 @@ enum Replacement {
     Learned,
     /// The API injects the same aggregate without the BLACKHOLE community.
     Injected,
+    /// Nothing takes over when the RTBH is deleted.
+    Nothing,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -87,7 +89,7 @@ fn displaced_rtbh_leaves(shape: Shape, replacement: Replacement) {
         set_policy(&mut manager, &[key.0]);
     }
     match replacement {
-        Replacement::Learned => delete(&mut manager, rtbh),
+        Replacement::Learned | Replacement::Nothing => delete(&mut manager, rtbh),
         Replacement::Injected => inject_with_communities(&mut manager, rtbh, vec![]),
     }
     let _v6 = connect_waiter_for(&mut manager, V6_WAITER, &[V6]);
@@ -99,8 +101,12 @@ fn displaced_rtbh_leaves(shape: Shape, replacement: Replacement) {
         .flat_map(|update| update.announce.to_vec())
         .filter(|route| route.prefix == key.0)
         .collect();
-    assert_eq!(sent.len(), 1, "{case}: one replacement was queued");
-    assert!(!super::super::helpers::unicast_deferral_exempt(&sent[0]));
+    let queued = usize::from(!matches!(replacement, Replacement::Nothing));
+    assert_eq!(sent.len(), queued, "{case}: queued replacements");
+    assert!(
+        sent.iter()
+            .all(|route| !super::super::helpers::unicast_deferral_exempt(route))
+    );
     clean_end(&mut manager, 82);
     drop(old);
     for stale in rib.values_mut() {
@@ -109,6 +115,7 @@ fn displaced_rtbh_leaves(shape: Shape, replacement: Replacement) {
     match replacement {
         Replacement::Learned => withdraw_received(&mut manager, rtbh),
         Replacement::Injected => delete(&mut manager, rtbh),
+        Replacement::Nothing => {}
     }
     let _v4 = connect_waiter_for(&mut manager, WAITER, &[FAMILY]);
     assert!(manager.selection_deferred(FAMILY));
@@ -126,12 +133,14 @@ fn displaced_rtbh_leaves(shape: Shape, replacement: Replacement) {
 fn private_client_drops_a_displaced_rtbh() {
     displaced_rtbh_leaves(Shape::Private, Replacement::Learned);
     displaced_rtbh_leaves(Shape::Private, Replacement::Injected);
+    displaced_rtbh_leaves(Shape::Private, Replacement::Nothing);
 }
 
 #[test]
 fn client_admitted_by_policy_drops_a_displaced_rtbh() {
     displaced_rtbh_leaves(Shape::AdmittedByPolicy, Replacement::Learned);
     displaced_rtbh_leaves(Shape::AdmittedByPolicy, Replacement::Injected);
+    displaced_rtbh_leaves(Shape::AdmittedByPolicy, Replacement::Nothing);
 }
 
 #[test]
