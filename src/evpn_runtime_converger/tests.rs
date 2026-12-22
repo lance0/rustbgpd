@@ -7202,6 +7202,10 @@ async fn runtime_actor_converger_l2vni_swap_updates_models_and_imet() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the swap scenario keeps its actor fixtures and ordering together"
+)]
 async fn runtime_actor_converger_l2vni_swap_publishes_ip_vrf_metadata() {
     let current =
         runtime_model_from_candidate_toml(two_l2vni_linked_ip_vrf_runtime_candidate_toml());
