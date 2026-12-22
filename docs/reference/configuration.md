@@ -157,7 +157,9 @@ boolean: epoch-less omission becomes `config_epoch = 1` plus
 operator file does not rewrite its bytes.
 
 A supported config transaction with a real non-posture mutation atomically materializes the exact unchanged
-effective posture (legacy omission becomes epoch 1 plus explicit false; epoch-2 omission becomes epoch 2 plus explicit true). Posture-only, effective-value, or partial materialization changes are rejected.
+effective posture (legacy omission becomes epoch 1 plus explicit false; epoch-2 omission becomes epoch 2 plus explicit true). Effective-value and partial materialization changes are rejected.
+A file whose only difference from the running config is that materialized pair,
+such as the file rustbgpd itself saved, plans as `noop`.
 Boot, SIGHUP, and general diff candidates remain source-preserving; targeted CRUD is unchanged.
 
 Linux operators can make the representation change explicitly, offline and in
@@ -675,12 +677,14 @@ Adj-RIB-In afterwards depends on negotiated Route Refresh, so a fleet-wide
 transition must not hide inside a SIGHUP. A reload that changes the field logs
 an `ERROR`, keeps the running value at the startup value, and reports the
 candidate as restart-required; `rustbgpd --diff` and the v1 runtime
-configuration transaction name representation-only epoch/presence changes as
+configuration transaction name partial epoch/presence changes as
 well as `[global].ebgp_requires_policy`, rather than only the `[global]`
 section. The v1 transaction rejects such a candidate outright instead of
 persisting or partly adopting it. A runtime mutation rewrites the file with the
-explicit effective epoch and boolean; reloading that unedited file keeps the
-running tuple and logs nothing, because the effective posture did not change.
+explicit effective epoch and boolean. The effective posture did not change, so
+reloading that unedited file keeps the running tuple and logs nothing,
+`rbgp config plan` reports no changes, and `rustbgpd --diff` and
+`rbgp config diff` print the tuple transition as information only.
 
 ---
 

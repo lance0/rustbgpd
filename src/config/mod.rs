@@ -3376,7 +3376,9 @@ pub struct ConfigDiff {
     /// The post-pin candidate SIGHUP would validate failed; the reload refuses
     /// it with this message, so `--diff` must not report the edit as applied.
     pub reload_validation_error: Option<String>,
-    /// Root epoch raw/effective/source tuple changed.
+    /// Root epoch raw/effective/source tuple changed and needs a restart. False
+    /// for the canonical form of the old tuple, which a durable runtime mutation
+    /// writes; [`Self::config_epoch`] still names that transition.
     pub config_epoch_changed: bool,
     pub config_epoch: Option<Rfc8212EpochChange>,
     /// `[global] ebgp_requires_policy` changed. Reported here rather than in
@@ -3384,6 +3386,7 @@ pub struct ConfigDiff {
     /// posture with its raw/effective/source tuple. ADR-0112 requires the RFC 8212
     /// enforcement mode to be named explicitly, because the running mode stays
     /// at its startup value while the on-disk candidate reads differently.
+    /// False for the canonical form, as for [`Self::config_epoch_changed`].
     pub ebgp_requires_policy_changed: bool,
     pub ebgp_requires_policy: Option<Rfc8212PolicyChange>,
     pub rpki_changed: bool,
@@ -5374,7 +5377,7 @@ pub fn classify_config_transaction_v1(diff: &ConfigDiff) -> ConfigTransactionSec
 /// representation. Every partial representation edit, effective-value move,
 /// or regression from canonical back to omitted remains restart-required.
 /// The candidate is changed only when the non-tuple diff is independently
-/// committable, so a representation-only request remains rejected/no-op.
+/// committable, so a representation-only request never becomes a commit.
 pub(crate) fn materialize_rfc8212_transaction_candidate(
     live: &Config,
     candidate: &mut Config,
@@ -5978,29 +5981,8 @@ pub fn format_config_diff_with_style(diff: &ConfigDiff, style: &ConfigDiffTextSt
     }
     if !restart_sections.is_empty() {
         let _ = writeln!(out, "{}", style.restart_header);
-        if let Some(change) = diff.config_epoch {
-            let _ = writeln!(
-                out,
-                "config_epoch: raw={} effective={} source={} -> raw={} effective={} source={}",
-                format_epoch_raw(change.before.raw),
-                change.before.effective.value(),
-                format_epoch_source(change.before.source),
-                format_epoch_raw(change.after.raw),
-                change.after.effective.value(),
-                format_epoch_source(change.after.source),
-            );
-        }
-        if let Some(change) = diff.ebgp_requires_policy {
-            let _ = writeln!(
-                out,
-                "[global].ebgp_requires_policy: raw={} effective={} source={} -> raw={} effective={} source={}",
-                format_policy_raw(change.before.raw),
-                change.before.effective,
-                format_policy_source(change.before.source),
-                format_policy_raw(change.after.raw),
-                change.after.effective,
-                format_policy_source(change.after.source),
-            );
+        if diff.config_epoch_changed || diff.ebgp_requires_policy_changed {
+            write_rfc8212_tuple_changes(&mut out, diff);
         }
         for section in &restart_sections {
             let _ = writeln!(out, "  {} {section} changed", style.restart_marker);
@@ -6027,6 +6009,13 @@ pub fn format_config_diff_with_style(diff: &ConfigDiff, style: &ConfigDiffTextSt
                 let _ = writeln!(out, "      {}", change.render());
             }
         }
+        out.push('\n');
+    }
+
+    let tuple_spelled_out = diff.config_epoch.is_some() || diff.ebgp_requires_policy.is_some();
+    if tuple_spelled_out && !diff.config_epoch_changed && !diff.ebgp_requires_policy_changed {
+        out.push_str("Informational (effective values made explicit, nothing to apply):\n");
+        write_rfc8212_tuple_changes(&mut out, diff);
         out.push('\n');
     }
 
@@ -6079,12 +6068,9 @@ const fn format_policy_source(source: Rfc8212PolicySource) -> &'static str {
     }
 }
 
-/// Render the exact tuple transition that accompanies an otherwise supported
-/// transaction. The same raw edit remains restart-required in generic diffs.
-pub(crate) fn format_rfc8212_transaction_materialization(diff: &ConfigDiff) -> String {
+fn write_rfc8212_tuple_changes(out: &mut String, diff: &ConfigDiff) {
     use std::fmt::Write as _;
 
-    let mut out = String::from("Informational transaction materialization:\n");
     if let Some(change) = diff.config_epoch {
         let _ = writeln!(
             out,
@@ -6109,6 +6095,13 @@ pub(crate) fn format_rfc8212_transaction_materialization(diff: &ConfigDiff) -> S
             format_policy_source(change.after.source),
         );
     }
+}
+
+/// Render the exact tuple transition that accompanies an otherwise supported
+/// transaction.
+pub(crate) fn format_rfc8212_transaction_materialization(diff: &ConfigDiff) -> String {
+    let mut out = String::from("Informational transaction materialization:\n");
+    write_rfc8212_tuple_changes(&mut out, diff);
     out.push_str("Route behavior is unchanged.\n");
     out
 }
@@ -6162,6 +6155,7 @@ pub fn diff_config_with(
         before: old_policy,
         after: new_policy,
     });
+    let rfc8212_requires_restart = rfc8212_posture_requires_restart(new, old);
     let neighbor_tcp_ao_changed = neighbor_tcp_ao_restart_required_changed(old, new);
     let dynamic_neighbor_tcp_ao_changed =
         dynamic_neighbor_tcp_ao_restart_required_changed(old, new);
@@ -6334,9 +6328,9 @@ pub fn diff_config_with(
         neighbor_tcp_ao_held,
         dynamic_tcp_ao_pinned,
         reload_validation_error,
-        config_epoch_changed: config_epoch.is_some(),
+        config_epoch_changed: rfc8212_requires_restart && config_epoch.is_some(),
         config_epoch,
-        ebgp_requires_policy_changed: ebgp_requires_policy.is_some(),
+        ebgp_requires_policy_changed: rfc8212_requires_restart && ebgp_requires_policy.is_some(),
         ebgp_requires_policy,
         rpki_changed: !rpki_changes.is_empty(),
         rpki_changes,
