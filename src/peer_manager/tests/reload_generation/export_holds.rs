@@ -493,11 +493,11 @@ async fn a_deleted_ports_bound_session_does_not_follow_a_dataset_swap() {
     harness.shutdown().await;
 }
 
-/// Chains install before the dataset is published, so a session whose new
-/// import chain is the first to read that dataset needs a second refresh:
-/// the first one was judged by the old contents.
+/// A new import chain that starts to read a changed dataset arrives with the
+/// new contents, so the refresh after its install is the only one it needs.
+/// `a_new_import_chain_cannot_read_the_old_dataset` checks the routes.
 #[tokio::test]
-async fn an_import_chain_that_starts_reading_a_swapped_dataset_refreshes_again() {
+async fn an_import_chain_that_starts_reading_a_changed_dataset_refreshes_once() {
     let peers = |chain: &str| {
         format!(
             r#"[[neighbors]]
@@ -536,7 +536,7 @@ remote_asn = 65030"#
     for peer in [key(FIRST.parse().unwrap()), dynamic] {
         let session = &harness.counters[&peer.address];
         assert_eq!(session.import_installs.load(Ordering::SeqCst), 1, "{peer}");
-        assert_eq!(session.route_refreshes.load(Ordering::SeqCst), 2, "{peer}");
+        assert_eq!(session.route_refreshes.load(Ordering::SeqCst), 1, "{peer}");
         assert!(!harness.mgr.peers[&peer].pending_refresh, "{peer}");
     }
     harness.shutdown().await;

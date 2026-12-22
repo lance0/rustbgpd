@@ -5,6 +5,7 @@
 //! restores a captured install on compensation, and reconciles it after
 //! config mutations that do not install it explicitly.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -43,9 +44,9 @@ pub(super) enum ConditionalReplyWait {
     /// bounds a RIB that never answers.
     Owned,
     /// Neither mailbox admission nor reply has a timer of its own, for a
-    /// request that cannot be refused cleanly: the undo in
-    /// [`PeerManager::restore_conditional_advertisements`], and the
-    /// re-observation after a dataset swap, whose failure is ambiguous. Both
+    /// request that cannot be refused cleanly: a commit-confirmed revert,
+    /// the undo in [`PeerManager::restore_conditional_advertisements`], or
+    /// the re-observation after a dataset swap. All
     /// must wait for a busy RIB queue to drain rather than fencing the daemon
     /// at 5 s. Readiness and operator reads stay served during the wait, a
     /// closed RIB channel still fails at once (`NotDispatched`), a dropped
@@ -140,6 +141,7 @@ impl PeerManager {
             .await;
         if matches!(result, Err(Unacknowledged(_))) {
             self.conditional_install_uncertain = true;
+            self.conditional_reconcile_fenced |= wait != ConditionalReplyWait::Retrying;
         }
         result
     }
@@ -148,17 +150,39 @@ impl PeerManager {
     /// nothing changed; `Ok(Some(prior))` restores the previous install.
     pub(super) async fn install_conditional_advertisements(
         &mut self,
-        set: ConditionalAdvertisementSet,
+        mut set: ConditionalAdvertisementSet,
         swapping_datasets: &[String],
         wait: ConditionalReplyWait,
     ) -> Result<Option<ConditionalAdvertisementPrior>, ConditionalRequestError> {
+        if self.conditional_reconcile_fenced {
+            return Err(ConditionalRequestError::NotDispatched(
+                "conditional advertisements fenced after an uncertain mutation".into(),
+            ));
+        }
         let uncertain = self.conditional_install_uncertain;
         if !uncertain && set == self.conditional_advertisements {
             return Ok(None);
         }
+        // Only a reconcile or binding installs the final set directly. Every
+        // other install precedes its chains, forward or restoring, and must
+        // freeze the displaced gates. The post-commit reconcile then installs
+        // just the candidate; if it fails, the more restrictive intersection
+        // stays in place until its retry.
+        let prior_gates = match wait {
+            ConditionalReplyWait::Retrying => BTreeMap::new(),
+            ConditionalReplyWait::Owned | ConditionalReplyWait::UntilAdmitted => {
+                let staged_from = self.staged_conditional_prior.as_ref();
+                pair_gates(
+                    &mut set,
+                    &self.conditional_advertisements,
+                    staged_from.map(|prior| &prior.set),
+                )
+            }
+        };
         let capture = self
             .conditional_rib_request(wait, |reply| RibUpdate::InstallConditionalAdvertisements {
                 set: set.clone(),
+                prior_gates,
                 swapping_datasets: swapping_datasets.to_vec(),
                 reply,
             })
@@ -214,11 +238,10 @@ impl PeerManager {
     /// torn down after this install, and dropping or changing the gate first
     /// could let the RIB export to it what the gate suppresses. Each
     /// definition it names stays as installed, unless `config` edits it:
-    /// the edit applies at once to every neighbor `config` attaches, and the
-    /// retiring peer is attached instead to a never-evaluated copy of the
-    /// installed definition ([`retiring_copy`]), which suppresses everything
-    /// that definition controls. Deleting the peer asks for the reconcile
-    /// that prunes the gate.
+    /// the retiring peer then gets a private copy of the old predicate.
+    /// A bound interface awaiting replacement is also retiring: its policy
+    /// chains and gate must follow the same session boundary. Deleting the
+    /// peer asks for the reconcile that prunes the gate.
     pub(super) fn conditional_set_with_bindings(
         &self,
         config: &Config,
@@ -228,10 +251,19 @@ impl PeerManager {
         let installed = &self.conditional_advertisements;
         for (key, peer) in &self.peers {
             let endpoint = key.rib_endpoint();
+            let rebind = peer.transport_config.interface_only
+                && key
+                    .interface
+                    .as_deref()
+                    .is_some_and(|name| self.binding_needs_replacement(name, config));
+            if rebind {
+                // A newly attached gate belongs to the next session only.
+                set.attachments.remove(&endpoint);
+            }
             let Some(names) = installed.attachments.get(&endpoint) else {
                 continue;
             };
-            if owner_configured(config, key, peer.transport_config.interface_only) {
+            if !rebind && owner_configured(config, key, peer.transport_config.interface_only) {
                 continue;
             }
             let mut kept = Vec::with_capacity(names.len());
@@ -272,6 +304,7 @@ impl PeerManager {
     pub(super) async fn install_conditional_advertisements_for(
         &mut self,
         candidate: Option<&Config>,
+        wait: ConditionalReplyWait,
     ) -> Result<Option<ConditionalAdvertisementPrior>, ConditionalRequestError> {
         let set = self
             .conditional_set(candidate.unwrap_or(&self.current_config))
@@ -280,7 +313,7 @@ impl PeerManager {
                     "conditional advertisements: {error}"
                 ))
             })?;
-        self.install_conditional_advertisements(set, &[], ConditionalReplyWait::Owned)
+        self.install_conditional_advertisements(set, &[], wait)
             .await
     }
 
@@ -290,6 +323,9 @@ impl PeerManager {
     /// loop's `select!` after an exponential backoff, so an unresponsive or
     /// closed RIB costs one bounded attempt per backoff interval instead of
     /// one before every command.
+    /// Until the closing install succeeds, the intersection can delay new
+    /// announcements. An outstanding route suppressed only by the new gate
+    /// can also remain advertised until that install resyncs the peer.
     pub(super) async fn reconcile_conditional_advertisements(&mut self) {
         self.conditional_reconcile_pending = false;
         let set = match self.conditional_set(&self.current_config) {
@@ -384,6 +420,72 @@ fn owner_configured(config: &Config, key: &PeerKey, interface_only: bool) -> boo
         .neighbors
         .iter()
         .any(|neighbor| neighbor.address == address && neighbor.interface == key.interface)
+}
+
+/// Attach a private copy of each displaced gate. All peers moving off
+/// the same definition share the copy and its captured applied decision.
+fn pair_gates(
+    set: &mut ConditionalAdvertisementSet,
+    installed: &ConditionalAdvertisementSet,
+    staged_from: Option<&ConditionalAdvertisementSet>,
+) -> BTreeMap<Arc<str>, Arc<str>> {
+    let mut copies = BTreeMap::new();
+    for (endpoint, names) in &installed.attachments {
+        for name in names {
+            let Some(old) = installed.definitions.iter().find(|d| d.name == *name) else {
+                continue;
+            };
+            // In a superseding stage the sessions still run the original
+            // chains. Carry their frozen gates, not the abandoned candidate.
+            // After commit, by contrast, a leftover copy can be pruned.
+            if old.retiring {
+                if staged_from.is_some() {
+                    let alias = copies.entry(Arc::clone(name)).or_insert_with(|| {
+                        let copy = if set.definitions.iter().any(|d| d.name == *name && d != old) {
+                            retiring_copy(old, &set.definitions)
+                        } else {
+                            old.clone()
+                        };
+                        let alias = Arc::clone(&copy.name);
+                        if !set.definitions.contains(&copy) {
+                            set.definitions.push(copy);
+                        }
+                        alias
+                    });
+                    let next = set.attachments.entry(endpoint.clone()).or_default();
+                    if !next.contains(alias) {
+                        next.push(Arc::clone(alias));
+                    }
+                }
+                continue;
+            }
+            if let Some(original) = staged_from
+                && (!original.definitions.contains(old)
+                    || !original
+                        .attachments
+                        .get(endpoint)
+                        .is_some_and(|names| names.contains(name)))
+            {
+                continue;
+            }
+            let next = set.attachments.entry(endpoint.clone()).or_default();
+            if next.contains(name) && set.definitions.contains(old) {
+                continue;
+            }
+            let copy = copies.entry(Arc::clone(name)).or_insert_with(|| {
+                let copy = retiring_copy(old, &set.definitions);
+                let alias = Arc::clone(&copy.name);
+                if !set.definitions.contains(&copy) {
+                    set.definitions.push(copy);
+                }
+                alias
+            });
+            if !next.contains(copy) {
+                next.push(Arc::clone(copy));
+            }
+        }
+    }
+    copies
 }
 
 /// The retiring copy of an installed `definition` whose name the candidate

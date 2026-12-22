@@ -229,6 +229,24 @@ impl PreparedDatasetGeneration {
             .collect()
     }
 
+    /// Bind `candidate` to the new contents in handles of their own and
+    /// publish nothing. Chains resolved from it afterwards read the new
+    /// contents, and installed ones keep the prior contents, so a reload
+    /// that also changes policy never runs a chain on the other
+    /// generation's data. Restoring the prior config needs no contents.
+    pub(crate) fn rebind(&mut self, candidate: &mut Config) {
+        self.rollback = DatasetRollback::default();
+        for update in std::mem::take(&mut self.commit).updates {
+            let next = update.handle.successor(update.data);
+            tracing::info!(
+                dataset = %next.name(),
+                generation = next.pin().generation,
+                "dataset content staged in a new handle for the candidate policies"
+            );
+            candidate.policy.dataset_bindings.insert(Arc::new(next));
+        }
+    }
+
     /// Publish the complete prepared batch without yielding to another owner.
     /// Evaluators still pin individual datasets; this is not a global reader
     /// snapshot or a claim that every peer observes the change simultaneously.
@@ -1200,7 +1218,7 @@ impl Config {
                     // reload preflight has passed.
                     self.policy
                         .dataset_bindings
-                        .insert(Arc::new(DatasetHandle::new(name, kind, data)));
+                        .insert(Arc::new(handle.staged(data)));
                 }
                 (Some(handle), Err(reason), DatasetBindMode::Stage) => {
                     // A failed reload read retains the prior snapshot. Defer
@@ -6244,6 +6262,14 @@ pub fn diff_config_with(
         .collect();
 
     let policy = diff_policy(&old.policy, &reload_new.policy);
+    // A candidate loaded on its own holds its own dataset handles. A reload
+    // binds the running ones, so compare the chains it would run.
+    for running in old.policy.dataset_bindings.handles() {
+        let bindings = &mut reload_new.policy.dataset_bindings;
+        if (bindings.get(running.name())).is_some_and(|next| next.kind() == running.kind()) {
+            bindings.insert(Arc::clone(running));
+        }
+    }
     let effective_neighbor_impact =
         compute_effective_neighbor_impact(old, &reload_new, &peer_groups, &policy);
     let blackhole_fib_discard_changed = old.global.install_blackhole_discard

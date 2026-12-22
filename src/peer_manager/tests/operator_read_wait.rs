@@ -1082,7 +1082,7 @@ async fn session_replacement_serves_reads_between_neighbors() {
     }
     let actor = tokio::spawn(async move {
         let _ = manager
-            .apply_peer_reshape_snapshot_classified(targets, None, &mut None, false)
+            .apply_peer_reshape_snapshot_classified(targets, None, false)
             .await;
         Box::pin(manager.run()).await;
     });
@@ -1180,7 +1180,7 @@ async fn hold_time_read_during_replacement_undo(
     let actor = tokio::spawn(async move {
         let _ = outcome_tx.send(
             manager
-                .apply_peer_reshape_snapshot_classified(targets, None, &mut None, false)
+                .apply_peer_reshape_snapshot_classified(targets, None, false)
                 .await,
         );
         Box::pin(manager.run()).await;
@@ -1862,9 +1862,8 @@ fn conditional_reload_toml(hold_time: u16, with_conditional: bool, extra: &str) 
     toml
 }
 
-/// Hold time observed by an operator read queued right as reload unwind
-/// finishes restoring conditional advertisements: 45 when the replacement undo
-/// serves reads, 90 when an earlier unwind failure fences it.
+/// By the time the final gate restore answers (or loses the reply),
+/// replacement undo must already have put back the prior hold time.
 async fn reload_replacement_undo_hold_time(conditional_restore_succeeds: bool) -> Option<u16> {
     let prior = load(&conditional_reload_toml(90, false, ""));
     let candidate = load(&conditional_reload_toml(45, true, FAILING_ADDITION));
@@ -1952,17 +1951,13 @@ async fn reload_replacement_undo_hold_time(conditional_restore_succeeds: bool) -
 }
 
 #[tokio::test(start_paused = true)]
-async fn reload_replacement_undo_fences_reads_after_failed_conditional_restore() {
-    assert_eq!(
-        reload_replacement_undo_hold_time(true).await,
-        Some(45),
-        "clean earlier unwind step keeps replacement undo serving reads"
-    );
-    assert_eq!(
-        reload_replacement_undo_hold_time(false).await,
-        Some(90),
-        "failed earlier unwind step fences replacement undo until unwind finishes"
-    );
+async fn reload_replacement_undo_precedes_conditional_restore() {
+    for acknowledged in [true, false] {
+        assert_eq!(
+            reload_replacement_undo_hold_time(acknowledged).await,
+            Some(90)
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]

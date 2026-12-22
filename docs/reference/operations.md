@@ -855,7 +855,10 @@ What happens:
    failure restores them from memory, the reload reports a clean rejection,
    the candidate file stays on
    disk for correction, and an identical retry re-derives the same plan.
-   Dataset contents move through the stable live handles; an added or
+   Dataset contents normally move in place through the live handles; when a
+   session that reads them also changes its own policy, conditional
+   advertisements or export settings, they arrive with the reinstalled chains
+   instead ([reload matrix](reload-matrix.md#sighup-reload-routes)). An added or
    removed binding rides in the candidate config, so a route-server member
    join or leave with its own datasets applies on SIGHUP and a late failure
    restores the prior binding set with the prior config. A newly declared
