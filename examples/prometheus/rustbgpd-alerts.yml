@@ -517,7 +517,7 @@ groups:
           severity: warning
         annotations:
           summary: "RPKI cache {{ $labels.cache }} lost records on {{ $labels.instance }}"
-          description: "The accepted record count fell by more than 10%. Check rbgp rpki caches and the validator logs."
+          description: "The accepted record count fell by more than 2%. Check rbgp rpki caches and the validator logs."
 
       - alert: RpkiCacheRecordDisagreement
         # Compare only retained sets on the same target. Preserve the smaller

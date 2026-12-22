@@ -491,7 +491,7 @@ impl VrpManager {
     }
 
     /// Observe the retained inventory row and whether its record total is
-    /// still over 10% below the pre-drop count. Called after each accepted
+    /// still over 2% below the pre-drop count. Called after each accepted
     /// full table or delta, even if another cache masks the change in the
     /// union. Flush and expiry report `None, false`; disconnect retains data.
     #[must_use]
@@ -1620,10 +1620,9 @@ mod tests {
             entries: (0..n).map(host).collect(),
             aspa_records: vec![],
         };
-        mgr.apply(full(100)).await;
-        mgr.apply(full(90)).await; // exactly 10%: move the baseline
-        mgr.apply(full(81)).await;
-        mgr.apply(full(72)).await;
+        mgr.apply(full(102)).await;
+        mgr.apply(full(100)).await; // small loss: move the baseline
+        mgr.apply(full(97)).await;
         mgr.handle_enhanced_update(EnhancedVrpUpdate::Disconnected {
             server,
             flush: false,
@@ -1631,20 +1630,19 @@ mod tests {
         .await;
         mgr.handle_enhanced_update(EnhancedVrpUpdate::Connected { server })
             .await;
-        mgr.apply(full(72)).await;
-        mgr.apply(full(73)).await; // within 10% of 81
+        mgr.apply(full(97)).await;
+        mgr.apply(full(98)).await; // exactly 98% of the pre-drop count
         mgr.apply(full(0)).await;
         mgr.apply(VrpUpdate::ServerDown { server }).await;
         mgr.apply(full(1)).await;
         assert_eq!(
             *seen.lock().unwrap(),
             [
+                (Some(102), false),
                 (Some(100), false),
-                (Some(90), false),
-                (Some(81), false),
-                (Some(72), true),
-                (Some(72), true),
-                (Some(73), false),
+                (Some(97), true),
+                (Some(97), true),
+                (Some(98), false),
                 (Some(0), true),
                 (None, false),
                 (Some(1), false),
@@ -2559,7 +2557,7 @@ mod tests {
             accepted_at: Instant::now(),
             expires_at: far_expiry(),
         };
-        mgr.handle_enhanced_update(full(1, 10)).await;
+        mgr.handle_enhanced_update(full(1, 50)).await;
         mgr.handle_enhanced_update(EnhancedVrpUpdate::Disconnected {
             server,
             flush: false,
@@ -2567,8 +2565,8 @@ mod tests {
         .await;
         mgr.handle_enhanced_update(EnhancedVrpUpdate::Connected { server })
             .await;
-        mgr.handle_enhanced_update(full(2, 10)).await;
-        mgr.handle_enhanced_update(full(3, 9)).await; // exactly 10% is not a drop
+        mgr.handle_enhanced_update(full(2, 50)).await;
+        mgr.handle_enhanced_update(full(3, 49)).await; // exactly 2% is not a drop
         mgr.handle_enhanced_update(full(4, 0)).await; // empty, not expired
         mgr.handle_enhanced_update(EnhancedVrpUpdate::Expired { server })
             .await;
@@ -2576,9 +2574,9 @@ mod tests {
         assert_eq!(
             *events.lock().unwrap(),
             [
-                (Some(10), false),
-                (Some(10), false),
-                (Some(9), false),
+                (Some(50), false),
+                (Some(50), false),
+                (Some(49), false),
                 (Some(0), true),
                 (None, false),
                 (Some(1), false),

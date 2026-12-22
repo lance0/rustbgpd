@@ -1220,6 +1220,11 @@ tests:
         values: "300x10"
       - series: 'bgp_rpki_cache_records{cache="a:1",kind="ipv4",instance="edge2"}'
         values: "60 40x6 60x2"
+      # A cache missing AFRINIC from first load is within 10% of its sibling.
+      - series: 'bgp_rpki_cache_records{cache="a:1",kind="ipv4",instance="edge3"}'
+        values: "1023437x10"
+      - series: 'bgp_rpki_cache_records{cache="b:1",kind="ipv4",instance="edge3"}'
+        values: "1055505x10"
       - series: 'bgp_rpki_cache_record_drop{cache="a:1",instance="edge1"}'
         values: "0 1x6 0x2"
       - series: 'bgp_rpki_cache_record_drop{cache="b:1",instance="edge1"}'
@@ -1236,11 +1241,11 @@ tests:
           - exp_labels: {severity: warning, instance: edge1, cache: "a:1"}
             exp_annotations:
               summary: "RPKI cache a:1 lost records on edge1"
-              description: "The accepted record count fell by more than 10%. Check rbgp rpki caches and the validator logs."
+              description: "The accepted record count fell by more than 2%. Check rbgp rpki caches and the validator logs."
           - exp_labels: {severity: warning, instance: edge2, cache: "a:1"}
             exp_annotations:
               summary: "RPKI cache a:1 lost records on edge2"
-              description: "The accepted record count fell by more than 10%. Check rbgp rpki caches and the validator logs."
+              description: "The accepted record count fell by more than 2%. Check rbgp rpki caches and the validator logs."
       - eval_time: 5m
         alertname: RpkiCacheRecordDisagreement
         exp_alerts: []

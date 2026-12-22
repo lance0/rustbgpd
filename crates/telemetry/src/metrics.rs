@@ -3277,7 +3277,7 @@ impl BgpMetrics {
         let rpki_cache_record_drop = IntGaugeVec::new(
             Opts::new(
                 "bgp_rpki_cache_record_drop",
-                "Whether the retained record total is still more than 10% below its value before a large drop",
+                "Whether the retained record total is still more than 2% below its value before a large drop",
             ),
             &["cache"],
         )

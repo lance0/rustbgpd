@@ -2764,6 +2764,9 @@ fn rpki_cache_session_checks(
 /// Compare retained contributions from one scrape, not the merged table.
 fn rpki_cache_record_checks(configured: &[String], metrics: Option<&str>) -> Vec<Check> {
     use crate::commands::control::{rpki_cache_flags, rpki_cache_record_totals};
+    // Match RpkiCacheRecordDisagreement. Different validators can use
+    // different trust anchors; this is not the single-cache drop threshold.
+    const DISAGREEMENT_PERCENT: u128 = 10;
     let Some(metrics) = metrics else {
         return Vec::new();
     };
@@ -2791,11 +2794,11 @@ fn rpki_cache_record_checks(configured: &[String], metrics: Option<&str>) -> Vec
             checks.push(Check {
                 name: format!("rpki.cache.{cache}.record_drop"),
                 status: CheckStatus::Warn,
-                detail: "accepted record count fell by more than 10%; check rbgp rpki caches and the validator logs".to_string(),
+                detail: "accepted record count fell by more than 2%; check rbgp rpki caches and the validator logs".to_string(),
             });
         }
         if let (Some(&count), Some(&max)) = (totals.get(&addr), largest)
-            && crate::record_drop::large_drop(max, count)
+            && count * 100 < max * (100 - DISAGREEMENT_PERCENT)
         {
             checks.push(Check {
                 name: format!("rpki.cache.{cache}.record_disagreement"),
