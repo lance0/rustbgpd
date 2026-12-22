@@ -22,6 +22,7 @@ use rustbgpd_rib::{
 };
 use rustbgpd_telemetry::BgpMetrics;
 use rustbgpd_transport::StateQueryOutcome;
+use rustbgpd_transport::handle::ImportLimits;
 use tokio::sync::oneshot;
 use tracing::{info, warn};
 
@@ -36,6 +37,7 @@ use crate::policy_admin::{
 
 use super::ManagedPeerState;
 use super::conditional::{ConditionalReplyWait, ConditionalRequestError};
+use super::generation::retain_installed_policy;
 use super::retained_dynamic::{ImportEdit, ImportRetry};
 use super::{
     CLEAN_STATE_QUERY_WINDOW, OperatorReadAdmission, PEER_POLICY_UPDATE_TIMEOUT,
@@ -9916,7 +9918,7 @@ impl PeerManager {
                 "peer group {group} vanished from the updated config while hot-applying it"
             )));
         };
-        let mut dynamic_members: Vec<PeerKey> = self
+        let mut dynamic_members: Vec<_> = self
             .peers
             .iter()
             .filter(|(peer_key, managed)| {
@@ -9927,14 +9929,10 @@ impl PeerManager {
                         .is_some_and(|accepted| accepted.peer_group == group)
                     && !seen.contains(*peer_key)
             })
-            .map(|(peer_key, _)| peer_key.clone())
             .collect();
-        dynamic_members.sort();
-        for peer_key in dynamic_members {
-            let Some(managed) = self.peers.get(&peer_key) else {
-                continue;
-            };
-            let prior = Self::removed_peer_config(&peer_key, managed);
+        dynamic_members.sort_unstable_by_key(|(peer, _)| *peer);
+        for (peer_key, managed) in dynamic_members {
+            let prior = Self::removed_peer_config(peer_key, managed);
             // ADR-0112: use the pinned classification even when the OPEN
             // replaced an accept-any range's sentinel with a learned ASN.
             let resolve = |config: &Config, settings| {
@@ -9952,11 +9950,12 @@ impl PeerManager {
             let resolved = resolve(next_config, group_config)?;
             let mut next = Self::peer_manager_config_from_resolved(resolved, false);
             if managed.dynamic_policy_deferred(next_config, true) {
-                // Keep a deferred bound with its import policy. A new,
-                // independent limit edit still applies to the live session.
-                if next.import_policy != prior.import_policy
-                    && super::lifecycle::import_limits(&next)
-                        != super::lifecycle::import_limits(&prior)
+                // Ignore unused RPOL sets against both the running and the
+                // last configured chain. Only a coupled limit must wait.
+                let running_limits = super::lifecycle::import_limits(&prior);
+                retain_installed_policy(prior.import_policy.as_ref(), &mut next.import_policy);
+                if super::lifecycle::import_limits(&next) != running_limits
+                    && next.import_policy != prior.import_policy
                 {
                     let settings = self.current_config.peer_groups.get(group).ok_or_else(|| {
                         CatalogMutationError::internal(format!(
@@ -9964,10 +9963,12 @@ impl PeerManager {
                         ))
                     })?;
                     let previous = resolve(&self.current_config, settings)?;
+                    retain_installed_policy(
+                        previous.import_policy.as_ref(),
+                        &mut next.import_policy,
+                    );
                     if previous.import_policy != next.import_policy
-                        || rustbgpd_transport::handle::ImportLimits::from(
-                            &previous.transport_config,
-                        ) != super::lifecycle::import_limits(&prior)
+                        || ImportLimits::from(&previous.transport_config) != running_limits
                     {
                         super::lifecycle::copy_import_limits(&mut next, &prior);
                     }
