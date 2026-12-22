@@ -551,6 +551,111 @@ fn a_restart_without_long_lived_time_forgets_refused_routes() {
     assert!(kept.is_empty(), "(private, second end, rows): {kept:?}");
 }
 
+/// A second restart deletes the routes the source had not replayed, and the
+/// timer then only promotes the others. The refusal of a deleted route ends
+/// too, for a table of one turn and one of pages.
+#[test]
+fn partial_replay_before_second_restart_retires_deleted_refusal() {
+    let mut failures = vec![];
+    for private in [true, false] {
+        // Rows replayed of rows announced; the client refused the last one.
+        for (refreshed, total) in [(0, 2), (1, 2), (0, 4096), (4095, 4096)] {
+            let mut manager = new_manager();
+            let client_id = peer_v4(client(0));
+            let source = peer_v4(SOURCE);
+            let gone = Prefix::V4(prefix(total - 1));
+            let refused = crate::update::ExactExportKey::Unicast(gone, 0);
+            let encoder = MockExactExportEncoder::accepting(41);
+            encoder.set_profile(41, [refused.clone()]);
+            manager.handle_update(RibUpdate::SetPeerExportEncoder {
+                peer: client_id,
+                session_id: 1,
+                encoder,
+            });
+            let (tx, _out) = mpsc::channel(4096);
+            let mut up = peer_up(client(0), 1, Receives::Winner, tx);
+            let RibUpdate::PeerUp {
+                export_policy,
+                negotiated_llgr_families,
+                ..
+            } = &mut up
+            else {
+                unreachable!()
+            };
+            *export_policy = private.then(super::update_groups::peer_context_chain);
+            *negotiated_llgr_families = ipv4_sendable();
+            manager.handle_update(up);
+            assert_eq!(manager.grouped_member_of(client_id).is_none(), private);
+            for id in [1, 2] {
+                let mut end = pages::then_long_lived();
+                let RibUpdate::PeerGracefulRestart {
+                    session_id,
+                    peer_llgr_families,
+                    ..
+                } = &mut end
+                else {
+                    unreachable!()
+                };
+                *session_id = id;
+                peer_llgr_families[0].forwarding_preserved = true;
+                manager.handle_update(RibUpdate::SetPeerGracefulRestartContext {
+                    peer: source,
+                    session_id: id,
+                    peer_restart_state: id == 2,
+                    peer_gr_helper: true,
+                    peer_restart_time: 60,
+                    peer_gr_families: ipv4_sendable(),
+                    peer_enhanced_refresh: true,
+                    local_llgr_stale_time: 10,
+                    peer_llgr_families: peer_llgr_families.clone(),
+                });
+                let (tx, _source_rx) = mpsc::channel(64);
+                let mut up = peer_up(SOURCE, id, Receives::Winner, tx);
+                if let RibUpdate::PeerUp {
+                    negotiated_llgr_families,
+                    ..
+                } = &mut up
+                {
+                    *negotiated_llgr_families = ipv4_sendable();
+                }
+                manager.handle_update(up);
+                let count = if id == 1 { total } else { refreshed };
+                if count != 0 {
+                    manager.handle_update(received(SOURCE, id, rows(SOURCE, count, 100)));
+                    drain_route_chunks(&mut manager);
+                }
+                assert!(manager.peer_unexportable[&client_id].contains(&refused));
+                assert!(manager.loc_rib.get(&gone).is_some());
+                manager.handle_update(end);
+                drain_source_departure(&mut manager);
+            }
+            assert!(manager.loc_rib.get(&gone).is_none());
+            assert!(manager.ribs[&source].iter_prefix(&gone).next().is_none());
+            let before = manager.retained_stale_count(source);
+            manager.sweep_gr_stale(source);
+            drain_source_departure(&mut manager);
+            assert_eq!(
+                (before, manager.retained_stale_count(source)),
+                (refreshed.into(), refreshed.into())
+            );
+            if refreshed != 0 {
+                assert!(best(&manager, 0).is_llgr_stale);
+            }
+            if manager
+                .peer_unexportable
+                .get(&client_id)
+                .is_some_and(|keys| keys.contains(&refused))
+            {
+                failures.push((private, refreshed, total));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "dead refusal after timer (private, replayed, rows): {failures:?}"
+    );
+}
+
 /// A restart timer that only promotes routes keeps every prefix, also when a
 /// client's best path moves to a backup, so it reads no client's refusals.
 #[test]

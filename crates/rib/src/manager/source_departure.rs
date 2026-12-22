@@ -224,6 +224,13 @@ impl SourceDeparture {
         }
     }
 
+    /// A retention that deleted no route, so it ends no client's refusal.
+    fn kept_every_route(&self) -> bool {
+        self.retention
+            .as_ref()
+            .is_some_and(|pages| self.retired_prefixes.is_empty() && !pages.source_left_any())
+    }
+
     /// Whether some of the source's prefixes have not been selected yet.
     fn input_pending(&self) -> bool {
         self.detached.is_some() || self.retention.as_ref().is_some_and(|work| !work.done)
@@ -821,7 +828,7 @@ impl RibManager {
             }
             let (source, private_only, had_input) =
                 (work.source, work.private_only, work.had_input);
-            let retained = work.retention.is_some();
+            let kept_all = work.kept_every_route();
             let after = work.after.take();
             self.source_departure = None;
             // The last admitted export can release the final strong reference
@@ -837,8 +844,7 @@ impl RibManager {
             } else {
                 super::with_executor_handoff(|| {
                     self.with_replacement_readiness(|manager| {
-                        // The sweep that ends a retention prunes for it.
-                        if !retained {
+                        if !kept_all {
                             manager.prune_exact_export_rejections();
                         }
                         manager.begin_peer_attribute_gc_round();
