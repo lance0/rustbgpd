@@ -5334,6 +5334,9 @@ message EvpnRouteEntry {
   // restart stale phase.
   // Live in advertised views: page_version does not fence this flag.
   bool llgr_stale = 20;
+  // Interface of the scoped (IPv6 link-local) neighbor named by peer_address;
+  // empty for a numbered neighbor.
+  string peer_interface = 21;
 }
 
 // Explicit wildcard or exact host address; never inferred from originator AF.
@@ -5471,6 +5474,9 @@ message ExplainEvpnRouteResponse {
   // Present only when an explicit companion was requested. Primary provenance
   // is in received, best, or export.advertised according to this view's scope.
   ExplainSrv6Argument srv6_argument = 11;
+  // Interface of the scoped (IPv6 link-local) neighbor named by received_from;
+  // empty for a numbered or absent one.
+  string received_from_interface = 12;
 }
 
 enum Srv6ArgumentStatus {
@@ -5498,6 +5504,9 @@ message ExplainSrv6Argument {
   // egress identity is not established by retained peer/RD/next-hop metadata.
   // The caller must select the applicable same-egress Ethernet Segment route.
   string association = 8;
+  // Interface of the scoped (IPv6 link-local) neighbor named by scope_peer;
+  // empty for a numbered or absent one.
+  string scope_peer_interface = 9;
 }
 
 message ExplainEvpnExport {
@@ -5512,6 +5521,9 @@ message ExplainEvpnExport {
   EvpnRouteEntry advertised = 7;
   bool already_advertised = 8;
   bool outbound_dirty = 9;
+  // Interface of the scoped (IPv6 link-local) neighbor named by peer_address;
+  // empty for a numbered neighbor.
+  string peer_interface = 10;
 }
 
 // BGP-LS route entry in the RIB (RFC 9552). The route identity stays opaque:

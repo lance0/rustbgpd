@@ -2056,6 +2056,9 @@ pub struct ExplainSrv6Argument {
 /// Bounded exact-key EVPN selection and optional export snapshot.
 #[derive(Debug, Clone)]
 pub struct ExplainEvpnRoute {
+    /// The peer table as of this reply, for rendering its handles after the
+    /// RIB moves on.
+    pub peer_scope: PeerScope,
     pub key: EvpnRouteKey,
     pub received_from: Option<PeerId>,
     /// Retained accepted source route; absence is not import-rejection history.

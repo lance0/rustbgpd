@@ -367,6 +367,9 @@ neighbor; the interface is empty for a numbered neighbor:
 | `Route` (received, best, advertised and explain rows) | `peer_interface` |
 | `RouteEvent` | `peer_interface`, `previous_peer_interface`, `target_peer_interface` |
 | `EvpnRouteEvent` | `peer_interface`, `previous_peer_interface` |
+| `EvpnRouteEntry` (listed, explained and event rows), `ExplainEvpnExport` | `peer_interface` |
+| `ExplainEvpnRouteResponse` | `received_from_interface` (beside `received_from`) |
+| `ExplainSrv6Argument` | `scope_peer_interface` (beside `scope_peer`) |
 | `RouteSourceIdentity` | `peer_interface` |
 | `ExplainAdvertisedRouteResponse` | `peer_interface` (target), `route_peer_interface` (selected route's source) |
 | `OrrExplainCandidate` | `peer_interface` |
@@ -406,7 +409,10 @@ link-local address keep their counters under their own scope.
 EVPN route events retain both peers' interfaces when recorded, including after
 a neighbor moves or is deleted. Scoped event filters match that recorded
 identity; dataplane and BFD filters use the interface in their payload.
-EVPN, VPN, labeled, RTC, BGP-LS and FlowSpec route entries still report a bare
+EVPN route rows and explanations report the neighbor's address and interface
+as of the RIB read that built the reply; the rows in an EVPN route event carry
+the event's recorded pair.
+VPN, labeled, RTC, BGP-LS and FlowSpec route entries still report a bare
 address with no interface. Those entries do not distinguish neighbors sharing
 an address; use a scoped peer view when selecting one neighbor.
 
@@ -3353,7 +3359,9 @@ dry run through the shared export staging path, using **installed `best`**.
 `export.staged` is the post-policy candidate that clears that path, while
 `export.advertised` is the **committed local Adj-RIB-Out** route for the
 requested destination. Each route's `peer_address` remains its source;
-`export.peer_address` names the destination. A missing outbound session is
+`export.peer_address` names the destination. `rbgp` prints a link-local
+neighbor with its interface, as `fe80::1%eth0`; in the RPC the interface is a
+[separate field](#scoped-neighbor-identity). A missing outbound session is
 reported as a stopping `destination_unavailable` gate.
 
 `already_advertised` means staging found an identical committed route and

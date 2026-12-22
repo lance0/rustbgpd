@@ -247,3 +247,106 @@ fn an_explanation_held_across_a_rebind_keeps_its_endpoints() {
     assert_eq!(response.peer_address, "fe80::1");
     assert!(moving.release());
 }
+
+/// EVPN rows and every neighbor an EVPN explanation names tell two neighbors
+/// on one link-local address apart, as of the RIB turn that built the reply.
+#[tokio::test]
+async fn evpn_replies_name_the_interface_of_link_local_neighbors() {
+    let (tx, rx) = mpsc::channel(8);
+    let manager = rustbgpd_rib::RibManager::new(
+        rx,
+        mpsc::channel(1).1,
+        None,
+        None,
+        rustbgpd_telemetry::BgpMetrics::new(),
+    );
+    let actor = tokio::spawn(manager.run());
+    let peers = [neighbor("fe80::1", "eth0"), neighbor("fe80::1", "eth1")];
+    let shared = non_unicast_routes("192.0.2.9".parse().unwrap()).0;
+    let mut outbound = Vec::new();
+    for (session_id, peer) in (1..).zip(peers) {
+        outbound.push(super::family_pages::register_peer(&tx, peer, session_id).await);
+        tx.send(RibUpdate::RoutesReceived {
+            session_id,
+            peer,
+            announced: vec![],
+            withdrawn: vec![],
+            flowspec_announced: vec![],
+            flowspec_withdrawn: vec![],
+            evpn_announced: vec![EvpnRibRoute {
+                peer,
+                ..shared.clone()
+            }],
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        })
+        .await
+        .unwrap();
+    }
+
+    let (reply, held) = tokio::sync::oneshot::channel();
+    tx.send(RibUpdate::ExplainEvpnRoute {
+        key: shared.key(),
+        received_from: Some(peers[1]),
+        advertised_to: Some(peers[0]),
+        srv6_argument_companion: None,
+        reply,
+    })
+    .await
+    .unwrap();
+    let mut held = held.await.unwrap();
+    held.srv6_argument = Some(rustbgpd_rib::update::ExplainSrv6Argument {
+        companion_key: shared.key(),
+        companion: held.received.clone(),
+        scope: RouteQueryScope::Received {
+            peer: Some(peers[1]),
+        },
+        status: rustbgpd_rib::update::Srv6ArgumentStatus::Unavailable,
+        detail: String::new(),
+        sid: None,
+        association: "caller_selected",
+    });
+    let best = RibService::new(tx.clone())
+        .list_best_evpn_routes(Request::new(proto::ListBestEvpnRoutesRequest::default()))
+        .await
+        .unwrap()
+        .into_inner();
+    let source =
+        |route: &proto::EvpnRouteEntry| (route.peer_address.clone(), route.peer_interface.clone());
+    let scoped = |interface: &str| ("fe80::1".to_string(), interface.to_string());
+    assert_eq!(
+        best.routes.iter().map(source).collect::<Vec<_>>(),
+        [scoped("eth0")]
+    );
+    let row = evpn_route_to_proto_in(held.received.as_ref().unwrap(), &PeerScope::capture());
+    assert_eq!(source(&row), scoped("eth1"));
+    let numbered = evpn_route_to_proto_in(&shared, &PeerScope::capture());
+    assert_eq!(source(&numbered), ("192.0.2.9".into(), String::new()));
+
+    // The reply keeps its own turn's endpoints when a neighbor moves.
+    assert!(peers[1].rebind(rustbgpd_rib::PeerEndpoint::new(
+        "fe80::9".parse().unwrap(),
+        Some("eth9")
+    )));
+    let response = explain_evpn_to_proto(held, proto::EvpnRouteSelector::default(), None);
+    assert_eq!(
+        (response.received_from, response.received_from_interface),
+        scoped("eth1")
+    );
+    assert_eq!(source(&response.received.unwrap()), scoped("eth1"));
+    assert_eq!(source(&response.compared.unwrap()), scoped("eth1"));
+    assert_eq!(source(&response.best.unwrap()), scoped("eth0"));
+    assert_eq!(source(&response.selection_best.unwrap()), scoped("eth0"));
+    let export = response.export.unwrap();
+    assert_eq!((export.peer_address, export.peer_interface), scoped("eth0"));
+    let argument = response.srv6_argument.unwrap();
+    assert_eq!(
+        (argument.scope_peer, argument.scope_peer_interface),
+        scoped("eth1")
+    );
+    assert_eq!(source(&argument.companion.unwrap()), scoped("eth1"));
+
+    drop(tx);
+    actor.await.unwrap();
+    assert!(peers[0].release() && peers[1].release());
+}

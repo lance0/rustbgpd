@@ -1536,48 +1536,7 @@ impl RustbgpdMcp {
                 srv6_argument_companion: None,
             }))
             .await?;
-
-        let received = response.received.as_ref().map(evpn_route_line);
-        Ok(Json(ExplainEvpnRouteResult {
-            selection_note: selection_note(
-                response.selection_deferred,
-                response.selection_best.is_some(),
-            ),
-            received_note: received_note(&response.received_from, received.is_some()),
-            best: response.best.as_ref().map(evpn_route_line),
-            selection_best: response.selection_best.as_ref().map(evpn_route_line),
-            compared: response.compared.as_ref().map(evpn_route_line),
-            candidate_count: response.candidate_count,
-            selection_reason: response.selection_reason.map(|reason| ReasonLine {
-                code: reason.code,
-                message: reason.message,
-            }),
-            selection_deferred: response.selection_deferred,
-            received_from: response.received_from,
-            received,
-            export: response.export.map(|export| {
-                let gates = gate_ladder(&export.gates);
-                EvpnExportResult {
-                    peer_address: export.peer_address,
-                    decision: decision_label(export.decision),
-                    stopped_at_gate: stopped_at_gate(&gates),
-                    gates,
-                    reasons: export
-                        .reasons
-                        .into_iter()
-                        .map(|reason| ReasonLine {
-                            code: reason.code,
-                            message: reason.message,
-                        })
-                        .collect(),
-                    modifications: render_modifications(export.modifications.as_ref()),
-                    staged: export.staged.as_ref().map(evpn_route_line),
-                    advertised: export.advertised.as_ref().map(evpn_route_line),
-                    already_advertised: export.already_advertised,
-                    outbound_dirty: export.outbound_dirty,
-                }
-            }),
-        }))
+        Ok(Json(explain_evpn_route_result(response)))
     }
 }
 
@@ -2053,6 +2012,52 @@ fn list_rejected_result(
     }
 }
 
+fn explain_evpn_route_result(response: proto::ExplainEvpnRouteResponse) -> ExplainEvpnRouteResult {
+    let received = response.received.as_ref().map(evpn_route_line);
+    let received_from =
+        scoped_peer_address(&response.received_from, &response.received_from_interface);
+    ExplainEvpnRouteResult {
+        selection_note: selection_note(
+            response.selection_deferred,
+            response.selection_best.is_some(),
+        ),
+        received_note: received_note(&received_from, received.is_some()),
+        best: response.best.as_ref().map(evpn_route_line),
+        selection_best: response.selection_best.as_ref().map(evpn_route_line),
+        compared: response.compared.as_ref().map(evpn_route_line),
+        candidate_count: response.candidate_count,
+        selection_reason: response.selection_reason.map(|reason| ReasonLine {
+            code: reason.code,
+            message: reason.message,
+        }),
+        selection_deferred: response.selection_deferred,
+        received_from,
+        received,
+        export: response.export.map(|export| {
+            let gates = gate_ladder(&export.gates);
+            EvpnExportResult {
+                peer_address: scoped_peer_address(&export.peer_address, &export.peer_interface),
+                decision: decision_label(export.decision),
+                stopped_at_gate: stopped_at_gate(&gates),
+                gates,
+                reasons: export
+                    .reasons
+                    .into_iter()
+                    .map(|reason| ReasonLine {
+                        code: reason.code,
+                        message: reason.message,
+                    })
+                    .collect(),
+                modifications: render_modifications(export.modifications.as_ref()),
+                staged: export.staged.as_ref().map(evpn_route_line),
+                advertised: export.advertised.as_ref().map(evpn_route_line),
+                already_advertised: export.already_advertised,
+                outbound_dirty: export.outbound_dirty,
+            }
+        }),
+    }
+}
+
 fn evpn_route_line(entry: &proto::EvpnRouteEntry) -> EvpnRouteLine {
     EvpnRouteLine {
         route_type: entry.route_type,
@@ -2063,7 +2068,7 @@ fn evpn_route_line(entry: &proto::EvpnRouteEntry) -> EvpnRouteLine {
         ip: entry.ip.clone(),
         prefix: entry.prefix.clone(),
         next_hop: entry.next_hop.clone(),
-        peer_address: entry.peer_address.clone(),
+        peer_address: scoped_peer_address(&entry.peer_address, &entry.peer_interface),
         as_path: render_as_path(&entry.as_path),
         label: entry.label,
     }
@@ -2352,20 +2357,43 @@ mod tests {
             assert!(rejected.retention_note.contains("retention is disabled"));
             assert!(rejected.routes.is_empty());
         }
-        // EVPN entries already carry a scoped address in the upstream response.
-        for peer in ["fe80::1%eth0", "fe80::1%eth1", "192.0.2.1", ""] {
-            assert_eq!(
-                evpn_route_line(&proto::EvpnRouteEntry {
-                    peer_address: peer.into(),
-                    ..Default::default()
-                })
-                .peer_address,
-                peer
-            );
-        }
         assert_eq!(scoped_peer_address("192.0.2.1", ""), "192.0.2.1");
         assert_eq!(scoped_peer_address("", "eth0"), "");
         assert_eq!(scoped_peer_address("fe80::1%eth0", "eth0"), "fe80::1%eth0");
+    }
+
+    #[test]
+    fn evpn_explain_keeps_same_address_neighbors_distinct() {
+        // The daemon sends a bare address and its interface beside it.
+        let source = |peer: &str, interface: &str| {
+            Some(proto::EvpnRouteEntry {
+                peer_address: peer.into(),
+                peer_interface: interface.into(),
+                ..Default::default()
+            })
+        };
+        let evpn = explain_evpn_route_result(proto::ExplainEvpnRouteResponse {
+            received_from: "fe80::1".into(),
+            received_from_interface: "eth1".into(),
+            received: source("fe80::1", "eth1"),
+            best: source("fe80::1", "eth0"),
+            compared: source("192.0.2.1", ""),
+            export: Some(proto::ExplainEvpnExport {
+                peer_address: "fe80::1".into(),
+                peer_interface: "eth2".into(),
+                advertised: source("fe80::1", "eth0"),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert_eq!(evpn.received_from, "fe80::1%eth1");
+        assert!(evpn.received_note.contains("fe80::1%eth1"));
+        assert_eq!(evpn.received.unwrap().peer_address, "fe80::1%eth1");
+        assert_eq!(evpn.best.unwrap().peer_address, "fe80::1%eth0");
+        assert_eq!(evpn.compared.unwrap().peer_address, "192.0.2.1");
+        let export = evpn.export.unwrap();
+        assert_eq!(export.peer_address, "fe80::1%eth2");
+        assert_eq!(export.advertised.unwrap().peer_address, "fe80::1%eth0");
     }
 
     #[test]
