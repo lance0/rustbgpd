@@ -594,6 +594,7 @@ fn evpn_runtime_diff_uses_only_the_domain_plan_shape_classifier() {
     );
     let helpers: Vec<_> = source
         .lines()
+        .map(|line| line.strip_prefix("pub(crate) ").unwrap_or(line))
         .filter_map(|line| line.strip_prefix("fn evpn_runtime_"))
         .map(|signature| signature.split(['(', '<']).next().unwrap())
         .collect();
@@ -666,6 +667,25 @@ local_vtep_ip = "10.0.0.100"
         same.evpn_runtime_change_class,
         EvpnRuntimeChangeClass::Unchanged
     );
+}
+
+#[test]
+fn evpn_instance_reordering_is_not_a_change() {
+    let row = |vni: u32| {
+        format!(
+            "[[evpn_instances]]\nvni = {vni}\nrd = \"10.0.0.100:{vni}\"\n\
+             route_targets = [\"65000:{vni}\"]\nlocal_vtep_ip = \"10.0.0.100\"\n"
+        )
+    };
+    let old = parse(&evpn_toml_with(&format!("{}{}", row(100), row(200)))).unwrap();
+    let new = parse(&evpn_toml_with(&format!("{}{}", row(200), row(100)))).unwrap();
+    let diff = diff_config(&old, &new);
+    assert!(!diff.evpn_instances_changed);
+    assert_eq!(
+        diff.evpn_runtime_change_class,
+        EvpnRuntimeChangeClass::Unchanged
+    );
+    assert!(!diff.has_any_changes());
 }
 
 #[test]
