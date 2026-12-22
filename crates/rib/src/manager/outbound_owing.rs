@@ -59,7 +59,8 @@
 //! the drain, the list trim and its cap, the settle check, an absorption
 //! (refused as for capacity) and the shutdown flush all see no cursor. The
 //! flush compares the rows such a receiver was sent instead
-//! ([`RibManager::evicted_close_flush`]).
+//! ([`RibManager::sent_close_flush`]). For `R` the same comparison
+//! covers only `FlowSpec`: changes can bypass even a live cursor.
 //!
 //! | Event | `K`/`C` | `W` | `D` |
 //! | --- | --- | --- | --- |
@@ -3710,19 +3711,39 @@ impl RibManager {
         // An eviction drops the whole record of a receiver outside a group.
         let mut peers = self.owing_peers.clone();
         peers.extend(&self.owed_row_evicted);
+        peers.extend(&self.dirty_peers);
         for peer in peers {
             self.fence_owing(peer);
-            let refused = if self.owed_row_evicted.contains(&peer) {
-                self.evicted_close_flush(peer)
+            if self.outbound_channel_gone(peer) {
+                self.drop_gone_dirty_peer(peer);
+                continue;
+            }
+            let evicted = self.owed_row_evicted.contains(&peer);
+            let dirty = self.dirty_peers.contains(&peer);
+            let refused = if evicted || dirty {
+                self.sent_close_flush(peer, evicted, dirty)
             } else {
                 0
             };
+            if !evicted && self.owing(peer).is_none() {
+                // No recorded debt to release, including marker holds.
+                continue;
+            }
             for family in OwedFamily::ALL {
                 let Some(owing) = self.owing(peer) else {
                     break;
                 };
-                if !owing.owes(family) || refused & family.bit() != 0 {
+                // A dirty peer's FlowSpec cursor can predate the missed
+                // change. The sent-row pass already covered every withdrawal;
+                // leave announcements and their markers behind the resync.
+                if (dirty && family.is_flowspec())
+                    || !owing.owes(family)
+                    || refused & family.bit() != 0
+                {
                     continue;
+                }
+                if self.close_flush_has_no_room(peer) {
+                    break;
                 }
                 // A cursor's remainder is flushed with the set and stays
                 // behind the cursor, which does not move.
@@ -3767,19 +3788,19 @@ impl RibManager {
         }
     }
 
-    /// The close flush of a receiver the cap evicted: its debt is gone and
-    /// the resync tick will not rebuild it, so compare the rows it was sent
-    /// with current state. A withdrawal can only be owed for one of those.
-    /// All its `FlowSpec` rules are read, since a rule kept across a restart
-    /// still filters traffic. Any other table is walked only up to
-    /// [`OWED_ROWS_SLACK`] rows, all its families counted, so a full table
-    /// never holds up shutdown. Each family has its own envelope, `FlowSpec`
-    /// first: one that is refused, as under a selection hold, stops no other.
+    /// The resync tick may never run. Compare what the receiver was sent
+    /// with current state: only those rows can need a withdrawal. A dirty
+    /// receiver can miss a `FlowSpec` change without recording debt, and
+    /// a rule kept across a restart still filters traffic. Only an eviction
+    /// extends the comparison to other tables, and then only up to
+    /// [`OWED_ROWS_SLACK`] live rows, all its families counted. Each
+    /// family has its own envelope, `FlowSpec` first: one that is refused,
+    /// as under a selection hold, stops no other.
     /// During a unicast release a missing winner is no reason to withdraw:
     /// the pass skips the unicast envelope because a receiver evicted outside
     /// a group is dirty. Returns the families refused, as [`OwedFamily::bit`]s:
     /// all of them once the channel has no room.
-    fn evicted_close_flush(&mut self, peer: PeerId) -> u16 {
+    fn sent_close_flush(&mut self, peer: PeerId, evicted: bool, dirty: bool) -> u16 {
         /// The families of each Adj-RIB-Out table, `IPv4` before `IPv6`.
         const TABLES: [&[OwedFamily]; 5] = [
             &[
@@ -3793,12 +3814,21 @@ impl RibManager {
             &[OwedFamily::VPNV4, OwedFamily::VPNV6],
             &[OwedFamily::EVPN],
         ];
-        if self.outbound_channel_gone(peer) {
-            self.drop_gone_dirty_peer(peer);
-            return u16::MAX;
-        }
         let mut refused = 0;
-        for table in TABLES {
+        let tables = if evicted { &TABLES[..] } else { &TABLES[..1] };
+        for &table in tables {
+            // Only a still-clean member kept tracking private FlowSpec
+            // changes after eviction. A missing record proves nothing.
+            if table[0].is_flowspec()
+                && !dirty
+                && !self.force_outbound_peers.contains(&peer)
+                && self.grouped_member_of(peer).is_some()
+                && self
+                    .owing(peer)
+                    .is_some_and(|owing| !table.iter().any(|&f| owing.owes(f)))
+            {
+                continue;
+            }
             // One owner holds the whole table.
             if !self.owing_family_in_scope(peer, table[0]) {
                 continue;

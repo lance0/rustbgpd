@@ -10,6 +10,8 @@ use std::collections::HashSet;
 
 const DISCARDED: &str = "bgp_vpn_flowspec_nlri_discarded_total";
 
+mod shutdown;
+
 /// The next message the peer receives. A missing message fails the test
 /// instead of leaving it waiting forever.
 async fn read_message(server: &mut tokio::net::TcpStream) -> Message {
