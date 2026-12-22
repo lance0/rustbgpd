@@ -3069,6 +3069,14 @@ impl InMemoryHandle {
             .insert_bridge_port_with_flags(name, ifindex, state, flood_flags);
     }
 
+    /// Move a staged bridge port to the bridge with this ifindex.
+    pub fn set_bridge_port_bridge(&self, name: &str, bridge: u32) {
+        let mut state = self.state.lock().expect("poisoned");
+        if let Some(port) = state.kernel.bridge_ports.get_mut(name) {
+            port.bridge = bridge;
+        }
+    }
+
     /// Remove one named bridge port from the fake kernel's link
     /// inventory, as when the link is deleted.
     pub fn remove_bridge_port(&self, name: &str) {
