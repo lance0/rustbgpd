@@ -8,4 +8,6 @@
   eight replays at once, each for at most five seconds after acceptance.
   A peer's ROUTE-REFRESH waits for the resend. If `replay-out` is refused
   during the resend, retry it afterwards. On shutdown the daemon tries to
-  queue pending withdrawals without finishing the resend.
+  queue pending withdrawals, including routes that no longer fit after
+  adding the shutdown community, without finishing the resend. Direct
+  refreshes leave room for a new session's first table.

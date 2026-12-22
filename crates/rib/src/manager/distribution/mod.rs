@@ -755,6 +755,12 @@ impl OutboundCommitBatch<'_> {
         self.shared_withdraw.as_deref().unwrap_or(&self.withdraw)
     }
 
+    /// O(1): the batch withdraws nothing and announces only keys the member
+    /// already holds, so only an exact-export overlay change is visible.
+    pub(in crate::manager) fn replay_page_unchanged(&self, prior_len: usize) -> bool {
+        self.unicast_withdrawals().is_empty() && self.unicast.announce.len() == prior_len
+    }
+
     pub(in crate::manager) fn retire_with(
         &mut self,
         checkpoint: &mut impl FnMut(),

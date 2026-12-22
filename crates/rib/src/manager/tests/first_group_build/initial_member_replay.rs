@@ -780,8 +780,11 @@ async fn shutdown_during_a_paced_member_replay() {
                             .get("initial_member_replay_visits")
                             .copied()
                             .unwrap_or(0),
-                        1_024,
-                        "rows={rows} {signal:?}: one resync page"
+                        match signal {
+                            ShutdownSignal::ChannelClose => crate::loc_rib::REGISTRATION_PAGE_SIZE,
+                            ShutdownSignal::BeginClose => 0,
+                        },
+                        "rows={rows} {signal:?}: no resync page after BeginClose"
                     ),
                     _ => {
                         let walked = end

@@ -1,3 +1,6 @@
+mod family;
+mod version;
+
 use super::*;
 use std::future::{Future, poll_fn};
 use tokio::sync::oneshot::error::TryRecvError;
@@ -289,14 +292,14 @@ fn paced_policy_move_keeps_the_pacing_signal() {
 }
 
 // A dropped pacing receiver (the daemon timeout) cannot cancel the job.
-// Several slow writers still leave room for healthy clients to page.
+// Even a full cohort of stalled refresh writers must leave a join slot.
 #[test]
-fn stalled_refreshes_only_force_one_turn_at_the_replay_cap() {
+fn stalled_refreshes_leave_room_for_a_new_session() {
     use crate::manager::peer_lifecycle::MAX_JOIN_COHORT;
     let cap = u8::try_from(MAX_JOIN_COHORT).unwrap();
     let (mut m, _tx, expected) = fixture(1024);
     m.first_group_build_min_routes = usize::MAX;
-    let mut feeds: Vec<_> = (1..=cap + 1)
+    let mut feeds: Vec<_> = (1..=cap)
         .map(|i| {
             let mut rx = join(&mut m, receiver(i), 1, &DUAL);
             while rx.try_recv().is_ok() {}
@@ -309,17 +312,46 @@ fn stalled_refreshes_only_force_one_turn_at_the_replay_cap() {
     for i in 1..=cap {
         let peer = receiver(i);
         drop(request(&mut m, peer));
-        held.push(first_page(&mut m, &mut feeds[usize::from(i - 1)]));
-        m.advance_pending_initial_registration();
-        assert!(m.is_initial_member_replay(peer));
+        let feed = &mut feeds[usize::from(i - 1)];
+        if m.is_initial_member_replay(peer) {
+            held.push(first_page(&mut m, feed));
+            m.advance_pending_initial_registration();
+        } else {
+            held.push(feed.try_recv().unwrap());
+        }
     }
-    assert_eq!(whole_table_units(&m), before);
-    let mut done = request(&mut m, receiver(cap + 1));
-    assert_eq!(done.try_recv(), Err(TryRecvError::Closed));
-    assert_eq!(
-        feeds.last_mut().unwrap().try_recv().unwrap().announce.len(),
-        expected.len()
+    let mut remaining = expected;
+    let total = remaining.len();
+    let mut ends = Vec::new();
+    let before_join = whole_table_units(&m);
+    let mut joining = join(&mut m, receiver(cap + 1), 1, &DUAL);
+    for _ in 0..64 {
+        m.wake_initial_member_replay();
+        m.advance_pending_initial_registration();
+        while let Ok(page) = joining.try_recv() {
+            assert!(page.announce.len() <= REGISTRATION_PAGE_SIZE);
+            for row in page.announce.iter() {
+                assert_eq!(
+                    remaining.remove(&row.prefix),
+                    Some((row.peer, row.local_pref()))
+                );
+            }
+            ends.extend(page.end_of_rib);
+        }
+        if ends.len() == DUAL.len() {
+            break;
+        }
+    }
+    assert_eq!(remaining.len(), 0, "join waited behind stalled writers");
+    assert_eq!(ends, DUAL);
+    assert_eq!(whole_table_units(&m), before_join);
+    assert_eq!(before_join[1..], before[1..]);
+    assert!(
+        held[..held.len() - 1]
+            .iter()
+            .all(|page| page.announce.len() <= REGISTRATION_PAGE_SIZE)
     );
+    assert_eq!(held.last().unwrap().announce.len(), total);
     assert_paced_fallbacks(&m.metrics, &[("grouped_resync", "replay_cap", 1.0)]);
     let first = held.swap_remove(0).announce.len();
     let mut sent = first;
@@ -330,8 +362,27 @@ fn stalled_refreshes_only_force_one_turn_at_the_replay_cap() {
             sent += page.announce.len();
         }
     }
-    assert_eq!(sent, expected.len());
+    assert_eq!(sent, total);
     assert!(!m.is_initial_member_replay(receiver(1)));
+}
+
+#[test]
+fn direct_refresh_leaves_proof_room_for_a_join() {
+    use crate::manager::update_groups::admitted_recovery::PEER_LIMIT_BYTES;
+    let (mut m, _tx, mut rx, expected) = settled(2);
+    let peer = receiver(1);
+    // Room for this capture but less than one full peer charge afterwards.
+    let ledger = &mut m.pending_group_admitted;
+    ledger.set_test_daemon_limit(ledger.bytes() + PEER_LIMIT_BYTES + 4096);
+    assert!(ledger.has_full_replay_room());
+    let mut done = request(&mut m, peer);
+    assert_eq!(done.try_recv(), Err(TryRecvError::Closed));
+    let held = rx.try_recv().unwrap();
+    assert_eq!(held.announce.len(), expected.len());
+    assert!(!m.is_initial_member_replay(peer));
+    assert!(m.pending_group_admitted.has_full_replay_room());
+    assert!(!m.pending_group_admitted.contains_key(&peer));
+    assert_paced_fallbacks(&m.metrics, &[("grouped_resync", "proof_budget", 1.0)]);
 }
 
 #[derive(Clone, Copy)]
@@ -345,7 +396,7 @@ fn close_during_force(at: CloseAt) {
     let (mut m, _tx, mut rx, expected) = settled(12);
     m.initial_member_replays.min_routes = None;
     let peer = receiver(1);
-    let _done = request(&mut m, peer);
+    let mut done = request(&mut m, peer);
     // Keep the first envelope's latch live. There is room behind it.
     let page = matches!(at, CloseAt::Mid).then(|| first_page(&mut m, &mut rx));
     if matches!(at, CloseAt::Sweep) {
@@ -396,6 +447,14 @@ fn close_during_force(at: CloseAt) {
         gone,
         keys.into_iter().map(|key| (key, 0)).collect::<Vec<_>>()
     );
+    // Credit returns while the daemon is still draining other work.
+    drop(page);
+    for _ in 0..128 {
+        m.wake_initial_member_replay();
+        m.advance_pending_initial_registration();
+        assert!(rx.is_empty(), "resend continued after BeginClose");
+    }
+    assert_eq!(done.try_recv(), Err(TryRecvError::Closed));
 }
 
 #[test]

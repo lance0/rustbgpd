@@ -125,7 +125,7 @@ async fn first_marked_page(
     pending
 }
 
-async fn run(limited: bool) -> Vec<Delta> {
+async fn seeded(limited: bool) -> (RibManager, Member, PeerId, Delta) {
     let (primary, rx) = mpsc::channel(32);
     let (_query, queries) = mpsc::channel(8);
     let mut manager = RibManager::new(rx, queries, None, None, BgpMetrics::new());
@@ -160,6 +160,28 @@ async fn run(limited: bool) -> Vec<Delta> {
     assert_eq!(initial.announce.len(), ROWS as usize + 1);
     assert!(initial.announce.contains_key(&v4_prefix(0)));
     check_marker(&initial, false);
+    (manager, member, peer, initial)
+}
+
+#[tokio::test]
+async fn close_before_page_one_withdraws_the_newly_oversized_route() {
+    let (mut manager, mut member, peer, _) = Box::pin(seeded(false)).await;
+    toggle(&mut member, true).await;
+    let mut done = refresh(&mut manager, peer);
+    assert_eq!(done.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+    assert!(member.exports.is_empty());
+    let (reply, mut closed) = oneshot::channel();
+    manager.bench_timed_update(RibUpdate::BeginClose { reply });
+    closed.try_recv().unwrap();
+    let delta = member.read_delta().await;
+    assert_eq!(delta.withdraw, BTreeSet::from([v4_prefix(0)]));
+    assert!(delta.announce.is_empty());
+    assert_eq!(done.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+    assert!(!manager.bench_step_refresh_work());
+}
+
+async fn run(limited: bool) -> Vec<Delta> {
+    let (mut manager, mut member, peer, initial) = Box::pin(seeded(limited)).await;
     let mut phases = Vec::new();
     for (enabled, interrupt) in [(true, false), (false, false), (false, true)] {
         // Clear GSHUT while the first replay is still pending. A continuation
