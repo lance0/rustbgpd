@@ -1093,6 +1093,8 @@ struct ActorState {
     /// Same fingerprint-equality semantics as the BUM map: a new
     /// desired state for the same ifindex clears the suppression.
     ac_gate_permanent_failures: BTreeMap<u32, DataplaneOp>,
+    /// When refused port writes were last let through once more.
+    last_port_refusal_retry: Option<Instant>,
     /// AC ports whose last `SetAcPortState` returned `Unconfirmed`. Port
     /// identity lives in `last_ac_gate_managed`, which keeps them as blocked.
     ac_gate_unconfirmed: BTreeSet<u32>,
@@ -1477,6 +1479,7 @@ impl ActorState {
             hidden_ports: HiddenPorts::default(),
             ac_gate_retry: RetrySchedule::new(),
             ac_gate_permanent_failures: BTreeMap::new(),
+            last_port_refusal_retry: None,
             ac_gate_unconfirmed: BTreeSet::new(),
             last_drain_ports: PortDrainOutcome::Clean,
             last_ac_gate_managed: BTreeMap::new(),
@@ -2759,6 +2762,21 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     | DataplaneOp::RemoveManagedVlanUpper { .. }
             )
         });
+        // The kernel may take now what it refused for good before: a port that
+        // left and rejoined its bridge between two link lists looks the same.
+        // So a refused port write runs once more every `periodic_dump`.
+        if !snapshot.link_dump_incomplete
+            && drift_check_due(
+                self.state.last_port_refusal_retry,
+                pass_started,
+                self.config.periodic_dump,
+                from_periodic_tick,
+            )
+        {
+            self.state.last_port_refusal_retry = Some(pass_started);
+            self.state.bum_permanent_failures.clear();
+            self.state.ac_gate_permanent_failures.clear();
+        }
         let (applied, failed) = self
             .apply_plan(
                 &plan,
@@ -4374,7 +4392,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     };
                     self.state.current_failure_sequence =
                         self.state.current_failure_sequence.saturating_add(1);
-                    self.state.current_apply_failures.insert(
+                    let previous = self.state.current_apply_failures.insert(
                         current_failure_key(op),
                         CurrentFailure {
                             op: op.clone(),
@@ -4520,6 +4538,18 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                                         .permanent_failures
                                         .insert(fdb_key_for_failed, op.clone());
                                 }
+                            }
+                            // The slow retry of a refused port write is not
+                            // a new failure.
+                            if matches!(
+                                op,
+                                DataplaneOp::SetBumPortFlags { .. }
+                                    | DataplaneOp::SetAcPortState { .. }
+                            ) && previous.is_some_and(|previous| {
+                                previous.class == FailureClass::Permanent && previous.op == *op
+                            }) {
+                                tracing::debug!(?op, error = %err, "port write is still refused");
+                                continue;
                             }
                             failed.push(FailedOp {
                                 vni: fdb_key_for_failed.0,
@@ -20197,18 +20227,18 @@ mod accepted_probe_tests {
         assert_eq!(handle.apply_count(), 2);
     }
 
-    /// Permissions do not come back on their own: one attempt, one warning.
+    /// Permissions rarely come back on their own: one attempt a minute.
     #[tokio::test(start_paused = true)]
-    async fn rewrite_without_permission_is_not_repeated() {
+    async fn rewrite_without_permission_is_repeated_once_a_minute() {
         let (mut actor, handle) = confirmed_bum_port(rustbgpd_evpn::DfRole::NonDf).await;
         report_flooding(&handle);
         for _ in 0..20 {
             handle.inject_failure_permission_denied(Some(suppress_eth2()));
         }
         let before = handle.apply_count();
-        for _ in 0..20 {
+        for pass in 0..20 {
             actor.reconcile_once_for_test().await;
-            assert_eq!(handle.apply_count(), before + 1);
+            assert_eq!(handle.apply_count(), before + 1 + pass / 6);
             assert!(actor.state.bum_permanent_failures.contains_key(&10));
             assert_eq!(actor.state.current_apply_failures.len(), 1);
             assert_eq!(actor.state.bum_rewrite.earliest_due(), None);
@@ -20237,8 +20267,8 @@ mod accepted_probe_tests {
         }
     }
 
-    /// The number of writes while the kernel refuses suppression for good. The
-    /// passes are frequent enough to see each deadline.
+    /// The number of writes in 15 seconds while the kernel refuses suppression
+    /// for good. The passes are frequent enough to see each deadline.
     async fn refused_writes(
         actor: &mut ReconcileActor<crate::in_memory::InMemoryDataplane>,
         handle: &crate::in_memory::InMemoryHandle,
@@ -20247,7 +20277,7 @@ mod accepted_probe_tests {
         for _ in 0..50 {
             handle.inject_failure_kernel_too_old(Some(suppress_eth2()));
         }
-        for _ in 0..600 {
+        for _ in 0..300 {
             actor.reconcile_once_for_test().await;
             tokio::time::advance(Duration::from_millis(50)).await;
         }
@@ -20297,6 +20327,15 @@ mod accepted_probe_tests {
             assert_eq!(actor.state.current_apply_failures.len(), 1, "{before:?}");
             assert!(actor.state.bum_retry.is_empty() && actor.state.bum_rewrite.is_empty());
             let permanent = |line: &&String| line.contains("dataplane op failed permanently");
+            // From now on there is one quiet write a minute.
+            let writes = handle.apply_count();
+            for _ in 0..30 {
+                tokio::time::advance(Duration::from_secs(10)).await;
+                handle.inject_failure_kernel_too_old(Some(suppress_eth2()));
+                actor.reconcile_once_for_test().await;
+                assert!(!actor.state.current_apply_failures.is_empty());
+            }
+            assert_eq!(handle.apply_count() - writes, 5, "{before:?}");
             let logged = warns.lock().unwrap().iter().filter(permanent).count();
             assert_eq!(logged, 1, "{before:?}");
         }
@@ -20552,6 +20591,34 @@ mod accepted_probe_tests {
             assert!(eth2_is_blocked(&handle, whole_port), "{case}");
             assert_eq!(handle.apply_count(), writes + 1, "{case}");
             assert!(actor.state.current_apply_failures.is_empty(), "{case}");
+        }
+    }
+
+    /// The kernel refuses for good to block `eth2`. Then the port joins a
+    /// bridge anew, in ways that no complete link list shows: it leaves and
+    /// rejoins its bridge between two passes, or an incomplete list is the
+    /// first to show it in a recreated bridge. The daemon must try again.
+    #[tokio::test(start_paused = true)]
+    async fn refused_block_is_tried_again_after_an_unseen_rejoin() {
+        for whole_port in [false, true] {
+            for bridge in [5, 9] {
+                let case = format!("whole port: {whole_port}, now in bridge {bridge}");
+                let (mut actor, handle, op, _intent) = blocking_actor(whole_port);
+                show_port(&handle, Some("eth2"));
+                handle.set_bridge_port_bridge("eth2", 5);
+                handle.inject_failure_permission_denied(Some(op));
+                actor.reconcile_once_for_test().await;
+                assert!(!eth2_is_blocked(&handle, whole_port), "{case}");
+                show_port(&handle, Some("eth2"));
+                handle.set_bridge_port_bridge("eth2", bridge);
+                handle.set_link_dump_incomplete(bridge == 9);
+                actor.reconcile_once_for_test().await;
+                handle.set_link_dump_incomplete(false);
+                tokio::time::advance(actor.config.periodic_dump).await;
+                actor.reconcile_once_for_test().await;
+                assert!(eth2_is_blocked(&handle, whole_port), "{case}");
+                assert!(actor.state.current_apply_failures.is_empty(), "{case}");
+            }
         }
     }
 
