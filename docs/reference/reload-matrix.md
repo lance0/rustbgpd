@@ -232,9 +232,10 @@ A config transaction that changes a peer group's session settings resets the
 group's live dynamic members. So does a `discard_path_attributes` change,
 through `SetPeerGroup` or SIGHUP as well; that reset also withdraws the
 member's routes. So does a transaction's reset if the group's import policy
-changed in effect, because the old policy accepted them. Any other reset lets
-graceful restart retain them. The ranges configured now decide, not the range
-that accepted the member:
+changed, because the old policy accepted them. A policy with another name counts
+as a change, even if its rules are the same. Any other reset lets graceful
+restart retain them. The ranges configured now decide, not the range that
+accepted the member:
 
 - A member is reset if the range that covers its address now, by longest
   match, uses its peer group and accepts its AS number. That includes a member
@@ -252,7 +253,8 @@ that accepted the member:
   reset and neither message appears.
 - A disabled member has no session to reset. Neither has a disconnected member
   whose routes graceful restart retains; those routes stay until it reconnects
-  or the restart timers expire. Both take the new settings on their next
+  or the restart timers expire, unless the transaction also changed the import
+  policy, which withdraws them. Both take the new settings on their next
   accepted connection.
 
 To move a member that was left up to the new settings, configure a range that
