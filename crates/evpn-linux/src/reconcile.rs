@@ -1130,8 +1130,11 @@ struct ActorState {
     /// Per-group permanent-failure suppression for
     /// `UpdateFdbNhgMembers`. Same fingerprint-equality semantics as
     /// the FDB / BUM maps: a different member set on the same
-    /// `AliasGroupKey` clears the suppression.
+    /// `AliasGroupKey` clears the suppression. So does each drift check.
     nhg_permanent_failures: BTreeMap<crate::group_state::AliasGroupKey, DataplaneOp>,
+    /// Set when a drift check cleared refused nexthop-group ops: the next
+    /// pass, which runs them again, is due now.
+    nhg_refusals_due: Option<Instant>,
     /// Retry schedule for ADR-0091 managed-netdev bridge ops, keyed
     /// by `(op-kind, bridge-name)`. Separate from FDB placeholder
     /// keys so two bridge lifecycle failures cannot suppress each
@@ -1490,6 +1493,7 @@ impl ActorState {
             warned_stp_ac_gates: BTreeSet::new(),
             nhg_retry: RetrySchedule::new(),
             nhg_permanent_failures: BTreeMap::new(),
+            nhg_refusals_due: None,
             managed_retry: RetrySchedule::new(),
             managed_permanent_failures: BTreeMap::new(),
             l3_retry: RetrySchedule::new(),
@@ -1721,6 +1725,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             let retry_due = retry_due
                 .into_iter()
                 .chain(held_delete_due)
+                .chain(self.state.nhg_refusals_due)
                 .chain(self.state.confirm_remote_fdb_followup)
                 .chain(self.state.l3_confirm.iter().filter_map(|it| it.followup))
                 .min();
@@ -2037,6 +2042,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     async fn reconcile_once(&mut self, from_periodic_tick: bool) {
         let pass_start_ms = self.state.now_ms();
         self.state.lookup_budget = LookupBudget::default();
+        self.state.nhg_refusals_due = None;
         for confirm in &mut self.state.l3_confirm {
             confirm.followup = confirm.followup.filter(|due| *due > Instant::now());
         }
@@ -4535,16 +4541,18 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                                         .insert(fdb_key_for_failed, op.clone());
                                 }
                             }
-                            // The slow retry of a refused port write is not
-                            // a new failure.
+                            // The slow retry of a refused port or nexthop-group
+                            // write is not a new failure.
                             if matches!(
                                 op,
                                 DataplaneOp::SetBumPortFlags { .. }
                                     | DataplaneOp::SetAcPortState { .. }
+                                    | DataplaneOp::InstallFdbNhg { .. }
+                                    | DataplaneOp::UpdateFdbNhgMembers { .. }
                             ) && previous.is_some_and(|previous| {
                                 previous.class == FailureClass::Permanent && previous.op == *op
                             }) {
-                                tracing::debug!(?op, error = %err, "port write is still refused");
+                                tracing::debug!(?op, error = %err, "write is still refused");
                                 continue;
                             }
                             failed.push(FailedOp {
@@ -5468,6 +5476,20 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         if self.state.pending_l3.is_none() {
             self.reconcile_l3_nhg_drift(actual_l3_by_id, allow_l3_unreferenced_cleanup)
                 .await;
+        }
+        // The kernel refuses a group or row that names a nexthop it lost, and
+        // the steps above restore those. So every refused group or row write
+        // runs once more after each check, planned again from the current
+        // intent, whatever restored the nexthop. The ordinary backoff would
+        // instead wake a full pass per MAC every few seconds while a kernel
+        // keeps refusing.
+        let refused = self.state.nhg_permanent_failures.len() + self.state.permanent_failures.len();
+        self.state.nhg_permanent_failures.clear();
+        self.state
+            .permanent_failures
+            .retain(|_, op| !matches!(op, DataplaneOp::InstallFdbNhg { .. }));
+        if self.state.permanent_failures.len() < refused {
+            self.state.nhg_refusals_due = Some(Instant::now());
         }
         true
     }

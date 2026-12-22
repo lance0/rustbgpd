@@ -328,7 +328,7 @@ resolved.
   RFC 4724 §4.2 has the helper keep the ended session's routes stale until
   our End-of-RIB. rustbgpd carries the ended session's RTBH and host
   (deferral-exempt) keys to the next session and, while End-of-RIB toward
-  the helper is held by selection deferral or the replay grace window,
+  the helper is held by one of these three,
   withdraws each one that was deleted and whose prefix has no other route
   if the session can carry the withdrawal.
   It deliberately does not withdraw a deleted RTBH whose prefix still has
