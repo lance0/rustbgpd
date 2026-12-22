@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rustbgpd_evpn::{
     BumEnforcementEntry, BumEnforcementReadiness, BumEnforcementStatus, BumEnforcementTable,
-    BumForwardingAction, EvpnInstanceId,
+    BumForwardingAction, EthernetSegmentIdentifier, EvpnInstanceId,
 };
 
 use crate::snapshot::{KernelLinkInfo, KernelSnapshot};
@@ -84,14 +84,14 @@ fn enforced_ports<'a>(
 pub(crate) fn hidden_blocked_ports(
     intent: &BumEnforcementTable,
     snapshot: &KernelSnapshot,
-    undecided: &BTreeSet<EvpnInstanceId>,
+    undecided: &BTreeSet<SegmentService>,
 ) -> BTreeSet<String> {
     intent
         .iter()
         .filter(|entry| entry.action == BumForwardingAction::Suppress)
         .filter(|entry| match snapshot.links.get(&entry.bridge) {
             Some(_) if snapshot.bum_vlans.contains_key(&entry.bridge) => {
-                snapshot.link_dump_incomplete && undecided.contains(&entry.vni)
+                snapshot.link_dump_incomplete && undecided.contains(&(entry.esi, entry.vni))
             }
             Some(bridge) => enforced_ports(intent, entry, snapshot, bridge).is_err(),
             None => snapshot.link_dump_incomplete && !snapshot.link_name_exists(&entry.bridge),
@@ -110,17 +110,20 @@ pub fn build_bum_enforcement_status(
     resolve_bum_enforcement(intent, snapshot).rows
 }
 
+/// One service of one segment.
+pub(crate) type SegmentService = (EthernetSegmentIdentifier, EvpnInstanceId);
+
 #[derive(Default)]
 pub(crate) struct BumResolution {
     pub rows: Vec<BumEnforcementStatus>,
     /// Ports that must flood although a VLAN on them wants suppression.
     pub refused: BTreeSet<u32>,
     /// Services on VLAN-aware bridges that want suppression on such a port.
-    pub flooding: BTreeSet<EvpnInstanceId>,
+    pub flooding: BTreeSet<SegmentService>,
     /// Services on VLAN-aware bridges whose ports or votes the lists of this
     /// pass may not show, or whose bridge they lack. Their ports are left as
-    /// they are.
-    pub undecided: BTreeSet<EvpnInstanceId>,
+    /// they are. One that is known to flood is also in `flooding`.
+    pub undecided: BTreeSet<SegmentService>,
     pub extra_vlans: BTreeSet<(u32, u16)>,
 }
 
@@ -235,7 +238,7 @@ pub(crate) fn resolve_bum_enforcement(
 fn undecided_services(
     rows: &[BumEnforcementStatus],
     snapshot: &KernelSnapshot,
-) -> BTreeSet<EvpnInstanceId> {
+) -> BTreeSet<SegmentService> {
     rows.iter()
         .filter(|row| row.readiness != BumEnforcementReadiness::Ready)
         .filter(|row| match snapshot.bum_vlans.get(&row.bridge) {
@@ -243,7 +246,7 @@ fn undecided_services(
             // The list can lack the bridge itself.
             None => snapshot.link_dump_incomplete && !snapshot.link_name_exists(&row.bridge),
         })
-        .map(|row| row.vni)
+        .map(|row| (row.esi, row.vni))
         .collect()
 }
 
@@ -280,6 +283,7 @@ impl BumResolution {
         }
         // An incomplete link list can hide the vote of a VLAN, but not undo one.
         let undecided = snapshot.link_dump_incomplete && forward.is_none();
+        let mut known = !undecided;
         let reason = if let Some(members) = crate::snapshot::peer_sync_vlan_members(bridge, port) {
             // Configured VLANs without a vote on this port must still
             // forward. A bound AC also owns its non-EVPN VLANs (often 1).
@@ -296,6 +300,8 @@ impl BumResolution {
                 );
                 return;
             };
+            // A VLAN without an instance has no vote that could be hidden.
+            known |= !vlans.configured.contains(&vid);
             format!("VLAN {vid} needs flooding; flood flags are port-wide")
         } else {
             "VLAN membership is ambiguous".into()
@@ -309,12 +315,12 @@ impl BumResolution {
             if row.action == BumForwardingAction::Allow {
                 continue;
             }
-            let services = if undecided {
-                &mut self.undecided
-            } else {
-                &mut self.flooding
-            };
-            services.insert(row.vni);
+            if undecided {
+                self.undecided.insert((row.esi, row.vni));
+            }
+            if known {
+                self.flooding.insert((row.esi, row.vni));
+            }
             // Keep any safe dedicated ports even on a partially refused row.
             row.ce_port_ifindexes.retain(|&p| p != port);
             row.readiness = BumEnforcementReadiness::NotReady {

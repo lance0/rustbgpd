@@ -64,7 +64,7 @@ use rustbgpd_evpn::{EvpnInstanceId, EvpnIpPrefixValue, IpVrfId, MacAddress};
 use crate::backoff::RetrySchedule;
 use crate::dataplane::{Dataplane, DataplaneOp, KernelEvent, RoutePresence, SelfTarget};
 use crate::diff::{Plan, compute_diff, peer_sync_target};
-use crate::enforcement::{build_bum_enforcement_status, hidden_blocked_ports};
+use crate::enforcement::{SegmentService, build_bum_enforcement_status, hidden_blocked_ports};
 use crate::error::{DataplaneError, FailureClass, ProbeError};
 use crate::l3_adoption::{AdoptedL3VxlanFdbTarget, L3RowKey, own_route_metric};
 use crate::l3_diff::L3ResolutionReceipt;
@@ -8507,8 +8507,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     }
 
     /// Update which VLAN-aware instances flood, or lose, BUM frames against
-    /// their role. An `undecided` instance keeps its last verdict. One without
-    /// a port that carries its VLAN has nothing to suppress.
+    /// their role. An `undecided` service keeps an earlier failure and does not
+    /// hide a known one. An instance without a port that carries its VLAN has
+    /// nothing to suppress.
     fn record_vlan_bum(
         &mut self,
         intent: &DataplaneIntent,
@@ -8516,29 +8517,30 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         names: &BTreeMap<u32, &str>,
         applied: &[AppliedOp],
         (flooding, undecided, refused): (
-            &BTreeSet<EvpnInstanceId>,
-            &BTreeSet<EvpnInstanceId>,
+            &BTreeSet<SegmentService>,
+            &BTreeSet<SegmentService>,
             &BTreeSet<u32>,
         ),
         rows: &mut [rustbgpd_evpn::BumEnforcementStatus],
     ) {
-        use rustbgpd_evpn::BumEnforcementReadiness::{NotReady, Ready};
+        use rustbgpd_evpn::BumEnforcementReadiness::NotReady;
         if !self.config.apply_bum_enforcement {
             return;
         }
         let mut failures = std::mem::take(&mut self.state.vlan_bum_failures);
+        let undecided: BTreeSet<_> = undecided.iter().map(|&(_, vni)| vni).collect();
         failures.retain(|vni, _| undecided.contains(vni));
         for row in rows {
             if intent
                 .instances
                 .get(row.vni)
                 .is_none_or(|i| i.bridge_vlan.is_none())
-                || undecided.contains(&row.vni)
             {
                 continue;
             }
             let desired = crate::BumPortFlags::for_action(row.action);
-            if row.readiness == Ready
+            let flooding = flooding.contains(&(row.esi, row.vni));
+            if !flooding
                 && row.ce_port_ifindexes.iter().any(|port| {
                     let enforced = row.action == rustbgpd_evpn::BumForwardingAction::Suppress
                         || refused.contains(port);
@@ -8548,7 +8550,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 row.readiness = NotReady {
                     reason: "BUM flood flag change not confirmed".into(),
                 };
-            } else if !flooding.contains(&row.vni) {
+            } else if !flooding {
                 continue;
             }
             let NotReady { reason } = &row.readiness else {
@@ -19085,6 +19087,95 @@ mod accepted_probe_tests {
             f.handle.set_link_dump_incomplete(false);
             f.pass(!trunk).await;
             assert_eq!(f.actor.state.inventory_retry.earliest_due(), None);
+        }
+    }
+
+    /// The list lacks the port of one segment. That keeps an earlier failure
+    /// of the service, but does not hide a new one on another segment.
+    #[tokio::test(start_paused = true)]
+    async fn vlan_bum_hidden_segment_does_not_mask_a_known_conflict() {
+        use rustbgpd_evpn::DfRole::{Df, NonDf};
+        let mut f = VlanBumFixture::new(true);
+        f.vlans(8, &[10]);
+        f.segment(1, 200, NonDf, "ce");
+        f.segment(3, 100, NonDf, "host");
+        f.pass(true).await;
+        let shown = f.handle.kernel_snapshot();
+
+        f.handle.remove_bridge_port("host");
+        let mut links = shown.links.clone();
+        let rows = &mut links.get_mut("br100").unwrap().port_vlan_inventory;
+        rows.retain(|row| row.ifindex != 8);
+        f.handle.set_links(links);
+        let mut vlans = shown.bum_vlans["br100"].clone();
+        vlans.ports.retain(|&port| port != 8);
+        f.handle
+            .set_vlan_bum_fixture("br100", vlans, VlanBumFixture::mac());
+        f.handle.set_link_dump_incomplete(true);
+        for (role, ready) in [(NonDf, true), (Df, false), (NonDf, false)] {
+            f.segment(1, 200, role, "ce");
+            let report = f.pass(ready).await;
+            if role == Df {
+                let message = report.instance_status[0].message.as_ref().unwrap();
+                assert!(message.contains("VLAN 20"), "{message}");
+            }
+            let state = &f.actor.state;
+            assert!(state.inventory_retry.earliest_due().unwrap() > state.now_ms());
+            // Only the hidden port could not be blocked or checked.
+            assert!(state.hidden_ports.passes.keys().eq(["host"]));
+        }
+
+        f.handle.set_links(shown.links);
+        f.handle
+            .set_bridge_port("host", 8, Some(crate::ac_gate::BR_STATE_FORWARDING));
+        f.handle.set_vlan_bum_fixture(
+            "br100",
+            shown.bum_vlans["br100"].clone(),
+            VlanBumFixture::mac(),
+        );
+        f.handle.set_link_dump_incomplete(false);
+        f.pass(true).await;
+        assert_eq!(f.actor.state.inventory_retry.earliest_due(), None);
+    }
+
+    /// The vote of VLAN 20 on one port of a segment may be hidden. A failed
+    /// write on its other port is known, and so is a conflict with a VLAN that
+    /// has no instance and thus no vote.
+    #[tokio::test(start_paused = true)]
+    async fn vlan_bum_undecided_port_does_not_mask_a_known_failure() {
+        for (vids, reason) in [
+            ([10, 20], None),
+            ([10, 20], Some("not confirmed")),
+            ([1, 10], Some("VLAN 1 ")),
+        ] {
+            let mut f = VlanBumFixture::new(true);
+            f.vlans(7, &vids);
+            f.vlans(8, &[10]);
+            f.intent.send_modify(|intent| {
+                Arc::make_mut(&mut Arc::make_mut(intent).bum_enforcement).insert(
+                    rustbgpd_evpn::EthernetSegmentIdentifier::new([1; 10]),
+                    vni(100),
+                    rustbgpd_evpn::DfRole::NonDf,
+                    "br100".into(),
+                );
+            });
+            f.handle.set_link_dump_incomplete(true);
+            if reason == Some("not confirmed") {
+                f.handle.inject_failure_other(
+                    Some(DataplaneOp::SetBumPortFlags {
+                        ifindex: 8,
+                        flags: crate::BumPortFlags::suppress_all(),
+                    }),
+                    "write failed",
+                );
+            }
+            let report = f.pass(reason.is_none()).await;
+            if let Some(reason) = reason {
+                let message = report.instance_status[0].message.as_ref().unwrap();
+                assert!(message.contains(reason), "{message}");
+            }
+            let state = &f.actor.state;
+            assert!(state.inventory_retry.earliest_due().unwrap() > state.now_ms());
         }
     }
 
