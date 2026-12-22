@@ -613,6 +613,24 @@ async fn shared_group_canceled_rejected_routes_releases_snapshots() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn shared_group_canceled_pre_policy_routes_releases_snapshots() {
+    for cancel_after_dispatch in [false, true] {
+        let (reply, response) = oneshot::channel();
+        assert_shared_group_canceled_read_releases_snapshots(
+            PeerCommand::ListPrePolicyRoutes {
+                afi: None,
+                after: None,
+                page_size: 1,
+                reply,
+            },
+            response,
+            cancel_after_dispatch,
+        )
+        .await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn shared_group_canceled_warm_checkpoint_releases_snapshots() {
     for cancel_after_dispatch in [false, true] {
         let (reply, response) = oneshot::channel();
@@ -4195,6 +4213,7 @@ async fn shared_group_elected_encoder_answers_route_refresh_before_stream_termin
                 .try_send(PeerCommand::SendRouteRefresh {
                     afi: Afi::Ipv4,
                     safi: Safi::Unicast,
+                    replay_retained: false,
                     reply,
                 })
                 .unwrap();
@@ -4302,6 +4321,7 @@ async fn shared_group_elected_encoder_keeps_mutation_before_later_route_refresh(
         .try_send(PeerCommand::SendRouteRefresh {
             afi: Afi::Ipv4,
             safi: Safi::Unicast,
+            replay_retained: false,
             reply,
         })
         .unwrap();

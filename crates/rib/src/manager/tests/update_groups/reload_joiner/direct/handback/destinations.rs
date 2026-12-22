@@ -132,7 +132,7 @@ async fn pending_registration_and_next_command_wait_for_the_whole_retirement() {
     while m.optional_destination_retirement_active() {
         assert!(m.take_first_group_deferred_intent().is_none());
         assert!(matches!(
-            m.first_group_primary_intake(&RibUpdate::BeginClose),
+            m.first_group_primary_intake(&RibUpdate::test_begin_close()),
             Intake::Hold
         ));
         m.advance_pending_initial_registration();
@@ -159,7 +159,7 @@ async fn pending_registration_and_next_command_wait_for_the_whole_retirement() {
     exact(&[joining], &table.wire(NEW, None), &[peer]);
     assert!(m.first_group_slot_available());
     assert!(matches!(
-        m.first_group_primary_intake(&RibUpdate::BeginClose),
+        m.first_group_primary_intake(&RibUpdate::test_begin_close()),
         Intake::Apply
     ));
 }

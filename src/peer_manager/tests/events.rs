@@ -135,6 +135,18 @@ async fn session_events_publish_state_changes() {
     handle.await.unwrap();
 }
 
+/// The notice of an OPEN from `peer_asn` on primary session `session_id`.
+fn open_received(session_id: u64, peer_addr: IpAddr, peer_asn: u32) -> SessionNotification {
+    SessionNotification::OpenReceived {
+        session_id,
+        role: rustbgpd_transport::SessionRole::Primary,
+        peer_addr,
+        remote_router_id: Ipv4Addr::new(10, 0, 0, 3),
+        peer_asn,
+        graceful_restart: false,
+    }
+}
+
 #[tokio::test]
 async fn dynamic_accept_any_peer_snapshot_learns_negotiated_asn() {
     let (_tx, rx) = mpsc::channel(16);
@@ -166,15 +178,8 @@ async fn dynamic_accept_any_peer_snapshot_learns_negotiated_asn() {
     );
     mgr.peers.get_mut(&key(addr)).unwrap().is_dynamic = true;
 
-    mgr.handle_session_lifecycle_notification(&SessionLifecycleNotification::StateChanged {
-        session_id: 1,
-        role: rustbgpd_transport::SessionRole::Primary,
-        peer_addr: addr,
-        peer_asn: Some(65099),
-        old: SessionState::OpenConfirm,
-        new: SessionState::Established,
-        teardown_cause: None,
-    });
+    mgr.handle_session_notification(open_received(1, addr, 65099))
+        .await;
 
     let managed = mgr.peers.get(&key(addr)).unwrap();
     assert_eq!(managed.remote_asn, 65099);
@@ -1203,16 +1208,8 @@ async fn learned_external_member_keeps_its_asn_pinned() {
         managed.transport_config = resolved.transport_config;
     }
     mgr.register_session(91, &key(addr));
-    let learned = |peer_asn| SessionLifecycleNotification::StateChanged {
-        session_id: 91,
-        role: rustbgpd_transport::SessionRole::Primary,
-        peer_addr: addr,
-        peer_asn: Some(peer_asn),
-        old: SessionState::OpenSent,
-        new: SessionState::OpenConfirm,
-        teardown_cause: None,
-    };
-    mgr.handle_session_lifecycle_notification(&learned(65002));
+    mgr.handle_session_notification(open_received(91, addr, 65002))
+        .await;
     let open = OpenMessage {
         version: 4,
         my_as: 65003,

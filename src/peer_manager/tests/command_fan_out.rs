@@ -203,7 +203,7 @@ async fn peer_group_bounce_signals_wedged_dynamic_members_in_one_window() {
         peer_group: "ix-members".to_string(),
     };
     let outcome = one_readiness_serving_window(&readiness_tx, WINDOW, async move {
-        mgr.bounce_dynamic_peers_for_ranges(std::slice::from_ref(&target), &[])
+        mgr.bounce_dynamic_peers_for_ranges(std::slice::from_ref(&target), &[], u64::MAX)
             .await
     })
     .await;
@@ -737,7 +737,7 @@ async fn bounce_beyond_the_concurrency_cap_still_takes_one_window() {
         peer_group: "ix-members".to_string(),
     };
     let outcome = one_readiness_serving_window(&readiness_tx, WINDOW, async move {
-        mgr.bounce_dynamic_peers_for_ranges(std::slice::from_ref(&target), &[])
+        mgr.bounce_dynamic_peers_for_ranges(std::slice::from_ref(&target), &[], u64::MAX)
             .await
     })
     .await;

@@ -31,6 +31,28 @@ pub(crate) fn metrics_text(metrics: &BgpMetrics) -> String {
     String::from_utf8(out).unwrap()
 }
 
+/// An eBGP route from `peer` with no attributes; `peer` is the next hop too.
+pub(crate) fn unicast_route(prefix: Prefix, peer: IpAddr) -> rustbgpd_rib::Route {
+    rustbgpd_rib::Route {
+        prefix,
+        next_hop: peer,
+        link_local_next_hop: None,
+        next_hop_scope: None,
+        peer: PeerId::from_addr(peer),
+        attributes: AttrSet::new(Vec::new()),
+        received_at: rustbgpd_rib::route::ReceivedAt::now(),
+        origin_type: rustbgpd_rib::RouteOrigin::Ebgp,
+        peer_router_id: std::net::Ipv4Addr::UNSPECIFIED,
+        is_stale: false,
+        is_llgr_stale: false,
+        path_id: 0,
+        validation_state: rustbgpd_wire::RpkiValidation::NotFound,
+        aspa_state: rustbgpd_wire::AspaValidation::Unknown,
+        received_as_path: None,
+        aspa_context: rustbgpd_rib::route::AspaContextId::DEFAULT,
+    }
+}
+
 pub(crate) fn peer_info(address: IpAddr) -> PeerInfo {
     PeerInfo {
         address,
@@ -644,4 +666,48 @@ pub(crate) fn assert_only_filler_delivered(rx: &mut mpsc::Receiver<PeerManagerCo
         Ok(PeerManagerCommand::GetPeerGroup { name, .. }) if name == "filler"
     ));
     assert!(rx.try_recv().is_err(), "the owned command was delivered");
+}
+
+/// Local ASN of the chains [`installed_rpol_chain`] compiles.
+pub(crate) const RPOL_LOCAL_ASN: u32 = 64_500;
+
+/// The chain a config resolve installs from `source`: each member an
+/// `.rpol`-backed `NamedPolicy`, compiled with live hit counters.
+pub(crate) fn installed_rpol_chain(source: &str, members: &[&str]) -> rustbgpd_policy::PolicyChain {
+    installed_rpol_chain_bound(source, members, &[])
+}
+
+/// [`installed_rpol_chain`] with live dataset bindings `(name, entries)`.
+pub(crate) fn installed_rpol_chain_bound(
+    source: &str,
+    members: &[&str],
+    datasets: &[(&str, &str)],
+) -> rustbgpd_policy::PolicyChain {
+    let file = rustbgpd_policy::rpol::RpolFile::parse(source).unwrap();
+    let declared: std::collections::HashMap<_, _> = file.dataset_decls().collect();
+    let mut bindings = rustbgpd_policy::datasets::DatasetBindings::new();
+    for (name, entries) in datasets {
+        let kind = declared[name];
+        bindings.insert(Arc::new(rustbgpd_policy::datasets::DatasetHandle::new(
+            name,
+            kind,
+            rustbgpd_policy::rpol::parse_dataset_text(entries, kind).unwrap(),
+        )));
+    }
+    let mut store = rustbgpd_policy::sets::SetStore::new();
+    let chain = rustbgpd_policy::PolicyChain::from_named(
+        members
+            .iter()
+            .map(|name| {
+                let mut compiled = file
+                    .compile_policy_bound(name, &[], &mut store, &bindings)
+                    .unwrap()
+                    .unwrap();
+                compiled.local_asn = Some(RPOL_LOCAL_ASN);
+                rustbgpd_policy::NamedPolicy::from_rpol((*name).to_string(), Arc::new(compiled))
+            })
+            .collect(),
+    );
+    let _ = chain.hit_counters();
+    chain
 }

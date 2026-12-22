@@ -10,6 +10,9 @@ use rustbgpd_api::peer_types::{
 use rustbgpd_api::proto;
 use rustbgpd_api::server::ConfigTransactionApplyError;
 
+mod disable_timeout;
+mod range_members;
+
 /// A daemon with one Established client.
 pub(super) struct Daemon {
     pub(super) peers: mpsc::Sender<PeerManagerCommand>,
@@ -102,7 +105,10 @@ impl Daemon {
     }
 
     /// Abort a pending transaction. A refused abort stages no file.
-    async fn abort(&mut self, confirm_id: &str) -> Result<(), ConfigTransactionApplyError> {
+    async fn abort(
+        &mut self,
+        confirm_id: &str,
+    ) -> Result<proto::AbortConfigTransactionResponse, ConfigTransactionApplyError> {
         let request = proto::AbortConfigTransactionRequest {
             confirm_id: confirm_id.into(),
         };
@@ -110,8 +116,8 @@ impl Daemon {
         let save = persist(&mut self.persist, async { true });
         tokio::pin!(abort, save);
         tokio::select! {
-            aborted = &mut abort => aborted.map(drop),
-            () = &mut save => abort.await.map(drop),
+            aborted = &mut abort => aborted,
+            () = &mut save => abort.await,
         }
     }
 
@@ -123,12 +129,25 @@ impl Daemon {
         confirm_id: &str,
         before_publish: F,
     ) -> Result<proto::ConfigTransactionApplyResponse, ConfigTransactionApplyError> {
+        let timeout = if confirm_id.is_empty() { 0 } else { 60 };
+        self.apply_for(next, confirm_id, timeout, before_publish)
+            .await
+    }
+
+    /// [`Self::apply`], with the confirmation timeout in seconds.
+    async fn apply_for<F: Future<Output = bool>>(
+        &mut self,
+        next: &Config,
+        confirm_id: &str,
+        confirm_timeout_seconds: u32,
+        before_publish: F,
+    ) -> Result<proto::ConfigTransactionApplyResponse, ConfigTransactionApplyError> {
         let candidate_toml = crate::config::persisted_config_document(next).unwrap();
         let request = proto::ApplyConfigTransactionRequest {
             expected_runtime_snapshot_token: self.token(&candidate_toml).await,
             candidate_toml,
             confirm_id: confirm_id.to_owned(),
-            confirm_timeout_seconds: if confirm_id.is_empty() { 0 } else { 60 },
+            confirm_timeout_seconds,
             ..Default::default()
         };
         let apply = self.controller.clone().apply(request);
@@ -317,7 +336,8 @@ peer_group = "other"
     let mut daemon = run(f);
     config.neighbors = neighbors;
     daemon.commit(&config).await;
-    config.dynamic_neighbors[0].prefix = "127.0.0.0/25".into();
+    // Outside every range while its group's settings move, or it is reset.
+    config.dynamic_neighbors[0].prefix = "127.0.0.128/25".into();
     daemon.commit(&config).await;
     let steps: &[(Option<u16>, &str)] = match member {
         Member::Settled => &[],
@@ -335,7 +355,7 @@ peer_group = "other"
         daemon.commit(&config).await;
     }
     match range {
-        Some("127.0.0.0/25") => {}
+        Some("127.0.0.128/25") => {}
         Some(prefix) => {
             config.dynamic_neighbors[0].prefix = prefix.into();
             daemon.commit(&config).await;
@@ -399,6 +419,16 @@ async fn abort_every_edit(range: Option<&str>) {
                 continue;
             }
             daemon.apply(&next, "undo", async { true }).await.unwrap();
+            if session && range == Some("127.0.0.0/25") {
+                // The range still covers the member, so it was reset.
+                let aborted = daemon.abort("undo").await;
+                assert!(aborted.is_ok(), "{context}: {aborted:?}");
+                assert_eq!(daemon.plan(&before).await.status, Status::Noop, "{context}");
+                daemon.stop();
+                (daemon, socket, _) = Box::pin(member_beside_static(member, range)).await;
+                daemon.sends(2, &"before any edit").await;
+                continue;
+            }
             let reached = policy && member != Member::Deferred;
             daemon.sends(if reached { 0 } else { 2 }, &context).await;
             let aborted = daemon.abort("undo").await;

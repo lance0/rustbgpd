@@ -633,10 +633,7 @@ async fn presence_create_preserves_raw_inheritance_over_disk_actor_and_reload() 
         assert_eq!(raw.graceful_restart, None);
         let effective = snapshot.resolve_neighbor(raw).unwrap();
         assert!(effective.transport_config.route_reflector_client);
-        assert_eq!(
-            effective.transport_config.cluster_id,
-            Some(Ipv4Addr::new(10, 0, 0, 1))
-        );
+        assert_eq!(snapshot.cluster_id(), Some(Ipv4Addr::new(10, 0, 0, 1)));
         assert!(!effective.transport_config.peer.graceful_restart);
     }
 }
@@ -976,7 +973,9 @@ async fn soft_reset_in_skips_configured_families_the_peer_never_negotiated() {
         while let Some(cmd) = session_rx.recv().await {
             match cmd {
                 // IPv4 unicast negotiated, IPv6 unicast configured but not.
-                PeerCommand::SendRouteRefresh { afi, safi, reply } => {
+                PeerCommand::SendRouteRefresh {
+                    afi, safi, reply, ..
+                } => {
                     if (afi, safi) == (Afi::Ipv4, Safi::Unicast) {
                         counted.fetch_add(1, Ordering::SeqCst);
                         let _ = reply.send(Ok(()));
@@ -1057,7 +1056,9 @@ async fn rollback_arms_retry_when_a_partially_delivered_refresh_cannot_be_undone
                 // Both families negotiated. IPv4's request is accepted and
                 // queued; IPv6's send fails. Deliberately NOT
                 // `FamilyNotNegotiated`, which a whole-peer refresh skips.
-                PeerCommand::SendRouteRefresh { afi, safi, reply } => {
+                PeerCommand::SendRouteRefresh {
+                    afi, safi, reply, ..
+                } => {
                     if (afi, safi) == (Afi::Ipv4, Safi::Unicast) {
                         counted.fetch_add(1, Ordering::SeqCst);
                         let _ = reply.send(Ok(()));

@@ -1549,10 +1549,11 @@ mod tests {
             ".list_orr_status(",
             ".list_conditional_advertisements(",
             ".list_rejected_routes(",
+            ".list_pre_policy_routes(",
         ];
         // (file, source, bounded constructor sites, listing RPC invocations)
         let surfaces = [
-            ("commands/rib.rs", include_str!("commands/rib.rs"), 10, 11),
+            ("commands/rib.rs", include_str!("commands/rib.rs"), 11, 12),
             ("commands/evpn.rs", include_str!("commands/evpn.rs"), 5, 6),
             (
                 "commands/flowspec.rs",
@@ -1599,8 +1600,8 @@ mod tests {
             total_ctors += ctors;
             total_rpcs += rpcs;
         }
-        assert_eq!(total_ctors, 21, "inventoried constructor sites");
-        assert_eq!(total_rpcs, 22, "inventoried listing RPC invocations");
+        assert_eq!(total_ctors, 22, "inventoried constructor sites");
+        assert_eq!(total_rpcs, 23, "inventoried listing RPC invocations");
     }
 
     // `deny(deprecated)` at the crate roots refuses to compile a call to a
