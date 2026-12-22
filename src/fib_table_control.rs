@@ -743,26 +743,12 @@ pub(crate) async fn read_current_tables(
 }
 
 fn accepted_fib_tables_mismatch(accepted: &Config, running: &[FibTableConfig]) -> Option<String> {
-    // Fast path for the normal state: the committed config and the reconciler
-    // agree.
     if accepted.fib_tables == running {
         return None;
     }
-    // Use the config planner's own diff, with tables matched by name, so row
-    // order alone is not a difference. Explicit multipath fields remain
-    // significant because the planner and durable signatures treat them so.
-    let mut accepted_view = accepted.clone();
-    accepted_view
-        .fib_tables
-        .sort_by(|left, right| left.name.cmp(&right.name));
-    let mut running_view = accepted_view.clone();
-    running_view.fib_tables = running.to_vec();
-    running_view
-        .fib_tables
-        .sort_by(|left, right| left.name.cmp(&right.name));
-    if !crate::config::diff_config(&accepted_view, &running_view).fib_tables_changed {
-        return None;
-    }
+    // Compare parsed tables matched by name, so row order alone is not a
+    // difference. Explicit multipath fields remain significant because the
+    // planner and durable signatures treat them so.
     let accepted_by_name: BTreeMap<&str, &FibTableConfig> = accepted
         .fib_tables
         .iter()
@@ -788,11 +774,10 @@ fn accepted_fib_tables_mismatch(accepted: &Config, running: &[FibTableConfig]) -
             _ => {}
         }
     }
-    let details = if differences.is_empty() {
-        "table set differs".to_string()
-    } else {
-        differences.join(", ")
-    };
+    if differences.is_empty() {
+        return None;
+    }
+    let details = differences.join(", ");
     Some(format!(
         "the accepted config file's [[fib_tables]] differ from the running FIB reconciler: \
          {details}; nothing was changed. Retry SIGHUP to apply the accepted [[fib_tables]] \
