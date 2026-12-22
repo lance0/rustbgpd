@@ -1781,7 +1781,7 @@ impl BgpMetrics {
         let inbound_connections_dropped = IntCounterVec::new(
             Opts::new(
                 "bgp_inbound_connections_dropped_total",
-                "Inbound connections dropped by the accept-path admission checks, by bounded reason: unconfigured, rate_limited, dynamic_limit, notification_backoff, rib_cleanup_pending, or bfd_unavailable.",
+                "Inbound connections dropped on accept or later as a collision candidate, by bounded reason: unconfigured, rate_limited, dynamic_limit, notification_backoff, rib_cleanup_pending, bfd_unavailable, or session_state_unknown.",
             ),
             &["reason"],
         )
@@ -5169,8 +5169,8 @@ impl BgpMetrics {
             .set(i64::try_from(count).unwrap_or(i64::MAX));
     }
 
-    /// Record an accept-path inbound connection drop by bounded reason
-    /// (ADR-0120). `reason` is the canonical typed admission-drop
+    /// Record an inbound connection drop, on accept or later, by bounded
+    /// reason (ADR-0120). `reason` is the canonical typed drop
     /// vocabulary — never a source address.
     pub fn record_inbound_connection_drop(
         &self,

@@ -291,8 +291,15 @@ impl ReconcilerState {
         }
     }
 
+    /// Rows that hold a slot under the active cap. A missing one still does:
+    /// it can be in the kernel until its receipt is released.
+    fn held_count(&self) -> usize {
+        self.owned.len() + self.adoption.pending.len()
+    }
+
+    /// Rows that the last dump showed, for the metric.
     fn active_count(&self) -> usize {
-        (self.owned.len() + self.adoption.pending.len()).saturating_sub(self.missed.len())
+        self.held_count().saturating_sub(self.missed.len())
     }
 }
 
@@ -1311,11 +1318,10 @@ where
 /// installed.
 ///
 /// Only candidates that could be installed are written ahead: as many as
-/// the active cap still allows, and no more than the receipt can hold.
-/// Missing discards that are still wanted come first, then admission order. A
-/// prefix that the receipt names already needs no more room in it. The rest
-/// are refused as `active_limit_exceeded` and retried next pass, which is also
-/// when a slot freed by a failed install is used.
+/// the active cap still allows, and no more than the receipt can hold, in
+/// admission order. A prefix that the receipt names already has its place
+/// under both. The rest are refused as `active_limit_exceeded` and retried
+/// next pass, which is also when a slot freed by a failed install is used.
 #[expect(
     clippy::too_many_lines,
     reason = "write-ahead bound, admission, shutdown cancellation and install outcomes stay in one ordered pass"
@@ -1324,7 +1330,7 @@ async fn install_eligible<F>(
     fib: &mut F,
     metrics: &BgpMetrics,
     state: &mut ReconcilerState,
-    mut candidates: Vec<Candidate>,
+    candidates: Vec<Candidate>,
     statuses: &mut Vec<BlackholeStatus>,
     current_rejected: &mut HashSet<RejectedBlackhole>,
     shutdown: &CancellationToken,
@@ -1332,19 +1338,16 @@ async fn install_eligible<F>(
 where
     F: BlackholeFib,
 {
-    // A missing wanted row may still be in the kernel. It gets its own slot back
-    // before a new row can take it.
-    candidates.sort_by_key(|candidate| !state.missed.contains_key(&candidate.prefix));
-    let mut receipt_room = owned_state::MAX_PREFIXES.saturating_sub(state.ownership.prefixes.len());
-    let headroom = state
+    let receipt_room = owned_state::MAX_PREFIXES.saturating_sub(state.ownership.prefixes.len());
+    let mut room = state
         .limits
-        .headroom(state.active_count())
-        .unwrap_or(usize::MAX);
+        .headroom(state.held_count())
+        .map_or(receipt_room, |headroom| headroom.min(receipt_room));
     let mut eligible = Vec::new();
     for candidate in candidates {
-        let new_receipt = usize::from(!state.ownership.prefixes.contains(&candidate.prefix));
-        if eligible.len() < headroom && new_receipt <= receipt_room {
-            receipt_room -= new_receipt;
+        let new_row = usize::from(!state.ownership.prefixes.contains(&candidate.prefix));
+        if new_row <= room {
+            room -= new_row;
             eligible.push(candidate);
         } else {
             reject_for_limit(
@@ -1391,10 +1394,13 @@ where
             }
             return false;
         }
-        if let Err(reason) = state
-            .limits
-            .admit(state.active_count(), tokio::time::Instant::now())
-        {
+        // A missing row takes its own slot again, also above the cap.
+        let held = if state.owned.contains_key(&candidate.prefix) {
+            0
+        } else {
+            state.held_count()
+        };
+        if let Err(reason) = state.limits.admit(held, tokio::time::Instant::now()) {
             state.ownership.prefixes.remove(&candidate.prefix);
             reject_for_limit(
                 state,
@@ -7143,11 +7149,18 @@ pub(super) mod tests {
         assert_eq!(state.ownership.prefixes, [prefix].into());
     }
 
-    /// A dump leaves out the discard that fills the cap while another prefix waits.
-    /// The missing one gets its slot back, or the kernel would hold two.
+    /// A dump leaves out the discard that fills the cap while another prefix
+    /// waits, also when it shows another program's route beside the discard or
+    /// the discard is no longer wanted. It keeps its slot, or the kernel would
+    /// hold two.
     #[tokio::test(start_paused = true)]
     async fn skipped_row_keeps_its_slot_under_the_cap() {
-        for (old, new) in [(1, 2), (2, 1)] {
+        for (old, new, beside_foreign, withdrawn) in [
+            (1, 2, false, false),
+            (2, 1, false, false),
+            (1, 2, true, false),
+            (1, 2, false, true),
+        ] {
             let (old, new) = (v4_host(old), v4_host(new));
             let mut fib = FakeFib::default();
             let mut state = ReconcilerState::new(
@@ -7157,9 +7170,36 @@ pub(super) mod tests {
             );
             pass_with(capped(1), &mut state, &mut fib, blackholed(&[old])).await;
             fib.omit_dumps.insert(old, 1);
-            pass_with(capped(1), &mut state, &mut fib, blackholed(&[old, new])).await;
-            assert_eq!(fib.installed, [old].into());
+            if beside_foreign {
+                fib.foreign.insert(old);
+            }
+            let wanted = if withdrawn { vec![new] } else { vec![old, new] };
+            let statuses = pass_with(capped(1), &mut state, &mut fib, blackholed(&wanted)).await;
+            assert_eq!(
+                fib.installed,
+                [old].into(),
+                "foreign {beside_foreign}, withdrawn {withdrawn}"
+            );
+            assert_eq!(
+                reason_of(&statuses, new),
+                (BlackholeState::Rejected, "active_limit_exceeded")
+            );
         }
+    }
+
+    /// Rows from before the cap was lowered are installed again above it.
+    /// Their slots would otherwise block one another for good.
+    #[tokio::test]
+    async fn vanished_rows_above_the_cap_are_repaired() {
+        let rows = [v4_host(1), v4_host(2)];
+        let mut state = ReconcilerState::new(
+            capped(1),
+            deferred_adoption().reap_after,
+            OwnershipState::ephemeral(rows),
+        );
+        let mut fib = FakeFib::default();
+        pass_with(capped(1), &mut state, &mut fib, blackholed(&rows)).await;
+        assert_eq!(fib.installed, rows.into());
     }
 
     /// While the receipt cannot be written ahead, new installs are refused
