@@ -194,6 +194,8 @@ async fn a_deleted_port_keeps_its_hold_until_the_transaction_is_confirmed() {
         let peer = swp1_key(2);
         hold(&mut h, &peer, "drain").await;
         hold(&mut h, &peer, held).await;
+        let counters = &h.mgr.peers[&peer].transport_config.neighbor_counters;
+        counters.record_flap();
         if !bound {
             h.links_changed(snapshot(true, &[("swp1", 7, false)]));
             h.reconcile().await;
@@ -221,6 +223,8 @@ async fn a_deleted_port_keeps_its_hold_until_the_transaction_is_confirmed() {
         let managed = &h.mgr.peers[&peer];
         assert_eq!(managed.enabled, !kept, "{context}");
         assert_eq!(managed.advertise_graceful_shutdown, !confirmed, "{context}");
+        let flaps = managed.transport_config.neighbor_counters.flaps();
+        assert_eq!(flaps, 0, "a deletion ends the counters: {context}");
         assert_eq!(
             h.mgr.max_prefix_latches.contains_key(&peer),
             kept && held == "limit",
@@ -521,6 +525,24 @@ async fn a_drain_during_the_trial_reaches_a_port_never_bound() {
     undo(&mut h, timed(), trial).await;
     h.bind("swp1", Some(endpoint(2, 7))).await;
     assert!(h.mgr.peers[&swp1_key(2)].advertise_graceful_shutdown);
+}
+
+/// An all-peers drain, or its end, reaches an unbound neighbor while its
+/// deletion is staged, and stays when the save is refused.
+#[tokio::test]
+async fn a_drain_during_a_refused_save_reaches_an_unbound_port() {
+    for enabled in [true, false] {
+        let (mut h, _launched) = Harness::without_discovery(&[("swp1", 7, true)]);
+        h.reload(timed()).await;
+        h.mgr.set_graceful_shutdown(None, !enabled).await.unwrap();
+        let prior = h.mgr.stage_transaction_config(config_with(""), Full).await;
+        h.mgr.set_graceful_shutdown(None, enabled).await.unwrap();
+        (h.mgr.restore_transaction_config(prior.unwrap()).await).unwrap();
+        h.reconcile().await;
+        h.bind("swp1", Some(endpoint(2, 7))).await;
+        let drained = h.mgr.peers[&swp1_key(2)].advertise_graceful_shutdown;
+        assert_eq!(drained, enabled);
+    }
 }
 
 /// The countdown runs out while the port is deleted: the neighbor starts once

@@ -2010,7 +2010,10 @@ impl PeerManager {
         // it is confirmed, because its rollback configures the neighbor again.
         let port = self.port_mut(name);
         let unbound = DeletedPort {
-            held: port.held.take(),
+            held: port.held.take().map(|held| HeldState {
+                counters: rustbgpd_transport::NeighborCounters::default(),
+                ..held
+            }),
             graceful_shutdown: std::mem::take(&mut port.graceful_shutdown),
         };
         if self.limit_trial.is_some() {
