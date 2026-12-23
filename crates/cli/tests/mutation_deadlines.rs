@@ -9,6 +9,72 @@ use std::os::unix::net::UnixListener;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+/// Exercise the real service and CLI across HTTP/2. Only the peer manager
+/// supplies the late-Stop reply; the status must survive the round trip.
+#[tokio::test]
+async fn committed_disable_reports_a_late_stop_not_an_unknown_outcome() {
+    use rustbgpd_api::authz::AuthTier;
+    use rustbgpd_api::peer_types::{PeerLifecycleError, PeerManagerCommand};
+    use rustbgpd_api::proto::neighbor_service_server::NeighborServiceServer;
+    use rustbgpd_api::server::RuntimeConfigCoordinator;
+    use tokio::sync::mpsc;
+    use tokio_stream::wrappers::TcpListenerStream;
+
+    let (peers, mut commands) = mpsc::channel(1);
+    let (rib, _updates) = mpsc::channel(1);
+    let service = rustbgpd_api::NeighborService::with_runtime_config_coordinator(
+        65_001,
+        AuthTier::OperatorOnly,
+        peers,
+        rib,
+        None,
+        RuntimeConfigCoordinator::new(),
+        None,
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(NeighborServiceServer::new(service))
+            .serve_with_incoming(TcpListenerStream::new(listener)),
+    );
+    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_rbgp"))
+        .args([
+            "--addr",
+            &address,
+            "--no-color",
+            "neighbor",
+            "192.0.2.1",
+            "disable",
+        ])
+        .env_remove("RUSTBGPD_TOKEN_FILE")
+        .kill_on_drop(true)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let output = tokio::time::timeout(Duration::from_secs(10), async {
+        let Some(PeerManagerCommand::DisablePeer { peer, reply, .. }) = commands.recv().await
+        else {
+            panic!("expected DisablePeer");
+        };
+        reply
+            .send(Err(PeerLifecycleError::DeadlineExceeded(format!(
+                "peer {peer} is disabled, but its session has not taken the stop yet"
+            ))))
+            .unwrap();
+        child.wait_with_output().await.unwrap()
+    })
+    .await
+    .unwrap();
+    server.abort();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{error}");
+    assert!(output.stdout.is_empty());
+    assert!(error.contains("deadline exceeded: peer 192.0.2.1 is disabled, but its session has not taken the stop yet"), "{error}");
+    assert!(!error.contains("outcome unknown"), "{error}");
+}
+
 #[test]
 fn mutations_against_a_silent_daemon_report_an_unknown_outcome() {
     let directory = tempfile::tempdir().unwrap();
@@ -25,6 +91,10 @@ fn mutations_against_a_silent_daemon_report_an_unknown_outcome() {
 
     let apply = "outcome unknown: the daemon may still apply this change; verify with";
     for (args, expected) in [
+        (
+            &["neighbor", "192.0.2.1", "disable"][..],
+            &["DisableNeighbor", apply, "`rbgp neighbor 192.0.2.1`"][..],
+        ),
         (
             &["neighbor", "192.0.2.1", "reset"][..],
             &["ResetNeighbor", apply, "`rbgp neighbor 192.0.2.1`"][..],
