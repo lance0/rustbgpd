@@ -359,11 +359,12 @@ does not touch `runtime_state_dir`. It takes no other option.
 - **Input:** MRT `BGP4MP` and `BGP4MP_ET` records (RFC 6396, and RFC 8050 for
   Add-Path), plain or gzip. Received UPDATEs are evaluated. The markers of an
   enhanced route refresh (RFC 7313) are applied: its end removes the routes it
-  did not repeat. A received OPEN or NOTIFICATION, or a state change out of
-  Established, ends that neighbor's session and removes its routes. So does
-  another AS number or AS number width for the same address, and NLRI of one
-  family with path IDs after NLRI without, or the reverse. Other records are
-  skipped and counted.
+  did not repeat. As in a session, a refresh before End-of-RIB is ignored when
+  the recorded OPEN has graceful restart. A received OPEN or NOTIFICATION, or a
+  state change out of Established, ends that neighbor's session and removes its
+  routes. So does another AS number or AS number width for the same address, and
+  NLRI of one family with path IDs after NLRI without, or the reverse. Other
+  records are skipped and counted.
 - **Matching:** by peer address, against `[[neighbors]]` entries with an
   address. Peers without an entry are listed, not evaluated.
 - **Not evaluated:** RPKI and ASPA state, prefix limits, families other than
