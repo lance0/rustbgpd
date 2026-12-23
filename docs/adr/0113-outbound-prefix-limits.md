@@ -231,6 +231,33 @@ resync. It can repeat advertisements because we do not store a list of
 withheld prefixes. A skipped replay preserves the recovery notice and
 capacity gauges but records no recovery batch.
 
+#### 2026-12-23 amendment: a removal keeps its accounting until its recovery
+
+A grouped member's table is shared, and it already holds the prefixes the old
+maximum withheld. Dropping the member's admitted set with the maximum made
+usage, the advertised listing and the preflight of a new maximum read that
+table before the member was sent those prefixes. A removal that owes a
+recovery, including the undo of a staged tightening, therefore acts as a raise
+to an unbounded maximum: it withholds nothing and is reported as no limit, but
+the family keeps its admitted set until the recovery commits. A new maximum
+set in the meantime is checked against that set, and the pending recovery then
+runs under it.
+
+Three rules keep that record right and short-lived:
+
+- While the member's resync owes the withdrawal of a prefix that the group no
+  longer has, only the admitted set still counts that prefix. The recovery of a
+  removed maximum waits for that resync.
+- A complete resync sends everything a removed maximum withheld, so it ends the
+  recovery and frees the set. A resync that goes out in pages does not: a
+  maximum can be set and removed between two pages. The member's own recovery
+  follows it, and the set stays until then.
+- A set that is still being rebuilt, because the member's admission record was
+  refused, lacks prefixes the member was sent. A new maximum is then checked
+  against at least the group's own count, and against the count of sent routes
+  that a selection hold keeps. The latter also covers a member that left its
+  group. With neither count, a maximum that is too low can still be accepted.
+
 ### Blocking episodes, lifecycle, and observability
 
 The first blocked net-new prefix starts a family-specific blocking episode and

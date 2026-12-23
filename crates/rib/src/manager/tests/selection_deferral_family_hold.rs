@@ -251,6 +251,45 @@ fn removed_ipv6_limit_does_not_lend_its_blocked_route_to_the_live_prior() {
     }
 }
 
+/// A hold of the other family keeps the client's resync open. The recovery of
+/// the removed limit then waits behind the withdrawal that the resync owes,
+/// and the release ends both.
+#[test]
+fn removed_ipv6_limit_recovers_when_the_other_family_is_released() {
+    let blocked = v6(Ipv6Addr::new(0x2001, 0xdb8, 3, 0, 0, 0, 0, 0), 64);
+    let (mut manager, mut writer, mut wire, sent, _waiter) = fixture(Some(blocked));
+    let full = super::outbound_prefix_limits::fill_writer(&manager, observer());
+    routes(&mut manager, vec![], vec![(sent, 0)]);
+    assert!(manager.dirty_peers.contains(&observer()));
+    prepare(&mut manager, 2, limit_config(&[], &[])).unwrap();
+    apply(&mut manager, 2, true).unwrap();
+    drop(full);
+    let usage = |manager: &RibManager| {
+        manager
+            .outbound_prefix_limit_rows(observer())
+            .into_iter()
+            .find(|row| row.family == "ipv6_unicast")
+            .unwrap()
+            .usage
+    };
+    let held = |wire: &Wire| {
+        let keys = wire.keys().filter(|(p, _)| matches!(p, Prefix::V6(_)));
+        keys.count() as u64
+    };
+    for _ in 0..8 {
+        manager.resync_dirty_peers_bounded();
+        apply_wire(&mut writer, &mut wire);
+        assert!(usage(&manager) >= held(&wire));
+    }
+    release(&mut manager, &mut writer, &mut wire);
+    drain_resync_ticks(&mut manager);
+    apply_wire(&mut writer, &mut wire);
+    assert!(!manager.outbound_limit_recovery_pending());
+    assert!(!manager.outbound_prefix_limits.contains_key(&observer()));
+    assert!(wire.contains_key(&(blocked, 0)) && !wire.contains_key(&(sent, 0)));
+    assert_eq!((usage(&manager), held(&wire)), (1, 1));
+}
+
 #[test]
 fn blocked_ipv6_withdrawal_does_not_debit_an_admitted_route() {
     let blocked = v6(Ipv6Addr::new(0x2001, 0xdb8, 3, 0, 0, 0, 0, 0), 64);
@@ -638,4 +677,80 @@ fn paced_shared_transition_clears_a_stored_receipt() {
     apply_wire(&mut writer, &mut wire);
     assert_eq!(wire[&(prefix, 0)].communities(), [0x0002_0002]);
     assert_eq!(stored_receipt(&manager), None);
+}
+
+/// A selection hold starts while a client holds two IPv6 routes, and its
+/// admission record is refused. The receipt of the hold still counts both, also
+/// after the group lost one of them or the client left the group. A lower limit
+/// must not pass while the client's set is being rebuilt.
+#[test]
+fn a_low_limit_during_a_rebuild_is_checked_against_the_receipt() {
+    let mut accepted = Vec::new();
+    for (left, removed, shrunk) in [false, true]
+        .into_iter()
+        .flat_map(|left| [false, true].map(|removed| (left, removed)))
+        .flat_map(|(left, removed)| [false, true].map(|shrunk| (left, removed, shrunk)))
+    {
+        let what = format!("left={left} removed={removed} shrunk={shrunk}");
+        let mut manager = manager_with_dormant_waiter();
+        let _source = register(&mut manager, SOURCE, 91, vec![]);
+        let mut writer = register(&mut manager, OBSERVER, 92, vec![FAMILY, FAMILY_V6]);
+        let mut wire = HashMap::new();
+        let row = |n| v6(Ipv6Addr::new(0x2001, 0xdb8, n, 0, 0, 0, 0, 0), 64);
+        let sent = vec![received(row(1), 100), received(row(2), 100)];
+        routes(&mut manager, sent, vec![]);
+        apply_wire(&mut writer, &mut wire);
+        assert_eq!(wire.len(), 2);
+        manager.pending_group_admitted.set_test_peer_limit(0);
+        let _waiter = connect(&mut manager, WAITER, 64, true, false);
+        let full = super::outbound_prefix_limits::fill_writer(&manager, observer());
+        if shrunk {
+            routes(&mut manager, vec![], vec![(row(1), 0)]);
+        } else {
+            routes(&mut manager, vec![received(row(3), 100)], vec![]);
+        }
+        let edit = |manager: &mut RibManager, txn, limit| {
+            prepare(
+                manager,
+                txn,
+                limit_config(&[(observer(), None, limit)], &[]),
+            )
+            .map(|()| apply(manager, txn, true).unwrap())
+        };
+        edit(&mut manager, 1, Some(5)).unwrap();
+        if removed {
+            edit(&mut manager, 2, None).unwrap();
+        }
+        if left {
+            slow(&mut manager, true);
+        }
+        assert_eq!(manager.grouped_member_of(observer()).is_none(), left);
+        if edit(&mut manager, 3, Some(1)).is_ok() {
+            accepted.push(what.clone());
+        }
+        drop(full);
+        manager.handle_update(RibUpdate::EndOfRib {
+            peer: peer_v4(WAITER),
+            session_id: u64::from(WAITER.octets()[3]),
+            afi: FAMILY.0,
+            safi: FAMILY.1,
+        });
+        for _ in 0..8 {
+            drain_unicast_release(&mut manager);
+            manager.resync_dirty_peers_bounded();
+            while let Ok(update) = writer.try_recv().map(delivered) {
+                // Without a record, a withdrawal can go out twice.
+                for key in update.unicast_withdrawals() {
+                    wire.remove(key);
+                }
+                let rows = update.announce.iter();
+                wire.extend(rows.map(|row| ((row.prefix, row.path_id), row.clone())));
+            }
+        }
+        if !accepted.contains(&what) {
+            assert_eq!(wire.len(), if shrunk { 1 } else { 3 }, "{what}");
+        }
+        assert!(!manager.outbound_limit_recovery_pending(), "{what}");
+    }
+    assert!(accepted.is_empty(), "limit 1 for two held: {accepted:#?}");
 }

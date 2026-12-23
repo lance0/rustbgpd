@@ -5,6 +5,7 @@
 //! tests also pin the unlimited path that every peer takes today.
 
 mod clean_release;
+mod client_view;
 mod recovery;
 
 use crate::PeerId;
