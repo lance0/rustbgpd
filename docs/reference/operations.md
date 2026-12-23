@@ -2232,13 +2232,15 @@ withdrawal, an enhanced-refresh sweep, or a raised limit), the bound is
 removed, or the action leaves `block`, the episode ends and the daemon sends
 one plain ROUTE-REFRESH per affected family so the peer replays what was
 withheld. Without negotiated route refresh, peer reannouncement or a session
-reset is required;
-a replay that overflows again opens a new episode, so a peer churning at its
-bound can trigger repeated full replays — `block` is a containment mode, not a
-steady-state one. Under `"warning"` the daemon only reports and keeps
-accepting. Neither mode latches the peer or sends a NOTIFICATION, and
-`max_prefix_action = "block"` requires the aggregate `max_prefixes` to be
-unset.
+reset is required. With `retain_pre_policy`, the session keeps the unicast
+routes an accepted-prefix bound withholds and evaluates them again as slots
+free up, so the episode ends only when none is withheld, and no refresh is
+sent. Otherwise a replay that overflows again opens a new episode, so a peer
+churning at its bound can trigger repeated full replays — `block` is a
+containment mode, not a steady-state one. Under `"warning"` the daemon only
+reports and keeps accepting. Neither mode latches the peer or sends a
+NOTIFICATION, and `max_prefix_action = "block"` requires the aggregate
+`max_prefixes` to be unset.
 
 For every negotiated Add-Path receive family (IPv4/IPv6 unicast, VPNv4/VPNv6
 and IPv4/IPv6 labeled unicast), a nonzero `add_path.receive_max` also caps
@@ -2252,7 +2254,9 @@ that bound, a denied path does not occupy a receive-cap slot; rejected-route
 diagnostics remain separately capacity-bounded. An existing ID can be
 replaced at the cap, and a withdrawal releases its slot. Under `"block"`, a
 net-new over-limit ID is withheld; recovery requires peer reannouncement or
-a session reset. Under `"shutdown"`, the peer receives Cease/1 and is latched
+a session reset. With `retain_pre_policy` and no received-prefix bound, the
+session keeps the withheld unicast ID and evaluates it again when its prefix
+has room. Under `"shutdown"`, the peer receives Cease/1 and is latched
 off as above, and the attempt counts as `"shutdown"` at any `receive_max`.
 Under `"warning"`, the excess is admitted and counted as a warning only
 below a hard ceiling of `max(receive_max, 1024)` path IDs per prefix; at the
@@ -3271,11 +3275,11 @@ name it.
 | `bgp_inbound_connections_dropped_total{reason}` | Inbound connection drops, on accept or later while competing with an existing session, by bounded reason: `unconfigured`, `rate_limited` (ADR-0120 `[inbound_admission]`), `dynamic_limit`, `notification_backoff` (a configured neighbor held by its escalated NOTIFICATION reconnect wait), `rib_cleanup_pending` (a deleted neighbor's RIB cleanup was waiting for RIB mailbox room), `bfd_unavailable` (a BFD range's new session could not register its BFD session without waiting), or `session_state_unknown` (the neighbor's existing session did not answer a state query in time and was kept). All seven series are exported at 0 from startup |
 | `bgp_bmp_identity_conflicts_total{outcome}` | Neighbors admitted at a link-local address another BMP-monitored neighbor holds: `refused` before the session starts, or `excluded` from BMP when every collector sets `on_identity_conflict = "exclude"`. Both series are exported at 0 from startup |
 | `bgp_bmp_identity_excluded_neighbors` | Neighbors whose sessions currently report nothing to BMP for an identity conflict |
-| `bgp_import_retained_routes{peer}` | IPv4 and IPv6 unicast routes the session keeps under [`retain_pre_policy`](configuration.md#keep-pre-policy-routes-retain_pre_policy), accepted or rejected by import policy. About 210 bytes each besides their attributes. 0 while the session is down; a family whose routes were dropped at its ceiling adds nothing. Absent while the setting is off, also when `[rpki] local_revalidation` keeps routes. |
+| `bgp_import_retained_routes{peer}` | IPv4 and IPv6 unicast routes the session keeps under [`retain_pre_policy`](configuration.md#keep-pre-policy-routes-retain_pre_policy), accepted, rejected by import policy or withheld by an accepted-prefix or path limit. About 210 bytes each besides their attributes. 0 while the session is down; a family whose routes were dropped at its ceiling adds nothing. Absent while the setting is off, also when `[rpki] local_revalidation` keeps routes. |
 | `bgp_max_prefix_usage{peer,family,stage}` | Live session-actor max-prefix enforcement count. `family` is `aggregate`, `ipv4_unicast`, `ipv6_unicast`, or a non-unicast family (`l3vpn_ipv4_unicast`, `l3vpn_ipv6_unicast`, `ipv4_labeled_unicast`, `ipv6_labeled_unicast`, `l2vpn_evpn`, `ipv4_flowspec`, `ipv6_flowspec`, `rtc`, `linkstate`, `linkstate_vpn`); `stage` is `accepted` (after import policy) or `received` (before import policy, unicast only). Series are absent while the session is down, and the `received` and non-unicast family series are absent while their bound is unset |
 | `bgp_max_prefix_limit{peer,family,stage}` | Effective finite bound for the same family and stage; absent means unlimited, never zero |
 | `bgp_max_prefix_headroom{peer,family,stage}` | Saturating `limit - usage` for a finite bound; absent when unlimited or disconnected |
-| `bgp_max_prefix_blocking{peer,family,stage}` | 1 while a `max_prefix_action = "block"` episode is open for a finite bound — net-new prefixes are being withheld until usage falls back under the bound; present for every finite bound, reaped with the other capacity series |
+| `bgp_max_prefix_blocking{peer,family,stage}` | 1 while a `max_prefix_action = "block"` episode is open for a finite bound — net-new prefixes are being withheld until usage falls back under the bound, or with `retain_pre_policy` until no kept route is withheld by an accepted-prefix bound; present for every finite bound, reaped with the other capacity series |
 | `bgp_add_path_receive_limit_attempts_total{peer,family,action}` | Net-new received Add-Path ID admission attempts beyond the per-prefix cap for a negotiated Add-Path receive family: `ipv4_unicast`, `ipv6_unicast`, `l3vpn_ipv4_unicast`, `l3vpn_ipv6_unicast`, `ipv4_labeled_unicast` or `ipv6_labeled_unicast`; a repeated withheld ID counts again, but an admitted-ID replacement does not. `action` is `block`, `shutdown`, or `warning`. No prefix label or per-prefix gauge. Reaped when the configured peer is deleted |
 | `bgp_orf_capacity_rejections_total{peer,family}` | Address-Prefix ORF groups rejected because an ADD would exceed the 4,096-entry cap for `ipv4_unicast` or `ipv6_unicast`; the installed filter is retained. Reaped on configured peer deletion |
 | `bgp_outbound_prefix_usage{peer,family}` | Distinct prefixes admitted into a peer's ADVERTISED unicast state (ADR-0113), `family` = `ipv4_unicast` or `ipv6_unicast`. Post-policy, post-OTC, post-exact-export — the same truth the neighbor API reports, never the shared update-group table's count. Absent while unique-prefix usage is unknown during incomplete admission recovery; restored when known. Series reaped on session teardown |

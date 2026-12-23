@@ -2200,15 +2200,15 @@ fn merge_validation_deltas(
 ) -> rustbgpd_transport::ValidationDelta {
     use rustbgpd_transport::ValidationDelta::{Aspa, Rpki};
     match (older, newer) {
-        (Rpki(Some(older)), Rpki(Some(newer))) => {
+        (Rpki(Some((older, _))), Rpki(Some((newer, table)))) => {
             let union: std::collections::HashSet<_> =
                 older.iter().chain(newer.iter()).cloned().collect();
-            Rpki((union.len() <= table_len).then(|| union.into_iter().collect()))
+            Rpki((union.len() <= table_len).then(|| (union.into_iter().collect(), table)))
         }
-        (Aspa(Some(older)), Aspa(Some(newer))) => {
+        (Aspa(Some((older, _))), Aspa(Some((newer, table)))) => {
             let mut union = (*older).clone();
             union.extend(newer.iter().copied());
-            Aspa((union.len() <= table_len).then(|| std::sync::Arc::new(union)))
+            Aspa((union.len() <= table_len).then(|| (std::sync::Arc::new(union), table)))
         }
         // A full re-evaluation of the cache covers any delta of it.
         (Rpki(_), Rpki(_)) => Rpki(None),
@@ -5668,7 +5668,7 @@ async fn run<T>(
                     .delta
                     .as_deref()
                     .filter(|_| !first_table)
-                    .map(std::sync::Arc::<[rustbgpd_rpki::VrpEntry]>::from);
+                    .map(|delta| (delta.into(), std::sync::Arc::downgrade(&update.table)));
                 first_table = false;
                 (
                     RibUpdate::RpkiCacheUpdate {
@@ -5713,7 +5713,10 @@ async fn run<T>(
                     .changed_customer_asns
                     .clone()
                     .filter(|_| !first_table)
-                    .map(std::sync::Arc::new);
+                    .map(|changed| {
+                        let table = std::sync::Arc::downgrade(&update.table);
+                        (std::sync::Arc::new(changed), table)
+                    });
                 first_table = false;
                 (
                     RibUpdate::AspaTableUpdate {
@@ -8892,15 +8895,16 @@ mod tests {
         use futures::FutureExt as _;
 
         fn asns(list: &[u32]) -> rustbgpd_transport::ValidationDelta {
-            rustbgpd_transport::ValidationDelta::Aspa(Some(Arc::new(
-                list.iter().copied().collect(),
+            rustbgpd_transport::ValidationDelta::Aspa(Some((
+                Arc::new(list.iter().copied().collect()),
+                std::sync::Weak::new(),
             )))
         }
         fn sent_asns(
             command: PeerManagerCommand,
         ) -> (BTreeSet<u32>, oneshot::Sender<Result<(), String>>) {
             let PeerManagerCommand::SoftResetImportValidationDependents {
-                delta: rustbgpd_transport::ValidationDelta::Aspa(Some(asns)),
+                delta: rustbgpd_transport::ValidationDelta::Aspa(Some((asns, _))),
                 reply,
             } = command
             else {
@@ -8945,8 +8949,18 @@ mod tests {
         }
     }
 
+    fn asns(asn: u32) -> rustbgpd_transport::ValidationDelta {
+        rustbgpd_transport::ValidationDelta::Aspa(Some((
+            Arc::new([asn].into_iter().collect()),
+            std::sync::Weak::new(),
+        )))
+    }
+
     fn rpki_delta(entries: &[rustbgpd_rpki::VrpEntry]) -> rustbgpd_transport::ValidationDelta {
-        rustbgpd_transport::ValidationDelta::Rpki(Some(entries.iter().cloned().collect()))
+        rustbgpd_transport::ValidationDelta::Rpki(Some((
+            entries.iter().cloned().collect(),
+            std::sync::Weak::new(),
+        )))
     }
 
     /// Merged deltas keep every entry of both, and a full re-evaluation in
@@ -8955,11 +8969,16 @@ mod tests {
     fn validation_deltas_merge_without_losing_either() {
         use rustbgpd_transport::ValidationDelta::{Aspa, Rpki};
 
-        let Rpki(Some(merged)) =
-            merge_validation_deltas(rpki_delta(&[vrp(24)]), rpki_delta(&[vrp(25)]), 2)
+        let newest = vrp_table(65_000, 1);
+        let newer = Rpki(Some((Arc::from([vrp(25)]), Arc::downgrade(&newest))));
+        let Rpki(Some((merged, table))) = merge_validation_deltas(rpki_delta(&[vrp(24)]), newer, 2)
         else {
             panic!("two concrete VRP deltas merge into one");
         };
+        assert!(
+            table.ptr_eq(&Arc::downgrade(&newest)),
+            "it leads to the newer table"
+        );
         assert_eq!(
             merged
                 .iter()
@@ -8967,11 +8986,7 @@ mod tests {
                 .collect::<std::collections::HashSet<_>>(),
             std::collections::HashSet::from([vrp(24), vrp(25)])
         );
-        let Aspa(Some(merged)) = merge_validation_deltas(
-            Aspa(Some(Arc::new([2].into_iter().collect()))),
-            Aspa(Some(Arc::new([3].into_iter().collect()))),
-            2,
-        ) else {
+        let Aspa(Some((merged, _))) = merge_validation_deltas(asns(2), asns(3), 2) else {
             panic!("two concrete ASPA deltas merge into one");
         };
         assert_eq!(
@@ -9001,11 +9016,7 @@ mod tests {
             Rpki(None)
         ));
         assert!(matches!(
-            merge_validation_deltas(
-                Aspa(Some(Arc::new([2].into_iter().collect()))),
-                Aspa(Some(Arc::new([3].into_iter().collect()))),
-                1,
-            ),
+            merge_validation_deltas(asns(2), asns(3), 1,),
             Aspa(None)
         ));
 
@@ -9189,7 +9200,7 @@ mod tests {
         let outcome = queue.finished().await;
         assert!(queue.complete(outcome).now_or_never().is_some());
         let Ok(PeerManagerCommand::SoftResetImportValidationDependents {
-            delta: rustbgpd_transport::ValidationDelta::Rpki(Some(merged)),
+            delta: rustbgpd_transport::ValidationDelta::Rpki(Some((merged, _))),
             ..
         }) = peer_mgr_rx.try_recv()
         else {
@@ -9250,7 +9261,7 @@ mod tests {
             assert_eq!(sent, peer(index), "in arrival order");
         }
         let Some(PeerManagerCommand::SoftResetImportValidationDependents {
-            delta: rustbgpd_transport::ValidationDelta::Rpki(Some(first)),
+            delta: rustbgpd_transport::ValidationDelta::Rpki(Some((first, _))),
             reply,
         }) = next(&mut peer_mgr_rx).await
         else {
@@ -9261,7 +9272,7 @@ mod tests {
 
         reply.send(Ok(())).unwrap();
         let Some(PeerManagerCommand::SoftResetImportValidationDependents {
-            delta: rustbgpd_transport::ValidationDelta::Rpki(Some(merged)),
+            delta: rustbgpd_transport::ValidationDelta::Rpki(Some((merged, _))),
             reply,
         }) = next(&mut peer_mgr_rx).await
         else {
@@ -9345,7 +9356,7 @@ mod tests {
                 let session_delta = update
                     .delta
                     .as_deref()
-                    .map(Arc::<[rustbgpd_rpki::VrpEntry]>::from);
+                    .map(|delta| (delta.into(), Arc::downgrade(&update.table)));
                 (
                     RibUpdate::RpkiCacheUpdate {
                         table: update.table,

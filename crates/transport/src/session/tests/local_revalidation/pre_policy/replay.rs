@@ -8,7 +8,7 @@ use crate::handle::ImportPolicyInstall;
 use crate::session::validation_retention::REPLAY_CHUNK;
 
 /// Deny these prefixes and permit the rest.
-fn deny(denied: &[Prefix]) -> PolicyChain {
+pub(super) fn deny(denied: &[Prefix]) -> PolicyChain {
     import_chain(
         denied
             .iter()
@@ -21,13 +21,13 @@ fn deny(denied: &[Prefix]) -> PolicyChain {
     )
 }
 
-fn owed(session: &PeerSession) -> bool {
+pub(super) fn owed(session: &PeerSession) -> bool {
     session.gr_retained_connection.import_retention_claim()
 }
 
 impl Fixture {
     /// Install a changed import chain, as the peer manager does first.
-    async fn install(&mut self, chain: PolicyChain) -> Result<(), PeerCommandError> {
+    pub(super) async fn install(&mut self, chain: PolicyChain) -> Result<(), PeerCommandError> {
         let (reply, answer) = oneshot::channel();
         let _ = self
             .session
@@ -42,7 +42,10 @@ impl Fixture {
     }
 
     /// Ask for one family's replay, as it does second.
-    async fn replay(&mut self, (afi, safi): (Afi, Safi)) -> Result<(), PeerCommandError> {
+    pub(super) async fn replay(
+        &mut self,
+        (afi, safi): (Afi, Safi),
+    ) -> Result<(), PeerCommandError> {
         let (reply, answer) = oneshot::channel();
         let _ = self
             .session
@@ -487,8 +490,7 @@ async fn an_overflow_in_the_family_a_lookup_does_not_reach_keeps_the_session() {
         max_len: 32,
         origin_asn: 65002,
     };
-    f.session
-        .revalidate_import(&ValidationDelta::Rpki(Some(Arc::from(vec![ipv4]))));
+    f.session.revalidate_import(&changed_vrps(vec![ipv4]));
     f.rib_routes();
     f.session
         .process_update(ipv6_announce(v6_prefix(2), 0))
