@@ -6228,3 +6228,124 @@ fn orr_force_only_peer_promoted_on_selection_release_resends_unchanged_rows() {
         assert_eq!(eors, expect_eor);
     }
 }
+
+/// An RR client's `PeerUp` with an ORR vantage, for a table that may already
+/// hold routes.
+fn orr_joiner(peer: PeerId, vantage: IpAddr) -> (RibUpdate, mpsc::Receiver<OutboundRouteUpdate>) {
+    let (outbound_tx, out) = mpsc::channel(64);
+    let up = RibUpdate::PeerUp {
+        supersedes: None,
+        per_client_best: false,
+        interpret_rfc1997: true,
+        session_id: 0,
+        peer,
+        peer_asn: 65000,
+        peer_router_id: Ipv4Addr::UNSPECIFIED,
+        outbound_tx,
+        export_policy: None,
+        sendable_families: ipv4_sendable(),
+        is_ebgp: false,
+        route_reflector_client: true,
+        orr_vantage: Some(vantage),
+        add_path_send_families: vec![],
+        negotiated_orf_recv: Vec::new(),
+        negotiated_llgr_families: Vec::new(),
+    };
+    (up, out)
+}
+
+/// A selection hold can start after the family's rows were already in use:
+/// a neighbor outside the restart roster feeds the topology before the first
+/// roster session arms the gate. The held topology then leaves the ORR cache
+/// at once, so a client bound before the hold, and two that join during it
+/// with a cached and a new vantage, all use the ordinary best path until the
+/// release, and their own vantage's best after it.
+#[tokio::test(start_paused = true)]
+async fn a_selection_hold_that_starts_late_hides_the_topology_from_every_client() {
+    let family = (Afi::BgpLs, Safi::BgpLs);
+    let waiter = peer_v4(Ipv4Addr::new(10, 9, 9, 8));
+    let (tx, rx) = mpsc::channel(64);
+    let manager = RibManager::new(
+        rx,
+        dummy_query_rx(),
+        None,
+        Some(Ipv4Addr::new(10, 255, 0, 1)),
+        BgpMetrics::new(),
+    )
+    .with_selection_deferral(SelectionDeferralConfig {
+        timeout: Duration::from_mins(1),
+        waiters: vec![SelectionDeferralWaiterConfig {
+            peer: waiter.into(),
+            families: vec![family],
+        }],
+    });
+    let handle = tokio::spawn(manager.run());
+    for source in [ORR_SRC_X, ORR_SRC_Y] {
+        register_orr_source(&tx, source).await;
+    }
+    tx.send(registering_peer_up(peer_v4(ORR_FEED), 0))
+        .await
+        .unwrap();
+    feed_square_topology(&tx, ORR_FEED).await;
+    let client = |last| peer_v4(Ipv4Addr::new(10, 0, 0, last));
+    let mut bound = orr_client_peer_up(&tx, client(2), Some(vantage_at_node_b())).await;
+    announce_divergent_bests(&tx).await;
+    let next_hop = |rx: &mut mpsc::Receiver<OutboundRouteUpdate>| {
+        drain_final_unicast(rx)
+            .get(&orr_prefix_key())
+            .map(|route| route.next_hop)
+    };
+    assert_eq!(next_hop(&mut bound), Some(orr_nh_y()));
+
+    tx.send(RibUpdate::SetPeerGracefulRestartContext {
+        peer: waiter,
+        session_id: 1,
+        peer_restart_state: false,
+        peer_gr_helper: true,
+        peer_restart_time: 120,
+        peer_gr_families: vec![family],
+        peer_enhanced_refresh: true,
+        peer_llgr_families: Vec::new(),
+        local_llgr_stale_time: 0,
+    })
+    .await
+    .unwrap();
+    let mut up = registering_peer_up(waiter, 0);
+    let RibUpdate::PeerUp { session_id, .. } = &mut up else {
+        unreachable!()
+    };
+    *session_id = 1;
+    tx.send(up).await.unwrap();
+    assert_eq!(query_orr_status(&tx).await.topology_nodes, 0);
+    advance_orr_resync_ticks(&tx, 4).await;
+    assert_eq!(next_hop(&mut bound), Some(orr_nh_x()));
+
+    let (up, mut cached) = orr_joiner(client(3), vantage_at_node_b());
+    tx.send(up).await.unwrap();
+    let (up, mut new) = orr_joiner(client(4), vantage_at_node_a());
+    tx.send(up).await.unwrap();
+    let held = query_orr_status(&tx).await;
+    assert_eq!(held.topology_nodes, 0);
+    assert!(held.vantages.iter().all(|vantage| !vantage.resolved));
+    advance_orr_resync_ticks(&tx, 4).await;
+    assert_eq!(next_hop(&mut cached), Some(orr_nh_x()));
+    assert_eq!(next_hop(&mut new), Some(orr_nh_x()));
+
+    tx.send(RibUpdate::EndOfRib {
+        peer: waiter,
+        session_id: 1,
+        afi: family.0,
+        safi: family.1,
+    })
+    .await
+    .unwrap();
+    assert_eq!(query_orr_status(&tx).await.topology_nodes, 4);
+    advance_orr_resync_ticks(&tx, 8).await;
+    assert_eq!(next_hop(&mut bound), Some(orr_nh_y()));
+    assert_eq!(next_hop(&mut cached), Some(orr_nh_y()));
+    // Vantage A costs X lower too, so its best does not move.
+    assert_eq!(next_hop(&mut new).unwrap_or(orr_nh_x()), orr_nh_x());
+
+    drop(tx);
+    handle.await.unwrap();
+}

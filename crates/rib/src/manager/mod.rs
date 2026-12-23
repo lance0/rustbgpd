@@ -1478,8 +1478,8 @@ pub struct RibManager {
     /// message that is not consumed keeps its FIFO position.
     parked: parked_primaries::ParkedPrimaries,
     /// BGP-LS UPDATEs dispatched since one changed an ORR topology input
-    /// without the cache being rebuilt for it; zero when the cache is
-    /// current. Nonzero only while the next queued primary update is another
+    /// without the cache being rebuilt for it, or one for a selection hold
+    /// that began on BGP-LS; zero when the cache is current. Nonzero only while the next queued primary update is another
     /// BGP-LS UPDATE ([`Self::settle_orr_rebuild`]).
     orr_rebuild_owed_updates: u32,
     /// ADR-0137 admission cutoffs, one per run-loop timer: while a timer is
@@ -6511,6 +6511,8 @@ impl RibManager {
         #[cfg(test)]
         self.assert_stale_counters_match_scan();
         #[cfg(test)]
+        self.assert_orr_cache_matches_rebuild();
+        #[cfg(test)]
         self.assert_eor_settled();
     }
 
@@ -6524,6 +6526,36 @@ impl RibManager {
                 rib.scanned_stale_route_counts(),
                 "maintained stale counters diverged from a scan for {peer}"
             );
+        }
+    }
+
+    /// Test-only oracle: with no rebuild owed, the ORR cache equals one built
+    /// from the current inputs, and holds no vantage that has no client.
+    #[cfg(test)]
+    fn assert_orr_cache_matches_rebuild(&self) {
+        if self.orr_rebuild_owed_updates > 0 || self.orr.is_empty() {
+            return;
+        }
+        let fresh = self.build_orr_topology();
+        let cached = &self.orr.topology;
+        assert_eq!(
+            (cached.node_count(), cached.link_count()),
+            (fresh.node_count(), fresh.link_count()),
+            "a BGP-LS input changed without an ORR rebuild"
+        );
+        assert_eq!(
+            cached.input_diagnostics().values(),
+            fresh.input_diagnostics().values()
+        );
+        assert!(cached.same_next_hop_lookup_with_checkpoint(&fresh, &mut || {}));
+        for (vantage, resolved) in &self.orr.resolved {
+            assert!(self.peer_orr_vantage.values().any(|used| used == vantage));
+            let signature = fresh
+                .resolve_node(*vantage)
+                .map(|node| fresh.spf_signature(&fresh.spf(node)));
+            assert_eq!(*resolved, signature.is_some(), "{vantage}");
+            assert_eq!(self.orr.spf.contains_key(vantage), *resolved, "{vantage}");
+            assert_eq!(self.orr.signatures.get(vantage), signature.as_ref());
         }
     }
 
