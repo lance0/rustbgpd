@@ -15,6 +15,7 @@ use rustbgpd_rpki::{VrpEntry, VrpTable};
 mod limits;
 mod oracle;
 mod pages;
+mod refusals;
 
 const SOURCE: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 1);
 const OTHER: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 2);

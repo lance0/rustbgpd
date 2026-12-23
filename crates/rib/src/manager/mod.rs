@@ -986,6 +986,9 @@ pub struct RibManager {
     /// group table; for private peers it suppresses repeated diagnostics and
     /// withdrawals for routes that were never advertised.
     peer_unexportable: HashMap<PeerId, HashSet<ExactExportKey>>,
+    /// The highest unicast outbound path ID ever refused, so a prefix's
+    /// refusals can be looked up without reading a client's whole set.
+    refused_path_id_max: u32,
     #[cfg(test)]
     grouped_advertised_count_calls: std::sync::atomic::AtomicUsize,
     /// Complete EVPN feed builds started, for work regressions.
@@ -3722,6 +3725,7 @@ impl RibManager {
             pending_peer_policy_context: PendingSessionMap::default(),
             peer_export_encoders: HashMap::new(),
             peer_unexportable: HashMap::new(),
+            refused_path_id_max: 0,
             #[cfg(test)]
             grouped_advertised_count_calls: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -7916,6 +7920,12 @@ impl RibManager {
         // The liveness probe reads the route tables only, so the overlay can
         // leave the manager for the pass.
         let overlay = std::mem::take(&mut self.peer_unexportable);
+        self.prune_client_rejections(overlay);
+    }
+
+    /// Prune the sets of the clients in `overlay`, taken from
+    /// `peer_unexportable`, and put them back.
+    fn prune_client_rejections(&mut self, overlay: HashMap<PeerId, HashSet<ExactExportKey>>) {
         // A FlowSpec, BGP-LS or RT-Constrain identity missing at path id 0
         // is confirmed gone by walking that family's rows in every
         // Adj-RIB-In, so the whole prune (walk and overlay cleanup) takes
@@ -7969,7 +7979,7 @@ impl RibManager {
             }
             !rejected.is_empty()
         });
-        self.peer_unexportable = overlay;
+        self.peer_unexportable.extend(overlay);
         #[cfg(test)]
         {
             self.test_exact_export_liveness_reads += reads.get();
@@ -8053,7 +8063,8 @@ impl RibManager {
         mut visit: impl FnMut(ExactExportKey),
     ) {
         for rib in self.ribs.values() {
-            if walk[0] {
+            // Without a path ID the probe at path id 0 has settled every rule.
+            if walk[0] && rib.flowspec_add_path_seen() {
                 for route in rib.iter_flowspec() {
                     #[cfg(test)]
                     self.note_exact_export_row_visit();
@@ -9482,8 +9493,9 @@ impl RibManager {
                 }
                 // While nothing admissible waits, run consecutive departure
                 // units for a short budget. The first queued message, a lost
-                // notice lane or a unit that would not fit ends the turn: the
-                // next unit may cost as much as the longest one so far.
+                // notice lane, a unit that read refusals or one that would not
+                // fit ends the turn: the next unit may cost as much as the
+                // longest one so far.
                 let started = source_departure::quiet_clock();
                 let budget = source_departure::QUIET_LOOP_BUDGET.min(self.remaining_poll_budget());
                 let mut first = true;
@@ -9497,6 +9509,7 @@ impl RibManager {
                         self.departure_units_this_turn += 1;
                         source_departure::charge_quiet_unit(departed);
                     }
+                    let read_refusals = self.take_departure_refusal_read();
                     let now = source_departure::quiet_clock();
                     // A primary dispatch ends the turn and says nothing about
                     // the cost of a departure unit.
@@ -9505,6 +9518,7 @@ impl RibManager {
                     }
                     if !departed
                         || retirement_page
+                        || read_refusals
                         || self
                             .source_departure
                             .as_ref()

@@ -2626,6 +2626,15 @@ no second departure count. Deletion, failover, session replacement, GR entry and
 `ineligible_shape` when they synchronously remove routes. Cleanup of an empty
 peer adds zero.
 
+A departure that is not otherwise counted adds one `ineligible_shape` if its
+pages cannot look up the refused routes of clients with more than 1,024
+export refusals. Each of those clients then has all its refusals read in one
+turn. This happens while selection deferral holds a family, when the source
+had FlowSpec rules, or when the number of those clients times the highest
+path ID ever refused, plus one, exceeds 4,096. That highest path ID does not
+go down again until the daemon restarts. A restart that keeps every route
+reads no refusals and adds zero.
+
 GR entry and GR-to-LLGR promotion of more than 1,024 physical unicast slots
 re-select the retained routes in pages of the same job. A table that cannot
 use the pages is re-selected in one turn and counts once, even if it keeps
