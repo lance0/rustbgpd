@@ -110,6 +110,174 @@ impl Fixture {
     }
 }
 
+/// Lowering a blocking limit leaves existing slots in place. A replacement
+/// must keep its slot and its new input, even when the peer also withdraws it.
+async fn body_replacement(received: bool, denied: bool, med: u32) {
+    let chain = if denied { deny(&[v4(ONE)]) } else { deny(&[]) };
+    let mut f = limited(MaxPrefixAction::Block, 2, chain).await;
+    let bound = |config: &mut TransportConfig, limit| {
+        if received {
+            config.max_prefixes_received_ipv4 = Some(limit);
+        } else {
+            config.max_prefixes_ipv4 = Some(limit);
+        }
+    };
+    if received {
+        set_limits(&mut f.session, |config| bound(config, 2)).await;
+    }
+    for addr in [ONE, TWO] {
+        f.session
+            .process_update(model_announce(
+                (v4(addr), 0),
+                Announcement::default(),
+                false,
+            ))
+            .await;
+    }
+    f.rib_routes();
+    set_limits(&mut f.session, |config| bound(config, 1)).await;
+    let key = (v4(ONE), 0);
+    let replacement = Announcement {
+        withdrawn: true,
+        med,
+        ..Announcement::default()
+    };
+    f.session
+        .process_update(model_announce(key, replacement, false))
+        .await;
+    f.drain().await;
+    let (up, down) = f.rib_routes();
+    assert!(down.is_empty(), "{down:?}");
+    assert_eq!(up, if denied { vec![] } else { vec![v4(ONE)] });
+    for restore in [false, true] {
+        if restore {
+            set_limits(&mut f.session, |config| bound(config, 2)).await;
+            f.drain().await;
+        }
+        assert_eq!(f.session.received_unicast_v4(), 2);
+        assert_eq!(f.session.known_unicast_v4, 2 - usize::from(denied));
+        assert_eq!(stored(&f.session, 0)[&key], (med, !denied));
+    }
+    assert_eq!(f.rib_routes(), (vec![], vec![]), "no readmission on undo");
+}
+
+#[tokio::test]
+async fn body_repeat_above_the_accepted_limit_keeps_its_slot() {
+    body_replacement(false, false, 0).await;
+}
+
+#[tokio::test]
+async fn body_replacement_above_the_accepted_limit_updates_the_route() {
+    body_replacement(false, false, 42).await;
+}
+
+#[tokio::test]
+async fn body_replacement_above_the_received_limit_keeps_the_input() {
+    body_replacement(true, false, 42).await;
+}
+
+#[tokio::test]
+async fn body_repeat_above_the_received_limit_keeps_a_denial() {
+    body_replacement(true, true, 0).await;
+}
+
+#[tokio::test]
+async fn body_replacement_keeps_an_id_admitted_under_warning() {
+    let mut f = limited(MaxPrefixAction::Warning, 10, deny(&[])).await;
+    f.session.config.peer.paths_limit_receive_max = 1;
+    negotiate(&mut f.session, true, true);
+    let p = v4(ONE);
+    for id in [1, 2] {
+        f.announce_path((p, id), 1).await;
+    }
+    assert_eq!(f.delivered_paths(p), [1, 2]);
+    set_limits(&mut f.session, |c| {
+        c.max_prefix_action = MaxPrefixAction::Block;
+    })
+    .await;
+    let replacement = Announcement {
+        withdrawn: true,
+        med: 2,
+        ..Announcement::default()
+    };
+    f.session
+        .process_update(model_announce((p, 2), replacement, true))
+        .await;
+    f.drain().await;
+    assert_eq!(f.session.counted_paths(p), 2);
+    assert_eq!(f.retained_path(ONE, 2), Some(true));
+    assert_eq!(f.rib_routes(), (vec![p], vec![]));
+}
+
+#[tokio::test]
+async fn mixed_body_withdraws_only_unmatched_prefixes_and_path_ids() {
+    let mut f = limited(MaxPrefixAction::Block, 10, deny(&[])).await;
+    negotiate(&mut f.session, true, true);
+    let entry = |addr, path_id| Ipv4NlriEntry {
+        prefix: prefix(addr),
+        path_id,
+    };
+    let keep = entry(ONE, 1);
+    let sibling = entry(ONE, 2);
+    let other = entry(TWO, 1);
+    for key in [keep, sibling, other] {
+        f.announce_path((Prefix::V4(key.prefix), key.path_id), 1)
+            .await;
+    }
+    f.rib_routes();
+    let update = UpdateMessage::build(
+        &[entry(THREE, 3), keep],
+        &[other, keep, sibling, keep],
+        &[
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath {
+                segments: vec![AsPathSegment::AsSequence(vec![65002])],
+            }),
+            PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 2)),
+        ],
+        true,
+        true,
+        Ipv4UnicastMode::Body,
+    );
+    f.session.process_update(update).await;
+    let RibUpdate::RoutesReceived { withdrawn, .. } = f.rib_rx.try_recv().unwrap() else {
+        panic!("expected a mixed update");
+    };
+    assert_eq!(withdrawn, [(v4(TWO), 1), (v4(ONE), 2)]);
+    assert_eq!(f.retained_path(ONE, 1), Some(true));
+    assert_eq!(f.retained_path(ONE, 2), None);
+    assert_eq!(f.retained_path(TWO, 1), None);
+    assert_eq!(f.retained_path(THREE, 3), Some(true));
+}
+
+/// RFC 4760 §3 leaves this overlap undefined. One of each attribute
+/// is not a duplicate attribute under RFC 7606 §3(g). Preserve MP ordering.
+#[tokio::test]
+async fn mp_unreach_still_releases_the_slot_before_mp_reach() {
+    let mut f = limited(MaxPrefixAction::Block, 2, deny(&[])).await;
+    set_limits(&mut f.session, |c| c.max_prefixes_received_ipv6 = Some(2)).await;
+    let [p, q] = [0, 1].map(|index| nth(Afi::Ipv6, index));
+    for key in [p, q] {
+        f.session
+            .process_update(model_announce(key, Announcement::default(), false))
+            .await;
+    }
+    f.rib_routes();
+    set_limits(&mut f.session, |c| c.max_prefixes_received_ipv6 = Some(1)).await;
+    let replacement = Announcement {
+        withdrawn: true,
+        med: 1,
+        ..Announcement::default()
+    };
+    f.session
+        .process_update(model_announce(p, replacement, false))
+        .await;
+    f.drain().await;
+    assert_eq!(f.rib_routes(), (vec![], vec![p.0]));
+    assert_eq!(f.session.received_unicast_v6(), 1);
+    assert_eq!(f.session.fsm.state(), SessionState::Established);
+}
+
 /// The new chain swaps which of two kept routes is accepted, and the one it
 /// newly accepts comes first.
 async fn swap(action: MaxPrefixAction) -> Fixture {
