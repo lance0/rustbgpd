@@ -54,6 +54,14 @@ async fn expire(session: &mut PeerSession) -> bool {
     due
 }
 
+/// Change the action to `"shutdown"`, and nothing else.
+async fn stop_at_limits(session: &mut PeerSession) {
+    set_limits(session, |config| {
+        config.max_prefix_action = MaxPrefixAction::Shutdown;
+    })
+    .await;
+}
+
 /// Such a peer, with an accepted IPv4 limit.
 async fn limited(action: MaxPrefixAction, limit: u32, chain: PolicyChain) -> Fixture {
     let mut f = fixture_with(vrps(vec![]), chain, |config| {
@@ -537,6 +545,240 @@ async fn a_dataset_change_during_a_replay_evaluates_the_capped_paths_again() {
         );
         assert_eq!(f.retained_path(ONE, 1), Some(true));
     }
+}
+
+/// An edit of the action alone. `block` kept a path over the path limit, and
+/// `warning` let one in: `shutdown` closes the session for either.
+#[tokio::test]
+async fn a_switch_to_shutdown_closes_over_a_path_from_before() {
+    for action in [MaxPrefixAction::Block, MaxPrefixAction::Warning] {
+        for paths in [1, 2] {
+            let mut f = limited(action, 10, deny(&[])).await;
+            f.session.config.peer.paths_limit_receive_max = 1;
+            negotiate(&mut f.session, true, true);
+            for path_id in 1..=paths {
+                f.announce_path((v4(ONE), path_id), 1).await;
+            }
+            f.drain().await;
+            stop_at_limits(&mut f.session).await;
+            let within = f.session.fsm.state() == SessionState::Established;
+            assert_eq!(within, paths == 1, "{action:?}, {paths} paths");
+        }
+    }
+}
+
+/// The same edit while kept routes wait for a new policy, or for data that the
+/// session has yet to be told of. Only the result counts.
+#[tokio::test]
+async fn a_switch_to_shutdown_waits_for_a_replay_to_judge_the_paths() {
+    for action in [MaxPrefixAction::Block, MaxPrefixAction::Warning] {
+        for told in [true, false] {
+            for refuses in [true, false] {
+                let why = format!("{action:?}, told {told}, refuses {refuses}");
+                let mut f = limited(action, 10, deny_invalid(true)).await;
+                f.session.config.peer.paths_limit_receive_max = 1;
+                negotiate(&mut f.session, true, true);
+                f.announce_path((v4(ONE), 1), 1).await;
+                let sent = Sent {
+                    med: 1,
+                    origin: HOLDER,
+                };
+                f.session
+                    .process_update(sent_message((v4(ONE), 2), sent, true))
+                    .await;
+                f.drain().await;
+                let covered = if refuses { ONE } else { THREE };
+                f.validation.send_replace(vrps(covering(&[covered])));
+                if told {
+                    f.session.revalidate_import(&ValidationDelta::Rpki(None));
+                }
+                stop_at_limits(&mut f.session).await;
+                assert_eq!(f.session.fsm.state(), SessionState::Established, "{why}");
+                f.drain().await;
+                if refuses {
+                    f.survives(1, &why);
+                } else {
+                    assert_eq!(f.session.fsm.state(), SessionState::Idle, "{why}");
+                }
+            }
+        }
+    }
+}
+
+/// A policy that comes with the new action may refuse a path that the peer has
+/// yet to send again. Another family that is done does not end that wait.
+#[tokio::test]
+async fn a_switch_to_shutdown_with_a_policy_leaves_paths_the_peer_owes() {
+    let mut f = limited(MaxPrefixAction::Warning, 10, deny(&[])).await;
+    f.session.config.peer.paths_limit_receive_max = 1;
+    negotiate(&mut f.session, true, true);
+    f.announce_path(nth(Afi::Ipv6, 0), 1).await;
+    for path_id in [1, 2] {
+        f.announce_path((v4(ONE), path_id), 1).await;
+    }
+    let mut limits = ImportLimits::from(&f.session.config);
+    limits.max_prefix_action = MaxPrefixAction::Shutdown;
+    f.install_with(deny(&[v4(THREE)]), limits).await.unwrap();
+    f.replay(V6).await.unwrap();
+    f.drain().await;
+    assert_eq!(f.session.fsm.state(), SessionState::Established);
+    f.replay(V4).await.unwrap();
+    f.drain().await;
+    assert_eq!(f.session.fsm.state(), SessionState::Idle);
+}
+
+/// A peer whose graceful restart has not ended for IPv4: a policy change asks it
+/// for that family, and evaluates the kept IPv6 routes. A prefix has two IPv4
+/// paths, over a path limit of one, unless the action refused the second.
+async fn split_replay(action: MaxPrefixAction) -> Fixture {
+    let mut f = limited(action, 10, deny(&[])).await;
+    f.session.config.peer.paths_limit_receive_max = 1;
+    f.session.config.peer.graceful_restart = true;
+    let mut negotiated = negotiated_session(65002, false);
+    negotiated.negotiated_families = vec![V4, V6];
+    negotiated.peer_route_refresh = true;
+    negotiated.peer_enhanced_route_refresh = true;
+    negotiated.peer_restart_state = true;
+    negotiated.peer_gr_families = vec![rustbgpd_wire::GracefulRestartFamily {
+        afi: V4.0,
+        safi: V4.1,
+        forwarding_preserved: true,
+    }];
+    negotiated
+        .add_path_families
+        .insert(V4, AddPathMode::Receive);
+    install_test_negotiated_session(&mut f.session, negotiated);
+    f.announce_path(nth(Afi::Ipv6, 0), 1).await;
+    let paths = if action == MaxPrefixAction::Shutdown {
+        1
+    } else {
+        2
+    };
+    for id in 1..=paths {
+        f.announce_path((v4(ONE), id), id).await;
+    }
+    f.drain().await;
+    assert!(!f.session.retained_input_covers(V4));
+    assert!(f.session.retained_input_covers(V6));
+    f
+}
+
+/// The new policy refuses both paths of the family that the peer owes, and the
+/// other family is done first, or after the peer has answered.
+#[tokio::test]
+async fn paths_that_the_new_policy_refuses_do_not_close_the_session() {
+    for action in [MaxPrefixAction::Warning, MaxPrefixAction::Block] {
+        for peer_first in [false, true] {
+            let mut f = split_replay(action).await;
+            let mut limits = ImportLimits::from(&f.session.config);
+            limits.max_prefix_action = MaxPrefixAction::Shutdown;
+            f.install_with(deny(&[v4(ONE)]), limits).await.unwrap();
+            f.replay(V4).await.unwrap();
+            assert_eq!(f.next_refresh_request().await, Some(V4.0));
+            f.replay(V6).await.unwrap();
+            if !peer_first {
+                f.drain().await;
+                let state = f.session.fsm.state();
+                assert_eq!(state, SessionState::Established, "{action:?}");
+            }
+            f.session.begin_refresh_accounting(V4.0, V4.1);
+            for id in [1, 2] {
+                f.announce_path((v4(ONE), id), id).await;
+            }
+            f.session.end_refresh_accounting(V4.0, V4.1);
+            f.finish_sweep().await;
+            f.drain().await;
+            f.survives(0, "neither path passes the new policy");
+        }
+    }
+}
+
+/// The action alone changes while a policy from before is still running over
+/// IPv6. That policy is no reason to wait for the peer, and a newer one is.
+#[tokio::test]
+async fn a_later_switch_to_shutdown_does_not_wait_for_the_peer() {
+    for (during, policy) in [(false, false), (true, false), (true, true)] {
+        let mut f = split_replay(MaxPrefixAction::Warning).await;
+        f.install(deny(&[v4(THREE)])).await.unwrap();
+        f.replay(V4).await.unwrap();
+        f.replay(V6).await.unwrap();
+        if !during {
+            f.drain().await;
+        }
+        assert_eq!(f.session.revalidation_pending(), during);
+        stop_at_limits(&mut f.session).await;
+        let expected = if policy {
+            f.install(deny(&[v4(ONE)])).await.unwrap();
+            f.replay(V4).await.unwrap();
+            f.replay(V6).await.unwrap();
+            SessionState::Established
+        } else {
+            SessionState::Idle
+        };
+        f.drain().await;
+        assert_eq!(f.session.fsm.state(), expected, "{during}, {policy}");
+    }
+}
+
+/// The peer owes IPv4. Each family's request comes on its own, and what IPv6
+/// is due can be done before the one for IPv4 comes.
+#[tokio::test]
+async fn kept_paths_of_an_owed_family_are_judged_by_the_new_policy() {
+    for requests in [&[V4][..], &[V6], &[V4, V6]] {
+        for refused in [None, Some(ONE)] {
+            let why = format!("requests {requests:?}, refused {refused:?}");
+            let mut f = split_replay(MaxPrefixAction::Block).await;
+            let mut limits = ImportLimits::from(&f.session.config);
+            limits.max_prefix_action = MaxPrefixAction::Shutdown;
+            let chain = deny(&[v4(refused.unwrap_or(THREE))]);
+            f.install_with(chain, limits).await.unwrap();
+            for &family in requests {
+                f.replay(family).await.unwrap();
+            }
+            f.drain().await;
+            let up = f.session.fsm.state() == SessionState::Established;
+            assert_eq!(up, refused.is_some(), "{why}");
+        }
+    }
+}
+
+/// The kept path is evaluated ahead of the accepted one, which the new policy
+/// refuses: it gets the room, and the peer need not send anything.
+#[tokio::test]
+async fn a_kept_path_of_an_owed_family_waits_for_the_other_to_be_refused() {
+    let mut f = split_replay(MaxPrefixAction::Block).await;
+    // The second path is accepted, and the first comes back and waits.
+    f.session
+        .process_update(ipv4_withdraw(prefix(ONE), 1, true))
+        .await;
+    f.drain().await;
+    f.announce_path((v4(ONE), 1), 1).await;
+    assert_eq!(f.retained_path(ONE, 1), Some(false));
+    f.rib_routes();
+    let mut limits = ImportLimits::from(&f.session.config);
+    limits.max_prefix_action = MaxPrefixAction::Shutdown;
+    let refuses_second = import_chain(vec![PolicyStatement {
+        match_rpki_validation: None,
+        match_med_ge: Some(2),
+        ..deny_invalid_statement(true)
+    }]);
+    f.install_with(refuses_second, limits).await.unwrap();
+    f.replay(V4).await.unwrap();
+    f.drain().await;
+    f.survives(1, "one path is accepted");
+    assert_eq!(f.delivered_paths(v4(ONE)), [1]);
+}
+
+/// The limit holds for what the peer sends while it owes IPv4.
+#[tokio::test]
+async fn a_path_sent_over_the_limit_in_an_owed_family_closes_the_session() {
+    let mut f = split_replay(MaxPrefixAction::Shutdown).await;
+    f.install(deny(&[v4(THREE)])).await.unwrap();
+    f.replay(V4).await.unwrap();
+    f.replay(V6).await.unwrap();
+    f.announce_path((v4(ONE), 3), 1).await;
+    f.drain().await;
+    assert_eq!(f.session.fsm.state(), SessionState::Idle);
 }
 
 /// `warning` allows more paths than `block` and `shutdown`. The kept ones get
@@ -2710,4 +2952,81 @@ async fn a_replay_ends_as_a_new_session_whatever_its_order() {
         "only {withheld} sessions met a blocking limit"
     );
     assert!(expired > 20, "only {expired} deadlines passed");
+}
+
+/// The peer owes the only family. The new policy refuses the accepted path,
+/// which leaves room for the kept one, whichever is evaluated first.
+#[tokio::test]
+async fn a_kept_path_of_the_only_owed_family_waits_for_the_other() {
+    for accepted in [1, 2] {
+        let mut f = limited(MaxPrefixAction::Block, 10, deny(&[])).await;
+        f.session.config.peer.paths_limit_receive_max = 1;
+        f.session.config.peer.graceful_restart = true;
+        let mut negotiated = negotiated_session(65002, false);
+        negotiated.peer_route_refresh = true;
+        negotiated.peer_enhanced_route_refresh = true;
+        negotiated.peer_restart_state = true;
+        negotiated.peer_gr_families = vec![rustbgpd_wire::GracefulRestartFamily {
+            afi: V4.0,
+            safi: V4.1,
+            forwarding_preserved: true,
+        }];
+        negotiated
+            .add_path_families
+            .insert(V4, AddPathMode::Receive);
+        install_test_negotiated_session(&mut f.session, negotiated);
+        f.announce_path((v4(ONE), accepted), 2).await;
+        f.announce_path((v4(ONE), 3 - accepted), 1).await;
+        f.drain().await;
+        assert!(!f.session.retained_input_covers(V4));
+        assert_eq!(f.retained_path(ONE, accepted), Some(true));
+        assert_eq!(f.retained_path(ONE, 3 - accepted), Some(false));
+        f.rib_routes();
+        let mut limits = ImportLimits::from(&f.session.config);
+        limits.max_prefix_action = MaxPrefixAction::Shutdown;
+        let policy = import_chain(vec![PolicyStatement {
+            match_rpki_validation: None,
+            match_med_ge: Some(2),
+            ..deny_invalid_statement(true)
+        }]);
+        f.install_with(policy, limits).await.unwrap();
+        f.replay(V4).await.unwrap();
+        assert_eq!(f.next_refresh_request().await, Some(V4.0));
+        f.drain().await;
+        assert_eq!(
+            f.session.fsm.state(),
+            SessionState::Established,
+            "accepted={accepted}"
+        );
+        assert_eq!(f.delivered_paths(v4(ONE)), [3 - accepted]);
+    }
+}
+
+/// An open refresh leaves a path that `"block"` kept to the peer: the session
+/// closes when the peer sends it again, not before, nor for one it has dropped.
+#[tokio::test]
+async fn a_kept_path_counts_in_a_refresh_once_the_peer_sends_it() {
+    for repeated in [true, false] {
+        let mut f = limited(MaxPrefixAction::Block, 10, deny(&[])).await;
+        f.session.config.peer.paths_limit_receive_max = 1;
+        negotiate(&mut f.session, true, true);
+        for id in [1, 2] {
+            f.announce_path((v4(ONE), id), id).await;
+        }
+        f.session.begin_refresh_accounting(V4.0, V4.1);
+        stop_at_limits(&mut f.session).await;
+        f.drain().await;
+        assert_eq!(f.session.fsm.state(), SessionState::Established);
+        f.announce_path((v4(ONE), 1), 1).await;
+        if repeated {
+            f.announce_path((v4(ONE), 2), 2).await;
+            assert_eq!(f.session.fsm.state(), SessionState::Idle);
+            continue;
+        }
+        f.session.end_refresh_accounting(V4.0, V4.1);
+        f.finish_sweep().await;
+        f.drain().await;
+        assert_eq!(f.session.fsm.state(), SessionState::Established);
+        assert_eq!(f.retained_path(ONE, 2), None);
+    }
 }

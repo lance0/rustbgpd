@@ -1,6 +1,6 @@
 //! Non-unicast per-family max-prefix bounds (`max_prefixes_<family>`).
 
-use super::max_prefix::{counter_value, mode_config, notifying_session};
+use super::max_prefix::{counter_value, mode_config, mode_runtime_update, notifying_session};
 use super::*;
 use crate::config::{MaxPrefixAction, PrefixLimitFamily};
 use rustbgpd_wire::{
@@ -481,6 +481,51 @@ async fn gr_replay_family_block_withdraws_the_unadmitted_key_once() {
             rule: family_flowspec_rule(2),
         }]
     );
+}
+
+/// `warning` let a path past `receive_max`. Switching to `shutdown` closes the
+/// session for it, in every family but unicast (tested with its own limits).
+#[tokio::test]
+async fn switching_to_shutdown_enforces_the_path_limit_of_vpn_and_labeled_families() {
+    for family in PrefixLimitFamily::ALL {
+        if !matches!(family.afi_safi().1, Safi::MplsVpn | Safi::LabeledUnicast) {
+            continue;
+        }
+        for paths in [1, 2] {
+            let config = mode_config(MaxPrefixAction::Warning);
+            let (mut session, _rx, mut notify, _wire) = notifying_session(config).await;
+            install_family_session(&mut session, family, true);
+            session.config.peer.paths_limit_receive_max = 1;
+            let announced: Vec<_> = (1..=paths).map(|path_id| (1, path_id)).collect();
+            session
+                .process_update(family_update(family, &announced, &[], true))
+                .await;
+            let update = mode_runtime_update(&session, None, MaxPrefixAction::Shutdown);
+            let (reply, done) = oneshot::channel();
+            let _ = session
+                .handle_command(PeerCommand::UpdateRuntimeConfig {
+                    refusable: true,
+                    config: Box::new(update),
+                    reply,
+                })
+                .await;
+            done.await.unwrap().unwrap();
+            let stopped = notify.try_recv();
+            if paths == 1 {
+                assert!(stopped.is_err(), "{family:?} is within the limit");
+                continue;
+            }
+            let Ok(SessionNotification::MaxPrefixExceeded {
+                family: over,
+                path_limit,
+                ..
+            }) = stopped
+            else {
+                panic!("{family:?} is over the limit");
+            };
+            assert_eq!((over, path_limit), (Some(family.afi_safi()), true));
+        }
+    }
 }
 
 #[tokio::test]
