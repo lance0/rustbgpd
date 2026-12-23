@@ -7,4 +7,5 @@
   client uses the ordinary best path from the start of the hold until its end.
   A client that sends that best path itself has its other path withdrawn until
   then. While a route refresh after a session collision is open, each reconnect
-  of a held neighbor repeats the change, until the selection timer ends.
+  of a held neighbor switches clients back to the shared best path again,
+  until the selection timer ends.
