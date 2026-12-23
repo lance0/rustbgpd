@@ -13,7 +13,10 @@ struct Departure {
 /// `before_first_page`, while the proof is still being prepared.
 async fn depart_during_replay(count: u16, before_first_page: bool) -> Departure {
     let (mut manager, tx, expected) = replay_fixture();
-    let departed: BTreeSet<Prefix> = (0..count).map(|i| prefixes(V4_ROWS + i)[0]).collect();
+    // Ahead of the other rows in prefix order: the first page carries some.
+    let departed: BTreeSet<Prefix> = (0..u32::from(count))
+        .map(|i| Prefix::V4(Ipv4Prefix::new(Ipv4Addr::from(0x0900_0000 + i), 32)))
+        .collect();
     manager.handle_update(test_routes_received(
         peer_v4(OTHER),
         departed.iter().map(|&key| route(key, OTHER, 100)).collect(),

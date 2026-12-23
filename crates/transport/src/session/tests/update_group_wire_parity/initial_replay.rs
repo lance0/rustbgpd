@@ -19,8 +19,9 @@ enum Changes {
 
 const DEPARTED_ROUTES: u16 = 600;
 
+/// Ahead of the other routes in prefix order: the first page carries some.
 fn departed_prefixes() -> impl Iterator<Item = Ipv4Prefix> {
-    (0..DEPARTED_ROUTES).map(|i| prefix(ROUTES + 1 + i))
+    (0..DEPARTED_ROUTES).map(|i| Ipv4Prefix::new(Ipv4Addr::from(0x0a00_0000 + u32::from(i)), 32))
 }
 
 /// Take the second source down without graceful restart and wait until its
@@ -472,7 +473,11 @@ async fn deliver_around_departure(
     }
 }
 
-async fn read_until_fence(mut wire: TcpStream, mut frames: Vec<Vec<u8>>) -> WireTrace {
+async fn read_until_fence(wire: TcpStream, frames: Vec<Vec<u8>>) -> WireTrace {
+    trace(&frames_until_fence(wire, frames).await)
+}
+
+async fn frames_until_fence(mut wire: TcpStream, mut frames: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     loop {
         let frame = read_single_raw_bgp_message(&mut wire).await;
         if frame[18] == 2 {
@@ -483,7 +488,21 @@ async fn read_until_fence(mut wire: TcpStream, mut frames: Vec<Vec<u8>>) -> Wire
             frames.push(frame);
         }
     }
-    trace(&frames)
+    frames
+}
+
+/// Send the route [`frames_until_fence`] stops at.
+async fn send_fence(session: &mut PeerSession) {
+    let mut fence = empty_outbound_update();
+    fence.exact_export_snapshot = Some(session.publish_export_profile());
+    fence.announce = vec![make_sourced_route(
+        A,
+        Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 128), 25),
+        65021,
+    )]
+    .into();
+    fence.next_hop_override = vec![None].into();
+    session.test_drain_outbound(fence).await;
 }
 
 async fn replay(paced: bool, policy: bool, changes: Changes) -> WireTrace {
@@ -564,16 +583,7 @@ async fn replay(paced: bool, policy: bool, changes: Changes) -> WireTrace {
     } else {
         assert_eq!(pages, 1, "reference must exercise the one-turn dump");
     }
-    let mut fence = empty_outbound_update();
-    fence.exact_export_snapshot = Some(session.publish_export_profile());
-    fence.announce = vec![make_sourced_route(
-        A,
-        Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 128), 25),
-        65021,
-    )]
-    .into();
-    fence.next_hop_override = vec![None].into();
-    session.test_drain_outbound(fence).await;
+    send_fence(&mut session).await;
     let mut wire = reader.await.unwrap();
     actor.abort();
     let _ = actor.await;
@@ -671,4 +681,5 @@ async fn source_departure_mid_replay_matches_the_one_turn_table() {
 }
 
 mod lagged_recovery;
+mod packing;
 mod role;
