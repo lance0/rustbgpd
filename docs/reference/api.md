@@ -3925,6 +3925,9 @@ ordinary calls. A new call can wait for a free stream or hit its deadline
 before reaching the handler, without receiving `RESOURCE_EXHAUSTED`. Use a
 separate connection for ordinary calls if you keep many streams open.
 
+The daemon closes TCP connections if the client does not send the 24-byte
+HTTP/2 preface within 10 seconds of accept or, for TLS, handshake completion.
+
 On TCP listeners the daemon sends an HTTP/2 PING on a connection that has sent
 no request data for 30 seconds. If the client does not answer within 20
 seconds, the daemon ends every RPC on that connection and releases its
