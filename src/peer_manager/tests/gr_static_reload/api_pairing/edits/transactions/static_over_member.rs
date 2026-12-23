@@ -35,6 +35,15 @@ fn range_and_static(more: &str) -> Config {
     ))
 }
 
+/// `config` with an unrelated neighbor.
+fn with_other(mut config: Config) -> Config {
+    let other = load_test_config(&format!(
+        "{BASE}\n[[neighbors]]\naddress = \"127.0.0.50\"\nremote_asn = 65050\n"
+    ));
+    config.neighbors.push(other.neighbors[0].clone());
+    config
+}
+
 /// The members that count against `dynamic_neighbor_limit`.
 fn slots_used(metrics: &BgpMetrics) -> String {
     let families = metrics.registry().gather();
@@ -406,8 +415,15 @@ async fn a_new_neighbor_does_not_replace_a_disabled_member() {
         refused(&outcome.failures[0].error);
 
         let mut daemon = run(f);
-        let applied = daemon.apply(&next, "add", async { true }).await;
-        refused(&applied.unwrap_err().to_string());
+        // The plan says so, with another new neighbor or without one.
+        for next in [&next, &with_other(next.clone())] {
+            let plan = daemon.plan(next).await;
+            assert_eq!(plan.status, RuntimeConfigTransactionStatus::Rejected);
+            refused(&plan.unsupported_sections.join("\n"));
+            let applied = daemon.apply(next, "add", async { true }).await;
+            let rejected = proto::ConfigTransactionPlanStatus::Rejected;
+            assert_eq!(applied.unwrap().status(), rejected);
+        }
         let info = daemon.info().await;
         assert!(info.is_dynamic && !info.enabled, "latched={latched}");
         assert!(Client::connect(&daemon.peers).await.is_none());
@@ -495,5 +511,32 @@ async fn a_disable_of_the_member_holds_for_the_restored_neighbor() {
             }
             daemon.stop();
         }
+    }
+}
+
+/// The first change of a transaction is a neighbor that does not start. If it
+/// had replaced a connected member, that session is gone, and the failure says
+/// that something visible happened.
+#[tokio::test]
+async fn a_failed_first_add_reports_the_member_it_replaced() {
+    for replaces in [true, false] {
+        let (mut f, _socket) = Box::pin(range_client(range())).await;
+        f.mgr.fail_next_peer_start = true;
+        let mut daemon = run(f);
+        let next = if replaces {
+            range_and_static("")
+        } else {
+            with_other(range())
+        };
+        let error = daemon.apply(&next, "", async { true }).await.unwrap_err();
+        let marked = matches!(&error, ConfigTransactionApplyError::FullyCompensated(_));
+        assert_eq!(marked, replaces, "{error:?}");
+        assert!(error.to_string().contains("failed to start"), "{error}");
+        if replaces {
+            let member = Client::connect(&daemon.peers).await;
+            assert!(member.is_some(), "the address is the range's again");
+        }
+        assert!(daemon.info().await.is_dynamic);
+        daemon.stop();
     }
 }
