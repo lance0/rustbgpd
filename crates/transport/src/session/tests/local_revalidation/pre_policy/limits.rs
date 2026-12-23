@@ -2,6 +2,10 @@
 //! order of our own, so for a while old and new results are accepted together.
 
 use rustbgpd_fsm::SessionState;
+use rustbgpd_policy::NamedPolicy;
+use rustbgpd_policy::datasets::{DatasetBindings, DatasetHandle, DatasetKind};
+use rustbgpd_policy::rpol::{RpolFile, parse_dataset_text};
+use rustbgpd_policy::sets::SetStore;
 
 use super::replay::{deny, owed};
 use super::sweep::nth;
@@ -1050,6 +1054,110 @@ async fn a_path_an_older_policy_accepted_does_not_close_the_session() {
     f.survives(1, "the policy refuses both paths");
 }
 
+/// A new table is in use before the session is told of it. The refresh request
+/// that follows a policy change does not stand for that table: the first path
+/// is Invalid now, but has yet to be evaluated with it.
+#[tokio::test]
+async fn a_refresh_request_does_not_stand_for_a_table_the_session_has_yet_to_hear_of() {
+    for table_comes in [
+        "ahead of the policy",
+        "ahead of the request",
+        "after a replay",
+        "as the first one",
+        "for a policy that starts to read it",
+    ] {
+        let mut before = vrps(vec![]);
+        if table_comes == "as the first one" {
+            before.vrp_table = None;
+        }
+        let reads = table_comes != "for a policy that starts to read it";
+        // The other one reads ASPA only, for which routes are kept too.
+        let mut f = fixture_with(before, deny_invalid(reads), |config| {
+            config.max_prefix_action = MaxPrefixAction::Shutdown;
+            config.peer.paths_limit_receive_max = 1;
+        })
+        .await;
+        negotiate(&mut f.session, true, true);
+        f.announce_path((v4(ONE), 1), 1).await;
+        f.announce_path((v4(TWO), 1), 1).await;
+        let table = vrps(covering(&[ONE]));
+        let delta = leading_to(&table, changed_vrps(covering(&[ONE])));
+        if table_comes == "ahead of the policy" {
+            f.validation.send_replace(table.clone());
+        }
+        f.install(invalid_or(THREE)).await.unwrap();
+        // Accepted with the new table too.
+        let valid = Sent {
+            med: 1,
+            origin: HOLDER,
+        };
+        let second = sent_message((v4(ONE), 2), valid, true);
+        if table_comes == "after a replay" {
+            f.session.process_update(second.clone()).await;
+            f.session.advance_retention(true).await;
+        }
+        f.validation.send_replace(table);
+        f.replay(V4).await.unwrap();
+        if table_comes != "after a replay" {
+            f.session.process_update(second).await;
+        }
+        f.drain().await;
+        assert_eq!(
+            f.session.fsm.state(),
+            SessionState::Established,
+            "{table_comes}"
+        );
+        f.session.revalidate_import(&delta);
+        f.drain().await;
+        f.survives(2, table_comes);
+        assert_eq!(f.retained_path(ONE, 2), Some(true), "{table_comes}");
+    }
+}
+
+/// A policy that refuses the origins in a dataset.
+fn deny_origins_in(dataset: &Arc<DatasetHandle>) -> PolicyChain {
+    let mut bindings = DatasetBindings::new();
+    bindings.insert(Arc::clone(dataset));
+    let compiled = RpolFile::parse(
+        "dataset asn-set refused\n\
+         policy ingress { \
+           term listed { if route.origin-as in refused { reject } } \
+           term invalid { if route.rpki == invalid { reject } } \
+           term other { accept } \
+         }",
+    )
+    .unwrap()
+    .compile_policy_bound("ingress", &[], &mut SetStore::new(), &bindings)
+    .unwrap()
+    .unwrap();
+    PolicyChain::from_named(vec![NamedPolicy::from_rpol(
+        "ingress".into(),
+        Arc::new(compiled),
+    )])
+}
+
+/// A dataset changes under the same policy, so the session only sees the
+/// request. Once that is out, a leak gets no allowance.
+#[tokio::test]
+async fn a_dataset_change_the_peer_answers_does_not_let_a_leak_in() {
+    let refused = |asn| parse_dataset_text(asn, DatasetKind::Asn).unwrap();
+    let dataset = DatasetHandle::new("refused", DatasetKind::Asn, refused("65098\n"));
+    let dataset = Arc::new(dataset);
+    let mut f = fixture_with(vrps(vec![]), deny_origins_in(&dataset), |config| {
+        config.max_prefix_action = MaxPrefixAction::Shutdown;
+        config.max_prefixes_ipv4 = Some(1);
+    })
+    .await;
+    negotiate(&mut f.session, true, false);
+    f.announce(ONE).await;
+    dataset.refresh(refused("65097\n")).unwrap();
+    f.replay(V4).await.unwrap();
+    f.rib_routes();
+    f.announce(TWO).await;
+    assert_eq!(f.rib_routes().0, []);
+    assert_eq!(f.session.fsm.state(), SessionState::Idle);
+}
+
 /// An ASPA change is no change for an iBGP peer, which is not told of it.
 #[tokio::test]
 async fn an_aspa_change_does_not_let_a_leak_in_from_an_ibgp_peer() {
@@ -1499,6 +1607,10 @@ struct World {
     gone: BTreeSet<Key>,
     /// The session has yet to be told of a change in full.
     untold: bool,
+    /// A policy started to read a table, which excuses one allowance.
+    starts_reading: bool,
+    /// The last tables it was told of.
+    told: ValidationSnapshot,
     /// The setting goes off and on.
     switches: bool,
     /// Announced over a limit that also bounds the store.
@@ -1539,6 +1651,7 @@ impl World {
         f.session.writer_priority_tx = Some(writer);
         f.session.writer_refresh_pending = None;
         let silent = rng.below(4) == 0;
+        let told = f.validation.borrow().clone();
         Self {
             f,
             rng,
@@ -1559,6 +1672,8 @@ impl World {
             left: BTreeSet::new(),
             gone: BTreeSet::new(),
             untold: false,
+            starts_reading: false,
+            told,
             switches: false,
             unkept: BTreeSet::new(),
             over_since: None,
@@ -1574,12 +1689,15 @@ impl World {
 
     /// Whether a new session accepts the route, and with what preference.
     fn verdict(&self, key: &Key) -> Option<(u32, u32)> {
+        self.verdict_with(&self.f.validation.borrow(), key)
+    }
+
+    fn verdict_with(&self, tables: &ValidationSnapshot, key: &Key) -> Option<(u32, u32)> {
         let sent = self.sent.get(key)?;
         let family = family_of(key);
         let index = (0..PREFIXES)
             .find(|&index| model_prefix(family, index) == key.0)
             .unwrap();
-        let tables = self.f.validation.borrow();
         let rpki = tables.validate_rpki(&key.0, Some(sent.origin));
         let aspa = tables
             .validate_aspa_detailed(
@@ -1690,9 +1808,11 @@ impl World {
         self.over(&accepted) || self.received_over() || self.strict
     }
 
-    /// Only the peer can bring the family's routes under a change.
+    /// Only the peer can bring the family's routes under a change. What only a
+    /// table refuses that the session was not told of can run here.
     fn leave_to_peer(&mut self, family: usize) {
-        let stays = |key: &&Key| family_of(key) == family && self.verdict(key).is_none();
+        let stays =
+            |key: &&Key| family_of(key) == family && self.verdict_with(&self.told, key).is_none();
         let left: Vec<_> = self.rib.keys().filter(stays).copied().collect();
         self.left.extend(left);
     }
@@ -1702,6 +1822,7 @@ impl World {
     fn quiet(&self) -> bool {
         let session = &self.f.session;
         !self.untold
+            && !self.starts_reading
             && session.import_allowance.is_none()
             && !session.revalidation_pending()
             && self.rib.keys().all(|key| self.verdict(key).is_some())
@@ -1896,6 +2017,12 @@ impl World {
     /// A new policy, sometimes with other limits, and most often one whose
     /// result is within them.
     async fn change_policy(&mut self, step: u32, context: &str) {
+        // Tables can come at any time, and the session is told of them later.
+        let tables = self.rng.below(6);
+        let mut deltas = Vec::new();
+        if tables == 0 {
+            deltas = self.use_new_tables();
+        }
         let before = self.rules;
         let config = self.f.session.config.clone();
         let limits = if self.rng.below(2) == 0 {
@@ -1919,6 +2046,7 @@ impl World {
         {
             assert!(!self.refresh, "{context}: refused");
             self.rules = before;
+            self.tell(deltas, step, context).await;
             return;
         }
         self.drain_rib();
@@ -1941,8 +2069,15 @@ impl World {
             }
         }
         self.untold = true;
+        let reads = |rules: Rules| [rules.rpki || rules.prefer_valid, rules.aspa];
+        let (old, new) = (reads(before), reads(self.rules));
+        self.starts_reading |= !old[0] && new[0] || !old[1] && new[1];
+        if tables == 1 {
+            deltas = self.use_new_tables();
+        }
         self.replay_all(step, context).await;
         self.untold = false;
+        self.tell(deltas, step, context).await;
     }
 
     fn accepted(&self) -> BTreeSet<Key> {
@@ -1950,7 +2085,9 @@ impl World {
         self.sent.keys().filter(accepted).copied().collect()
     }
 
-    async fn change_validation(&mut self, med: u32, context: &str) {
+    /// Put new tables in use, mostly some whose result is within the limits.
+    /// Returns what the session has yet to be told.
+    fn use_new_tables(&mut self) -> Vec<ValidationDelta> {
         let before = self.f.validation.borrow().clone();
         let mut deltas = Vec::new();
         let table = self.table.clone();
@@ -1998,6 +2135,25 @@ impl World {
             }
         }
         self.untold = true;
+        deltas
+    }
+
+    async fn change_validation(&mut self, med: u32, context: &str) {
+        let deltas = self.use_new_tables();
+        self.tell(deltas, med, context).await;
+        // Often the next thing is a route over the limit.
+        if self.up() && self.rng.below(3) == 0 {
+            while self.turn(context).await {}
+            for _ in 0..4 {
+                if self.up() {
+                    self.announce_any(med, context).await;
+                }
+            }
+        }
+    }
+
+    async fn tell(&mut self, deltas: Vec<ValidationDelta>, med: u32, context: &str) {
+        self.untold = true;
         for delta in deltas {
             // The new tables are in use before the session is told of them.
             self.meanwhile(med, context).await;
@@ -2014,19 +2170,12 @@ impl World {
             let answer = self.f.session.revalidate_import(&delta);
             if !matches!(answer, ImportRevalidation::Local { .. }) {
                 assert!(self.refresh, "{context}: nobody can re-evaluate {delta:?}");
+                self.told = self.f.validation.borrow().clone();
                 self.replay_all(med, context).await;
             }
         }
+        self.told = self.f.validation.borrow().clone();
         self.untold = false;
-        // Often the next thing is a route over the limit.
-        if self.up() && self.rng.below(3) == 0 {
-            while self.turn(context).await {}
-            for _ in 0..4 {
-                if self.up() {
-                    self.announce_any(med, context).await;
-                }
-            }
-        }
     }
 
     /// The peer works on its answer to a refresh request. It may leave out the
