@@ -3535,7 +3535,6 @@ without the setting, and a peer that cannot do one refuses the change.
 | The peer's own refresh is running | When it ends |
 | A prefix or path limit withheld a route | After a later refresh in which nothing is withheld, or a session reset |
 | The peer sent more routes than are kept | The same |
-| A reload that turned the setting off failed and was rolled back | As when it is turned on for a connected peer |
 
 `rbgp rib received PEER --pre-policy` shows the state of each family with the
 reason and the command that completes it; see the
@@ -3556,7 +3555,9 @@ memory until the session frees them in batches. Including those routes, a
 family can hold up to twice its peak live route count.
 
 Turning the setting on or off by reload does not reset the session. Turning it
-off frees the kept routes, after any re-evaluation still under way. With
+off frees the kept routes, after any re-evaluation still under way. This is the
+last change the reload makes to the neighbors: if an earlier one fails and the
+reload is rolled back, the kept routes stay as they were. With
 `[rpki] local_revalidation` the session goes on keeping what
 [that setting](#local-re-evaluation-rfc-9324) needs.
 
@@ -4397,6 +4398,8 @@ Prometheus metrics exposed at the configured metrics endpoint:
 | Metric | Description |
 |--------|-------------|
 | `bgp_rpki_vrps{afi="ipv4\|ipv6"}` | Current VRP entries by address family identifier |
+| `bgp_rpki_cache_records{cache,kind}` | Per-cache distinct IPv4 VRPs (`ipv4`), IPv6 VRPs (`ipv6`) and ASPA customers (`aspa`) before merging; removed on flush or expiry |
+| `bgp_rpki_cache_record_drop{cache}` | `1` while the cache remains more than 2% below its [pre-drop record count](operations.md#rpki-cache-loses-records); removed on flush or expiry |
 | `bgp_rpki_cache_effective_expire_seconds{cache}` | Effective expire interval per cache after the two-day maximum and `max_expire_interval` are applied |
 | `bgp_rpki_cache_end_of_data_ready{cache}` | Retained validated End-of-Data readiness per cache; includes empty tables and remains ready through reconnect until flush or expiry |
 | `bgp_rpki_cache_connected{cache}` | Whether an RTR session to the cache is established; `0` whenever it is down, including while an ordinary disconnect's retained contribution is still in use |

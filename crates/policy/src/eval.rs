@@ -3243,9 +3243,12 @@ mod tests {
                 route.med = Some(7);
                 let (result, evaluation) = chain.evaluate_with_attribution(&route);
                 assert_eq!(result.action, PolicyAction::Deny, "{kind:?} in {position}");
+                let error = evaluation.eval_error.expect(position);
+                assert_eq!(error.kind, kind, "{position}");
+                // A failing binding is named beside its term.
                 assert_eq!(
-                    evaluation.eval_error.map(|error| error.kind),
-                    Some(kind),
+                    error.term.is_some_and(|term| term.ends_with("(let x)")),
+                    position == "let",
                     "{position}"
                 );
                 let policy = PolicyChain::from_named(vec![crate::NamedPolicy::from_rpol(
@@ -3642,5 +3645,51 @@ mod tests {
             assert!(super::EvalErrorKind::LABELS.contains(&kind), "{kind}");
         }
         assert!(found > 0, "policy eval-error fixture has input series");
+    }
+
+    /// Merging into the staged modifications pays one step per staged entry
+    /// of the opposite operation, for each community kind the merge touches,
+    /// and fails one step short of that.
+    #[test]
+    fn merges_charge_the_opposite_staged_entries_of_every_kind() {
+        use rustbgpd_wire::{ExtendedCommunity, LargeCommunity};
+
+        use super::{EvalErrorKind, charge_merge};
+
+        // `[additions, removals]` of each kind.
+        let mods = |standard: [usize; 2], extended: [usize; 2], large: [usize; 2]| {
+            let ext = ExtendedCommunity::new(1);
+            let lc = LargeCommunity::new(1, 1, 1);
+            RouteModifications {
+                communities_add: vec![1; standard[0]],
+                communities_remove: vec![1; standard[1]],
+                extended_communities_add: vec![ext; extended[0]],
+                extended_communities_remove: vec![ext; extended[1]],
+                large_communities_add: vec![lc; large[0]],
+                large_communities_remove: vec![lc; large[1]],
+                ..RouteModifications::default()
+            }
+        };
+        let none = [0, 0];
+        let staged = mods([1, 2], [4, 8], [16, 32]);
+        for (new, steps) in [
+            (mods([0, 1], none, none), 1),
+            (mods([1, 0], none, none), 2),
+            (mods(none, [0, 1], none), 4),
+            (mods(none, [1, 0], none), 8),
+            (mods(none, none, [0, 1]), 16),
+            (mods(none, none, [1, 0]), 32),
+            (mods([1, 1], [1, 1], [1, 1]), 63),
+        ] {
+            let mut fuel = steps;
+            assert_eq!(charge_merge(&mut fuel, Some(&staged), &new), Ok(()));
+            assert_eq!(fuel, 0, "{new:?}");
+            let mut short = steps - 1;
+            assert_eq!(
+                charge_merge(&mut short, Some(&staged), &new),
+                Err(EvalErrorKind::FuelExhausted),
+                "{new:?}"
+            );
+        }
     }
 }
