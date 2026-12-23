@@ -1,5 +1,5 @@
 //! Every client keeps its own record of the paths its policy denies, written
-//! in the turn that moves it.
+//! in pages after the turn that moves it.
 use super::*;
 use crate::manager::slice_timing::checkpoint_count;
 
@@ -24,12 +24,12 @@ const TRANSPARENT: Profile = Profile {
 };
 
 struct Reload {
-    /// Records written or removed by the shared move and by each client's own
-    /// step after it.
+    /// Records written or removed by the turn that moved the clients and by
+    /// each page after it.
     steps: Vec<usize>,
-    visits: usize,
+    /// Visits of the turn that moved the clients.
+    commit: usize,
     per_client: usize,
-    handed_back: usize,
 }
 
 /// `clients` under `old`, with a path of every source for every route.
@@ -66,9 +66,9 @@ fn changed(before: &[usize], after: &[usize]) -> usize {
     each.map(|(before, after)| before.abs_diff(*after)).sum()
 }
 
-/// Move `clients` to or from a policy that denies the paths `deny` selects
-/// and compare each of them with the first, which always shares. Transparent
-/// clients take a small table, which the command builds in its own turn.
+/// Move `clients` to or from a policy that denies the paths `deny` selects,
+/// all of them at once. Transparent clients take a small table, which the
+/// command builds in its own turn.
 fn reload(
     profile: Profile,
     clients: u8,
@@ -93,7 +93,12 @@ fn reload(
         members.iter().map(count).collect()
     };
     let written = |manager: &RibManager| -> Vec<usize> {
-        let count = |&peer| records(manager, peer).len();
+        let record = |peer| manager.policy_filtered_routes.get(peer);
+        let count = |peer| {
+            record(peer).map_or(0, |rows| {
+                rows.values().map(|paths| paths.iter().count()).sum()
+            })
+        };
         members.iter().map(count).collect()
     };
     let (counted, mut before) = (counters(&exchange.manager), written(&exchange.manager));
@@ -107,43 +112,26 @@ fn reload(
         replacements: batch_replacements(&members, &new),
         reply,
     });
-    let mut visits = checkpoint_count() - start;
+    let mut commit = checkpoint_count() - start;
     assert_eq!(manager.first_group_build.is_some(), profile.control);
     while manager.first_group_build.is_some() {
         assert_eq!(written(manager), before);
         let start = checkpoint_count();
         manager.advance_first_group_build();
-        visits = checkpoint_count() - start;
+        commit = checkpoint_count() - start;
     }
-    let mut pending = response.try_recv().unwrap().unwrap();
-    let handed_back = pending.len();
-    assert_eq!(pending, members[members.len() - handed_back..]);
+    assert_eq!(response.try_recv().unwrap().unwrap(), []);
+    assert!(manager.dirty_peers.is_empty());
+    assert_paced_fallbacks_where(&manager.metrics, |job| job == "authoritative_cohort", &[]);
     let mut steps = Vec::new();
     loop {
         let after = written(manager);
         steps.push(changed(&before, &after));
         before = after;
-        while manager.optional_destination_retirement_active() {
-            manager.advance_optional_destination_retirement();
-        }
-        if pending.is_empty() {
+        if !manager.advance_denial_records() {
             break;
         }
-        let replacements = batch_replacements(&pending, &new);
-        let outcome = manager.apply_paced_export_policies(replacements, None, false);
-        pending = outcome.unwrap().pending;
     }
-    assert!(manager.dirty_peers.is_empty());
-    let handed: &[_] = &[(
-        "authoritative_cohort",
-        "ineligible_shape",
-        f64::from(u32::try_from(handed_back).unwrap()),
-    )];
-    assert_paced_fallbacks_where(
-        &manager.metrics,
-        |job| job == "authoritative_cohort",
-        if handed_back == 0 { &[] } else { handed },
-    );
     let expected: HashSet<_> = (0..rows)
         .flat_map(|i| (1..=sources).map(move |s| (i, s)))
         .filter(|&(i, s)| deny(i, s) && on)
@@ -170,189 +158,207 @@ fn reload(
     }
     Reload {
         steps,
-        visits,
+        commit,
         per_client: (0..rows)
             .map(|i| (1..=sources).filter(|&s| deny(i, s)).count())
             .sum(),
-        handed_back,
     }
 }
 
-/// With more denied paths than routes, one turn writes one client's records
-/// however many clients move, and the others take a step each. Forgetting
-/// records is cheap, so a policy that stops denying moves everybody at once.
+/// However many paths the policy denies and however many clients share the
+/// move, no turn writes more than a page of records.
 #[test]
-fn a_step_writes_the_denied_paths_of_one_client() {
+fn denied_paths_are_recorded_in_pages() {
+    let most: fn(u16, u8) -> bool = |_, s| s > 2;
+    let few = |i: u16, s: u8| (u32::from(i) * 31 + u32::from(s) * 17) % 100 < 3;
     for profile in [PER_CLIENT_BEST, TRANSPARENT] {
-        let [few, many] = [8, 32].map(|clients| {
-            let work = reload(profile, clients, 1024, 8, |_, s| s > 2, true);
-            eprintln!(
-                "{profile:?} clients={clients} steps={:?} {}",
-                work.steps, work.visits
-            );
-            assert_eq!(work.per_client, 6 * 1024);
-            assert_eq!(work.steps, vec![work.per_client; usize::from(clients)]);
-            let forget = reload(profile, clients, 1024, 8, |_, s| s > 2, false);
-            eprintln!(
-                "clients={clients} forget={:?} {}",
-                forget.steps, forget.visits
-            );
-            assert_eq!(forget.steps, [work.per_client * usize::from(clients)]);
-            work.visits
-        });
-        assert!(many <= few + few / 10, "{few} {many}");
-    }
-}
-
-/// A few percent of denied paths hand no client back, however many share.
-#[test]
-fn a_few_denied_paths_leave_every_client_sharing() {
-    for (profile, clients) in [PER_CLIENT_BEST, TRANSPARENT]
-        .into_iter()
-        .flat_map(|profile| [8, 32, 128].map(|clients| (profile, clients)))
-    {
-        for on in [true, false] {
-            let few = |i: u16, s: u8| (u32::from(i) * 31 + u32::from(s) * 17) % 100 < 3;
-            let work = reload(profile, clients, 2048, 8, few, on);
-            eprintln!(
-                "{profile:?} on={on} clients={clients} per client={} handed back={} visits={}",
-                work.per_client, work.handed_back, work.visits
-            );
-            assert_eq!(work.handed_back, 0);
+        for deny in [most, few] {
+            for on in [true, false] {
+                let [eight, all] = [8, 32].map(|clients| {
+                    let work = reload(profile, clients, 1024, 8, deny, on);
+                    let total = work.per_client * usize::from(clients);
+                    let longest = *work.steps.iter().max().unwrap();
+                    eprintln!(
+                        "{profile:?} on={on} clients={clients} per client={} pages={} \
+                         longest={longest} commit={}",
+                        work.per_client,
+                        work.steps.len(),
+                        work.commit
+                    );
+                    assert_eq!(work.steps.iter().sum::<usize>(), total);
+                    assert!(longest <= 1024, "{longest}");
+                    // A page leaves less room unused than one route needs.
+                    assert!(work.steps.len() <= total / 1000 + 2);
+                    work.commit
+                });
+                assert!(all <= eight + eight / 10, "{eight} {all}");
+            }
         }
     }
 }
 
-/// The first client's records count too. Its 1,536 leave no room for as many
-/// under the 2,048 rows of both tables.
+/// A route with more denied paths than a page has room for is written whole,
+/// in a page of its own.
 #[test]
-fn the_first_client_uses_up_the_limit() {
-    let deny = |i: u16, s: u8| s == 3 || (s == 4 && i.is_multiple_of(2));
-    for profile in [PER_CLIENT_BEST, TRANSPARENT] {
-        let work = reload(profile, 2, 1024, 4, deny, true);
-        assert_eq!(work.steps, [1536, 1536], "{profile:?}");
-    }
-}
-
-/// A client that finished its first table during the build may not be the
-/// only one to move. Listed first, it must leave the room to a client that
-/// was there before, or nobody would use the new table.
-#[test]
-fn a_new_client_does_not_take_the_only_place() {
-    let mut exchange = Exchange::with_clients(&community_chain(OLD), &[], PER_CLIENT_BEST);
-    let join = |exchange: &mut Exchange, n: u8| {
-        let ([control, mut up], feed) = client_up(n, 0, &community_chain(OLD), PER_CLIENT_BEST);
-        let RibUpdate::PeerUp {
-            peer,
-            export_policy,
-            ..
-        } = &mut up
-        else {
-            unreachable!()
-        };
-        // Without a policy, a joining client gets its table in pages.
-        *export_policy = None;
-        exchange.members.push(*peer);
-        exchange.feeds.push(feed);
-        exchange.wire.push(Wire::new());
-        exchange.manager.handle_update(control);
-        exchange.manager.handle_update(up);
-    };
-    for n in 2..=4 {
-        join(&mut exchange, n);
-    }
-    announce(&mut exchange, 1024, 8, |_, s| s > 2);
-    crate::loc_rib::TEST_PAGE_ROWS.set(128);
-    exchange.manager.initial_member_replays.min_routes = Some(1);
-    exchange.manager.first_group_build_min_routes = 1;
-    join(&mut exchange, 1);
-    let joiner = exchange.members.pop().unwrap();
-    assert!(exchange.manager.is_initial_member_replay(joiner));
-    let ready = exchange.members.clone();
+fn a_route_with_more_denied_paths_than_a_page_is_recorded_whole() {
+    let old = community_chain(OLD);
+    let mut exchange = installed(TRANSPARENT, 2, 16, 8, |_, s| s > 2, &old);
+    let members = exchange.members.clone();
+    let manager = &mut exchange.manager;
+    crate::loc_rib::TEST_PAGE_ROWS.set(4);
     let policy = denying(NEW, |entry| entry.match_local_pref_ge = Some(DENIED));
     let (reply, mut response) = oneshot::channel();
-    let members = [&[joiner], &ready[..]].concat();
-    exchange
-        .manager
-        .handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
-            replacements: batch_replacements(&members, &policy),
-            reply,
-        });
-    let manager = &mut exchange.manager;
-    assert!(manager.accepted_reload_build() && manager.reload_joining(joiner));
-    let mut full = Wire::new();
-    while manager.is_initial_member_replay(joiner) {
-        manager.wake_initial_member_replay();
-        manager.service_initial_member_replay();
-        read_feed(exchange.feeds.last_mut().unwrap(), &mut full);
+    manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+        replacements: batch_replacements(&members, &policy),
+        reply,
+    });
+    assert_eq!(response.try_recv().unwrap().unwrap(), []);
+    // The turn that moved the clients wrote the first route.
+    for page in 1..=32 {
+        let written = members.iter().map(|&peer| records(manager, peer).len());
+        assert_eq!(written.sum::<usize>(), 6 * page);
+        assert_eq!(manager.advance_denial_records(), page < 32);
     }
-    assert_eq!(full.len(), 1024);
-    exchange.wire[3] = full;
-    while manager.first_group_build.is_some() {
-        manager.advance_first_group_build();
-    }
-    let pending = response.try_recv().unwrap().unwrap();
-    let handed_back = [joiner, ready[1], ready[2]];
-    assert_eq!(
-        HashSet::from_iter(pending.clone()),
-        HashSet::from(handed_back)
-    );
-    assert_paced_fallbacks_where(
-        &manager.metrics,
-        |job| job == "authoritative_cohort",
-        &[("authoritative_cohort", "ineligible_shape", 3.0)],
-    );
-    while manager.optional_destination_retirement_active() {
-        manager.advance_optional_destination_retirement();
-    }
-    finish_paced_replacements(manager, pending, &policy);
-    assert!(manager.dirty_peers.is_empty());
-    for &member in &members {
-        assert_eq!(records(manager, member).len(), 6 * 1024);
-    }
-    exchange.read();
-    assert_eq!(exchange.wire[0].len(), 1024);
-    assert!(exchange.wire.iter().all(|wire| wire == &exchange.wire[0]));
 }
 
-/// A client that still owes a resync moves and resyncs in the shared turn of
-/// a small table. Its records count like any other client's, so with many of
-/// them it stays under the old policy until its own step.
+/// A client that still owes a resync moves with the others. Its resync writes
+/// its record, and no page does.
 #[test]
-fn many_denied_paths_hand_a_lagging_client_back() {
-    for (sources, moved) in [(1..=8, 1), (1..=2, 3)] {
-        let old = community_chain(OLD);
-        let mut exchange = installed(TRANSPARENT, 3, 1024, 8, |_, s| s > 2, &old);
-        let members = exchange.members.clone();
-        let manager = &mut exchange.manager;
-        manager.mark_outbound_dirty(members[1]);
-        let policy = denying(NEW, |entry| entry.match_local_pref_ge = Some(DENIED));
-        for s in (1..=8).filter(|s| !sources.contains(s)) {
-            let mut gone = test_routes_received(source(s), vec![]);
-            let RibUpdate::RoutesReceived { withdrawn, .. } = &mut gone else {
-                unreachable!()
-            };
-            withdrawn.extend((0..1024).map(|i| (Prefix::V4(prefix(i)), 0)));
-            manager.handle_update(gone);
-            drain_route_chunks(manager);
+fn a_lagging_client_records_its_denied_paths_with_its_resync() {
+    let old = community_chain(OLD);
+    let mut exchange = installed(TRANSPARENT, 3, 1024, 8, |_, s| s > 2, &old);
+    let members = exchange.members.clone();
+    let manager = &mut exchange.manager;
+    manager.mark_outbound_dirty(members[1]);
+    let policy = denying(NEW, |entry| entry.match_local_pref_ge = Some(DENIED));
+    let (reply, mut response) = oneshot::channel();
+    manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+        replacements: batch_replacements(&members, &policy),
+        reply,
+    });
+    assert_eq!(response.try_recv().unwrap().unwrap(), []);
+    assert!(!manager.denial_record_pending(members[1]));
+    assert!(manager.denial_record_pending(members[2]));
+    assert_eq!(records(manager, members[1]).len(), 6 * 1024);
+    while manager.advance_denial_records() {}
+    assert!(manager.dirty_peers.is_empty());
+    for &member in &members {
+        assert_eq!(records(manager, member), records(manager, members[0]));
+    }
+    exchange.read();
+    assert!(exchange.wire.iter().all(|wire| wire == &exchange.wire[0]));
+    assert_eq!(exchange.wire[0].len(), 1024);
+}
+
+/// Clients that finished their first tables during the build may move only
+/// along with one that was there before. Listed first, they never take the
+/// place of such a client: denied paths no longer limit who moves, and the
+/// limit on private corrections, here the need of one client, serves the
+/// clients that were there first.
+#[test]
+fn new_clients_listed_first_leave_the_older_ones_their_place() {
+    for corrections in [false, true] {
+        let mut exchange = Exchange::with_clients(&community_chain(OLD), &[], PER_CLIENT_BEST);
+        for n in [3, 4, 6] {
+            join(&mut exchange, n);
         }
+        if corrections {
+            // Everybody needs the losing path of every route.
+            for (n, tags) in [(1, vec![]), (2, vec![RS])] {
+                register_test_peer(&mut exchange.manager, source(n), 0);
+                let routes = (0..1024).map(|i| {
+                    let addr = Ipv4Addr::new(203, 0, 113, n);
+                    let mut route = make_route_with_lp(prefix(i), addr, 100 + u32::from(n));
+                    AttrSet::edit(&mut route.attributes, |attrs| {
+                        attrs.push(PathAttribute::Communities(tags.clone()));
+                    });
+                    route
+                });
+                let update = test_routes_received(source(n), routes.collect());
+                exchange.manager.handle_update(update);
+                drain_route_chunks(&mut exchange.manager);
+            }
+            exchange.read();
+        } else {
+            announce(&mut exchange, 1024, 8, |_, s| s > 2);
+        }
+        let older = exchange.members.clone();
+        crate::loc_rib::TEST_PAGE_ROWS.set(128);
+        exchange.manager.initial_member_replays.min_routes = Some(1);
+        exchange.manager.first_group_build_min_routes = 1;
+        for n in 1..=2 {
+            join(&mut exchange, n);
+        }
+        let joiners = exchange.members[3..].to_vec();
+        let members = [&joiners[..], &older[..]].concat();
+        let policy = denying(NEW, |entry| entry.match_local_pref_ge = Some(DENIED));
         let (reply, mut response) = oneshot::channel();
+        let manager = &mut exchange.manager;
         manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
             replacements: batch_replacements(&members, &policy),
             reply,
         });
+        assert!(manager.accepted_reload_build());
+        assert!(joiners.iter().all(|&peer| manager.reload_joining(peer)));
+        while joiners
+            .iter()
+            .any(|&peer| manager.is_initial_member_replay(peer))
+        {
+            manager.wake_initial_member_replay();
+            manager.service_initial_member_replay();
+            for (feed, wire) in exchange.feeds.iter_mut().zip(&mut exchange.wire) {
+                read_feed(feed, wire);
+            }
+        }
+        crate::loc_rib::TEST_PAGE_ROWS.set(1024);
+        while manager.first_group_build.is_some() {
+            manager.advance_first_group_build();
+        }
         let pending = response.try_recv().unwrap().unwrap();
-        assert_eq!(members.len() - pending.len(), moved);
-        assert_eq!(pending.contains(&members[1]), moved == 1);
+        let moved: Vec<_> = members
+            .iter()
+            .filter(|peer| !pending.contains(peer))
+            .collect();
+        let expected: &[(&str, &str, f64)] = if corrections {
+            assert_eq!(moved, [&older[0]]);
+            &[("authoritative_cohort", "rs_control_member", 4.0)]
+        } else {
+            assert_eq!(moved, members.iter().collect::<Vec<_>>());
+            &[]
+        };
+        let cohort = |job: &str| job == "authoritative_cohort";
+        assert_paced_fallbacks_where(&manager.metrics, cohort, expected);
+        while manager.optional_destination_retirement_active() {
+            manager.advance_optional_destination_retirement();
+        }
         finish_paced_replacements(manager, pending, &policy);
+        while manager.advance_denial_records() {}
         assert!(manager.dirty_peers.is_empty());
-        let expected = records(manager, members[0]);
-        assert_eq!(expected.len(), if moved == 1 { 6 * 1024 } else { 0 });
+        let denied = if corrections { 0 } else { 6 * 1024 };
         for &member in &members {
-            assert_eq!(records(manager, member), expected);
+            assert_eq!(records(manager, member).len(), denied);
         }
         exchange.read();
-        assert!(exchange.wire.iter().all(|wire| wire == &exchange.wire[0]));
         assert_eq!(exchange.wire[0].len(), 1024);
+        assert!(exchange.wire.iter().all(|wire| wire == &exchange.wire[0]));
     }
+}
+
+/// Add client `n`. Without a policy, it gets a first table in pages.
+fn join(exchange: &mut Exchange, n: u8) {
+    let ([control, mut up], feed) = client_up(n, 0, &community_chain(OLD), PER_CLIENT_BEST);
+    let RibUpdate::PeerUp {
+        peer,
+        export_policy,
+        ..
+    } = &mut up
+    else {
+        unreachable!()
+    };
+    *export_policy = None;
+    exchange.members.push(*peer);
+    exchange.feeds.push(feed);
+    exchange.wire.push(Wire::new());
+    exchange.manager.handle_update(control);
+    exchange.manager.handle_update(up);
 }

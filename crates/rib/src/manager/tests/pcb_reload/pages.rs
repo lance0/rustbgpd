@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::super::outbound_prefix_limits::limit_config;
 use super::*;
+use crate::loc_rib::TEST_PAGE_ROWS;
 use crate::manager::first_group_build::{
     BEHIND_TURNS_BEFORE_SEAL, authoritative_reload_build_pages,
 };
@@ -239,18 +240,19 @@ impl Model {
     }
 
     /// Compare every client with one that joins the same state fresh.
-    fn check(&mut self, context: &str) {
+    fn check(&mut self, manager: &RibManager, context: &str) {
         self.read();
+        assert!(manager.denial_records.is_empty());
         let mut refreshes = self.refreshes.iter();
         assert!(refreshes.all(|queued| !queued.load(Ordering::Acquire)));
         let clients: Vec<_> = self.clients.keys().copied().collect();
-        let mut fresh = Exchange::with_clients(&self.policy, &clients, self.profile);
+        let mut peers = Exchange::with_clients(&self.policy, &clients, self.profile);
         for session in self.sources.values_mut() {
             *session = 0;
         }
-        self.announce_all(&mut fresh.manager);
-        fresh.read();
-        for (n, fresh) in clients.iter().zip(&fresh.wire) {
+        self.announce_all(&mut peers.manager);
+        peers.read();
+        for (n, fresh) in clients.iter().zip(&peers.wire) {
             let wire = &self.clients[n].1;
             assert!(!fresh.is_empty());
             for i in 0..self.rows {
@@ -262,6 +264,9 @@ impl Model {
                 );
             }
             assert_eq!(wire.len(), fresh.len(), "{context} client {n}");
+            let [now, fresh] = [manager, &peers.manager]
+                .map(|manager| retained_policy_rejection_keys(manager, client(*n)));
+            assert_eq!(now, fresh, "{context} client {n}");
         }
     }
 }
@@ -319,6 +324,7 @@ fn walk_pending(manager: &mut RibManager, model: &mut Model, mut pending: Vec<Pe
         manager.advance_optional_destination_retirement();
     }
     finish_paced_replacements(manager, pending, &model.policy);
+    while manager.advance_denial_records() {}
     model.read();
     assert!(manager.dirty_peers.is_empty());
 }
@@ -370,6 +376,109 @@ async fn reload_with(
     (manager, model, pending.unwrap(), pages - first)
 }
 
+/// Run `step` with pages of the usual size.
+fn full_pages<T>(step: impl FnOnce() -> T) -> T {
+    let rows = TEST_PAGE_ROWS.replace(crate::loc_rib::REGISTRATION_PAGE_SIZE);
+    let result = step();
+    TEST_PAGE_ROWS.set(rows);
+    result
+}
+
+/// Whatever happens while the records of denied paths are written in small
+/// pages, every client ends with the routes and the record of a fresh one.
+#[test]
+fn input_between_record_pages_matches_fresh_clients() {
+    let policies =
+        [200, 250].map(|pref| denying(NEW, |entry| entry.match_local_pref_le = Some(pref)));
+    let mut pending_at: BTreeMap<Event, usize> = BTreeMap::new();
+    for case in 0..21_u32 {
+        let held = HELD[case as usize % HELD.len()];
+        let old = match case / 7 % 3 {
+            0 => community_chain(OLD),
+            // Both policies deny some paths.
+            _ => denying(OLD, |entry| entry.match_local_pref_le = Some(300)),
+        };
+        let (mut manager, _primary, mut model) =
+            full_pages(|| installed_with(case, ROWS, PER_CLIENT_BEST, old));
+        TEST_PAGE_ROWS.set(32);
+        model.policy = policies[case as usize % 2].share();
+        let (command, mut response) = reload_command(&model.peers(), &model.policy);
+        manager.handle_update(command);
+        while manager.first_group_build.is_some() {
+            manager.advance_first_group_build();
+        }
+        let mut pending = response.try_recv().unwrap().unwrap();
+        let events = [Event::Retag, held, Event::Replace, Event::Withdraw]
+            .into_iter()
+            .chain((case % 4 == 3).then_some(Event::SecondReload))
+            .chain(INPUT);
+        for (n, event) in (0..).zip(events) {
+            // The peer manager moves handed-back clients one at a time.
+            if n % 4 == 2 && !pending.is_empty() {
+                let peer = pending.remove(0);
+                if model.peers().contains(&peer) {
+                    let replacements = batch_replacements(&[peer], &model.policy);
+                    let outcome = full_pages(|| {
+                        manager.apply_paced_export_policies(replacements, None, false)
+                    });
+                    pending.splice(0..0, outcome.unwrap().pending);
+                }
+            }
+            if manager.denial_records_runnable() {
+                *pending_at.entry(event).or_default() += 1;
+            }
+            for message in model.send(event, case * 31 + 7 * n) {
+                if event == Event::SecondReload {
+                    manager.handle_update(message);
+                } else {
+                    full_pages(|| {
+                        manager.handle_update(message);
+                        drain_route_chunks(&mut manager);
+                    });
+                }
+                manager.advance_denial_records();
+                // Departures, retired tables, first tables and the next build
+                // take turns with the records.
+                for turn in 0.. {
+                    assert!(turn < 100_000, "case {case} {event:?}");
+                    let mut busy = false;
+                    if manager.source_departure.is_some() {
+                        full_pages(|| manager.advance_source_departure());
+                        busy = true;
+                    }
+                    if manager.first_group_build.is_some() {
+                        manager.advance_first_group_build();
+                        busy = true;
+                    }
+                    if manager.optional_destination_retirement_active() {
+                        full_pages(|| manager.advance_optional_destination_retirement());
+                        busy = true;
+                    }
+                    if manager.registration_runnable() {
+                        full_pages(|| manager.advance_pending_initial_registration());
+                        busy = true;
+                    }
+                    if !busy {
+                        break;
+                    }
+                    manager.advance_denial_records();
+                }
+            }
+            while let Some(mut reply) = model.replies.pop() {
+                pending = reply.try_recv().unwrap().unwrap();
+            }
+            model.read();
+        }
+        full_pages(|| {
+            walk_pending(&mut manager, &mut model, pending);
+            model.check(&manager, &format!("case {case} {held:?}"));
+        });
+    }
+    eprintln!("events before the last record page: {pending_at:?}");
+    assert_eq!(pending_at.len(), INPUT.len() + HELD.len());
+    assert!(pending_at.values().all(|&n| n >= 3), "{pending_at:?}");
+}
+
 fn work(stage: &str) -> usize {
     group_work().get(stage).copied().unwrap_or(0)
 }
@@ -414,7 +523,7 @@ async fn input_between_pages_matches_fresh_clients() {
             assert_paced_fallbacks_where(&manager.metrics, |job| job == "reload_build", &[]);
         }
         walk_pending(&mut manager, &mut model, pending);
-        model.check(&format!("case {case} {held:?}"));
+        model.check(&manager, &format!("case {case} {held:?}"));
     }
     let [waited, passed] = counts();
     let (waited, passed) = (waited - before[0], passed - before[1]);
@@ -476,7 +585,7 @@ async fn sustained_input_cannot_starve_the_reload() {
         };
         assert_paced_fallbacks_where(&manager.metrics, |job| job == "reload_build", expected);
         walk_pending(&mut manager, &mut model, pending);
-        model.check(&format!("endless={endless}"));
+        model.check(&manager, &format!("endless={endless}"));
     }
 }
 
@@ -510,7 +619,7 @@ fn an_overflowing_turn_aborts_to_the_one_turn_commit() {
     );
     let pending = response.try_recv().unwrap().unwrap();
     walk_pending(&mut manager, &mut model, pending);
-    model.check("overflow");
+    model.check(&manager, "overflow");
 }
 
 /// A path sent again behind the cursor can leave the wire unchanged and still
@@ -673,7 +782,7 @@ async fn eight_waiting_messages_let_routes_pass_and_the_ninth_does_not() {
     assert_eq!([0, 1].map(|i| at_reply[i] - before[i]), [8, 2]);
     assert_paced_fallbacks_where(&manager.metrics, |job| job == "reload_build", &[]);
     walk_pending(&mut manager, &mut model, pending);
-    model.check("nine waiting messages");
+    model.check(&manager, "nine waiting messages");
 }
 
 /// No page visits more than its share of rows, nothing is built in one turn,
@@ -773,7 +882,7 @@ fn a_reload_indexes_each_control_row_with_its_page() {
             eprintln!("{context}: {rows} rows, {indexed} indexed, {last} last, {longest} longest");
             let pending = response.try_recv().unwrap().unwrap();
             walk_pending(&mut manager, &mut model, pending);
-            model.check(&context);
+            model.check(&manager, &context);
             assert!(rows > usize::from(TABLE) / 2, "{context}: {rows}");
             if (indexed, longest <= 1024) != (rows * usize::from(control), true) {
                 again.push((context, rows, turns));
@@ -821,9 +930,10 @@ async fn clients_that_return_with_or_without_control_match_fresh_ones() {
             .await;
             assert!(sent && pages > 2);
             walk_pending(&mut manager, &mut model, pending);
-            model.check(&format!(
-                "case {case} per_client_best={per_client_best} {control}"
-            ));
+            model.check(
+                &manager,
+                &format!("case {case} per_client_best={per_client_best} {control}"),
+            );
         }
     }
 }
@@ -858,6 +968,6 @@ fn an_abandoned_build_retires_its_control_index() {
         );
         let pending = response.try_recv().unwrap().unwrap();
         walk_pending(&mut manager, &mut model, pending);
-        model.check(&format!("per_client_best={per_client_best}"));
+        model.check(&manager, &format!("per_client_best={per_client_best}"));
     }
 }

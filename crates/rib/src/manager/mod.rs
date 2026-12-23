@@ -20,6 +20,7 @@ mod departure_probe;
 #[cfg(feature = "bench-internals")]
 pub use departure_probe::{SourceDepartureProbe, SourceDepartureSnapshot};
 mod dampening_history;
+mod denial_records;
 mod distribution;
 mod eor_grace;
 mod eor_hold;
@@ -140,8 +141,6 @@ fn executor_handoffs() -> (usize, usize) {
 
 #[cfg(test)]
 thread_local! {
-    static DENIAL_LOC_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static DENIAL_DEST_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static WITHDRAW_SCAN_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -153,18 +152,12 @@ thread_local! {
 }
 
 #[cfg(test)]
-fn distinct_reload_visits() -> (usize, usize, usize) {
-    (
-        DENIAL_LOC_VISITS.get(),
-        DENIAL_DEST_VISITS.get(),
-        WITHDRAW_SCAN_VISITS.get(),
-    )
+fn distinct_reload_visits() -> usize {
+    WITHDRAW_SCAN_VISITS.get()
 }
 
 #[cfg(test)]
 fn reset_distinct_reload_visits() {
-    DENIAL_LOC_VISITS.set(0);
-    DENIAL_DEST_VISITS.set(0);
     WITHDRAW_SCAN_VISITS.set(0);
 }
 
@@ -1306,6 +1299,9 @@ pub struct RibManager {
     /// re-emitting on every dirty or forced outbound resync. Prefix buckets
     /// keep incremental refreshes independent of unrelated rejected routes.
     policy_filtered_routes: HashMap<PeerId, BTreeMap<Prefix, PolicyFilteredBucket>>,
+    /// Clients whose denied routes above still lack those of the table that a
+    /// policy reload moved them to.
+    denial_records: VecDeque<denial_records::DenialRecords>,
     /// The attached session's export-policy totals handle, keyed by target
     /// peer. The handle belongs to the neighbor (`PeerUp` carries it), so the
     /// totals outlive this registration; only the RIB's reference ends with
@@ -3887,6 +3883,7 @@ impl RibManager {
             route_events_tx,
             fib_candidate_changes_tx: watch::channel(0).0,
             policy_filtered_routes: HashMap::new(),
+            denial_records: VecDeque::new(),
             export_policy_counters: HashMap::new(),
             route_event_history: VecDeque::new(),
             next_route_event_id: 1,
@@ -9803,6 +9800,7 @@ impl RibManager {
             if !first_group_turn
                 && (self.validation_walk_runnable()
                     || self.flowspec_validation_runnable()
+                    || self.denial_records_runnable()
                     || self.dampening_history.retirement_pending())
                 && primary_run.take_owed_run(&self)
             {
@@ -9820,8 +9818,12 @@ impl RibManager {
                 let validated_flowspec = self.process_flowspec_validation_chunk();
                 let retired_dampening =
                     self.dampening_history.retire(ROUTES_RECEIVED_CHUNK_SIZE) > 0;
-                let progressed =
-                    validated_unicast || validated_flowspec || retired_dampening || released_read;
+                let recorded_denials = self.advance_denial_records();
+                let progressed = validated_unicast
+                    || validated_flowspec
+                    || retired_dampening
+                    || recorded_denials
+                    || released_read;
                 if progressed {
                     self.drain_readiness_queries(None);
                     self.drain_queries(QUERY_BUDGET_PER_CHUNK);

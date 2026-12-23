@@ -4976,7 +4976,8 @@ impl RibManager {
                         {
                             fall_back!(PacedFallbackCause::IneligibleShape);
                         }
-                        if !manager.clean_denial_history_matches(peer, source)
+                        if manager.denial_record_pending(peer)
+                            || !manager.clean_denial_history_matches(peer, source)
                             || (!inventory.withdraw.is_empty()
                                 && !manager.group_ribs[&source].has_policy_filtered_routes()
                                 && manager.policy_filtered_routes.contains_key(&peer))
@@ -10252,8 +10253,7 @@ impl RibManager {
                 source,
                 destination,
                 &mut members,
-                matches!(mode, ResidualMode::DeferChanged).then_some((&mut residual, &mut unused)),
-                handback,
+                handback.then_some((&mut residual, &mut unused)),
                 receipt,
             ) {
                 n_shared_members += members.len();
@@ -10263,6 +10263,8 @@ impl RibManager {
                 residual.extend(members);
             }
         }
+        // Small records need no further turn.
+        self.advance_denial_records();
         // A later cohort may adopt the same table, or need the slot for
         // an unrelated destination. Only now do we know which tables lost.
         if !unused.is_empty() {
@@ -10276,6 +10278,7 @@ impl RibManager {
             while self.optional_destination_retirement_active() {
                 self.advance_optional_destination_retirement();
             }
+            while self.advance_denial_records() {}
         }
         let n_residual_members = residual.len();
         // A paced command stops at a caller-order boundary: what it applies
@@ -10563,6 +10566,37 @@ impl RibManager {
         });
     }
 
+    /// The refused exports of a member that just moved to `gid`, whose policy
+    /// denies them: nothing is left to refuse.
+    fn clear_denied_refusals(&mut self, peer: PeerId, gid: usize) {
+        let (Some(refused), group) = (self.peer_unexportable.get(&peer), &self.group_ribs[&gid])
+        else {
+            return;
+        };
+        if !group.has_policy_filtered_routes() || self.held_policy_mask(peer) != 0 {
+            return;
+        }
+        let rs_control = self.rs_control_context(peer);
+        let denied: Vec<_> = refused
+            .iter()
+            .filter(|key| {
+                self.replacement_checkpoint(false);
+                #[cfg(test)]
+                super::slice_timing::record_work("denied_refusal_probe", 1);
+                let ExactExportKey::Unicast(prefix, 0) = key else {
+                    return false;
+                };
+                group.denies_member(peer, prefix)
+                    && !group.member_retains(peer, prefix, 0, rs_control)
+            })
+            .cloned()
+            .collect();
+        for key in denied {
+            self.replacement_checkpoint(false);
+            self.set_exact_export_rejection_with_view(peer, key, false, Some((gid, false)));
+        }
+    }
+
     /// Retire only refusals covered by this member's reserved announcements.
     /// A shared winner is never advertised to its source. Its private lane, if
     /// changed, has a separate supplement with its own send reservation.
@@ -10672,7 +10706,6 @@ impl RibManager {
         destination: usize,
         members: &mut Vec<PeerId>,
         handback: Option<(&mut Vec<PeerId>, &mut Vec<usize>)>,
-        planned_handback: bool,
         receipt: &mut AuthoritativeTransitionReceipt,
     ) -> bool {
         self.replacement_checkpoint(false);
@@ -10952,21 +10985,10 @@ impl RibManager {
             })
             .unwrap_or_default();
         receipt.tombstones += source_tombstones.len();
-        // Each member also records every denied path in this turn. That counts
-        // once it outgrows the rows the member's own walk would visit; below
-        // that, handing the member back costs more than it saves, and so it
-        // does while all records together fit a page. Only a per-client-best
-        // table can deny more paths than it has routes.
-        let recorded_denials = inventory.denied_paths();
-        let many_denials = handback.is_some()
-            && recorded_denials > self.loc_rib.len()
-            && recorded_denials.saturating_mul(members.len())
-                > crate::loc_rib::REGISTRATION_PAGE_SIZE;
-        let handback = handback.filter(|_| planned_handback || many_denials);
         // Without handback, move lagging members and resync them here.
-        // With a planned one, the caller already set them aside.
+        // With handback, the caller already set them aside before the ensure.
         let mut lagging = HashSet::new();
-        if !planned_handback {
+        if handback.is_none() {
             lagging.extend(members.iter().copied().filter(|&peer| {
                 self.replacement_checkpoint(false);
                 self.policy_member_lagging(peer)
@@ -10984,7 +11006,6 @@ impl RibManager {
         // policy move lands between one member's release pages.
         let mut held_peers = HashMap::new();
         let mut proof_refusals = HashSet::new();
-        let mut anchored = false;
         // Private corrections may add at most the two tables' rows to this
         // turn. Further members take their own walk.
         let mut correction_visits =
@@ -10995,7 +11016,12 @@ impl RibManager {
             .authoritative_source_batch
             .as_ref()
             .map(|batch| batch.id);
-        for &peer in members.iter() {
+        // A new client moves only along with one that was there before, so it
+        // takes only what those leave of the turn.
+        let (joins, first): (Vec<_>, Vec<_>) = members
+            .iter()
+            .partition(|&&peer| paged_build && self.reload_joining(peer));
+        for peer in first.into_iter().chain(joins) {
             self.replacement_checkpoint(false);
             // The source and destination have the same sendable families.
             // Build the shared immediate payload once, not once per client.
@@ -11015,10 +11041,6 @@ impl RibManager {
                 self.enroll_held_policy_move(peer, mask);
             }
             if lagging.contains(&peer) {
-                if handback.is_some() {
-                    let cause = PacedFallbackCause::AlreadyDirty;
-                    self.note_paced_fallback(PacedJob::AuthoritativeCohort, cause, peer);
-                }
                 continue;
             }
             // The held projection and the reserved-refusal clear read the raw
@@ -11033,18 +11055,7 @@ impl RibManager {
                         || self.group_ribs[&destination].may_need_rs_fallback(rs)
                 });
             let private = held || self.peer_unexportable.contains_key(&peer);
-            // One member that is no fresh join always moves, so the shared
-            // table gets used. Joins alone would be released again below.
-            let first = many_denials && !anchored && !self.reload_joining(peer);
-            let recordable = !many_denials
-                || first
-                || correction_visits
-                    .checked_sub(recorded_denials)
-                    .is_some_and(|left| {
-                        correction_visits = left;
-                        true
-                    });
-            let corrected = ranked_fallback.filter(|_| recordable).is_none_or(|rs| {
+            let corrected = ranked_fallback.is_none_or(|rs| {
                 let (old, new) = (&self.group_ribs[&source], &self.group_ribs[&destination]);
                 let Some(left) = new
                     .rs_change_visits(old, rs)
@@ -11062,8 +11073,7 @@ impl RibManager {
                 supplement.withdraw.extend(changes.withdraw);
                 true
             });
-            let ruled_refusal = !recordable
-                || !corrected
+            let ruled_refusal = !corrected
                 || (!inventory.classes.is_empty()
                     && self.peer_rs_control.contains_key(&peer)
                     && private);
@@ -11085,17 +11095,10 @@ impl RibManager {
             };
             receipt.emits_attempted += 1;
             let mut result = if ruled_refusal {
-                Err(if recordable {
-                    (
-                        PacedFallbackCause::RsControlMember,
-                        "rs-control member needs individual delivery for fallback, hold or refusal",
-                    )
-                } else {
-                    (
-                        PacedFallbackCause::IneligibleShape,
-                        "the turn records no further member's denied paths",
-                    )
-                })
+                Err((
+                    PacedFallbackCause::RsControlMember,
+                    "rs-control member needs individual delivery for fallback, hold or refusal",
+                ))
             } else {
                 self.prepare_batched_member_envelopes(
                     peer,
@@ -11156,11 +11159,6 @@ impl RibManager {
                         receipt.held_list_growth_refused += 1;
                     }
                     prepared.insert(peer, envelopes);
-                    if first {
-                        // After its own corrections, which it never loses.
-                        anchored = true;
-                        correction_visits = correction_visits.saturating_sub(recorded_denials);
-                    }
                 }
                 Err((cause, reason)) => {
                     debug!(%peer, reason, "shared export-policy delivery refused");
@@ -11182,7 +11180,6 @@ impl RibManager {
         if let Some((residual, unused)) = handback
             && prepared.len() != members.len()
         {
-            lagging.clear();
             // Only the reserved members commit. Failed members still own
             // their source proof and any withdrawals under the old policy.
             members.retain(|peer| {
@@ -11304,54 +11301,16 @@ impl RibManager {
             .membership_commit_us
             .saturating_add(u64::try_from(phase.elapsed().as_micros()).unwrap_or(u64::MAX));
 
-        // The prefix scope of the per-member policy-denial restamp: every
-        // prefix whose verdict this transition may have moved.
+        // The phase receipt counts the prefixes that either table can deny.
+        // The set holds only those outside the Loc-RIB.
         let phase = std::time::Instant::now();
-        let group = self.group_ribs.get(&destination);
-        let restamp = !prepared.is_empty()
-            && (group.is_some_and(super::update_groups::GroupRibOut::has_policy_filtered_routes)
-                || prepared
-                    .keys()
-                    .inspect(|_| self.replacement_checkpoint(false))
-                    .any(|peer| self.policy_filtered_routes.contains_key(peer)));
-        if restamp {
-            let capacity = self
-                .loc_rib
-                .len()
-                .saturating_add(group.map_or(0, |group| group.table.len()))
-                .saturating_add(source_tombstones.len())
-                .saturating_add(inventory.withdraw.len());
-            self.replacement_checkpoint(true);
-            filtered_scope.reserve(capacity - filtered_scope.len());
-            self.replacement_checkpoint(true);
-            filtered_scope.extend(self.loc_rib.iter().map(|route| {
-                #[cfg(test)]
-                super::DENIAL_LOC_VISITS.set(super::DENIAL_LOC_VISITS.get() + 1);
-                self.replacement_checkpoint(false);
-                route.prefix
-            }));
-            if let Some(group) = group {
-                filtered_scope.extend(group.table.iter().map(|route| {
-                    #[cfg(test)]
-                    super::DENIAL_DEST_VISITS.set(super::DENIAL_DEST_VISITS.get() + 1);
-                    self.replacement_checkpoint(false);
-                    route.prefix
-                }));
-            }
-        }
         for &(prefix, _) in source_tombstones.iter().chain(&inventory.withdraw) {
             self.replacement_checkpoint(false);
-            if restamp || self.loc_rib.get(&prefix).is_none() {
+            if self.loc_rib.get(&prefix).is_none() {
                 filtered_scope.insert(prefix);
             }
         }
-        // The phase receipt counts the logical union even when nobody needs
-        // it materialized. In that case the set holds only prefixes outside Loc-RIB.
-        let scope_len = if restamp {
-            filtered_scope.len()
-        } else {
-            self.loc_rib.len() + filtered_scope.len()
-        };
+        let scope_len = self.loc_rib.len() + filtered_scope.len();
         self.replacement_capacity(
             "filtered_scope",
             filtered_scope.len(),
@@ -11381,23 +11340,8 @@ impl RibManager {
             }
             receipt.emits_succeeded += 1;
             self.apply_batched_transition_counters(peer, &inventory);
-            if restamp {
-                let mut current = HashSet::new();
-                if let Some(group) = self.group_ribs.get(&destination) {
-                    super::extend_policy_filtered_routes_with_checkpoint(
-                        &mut current,
-                        group
-                            .policy_filtered_for_member_with_checkpoint(
-                                peer,
-                                &filtered_scope,
-                                &mut || self.replacement_checkpoint(false),
-                            )
-                            .into_iter(),
-                        |stage, force| self.replacement_checkpoint_at(stage, force),
-                    );
-                }
-                self.update_policy_filtered_routes_for_prefixes(peer, &filtered_scope, &current);
-                self.retire_member_denials(peer, &mut current, !held_peers.contains_key(&peer));
+            if !held_peers.contains_key(&peer) {
+                self.clear_denied_refusals(peer, destination);
             }
             receipt.filtered_scope_member_visits += scope_len;
             let advertised = self
@@ -11414,6 +11358,8 @@ impl RibManager {
             .member_emit_state_us
             .saturating_add(u64::try_from(phase.elapsed().as_micros()).unwrap_or(u64::MAX));
         let phase = std::time::Instant::now();
+        let moved = members.iter().copied();
+        self.queue_denial_records(destination, moved.filter(|peer| !lagging.contains(peer)));
         self.finish_clean_policy_transition_commit();
         if let Some(batch_id) = source_batch {
             self.record_policy_source_disposition(batch_id, source, destination, members.len());
@@ -18004,7 +17950,6 @@ impl RibManager {
             destination,
             &mut members.to_vec(),
             None,
-            false,
             &mut receipt,
         );
         (applied, receipt.destination_ensures)

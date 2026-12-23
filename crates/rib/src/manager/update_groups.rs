@@ -2872,6 +2872,62 @@ impl GroupRibOut {
         self.policy_filtered.len() + self.otc_blocked.storage_shape().0
     }
 
+    /// Whether the policy denies `member` a path of `prefix` that it did not
+    /// send itself.
+    pub(in crate::manager) fn denies_member(&self, member: PeerId, prefix: &Prefix) -> bool {
+        self.policy_filtered
+            .get(prefix)
+            .is_some_and(|paths| paths.iter().any(|(&(source, _), _)| source != member))
+    }
+
+    /// The denied prefixes in order, unless the table keeps them ordered and
+    /// [`Self::denied_paths_after`] can start anywhere.
+    pub(in crate::manager) fn unordered_denied_prefixes(
+        &self,
+        checkpoint: &mut impl FnMut(),
+    ) -> Vec<Prefix> {
+        let mut prefixes = Vec::new();
+        if let PolicyRows::Sharded(rows) = &self.policy_filtered {
+            prefixes.reserve_exact(rows.len());
+            for (prefix, _) in rows.iter() {
+                checkpoint();
+                prefixes.push(*prefix);
+            }
+            prefixes.sort_unstable_by(|left, right| {
+                checkpoint();
+                left.cmp(right)
+            });
+        }
+        prefixes
+    }
+
+    /// Each denied prefix behind `after` and how many paths it has now, in
+    /// order. `listed` is from [`Self::unordered_denied_prefixes`].
+    pub(in crate::manager) fn denied_paths_after<'a>(
+        &'a self,
+        listed: &'a [Prefix],
+        after: Option<Prefix>,
+    ) -> impl Iterator<Item = (Prefix, usize)> + 'a {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let ordered = match &self.policy_filtered {
+            PolicyRows::Ordered(rows) => {
+                Some(rows.range((after.map_or(Unbounded, Excluded), Unbounded)))
+            }
+            PolicyRows::Sharded(_) => None,
+        };
+        let listed = &listed[listed.partition_point(|&prefix| Some(prefix) <= after)..];
+        let listed = listed.iter().filter_map(|prefix| {
+            self.policy_filtered
+                .get(prefix)
+                .map(|paths| (prefix, paths))
+        });
+        ordered
+            .into_iter()
+            .flatten()
+            .chain(listed)
+            .map(|(prefix, paths)| (*prefix, paths.len()))
+    }
+
     pub(in crate::manager) fn has_policy_filtered_routes(&self) -> bool {
         !self.policy_filtered.is_empty()
     }
@@ -5759,6 +5815,7 @@ impl RibManager {
         retire_with_table: bool,
     ) -> bool {
         self.forget_peer_frozen_group_locals(peer);
+        self.drop_denial_record(peer);
         // A withdrawal the group queued to this member may not have
         // reached it; the member's own hold ledger keeps it for a flap after
         // the move. A session teardown has already deregistered the peer and
