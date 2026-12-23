@@ -112,7 +112,9 @@ disconnect and return. A can also open and close a refresh window.
 - `PerPeer` allows one exception to a session's own order: its routes and
   End-of-RIB may pass its own waiting refresh. The first model has no such
   exception, because there a refresh never leaves the queue.
-- `Answered` requires every answer to A to show the new policy.
+- `Answered` requires every answer to A to show the new policy. An answered
+  refresh takes in the other client's refresh behind it only if that one
+  need not wait.
 - `Release` forbids opening a restart's selection gate while a waiting
   session end would start its peer over.
 - `Flow` requires that a route at the head never waits for the build unless
@@ -121,6 +123,7 @@ disconnect and return. A can also open and close a refresh window.
 | Model | Rust |
 |---|---|
 | `Decision` | `first_group_order.rs`: `primary_intake_for`, `intake_for`, `reload_route_intake`, `marker_passes_retained_end`, `holds_earlier_input_of`, `first_group_writer_affects_peer` |
+| `Dispatch` with `shared` | `route_refresh.rs`: `take_refresh_cohort`; `first_group_order.rs`: `parked_head_applies` |
 | `Commit` | `first_group_order.rs`: `take_first_group_deferred_intent` |
 
 TLC explores four arrivals with a build of two pages. In half of the runs
@@ -128,5 +131,5 @@ the reload builds its own table, which admits only routes. In half, a second
 change for another client keeps the window waiting after the first commit.
 The table is one visible prefix for A and two for B. The window holds two
 messages where Rust holds eight. The model leaves out a full window that
-also holds policy commands, refreshes that share an answer, an armed timer
-(which runs the window in place) and the routes a build repairs.
+also holds policy commands, an armed timer (which runs the window in
+place), outbound prefix limits and the routes a build repairs.

@@ -25,7 +25,9 @@ pub(super) fn session_end(message: &RibUpdate) -> bool {
 }
 
 /// A request to send one client its current table again. The answer covers
-/// the table at dispatch, so later input may pass a waiting request.
+/// the table at dispatch, so later input may pass a waiting request. At an
+/// outbound prefix limit that input can also take a free slot first, as if it
+/// had arrived first.
 pub(super) fn resend(message: &RibUpdate) -> bool {
     matches!(
         operation(message),

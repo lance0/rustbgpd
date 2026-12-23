@@ -466,6 +466,49 @@ async fn a_due_timer_keeps_waiting_refreshes_out_of_the_queue() {
     assert_eq!(manager.primary_backlog(), 0);
 }
 
+// A request that was queued before a timer fell due is answered before the
+// expiry, as when it held the head. The build then takes every turn, so the
+// expiry waits for the rest of its pages and no more.
+#[tokio::test(start_paused = true)]
+async fn a_request_queued_before_a_deadline_is_answered_before_the_expiry() {
+    let timer = ExpiryTimer::GrStale;
+    for owner in [Owner::Reflector, Owner::RouteServer, Owner::Reload] {
+        for forced in [false, true] {
+            let (mut manager, primary, mut outputs, mut reply) = build(owner, 2, 1_024);
+            let (sent, mut accepted) = oneshot::channel();
+            primary
+                .try_send(if forced {
+                    RibUpdate::RefreshPeerOutbound {
+                        peer: receiver(1),
+                        reply: sent,
+                        done: None,
+                    }
+                } else {
+                    refresh(receiver(1), V4)
+                })
+                .unwrap();
+            let now = tokio::time::Instant::now();
+            let queued = manager.primary_backlog();
+            manager
+                .expiry_cutoffs
+                .observe(timer, Some(now), now, queued);
+            assert!(manager.drain_before_expiry(timer).await);
+            assert_eq!(waiting(&manager), 1);
+            drain_until_expiry_may_fire(&mut manager, timer).await;
+
+            assert_eq!(reply.try_recv().unwrap(), Ok(vec![]), "{owner:?}");
+            assert_eq!(waiting(&manager), 0);
+            if forced {
+                assert_eq!(accepted.try_recv().unwrap(), Ok(()));
+            } else {
+                let answered = std::iter::from_fn(|| outputs[0].try_recv().ok())
+                    .any(|update| !update.refresh_markers.is_empty());
+                assert!(answered, "{owner:?}");
+            }
+        }
+    }
+}
+
 // Input that outruns the build behind a waiting refresh may not postpone the
 // policy change and the answer without bound.
 #[tokio::test]
@@ -656,5 +699,257 @@ async fn end_of_rib_that_passes_a_session_end_does_not_cut_the_wait_for_its_sour
             // As in strict order: only a source that was done leaves the wait.
             assert_eq!(manager.eor_sources_awaited(Some(V4)), !ending_is_done);
         }
+    }
+}
+
+// Client 3 keeps its policy, so its refresh is answered during the build. The
+// answer may not include client 1, whose policy change is still pending.
+#[tokio::test]
+async fn a_shared_answer_leaves_out_a_client_whose_refresh_must_wait() {
+    let (mut manager, primary, mut outputs, _reply) = build(Owner::Reflector, 2, 1_024);
+    let gid = manager.grouped_member_of(receiver(3));
+    assert_eq!(manager.grouped_member_of(receiver(1)), gid);
+    for n in [3, 1] {
+        primary.try_send(refresh(receiver(n), V4)).unwrap();
+    }
+    let answer = |rx: &mut mpsc::Receiver<OutboundRouteUpdate>| {
+        while let Ok(update) = rx.try_recv() {
+            if !update.refresh_markers.is_empty() {
+                return Some(update);
+            }
+        }
+        None
+    };
+    while manager.drain_ready_updates().await {}
+    assert!(manager.first_group_pending_writer().is_some());
+    assert!(answer(&mut outputs[2]).is_some());
+    assert!(answer(&mut outputs[0]).is_none(), "answered early");
+    settle(&mut manager).await;
+    let update = answer(&mut outputs[0]).unwrap();
+    assert_eq!(update.announce.len(), 1_024);
+    let mut rows = update.announce.iter();
+    assert!(rows.all(|row| row.communities() == [NEW_TAG]));
+}
+
+fn row_from(source: Ipv4Addr, prefix: Prefix, pref: u32, hidden: bool) -> Route {
+    let mut row = route(prefix, source, pref);
+    if hidden {
+        AttrSet::edit(&mut row.attributes, |attributes| {
+            attributes.push(PathAttribute::Communities(vec![
+                rustbgpd_wire::COMMUNITY_NO_ADVERTISE,
+            ]));
+        });
+    }
+    row
+}
+
+fn announce(source: Ipv4Addr, prefix: Prefix, pref: u32, hidden: bool) -> RibUpdate {
+    super::super::lifecycle::test_session_routes_received(
+        peer_v4(source),
+        u64::from(source != SOURCE && source != OTHER),
+        vec![row_from(source, prefix, pref, hidden)],
+    )
+}
+
+fn withdraw(source: Ipv4Addr, prefix: Prefix) -> RibUpdate {
+    let mut update = announce(source, prefix, 0, false);
+    let RibUpdate::RoutesReceived {
+        announced,
+        withdrawn,
+        ..
+    } = &mut update
+    else {
+        unreachable!()
+    };
+    announced.clear();
+    withdrawn.push((prefix, 0));
+    update
+}
+
+type Table = BTreeMap<Prefix, (PeerId, Vec<u32>)>;
+
+/// The IPv4 table of client `n` after `messages`, which arrive during the
+/// build or, in `strict` order, after the reload. The client may be sent
+/// `free` prefixes more than it starts with. The table it was sent is the
+/// listed one, stays within the limit and leaves no slot free while a prefix
+/// is blocked. `stale` has a hidden stale route of the End-of-RIB's sender and
+/// a stale backup.
+async fn table_at_limit(
+    owner: Owner,
+    (n, free): (u8, u32),
+    stale: Prefix,
+    messages: Vec<RibUpdate>,
+    strict: bool,
+) -> Table {
+    use crate::manager::tests::outbound_prefix_limits::{apply, limit_config, prepare};
+    const ROWS: u16 = 1_024;
+    const BACKUP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 3);
+
+    let client = receiver(n);
+    let limit = u32::from(ROWS) + free;
+    let (mut manager, primary, _) = fixture(ROWS);
+    // UPDATEs that share a turn compete for a slot without an order.
+    manager.distribution_window_limits.messages = 1;
+    let config = limit_config(&[(client, Some(limit), None)], &[]);
+    prepare(&mut manager, 1, config).unwrap();
+    apply(&mut manager, 1, true).unwrap();
+    for (source, pref, hidden) in [(OTHER, 200, true), (BACKUP, 100, false)] {
+        let peer = peer_v4(source);
+        register_test_peer(&mut manager, peer, 0);
+        manager.handle_update(test_routes_received(
+            peer,
+            vec![row_from(source, stale, pref, hidden)],
+        ));
+        drain_route_chunks(&mut manager);
+        manager.handle_update(RibUpdate::PeerGracefulRestart {
+            peer,
+            session_id: 0,
+            restart_time: 90,
+            stale_routes_time: 120,
+            gr_families: vec![V4],
+            peer_notification_gr: false,
+            peer_llgr_capable: false,
+            peer_llgr_families: vec![],
+            llgr_stale_time: 0,
+        });
+        register_test_peer(&mut manager, peer, 0);
+    }
+
+    let (mut manager, primary, mut outputs, _reply) = build_on(manager, primary, owner, 2);
+    let listed = |manager: &RibManager| -> Table {
+        let rows = manager.grouped_advertised_routes(client).unwrap();
+        rows.iter()
+            .filter(|row| matches!(row.prefix, Prefix::V4(_)))
+            .map(|row| (row.prefix, (row.peer, row.communities().to_vec())))
+            .collect()
+    };
+    let mut table = listed(&manager);
+    if strict {
+        settle(&mut manager).await;
+    }
+    for message in messages {
+        primary.try_send(message).unwrap();
+    }
+    while manager.drain_ready_updates().await {}
+    settle(&mut manager).await;
+    for _ in 0..4 {
+        manager.drain_outbound_limit_recovery();
+    }
+    while let Ok(update) = outputs[usize::from(n) - 1].try_recv().map(delivered) {
+        for (prefix, _) in update.unicast_withdrawals() {
+            table.remove(prefix);
+        }
+        for row in update.announce.iter() {
+            if matches!(row.prefix, Prefix::V4(_)) && row.peer != client {
+                table.insert(row.prefix, (row.peer, row.communities().to_vec()));
+            }
+        }
+        assert!(table.len() <= limit as usize, "over the limit");
+    }
+    assert!(table == listed(&manager), "sent and listed tables differ");
+    let permitted = manager.loc_rib.iter().filter(|best| {
+        matches!(best.prefix, Prefix::V4(_)) && best.peer != client && best.communities().is_empty()
+    });
+    assert_eq!(table.len(), permitted.count().min(limit as usize));
+    table
+}
+
+// At an outbound prefix limit a resend also gives a blocked prefix a free
+// slot. An UPDATE that passes the request can take that slot first, exactly
+// as if it had arrived first.
+#[tokio::test]
+async fn an_update_that_passes_a_request_at_a_limit_acts_as_if_it_came_first() {
+    let [lost, blocked, later, stale] = [0, 3_000, 3_001, 3_002].map(|n| prefixes(n)[0]);
+    for owner in [Owner::Reflector, Owner::Reload] {
+        for (n, forced, own) in (0..8).map(|i| ([1, 3][i / 4], i & 1 == 1, i & 2 == 2)) {
+            let client = receiver(n);
+            let messages = |update_first| {
+                let mut messages = vec![announce(SOURCE, blocked, 100, false)];
+                if own {
+                    // The client's own withdrawal exposes the other route.
+                    messages.push(announce(MEMBER(n), later, 200, false));
+                    messages.push(announce(OTHER, later, 100, false));
+                }
+                messages.push(withdraw(SOURCE, lost));
+                let request = if forced {
+                    resend(client)
+                } else {
+                    refresh(client, V4)
+                };
+                let update = if own {
+                    withdraw(MEMBER(n), later)
+                } else {
+                    announce(OTHER, later, 100, false)
+                };
+                messages.extend(if update_first {
+                    [update, request]
+                } else {
+                    [request, update]
+                });
+                messages
+            };
+            let table =
+                Box::pin(table_at_limit(owner, (n, 0), stale, messages(false), false)).await;
+            let mut orders = Vec::new();
+            for update_first in [false, true] {
+                let sent = messages(update_first);
+                orders.push(Box::pin(table_at_limit(owner, (n, 0), stale, sent, true)).await);
+            }
+            let held = |table: &Table| [blocked, later].map(|prefix| table.contains_key(&prefix));
+            eprintln!(
+                "{owner:?}, client {n}, forced={forced}, own={own}: {:?} of {:?}",
+                held(&table),
+                orders.iter().map(held).collect::<Vec<_>>()
+            );
+            assert_ne!(held(&orders[0]), held(&orders[1]));
+            assert!(orders.contains(&table), "matches no order");
+        }
+    }
+}
+
+// The session end and the End-of-RIB behind it each expose a route, and the
+// client has one slot left.
+#[tokio::test]
+async fn end_of_rib_that_passes_a_session_end_at_a_limit_acts_as_if_it_came_first() {
+    let [ended, stale] = [3_000, 3_001].map(|n| prefixes(n)[0]);
+    for (owner, n) in [
+        (Owner::Reflector, 2),
+        (Owner::Reflector, 3),
+        (Owner::Reload, 3),
+    ] {
+        let messages = |marker_first| {
+            let mut messages = vec![
+                announce(MEMBER(1), ended, 200, true),
+                announce(SOURCE, ended, 100, false),
+            ];
+            messages.extend(if marker_first {
+                [end_of_rib(V4), down(receiver(1))]
+            } else {
+                [down(receiver(1)), end_of_rib(V4)]
+            });
+            messages
+        };
+        let table = Box::pin(table_at_limit(owner, (n, 1), stale, messages(false), false)).await;
+        let mut orders = Vec::new();
+        for marker_first in [false, true] {
+            orders.push(
+                Box::pin(table_at_limit(
+                    owner,
+                    (n, 1),
+                    stale,
+                    messages(marker_first),
+                    true,
+                ))
+                .await,
+            );
+        }
+        let held = |table: &Table| [ended, stale].map(|prefix| table.contains_key(&prefix));
+        eprintln!(
+            "{owner:?}, client {n}: {:?} of {:?}",
+            held(&table),
+            orders.iter().map(held).collect::<Vec<_>>()
+        );
+        assert_ne!(held(&orders[0]), held(&orders[1]));
+        assert!(orders.contains(&table), "matches no order");
     }
 }

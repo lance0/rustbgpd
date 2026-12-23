@@ -87,19 +87,28 @@ Decision(m) ==
        ELSE IF InWindow(mine) /\ Omit # "request" THEN behind
        ELSE IF InWindow(ended) THEN behind ELSE "apply"
 
+\* An answered refresh takes in the other peer's refresh behind it, if that
+\* one need not wait.
 Dispatch ==
     /\ queue # <<>>
     /\ LET entry == queue[1]
            m == entry.msg
            d == Decision(m)
            passes(op) == InWindow(LAMBDA w : w.op = op)
-       IN /\ d # "hold" /\ queue' = Tail(queue)
+           shared == d = "apply" /\ m.op = "refresh" /\ Len(queue) > 1 /\ LET next == queue[2].msg
+                     IN next.op = "refresh" /\ next.p # m.p
+                        /\ (Decision(next) = "apply" \/ (Omit = "cohort" /\ Decision(next) = "wait"))
+           taken == SubSeq(queue, 1, IF shared THEN 2 ELSE 1)
+       IN /\ d # "hold" /\ queue' = SubSeq(queue, Len(taken) + 1, Len(queue))
           /\ IF d = "wait"
              THEN window' = Append(window, entry) /\ UNCHANGED <<actual, fault>>
-             ELSE /\ actual' = [Apply(actual, m) EXCEPT !.order[m.p] = Append(@, entry)]
-                  /\ fault' = IF Request(m) /\ m.p = "A" /\ actual.policy = "old"
+             ELSE /\ actual' = [Apply(actual, m) EXCEPT !.order =
+                        [p \in Peers |-> @[p] \o SelectSeq(taken, LAMBDA e : e.msg.p = p)]]
+                  /\ fault' = IF actual.policy = "old" /\ \E i \in 1..Len(taken) :
+                                 Request(taken[i].msg) /\ taken[i].msg.p = "A"
                               THEN fault \cup {"old policy"} ELSE fault
                   /\ UNCHANGED window
+          /\ shared => Reached("refresh-shared")
           /\ d = "wait" => Reached(m.op \o "-waits")
           /\ (d = "apply" /\ passes("refresh")) => Reached(m.op \o "-passes-request")
           /\ (d = "apply" /\ passes("down")) => Reached(m.op \o "-passes-end")

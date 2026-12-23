@@ -232,11 +232,11 @@ impl RibManager {
             .any(waits_beside_fifo)
     }
 
-    /// Give the pending owner every turn so that a retained session end
-    /// replays next. Without an owner the replay is already due at the next
-    /// turn and nothing would clear the seal.
-    pub(super) fn seal_behind_retained_session_end(&mut self) -> bool {
-        let seal = self.session_end_retained()
+    /// Give the pending owner every turn so that a waiting session end or
+    /// resend request replays next. Without an owner the replay is already
+    /// due at the next turn and nothing would clear the seal.
+    pub(super) fn seal_behind_waiting_input(&mut self) -> bool {
+        let seal = self.input_waits_beside_fifo()
             && (self.first_group_pending_writer().is_some()
                 || self.optional_retirement_orders_intake());
         if seal {
@@ -628,5 +628,17 @@ impl RibManager {
             return false;
         }
         true
+    }
+
+    /// Whether the parked head runs now instead of waiting beside the FIFO.
+    /// A caller that takes the head itself has to ask: the lookahead check
+    /// lets a message through that intake would retain.
+    pub(super) fn parked_head_applies(&self) -> bool {
+        self.parked.classified_head().is_some_and(|(head, shape)| {
+            matches!(
+                self.primary_intake_for(&Input::parked(head, shape)),
+                Intake::Apply
+            )
+        })
     }
 }

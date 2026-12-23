@@ -277,14 +277,16 @@ table, and hands updates to each session over a bounded channel.
     deadline. During a first-group build the lane opens only for a single-best
     join still scanning its unpublished table, without a waiting writer or
     retained commands. The scan repairs changes before publication.
-  - **Configurations that keep strict arrival order throughout:** a defined
+  - **Configurations that keep strict arrival order in this lane:** a defined
     conditional advertisement, because one prefix then gates another's
     export; any configured outbound prefix limit, because unrelated prefixes
     then compete for a receiver's capped slots in arrival order; and RFC
     9117 FlowSpec validation, because a rule's feasibility depends on
     covering and more-specific unicast prefixes. The lane also stays closed
     while a planned restart's selection deferral may still hold a family,
-    from before it arms until release finishes. A unicast End-of-RIB can
+    from before it arms until release finishes. This rule covers only the
+    lane for small UPDATEs. What passes a message that waits for a table
+    build has [its own rules](#session-ends). A unicast End-of-RIB can
     remove stale routes without naming them, so the actor checks the sender's
     received routes even when only one family is restarting.
   - **The trade:** the small UPDATEs served between queued departures each
@@ -1848,12 +1850,18 @@ or a request to resend a client's table behind an export-policy change:
   it is sent. The client's session end and its other resend requests wait
   behind it in order. Its refresh boundaries (BoRR and EoRR), a new session
   and changes to its export settings hold the queue.
+- At an outbound prefix limit, what passes a waiting resend request or
+  session end can also take a free slot first, as if it had arrived first.
+  Which prefix gets the slot can therefore differ. The client never exceeds
+  its limit, and a slot that is still free goes to a blocked prefix.
 - After the commit, resend requests with nothing but session ends behind
   them go back to the front of the queue. There, refreshes from one update
   group share one walk of its table, and on a large table a small UPDATE can
-  pass the ones not answered yet.
+  pass the ones not answered yet. A refresh answered during the build never
+  takes in one that has to wait.
 - The queue is held completely, as before, when a ninth message for the
-  window arrives or when a stale-route or refresh timer falls due. It is also
+  window arrives or when a stale-route or refresh timer falls due. Messages
+  that already wait then run before the expiry. The queue is also
   held from the moment passing input has kept the build's repair log more
   than half full on 64 build turns of one attempt, until the build
   commits (`BEHIND_TURNS_BEFORE_SEAL` in

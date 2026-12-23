@@ -6099,9 +6099,10 @@ impl RibManager {
         if remaining > 0 && self.first_group_commit_remaining == Some(0) {
             return true;
         }
-        // A retained session end was admitted before this deadline. Let it
-        // replay before the expiry, as it ran first when it held the head.
-        if self.seal_behind_retained_session_end() {
+        // A waiting session end or resend request was admitted before this
+        // deadline. Let it replay before the expiry, as it ran first when it
+        // held the head.
+        if self.seal_behind_waiting_input() {
             return true;
         }
         // The pre-deadline head still owns its FIFO position. Give the older
