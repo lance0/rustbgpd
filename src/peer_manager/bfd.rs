@@ -690,8 +690,8 @@ impl PeerManager {
 
     /// The retry turn, deferring to this manager's own queued state changes.
     /// With `down_only` (a generation's seam), a `Start` retry is left for a
-    /// later turn, and a `BfdDown` retry defers only to a queued change that
-    /// permits BGP.
+    /// later turn, as is every retry for a peer disabled inside it, and a
+    /// `BfdDown` retry defers only to a queued change that permits BGP.
     fn retry_own_bfd_commands(&mut self, down_only: bool) {
         let events = self.take_bfd_state_change_rx();
         self.retry_bfd_commands_of(events.as_ref(), down_only);
@@ -735,7 +735,10 @@ impl PeerManager {
                 continue;
             }
             let Some(managed) = managed else {
-                coupling.retries.remove(&peer);
+                // The generation's end decides about a peer it disabled.
+                if !down_only {
+                    coupling.retries.remove(&peer);
+                }
                 continue;
             };
             // Inside a generation an untaken change stays queued until it
@@ -903,7 +906,13 @@ impl PeerManager {
                         .get(peer)
                         .is_some_and(|params| params.strict)
             }));
-            coupling.held_down.extend(coupling.prior_held.drain());
+            // An undone disable can have set a recheck: the session was never
+            // stopped, so the next Down must reach it.
+            for (peer, hold) in coupling.prior_held.drain() {
+                if coupling.held_down.get(&peer) != Some(&BfdHold::Recheck) {
+                    coupling.held_down.insert(peer, hold);
+                }
+            }
             // A level acknowledgement keeps a relaxed initial hold's retry.
             coupling
                 .held_down
@@ -1238,9 +1247,11 @@ impl PeerManager {
 
     /// Mark a configured peer's BFD session enabled (`disabled = false`, e.g.
     /// neighbor enable / (re-)add) or disabled (`true`, e.g. disable / delete)
-    /// and republish the desired set. Disable also retires a pending release.
+    /// and republish the desired set. Disable also retires a pending retry,
+    /// except inside a generation: its undo can enable the same session again,
+    /// which is then still owed what the full queue refused.
     pub(super) fn set_bfd_peer_disabled(&mut self, peer: IpAddr, disabled: bool) {
-        if disabled {
+        if disabled && !self.bfd_coupling.as_ref().is_some_and(|c| c.reloading) {
             self.cancel_bfd_retry(peer, None);
         }
         let relevant = self.bfd_coupling.as_mut().is_some_and(|c| {
