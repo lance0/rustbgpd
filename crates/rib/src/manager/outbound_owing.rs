@@ -132,6 +132,7 @@ use super::distribution::OutboundCommitFailure;
 use super::initial_member_replay::{PacedFallbackCause, PacedJob};
 use crate::PeerId;
 use crate::fast_hash::{FastMap, FastSet};
+use crate::loc_rib::REGISTRATION_PAGE_SIZE;
 use crate::outbound_credit::{CHUNK_ROWS, OutboundOperation, OutboundSlot};
 use crate::route::FlowSpecKey;
 
@@ -1589,9 +1590,34 @@ impl RibManager {
         debug_assert!(!self.pending_extra_withdraws.contains_key(&peer));
         // A resync that a selection hold of another family keeps open would
         // block the pages until the release.
-        if self.outbound_prefix_limits.contains_key(&peer) || self.selection_resync_held(peer) {
+        let one_turn =
+            self.outbound_prefix_limits.contains_key(&peer) || self.selection_resync_held(peer);
+        let Some(families) = self.first_table_families(peer).filter(|_| !one_turn) else {
             self.end_first_table(peer, cause);
             return false;
+        };
+        // One that became sendable since the join is part of the table too. No
+        // log has the changes that the client missed while it was dirty, so
+        // the rows it already holds of that family are owed by key: at most a
+        // page of them. A refresh behind its ORF gate can have sent more.
+        let mut held = Vec::new();
+        for &family in &families {
+            if self.owing(peer).is_some_and(|owing| owing.is_whole(family)) {
+                continue;
+            }
+            let (afi, _) = family.afi_safis()[0];
+            let out = self.adj_ribs_out.get(&peer).into_iter();
+            let prefixes = out.flat_map(|out| out.unicast_prefixes(afi));
+            let before = held.len();
+            held.extend(
+                prefixes
+                    .take(REGISTRATION_PAGE_SIZE + 1)
+                    .map(OwedKey::Unicast),
+            );
+            if held.len() - before > REGISTRATION_PAGE_SIZE {
+                self.end_first_table(peer, cause);
+                return false;
+            }
         }
         // Resyncs that arrive faster than the pages end in one turn, as they
         // do for a grouped member's replay.
@@ -1602,6 +1628,10 @@ impl RibManager {
             self.end_first_table(peer, PacedFallbackCause::Lag);
             return false;
         };
+        for family in families {
+            self.owe_whole_family(peer, family);
+        }
+        self.reinsert_owed(peer, held);
         if resend && let Some(mut owing) = self.take_owing(peer) {
             // Until each family's walk ends: a route can leave ahead of the
             // scan and come back as it was behind it.
@@ -1615,24 +1645,40 @@ impl RibManager {
         true
     }
 
+    /// The unicast families of `peer`'s first table. `None` when an ORF or a
+    /// restart selection hold keeps one of them back.
+    fn first_table_families(&self, peer: PeerId) -> Option<Vec<OwedFamily>> {
+        let sendable = self.peer_sendable_families.get(&peer);
+        let mut families = Vec::new();
+        for &family in sendable.into_iter().flatten() {
+            if family.1 != Safi::Unicast {
+                continue;
+            }
+            let orf = self.peer_orf_pending.get(&peer);
+            let selection = self.selection_deferral.as_ref();
+            if orf.is_some_and(|gated| gated.contains(&family))
+                || selection.is_some_and(|selection| selection.may_hold_family(family))
+            {
+                return None;
+            }
+            families.push(OwedFamily::of(family).expect("unicast can be owed"));
+        }
+        Some(families)
+    }
+
     /// Start `peer`'s first table in pages, in the send of a fresh
     /// registration: owe its unicast families whole, so that every later
     /// change is logged for it, and read their keys from the Loc-RIB a page
     /// at a time ([`Self::take_first_table_page`]). `false` when the table
     /// has to go out in this turn.
     pub(super) fn start_first_table(&mut self, peer: PeerId) -> bool {
-        let families: Vec<_> = self
-            .peer_sendable_families
-            .get(&peer)
-            .into_iter()
-            .flatten()
-            .copied()
-            .filter(|family| family.1 == Safi::Unicast)
-            .collect();
+        let Some(families) = self.first_table_families(peer) else {
+            return false;
+        };
         if self.loc_rib.len() < self.initial_member_replay_min_routes()
             || !families
                 .iter()
-                .any(|&family| self.add_path_send_max_for_family(peer, family) > 0)
+                .any(|family| self.add_path_send_max_for_family(peer, family.afi_safis()[0]) > 0)
             || self.grouped_member_of(peer).is_some()
             || !self.owing_peer_in_scope(peer)
             || self.outbound_prefix_limits.contains_key(&peer)
@@ -1640,23 +1686,15 @@ impl RibManager {
                 .adj_ribs_out
                 .get(&peer)
                 .is_some_and(|out| !out.is_empty())
-            || self
-                .peer_orf_pending
-                .get(&peer)
-                .is_some_and(|gated| families.iter().any(|family| gated.contains(family)))
-            || self.selection_deferral.as_ref().is_some_and(|selection| {
-                families
-                    .iter()
-                    .any(|&family| selection.may_hold_family(family))
-            })
         {
             return false;
         }
         for family in families {
-            let family = OwedFamily::of(family).expect("unicast can be owed");
             self.owe_whole_family(peer, family);
         }
         self.loc_rib.start_first_table_scan(peer);
+        #[cfg(test)]
+        super::slice_timing::record_work("paged_first_tables", 1);
         true
     }
 
@@ -2536,7 +2574,7 @@ impl RibManager {
     /// The client whose first table goes on: the oldest join that can take
     /// rows. The later ones wait, so the tables finish in join order, and a
     /// client that stops reading holds no other back.
-    fn next_first_table(&self) -> Option<PeerId> {
+    pub(super) fn next_first_table(&self) -> Option<PeerId> {
         self.loc_rib
             .first_tables()
             .filter(|&(_, peer)| self.owing_has_room(peer) && self.first_table_runnable(peer))
@@ -2556,7 +2594,7 @@ impl RibManager {
 
     /// Owe `peer` the keys of the next page of its first table, once it was
     /// sent the last. Returns whether a page was read.
-    fn take_first_table_page(&mut self, peer: PeerId) -> bool {
+    pub(super) fn take_first_table_page(&mut self, peer: PeerId) -> bool {
         // Growth moves buckets a few times. Compaction could go on moving them,
         // and later joins wait behind this one: use the scan's shared budget.
         if self.loc_rib.first_table_rewinds(peer)
@@ -2672,7 +2710,7 @@ impl RibManager {
 
     /// One peer's turn in [`Self::drain_owing_bounded`]; returns whether it
     /// made progress.
-    fn owing_peer_step(&mut self, peer: PeerId) -> bool {
+    pub(super) fn owing_peer_step(&mut self, peer: PeerId) -> bool {
         self.fence_owing(peer);
         if self.owing(peer).is_none() {
             self.owing_peers.remove(&peer);

@@ -359,6 +359,8 @@ impl World {
             add_path: 0,
             enhanced: false,
             families: 1,
+            withheld: false,
+            orr: false,
             policy: 0,
             limit: 0,
             conditional: false,
@@ -370,6 +372,7 @@ impl World {
             small_pages: false,
             proof_limit: setup.proof_limit,
             paced_from: None,
+            filler: false,
             credit: None,
             settle_ms: 0,
         };
@@ -1080,7 +1083,7 @@ impl World {
         }
         self.quiet().await?;
         for (client, _, held) in &before {
-            compare(held, &table(&self.clients[*client]), 0)
+            compare(held, &table(&self.clients[*client]), 0, 0)
                 .map_err(|(kind, what)| format!("refresh {kind}: client {client} {what}"))?;
         }
         for client in 0..CLIENTS {
@@ -1097,7 +1100,7 @@ impl World {
             self.quiet().await?;
         }
         for (client, _, held) in &before {
-            compare(held, &table(&self.clients[*client]), 0)
+            compare(held, &table(&self.clients[*client]), 0, 0)
                 .map_err(|(kind, what)| format!("{kind}: client {client} {what}"))?;
         }
         Ok(())
