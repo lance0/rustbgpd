@@ -124,6 +124,10 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
   update-groups: the filter is route-granular at emit (ADR-0101 Decision 3),
   so only routes carrying a control-form community pay per-target divergence
   while untagged routes share staging and encoding fleet-wide.
+- The [Lean control community model](../../formal/rs-control/README.md) states
+  the matrix and the ladder and proves, for example, that "announce to no one
+  except X" reaches exactly X. A set of its cases runs through the RIB in the
+  ordinary tests.
 
 ---
 
