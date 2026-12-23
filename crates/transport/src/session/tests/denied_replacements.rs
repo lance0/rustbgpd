@@ -60,7 +60,7 @@ async fn check_body_overlap(
 }
 
 #[tokio::test]
-async fn explain_overlap_index_requires_explain_and_withdrawals() {
+async fn explain_does_not_reindex_body_withdrawals() {
     let (mut session, _rx) = make_test_session_with_rib(65001, 65002);
     session.negotiated = Some(Arc::new(negotiated_session(65002, false)));
     let prefix = v4_prefix(1);
@@ -75,9 +75,9 @@ async fn explain_overlap_index_requires_explain_and_withdrawals() {
         .await;
     assert_eq!(session.explain_overlap_builds, 0);
     session
-        .process_update(retention_update(&[prefix], &[prefix]))
+        .process_update(retention_update(&[prefix], &[prefix, v4_prefix(2)]))
         .await;
-    assert_eq!(session.explain_overlap_builds, 1);
+    assert_eq!(session.explain_overlap_builds, 0);
 }
 
 #[tokio::test]
@@ -169,6 +169,7 @@ async fn explain_mp_overlap_distinguishes_add_path_ids() {
             Ipv4UnicastMode::Body,
         ))
         .await;
+    assert_eq!(session.explain_overlap_builds, 1);
     for (path_id, outcome) in [(7, CachedOutcome::Permit), (8, CachedOutcome::Withdrawn)] {
         let key = ImportDecisionKey {
             afi: Afi::Ipv6,

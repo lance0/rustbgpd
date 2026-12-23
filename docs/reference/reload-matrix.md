@@ -420,7 +420,8 @@ starts at the rollback. None starts if:
 - a session-crash latch or a dampening capacity block holds it
 - the restored settings set `admin_down`, even if an operator had enabled
   the neighbor. This also cancels a countdown that started during the change,
-  unless the stopped session was already running before it
+  unless the stopped session was already running before it or the rollback
+  does not change the neighbor's settings
 
 Confirming the change keeps the trial limit and does not restart the neighbor.
 
@@ -463,17 +464,23 @@ Confirming the change keeps the trial limit and does not restart the neighbor.
   command. A max-prefix latch also ends when its `max_prefix_restart_seconds`
   countdown runs, if the countdown is still armed; setting `admin_down` on a
   latched peer cancels it. Crashes below the latch threshold stay recorded.
+- An aborted or expired configuration transaction that had set `admin_down`
+  enables the neighbor again only if no operator disabled it, before the
+  transaction or during it.
 - While the resolved value is unchanged, a reload keeps the runtime toggle. A
   runtime `enable` of a config-down peer therefore lasts until the next
   daemon restart or a reload that changes `admin_down`; a runtime `disable`
   of a config-up peer lasts the same way.
-- A runtime toggle does not survive deleting the neighbor. A confirmed
-  transaction that deletes a disabled neighbor and is then aborted, or times
-  out, adds it back enabled unless `admin_down` is set
+- Deleting a neighbor ends its runtime toggle. If the delete is undone, by a
+  refused save, a rejected reload, or an abort or timeout of a confirmed
+  transaction, the neighbor comes back with the toggle
   ([Operations](operations.md#config-diff-dry-run-reload)).
 - A runtime `enable`, `disable`, or start or end of a graceful-shutdown drain
   that lands while a transaction is applying is kept if that transaction fails
-  and rolls its neighbor changes back.
+  and rolls its neighbor changes back. A neighbor that only the failed
+  transaction added goes away with what was set on it, also where it had
+  replaced a connected dynamic peer: that router reconnects through its range,
+  enabled and not draining.
 
 | Field | Class | Notes |
 |---|---|---|
@@ -494,7 +501,7 @@ Confirming the change keeps the trial limit and does not restart the neighbor.
 | `max_prefixes` | live | Threshold re-evaluated on every received UPDATE. Lowering it below the current count does not enforce on apply; the next received UPDATE trips it. |
 | `max_prefixes_ipv4_unicast` | live | Per-family IPv4-unicast inbound cap (ADR-0108), enforced independently of the aggregate `max_prefixes`. Hot-applied in place: lowering below the family's current count enforces immediately, without waiting for the next received UPDATE. |
 | `max_prefixes_ipv6_unicast` | live | IPv6-unicast sibling of `max_prefixes_ipv4_unicast` (ADR-0108). |
-| `max_prefixes_received_ipv4_unicast` | live | Pre-policy IPv4-unicast received-prefix cap (ADR-0108 amendment), enforced independently of the accepted-route caps. Lowering below the announced count enforces immediately. Adding the cap to an Established session starts tracking rejected identities and requests a plain route refresh for the family so already-rejected announcements are recounted; without negotiated route refresh the count is exact only for announcements after the change (logged). Removing the cap drops the tracked rejected identities and the `*_received` metric scope. |
+| `max_prefixes_received_ipv4_unicast` | live | Pre-policy IPv4-unicast received-prefix cap (ADR-0108 amendment), enforced independently of the accepted-route caps. Lowering below the announced count enforces immediately. Adding the cap to an Established session starts tracking rejected identities and requests a plain route refresh for the family so already-rejected announcements are recounted; the rejected routes that `retain_pre_policy` or `[rpki] local_revalidation` keeps count at once (the latter keeps only those another validation outcome would admit; if the edit also changes the import policy, those the new policy still keeps). With `max_prefix_action = "shutdown"`, a cap below that count closes the session at the change, with or without route refresh. For other rejected routes and without negotiated route refresh, the count is exact only for announcements after the change (logged). Removing the cap drops the tracked rejected identities and the `*_received` metric scope. |
 | `max_prefixes_received_ipv6_unicast` | live | IPv6-unicast sibling of `max_prefixes_received_ipv4_unicast`. |
 | `max_prefixes_l3vpn_ipv4_unicast` | live | Per-family VPN-IPv4 inbound cap, enforced independently of the aggregate and every other family. Hot-applied in place: lowering below the family's current count enforces immediately under `shutdown`; removing the cap drops its metric scope. |
 | `max_prefixes_l3vpn_ipv6_unicast` | live | Same as `max_prefixes_l3vpn_ipv4_unicast`, for its own family. |
@@ -506,7 +513,7 @@ Confirming the change keeps the trial limit and does not restart the neighbor.
 | `max_prefixes_rtc` | live | Same as `max_prefixes_l3vpn_ipv4_unicast`, for its own family. |
 | `max_prefixes_linkstate` | live | Same as `max_prefixes_l3vpn_ipv4_unicast`, for BGP-LS only. |
 | `max_prefixes_linkstate_vpn` | live | Same as `max_prefixes_l3vpn_ipv4_unicast`, for BGP-LS VPN only. |
-| `max_prefix_action` | live | Hot-applied; the new action governs the next evaluation. Leaving `block` clears its episodes and requests one route refresh per affected family; without that capability, peer reannouncement or reset is required. Switching to `shutdown` re-evaluates every per-family bound immediately (an over-limit family tears down at once). Switching to `block` never prunes: a family already above its bound simply withholds net-new prefixes until usage falls back under. |
+| `max_prefix_action` | live | Hot-applied; the new action governs the next evaluation. Leaving `block` clears its episodes and requests one route refresh per affected family; without that capability, peer reannouncement or reset is required. Switching to `shutdown` re-evaluates every per-family bound and `add_path.receive_max` immediately (an over-limit family or prefix tears the session down at once; see [Add-Path](configuration.md#add-path-rfc-7911) for paths and a policy change in the same edit). Switching to `block` never prunes: a family already above its bound simply withholds net-new prefixes until usage falls back under. |
 | `max_prefix_warning_percent` | live | Hot-applied; the threshold is re-evaluated immediately and each scope's once-per-crossing latch re-arms from the new value. |
 | `max_prefixes_out_ipv4_unicast` | live | RIB-owned outbound capacity (ADR-0113). Applies without touching the session. Adding or lowering is accepted only when the peer currently advertises at or below the candidate: an over-limit family rejects the whole edit (a generation-route SIGHUP abandons the reload; a config transaction fails its precondition) and leaves the running maxima, admission state, Adj-RIB-Out, and wire state untouched — lowering is not an implicit pruning policy. A session that establishes, or is still being sent its initial table, while the edit is being applied takes the new maximum too; if it was already sent more, the edit still succeeds, and the session keeps those prefixes while net-new ones are withheld. On the sequential route (the edit carried with TCP-AO rotation or a listener MD5/GTSM edit), the check runs after those steps: an over-limit family leaves the maxima untouched, reconciles the listener with the partial runtime's inventory (the pre-reload set here, since no earlier step moved it), and settles a known-partial receipt without claiming the listener change applied. A raise or removal sends nothing if the peer is up to date and the limit withheld nothing. Otherwise rustbgpd may resend that family. Pending recovery continues. Commit-confirmed transactions may only tighten, because their automatic undo only loosens. |
 | `max_prefixes_out_ipv6_unicast` | live | IPv6-unicast sibling of `max_prefixes_out_ipv4_unicast`. |

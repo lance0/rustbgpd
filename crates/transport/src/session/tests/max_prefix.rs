@@ -1725,7 +1725,7 @@ pub(super) fn counter_value(
         .map(|(_, value)| value)
 }
 
-fn add_path_receive_attempts(session: &PeerSession, family: &str, action: &str) -> f64 {
+pub(super) fn add_path_receive_attempts(session: &PeerSession, family: &str, action: &str) -> f64 {
     counter_samples(
         &session.metrics,
         "bgp_add_path_receive_limit_attempts_total",
@@ -1739,7 +1739,7 @@ fn add_path_receive_attempts(session: &PeerSession, family: &str, action: &str) 
     .map_or(0.0, |(_, value)| value)
 }
 
-fn mode_runtime_update(
+pub(super) fn mode_runtime_update(
     session: &PeerSession,
     max_prefixes_ipv4: Option<u32>,
     max_prefix_action: crate::config::MaxPrefixAction,
@@ -2473,6 +2473,45 @@ async fn add_path_receive_max_blocks_third_path_for_one_prefix() {
     session.process_update(ipv4_announce(prefix, 3, true)).await;
     assert_eq!(session.known_prefix_refcounts[&Prefix::V4(prefix)], 2);
     assert!(session.known_paths.contains(&(Prefix::V4(prefix), 3)));
+}
+
+/// Switching to `shutdown` applies to paths `warning` already let past
+/// `receive_max`, as it does to every prefix limit.
+#[tokio::test]
+async fn switching_to_shutdown_enforces_the_path_limit_at_once() {
+    use crate::config::MaxPrefixAction;
+    let (mut session, _rib_rx, mut notify_rx, _server) =
+        notifying_session(mode_config(MaxPrefixAction::Warning)).await;
+    session.config.peer.paths_limit_receive_max = 2;
+    install_dual_stack_session(&mut session, true);
+    let prefix = v4_prefix(1);
+    for path_id in 0..3 {
+        session
+            .process_update(ipv4_announce(prefix, path_id, true))
+            .await;
+    }
+    assert_eq!(session.known_prefix_refcounts[&Prefix::V4(prefix)], 3);
+
+    let update = mode_runtime_update(&session, None, MaxPrefixAction::Shutdown);
+    let (reply, done) = oneshot::channel();
+    let _ = session
+        .handle_command(PeerCommand::UpdateRuntimeConfig {
+            refusable: true,
+            config: Box::new(update),
+            reply,
+        })
+        .await;
+    done.await.unwrap().unwrap();
+    assert!(
+        matches!(
+            notify_rx.try_recv(),
+            Ok(SessionNotification::MaxPrefixExceeded {
+                path_limit: true,
+                ..
+            })
+        ),
+        "3 paths are held with receive_max = 2 under shutdown"
+    );
 }
 
 /// Without `receive_max`, a default per-prefix cap still bounds retained

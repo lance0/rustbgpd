@@ -28,9 +28,10 @@ fn shutdown_timeout_message(label: &str, daemon_stderr: &str, cleanup: &str) -> 
 impl Daemon {
     fn spawn(config_path: &Path, stderr_path: PathBuf) -> Self {
         let stderr = File::create(&stderr_path).expect("create daemon stderr log");
+        let stdout = stderr.try_clone().expect("clone daemon log");
         let child = Command::new(env!("CARGO_BIN_EXE_rustbgpd"))
             .arg(config_path)
-            .stdout(Stdio::null())
+            .stdout(Stdio::from(stdout))
             .stderr(Stdio::from(stderr))
             .spawn()
             .expect("spawn rustbgpd");
@@ -141,12 +142,13 @@ fn rbgp(grpc_addr: &str, cwd: &Path, args: &[&str]) -> Output {
     .expect("run rbgp")
 }
 
+/// gRPC serves before the daemon accepts changes, so wait for its ready line.
 fn wait_until_serving(label: &str, grpc_addr: &str, cwd: &Path, daemon: &mut Daemon) {
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut last = None;
     while Instant::now() < deadline {
         let output = rbgp(grpc_addr, cwd, &["--json", "peer-group", "list"]);
-        if output.status.success() {
+        if output.status.success() && daemon.stderr().contains("rustbgpd ready:") {
             return;
         }
         last = Some(output);

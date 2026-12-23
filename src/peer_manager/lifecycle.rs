@@ -538,6 +538,30 @@ pub(super) struct PreparedDelete {
     carry_retained: bool,
 }
 
+/// What an operator set on a dynamic member that a static neighbor replaces.
+/// It is about the neighbor at the address, so the static one takes it over.
+struct ReplacedMember {
+    disabled: bool,
+    drained: bool,
+}
+
+impl ReplacedMember {
+    /// Apply it to the neighbor about to start as `config`. As on a neighbor
+    /// that is up, a disable also ends the countdown that would enable it.
+    fn carry_to(&self, config: &mut PeerManagerNeighborConfig, enabled: &mut bool) {
+        config.restore_graceful_shutdown |= self.drained;
+        if self.disabled {
+            *enabled = false;
+            if let Some(incidents) = &mut config.restore_deleted_incidents
+                && let Some(latch) = &mut incidents.max_prefix_latch
+            {
+                latch.deadline = None;
+                latch.restart_owed = false;
+            }
+        }
+    }
+}
+
 impl PreparedDelete {
     pub(super) fn peer(&self) -> &PeerKey {
         &self.peer
@@ -1893,10 +1917,21 @@ impl PeerManager {
         &mut self,
         mut config: PeerManagerNeighborConfig,
         sync_config_snapshot: bool,
-        enabled: bool,
+        mut enabled: bool,
         emit_presence: bool,
     ) -> Result<(), PeerLifecycleError> {
         let peer_key = PeerKey::new(config.address, config.interface.clone());
+        // Undoing this add could not bring a disabled member back, and its
+        // router would connect again. Only an undo itself replaces one.
+        if config.restore_admin_enabled.is_none() {
+            self.refuse_over_disabled_member(&peer_key)
+                .map_err(PeerLifecycleError::Precondition)?;
+        }
+        // First of all: neither the member's latches nor its presence may
+        // stand in for the static neighbor's own below.
+        if let Some(member) = Box::pin(self.end_replaced_dynamic_member(&peer_key)).await {
+            member.carry_to(&mut config, &mut enabled);
+        }
         let (restored_latch, restored_crashes) =
             self.install_deleted_incidents(&peer_key, config.restore_deleted_incidents.take());
         // A replayed rollback prior (`restore_admin_enabled.is_some()`, set
@@ -2240,6 +2275,7 @@ impl PeerManager {
                     description,
                     peer_group,
                     enabled,
+                    operator_disabled: false,
                     admin_down,
                     hold_time,
                     max_prefixes,
@@ -2476,17 +2512,11 @@ impl PeerManager {
             config.restore_admin_enabled = Some(*enabled);
         }
         let replay = config.restore_admin_enabled;
-        let (was_enabled, graceful_shutdown, enabled) = self
-            .peers
-            .get(&peer)
-            .map(|managed| {
-                (
-                    managed.enabled,
-                    managed.advertise_graceful_shutdown,
-                    config_admin_enable(managed, &config).unwrap_or(managed.enabled),
-                )
-            })
-            .ok_or_else(|| PeerLifecycleError::NotFound(peer.clone()))?;
+        let managed =
+            (self.peers.get(&peer)).ok_or_else(|| PeerLifecycleError::NotFound(peer.clone()))?;
+        let was_enabled = managed.enabled;
+        let graceful_shutdown = managed.advertise_graceful_shutdown;
+        let enabled = (self.config_admin_enable(managed, &config)).unwrap_or(was_enabled);
         // No config change drains a neighbor or ends its drain, so the live
         // state wins over the one a replayed prior captured.
         config.restore_graceful_shutdown = graceful_shutdown;
@@ -2840,7 +2870,7 @@ impl PeerManager {
                 .peers
                 .get(&peer)
                 .ok_or_else(|| PeerLifecycleError::NotFound(peer.clone()))?;
-            let admin_enable = config_admin_enable(managed, &config);
+            let admin_enable = self.config_admin_enable(managed, &config);
             let tc = &managed.transport_config;
             // The export-affecting subset: `local_ipv6_nexthop` decides the
             // exact-export preflight's `MissingIpv6NextHop` suppression and
@@ -4054,6 +4084,53 @@ impl PeerManager {
         removed
     }
 
+    /// Refuse a new static neighbor at the address of a dynamic member that an
+    /// operator disabled.
+    pub(super) fn refuse_over_disabled_member(&self, peer: &PeerKey) -> Result<(), String> {
+        if (self.peers.get(peer)).is_some_and(|peer| peer.is_dynamic && peer.operator_disabled) {
+            return Err(format!(
+                "peer {peer} is a dynamic peer that an operator disabled; enable it first, then \
+                 add the static neighbor"
+            ));
+        }
+        Ok(())
+    }
+
+    /// End the live dynamic member at `peer`, where a static neighbor is
+    /// about to start: a static neighbor owns its address, so a connected
+    /// member cannot refuse it, and a rollback in particular. The member goes
+    /// as a deleted neighbor does, with its routes, latches and RIB identity,
+    /// and gives back its BFD session and its slot under the limit. `None`
+    /// when no member is live there.
+    async fn end_replaced_dynamic_member(&mut self, peer: &PeerKey) -> Option<ReplacedMember> {
+        if !self.peers.get(peer)?.is_dynamic {
+            return None;
+        }
+        // The session may have reported its end already, and the member then
+        // leaves by itself.
+        self.drain_ready_session_notifications(Some(peer)).await;
+        let managed = self.peers.get(peer)?;
+        let member = ReplacedMember {
+            disabled: managed.operator_disabled,
+            drained: managed.advertise_graceful_shutdown,
+        };
+        let slot = managed.transport_config.rib_peer.clone();
+        self.take_dormant_retained_dynamic(peer, slot);
+        let prepared = PreparedDelete {
+            peer: peer.clone(),
+            next_config: None,
+            purge_reset: false,
+            carry_retained: false,
+        };
+        let detached = self.detach_prepared(prepared, true, None).ok()?;
+        self.delete_detached_peers(vec![detached]).await;
+        self.release_dynamic_bfd(peer.address);
+        self.dynamic_peer_count = self.dynamic_peer_count.saturating_sub(1);
+        self.refresh_dynamic_neighbor_capacity_metrics();
+        info!(%peer, "dynamic peer replaced by a static neighbor");
+        Some(member)
+    }
+
     pub(super) async fn finish_stopped_peer_delete(&mut self, stopped: StoppedPeerDelete) {
         Box::pin(self.drain_ready_session_notifications(Some(&stopped.settlement.peer))).await;
         for session_id in stopped
@@ -4405,6 +4482,36 @@ impl PeerManager {
         }
     }
 
+    /// The admin state a reload or reshape must apply to `managed` for `next`,
+    /// or `None` to keep the runtime state.
+    ///
+    /// The config's `admin_down` is the boot truth, but on a live peer only a
+    /// change to it acts: setting it disables the peer and clearing it enables
+    /// the peer. While it is unchanged, the transient runtime
+    /// `enable`/`disable` toggle (ADR-0043) carries over, so an operator enable
+    /// of a config-down peer lasts until restart or a reload that changes the
+    /// key. An aborted or expired transaction is no request to enable the
+    /// peer, so one that an operator disabled stays disabled.
+    ///
+    /// A replayed rollback prior ([`Self::removed_peer_config`]) carries the
+    /// admin state captured before the forward step and restores exactly that
+    /// state, so compensation leaves an earlier runtime toggle intact. The peer
+    /// manager replaces it when an operator toggled the peer after the capture.
+    pub(super) fn config_admin_enable(
+        &self,
+        managed: &ManagedPeerState,
+        next: &PeerManagerNeighborConfig,
+    ) -> Option<bool> {
+        if let Some(enabled) = next.restore_admin_enabled {
+            return Some(enabled);
+        }
+        let next_down = next.admin_down.is_some();
+        (managed.admin_down.is_some() != next_down).then(|| {
+            let peer = PeerKey::new(next.address, next.interface.clone());
+            !next_down && !self.undo_keeps_disabled(&peer)
+        })
+    }
+
     /// The hold that keeps `peer` down although `config` asks for it enabled,
     /// on the in-place path. A forward change (not a rollback replay) logs it;
     /// a rebuild logs it from `add_peer_impl`.
@@ -4416,7 +4523,7 @@ impl PeerManager {
         let asks = self
             .peers
             .get(peer)
-            .and_then(|managed| config_admin_enable(managed, config))
+            .and_then(|managed| self.config_admin_enable(managed, config))
             == Some(true);
         let hold = self.explicit_enable_hold(peer).filter(|_| asks)?;
         if config.restore_admin_enabled.is_none() {
@@ -4520,10 +4627,9 @@ impl PeerManager {
         // Enable is the sole recovery operation for a max-prefix shutdown.
         // Clear the manager-owned error only after the session accepted Start,
         // so a failed command cannot accidentally reopen passive acceptance.
-        self.peers
-            .get_mut(&peer)
-            .expect("enable owns the peer")
-            .enabled = true;
+        let managed = self.peers.get_mut(&peer).expect("enable owns the peer");
+        managed.enabled = true;
+        managed.operator_disabled = false;
         self.publish_peer_admin_enabled_metric(&peer, true);
         if source == EnableSource::Operator {
             self.remove_max_prefix_latch(&peer);
@@ -4584,6 +4690,7 @@ impl PeerManager {
                 .get_mut(peer)
                 .ok_or_else(|| PeerLifecycleError::NotFound(peer.clone()))?;
             managed.enabled = false;
+            managed.operator_disabled = true;
             managed.pending_inbound.take()
         };
         self.publish_peer_admin_enabled_metric(peer, false);
@@ -4760,10 +4867,15 @@ impl PeerManager {
             for held in self.dead_lettered_pending.values_mut() {
                 held.graceful_shutdown = enabled;
             }
+            self.note_trial_graceful_shutdown(enabled);
             if let Some(unnumbered) = self.unnumbered.as_mut() {
-                let neighbors = &self.current_config.neighbors;
+                // A staged deletion keeps its port until the commit, so one
+                // that is undone still needs the toggle.
+                let staged = self.staged_snapshot_prior.as_deref();
                 unnumbered.set_held_graceful_shutdown(enabled, |name| {
-                    neighbors.interface_only_on(name).is_some()
+                    std::iter::once(&self.current_config)
+                        .chain(staged)
+                        .any(|config| config.neighbors.interface_only_on(name).is_some())
                 });
             }
         }
@@ -5283,31 +5395,6 @@ fn hot_update_changes_policies(
         || managed.export_policy != config.export_policy
         || managed.import_install_unknown
         || managed.export_install_unknown
-}
-
-/// The admin state a reload or reshape must apply to `managed` for `next`,
-/// or `None` to keep the runtime state.
-///
-/// The config's `admin_down` is the boot truth, but on a live peer only a
-/// change to it acts: setting it disables the peer and clearing it enables
-/// the peer. While it is unchanged, the transient runtime
-/// `enable`/`disable` toggle (ADR-0043) carries over, so an operator enable
-/// of a config-down peer lasts until restart or a reload that changes the
-/// key.
-///
-/// A replayed rollback prior ([`PeerManager::removed_peer_config`]) carries
-/// the admin state captured before the forward step and restores exactly that
-/// state, so compensation leaves an earlier runtime toggle intact. The peer
-/// manager replaces it when an operator toggled the peer after the capture.
-pub(super) fn config_admin_enable(
-    managed: &ManagedPeerState,
-    next: &PeerManagerNeighborConfig,
-) -> Option<bool> {
-    if let Some(enabled) = next.restore_admin_enabled {
-        return Some(enabled);
-    }
-    let next_down = next.admin_down.is_some();
-    (managed.admin_down.is_some() != next_down).then_some(!next_down)
 }
 
 /// A replacement's [`FinalStop`]: when it takes an enabled peer down, with

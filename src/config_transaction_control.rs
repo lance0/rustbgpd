@@ -4774,7 +4774,7 @@ async fn add_static_peer(
             reason: RuntimeConfigFenceReason::AcknowledgementLost,
             message: "peer manager accepted static-neighbor add but dropped its reply".to_string(),
         })?
-        .map_err(peer_lifecycle_error_to_apply_error)
+        .map_err(peer_reconfigure_error_to_apply_error)
 }
 
 async fn delete_static_peer(
@@ -5054,9 +5054,9 @@ fn peer_lifecycle_error_to_apply_error(error: PeerLifecycleError) -> ConfigTrans
     }
 }
 
-/// A forward reconfigure or reshape that restored every session it replaced
-/// is a compensated failure; one whose restore failed fences, since a live
-/// session's final state is unknown.
+/// A forward reconfigure or reshape that restored every session it replaced,
+/// or an add that ended a dynamic peer, is a compensated failure; one whose
+/// restore failed fences, since a live session's final state is unknown.
 fn peer_reconfigure_error_to_apply_error(
     error: PeerReconfigureError,
 ) -> ConfigTransactionApplyError {

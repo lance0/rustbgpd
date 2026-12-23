@@ -891,6 +891,7 @@ impl PeerManager {
                         description,
                         peer_group: Some(peer_group_name),
                         enabled: true,
+                        operator_disabled: false,
                         hold_time: cfg.hold_time,
                         max_prefixes: cfg.max_prefixes,
                         max_prefix_restart_seconds: cfg.max_prefix_restart_seconds,

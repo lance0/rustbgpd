@@ -2126,7 +2126,9 @@ async fn fake_snapshot_peer_manager_recording_bounces_and_purges(
                     .iter()
                     .any(|peer| PeerKey::new(peer.address, peer.interface.clone()) == key)
                 {
-                    let _ = reply.send(Err(PeerLifecycleError::AlreadyExists(key)));
+                    let _ = reply.send(Err(PeerReconfigureError::NoEffect(
+                        PeerLifecycleError::AlreadyExists(key),
+                    )));
                 } else {
                     peers.push(config);
                     let _ = reply.send(Ok(()));

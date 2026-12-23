@@ -258,6 +258,17 @@ impl PeerSession {
         }
     }
 
+    /// The family's rejected identities are not tracked any more.
+    pub(super) fn refresh_accounting_forget_rejected(&mut self, afi: Afi) {
+        if let Some(window) = self
+            .refresh_accounting
+            .windows
+            .get_mut(&(afi, Safi::Unicast))
+        {
+            window.stale_rejected.clear();
+        }
+    }
+
     /// A rejection retained inside an open window replays that store
     /// identity, so the boundary sweep keeps it.
     pub(super) fn refresh_accounting_replay_retained(&mut self, key: &ImportDecisionKey) {
