@@ -866,16 +866,25 @@ async fn simultaneous_family_blocks_recover_in_refresh_completion_order() {
                 "{family:?} released {other:?}"
             );
         }
-        let replay = tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
+        // Normal refreshes and KEEPALIVEs share the writer's priority FIFO.
+        // Read through the fence before completing another family.
+        session.enqueue_priority(&Message::Keepalive).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let replay = loop {
                 if let Message::RouteRefresh(rr) = read_single_bgp_message(&mut wire).await {
                     break rr;
                 }
-            }
+            };
+            assert_eq!(replay.subtype(), RouteRefreshSubtype::Normal);
+            assert_eq!((replay.afi_raw, replay.safi_raw), (afi as u16, safi as u8));
+            let next = read_single_bgp_message(&mut wire).await;
+            assert!(
+                matches!(next, Message::Keepalive),
+                "{family:?}: extra frame {next:?}"
+            );
         })
         .await
-        .expect("the released family needs a replay");
-        assert_eq!((replay.afi_raw, replay.safi_raw), (afi as u16, safi as u8));
+        .expect("expected one replay followed by the keepalive");
         session.process_update(announce(family, &[2])).await;
         assert_eq!(drain_delivered_announcements(&mut rx), 1, "{family:?}");
         assert_eq!(session.known_prefix_count(), families.len());

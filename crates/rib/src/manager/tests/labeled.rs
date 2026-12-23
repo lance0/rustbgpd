@@ -1111,8 +1111,8 @@ async fn route_refresh_labeled_re_advertises_routes() {
 
 /// Reannouncing a prefix under a new label refreshes the same key. Both
 /// an explicit end and a timeout sweep only the omitted key of this AFI.
-#[test]
-fn labeled_refresh_keeps_the_new_label_and_sweeps_only_its_afi() {
+#[tokio::test(start_paused = true)]
+async fn labeled_refresh_keeps_the_new_label_and_sweeps_only_its_afi() {
     let address = Ipv4Addr::new(10, 0, 0, 1);
     let peer = peer_v4(address);
     let kept = make_labeled_rib_route(address, 31, 100, 100);
@@ -1153,11 +1153,20 @@ fn labeled_refresh_keeps_the_new_label_and_sweeps_only_its_afi() {
             afi,
             safi,
         });
+        let v4_deadline = manager.next_refresh_deadline().unwrap();
+        // Keep both snapshots stale, but only IPv4 due at the first deadline.
+        let lag = Duration::from_secs(1);
+        tokio::time::advance(lag).await;
+        manager.handle_update(RibUpdate::BeginRouteRefresh {
+            session_id: 0,
+            peer,
+            afi: Afi::Ipv6,
+            safi,
+        });
         let relabeled = make_labeled_rib_route(address, 31, 555, 100);
         manager.handle_labeled_routes_received(peer, vec![relabeled], vec![]);
         if timeout {
-            let deadline = manager.next_refresh_deadline().unwrap();
-            manager.expire_refresh_windows(deadline);
+            manager.expire_refresh_windows(v4_deadline);
         } else {
             manager.handle_update(RibUpdate::EndRouteRefresh {
                 session_id: 0,
@@ -1168,6 +1177,13 @@ fn labeled_refresh_keeps_the_new_label_and_sweeps_only_its_afi() {
         }
         let (sent, withdrawn) = drain_labeled_delta(&mut out, &mut table);
         assert_eq!(withdrawn, [omitted.key()], "timeout={timeout}");
+        let stale = &manager.refresh_stale_labeled[&peer];
+        assert_eq!(stale.len(), 1);
+        assert!(stale.contains_key(&sibling.key()));
+        let active = &manager.refresh_in_progress[&peer];
+        assert_eq!(active.len(), 1);
+        assert!(active.contains(&sibling.afi_safi()));
+        assert_eq!(manager.next_refresh_deadline(), Some(v4_deadline + lag));
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].key(), kept.key());
         assert_eq!(table[&kept.key()].nlri.labels[0].label, 555);
