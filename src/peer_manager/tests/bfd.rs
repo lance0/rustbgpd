@@ -2745,6 +2745,11 @@ impl PeerManager {
         assert!(commands.try_recv().is_err(), "retired Up issued Start");
         assert!(mgr.bfd_withholding(&peer));
         assert_eq!(mgr.serve_bfd_events(1).await, 1);
+        // The first Start got through. Retirement must stop that session
+        // even though the second Start never found room. Leave the queue
+        // empty so a stale ack cannot hide a Start behind the stop.
+        let retired = commands.try_recv().unwrap();
+        assert!(matches!(retired, PeerCommand::BfdDown), "{retired:?}");
         // A level ack from before retirement must also be harmless after
         // AdminDown is consumed but before the replacement is acknowledged.
         mgr.handle_bfd_state_change(crate::bfd_runtime::BfdStateChange {
@@ -2753,6 +2758,7 @@ impl PeerManager {
         })
         .await;
         assert!(commands.try_recv().is_err(), "retired ack issued Start");
+        assert!(mgr.bfd_retry_deadline().is_none());
         assert!(mgr.bfd_withholding(&peer));
     }
 
