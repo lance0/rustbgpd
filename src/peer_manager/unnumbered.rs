@@ -1115,9 +1115,11 @@ impl PeerManager {
     pub(super) fn held_latches(
         &mut self,
     ) -> impl Iterator<Item = (&mut super::MaxPrefixLatch, bool, Option<u32>)> {
+        let waiting = self.unnumbered_runtime.trial_deleted.values_mut();
         (self.unnumbered.iter_mut())
             .flat_map(|unnumbered| unnumbered.ports.values_mut())
             .filter_map(|port| port.held.as_mut())
+            .chain(waiting.filter_map(|port| port.held.as_mut()))
             .filter_map(|held| {
                 let (admin_down, seconds) =
                     (held.adopted_admin_down, held.max_prefix_restart_seconds);
@@ -1767,6 +1769,19 @@ impl PeerManager {
                 ))
             })
             .collect();
+        // A deleted port's state follows edits as a port's does, also while
+        // it waits for discovery to start.
+        for (name, settings) in &configured {
+            if let Some(settings) = settings
+                && let Some(deleted) = self.unnumbered_runtime.trial_deleted.get_mut(name)
+                && let Some(mut held) = deleted.held.take()
+            {
+                self.follow_restart_policy(&mut held, settings.1.is_some(), settings.2);
+                if let Some(deleted) = self.unnumbered_runtime.trial_deleted.get_mut(name) {
+                    deleted.held = Some(held);
+                }
+            }
+        }
         let existing: Vec<String> = self
             .unnumbered
             .as_ref()
@@ -1875,15 +1890,24 @@ impl PeerManager {
                 }
             }
         } else if let Some(mut held) = self.port_mut(name).held.take() {
-            held.follow_admin_down(admin_down);
-            if held.max_prefix_restart_seconds != restart_seconds {
-                if let Some(latch) = &mut held.latch {
-                    let generation = self.allocate_max_prefix_latch_generation();
-                    latch.reschedule(generation, restart_seconds);
-                }
-                held.max_prefix_restart_seconds = restart_seconds;
-            }
+            self.follow_restart_policy(&mut held, admin_down, restart_seconds);
             self.port_mut(name).held = Some(held);
+        }
+    }
+
+    fn follow_restart_policy(
+        &mut self,
+        held: &mut HeldState,
+        admin_down: bool,
+        restart_seconds: Option<u32>,
+    ) {
+        held.follow_admin_down(admin_down);
+        if held.max_prefix_restart_seconds != restart_seconds {
+            if let Some(latch) = &mut held.latch {
+                let generation = self.allocate_max_prefix_latch_generation();
+                latch.reschedule(generation, restart_seconds);
+            }
+            held.max_prefix_restart_seconds = restart_seconds;
         }
     }
 

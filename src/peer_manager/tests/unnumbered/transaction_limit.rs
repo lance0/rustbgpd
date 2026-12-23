@@ -568,3 +568,61 @@ async fn a_retried_rollback_still_has_the_hold() {
     let managed = &h.mgr.peers[&swp1_key(3)];
     assert!(!managed.enabled && managed.advertise_graceful_shutdown);
 }
+
+/// A neighbor stopped at its limit waits for an endpoint while a reload edits
+/// it. The old countdown must not start it, whether discovery runs or still
+/// waits for its retry after the abort.
+#[tokio::test(start_paused = true)]
+async fn a_waiting_hold_follows_a_later_edit() {
+    let stopped =
+        |more: &str| config_with(&port_stanza("swp1", &format!("max_prefixes = 100\n{more}")));
+    let down = stopped("max_prefix_restart_seconds = 60\nadmin_down = true\n");
+    let slower = stopped("max_prefix_restart_seconds = 3600\n");
+    let mut wrong = Vec::new();
+    for waiting in [false, true] {
+        for (name, edits) in [
+            ("admin_down", vec![down.clone()]),
+            ("admin_down set and cleared", vec![down.clone(), timed()]),
+            ("longer countdown", vec![slower.clone()]),
+            // Control: the edit is undone, and the countdown goes on.
+            ("aborted admin_down", vec![]),
+        ] {
+            let (mut h, _launched) = Harness::without_discovery(&[("swp1", 7, true)]);
+            h.reload(timed()).await;
+            h.bind("swp1", Some(endpoint(2, 7))).await;
+            hold(&mut h, &swp1_key(2), "limit").await;
+            let trial = begin(&mut h, config_with("")).await;
+            if waiting {
+                h.mgr.unnumbered_runtime.spawn = Box::new(|_, _| Err("injected".into()));
+            }
+            undo(&mut h, timed(), trial).await;
+            assert_eq!(h.mgr.unnumbered.is_none(), waiting);
+            let aborted = edits.is_empty();
+            for edit in edits {
+                h.reload(edit).await;
+            }
+            if aborted {
+                (h.mgr
+                    .configured_owner_publication(Publication::Discard(trial))
+                    .await)
+                    .unwrap();
+                let trial = begin(&mut h, down.clone()).await;
+                undo(&mut h, timed(), trial).await;
+            }
+            if waiting {
+                let _launched = recording_launcher(&mut h.mgr);
+                h.mgr.unnumbered_retry_due();
+                h.reconcile().await;
+            }
+            h.bind("swp1", Some(endpoint(3, 7))).await;
+            let peer = swp1_key(3);
+            assert!(!h.mgr.peers[&peer].enabled, "{name}, waiting {waiting}");
+            tokio::time::advance(Duration::from_secs(61)).await;
+            h.mgr.handle_due_max_prefix_restarts().await;
+            if h.mgr.peers[&peer].enabled != aborted {
+                wrong.push(format!("{name}, waiting {waiting}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
