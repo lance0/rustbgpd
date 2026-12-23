@@ -6564,6 +6564,10 @@ impl OrrClients {
     fn check(&mut self, step: &str) {
         assert_eq!(self.manager.orr_rebuild_owed_updates, 0, "{step}");
         self.manager.assert_orr_cache_matches_rebuild();
+        let cached = self.manager.orr.resolved.values();
+        let unresolved = cached.filter(|resolved| !**resolved).count();
+        let gauge = gauge_metric_value(&self.manager.metrics, "bgp_orr_unresolved_vantages", &[]);
+        assert_eq!(gauge.to_string(), unresolved.to_string(), "{step}");
         for (peer, (_, vantage)) in &self.clients {
             let registered = self.manager.outbound_peers.contains_key(peer);
             assert_eq!(

@@ -6565,6 +6565,10 @@ impl RibManager {
             assert_eq!(self.orr.spf.contains_key(vantage), *resolved, "{vantage}");
             assert_eq!(self.orr.signatures.get(vantage), signature.as_ref());
         }
+        // No result outlives its vantage: `publish_orr_unresolved_vantages`
+        // subtracts the counts.
+        let resolved = self.orr.resolved.values().filter(|resolved| **resolved);
+        assert_eq!(self.orr.spf.len(), resolved.count());
     }
 
     fn dispatch_peer_down(&mut self, peer: PeerId, session_id: u64) {
@@ -9509,9 +9513,10 @@ impl RibManager {
     }
 
     fn publish_orr_unresolved_vantages(&self) {
-        let unresolved = self.orr.resolved.values().filter(|resolved| !**resolved);
+        // Each resolved vantage has one SPF result, an unresolved one has none.
+        let unresolved = self.orr.resolved.len().saturating_sub(self.orr.spf.len());
         self.metrics
-            .set_orr_unresolved_vantages(i64::try_from(unresolved.count()).unwrap_or(i64::MAX));
+            .set_orr_unresolved_vantages(i64::try_from(unresolved).unwrap_or(i64::MAX));
     }
 
     /// Run the RIB manager event loop until the channel is closed.
