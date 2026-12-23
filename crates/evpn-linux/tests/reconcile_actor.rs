@@ -14197,6 +14197,49 @@ async fn refused_route_counts_while_its_retry_waits() {
     h.shutdown().await;
 }
 
+/// The kernel refuses to delete a withdrawn route, and something else removes
+/// it. The report of the pass that finds it gone no longer counts it.
+#[tokio::test(start_paused = true)]
+async fn refused_delete_stops_counting_once_the_route_is_gone() {
+    let (capture, _guards) = capture_logs("op");
+    let mut h = spawn_l3_group_harness();
+    let routes = l3_r2_table(1, 1, false);
+    let prefix = routes.iter().next().unwrap().0.1;
+    h.intent_tx
+        .send(l3_intent(1, l3_ip_vrfs(), routes))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+    assert_eq!(h.handle.l3_routes().len(), 1);
+    let delete = DataplaneOp::RemoveRemoteIpRoute {
+        vrf_id: l3_vrf_id(),
+        prefix,
+        table_id: L3_TABLE_ID,
+        l3vxlan_ifindex: L3_IFINDEX,
+        next_hop: ipa("10.0.0.4"),
+    };
+    h.handle.inject_failure_permission_denied(Some(delete));
+    h.intent_tx
+        .send(l3_intent(2, l3_ip_vrfs(), RemoteIpPrefixTable::new()))
+        .unwrap();
+    let mut report = wait_for_generation(&mut h, 2).await;
+    let scope = Some(vni(l3_vrf_id().as_u32()));
+    let refused = BTreeMap::from([((scope, "l3", "permanent"), 1)]);
+    h.handle.force_remove_l3_route(L3_TABLE_ID, prefix);
+    let retired = || {
+        let lines = capture.lines.lock().unwrap();
+        lines
+            .iter()
+            .any(|(_, line)| line.contains("retiring bookkeeping") && line.contains("IpRoute"))
+    };
+    while !retired() {
+        assert_eq!(report.current_apply_failures, refused);
+        let next = tokio::time::timeout(Duration::from_secs(300), h.report_rx.recv());
+        report = next.await.expect("no check").unwrap();
+    }
+    assert_eq!(report.current_apply_failures, BTreeMap::new());
+    h.shutdown().await;
+}
+
 /// A MAC is withdrawn while its VLAN is off the VXLAN port, where its VXLAN
 /// row is read without the VLAN. Both rows go once the instance is ready.
 #[tokio::test(start_paused = true)]

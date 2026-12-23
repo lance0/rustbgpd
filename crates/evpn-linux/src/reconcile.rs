@@ -3397,6 +3397,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                             crate::l3_diff::record_l3_success(&mut self.state.l3_owned, op);
                             if let Some(key) = l3_key.as_ref() {
                                 self.state.l3_permanent_failures.remove(key);
+                                self.state.l3_refusals_cleared.remove(key);
                                 self.state.l3_retry.record_success(*key);
                             }
                             continue;
