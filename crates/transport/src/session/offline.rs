@@ -16,7 +16,7 @@ use super::{
 use crate::{ImportDecisionKey, RejectedRouteEntry, TransportConfig};
 use rustbgpd_wire::constants::{AS_TRANS, HEADER_LEN};
 use rustbgpd_wire::notification::description;
-use rustbgpd_wire::{BgpRole, UpdateMessage};
+use rustbgpd_wire::{BgpRole, OpenMessage, RouteRefreshSubtype, UpdateMessage};
 
 const UNICAST: [(Afi, Safi); 2] = [(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)];
 /// More messages than one unicast UPDATE or session start hands the RIB.
@@ -40,6 +40,9 @@ pub struct OfflineImport {
     import_policy: Option<PolicyChain>,
     metrics: BgpMetrics,
     live: Option<Live>,
+    /// The graceful restart capabilities of a recorded OPEN, for the session
+    /// that its first UPDATE establishes.
+    open: Option<Vec<Capability>>,
     ignored_routes: u64,
     misplaced_routes: u64,
     session_ends: u64,
@@ -57,6 +60,12 @@ struct Live {
     four_octet_as: bool,
     /// Whether the NLRI of a unicast family carry path IDs, once seen.
     add_path: HashMap<Afi, bool>,
+    /// The recording has this session's OPEN.
+    open_recorded: bool,
+    /// Families with a refresh begun before any recorded End-of-RIB.
+    early_refresh: HashSet<(Afi, Safi)>,
+    /// Routes such a refresh removed, although the session may ignore it.
+    uncertain_removals: usize,
 }
 
 /// The unicast routes one UPDATE names, decoded apart from the session to
@@ -177,8 +186,9 @@ impl OfflineImport {
         config.max_prefixes_received_ipv6 = None;
         config.max_prefixes_family = crate::FamilyPrefixLimits::default();
         config.dampening_admission = None;
-        // The recording may begin after End-of-RIB. Without graceful restart
-        // the session does not wait for one before it takes a refresh.
+        // The mirrored OPEN must not claim graceful restart: a session ignores
+        // a refresh from such a peer before End-of-RIB, and the recording may
+        // begin after it. A recorded OPEN says what applies.
         config.peer.graceful_restart = false;
         config.explain_enabled = false;
         config.local_revalidation = false;
@@ -190,6 +200,7 @@ impl OfflineImport {
             import_policy,
             metrics,
             live: None,
+            open: None,
             ignored_routes: 0,
             misplaced_routes: 0,
             session_ends: 0,
@@ -230,8 +241,9 @@ impl OfflineImport {
             (live.peer_asn, live.four_octet_as) != (peer_asn, four_octet_as)
                 || (families.iter()).any(|afi| live.add_path.get(afi) == Some(&!add_path))
         }) {
+            let open = self.open.take();
             self.end_session();
-            match self.establish(peer_asn, four_octet_as).await {
+            match self.establish(peer_asn, four_octet_as, open).await {
                 Ok(live) => self.live = Some(live),
                 Err(reason) => return OfflineUpdate::Refused(reason),
             }
@@ -266,7 +278,43 @@ impl OfflineImport {
         if (self.live.as_ref()).is_some_and(|live| live.peer_asn != peer_asn) {
             self.end_session();
         }
-        self.process(message).await
+        let held = self.accepted() + self.rejected();
+        let outcome = self.process(message).await;
+        let removed = held.saturating_sub(self.accepted() + self.rejected());
+        if let Some(live) = self.live.as_mut()
+            && !live.open_recorded
+            && let Some(&[afi_high, afi_low, subtype, safi]) = message.get(HEADER_LEN..)
+            && let Some(afi) = Afi::from_u16(u16::from_be_bytes([afi_high, afi_low]))
+            && let Some(safi) = Safi::from_u8(safi)
+        {
+            let family = (afi, safi);
+            // RFC 7313 section 4: without the OPEN, only an End-of-RIB shows
+            // that the session takes the refresh whatever the peer offered.
+            let early = live.early_refresh.remove(&family);
+            match RouteRefreshSubtype::from_u8(subtype) {
+                RouteRefreshSubtype::BoRR
+                    if !live.session.received_eor_families.contains(&family) =>
+                {
+                    live.early_refresh.insert(family);
+                }
+                RouteRefreshSubtype::EoRR if early => live.uncertain_removals += removed,
+                _ => {}
+            }
+        }
+        outcome
+    }
+
+    /// A recorded OPEN ends an earlier session. Whether the peer offers
+    /// graceful restart holds for the session that follows.
+    pub fn open(&mut self, message: &[u8]) {
+        self.end_session();
+        let mut body = message.get(HEADER_LEN..).unwrap_or_default();
+        let len = body.len();
+        self.open = OpenMessage::decode(&mut body, len).ok().map(|open| {
+            (open.capabilities.into_iter())
+                .filter(|capability| matches!(capability, Capability::GracefulRestart { .. }))
+                .collect()
+        });
     }
 
     /// Run one message through the current session, if there is one.
@@ -297,6 +345,7 @@ impl OfflineImport {
 
     /// The recorded session ended: its routes are gone.
     pub fn end_session(&mut self) {
+        self.open = None;
         self.session_ends += u64::from(self.live.take().is_some());
     }
 
@@ -360,9 +409,23 @@ impl OfflineImport {
         })
     }
 
+    /// Routes of the current session that a refresh removed, although the
+    /// session ignores that refresh if the peer uses graceful restart and had
+    /// not sent End-of-RIB. The recording shows neither.
+    #[must_use]
+    pub fn uncertain_removals(&self) -> usize {
+        self.live.as_ref().map_or(0, |live| live.uncertain_removals)
+    }
+
     /// A session as the run loop leaves it after the OPEN exchange. The
-    /// member's OPEN mirrors ours, with its recorded AS and the matching role.
-    async fn establish(&self, peer_asn: u32, four_octet_as: bool) -> Result<Live, String> {
+    /// member's OPEN mirrors ours, with its recorded AS, the matching role and
+    /// the graceful restart capabilities of its recorded OPEN, if any.
+    async fn establish(
+        &self,
+        peer_asn: u32,
+        four_octet_as: bool,
+        recorded: Option<Vec<Capability>>,
+    ) -> Result<Live, String> {
         let mut fsm = Session::new(self.config.peer.clone());
         fsm.handle_event(Event::ManualStart);
         let ours = fsm.handle_event(Event::TcpConnectionConfirmed);
@@ -397,6 +460,8 @@ impl OfflineImport {
             }
             _ => true,
         });
+        let open_recorded = recorded.is_some();
+        open.capabilities.extend(recorded.into_iter().flatten());
         let mut actions = fsm.handle_event(Event::OpenReceived(open));
         if let Some(refusal) = actions.iter().find_map(|action| match action {
             Action::SendNotification(refusal) => Some(refusal),
@@ -442,6 +507,9 @@ impl OfflineImport {
             peer_asn,
             four_octet_as,
             add_path: HashMap::new(),
+            open_recorded,
+            early_refresh: HashSet::new(),
+            uncertain_removals: 0,
         })
     }
 }

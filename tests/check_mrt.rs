@@ -185,6 +185,24 @@ fn announce_v6(host: u8, asn: u16) -> Vec<u8> {
     )
 }
 
+/// End-of-RIB for IPv4 unicast.
+fn end_of_rib(host: u8, asn: u32) -> Vec<u8> {
+    record(4, host, asn, &message(2, &[0; 4]))
+}
+
+/// The OPEN of a member with enhanced route refresh.
+fn open(host: u8, asn: u16, graceful_restart: bool) -> Vec<u8> {
+    let [high, low] = asn.to_be_bytes();
+    let mut capabilities = vec![1, 4, 0, 1, 0, 1, 2, 0, 70, 0, 65, 4, 0, 0, high, low];
+    if graceful_restart {
+        capabilities.extend([64, 6, 0, 120, 0, 1, 1, 0]);
+    }
+    let len = u8::try_from(capabilities.len()).unwrap();
+    let mut body = vec![4, high, low, 0, 90, 10, 0, 0, host, len + 2, 2, len];
+    body.extend(capabilities);
+    record(4, host, asn.into(), &message(1, &body))
+}
+
 /// Enhanced route refresh for IPv4 unicast: 1 begins it, 2 ends it.
 fn refresh_marker(host: u8, asn: u32, subtype: u8) -> Vec<u8> {
     record(4, host, asn, &message(5, &[0, 1, subtype, 1]))
@@ -336,7 +354,7 @@ fn another_encoding_of_a_family_is_another_session() {
 }
 
 /// A finished enhanced refresh removes what it did not repeat, accepted or
-/// rejected. The recording may begin long after the session's End-of-RIB.
+/// rejected.
 #[test]
 fn a_finished_refresh_removes_routes_it_did_not_repeat() {
     let lab = lab(MEMBERS);
@@ -349,6 +367,7 @@ fn a_finished_refresh_removes_routes_it_did_not_repeat() {
         foreign(2),
         announce(2, 65002, 3),
         foreign(4),
+        end_of_rib(2, 65002),
         refresh_marker(2, 65002, 1),
         announce(2, 65002, 3),
         foreign(4),
@@ -363,12 +382,13 @@ fn a_finished_refresh_removes_routes_it_did_not_repeat() {
     records.push(refresh_marker(2, 65002, 2));
     let member = lab.json(&lab.write(&records))["neighbors"][0].clone();
     assert_eq!(counts(&member), (2, 1), "{member:#}");
-    assert_eq!(member["updates"], 7);
+    assert_eq!(member["updates"], 8);
     assert_eq!(member["status"], "evaluated");
 
     // The markers carry no path IDs, whatever the family's encoding.
     let file = lab.write(&[
         announce_paths(&[1, 2]),
+        end_of_rib(4, 65004),
         refresh_marker(4, 65004, 1),
         announce_paths(&[2]),
         refresh_marker(4, 65004, 2),
@@ -376,6 +396,66 @@ fn a_finished_refresh_removes_routes_it_did_not_repeat() {
     let member = lab.json(&file)["neighbors"][2].clone();
     assert_eq!(counts(&member), (1, 0), "{member:#}");
     assert_eq!(member["status"], "evaluated");
+}
+
+/// A session ignores a refresh before End-of-RIB from a peer whose OPEN has
+/// graceful restart (RFC 7313 section 4). Each OPEN counts for its session.
+#[test]
+fn a_refresh_before_end_of_rib_follows_the_recorded_open() {
+    let lab = lab(MEMBERS);
+    let session = |graceful_restart, eor| {
+        let mut records = vec![open(2, 65002, graceful_restart), announce(2, 65002, 1)];
+        if eor {
+            records.push(end_of_rib(2, 65002));
+        }
+        records.extend([refresh_marker(2, 65002, 1), refresh_marker(2, 65002, 2)]);
+        records
+    };
+    for (graceful_restart, eor, kept) in [(false, false, 0), (true, true, 0), (true, false, 1)] {
+        let member = lab.json(&lab.write(&session(graceful_restart, eor)))["neighbors"][0].clone();
+        assert_eq!(counts(&member), (kept, 0), "{graceful_restart} {eor}");
+        assert_eq!(member["status"], "evaluated", "{member:#}");
+        // The same session after one with the opposite OPEN.
+        let mut records = session(!graceful_restart, false);
+        records.extend(session(graceful_restart, eor));
+        let member = lab.json(&lab.write(&records))["neighbors"][0].clone();
+        assert_eq!(counts(&member), (kept, 0), "{graceful_restart} {eor}");
+        assert_eq!(member["session_ends"], 1);
+    }
+}
+
+/// Without the OPEN and an End-of-RIB, the file cannot say whether a session
+/// would take the refresh. That matters only if the refresh removes a route:
+/// a recording that starts with a refresh, as the how-to describes, does not.
+#[test]
+fn a_refresh_that_a_session_may_ignore_is_partial_if_it_removes_routes() {
+    let lab = lab(MEMBERS);
+    let refresh = |route| {
+        [
+            refresh_marker(2, 65002, 1),
+            announce(2, 65002, route),
+            refresh_marker(2, 65002, 2),
+        ]
+        .concat()
+    };
+    for ordinary in [
+        vec![refresh(1)],
+        vec![refresh(1), refresh(1)],
+        vec![announce(2, 65002, 1), refresh(1)],
+    ] {
+        let member = lab.json(&lab.write(&ordinary))["neighbors"][0].clone();
+        assert_eq!(counts(&member), (1, 0));
+        assert_eq!(member["status"], "evaluated", "{member:#}");
+    }
+    let mut records = vec![announce(2, 65002, 1), refresh(2)];
+    let member = lab.json(&lab.write(&records))["neighbors"][0].clone();
+    assert_eq!(counts(&member), (1, 0));
+    assert_eq!(member["status"], "partial", "{member:#}");
+    assert!(notes(&member).contains("End-of-RIB"), "{member:#}");
+    // After an End-of-RIB the answer is known.
+    records.insert(1, end_of_rib(2, 65002));
+    let member = lab.json(&lab.write(&records))["neighbors"][0].clone();
+    assert_eq!(member["status"], "evaluated", "{member:#}");
 }
 
 /// A path the Add-Path limit withholds is in neither count.
