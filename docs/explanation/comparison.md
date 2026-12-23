@@ -180,7 +180,10 @@ IPv4/IPv6 `Prefix` routes.
 | BGP Roles + OTC (RFC 9234) | Yes[^roles] | Yes | Yes | No | Yes |
 
 [^roles]: rustbgpd's v1 Roles + Only-to-Customer implementation covers static
-    eBGP IPv4/IPv6 unicast sessions and is FRR-interop-tested by M55. FlowSpec,
+    eBGP IPv4/IPv6 unicast sessions and is FRR-interop-tested by M55.
+    As a route-server client, rustbgpd also checks OTC against the server's
+    ASN per [draft-ietf-idr-otc-rs-verification-02](https://datatracker.ietf.org/doc/html/draft-ietf-idr-otc-rs-verification-02#section-3)
+    (work in progress). The RFC 9234 row does not compare draft support. FlowSpec,
     EVPN, iBGP roles, AS-confederation sub-AS roles, and operator overrides of
     OTC behavior are intentionally out of scope for v1.
 

@@ -179,6 +179,9 @@ The recipes intentionally expose their direct commands:
   [planned restart model](formal/restart-hold/README.md) with TLC: what slow
   and returning clients keep while selection or End-of-RIB waits. It is
   optional, requires Java and takes about a minute.
+- `just check-eor-wait` checks the [End-of-RIB model](formal/eor-wait/README.md)
+  with TLC: startup neighbors, reloads and refresh answers while another
+  family waits. This optional check requires Java.
 - `just check-session-takeover` checks the
   [model of session takeover](formal/session-takeover/README.md) with TLC:
   collisions, early reconnects, range members and retained routes. It is also

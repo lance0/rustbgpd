@@ -890,7 +890,7 @@ fn interface_only_log_level_reaches_the_running_bound_session() {
         tracing_subscriber::EnvFilter::new("info"),
     );
     let subscriber = tracing_subscriber::registry().with(layer);
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = crate::test_support::capture_logs(subscriber);
     let session = |name: &str, host: u16| {
         let neighbor = config.neighbors.interface_only_on(name).unwrap();
         let transport = config

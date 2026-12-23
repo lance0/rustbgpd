@@ -7443,12 +7443,11 @@ local_vtep_ip = "10.0.0.1"
     impl CapturedLog {
         fn capture(&self) -> tracing::subscriber::DefaultGuard {
             let writer = self.clone();
-            let subscriber = tracing_subscriber::fmt()
-                .with_writer(move || writer.clone())
-                .finish();
-            let guard = tracing::subscriber::set_default(subscriber);
-            tracing::callsite::rebuild_interest_cache();
-            guard
+            crate::test_support::capture_logs(
+                tracing_subscriber::fmt()
+                    .with_writer(move || writer.clone())
+                    .finish(),
+            )
         }
 
         fn text(&self) -> String {
