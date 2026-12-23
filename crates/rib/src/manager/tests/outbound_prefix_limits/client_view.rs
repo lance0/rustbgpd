@@ -808,3 +808,103 @@ fn an_export_policy_change_before_the_recovery_keeps_what_was_sent() {
         }
     }
 }
+
+/// What else happens to a client while its resync owes the withdrawal of a
+/// route that its group no longer has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Meanwhile {
+    Nothing,
+    Refresh,
+    LimitAgain,
+    GroupLeft,
+    GroupLeftAndJoined,
+    PolicyChanged,
+    FilterGate,
+    PagedResync,
+    Flap,
+}
+
+/// The client holds one route, and no record names its keys. The group lost
+/// that route while the queue was full, so only the resync can withdraw it.
+/// A recovery that announced the other route first, and dropped the record of
+/// what was sent, would leave the client with two routes and a usage of one.
+/// The recovery waits, and the wait ends whatever happens in between.
+#[test]
+fn a_recovery_waits_for_the_withdrawals_a_resync_owes() {
+    for mode in [Mode::Group, Mode::Pcb] {
+        for meanwhile in [
+            Meanwhile::Nothing,
+            Meanwhile::Refresh,
+            Meanwhile::LimitAgain,
+            Meanwhile::GroupLeft,
+            Meanwhile::GroupLeftAndJoined,
+            Meanwhile::PolicyChanged,
+            Meanwhile::FilterGate,
+            Meanwhile::PagedResync,
+            Meanwhile::Flap,
+        ] {
+            let what = format!("{mode:?} {meanwhile:?}");
+            let (mut m, mut c) = full(mode, false);
+            m.pending_group_admitted.set_test_peer_limit(0);
+            let held = fill_writer(&m, c.peer);
+            gone(&mut m, FIRST, 1);
+            assert!(m.dirty_peers.contains(&c.peer), "{what}");
+            assert!(!m.pending_group_admitted.contains_key(&c.peer), "{what}");
+            install(&mut m, 2, config(None));
+            let family = (Afi::Ipv4, Safi::Unicast);
+            let slow = |slow| RibUpdate::PeerSlowState {
+                peer: client(1),
+                session_id: 1,
+                slow,
+            };
+            let mut policy = None;
+            match meanwhile {
+                Meanwhile::Nothing => {}
+                Meanwhile::Refresh => c.refresh(&mut m),
+                Meanwhile::LimitAgain => install(&mut m, 3, config(Some(1))),
+                Meanwhile::GroupLeft => m.handle_update(slow(true)),
+                Meanwhile::GroupLeftAndJoined => {
+                    m.handle_update(slow(true));
+                    m.handle_update(slow(false));
+                }
+                Meanwhile::PolicyChanged => {
+                    policy = Some(community_chain(12345));
+                    c.policy(&mut m, policy.clone());
+                }
+                Meanwhile::FilterGate => {
+                    m.peer_orf_pending.insert(c.peer, HashSet::from([family]));
+                }
+                Meanwhile::PagedResync => m.initial_member_replays.min_routes = Some(1),
+                Meanwhile::Flap => {
+                    c.down(&mut m);
+                    c = Client::up(&mut m, mode, 1, 2, 0, false, None);
+                }
+            }
+            drop(held);
+            let covered = |m: &RibManager, c: &mut Client, step| {
+                c.read();
+                let (usage, sent) = (ipv4_row(m, c.peer).usage, distinct(&c.wire).len());
+                assert!(usage >= sent as u64, "{what} {step}: {usage} for {sent}");
+            };
+            covered(&m, &mut c, "at the start");
+            m.drain_outbound_limit_recovery();
+            covered(&m, &mut c, "after the recovery attempt");
+            for _ in 0..4 {
+                m.resync_dirty_peers_bounded();
+                covered(&m, &mut c, "after a tick");
+                m.advance_pending_initial_registration();
+            }
+            if meanwhile == Meanwhile::FilterGate {
+                assert!(m.peer_has_outbound_limit_recovery(c.peer), "{what}");
+                c.refresh(&mut m);
+            }
+            c.compare(&mut m, 1, policy, None, &what);
+            assert_eq!(distinct(&c.wire), BTreeSet::from([v4(2)]), "{what}");
+            assert_eq!(
+                m.outbound_prefix_limits.contains_key(&c.peer),
+                meanwhile == Meanwhile::LimitAgain,
+                "{what}"
+            );
+        }
+    }
+}

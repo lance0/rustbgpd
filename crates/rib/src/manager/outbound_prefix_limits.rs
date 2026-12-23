@@ -1256,7 +1256,23 @@ impl RibManager {
 
     /// A committed resync covers all visible families. A single-family replay
     /// covers just that family, and only when no regroup withdrawals remain.
+    ///
+    /// A complete resync also sent what a removed maximum withheld, so it ends
+    /// that family's recovery: the recovery would send the table a second time.
     pub(super) fn settle_limit_inventory(&mut self, peer: PeerId, replay: Option<Afi>) {
+        if replay.is_none()
+            && !self.selection_resync_held(peer)
+            && !self.loc_rib.first_table_open(peer)
+        {
+            for afi in LIMITED_FAMILIES {
+                if self.outbound_limit_removed(peer, afi)
+                    && !self.outbound_limit_recovery_gated(peer, afi)
+                {
+                    self.complete_outbound_limit_recovery(peer, afi);
+                    report_limit_recovered(peer, afi);
+                }
+            }
+        }
         let Some(limits) = self.outbound_prefix_limits.get(&peer) else {
             return;
         };
@@ -1359,12 +1375,46 @@ impl RibManager {
         !self.outbound_limit_control.recovery.is_empty()
     }
 
+    /// Whether a removed maximum of `peer` still owes its recovery.
+    fn outbound_limit_removed(&self, peer: PeerId, afi: Afi) -> bool {
+        self.outbound_prefix_limits
+            .get(&peer)
+            .and_then(|limits| limits.family(afi))
+            .is_some_and(|family| family.removed)
+    }
+
+    /// Whether a selection hold or the RFC 5291 gate keeps the family's table
+    /// from `peer`.
+    fn outbound_limit_recovery_gated(&self, peer: PeerId, afi: Afi) -> bool {
+        let family = (afi, Safi::Unicast);
+        self.held_policy_retry_parked(peer)
+            || self.selection_peer_convergence_held(peer, family)
+            || self
+                .peer_orf_pending
+                .get(&peer)
+                .is_some_and(|pending| pending.contains(&family))
+    }
+
+    /// Whether a queued recovery can run now.
+    ///
+    /// The recovery of a removed maximum ends the record of what the peer was
+    /// sent. While the peer's resync still owes the withdrawal of a prefix the
+    /// group no longer has, that record is the only trace of the prefix, so
+    /// the recovery waits. The resync commits the withdrawals and the whole
+    /// family, and ends the recovery itself ([`Self::settle_limit_inventory`]).
+    fn outbound_limit_recovery_ready(&self, peer: PeerId, afi: Afi) -> bool {
+        let waits = self.outbound_limit_removed(peer, afi)
+            && self.refresh_waits_for_group_withdrawals(peer, Safi::Unicast);
+        !waits && !self.outbound_limit_recovery_gated(peer, afi)
+    }
+
     /// Whether at least one queued recovery can run under the current
-    /// selection and RFC 5291 gates.
+    /// selection and RFC 5291 gates, and behind the withdrawals a resync owes.
     ///
     /// Gate-blocked intent stays durable but does not keep the resync timer
     /// spinning. The event-loop message that releases either gate makes this
     /// predicate true, so the ordinary timer is armed on the next loop turn.
+    /// A peer whose resync owes withdrawals is dirty, which arms the timer.
     pub(in crate::manager) fn outbound_limit_recovery_runnable(&self) -> bool {
         self.outbound_limit_control
             .recovery
@@ -1380,13 +1430,7 @@ impl RibManager {
                     return true;
                 }
                 LIMITED_FAMILIES.into_iter().any(|afi| {
-                    families.contains(&afi)
-                        && !self.held_policy_retry_parked(peer)
-                        && !self.selection_peer_convergence_held(peer, (afi, Safi::Unicast))
-                        && !self
-                            .peer_orf_pending
-                            .get(&peer)
-                            .is_some_and(|pending| pending.contains(&(afi, Safi::Unicast)))
+                    families.contains(&afi) && self.outbound_limit_recovery_ready(peer, afi)
                 })
             })
     }
@@ -1449,14 +1493,7 @@ impl RibManager {
         let mut selected = None;
         'peers: for (&peer, families) in &self.outbound_limit_control.recovery {
             for afi in LIMITED_FAMILIES {
-                if families.contains(&afi)
-                    && !self.held_policy_retry_parked(peer)
-                    && !self.selection_peer_convergence_held(peer, (afi, Safi::Unicast))
-                    && !self
-                        .peer_orf_pending
-                        .get(&peer)
-                        .is_some_and(|pending| pending.contains(&(afi, Safi::Unicast)))
-                {
+                if families.contains(&afi) && self.outbound_limit_recovery_ready(peer, afi) {
                     wrapped.get_or_insert((peer, afi));
                     if cursor.is_none_or(|cursor| peer > cursor) {
                         selected = Some((peer, afi));
@@ -1537,15 +1574,10 @@ impl RibManager {
         }
     }
 
-    /// Remove one recovery only after its replay committed, and with it a
-    /// removed maximum's accounting.
+    /// Remove one recovery only after its replay or a complete resync
+    /// committed, and with it a removed maximum's accounting.
     fn complete_outbound_limit_recovery(&mut self, peer: PeerId, afi: Afi) {
-        if self
-            .outbound_prefix_limits
-            .get(&peer)
-            .and_then(|limits| limits.family(afi))
-            .is_some_and(|family| family.removed)
-        {
+        if self.outbound_limit_removed(peer, afi) {
             self.release_family_admission(peer, afi);
             self.refresh_outbound_limit_gauges(peer);
         }
@@ -1997,8 +2029,25 @@ impl RibManager {
     /// ([`Self::outbound_limit_seed_proof`]), else its current usage. Prepare
     /// and the apply-time recheck both read this, so a reload that measures a
     /// preflighted member over its new limit is refused before any mutation.
+    ///
+    /// A set still being rebuilt lacks prefixes the member was sent. The
+    /// group's own count then stands in for them, as for an unlimited member.
     fn outbound_limit_install_usage(&self, peer: PeerId, afi: Afi, grouped: bool) -> usize {
-        let usage = self.outbound_family_usage(peer, afi, grouped);
+        let mut usage = self.outbound_family_usage(peer, afi, grouped);
+        if self
+            .outbound_prefix_limits
+            .get(&peer)
+            .and_then(|limits| limits.family(afi))
+            .is_some_and(|family| family.rebuilding)
+            && let Some(group) = self
+                .grouped_member_of(peer)
+                .and_then(|gid| self.group_ribs.get(&gid))
+        {
+            let counts = group.family_counts_for(peer);
+            let projected = counts.iter().find(|row| row.0 == (afi, Safi::Unicast));
+            usage =
+                usage.max(projected.map_or(0, |row| usize::try_from(row.1).unwrap_or(usize::MAX)));
+        }
         let Some(proof) = (usage != usize::MAX)
             .then(|| self.outbound_limit_seed_proof(peer, afi, grouped))
             .flatten()

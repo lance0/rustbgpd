@@ -251,6 +251,45 @@ fn removed_ipv6_limit_does_not_lend_its_blocked_route_to_the_live_prior() {
     }
 }
 
+/// A hold of the other family keeps the client's resync open. The recovery of
+/// the removed limit then waits behind the withdrawal that the resync owes,
+/// and the release ends both.
+#[test]
+fn removed_ipv6_limit_recovers_when_the_other_family_is_released() {
+    let blocked = v6(Ipv6Addr::new(0x2001, 0xdb8, 3, 0, 0, 0, 0, 0), 64);
+    let (mut manager, mut writer, mut wire, sent, _waiter) = fixture(Some(blocked));
+    let full = super::outbound_prefix_limits::fill_writer(&manager, observer());
+    routes(&mut manager, vec![], vec![(sent, 0)]);
+    assert!(manager.dirty_peers.contains(&observer()));
+    prepare(&mut manager, 2, limit_config(&[], &[])).unwrap();
+    apply(&mut manager, 2, true).unwrap();
+    drop(full);
+    let usage = |manager: &RibManager| {
+        manager
+            .outbound_prefix_limit_rows(observer())
+            .into_iter()
+            .find(|row| row.family == "ipv6_unicast")
+            .unwrap()
+            .usage
+    };
+    let held = |wire: &Wire| {
+        let keys = wire.keys().filter(|(p, _)| matches!(p, Prefix::V6(_)));
+        keys.count() as u64
+    };
+    for _ in 0..8 {
+        manager.resync_dirty_peers_bounded();
+        apply_wire(&mut writer, &mut wire);
+        assert!(usage(&manager) >= held(&wire));
+    }
+    release(&mut manager, &mut writer, &mut wire);
+    drain_resync_ticks(&mut manager);
+    apply_wire(&mut writer, &mut wire);
+    assert!(!manager.outbound_limit_recovery_pending());
+    assert!(!manager.outbound_prefix_limits.contains_key(&observer()));
+    assert!(wire.contains_key(&(blocked, 0)) && !wire.contains_key(&(sent, 0)));
+    assert_eq!((usage(&manager), held(&wire)), (1, 1));
+}
+
 #[test]
 fn blocked_ipv6_withdrawal_does_not_debit_an_admitted_route() {
     let blocked = v6(Ipv6Addr::new(0x2001, 0xdb8, 3, 0, 0, 0, 0, 0), 64);

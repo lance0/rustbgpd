@@ -1185,7 +1185,7 @@ impl RibManager {
     /// grouped arms in `assemble_group_resync` and `assemble_group_vpn_resync`,
     /// and the per-peer arm from the extras a dirty leaver carried out of its
     /// group. Keyed lookups only; a clean peer leaves at the first.
-    fn refresh_waits_for_group_withdrawals(&self, peer: PeerId, safi: Safi) -> bool {
+    pub(super) fn refresh_waits_for_group_withdrawals(&self, peer: PeerId, safi: Safi) -> bool {
         if !self.dirty_peers.contains(&peer) || self.pending_group_admitted.contains_key(&peer) {
             return false;
         }

@@ -6197,7 +6197,11 @@ impl RibManager {
     /// Whether any receiver, registered or only configured, has an outbound
     /// prefix limit.
     fn outbound_limit_configured(&self) -> bool {
-        !self.outbound_prefix_limits.is_empty() || self.outbound_limit_control.configured()
+        self.outbound_limit_control.configured()
+            || self
+                .outbound_prefix_limits
+                .values()
+                .any(outbound_prefix_limits::OutboundPrefixLimits::configured)
     }
 
     /// Whether a unicast change can alter more than its own keys' export:

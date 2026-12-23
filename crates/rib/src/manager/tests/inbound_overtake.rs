@@ -2104,3 +2104,36 @@ async fn an_overtaken_updates_window_takes_in_one_queued_table() {
     assert!(manager.pending_route_batches.is_empty());
     assert!(manager.pending_distribute_affected.is_empty());
 }
+
+/// A removed limit withholds nothing. A client that never opens its
+/// route-filter gate parks the recovery, but must not keep the lane closed
+/// for every other client.
+#[test]
+fn a_removed_limit_behind_a_filter_gate_does_not_close_the_lane() {
+    use super::outbound_prefix_limits::{apply, limit_config, prepare};
+    let (_tx, rx) = mpsc::channel(8);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let peer = peer_v4(Ipv4Addr::new(10, 113, 0, 1));
+    let (outbound_tx, _wire) = mpsc::channel(8);
+    let mut up = super::lifecycle::session_peer_up(peer, 0, outbound_tx, ipv4_sendable());
+    if let RibUpdate::PeerUp {
+        negotiated_orf_recv,
+        ..
+    } = &mut up
+    {
+        *negotiated_orf_recv = ipv4_sendable();
+    }
+    manager.handle_update(up);
+    assert!(manager.peer_orf_pending.contains_key(&peer));
+    for limit in [Some(5), None] {
+        let limits: Vec<_> = limit.map(|n| (peer, Some(n), None)).into_iter().collect();
+        let txn = 1 + u64::from(limit.is_none());
+        prepare(&mut manager, txn, limit_config(&limits, &[])).unwrap();
+        apply(&mut manager, txn, true).unwrap();
+        for _ in 0..8 {
+            manager.resync_dirty_peers_bounded();
+        }
+        assert_eq!(manager.outbound_limit_configured(), limit.is_some());
+    }
+    assert!(manager.peer_has_outbound_limit_recovery(peer));
+}

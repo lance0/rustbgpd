@@ -243,6 +243,19 @@ the family keeps its admitted set until the recovery commits. A new maximum
 set in the meantime is checked against that set, and the pending recovery then
 runs under it.
 
+Three rules keep that record right and short-lived:
+
+- While the member's resync owes the withdrawal of a prefix that the group no
+  longer has, only the admitted set still counts that prefix. The recovery of a
+  removed maximum waits for that resync.
+- A complete resync sends everything a removed maximum withheld, so it ends the
+  recovery and frees the set. A resync that goes out in pages does not: a
+  maximum can be set and removed between two pages. The member's own recovery
+  follows it, and the set stays until then.
+- A set that is still being rebuilt, because the member's admission record was
+  refused, lacks prefixes the member was sent. A new maximum is then checked
+  against at least the group's own count.
+
 ### Blocking episodes, lifecycle, and observability
 
 The first blocked net-new prefix starts a family-specific blocking episode and
