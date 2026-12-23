@@ -39,6 +39,7 @@ use crate::update::{
     PeerExportPolicyReplacement,
 };
 
+mod restart_histories;
 mod small_pages;
 
 const RS_ASN: u32 = 65_000;
