@@ -4639,19 +4639,38 @@ impl RibManager {
     /// path IDs, so only `0` proves one path per prefix.
     #[must_use]
     fn add_path_send_max_for_family(&self, peer: PeerId, family: (Afi, Safi)) -> u32 {
+        self.add_path_send_max_for_family_in(peer, family, None)
+    }
+
+    /// Negotiated Add-Path send limit for one family. A waiting registration
+    /// reads its record before registration installs the peer maps.
+    #[must_use]
+    fn add_path_send_max_for_family_in(
+        &self,
+        peer: PeerId,
+        family: (Afi, Safi),
+        pending: Option<&LiveSessionRecord>,
+    ) -> u32 {
         // The exact family map is subordinate to the negotiated Add-Path
         // send set. Keep this check ahead of the map lookup so a malformed
         // cross-crate payload can never enable Add-Path for an unnegotiated
         // family in release builds.
-        if !self
-            .peer_add_path_send_families
-            .get(&peer)
-            .is_some_and(|families| families.contains(&family))
-        {
+        let (families, limits) = match pending {
+            Some(record) => (
+                record.add_path_send_families.as_slice(),
+                Some(&record.add_path_send_limits),
+            ),
+            None => (
+                self.peer_add_path_send_families
+                    .get(&peer)
+                    .map_or(&[][..], Vec::as_slice),
+                self.peer_add_path_send_limits.get(&peer),
+            ),
+        };
+        if !families.contains(&family) {
             return 0;
         }
-        self.peer_add_path_send_limits
-            .get(&peer)
+        limits
             .and_then(|limits| limits.get(&family))
             .copied()
             .unwrap_or(0)

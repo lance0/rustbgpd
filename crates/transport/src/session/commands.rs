@@ -204,16 +204,23 @@ impl PeerSession {
         }
         // An independent limit edit ends only the allowances it changes.
         // Snapshot the old bounds only while an allowance is outstanding.
-        let previous = (!with_policy && self.import_excess.is_some())
+        let previous = (!with_policy && self.import_allowance.is_some())
             .then(|| MaxPrefixScope::ALL.map(|scope| self.max_prefix_scope_usage(scope).1));
+        let path_cap = self.path_cap();
         limits.apply(&mut self.config);
+        if self.path_cap() > path_cap
+            && let Some(store) = self.validation_retention.as_mut()
+        {
+            store.walk_capped();
+        }
         if with_policy {
             self.allow_import_replay_excess();
         } else if prior.max_prefix_action != limits.max_prefix_action {
-            self.import_excess = None;
+            self.set_inherited_excess(super::PrefixBounds::default());
         } else if let Some(bounds) = previous {
             self.reduce_import_replay_excess(Some(&bounds));
         }
+        self.hold_limits_for_queued_replay();
         for (afi, was_tracked) in received_was_tracked {
             let tracked = match afi {
                 Afi::Ipv4 => limits.max_prefixes_received_ipv4.is_some(),
@@ -408,7 +415,11 @@ impl PeerSession {
             return Err(PeerCommandError::FamilyNotNegotiated { afi, safi });
         }
         self.send_route_refresh(afi, safi)
-            .map_err(PeerCommandError::SendFailed)
+            .map_err(PeerCommandError::SendFailed)?;
+        if safi == Safi::Unicast {
+            self.import_replay_left_to_peer(afi);
+        }
+        Ok(())
     }
 
     /// Enqueue one plain ROUTE-REFRESH for a negotiated family.
@@ -2253,11 +2264,19 @@ impl PeerSession {
                     }
                 }
                 self.install_import_policy(policy);
+                let limited = limits.is_some();
                 if let Some(limits) = limits {
                     // No await (or UPDATE) between these two publications.
                     self.install_import_limits(*limits, changes_chain);
+                }
+                if changes_chain && self.fsm.state() == SessionState::Established {
+                    self.hold_limits_for_queued_replay();
+                }
+                if limited {
                     let _ = reply.send(Ok(()));
-                    self.enforce_max_prefix_limits(false).await;
+                    // No timer checks the aggregate once the allowance expired.
+                    let expired = self.import_allowance.as_ref().is_some_and(|a| a.expired);
+                    self.enforce_max_prefix_limits(expired).await;
                 } else {
                     let _ = reply.send(Ok(()));
                 }

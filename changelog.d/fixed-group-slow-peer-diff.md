@@ -15,3 +15,6 @@
 - The reset count of a config transaction plan now includes every changed
   static neighbor. Before, it left out one whose edit a reload applies in
   place, such as a prefix limit, although the transaction rebuilds it.
+  **Operator-visible:** existing reset counts change: SIGHUP diff counts can
+  drop for sessions that stay up, and transaction plan counts can rise for
+  rebuilt sessions.

@@ -1,0 +1,204 @@
+# Replaying the routes a neighbor sent
+
+`just check-kept-routes` runs [KeptRoutes.tla](KeptRoutes.tla) with TLC. It
+needs Java and uses the [shared runner](../tlc.sh). It takes about four minutes
+with the default of 8 runs at a time, one worker each; `TLC_WORKERS` sets
+another number.
+
+With `retain_pre_policy` a session keeps the routes its neighbor sent, and
+runs them through import policy again when the policy, a dataset, or the RPKI
+or ASPA data change. `[rpki] local_revalidation` keeps a smaller set for a change of data.
+The replay is paged. Between two pages the session goes on with everything
+else: updates, another change, a refresh, a disconnect. The model puts each
+of them between any two pages.
+
+One page holds one route. The model compares the neighbor's current routes,
+the kept routes and the accepted routes, each with the policy that made it.
+
+## Shapes
+
+| Shape | What it varies |
+|---|---|
+| `local` | No Route Refresh, three routes, room for two: policy and data changes, overflow, session loss, the setting turned off |
+| `marked` | Enhanced route refresh: windows, timeouts, a marker that waits for the RIB, the setting turned on late, Graceful Restart |
+| `families` | Two families, one of which can overflow |
+| `validation` | Only `local_revalidation`, with a bound on rejected routes |
+| `switch`, `switch-marked` | Both settings, `retain_pre_policy` turned on and off, without Route Refresh and with enhanced route refresh |
+| `block`, `block-plain`, `block-marked`, `block-set` | A limit with `"block"`: no Route Refresh, plain and enhanced route refresh, and the setting turned off beside an overflow |
+| `block-paths`, `siblings`, `siblings-marked` | `"block"` with Add-Path: paths of one prefix, a limit on paths, and room that a refresh makes |
+| `block-warning` | `"block"` with a limit on paths becomes `"warning"`, which lifts it |
+| `block-queue` | More withheld routes than a page |
+| `received` | `"block"` with a received-prefix limit as well |
+| `stop`, `stop-time`, `stop-edit` | A limit with `"shutdown"`: an aggregate over two families, the deadline, and edits of the limit or its action alone |
+| `stop-edit-marked` | An edit of the limit alone while the peer has yet to answer a policy change |
+| `stop-marked`, `stop-plain`, `stop-restart`, `stop-set` | `"shutdown"` when the peer has to send some of the routes again |
+| `stop-paths`, `stop-paths-marked` | `"shutdown"` with a limit on paths. In the second one the peer answers a policy change |
+| `stop-switch` | `"block"` becomes `"shutdown"` with the policy |
+| `stop-validation` | `"shutdown"` with only `local_revalidation`. The data may change again before the session is told of the first change |
+| `stop-dataset`, `stop-dataset-paths` | `"shutdown"` when a dataset changes as well as the data, and the peer has to send the routes again. The second one has a limit on paths |
+| `stop-reads` | `"shutdown"` when only the second policy reads the validation data |
+| `steady`, `steady-families` | The data never stop changing. In `steady` updates never stop either |
+| `stop-steady` | The policy and the data never stop changing |
+
+## Checks
+
+The accepted routes and the store:
+
+- `Exact`: when nothing is on its way, the accepted routes are what the current
+  policy and data accept of the neighbor's current routes, as in a new session.
+  There are two exceptions. A change of data on a session with neither whole
+  input nor Route Refresh is only reported. A `"block"` limit leaves routes
+  out, and which ones depends on the order.
+- `DataApplied`: the first exception applies only if the store lacks routes
+  that the change needs.
+- `NoneBack`: at every step, no route that the neighbor withdrew, or did not
+  re-send in a refresh, is accepted.
+- `WholeIsWhole`, `ShortIsShort`: a family called complete holds what the
+  neighbor sent. One that a received-prefix limit cut short lacks only that.
+- `RestartCurrent`: while the neighbor is away, no route retained for Graceful
+  Restart shows an older policy.
+- `Bounded`, `ShortQueue`, `NoDouble`: the store and the queue of lookups stay
+  in bounds, and nothing is queued that a walk has yet to reach. With only
+  `local_revalidation` the bound is on rejected routes.
+- `SettingApplied`: a setting turned off leaves no store once work is done.
+- `Reaches`: a policy change reaches every accepted route.
+
+A limit with `"block"`:
+
+- `FreeSlot`: when nothing is on its way, a route is withheld only if a limit
+  is reached, or if the route is not kept and the peer cannot be asked for it.
+- `EpisodeRight`: the reported episode is open while a kept route is withheld,
+  and closed otherwise.
+
+A limit with `"shutdown"`:
+
+- `FairStop`: no session stops while its accepted count is within the limit.
+  Nor does one whose kept paths all have room under the limit on paths.
+- `NoOrderStop`: no session stops if all that the policy and data accept fits.
+  This has three exceptions. The deadline passed before the replay was done.
+  The store lacks routes that a change of data needs. Or the accepted routes fit
+  only without those that wait for the peer to send them again. A route that
+  only validation data refuse, which the session has yet to be told of, is not
+  one of those.
+- `Within`: without an allowance, no more is accepted than the limit, and with
+  one, no more than it adds. A limit lowered alone acts from the next update on.
+- `LimitMet`: when nothing is on its way, the count is within the limit, and no
+  path is kept over the limit on paths. Routes
+  above a limit that came down together with the policy may stay until the
+  deadline.
+- `OneDeadline`: a replay has one deadline, whatever changes meanwhile, also if
+  only the limit does. After it the replay gets no allowance.
+- `HoldEnds`, `Ends`: a replay raises the limits only after a change and only
+  while kept routes wait to be evaluated. This ends also if the peer is asked
+  for its routes and does not answer. There is one exception: after a policy
+  starts to read validation data, the first route over the limit starts one
+  replay, however late it comes.
+- `Expires`: no neighbor stays above its limit for ever, even if the policy and
+  the data never stop changing. The deadline alone brings the count within the
+  limit or stops the session, also if no replay ever runs.
+
+The script also requires that each unusual state is reached, such as an
+overflow during a walk, a failed change that is rolled back, or a deadline that
+passes during a replay. `Goals` in the model lists them.
+
+## Controls
+
+The script puts back defects the code once had, or that were found while the
+limits were being built, and expects each to fail:
+
+| Fault | Defect |
+|---|---|
+| `lost-replay` | Overflow dropped routes that waited for a new policy, and the session went on |
+| `one-refusal` | One family that could not be refreshed kept the next from its replay |
+| `late-off` | The setting turned off stayed in force after an overflow ended the work |
+| `revived` | A route whose refresh had ended without it counted as a replacement |
+| `capped` | A rejection withheld by the path limit left the route it replaced |
+| `whole-early` | A family was called complete during a refresh or its sweep |
+| `long-queue` | Lookups went on queueing during a walk of the whole table |
+| `starve` | Each change of data sent a running walk back to its start |
+| `split` | A policy ran under the previous policy's limit |
+| `late-gap` | `retain_pre_policy` turned on over `local_revalidation` kept changes of data from being applied |
+| `keeps-claim` | A family still counted as cut short only by a limit after its rejected routes were dropped |
+| `early-end` | An episode was reported as over while routes were still withheld |
+| `sibling-early` | A withheld path was queued although the walk had yet to reach it |
+| `window-room` | Paths that a refresh removed at its end left their room unused |
+| `room-stop` | A session stopped over a path that had room again and only waited for its turn |
+| `early-paths` | At the deadline a session stopped over a waiting path that the current policy or data would refuse |
+| `switch-hold` | `"block"` that became `"shutdown"` during a replay got no allowance |
+| `renew` | A later change moved the deadline |
+| `edit-renews` | An edit of the limit alone dropped the allowance of routes that were still over it, and the next check started another five minutes |
+| `second-allowance` | A replay whose deadline had passed got another allowance |
+| `joint-aggregate` | A policy and limit edit after the deadline did not check the aggregate limit |
+| `peer-open` | A replay stayed open while a peer was asked for its routes, and a peer with plain Route Refresh never ended it |
+| `stale-table` | A finished change of data still counted as open, so a later route leak got an allowance |
+| `newest-table` | A finished change counted for newer data that the session had yet to be told of |
+| `early-table` | A change left to the peer counted as done before the peer was asked |
+| `ask-table` | A request for an older change counted for data that the session had yet to be told of |
+| `forget-table` | The same, but only for a request that follows a change of policy |
+| `keep-dataset` | A request for a changed dataset did not count for it, so a later route leak got an allowance |
+| `no-room` | Paths over the limit stayed out when `"warning"` lifted it |
+| `extra-awaited` | Accepted routes that a replay refused during a refresh went over the bound on rejected routes |
+| `capped-left` | A path over the path limit was not evaluated with a new policy that the peer answers |
+| `capped-data` | The same for a new dataset |
+
+These remove a rule in the same way: `partial` (an incomplete family is not
+replayed), `replay-waiting` (a route that waits to be re-sent is skipped),
+`no-restart` (a new policy starts a walk over), `extra-reject` (the bound on
+rejected routes is exact), `told-first` (before a stop, routes are evaluated
+with data the session has yet to be told of), `first-hold` (a later change
+raises the allowance), `skip-waiting` (a refused route is withdrawn even if a
+refresh has yet to re-send it), `one-turn` (free slots bring withheld routes
+back) and `all-free` (one page at a time).
+
+## Action map
+
+| Model | Code |
+|---|---|
+| `Keep`, `OverflowOne`, `OverflowAll` | `update_validation_retention`, `insert`, `omit`, `overflow_family`, `overflow_all` in [validation_retention.rs](../../crates/transport/src/session/validation_retention.rs) |
+| `Whole`, `Short`, `Covers`, `CoversData` | `gap`, `lacks_only_withheld`, `retained_input_covers`, `covers_validation` |
+| `Owe` | `refresh_unicast_after_overflow`, `reset_for_lost_replay` |
+| `Walk`, `Restart`, `WalkAll`, `Enqueue`, `Look` | `start_walk`, `restart_walks`, `walk_all`, `enqueue`, `scan_page` |
+| `Queue`, `Pass`, `Chunk`, `Offer` | `queue_withheld`, `walk_page`, `take_chunk`, `refuse_awaited`, `advance_revalidation`, `offer_siblings`, `queue_offered` |
+| `Turn`, `SettleStore` | `advance_retention`, `sweep_page`, `begin_retention_turn` |
+| `Capped`, `Hold`, `HoldQueued`, `HoldForReplay`, `Told`, `Unjudge`, `Recap` | `capped_family`, `hold_import_limits`, `hold_limits_for_queued_replay`, `hold_limits_for_replay`, `judge_again`, `import_replay_left_to_peer`, `await_replay_request` |
+| `Room`, `Widened`, `Inherit`, `Reduce`, `Reconcile`, `Enforce`, `Final`, `SettleReplay`, `Expire` | `path_cap`, `walk_capped`, `set_inherited_excess`, `reduce_import_replay_excess`, `reconcile_max_prefix_modes`, `enforce_prefix_limits`, `enforce_limits_after_replay`, `settle_import_allowance`, `expire_import_allowance` in [session/mod.rs](../../crates/transport/src/session/mod.rs) |
+| `Begin`, `End`, `Late` | `begin_refresh_accounting`, `end_refresh_accounting` in [refresh_accounting.rs](../../crates/transport/src/session/refresh_accounting.rs), `begin_refresh`, `end_refresh` |
+| `Marker`, `Admit` | `on_rib_admission` in [inbound.rs](../../crates/transport/src/session/inbound.rs), `refresh_boundary_held` |
+| `Announce`, `Resend`, `Withdraw`, `Unsafe`, `Evaluate`, `Forget` | `process_decoded_update`, `path_receive_admission`, `block_over_limit_announcements` |
+| `Change`, `Install`, `Relimit` | `UpdateImportPolicy`, `UpdateRuntimeConfig`, `install_import_limits` in [commands.rs](../../crates/transport/src/session/commands.rs) |
+| `Request`, `Finish` | `answer_route_refresh`, `replay_retained_family`, `SoftResetTarget::send` in [lifecycle.rs](../../src/peer_manager/lifecycle.rs), `reset_unrefreshable_restore` in [policy.rs](../../src/peer_manager/policy.rs) |
+| `Validate`, `Deliver`, `Tell` | `ValidationRefreshQueue` in [main.rs](../../src/main.rs), `revalidate_import_validation_dependents`, `revalidate_import` |
+| `Contents` | `DatasetHandle::refresh` in [datasets.rs](../../crates/policy/src/datasets.rs), `prepare_dataset_dependents`, `settle_dataset_dependents` |
+| `Set`, `Widen`, `TurnOff`, `Narrow` | `set_retain_pre_policy`, `apply_retention_rule`, `set_rule` |
+| `Lose`, `Down` | `execute_actions` in [fsm.rs](../../crates/transport/src/session/fsm.rs), `finish_connection` in [handle.rs](../../crates/transport/src/handle.rs) |
+
+## Bounds
+
+Two to four routes, two policies, two or three kinds of route and a page of one
+route. Except in the steady shapes, each run allows at most one to three
+updates and one or two changes of each other kind. `steady` has one family and
+`steady-families` has no updates. The deadline is one tick of a clock that may
+stop, so a run says nothing about real times.
+
+The sweep removes any one ended route in place of a page. A refresh that times
+out counts what was not re-sent as gone. The model assumes that commands get a
+reply and that the RIB has room again at some time.
+
+It leaves out:
+
+- several updates handled between two checks of the allowance, and one update
+  with many routes
+- the grace period of the deadline while input waits for the RIB
+- a received-prefix limit with `"shutdown"`, and what `"warning"` reports
+- an action that an edit of the limits alone changes from `"block"` to
+  `"shutdown"`, or to `"warning"` and back, while a path or route waits
+- a limit per family for both families at once, and one that counts other
+  address families
+- RPKI and ASPA changing on their own: there is one kind of validation data. An
+  ASPA change on an iBGP session is no change
+- a dataset and a policy that change in one operation, and a dataset change that
+  is taken back
+- a refresh that an operator asks for
+- attribute groups and chunks that mix routes, and dampening
+- limits together with parked refresh markers or an overflow of the validation
+  rule's bound

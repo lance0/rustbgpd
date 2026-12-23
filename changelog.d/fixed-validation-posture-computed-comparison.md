@@ -7,4 +7,6 @@
   `route.origin-as >= 64512` or arithmetic, ahead of
   `if route.rpki == invalid { reject }` made `GetValidationPolicyPosture`
   answer `UNKNOWN`. It now answers `ENFORCED`. Route handling was correct and
-  has not changed.
+  has not changed. **Operator-visible:** `GetValidationPolicyPosture` returns
+  `ENFORCED` instead of `UNKNOWN` for these policies, and `rbgp doctor` stops
+  warning.

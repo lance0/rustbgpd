@@ -72,7 +72,7 @@ async fn empty_invalidation(restore: bool) {
     drop(generation);
     if restore {
         assert!(
-            matches!(&outcome, ReloadGenerationOutcome::FullyCompensated(error)
+            matches!(&outcome, ReloadGenerationOutcome::FullyCompensated(CompensatedGeneration { error, .. })
             if error.contains("injected reconfigure failure")),
             "{outcome:?}"
         );

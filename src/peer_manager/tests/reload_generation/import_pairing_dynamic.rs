@@ -237,7 +237,7 @@ async fn cohort_export_refusal_restores_the_failing_members_import_limit() {
     );
     let outcome = harness.apply(&candidate).await;
     assert!(
-        matches!(&outcome, ReloadGenerationOutcome::FullyCompensated(error)
+        matches!(&outcome, ReloadGenerationOutcome::FullyCompensated(CompensatedGeneration { error, .. })
         if error.contains("injected export-policy apply failure")),
         "{outcome:?}"
     );
