@@ -3571,9 +3571,7 @@ impl PeerManager {
                 reason,
                 reply,
             } => {
-                let result = boxed(|| self.disable_peer(peer.clone(), reason)).await;
-                // The peer is disabled even if its session failed to stop.
-                self.note_operator_admin(peer, false);
+                let result = boxed(|| self.disable_peer(peer, reason)).await;
                 let _ = reply.send(result);
             }
             PeerManagerCommand::ResetPeer {
@@ -3959,11 +3957,10 @@ impl PeerManager {
         }
     }
 
-    /// Record an operator's enable or disable of `peer` while a config stage
-    /// is open.
+    /// Record a committed operator action for rollback and any open stage.
     fn note_operator_admin(&mut self, peer: PeerKey, enabled: bool) {
         self.note_trial_admin(&peer, enabled);
-        if self.config_snapshot_staged && self.peers.contains_key(&peer) {
+        if self.config_snapshot_staged {
             self.staged_operator_admin.insert(peer, enabled);
         }
     }

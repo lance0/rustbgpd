@@ -4722,12 +4722,9 @@ impl PeerManager {
         &mut self,
         peer: &PeerKey,
         reason: Option<bytes::Bytes>,
-        wait_for_room: bool,
+        operator: bool,
     ) -> Result<bool, PeerLifecycleError> {
         let address = peer.address;
-        // Invalidate before any await: an already-due automatic restart must
-        // never overtake an explicit operator disable.
-        self.invalidate_max_prefix_restart(peer);
         let pending = {
             let managed = self
                 .peers
@@ -4737,8 +4734,13 @@ impl PeerManager {
             managed.operator_disabled = true;
             managed.pending_inbound.take()
         };
+        // Only a live peer took the disable. Commit it before any await:
+        // neither a late Stop nor a closed queue undoes the operator's choice.
+        self.invalidate_max_prefix_restart(peer);
+        if operator {
+            self.note_operator_admin(peer.clone(), false);
+        }
         self.publish_peer_admin_enabled_metric(peer, false);
-        // Admin state has committed even if either session fails to stop.
         // A staged reload publishes the final overlay at commit or rollback.
         self.set_bfd_peer_disabled(address, true);
         if let Some(pending) = pending {
@@ -4759,7 +4761,7 @@ impl PeerManager {
             .ok_or_else(|| PeerLifecycleError::NotFound(peer.clone()))?;
         let commands = managed.handle().commands_sender();
         let mut stop = Box::pin(async move { commands.send(PeerCommand::Stop { reason }).await });
-        let sent = if wait_for_room {
+        let sent = if operator {
             self.await_session_sweep(tokio::time::timeout(
                 PEER_LIFECYCLE_COMMAND_TIMEOUT,
                 &mut stop,

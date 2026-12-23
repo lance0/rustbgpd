@@ -1083,6 +1083,8 @@ latest drain, disable or enable you apply there also takes effect when a
 rollback restores the static neighbor. An explicit enable clears its saved
 prefix-limit and session-crash holds. If a failed rollback lifts a prefix-limit
 stop, a later breach counts as a new stop when you retry the rollback.
+A disable that returns `NOT_FOUND` does not affect a neighbor that connects
+later at the same address.
 
 A rollback that moves import policy restores the prior chains rather than
 applying them as a new edit, so a peer that lost Route Refresh inside the
