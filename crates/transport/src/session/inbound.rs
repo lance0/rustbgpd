@@ -2401,7 +2401,7 @@ impl PeerSession {
         &self,
         announced: &mut Vec<Route>,
         evaluated: &mut Vec<EvaluatedRoute>,
-    ) -> Vec<(RetainedKey, RetainedVerdict)> {
+    ) -> Vec<(RetainedKey, Option<RetainedVerdict>)> {
         let mut refused = Vec::new();
         let Some(store) = &self.validation_retention else {
             return refused;
@@ -2409,10 +2409,8 @@ impl PeerSession {
         announced.retain(|route| !store.awaits_refresh(&(route.prefix, route.path_id)));
         evaluated.retain(|(key, retain)| {
             let awaited = store.awaits_refresh(key);
-            if awaited
-                && let Some((_, verdict)) = *retain
-                && verdict != RetainedVerdict::Accepted
-            {
+            let verdict = (*retain).map(|(_, verdict)| verdict);
+            if awaited && verdict != Some(RetainedVerdict::Accepted) {
                 refused.push((*key, verdict));
             }
             !awaited

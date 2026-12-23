@@ -2051,12 +2051,14 @@ impl PeerSession {
     /// Every kept route has its result: the limits apply as configured. Only
     /// routes the peer was asked to send again may still drain.
     async fn settle_import_allowance(&mut self) {
-        let owed = self.gr_retained_connection.import_replay_owed(|_| true);
         if let Some(allowance) = &mut self.import_allowance {
             allowance.held = None;
             allowance.expired = false;
-            if !owed {
-                allowance.inherited = PrefixBounds::default();
+            for scope in MaxPrefixScope::ALL {
+                let concerns = |family| scope.family().is_none_or(|only| only == family);
+                if !self.gr_retained_connection.import_replay_owed(concerns) {
+                    allowance.inherited[scope.index()] = 0;
+                }
             }
         }
         // For a change since then, which gets what is left of the time.
@@ -2067,10 +2069,6 @@ impl PeerSession {
         }
         self.reduce_import_replay_excess(None);
         self.enforce_limits_after_replay().await;
-    }
-
-    fn capped_family(&self) -> Option<Afi> {
-        self.validation_retention.as_ref()?.capped_family()
     }
 
     async fn enforce_limits_after_replay(&mut self) {
@@ -2092,7 +2090,7 @@ impl PeerSession {
     /// The deadline passed: the limits apply as configured, also to the rest
     /// of a replay that is not done.
     async fn expire_import_allowance(&mut self) {
-        if !self.import_replay_unfinished() {
+        if !self.revalidation_pending() {
             self.import_allowance = None;
         } else if let Some(allowance) = &mut self.import_allowance {
             allowance.inherited = PrefixBounds::default();

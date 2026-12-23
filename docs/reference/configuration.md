@@ -3571,6 +3571,16 @@ gets no more time. Before the session closes over an accepted-prefix limit, it
 also makes sure that every kept route has been evaluated with the current RPKI,
 ASPA and dataset contents. The received-prefix limit gets no allowance.
 
+The allowance covers only routes that are evaluated from what the session
+keeps. When the daemon asks the peer for its routes instead, for example because
+a family is not complete, they arrive in the peer's order and count toward the
+limits as always. A change that swaps which of them are accepted can then close
+a session that is close to its limit. If the same change also lowered a limit,
+the routes already above it have five minutes to go. If some are still above it
+when the peer is done, the session closes at the end of that time, not before.
+The allowance does not wait for a peer that was asked, whether or not it
+answers.
+
 **Memory.** A kept route costs about 210 bytes besides its attributes, which
 the session keeps once per distinct set; 1.2 million routes from one peer added
 about 240 MiB in a test. Re-evaluating them makes no further copy. Rejected and
