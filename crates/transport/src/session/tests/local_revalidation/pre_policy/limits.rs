@@ -2125,6 +2125,7 @@ impl World {
         let limits = self.draw_limits();
         set_limits(&mut self.f.session, |config| limits.apply(config)).await;
         self.drain_rib();
+        self.end_time_over();
         assert!(
             self.up() || self.may_close(),
             "{context}: closed by a limit"
@@ -2170,10 +2171,7 @@ impl World {
             return;
         }
         self.drain_rib();
-        // A limit that went up can end the time over it before the step does.
-        if !self.over(&self.rib.keys().copied().collect()) {
-            self.over_since = None;
-        }
+        self.end_time_over();
         for (family, name) in self.negotiated().into_iter().enumerate() {
             if !self.f.session.retained_input_covers(name) {
                 self.leave_to_peer(family);
@@ -2413,12 +2411,19 @@ impl World {
         self.drain_rib();
     }
 
+    /// A limit that goes up can end the time over it before the step does.
+    fn end_time_over(&mut self) {
+        if !self.up() || !self.over(&self.rib.keys().copied().collect()) {
+            self.over_since = None;
+        }
+    }
+
     /// No order of changes keeps a session over its limits for longer than one
     /// deadline.
     fn check_time_over(&mut self, context: &str) {
         let accepted: BTreeSet<_> = self.rib.keys().copied().collect();
+        self.end_time_over();
         if !self.up() || !self.over(&accepted) {
-            self.over_since = None;
             return;
         }
         assert!(!self.strict, "{context}: more time for one replay");
