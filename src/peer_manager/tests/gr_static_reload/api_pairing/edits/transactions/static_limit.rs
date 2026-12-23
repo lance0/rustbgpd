@@ -475,6 +475,106 @@ async fn an_operator_disable_during_the_abort_wins() {
     }
 }
 
+/// Restoring `admin_down` leaves a stop of the trial without a timer, even when
+/// an operator had enabled the neighbor before that stop.
+#[tokio::test]
+async fn a_neighbor_restored_to_admin_down_keeps_no_trial_countdown() {
+    let mut results = Vec::new();
+    for (save, enable, trial_seconds) in [
+        (true, true, 60),
+        (false, false, 60),
+        (false, true, 0),
+        (false, true, 600),
+        (false, true, 60),
+    ] {
+        let up = with_timer(limited(1, "shutdown"), 600);
+        let (f, _socket) = Box::pin(client(&up)).await;
+        let mut daemon = run(f);
+        let mut before = up.clone();
+        before.neighbors[0].admin_down = Some(true);
+        daemon.commit(&before).await;
+        assert!(!daemon.info().await.enabled);
+        let next = with_hold_time(with_timer(up, trial_seconds), 45);
+        let peers = daemon.peers.clone();
+        let result = daemon
+            .apply(&next, if save { "trial" } else { "" }, async {
+                if enable {
+                    Daemon::enable(peers.clone()).await;
+                }
+                breach(&peers).await;
+                save
+            })
+            .await;
+        if save {
+            result.unwrap();
+            Box::pin(daemon.abort("trial")).await.unwrap();
+        } else {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("refused by the test")
+            );
+        }
+        assert_eq!(
+            daemon.plan(&before).await.status,
+            RuntimeConfigTransactionStatus::Noop
+        );
+        let info = daemon.info().await;
+        assert!(!info.enabled);
+        assert_eq!(info.max_prefix_restart_seconds, Some(600));
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(601)).await;
+        let expired = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let current = daemon.info().await;
+                if current.max_prefix_restart_remaining_millis.is_none() {
+                    break current;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::resume();
+        results.push((
+            save,
+            enable,
+            trial_seconds,
+            info.max_prefix_restart_remaining_millis,
+            expired.enabled,
+        ));
+        daemon.stop();
+    }
+    assert!(
+        results.iter().all(|row| row.3.is_none() && !row.4),
+        "{results:?}"
+    );
+}
+
+/// An operator had enabled the neighbor over `admin_down`, and it was already
+/// stopped with a countdown. A refused change that replaces it returns that
+/// countdown.
+#[tokio::test]
+async fn a_countdown_from_before_survives_restored_admin_down() {
+    let mut before = with_timer(limited(1, "shutdown"), 600);
+    let (f, _socket) = Box::pin(client(&before)).await;
+    let mut daemon = run(f);
+    before.neighbors[0].admin_down = Some(true);
+    daemon.commit(&before).await;
+    Daemon::enable(daemon.peers.clone()).await;
+    breach(&daemon.peers).await;
+    let armed = daemon.info().await.max_prefix_restart_remaining_millis;
+    let next = with_hold_time(with_timer(before.clone(), 60), 45);
+    let refused = daemon.apply(&next, "", async { false }).await;
+    assert!(refused.is_err());
+    let info = daemon.info().await;
+    assert!(!info.enabled);
+    let left = info.max_prefix_restart_remaining_millis;
+    assert!(left.is_some() && left <= armed, "{left:?} {armed:?}");
+    daemon.stop();
+}
+
 /// A refused save restores the interval, so a stop of the trial follows the
 /// restored interval, as it does after an abort. The trial's must not stand.
 #[tokio::test]
