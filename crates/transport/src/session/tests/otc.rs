@@ -257,19 +257,42 @@ async fn otc_ingress_provider_applies_role_rule_to_partial_typed_otc() {
     assert!(rib_rx.try_recv().is_err(), "E0 OTC must trigger I1 like C0");
 }
 
+#[tokio::test]
+async fn otc_replacements_withdraw_accepted_classic_and_mp_routes_only() {
+    check_otc_replacements(BgpRole::Provider, 65002, None, otc(65002)).await;
+}
+
+#[tokio::test]
+async fn otc_rs_client_checks_the_server_not_the_first_as() {
+    // The transparent server (65002) relays a member's path unmodified.
+    for (accepted, foreign) in [
+        (None, otc(64512)),
+        (
+            Some(otc(65002)),
+            PathAttribute::OnlyToCustomerPartial(64512),
+        ),
+    ] {
+        check_otc_replacements(BgpRole::RouteServerClient, 64512, accepted, foreign).await;
+    }
+}
+
 /// An OTC safety rejection replaces accepted classic and MP-unicast routes
 /// with exact withdrawals. First-seen rejected identities remain silent.
 #[expect(
     clippy::too_many_lines,
     reason = "pins classic and MP replacement withdrawal, first-seen gating, accounting, and explain state"
 )]
-#[tokio::test]
-async fn otc_replacements_withdraw_accepted_classic_and_mp_routes_only() {
+async fn check_otc_replacements(
+    role: BgpRole,
+    first_as: u32,
+    accepted: Option<PathAttribute>,
+    rejected: PathAttribute,
+) {
     use super::import_decision_cache::{CachedOutcome, ImportDecisionKey, LookupResult};
     use rustbgpd_wire::{MpReachNlri, NlriEntry};
 
     let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
-    session.config.peer.local_role = Some(BgpRole::Provider);
+    session.config.peer.local_role = Some(role);
     session.import_explain_enabled = true;
     let mut negotiated = negotiated_session(65002, false);
     negotiated.negotiated_families = vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)];
@@ -278,17 +301,15 @@ async fn otc_replacements_withdraw_accepted_classic_and_mp_routes_only() {
     let first_seen_v4 = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
     let accepted_v6 = Prefix::V6(Ipv6Prefix::new("2001:db8:440:1::".parse().unwrap(), 64));
     let first_seen_v6 = Prefix::V6(Ipv6Prefix::new("2001:db8:440:2::".parse().unwrap(), 64));
-    let attrs = |mp_announced: Vec<NlriEntry>, blocked: bool| {
+    let attrs = |mp_announced: Vec<NlriEntry>, tag: Option<PathAttribute>| {
         let mut attrs = vec![
             PathAttribute::Origin(Origin::Igp),
             PathAttribute::AsPath(AsPath {
-                segments: vec![AsPathSegment::AsSequence(vec![65002])],
+                segments: vec![AsPathSegment::AsSequence(vec![first_as])],
             }),
             PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 2)),
         ];
-        if blocked {
-            attrs.push(otc(65002));
-        }
+        attrs.extend(tag);
         attrs.push(PathAttribute::MpReachNlri(Box::new(MpReachNlri {
             afi: Afi::Ipv6,
             safi: Safi::Unicast,
@@ -317,7 +338,7 @@ async fn otc_replacements_withdraw_accepted_classic_and_mp_routes_only() {
                     path_id: 0,
                     prefix: accepted_v6,
                 }],
-                false,
+                accepted,
             ),
             true,
             false,
@@ -328,6 +349,17 @@ async fn otc_replacements_withdraw_accepted_classic_and_mp_routes_only() {
         panic!("expected accepted classic and MP routes");
     };
     assert_eq!(announced.len(), 2);
+    if role == BgpRole::RouteServerClient {
+        for route in &announced {
+            assert!(
+                route
+                    .attributes
+                    .iter()
+                    .filter_map(PathAttribute::only_to_customer)
+                    .eq([65002])
+            );
+        }
+    }
 
     session
         .process_update(UpdateMessage::build(
@@ -353,7 +385,7 @@ async fn otc_replacements_withdraw_accepted_classic_and_mp_routes_only() {
                         prefix: first_seen_v6,
                     },
                 ],
-                true,
+                Some(rejected),
             ),
             true,
             false,
@@ -379,6 +411,23 @@ async fn otc_replacements_withdraw_accepted_classic_and_mp_routes_only() {
         rib_rx.try_recv().is_err(),
         "first-seen rejects must stay silent"
     );
+    if role == BgpRole::RouteServerClient {
+        let reason = "ingress_rs_mismatch";
+        assert_eq!(otc_routes_blocked_count(&session, reason), 4);
+        assert_eq!(
+            otc_routes_blocked_count(&session, "ingress_peer_mismatch"),
+            0
+        );
+        let entries = session.rejected_routes.snapshot();
+        assert_eq!(entries.len(), 4);
+        for (_, entry) in entries {
+            assert_eq!(
+                entry.reason,
+                rustbgpd_telemetry::reason_labels::ImportRejectReason::OtcRouteLeak
+            );
+            assert_eq!(entry.detail.as_deref(), Some(reason));
+        }
+    }
 
     let key = |prefix| ImportDecisionKey {
         afi: match prefix {
@@ -1137,6 +1186,8 @@ async fn otc_ingress_rules_do_not_apply_to_vpn() {
     for (role, sent_otc) in [
         (BgpRole::Provider, Some(64512)),
         (BgpRole::RouteServer, Some(64512)),
+        (BgpRole::RouteServerClient, Some(64512)),
+        (BgpRole::RouteServerClient, None),
         (BgpRole::Customer, None),
         (BgpRole::Peer, None),
     ] {

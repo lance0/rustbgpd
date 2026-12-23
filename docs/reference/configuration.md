@@ -3688,8 +3688,16 @@ checked: an incompatible role, an unassigned value (5-255), a wrong length, or
 several Role capabilities with different values are rejected with 2/11
 whether or not `strict_role` is set.
 
+With `role = "route_server_client"` (or `"rs-client"`), rustbgpd rejects
+IPv4 and IPv6 unicast routes whose OTC differs from the route server's
+session ASN. The first AS in the path can be a member's ASN. If OTC is
+missing, rustbgpd adds the server's ASN. This check follows the
+[RS-client draft](https://datatracker.ietf.org/doc/html/draft-ietf-idr-otc-rs-verification-02#section-3).
+The separate `route_server_client = true` switch configures the server
+side and does not enable this check.
+
 OTC handling is scoped to unicast. FlowSpec and EVPN route attributes are not
-modified by the v1 implementation. Existing OTC attributes are preserved;
+modified by the v1 implementation. Accepted OTC attributes are preserved;
 rustbgpd only adds OTC when RFC 9234 requires it and the attribute is absent.
 Malformed OTC with reachable unicast announcements is handled as
 treat-as-withdraw: carried routes are removed, withdrawals in the same UPDATE

@@ -58,6 +58,13 @@ description = "m55-raw-customer"
 hold_time = 90
 role = "provider"
 
+# This server passes through OTC from another member without checking it.
+[[neighbors]]
+address = "10.55.7.2"
+remote_asn = 65008
+description = "m55-unchecked-rs"
+role = "route_server_client"
+
 [security.grpc]
 enforcement = "tier"
 

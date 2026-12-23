@@ -8047,8 +8047,7 @@ fn sticky_warnings() -> (
         .json()
         .with_writer(move || writer.try_clone().unwrap())
         .finish();
-    let guard = tracing::subscriber::set_default(subscriber);
-    tracing::callsite::rebuild_interest_cache();
+    let guard = crate::test_support::capture_logs(subscriber);
     (guard, move || {
         std::fs::read_to_string(log.path())
             .unwrap()

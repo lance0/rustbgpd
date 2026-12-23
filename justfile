@@ -138,6 +138,10 @@ check-route-request:
 check-restart-hold:
     bash formal/restart-hold/check.sh
 
+# Check End-of-RIB ordering and progress after a planned restart.
+check-eor-wait:
+    bash formal/eor-wait/check.sh
+
 # Check how one connection to a neighbor takes over from another in TLC.
 check-session-takeover:
     bash formal/session-takeover/check.sh

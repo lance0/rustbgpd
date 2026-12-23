@@ -545,8 +545,6 @@ async fn check_shared_credit(end_session: impl Fn(u16) -> RibUpdate) {
 
 #[tokio::test(start_paused = true)]
 async fn gr_entry_reports_no_departed_source() {
-    use tracing::instrument::WithSubscriber;
-
     let (tx, rx) = mpsc::channel(8);
     let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
     let _writer = join(&mut manager, 0, Shape::Private);
@@ -562,15 +560,13 @@ async fn gr_entry_reports_no_departed_source() {
     tx.try_send(restart_member(0)).unwrap();
     drop(tx);
     let events = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let end = async {
-        tracing::callsite::rebuild_interest_cache();
-        Box::pin(timed_actor(manager)).await
-    }
-    .with_subscriber(crate::manager::tests::CaptureSubscriber {
+    let capture = crate::manager::tests::CaptureSubscriber {
         level: tracing::Level::INFO,
         events: Arc::clone(&events),
-    })
-    .await;
+    }
+    .scoped();
+    let end = Box::pin(timed_actor(manager)).await;
+    drop(capture);
     assert_eq!(old.strong_count(), 0);
     assert!(end.gr_peers[&member(0)].contains(&V4));
     assert!(
@@ -796,8 +792,6 @@ async fn private_departure_during_a_sweep_revisits_earlier_shards() {
 /// The finish event follows the peer's own routes, not its outbound cleanup.
 #[tokio::test(start_paused = true)]
 async fn departure_finish_event_depends_on_input_and_not_on_private_table_size() {
-    use tracing::instrument::WithSubscriber;
-
     for had_input in [false, true] {
         for rows in [1, 4_096] {
             let metrics = BgpMetrics::new();
@@ -818,15 +812,13 @@ async fn departure_finish_event_depends_on_input_and_not_on_private_table_size()
             tx.try_send(down_member(0, 1)).unwrap();
             drop(tx);
             let events = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let end = async {
-                tracing::callsite::rebuild_interest_cache();
-                Box::pin(timed_actor(manager)).await
-            }
-            .with_subscriber(crate::manager::tests::CaptureSubscriber {
+            let capture = crate::manager::tests::CaptureSubscriber {
                 level: tracing::Level::INFO,
                 events: Arc::clone(&events),
-            })
-            .await;
+            }
+            .scoped();
+            let end = Box::pin(timed_actor(manager)).await;
+            drop(capture);
             assert!(end.source_departure.is_none());
             let finished: Vec<_> = events
                 .lock()
