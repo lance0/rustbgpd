@@ -550,8 +550,14 @@ jobs:
             --install-archive \
             "$RUNNER_TEMP/nextest-cache/cargo-nextest-0.9.152-x86_64-unknown-linux-gnu.tar.gz" \
             "$HOME/.cargo/bin"
+      # Started together, the daemon's and the RIB's test builds need more
+      # memory than the 16 GB runner has, and it dies with exit code 143.
+      # Build the daemon's tests first, with the other binaries' tests, and
+      # then run at most two of the remaining large compilations at a time.
       - name: Build every workspace test target
-        run: cargo nextest run --locked --workspace --no-run
+        run: |
+          cargo nextest run --locked --workspace --bins --no-run
+          cargo nextest run --locked --workspace --no-run --build-jobs 2
       # Root tests start these binaries through a nested Cargo `run -p <package>`.
       # One package resolves smaller feature sets than the workspace test build
       # (tokio without test-util, rustbgpd-wire without tokio-codec), so the
