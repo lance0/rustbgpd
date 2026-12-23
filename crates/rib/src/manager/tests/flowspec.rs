@@ -2394,3 +2394,101 @@ async fn error_means_unchanged_absent_flowspec_withdraw_leaves_pages_and_local_r
         "an absent withdrawal must not create the local Adj-RIB-In"
     );
 }
+
+#[tokio::test]
+async fn error_means_unchanged_removing_flowspec_withdrawal_advances_pages() {
+    let (_tx, rx) = mpsc::channel(1);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let route = local_flowspec_route(vec![]);
+    let key = route.selection_key();
+    let (reply, response) = oneshot::channel();
+    manager.handle_update(RibUpdate::InjectFlowSpec { route, reply });
+    response.await.unwrap().unwrap();
+    let before = manager.route_page_versions_snapshot();
+    let (reply, response) = oneshot::channel();
+    manager.handle_update(RibUpdate::WithdrawFlowSpec {
+        key,
+        allow_missing: false,
+        owner: String::new(),
+        override_owner: false,
+        reply,
+    });
+    assert!(response.await.unwrap().unwrap().removed);
+    let after = manager.route_page_versions_snapshot();
+    assert_eq!(
+        after[..2],
+        before[..2],
+        "FlowSpec withdrawal fences no unicast pages"
+    );
+    let (Some(before), Some(after)) = (before[2], after[2]) else {
+        panic!("FlowSpec page generation must exist");
+    };
+    assert_eq!(after.epoch, before.epoch);
+    assert_eq!(after.generation, before.generation + 1);
+}
+
+#[tokio::test]
+async fn error_means_unchanged_absent_unicast_withdrawal_leaves_pages_and_local_rib_unchanged() {
+    let (_tx, rx) = mpsc::channel(1);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let before = manager.route_page_versions_snapshot();
+    let prefix = Prefix::V4(rustbgpd_wire::Ipv4Prefix::new(
+        Ipv4Addr::new(192, 0, 2, 99),
+        32,
+    ));
+    let (reply, response) = oneshot::channel();
+    manager.handle_update(RibUpdate::WithdrawInjected {
+        prefix,
+        path_id: 0,
+        allow_missing: true,
+        owner: String::new(),
+        override_owner: false,
+        reply,
+    });
+    assert!(!response.await.unwrap().unwrap().removed);
+    assert_eq!(manager.route_page_versions_snapshot(), before);
+    assert!(!manager.ribs.contains_key(&LOCAL_PEER));
+}
+
+#[tokio::test]
+async fn error_means_unchanged_removing_unicast_withdrawal_advances_pages() {
+    let (_tx, rx) = mpsc::channel(1);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let prefix = Prefix::V4(rustbgpd_wire::Ipv4Prefix::new(
+        Ipv4Addr::new(192, 0, 2, 100),
+        32,
+    ));
+    let mut route = make_route(
+        match prefix {
+            Prefix::V4(p) => p,
+            Prefix::V6(_) => unreachable!(),
+        },
+        Ipv4Addr::new(10, 0, 0, 1),
+    );
+    route.peer = LOCAL_PEER;
+    route.origin_type = crate::route::RouteOrigin::Local;
+    route.peer_router_id = Ipv4Addr::UNSPECIFIED;
+    let (reply, response) = oneshot::channel();
+    manager.handle_update(RibUpdate::InjectRoute { route, reply });
+    response.await.unwrap().unwrap();
+    let before = manager.route_page_versions_snapshot();
+    let (reply, response) = oneshot::channel();
+    manager.handle_update(RibUpdate::WithdrawInjected {
+        prefix,
+        path_id: 0,
+        allow_missing: false,
+        owner: String::new(),
+        override_owner: false,
+        reply,
+    });
+    assert!(response.await.unwrap().unwrap().removed);
+    let after = manager.route_page_versions_snapshot();
+    let (Some(before), Some(after)) = (before[0], after[0]) else {
+        panic!("unicast table page generation must exist");
+    };
+    assert_eq!(after.epoch, before.epoch);
+    assert!(
+        after.generation > before.generation,
+        "removing a local unicast route must fence received/best pages: {before:?} -> {after:?}"
+    );
+}
