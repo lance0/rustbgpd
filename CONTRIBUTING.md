@@ -186,6 +186,10 @@ The recipes intentionally expose their direct commands:
   [model of session takeover](formal/session-takeover/README.md) with TLC:
   collisions, early reconnects, range members and retained routes. It is also
   optional, requires Java and takes a little more than a minute.
+- `just check-kept-routes` checks the [kept route model](formal/kept-routes/README.md)
+  with TLC: a neighbor's routes run through a new policy or new RPKI data while
+  updates, refreshes and disconnects arrive. It is optional, requires Java and
+  takes about four minutes.
 - `just test-ignored` runs the `#[ignore]`d receipts that need no privileges,
   extra environment, or release build: the RIB sizing harnesses, the extended
   update-group fault corpus, the policy-set allocation receipts, the
