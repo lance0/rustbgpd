@@ -114,7 +114,7 @@ def mutate (mutation : Option String) (c : Case) : Option (Nat × Route) :=
   -- does nothing there.
   | some "standard-needs-2-byte-route-server" =>
     if c.rs < 65536 then spec else run c.rs c.peer { c.received with standard := [] }
-  -- The largest count applies, whoever it names.
+  -- The count for every client competes with the client's own: the largest applies.
   | some "largest-count" => spec.map fun (_, route) =>
     let n := max (prepends rq c.peer) (prepends rq 0)
     let n := ([3, 2, 1].find? (.prependAll · ∈ rq)).elim n (max n ·)
