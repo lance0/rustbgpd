@@ -1430,9 +1430,11 @@ impl Walk {
                     .pending
                     .as_ref()
                     .map(|(_, deadline)| deadline - self.now);
-                match left.filter(|left| left <= seconds) {
-                    Some(_) => self.end(End::Expire, None).await,
-                    None => self.pass(*seconds).await,
+                if let Some(left) = left.filter(|left| left <= seconds) {
+                    self.end(End::Expire, None).await?;
+                    self.pass(*seconds - left).await
+                } else {
+                    self.pass(*seconds).await
                 }
             }
             Step::Change(change) => Box::pin(self.change(change)).await,
@@ -1532,7 +1534,8 @@ fn failure(seed: u64, steps: usize) -> Option<String> {
 }
 
 /// `RUSTBGPD_RUN_WALK_SEED` is the first seed, `RUSTBGPD_RUN_WALK_SEEDS` how
-/// many follow and `RUSTBGPD_RUN_WALK_STEPS` the length of each history.
+/// many follow and `RUSTBGPD_RUN_WALK_STEPS` the length of each history. Each
+/// thread stops at its first failure.
 #[test]
 fn random_histories_leave_every_neighbor_as_documented() {
     let first = number("RUSTBGPD_RUN_WALK_SEED", 1);
@@ -1540,13 +1543,37 @@ fn random_histories_leave_every_neighbor_as_documented() {
     let steps = usize::try_from(number("RUSTBGPD_RUN_WALK_STEPS", 60)).unwrap();
     let failed: Vec<_> = std::thread::scope(|scope| {
         let threads = (0..4).map(|offset| {
-            let seeds = seeds.clone().skip(offset).step_by(4);
-            scope.spawn(move || seeds.filter_map(|seed| failure(seed, steps)).collect())
+            let mut seeds = seeds.clone().skip(offset).step_by(4);
+            scope.spawn(move || seeds.find_map(|seed| failure(seed, steps)))
         });
-        let threads: Vec<std::thread::ScopedJoinHandle<Vec<String>>> = threads.collect();
+        let threads: Vec<_> = threads.collect();
         (threads.into_iter())
-            .flat_map(|thread| thread.join().unwrap())
+            .filter_map(|thread| thread.join().unwrap())
             .collect()
     });
     assert!(failed.is_empty(), "{}", failed.join("\n\n"));
+}
+
+/// `admin_down` set and cleared again after an operator's disable enables the
+/// neighbor, but not one without an address.
+#[test]
+fn an_operator_disable_outlasts_admin_down_only_without_an_address() {
+    let edit = |name, down| {
+        Step::Change(Change {
+            kind: Kind::Reload,
+            edits: vec![(name, Field::Down(down))],
+            fails: None,
+            confirm: false,
+            busy: None,
+            during: None,
+            unsaved: Vec::new(),
+        })
+    };
+    for (name, lost) in [("a", false), (PORT, false), (PORT, true)] {
+        let mut steps = vec![Step::Event((name, Event::Disable))];
+        steps.extend(lost.then_some(Step::Event((name, Event::Lose))));
+        steps.extend([edit(name, true), edit(name, false)]);
+        steps.extend(lost.then_some(Step::Event((name, Event::Find))));
+        assert_eq!(walk(&steps, false, SETTLE), Ok(()), "{name}, lost {lost}");
+    }
 }
