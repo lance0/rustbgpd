@@ -2832,9 +2832,13 @@ writer's refusal keeps its own cause.
 `ineligible_shape` covers mixed destinations
 within a source group, incompatible group keys, an occupied destination with
 a dataset-dependent policy, a per-client-best source that cannot use a
-speculative destination, or an empty cohort. When no member is ready for a
-shared move, the batch counts `ineligible_shape` only if it did not already
-count a member refusal for that cohort.
+speculative destination, or an empty cohort. It also counts each client
+handed back because the new policy denies more paths than the local RIB has
+routes, over 1,024 for all clients together, and the shared move has no room
+to record them for another client.
+When no member is ready for a shared move, the batch counts
+`ineligible_shape` only if it did not already count a member refusal for that
+cohort.
 `slot_busy` means another job held the needed slot. `unpublished_table` means
 the source table was absent. `inventory_rejected` means the source had
 OTC-blocked routes or the shared delta could not represent the members'

@@ -866,13 +866,62 @@ pub struct RestoredPolicySnapshot {
     pub reset_sessions: Vec<PeerKey>,
 }
 
+/// The gRPC-classified reason a policy snapshot was rejected before any
+/// session effect, preserved across the peer-manager reply so a config
+/// transaction can return the same status instead of collapsing it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PolicySnapshotRejectionClass {
+    /// The target was not found (`NOT_FOUND`).
+    NotFound,
+    /// The request failed validation (`INVALID_ARGUMENT`).
+    InvalidArgument,
+    /// A runtime precondition refused the change (`FAILED_PRECONDITION`).
+    FailedPrecondition,
+    /// An unexpected internal failure (`INTERNAL`).
+    Internal,
+}
+
+impl PolicySnapshotRejectionClass {
+    /// Classify a catalog mutation rejection.
+    #[must_use]
+    pub fn from_catalog_error(error: &CatalogMutationError) -> Self {
+        match error {
+            CatalogMutationError::NotFound(_) => Self::NotFound,
+            CatalogMutationError::Invalid(_) => Self::InvalidArgument,
+            CatalogMutationError::StillReferenced { .. }
+            | CatalogMutationError::FailedPrecondition(_)
+            | CatalogMutationError::RestartRequired(_) => Self::FailedPrecondition,
+            CatalogMutationError::Internal(_) => Self::Internal,
+        }
+    }
+
+    /// Rebuild the closed catalog error for the given failure code.
+    #[must_use]
+    pub fn closed_catalog_error(
+        self,
+        code: crate::runtime_config_settlement::RuntimeConfigPolicyFailureCode,
+    ) -> CatalogMutationError {
+        match self {
+            Self::NotFound => CatalogMutationError::not_found(code.as_str()),
+            Self::InvalidArgument => CatalogMutationError::invalid(code.as_str()),
+            Self::FailedPrecondition => CatalogMutationError::failed_precondition(code.as_str()),
+            Self::Internal => CatalogMutationError::internal(code.as_str()),
+        }
+    }
+}
+
 /// A failed [`PeerManagerCommand::ApplyPolicyImpactSnapshot`] or
 /// [`PeerManagerCommand::RestoreResolvedPolicySnapshot`], classified by what it
 /// left on the live sessions, so the caller can settle without parsing text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PolicySnapshotApplyError {
     /// Rejected before any session effect.
-    NoEffect(String),
+    NoEffect {
+        /// Human-readable failure text.
+        message: String,
+        /// The refusal class to preserve as the RPC status.
+        rejection: PolicySnapshotRejectionClass,
+    },
     /// Peers already changed were all restored; their peers saw the change
     /// and its reversal.
     FullyCompensated(String),
@@ -884,7 +933,7 @@ pub enum PolicySnapshotApplyError {
 impl std::fmt::Display for PolicySnapshotApplyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NoEffect(message)
+            Self::NoEffect { message, .. }
             | Self::FullyCompensated(message)
             | Self::CompensationAmbiguous(message) => f.write_str(message),
         }
