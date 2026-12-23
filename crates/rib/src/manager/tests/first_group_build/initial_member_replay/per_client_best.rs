@@ -560,6 +560,8 @@ fn reference(shape: Shape, changes: &[Change]) -> Table {
 // change moves the RS view with no change to the shared row.
 #[test]
 fn per_client_best_paced_replay_matches_the_one_turn_join_under_churn() {
+    // Enough pages for the changes to land between them.
+    crate::loc_rib::TEST_PAGE_ROWS.set(512);
     for shape in SHAPES {
         for seed in [1, 7, 42] {
             let mut paced = Run::start(true, shape);
@@ -992,9 +994,11 @@ fn outbound_limit_transitions_mid_initial_replay() {
         let full = reference(shape, &[]);
         for edit in [Edit::Refused, Edit::Lowered, Edit::Raised, Edit::Removed] {
             let mut paced = Run::start(true, shape);
-            while paced.table.len() < 1024 {
+            // Behind the first page, before the lowest limit below.
+            while paced.table.is_empty() {
                 paced.turn();
             }
+            assert!((513..1_200).contains(&paced.table.len()), "{shape:?}");
             assert!(paced.replaying(), "{shape:?} {edit:?}");
             match edit {
                 Edit::Refused => {
@@ -1076,9 +1080,10 @@ fn operator_replay(
 
 fn start_delayed_recovery_replay(peer: PeerId) -> Run {
     let mut paced = Run::start(true, RS);
-    while paced.table.len() < 1024 {
+    while paced.table.is_empty() {
         paced.turn();
     }
+    assert!(paced.table.len() < 1_200);
     apply_limit(&mut paced.manager, peer, 1, Some(1_200)).unwrap();
     while paced.replaying() && !paced.manager.outbound_blocking(peer, FAMILY.0) {
         paced.turn();
