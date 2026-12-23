@@ -310,7 +310,6 @@ impl PeerManager {
             }
             return Some(peer);
         }
-        #[cfg(target_os = "linux")]
         if let Some(neighbor) = self.current_config.neighbors.interface_only_on(&name)
             && let Ok(resolved) = self
                 .current_config
