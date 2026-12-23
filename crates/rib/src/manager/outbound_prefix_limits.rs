@@ -28,6 +28,7 @@ use tracing::{info, warn};
 
 use super::RibManager;
 use super::helpers::prefix_family;
+use super::initial_member_replay::PacedFallbackCause;
 use crate::update::{
     OutboundPrefixLimitConfig, OutboundPrefixLimitFamilyState, OutboundPrefixLimitPair,
     OutboundPrefixLimitViolation,
@@ -1259,6 +1260,8 @@ impl RibManager {
     ///
     /// A complete resync also sent what a removed maximum withheld, so it ends
     /// that family's recovery: the recovery would send the table a second time.
+    /// One that went out in pages is complete too: it rewinds when a maximum
+    /// that withheld routes is removed ([`Self::install_outbound_limit`]).
     pub(super) fn settle_limit_inventory(&mut self, peer: PeerId, replay: Option<Afi>) {
         if replay.is_none()
             && !self.selection_resync_held(peer)
@@ -1397,14 +1400,15 @@ impl RibManager {
 
     /// Whether a queued recovery can run now.
     ///
-    /// The recovery of a removed maximum ends the record of what the peer was
-    /// sent. While the peer's resync still owes the withdrawal of a prefix the
-    /// group no longer has, that record is the only trace of the prefix, so
-    /// the recovery waits. The resync commits the withdrawals and the whole
-    /// family, and ends the recovery itself ([`Self::settle_limit_inventory`]).
+    /// The recovery of a removed maximum waits for a resync the peer owes or
+    /// is in the middle of. That resync sends the whole family and ends the
+    /// recovery itself ([`Self::settle_limit_inventory`]), so a recovery ahead
+    /// of it would send the table twice. It would also end the record of what
+    /// the peer was sent, which can be the only trace of a prefix the group no
+    /// longer has and the resync still has to withdraw.
     fn outbound_limit_recovery_ready(&self, peer: PeerId, afi: Afi) -> bool {
         let waits = self.outbound_limit_removed(peer, afi)
-            && self.refresh_waits_for_group_withdrawals(peer, Safi::Unicast);
+            && (self.dirty_peers.contains(&peer) || self.is_initial_member_replay(peer));
         !waits && !self.outbound_limit_recovery_gated(peer, afi)
     }
 
@@ -2142,6 +2146,8 @@ impl RibManager {
     ///
     /// A removal that owes a recovery keeps the accounting until the recovery
     /// commits: a member's group already holds the routes the limit withheld.
+    /// A replay whose earlier pages may lack such routes starts over, so that
+    /// its last page ends the recovery.
     fn install_outbound_limit(
         &mut self,
         peer: PeerId,
@@ -2157,6 +2163,7 @@ impl RibManager {
             return;
         }
         let previous = family.and_then(|family| family.limit);
+        let blocked = family.is_some_and(|family| family.blocking);
         self.advance_export_settings();
         let grouped = self.grouped_member_of(peer).is_some();
         let incomplete = self.private_unicast_admission_incomplete(peer);
@@ -2259,6 +2266,12 @@ impl RibManager {
             report_limit_recovered(peer, afi);
         } else if opens_capacity {
             self.schedule_outbound_limit_recovery(peer, afi);
+            // A replay starts without a limit, so its pages lack routes only
+            // if one has blocked since. The latch lasts as long as the limit:
+            // the recovery that could reset it waits for the replay.
+            if blocked && limit.is_none() && self.is_initial_member_replay(peer) {
+                self.recover_initial_member_replay(peer, PacedFallbackCause::PrefixLimit);
+            }
         }
         if over_limit && let Some(limit) = limit {
             warn_late_session_over_limit(peer, afi, seeded, limit);

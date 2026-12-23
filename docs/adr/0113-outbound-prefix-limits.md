@@ -245,13 +245,16 @@ runs under it.
 
 Three rules keep that record right and short-lived:
 
-- While the member's resync owes the withdrawal of a prefix that the group no
-  longer has, only the admitted set still counts that prefix. The recovery of a
-  removed maximum waits for that resync.
+- The recovery of a removed maximum waits while the member owes a resync or is
+  in the middle of one. Ahead of it, the recovery would send the table a second
+  time. It would also drop the admitted set, which can be the only count of a
+  prefix that the group no longer has and the resync still has to withdraw.
 - A complete resync sends everything a removed maximum withheld, so it ends the
-  recovery and frees the set. A resync that goes out in pages does not: a
-  maximum can be set and removed between two pages. The member's own recovery
-  follows it, and the set stays until then.
+  recovery and frees the set, also when it goes out in pages. A maximum can be
+  set and removed between two pages. If it withheld a prefix, the pages start
+  over from the first one. Such restarts share the bound of eight that every
+  paged initial table and resync has. After that, one resync in a single turn
+  sends the table.
 - A set that is still being rebuilt, because the member's admission record was
   refused, lacks prefixes the member was sent. A new maximum is then checked
   against at least the group's own count, and against the count of sent routes
