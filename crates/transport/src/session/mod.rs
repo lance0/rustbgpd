@@ -2083,7 +2083,10 @@ impl PeerSession {
     }
 
     async fn enforce_limits_after_replay(&mut self) {
+        // At the deadline, paths over the path limit wait for the work that is
+        // left: they are not accepted, and most may only wait for their turn.
         if !self.enforce_prefix_limits(true, false).await
+            && !self.revalidation_pending()
             && let (bound, MaxPrefixAction::Shutdown) = self.path_receive_limit()
             && let Some(afi) = self.capped_family()
         {

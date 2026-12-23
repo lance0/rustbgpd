@@ -393,7 +393,6 @@ impl PeerSession {
                 return Err(PeerCommandError::FamilyNotNegotiated { afi, safi });
             }
             if self.replay_retained_family((afi, safi)) {
-                self.import_replay_requested(afi);
                 return Ok(());
             }
         }
@@ -412,7 +411,7 @@ impl PeerSession {
         self.send_route_refresh(afi, safi)
             .map_err(PeerCommandError::SendFailed)?;
         if safi == Safi::Unicast {
-            self.import_replay_requested(afi);
+            self.import_replay_left_to_peer(afi);
         }
         Ok(())
     }

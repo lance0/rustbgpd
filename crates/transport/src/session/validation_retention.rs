@@ -53,13 +53,13 @@
 //! | Opens | Kept routes are queued (`hold_limits_for_queued_replay`). Or a limit is crossed and a family was not judged with the current inputs, which queues it (`hold_limits_for_replay`) |
 //! | Waits for | Work queued here (`revalidation_pending`), never for the peer, whatever it owes in any family |
 //! | Settled | Nothing is queued: `settle_import_replay` applies the configured limits |
-//! | Deadline | Five minutes after the allowance began, `expire_import_allowance` applies them, also to the work that is left |
+//! | Deadline | Five minutes after the allowance began, `expire_import_allowance` applies them, also to the work that is left. A path over the path limit is not accepted, so it closes the session only when that work is done |
 //! | Disconnect | `clear_known_routes` drops the allowance, and the store goes with its connection |
 //! | Refused | While the action is not `shutdown`, or the deadline passed with work still queued |
 //!
 //! | Value | Means | Set | Cleared |
 //! |---|---|---|---|
-//! | `judged`, per family | What the kept routes were evaluated with, or will be: they are queued or the peer was asked | First route of a family, validation change, replay or refresh request, `judge_again` | To `None` by a change that is not queued here, until the request for it |
+//! | `judged`, per family | What the kept routes were evaluated with, or will be: they are queued or the peer was asked | First route of a family, `judge_again`, a replay of the family. A validation change sets its table. A request to the peer sets the datasets, but no table: the session is told of each new one | Marked `unasked` by a change that is not queued here, until the request for it |
 //! | `held` | The bounds of the open episode: each limit plus what was accepted | Raised by each change | When settled; zero after the deadline |
 //! | `inherited` | What was accepted when a policy change came with a lower limit; the peer may be the one to replay it | By that change | Shrinks with the count. When settled, unless the peer owes a family of that limit, and at the deadline. The end of the peer's refresh alone does not clear it: a session still over the limit then closes at the deadline |
 //! | `deadline` | When both bounds end | With the allowance, never moved | With the allowance |
@@ -324,6 +324,8 @@ struct ImportInputs {
     vrps: Weak<rustbgpd_rpki::VrpTable>,
     aspas: Weak<rustbgpd_rpki::AspaTable>,
     datasets: Vec<u64>,
+    /// Another change came, and neither happened for it yet.
+    unasked: bool,
 }
 
 impl PartialEq for ImportInputs {
@@ -331,6 +333,7 @@ impl PartialEq for ImportInputs {
         self.vrps.ptr_eq(&other.vrps)
             && self.aspas.ptr_eq(&other.aspas)
             && self.datasets == other.datasets
+            && self.unasked == other.unasked
     }
 }
 
@@ -351,6 +354,7 @@ thread_local! {
     pub(super) static REFRESH_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Withheld paths looked at for a prefix that changed.
     pub(super) static SIBLING_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static ROOM_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(super) struct ValidationRetention {
@@ -389,10 +393,10 @@ pub(super) struct ValidationRetention {
     /// The same for the Add-Path receive limit.
     capped: [BTreeSet<RetainedKey>; 2],
     /// Prefixes with a path listed in either that has room now.
-    offered: BTreeSet<Prefix>,
+    offered: [BTreeSet<Prefix>; 2],
     /// What each family's kept routes went through import policy with, or will:
     /// their re-evaluation is queued, or the peer was asked for them. `None`
-    /// from another change until then. Compared only when a limit is crossed.
+    /// before the first route. Compared only when a limit is crossed.
     judged: [Option<ImportInputs>; 2],
     /// Input went before its re-evaluation and nobody can send it again: only
     /// a new session puts its routes under the current policy.
@@ -427,7 +431,7 @@ impl ValidationRetention {
             queued: HashSet::new(),
             withheld: Default::default(),
             capped: Default::default(),
-            offered: BTreeSet::new(),
+            offered: Default::default(),
             judged: [None, None],
             replay_lost: false,
         }
@@ -556,22 +560,25 @@ impl ValidationRetention {
             routes.len(),
             (routes, withheld, capped, std::mem::take(&mut self.attrs)),
         );
+        let offered = !self.offered[family].is_empty();
         let walk = self.walks[family].take();
         let looked_up = self.scan.as_ref().is_some_and(|scan| scan.reaches(afi));
-        let queued = self.pending.len() + self.offered.len();
+        let queued = self.pending.len();
         self.drop_queued(afi);
         RetentionOverflow {
-            owed: (walk.is_some() || looked_up || self.pending.len() + self.offered.len() < queued)
+            owed: (walk.is_some() || looked_up || offered || self.pending.len() < queued)
                 .then_some(afi)
                 .into_iter()
                 .collect(),
         }
     }
 
+    /// The queue holds two pages at most: one is added to no more than one.
     fn drop_queued(&mut self, afi: Afi) {
         self.pending.retain(|key| prefix_afi(key.0) != afi);
         self.queued.retain(|key| prefix_afi(key.0) != afi);
-        self.offered.retain(|prefix| prefix_afi(*prefix) != afi);
+        let offered = std::mem::take(&mut self.offered[family_index(afi)]);
+        free_off_task(offered.len(), offered);
     }
 
     /// Equal versions hold the same input.
@@ -580,7 +587,7 @@ impl ValidationRetention {
     }
 
     /// Why a family does not hold exactly what the peer announces, or `None`
-    /// when it does. Replay asks less ([`Self::is_complete`]): it skips the
+    /// when it does. Replay asks less ([`Self::covers_policy`]): it skips the
     /// routes a refresh has not confirmed, and the peer's own replay
     /// evaluates those that arrive.
     pub(super) fn gap(&self, afi: Afi) -> Option<PrePolicyGap> {
@@ -619,7 +626,9 @@ impl ValidationRetention {
 
     /// Whether queued re-evaluation work remains.
     pub(super) fn has_pending(&self) -> bool {
-        self.replay_lost || self.evaluating() || !self.offered.is_empty()
+        self.replay_lost
+            || self.evaluating()
+            || self.offered.iter().any(|offered| !offered.is_empty())
     }
 
     /// Whether routes are queued by name, or still to be looked up.
@@ -989,6 +998,20 @@ impl ValidationRetention {
             }
         }
         queued
+    }
+
+    /// The session was told of the table `delta` leads to. A newer one may be in
+    /// use already, and the change that is yet to come for it finds what this
+    /// one does not.
+    fn judge_table(&mut self, delta: &ValidationDelta, now: &ImportInputs) {
+        for judged in self.judged.iter_mut().flatten() {
+            match delta {
+                ValidationDelta::Rpki(None) => judged.vrps.clone_from(&now.vrps),
+                ValidationDelta::Rpki(Some((_, table))) => judged.vrps.clone_from(table),
+                ValidationDelta::Aspa(None) => judged.aspas.clone_from(&now.aspas),
+                ValidationDelta::Aspa(Some((_, table))) => judged.aspas.clone_from(table),
+            }
+        }
     }
 
     /// Every retained identity whose prefix equals or is more specific than
@@ -1403,28 +1426,22 @@ impl PeerSession {
             .as_mut()
             .filter(|store| store.covers_validation())
         else {
-            // The peer will be asked, and that request counts instead: what is
-            // kept has not been evaluated with this change.
-            self.forget_judged_inputs();
+            // The peer will be asked: what is kept has not been evaluated with
+            // this change.
+            self.await_replay_request();
+            if let Some(store) = self.validation_retention.as_mut() {
+                store.judge_table(delta, &inputs);
+            }
             return ImportRevalidation::Incomplete;
         };
         store.enqueue(delta);
-        // A newer table may be in use already. The change that is yet to come
-        // for it finds what this one does not.
-        match delta {
-            ValidationDelta::Rpki(None) | ValidationDelta::Aspa(None) => {
-                store.judged = [Some(inputs.clone()), Some(inputs)];
-            }
-            ValidationDelta::Rpki(Some((_, table))) => {
-                for judged in store.judged.iter_mut().flatten() {
-                    judged.vrps.clone_from(table);
-                }
-            }
-            ValidationDelta::Aspa(Some((_, table))) => {
-                for judged in store.judged.iter_mut().flatten() {
-                    judged.aspas.clone_from(table);
-                }
-            }
+        if matches!(
+            delta,
+            ValidationDelta::Rpki(None) | ValidationDelta::Aspa(None)
+        ) {
+            store.judged = [Some(inputs.clone()), Some(inputs)];
+        } else {
+            store.judge_table(delta, &inputs);
         }
         self.hold_limits_for_queued_replay();
         let Some(store) = self.validation_retention.as_ref() else {
@@ -1550,11 +1567,23 @@ impl PeerSession {
         }
     }
 
-    /// The peer was asked for the family, or its kept routes were queued.
-    pub(super) fn import_replay_requested(&mut self, afi: Afi) {
-        let inputs = self.import_inputs();
-        if let Some(store) = self.validation_retention.as_mut() {
-            store.judged[family_index(afi)] = Some(inputs);
+    /// The peer was asked for the family, for a policy or a dataset. That does
+    /// not stand for a table: the session may have yet to be told of the one in
+    /// use. A policy that starts to read a table finds the kept routes not
+    /// evaluated with it, once.
+    pub(super) fn import_replay_left_to_peer(&mut self, afi: Afi) {
+        let mut inputs = self.import_inputs();
+        if let Some(store) = self.validation_retention.as_mut()
+            && let Some(judged) = &mut store.judged[family_index(afi)]
+        {
+            // One without an address is not there, or not read.
+            if !inputs.vrps.ptr_eq(&Weak::new()) {
+                inputs.vrps.clone_from(&judged.vrps);
+            }
+            if !inputs.aspas.ptr_eq(&Weak::new()) {
+                inputs.aspas.clone_from(&judged.aspas);
+            }
+            *judged = inputs;
         }
     }
 
@@ -1694,6 +1723,8 @@ impl PeerSession {
 
     /// Whether `prefix` is accepted, and how many more paths it can have.
     fn path_room(&self, prefix: Prefix) -> (bool, usize) {
+        #[cfg(test)]
+        ROOM_PROBES.set(ROOM_PROBES.get() + 1);
         let cap = match self.path_receive_limit() {
             (cap, MaxPrefixAction::Warning) => cap.max(DEFAULT_ADD_PATH_RECEIVE_MAX),
             (cap, _) => cap,
@@ -1714,7 +1745,7 @@ impl PeerSession {
                 return;
             };
             if !store.siblings(prefix, room, 1).is_empty() {
-                store.offered.insert(prefix);
+                store.offered[family_index(prefix_afi(prefix))].insert(prefix);
             }
         }
     }
@@ -1727,7 +1758,7 @@ impl PeerSession {
         while left > 0
             && let Some(store) = self.validation_retention.as_mut()
             && (left < REPLAY_CHUNK || !store.evaluating())
-            && let Some(prefix) = store.offered.pop_first()
+            && let Some(prefix) = store.offered.iter_mut().find_map(BTreeSet::pop_first)
         {
             let room = self.path_room(prefix);
             if let Some(store) = self.validation_retention.as_mut() {
@@ -1740,7 +1771,8 @@ impl PeerSession {
     }
 
     /// The family of a prefix that is full while a further path of it is kept.
-    /// Paths that have room again only wait for their turn.
+    /// Paths that have room again only wait for their turn: with nothing queued
+    /// there are none, and the first prefix answers this.
     pub(super) fn capped_family(&self) -> Option<Afi> {
         let store = self.validation_retention.as_ref()?;
         store
@@ -1789,18 +1821,20 @@ impl PeerSession {
         if let Some(store) = self.validation_retention.as_mut() {
             store.restart_walks();
         }
-        self.forget_judged_inputs();
+        self.await_replay_request();
     }
 
     /// A change that may be left to the peer. In an open episode, a path over
     /// the path limit is still evaluated here, or an outdated result would
     /// close the session.
-    fn forget_judged_inputs(&mut self) {
+    fn await_replay_request(&mut self) {
         let holding = self.holds_import_limits();
         let Some(store) = self.validation_retention.as_mut() else {
             return;
         };
-        store.judged = [None, None];
+        for judged in store.judged.iter_mut().flatten() {
+            judged.unasked = true;
+        }
         for afi in [Afi::Ipv4, Afi::Ipv6] {
             if holding && !store.capped[family_index(afi)].is_empty() {
                 store.start_walk(afi);
@@ -2088,8 +2122,10 @@ impl PeerSession {
             return false;
         }
         let (afi, safi) = family;
+        let inputs = self.import_inputs();
         if let Some(store) = self.validation_retention.as_mut() {
             store.start_walk(afi);
+            store.judged[family_index(afi)] = Some(inputs);
         }
         self.gr_retained_connection
             .begin_local_import_replay(afi, safi);
