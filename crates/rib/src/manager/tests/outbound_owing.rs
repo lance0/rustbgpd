@@ -13,6 +13,7 @@ use super::*;
 use crate::outbound_credit::CHUNK_ROWS;
 use crate::route::FlowSpecKey;
 
+mod bgpls_cursor;
 mod close_eviction;
 mod flowspec_cursor;
 mod forced_hold;
@@ -3723,12 +3724,9 @@ fn only_eligible_whole_debt_waits_on_a_live_latch() {
         (true, true, true),
         (true, false, true),
     ] {
-        // Unicast, labeled unicast, VPN and EVPN owed whole read a cursor
-        // and need no latch (`owed_row_cursor`, `owed_labeled_cursor`,
-        // `owed_vpn_cursor`, `owed_evpn_cursor`): BGP-LS stands for the
-        // families that do, and VPN for keyed debt.
+        // Only RT-Constrain still needs a whole-family operation.
         let family = if whole {
-            (Afi::BgpLs, Safi::BgpLs)
+            (Afi::Ipv4, Safi::RtConstrain)
         } else {
             (Afi::Ipv4, Safi::MplsVpn)
         };
@@ -3741,10 +3739,10 @@ fn only_eligible_whole_debt_waits_on_a_live_latch() {
         let credit = manager.outbound_credit_handle(peer);
         let charge = crate::outbound_credit::OutboundCharge::new(&credit, 8);
         manager.handle_update(if whole {
-            RibUpdate::BgpLsRoutesReceived {
+            RibUpdate::RtcRoutesReceived {
                 peer: peer_v4(SOURCE),
                 session_id: 0,
-                announced: vec![make_bgpls_route(SOURCE, 1, 100)],
+                announced: vec![make_rtc_rib_route(SOURCE, 1, 100)],
                 withdrawn: vec![],
             }
         } else {
@@ -3973,24 +3971,15 @@ async fn an_exact_last_helper_page_does_not_shorten_a_latched_retry() {
     use std::cell::Cell;
     thread_local! { static TURNS: Cell<usize> = const { Cell::new(0) }; }
 
-    let family = (Afi::BgpLs, Safi::BgpLs);
+    let family = (Afi::Ipv4, Safi::RtConstrain);
     let mut manager = deferral_manager(vec![family], 8).with_owing_theta_floor(1 << 30);
     let helper = peer_v4(SOURCE);
-    let mut source = up(&mut manager, helper, vec![V4, family]);
+    let _source = up(&mut manager, helper, vec![V4]);
     let peer = peer_v4(Ipv4Addr::new(10, 0, 25, 2));
     let mut rx = up(&mut manager, peer, vec![V4, family]);
     send_all(&mut rx);
-    let credit = manager.outbound_credit_handle(peer);
-    let charge = crate::outbound_credit::OutboundCharge::new(&credit, 8);
-    manager.handle_update(RibUpdate::BgpLsRoutesReceived {
-        peer: helper,
-        session_id: 0,
-        announced: vec![make_bgpls_route(SOURCE, 1, 100)],
-        withdrawn: vec![],
-    });
-    drain_route_chunks(&mut manager);
-    send_all(&mut source);
-    drop(charge);
+    // Keep the helper independent of RTC membership changes and their resync.
+    manager.owe_whole_family(peer, OwedFamily::of(family).unwrap());
     let _operation = manager.begin_outbound_operation(peer, 1).unwrap();
     assert!(manager.owing_latch_pending() && !manager.owing_runnable());
 
@@ -4022,9 +4011,7 @@ async fn an_exact_last_helper_page_does_not_shorten_a_latched_retry() {
 
 /// Whole-family debt that waits only for the receiver's live operation
 /// latch keeps the resync timer armed, so the latch release drains it
-/// with no other activity. BGP-LS stands for the families whose whole
-/// debt is one operation; unicast, labeled unicast, VPN and EVPN read a
-/// cursor and need no latch. Red when
+/// with no other activity. RT-Constrain alone needs this latch. Red when
 /// such debt does not keep the timer: the timer disarms and the latch
 /// release wakes nothing.
 #[tokio::test(start_paused = true)]
@@ -4042,8 +4029,8 @@ async fn whole_family_debt_behind_a_latch_drains_when_it_releases() {
     manager.test_force_ungrouped = true;
     let handle = tokio::spawn(manager.run());
     let (source_tx, mut source_rx) = mpsc::channel(64);
-    let bgpls = (Afi::BgpLs, Safi::BgpLs);
-    tx.send(peer_up_message(peer_v4(SOURCE), vec![V4, bgpls], source_tx))
+    let rtc = (Afi::Ipv4, Safi::RtConstrain);
+    tx.send(peer_up_message(peer_v4(SOURCE), vec![V4, rtc], source_tx))
         .await
         .unwrap();
     let announce = |routes: Vec<Route>| RibUpdate::RoutesReceived {
@@ -4061,7 +4048,7 @@ async fn whole_family_debt_behind_a_latch_drains_when_it_releases() {
     actor_barrier(&tx).await;
     let peer = peer_v4(Ipv4Addr::new(10, 0, 29, 1));
     let (peer_tx, mut peer_rx) = mpsc::channel(64);
-    tx.send(peer_up_message(peer, vec![V4, bgpls], peer_tx))
+    tx.send(peer_up_message(peer, vec![V4, rtc], peer_tx))
         .await
         .unwrap();
     actor_barrier(&tx).await;
@@ -4075,9 +4062,9 @@ async fn whole_family_debt_behind_a_latch_drains_when_it_releases() {
     actor_barrier(&tx).await;
     let spent = held(&mut peer_rx);
     assert_eq!(rows(&spent), 4);
-    // A BGP-LS route is owed now, whole.
-    let owed = make_bgpls_route(SOURCE, 9, 100);
-    tx.send(RibUpdate::BgpLsRoutesReceived {
+    // An RT-Constrain route is owed now, whole.
+    let owed = make_rtc_rib_route(SOURCE, 9, 100);
+    tx.send(RibUpdate::RtcRoutesReceived {
         peer: peer_v4(SOURCE),
         session_id: 0,
         announced: vec![owed.clone()],
@@ -4102,11 +4089,7 @@ async fn whole_family_debt_behind_a_latch_drains_when_it_releases() {
     tokio::time::timeout(Duration::from_millis(50), async {
         loop {
             let update = peer_rx.recv().await.expect("the actor keeps its sender");
-            if update
-                .bgpls_announce
-                .iter()
-                .any(|route| route.key() == owed)
-            {
+            if update.rtc_announce.iter().any(|route| route.key() == owed) {
                 break;
             }
         }

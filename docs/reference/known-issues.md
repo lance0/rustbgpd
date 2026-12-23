@@ -218,7 +218,9 @@ resolved.
     been made.
   - FlowSpec recovery now uses [charged cursor steps](rib-lifecycle.md#receiver-falls-behind)
     for global and VPN rules. Refresh and replay remain whole operations.
-  - BGP-LS and RT-Constrain owed whole still go
+  - BGP-LS and BGP-LS VPN also use charged cursor steps for catch-up.
+    A Route Refresh still takes one operation.
+  - RT-Constrain owed whole still goes
     out as one operation per receiver that is not charged against the
     outbound credit, in one RIB turn that grows with the family's table.
 

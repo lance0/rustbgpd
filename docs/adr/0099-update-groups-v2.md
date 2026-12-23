@@ -2144,3 +2144,19 @@ past at least one entry, so the bound is `2 × N` steps. These are
 work bounds, not deadlines. New keys, held work and refused sends are
 separate. A new selection release starts coverage again. Eviction
 still requires recovery, and a session change drops the walk.
+
+## Amendment (2026-12-23): charged BGP-LS recovery
+
+On the first refusal, BGP-LS and BGP-LS VPN start a cursor in separate
+shared lists. Each entry identifies an opaque route, including its NLRI
+type, route distinguisher if present, payload and path ID. Both indexes
+share the payload bytes. A step reads at most 1,024 keys and no more
+than the receiver's available row credit. It compares current winners
+with admitted routes before advancing. The marker follows the same
+coverage rule as for FlowSpec.
+
+Selection deferral pauses the walk. Release logs the full inventory,
+including unchanged winners for receivers that joined during the hold.
+Route Refresh still absorbs outstanding changes before its answer.
+This supersedes the whole-family BGP-LS operation above. RT-Constrain
+keeps that operation.
