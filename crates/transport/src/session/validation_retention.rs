@@ -1614,6 +1614,7 @@ impl PeerSession {
                 store.start_walk(afi);
             }
         }
+        self.hold_limits_for_queued_replay();
     }
 
     /// More routes are accepted than a limit allows. Some of them may only
@@ -1674,6 +1675,16 @@ impl PeerSession {
             return;
         };
         store.queue_withheld(free);
+        // The last page of a walk ends it before the routes on it are evaluated.
+        debug_assert!(
+            self.config.max_prefix_action != MaxPrefixAction::Shutdown
+                || !store.walks.iter().any(Option::is_some)
+                || self
+                    .import_allowance
+                    .as_ref()
+                    .is_some_and(|allowance| allowance.held.is_some()),
+            "a walk under \"shutdown\" that does not hold the limits"
+        );
         let (groups, walked) = store.take_chunk(REPLAY_CHUNK);
         let mut prefixes: Vec<_> = groups
             .iter()

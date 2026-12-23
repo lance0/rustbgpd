@@ -3249,8 +3249,9 @@ Changing the action to `"shutdown"` also covers paths from before: the session
 closes if a prefix has more path IDs than `receive_max`, or if
 [`retain_pre_policy`](#keep-pre-policy-routes-retain_pre_policy) keeps one that
 `"block"` withheld. If kept routes are being evaluated again, that finishes
-first. An open route refresh does not delay it, and paths that the peer has yet
-to send again count.
+first. An open route refresh does not delay it, and accepted paths that the peer
+has yet to send again count. A path that `"block"` withheld counts in an open
+refresh once the peer sends it again.
 
 If the same or a later edit changes the import policy and the peer has to send
 its routes again, the new policy may refuse some of them. A path that `"block"`

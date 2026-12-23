@@ -2953,3 +2953,80 @@ async fn a_replay_ends_as_a_new_session_whatever_its_order() {
     );
     assert!(expired > 20, "only {expired} deadlines passed");
 }
+
+/// The peer owes the only family. The new policy refuses the accepted path,
+/// which leaves room for the kept one, whichever is evaluated first.
+#[tokio::test]
+async fn a_kept_path_of_the_only_owed_family_waits_for_the_other() {
+    for accepted in [1, 2] {
+        let mut f = limited(MaxPrefixAction::Block, 10, deny(&[])).await;
+        f.session.config.peer.paths_limit_receive_max = 1;
+        f.session.config.peer.graceful_restart = true;
+        let mut negotiated = negotiated_session(65002, false);
+        negotiated.peer_route_refresh = true;
+        negotiated.peer_enhanced_route_refresh = true;
+        negotiated.peer_restart_state = true;
+        negotiated.peer_gr_families = vec![rustbgpd_wire::GracefulRestartFamily {
+            afi: V4.0,
+            safi: V4.1,
+            forwarding_preserved: true,
+        }];
+        negotiated
+            .add_path_families
+            .insert(V4, AddPathMode::Receive);
+        install_test_negotiated_session(&mut f.session, negotiated);
+        f.announce_path((v4(ONE), accepted), 2).await;
+        f.announce_path((v4(ONE), 3 - accepted), 1).await;
+        f.drain().await;
+        assert!(!f.session.retained_input_covers(V4));
+        assert_eq!(f.retained_path(ONE, accepted), Some(true));
+        assert_eq!(f.retained_path(ONE, 3 - accepted), Some(false));
+        f.rib_routes();
+        let mut limits = ImportLimits::from(&f.session.config);
+        limits.max_prefix_action = MaxPrefixAction::Shutdown;
+        let policy = import_chain(vec![PolicyStatement {
+            match_rpki_validation: None,
+            match_med_ge: Some(2),
+            ..deny_invalid_statement(true)
+        }]);
+        f.install_with(policy, limits).await.unwrap();
+        f.replay(V4).await.unwrap();
+        assert_eq!(f.next_refresh_request().await, Some(V4.0));
+        f.drain().await;
+        assert_eq!(
+            f.session.fsm.state(),
+            SessionState::Established,
+            "accepted={accepted}"
+        );
+        assert_eq!(f.delivered_paths(v4(ONE)), [3 - accepted]);
+    }
+}
+
+/// An open refresh leaves a path that `"block"` kept to the peer: the session
+/// closes when the peer sends it again, not before, nor for one it has dropped.
+#[tokio::test]
+async fn a_kept_path_counts_in_a_refresh_once_the_peer_sends_it() {
+    for repeated in [true, false] {
+        let mut f = limited(MaxPrefixAction::Block, 10, deny(&[])).await;
+        f.session.config.peer.paths_limit_receive_max = 1;
+        negotiate(&mut f.session, true, true);
+        for id in [1, 2] {
+            f.announce_path((v4(ONE), id), id).await;
+        }
+        f.session.begin_refresh_accounting(V4.0, V4.1);
+        stop_at_limits(&mut f.session).await;
+        f.drain().await;
+        assert_eq!(f.session.fsm.state(), SessionState::Established);
+        f.announce_path((v4(ONE), 1), 1).await;
+        if repeated {
+            f.announce_path((v4(ONE), 2), 2).await;
+            assert_eq!(f.session.fsm.state(), SessionState::Idle);
+            continue;
+        }
+        f.session.end_refresh_accounting(V4.0, V4.1);
+        f.finish_sweep().await;
+        f.drain().await;
+        assert_eq!(f.session.fsm.state(), SessionState::Established);
+        assert_eq!(f.retained_path(ONE, 2), None);
+    }
+}
