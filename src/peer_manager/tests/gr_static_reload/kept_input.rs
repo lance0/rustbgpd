@@ -126,6 +126,108 @@ async fn the_same_reload_without_the_setting_is_refused() {
     f.rib_task.abort();
 }
 
+/// The peer sent two routes that policy refuses, and a dataset change permits
+/// both. A limit leaves room for one, which must not fail the reload: the peer
+/// cannot send the other again.
+#[tokio::test]
+async fn a_dataset_reload_past_a_blocking_limit_is_applied() {
+    use rustbgpd_wire::{AsPath, AsPathSegment, Ipv4NlriEntry, Ipv4Prefix, Origin, PathAttribute};
+    // Only what an accepted-prefix limit withholds is kept.
+    for (limit, listed) in [
+        ("max_prefixes_ipv4_unicast", 2),
+        ("max_prefixes_received_ipv4_unicast", 1),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("in.rpol"),
+            "dataset asn-set members\n\
+             policy listed { term listed { if route.origin-as in members { accept } } \
+             term other { reject } }",
+        )
+        .unwrap();
+        let text = BASE
+            .replace(
+                "[policy.definitions.pass]",
+                "[policy]\nrpol_files = [\"in.rpol\"]\n[policy.datasets.members]\n\
+                 path = \"members.list\"\n[policy.definitions.pass]",
+            )
+            .replace(
+                "retain_pre_policy = false",
+                &format!("retain_pre_policy = true\nmax_prefix_action = \"block\"\n{limit} = 1"),
+            )
+            .replace(
+                "import_policy_chain = [\"pass\"]",
+                "import_policy_chain = [\"listed\"]",
+            );
+        let path = dir.path().join("rustbgpd.toml");
+        std::fs::write(&path, tier_authorized_uds_test_config(&text)).unwrap();
+        let path = path.to_str().unwrap();
+        let members = dir.path().join("members.list");
+        std::fs::write(&members, "64501\n").unwrap();
+        let initial = Config::load_with_diagnostics(path).unwrap();
+        let (mut mgr, rib, task) = manager_with_rib_for(initial.clone());
+        for resolved in initial.resolved_neighbors().unwrap() {
+            let config = PeerManager::peer_manager_config_from_resolved(resolved, false);
+            mgr.add_peer(config, false).await.unwrap();
+        }
+        let (mut source, _) = establish_source_with(&mut mgr, graceful_open(SOURCE_ASN)).await;
+        let session = mgr.peers[&key(SOURCE)].session_id();
+        let routes = [100, 101].map(|subnet| Ipv4NlriEntry {
+            path_id: 0,
+            prefix: Ipv4Prefix::new(Ipv4Addr::new(198, 51, subnet, 0), 24),
+        });
+        let attrs = [
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath {
+                segments: vec![AsPathSegment::AsSequence(vec![SOURCE_ASN])],
+            }),
+            PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 2)),
+        ];
+        let update = UpdateMessage::build(&routes, &[], &attrs, true, false, Ipv4UnicastMode::Body);
+        send_bgp_message(&mut source, &Message::Update(update)).await;
+        let kept = async |mgr: &PeerManager| {
+            let (reply, answer) = oneshot::channel();
+            let list = PeerCommand::ListPrePolicyRoutes {
+                afi: None,
+                after: None,
+                page_size: 10,
+                reply,
+            };
+            let commands = mgr.peers[&key(SOURCE)].handle().commands_sender();
+            commands.send(list).await.unwrap();
+            answer.await.unwrap().routes.len()
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while kept(&mgr).await != listed {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(loc_rib_count(&rib).await, 0);
+
+        std::fs::write(&members, format!("{SOURCE_ASN}\n")).unwrap();
+        let bindings = &mgr.current_config.policy.dataset_bindings;
+        let mut candidate =
+            Config::load_with_diagnostics_and_staged_datasets(path, bindings).unwrap();
+        let datasets = candidate
+            .prepare_staged_datasets(bindings)
+            .prepare_generation(&mgr.current_config, &candidate)
+            .unwrap();
+        assert_eq!(datasets.changed_names().len(), 1);
+        let actions = plan_reload_peer_actions(&mgr.current_config, &candidate).unwrap();
+        let outcome = Box::pin(mgr.apply_reload_generation(candidate, actions, datasets)).await;
+        assert!(
+            matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+            "{limit}: {outcome:?}"
+        );
+        await_loc_rib_count(&rib, 1).await;
+        assert_eq!(kept(&mgr).await, listed, "{limit}");
+        assert_eq!(mgr.peers[&key(SOURCE)].session_id(), session, "{limit}");
+        task.abort();
+    }
+}
+
 /// The setting moves in place, inherited from the group. The one reload that
 /// turns it off may also need the input it kept.
 #[tokio::test]
