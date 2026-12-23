@@ -62,7 +62,8 @@ struct BfdCommandRetry {
 pub(super) enum BfdHold {
     /// Waiting for the first Start. No BGP session to stop.
     Initial,
-    /// Enable awaits confirmation while BGP may still be running.
+    /// Waiting for confirmation or for room to send Start. BGP may still
+    /// be running: the previous stop may never have reached the session.
     Recheck,
     /// Strict admission only. An Established session may still need a Down.
     Admission,
@@ -877,14 +878,35 @@ impl PeerManager {
         }
         self.publish_bfd_scope(peer, permit);
         self.cancel_bfd_retry(peer, None);
-        if !self.bfd_withholding(&peer) {
+        let Some(hold) = self
+            .bfd_coupling
+            .as_mut()
+            .and_then(|c| c.held_down.get_mut(&peer))
+        else {
             return Ok(());
-        }
+        };
+        // Permission ends the failure now, even if Start has to wait. Only
+        // a new failure can revoke that permission in non-strict mode.
+        *hold = BfdHold::Recheck;
         self.enqueue_bfd_command(peer, BfdIntent::Start)?;
         if let Some(coupling) = self.bfd_coupling.as_mut() {
             coupling.held_down.remove(&peer);
         }
         Ok(())
+    }
+
+    /// A directly admitted Start also supersedes a command the session's
+    /// queue refused earlier, including a Down overridden by operator enable.
+    pub(super) fn bfd_start_admitted(&mut self, peer: &PeerKey) {
+        if let Some(coupling) = self.bfd_coupling.as_mut()
+            && coupling
+                .configured
+                .get(&peer.address)
+                .is_none_or(|params| params.matches_interface(peer))
+        {
+            coupling.held_down.remove(&peer.address);
+            self.cancel_bfd_retry(peer.address, None);
+        }
     }
 
     pub(super) fn abort_bfd_reload(&mut self) {
@@ -895,28 +917,18 @@ impl PeerManager {
             coupling.pending_probes.clear();
             coupling.reloading = false;
             coupling.rollback_lookup = false;
-            // A hold the generation took because its candidate made the peer
-            // strict ends here, and the accepted configuration never held
-            // the peer: the `Start` the hold withheld is still owed. The hold
-            // stays until that `Start` is queued, as on the commit path.
-            relaxed.extend(coupling.held_down.keys().copied().filter(|peer| {
-                !coupling.prior_held.contains_key(peer)
-                    && !coupling
-                        .configured
-                        .get(peer)
-                        .is_some_and(|params| params.strict)
-            }));
-            // An undone disable can have set a recheck: the session was never
-            // stopped, so the next Down must reach it.
+            // Restore a real failure, not an old wait for queue space. An
+            // undone disable may have canceled the retry or replaced its
+            // session. Settle remaining holds just as a commit does.
             for (peer, hold) in coupling.prior_held.drain() {
-                if coupling.held_down.get(&peer) != Some(&BfdHold::Recheck) {
+                if hold == BfdHold::Failure
+                    || (coupling.configured.get(&peer).is_some_and(|p| p.strict)
+                        && coupling.held_down.get(&peer) != Some(&BfdHold::Recheck))
+                {
                     coupling.held_down.insert(peer, hold);
                 }
             }
-            // A level acknowledgement keeps a relaxed initial hold's retry.
-            coupling
-                .held_down
-                .extend(relaxed.iter().map(|&peer| (peer, BfdHold::Initial)));
+            relaxed = coupling.releasable_holds(&coupling.configured);
             // A peer latched disabled while the generation suspended
             // publication (a max-prefix breach or a session-crash latch
             // served during its policy walk) has no entry yet. If an
@@ -966,9 +978,7 @@ impl PeerManager {
             if retried {
                 self.schedule_bfd_retry(peer, BfdIntent::Start);
             }
-        } else if (retried || relaxed)
-            && let Err(error) = self.release_bgp_bfd_hold(peer, None)
-        {
+        } else if relaxed && let Err(error) = self.release_bgp_bfd_hold(peer, None) {
             warn!(%peer, %error, "BFD permits BGP: failed to start the replaced session");
         }
     }
@@ -1041,16 +1051,7 @@ impl PeerManager {
             })
             .map(|params| params.peer)
             .collect();
-        let mut released: Vec<_> = coupling
-            .held_down
-            .iter()
-            .filter_map(|(&peer, &hold)| {
-                configured
-                    .get(&peer)
-                    .is_none_or(|params| !params.strict && hold != BfdHold::Failure)
-                    .then_some(peer)
-            })
-            .collect();
+        let mut released = coupling.releasable_holds(&configured);
         // An already permitted peer has no hold to release on removal or
         // relaxation, but its running transport still has the old scope pin.
         let unpin: Vec<_> = coupling
@@ -1218,9 +1219,8 @@ impl PeerManager {
                 }
             }
             if newly_strict.contains(&state.peer) && !state.permits_bgp() {
-                let superseded_start = self.cancel_bfd_retry(state.peer, Some(BfdIntent::Start));
                 let hold = self.bfd_hold(state.peer);
-                if (!matches!(hold, Some(BfdHold::Initial | BfdHold::Failure)) || superseded_start)
+                if !matches!(hold, Some(BfdHold::Initial | BfdHold::Failure))
                     && let Err(error) = self.hold_bgp_for_bfd(state.peer, BfdIntent::Down).await
                 {
                     let peer = state.peer;
@@ -1293,7 +1293,7 @@ impl PeerManager {
     }
 
     /// Whether starting BGP should be **withheld** when this peer is added or
-    /// enabled: true for strict BFD or an accepted hold during rollback.
+    /// enabled: true for strict BFD or an unresolved failure during rollback.
     /// A strict peer starts pre-held. A reconcile ack or fresh transition releases
     /// it once BFD permits BGP (Up, or remote `AdminDown` per RFC 5882 §4.1).
     /// `PeerManager` never trusts a cached BFD state for this decision: a real
@@ -1313,7 +1313,8 @@ impl PeerManager {
             members.get(&peer.address).is_some_and(|params| {
                 params.matches_interface(peer)
                     && (params.strict
-                        || (c.rollback_lookup && c.prior_held.contains_key(&peer.address)))
+                        || (c.rollback_lookup
+                            && c.prior_held.get(&peer.address) == Some(&BfdHold::Failure)))
             })
         })
     }
@@ -1349,15 +1350,10 @@ impl PeerManager {
     }
 
     pub(super) fn recheck_bfd_permission(&mut self, peer: IpAddr) {
-        let superseded_start = self.cancel_bfd_retry(peer, Some(BfdIntent::Start));
         self.publish_bfd_scope(peer, None);
+        self.cancel_bfd_retry(peer, Some(BfdIntent::Start));
         if let Some(c) = self.bfd_coupling.as_mut() {
-            let hold = c.held_down.entry(peer).or_insert(BfdHold::Recheck);
-            // BFD had already lifted this hold. The session can still have an
-            // earlier `Start` in its queue, so the next Down must reach it.
-            if superseded_start {
-                *hold = BfdHold::Recheck;
-            }
+            c.held_down.entry(peer).or_insert(BfdHold::Recheck);
         }
     }
 
@@ -1678,8 +1674,8 @@ impl PeerManager {
 
     /// Whether a queued change is one a generation's policy walk serves: a
     /// genuine Down of an accepted, pre-generation-enabled member whose enabled
-    /// peer has no failure hold yet or has a `Start` still to deliver. A peer
-    /// in `coupling.disabled` (frozen across the generation) had its BFD
+    /// peer has no unresolved failure. A peer awaiting Start still qualifies.
+    /// A peer in `coupling.disabled` (frozen across the generation) had its BFD
     /// session drained before the generation started, so any queued change at
     /// the pre-generation revision belongs to that drain rather than a peer
     /// re-enabled inside the generation. The full handler would stop BGP for
@@ -1690,11 +1686,7 @@ impl PeerManager {
                 && coupling.configured.get(&change.peer).is_some_and(|params| {
                     params.revision == change.revision && change.is_genuine_down(params.strict)
                 })
-                && (coupling.held_down.get(&change.peer) != Some(&BfdHold::Failure)
-                    || coupling
-                        .retries
-                        .get(&change.peer)
-                        .is_some_and(|retry| retry.intent == BfdIntent::Start))
+                && coupling.held_down.get(&change.peer) != Some(&BfdHold::Failure)
         }) && self
             .bfd_event_peer(change.peer)
             .and_then(|key| self.peers.get(&key))
@@ -1909,20 +1901,15 @@ impl PeerManager {
             // revoke strict admission without failing an established
             // adjacency. Send the withhold to the transport on every such
             // report, so a surviving session cannot redial after TCP loss.
-            if strict {
-                let superseded = self.cancel_bfd_retry(peer, Some(BfdIntent::Start));
-                if (matches!(hold, None | Some(BfdHold::Recheck)) || superseded)
-                    && let Err(error) = self.hold_bgp_for_bfd(peer, BfdIntent::Withhold).await
-                {
-                    warn!(%peer, %error, "BFD: failed to withhold new BGP sessions");
-                }
-            } else if change.previous.is_none() && hold == Some(BfdHold::Failure) {
-                self.cancel_bfd_retry(peer, Some(BfdIntent::Start));
+            if strict
+                && matches!(hold, None | Some(BfdHold::Recheck))
+                && let Err(error) = self.hold_bgp_for_bfd(peer, BfdIntent::Withhold).await
+            {
+                warn!(%peer, %error, "BFD: failed to withhold new BGP sessions");
             }
             return;
         }
-        let superseded_start = self.cancel_bfd_retry(peer, Some(BfdIntent::Start));
-        if !superseded_start && matches!(hold, Some(BfdHold::Initial | BfdHold::Failure)) {
+        if matches!(hold, Some(BfdHold::Initial | BfdHold::Failure)) {
             if hold == Some(BfdHold::Initial) {
                 self.bfd_coupling
                     .as_mut()
@@ -1994,6 +1981,19 @@ impl BfdSessionParams {
 }
 
 impl BfdCoupling {
+    // Without strict mode only an unresolved failure can withhold Start.
+    fn releasable_holds(&self, configured: &HashMap<IpAddr, BfdSessionParams>) -> Vec<IpAddr> {
+        self.held_down
+            .iter()
+            .filter_map(|(&peer, &hold)| {
+                configured
+                    .get(&peer)
+                    .is_none_or(|params| !params.strict && hold != BfdHold::Failure)
+                    .then_some(peer)
+            })
+            .collect()
+    }
+
     // Disabled sessions are drained and never report a level to release a hold.
     fn clear_disabled_holds(&mut self) {
         self.held_down

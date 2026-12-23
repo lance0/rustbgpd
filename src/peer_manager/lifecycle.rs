@@ -2336,6 +2336,8 @@ impl PeerManager {
             if withhold {
                 self.mark_bfd_withheld(address);
                 info!(peer = %address, "BFD — withholding BGP establishment until BFD permits it");
+            } else {
+                self.bfd_start_admitted(&peer_key);
             }
         } else {
             // A disabled re-add is a live config object only; keep BGP stopped
@@ -4672,7 +4674,9 @@ impl PeerManager {
         if withhold {
             // The session can still be up, with the disable's `Stop` queued.
             self.recheck_bfd_permission(address);
-            info!(peer = %address, "strict BFD — withholding BGP until BFD Up (re-enable)");
+            info!(peer = %address, "BFD — withholding BGP until BFD permits it (re-enable)");
+        } else if !retracted {
+            self.bfd_start_admitted(&peer);
         }
         info!(peer = %address, "peer enabled");
         Ok(())
