@@ -790,7 +790,7 @@ async fn outbound_prefix_limit_mid_replay_drains_singly_and_resumes_batching() {
 
     prepare(&mut manager, 2, limit_config(&[], &[])).expect("clear limit");
     apply(&mut manager, 2, true).expect("limit removed mid-drain");
-    assert!(!manager.outbound_prefix_limits.contains_key(&peer));
+    assert!(!manager.outbound_prefix_limits[&peer].configured());
 
     manager.wake_initial_member_replay();
     assert!(manager.service_initial_member_replay());

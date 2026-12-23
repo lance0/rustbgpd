@@ -42,7 +42,10 @@ fn proofless_inventory_follows_the_limited_family_not_the_group_or_writer() {
         assert!(rebuilding(&m, peer, Afi::Ipv4));
         assert!(rebuilding(&m, peer, Afi::Ipv6));
         edit(&mut m, 4, None, 4);
-        assert!(!rebuilding(&m, peer, Afi::Ipv4));
+        // The keys stay unknown until the removal's own recovery commits.
+        assert_eq!(ipv4_row(&m, peer).limit, None);
+        assert_eq!(ipv4_row(&m, peer).usage, u64::MAX);
+        assert!(rebuilding(&m, peer, Afi::Ipv4));
         edit(&mut m, 5, Some(3), 4);
         assert!(rebuilding(&m, peer, Afi::Ipv4));
         if regroup {

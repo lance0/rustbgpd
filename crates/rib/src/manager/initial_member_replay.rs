@@ -23,6 +23,7 @@ use super::distribution::{
     FreshUnicast, LazyCleanGroupPrior, OutboundCommitBatch, SharedUnicastPrecommit,
     SharedUnicastProbeCache,
 };
+use super::outbound_prefix_limits::OutboundPrefixLimits;
 use super::update_groups::admitted_recovery::{
     AdmittedKeyView, Failure, Key, OnReservationRefusal, ReplayRoom, SnapshotHandle,
 };
@@ -1146,7 +1147,10 @@ impl RibManager {
             .is_none_or(|group| group.evpn_table_stamp == 0)
         {
             Cause::UnpublishedTable
-        } else if self.outbound_prefix_limits.contains_key(&peer)
+        } else if self
+            .outbound_prefix_limits
+            .get(&peer)
+            .is_some_and(OutboundPrefixLimits::configured)
             || self.configured_outbound_limit(peer)
         {
             Cause::PrefixLimit

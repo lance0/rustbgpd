@@ -48,8 +48,13 @@ pub(in crate::manager) fn family_label(afi: Afi) -> &'static str {
 /// One unicast family's admission state for a peer.
 #[derive(Debug, Default)]
 pub(in crate::manager) struct FamilyAdmission {
-    /// Cap on distinct advertised prefixes; `None` is unlimited.
+    /// Cap on distinct advertised prefixes; `None` is unlimited. While
+    /// `removed` is set it is `NonZeroU32::MAX`, which withholds nothing.
     pub(in crate::manager) limit: Option<NonZeroU32>,
+    /// The maximum was removed, but the writer has not accepted the recovery
+    /// that sends what it withheld. The family keeps accounting for what the
+    /// peer was sent, as after a raise, until that recovery commits.
+    removed: bool,
     /// Whether a blocking episode is open. A denial or an over-limit
     /// registration opens it. Only complete recovery, removal or teardown
     /// clears it; ordinary updates can free capacity but cannot prove that
@@ -60,11 +65,18 @@ pub(in crate::manager) struct FamilyAdmission {
     pub(in crate::manager) rebuilding: bool,
 }
 
+impl FamilyAdmission {
+    /// The maximum the running configuration sets; `None` once removed.
+    pub(in crate::manager) fn configured_limit(&self) -> Option<NonZeroU32> {
+        self.limit.filter(|_| !self.removed)
+    }
+}
+
 /// A peer's per-family outbound unicast admission state.
 ///
-/// An entry exists only for a peer with at least one configured limit; an
-/// absent entry is the unlimited path, which allocates nothing and runs no
-/// per-route check.
+/// An entry exists only for a peer with at least one configured limit, or
+/// with a removed one whose recovery is still owed; an absent entry is the
+/// unlimited path, which allocates nothing and runs no per-route check.
 #[derive(Debug, Default)]
 pub(in crate::manager) struct OutboundPrefixLimits {
     ipv4: FamilyAdmission,
@@ -86,6 +98,11 @@ impl OutboundPrefixLimits {
             Afi::Ipv6 => Some(&self.ipv6),
             _ => None,
         }
+    }
+
+    /// Whether the running configuration still limits a family.
+    pub(in crate::manager) fn configured(&self) -> bool {
+        self.ipv4.configured_limit().is_some() || self.ipv6.configured_limit().is_some()
     }
 
     /// Whether a grouped member's advertised projection includes `prefix`.
@@ -1153,7 +1170,9 @@ impl RibManager {
                     .outbound_prefix_limits
                     .get(&peer)
                     .and_then(|limits| limits.family(afi));
-                let limit = family.and_then(|family| family.limit).map(NonZeroU32::get);
+                let limit = family
+                    .and_then(FamilyAdmission::configured_limit)
+                    .map(NonZeroU32::get);
                 // A selection receipt can still certify a count without the keys.
                 let usage = if family.is_some_and(|family| family.rebuilding) {
                     self.initial_group_admitted_counts(peer)
@@ -1272,12 +1291,14 @@ impl RibManager {
         for afi in LIMITED_FAMILIES {
             let limit = resolved.family(afi);
             if limit.is_some() || self.outbound_prefix_limits.contains_key(&peer) {
-                self.outbound_prefix_limits
+                let family = self
+                    .outbound_prefix_limits
                     .entry(peer)
                     .or_default()
                     .family_mut(afi)
-                    .expect("LIMITED_FAMILIES are limited families")
-                    .limit = limit;
+                    .expect("LIMITED_FAMILIES are limited families");
+                family.limit = limit;
+                family.removed = false;
                 if limit.is_none() {
                     let readiness = self.replacement_readiness.clone();
                     let entry = self
@@ -1451,8 +1472,83 @@ impl RibManager {
         selected
     }
 
-    /// Remove one recovery only after its replay committed.
+    /// Lift the blocking latch, and a removed maximum, for the commit of a
+    /// recovery replay. The replay covers the whole family, so once it
+    /// commits, an unlimited family no longer needs its admitted set; without
+    /// the maximum the commit does not grow that set to the table's size.
+    /// Returns what a refused commit puts back.
+    pub(super) fn lift_for_limit_recovery(
+        &mut self,
+        peer: PeerId,
+        afi: Afi,
+    ) -> Option<(bool, Option<NonZeroU32>)> {
+        let family = self
+            .outbound_prefix_limits
+            .get_mut(&peer)?
+            .family_mut(afi)?;
+        let lifted = (family.blocking, family.limit);
+        family.blocking = false;
+        family.limit = family.configured_limit();
+        Some(lifted)
+    }
+
+    /// Undo [`Self::lift_for_limit_recovery`] after a refused commit.
+    pub(super) fn restore_after_limit_recovery(
+        &mut self,
+        peer: PeerId,
+        afi: Afi,
+        (blocking, limit): (bool, Option<NonZeroU32>),
+    ) {
+        if let Some(family) = self
+            .outbound_prefix_limits
+            .get_mut(&peer)
+            .and_then(|limits| limits.family_mut(afi))
+        {
+            family.blocking = blocking;
+            family.limit = limit;
+        }
+    }
+
+    /// Drop one unlimited family's accounting, and the peer's entry with its
+    /// last limited family.
+    fn release_family_admission(&mut self, peer: PeerId, afi: Afi) {
+        let readiness = self.replacement_readiness.clone();
+        let Some(entry) = self.outbound_prefix_limits.get_mut(&peer) else {
+            return;
+        };
+        if let Some(family) = entry.family_mut(afi) {
+            *family = FamilyAdmission::default();
+        }
+        entry.grouped_clear_with_checkpoint(afi, &mut || {
+            super::replacement_readiness_checkpoint_at(
+                &readiness,
+                "outbound_limit_inventory_retirement",
+                false,
+            );
+        });
+        // Keep the unlimited fast path exactly as it was: a peer with no
+        // remaining limit owns no admission state at all.
+        if LIMITED_FAMILIES.into_iter().all(|afi| {
+            entry
+                .family(afi)
+                .is_none_or(|family| family.limit.is_none())
+        }) {
+            self.outbound_prefix_limits.remove(&peer);
+        }
+    }
+
+    /// Remove one recovery only after its replay committed, and with it a
+    /// removed maximum's accounting.
     fn complete_outbound_limit_recovery(&mut self, peer: PeerId, afi: Afi) {
+        if self
+            .outbound_prefix_limits
+            .get(&peer)
+            .and_then(|limits| limits.family(afi))
+            .is_some_and(|family| family.removed)
+        {
+            self.release_family_admission(peer, afi);
+            self.refresh_outbound_limit_gauges(peer);
+        }
         let remove_peer = self
             .outbound_limit_control
             .recovery
@@ -1533,21 +1629,6 @@ impl RibManager {
             .get(&peer)
             .and_then(|limits| limits.family(afi))
             .is_some_and(|family| family.blocking)
-    }
-
-    pub(in crate::manager) fn set_outbound_blocking(
-        &mut self,
-        peer: PeerId,
-        afi: Afi,
-        blocking: bool,
-    ) {
-        if let Some(family) = self
-            .outbound_prefix_limits
-            .get_mut(&peer)
-            .and_then(|limits| limits.family_mut(afi))
-        {
-            family.blocking = blocking;
-        }
     }
 
     /// Preflight one candidate configuration across every live peer and hold
@@ -2001,6 +2082,9 @@ impl RibManager {
     /// [`Self::outbound_limit_install_usage`] from the apply-time recheck. It
     /// is above `limit` only for a session preparation did not preflight,
     /// which opens a blocking episode here and keeps what it was sent.
+    ///
+    /// A removal that owes a recovery keeps the accounting until the recovery
+    /// commits: a member's group already holds the routes the limit withheld.
     fn install_outbound_limit(
         &mut self,
         peer: PeerId,
@@ -2008,14 +2092,14 @@ impl RibManager {
         limit: Option<NonZeroU32>,
         seeded: usize,
     ) {
-        let previous = self
+        let family = self
             .outbound_prefix_limits
             .get(&peer)
-            .and_then(|limits| limits.family(afi))
-            .and_then(|family| family.limit);
-        if previous == limit {
+            .and_then(|limits| limits.family(afi));
+        if family.and_then(FamilyAdmission::configured_limit) == limit {
             return;
         }
+        let previous = family.and_then(|family| family.limit);
         self.advance_export_settings();
         let grouped = self.grouped_member_of(peer).is_some();
         let incomplete = self.private_unicast_admission_incomplete(peer);
@@ -2028,6 +2112,11 @@ impl RibManager {
             (None, _) => false,
         };
         let skip_recovery = opens_capacity && self.outbound_limit_recovery_unneeded(peer, afi);
+        if limit.is_none() && skip_recovery {
+            self.release_family_admission(peer, afi);
+            report_limit_recovered(peer, afi);
+            return;
+        }
         let over_limit = limit.is_some_and(|limit| seeded > limit.get() as usize);
         // A formerly unlimited grouped member owns no admitted set, so
         // materialize it as the bounded set the limiter now maintains. The
@@ -2102,23 +2191,12 @@ impl RibManager {
         let Some(family) = entry.family_mut(afi) else {
             return;
         };
-        family.limit = limit;
-        family.rebuilding = limit.is_some() && (family.rebuilding || rebuilding);
+        family.limit = limit.or(Some(NonZeroU32::MAX));
+        family.removed = limit.is_none();
+        family.rebuilding |= rebuilding;
         family.blocking = limit.is_some() && (family.blocking || over_limit);
         if let Some(materialized) = materialized {
             entry.replace_grouped_with_checkpoint(materialized, &mut checkpoint);
-        }
-        if limit.is_none() {
-            entry.grouped_clear_with_checkpoint(afi, &mut checkpoint);
-        }
-        // Keep the unlimited fast path exactly as it was: a peer with no
-        // remaining limit owns no admission state at all.
-        if LIMITED_FAMILIES.into_iter().all(|afi| {
-            entry
-                .family(afi)
-                .is_none_or(|family| family.limit.is_none())
-        }) {
-            self.outbound_prefix_limits.remove(&peer);
         }
         if skip_recovery {
             report_limit_recovered(peer, afi);
