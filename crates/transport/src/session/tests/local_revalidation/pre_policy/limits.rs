@@ -1940,6 +1940,83 @@ async fn a_refresh_during_a_replay_keeps_what_the_policy_still_accepts() {
     }
 }
 
+/// Asking for a refresh doesn't transfer the local replay to the peer.
+#[tokio::test(start_paused = true)]
+async fn an_operator_refresh_takes_over_policy_replay_only_when_it_begins() {
+    for (enhanced, begin, timeout) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (true, true, true),
+    ] {
+        let mut f = limited(MaxPrefixAction::Block, 2, deny(&[])).await;
+        negotiate(&mut f.session, enhanced, false);
+        f.announce(ONE).await;
+        f.announce(TWO).await;
+        f.rib_routes();
+        f.install(deny(&[v4(ONE)])).await.unwrap();
+        f.replay(V4).await.unwrap();
+        f.replay(V6).await.unwrap();
+        f.session.answer_route_refresh(V4.0, V4.1, false).unwrap();
+        assert_eq!(f.next_refresh_request().await, Some(V4.0));
+        assert!(owed(&f.session));
+        if begin {
+            f.session.begin_refresh_accounting(V4.0, V4.1);
+        }
+        f.drain().await;
+        assert_eq!(owed(&f.session), begin);
+        let (up, down) = f.rib_routes();
+        assert_eq!(down, [v4(ONE)]);
+        assert_eq!(up.contains(&v4(TWO)), !begin);
+        if begin {
+            f.announce(TWO).await;
+            if timeout {
+                tokio::time::advance(rustbgpd_rib::ERR_REFRESH_TIMEOUT).await;
+                f.session.expire_refresh_accounting_windows().unwrap();
+            } else {
+                f.session.end_refresh_accounting(V4.0, V4.1);
+            }
+            f.finish_sweep().await;
+            assert_eq!(f.retained(ONE), None);
+        }
+        assert!(!owed(&f.session));
+        assert_eq!(f.retained(TWO), Some(true));
+        assert_eq!(f.session.known_unicast_v4, 1);
+    }
+}
+
+#[tokio::test]
+async fn restoring_shutdown_during_replay_allows_a_policy_to_free_a_path() {
+    for first in [1, 2] {
+        let mut f = limited(MaxPrefixAction::Shutdown, 2, deny(&[])).await;
+        f.session.config.peer.paths_limit_receive_max = 1;
+        negotiate(&mut f.session, true, true);
+        let p = v4(ONE);
+        f.announce_path((p, first), 1).await;
+        let old = ImportLimits::from(&f.session.config);
+        set_limits(&mut f.session, |c| {
+            c.max_prefix_action = MaxPrefixAction::Warning;
+        })
+        .await;
+        f.announce_path((p, 3 - first), 2).await;
+        f.drain().await;
+        assert_eq!(f.session.counted_paths(p), 2);
+        let policy = import_chain(vec![PolicyStatement {
+            match_rpki_validation: None,
+            match_med_ge: Some(2),
+            ..deny_invalid_statement(true)
+        }]);
+        f.install(policy.clone()).await.unwrap();
+        f.replay(V4).await.unwrap();
+        f.replay(V6).await.unwrap();
+        roll_back(&mut f, policy, old).await;
+        f.survives(1, "the new policy refuses the extra path");
+        assert_eq!(f.session.counted_paths(p), 1);
+        assert_eq!(f.retained_path(ONE, first), Some(true));
+        assert_eq!(f.retained_path(ONE, 3 - first), Some(false));
+    }
+}
+
 /// Only the newer policy accepts the first route, and the older one returns.
 #[tokio::test]
 async fn a_policy_that_returns_during_its_replay_keeps_the_session() {
