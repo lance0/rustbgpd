@@ -155,6 +155,10 @@ The recipes intentionally expose their direct commands:
   [model of when one neighbor may run](formal/neighbor-run-state/README.md)
   with TLC: enable and disable, prefix-limit stops, BFD and reload rollback.
   It is also optional, requires Java and takes about a minute.
+- `just check-transaction-limits` checks the
+  [neighbor transaction model](formal/neighbor-run-state/README.md#config-transactions)
+  with TLC: prefix-limit stops and restart timers across confirmation, abort,
+  timeout and a refused save. It is optional and requires Java.
 - `just check-config-transaction` checks the
   [config transaction model](formal/config-transaction/README.md) with TLC:
   commit-confirm, the restart journal and failures at any step. It is also
