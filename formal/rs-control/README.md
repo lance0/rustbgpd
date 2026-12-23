@@ -18,7 +18,7 @@ The question is which client of a route server receives a route, with how many p
 
 A "do not announce" for the client always suppresses. Otherwise "announce to no one" suppresses, unless an "announce to" names the client. Otherwise the client receives the route. The largest prepend count for the client applies, or without one the largest count for everybody.
 
-A standard community has two halves of 16 bits, and AS numbers are compared whole. A form exists when the AS numbers inside it fit: with a 4-byte route server, `0:PEER` still works for a 2-byte client. `rs-config-render` uses the same rule. The cookbook says that the standard forms exist only when both AS numbers fit, which would leave `0:PEER` without effect there. rustbgpd acts on it, and the replay shows the difference as `standard-needs-2-byte-route-server`.
+A standard community has two halves of 16 bits, and AS numbers are compared whole. A form exists when the AS numbers inside it fit: with a 4-byte route server, `0:PEER` still works for a 2-byte client. `rs-config-render` uses the same rule. The changed rule `standard-needs-2-byte-route-server` drops every standard form there, and the replay must reject it.
 
 ## Proofs
 

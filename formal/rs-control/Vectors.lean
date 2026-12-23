@@ -110,8 +110,8 @@ def mutate (mutation : Option String) (c : Case) : Option (Nat × Route) :=
     if ⟨0, half c.rs⟩ ∈ c.received.standard then
       run c.rs c.peer { c.received with large := ⟨c.rs, 0, 0⟩ :: c.received.large }
     else spec
-  -- The cookbook read literally: no standard form at all with a 4-byte
-  -- route server, so that `0:PEER` does nothing there.
+  -- No standard form at all with a 4-byte route server, so that `0:PEER`
+  -- does nothing there.
   | some "standard-needs-2-byte-route-server" =>
     if c.rs < 65536 then spec else run c.rs c.peer { c.received with standard := [] }
   -- The largest count applies, whoever it names.
