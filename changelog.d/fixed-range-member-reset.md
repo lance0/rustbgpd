@@ -1,8 +1,8 @@
 ### Fixed
 
 - A config transaction that changes a peer group's session settings, and a
-  `discard_path_attributes` change to the group, now reset the group's live
-  dynamic members by the `[[dynamic_neighbors]]` ranges configured now. Before,
+  `discard_path_attributes` change to the group, now choose the live dynamic
+  members to reset by the `[[dynamic_neighbors]]` ranges configured now. Before,
   only members whose accepting range was still configured unchanged were reset;
   a member of a range that had since been narrowed or split kept its old
   settings, and nothing reported it.
