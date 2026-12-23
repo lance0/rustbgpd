@@ -376,16 +376,19 @@ decides between three cases:
 - *Ordinary deferred registration.* With at least 10,000 routes and
   queued work, the registration is queued. Queued registrations complete
   one at a time when no route batch or primary input is waiting. Input that
-  never pauses cannot hold back a client whose group table is ready and
-  goes out in pages (the paged replay below). After every 64 registration
-  turns that find input queued, the oldest such client registers at the next
-  turn with no route batch open. One client registers per 64 turns, so a
-  large fleet that reconnects under such input still joins slowly.
-  A client whose table goes out in one turn has no such bound, because that
-  turn would hold the queued input. It waits for a turn that finds no input
-  queued. Settings that cause this include Add-Path send, the BGP Roles
+  never pauses cannot hold back a client whose table goes out in pages: a
+  ready group table (the paged replay below) or an Add-Path client's private
+  IPv4 or IPv6 unicast table (the paged Add-Path table below). After every 64
+  registration turns that find input queued, the oldest such client
+  registers at the next turn with no route batch open. One client registers
+  per 64 turns, so a large fleet that reconnects under such input still joins
+  slowly. A client whose table goes out in one turn has no such bound, because
+  that turn would hold the queued input. It waits for a turn that finds no
+  input queued. Settings that cause this include the BGP Roles
   `route_server_client`, `customer` and `peer`, an outbound prefix limit,
-  ORF, ORR, and most families other than IPv4 and IPv6 unicast. A client
+  ORF, ORR, and most families other than IPv4 and IPv6 unicast. An Add-Path
+  client pages its own unicast table when it is otherwise eligible, and
+  sends it in one turn with any of those settings. A client
   that leaves loses its place
   and the next one takes the turn. A new session or export policy is used
   as it stands when the client registers. Tests:

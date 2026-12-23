@@ -1,4 +1,5 @@
 //! A client waiting to join a published group while queued input never pauses.
+use std::cell::{Cell, RefCell};
 use std::future::{Future, poll_fn};
 
 use super::*;
@@ -10,6 +11,69 @@ const BOUND: usize = BEHIND_TURNS_BEFORE_SEAL as usize;
 const INCUMBENT: fn() -> PeerId = || receiver(200);
 
 type Received = mpsc::Receiver<OutboundRouteUpdate>;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ProbeAt {
+    poll: usize,
+    turn: usize,
+    sent: usize,
+    feeding: bool,
+}
+
+#[derive(Debug, Default)]
+struct Probe {
+    turns: usize,
+    marker: Option<ProbeAt>,
+    registered: Vec<Option<ProbeAt>>,
+    first: Vec<Option<ProbeAt>>,
+    end: Vec<Option<ProbeAt>>,
+}
+
+thread_local! {
+    static PROBE_POLL: Cell<usize> = const { Cell::new(0) };
+    static PROBE_TURN: Cell<usize> = const { Cell::new(0) };
+    static PROBE_SENT: Cell<usize> = const { Cell::new(0) };
+    static PROBE_FEEDING: Cell<bool> = const { Cell::new(false) };
+    static PROBE_PEERS: RefCell<Vec<PeerId>> = const { RefCell::new(Vec::new()) };
+    static PROBE_REGISTERED: RefCell<Vec<Option<ProbeAt>>> = const { RefCell::new(Vec::new()) };
+    static PROBE_MARKER: RefCell<Option<Prefix>> = const { RefCell::new(None) };
+    static PROBE_MARKER_AT: RefCell<Option<ProbeAt>> = const { RefCell::new(None) };
+}
+
+fn probe_marker(prefix: Option<Prefix>) {
+    PROBE_MARKER.with(|marker| *marker.borrow_mut() = prefix);
+}
+
+fn probe_turn(manager: &RibManager) {
+    let turn = PROBE_TURN.with(|cell| {
+        let turn = cell.get() + 1;
+        cell.set(turn);
+        turn
+    });
+    let at = ProbeAt {
+        poll: PROBE_POLL.with(Cell::get),
+        turn,
+        sent: PROBE_SENT.with(Cell::get),
+        feeding: PROBE_FEEDING.with(Cell::get),
+    };
+    if let Some(marker) = PROBE_MARKER.with(|marker| *marker.borrow())
+        && manager.loc_rib.get(&marker).is_some()
+        && PROBE_MARKER_AT.with(|seen| seen.borrow().is_none())
+    {
+        PROBE_MARKER_AT.with(|seen| *seen.borrow_mut() = Some(at));
+    }
+    PROBE_PEERS.with(|peers| {
+        let peers = peers.borrow();
+        PROBE_REGISTERED.with(|registered| {
+            let mut registered = registered.borrow_mut();
+            for (index, &peer) in peers.iter().enumerate() {
+                if registered[index].is_none() && manager.outbound_peers.contains_key(&peer) {
+                    registered[index] = Some(at);
+                }
+            }
+        });
+    });
+}
 
 fn peer_up(peer: PeerId, session: u64, per_client: bool) -> (RibUpdate, Received) {
     let (out, rx) = mpsc::channel(256);
@@ -32,6 +96,14 @@ fn peer_up(peer: PeerId, session: u64, per_client: bool) -> (RibUpdate, Received
 /// One published group of `pages` pages with a live member. A later client
 /// of the group waits while input is queued, and can take its table in pages.
 fn published(pages: u16, per_client: bool) -> (RibManager, mpsc::Sender<RibUpdate>, Received) {
+    published_with_role(pages, per_client, None)
+}
+
+fn published_with_role(
+    pages: u16,
+    per_client: bool,
+    role: Option<rustbgpd_wire::BgpRole>,
+) -> (RibManager, mpsc::Sender<RibUpdate>, Received) {
     let (mut manager, tx, _) = fixture(0);
     let rows = pages * u16::try_from(REGISTRATION_PAGE_SIZE).unwrap();
     let routes = (0..rows)
@@ -39,6 +111,13 @@ fn published(pages: u16, per_client: bool) -> (RibManager, mpsc::Sender<RibUpdat
         .collect();
     manager.handle_update(test_routes_received(peer_v4(SOURCE), routes));
     drain_route_chunks(&mut manager);
+    if let Some(role) = role {
+        manager.handle_update(RibUpdate::SetPeerExportContext {
+            peer: INCUMBENT(),
+            session_id: 1,
+            local_role: Some(role),
+        });
+    }
     let (up, incumbent) = peer_up(INCUMBENT(), 1, per_client);
     manager.handle_update(up);
     while manager.first_group_build.is_some() || !manager.pending_initial_registrations.is_empty() {
@@ -156,6 +235,426 @@ async fn feed_joiners(
     })
     .await;
     fed
+}
+
+async fn probe_joiners(
+    (manager, tx, mut incumbent): (RibManager, mpsc::Sender<RibUpdate>, Received),
+    message: fn(usize) -> RibUpdate,
+    clients: Vec<Vec<RibUpdate>>,
+    peers: &[PeerId],
+    receivers: &mut [Received],
+    awaited: usize,
+    messages: usize,
+) -> Probe {
+    let mut manager = manager;
+    manager.actor_turn_check = Some(probe_turn);
+    for update in clients.into_iter().flatten() {
+        tx.try_send(update).unwrap();
+    }
+    PROBE_POLL.set(0);
+    PROBE_TURN.set(0);
+    PROBE_SENT.set(0);
+    PROBE_FEEDING.set(false);
+    PROBE_PEERS.with(|state| *state.borrow_mut() = peers.to_vec());
+    PROBE_REGISTERED.with(|state| *state.borrow_mut() = vec![None; receivers.len()]);
+    PROBE_MARKER_AT.with(|seen| *seen.borrow_mut() = None);
+    let mut first = vec![None; receivers.len()];
+    let mut end = vec![None; receivers.len()];
+    let mut tx = Some(tx);
+    let mut sent = 0;
+    let mut polls = 0;
+    let mut actor = Box::pin(manager.run_actor());
+    poll_fn(|cx| {
+        polls += 1;
+        PROBE_POLL.set(polls);
+        let done = end.iter().flatten().count() == awaited;
+        if let Some(input) = &tx {
+            while sent < messages && !done {
+                if input.try_send(message(sent)).is_ok() {
+                    sent += 1;
+                } else {
+                    break;
+                }
+            }
+            if sent == messages || done {
+                tx = None;
+            }
+        }
+        let feeding = tx.is_some() && sent < messages && !done;
+        PROBE_SENT.set(sent);
+        PROBE_FEEDING.set(feeding);
+        let result = actor.as_mut().poll(cx);
+        PROBE_FEEDING.set(false);
+        let at = ProbeAt {
+            poll: polls,
+            turn: PROBE_TURN.with(Cell::get),
+            sent,
+            feeding,
+        };
+        while incumbent.try_recv().is_ok() {}
+        for (index, rx) in receivers.iter_mut().enumerate() {
+            while let Ok(update) = rx.try_recv() {
+                if first[index].is_none() && !update.announce.is_empty() {
+                    first[index] = Some(at);
+                }
+                if end[index].is_none() && !update.end_of_rib.is_empty() {
+                    end[index] = Some(at);
+                }
+            }
+        }
+        if feeding {
+            cx.waker().wake_by_ref();
+        }
+        result.map(|_| ())
+    })
+    .await;
+    Probe {
+        turns: PROBE_TURN.with(Cell::get),
+        marker: PROBE_MARKER_AT.with(|seen| *seen.borrow()),
+        registered: PROBE_REGISTERED.with(|state| state.borrow().clone()),
+        first,
+        end,
+    }
+}
+
+const MARKER_PREFIX: u16 = 6_000;
+const MARKER_AT: usize = 300;
+
+// Input from another peer, at the same steady rate, carries this unique route.
+fn marker_feed(index: usize) -> RibUpdate {
+    if index == MARKER_AT {
+        test_routes_received(
+            peer_v4(OTHER),
+            vec![route(prefixes(MARKER_PREFIX)[0], OTHER, 100)],
+        )
+    } else {
+        feed(index)
+    }
+}
+
+const V4: (Afi, Safi) = (Afi::Ipv4, Safi::Unicast);
+
+fn add_path_peer_up(peer: PeerId, limit: u32) -> (RibUpdate, Received) {
+    let (out, rx) = mpsc::channel(256);
+    let mut up = test_peer_up(peer, 1, out);
+    let RibUpdate::PeerUp {
+        add_path_send_families,
+        ..
+    } = &mut up
+    else {
+        unreachable!()
+    };
+    *add_path_send_families = add_path_limits([V4], limit);
+    (up, rx)
+}
+
+fn add_path_joiner_case() -> (
+    RibManager,
+    mpsc::Sender<RibUpdate>,
+    Received,
+    Vec<Vec<RibUpdate>>,
+    Received,
+) {
+    let (manager, tx, incumbent) = published(4, false);
+    let (up, rx) = add_path_peer_up(receiver(1), 2);
+    (manager, tx, incumbent, vec![vec![up]], rx)
+}
+
+fn during_feed(at: Option<ProbeAt>) -> bool {
+    at.is_some_and(|at| at.feeding)
+}
+
+// The input changes prefixes the joining client itself announced.
+fn own_feed(index: usize) -> RibUpdate {
+    let slot = u16::try_from(index % 512).unwrap();
+    let pref = 200 + u32::try_from((index / 512) % 200).unwrap();
+    super::super::lifecycle::test_session_routes_received(
+        receiver(1),
+        1,
+        vec![route(prefixes(slot)[0], MEMBER(1), pref)],
+    )
+}
+
+#[tokio::test]
+async fn an_add_path_client_joins_in_pages_while_input_never_pauses() {
+    let (manager, tx, incumbent) = published(4, false);
+    let (up, rx) = peer_up(receiver(1), 1, false);
+    let mut group_rx = [rx];
+    let group = Box::pin(probe_joiners(
+        (manager, tx, incumbent),
+        feed,
+        vec![vec![up]],
+        &[receiver(1)],
+        &mut group_rx,
+        1,
+        20_000,
+    ))
+    .await;
+    let (manager, tx, incumbent, clients, rx) = add_path_joiner_case();
+    let mut add_path_rx = [rx];
+    let add_path = Box::pin(probe_joiners(
+        (manager, tx, incumbent),
+        feed,
+        clients,
+        &[receiver(1)],
+        &mut add_path_rx,
+        1,
+        20_000,
+    ))
+    .await;
+    eprintln!("group={group:?} add_path={add_path:?}");
+    assert!(during_feed(group.registered[0]), "{group:?}");
+    assert!(during_feed(group.first[0]), "{group:?}");
+    assert!(during_feed(group.end[0]), "{group:?}");
+    assert!(during_feed(add_path.registered[0]), "{add_path:?}");
+    assert!(during_feed(add_path.first[0]), "{add_path:?}");
+    assert!(during_feed(add_path.end[0]), "{add_path:?}");
+    let group_turn = group.registered[0].unwrap().turn;
+    let add_path_turn = add_path.registered[0].unwrap().turn;
+    assert!(
+        add_path_turn <= group_turn,
+        "Add-Path registered on turn {add_path_turn}, group on turn {group_turn}: {add_path:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_add_path_client_gets_its_table_while_its_own_prefixes_change() {
+    let (manager, tx, incumbent, clients, rx) = add_path_joiner_case();
+    let mut receivers = [rx];
+    let probe = Box::pin(probe_joiners(
+        (manager, tx, incumbent),
+        own_feed,
+        clients,
+        &[receiver(1)],
+        &mut receivers,
+        1,
+        20_000,
+    ))
+    .await;
+    eprintln!("own_feed={probe:?}");
+    assert!(during_feed(probe.registered[0]), "{probe:?}");
+    assert!(during_feed(probe.first[0]), "{probe:?}");
+    assert!(during_feed(probe.end[0]), "{probe:?}");
+}
+
+#[tokio::test]
+async fn other_peer_input_gets_turns_while_an_add_path_client_joins() {
+    let marker = prefixes(MARKER_PREFIX)[0];
+    probe_marker(Some(marker));
+    let (manager, tx, incumbent, clients, rx) = add_path_joiner_case();
+    let mut receivers = [rx];
+    let probe = Box::pin(probe_joiners(
+        (manager, tx, incumbent),
+        marker_feed,
+        clients,
+        &[receiver(1)],
+        &mut receivers,
+        1,
+        20_000,
+    ))
+    .await;
+    probe_marker(None);
+    eprintln!("other_input={probe:?}");
+    let registered = probe.registered[0].expect("Add-Path client registered");
+    let end = probe.end[0].expect("Add-Path table finished");
+    let marker = probe.marker.expect("other peer's route processed");
+    assert!(marker.feeding, "{probe:?}");
+    assert!(
+        marker.turn >= registered.turn && marker.turn <= end.turn,
+        "route processed outside the join: {probe:?}"
+    );
+    assert!(
+        marker.turn - registered.turn <= BOUND,
+        "route took {} turns after registration: {probe:?}",
+        marker.turn - registered.turn
+    );
+}
+
+#[tokio::test]
+async fn two_add_path_clients_join_in_pages_while_input_never_pauses() {
+    let (manager, tx, incumbent) = published(4, false);
+    let (up1, rx1) = add_path_peer_up(receiver(1), 2);
+    let (up2, rx2) = add_path_peer_up(receiver(2), 2);
+    let mut receivers = [rx1, rx2];
+    let probe = Box::pin(probe_joiners(
+        (manager, tx, incumbent),
+        feed,
+        vec![vec![up1], vec![up2]],
+        &[receiver(1), receiver(2)],
+        &mut receivers,
+        2,
+        20_000,
+    ))
+    .await;
+    eprintln!("two_add_path={probe:?}");
+    for index in 0..2 {
+        assert!(during_feed(probe.registered[index]), "{probe:?}");
+        assert!(during_feed(probe.first[index]), "{probe:?}");
+        assert!(during_feed(probe.end[index]), "{probe:?}");
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum JoinRefusal {
+    Eligible,
+    BelowThreshold,
+    OutboundLimit,
+    OrfPending,
+    RestartSelection,
+}
+
+fn pending_join(kind: JoinRefusal) -> (RibManager, mpsc::Sender<RibUpdate>, PeerId, Received) {
+    use crate::SelectionDeferralConfig;
+    use crate::SelectionDeferralWaiterConfig;
+    use crate::manager::tests::outbound_prefix_limits::{apply, limit_config, prepare};
+
+    let (mut manager, tx, _incumbent) = published(4, false);
+    let peer = receiver(1);
+    let (mut up, rx) = add_path_peer_up(peer, 2);
+    match kind {
+        JoinRefusal::Eligible | JoinRefusal::BelowThreshold => {}
+        JoinRefusal::OutboundLimit => {
+            prepare(
+                &mut manager,
+                1,
+                limit_config(&[(peer, Some(100_000), None)], &[]),
+            )
+            .expect("joiner has no registered admissions yet");
+            apply(&mut manager, 1, true).expect("limit applies");
+        }
+        JoinRefusal::OrfPending => {
+            let RibUpdate::PeerUp {
+                negotiated_orf_recv,
+                ..
+            } = &mut up
+            else {
+                unreachable!()
+            };
+            negotiated_orf_recv.push(V4);
+        }
+        JoinRefusal::RestartSelection => {
+            manager = manager.with_selection_deferral(SelectionDeferralConfig {
+                timeout: Duration::from_secs(30),
+                waiters: vec![SelectionDeferralWaiterConfig {
+                    peer: receiver(9).into(),
+                    families: vec![V4],
+                }],
+            });
+        }
+    }
+    if matches!(kind, JoinRefusal::BelowThreshold) {
+        manager.initial_member_replays.min_routes = None;
+    }
+    tx.try_send(feed(0)).unwrap();
+    manager.handle_update(up);
+    assert!(manager.pending_initial_registrations.contains(&peer));
+    (manager, tx, peer, rx)
+}
+
+#[test]
+fn pending_and_registered_first_table_answers_agree_for_each_refusal() {
+    for (kind, expected) in [
+        (JoinRefusal::Eligible, true),
+        (JoinRefusal::BelowThreshold, false),
+        (JoinRefusal::OutboundLimit, false),
+        (JoinRefusal::OrfPending, false),
+        (JoinRefusal::RestartSelection, false),
+    ] {
+        let (mut manager, _tx, peer, _rx) = pending_join(kind);
+        if matches!(kind, JoinRefusal::BelowThreshold) {
+            assert_eq!(
+                manager.initial_member_replay_min_routes(),
+                crate::manager::INITIAL_DUMP_DEFER_MIN_ROUTES
+            );
+            assert!(manager.loc_rib.len() < 10_000);
+        }
+        let pending = manager
+            .live_sessions
+            .get(&peer)
+            .and_then(|sessions| sessions.last())
+            .expect("waiting registration");
+        assert!(
+            pending.registration_wait_since.is_some(),
+            "{kind:?}: registration was not waiting"
+        );
+        assert_eq!(
+            manager
+                .first_table_page_families(peer, Some(pending))
+                .is_some(),
+            expected,
+            "{kind:?}: pending answer"
+        );
+        assert_eq!(
+            manager.joins_in_pages(peer),
+            expected,
+            "{kind:?}: busy walk"
+        );
+        manager.complete_outbound_registration(peer);
+        assert_eq!(
+            manager.loc_rib.first_table_open(peer),
+            expected,
+            "{kind:?}: scan started"
+        );
+        assert_eq!(
+            manager.first_table_page_families(peer, None).is_some(),
+            expected,
+            "{kind:?}: registered answer"
+        );
+    }
+}
+
+// A client with an outbound limit or an OTC-blocking role sends its table in
+// one turn, so it still waits for steady input to pause.
+#[tokio::test]
+async fn limit_and_role_clients_wait_for_a_pause_in_steady_input() {
+    use rustbgpd_wire::BgpRole;
+
+    for (role, limited) in [
+        (None, true),
+        (Some(BgpRole::Customer), false),
+        (Some(BgpRole::Peer), false),
+        (Some(BgpRole::RouteServerClient), false),
+    ] {
+        let (manager, tx, incumbent) = published_with_role(4, false, role);
+        let peer = receiver(1);
+        let (up, rx) = peer_up(peer, 1, false);
+        let mut client = Vec::new();
+        if let Some(role) = role {
+            client.push(RibUpdate::SetPeerExportContext {
+                peer,
+                session_id: 1,
+                local_role: Some(role),
+            });
+        }
+        let mut manager = manager;
+        if limited {
+            use crate::manager::tests::outbound_prefix_limits::{apply, limit_config, prepare};
+            prepare(
+                &mut manager,
+                1,
+                limit_config(&[(peer, Some(100_000), None)], &[]),
+            )
+            .expect("joiner has no registered admissions yet");
+            apply(&mut manager, 1, true).expect("limit applies");
+        }
+        client.push(up);
+        let mut receivers = [rx];
+        let probe = Box::pin(probe_joiners(
+            (manager, tx, incumbent),
+            feed,
+            vec![client],
+            &[peer],
+            &mut receivers,
+            1,
+            5_000,
+        ))
+        .await;
+        eprintln!("role={role:?} limited={limited}: {probe:?}");
+        assert!(probe.turns > BOUND * 10, "{probe:?}");
+        assert!(!during_feed(probe.registered[0]), "{probe:?}");
+        assert!(!during_feed(probe.first[0]), "{probe:?}");
+        assert!(!during_feed(probe.end[0]), "{probe:?}");
+    }
 }
 
 // The client used to wait for a turn that found no input queued. The number

@@ -800,6 +800,17 @@ impl RibManager {
         if self.outbound_peers.contains_key(&peer) {
             return None;
         }
+        self.pending_group_key(peer, record)
+    }
+
+    /// The staging group a waiting registration will join or create when
+    /// registration installs it, whether or not an earlier session's outbound
+    /// state still names the peer.
+    pub(in crate::manager) fn pending_group_key(
+        &self,
+        peer: PeerId,
+        record: &super::super::LiveSessionRecord,
+    ) -> Option<super::GroupKey> {
         let input = self.update_group_classifier_input(
             peer,
             record.export_policy.as_ref(),

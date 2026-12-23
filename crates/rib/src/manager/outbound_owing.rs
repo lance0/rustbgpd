@@ -1648,7 +1648,20 @@ impl RibManager {
     /// The unicast families of `peer`'s first table. `None` when an ORF or a
     /// restart selection hold keeps one of them back.
     fn first_table_families(&self, peer: PeerId) -> Option<Vec<OwedFamily>> {
-        let sendable = self.peer_sendable_families.get(&peer);
+        self.first_table_families_in(peer, None)
+    }
+
+    /// [`Self::first_table_families`] before registration installs the
+    /// session's peer maps, when `pending` supplies its negotiated families.
+    fn first_table_families_in(
+        &self,
+        peer: PeerId,
+        pending: Option<&super::LiveSessionRecord>,
+    ) -> Option<Vec<OwedFamily>> {
+        let sendable = match pending {
+            Some(record) => Some(record.sendable_families.as_slice()),
+            None => self.peer_sendable_families.get(&peer).map(Vec::as_slice),
+        };
         let mut families = Vec::new();
         for &family in sendable.into_iter().flatten() {
             if family.1 != Safi::Unicast {
@@ -1666,29 +1679,60 @@ impl RibManager {
         Some(families)
     }
 
+    /// The unicast families of `peer`'s private first table when it goes out
+    /// in pages, or `None` when it goes out in one turn. `pending` is the
+    /// record of a waiting registration; its session state is read from the
+    /// record until registration installs the peer maps. In doubt it returns
+    /// `None`, so a busy walk never admits a client that would send its table
+    /// in one turn.
+    pub(super) fn first_table_page_families(
+        &self,
+        peer: PeerId,
+        pending: Option<&super::LiveSessionRecord>,
+    ) -> Option<Vec<OwedFamily>> {
+        let families = self.first_table_families_in(peer, pending)?;
+        if self.loc_rib.len() < self.initial_member_replay_min_routes()
+            || !families.iter().any(|family| {
+                self.add_path_send_max_for_family_in(peer, family.afi_safis()[0], pending) > 0
+            })
+            || self.grouped_member_of(peer).is_some()
+            || pending.is_some_and(|record| self.pending_group_key(peer, record).is_some())
+            || !self.first_table_owing_scope(peer, pending)
+            || self.outbound_prefix_limits.contains_key(&peer)
+            || self.configured_outbound_limit(peer)
+            || self
+                .adj_ribs_out
+                .get(&peer)
+                .is_some_and(|out| !out.is_empty())
+        {
+            return None;
+        }
+        Some(families)
+    }
+
+    /// Whether `peer`'s private first table owes rows after registration.
+    /// A waiting registration has no credit entry yet; registration installs
+    /// it before the table starts.
+    fn first_table_owing_scope(
+        &self,
+        peer: PeerId,
+        pending: Option<&super::LiveSessionRecord>,
+    ) -> bool {
+        !self.outbound_closing
+            && !self.dirty_peers.contains(&peer)
+            && !self.force_outbound_peers.contains(&peer)
+            && (pending.is_some() || self.outbound_credit.contains_key(&peer))
+    }
+
     /// Start `peer`'s first table in pages, in the send of a fresh
     /// registration: owe its unicast families whole, so that every later
     /// change is logged for it, and read their keys from the Loc-RIB a page
     /// at a time ([`Self::take_first_table_page`]). `false` when the table
     /// has to go out in this turn.
     pub(super) fn start_first_table(&mut self, peer: PeerId) -> bool {
-        let Some(families) = self.first_table_families(peer) else {
+        let Some(families) = self.first_table_page_families(peer, None) else {
             return false;
         };
-        if self.loc_rib.len() < self.initial_member_replay_min_routes()
-            || !families
-                .iter()
-                .any(|family| self.add_path_send_max_for_family(peer, family.afi_safis()[0]) > 0)
-            || self.grouped_member_of(peer).is_some()
-            || !self.owing_peer_in_scope(peer)
-            || self.outbound_prefix_limits.contains_key(&peer)
-            || self
-                .adj_ribs_out
-                .get(&peer)
-                .is_some_and(|out| !out.is_empty())
-        {
-            return false;
-        }
         for family in families {
             self.owe_whole_family(peer, family);
         }
