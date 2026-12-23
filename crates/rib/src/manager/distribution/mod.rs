@@ -15031,20 +15031,21 @@ impl RibManager {
                         && !self.selection_partial_caught_up(peer);
                     let evpn_coverage_required =
                         evpn_group_owned || self.has_private_evpn_handoff(peer);
-                    // A grouped force-only resync intentionally re-announces the
-                    // current group table and ignores pass tombstones/deltas. Its
-                    // setters synchronously run an empty distribution pass, so it
-                    // cannot meet a genuine change pass — an all-affected-only
-                    // pass included, since that stages real deltas for
-                    // per-client-best groups. A failed force send is
-                    // also dirty and is valid here: dirty assembly includes the
-                    // tombstones needed to heal subsequent churn.
+                    // A grouped force-only resync re-announces the current group
+                    // table and ignores pass tombstones/deltas. Its setters
+                    // normally run an empty distribution pass at once, but under
+                    // a selection hold the force stays until the release, and a
+                    // changed local route ends the peer's caught-up state. That
+                    // pass then owes withdrawals, which only the admitted keys
+                    // captured before its staging name. A peer whose capture was
+                    // refused is dirty, and dirty assembly reads the tombstones.
                     debug_assert!(
                         member_of.is_none()
                             || !is_force
                             || is_dirty
-                            || (best_changed.is_empty() && all_affected.is_empty()),
-                        "a grouped force-only resync cannot share a nonempty distribution pass"
+                            || (best_changed.is_empty() && all_affected.is_empty())
+                            || self.pending_group_admitted.contains_key(&peer),
+                        "a grouped force-only resync in a change pass needs its admitted keys"
                     );
                     // Dirty and forced resyncs build the peer's whole table: one
                     // whole-table operation, admitted before anything is built,
