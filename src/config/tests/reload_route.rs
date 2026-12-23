@@ -870,6 +870,31 @@ fn sequential_inbound_checks_skip_an_overridden_group() {
     other.discard_path_attributes = Some([9].into());
     next.neighbors[0].peer_group = Some("other".into());
     assert_eq!(sequential_policy_conflict(&own_setting, &next), None);
+    // Spelling out a default changes nothing, nor do the settings of a group
+    // whose policy no session runs.
+    let mut next = prior.clone();
+    deny(&mut next);
+    next.neighbors[0].accept_origin_validation_state = Some(false);
+    next.neighbors[0].discard_path_attributes = Some([].into());
+    assert_eq!(sequential_policy_conflict(&prior, &next), None);
+    let mut unused = prior.clone();
+    for member in &mut unused.neighbors {
+        member.peer_group = None;
+    }
+    let mut next = unused.clone();
+    deny(&mut next);
+    let members = next.peer_groups.get_mut("members").unwrap();
+    members.discard_path_attributes = Some([8].into());
+    assert_eq!(sequential_policy_conflict(&unused, &next), None);
+    // Accepted dynamic members do run it.
+    let range = "[[dynamic_neighbors]]\nprefix = \"192.0.2.0/24\"\npeer_group = \"members\"\n";
+    let dynamic = rs(&format!("{RS_TOML}\n{range}")).dynamic_neighbors;
+    unused.dynamic_neighbors.clone_from(&dynamic);
+    next.dynamic_neighbors = dynamic;
+    assert_eq!(
+        sequential_policy_conflict(&unused, &next),
+        Some("inbound route checks")
+    );
 }
 
 /// A reload applies a neighbor's own limit in place. A transaction rebuilds
@@ -885,6 +910,30 @@ fn a_transaction_counts_each_changed_neighbor_as_a_reset() {
     diff.expect_transaction_resets();
     assert_eq!(diff.session_reset_entries(), 1);
     assert!(!diff.neighbors.changed[0].changes[0].resets_session());
+}
+
+/// A reload keeps the session of a neighbor whose edit resolves to the values
+/// it runs, so the reset count leaves it out.
+#[test]
+fn an_edit_that_resolves_to_the_same_session_is_not_a_reset() {
+    let prior = rs(RS_TOML);
+    let own = |line: &str| format!("remote_asn = 65002\n{line}");
+    for (edit, resets) in [
+        (own("hold_time = 90"), 0),
+        (own("discard_path_attributes = []"), 0),
+        (own("hold_time = 30"), 1),
+    ] {
+        let next = rs(&RS_TOML.replace("remote_asn = 65002", &edit));
+        let diff = diff_config(&prior, &next);
+        assert_eq!(diff.sighup_route, SighupReloadRoute::Generation);
+        assert_eq!(diff.neighbors.changed.len(), 1);
+        let replaced = plan_reload_peer_actions(&prior, &next)
+            .unwrap()
+            .iter()
+            .filter(|action| action.kind == ReloadPeerActionKind::Replace)
+            .count();
+        assert_eq!((diff.session_reset_entries(), replaced), (resets, resets));
+    }
 }
 
 /// The static-neighbor executor refuses to add, delete or edit a neighbor with
@@ -928,7 +977,7 @@ fn group_edit_counts_the_sessions_that_reset() {
             .replace("max_prefixes", "route_server_client = true\nmax_prefixes")
             .replace(
                 "remote_asn = 65002",
-                "remote_asn = 65002\nslow_peer_duration = 23\nhold_time = 90",
+                "remote_asn = 65002\nslow_peer_duration = 23\nmin_hold_time = 10",
             )
     );
     let prior = rs(&base);
@@ -961,12 +1010,14 @@ fn group_edit_counts_the_sessions_that_reset() {
     };
     assert_eq!(count("", ""), (0.into(), 3.into()));
     assert_eq!(count("slow_peer_duration = 73", ""), (1.into(), 3.into()));
+    assert_eq!(count("min_hold_time = 30", ""), (1.into(), 3.into()));
     assert_eq!(
         count("discard_path_attributes = [8]", ""),
         (3.into(), 3.into())
     );
     // The authentication edit resets its own neighbor. On that route a group
-    // edit rebuilds every static member, or none.
+    // edit rebuilds every static member, or none, also one that overrides the
+    // changed field.
     let auth = "ttl_security = true";
     assert_eq!(count("", auth), (1.into(), 4.into()));
     assert_eq!(count("min_hold_time = 30", auth), (3.into(), 4.into()));

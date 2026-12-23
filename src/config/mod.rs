@@ -3801,6 +3801,9 @@ pub struct NeighborChangeSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interface: Option<String>,
     pub changes: Vec<FieldChange>,
+    /// Whether a SIGHUP of the diff ends the session.
+    #[serde(skip)]
+    pub resets_session: bool,
 }
 
 impl ConfigDiff {
@@ -3917,8 +3920,8 @@ impl ConfigDiff {
 
     /// Distinct config entries (static neighbors or dynamic ranges) whose
     /// live session(s) the classifiers say will reset when this diff is
-    /// applied: changed neighbors with at least one session-reset-class
-    /// field edit, plus inheritance-driven impacts that end the session, plus
+    /// applied: changed neighbors that the reload replaces, plus
+    /// inheritance-driven impacts that end the session, plus
     /// rebound interface-only neighbors. Counts config entries, not live TCP
     /// sessions (a dynamic range counts once however many sessions it
     /// currently holds; an unbound interface-only neighbor counts too).
@@ -3927,10 +3930,7 @@ impl ConfigDiff {
             .neighbors
             .changed
             .iter()
-            .filter(|change| {
-                self.applied_by_transaction
-                    || change.changes.iter().any(FieldChange::resets_session)
-            })
+            .filter(|change| self.applied_by_transaction || change.resets_session)
             .map(|change| (change.address.as_str(), change.interface.as_deref()))
             .collect();
         entries.extend(
@@ -6285,10 +6285,14 @@ pub fn diff_config_with(
             .filter_map(|n| {
                 old_map
                     .get(&(n.address.as_str(), n.interface.as_deref()))
-                    .map(|old_n| NeighborChangeSummary {
-                        address: n.address.clone(),
-                        interface: n.interface.clone(),
-                        changes: describe_neighbor_changes(old_n, n),
+                    .map(|old_n| {
+                        let changes = describe_neighbor_changes(old_n, n);
+                        NeighborChangeSummary {
+                            address: n.address.clone(),
+                            interface: n.interface.clone(),
+                            resets_session: changes.iter().any(FieldChange::resets_session),
+                            changes,
+                        }
                     })
             })
             .collect(),
@@ -6441,10 +6445,37 @@ pub fn diff_config_with(
             &reload_new,
         ),
     };
-    if matches!(diff.sighup_route, SighupReloadRoute::Sequential { .. }) {
-        expect_sequential_group_resets(&mut diff, old, &reload_new);
+    match &diff.sighup_route {
+        SighupReloadRoute::Generation => {
+            expect_generation_neighbor_resets(&mut diff, old, &reload_new);
+        }
+        SighupReloadRoute::Sequential { .. } => {
+            expect_sequential_group_resets(&mut diff, old, &reload_new);
+        }
+        SighupReloadRoute::Rejected { .. } => {}
     }
     diff
+}
+
+/// The generation route replaces a changed neighbor only when its resolved
+/// session differs, for example not when it spells out an inherited value.
+fn expect_generation_neighbor_resets(diff: &mut ConfigDiff, old: &Config, new: &Config) {
+    fn by_key(config: &Config) -> HashMap<(&str, Option<&str>), &Neighbor> {
+        let neighbors = config.neighbors.iter();
+        neighbors.map(|n| (neighbor_key(n), n)).collect()
+    }
+    let (before, after) = (by_key(old), by_key(new));
+    let (mut old_stores, mut new_stores) = (ChunkedSetStore::default(), ChunkedSetStore::default());
+    for change in &mut diff.neighbors.changed {
+        let key = (change.address.as_str(), change.interface.as_deref());
+        if let (Some(prior), Some(next)) = (before.get(&key), after.get(&key))
+            && let Ok(prior) = old.resolve_neighbor_for_comparison(prior, old_stores.next_store())
+            && let Ok(next) = new.resolve_neighbor_for_comparison(next, new_stores.next_store())
+        {
+            change.resets_session =
+                resolved_session_change(&prior, &next) == Some(ReloadPeerActionKind::Replace);
+        }
+    }
 }
 
 /// The sequential route applies a group edit to its running members as a
@@ -8442,27 +8473,33 @@ fn inbound_checks_follow_policy(
     shared: bool,
     changed: impl Fn(&String) -> bool,
 ) -> bool {
-    let checks = |neighbor: &Neighbor, group: &PeerGroupConfig| {
+    let empty = PeerGroupConfig::default();
+    // The values a session runs, as `resolve_neighbor` picks them. An accepted
+    // dynamic member has no record of its own.
+    let checks = |neighbor: Option<&Neighbor>, group: &PeerGroupConfig| {
+        let discard = (neighbor.and_then(|n| n.discard_path_attributes.as_ref()))
+            .or(group.discard_path_attributes.as_ref());
+        let accept_origin = (neighbor.and_then(|n| n.accept_origin_validation_state))
+            .or(group.accept_origin_validation_state);
+        let ownership = (neighbor.and_then(|n| n.next_hop_ownership)).or(group.next_hop_ownership);
         (
-            (neighbor.discard_path_attributes.as_ref())
-                .or(group.discard_path_attributes.as_ref())
-                .cloned(),
-            (neighbor.accept_origin_validation_state).or(group.accept_origin_validation_state),
-            neighbor.next_hop_ownership.or(group.next_hop_ownership),
+            normalized_discard_path_attributes(discard).cloned(),
+            accept_origin.unwrap_or(false),
+            ownership,
         )
     };
-    // Accepted dynamic members run the group's own values.
-    let group_early = old.peer_groups.iter().any(|(name, prior)| {
-        (shared || prior.import_policy_chain.iter().any(&changed))
-            && (new.peer_groups.get(name)).is_some_and(|next| {
-                prior.discard_path_attributes != next.discard_path_attributes
-                    || prior.accept_origin_validation_state != next.accept_origin_validation_state
-                    || prior.next_hop_ownership != next.next_hop_ownership
-            })
+    let dynamic_early = old.dynamic_neighbors.iter().any(|range| {
+        let (prior, next) = (
+            old.peer_groups.get(&range.peer_group),
+            new.peer_groups.get(&range.peer_group),
+        );
+        prior.zip(next).is_some_and(|(prior, next)| {
+            (shared || prior.import_policy_chain.iter().any(&changed))
+                && checks(None, prior) != checks(None, next)
+        })
     });
-    let empty = PeerGroupConfig::default();
     let next_by_key: HashMap<_, _> = new.neighbors.iter().map(|n| (neighbor_key(n), n)).collect();
-    group_early
+    dynamic_early
         || old.neighbors.iter().any(|prior| {
             let before = group_or_empty(old, prior, &empty);
             // Removed groups go last, after the neighbor step.
@@ -8477,11 +8514,11 @@ fn inbound_checks_follow_policy(
                 && (before.import_policy != staged.import_policy
                     || before.import_policy_chain != staged.import_policy_chain);
             // A leaving neighbor still runs through the group step.
-            let at_group = checks(prior, staged);
-            (catalog && checks(prior, before) != at_group)
+            let at_group = checks(Some(prior), staged);
+            (catalog && checks(Some(prior), before) != at_group)
                 || ((catalog || group)
                     && next_by_key.get(&neighbor_key(prior)).is_some_and(|next| {
-                        at_group != checks(next, group_or_empty(new, next, &empty))
+                        at_group != checks(Some(next), group_or_empty(new, next, &empty))
                     }))
         })
 }
