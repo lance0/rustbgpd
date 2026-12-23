@@ -543,9 +543,7 @@ fn run_orr_llgr_case(
     let (mut manager, readiness_tx) = readiness_manager();
     let restarting = Ipv4Addr::new(10, 9, 9, 1);
     let steady = Ipv4Addr::new(10, 9, 9, 2);
-    manager
-        .peer_orr_vantage
-        .insert(peer_v4(Ipv4Addr::new(10, 0, 0, 2)), orr_vantage());
+    manager.bind_orr_vantage(peer_v4(Ipv4Addr::new(10, 0, 0, 2)), orr_vantage());
     for feed in [restarting, steady] {
         let peer = peer_v4(feed);
         register_test_peer(&mut manager, peer, 0);
@@ -1191,9 +1189,7 @@ fn llgr_expiry_rebuilds_orr_and_retires_page_cache_under_readiness() {
         let restarting = Ipv4Addr::new(10, 9, 9, 1);
         let steady = Ipv4Addr::new(10, 9, 9, 2);
         if vantage {
-            manager
-                .peer_orr_vantage
-                .insert(peer_v4(Ipv4Addr::new(10, 0, 0, 2)), orr_vantage());
+            manager.bind_orr_vantage(peer_v4(Ipv4Addr::new(10, 0, 0, 2)), orr_vantage());
         }
         for feed in [restarting, steady] {
             let peer = peer_v4(feed);

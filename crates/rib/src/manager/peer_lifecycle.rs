@@ -2565,18 +2565,7 @@ impl RibManager {
                 }
             });
         }
-        // The ORR vantage binding is per-registration: dropping the last
-        // peer bound to a vantage must also drop the vantage's cached
-        // SPF (and re-arm the empty-state early-out). Consuming the
-        // changed set is a defensive no-op here — removing a binding
-        // never alters a surviving vantage's SPF surface (the topology
-        // input is untouched; any topology change already ran through
-        // the `recompute_bgpls_keys` seam) — but if it ever fires, the
-        // affected peers still get their resync.
-        if self.peer_orr_vantage.remove(&peer).is_some() {
-            let changed = self.recompute_orr_owned();
-            self.resync_orr_bound_peers(&changed);
-        }
+        self.unbind_orr_vantage(peer);
         self.peer_add_path_send_limits.remove(&peer);
         self.peer_add_path_send_families.remove(&peer);
         self.peer_per_client_best.remove(&peer);
@@ -3697,21 +3686,7 @@ impl RibManager {
             self.peer_export_encoders.remove(&peer);
         }
         if let Some(vantage) = orr_vantage {
-            if self.orr_rebuild_owed_updates > 0 {
-                // Pay any pending BGP-LS burst rebuild before binding this peer
-                // so the owed resync reaches only already-bound peers and does
-                // not restage or credit-block this peer's initial dump below.
-                self.rebuild_orr_and_resync();
-            }
-            self.peer_orr_vantage.insert(peer, vantage);
-            // The vantage may register after the BGP-LS routes arrived
-            // (no mutation seam would fire), so seed its SPF here. The
-            // changed set is deliberately NOT consumed: it can only name
-            // this vantage when this peer is the first to bind it (other
-            // vantages see an unchanged topology), and this peer's
-            // per-vantage best flows through `send_initial_table` below —
-            // a resync here would double-send the table.
-            self.recompute_orr_owned();
+            self.bind_orr_vantage(peer, vantage);
         }
         self.peer_add_path_send_families
             .insert(peer, add_path_send_families);

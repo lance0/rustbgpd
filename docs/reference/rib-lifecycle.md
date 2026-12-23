@@ -389,14 +389,15 @@ decides between three cases:
   ORF, ORR, and most families other than IPv4 and IPv6 unicast. An Add-Path
   client pages its own IPv4 or IPv6 unicast table when it is otherwise
   eligible, including with a blocking BGP Role, ORR, or per-client best. With
-  ORR, its registration turn also rebuilds the link-state topology and runs
-  one shortest-path calculation for each distinct vantage in use. That grows
-  with the BGP-LS table and the vantages, not with the route table. An
-  Add-Path client waits for a pause with an outbound prefix limit, until its first
-  ROUTE-REFRESH opens its ORF gate, during a restart selection hold, or with
-  any other negotiated family except an empty FlowSpec table. A client that
-  leaves loses its place and the next one takes the turn. A new session or
-  export policy is used as it stands when the client registers. Tests:
+  ORR, its registration turn runs one shortest-path calculation if no other
+  client uses its vantage, and none otherwise. The first ORR client also
+  builds the link-state topology. That work grows with the BGP-LS table, not
+  with the route table or the number of vantages. An Add-Path client waits for
+  a pause with an outbound prefix limit, until its first ROUTE-REFRESH opens
+  its ORF gate, during a restart selection hold, or with any other negotiated
+  family except an empty FlowSpec table. A client that leaves loses its place
+  and the next one takes the turn. A new session or export policy is used as
+  it stands when the client registers. Tests:
   [`join_wait.rs`](../../crates/rib/src/manager/tests/first_group_build/join_wait.rs).
 - *Cold paced build.* A session eligible for the paced build below (with
   at least 10,000 routes in the Loc-RIB) is deferred even when the actor
