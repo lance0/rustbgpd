@@ -57,6 +57,8 @@ pub mod rpki_service;
 pub mod runtime_config_settlement;
 pub mod server;
 #[cfg(test)]
+mod tcp_keepalive_tests;
+#[cfg(test)]
 mod test_support;
 #[cfg(test)]
 mod watch_handoff_tests;

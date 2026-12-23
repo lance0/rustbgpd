@@ -1,5 +1,7 @@
 use std::fmt;
 
+use crate::connection::{CONNECTION_LOST, connection_lost};
+
 pub enum CliError {
     /// Failed to reach the daemon at connect time. `addr` is the endpoint the
     /// CLI actually dialed; `detail` is a short human failure class derived
@@ -55,6 +57,13 @@ impl From<tonic::Status> for CliError {
                 detail: detail.into(),
                 hint,
             };
+        }
+        if connection_lost(&s) {
+            return CliError::Rpc(CONNECTION_LOST.into());
+        }
+        // What a caller made of a lost connection, with its own advice.
+        if s.message().starts_with(CONNECTION_LOST) {
+            return CliError::Rpc(s.message().into());
         }
         // tonic's `Code` Display strings are full sentences ("The system is
         // not in a state required for the operation's execution: ..."), so
