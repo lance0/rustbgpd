@@ -9202,4 +9202,27 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn promote_prefix_to_llgr_stale_drops_no_llgr_and_keeps_ordinary() {
+        let peer = PeerId::from_addr(Ipv4Addr::new(10, 0, 0, 1).into());
+        let mut rib = AdjRibIn::new(peer);
+        let prefix = Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), 24);
+        let key = Prefix::V4(prefix);
+        let ordinary = make_route(prefix, Ipv4Addr::new(10, 0, 0, 1));
+        let mut no_llgr = make_route(prefix, Ipv4Addr::new(10, 0, 0, 1));
+        no_llgr.path_id = 1;
+        no_llgr.attributes = AttrSet::new(vec![PathAttribute::Communities(vec![
+            rustbgpd_wire::COMMUNITY_NO_LLGR,
+        ])]);
+        rib.insert(ordinary);
+        rib.insert(no_llgr);
+        rib.mark_stale((Afi::Ipv4, Safi::Unicast));
+        let mut intern = crate::attr_intern::AttrInternTable::new();
+        assert!(rib.promote_prefix_to_llgr_stale(&key, &mut intern, &mut || {}));
+        let ordinary = rib.get(&key, 0).expect("ordinary route must be promoted");
+        assert!(ordinary.is_llgr_stale);
+        assert!(!ordinary.is_stale);
+        assert!(rib.get(&key, 1).is_none(), "NO_LLGR route must be removed");
+    }
 }
