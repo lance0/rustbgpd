@@ -413,6 +413,7 @@ impl GenerationHarness {
                     description: resolved.label,
                     peer_group: resolved.peer_group,
                     enabled: true,
+                    operator_disabled: false,
                     hold_time: Some(resolved.transport_config.peer.hold_time),
                     max_prefixes: resolved.transport_config.max_prefixes,
                     max_prefix_restart_seconds: resolved.max_prefix_restart_seconds,

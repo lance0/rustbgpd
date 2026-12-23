@@ -236,7 +236,7 @@ pub(super) fn reads_changing_dataset(
 /// The union is retained even if a candidate chain stops referencing a dataset.
 /// Compensation must refresh everyone who could have evaluated either view.
 pub(super) struct DatasetDependent {
-    peer: PeerKey,
+    pub(super) peer: PeerKey,
     import: bool,
     export: bool,
 }
@@ -6930,7 +6930,7 @@ impl PeerManager {
                 if dependent.import
                     && !state
                         .negotiated_session
-                        .is_some_and(|negotiated| negotiated.import_replay_available)
+                        .is_some_and(|negotiated| negotiated.import_data_replay_available)
                 {
                     return Err(format!(
                         "dataset dependent {peer} has no Route Refresh capability"

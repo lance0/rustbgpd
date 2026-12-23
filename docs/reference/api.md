@@ -300,7 +300,7 @@ The API uses gRPC status codes consistently across services:
 | `ALREADY_EXISTS` | A create request targets an existing resource, such as duplicate neighbor creation or an exact-duplicate dynamic-neighbor range |
 | `FAILED_PRECONDITION` | The request is valid but the daemon is not in a state where it can complete it, such as MRT export being disabled or a policy object still being referenced |
 | `DEADLINE_EXCEEDED` | A bounded actor or session read did not complete before its operation deadline; this does not mean the targeted runtime state is absent |
-| `UNAVAILABLE` | A required actor or session task exited, or a required actor, command channel, or persistence queue is unavailable, closed, or back-pressured |
+| `UNAVAILABLE` | A required actor or session task exited, or a required actor, command channel, or persistence queue is unavailable, closed, or back-pressured; or the daemon is starting and has not registered its configured neighbors yet |
 | `UNIMPLEMENTED` | The RPC is reserved in the protobuf but runtime support has not shipped yet, the connected daemon predates the RPC, or a gNMI path or extension is outside the supported subset |
 | `INTERNAL` | An internal daemon actor, metrics encoder, or RIB boundary failed unexpectedly after the request passed validation |
 
@@ -318,7 +318,8 @@ candidate is discarded, so the runtime and TOML remain at their prior state.
 The marker is a retry warning: repeating the request can repeat those transient
 runtime changes even though the reported attempt left no final-state change.
 For a config transaction, those changes are a static neighbor added, deleted
-(its peer receives a Cease) or replaced and then restored, a peer-group
+(its peer receives a Cease) or replaced and then restored, a dynamic peer
+disconnected for a static neighbor that then failed to start, a peer-group
 reshape whose replaced sessions were restored, live policy chains re-evaluated
 and then restored, conditional advertisements installed and then restored, or
 `[[fib_tables]]` written to the kernel and then replaced back. A transaction
@@ -966,7 +967,8 @@ state-changing apply future or restores the token.
   `effective neighbor inheritance impact`. An MD5 or GTSM change that the
   running listener must follow, including a static neighbor added or removed
   with either, reports `listener MD5/GTSM authentication (apply
-  via SIGHUP reload)`.
+  via SIGHUP reload)`. A static neighbor added at the address of a dynamic peer
+  that an operator disabled reports that peer; enable it first.
 - `restart_required_sections`: sections that still require daemon restart.
   For `[global]`, `[rpki]`, `[bmp]` and `[mrt]`, the section token is
   followed by the qualified names of changed fields. Values and redaction
@@ -2238,6 +2240,17 @@ a view that reaches it while registration runs waits for the complete roster,
 within its read deadline, and `GetPolicyStats` sees every configured neighbor
 at once when registration ends. `/readyz` and systemd `READY=1` are reported
 only after the roster is installed.
+
+RPCs that change the saved configuration or act on neighbors are refused in
+that window with retryable `UNAVAILABLE`, and nothing is changed or saved.
+Registration installs settings resolved when the daemon started, so an earlier
+change would not reach the configured neighbors. This covers every mutating
+RPC of `NeighborService`, `PolicyService` and `PeerGroupService`,
+`SetFibTable`, `DeleteFibTable`, gNMI `Set`, and applying, confirming,
+aborting or rolling back a config transaction. Route injection, EVPN runtime
+RPCs, `Shutdown`, `TriggerMrtDump`, and config diffs and plans are served
+throughout. A `SIGHUP` that arrives in the window is handled after
+registration. The refusal is audited as `result="handler_unavailable"`.
 
 A continuation token that names a peer does not outlive it. Once the
 neighbor is removed, any continuation whose token names it returns

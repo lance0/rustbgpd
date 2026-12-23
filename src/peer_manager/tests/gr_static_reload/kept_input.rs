@@ -128,14 +128,16 @@ async fn the_same_reload_without_the_setting_is_refused() {
 
 /// The peer sent two routes that policy refuses, and a dataset change permits
 /// both. A limit leaves room for one, which must not fail the reload: the peer
-/// cannot send the other again.
+/// cannot send the other again. Nor does the change wait for the End-of-RIB of
+/// a peer that came back by graceful restart.
 #[tokio::test]
 async fn a_dataset_reload_past_a_blocking_limit_is_applied() {
     use rustbgpd_wire::{AsPath, AsPathSegment, Ipv4NlriEntry, Ipv4Prefix, Origin, PathAttribute};
     // Only what an accepted-prefix limit withholds is kept.
-    for (limit, listed) in [
-        ("max_prefixes_ipv4_unicast", 2),
-        ("max_prefixes_received_ipv4_unicast", 1),
+    for (limit, listed, restarted) in [
+        ("max_prefixes_ipv4_unicast", 2, false),
+        ("max_prefixes_ipv4_unicast", 2, true),
+        ("max_prefixes_received_ipv4_unicast", 1, false),
     ] {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -170,7 +172,13 @@ async fn a_dataset_reload_past_a_blocking_limit_is_applied() {
             let config = PeerManager::peer_manager_config_from_resolved(resolved, false);
             mgr.add_peer(config, false).await.unwrap();
         }
-        let (mut source, _) = establish_source_with(&mut mgr, graceful_open(SOURCE_ASN)).await;
+        let mut open = graceful_open(SOURCE_ASN);
+        for capability in &mut open.capabilities {
+            if let Capability::GracefulRestart { restart_state, .. } = capability {
+                *restart_state = restarted;
+            }
+        }
+        let (mut source, _) = establish_source_with(&mut mgr, open).await;
         let session = mgr.peers[&key(SOURCE)].session_id();
         let routes = [100, 101].map(|subnet| Ipv4NlriEntry {
             path_id: 0,
@@ -509,5 +517,52 @@ async fn a_failed_reload_that_turns_the_setting_off_keeps_the_routes() {
 async fn an_applied_reload_that_turns_the_setting_off_frees_the_routes() {
     for edit in edits() {
         Box::pin(reload_edit(edit, false, false)).await;
+    }
+}
+
+/// The reload edits the policy of a range and gives the address of one of its
+/// members to a static neighbor, and a later neighbor fails to start. The
+/// ended member has no policy left to put back, and that is no failure.
+#[tokio::test]
+async fn a_failed_reload_over_a_replaced_member_is_undone() {
+    for dataset in [false, true] {
+        let edit = Edit {
+            dataset,
+            dynamic: true,
+            local_revalidation: false,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = edited(dir.path(), edit, false, true);
+        let initial = Config::load_with_diagnostics(path.to_str().unwrap()).unwrap();
+        let (mut mgr, rib, task, _source) = kept_in_both_families(&initial).await;
+
+        let path = edited(dir.path(), edit, true, true);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let text = text.replace("hold_time = 60", "hold_time = 90")
+            + &format!(
+                "[[neighbors]]\naddress = \"{SOURCE}\"\nremote_asn = {SOURCE_ASN}\n\
+                 peer_group = \"edge\"\nadmin_down = true\n\
+                 [[neighbors]]\naddress = \"127.0.0.50\"\nremote_asn = 65050\n"
+            );
+        std::fs::write(&path, text).unwrap();
+        let bindings = &mgr.current_config.policy.dataset_bindings;
+        let mut candidate =
+            Config::load_with_diagnostics_and_staged_datasets(path.to_str().unwrap(), bindings)
+                .unwrap();
+        let datasets = candidate
+            .prepare_staged_datasets(bindings)
+            .prepare_generation(&mgr.current_config, &candidate)
+            .unwrap();
+        assert_eq!(datasets.changed_names().is_empty(), !dataset);
+        let actions = plan_reload_peer_actions(&mgr.current_config, &candidate).unwrap();
+        mgr.fail_next_peer_start = true;
+        let outcome = Box::pin(mgr.apply_reload_generation(candidate, actions, datasets)).await;
+        let ReloadGenerationOutcome::FullyCompensated(message) = outcome else {
+            panic!("dataset={dataset}: {outcome:?}");
+        };
+        assert!(message.error.contains("add 127.0.0.50:"), "{message:?}");
+        assert!(!mgr.peers.contains_key(&key(SOURCE)), "dataset={dataset}");
+        await_loc_rib_count(&rib, 0).await;
+        task.abort();
     }
 }

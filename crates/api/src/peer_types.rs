@@ -940,7 +940,8 @@ impl std::fmt::Display for PolicySnapshotApplyError {
     }
 }
 
-/// A failed [`PeerManagerCommand::ReconfigurePeer`] or
+/// A failed [`PeerManagerCommand::AddPeer`],
+/// [`PeerManagerCommand::ReconfigurePeer`] or
 /// [`PeerManagerCommand::ApplyPeerReshapeSnapshot`], classified by what it
 /// left on the live sessions, so a config transaction can settle without
 /// parsing text.
@@ -949,7 +950,8 @@ pub enum PeerReconfigureError {
     /// Rejected before any session was replaced.
     NoEffect(PeerLifecycleError),
     /// Sessions were replaced and every one was restored; their peers saw
-    /// the reset.
+    /// the reset. A failed add ended the dynamic peer at its address, which
+    /// can connect again.
     FullyCompensated(PeerLifecycleError),
     /// A restore failed: a live session's final state is unknown.
     CompensationAmbiguous(PeerLifecycleError),
@@ -1133,7 +1135,7 @@ pub enum PeerManagerCommand {
         /// Whether to update the live config snapshot.
         sync_config_snapshot: bool,
         /// Reply channel for success/failure.
-        reply: oneshot::Sender<Result<(), PeerLifecycleError>>,
+        reply: oneshot::Sender<Result<(), PeerReconfigureError>>,
     },
     /// Add the configured peers at startup as one operation, in order,
     /// without updating the live config snapshot. Stops at the first
