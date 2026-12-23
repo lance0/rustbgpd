@@ -302,7 +302,6 @@ async fn a_rejected_reload_over_a_live_member_leaves_the_address_to_the_range() 
 /// in between does not lift that.
 #[tokio::test]
 async fn an_abort_over_a_live_member_restores_the_deleted_hold() {
-    use crate::peer_manager::tests::session_crash::SESSION_CRASH_LATCH;
     use rustbgpd_api::peer_types::AdminDownReason;
     for (reason, undo) in [
         (AdminDownReason::Operator, Undo::Abort),
@@ -314,21 +313,16 @@ async fn an_abort_over_a_live_member_restores_the_deleted_hold() {
     ] {
         let before = range_and_static("max_prefixes = 1\nmax_prefix_restart_seconds = 600\n");
         let (mut f, mut socket) = Box::pin(client(&before)).await;
-        let peer = key(SOURCE);
-        match reason {
-            AdminDownReason::Operator => f.mgr.disable_peer(peer.clone(), None).await.unwrap(),
-            AdminDownReason::MaxPrefixLatched => {
-                send_bgp_message(&mut socket, &peer_update([203, 0, 113, 0], None)).await;
-                while !f.mgr.max_prefix_latches.contains_key(&peer) {
-                    let notice = f.mgr.session_notify_rx.recv().await.unwrap();
-                    f.mgr.handle_session_notification(notice).await;
-                }
-            }
-            _ => f
-                .mgr
-                .test_record_session_crashes(&peer, SESSION_CRASH_LATCH),
-        }
-        f.mgr.set_graceful_shutdown(Some(peer), true).await.unwrap();
+        Box::pin(super::deleted_holds::hold(
+            &mut f,
+            &mut socket,
+            Some(reason),
+        ))
+        .await;
+        f.mgr
+            .set_graceful_shutdown(Some(key(SOURCE)), true)
+            .await
+            .unwrap();
         let mut daemon = run(f);
         let (peers, rib_tx) = (daemon.peers.clone(), daemon.rib_tx.clone());
         let member = async {
@@ -616,6 +610,120 @@ async fn a_failed_first_add_reports_the_member_it_replaced() {
             assert!(member.is_some(), "the address is the range's again");
         }
         assert!(daemon.info().await.is_dynamic);
+        daemon.stop();
+    }
+}
+
+/// The first abort ends a drained member and fails. The router comes
+/// back as a new member, and the operator clears that one's drain by address.
+#[tokio::test]
+async fn retried_abort_observes_a_later_clear_by_address() {
+    let mut seen = Vec::new();
+    for set_again in [false, true] {
+        let (mut f, socket) = Box::pin(client(&range_and_static(""))).await;
+        let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        f.mgr.test_command_hook = Some(Arc::new(move |mgr, command| {
+            if matches!(command, PeerManagerCommand::AddPeer { .. })
+                && mgr.peers.get(&key(SOURCE)).is_some_and(|m| m.is_dynamic)
+                && !failed.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                mgr.fail_next_peer_start = true;
+            }
+        }));
+        let mut daemon = run(f);
+        daemon
+            .apply(&range(), "undo", async { true })
+            .await
+            .unwrap();
+        drop(socket);
+        let first = router(&daemon.peers, &daemon.rib_tx).await;
+        Daemon::drain(daemon.peers.clone()).await;
+        Box::pin(daemon.abort("undo")).await.unwrap_err();
+        drop(first);
+        let _second = Client::connect(&daemon.peers).await.expect("a new member");
+        let shown = daemon.info().await.graceful_shutdown_advertise_intent;
+        if set_again {
+            Daemon::drain(daemon.peers.clone()).await;
+        }
+        Daemon::undrain(daemon.peers.clone()).await;
+        let cleared = daemon.info().await;
+        assert!(cleared.is_dynamic && !cleared.graceful_shutdown_advertise_intent);
+        Box::pin(daemon.abort("undo")).await.unwrap();
+        let info = daemon.info().await;
+        assert!(!info.is_dynamic);
+        seen.push((set_again, shown, info.graceful_shutdown_advertise_intent));
+        daemon.stop();
+    }
+    assert!(
+        seen.iter().all(|s| !s.2),
+        "(set again, new member drained, restored drained) {seen:?}"
+    );
+}
+
+/// A member's disable, then its replacement's, is lifted by the
+/// operator before the abort is retried.
+#[tokio::test]
+async fn retried_abort_observes_a_later_enable_by_address() {
+    let (f, socket) = Box::pin(client(&range_and_static(""))).await;
+    let mut daemon = run(f);
+    daemon
+        .apply(&range(), "undo", async { true })
+        .await
+        .unwrap();
+    drop(socket);
+    let _first = router(&daemon.peers, &daemon.rib_tx).await;
+    Daemon::disable(daemon.peers.clone()).await;
+    let abort = daemon
+        .controller
+        .clone()
+        .abort(proto::AbortConfigTransactionRequest {
+            confirm_id: "undo".into(),
+        });
+    with_save(abort, persist(&mut daemon.persist, async { false }))
+        .await
+        .unwrap_err();
+    let second = router(&daemon.peers, &daemon.rib_tx).await;
+    assert!(daemon.info().await.is_dynamic);
+    Daemon::disable(daemon.peers.clone()).await;
+    Daemon::enable(daemon.peers.clone()).await;
+    drop(second);
+    Box::pin(daemon.abort("undo")).await.unwrap();
+    let info = daemon.info().await;
+    assert!(
+        !info.is_dynamic && info.enabled,
+        "restored disabled after a later enable"
+    );
+    daemon.stop();
+}
+
+#[tokio::test]
+async fn enabling_the_member_clears_the_deleted_neighbors_incidents() {
+    use rustbgpd_api::peer_types::AdminDownReason;
+    for reason in [
+        AdminDownReason::MaxPrefixLatched,
+        AdminDownReason::SessionCrashLatched,
+    ] {
+        let before = range_and_static("max_prefixes = 1\nmax_prefix_restart_seconds = 600\n");
+        let (mut f, mut socket) = Box::pin(client(&before)).await;
+        Box::pin(super::deleted_holds::hold(
+            &mut f,
+            &mut socket,
+            Some(reason),
+        ))
+        .await;
+        let mut daemon = run(f);
+        daemon
+            .apply(&range(), "undo", async { true })
+            .await
+            .unwrap();
+        drop(socket);
+        let _member = router(&daemon.peers, &daemon.rib_tx).await;
+        Daemon::enable(daemon.peers.clone()).await;
+        Box::pin(daemon.abort("undo")).await.unwrap();
+        let info = daemon.info().await;
+        assert!(!info.is_dynamic && info.enabled, "{reason:?}");
+        assert_eq!(info.admin_down_reason, None);
+        assert_eq!(info.max_prefix_restart_remaining_millis, None);
         daemon.stop();
     }
 }

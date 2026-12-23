@@ -551,14 +551,21 @@ impl ReplacedMember {
     fn carry_to(&self, config: &mut PeerManagerNeighborConfig) {
         config.restore_graceful_shutdown |= self.drained;
         if self.disabled {
-            config.restore_admin_enabled = Some(false);
-            if let Some(incidents) = &mut config.restore_deleted_incidents
-                && let Some(latch) = &mut incidents.max_prefix_latch
-            {
-                latch.deadline = None;
-                latch.restart_owed = false;
-            }
+            set_saved_admin(config, false);
         }
+    }
+}
+
+/// Apply the same incident rules to a saved deletion as to a live neighbor.
+fn set_saved_admin(config: &mut PeerManagerNeighborConfig, enabled: bool) {
+    config.restore_admin_enabled = Some(enabled);
+    if enabled {
+        config.restore_deleted_incidents = None;
+    } else if let Some(incidents) = &mut config.restore_deleted_incidents
+        && let Some(latch) = &mut incidents.max_prefix_latch
+    {
+        latch.deadline = None;
+        latch.restart_owed = false;
     }
 }
 
@@ -4912,6 +4919,13 @@ impl PeerManager {
             Some(peer) => {
                 if !self.peers.contains_key(&peer) {
                     return Err(SetGshutError::PeerNotFound(peer));
+                }
+                if let Some(prior) = self
+                    .limit_trial
+                    .as_mut()
+                    .and_then(|trial| trial.deleted.get_mut(&peer))
+                {
+                    prior.restore_graceful_shutdown = enabled;
                 }
                 vec![peer]
             }

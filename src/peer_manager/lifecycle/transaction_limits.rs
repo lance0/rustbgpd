@@ -160,7 +160,18 @@ impl PeerManager {
 
     /// An operator's enable or disable owns the neighbor from here on.
     pub(in crate::peer_manager) fn note_trial_admin(&mut self, peer: &PeerKey, enabled: bool) {
-        if enabled || !self.peers.contains_key(peer) {
+        let present = self.peers.contains_key(peer);
+        // A new range member can occupy a deleted neighbor's address. Only
+        // a command that reached a live neighbor supersedes the saved state.
+        if present
+            && let Some(prior) = self
+                .limit_trial
+                .as_mut()
+                .and_then(|trial| trial.deleted.get_mut(peer))
+        {
+            super::set_saved_admin(prior, enabled);
+        }
+        if enabled || !present {
             self.exclude_trial_restart(peer);
         } else {
             self.forfeit_max_prefix_restart(peer);

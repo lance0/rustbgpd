@@ -1077,6 +1077,13 @@ confirmed, or a restart boot-reverts from the retained journal. A gNMI
 `CommitSetRollbackDuration` re-arms the automatic rollback: status returns to
 `PENDING` at the new deadline, and a retry that fails again reports the failed
 status again.
+
+If a dynamic neighbor connects at a deleted static neighbor's address, the
+latest drain, disable or enable you apply there also takes effect when a
+rollback restores the static neighbor. An explicit enable clears its saved
+prefix-limit and session-crash holds. If a failed rollback lifts a prefix-limit
+stop, a later breach counts as a new stop when you retry the rollback.
+
 A rollback that moves import policy restores the prior chains rather than
 applying them as a new edit, so a peer that lost Route Refresh inside the
 confirm window does not block it: that one session is reset (Cease/Administrative
