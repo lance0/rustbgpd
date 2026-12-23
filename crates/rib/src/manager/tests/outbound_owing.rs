@@ -3966,6 +3966,60 @@ fn labeled_add_path_pass_budgets_with_the_family_cap() {
     );
 }
 
+/// A helper page that ends exactly at its last key leaves no recheck behind,
+/// so debt that waits on a latch keeps the ordinary retry interval.
+#[tokio::test(start_paused = true)]
+async fn an_exact_last_helper_page_does_not_shorten_a_latched_retry() {
+    use std::cell::Cell;
+    thread_local! { static TURNS: Cell<usize> = const { Cell::new(0) }; }
+
+    let family = (Afi::BgpLs, Safi::BgpLs);
+    let mut manager = deferral_manager(vec![family], 8).with_owing_theta_floor(1 << 30);
+    let helper = peer_v4(SOURCE);
+    let mut source = up(&mut manager, helper, vec![V4, family]);
+    let peer = peer_v4(Ipv4Addr::new(10, 0, 25, 2));
+    let mut rx = up(&mut manager, peer, vec![V4, family]);
+    send_all(&mut rx);
+    let credit = manager.outbound_credit_handle(peer);
+    let charge = crate::outbound_credit::OutboundCharge::new(&credit, 8);
+    manager.handle_update(RibUpdate::BgpLsRoutesReceived {
+        peer: helper,
+        session_id: 0,
+        announced: vec![make_bgpls_route(SOURCE, 1, 100)],
+        withdrawn: vec![],
+    });
+    drain_route_chunks(&mut manager);
+    send_all(&mut source);
+    drop(charge);
+    let _operation = manager.begin_outbound_operation(peer, 1).unwrap();
+    assert!(manager.owing_latch_pending() && !manager.owing_runnable());
+
+    let rows = u32::try_from(crate::outbound_credit::CHUNK_ROWS).unwrap();
+    manager.helper_stale_exempt.insert(
+        helper,
+        crate::manager::HelperStaleExempt {
+            ended: mpsc::channel(1).0.downgrade(),
+            keys: (0..rows).map(|key| (route_prefix(key), 0).into()).collect(),
+            after: None,
+            settled: false,
+            release_changed: [false; 2],
+            orf_blocked: vec![],
+            gate_blocked: vec![],
+        },
+    );
+    manager.flush_helper_stale_exempt(&HashSet::new());
+    assert!(manager.helper_stale_exempt.is_empty());
+    assert_eq!(manager.helper_retry_after, Some(helper));
+
+    let (_tx, input) = mpsc::channel(1);
+    manager.rx = input;
+    manager.actor_turn_check = Some(|_| TURNS.set(TURNS.get() + 1));
+    let run = Box::pin(manager.run_actor());
+    let waited = tokio::time::timeout(Duration::from_millis(900), run).await;
+    assert!(waited.is_err());
+    assert!(TURNS.get() < 10, "{} turns while only waiting", TURNS.get());
+}
+
 /// Whole-family debt that waits only for the receiver's live operation
 /// latch keeps the resync timer armed, so the latch release drains it
 /// with no other activity. BGP-LS stands for the families whose whole
