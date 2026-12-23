@@ -9,6 +9,8 @@ const FLOW: (Afi, Safi) = (Afi::Ipv4, Safi::FlowSpec);
 enum Window {
     Grace,
     Selection,
+    /// A neighbor that has not returned after a planned restart.
+    Sources,
 }
 
 fn backup(manager: &mut RibManager, family: (Afi, Safi), prefix: Ipv4Prefix, add: bool) {
@@ -76,7 +78,7 @@ fn setup(family: (Afi, Safi), window: Window, deadline: tokio::time::Instant) ->
     // release selection on the helper's first marker. For a late hold the
     // source and helper joined after startup, before the first waiter.
     let waiter = match window {
-        Window::Grace => OBSERVER,
+        Window::Grace | Window::Sources => OBSERVER,
         Window::Selection => WAITER,
     };
     manager = manager.with_selection_deferral(SelectionDeferralConfig {
@@ -95,6 +97,14 @@ fn setup(family: (Afi, Safi), window: Window, deadline: tokio::time::Instant) ->
             }],
             replay_owners: vec![],
         }),
+        Window::Sources => {
+            let start = tokio::time::Instant::now();
+            let missing = SelectionDeferralWaiterConfig {
+                peer: peer_v4(WAITER).into(),
+                families: vec![family],
+            };
+            manager.with_eor_source_wait([missing], start, deadline)
+        }
         Window::Selection => manager,
     }
 }
@@ -128,7 +138,7 @@ fn replacement(family: (Afi, Safi), window: Window, loss: Loss) {
     } else {
         connect_waiter_for(&mut manager, OBSERVER, &[family])
     };
-    if matches!(window, Window::Grace) {
+    if !matches!(window, Window::Selection) {
         assert!(manager.selection_deferred(family));
         manager.handle_update(RibUpdate::EndOfRib {
             peer: peer_v4(OBSERVER),
@@ -136,7 +146,7 @@ fn replacement(family: (Afi, Safi), window: Window, loss: Loss) {
             afi: family.0,
             safi: family.1,
         });
-        assert!(manager.eor_grace_held(peer_v4(OBSERVER), family));
+        assert!(manager.eor_withheld(peer_v4(OBSERVER), family));
         drain_resync_ticks(&mut manager);
     }
     assert!(!manager.selection_deferred(family));
@@ -216,7 +226,7 @@ fn check_return(
     assert_eq!(drain(manager, &mut stale), 0);
     let before_marker = stale;
     match window {
-        Window::Grace => manager.expire_eor_grace(deadline),
+        Window::Grace | Window::Sources => manager.expire_eor_holds(deadline),
         Window::Selection => {
             assert!(manager.selection_deferred(family));
             manager.handle_update(RibUpdate::EndOfRib {
@@ -254,4 +264,15 @@ fn flowspec_grace() {
 fn flowspec_selection() {
     replacement(FLOW, Window::Selection, Loss::WhileAway);
     replacement(FLOW, Window::Selection, Loss::AfterReturn);
+}
+
+#[test]
+fn unicast_awaited_source() {
+    replacement(FAMILY, Window::Sources, Loss::WhileAway);
+    replacement(FAMILY, Window::Sources, Loss::SecondFlap);
+}
+#[test]
+fn flowspec_awaited_source() {
+    replacement(FLOW, Window::Sources, Loss::WhileAway);
+    replacement(FLOW, Window::Sources, Loss::SecondFlap);
 }
