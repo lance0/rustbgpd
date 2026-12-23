@@ -1405,9 +1405,7 @@ impl PeerSession {
         else {
             // The peer will be asked, and that request counts instead: what is
             // kept has not been evaluated with this change.
-            if let Some(store) = &mut self.validation_retention {
-                store.judged = [None, None];
-            }
+            self.forget_judged_inputs();
             return ImportRevalidation::Incomplete;
         };
         store.enqueue(delta);
@@ -1790,7 +1788,23 @@ impl PeerSession {
     pub(super) fn restart_retained_replay(&mut self) {
         if let Some(store) = self.validation_retention.as_mut() {
             store.restart_walks();
-            store.judged = [None, None];
+        }
+        self.forget_judged_inputs();
+    }
+
+    /// A change that may be left to the peer. In an open episode, a path over
+    /// the path limit is still evaluated here, or an outdated result would
+    /// close the session.
+    fn forget_judged_inputs(&mut self) {
+        let holding = self.holds_import_limits();
+        let Some(store) = self.validation_retention.as_mut() else {
+            return;
+        };
+        store.judged = [None, None];
+        for afi in [Afi::Ipv4, Afi::Ipv6] {
+            if holding && !store.capped[family_index(afi)].is_empty() {
+                store.start_walk(afi);
+            }
         }
     }
 

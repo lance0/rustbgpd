@@ -1028,6 +1028,28 @@ async fn a_route_refused_during_a_refresh_leaves_the_received_count() {
     f.survives(1, "the peer only announces the second route");
 }
 
+/// A second path arrives over the path limit during a replay, and then a policy
+/// that only the peer can answer refuses both.
+#[tokio::test]
+async fn a_path_an_older_policy_accepted_does_not_close_the_session() {
+    let mut f = fixture_with(vrps(vec![]), deny_invalid(true), |config| {
+        config.max_prefix_action = MaxPrefixAction::Shutdown;
+        config.peer.paths_limit_receive_max = 1;
+    })
+    .await;
+    negotiate(&mut f.session, true, true);
+    f.announce_path((v4(ONE), 1), 1).await;
+    f.announce_path((v4(TWO), 1), 1).await;
+    // Only the other prefix waits to be evaluated again.
+    let answer = f.session.revalidate_import(&changed_vrps(covering(&[TWO])));
+    assert!(matches!(answer, ImportRevalidation::Local { .. }));
+    f.announce_path((v4(ONE), 2), 1).await;
+    f.install(invalid_or(ONE)).await.unwrap();
+    f.replay(V4).await.unwrap();
+    f.drain().await;
+    f.survives(1, "the policy refuses both paths");
+}
+
 /// An ASPA change is no change for an iBGP peer, which is not told of it.
 #[tokio::test]
 async fn an_aspa_change_does_not_let_a_leak_in_from_an_ibgp_peer() {
@@ -1453,7 +1475,8 @@ struct World {
     enhanced: bool,
     /// It answers no request while the history runs.
     silent: bool,
-    _requests: mpsc::UnboundedReceiver<bytes::Bytes>,
+    /// What the session asks of the peer.
+    requests: mpsc::UnboundedReceiver<bytes::Bytes>,
     rules: Rules,
     table: Vec<VrpEntry>,
     /// What the peer announces.
@@ -1466,7 +1489,6 @@ struct World {
     sending: [Option<Vec<Key>>; 2],
     /// Since when its refresh is open.
     open: [Option<tokio::time::Instant>; 2],
-    blocking: [[bool; 2]; 2],
     /// `retain_pre_policy`. Without it, `local_revalidation` keeps less.
     retain: bool,
     /// Accepted under an older policy until the peer sends them again, in an
@@ -1513,9 +1535,9 @@ impl World {
         negotiated.peer_enhanced_route_refresh = enhanced;
         negotiated.negotiated_families.truncate(families as usize);
         install_test_negotiated_session(&mut f.session, negotiated);
-        // Nobody reads requests: `asked` stands in for them.
         let (writer, requests) = mpsc::unbounded_channel();
         f.session.writer_priority_tx = Some(writer);
+        f.session.writer_refresh_pending = None;
         let silent = rng.below(4) == 0;
         Self {
             f,
@@ -1524,7 +1546,7 @@ impl World {
             refresh,
             enhanced,
             silent,
-            _requests: requests,
+            requests,
             rules,
             table,
             sent: BTreeMap::new(),
@@ -1533,7 +1555,6 @@ impl World {
             asked: [false; 2],
             sending: [None, None],
             open: [None; 2],
-            blocking: [[false; 2]; 2],
             retain,
             left: BTreeSet::new(),
             gone: BTreeSet::new(),
@@ -1650,19 +1671,10 @@ impl World {
                 settle(&mut self.rib, key, Some((med, preference)));
             }
         }
-        // The end of a blocking episode asks for a family that is not kept.
-        for family in 0..2 {
-            let scopes = [
-                [MaxPrefixScope::Ipv4, MaxPrefixScope::Ipv4Received],
-                [MaxPrefixScope::Ipv6, MaxPrefixScope::Ipv6Received],
-            ][family];
-            let blocking = scopes.map(|scope| self.f.session.max_prefix_scope_blocking(scope));
-            let kept = self.f.session.validation_retention.as_ref();
-            let kept = kept.is_some_and(|store| store.holds_family([V4, V6][family].0));
-            let was = std::mem::replace(&mut self.blocking[family], blocking);
-            let ended = was[0] && !blocking[0] || was[1] && !blocking[1];
-            if ended && self.refresh && !kept {
-                self.asked[family] = true;
+        while let Ok(frame) = self.requests.try_recv() {
+            // The type, and the AFI of a ROUTE-REFRESH.
+            if frame[18] == 5 {
+                self.asked[usize::from(frame[20] == 2)] = true;
             }
         }
     }
