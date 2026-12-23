@@ -10968,6 +10968,7 @@ impl RibManager {
         // policy move lands between one member's release pages.
         let mut held_peers = HashMap::new();
         let mut proof_refusals = HashSet::new();
+        let mut anchored = false;
         // Private corrections may add at most the two tables' rows to this
         // turn. Further members take their own walk.
         let mut correction_visits =
@@ -11016,9 +11017,11 @@ impl RibManager {
                         || self.group_ribs[&destination].may_need_rs_fallback(rs)
                 });
             let private = held || self.peer_unexportable.contains_key(&peer);
-            // The first member always moves, so the shared table gets used.
+            // One member that is no fresh join always moves, so the shared
+            // table gets used. Joins alone would be released again below.
+            let first = many_denials && !anchored && !self.reload_joining(peer);
             let recordable = !many_denials
-                || prepared.is_empty()
+                || first
                 || correction_visits
                     .checked_sub(recorded_denials)
                     .is_some_and(|left| {
@@ -11137,6 +11140,11 @@ impl RibManager {
                         receipt.held_list_growth_refused += 1;
                     }
                     prepared.insert(peer, envelopes);
+                    if first {
+                        // After its own corrections, which it never loses.
+                        anchored = true;
+                        correction_visits = correction_visits.saturating_sub(recorded_denials);
+                    }
                 }
                 Err((cause, reason)) => {
                     debug!(%peer, reason, "shared export-policy delivery refused");

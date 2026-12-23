@@ -43,6 +43,11 @@ fn installed(
 ) -> Exchange {
     let ids: Vec<u8> = (1..=clients).collect();
     let mut exchange = Exchange::with_clients(old, &ids, profile);
+    announce(&mut exchange, rows, sources, deny);
+    exchange
+}
+
+fn announce(exchange: &mut Exchange, rows: u16, sources: u8, deny: fn(u16, u8) -> bool) {
     for s in 1..=sources {
         register_test_peer(&mut exchange.manager, source(s), 0);
         let routes = (0..rows).map(|i| {
@@ -54,7 +59,6 @@ fn installed(
         drain_route_chunks(&mut exchange.manager);
         exchange.read();
     }
-    exchange
 }
 
 fn changed(before: &[usize], after: &[usize]) -> usize {
@@ -217,6 +221,98 @@ fn a_few_denied_paths_leave_every_client_sharing() {
             assert_eq!(work.handed_back, 0);
         }
     }
+}
+
+/// The first client's records count too. Its 1,536 leave no room for as many
+/// under the 2,048 rows of both tables.
+#[test]
+fn the_first_client_uses_up_the_limit() {
+    let deny = |i: u16, s: u8| s == 3 || (s == 4 && i.is_multiple_of(2));
+    for profile in [PER_CLIENT_BEST, TRANSPARENT] {
+        let work = reload(profile, 2, 1024, 4, deny, true);
+        assert_eq!(work.steps, [1536, 1536], "{profile:?}");
+    }
+}
+
+/// A client that finished its first table during the build may not be the
+/// only one to move. Listed first, it must leave the room to a client that
+/// was there before, or nobody would use the new table.
+#[test]
+fn a_new_client_does_not_take_the_only_place() {
+    let mut exchange = Exchange::with_clients(&community_chain(OLD), &[], PER_CLIENT_BEST);
+    let join = |exchange: &mut Exchange, n: u8| {
+        let ([control, mut up], feed) = client_up(n, 0, &community_chain(OLD), PER_CLIENT_BEST);
+        let RibUpdate::PeerUp {
+            peer,
+            export_policy,
+            ..
+        } = &mut up
+        else {
+            unreachable!()
+        };
+        // Without a policy, a joining client gets its table in pages.
+        *export_policy = None;
+        exchange.members.push(*peer);
+        exchange.feeds.push(feed);
+        exchange.wire.push(Wire::new());
+        exchange.manager.handle_update(control);
+        exchange.manager.handle_update(up);
+    };
+    for n in 2..=4 {
+        join(&mut exchange, n);
+    }
+    announce(&mut exchange, 1024, 8, |_, s| s > 2);
+    crate::loc_rib::TEST_PAGE_ROWS.set(128);
+    exchange.manager.initial_member_replays.min_routes = Some(1);
+    exchange.manager.first_group_build_min_routes = 1;
+    join(&mut exchange, 1);
+    let joiner = exchange.members.pop().unwrap();
+    assert!(exchange.manager.is_initial_member_replay(joiner));
+    let ready = exchange.members.clone();
+    let policy = denying(NEW, |entry| entry.match_local_pref_ge = Some(DENIED));
+    let (reply, mut response) = oneshot::channel();
+    let members = [&[joiner], &ready[..]].concat();
+    exchange
+        .manager
+        .handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+            replacements: batch_replacements(&members, &policy),
+            reply,
+        });
+    let manager = &mut exchange.manager;
+    assert!(manager.accepted_reload_build() && manager.reload_joining(joiner));
+    let mut full = Wire::new();
+    while manager.is_initial_member_replay(joiner) {
+        manager.wake_initial_member_replay();
+        manager.service_initial_member_replay();
+        read_feed(exchange.feeds.last_mut().unwrap(), &mut full);
+    }
+    assert_eq!(full.len(), 1024);
+    exchange.wire[3] = full;
+    while manager.first_group_build.is_some() {
+        manager.advance_first_group_build();
+    }
+    let pending = response.try_recv().unwrap().unwrap();
+    let handed_back = [joiner, ready[1], ready[2]];
+    assert_eq!(
+        HashSet::from_iter(pending.clone()),
+        HashSet::from(handed_back)
+    );
+    assert_paced_fallbacks_where(
+        &manager.metrics,
+        |job| job == "authoritative_cohort",
+        &[("authoritative_cohort", "ineligible_shape", 3.0)],
+    );
+    while manager.optional_destination_retirement_active() {
+        manager.advance_optional_destination_retirement();
+    }
+    finish_paced_replacements(manager, pending, &policy);
+    assert!(manager.dirty_peers.is_empty());
+    for &member in &members {
+        assert_eq!(records(manager, member).len(), 6 * 1024);
+    }
+    exchange.read();
+    assert_eq!(exchange.wire[0].len(), 1024);
+    assert!(exchange.wire.iter().all(|wire| wire == &exchange.wire[0]));
 }
 
 /// A client that still owes a resync moves and resyncs in the shared turn of
