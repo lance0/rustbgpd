@@ -2304,6 +2304,7 @@ impl PeerManager {
                 },
             ),
         );
+        self.end_trial_disable(&peer_key);
         self.retain_neighbor_counters(&peer_key);
         self.register_session(session_id, &peer_key);
         self.sync_owned_session_metrics(&peer_key).await;
