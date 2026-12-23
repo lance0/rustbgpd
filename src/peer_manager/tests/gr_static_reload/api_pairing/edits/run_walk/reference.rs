@@ -902,7 +902,13 @@ impl World {
         };
         current.staged = None;
         if current.settings == restored {
-            return vec![current];
+            let mut ends = vec![current.clone()];
+            if restored.down && undo != Undo::Failed && trial.stops.contains_key(name) {
+                // Open: whether the countdown of a stop during the change also
+                // ends if the change left this neighbor alone.
+                ends.push(current.without_countdown());
+            }
+            return ends;
         }
         let from = std::mem::replace(&mut current.settings, restored);
         let acted = trial.operator.contains(name);

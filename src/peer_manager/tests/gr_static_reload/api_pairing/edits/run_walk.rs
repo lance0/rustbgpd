@@ -32,7 +32,7 @@ use rustbgpd_wire::{
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 
 const NEIGHBORS: [&str; 4] = ["a", "b", DYNAMIC, PORT];
 /// The interface of the interface-only neighbor, and its index.
@@ -401,7 +401,34 @@ struct Link {
     routes: Arc<AtomicU32>,
     /// The hold time in the daemon's OPEN, 0 until the session is up.
     hold: Arc<AtomicU32>,
+    traffic: Arc<Traffic>,
     task: tokio::task::JoinHandle<()>,
+}
+
+/// Counts the messages of a session at both ends after the daemon's OPEN, to
+/// tell when none is on its way.
+struct Traffic {
+    metrics: BgpMetrics,
+    /// The neighbor in the daemon's metrics.
+    label: String,
+    /// What the daemon had received and sent before.
+    before: Mutex<(u64, u64)>,
+    /// What the client sent or is about to send, and what it received.
+    sent: AtomicU64,
+    received: AtomicU64,
+}
+
+impl Traffic {
+    fn begin(&self) {
+        *self.before.lock().unwrap() = self.metrics.peer_message_totals(&self.label);
+    }
+
+    fn delivered(&self) -> bool {
+        let (received, sent) = self.metrics.peer_message_totals(&self.label);
+        let before = *self.before.lock().unwrap();
+        received >= before.0 + self.sent.load(Ordering::SeqCst)
+            && before.1 + self.received.load(Ordering::SeqCst) >= sent
+    }
 }
 
 fn route(n: u32) -> Ipv4NlriEntry {
@@ -493,13 +520,32 @@ fn update_with_ipv6_next_hop(routes: u32) -> Message {
 }
 
 impl Link {
-    fn connect(peers: &mpsc::Sender<PeerManagerCommand>, address: SocketAddr, routes: u32) -> Self {
+    fn connect(
+        peers: &mpsc::Sender<PeerManagerCommand>,
+        metrics: &BgpMetrics,
+        address: SocketAddr,
+        routes: u32,
+    ) -> Self {
         let (announce, mut announced) = mpsc::unbounded_channel();
+        let label = if address.is_ipv6() {
+            rustbgpd_telemetry::interface_peer_label(INTERFACE.0)
+        } else {
+            address.ip().to_string()
+        };
+        let traffic = Arc::new(Traffic {
+            metrics: metrics.clone(),
+            label,
+            before: Mutex::default(),
+            // OPEN, KEEPALIVE, End-of-RIB and the routes; one KEEPALIVE back.
+            sent: AtomicU64::new(4),
+            received: AtomicU64::new(1),
+        });
         let routes = Arc::new(AtomicU32::new(routes));
         let hold = Arc::new(AtomicU32::new(0));
         let peers = peers.clone();
         let task = tokio::spawn({
             let (routes, hold) = (Arc::clone(&routes), Arc::clone(&hold));
+            let traffic = Arc::clone(&traffic);
             async move {
                 let mut open = graceful_open(SOURCE_ASN);
                 open.hold_time = u16::MAX;
@@ -521,7 +567,9 @@ impl Link {
                         Capability::ExtendedNextHop(vec![next_hop]),
                     ]);
                 }
-                let Some((mut client, theirs)) = Client::dial(&peers, address, open).await else {
+                let opened = || traffic.begin();
+                let dial = Client::dial(&peers, address, open, opened);
+                let Some((mut client, theirs)) = dial.await else {
                     return;
                 };
                 hold.store(theirs.hold_time.into(), Ordering::SeqCst);
@@ -534,6 +582,8 @@ impl Link {
                             Some(Message::RouteRefresh(request))
                                 if request.subtype() == RouteRefreshSubtype::Normal =>
                             {
+                                traffic.sent.fetch_add(3, Ordering::SeqCst);
+                                traffic.received.fetch_add(1, Ordering::SeqCst);
                                 let marker = |subtype| {
                                     let (afi, safi) = (Afi::Ipv4, Safi::Unicast);
                                     Message::RouteRefresh(RouteRefreshMessage::new_with_subtype(afi, safi, subtype))
@@ -542,8 +592,15 @@ impl Link {
                                     && client.send(&current()).await
                                     && client.send(&marker(RouteRefreshSubtype::EoRR)).await
                             }
-                            Some(Message::Keepalive) => client.send(&Message::Keepalive).await,
-                            Some(_) => true,
+                            Some(Message::Keepalive) => {
+                                traffic.sent.fetch_add(1, Ordering::SeqCst);
+                                traffic.received.fetch_add(1, Ordering::SeqCst);
+                                client.send(&Message::Keepalive).await
+                            }
+                            Some(_) => {
+                                traffic.received.fetch_add(1, Ordering::SeqCst);
+                                true
+                            }
                         },
                         again = announced.recv() => match again {
                             Some(()) => client.send(&current()).await,
@@ -557,6 +614,7 @@ impl Link {
             announce,
             routes,
             hold,
+            traffic,
             task,
         }
     }
@@ -620,6 +678,7 @@ impl Tap {
 
 struct Walk {
     daemon: Daemon,
+    metrics: BgpMetrics,
     aggregate: bool,
     tap: Tap,
     calls: Arc<Mutex<VecDeque<ManagerCall>>>,
@@ -692,6 +751,7 @@ impl Walk {
             let config = PeerManager::peer_manager_config_from_resolved(resolved, false);
             mgr.add_peer(config, false).await.unwrap();
         }
+        let metrics = mgr.metrics.clone();
         let (mgr, port) = unnumbered::attach_bound_port(mgr).await;
         let (_, updates) = mpsc::channel(1);
         let daemon = run(Retained {
@@ -707,6 +767,7 @@ impl Walk {
         });
         Self {
             daemon,
+            metrics,
             aggregate,
             tap,
             calls,
@@ -770,11 +831,13 @@ impl Walk {
                 }));
             }
             Event::Connect(routes) if link.is_none() => {
-                self.links.insert(name, Link::connect(&peers, from, routes));
+                let link = Link::connect(&peers, &self.metrics, from, routes);
+                self.links.insert(name, link);
             }
             Event::Announce(routes) => {
                 if let Some(link) = link {
                     link.routes.store(routes, Ordering::SeqCst);
+                    link.traffic.sent.fetch_add(1, Ordering::SeqCst);
                     let _ = link.announce.send(());
                 }
             }
@@ -852,7 +915,8 @@ impl Walk {
             }
             let hold_time = info.hold_time.unwrap();
             if let Some(link) = link
-                && link.hold.load(Ordering::SeqCst) != u32::from(hold_time)
+                && (link.hold.load(Ordering::SeqCst) != u32::from(hold_time)
+                    || !link.traffic.delivered())
             {
                 return None;
             }
@@ -1014,7 +1078,18 @@ impl Walk {
             None => all(before, parts),
             Some((name, event)) => unique((0..=parts.len()).flat_map(|at| {
                 let worlds = then(&all(before.clone(), &parts[..at]), |w| w.event(name, event));
-                all(worlds, &parts[at..])
+                let mut ends = all(worlds, &parts[at..]);
+                if let Event::Connect(routes) = event {
+                    // Its routes can arrive later than the connection.
+                    for later in at..=parts.len() {
+                        let open = |w: World| w.event(name, Event::Connect(0));
+                        let worlds = then(&all(before.clone(), &parts[..at]), open);
+                        let worlds = all(worlds, &parts[at..later]);
+                        let sent = |w: World| w.event(name, Event::Announce(routes));
+                        ends.extend(all(then(&worlds, sent), &parts[later..]));
+                    }
+                }
+                ends
             })),
         };
         result
@@ -1442,10 +1517,12 @@ fn failure(seed: u64, steps: usize) -> Option<String> {
     let aggregate = seed.is_multiple_of(3);
     let (at, mut error) = walk(&history, aggregate, SETTLE).err()?;
     history.truncate(at + 1);
-    let mut shorter = shorten(history, aggregate);
+    let mut shorter = shorten(history.clone(), aggregate);
     if let Err((at, again)) = walk(&shorter, aggregate, SETTLE) {
         shorter.truncate(at + 1);
         error = again;
+    } else {
+        shorter = history;
     }
     let mut report = format!("seed {seed}, step {at}, aggregate {aggregate}:\n");
     for step in &shorter {

@@ -222,15 +222,17 @@ impl Client {
     }
 
     pub(super) async fn connect(peers: &mpsc::Sender<PeerManagerCommand>) -> Option<Self> {
-        let (client, _) = Self::dial(peers, (SOURCE, 40000).into(), open()).await?;
+        let (client, _) = Self::dial(peers, (SOURCE, 40000).into(), open(), || ()).await?;
         Some(client)
     }
 
-    /// Connect as `address`. Also the daemon's OPEN.
+    /// Connect as `address`. Also the daemon's OPEN. `opened` runs when that
+    /// has arrived and nothing is sent yet.
     pub(super) async fn dial(
         peers: &mpsc::Sender<PeerManagerCommand>,
         address: SocketAddr,
         open: OpenMessage,
+        opened: impl FnOnce(),
     ) -> Option<(Self, OpenMessage)> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let socket = TcpStream::connect(listener.local_addr().unwrap());
@@ -250,6 +252,7 @@ impl Client {
         let Some(Message::Open(theirs)) = client.read().await else {
             return None;
         };
+        opened();
         let end_of_rib = UpdateMessage::build(&[], &[], &[], true, false, Ipv4UnicastMode::Body);
         let up = client.send(&Message::Open(open)).await
             && client.send(&Message::Keepalive).await
