@@ -1,0 +1,251 @@
+//! A reload deletes an instance or moves it to another VLAN. Its rows must go
+//! before the probe takes over the new VLANs: after that, the kernel's dump no
+//! longer says which instance they belong to.
+
+use super::*;
+
+const WARNING: &str = "could not be removed from their";
+
+fn instances(rows: &[(u32, u16)]) -> EvpnInstanceTable {
+    let mut table = EvpnInstanceTable::new();
+    for &(n, vlan) in rows {
+        let instance = instance_with_bridge_vlan(n, "br100", vlan, "10.0.0.1");
+        table.insert(instance).unwrap();
+    }
+    table
+}
+
+/// `count` MACs and one flood destination in each VNI.
+fn wanted(vnis: &[u32], count: u32) -> RemoteMacTable {
+    let mut table = RemoteMacTable::builder();
+    for &n in vnis {
+        for mac in 0..count {
+            let entry = entry("10.0.0.2", None);
+            table.insert(vni(n), numbered_mac(mac), entry).unwrap();
+        }
+    }
+    let flood = vnis.iter().map(|&n| (vni(n), [ipa("10.0.0.2")].into()));
+    table.build().with_flood_vteps(flood.collect())
+}
+
+/// An actor that has installed `macs` in the instances `rows`.
+async fn installed(rows: &[(u32, u16)], macs: RemoteMacTable) -> Harness {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    for &(n, _) in rows {
+        h.handle.set_probe(vni(n), InstanceProbe::Ready);
+    }
+    h.intent_tx.send(intent(1, instances(rows), macs)).unwrap();
+    wait_for_generation(&mut h, 1).await;
+    h
+}
+
+fn unicast(h: &InMemoryHandle, n: u32) -> usize {
+    let kernel = h.kernel_snapshot();
+    kernel
+        .iter_fdb()
+        .filter(|((it, _), _)| *it == vni(n))
+        .count()
+}
+
+fn flood(h: &InMemoryHandle, n: u32) -> usize {
+    h.kernel_flood_dsts(vni(n)).len()
+}
+
+/// From the next dump on, no dump or lookup shows the rows of VNI 100, as on a
+/// kernel once its VLAN is not configured any more.
+async fn reload(h: &mut Harness, rows: &[(u32, u16)], macs: RemoteMacTable) {
+    for _ in 0..30 {
+        h.handle.edit_next_dump(|dump| {
+            for n in 0..10 {
+                dump.remove_fdb_in_vlan(vni(100), numbered_mac(n), Some(10));
+            }
+            dump.remove_flood_row(vni(100), ipa("10.0.0.2"));
+        });
+    }
+    let (started, resume) = h.handle.gate_next_snapshot();
+    h.intent_tx.send(intent(2, instances(rows), macs)).unwrap();
+    started.await.unwrap();
+    h.handle.set_remote_fdb_lookup_missing_vni(vni(100), true);
+    resume.send(()).unwrap();
+    wait_for_generation(h, 2).await;
+}
+
+fn warnings(capture: &Capture) -> usize {
+    let lines = capture.lines.lock().unwrap();
+    let warned =
+        |(level, line): &&(_, String)| *level == tracing::Level::WARN && line.contains(WARNING);
+    lines.iter().filter(warned).count()
+}
+
+/// The kernel refuses one delete: once, or each time. The other instance gets
+/// its rows either way, and what is left is not left silently.
+#[tokio::test(start_paused = true)]
+async fn refused_delete_is_tried_again_and_does_not_block_the_reload() {
+    let unicast_row = DataplaneOp::RemoveRemoteFdb {
+        vni: vni(100),
+        mac: numbered_mac(0),
+        vlan: Some(10),
+        dst: Some(ipa("10.0.0.2")),
+        nh_id: None,
+    };
+    let flood_row = DataplaneOp::RemoveFloodFdb {
+        vni: vni(100),
+        dst: ipa("10.0.0.2"),
+    };
+    for refused in [unicast_row, flood_row] {
+        for refusals in [1, 20] {
+            let (capture, _guards) = capture_logs("message");
+            let mut h = installed(&[(100, 10)], wanted(&[100], 3)).await;
+            h.handle.set_probe(vni(200), InstanceProbe::Ready);
+            for _ in 0..refusals {
+                let refused = Some(refused.clone());
+                h.handle.inject_failure_permission_denied(refused);
+            }
+            let started = tokio::time::Instant::now();
+            reload(&mut h, &[(200, 10)], wanted(&[200], 3)).await;
+            assert!(started.elapsed() < Duration::from_secs(2));
+            let left = unicast(&h.handle, 100) + flood(&h.handle, 100);
+            let case = format!("{refused:?}, {refusals} refusals");
+            assert_eq!(left, usize::from(refusals > 1), "{case}");
+            assert_eq!(warnings(&capture), left, "{case}");
+            assert_eq!(unicast(&h.handle, 200), 3, "{case}");
+            h.shutdown().await;
+        }
+    }
+}
+
+/// The same for a VXLAN row that the daemon put back under a bridge row of
+/// unknown origin. That bridge row stays.
+#[tokio::test(start_paused = true)]
+async fn refused_delete_of_a_repaired_self_row_is_tried_again() {
+    for refusals in [1, 20] {
+        let (capture, _guards) = capture_logs("message");
+        let table = || wanted(&[100], 1);
+        let mut h = installed(&[(100, 10)], table()).await;
+        let mut master = extern_learn_row(numbered_mac(0), "10.0.0.2");
+        master.vlan = Some(10);
+        master.dst = None;
+        h.handle.pre_load_fdb(vni(100), master);
+        h.intent_tx
+            .send(intent(2, instances(&[(100, 10)]), table()))
+            .unwrap();
+        wait_for_generation(&mut h, 2).await;
+        let row = |h: &Harness| {
+            let kernel = h.handle.kernel_snapshot();
+            let row = kernel.find_fdb_in_vlan(vni(100), numbered_mac(0), Some(10));
+            row.expect("the bridge row must stay").clone()
+        };
+        assert!(row(&h).is_repaired_self());
+        for _ in 0..refusals {
+            h.handle.inject_failure_permission_denied(None);
+        }
+        let (started, resume) = h.handle.gate_next_snapshot();
+        h.intent_tx
+            .send(intent(3, EvpnInstanceTable::new(), RemoteMacTable::new()))
+            .unwrap();
+        started.await.unwrap();
+        assert_eq!(row(&h).dst.is_some(), refusals > 1);
+        assert_eq!(warnings(&capture), usize::from(refusals > 1));
+        h.handle.clear_injected_failures();
+        resume.send(()).unwrap();
+        h.shutdown().await;
+    }
+}
+
+/// Another program replaced the row of a MAC behind a nexthop group. The row
+/// stays, and the group goes.
+#[tokio::test(start_paused = true)]
+async fn replaced_group_row_releases_the_group() {
+    for learned in [true, false] {
+        let mut table = RemoteMacTable::builder();
+        let entry = skipped_row_nhg_entry("10.0.0.2", "10.0.0.3");
+        table.insert(vni(100), numbered_mac(0), entry).unwrap();
+        let mut h = installed(&[(100, 10)], table.build()).await;
+        assert_eq!(h.handle.nexthop_ops().len(), 3);
+        let mut other = extern_learn_row(numbered_mac(0), "10.9.9.9");
+        other.vlan = Some(10);
+        other.flags.extern_learn = learned;
+        h.handle.pre_load_fdb(vni(100), other);
+        reload(&mut h, &[], RemoteMacTable::new()).await;
+        drain_reports_for(&mut h, 120).await;
+        assert_eq!(h.handle.nexthop_ops().len(), 0);
+        assert_eq!(unicast(&h.handle, 100), 1);
+        h.shutdown().await;
+    }
+}
+
+/// Two instances leave, and the device of the first one doesn't answer.
+#[tokio::test(start_paused = true)]
+async fn silent_instance_does_not_hold_up_another() {
+    let (capture, _guards) = capture_logs("message");
+    let rows = [(100, 10), (200, 20), (300, 30)];
+    let h = installed(&rows, wanted(&[100, 200], 5)).await;
+    h.handle.set_silent_removals(Some((vni(100), false)));
+    let (started, resume) = h.handle.gate_next_snapshot();
+    let sent = tokio::time::Instant::now();
+    h.intent_tx
+        .send(intent(2, instances(&rows[2..]), wanted(&[300], 1)))
+        .unwrap();
+    started.await.unwrap();
+    assert!(sent.elapsed() < Duration::from_secs(8));
+    assert_eq!(unicast(&h.handle, 200) + flood(&h.handle, 200), 0);
+    assert_eq!(unicast(&h.handle, 100), 5);
+    assert_eq!(warnings(&capture), 1);
+    h.handle.set_silent_removals(None);
+    resume.send(()).unwrap();
+    h.shutdown().await;
+}
+
+/// A device that doesn't answer delays a reload by 5 s at most.
+#[tokio::test(start_paused = true)]
+async fn silent_removal_has_a_time_limit() {
+    let h = installed(&[(100, 10), (300, 30)], wanted(&[100], 5)).await;
+    h.handle.set_silent_removals(Some((vni(100), false)));
+    let (started, resume) = h.handle.gate_next_snapshot();
+    let sent = tokio::time::Instant::now();
+    h.intent_tx
+        .send(intent(2, instances(&[(300, 30)]), wanted(&[300], 1)))
+        .unwrap();
+    started.await.unwrap();
+    assert!(sent.elapsed() < Duration::from_secs(6));
+    h.handle.set_silent_removals(None);
+    resume.send(()).unwrap();
+    h.shutdown().await;
+}
+
+/// A stop does not wait for such a device, and the shutdown drain still finds
+/// the rows: no probe has taken over the new VLANs.
+#[tokio::test(start_paused = true)]
+async fn stop_during_a_silent_removal_reaches_the_drain() {
+    let h = installed(&[(100, 10), (300, 30)], wanted(&[100], 5)).await;
+    h.handle.set_silent_removals(Some((vni(100), false)));
+    let dumps = h.handle.snapshot_dump_calls();
+    h.intent_tx
+        .send(intent(2, instances(&[(300, 30)]), wanted(&[300], 1)))
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(h.handle.silent_waits().len(), 1);
+    h.handle.set_silent_removals(None);
+    let (handle, stopped) = (h.handle.clone(), tokio::time::Instant::now());
+    h.shutdown().await;
+    assert!(stopped.elapsed() < Duration::from_secs(1));
+    assert_eq!(handle.snapshot_dump_calls(), dumps + 1);
+    assert_eq!(unicast(&handle, 100) + flood(&handle, 100), 0);
+}
+
+/// A flood row has no VLAN, so it stays while only the VLAN changes.
+#[tokio::test(start_paused = true)]
+async fn vlan_change_keeps_the_flood_row() {
+    let mut h = installed(&[(100, 10)], wanted(&[100], 5)).await;
+    let (started, resume) = h.handle.gate_next_snapshot();
+    h.intent_tx
+        .send(intent(2, instances(&[(100, 20)]), wanted(&[100], 5)))
+        .unwrap();
+    started.await.unwrap();
+    assert_eq!(unicast(&h.handle, 100), 0);
+    assert_eq!(flood(&h.handle, 100), 1);
+    resume.send(()).unwrap();
+    wait_for_generation(&mut h, 2).await;
+    assert_eq!(unicast(&h.handle, 100), 5);
+    h.shutdown().await;
+}

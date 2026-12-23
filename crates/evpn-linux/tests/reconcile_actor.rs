@@ -9258,56 +9258,6 @@ async fn peer_sync_repair_preserves_other_explicit_vlan() {
     );
 }
 
-/// The kernel refuses to delete the row of a deleted instance: once, or each
-/// time. The other instance of that reload is served either way, and a row that
-/// is left keeps its record, so that shutdown can still remove it.
-#[tokio::test(start_paused = true)]
-async fn refused_delete_of_a_moved_instance_does_not_block_the_reload() {
-    for refusals in [1, 3] {
-        let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
-        for n in [100, 200] {
-            h.handle.set_probe(vni(n), InstanceProbe::Ready);
-        }
-        let desired = |n| {
-            let mut macs = RemoteMacTable::builder();
-            macs.insert(vni(n), mac(1), entry("10.0.0.2", None))
-                .unwrap();
-            macs.build()
-        };
-        let first = one_instance_table(instance_with_bridge_vlan(100, "br100", 10, "10.0.0.1"));
-        let second = one_instance_table(instance_with_bridge_vlan(200, "br100", 10, "10.0.0.1"));
-        h.intent_tx.send(intent(1, first, desired(100))).unwrap();
-        wait_for_generation(&mut h, 1).await;
-        let row = |h: &Harness, n| {
-            let kernel = h.handle.kernel_snapshot();
-            kernel.find_fdb_in_vlan(vni(n), mac(1), Some(10)).is_some()
-        };
-        assert!(row(&h, 100));
-        for _ in 0..refusals {
-            let delete = DataplaneOp::RemoveRemoteFdb {
-                vni: vni(100),
-                mac: mac(1),
-                vlan: Some(10),
-                dst: Some(ipa("10.0.0.2")),
-                nh_id: None,
-            };
-            h.handle.inject_failure_permission_denied(Some(delete));
-        }
-        let started = tokio::time::Instant::now();
-        h.intent_tx.send(intent(2, second, desired(200))).unwrap();
-        wait_for_generation(&mut h, 2).await;
-        assert!(started.elapsed() < Duration::from_secs(1));
-        assert!(row(&h, 200), "{refusals} refusals");
-        let handle = h.handle.clone();
-        h.shutdown().await;
-        assert_eq!(
-            handle.kernel_snapshot().iter_fdb().count(),
-            0,
-            "{refusals} refusals"
-        );
-    }
-}
-
 async fn assert_peer_sync_adoption_waits_for_target(unready_probe: bool) {
     for withdraw_while_unresolved in [false, true] {
         let mut h = Harness::spawn(ReconcileActorConfig {
@@ -15131,3 +15081,6 @@ mod silent_cleanup;
 
 #[path = "reconcile_actor/l3_write_recovery.rs"]
 mod l3_write_recovery;
+
+#[path = "reconcile_actor/moved_instance.rs"]
+mod moved_instance;

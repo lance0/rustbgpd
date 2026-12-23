@@ -234,7 +234,14 @@ other order the daemon can no longer match the entries to the instance. It then
 logs `FDB entries of a removed or moved EVPN instance could not be removed`
 and leaves them in the kernel. The same happens without the warning if the
 VLAN is off the port at a daemon restart and returns after the 500-second
-cleanup window.
+cleanup window. Entries that the kernel refuses to delete, or doesn't answer
+about for 5 seconds, are left with the same warning.
+
+If only the VLAN changes, the remote MACs are out of the kernel until the
+daemon has read it again and written them to the new VLAN: a few seconds with
+4,000 MACs. Traffic to them is flooded meanwhile, because the flood
+entries of a VXLAN device with its own VNI stay. On a shared
+(collect-metadata) VXLAN device, the flood entries go and come back too.
 
 Entries of a `bridge_vlan` instance end in `extern_learn` and name the old
 VLAN on the `master` line:

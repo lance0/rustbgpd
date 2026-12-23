@@ -3906,10 +3906,27 @@ async fn l2_moved_instance_leaves_no_rows() {
             )
             .await;
             foreign(&other, "add");
+            let mut monitor = Command::new("bridge")
+                .args(["monitor", "fdb"])
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
             filtering(to);
             let intent = moved_intent(2, &moved_instances(to), *wanted, group);
             actor.intent_tx.send(intent).unwrap();
             let _ = actor.refused(2, "fdb").await;
+            monitor.kill().unwrap();
+            let changes = monitor.wait_with_output().unwrap().stdout;
+            let changes = String::from_utf8_lossy(&changes);
+            assert!(changes.contains("Deleted "), "{case}: {changes}");
+            // The flood row of a device with one VNI doesn't depend on the VLAN.
+            let kept = to
+                .first()
+                .is_some_and(|row| (row.0, row.1) == (100, "brvlan"))
+                && *wanted;
+            let deleted = changes.contains("Deleted 00:00:00:00:00:00");
+            assert_eq!(deleted, !kept, "{case}: {changes}");
             let bridge = to.first().map_or("brvlan", |row| row.1);
             if bridge != "brvlan" {
                 // The configured bridge doesn't have the VXLAN port yet.
@@ -4028,6 +4045,11 @@ async fn l2_deleted_svd_instance_leaves_no_rows() {
         moved_rows() == ["20", "flood", "self"]
     })
     .await;
+    // The port has no VLAN 30, so nothing leads to the rows once it is
+    // configured.
+    let unmapped = moved_instances(&[(200, "brvlan", Some(30))]);
+    actor.intent_tx.send(intent(3, &unmapped)).unwrap();
+    after_refusal("rows are still there", || moved_rows().is_empty()).await;
     actor.stop().await;
     assert_eq!(moved_rows(), [""; 0]);
 }
