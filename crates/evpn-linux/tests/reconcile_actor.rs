@@ -15081,3 +15081,6 @@ mod silent_cleanup;
 
 #[path = "reconcile_actor/l3_write_recovery.rs"]
 mod l3_write_recovery;
+
+#[path = "reconcile_actor/moved_instance.rs"]
+mod moved_instance;

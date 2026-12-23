@@ -325,6 +325,15 @@ Deletes are conservative:
   rustbgpd-owned FDB entries for that instance and mark local learned
   observations stale upward.
 
+*Amended 2026-12-22.* The kernel keeps no VLAN on the VXLAN half of an entry on
+a fixed-VNI device, so the actor needs the instance's bridge and VLAN to
+recognize its own entries. When an intent removes an instance or changes its
+bridge or VLAN, the actor withdraws the old entries before the next probe takes
+over the new VLANs. The flood entries of a fixed-VNI device stay if only the
+VLAN changes: they don't depend on it. After three rounds or 5 seconds without
+progress the reload goes on, the actor warns, and the ownership record stays. A
+shutdown ends the withdrawal at once, before that probe.
+
 ### 7. Shutdown leaves host topology intact and removes owned FDB entries
 
 On daemon shutdown, the dataplane actor attempts a bounded graceful

@@ -225,6 +225,43 @@ lowest RD.
    `vlan 1` row on a VLAN-unaware bridge still blocks the MAC. rustbgpd then
    logs a warning and increments `evpn_foreign_replaces_blocked_total`.
 
+## Remote MACs left in an old bridge VLAN
+
+A reload that deletes an instance, or changes its `bridge` or `bridge_vlan`,
+removes the instance's entries from the old VLAN. Reload the configuration
+first, and take the old VLAN off the bridge or the VXLAN port afterward. In the
+other order the daemon can no longer match the entries to the instance. It then
+logs `FDB entries of a removed or moved EVPN instance could not be removed`
+and leaves them in the kernel. The same happens without the warning if the
+VLAN is off the port at a daemon restart and returns after the 500-second
+cleanup window. Entries that the kernel refuses to delete, or doesn't answer
+about for 5 seconds, are left with the same warning.
+
+If only the VLAN changes, the remote MACs are out of the kernel until the
+daemon has read it again and written them to the new VLAN: a few seconds with
+4,000 MACs. Traffic to them is flooded meanwhile, because the flood
+entries of a VXLAN device with its own VNI stay. On a shared
+(collect-metadata) VXLAN device, the flood entries go and come back too.
+
+Entries of a `bridge_vlan` instance end in `extern_learn` and name the old
+VLAN on the `master` line:
+
+```bash
+bridge fdb show dev vxlan100 | grep extern_learn
+```
+
+Check that no other program manages the device. Then remove the `master` line.
+Remove the `self` line only if the MAC has no `master` line in another VLAN.
+The commands are the same for an entry with `dst` and one with `nhid`; on a
+shared VXLAN device, add `src_vni <vni>` to the second one:
+
+```bash
+bridge fdb del <mac> dev vxlan100 master vlan <old-vlan>
+bridge fdb del <mac> dev vxlan100 self
+```
+
+The next daemon start removes nexthops of rustbgpd that no entry uses any more.
+
 ## IMET missing or not withdrawn
 
 Type 3 IMET is originated at startup for every configured L2VNI and
