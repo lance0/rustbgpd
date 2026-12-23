@@ -2877,47 +2877,57 @@ mod tests {
         rib.await.unwrap();
     }
 
-    #[tokio::test]
-    async fn handle_replace_evpn_instances_updates_effective_table_watch() {
+    fn test_dataplane_handle(
+        spawn: impl Fn() -> tokio::task::JoinHandle<()>,
+    ) -> EvpnDataplaneHandle {
         let initial = Arc::new(local_instance_table(100, Some("br100")));
-        let replacement = Arc::new(local_instance_table_many(&[
-            (100, Some("br100")),
-            (200, Some("br200")),
-        ]));
-        let (evpn_instances_tx, evpn_instances_rx) = watch::channel(initial);
-        let (ip_vrfs_tx, _ip_vrfs_rx) = watch::channel(Arc::new(IpVrfTable::new()));
-        let (bum_enforcement_tx, _bum_rx) = watch::channel(Arc::new(BumEnforcementTable::new()));
-        let (same_esi_bias_tx, _bias_rx) = watch::channel(Arc::new(SameEsiBiasTable::new()));
-        let (_drop_counts_tx, remote_prefix_drop_counts_rx) =
-            watch::channel(Arc::new(RemoteIpPrefixDropCounts::new()));
-
-        let handle = EvpnDataplaneHandle {
+        EvpnDataplaneHandle {
             supervisor_progress: rustbgpd_evpn_linux::worker_progress::WorkerProgress::default()
                 .subscribe(),
             reconciler_progress: rustbgpd_evpn_linux::worker_progress::WorkerProgress::default()
                 .subscribe(),
             shutdown: CancellationToken::new(),
-            supervisor_join: tokio::spawn(async {}),
-            actor_join: tokio::spawn(async {}),
+            supervisor_join: spawn(),
+            actor_join: spawn(),
             local_mac_rx: None,
             local_host_reader: None,
             _report_tx: broadcast::channel(1).0,
             status_reports: None,
             svi_reports: None,
-            bum_enforcement_tx,
-            same_esi_bias_tx,
-            evpn_instances_tx,
-            ip_vrfs_tx,
-            remote_prefix_drop_counts_rx,
+            bum_enforcement_tx: watch::channel(Arc::new(BumEnforcementTable::new())).0,
+            same_esi_bias_tx: watch::channel(Arc::new(SameEsiBiasTable::new())).0,
+            evpn_instances_tx: watch::channel(initial).0,
+            ip_vrfs_tx: watch::channel(Arc::new(IpVrfTable::new())).0,
+            remote_prefix_drop_counts_rx: watch::channel(Arc::new(RemoteIpPrefixDropCounts::new()))
+                .1,
             l2_remote_route_drop_counts_rx: watch::channel(
                 Arc::new(L2RemoteRouteDropCounts::new()),
             )
             .1,
-        };
+        }
+    }
 
+    #[tokio::test]
+    async fn handle_replace_evpn_instances_updates_effective_table_watch() {
+        let handle = test_dataplane_handle(|| tokio::spawn(async {}));
+        let evpn_instances_rx = handle.evpn_instances_tx.subscribe();
+        let replacement = Arc::new(local_instance_table_many(&[
+            (100, Some("br100")),
+            (200, Some("br200")),
+        ]));
         assert!(handle.replace_evpn_instances(replacement));
         assert_eq!(evpn_instances_rx.borrow().len(), 2);
         handle.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_wait_is_bounded_when_dataplane_tasks_are_stuck() {
+        let handle = test_dataplane_handle(|| tokio::spawn(std::future::pending()));
+        let observed = handle.shutdown.clone();
+        tokio::time::timeout(Duration::from_secs(11), handle.shutdown())
+            .await
+            .expect("shutdown must return within its bounded wait when tasks never exit");
+        assert!(observed.is_cancelled());
     }
 
     #[tokio::test]
@@ -5137,6 +5147,10 @@ mod tests {
         );
 
         h.shutdown().await;
+        assert!(
+            !dp_handle.kernel_has_fdb(vni(100), MacAddress::new([1; 6])),
+            "shutdown must drain the owned remote FDB row before returning"
+        );
     }
 
     #[tokio::test]

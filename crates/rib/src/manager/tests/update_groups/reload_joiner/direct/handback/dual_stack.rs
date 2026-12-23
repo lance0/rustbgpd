@@ -233,17 +233,18 @@ async fn limit_recovery_after_refused_page_preserves_ipv6_withdrawal() {
     assert!(m.peer_has_outbound_limit_recovery(peer));
     assert!(!m.drain_outbound_limit_recovery());
     block_resync(&mut m, peer);
+    assert!(m.peer_has_outbound_limit_recovery(peer));
+    // The one resync withdraws the IPv6 route and sends every IPv4 route the
+    // client still lacks, so nothing is left for a recovery to send.
     settle(&mut m, &mut feeds);
     assert!(!feeds[0].wire.contains_key(&old));
-    assert!(m.peer_has_outbound_limit_recovery(peer));
+    assert_eq!(feeds[0].wire, want);
+    assert!(!m.peer_has_outbound_limit_recovery(peer));
+    assert!(!m.outbound_prefix_limits.contains_key(&peer));
     feeds[0].sent = [0; 3];
     m.resync_dirty_peers_bounded();
     feeds[0].read();
-    m.resync_dirty_peers_bounded();
-    feeds[0].read();
-    assert_eq!(feeds[0].sent, [(N + 600) as usize, 0, 0]);
-    assert!(!m.peer_has_outbound_limit_recovery(peer));
-    assert_eq!(feeds[0].wire, want);
+    assert_eq!(feeds[0].sent, [0; 3]);
 }
 
 #[tokio::test(start_paused = true)]

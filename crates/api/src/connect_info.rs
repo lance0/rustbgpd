@@ -104,6 +104,14 @@ impl RustbgpdTcpStream {
             info,
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn nodelay(&self) -> io::Result<bool> {
+        match &self.inner {
+            RustbgpdTcpStreamInner::Plain(s) => s.nodelay(),
+            RustbgpdTcpStreamInner::Tls(s) => s.get_ref().0.nodelay(),
+        }
+    }
 }
 
 impl Connected for RustbgpdTcpStream {
