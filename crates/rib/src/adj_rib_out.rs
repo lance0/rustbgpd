@@ -3970,28 +3970,26 @@ mod tests {
         (moves, late_body_move)
     }
 
-    /// Rows per receiver through which one EVPN insert moves at most 2 MiB.
-    /// The original full-key index approached that limit at 28,672 entries
-    /// per shard. Keep the same load and bound for the compact index.
+    /// Keep the same load as the full-key index, with half the growth budget.
     const EVPN_BOUNDED_ROWS: u32 = 900_000;
 
     /// All private receivers of a family hold about the same rows, so they
     /// grow inside the same inbound message: what one insert moves is paid
     /// once per receiver in one RIB turn. One receiver's EVPN table filling
-    /// to `EVPN_BOUNDED_ROWS` rows never moves more than 2 MiB of stored
+    /// to `EVPN_BOUNDED_ROWS` rows never moves more than 1 MiB of stored
     /// entries in one insert, and no slab segment reallocates once the
     /// first is full.
     /// Red proof: routes stored inline in the hash table move 5.96 MB at
     /// 28,672 rows, 11.9 MB at 57,344 and 23.9 MB at 114,688.
     #[test]
-    fn evpn_growth_moves_at_most_two_mebibytes_per_insert() {
+    fn evpn_growth_moves_at_most_one_mebibyte_per_insert() {
         let (moves, late_body_move) = evpn_growth_moves(EVPN_BOUNDED_ROWS);
         for (rows, bytes) in moves.iter().filter(|(_, bytes)| *bytes >= 1 << 20) {
             println!("EVPN_GROWTH rows={rows} moved_bytes={bytes}");
         }
         let worst = moves.iter().max_by_key(|(_, bytes)| *bytes).unwrap();
         assert!(
-            worst.1 <= 2 << 20,
+            worst.1 <= 1 << 20,
             "the insert after {} rows moved {} bytes of stored EVPN entries",
             worst.0,
             worst.1
@@ -4198,7 +4196,7 @@ mod tests {
                 "the reserve of {additional} after {rows} rows moved {slab} bytes of routes"
             );
             if self.rib.evpn_index.shards().len() != tables {
-                assert!(index <= 2 << 20, "the index split moved {index} bytes");
+                assert!(index <= 1 << 20, "the index split moved {index} bytes");
             }
             assert!(slab + index == 0 || checkpoints > 0, "an unpaced move");
             self.covered = additional;
@@ -4206,7 +4204,7 @@ mod tests {
         }
 
         /// Insert `count` routes that are new to the table. No insert
-        /// moves more than 2 MiB, and one the last reserve covers moves no
+        /// moves more than 1 MiB, and one the last reserve covers moves no
         /// route and does not split the index.
         fn insert_new(&mut self, count: usize) {
             for _ in 0..count {
@@ -4216,7 +4214,7 @@ mod tests {
                 self.next += 1;
                 let (slab, index) = self.moved(|rib| rib.insert_evpn(route));
                 assert!(
-                    slab + index <= 2 << 20,
+                    slab + index <= 1 << 20,
                     "the insert after {rows} rows moved {slab} bytes of routes and {index} of index"
                 );
                 if self.covered > 0 {

@@ -19,7 +19,10 @@ impl Fingerprint {
     pub(crate) fn of(key: &EvpnRouteKey) -> Self {
         let bytes = hash_of(key).to_ne_bytes();
         let (halves, _) = bytes.as_chunks::<4>();
-        Self(u32::from_ne_bytes(halves[0]) ^ u32::from_ne_bytes(halves[1]))
+        let word = u32::from_ne_bytes(halves[0]) ^ u32::from_ne_bytes(halves[1]);
+        #[cfg(test)]
+        let word = word & collisions::MASK.get();
+        Self(word)
     }
 
     // As in rehash_entry, hash only the stored word. On 64-bit targets Fx
@@ -104,6 +107,9 @@ impl EvpnIndex {
         Some(entry.remove().0.1)
     }
 }
+
+#[cfg(test)]
+mod collisions;
 
 #[cfg(test)]
 mod tests {
