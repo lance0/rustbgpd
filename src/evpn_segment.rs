@@ -8395,24 +8395,28 @@ mod tests {
         prepare_segment_startup(&runtime, &mut state, false);
         run_election_for_routes(&runtime, &mut state, &[], &mut pending).await;
         let routes = injected.lock().await;
+        let kinds: Vec<u8> = routes.iter().map(|r| r.route.route_type()).collect();
+        let type4 = routes
+            .iter()
+            .position(|r| matches!(r.route, EvpnRoute::Es(_)))
+            .unwrap_or_else(|| panic!("missing Type 4 ES route: {kinds:?}"));
+        let ead_es = routes
+            .iter()
+            .position(|r| matches!(r.route, EvpnRoute::EadPerEs(_)))
+            .unwrap_or_else(|| panic!("missing EAD-per-ES route: {kinds:?}"));
+        let first_evi = routes
+            .iter()
+            .position(|r| matches!(r.route, EvpnRoute::EadPerEvi(_)))
+            .unwrap_or_else(|| panic!("DF election must advertise EAD-per-EVI: {kinds:?}"));
         assert!(
-            routes.iter().any(|r| matches!(r.route, EvpnRoute::Es(_))),
-            "Type 4 ES route must precede DF roles: {:?}",
-            routes
-                .iter()
-                .map(|r| r.route.route_type())
-                .collect::<Vec<_>>()
+            type4 < first_evi,
+            "Type 4 ES route must precede the first EAD-per-EVI: {kinds:?}"
         );
         assert!(
-            routes
-                .iter()
-                .any(|r| matches!(r.route, EvpnRoute::EadPerEs(_))),
-            "EAD-per-ES must precede DF roles: {:?}",
-            routes
-                .iter()
-                .map(|r| r.route.route_type())
-                .collect::<Vec<_>>()
+            ead_es < first_evi,
+            "EAD-per-ES must precede the first EAD-per-EVI: {kinds:?}"
         );
+        assert_eq!(state.last_roles.get(&vni(100)), Some(&DfRole::Df));
         recorder.abort();
     }
 }
