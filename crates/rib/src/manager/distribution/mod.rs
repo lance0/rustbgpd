@@ -10252,7 +10252,8 @@ impl RibManager {
                 source,
                 destination,
                 &mut members,
-                handback.then_some((&mut residual, &mut unused)),
+                matches!(mode, ResidualMode::DeferChanged).then_some((&mut residual, &mut unused)),
+                handback,
                 receipt,
             ) {
                 n_shared_members += members.len();
@@ -10671,6 +10672,7 @@ impl RibManager {
         destination: usize,
         members: &mut Vec<PeerId>,
         handback: Option<(&mut Vec<PeerId>, &mut Vec<usize>)>,
+        planned_handback: bool,
         receipt: &mut AuthoritativeTransitionReceipt,
     ) -> bool {
         self.replacement_checkpoint(false);
@@ -10934,10 +10936,21 @@ impl RibManager {
             })
             .unwrap_or_default();
         receipt.tombstones += source_tombstones.len();
+        // Each member also records every denied path in this turn. That counts
+        // once it outgrows the rows the member's own walk would visit; below
+        // that, handing the member back costs more than it saves, and so it
+        // does while all records together fit a page. Only a per-client-best
+        // table can deny more paths than it has routes.
+        let recorded_denials = inventory.denied_paths();
+        let many_denials = handback.is_some()
+            && recorded_denials > self.loc_rib.len()
+            && recorded_denials.saturating_mul(members.len())
+                > crate::loc_rib::REGISTRATION_PAGE_SIZE;
+        let handback = handback.filter(|_| planned_handback || many_denials);
         // Without handback, move lagging members and resync them here.
-        // With handback, the caller already set them aside before the ensure.
+        // With a planned one, the caller already set them aside.
         let mut lagging = HashSet::new();
-        if handback.is_none() {
+        if !planned_handback {
             lagging.extend(members.iter().copied().filter(|&peer| {
                 self.replacement_checkpoint(false);
                 self.policy_member_lagging(peer)
@@ -10955,6 +10968,7 @@ impl RibManager {
         // policy move lands between one member's release pages.
         let mut held_peers = HashMap::new();
         let mut proof_refusals = HashSet::new();
+        let mut anchored = false;
         // Private corrections may add at most the two tables' rows to this
         // turn. Further members take their own walk.
         let mut correction_visits =
@@ -10985,6 +10999,10 @@ impl RibManager {
                 self.enroll_held_policy_move(peer, mask);
             }
             if lagging.contains(&peer) {
+                if handback.is_some() {
+                    let cause = PacedFallbackCause::AlreadyDirty;
+                    self.note_paced_fallback(PacedJob::AuthoritativeCohort, cause, peer);
+                }
                 continue;
             }
             // The held projection and the reserved-refusal clear read the raw
@@ -10999,7 +11017,18 @@ impl RibManager {
                         || self.group_ribs[&destination].may_need_rs_fallback(rs)
                 });
             let private = held || self.peer_unexportable.contains_key(&peer);
-            let corrected = ranked_fallback.is_none_or(|rs| {
+            // One member that is no fresh join always moves, so the shared
+            // table gets used. Joins alone would be released again below.
+            let first = many_denials && !anchored && !self.reload_joining(peer);
+            let recordable = !many_denials
+                || first
+                || correction_visits
+                    .checked_sub(recorded_denials)
+                    .is_some_and(|left| {
+                        correction_visits = left;
+                        true
+                    });
+            let corrected = ranked_fallback.filter(|_| recordable).is_none_or(|rs| {
                 let (old, new) = (&self.group_ribs[&source], &self.group_ribs[&destination]);
                 let Some(left) = new
                     .rs_change_visits(old, rs)
@@ -11017,7 +11046,8 @@ impl RibManager {
                 supplement.withdraw.extend(changes.withdraw);
                 true
             });
-            let ruled_refusal = !corrected
+            let ruled_refusal = !recordable
+                || !corrected
                 || (!inventory.classes.is_empty()
                     && self.peer_rs_control.contains_key(&peer)
                     && private);
@@ -11039,10 +11069,17 @@ impl RibManager {
             };
             receipt.emits_attempted += 1;
             let mut result = if ruled_refusal {
-                Err((
-                    PacedFallbackCause::RsControlMember,
-                    "rs-control member needs individual delivery for fallback, hold or refusal",
-                ))
+                Err(if recordable {
+                    (
+                        PacedFallbackCause::RsControlMember,
+                        "rs-control member needs individual delivery for fallback, hold or refusal",
+                    )
+                } else {
+                    (
+                        PacedFallbackCause::IneligibleShape,
+                        "the turn records no further member's denied paths",
+                    )
+                })
             } else {
                 self.prepare_batched_member_envelopes(
                     peer,
@@ -11103,6 +11140,11 @@ impl RibManager {
                         receipt.held_list_growth_refused += 1;
                     }
                     prepared.insert(peer, envelopes);
+                    if first {
+                        // After its own corrections, which it never loses.
+                        anchored = true;
+                        correction_visits = correction_visits.saturating_sub(recorded_denials);
+                    }
                 }
                 Err((cause, reason)) => {
                     debug!(%peer, reason, "shared export-policy delivery refused");
@@ -11124,6 +11166,7 @@ impl RibManager {
         if let Some((residual, unused)) = handback
             && prepared.len() != members.len()
         {
+            lagging.clear();
             // Only the reserved members commit. Failed members still own
             // their source proof and any withdrawals under the old policy.
             members.retain(|peer| {
@@ -17945,6 +17988,7 @@ impl RibManager {
             destination,
             &mut members.to_vec(),
             None,
+            false,
             &mut receipt,
         );
         (applied, receipt.destination_ensures)

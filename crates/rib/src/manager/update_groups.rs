@@ -707,8 +707,9 @@ enum SlotChange {
 enum RsIndexProof {
     /// The prestage fence sealed it. A later write invalidates the proof.
     Sealed,
-    /// A paced founder built it. Staging maintains it until the first
-    /// controlled join, even while a writer or a full replay queue waits.
+    /// A paced founder or policy reload built it with its pages. Staging
+    /// maintains it until the first controlled join, even while a writer or
+    /// a full replay queue waits.
     Founder,
 }
 
@@ -879,16 +880,19 @@ pub(in crate::manager) struct GroupRibOut {
     /// ADR-0126 per-client best. The shared walk stages a winner and a
     /// distinct-source runner-up that pass policy and OTC for the group's role.
     pub(in crate::manager) per_client_best: bool,
-    /// Keys whose staged entry, next-hop override or source-control input
-    /// changed since a prestaged clean-transition inventory began walking
-    /// this group; `None` while no such inventory tracks it. Both table
-    /// writers ([`Self::apply_delta`], [`Self::commit_rs_transitions`])
-    /// record the pre-write slab handle on first touch, even across slot reuse.
+    /// Keys whose staged entry, next-hop override, source-control input,
+    /// runner-up or ranked fallback list changed since a prestaged transition
+    /// inventory began walking this group; `None` while no such inventory
+    /// tracks it. The table writers ([`Self::apply_delta`],
+    /// [`Self::commit_rs_transitions`]) and the staging commit's lane writes
+    /// record the pre-write slab handle on first touch, even across slot
+    /// reuse. Only a per-client-best group writes lanes, for every prefix it
+    /// stages, and the clean transition never tracks one.
     pub(in crate::manager) inventory_log: Option<policy_transition::InventoryLog>,
     /// Unicast keys whose staged row at path ID zero or source-control
     /// input changed since the join cohorts replaying this table last
     /// looked; `None` while no cohort holds resolved rows of it. Both table
-    /// writers record here, as for [`Self::inventory_log`].
+    /// writers record here; shared rows never read a runner-up.
     pub(in crate::manager) cohort_writes: Option<CohortWrites>,
 }
 
@@ -1313,6 +1317,14 @@ impl GroupRibOut {
         }
     }
 
+    /// Record a write about to change what [`Self::inventory_log`] tracks at
+    /// `key`. The first one keeps the slab handle from before all of them.
+    fn log_inventory_write(&mut self, key: (Prefix, u32)) {
+        if let Some(log) = &mut self.inventory_log {
+            log.get_or_insert_with(key, || self.table.handle(&key.0, key.1));
+        }
+    }
+
     /// Commit one staged delta into the group table, keeping the
     /// source-count and next-hop-override residue in sync.
     fn apply_delta(&mut self, delta: &GroupDelta) {
@@ -1321,9 +1333,7 @@ impl GroupRibOut {
         // subtracts today's sources, never a previous member's exclusions.
         let key = (delta.prefix, delta.path_id);
         self.rs_index_proof = None;
-        if let Some(log) = &mut self.inventory_log {
-            log.get_or_insert_with(key, || self.table.handle(&key.0, key.1));
-        }
+        self.log_inventory_write(key);
         if delta.path_id == 0
             && let Some(writes) = &mut self.cohort_writes
         {
@@ -2203,9 +2213,7 @@ impl GroupRibOut {
             checkpoint();
             let key = (transition.prefix, transition.path_id);
             self.rs_index_proof = None;
-            if let Some(log) = &mut self.inventory_log {
-                log.get_or_insert_with(key, || self.table.handle(&key.0, key.1));
-            }
+            self.log_inventory_write(key);
             if transition.path_id == 0
                 && let Some(writes) = &mut self.cohort_writes
             {

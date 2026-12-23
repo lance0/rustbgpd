@@ -1444,7 +1444,17 @@ changed sessions to the RIB, which moves them by one of three paths.
   of clients times the number of changed denials per client. With 2,048
   changed denials per client, one test counted about 60,000 checkpoints
   for the shared work plus 52,000 per client. These counts measure work,
-  not elapsed time. The batch replies after the turn finishes.
+  not elapsed time. If the new policy denies more paths than the Loc-RIB has
+  routes, which only several denied paths per route can cause, and all
+  clients together would record more than 1,024 of them, one client's count
+  comes out of the turn's limit for private corrections (the rows of both
+  tables). The first client that was not still joining when the reload began
+  always moves; clients past the limit take the remaining-members path
+  (`authoritative_cohort/ineligible_shape`), where each writes its own
+  record. One client's record is still written in one turn, however many
+  paths are denied
+  ([`tests/pcb_reload/denials.rs`](../../crates/rib/src/manager/tests/pcb_reload/denials.rs)).
+  The batch replies after the turn finishes.
   An occupied destination already has its table, and an authoritative batch
   adopts a prepared table handed over from a classified single-group clean
   fallback instead of rebuilding it, retiring an emptied source table in pages
