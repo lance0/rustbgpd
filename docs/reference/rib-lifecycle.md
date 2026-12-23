@@ -1646,11 +1646,11 @@ remains fails the registration over to the survivor
 [`peer_lifecycle.rs`](../../crates/rib/src/manager/peer_lifecycle.rs)).
 
 **Entry into graceful restart.** Entry marks the source's retained unicast
-routes stale in one turn, with a readiness checkpoint per table slot. The
-same turn deletes routes that an earlier restart left stale, unless the ended
-session signaled a graceful end. A stale route only ranks lower than before, so two kinds of prefix keep their
-winner and what every receiver was sent. The RIB neither re-selects them nor
-stages them again:
+routes stale, with a readiness checkpoint per table slot. It also deletes
+routes that an earlier restart left stale, unless the ended session signaled a
+graceful end. A stale route only ranks lower than before, so two kinds of
+prefix keep their winner and what every receiver was sent. The RIB neither
+re-selects them nor stages them again:
 
 - The source has the only path. The stored best route is marked stale where
   it is.
@@ -1661,9 +1661,9 @@ stages them again:
 
 Every other retained prefix is re-selected and distributed: the source's path
 wins but another path exists, or the source has several paths. So are the
-prefixes of routes that entry deleted. All retained unicast prefixes are re-selected while BMP
-Loc-RIB monitoring is on, which reports the winner's staleness, and while a
-selection hold is pending or active for any family. A family that goes
+prefixes of routes that entry deleted. All retained unicast prefixes are
+re-selected while BMP Loc-RIB monitoring is on, which reports the winner's
+staleness, and while a selection hold is pending or active for any family. A family that goes
 straight to long-lived staleness (restart time zero) is selected once, when
 its routes are promoted. Other address families re-select every retained key.
 A prefix that is not re-selected sends no best-changed route event. The FIB
@@ -1673,15 +1673,18 @@ re-selected gets its new verdict when the walk reaches it, as every other
 untouched prefix does.
 
 For a source with at most 1,024 physical unicast slots, all of this happens
-in the turn that marks the routes. A larger table is re-selected by the
-departure job described below, in pages of at most 1,024 paths, and each page
-is delivered before the next is selected. A page takes whole prefixes, so
-one with more paths than that has a page of its own. The prefixes that lost a route come
-first, then the source's table in prefix order. Routes that go straight to
-long-lived staleness take that state, and leave if tagged `NO_LLGR`, in their
-page. The same pages promote a table whose restart timer ends while the
-source is still away. What may run between two pages is listed under *What a
-live departure job holds*. In particular:
+in one turn. For a larger table, that turn only starts the departure job
+described below. The job goes through the source's table in prefix order, in
+pages of at most 1,024 paths. Each page marks its routes stale, deletes the
+ones an earlier restart left, re-selects its prefixes and is delivered before
+the next begins. A page takes whole prefixes, so one with more paths than that
+has a page of its own. No read sees a half-marked table, because reads of the
+family and of the neighbor's state wait for the last page, which also sets
+`bgp_gr_stale_routes`. Routes that go straight to long-lived staleness take
+that state, and leave if tagged `NO_LLGR`, in their page. The same pages
+promote a table whose restart timer ends while the source is still away. What
+may run between two pages is listed under *What a live departure job holds*.
+In particular:
 
 - An UPDATE that shares a prefix with the source's table waits until the job
   ends, also when the page of that prefix is past or keeps its result.
@@ -1704,8 +1707,7 @@ the source has routes of another family or in a unicast family that is not
 retained; conditional advertisement or FlowSpec validation is configured; a
 new session registers before the old one has ended; or the restart timer ends
 after the source has returned. The End-of-RIB sweep of routes that were not
-announced again also runs in one turn, as does the deletion of the earlier
-restart's routes. Tests:
+announced again also runs in one turn. Tests:
 [`restart_entry.rs`](../../crates/rib/src/manager/tests/restart_entry.rs),
 [pages](../../crates/rib/src/manager/tests/restart_entry/pages.rs) and
 [events between pages](../../crates/rib/src/manager/tests/restart_entry/oracle/events.rs).
@@ -1794,6 +1796,23 @@ arrived within 50 ms. The corresponding VPN figures were under 10 ms and
 within 82 ms. These figures cover cleanup only.
 [Teardown implementation](../../crates/rib/src/manager/peer_lifecycle.rs)
 and [cleanup receipt](../perf/peer-teardown-cleanup-readiness-7ff33596-2026-10-16.md).
+
+A client keeps a record of each route it was refused at export. A departure
+that delivers in pages ends the records of the source's routes. For a client
+with more than 1,024 records, each page looks up its prefixes that have no
+route left, so a route with a backup costs no lookup. The other
+clients' records are read after the last page, up to about 1,024 per turn.
+A page or batch that read records ends its turn, however fast it was.
+The pages look up nothing while a selection hold is active, when the source
+had FlowSpec rules, since a rule without a winner is in no page, or if it
+would cost more than a page allows. The limit is 4,096 lookups per prefix:
+one for each large client and each path ID up to the highest one refused
+since the daemon started. Then each
+turn after the last page reads all records of one large client, and the
+departure counts one `ineligible_shape` unless it already counted a fallback.
+Records of EVPN, BGP-LS, VPN, labeled unicast and RT-Constrain routes end in
+the teardown turn, which reads every client's records if the source had such
+routes.
 
 **Delivery after source loss.** Paged source input also pages delivery. For other sources the actor adds the counts of affected
 unicast prefixes and FlowSpec keys and multiplies by the outbound peer count
