@@ -378,10 +378,20 @@ impl PeerManager {
             },
         ))
         .await;
-        if matches!(outcome, ReloadGenerationOutcome::Applied(_)) {
-            self.finish_snapshot_stage();
-            self.staged_policy_routes_prior = None;
-            self.publish_diagnostics();
+        // Sessions can take their stop during every wait above, so check which
+        // stops are still in line only now.
+        match &mut outcome {
+            ReloadGenerationOutcome::Applied(receipt) => {
+                (receipt.stops_pending).retain(|peer| self.peers.late_stop_pending(peer));
+                info!(%receipt, "reload generation applied");
+                self.finish_snapshot_stage();
+                self.staged_policy_routes_prior = None;
+                self.publish_diagnostics();
+            }
+            ReloadGenerationOutcome::FullyCompensated(undone) => {
+                (undone.stops_pending).retain(|peer| self.peers.late_stop_pending(peer));
+            }
+            _ => {}
         }
         // Applied static neighbors are now in the peer table; a refused
         // generation adds none. Either way the preflight's hold ends here.
@@ -1101,9 +1111,7 @@ impl PeerManager {
             }
         }
         self.metrics.record_policy_generation_loaded();
-        (receipt.stops_pending).retain(|peer| self.peers.late_stop_pending(peer));
         self.publish_reload_generation_events(&prior_config, receipt.policy_updated);
-        info!(%receipt, "reload generation applied");
         ReloadGenerationOutcome::Applied(receipt)
     }
 
@@ -1375,8 +1383,7 @@ impl PeerManager {
         // Boxed: the unwind awaits every restoring primitive, and this future
         // is otherwise inlined at each failure site of the generation.
         match Box::pin(self.unwind_reload_generation(applied)).await {
-            Ok((reset, mut stops_pending)) => {
-                stops_pending.retain(|peer| self.peers.late_stop_pending(peer));
+            Ok((reset, stops_pending)) => {
                 let mut error = format!("{error}; prior generation restored");
                 if !reset.is_empty() {
                     error.push_str("; ");
