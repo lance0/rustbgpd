@@ -808,6 +808,61 @@ fn sequential_inbound_checks_follow_only_an_earlier_policy_step() {
     }));
 }
 
+/// The reset count of a group edit follows what the reload does: a member that
+/// overrides the changed field, a purely in-place edit and accepted dynamic
+/// members keep their sessions. A transaction rebuilds or resets them all.
+#[test]
+fn group_edit_counts_the_sessions_that_reset() {
+    let base = format!(
+        "{}\n[[dynamic_neighbors]]\nprefix = \"192.0.2.0/24\"\npeer_group = \"members\"\n",
+        RS_TOML
+            .replace("max_prefixes", "route_server_client = true\nmax_prefixes")
+            .replace(
+                "remote_asn = 65002",
+                "remote_asn = 65002\nslow_peer_duration = 23\nhold_time = 90",
+            )
+    );
+    let prior = rs(&base);
+    let count = |fields: &str, auth: &str| {
+        let limit = format!("max_prefixes = 900\n{fields}");
+        let next = rs(&base
+            .replace("max_prefixes = 1000", &limit)
+            .replace("remote_asn = 65004", &format!("remote_asn = 65004\n{auth}")));
+        let mut diff = diff_config(&prior, &next);
+        let resets = |diff: &ConfigDiff| {
+            config_diff_json_value(diff)["summary"]["sessions_will_reset"].clone()
+        };
+        let reload = resets(&diff);
+        if auth.is_empty() {
+            assert_eq!(diff.sighup_route, SighupReloadRoute::Generation);
+            let actions = plan_reload_peer_actions(&prior, &next).unwrap();
+            let replaced = (actions.iter())
+                .filter(|action| action.kind == ReloadPeerActionKind::Replace)
+                .count();
+            let purged = usize::from(fields.contains("discard"));
+            assert_eq!(reload, replaced + purged, "{}", format_config_diff(&diff));
+        } else {
+            assert!(matches!(
+                diff.sighup_route,
+                SighupReloadRoute::Sequential { .. }
+            ));
+        }
+        diff.expect_transaction_resets();
+        (reload, resets(&diff))
+    };
+    assert_eq!(count("", ""), (0.into(), 3.into()));
+    assert_eq!(count("slow_peer_duration = 73", ""), (1.into(), 3.into()));
+    assert_eq!(
+        count("discard_path_attributes = [8]", ""),
+        (3.into(), 3.into())
+    );
+    // The authentication edit resets its own neighbor. On that route a group
+    // edit rebuilds every static member, or none.
+    let auth = "ttl_security = true";
+    assert_eq!(count("", auth), (1.into(), 4.into()));
+    assert_eq!(count("min_hold_time = 30", auth), (3.into(), 4.into()));
+}
+
 #[test]
 fn sequential_auth_edit_can_add_or_remove_a_neighbor_with_import_limits() {
     let prior = rs(RS_TOML);

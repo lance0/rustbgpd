@@ -185,7 +185,11 @@ this in-place application path; it is not a promise that BGP stays Established.
 `impact: "session_reset"` and the `summary.sessions_will_reset` count describe
 session replacements required to apply the configuration. The count does not
 predict additional stops caused by enforcement of the new limits or admission
-rules, which depend on runtime state.
+rules, which depend on runtime state. A group edit counts only the static members
+whose sessions the reload replaces, plus each dynamic range whose members a
+`discard_path_attributes` change resets. In a config transaction plan the count
+covers every `session_reshape` entry, because a transaction rebuilds or resets
+all of them.
 
 ---
 

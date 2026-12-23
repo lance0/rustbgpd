@@ -3708,6 +3708,10 @@ pub struct EffectiveNeighborImpact {
     /// neighbor record).
     #[serde(skip)]
     pub is_dynamic_range: bool,
+    /// Whether applying the diff ends the session. A SIGHUP applies some
+    /// `session_reshape` impacts in place; a transaction applies none.
+    #[serde(skip)]
+    pub resets_session: bool,
     /// The interface of an interface-only neighbor (ADR-0142) whose bound
     /// peer this impact targets; `address` is then its label. Only policy
     /// chain moves are reported for it: a session change rebinds the peer
@@ -3723,6 +3727,7 @@ impl EffectiveNeighborImpact {
         prefix: String,
         reasons: Vec<String>,
         kind: EffectiveNeighborImpactKind,
+        resets_session: bool,
     ) -> Self {
         Self {
             address: prefix,
@@ -3730,6 +3735,7 @@ impl EffectiveNeighborImpact {
             reasons,
             kind,
             is_dynamic_range: true,
+            resets_session,
             interface_only: None,
         }
     }
@@ -3905,7 +3911,7 @@ impl ConfigDiff {
     /// Distinct config entries (static neighbors or dynamic ranges) whose
     /// live session(s) the classifiers say will reset when this diff is
     /// applied: changed neighbors with at least one session-reset-class
-    /// field edit, plus inheritance-driven session-reshape impacts, plus
+    /// field edit, plus inheritance-driven impacts that end the session, plus
     /// rebound interface-only neighbors. Counts config entries, not live TCP
     /// sessions (a dynamic range counts once however many sessions it
     /// currently holds; an unbound interface-only neighbor counts too).
@@ -3920,7 +3926,7 @@ impl ConfigDiff {
         entries.extend(
             self.effective_neighbor_impact
                 .iter()
-                .filter(|impact| !impact.kind.is_policy_chain())
+                .filter(|impact| impact.resets_session)
                 .map(|impact| (impact.address.as_str(), impact.interface.as_deref())),
         );
         entries.extend(
@@ -3929,6 +3935,14 @@ impl ConfigDiff {
                 .map(|label| (label.as_str(), None)),
         );
         entries.len()
+    }
+
+    /// Count the resets of a config transaction instead of a SIGHUP: it
+    /// rebuilds or resets every session that is not a pure policy move.
+    pub fn expect_transaction_resets(&mut self) {
+        for impact in &mut self.effective_neighbor_impact {
+            impact.resets_session = !impact.kind.is_policy_chain();
+        }
     }
 }
 
@@ -6405,10 +6419,31 @@ pub fn diff_config_with(
         None => reject_unappliable_sequential_reload(
             classify_sighup_reload(SighupReloadFamilies::from_diff(&diff)),
             old,
-            new,
+            &reload_new,
         ),
     };
+    if matches!(diff.sighup_route, SighupReloadRoute::Sequential { .. }) {
+        expect_sequential_group_resets(&mut diff, old, &reload_new);
+    }
     diff
+}
+
+/// The sequential route applies a group edit to its running members as a
+/// whole: in place, or by rebuilding even those that override every field.
+fn expect_sequential_group_resets(diff: &mut ConfigDiff, old: &Config, new: &Config) {
+    let groups: HashMap<_, _> = (old.neighbors.iter())
+        .map(|neighbor| (neighbor_key(neighbor), neighbor.peer_group.as_ref()))
+        .collect();
+    let changed = &diff.peer_groups.changed;
+    for impact in &mut diff.effective_neighbor_impact {
+        let key = (impact.address.as_str(), impact.interface.as_deref());
+        if let Some(Some(name)) = groups.get(&key)
+            && changed.binary_search(name).is_ok()
+        {
+            impact.resets_session =
+                !peer_group_change_hot_applicable(&old.peer_groups[*name], &new.peer_groups[*name]);
+        }
+    }
 }
 
 /// ADR-0140 core isolation is part of the EVPN runtime commit.
@@ -7708,6 +7743,8 @@ fn compute_effective_neighbor_impact(
                 reasons,
                 kind,
                 is_dynamic_range: false,
+                resets_session: resolved_session_change(&old_resolved, &new_resolved)
+                    == Some(ReloadPeerActionKind::Replace),
                 interface_only: None,
             });
         }
@@ -7774,6 +7811,7 @@ fn interface_only_policy_impact(old: &Config, new: &Config) -> Vec<EffectiveNeig
                 reasons,
                 kind: EffectiveNeighborImpactKind::PolicyChain,
                 is_dynamic_range: false,
+                resets_session: false,
                 interface_only: Some(interface.to_owned()),
             })
         })
@@ -7968,10 +8006,18 @@ fn dynamic_range_effective_impact(
                 &old_resolved,
                 &new_resolved,
             );
+            // Accepted members keep their session until they reconnect, except
+            // for the purge of a changed ingress discard list.
+            let purged = !peer_group_reassigned
+                && normalized_discard_path_attributes(old_group.discard_path_attributes.as_ref())
+                    != normalized_discard_path_attributes(
+                        new_group.discard_path_attributes.as_ref(),
+                    );
             out.push(EffectiveNeighborImpact::dynamic_range(
                 old_range.prefix.clone(),
                 reasons,
                 kind,
+                purged,
             ));
         }
     }

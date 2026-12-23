@@ -6,3 +6,8 @@
   limit, now leaves accepted dynamic members on both old values until they
   reconnect, as for every other session setting. Before, it applied the
   in-place setting alone.
+- The reset count of `rustbgpd --diff` and `rbgp config diff` no longer
+  includes peer-group members that keep their session: static members for which
+  the edit applies in place or that override the changed field, and accepted
+  dynamic members. The reload route it reports no longer rejects a candidate
+  for an edit that a pinned TCP-AO neighbor holds back.

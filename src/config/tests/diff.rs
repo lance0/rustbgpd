@@ -880,6 +880,18 @@ peer_group = "secure"
     assert_eq!(diff.policy.definitions_changed.len(), 0);
     assert!(!diff.has_reload_applied_changes());
     assert!(diff.has_restart_required_changes());
+
+    // The held policy edit does not refuse another neighbor's reload.
+    let other = "[[neighbors]]\naddress = \"10.0.0.9\"\nremote_asn = 65009\n\
+                 max_prefixes_ipv4_unicast = ";
+    let old = parse(&format!("{old_toml}{other}10\n")).unwrap();
+    let new = parse(&format!("{new_toml}{other}20\nttl_security = true\n")).unwrap();
+    let diff = super::diff_config(&old, &new);
+    assert!(
+        matches!(diff.sighup_route, SighupReloadRoute::Sequential { .. }),
+        "{:?}",
+        diff.sighup_route
+    );
 }
 
 #[test]
