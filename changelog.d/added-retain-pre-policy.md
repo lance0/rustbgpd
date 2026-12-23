@@ -4,10 +4,10 @@
   and IPv6 unicast routes it sends as they were before import policy. While
   the kept routes are complete, an import policy or dataset change runs over
   them without a ROUTE-REFRESH. A peer without Route Refresh can therefore
-  change import policy while connected only when every negotiated family is
-  IPv4 or IPv6 unicast. A dataset, RPKI or ASPA change also runs over the
-  routes sent since a graceful restart, before End-of-RIB; routes from before
-  the restart stay held until End-of-RIB or the restart timer.
+  change import policy while connected if no other negotiated family needs a
+  refresh. A dataset, RPKI or ASPA change also runs over the routes sent since
+  a graceful restart, before End-of-RIB; routes from before the restart keep
+  their results until End-of-RIB, or until they expire as stale.
   `rbgp rib received PEER --pre-policy` lists the kept routes, and
   `rbgp policy compare --direction import` compares an import policy before
   it is applied. The setting is off by default, outside the v1 inventory and

@@ -5,6 +5,5 @@
   `accept_origin_validation_state` or `next_hop_ownership` is now refused
   before it has any effect. Before, the running session briefly judged routes
   by the new policy with the old settings. Reload the authentication change
-  separately. A neighbor whose own entry changes both authentication and
-  import policy or inbound settings is still accepted, because that record is
-  rebuilt once.
+  separately. If only one neighbor's or peer group's own entry changes both its
+  import policy and these settings, the reload is still accepted.
