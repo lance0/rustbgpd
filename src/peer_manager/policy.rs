@@ -6930,7 +6930,7 @@ impl PeerManager {
                 if dependent.import
                     && !state
                         .negotiated_session
-                        .is_some_and(|negotiated| negotiated.import_replay_available)
+                        .is_some_and(|negotiated| negotiated.import_data_replay_available)
                 {
                     return Err(format!(
                         "dataset dependent {peer} has no Route Refresh capability"

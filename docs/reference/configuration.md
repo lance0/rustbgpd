@@ -3552,7 +3552,7 @@ Refresh.
 **When the kept routes are complete.** A family that is not complete is never
 used in place of the peer: a policy change asks for a route refresh as it does
 without the setting, and a peer that cannot do one refuses the change. There
-are two exceptions:
+are three exceptions:
 
 - A family that lacks only routes a received-prefix limit withheld. All its
   accepted routes are kept, so changes of RPKI or ASPA data still run over
@@ -3564,10 +3564,17 @@ are two exceptions:
   [`[rpki] local_revalidation`](#local-re-evaluation-rfc-9324) already covers.
   Changes of RPKI or ASPA data still run over what that setting kept. Policy
   and dataset changes wait until the family is complete.
+- A peer that came back by graceful restart and has yet to send its
+  End-of-RIB. The daemon also holds routes from before the restart, which a new
+  import policy cannot run over. Changes of a dataset or of RPKI or ASPA data
+  run at once over the routes the peer has sent since. If it was already asked
+  to send its routes again for a new policy, it is asked for the data change
+  too. The older routes stay as they are until End-of-RIB or the restart timer.
 
 | Situation | Complete again |
 |---|---|
 | The setting is on when the session starts | From the start |
+| The same, and the peer came back by graceful restart | When its End-of-RIB for the family arrives |
 | Turned on for a connected peer with enhanced route refresh (RFC 7313) | When the route refresh that the daemon requests by itself has ended |
 | Turned on for a connected peer without it | After the session resets |
 | The peer's own refresh is running | When it ends |

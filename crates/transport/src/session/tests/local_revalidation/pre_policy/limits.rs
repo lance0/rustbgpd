@@ -2382,7 +2382,7 @@ async fn a_refresh_request_does_not_stand_for_a_table_the_session_has_yet_to_hea
 }
 
 /// A policy that refuses the origins in a dataset.
-fn deny_origins_in(dataset: &Arc<DatasetHandle>) -> PolicyChain {
+pub(super) fn deny_origins_in(dataset: &Arc<DatasetHandle>) -> PolicyChain {
     let mut bindings = DatasetBindings::new();
     bindings.insert(Arc::clone(dataset));
     let compiled = RpolFile::parse(
@@ -2892,6 +2892,8 @@ struct World {
     strict: bool,
     /// IPv4 alone, or IPv6 too.
     families: u32,
+    /// The peer came back by graceful restart, and may send its End-of-RIB.
+    restarted: bool,
 }
 
 impl World {
@@ -2950,7 +2952,37 @@ impl World {
             expired: 0,
             strict: false,
             families,
+            restarted: false,
         }
+    }
+
+    /// It came back by graceful restart. The RIB may hold older routes of each
+    /// family until End-of-RIB.
+    fn restart(&mut self) {
+        self.restarted = true;
+        let session = &mut self.f.session;
+        session.config.peer.graceful_restart = true;
+        let negotiated = Arc::make_mut(session.negotiated.as_mut().unwrap());
+        negotiated.peer_restart_state = true;
+        negotiated.peer_gr_families = [V4, V6]
+            .map(|(afi, safi)| rustbgpd_wire::GracefulRestartFamily {
+                afi,
+                safi,
+                forwarding_preserved: true,
+            })
+            .to_vec();
+    }
+
+    async fn end_of_rib(&mut self) {
+        let family = self.rng.below(self.families) as usize;
+        let attrs = match family {
+            0 => vec![],
+            _ => vec![v6_unreach_all(vec![])],
+        };
+        let update = UpdateMessage::build(&[], &[], &attrs, true, false, Ipv4UnicastMode::Body);
+        self.f.session.process_update(update).await;
+        assert!(!self.f.session.rib_may_retain([V4, V6][family]));
+        self.drain_rib();
     }
 
     fn up(&self) -> bool {
@@ -3257,13 +3289,25 @@ impl World {
 
     /// What the peer manager does for a change the session does not answer
     /// itself. The run loop may take turns between two requests.
-    async fn replay_all(&mut self, med: u32, context: &str) {
+    async fn replay_all(&mut self, data: bool, med: u32, context: &str) {
         for (family, name) in self.negotiated().into_iter().enumerate() {
             self.meanwhile(med, context).await;
             if !self.up() {
                 return;
             }
-            let covered = self.f.session.retained_input_covers(name);
+            let session = &self.f.session;
+            // New data runs over the kept routes of a restarted peer at once,
+            // unless the peer still owes the family for a new policy.
+            let covered = session.retained_input_covers(name)
+                || data
+                    && !session
+                        .gr_retained_connection
+                        .import_replay_owed(|owed| owed == name)
+                    && (!self.refresh
+                        || session
+                            .validation_retention
+                            .as_ref()
+                            .is_some_and(|store| store.gap(name.0).is_none()));
             let answer = self.f.replay(name).await;
             if covered {
                 answer.unwrap();
@@ -3378,7 +3422,7 @@ impl World {
         if tables == 1 {
             deltas = self.use_new_tables();
         }
-        self.replay_all(step, context).await;
+        self.replay_all(false, step, context).await;
         self.untold = false;
         self.tell(deltas, step, context).await;
     }
@@ -3470,11 +3514,19 @@ impl World {
             if !depends {
                 continue;
             }
-            let answer = self.f.session.revalidate_import(&delta);
-            if !matches!(answer, ImportRevalidation::Local { .. }) {
-                assert!(self.refresh, "{context}: nobody can re-evaluate {delta:?}");
+            // Without `local_revalidation` the peer manager asks for a replay.
+            if self.restarted
+                || !matches!(
+                    self.f.session.revalidate_import(&delta),
+                    ImportRevalidation::Local { .. }
+                )
+            {
+                assert!(
+                    self.refresh || self.restarted,
+                    "{context}: nobody can re-evaluate {delta:?}"
+                );
                 self.told = self.f.validation.borrow().clone();
-                self.replay_all(med, context).await;
+                self.replay_all(true, med, context).await;
             }
         }
         self.told = self.f.validation.borrow().clone();
@@ -3488,7 +3540,8 @@ impl World {
         let of_family = |key: &Key| family_of(key) == family;
         let Some(left) = self.sending[family].as_mut() else {
             if std::mem::take(&mut self.asked[family]) {
-                if self.enhanced {
+                // The begin of one before End-of-RIB is ignored.
+                if self.enhanced && !self.f.session.rib_may_retain((afi, safi)) {
                     self.f.session.begin_refresh_accounting(afi, safi);
                     self.drain_rib();
                     self.stale[family] = Some(self.rib.keys().copied().filter(of_family).collect());
@@ -3662,7 +3715,7 @@ impl World {
         let counted = [session.known_unicast_v4, session.known_unicast_v6];
         assert_eq!(counted, unique(&accepted), "{context}: accepted count");
         assert!(
-            !owed(session) || self.refresh && !self.enhanced,
+            !owed(session) || self.refresh && (!self.enhanced || self.restarted),
             "{context}: a replay is still owed"
         );
         let config = &session.config;
@@ -3737,7 +3790,7 @@ impl World {
 }
 
 /// One random history, which ends as in a new session if it does not close.
-async fn random_session(seed: u64, toggles: bool) -> World {
+async fn random_session(seed: u64, toggles: bool, restarted: bool) -> World {
     let block = seed % 4 < 2;
     let limit = seed / 4 % 6;
     // The setting is on, `local_revalidation` is alone, or it switches.
@@ -3773,6 +3826,9 @@ async fn random_session(seed: u64, toggles: bool) -> World {
     })
     .await;
     world.switches = retention == 2;
+    if restarted {
+        world.restart();
+    }
     if toggles {
         let limits = ImportLimits::from(&world.f.session.config);
         world.toggles = Some([
@@ -3789,6 +3845,9 @@ async fn random_session(seed: u64, toggles: bool) -> World {
     let steps = 20 + world.rng.below(120);
     for step in 2..steps {
         world.step(step, &context).await;
+        if restarted && world.up() && world.rng.below(60) == 0 {
+            world.end_of_rib().await;
+        }
         if toggles && world.up() && world.rng.below(8) == 0 {
             world.asked[0] |= world.refresh;
             world.change_limits(step, &context).await;
@@ -3819,7 +3878,7 @@ async fn random_session(seed: u64, toggles: bool) -> World {
 async fn a_replay_ends_as_a_new_session_whatever_its_order() {
     let (mut settled, mut closed, mut withheld, mut expired) = (0, 0, 0, 0);
     for seed in 0..864 {
-        let world = random_session(seed, false).await;
+        let world = random_session(seed, false, false).await;
         expired += world.expired;
         if world.up() {
             settled += 1;
@@ -3844,10 +3903,27 @@ async fn kept_routes_count_whenever_a_received_limit_comes() {
     let blocks_received = |seed: &u64| seed % 4 < 2 && matches!(seed / 4 % 6, 3 | 5);
     let mut withheld = 0;
     for seed in (0..864).filter(blocks_received) {
-        let world = random_session(seed, true).await;
+        let world = random_session(seed, true, false).await;
         withheld += usize::from(world.rib.len() < world.accepted().len());
     }
     assert!(withheld > 30, "only {withheld} sessions met a limit");
+}
+
+/// The same after a graceful restart, whether or not End-of-RIB comes. New data
+/// reaches every route, also of a peer that cannot send one again.
+#[tokio::test]
+async fn a_restarted_peers_routes_end_as_in_a_new_session() {
+    let (mut settled, mut waiting) = (0, 0);
+    for seed in (0..864).filter(|seed| seed / 72 % 3 == 0) {
+        let world = random_session(seed, false, true).await;
+        if world.up() {
+            settled += 1;
+            let mut families = world.negotiated().into_iter();
+            waiting += u32::from(families.any(|family| world.f.session.rib_may_retain(family)));
+        }
+    }
+    assert!(settled > 200, "only {settled} sessions lasted");
+    assert!((50..settled).contains(&waiting), "{waiting} still wait");
 }
 
 /// The peer owes the only family. The new policy refuses the accepted path,
