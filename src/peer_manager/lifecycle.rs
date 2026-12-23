@@ -4583,16 +4583,16 @@ impl PeerManager {
             // cooperative budget must not make a free queue look full.
             tokio::task::unconstrained(stop.as_mut()).now_or_never()
         };
-        let pending = match sent {
-            Some(Ok(())) => false,
+        let (pending, stop_error) = match sent {
+            Some(Ok(())) => (false, None),
             // An interface-only neighbor's stopped peer is already stopped.
-            Some(Err(_)) if stopped => false,
-            Some(Err(_)) => {
-                return Err(PeerLifecycleError::Internal(format!(
-                    "failed to stop peer: {}",
-                    PeerCommandError::SessionExited
-                )));
-            }
+            Some(Err(_)) if stopped => (false, None),
+            Some(Err(_)) => (
+                false,
+                Some(PeerLifecycleError::Internal(format!(
+                    "peer {peer} is disabled, but its session had already ended"
+                ))),
+            ),
             None => {
                 if !self.peers.late_stop_pending(peer)
                     && let Some(late) = self.peers.late_stop_mut(peer)
@@ -4600,15 +4600,21 @@ impl PeerManager {
                     *late = Some(tokio::spawn(async move { drop(stop.await) }));
                 }
                 warn!(%peer, "peer disabled, but its session has not taken the stop yet; it stays up until it does");
-                true
+                (true, None)
             }
         };
+        // Admin state and metrics have committed even when the Stop failed or
+        // stayed queued; publish the failure reason and release any dynamic
+        // member before returning.
         self.publish_peer_lifecycle_event(
             peer,
             SessionLifecycleEventType::PeerDisabled,
             format!("peer {address} disabled"),
         );
         self.mark_unadmitted_disabled_dynamic(peer);
+        if let Some(error) = stop_error {
+            return Err(error);
+        }
         if !pending {
             info!(peer = %address, "peer disabled");
         }
