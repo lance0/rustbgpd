@@ -2132,6 +2132,13 @@ arrive on any interface other than their own. This is not authentication:
 an unauthenticated sender that can observe a session's packets on the same
 segment can still forge that session's state (RFC 5880 §9).
 
+A single-hop session to an IPv4 or global IPv6 address is not tied to an
+interface, although RFC 5881 §3 asks for that. If more than one interface
+reaches the neighbor, BFD can stay `Up` while its packets move to another
+link, so `Up` means that the neighbor answers, not that a particular link
+works. To watch each link on its own, give each one its own subnet and
+neighbor address, or use link-local or interface-only neighbors.
+
 Single-hop sessions use UDP/3784 and require received TTL/Hop-Limit 255.
 Multihop sessions use UDP/4784 and do not enforce a receive minimum TTL. Both
 modes transmit with TTL/Hop-Limit 255; there is no BFD receive minimum-TTL
@@ -3681,8 +3688,16 @@ checked: an incompatible role, an unassigned value (5-255), a wrong length, or
 several Role capabilities with different values are rejected with 2/11
 whether or not `strict_role` is set.
 
+With `role = "route_server_client"` (or `"rs-client"`), rustbgpd rejects
+IPv4 and IPv6 unicast routes whose OTC differs from the route server's
+session ASN. The first AS in the path can be a member's ASN. If OTC is
+missing, rustbgpd adds the server's ASN. This check follows the
+[RS-client draft](https://datatracker.ietf.org/doc/html/draft-ietf-idr-otc-rs-verification-02#section-3).
+The separate `route_server_client = true` switch configures the server
+side and does not enable this check.
+
 OTC handling is scoped to unicast. FlowSpec and EVPN route attributes are not
-modified by the v1 implementation. Existing OTC attributes are preserved;
+modified by the v1 implementation. Accepted OTC attributes are preserved;
 rustbgpd only adds OTC when RFC 9234 requires it and the attribute is absent.
 Malformed OTC with reachable unicast announcements is handled as
 treat-as-withdraw: carried routes are removed, withdrawals in the same UPDATE
@@ -4379,6 +4394,8 @@ Prometheus metrics exposed at the configured metrics endpoint:
 | Metric | Description |
 |--------|-------------|
 | `bgp_rpki_vrps{afi="ipv4\|ipv6"}` | Current VRP entries by address family identifier |
+| `bgp_rpki_cache_records{cache,kind}` | Per-cache distinct IPv4 VRPs (`ipv4`), IPv6 VRPs (`ipv6`) and ASPA customers (`aspa`) before merging; removed on flush or expiry |
+| `bgp_rpki_cache_record_drop{cache}` | `1` while the cache remains more than 2% below its [pre-drop record count](operations.md#rpki-cache-loses-records); removed on flush or expiry |
 | `bgp_rpki_cache_effective_expire_seconds{cache}` | Effective expire interval per cache after the two-day maximum and `max_expire_interval` are applied |
 | `bgp_rpki_cache_end_of_data_ready{cache}` | Retained validated End-of-Data readiness per cache; includes empty tables and remains ready through reconnect until flush or expiry |
 | `bgp_rpki_cache_connected{cache}` | Whether an RTR session to the cache is established; `0` whenever it is down, including while an ordinary disconnect's retained contribution is still in use |

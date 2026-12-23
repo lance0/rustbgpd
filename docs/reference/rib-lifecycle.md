@@ -1515,6 +1515,11 @@ Route input and timers are admitted between batches, not while a batch
 is being delivered
 (`input_queued_mid_release_precedes_the_last_batch_and_its_marker`, same
 file).
+During delivery the RIB can answer one independent query at each service
+check, such as a peer-group lookup. A queued change or a read waiting
+for a complete view can still hold up later queries. Advertised-route
+pages wait for the batch to finish even when the caller accepts a release
+in progress.
 
 Best-path selection normally spends at most 1,024 steps per call. If the
 walk discards eight partial selections across its prefixes, each subsequent

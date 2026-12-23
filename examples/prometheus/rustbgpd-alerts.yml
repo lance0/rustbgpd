@@ -511,6 +511,28 @@ groups:
             expired, or delivering no data; prefix origin validation is
             not filtering anything.
 
+      - alert: RpkiCacheRecordDrop
+        expr: bgp_rpki_cache_record_drop == 1
+        labels:
+          severity: warning
+        annotations:
+          summary: "RPKI cache {{ $labels.cache }} lost records on {{ $labels.instance }}"
+          description: "The accepted record count fell by more than 2%. Check rbgp rpki caches and the validator logs."
+
+      - alert: RpkiCacheRecordDisagreement
+        # Compare only retained sets on the same target. Preserve the smaller
+        # cache's address; allow different validators time to catch up.
+        expr: >-
+          sum without (kind) (bgp_rpki_cache_records)
+          < ignoring (cache) group_left()
+          (0.9 * max without (cache) (sum without (kind) (bgp_rpki_cache_records)))
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "RPKI cache {{ $labels.cache }} has fewer records on {{ $labels.instance }}"
+          description: "For 5 minutes this cache has held over 10% fewer records than the largest cache. Compare trust anchors and validator logs."
+
       - alert: RpkiCacheEndOfDataNotReady
         expr: bgp_rpki_cache_end_of_data_ready == 0
         for: 15m

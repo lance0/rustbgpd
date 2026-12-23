@@ -1940,6 +1940,36 @@ Multiple recovered panics use `task=Multiple` and `outcome=multiple_panics`;
 not claim causal order. An incomplete receipt instead reports the
 still-unaccounted task classes and count.
 
+### RPKI cache loses records
+
+A connected cache can lose a region's data. Routes that were `Invalid`
+can become `NotFound`, and a second cache can hide the loss in the merged
+VRP count. Compare `rbgp rpki caches` with the validator logs. Check that
+the caches use the same trust anchors and have completed their updates.
+
+- `RpkiCacheRecordDrop` fires when a cache loses **more than 2%** of its
+  records in one accepted full table or serial update. The daemon logs
+  the cache address and the previous and current counts once. The warning
+  clears when the count reaches at least 98% of the pre-drop count.
+- `RpkiCacheRecordDisagreement` names each cache with more than 10% fewer
+  records than the largest cache on the same daemon for five minutes.
+  It misses smaller differences, including a cache that never had a
+  region accounting for only 3% of the total.
+
+`rbgp doctor` checks both conditions from one metrics snapshot, without
+the five-minute wait. If you deliberately removed a trust anchor, the
+drop warning can persist while the cache keeps supplying the lower count.
+After verifying the change, restart rustbgpd during maintenance to set a
+new baseline. There is no manual reset. Expiry or flush also clears the
+baseline.
+
+Both checks count distinct IPv4 and IPv6 VRPs plus ASPA customer ASNs,
+not individual providers. Equal counts do not prove equal records. The
+first accepted set establishes a baseline. A disconnect or Cache Reset
+alone does not change it. Expiry or flush removes the counts; an
+accepted empty set counts as zero. These warnings do not
+change validation or keep withdrawn records.
+
 ### RPKI cache unreachable
 
 Each RTR client reconnects independently after a fixed `retry_interval`
@@ -3421,7 +3451,7 @@ without a `reason` label encode the mechanism in the metric name.
 
 | Metric | What it tells you |
 |--------|-------------------|
-| `bgp_otc_routes_blocked_total{peer,reason}` | RFC 9234 Only-to-Customer route-leak blocks (ADR-0071). `reason` is `ingress_from_customer_rsclient` (OTC-tagged route arrived while we act as Provider / Route Server), `ingress_peer_mismatch` (lateral Peer session, OTC value is not the peer's ASN), `malformed_length` (OTC attribute undecodable; announcements dropped treat-as-withdraw style per RFC 7606), or `egress_to_upstream_via_otc` (post-policy route rejected before grouped/private Adj-RIB-Out commit toward a Provider / Peer / Route Server). Ingress remains per rejected UPDATE decision; egress increments once per transition of a peer/route identity into the blocked disposition, and permit, withdrawal, or session reset re-arms it. Export explain remains current decision truth; transport retains a defense-only check. |
+| `bgp_otc_routes_blocked_total{peer,reason}` | Only-to-Customer route-leak blocks (ADR-0071). `reason` is `ingress_from_customer_rsclient` (OTC-tagged route arrived while we act as Provider / Route Server), `ingress_peer_mismatch` (lateral Peer session, OTC value is not the peer's ASN), `ingress_rs_mismatch` (local RS-Client role, OTC value is not the route server's ASN), `malformed_length` (OTC attribute undecodable; announcements dropped treat-as-withdraw style per RFC 7606), or `egress_to_upstream_via_otc` (post-policy route rejected before grouped/private Adj-RIB-Out commit toward a Provider / Peer / Route Server). Ingress counts rejected unicast announcements; egress increments once per transition of a peer/route identity into the blocked disposition, and permit, withdrawal, or session reset re-arms it. Export explain remains current decision truth; transport retains a defense-only check. |
 | `bgp_next_hop_ownership_blocked_total{peer,reason}` | Strict-peer next-hop ownership unicast announcements rejected before import policy (ADR-0107). `reason` is `foreign_next_hop`, `unverified_link_local_companion`, or `unscoped_link_local`. Counts every rejected route identity, not only logged WARNs; the WARN schedule stays 1, 2, 4, 8, ... per reason per connection and reconnect re-arms it. Configured-peer deletion reaps the peer's series. |
 | `bgp_role_mismatch_total{peer,local_role,remote_role}` | OPENs refused with RFC 9234 Role Mismatch (NOTIFICATION 2/11). `local_role` is the configured Role, or `none`. `remote_role` is the first assigned Role in the OPEN (`provider`, `route_server`, `route_server_client`, `customer`, `peer`); `unrecognized` when the OPEN carries Role capabilities with only unassigned values (5-255) or a length other than 1, with the raw value in the warning log's `remote_role_raw` field; `none` when the OPEN carries no Role capability (a `strict_role` rejection). See [RFC notes](rfc-notes.md#rfc-9234--roles-and-only-to-customer). |
 | `bgp_as_path_loop_detected_total{peer}` | Announced NLRI rejected because our own ASN appears in the received `AS_PATH` (RFC 4271 §9.1.2), counted across every address family, including EVPN and FlowSpec. No `reason` label — the mechanism is the metric name; withdrawals in the same UPDATE are still processed |
@@ -4224,6 +4254,8 @@ batches run between messages.
 |--------|-------------------|
 | `bgp_rpki_vrps{afi="ipv4"}` | IPv4 VRP entries loaded |
 | `bgp_rpki_vrps{afi="ipv6"}` | IPv6 VRP entries loaded |
+| `bgp_rpki_cache_records{cache,kind}` | Distinct retained `ipv4` VRPs, `ipv6` VRPs or `aspa` customers per cache (`IP:port`), before merging. Absent without an accepted contribution. |
+| `bgp_rpki_cache_record_drop{cache}` | `1` during a [large record loss](#rpki-cache-loses-records), otherwise `0` while the cache has an accepted contribution. |
 | `bgp_rpki_cache_effective_expire_seconds{cache}` | Effective RTR expire per cache (`IP:port`): the cache-advertised expire after the RFC 8210 two-day maximum and the configured `max_expire_interval` ceiling. Set at client start and after every End of Data |
 | `bgp_rpki_cache_end_of_data_ready{cache}` | Per-cache retained End-of-Data readiness: `0` at startup and after flush/expiry; `1` after validated End of Data, including an empty table, and through reconnect/resync |
 | `bgp_rpki_cache_connected{cache}` | Per-cache RTR session state: `1` while a session to that configured cache is established, `0` at startup and whenever it is down, whether or not a contribution is still retained (compare `bgp_rpki_cache_end_of_data_ready`) |
@@ -4740,6 +4772,8 @@ First-deploy checks (network probes are bounded to a 2s timeout; all are read-on
 | `bgp.listener` | Daemon up: compare configured endpoints with the startup binds in `GetGlobal`, then probe TCP. Older daemons report no binds: a successful connection only proves that something answers. Daemon down: test-bind each `[global].listen_addresses` entry on the listen port (`0.0.0.0` when the list is unset) and release it | A missing wildcard family is yellow. A missing explicit bind or failed local explicit-address probe is red. Remote CLI reachability failures are yellow. On a test-bind, an address not assigned on the host is red (the daemon exits at startup), `CAP_NET_BIND_SERVICE` is needed for ports below 1024, and port-in-use is yellow |
 | `rpki.vrp_table` | With configured caches and a reachable daemon, requires a nonzero complete IPv4 + IPv6 `bgp_rpki_vrps` snapshot and retained accepted complete End-of-Data readiness for every configured cache | yellow when the merged table is zero/missing/malformed/unavailable or a configured cache is not ready/missing from the readiness snapshot; this is retained readiness, not current RTR connectivity |
 | `rpki.cache.<addr>.session` | With configured caches and a reachable daemon, the daemon's `ListCaches` row for each `[rpki] cache_servers` entry | yellow when the RTR session is down (the detail says whether a contribution is still retained and its age), when the cache has no inventory row, or when `ListCaches` fails, for example because the token cannot read RPKI cache state |
+| `rpki.cache.<addr>.record_drop` | Per-cache loss warning from `bgp_rpki_cache_record_drop` | yellow while the count remains more than 2% below its pre-drop value |
+| `rpki.cache.<addr>.record_disagreement` | Sum of `bgp_rpki_cache_records` across all three kinds per configured cache | yellow for a cache more than 10% below the largest retained total |
 | `rpki.cache.<addr>.reachable_from_cli` | TCP connect from the `rbgp` process to each `[rpki] cache_servers` entry | yellow on failure because this is CLI-network-vantage evidence, not daemon-side connectivity; use `rpki.cache.<addr>.session` and `rpki.vrp_table` for the daemon's state |
 | `evpn.es.<interface>.auto_esi` | With a reachable daemon, the `evpn_es_auto_esi_state` series at 1 for each `esi = "auto-lacp"` segment in the effective config | yellow when the segment is not ready (the detail names the reason, such as `no_partner` or `down`), when no readiness is reported for it yet, or when the metrics snapshot is unavailable; a not-ready segment originates nothing and is absent from `rbgp evpn es list` |
 | `evpn.es.<interface>.core_isolation` | With `[evpn_core_isolation] enabled = true`, the `evpn_es_core_isolation_state` series at 1 for each bound segment in the effective config | yellow for `isolated`, `backstop_released`, `suppressed_no_peer` or `overridden`, when no state is reported yet, or when the metrics snapshot is unavailable; red for `action_failed`, `ownership_ambiguous` or `uplink_overlap`. The two failure states `action_failed` and `ownership_ambiguous` are reported for any interface even with the table disabled or the binding removed, because a failed release can leave a link down |
@@ -5259,7 +5293,7 @@ and RPKI/ASPA validation states at rejection time:
 | Reason | Meaning / detail field |
 |---|---|
 | `policy_reject` | The import chain denied it (detail: `policy:term` when a named `.rpol` term decided, otherwise the matched policy name; anonymous policies remain empty). The field is bounded to 64 bytes. The row's RPKI/ASPA columns show whether validation drove the deny. Follow up with `rbgp policy explain` on the prefix for the full statement trace. |
-| `otc_route_leak` | RFC 9234 Only-to-Customer ingress drop (detail: the canonical OTC sub-reason, e.g. `ingress_from_customer_rsclient`). |
+| `otc_route_leak` | Only-to-Customer ingress drop. Detail: `ingress_from_customer_rsclient`, `ingress_peer_mismatch`, or `ingress_rs_mismatch` (a route server sent OTC with another ASN). |
 | `next_hop_ownership` | Strict-peer next-hop ownership gate, RFC 7948 §4.8 / ADR-0107 (detail: e.g. `foreign_next_hop`; the next-hop column shows the violating value). |
 | `as_path_loop` | Our ASN in the received AS_PATH (RFC 4271 §9.1.2). |
 | `rr_loop` | Reflection loop, RFC 4456 §8 (detail: `originator_id` or `cluster_list`). |
