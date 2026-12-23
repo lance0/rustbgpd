@@ -80,7 +80,7 @@ async fn deleted_and_restored(undo: Undo, reason: Option<AdminDownReason>) -> Pe
         let ReloadGenerationOutcome::FullyCompensated(error) = outcome else {
             panic!("{outcome:?}");
         };
-        assert!(error.contains("add 127.0.0.50"), "{error}");
+        assert!(error.error.contains("add 127.0.0.50"), "{error:?}");
     }
     let mut daemon = run(f);
     match undo {

@@ -279,7 +279,7 @@ async fn a_rejected_reload_over_a_live_member_leaves_the_address_to_the_range() 
         } else {
             "add 127.0.0.50:"
         };
-        assert!(error.contains(failed), "{error}");
+        assert!(error.error.contains(failed), "{error:?}");
         assert!(f.mgr.peers.is_empty(), "own_start={own_start}");
         assert_eq!(f.mgr.dynamic_peer_count, 0, "own_start={own_start}");
         let _member = Box::pin(establish_source_with(&mut f.mgr, dual_stack_open())).await;

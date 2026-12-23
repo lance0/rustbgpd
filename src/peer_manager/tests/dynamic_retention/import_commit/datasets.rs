@@ -1,6 +1,7 @@
 //! The installed and candidate chains share a dataset handle. Only the
 //! prepared generation knows whether its contents will actually change.
 use super::*;
+use crate::peer_manager::generation::CompensatedGeneration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Case {
@@ -179,7 +180,7 @@ async fn generation(case: Case) {
     let (outcome, ends) = forward_until_reply(case, peer, &real, &mut held, &mut answer).await;
     if case == Case::Rollback {
         assert!(
-            matches!(&outcome, ReloadGenerationOutcome::FullyCompensated(error) if error.contains("injected hot update refusal")),
+            matches!(&outcome, ReloadGenerationOutcome::FullyCompensated(CompensatedGeneration { error, .. }) if error.contains("injected hot update refusal")),
             "{outcome:?}"
         );
         assert_eq!(live.pin().data, old.data);

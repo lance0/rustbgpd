@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::config::{PreparedDatasetGeneration, plan_reload_peer_actions};
-use crate::peer_manager::generation::ReloadGenerationOutcome;
+use crate::peer_manager::generation::{CompensatedGeneration, ReloadGenerationOutcome};
 
 /// IPv6 is configured and not negotiated: a whole-peer replay passes over it.
 const BASE: &str = r#"
@@ -453,7 +453,10 @@ async fn reload_edit(edit: Edit, retain: bool, fail: bool) {
     let actions = plan_reload_peer_actions(&mgr.current_config, &candidate).unwrap();
     let outcome = Box::pin(mgr.apply_reload_generation(candidate, actions, datasets)).await;
     if fail {
-        let ReloadGenerationOutcome::FullyCompensated(message) = outcome else {
+        let ReloadGenerationOutcome::FullyCompensated(CompensatedGeneration {
+            error: message, ..
+        }) = outcome
+        else {
             panic!("{edit:?}: {outcome:?}");
         };
         assert!(message.ends_with("prior generation restored"), "{message}");
@@ -549,7 +552,7 @@ async fn a_failed_reload_over_a_replaced_member_is_undone() {
         let ReloadGenerationOutcome::FullyCompensated(message) = outcome else {
             panic!("dataset={dataset}: {outcome:?}");
         };
-        assert!(message.contains("add 127.0.0.50:"), "{message}");
+        assert!(message.error.contains("add 127.0.0.50:"), "{message:?}");
         assert!(!mgr.peers.contains_key(&key(SOURCE)), "dataset={dataset}");
         await_loc_rib_count(&rib, 0).await;
         task.abort();
