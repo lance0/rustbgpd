@@ -58,13 +58,7 @@ impl RibManager {
         {
             return Some(PacedFallbackCause::IneligibleShape);
         }
-        // A changed control-tagged runner-up rejects the entire inventory.
-        // Don't build a cold table just to retire it and build it again on
-        // handback. Conservatively include non-control communities rather
-        // than scanning the lane for each route-server ASN.
-        (!group.otc_blocked.is_empty()
-            || (group.lanes_with_communities != 0 && group.has_rs_members()))
-        .then_some(PacedFallbackCause::InventoryRejected)
+        (!group.otc_blocked.is_empty()).then_some(PacedFallbackCause::InventoryRejected)
     }
 
     /// A clean transition and the shared authoritative cohort kernel can leave

@@ -882,11 +882,7 @@ pub struct AdjRibIn {
     /// replacement, withdrawal or removal drops the key as it happens, so
     /// every entry is a route no later session has supplied. Absent until
     /// a mark finds one and freed when the last entry goes.
-    #[expect(
-        clippy::box_collection,
-        reason = "one pointer per peer; the table header would add 40 bytes to every peer while the set is almost always absent"
-    )]
-    inherited: Option<Box<std::collections::HashMap<(Prefix, u32), u32>>>,
+    inherited: InheritedRows,
     /// Exact `(prefix, path_id)` counts by RPKI state for IPv4 unicast.
     rpki_counts_v4: RpkiValidationCounts,
     /// Exact `(prefix, path_id)` counts by RPKI state for IPv6 unicast.
@@ -1806,21 +1802,40 @@ impl AdjRibIn {
             if !route_matches_family(route, family) {
                 continue;
             }
-            if let Some(generation) = inherit
-                && (route.is_stale || route.is_llgr_stale)
-            {
-                self.inherited
-                    .get_or_insert_default()
-                    .entry((route.prefix, route.path_id))
-                    .or_insert(generation);
-            }
-            if !route.is_llgr_stale {
-                let before = route.retention();
-                route.is_stale = true;
-                self.unicast_stale.shift(before, route.retention());
-            }
+            mark_unicast_route(route, inherit, &mut self.inherited, &mut self.unicast_stale);
         }
         deleted
+    }
+
+    /// [`Self::mark_stale_with_checkpoint`] for one unicast prefix. Returns
+    /// whether it deleted a path.
+    pub(crate) fn mark_prefix_stale(
+        &mut self,
+        prefix: &Prefix,
+        retain_gr_stale: bool,
+        inherit: Option<u32>,
+        checkpoint: &mut impl FnMut(),
+    ) -> bool {
+        let Some(paths) = self.prefix_index.get(prefix) else {
+            return false;
+        };
+        let mut deleted = Vec::new();
+        for (path_id, handle) in paths.iter() {
+            checkpoint();
+            let Some(route) = self.routes.get_mut(handle) else {
+                continue;
+            };
+            if route.is_stale && !retain_gr_stale {
+                deleted.push(path_id);
+            } else {
+                mark_unicast_route(route, inherit, &mut self.inherited, &mut self.unicast_stale);
+            }
+        }
+        for &path_id in &deleted {
+            self.llgr_stale_local_tags.remove(&(*prefix, path_id));
+            self.remove_route_entry_with_checkpoint(prefix, path_id, checkpoint);
+        }
+        !deleted.is_empty()
     }
 
     /// Drop one inherited key, freeing the record with its last entry.
@@ -4297,6 +4312,33 @@ fn retire_llgr_keys<T>(mut keys: Vec<T>, checkpoint: &mut impl FnMut()) {
     }
     drop(keys);
     checkpoint();
+}
+
+/// One pointer per peer: the table header would add 40 bytes to every peer,
+/// while the set is almost always absent.
+type InheritedRows = Option<Box<std::collections::HashMap<(Prefix, u32), u32>>>;
+
+/// Mark one route GR-stale, unless it is long-lived stale already. With
+/// `inherit`, first file one that was stale before under that generation.
+fn mark_unicast_route(
+    route: &mut Route,
+    inherit: Option<u32>,
+    inherited: &mut InheritedRows,
+    stale: &mut StaleCounters,
+) {
+    if let Some(generation) = inherit
+        && (route.is_stale || route.is_llgr_stale)
+    {
+        inherited
+            .get_or_insert_default()
+            .entry((route.prefix, route.path_id))
+            .or_insert(generation);
+    }
+    if !route.is_llgr_stale {
+        let before = route.retention();
+        route.is_stale = true;
+        stale.shift(before, route.retention());
+    }
 }
 
 /// Make one GR-stale unicast route LLGR-stale and tag it.

@@ -1,7 +1,11 @@
 //! Count full walks, including the paced handback, and check every receiver's winner.
 use super::lifecycle::{test_peer_up, test_routes_received};
-use super::update_groups::{batch_replacements, community_chain, finish_paced_replacements};
+use super::update_groups::{
+    batch_replacements, community_chain, deny_statement, finish_paced_replacements,
+};
 use super::*;
+use rustbgpd_policy::NextHopAction;
+use rustbgpd_wire::LargeCommunity;
 
 const RS: u32 = 64512;
 const OLD: u32 = 0xfde8_000b;
@@ -72,12 +76,14 @@ fn reload(k: u8, rows: u16, tagged: Ipv4Addr, suppress: Option<u32>) -> (usize, 
         replacements: batch_replacements(&members, &policy),
         reply,
     };
-    let exceptions = match suppress {
+    // Private corrections stop once they have added the two tables' rows.
+    let targets = match suppress {
         None => 0,
-        Some(_) if tagged == ALT => members.len(),
         Some(RS) => members.len(),
         Some(_) => 1,
     };
+    let per_client = 2 * (0..rows).filter(|i| i % 10 < 7).count();
+    let exceptions = targets.saturating_sub(2 * usize::from(rows) / per_client);
     let builds = || {
         crate::manager::slice_timing::group_work()
             .get("synchronous_group_builds")
@@ -91,7 +97,7 @@ fn reload(k: u8, rows: u16, tagged: Ipv4Addr, suppress: Option<u32>) -> (usize, 
         while manager.optional_destination_retirement_active() {
             manager.advance_optional_destination_retirement();
         }
-        assert_eq!(pending, members[..exceptions]);
+        assert_eq!(pending, members[targets - exceptions..targets]);
         finish_paced_replacements(&mut manager, pending, &policy);
     });
     assert_eq!(
@@ -101,10 +107,8 @@ fn reload(k: u8, rows: u16, tagged: Ipv4Addr, suppress: Option<u32>) -> (usize, 
         members.len() - exceptions
     );
     assert!(manager.dirty_peers.is_empty());
-    if tagged == ALT {
-        assert_eq!(builds() - before, 1, "build only on the paced walk");
-    }
-    check_winners(&mut feeds, rows, if tagged == ALT { 0 } else { exceptions });
+    assert_eq!(builds() - before, 1);
+    check_winners(&mut feeds, rows, if tagged == ALT { 0 } else { targets });
     (
         work.total("baseline table rows"),
         work.total("resync table rows"),
@@ -159,11 +163,245 @@ fn suppressing_every_winner_keeps_each_clients_alternate() {
 }
 
 #[test]
-fn tagged_runner_up_skips_the_speculative_build() {
+fn a_tagged_runner_up_walks_nobody() {
     for k in [8, 32] {
-        let rows = usize::from(k) * 1024;
-        assert_eq!(reload(k, 1024, ALT, Some(64601)), (rows, rows));
+        for target in [64601, RS, 0x0001_0001] {
+            let (baseline, resync) = reload(k, 1024, ALT, Some(target));
+            if target == RS {
+                assert_eq!(
+                    (baseline, resync),
+                    (usize::from(k - 1) * 1024, usize::from(k - 1) * 1024)
+                );
+            } else {
+                assert_eq!((baseline, resync), (0, 0));
+            }
+        }
     }
+}
+
+type Wire = BTreeMap<(Prefix, u32), (PeerId, Arc<AttrSet>, Option<NextHopAction>)>;
+
+/// A route server with five clients (the last one without control
+/// communities), whose paths carry random control and informational tags.
+struct Exchange {
+    manager: RibManager,
+    members: Vec<PeerId>,
+    feeds: Vec<mpsc::Receiver<OutboundRouteUpdate>>,
+    wire: Vec<Wire>,
+}
+
+const PATHS: u16 = 300;
+
+/// `source`'s path at `i`, or `None` where it has none.
+fn tagged_path(seed: u32, i: u16, source: u8) -> Option<Route> {
+    let mut state = (seed << 20) ^ (u32::from(i) << 4) ^ u32::from(source) ^ 0x9E37_79B9;
+    let mut random = |bound: u32| {
+        for _ in 0..3 {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+        }
+        state % bound
+    };
+    if random(4) == 0 {
+        return None;
+    }
+    let mut route = make_route_with_lp(prefix(i), source_address(source), 100 + 50 * random(6));
+    let target = 64601 + random(5);
+    let (standard, large) = match random(12) {
+        0 => (vec![target], vec![]),
+        1 => (vec![RS], vec![]),
+        2 => (vec![RS, (RS << 16) | target], vec![]),
+        3 => (vec![], vec![LargeCommunity::new(RS, 0, target)]),
+        4 => (
+            vec![],
+            vec![
+                LargeCommunity::new(RS, 0, 0),
+                LargeCommunity::new(RS, 1, target),
+            ],
+        ),
+        5 => (
+            vec![],
+            vec![LargeCommunity::new(RS, 101 + random(3), target)],
+        ),
+        6 => (vec![], vec![LargeCommunity::new(RS, 102, 0)]),
+        7 => (vec![(RS << 16) | 0x3E8], vec![]),
+        8 => (
+            vec![(65000 << 16) | 7],
+            vec![LargeCommunity::new(RS, 1000, 7)],
+        ),
+        _ => (vec![], vec![]),
+    };
+    AttrSet::edit(&mut route.attributes, |attrs| {
+        if !standard.is_empty() {
+            attrs.push(PathAttribute::Communities(standard));
+        }
+        if !large.is_empty() {
+            attrs.push(PathAttribute::LargeCommunities(large));
+        }
+    });
+    Some(route)
+}
+
+/// Sources 1 and 2 are clients; the others are external.
+fn source_address(source: u8) -> Ipv4Addr {
+    if source <= 2 {
+        Ipv4Addr::new(198, 51, 100, source)
+    } else {
+        Ipv4Addr::new(192, 0, 2, source)
+    }
+}
+
+impl Exchange {
+    fn new(policy: &PolicyChain) -> Self {
+        let (_tx, rx) = mpsc::channel(1);
+        let mut exchange = Self {
+            manager: RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new()),
+            members: Vec::new(),
+            feeds: Vec::new(),
+            wire: vec![Wire::new(); 5],
+        };
+        for i in 1..=5_u8 {
+            let peer = peer_v4(Ipv4Addr::new(198, 51, 100, i));
+            exchange.manager.handle_update(RibUpdate::SetPeerRsControl {
+                peer,
+                session_id: 0,
+                rs_control_asn: (i != 5).then_some(RS),
+            });
+            let (out, rx) = mpsc::channel(4096);
+            let mut up = test_peer_up(peer, 0, out);
+            let RibUpdate::PeerUp {
+                export_policy,
+                peer_asn,
+                per_client_best,
+                ..
+            } = &mut up
+            else {
+                unreachable!()
+            };
+            *peer_asn = 64600 + u32::from(i);
+            *export_policy = Some(policy.share());
+            *per_client_best = true;
+            exchange.manager.handle_update(up);
+            exchange.members.push(peer);
+            exchange.feeds.push(rx);
+        }
+        for source in 3..=5 {
+            register_test_peer(&mut exchange.manager, peer_v4(source_address(source)), 0);
+        }
+        exchange
+    }
+
+    /// Replace the paths of every prefix `only` selects.
+    fn announce(&mut self, seed: u32, only: impl Fn(u16) -> bool) {
+        for source in 1..=5 {
+            let peer = peer_v4(source_address(source));
+            let mut update = test_routes_received(peer, vec![]);
+            let RibUpdate::RoutesReceived {
+                announced,
+                withdrawn,
+                ..
+            } = &mut update
+            else {
+                unreachable!()
+            };
+            for i in (0..PATHS).filter(|&i| only(i)) {
+                match tagged_path(seed, i, source) {
+                    Some(route) => announced.push(route),
+                    None => withdrawn.push((Prefix::V4(prefix(i)), 0)),
+                }
+            }
+            self.manager.handle_update(update);
+            drain_route_chunks(&mut self.manager);
+        }
+        self.read();
+    }
+
+    fn read(&mut self) {
+        for (rx, wire) in self.feeds.iter_mut().zip(&mut self.wire) {
+            while let Ok(update) = rx.try_recv().map(delivered) {
+                for key in update.unicast_withdrawals() {
+                    wire.remove(key);
+                }
+                for (i, route) in update.announce.iter().enumerate() {
+                    if update.announces(i) && update.announce_source_exclusion != Some(route.peer) {
+                        let next_hop = update.next_hop_override.get(i).cloned().flatten();
+                        let row = (route.peer, Arc::clone(&route.attributes), next_hop);
+                        wire.insert((route.prefix, route.path_id), row);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Every client's wire after a reload equals that of a client joining fresh
+/// under the new policy, wherever control communities sit in the ranking and
+/// when they come and go before the handed-back clients take their walk.
+#[test]
+fn a_reload_of_tagged_paths_matches_fresh_clients() {
+    let deny = |set: fn(&mut rustbgpd_policy::PolicyStatement)| {
+        let mut chain = community_chain(NEW).policies;
+        let mut entry = deny_statement(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0));
+        entry.prefix = None;
+        set(&mut entry);
+        chain[0].policy.entries.insert(0, entry);
+        PolicyChain::from_named(chain)
+    };
+    let mut strip = community_chain(NEW).policies;
+    strip[0].policy.entries[0].modifications.communities_remove = vec![RS, 64601, 64602];
+    let policies = [
+        community_chain(NEW),
+        PolicyChain::from_named(strip),
+        // Shortens the ranked lists and never replaces a winner.
+        deny(|entry| entry.match_local_pref_le = Some(200)),
+        // Replaces tagged winners, so every client takes its own walk.
+        deny(|entry| entry.match_local_pref_ge = Some(350)),
+    ];
+    let mut shared = [0; 4];
+    for seed in 0..24 {
+        for (policy, shared) in policies.iter().zip(&mut shared) {
+            // Few or many tagged prefixes decide whether clients share.
+            let rows = |i: u16| seed % 2 == 0 || i < 40;
+            let mut moved = Exchange::new(&community_chain(OLD));
+            moved.announce(seed, rows);
+            let members = moved.members.clone();
+            let (reply, mut response) = oneshot::channel();
+            moved
+                .manager
+                .handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+                    replacements: batch_replacements(&members, policy),
+                    reply,
+                });
+            moved.read();
+            let pending = response.try_recv().unwrap().unwrap();
+            *shared += members.len() - pending.len();
+            while moved.manager.optional_destination_retirement_active() {
+                moved.manager.advance_optional_destination_retirement();
+            }
+            let churned = |i: u16| rows(i) && i.is_multiple_of(7);
+            moved.announce(seed + 100, churned);
+            finish_paced_replacements(&mut moved.manager, pending, policy);
+            moved.read();
+            assert!(moved.manager.dirty_peers.is_empty());
+
+            let mut fresh = Exchange::new(policy);
+            fresh.announce(seed, rows);
+            fresh.announce(seed + 100, churned);
+            for (ix, (moved, fresh)) in moved.wire.iter().zip(&fresh.wire).enumerate() {
+                for i in 0..PATHS {
+                    let key = (Prefix::V4(prefix(i)), 0);
+                    assert_eq!(
+                        moved.get(&key),
+                        fresh.get(&key),
+                        "seed {seed} client {ix} row {i}"
+                    );
+                }
+            }
+        }
+    }
+    eprintln!("shared moves by policy: {shared:?}");
+    assert!(shared[..3].iter().all(|&n| n > 0), "{shared:?}");
 }
 
 /// Repro for the shared per-client-best lane equality suppression:
@@ -182,7 +420,6 @@ fn reload_admitting_prepend_tagged_add_path_lane_updates_winner_source() {
     use rustbgpd_policy::{
         CommunityMatch, Policy, PolicyAction, PolicyChain, PolicyStatement, RouteModifications,
     };
-    use rustbgpd_wire::LargeCommunity;
 
     const MEMBER_A_ASN: u32 = 65_101;
     const MEMBER_C_ASN: u32 = 65_102;

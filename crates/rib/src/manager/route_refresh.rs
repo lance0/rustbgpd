@@ -728,7 +728,7 @@ impl RibManager {
                 break;
             }
             self.parked.peek(&mut self.rx);
-            if !self.first_group_allows_lookahead() {
+            if !self.first_group_allows_lookahead() || !self.parked_head_applies() {
                 break;
             }
             let Some(RibUpdate::RouteRefreshRequest {
