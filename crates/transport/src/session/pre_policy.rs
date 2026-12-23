@@ -43,7 +43,8 @@ pub enum PrePolicyGap {
     Sweeping,
     /// The last refresh did not finish before its deadline.
     RefreshTimedOut,
-    /// A prefix or path limit withheld a route import policy was given.
+    /// A received-prefix or path limit withheld a route import policy was
+    /// given.
     LimitWithheld,
     /// The family has more routes than retention keeps.
     CeilingExceeded,
@@ -156,7 +157,8 @@ impl PartialEq for PrePolicyVersion {
 pub struct PrePolicyRoute {
     /// The route as import policy is given it.
     pub route: Route,
-    /// Whether import policy accepted it when it was last evaluated.
+    /// Whether import policy accepted it when it was last evaluated. An
+    /// accepted-prefix limit can still withhold it.
     pub accepted: bool,
 }
 
@@ -299,7 +301,7 @@ impl PeerSession {
                         aspa_context,
                         &mut shared,
                     ),
-                    accepted: input.accepted(),
+                    accepted: input.permitted(),
                 })
                 .collect();
             page.has_more = rows.next().is_some();
