@@ -1200,8 +1200,9 @@ async fn cohort_refusal_before_any_member_changed_is_no_effect() {
         .await;
 
     assert!(
-        matches!(&result, Err(PolicySnapshotApplyError::NoEffect(message))
-            if message.contains("did not negotiate Route Refresh")),
+        matches!(&result, Err(PolicySnapshotApplyError::NoEffect { message, rejection })
+            if message.contains("did not negotiate Route Refresh")
+                && *rejection == rustbgpd_api::peer_types::PolicySnapshotRejectionClass::FailedPrecondition),
         "{result:?}"
     );
     for (peer, counter) in peers.iter().zip(&counters) {
