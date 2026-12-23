@@ -116,7 +116,9 @@ What backs each **paced** and **bounded turns** mark:
   counts the candidate paths each step of the drain reads: at most one page of
   1,024 prefixes, at 4,096 and 8,192 routes and with 8 and 32 clients joining
   together. An actor poll runs steps until about 25 ms are spent, so it can
-  read several pages. Work counts, not timings.
+  read several pages. A resync tick has two lanes, owed rows and resyncs. Each
+  can take a page even when the time is spent, for two in all with any number
+  of clients. Work counts, not timings.
 - *Steady state.* The read-gate test named under
   [Steady state](#steady-state) and the window thresholds. It bounds the
   input ahead of another peer's update, not the cost of one pass, so the
@@ -725,12 +727,19 @@ holds under [Restart](#restart)).
   A ROUTE-REFRESH is answered after End-of-RIB. An export-policy change or
   another resync of the client starts the pages over and sends its other
   families at once. An operator's outbound refresh does the same and also sends
-  the rows of earlier pages again. The table goes out in one turn instead after
-  eight such restarts, after a resync of a client that got an outbound prefix
-  limit or has another family under a restart selection hold, when the client
-  falls behind the cap of the change log, or when inserts moved the Loc-RIB's
-  buckets under one pass of the scan 64 times. An unfinished outbound refresh is
-  part of that turn.
+  the rows of earlier pages again. A page follows each of these resyncs if
+  the client's queue still has room, so changes that arrive ahead of every
+  page do not hold the table back. With a queue of one message, a family that
+  every resync sends again would take that room until the changes stop;
+  sessions have 4,096. A unicast family that becomes sendable meanwhile,
+  such as IPv6 when a reload adds its
+  next hop, joins the pages. The table goes out in one turn instead after eight
+  such restarts, after a resync of a client that got an outbound prefix limit,
+  has another family under a restart selection hold, got a family that waits
+  for its ORF, or got one of which it already holds more than 1,024 prefixes
+  (a ROUTE-REFRESH ahead of the resync can send them), when the client falls
+  behind the cap of the change log, or when inserts moved the Loc-RIB's buckets
+  under one pass of the scan 64 times. An unfinished outbound refresh is part of that turn.
   `bgp_rib_paced_fallback_total` counts each one. A client with an outbound
   prefix limit, or one whose table waits for its ORF or for a restart
   selection hold, still gets it in one turn. Tests:
