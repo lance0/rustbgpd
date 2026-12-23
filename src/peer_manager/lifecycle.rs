@@ -2512,17 +2512,11 @@ impl PeerManager {
             config.restore_admin_enabled = Some(*enabled);
         }
         let replay = config.restore_admin_enabled;
-        let (was_enabled, graceful_shutdown, enabled) = self
-            .peers
-            .get(&peer)
-            .map(|managed| {
-                (
-                    managed.enabled,
-                    managed.advertise_graceful_shutdown,
-                    config_admin_enable(managed, &config).unwrap_or(managed.enabled),
-                )
-            })
-            .ok_or_else(|| PeerLifecycleError::NotFound(peer.clone()))?;
+        let managed =
+            (self.peers.get(&peer)).ok_or_else(|| PeerLifecycleError::NotFound(peer.clone()))?;
+        let was_enabled = managed.enabled;
+        let graceful_shutdown = managed.advertise_graceful_shutdown;
+        let enabled = (self.config_admin_enable(managed, &config)).unwrap_or(was_enabled);
         // No config change drains a neighbor or ends its drain, so the live
         // state wins over the one a replayed prior captured.
         config.restore_graceful_shutdown = graceful_shutdown;
@@ -2876,7 +2870,7 @@ impl PeerManager {
                 .peers
                 .get(&peer)
                 .ok_or_else(|| PeerLifecycleError::NotFound(peer.clone()))?;
-            let admin_enable = config_admin_enable(managed, &config);
+            let admin_enable = self.config_admin_enable(managed, &config);
             let tc = &managed.transport_config;
             // The export-affecting subset: `local_ipv6_nexthop` decides the
             // exact-export preflight's `MissingIpv6NextHop` suppression and
@@ -4488,6 +4482,36 @@ impl PeerManager {
         }
     }
 
+    /// The admin state a reload or reshape must apply to `managed` for `next`,
+    /// or `None` to keep the runtime state.
+    ///
+    /// The config's `admin_down` is the boot truth, but on a live peer only a
+    /// change to it acts: setting it disables the peer and clearing it enables
+    /// the peer. While it is unchanged, the transient runtime
+    /// `enable`/`disable` toggle (ADR-0043) carries over, so an operator enable
+    /// of a config-down peer lasts until restart or a reload that changes the
+    /// key. An aborted or expired transaction is no request to enable the
+    /// peer, so one that an operator disabled stays disabled.
+    ///
+    /// A replayed rollback prior ([`Self::removed_peer_config`]) carries the
+    /// admin state captured before the forward step and restores exactly that
+    /// state, so compensation leaves an earlier runtime toggle intact. The peer
+    /// manager replaces it when an operator toggled the peer after the capture.
+    pub(super) fn config_admin_enable(
+        &self,
+        managed: &ManagedPeerState,
+        next: &PeerManagerNeighborConfig,
+    ) -> Option<bool> {
+        if let Some(enabled) = next.restore_admin_enabled {
+            return Some(enabled);
+        }
+        let next_down = next.admin_down.is_some();
+        (managed.admin_down.is_some() != next_down).then(|| {
+            let peer = PeerKey::new(next.address, next.interface.clone());
+            !next_down && !self.undo_keeps_disabled(&peer)
+        })
+    }
+
     /// The hold that keeps `peer` down although `config` asks for it enabled,
     /// on the in-place path. A forward change (not a rollback replay) logs it;
     /// a rebuild logs it from `add_peer_impl`.
@@ -4499,7 +4523,7 @@ impl PeerManager {
         let asks = self
             .peers
             .get(peer)
-            .and_then(|managed| config_admin_enable(managed, config))
+            .and_then(|managed| self.config_admin_enable(managed, config))
             == Some(true);
         let hold = self.explicit_enable_hold(peer).filter(|_| asks)?;
         if config.restore_admin_enabled.is_none() {
@@ -5371,31 +5395,6 @@ fn hot_update_changes_policies(
         || managed.export_policy != config.export_policy
         || managed.import_install_unknown
         || managed.export_install_unknown
-}
-
-/// The admin state a reload or reshape must apply to `managed` for `next`,
-/// or `None` to keep the runtime state.
-///
-/// The config's `admin_down` is the boot truth, but on a live peer only a
-/// change to it acts: setting it disables the peer and clearing it enables
-/// the peer. While it is unchanged, the transient runtime
-/// `enable`/`disable` toggle (ADR-0043) carries over, so an operator enable
-/// of a config-down peer lasts until restart or a reload that changes the
-/// key.
-///
-/// A replayed rollback prior ([`PeerManager::removed_peer_config`]) carries
-/// the admin state captured before the forward step and restores exactly that
-/// state, so compensation leaves an earlier runtime toggle intact. The peer
-/// manager replaces it when an operator toggled the peer after the capture.
-pub(super) fn config_admin_enable(
-    managed: &ManagedPeerState,
-    next: &PeerManagerNeighborConfig,
-) -> Option<bool> {
-    if let Some(enabled) = next.restore_admin_enabled {
-        return Some(enabled);
-    }
-    let next_down = next.admin_down.is_some();
-    (managed.admin_down.is_some() != next_down).then_some(!next_down)
 }
 
 /// A replacement's [`FinalStop`]: when it takes an enabled peer down, with

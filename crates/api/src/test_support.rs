@@ -152,6 +152,7 @@ pub(crate) fn negotiated_session(
         add_path_receive_families: Vec::new(),
         peer_route_refresh: false,
         import_replay_available: false,
+        import_data_replay_available: false,
         peer_enhanced_route_refresh: false,
         peer_extended_message: false,
         outbound_max_message_bytes: rustbgpd_wire::MAX_MESSAGE_LEN,
