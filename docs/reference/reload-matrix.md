@@ -418,7 +418,8 @@ starts at the rollback. None starts if:
 - an operator disabled it
 - a session-crash latch or a dampening capacity block holds it
 - the restored settings set `admin_down`, even if an operator had enabled
-  the neighbor
+  the neighbor. This also cancels a countdown that started during the change,
+  unless the stopped session was already running before it
 
 Confirming the change keeps the trial limit and does not restart the neighbor.
 
