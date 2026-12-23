@@ -5781,7 +5781,7 @@ impl RibManager {
         retire_with_table: bool,
     ) -> bool {
         self.forget_peer_frozen_group_locals(peer);
-        self.drop_denial_record(peer);
+        self.settle_denial_record(peer);
         // A withdrawal the group queued to this member may not have
         // reached it; the member's own hold ledger keeps it for a flap after
         // the move. A session teardown has already deregistered the peer and

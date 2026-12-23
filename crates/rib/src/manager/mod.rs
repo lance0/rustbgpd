@@ -6413,7 +6413,8 @@ impl RibManager {
             self.release_primary_reads.push_back(update);
             return;
         }
-        if self.reserve_other_policy_destination(&update) {
+        if self.waits_for_denial_records(&update) || self.reserve_other_policy_destination(&update)
+        {
             self.first_group_deferred_intents.push_front(update);
             return;
         }
@@ -9400,6 +9401,8 @@ impl RibManager {
         let latch_released = Arc::clone(&self.outbound_latch_released);
         let mut query_rx_open = true;
         let mut primary_run = PrimaryRunBudget::default();
+        // When the last denied-path pages that a reload waits for ended.
+        let mut awaited_pages_ended: Option<std::time::Instant> = None;
         // Whether the previous iteration ran a departure turn, and the longest
         // unit the live departure has run so far.
         let mut departure_turn = false;
@@ -9829,6 +9832,23 @@ impl RibManager {
                     self.drain_queries(QUERY_BUDGET_PER_CHUNK);
                     tokio::task::yield_now().await;
                 }
+                // One UPDATE can take a hundred times longer than a page, and
+                // the caller of a waiting reload has a deadline. Give the
+                // pages the time that went to input since the last ones.
+                let input = awaited_pages_ended.map(|ended| ended.elapsed());
+                let pages_started = std::time::Instant::now();
+                while self.held_for_denial_records().is_some()
+                    && input.is_some_and(|input| pages_started.elapsed() < input)
+                {
+                    self.advance_denial_records();
+                    self.drain_readiness_queries(None);
+                    self.drain_queries(QUERY_BUDGET_PER_CHUNK);
+                    tokio::task::yield_now().await;
+                }
+                awaited_pages_ended = self
+                    .held_for_denial_records()
+                    .is_some()
+                    .then(std::time::Instant::now);
 
                 let release_pending = self.marker_release_pending();
                 if release_pending && !marker_release_armed {
@@ -10030,6 +10050,8 @@ impl RibManager {
                     }
                     if self.optional_destination_retirement_active() {
                         self.advance_optional_destination_retirement();
+                    } else if self.held_for_denial_records().is_some() {
+                        self.advance_denial_records();
                     } else {
                         self.advance_first_group_build();
                     }

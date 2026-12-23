@@ -586,12 +586,37 @@ impl RibManager {
     }
 
     pub(super) fn first_group_pending_writer(&self) -> Option<&RibUpdate> {
-        let job = self.first_group_build.as_ref()?;
-        if job.other_destination_waits {
-            self.first_group_deferred_intents.front()
-        } else {
-            job.writer.as_deref()
+        match &self.first_group_build {
+            Some(job) if !job.other_destination_waits && job.writer.is_some() => {
+                job.writer.as_deref()
+            }
+            Some(job) if job.other_destination_waits => self.first_group_deferred_intents.front(),
+            _ => self.held_for_denial_records(),
         }
+    }
+
+    /// The first retained command, if the build slot does not keep it and it
+    /// moves a client whose record of denied paths is not complete. Route
+    /// input and reads pass it, and what must follow it is retained too.
+    pub(super) fn held_for_denial_records(&self) -> Option<&RibUpdate> {
+        let slot = self.first_group_build.as_ref();
+        if self.denial_records.is_empty()
+            || slot.is_some_and(|job| job.writer.is_some() || job.other_destination_waits)
+        {
+            return None;
+        }
+        let command = self.first_group_deferred_intents.front()?;
+        self.waits_for_denial_records(command).then_some(command)
+    }
+
+    /// Whether `update` is a reload of a client that lacks part of its record.
+    pub(super) fn waits_for_denial_records(&self, update: &RibUpdate) -> bool {
+        let command = operation(update);
+        matches!(
+            command,
+            RibUpdate::ReplacePeerExportPoliciesAuthoritatively { .. }
+                | RibUpdate::RestorePeerExportPoliciesAuthoritatively { .. }
+        ) && self.lacks_denial_records(authoritative_replacements(command))
     }
 
     fn writer_needs_group(&mut self, update: &RibUpdate, gid: usize) -> bool {
@@ -989,6 +1014,13 @@ impl RibManager {
             .last()?
             .group
             .refused_inventory_rows_remaining()
+    }
+
+    #[cfg(test)]
+    pub(super) fn refused_rules_remaining(&self) -> usize {
+        let owner = self.optional_destination_retirement.as_ref();
+        let refused = owner.and_then(|owner| owner.detached.last());
+        refused.map_or(0, |refused| refused.group.refused_rules_remaining())
     }
 
     /// A joining member takes the completed table. Its optional cohort proof

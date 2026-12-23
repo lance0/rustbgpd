@@ -1458,12 +1458,19 @@ changed sessions to the RIB, which moves them by one of three paths.
   to the list, and steady input cannot hold the pages back. If the new policy
   accepted a path that input then has denied, that is a new event, also for a
   client whose record still had the old denial.
-  A client that leaves the group drops its place, an authoritative reload
-  starts the records over for its new table, and a clean transition of a
-  client whose record is incomplete is refused
-  (`clean_transition/inventory_rejected`), so the authoritative reload takes
-  over. A path withdrawn before its page gets no event. A client that moves
-  alone still writes its whole record in its own turn
+  A record must be complete before its client moves again. An authoritative
+  reload, or its rollback, that names a client whose record is not waits for
+  the pages, and the wait counts against its deadline. Meanwhile route input
+  and reads go on, the pages get as much time as the input, and later policy
+  commands stay in order behind the reload. Input that must not pass the
+  reload, such as the new session of a client in it, stops the queue until the
+  pages are written, which then take every turn. A clean transition of such a
+  client is refused (`clean_transition/inventory_rejected`), so the
+  authoritative reload takes over. A client that leaves the group alone first
+  gets the rest of its record. If its session ends, the unfinished record goes
+  with it, and the next session starts a new one. A path withdrawn before its
+  page gets no event. A client that moves alone still writes its whole record
+  in its own turn
   ([`tests/pcb_reload/denials.rs`](../../crates/rib/src/manager/tests/pcb_reload/denials.rs)).
   An occupied destination already has its table, and an authoritative batch
   adopts a prepared table handed over from a classified single-group clean

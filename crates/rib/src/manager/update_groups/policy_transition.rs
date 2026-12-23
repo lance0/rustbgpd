@@ -2476,7 +2476,6 @@ impl RibManager {
         }
         if let Some(cause) = rejected {
             crate::manager::retire_vec(&mut rules, &mut || checkpoint(false));
-            classes.retire_with(&mut || checkpoint(false));
             if speculative {
                 // Every partial permit and supplement belongs to the source
                 // of a destination slab row. Its exclusive retirement owns
@@ -2486,11 +2485,13 @@ impl RibManager {
                     Some(Box::new(super::RejectedBatchedInventory::new(
                         announce,
                         next_hop_override,
+                        classes,
                         supplements,
                         counters,
                     ))),
                 ));
             }
+            classes.retire_with(&mut || checkpoint(false));
             checkpoint(true);
             crate::manager::retire_vec(&mut announce, &mut || checkpoint(false));
             crate::manager::retire_vec(&mut next_hop_override, &mut || checkpoint(false));

@@ -2425,6 +2425,16 @@ impl RibManager {
         {
             record.held_policy_page = [None; 2];
         }
+        // A retained record that lacks what the last reload changed would hide
+        // denials from the next session's events. That one starts a new record.
+        if self.denial_record_pending(peer) {
+            if let Some(tables) = private.as_deref_mut()
+                && let Some(record) = self.policy_filtered_routes.remove(&peer)
+            {
+                tables.add_denials(record);
+            }
+            self.clear_policy_filtered_routes_for_peer(peer);
+        }
         let was_registered = self.outbound_peers.remove(&peer).is_some();
         // Ordinary and GR session ends can detach the registered receiver.
         // A replacement or failover installs another writer in this turn.

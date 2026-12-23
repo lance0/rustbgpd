@@ -126,6 +126,83 @@ fn an_abandoned_comparison_leaves_no_log_behind() {
     }
 }
 
+/// A source that leaves during the build has no row in the new table, but
+/// its corrections stay in a comparison that is refused, empty or not. Pages
+/// release them with the rest, and also the control rules, here one for every
+/// other row.
+#[test]
+fn a_refused_move_releases_all_it_holds_in_pages() {
+    const ROWS: u16 = 4096;
+    TEST_PAGE_ROWS.set(256);
+    // The new policy denies the paths of source 1, and the next best path of
+    // those rows has other control communities. One such row leaves the
+    // comparison current. More than a page of them stop it, and then nothing
+    // removes what it holds.
+    for refused in [1, 1536] {
+        let ids = [1, 2, 3, 4];
+        let mut exchange = Exchange::with_clients(&community_chain(OLD), &ids, PER_CLIENT_BEST);
+        let routes = (0..refused).map(|i| {
+            let mut route = path(i, 1, 0);
+            AttrSet::edit(&mut route.attributes, |attrs| {
+                attrs.push(PathAttribute::Communities(vec![64601]));
+            });
+            route
+        });
+        let update = test_routes_received(peer_v4(source_address(1)), routes.collect());
+        exchange.manager.handle_update(update);
+        drain_route_chunks(&mut exchange.manager);
+        send(&mut exchange, 2, 0..refused, 0);
+        for source in [3, 4] {
+            let routes = (refused..ROWS).map(|i| {
+                let mut route = path(i, source, 0);
+                AttrSet::edit(&mut route.attributes, |attrs| {
+                    attrs.push(PathAttribute::Communities(vec![100 + u32::from(i)]));
+                });
+                route
+            });
+            let update = test_routes_received(peer_v4(source_address(source)), routes.collect());
+            exchange.manager.handle_update(update);
+            drain_route_chunks(&mut exchange.manager);
+            exchange.read();
+        }
+        let new = denying(NEW, |entry| entry.match_local_pref_ge = Some(350));
+        let manager = &mut exchange.manager;
+        manager.first_group_build_min_routes = 1;
+        let (reply, mut response) = oneshot::channel();
+        manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+            replacements: batch_replacements(&exchange.members, &new),
+            reply,
+        });
+        // Read the whole table, so that source 3 has its corrections.
+        for _ in 0..ROWS.next_power_of_two() / 256 {
+            manager.advance_first_group_build();
+        }
+        assert!(manager.first_group_build.is_some());
+        let mut gone = test_routes_received(peer_v4(source_address(3)), vec![]);
+        let RibUpdate::RoutesReceived { withdrawn, .. } = &mut gone else {
+            unreachable!()
+        };
+        withdrawn.extend((refused..ROWS).map(|i| (Prefix::V4(prefix(i)), 0)));
+        manager.handle_update(gone);
+        drain_route_chunks(manager);
+        while manager.first_group_build.is_some() {
+            manager.advance_first_group_build();
+        }
+        assert_eq!(response.try_recv().unwrap().unwrap(), exchange.members);
+        assert!(manager.refused_inventory_rows_remaining().is_some());
+        let mut last = manager.refused_rules_remaining();
+        assert!(last > 256, "{last}");
+        while manager.optional_destination_retirement_active() {
+            let page = manager.advance_optional_destination_retirement();
+            assert!((1..=256).contains(&page), "{page}");
+            let left = manager.refused_rules_remaining();
+            assert!(last - left <= 256, "{last} {left}");
+            last = left;
+        }
+        assert_eq!(last, 0);
+    }
+}
+
 /// The turn that moves the clients compares its own last page and nothing
 /// again. No turn compares more than one page of staged rows, one of changed
 /// rows and one of the old table, however many clients move.
@@ -159,46 +236,61 @@ fn every_row_is_compared_once_in_its_page() {
 }
 
 /// No page hashes again what the pages before it collected: not the control
-/// rules, one for every route here, and not the routes to withdraw, which a
-/// denial of all of them makes of the whole old table.
+/// rules, one for every route here and more that input brings during the
+/// build, and not the routes to withdraw, which a denial of all of them makes
+/// of the whole old table.
 #[test]
 fn no_page_grows_what_the_others_collected() {
-    const ROWS: u16 = 16 * 1024 + 2048;
+    const ROWS: u16 = 13 * 1024;
+    let send = |exchange: &mut Exchange, rows: std::ops::Range<u16>| {
+        let routes = rows.map(|i| {
+            let mut route = path(i, 3, 0);
+            AttrSet::edit(&mut route.attributes, |attrs| {
+                attrs.push(PathAttribute::Communities(vec![100 + u32::from(i)]));
+            });
+            route
+        });
+        let update = test_routes_received(peer_v4(source_address(3)), routes.collect());
+        exchange.manager.handle_update(update);
+        drain_route_chunks(&mut exchange.manager);
+        exchange.read();
+    };
     let deny_all = denying(NEW, |entry| entry.match_local_pref_ge = Some(1));
     for policy in [community_chain(NEW), deny_all] {
         let mut exchange = Exchange::with_clients(&community_chain(OLD), &[1, 2], PER_CLIENT_BEST);
-        for start in (0..ROWS).step_by(2048) {
-            let routes = (start..start + 2048).map(|i| {
-                let mut route = path(i, 3, 0);
-                AttrSet::edit(&mut route.attributes, |attrs| {
-                    attrs.push(PathAttribute::Communities(vec![100 + u32::from(i)]));
-                });
-                route
-            });
-            let update = test_routes_received(peer_v4(source_address(3)), routes.collect());
-            exchange.manager.handle_update(update);
-            drain_route_chunks(&mut exchange.manager);
-            exchange.read();
+        for start in (0..ROWS).step_by(1024) {
+            send(&mut exchange, start..start + 1024);
         }
-        let manager = &mut exchange.manager;
-        manager.first_group_build_min_routes = 1;
+        exchange.manager.first_group_build_min_routes = 1;
         let (reply, mut response) = oneshot::channel();
-        manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
-            replacements: batch_replacements(&exchange.members, &policy),
-            reply,
-        });
-        let rules = || group_work().get("rule_index_rehash").copied().unwrap_or(0);
-        let mut longest = [0; 2];
-        while manager.first_group_build.is_some() {
-            let before = [rules(), crate::test_support::REHASHED_KEYS.get()];
-            manager.advance_first_group_build();
-            if manager.first_group_build.is_some() {
-                longest[0] = longest[0].max(rules() - before[0]);
-                longest[1] = longest[1].max(crate::test_support::REHASHED_KEYS.get() - before[1]);
+        exchange
+            .manager
+            .handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+                replacements: batch_replacements(&exchange.members, &policy),
+                reply,
+            });
+        let hashed = || {
+            let rules = group_work().get("rule_hashes").copied().unwrap_or(0);
+            [rules, crate::test_support::REHASHED_KEYS.get()]
+        };
+        let mut rows = ROWS;
+        while exchange.manager.first_group_build.is_some() {
+            let before = hashed();
+            exchange.manager.advance_first_group_build();
+            if exchange.manager.first_group_build.is_none() {
+                break;
+            }
+            let after = hashed();
+            // A page stages its rows, and compares a page of changed ones.
+            assert!(after[0] - before[0] <= 2 * 1024, "{before:?} {after:?}");
+            if rows < ROWS + 4 * 768 {
+                send(&mut exchange, rows..rows + 768);
+                rows += 768;
             }
         }
+        assert_eq!(rows, ROWS + 4 * 768);
         assert_eq!(response.try_recv().unwrap().unwrap(), []);
-        assert_eq!(longest[0], 0, "{longest:?}");
+        assert_paced_fallbacks_where(&exchange.manager.metrics, |job| job == "reload_build", &[]);
     }
 }
 

@@ -38,13 +38,17 @@ pub(in crate::manager) struct RuleControl {
 #[derive(Default)]
 pub(in crate::manager) struct RuleClasses {
     controls: Vec<RuleControl>,
-    index: hashbrown::HashTable<u32>,
+    /// Each rule behind the hash of its control set. Growing the index must
+    /// not read every rule again.
+    index: hashbrown::HashTable<(u64, u32)>,
     /// Control communities across every rule: each named target is one of
     /// them, so this bounds the targets one RS ASN's rules can name.
     communities: usize,
 }
 
 fn control_hash(communities: &[u32], large: &[LargeCommunity]) -> u64 {
+    #[cfg(test)]
+    crate::manager::slice_timing::record_work("rule_hashes", 1);
     FastState::default().hash_one((communities, large))
 }
 
@@ -64,11 +68,7 @@ impl RuleClasses {
             return 0;
         }
         if self.index.capacity() == 0 {
-            let controls = &self.controls;
-            self.index.reserve(rows, |&rule| {
-                let control = &controls[rule as usize - 1];
-                control_hash(&control.communities, &control.large)
-            });
+            self.index.reserve(rows, |&(hash, _)| hash);
         }
         let (communities, large) = rs_control_projection(source.0, source.1, rs_asns);
         self.intern(&communities, &large)
@@ -77,7 +77,7 @@ impl RuleClasses {
     fn intern(&mut self, communities: &[u32], large: &[LargeCommunity]) -> u32 {
         let hash = control_hash(communities, large);
         let controls = &self.controls;
-        if let Some(&rule) = self.index.find(hash, |&rule| {
+        if let Some(&(_, rule)) = self.index.find(hash, |&(_, rule)| {
             let control = &controls[rule as usize - 1];
             *control.communities == *communities && *control.large == *large
         }) {
@@ -89,14 +89,8 @@ impl RuleClasses {
             large: large.into(),
         });
         let rule = u32::try_from(self.controls.len()).expect("one rule per table row at most");
-        let controls = &self.controls;
-        self.index.insert_unique(hash, rule, |&rule| {
-            // Called only when the index grows and rehashes its rules.
-            #[cfg(test)]
-            crate::manager::slice_timing::record_work("rule_index_rehash", 1);
-            let control = &controls[rule as usize - 1];
-            control_hash(&control.communities, &control.large)
-        });
+        self.index
+            .insert_unique(hash, (hash, rule), |&(hash, _)| hash);
         rule
     }
 

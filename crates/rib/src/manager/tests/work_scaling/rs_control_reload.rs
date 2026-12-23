@@ -624,19 +624,18 @@ fn rs_control_reload_slices_private_rows() {
     );
 }
 
-/// Interning reserves its bound before the walk, and the verdict pass
-/// reserves each RS ASN's target index from the rules' control communities:
-/// 4,096 distinct control sets naming 4,096 distinct targets never grow and
-/// rehash either index inside a stride.
+/// The rule index keeps the hash of each rule, and the verdict pass reserves
+/// each RS ASN's target index from the rules' control communities: 4,096
+/// distinct control sets naming 4,096 distinct targets are hashed once each,
+/// and neither index grows inside a stride.
 #[test]
 fn rs_control_reload_rule_index_never_rehashes() {
-    let before = slice_timing::group_work();
+    let work = |key| slice_timing::group_work().get(key).copied().unwrap_or(0);
+    let before = ["rule_hashes", "rule_index_rehash"].map(work);
     let reload = rs_control_reload(SMALL, 4_096, Tags::Distinct);
-    let after = slice_timing::group_work();
     assert_eq!(reload.clean, Some(ExportPolicyCohortOutcome::Committed));
-    let rehashed =
-        |work: &BTreeMap<&str, usize>| work.get("rule_index_rehash").copied().unwrap_or(0);
-    assert_eq!(rehashed(&after) - rehashed(&before), 0);
+    assert_eq!(work("rule_hashes") - before[0], 4_096);
+    assert_eq!(work("rule_index_rehash"), before[1]);
 }
 
 /// A member's rules are planned a route slice per probe stride: with 4,096

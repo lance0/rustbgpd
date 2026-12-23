@@ -316,6 +316,12 @@ fn installed_with(
     (manager, primary, model)
 }
 
+fn build(manager: &mut RibManager) {
+    while manager.first_group_build.is_some() {
+        manager.advance_first_group_build();
+    }
+}
+
 /// Finish the handed-back clients as the peer manager does.
 fn walk_pending(manager: &mut RibManager, model: &mut Model, mut pending: Vec<PeerId>) {
     let clients = model.peers();
@@ -391,6 +397,7 @@ fn input_between_record_pages_matches_fresh_clients() {
     let policies =
         [200, 250].map(|pref| denying(NEW, |entry| entry.match_local_pref_le = Some(pref)));
     let mut pending_at: BTreeMap<Event, usize> = BTreeMap::new();
+    let mut waited = 0;
     for case in 0..21_u32 {
         let held = HELD[case as usize % HELD.len()];
         let old = match case / 7 % 3 {
@@ -404,9 +411,7 @@ fn input_between_record_pages_matches_fresh_clients() {
         model.policy = policies[case as usize % 2].share();
         let (command, mut response) = reload_command(&model.peers(), &model.policy);
         manager.handle_update(command);
-        while manager.first_group_build.is_some() {
-            manager.advance_first_group_build();
-        }
+        build(&mut manager);
         let mut pending = response.try_recv().unwrap().unwrap();
         let events = [Event::Retag, held, Event::Replace, Event::Withdraw]
             .into_iter()
@@ -414,7 +419,7 @@ fn input_between_record_pages_matches_fresh_clients() {
             .chain(INPUT);
         for (n, event) in (0..).zip(events) {
             // The peer manager moves handed-back clients one at a time.
-            if n % 4 == 2 && !pending.is_empty() {
+            if n % 4 == 2 && !pending.is_empty() && model.replies.is_empty() {
                 let peer = pending.remove(0);
                 if model.peers().contains(&peer) {
                     let replacements = batch_replacements(&[peer], &model.policy);
@@ -442,6 +447,12 @@ fn input_between_record_pages_matches_fresh_clients() {
                 for turn in 0.. {
                     assert!(turn < 100_000, "case {case} {event:?}");
                     let mut busy = false;
+                    // A second reload that waits for records comes back when
+                    // the last page is written. Input passes it until then.
+                    if let Some(command) = manager.take_first_group_deferred_intent() {
+                        manager.handle_update(command);
+                        busy = true;
+                    }
                     if manager.source_departure.is_some() {
                         full_pages(|| manager.advance_source_departure());
                         busy = true;
@@ -464,19 +475,200 @@ fn input_between_record_pages_matches_fresh_clients() {
                     manager.advance_denial_records();
                 }
             }
-            while let Some(mut reply) = model.replies.pop() {
+            if manager.held_for_denial_records().is_some() {
+                waited += 1;
+            } else if let Some(mut reply) = model.replies.pop() {
                 pending = reply.try_recv().unwrap().unwrap();
             }
             model.read();
+        }
+        if manager.held_for_denial_records().is_some() {
+            run_held_reload(&mut manager);
+            build(&mut manager);
+            let mut reply = model.replies.pop().unwrap();
+            pending = reply.try_recv().unwrap().unwrap();
         }
         full_pages(|| {
             walk_pending(&mut manager, &mut model, pending);
             model.check(&manager, &format!("case {case} {held:?}"));
         });
     }
-    eprintln!("events before the last record page: {pending_at:?}");
+    eprintln!("events before the last record page: {pending_at:?}, {waited} during a wait");
+    assert!(waited > 3, "{waited}");
     assert_eq!(pending_at.len(), INPUT.len() + HELD.len());
     assert!(pending_at.values().all(|&n| n >= 3), "{pending_at:?}");
+}
+
+/// A reload that waits for the records of the last one gets its turn through
+/// the actor, whatever else arrives, with more route input before every turn.
+/// What must not pass it stops the input until the records are written.
+#[tokio::test]
+async fn a_waiting_reload_gets_its_turn() {
+    let moves = [true, false].map(|paged| HELD.map(|held| (paged, held)));
+    for (case, (paged, held)) in (0..).zip(moves.into_iter().flatten()) {
+        let old = denying(OLD, |entry| entry.match_local_pref_le = Some(300));
+        let (mut manager, primary, mut model) =
+            full_pages(|| installed_with(case, ROWS / 4, PER_CLIENT_BEST, old));
+        TEST_PAGE_ROWS.set(64);
+        model.policy = community_chain(NEW);
+        let (command, mut answer) = reload_command(&model.peers(), &model.policy);
+        manager.handle_update(command);
+        build(&mut manager);
+        let pending = answer.try_recv().unwrap().unwrap();
+        full_pages(|| {
+            while manager.optional_destination_retirement_active() {
+                manager.advance_optional_destination_retirement();
+            }
+            finish_paced_replacements(&mut manager, pending, &model.policy);
+        });
+        assert!(manager.denial_records_runnable(), "case {case}");
+        model.policy = denying(THIRD, |entry| entry.match_local_pref_le = Some(200));
+        let (second, response) = reload_command(&model.peers(), &model.policy);
+        assert!(manager.waits_for_denial_records(&second));
+        if !paged {
+            manager.first_group_build_min_routes = usize::MAX;
+        }
+        model.replies.push(response);
+        primary.try_send(second).unwrap();
+        for message in model.send(held, case * 31) {
+            primary.try_send(message).unwrap();
+        }
+        let mut primary = Some(primary);
+        let mut pending = Vec::new();
+        let mut polls = 0;
+        let mut actor = Box::pin(manager.run_actor());
+        let mut manager = poll_fn(|cx| {
+            polls += 1;
+            assert!(polls < 20_000, "case {case} {held:?}: no reply");
+            let polled = actor.as_mut().poll(cx);
+            model.read();
+            while let Some(reply) = model.replies.first_mut()
+                && let Ok(result) = reply.try_recv()
+            {
+                pending = result.unwrap();
+                model.replies.remove(0);
+            }
+            if model.replies.is_empty() {
+                primary.take();
+            } else if let Some(primary) = &primary
+                && primary.capacity() > 8
+            {
+                for message in model.send(Event::Replace, case * 31 + polls) {
+                    primary.try_send(message).unwrap();
+                }
+            }
+            cx.waker().wake_by_ref();
+            polled
+        })
+        .await;
+        full_pages(|| {
+            walk_pending(&mut manager, &mut model, pending);
+            model.check(&manager, &format!("case {case} {held:?}"));
+        });
+    }
+}
+
+/// The sessions of all clients end while their second reload waits. It still
+/// answers, and nothing of the wait stays behind.
+#[tokio::test]
+async fn a_waiting_reload_outlives_its_clients() {
+    for paged in [true, false] {
+        let (mut manager, primary, mut model) = full_pages(|| installed(1, ROWS / 4));
+        TEST_PAGE_ROWS.set(64);
+        let deny = |tag| denying(tag, |entry| entry.match_local_pref_le = Some(300));
+        let (first, _moved) = reload_command(&model.peers(), &deny(NEW));
+        manager.handle_update(first);
+        build(&mut manager);
+        let (second, mut response) = reload_command(&model.peers(), &deny(THIRD));
+        assert!(manager.waits_for_denial_records(&second));
+        if !paged {
+            manager.first_group_build_min_routes = usize::MAX;
+        }
+        primary.try_send(second).unwrap();
+        for peer in model.peers() {
+            let end = RibUpdate::PeerDown {
+                peer,
+                session_id: 1,
+            };
+            primary.try_send(end).unwrap();
+        }
+        for update in model.send(Event::Replace, 3) {
+            primary.try_send(update).unwrap();
+        }
+        let mut primary = Some(primary);
+        let mut actor = Box::pin(manager.run_actor());
+        let mut polls = 0;
+        let manager = poll_fn(|cx| {
+            polls += 1;
+            assert!(polls < 20_000, "the actor never finished");
+            cx.waker().wake_by_ref();
+            let polled = actor.as_mut().poll(cx);
+            model.read();
+            if model.clients.values().all(|(rx, _)| rx.is_closed()) {
+                primary.take();
+            }
+            polled
+        })
+        .await;
+        assert!(response.try_recv().unwrap().is_ok());
+        assert!(manager.denial_records.is_empty());
+        let mut clients = model.clients.keys();
+        assert!(clients.all(|&n| !manager.outbound_peers.contains_key(&client(n))));
+        assert!(manager.policy_filtered_routes.is_empty());
+        assert!(manager.first_group_deferred_intents.is_empty());
+    }
+}
+
+/// An UPDATE costs far more than a small page. Were the two to alternate one
+/// by one, a full queue would take most of the time that the reload has.
+#[tokio::test]
+async fn a_waiting_reload_gets_half_of_the_time() {
+    let (mut manager, primary, mut model) = full_pages(|| installed(1, ROWS));
+    TEST_PAGE_ROWS.set(16);
+    let deny = |tag| denying(tag, |entry| entry.match_local_pref_le = Some(300));
+    let (first, _moved) = reload_command(&model.peers(), &deny(NEW));
+    manager.handle_update(first);
+    build(&mut manager);
+    let (second, mut response) = reload_command(&model.peers(), &deny(THIRD));
+    assert!(manager.waits_for_denial_records(&second));
+    manager.first_group_build_min_routes = usize::MAX;
+    primary.try_send(second).unwrap();
+    let entries = || work("denial_record_entries");
+    let (before, mut sent) = (entries(), 0);
+    let mut primary = Some(primary);
+    let mut actor = Box::pin(manager.run_actor());
+    poll_fn(|cx| {
+        cx.waker().wake_by_ref();
+        let polled = actor.as_mut().poll(cx);
+        model.read();
+        if response.try_recv().is_ok() {
+            primary.take();
+        }
+        // Every path of one source again, each time with another preference.
+        while let Some(primary) = &primary
+            && primary.max_capacity() - primary.capacity() < 2
+        {
+            sent += 1;
+            assert!(sent < 200, "the queue goes first");
+            let paths = (0..ROWS).map(|i| {
+                let mut route = make_route_with_lp(prefix(i), source_address(3), 200 + sent % 2);
+                AttrSet::edit(&mut route.attributes, |attrs| {
+                    attrs.push(PathAttribute::Med(sent));
+                });
+                route
+            });
+            let update = test_routes_received(peer_v4(source_address(3)), paths.collect());
+            primary.try_send(update).unwrap();
+        }
+        polled
+    })
+    .await;
+    let pages = (entries() - before) / 16;
+    assert!(pages > 100);
+    assert!(
+        pages > 10 * usize::try_from(sent).unwrap(),
+        "{pages} {sent}"
+    );
 }
 
 fn work(stage: &str) -> usize {
@@ -646,9 +838,7 @@ fn repairs_store_the_newest_path_even_when_the_wire_is_equal() {
         manager.handle_update(model.receipt(source, routes, &[]));
         drain_route_chunks(&mut manager);
     }
-    while manager.first_group_build.is_some() {
-        manager.advance_first_group_build();
-    }
+    build(&mut manager);
     assert_eq!(response.try_recv().unwrap().unwrap(), []);
     let gid = manager.grouped_member_of(client(1)).unwrap();
     let table = &manager.group_ribs[&gid].table;
@@ -958,9 +1148,7 @@ fn an_abandoned_build_retires_its_control_index() {
             manager.handle_update(model.touch(source, 7));
             drain_route_chunks(&mut manager);
         }
-        while manager.first_group_build.is_some() {
-            manager.advance_first_group_build();
-        }
+        build(&mut manager);
         assert_paced_fallbacks_where(
             &manager.metrics,
             |job| job == "reload_build",

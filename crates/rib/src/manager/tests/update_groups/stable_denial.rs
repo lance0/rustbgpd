@@ -82,6 +82,7 @@ fn authoritative(manager: &mut RibManager, peers: &[PeerId], policy: &PolicyChai
         replacements: batch_replacements(peers, policy),
         reply,
     });
+    run_held_reload(manager);
     assert_eq!(result.try_recv().unwrap(), Ok(vec![]));
 }
 

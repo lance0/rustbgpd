@@ -403,27 +403,201 @@ fn the_moving_turn_does_not_read_the_denied_routes() {
     assert!(commit[1] <= commit[0] + commit[0] / 10, "{commit:?}");
 }
 
-/// A client that moves again keeps what its record owes from the first move,
-/// although neither table of the second one denies anything.
+/// How the clients get their second new policy.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Second {
+    Paged,
+    /// In the turn that takes the command.
+    AtOnce,
+    /// Each client on its own.
+    Alone,
+}
+
+/// The first reload permits every route. The second one denies one of them
+/// again, before the clients' records show that it was permitted: a new event
+/// for each client. A reload of the group waits for the records, while route
+/// input and reads go on.
 #[test]
-fn a_second_reload_finishes_the_records_of_the_first() {
-    let deny = denying(OLD, |entry| entry.match_local_pref_ge = Some(DENIED));
-    let mut exchange = installed(PER_CLIENT_BEST, 3, 1024, 1, |_, _| true, &deny);
-    crate::loc_rib::TEST_PAGE_ROWS.set(64);
-    for tag in [NEW, OLD] {
-        move_in_pages(&mut exchange, &community_chain(tag));
+fn a_second_reload_waits_for_the_records_of_the_first() {
+    const ROUTES: u16 = 1024;
+    let key = Prefix::V4(prefix(44));
+    for second in [Second::Paged, Second::AtOnce, Second::Alone] {
+        let deny = denying(OLD, |entry| entry.match_local_pref_ge = Some(DENIED));
+        let mut exchange = installed(PER_CLIENT_BEST, 8, ROUTES, 1, |_, _| true, &deny);
+        crate::loc_rib::TEST_PAGE_ROWS.set(256);
+        move_in_pages(&mut exchange, &community_chain(NEW));
+        let members = exchange.members.clone();
         let manager = &mut exchange.manager;
-        assert!(manager.denial_record_pending(exchange.members[0]));
         while manager.optional_destination_retirement_active() {
             manager.advance_optional_destination_retirement();
         }
+        assert!(manager.denial_record_pending(members[7]), "{second:?}");
+        assert!(exchange.wire[7].contains_key(&(key, 0)));
+        let mut policies = community_chain(OLD).policies;
+        let entries = &mut policies[0].policy.entries;
+        entries.insert(0, deny_statement(prefix(44)));
+        let policy = PolicyChain::from_named(policies);
+        let start = manager.next_route_event_id;
+        let mut waited = 0;
+        if second == Second::Alone {
+            for &peer in &members {
+                let new = Some(policy.clone());
+                let moved = manager.replace_peer_export_policy_synchronously(peer, new);
+                assert!(moved.is_ok());
+            }
+        } else {
+            let paged = second == Second::Paged;
+            manager.first_group_build_min_routes = if paged { 1 } else { usize::MAX };
+            let (reply, mut response) = oneshot::channel();
+            manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+                replacements: batch_replacements(&members, &policy),
+                reply,
+            });
+            while manager.held_for_denial_records().is_some() {
+                assert!(manager.first_group_build.is_none());
+                assert!(manager.can_receive_first_group_general());
+                waited += 1;
+                assert!(waited < 100);
+                let row = ROUTES + waited;
+                let update = paths(row..row + 1, 100);
+                assert!(matches!(
+                    manager.first_group_primary_intake(&update),
+                    crate::manager::first_group_order::Intake::Apply
+                ));
+                manager.handle_update(update);
+                drain_route_chunks(manager);
+                assert!(manager.loc_rib.get(&Prefix::V4(prefix(row))).is_some());
+                manager.advance_denial_records();
+            }
+            assert!(waited > 16, "{waited}");
+            run_held_reload(manager);
+            assert_eq!(manager.first_group_build.is_some(), paged);
+            while manager.first_group_build.is_some() {
+                manager.advance_first_group_build();
+            }
+            assert_eq!(response.try_recv().unwrap().unwrap(), []);
+            assert_paced_fallbacks_where(&manager.metrics, |job| job == "reload_build", &[]);
+        }
+        while manager.advance_denial_records() {}
+        let mut told: Vec<_> = manager
+            .route_event_history
+            .iter()
+            .filter(|event| {
+                event.event_id >= start && event.event_type == RouteEventType::PolicyFiltered
+            })
+            .map(|event| (event.target_peer.unwrap(), event.prefix))
+            .collect();
+        told.sort_unstable();
+        let mut expected: Vec<_> = members.iter().map(|peer| (peer.addr(), key)).collect();
+        expected.sort_unstable();
+        assert_eq!(told, expected, "{second:?}");
+        exchange.read();
+        for (ix, &member) in members.iter().enumerate() {
+            let denied = HashSet::from([(source(1), key)]);
+            assert_eq!(records(&exchange.manager, member), denied, "{second:?}");
+            assert_eq!(exchange.wire[ix].len(), usize::from(ROUTES + waited) - 1);
+        }
+        crate::loc_rib::TEST_PAGE_ROWS.set(1024);
     }
-    while exchange.manager.advance_denial_records() {}
-    for &member in &exchange.members {
-        assert!(records(&exchange.manager, member).is_empty());
+}
+
+/// Clients that part and meet again owe the records of one move at most.
+#[test]
+fn a_client_owes_the_records_of_one_move() {
+    let deny = |tag| denying(tag, |entry| entry.match_local_pref_ge = Some(DENIED));
+    let mut exchange = installed(TRANSPARENT, 8, 1024, 1, |_, _| true, &deny(OLD));
+    let members = exchange.members.clone();
+    let manager = &mut exchange.manager;
+    for _ in 0..4 {
+        for (moving, tag) in [(0..8, OLD + 1), (0..4, OLD + 2), (4..8, OLD + 2)] {
+            let (reply, mut response) = oneshot::channel();
+            manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+                replacements: batch_replacements(&members[moving], &deny(tag)),
+                reply,
+            });
+            run_held_reload(manager);
+            assert_eq!(response.try_recv().unwrap().unwrap(), []);
+            assert!(manager.denial_records_runnable());
+            for &member in &members {
+                let jobs = manager.denial_records.iter();
+                let owed = jobs.filter(|job| job.owes(member)).count();
+                assert!(owed <= 1, "{owed}");
+            }
+        }
     }
-    assert!(exchange.manager.denial_records.is_empty());
+    while manager.advance_denial_records() {}
+    for &member in &members {
+        assert_eq!(records(manager, member).len(), 1024);
+    }
+}
+
+/// Input that lets a reload's new policy see paths which the old one denied
+/// reads each record of such a route once, not once for every path.
+#[test]
+fn renewed_denials_of_a_route_read_each_record_once() {
+    const SOURCES: u8 = 128;
+    const ROUTES: u16 = 8;
+    let visits = || {
+        group_work()
+            .get("renewed_denial_visits")
+            .copied()
+            .unwrap_or(0)
+    };
+    let old = denying(OLD, |entry| entry.match_local_pref_ge = Some(1));
+    let best: fn(u16, u8) -> bool = |_, s| s >= SOURCES - 1;
+    let mut exchange = installed(PER_CLIENT_BEST, 8, ROUTES, SOURCES, best, &old);
+    crate::loc_rib::TEST_PAGE_ROWS.set(1);
+    let new = denying(NEW, |entry| entry.match_local_pref_le = Some(DENIED));
+    move_in_pages(&mut exchange, &new);
+    let before = visits();
+    let mut update = test_routes_received(source(SOURCES), vec![]);
+    let RibUpdate::RoutesReceived { withdrawn, .. } = &mut update else {
+        unreachable!()
+    };
+    withdrawn.extend((0..ROUTES).map(|i| (Prefix::V4(prefix(i)), 0)));
+    exchange.manager.handle_update(update);
+    drain_route_chunks(&mut exchange.manager);
+    let (read, most) = (
+        visits() - before,
+        8 * usize::from(ROUTES) * usize::from(SOURCES),
+    );
+    assert!(read > most / 2 && read <= most, "{read} of {most}");
     crate::loc_rib::TEST_PAGE_ROWS.set(1024);
+}
+
+/// The record of a session that ends before its pages cannot serve the next
+/// one, not even if graceful restart keeps the client's routes.
+#[test]
+fn an_unfinished_record_ends_with_its_session() {
+    for unfinished in [false, true] {
+        let deny = denying(OLD, |entry| entry.match_local_pref_ge = Some(DENIED));
+        let mut exchange = installed(PER_CLIENT_BEST, 3, 1024, 1, |_, _| true, &deny);
+        crate::loc_rib::TEST_PAGE_ROWS.set(64);
+        let new = denying(NEW, |entry| entry.match_local_pref_ge = Some(DENIED));
+        move_in_pages(&mut exchange, &new);
+        let client = exchange.members[2];
+        let manager = &mut exchange.manager;
+        while !unfinished && manager.advance_denial_records() {}
+        assert_eq!(manager.denial_record_pending(client), unfinished);
+        manager.handle_update(RibUpdate::PeerGracefulRestart {
+            peer: client,
+            session_id: manager.current_session_id(client).unwrap(),
+            restart_time: 120,
+            stale_routes_time: 360,
+            gr_families: vec![(Afi::Ipv4, Safi::Unicast)],
+            peer_notification_gr: false,
+            peer_llgr_capable: false,
+            peer_llgr_families: vec![],
+            llgr_stale_time: 0,
+        });
+        assert!(manager.in_graceful_restart(client));
+        assert!(!manager.denial_record_pending(client));
+        assert_eq!(
+            manager.policy_filtered_routes.contains_key(&client),
+            !unfinished
+        );
+        crate::loc_rib::TEST_PAGE_ROWS.set(1024);
+    }
 }
 
 /// A denied path that input permits or withdraws before its page is not an
@@ -482,6 +656,33 @@ fn a_route_with_more_denied_paths_than_a_page_is_recorded_whole() {
         assert_eq!(written.sum::<usize>(), 6 * page);
         assert_eq!(manager.advance_denial_records(), page < 32);
     }
+}
+
+/// Readiness does not wait for the end of a page, however long that is.
+#[test]
+fn a_page_answers_readiness_before_it_ends() {
+    let old = community_chain(OLD);
+    let exchange = installed(TRANSPARENT, 2, 1, 200, |_, _| true, &old);
+    let members = exchange.members.clone();
+    let (queries, readiness) = mpsc::channel(1);
+    let mut manager = exchange.manager.with_readiness_queries(readiness);
+    crate::loc_rib::TEST_PAGE_ROWS.set(4);
+    let policy = denying(NEW, |entry| entry.match_local_pref_ge = Some(DENIED));
+    let (reply, _response) = oneshot::channel();
+    manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+        replacements: batch_replacements(&members, &policy),
+        reply,
+    });
+    let (reply, mut answer) = oneshot::channel();
+    queries
+        .try_send(crate::update::RibReadinessQuery::LocRibCount {
+            reply,
+            enqueued: std::time::Instant::now(),
+        })
+        .unwrap();
+    assert!(manager.advance_denial_records());
+    assert_eq!(answer.try_recv().unwrap(), Ok(1));
+    assert_eq!(records(&manager, members[1]).len(), 200);
 }
 
 /// A client that still owes a resync moves with the others. Its resync writes

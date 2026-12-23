@@ -417,6 +417,9 @@ impl RibManager {
             }
             return None;
         }
+        // What a replayed command waited for is done. A cutoff set for that
+        // wait has no owner left that would clear it.
+        self.clear_first_group_commit_frontier();
         self.first_group_deferred_intents
             .pop_front()
             .or_else(|| self.first_group_held_head.take_general())

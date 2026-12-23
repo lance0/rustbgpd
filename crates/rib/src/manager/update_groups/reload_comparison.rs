@@ -7,6 +7,7 @@
 //! prefix the Loc-RIB no longer has, which no page would name. The commit then
 //! takes the move as it stands and compares nothing.
 
+use super::optional_retirement::retire_supplements;
 use super::policy_transition::{
     BatchedRowRule, InventoryLog, OwnSlot, retire_inventory_vec, retire_plain_shards,
 };
@@ -247,15 +248,8 @@ impl ReloadComparison {
 
     /// Release under a shared retirement budget. `false` leaves the rest.
     pub(in crate::manager) fn retire_page(&mut self, budget: &mut usize) -> bool {
-        while let Some(&source) = self.supplements.keys().next() {
-            let supplement = self.supplements.get_mut(&source).expect("just read");
-            if !retire_inventory_vec(&mut supplement.announce, budget) || *budget == 0 {
-                return false;
-            }
-            *budget -= 1;
-            self.supplements.remove(&source);
-        }
-        retire_inventory_vec(&mut self.announce, budget)
+        retire_supplements(&mut self.supplements, budget)
+            && retire_inventory_vec(&mut self.announce, budget)
             && retire_inventory_vec(&mut self.next_hop_override, budget)
             && self.classes.retire_page(budget)
             && retire_plain_shards(&mut self.changed, budget)
@@ -267,6 +261,7 @@ impl ReloadComparison {
         Box::new(RejectedBatchedInventory::new(
             self.announce,
             self.next_hop_override,
+            self.classes,
             self.supplements,
             BatchedTransitionCounters::default(),
         ))

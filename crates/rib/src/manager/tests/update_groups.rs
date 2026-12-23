@@ -16415,6 +16415,16 @@ pub(super) fn batch_replacements(
         .collect()
 }
 
+/// Write the denied-path records that a reload waits for, then run it.
+pub(super) fn run_held_reload(manager: &mut RibManager) {
+    while manager.held_for_denial_records().is_some() {
+        manager.advance_denial_records();
+    }
+    if let Some(command) = manager.take_first_group_deferred_intent() {
+        manager.handle_update(command);
+    }
+}
+
 pub(super) fn finish_paced_replacements(
     manager: &mut RibManager,
     mut pending: Vec<PeerId>,

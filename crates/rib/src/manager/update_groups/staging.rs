@@ -871,7 +871,7 @@ impl RibManager {
             self.adjust_staged_unicast_rejections(gid, None, prefixes, false);
         }
         if !speculative && !paged_pcb_denials {
-            self.forget_renewed_denials(gid, &labeled_filtered.iter().map(|(key, _)| key));
+            self.forget_renewed_denials(gid, labeled_filtered.iter().map(|(key, _)| key));
         }
         let dirty = self.with_staged_group(gid, |group, readiness, live| {
             let mut checkpoint = || {
