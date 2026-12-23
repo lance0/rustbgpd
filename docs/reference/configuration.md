@@ -483,8 +483,9 @@ live route out while other routes are deleted. The receipt therefore stays
 until five dumps in a row lack the marker row, each at least 20 seconds after
 the one before. With the 30-second pass this takes about two minutes. The
 daemon then logs a warning and forgets the row without a delete, also if a
-foreign route has taken its place. A withdrawn row that waits for this, or an
-unclaimed one from an earlier run, shows `failed/remove_deferred`. A wanted row
+foreign route has taken its place. A withdrawn row that waits for this shows
+`failed/remove_deferred`, and so does an unclaimed one from an earlier run
+while the dump lacks it. A wanted row
 that is missing is installed again at once, and its receipt stays until the
 kernel accepts it. A missing row leaves the active metric, but keeps its slot
 under the active cap until its receipt is gone. Before each destructive delete batch, it also verifies that the durable receipt still
@@ -1160,7 +1161,7 @@ complete atomic block. There is no probe or automatic legacy fallback.
 | `max_prefixes_rtc` | u32 | no | -- | RT-Constrain (AFI 1/SAFI 132) sibling of `max_prefixes_l3vpn_ipv4_unicast` |
 | `max_prefixes_linkstate` | u32 | no | -- | Maximum distinct accepted BGP-LS objects (AFI 16388/SAFI 71). Inherits from the peer group. In `block` mode set each negotiated family's limit separately; the aggregate is not allowed |
 | `max_prefixes_linkstate_vpn` | u32 | no | -- | Maximum distinct accepted BGP-LS VPN objects (AFI 16388/SAFI 72), including the route distinguisher in each key. Inherits from the peer group and is independent of `max_prefixes_linkstate` |
-| `max_prefix_action`    | string   | no       | `"shutdown"` | What a crossed max-prefix bound does. `"shutdown"`: Cease/1 teardown and latch (plus the optional `max_prefix_restart_seconds` timed restart). `"block"`: net-new prefixes beyond a full bound are withheld (never installed; the episode is counted once in `bgp_max_prefix_blocked_total`) while the session stays Established; a prefix already accepted still takes attribute changes and new Add-Path identities. Usage falling below the bound, removing the bound, or leaving `block` ends the episode and requests one route refresh so the peer replays what was withheld. Without negotiated route refresh, peer reannouncement or a session reset is required. `"warning"`: warn once per crossing at the bound and keep accepting. `block` applies to the per-family bounds (unicast and the non-unicast `max_prefixes_<family>` keys) and requires the aggregate `max_prefixes` to be unset; `block` and `warning` exclude `max_prefix_restart_seconds`. Inherits from the peer group (ADR-0108 amendment) |
+| `max_prefix_action`    | string   | no       | `"shutdown"` | What a crossed max-prefix bound does. `"shutdown"`: Cease/1 teardown and latch (plus the optional `max_prefix_restart_seconds` timed restart). `"block"`: net-new prefixes beyond a full bound are withheld (never installed; the episode is counted once in `bgp_max_prefix_blocked_total`) while the session stays Established; a prefix already accepted still takes attribute changes and new Add-Path identities. Usage falling below the bound, removing the bound, or leaving `block` ends the episode and requests one route refresh so the peer replays what was withheld. Without negotiated route refresh, peer reannouncement or a session reset is required. With [`retain_pre_policy`](#keep-pre-policy-routes-retain_pre_policy) the session keeps the unicast routes an accepted-prefix bound withholds, and needs neither. `"warning"`: warn once per crossing at the bound and keep accepting. `block` applies to the per-family bounds (unicast and the non-unicast `max_prefixes_<family>` keys) and requires the aggregate `max_prefixes` to be unset; `block` and `warning` exclude `max_prefix_restart_seconds`. Inherits from the peer group (ADR-0108 amendment) |
 | `max_prefix_warning_percent` | u8 | no      | --      | Warning threshold as a percentage (1..=100) of every finite max-prefix bound, independent of `max_prefix_action`. Crossing it (usage ≥ percent of the bound) emits one warn log line, one `max_prefix_warning` session event, and one `bgp_max_prefix_warning_total` increment; the latch re-arms when usage falls back under the threshold. Never a teardown. Inherits from the peer group |
 | `max_prefixes_out_ipv4_unicast` | non-zero u32 | no | -- | Maximum distinct IPv4-unicast prefixes advertised **to** this peer (ADR-0113). Excess prefixes are withheld while the session stays Established; no NOTIFICATION is sent. Counts prefixes, not paths: every Add-Path identity for one NLRI shares a slot |
 | `max_prefixes_out_ipv6_unicast` | non-zero u32 | no | -- | IPv6-unicast sibling of `max_prefixes_out_ipv4_unicast` (ADR-0113) |
@@ -1184,7 +1185,7 @@ complete atomic block. There is no probe or automatic legacy fallback.
 | `next_hop_ownership`   | string   | no       | --      | ADR-0107 pre-policy NEXT_HOP ownership enforcement for route-server clients (RFC 7948 §4.8). `"strict_peer"` accepts a unicast announcement only when its complete wire next-hop identity is the advertising session's own address; non-conforming announcements are rejected before import policy (fail-closed, treat-as-withdraw). Requires `route_server_client = true`; inherits from the peer-group (see below) |
 | `interpret_rfc1997`    | bool     | no       | (derived) | Honor RFC 1997 `NO_EXPORT`/`NO_EXPORT_SUBCONFED` at egress: routes received with either community are not advertised to this neighbor when it is eBGP. Default: `true` unless `route_server_client = true` (route servers pass communities through transparently and let members enforce them). Inherits from the peer-group; set explicitly to override either default (see below) |
 | `accept_origin_validation_state` | bool | no | `false` | Accept RFC 8097 Origin Validation State Extended Communities from external (eBGP) peers. Default `false` drops these communities from received routes before policy evaluation and before the route enters the RIB; other extended communities are preserved and route-server clients and iBGP peers keep them. Inherits from the peer-group (see below) |
-| `retain_pre_policy` | bool | no | `false` | Keep the IPv4 and IPv6 unicast routes this neighbor sends as import policy receives them, accepted or rejected. Import policy changes then run over the kept routes instead of asking the neighbor for a route refresh. Costs memory; set a received-prefix limit with it. Applied without a session reset. Outside the v1 inventory. Inherits from the peer-group (see [below](#keep-pre-policy-routes-retain_pre_policy)) |
+| `retain_pre_policy` | bool | no | `false` | Keep the IPv4 and IPv6 unicast routes this neighbor sends as import policy receives them, accepted or rejected. While the kept routes are complete, import policy changes run over them instead of asking the neighbor for a route refresh. Costs memory; set a received-prefix limit with it. Applied without a session reset. Outside the v1 inventory. Inherits from the peer-group (see [below](#keep-pre-policy-routes-retain_pre_policy)) |
 | `rs_control_communities` | bool   | no       | (derived) | Interpret RFC 7947 §2.3.2 / RFC 8195 route-server control communities set by this member: per-target announce suppression, announce-only overrides, and prepend toward a target, keyed on the *target* peer's ASN. Acted-on control communities are scrubbed from this session's outbound announcements. Default: `true` when `route_server_client = true`, `false` otherwise. Inherits from the peer-group; set explicitly to override either default (see below) |
 | `role`                 | string   | no       | --      | Local BGP Role for RFC 9234 route-leak protection: `"provider"`, `"route_server"`, `"route_server_client"`, `"customer"`, or `"peer"` (eBGP only; `"rs"` and `"rs-client"` are accepted aliases) |
 | `strict_role`          | bool     | no       | false   | Require the peer to advertise a compatible BGP Role capability; only valid when `role` is set |
@@ -2936,9 +2937,9 @@ family has returned and sent its own End-of-RIB. This needs no setting.
   seconds do not start over, and past them the neighbor is no longer waited
   for.
 - **Per family.** The wait is separate for each family, so with
-  `[flowspec] validation = "rfc9117"` a FlowSpec rule can leave a helper at
-  the FlowSpec End-of-RIB because its unicast route comes from a neighbor that
-  is still missing and is not configured for FlowSpec.
+  `[flowspec] validation = "rfc9117"` a helper can lose a FlowSpec rule at
+  the FlowSpec End-of-RIB: the unicast route that validates the rule may come
+  from a neighbor that is still missing and is not configured for FlowSpec.
 - **Cost.** A route that a neighbor withdrew while rustbgpd was down, or that
   export policy now denies, stays at the helpers until End-of-RIB. **When one
   configured Graceful Restart neighbor of the family does not return, that is
@@ -3522,7 +3523,19 @@ Refresh.
 
 **When the kept routes are complete.** A family that is not complete is never
 used in place of the peer: a policy change asks for a route refresh as it does
-without the setting, and a peer that cannot do one refuses the change.
+without the setting, and a peer that cannot do one refuses the change. There
+are two exceptions:
+
+- A family that lacks only routes a received-prefix limit withheld. All its
+  accepted routes are kept, so changes of RPKI or ASPA data still run over
+  them, and so do policy and dataset changes for a peer without Route Refresh.
+  The withheld routes stay missing, whatever the new policy says about them,
+  and the family stays incomplete. Raise the limit; each route comes back when
+  the peer announces it again, all of them at the latest after a session reset.
+- The setting turned on for a connected peer that
+  [`[rpki] local_revalidation`](#local-re-evaluation-rfc-9324) already covers.
+  Changes of RPKI or ASPA data still run over what that setting kept. Policy
+  and dataset changes wait until the family is complete.
 
 | Situation | Complete again |
 |---|---|
@@ -3530,35 +3543,60 @@ without the setting, and a peer that cannot do one refuses the change.
 | Turned on for a connected peer with enhanced route refresh (RFC 7313) | When the route refresh that the daemon requests by itself has ended |
 | Turned on for a connected peer without it | After the session resets |
 | The peer's own refresh is running | When it ends |
-| A prefix or path limit withheld a route | After a later refresh in which nothing is withheld, or a session reset |
+| A received-prefix limit withheld a route | After a later refresh in which nothing is withheld, or a session reset |
 | The peer sent more routes than are kept | The same |
-| A reload that turned the setting off failed and was rolled back | As when it is turned on for a connected peer |
 
 `rbgp rib received PEER --pre-policy` shows the state of each family with the
 reason and the command that completes it; see the
 [list of reasons](api.md#list-a-peers-pre-policy-routes).
 
+**Prefix limits.** Under `max_prefix_action = "block"`, a route that import
+policy accepts but an accepted-prefix limit (`max_prefixes_ipv4_unicast`,
+`max_prefixes_ipv6_unicast`) withholds is kept like a rejected one, and its
+family stays complete. When a prefix leaves or the limit goes up, the session
+evaluates as many withheld prefixes again as there is room for, without asking
+the peer. A path beyond `add_path.receive_max` is kept in the same way, and
+evaluated again when its prefix has room. The received-prefix limit bounds the
+kept routes too, so a route it withholds is not kept. With that limit, rejected
+paths also count toward `receive_max`, and a path beyond it is not kept either.
+
+Under `"shutdown"`, a route the new policy or data will reject can still be
+accepted when one it allows arrives. Until every kept route has been evaluated
+again, the accepted-prefix limits therefore allow for the routes accepted when
+the change came, on top of the limit. Without a received-prefix limit, paths
+beyond `add_path.receive_max` wait until then too. More changes in that time
+can raise the allowance, but it ends five minutes after it began at the latest.
+Then the limits apply as configured, and an evaluation that is not done by then
+gets no more time. Before the session closes over an accepted-prefix limit, it
+also makes sure that every kept route has been evaluated with the current RPKI,
+ASPA and dataset contents. The received-prefix limit gets no allowance.
+
 **Memory.** A kept route costs about 210 bytes besides its attributes, which
 the session keeps once per distinct set; 1.2 million routes from one peer added
-about 240 MiB in a test. Re-evaluating them makes no further copy. A family
-keeps at most as many routes as its received-prefix limit, or 2,097,152 without
-one (about 420 MiB); above that the family's kept routes are dropped, a warning
-is logged and the session goes on without them. If a re-evaluation of them had
-not finished, the daemon requests a route refresh instead, and resets the
-session of a peer that cannot do one: its remaining routes would otherwise stay
-as the previous policy left them.
+about 240 MiB in a test. Re-evaluating them makes no further copy. Rejected and
+withheld routes count like accepted ones. A family keeps at most as many routes
+as its received-prefix limit, or 2,097,152 without one (about 420 MiB). With
+Add-Path receive the bound counts paths: it is the received-prefix limit times
+`add_path.receive_max`, or without a `receive_max` the larger of the
+received-prefix limit and 2,097,152. A new route above the bound drops all kept
+routes of the family, a warning is logged and the session goes on without them.
+If a re-evaluation of them had not finished, the daemon requests a route
+refresh instead, and resets the session of a peer that cannot do one: its
+remaining routes would otherwise stay as the previous policy left them.
 `bgp_import_retained_routes{peer}` counts live routes and is absent while the
 setting is off. After an enhanced refresh, expired routes can still occupy
 memory until the session frees them in batches. Including those routes, a
 family can hold up to twice its peak live route count.
 
 Turning the setting on or off by reload does not reset the session. Turning it
-off frees the kept routes, after any re-evaluation still under way. With
+off frees the kept routes, after any re-evaluation still under way. This is the
+last change the reload makes to the neighbors: if an earlier one fails and the
+reload is rolled back, the kept routes stay as they were. With
 `[rpki] local_revalidation` the session goes on keeping what
 [that setting](#local-re-evaluation-rfc-9324) needs.
 
-That switch checks every kept route once in a single session turn: about 10 ms
-for 400,000 routes and up to about 40 ms for a million.
+In that case, turning `retain_pre_policy` off checks every kept route once in a
+single session turn.
 
 #### RFC 1997 `NO_EXPORT` egress enforcement (`interpret_rfc1997`)
 
@@ -4334,6 +4372,14 @@ snapshot does the same for routes whose `AS_PATH` contains a changed customer
 ASN. Newly admitted routes enter the RIB and newly rejected ones are withdrawn
 through the ordinary inbound path, and no ROUTE-REFRESH is sent.
 
+Under `max_prefix_action = "shutdown"`, the prefix limits allow for this work
+as they do under
+[`retain_pre_policy`](#keep-pre-policy-routes-retain_pre_policy): a change that
+swaps which routes are accepted does not close the session, but a result above
+a limit does. Under `"block"`, a route that a limit withholds is not kept. It
+comes back with the route refresh that is requested when the limit has room, or
+when the peer announces it again.
+
 After a Cache Reset, rustbgpd requests a full table. If the merged data
 stays the same, rustbgpd skips re-evaluation. With a previous table for
 that cache, it checks only the affected routes described above. It checks
@@ -4394,6 +4440,8 @@ Prometheus metrics exposed at the configured metrics endpoint:
 | Metric | Description |
 |--------|-------------|
 | `bgp_rpki_vrps{afi="ipv4\|ipv6"}` | Current VRP entries by address family identifier |
+| `bgp_rpki_cache_records{cache,kind}` | Per-cache distinct IPv4 VRPs (`ipv4`), IPv6 VRPs (`ipv6`) and ASPA customers (`aspa`) before merging; removed on flush or expiry |
+| `bgp_rpki_cache_record_drop{cache}` | `1` while the cache remains more than 2% below its [pre-drop record count](operations.md#rpki-cache-loses-records); removed on flush or expiry |
 | `bgp_rpki_cache_effective_expire_seconds{cache}` | Effective expire interval per cache after the two-day maximum and `max_expire_interval` are applied |
 | `bgp_rpki_cache_end_of_data_ready{cache}` | Retained validated End-of-Data readiness per cache; includes empty tables and remains ready through reconnect until flush or expiry |
 | `bgp_rpki_cache_connected{cache}` | Whether an RTR session to the cache is established; `0` whenever it is down, including while an ordinary disconnect's retained contribution is still in use |
@@ -6018,9 +6066,10 @@ reports `owned_route_drifted`, releases ownership, and preserves the live
 kernel row. Linux can leave a live route out of a dump while other routes are
 deleted. If a dump shows another route but not the recorded one, the daemon
 first reads up to two more times, half a second apart. If another writer
-deletes a wanted row, the next reconcile installs it again. While fast route
-changes put that off in a table with `max_routes` or `allowed_peer_groups`,
-status shows `rejected/route_churn_deferred`. The unicast FIB never claims a
+deletes a wanted row, the next reconcile installs it again. Fast route
+changes can put that off in a table with `max_routes`, and so can changing
+peer-group membership in a table with `allowed_peer_groups`. Status then shows
+`rejected/route_churn_deferred`. The unicast FIB never claims a
 route that uses a nexthop object (`nhid`), even when Linux also lists the
 gateway rustbgpd recorded.
 

@@ -986,6 +986,9 @@ pub struct RibManager {
     /// group table; for private peers it suppresses repeated diagnostics and
     /// withdrawals for routes that were never advertised.
     peer_unexportable: HashMap<PeerId, HashSet<ExactExportKey>>,
+    /// The highest unicast outbound path ID ever refused, so a prefix's
+    /// refusals can be looked up without reading a client's whole set.
+    refused_path_id_max: u32,
     #[cfg(test)]
     grouped_advertised_count_calls: std::sync::atomic::AtomicUsize,
     /// Complete EVPN feed builds started, for work regressions.
@@ -1572,6 +1575,15 @@ pub struct RibManager {
     /// have become retirable. The wait for route sources starts its own pass.
     helper_stale_hold_ends: u32,
     release_helper_retirement: Option<peer_lifecycle::ReleaseHelperRetirement>,
+    /// Records whose owner left before their page: the retirement lane frees
+    /// what the turn's allowance did not cover.
+    helper_retired: Vec<BTreeSet<ExemptKey>>,
+    /// One allowance across nested distribution, resync and release passes.
+    /// Outside the actor loop a standalone driver call gets one page.
+    helper_rows_left: Option<usize>,
+    /// Last helper to spend the page. Resume at its successor so that a
+    /// busy client cannot monopolize the retry lane.
+    helper_retry_after: Option<PeerId>,
     /// Exempt keys an ended session of a GR-capable peer may still
     /// hold as stale (RFC 4724 §4.2). The peer drops stale routes only at
     /// our End-of-RIB, which selection, grace or an awaited source can hold, so
@@ -2740,12 +2752,12 @@ struct HelperStaleExempt {
     /// Ordered so a flush can look up one prefix's keys and step from
     /// family to family.
     keys: BTreeSet<ExemptKey>,
-    /// The last flush withdrew everything it could: each remaining key waits
-    /// for a route change, a gate or a session that can encode a withdrawal.
-    /// A later flush re-checks only those, so neither the resync timer
-    /// nor an unrelated distribution pass walks the set again. Cleared when
-    /// a flush cannot finish: a full writer, or a skipped set whose prefixes
-    /// changed. The resync timer then runs until a flush settles it.
+    /// Exclusive lower bound for the next page, even if admission removed
+    /// the key. A flap starts over with the combined session history.
+    after: Option<ExemptKey>,
+    /// No new scan requested since the current (or last) scan began.
+    /// Invalidation behind `after` requests another pass without rewinding
+    /// the current one and starving its tail.
     settled: bool,
     /// Startup batches touched a carried prefix. A sealed family wakes the
     /// helper's ordinary retry independently of a sibling release.
@@ -3713,6 +3725,7 @@ impl RibManager {
             pending_peer_policy_context: PendingSessionMap::default(),
             peer_export_encoders: HashMap::new(),
             peer_unexportable: HashMap::new(),
+            refused_path_id_max: 0,
             #[cfg(test)]
             grouped_advertised_count_calls: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -3814,6 +3827,9 @@ impl RibManager {
             hold_exempt_withdrawn: BTreeMap::new(),
             helper_stale_hold_ends: 0,
             release_helper_retirement: None,
+            helper_retired: Vec::new(),
+            helper_rows_left: None,
+            helper_retry_after: None,
             helper_stale_exempt: BTreeMap::new(),
             pending_group_admitted,
             evpn_recovery: update_groups::recovery_provenance::EvpnRecoveryProvenance::new(),
@@ -4940,8 +4956,16 @@ impl RibManager {
             RibUpdate::QueryRoutesPage {
                 accept_releasing,
                 filter,
+                scope,
                 ..
             } => {
+                // A partial walk is opt-in, a partial batch is not. The
+                // group's new rows can precede a member's refusal overlay.
+                if matches!(scope, RouteQueryScope::Advertised { .. })
+                    && self.release_delivery_pending()
+                {
+                    return true;
+                }
                 if *accept_releasing {
                     return false;
                 }
@@ -5133,7 +5157,10 @@ impl RibManager {
             self.parked_general = Some(Box::new(query));
             return;
         }
-        self.retire_abandoned_destination_prestage();
+        // A memberless destination can still own this batch's stage.
+        if !self.release_delivery_pending() {
+            self.retire_abandoned_destination_prestage();
+        }
         match self.first_group_intake(&query) {
             first_group_order::Intake::Apply => {}
             first_group_order::Intake::Retain => {
@@ -5381,11 +5408,7 @@ impl RibManager {
             self.dirty_unit_due(peer)
         }) || self.next_late_release_join().is_some()
             || !self.pending_inbound_refresh.is_empty()
-            || self.helper_stale_exempt.iter().any(|(&peer, carried)| {
-                self.replacement_checkpoint(false);
-                self.helper_stale_needs_rescan(peer, carried)
-                    && self.helper_stale_exempt_runnable(peer)
-            })
+            || self.helper_recheck_due()
             || self.outbound_limit_recovery_runnable()
             || self.deferred_refresh_pending()
             || self.owed_eviction_pending()
@@ -5488,7 +5511,8 @@ impl RibManager {
         let mut tick = ResyncTick::default();
         tick.backlog = self.with_resync_readiness(|manager| {
             manager.resync_dirty_peers_with_readiness(include_markers, &mut tick.owed_cut)
-        }) || replay_woke;
+        }) || replay_woke
+            || self.helper_page_due();
         tick
     }
 
@@ -6099,9 +6123,10 @@ impl RibManager {
         if remaining > 0 && self.first_group_commit_remaining == Some(0) {
             return true;
         }
-        // A retained session end was admitted before this deadline. Let it
-        // replay before the expiry, as it ran first when it held the head.
-        if self.seal_behind_retained_session_end() {
+        // A waiting session end or resend request was admitted before this
+        // deadline. Let it replay before the expiry, as it ran first when it
+        // held the head.
+        if self.seal_behind_waiting_input() {
             return true;
         }
         // The pre-deadline head still owns its FIFO position. Give the older
@@ -6385,7 +6410,12 @@ impl RibManager {
         }
         let turn = actor_turn::ActorTurn::new(&update, &self.ribs);
         let started = std::time::Instant::now();
-        self.handle_update_untimed(update);
+        if self.release_delivery_pending() && Self::service_read(&update) {
+            // Only the delivery owner may settle markers for this pass.
+            self.dispatch_update(update);
+        } else {
+            self.handle_update_untimed(update);
+        }
         self.finish_actor_turn(turn, started.elapsed());
     }
 
@@ -7890,6 +7920,12 @@ impl RibManager {
         // The liveness probe reads the route tables only, so the overlay can
         // leave the manager for the pass.
         let overlay = std::mem::take(&mut self.peer_unexportable);
+        self.prune_client_rejections(overlay);
+    }
+
+    /// Prune the sets of the clients in `overlay`, taken from
+    /// `peer_unexportable`, and put them back.
+    fn prune_client_rejections(&mut self, overlay: HashMap<PeerId, HashSet<ExactExportKey>>) {
         // A FlowSpec, BGP-LS or RT-Constrain identity missing at path id 0
         // is confirmed gone by walking that family's rows in every
         // Adj-RIB-In, so the whole prune (walk and overlay cleanup) takes
@@ -7943,7 +7979,7 @@ impl RibManager {
             }
             !rejected.is_empty()
         });
-        self.peer_unexportable = overlay;
+        self.peer_unexportable.extend(overlay);
         #[cfg(test)]
         {
             self.test_exact_export_liveness_reads += reads.get();
@@ -8027,7 +8063,8 @@ impl RibManager {
         mut visit: impl FnMut(ExactExportKey),
     ) {
         for rib in self.ribs.values() {
-            if walk[0] {
+            // Without a path ID the probe at path id 0 has settled every rule.
+            if walk[0] && rib.flowspec_add_path_seen() {
                 for route in rib.iter_flowspec() {
                     #[cfg(test)]
                     self.note_exact_export_row_visit();
@@ -9404,6 +9441,7 @@ impl RibManager {
 
         self.service_deadline = Some(tokio::time::Instant::now() + FLUSH_POLL_BUDGET);
         loop {
+            self.helper_rows_left = Some(crate::outbound_credit::CHUNK_ROWS);
             if self.service_due() {
                 let next = tokio::time::Instant::now() + FLUSH_POLL_BUDGET;
                 match self.offer_paced_service_with_run(&mut primary_run) {
@@ -9455,8 +9493,9 @@ impl RibManager {
                 }
                 // While nothing admissible waits, run consecutive departure
                 // units for a short budget. The first queued message, a lost
-                // notice lane or a unit that would not fit ends the turn: the
-                // next unit may cost as much as the longest one so far.
+                // notice lane, a unit that read refusals or one that would not
+                // fit ends the turn: the next unit may cost as much as the
+                // longest one so far.
                 let started = source_departure::quiet_clock();
                 let budget = source_departure::QUIET_LOOP_BUDGET.min(self.remaining_poll_budget());
                 let mut first = true;
@@ -9470,6 +9509,7 @@ impl RibManager {
                         self.departure_units_this_turn += 1;
                         source_departure::charge_quiet_unit(departed);
                     }
+                    let read_refusals = self.take_departure_refusal_read();
                     let now = source_departure::quiet_clock();
                     // A primary dispatch ends the turn and says nothing about
                     // the cost of a departure unit.
@@ -9478,6 +9518,7 @@ impl RibManager {
                     }
                     if !departed
                         || retirement_page
+                        || read_refusals
                         || self
                             .source_departure
                             .as_ref()
@@ -9794,6 +9835,7 @@ impl RibManager {
                     let interval = if self.owing_runnable()
                         || self.initial_member_replays.parked()
                         || self.orr_resync_runnable()
+                        || self.helper_page_due()
                     {
                         DIRTY_RESYNC_BACKLOG_INTERVAL
                     } else {
@@ -9803,7 +9845,11 @@ impl RibManager {
                         .as_mut()
                         .reset(tokio::time::Instant::now() + interval);
                     resync_armed = true;
-                } else if resync_armed && (self.owing_runnable() || self.orr_resync_runnable()) {
+                } else if resync_armed
+                    && (self.owing_runnable()
+                        || self.orr_resync_runnable()
+                        || self.helper_page_due())
+                {
                     let soon = tokio::time::Instant::now() + DIRTY_RESYNC_BACKLOG_INTERVAL;
                     if resync_sleep.deadline() > soon {
                         resync_sleep.as_mut().reset(soon);

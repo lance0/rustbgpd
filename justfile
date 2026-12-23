@@ -70,6 +70,10 @@ check-aspa:
 check-bestpath:
     bash formal/bestpath/check.sh
 
+# Check the control community proofs in Lean and replay the spec's cases through rustbgpd-rib.
+check-rs-control:
+    bash formal/rs-control/check.sh
+
 # Check the Lean contracts for scalar wire rules and compare rustbgpd-wire with their models.
 check-wire:
     bash formal/wire/check.sh

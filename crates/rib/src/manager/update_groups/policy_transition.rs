@@ -4,8 +4,8 @@ use super::{
     BatchedMemberSupplement, BatchedTransitionCounters, BatchedTransitionInventory,
     CleanPolicyTransitionInventory, CleanPolicyTransitionInventoryBuilder, FastMap, GroupKey,
     GroupMembership, GroupRibOut, LargeCommunity, NextHopAction, PolicyAction, PolicyChain,
-    PolicyTransitionGroupStart, Prefix, RibManager, Route, RuleClasses, UpdateGroupClassification,
-    classify_update_group, routes_equal, source_control_input,
+    PolicyTransitionGroupStart, Prefix, RibManager, Route, RuleClasses, SlotChange,
+    UpdateGroupClassification, classify_update_group, routes_equal, source_control_input,
 };
 use crate::PeerId;
 use crate::manager::{POLICY_TRANSITION_PRODUCTION_ROUTE_SLICE, PolicyFilteredRouteKey};
@@ -2150,6 +2150,7 @@ impl RibManager {
         source: &GroupRibOut,
         destination: &GroupRibOut,
         rs_asns: &[u32],
+        rs_control: &dyn Fn(PeerId) -> Option<(u32, u32)>,
         speculative: bool,
         mut visit_destination: impl FnMut(Prefix),
         checkpoint: &mut impl FnMut(bool),
@@ -2296,7 +2297,40 @@ impl RibManager {
             let lane_new = destination.runner_up.get(&route.prefix);
             let prior_source = prior.map(|prior_route| prior_route.peer);
             let lane_old = source.runner_up.get(&route.prefix);
-            if let Some(entry) = lane_new {
+            // One member receives this row, so its own slots decide it when
+            // control communities can suppress or rewrite the lane.
+            let controlled = (source.per_client_best && !rs_asns.is_empty())
+                .then(|| rs_control(route.peer))
+                .flatten()
+                .filter(|_| {
+                    source.rs_fallback.contains_key(&route.prefix)
+                        || destination.rs_fallback.contains_key(&route.prefix)
+                        || [lane_old, lane_new].into_iter().flatten().any(|entry| {
+                            route_tagged(&entry.route)
+                                || attrs_tagged(source_control_input(entry.source_attrs.as_ref()))
+                        })
+                });
+            if let Some(rs) = controlled {
+                if lane_new.is_some_and(|entry| blocked(&entry.route)) {
+                    rejected = Some(PacedFallbackCause::InventoryRejected);
+                    break 'destination;
+                }
+                match destination.rs_slot_change(source, route.peer, key, rs) {
+                    SlotChange::Same => {}
+                    SlotChange::Announce(row) => supplements
+                        .entry(route.peer)
+                        .or_default()
+                        .announce
+                        .push(*row),
+                    SlotChange::Withdraw => {
+                        supplements
+                            .entry(route.peer)
+                            .or_default()
+                            .withdraw
+                            .push(key);
+                    }
+                }
+            } else if let Some(entry) = lane_new {
                 // Equal post-policy lanes can still prepend differently.
                 // A prepend-only control has no ranked fallback list.
                 let suppressed = prior_source == Some(route.peer)
@@ -2313,14 +2347,7 @@ impl RibManager {
                                 )))
                     });
                 if !suppressed {
-                    if blocked(&entry.route)
-                        || (!rs_asns.is_empty()
-                            && (route_tagged(&entry.route)
-                                || attrs_tagged(source_control_input(entry.source_attrs.as_ref()))
-                                || lane_old.is_some_and(|prev| {
-                                    attrs_tagged(source_control_input(prev.source_attrs.as_ref()))
-                                })))
-                    {
+                    if blocked(&entry.route) {
                         rejected = Some(PacedFallbackCause::InventoryRejected);
                         break 'destination;
                     }

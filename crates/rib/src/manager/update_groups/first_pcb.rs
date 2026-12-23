@@ -150,7 +150,6 @@ impl GroupRibOut {
     ) {
         debug_assert!(self.table.is_empty() && self.members.is_empty());
         if self.per_client_best {
-            debug_assert_eq!(self.lanes_with_communities, 0);
             self.runner_up = PolicyRows::Ordered(BTreeMap::default());
             self.rs_fallback = PolicyRows::Ordered(BTreeMap::default());
             // Do not charge a transparent-only deployment for a control

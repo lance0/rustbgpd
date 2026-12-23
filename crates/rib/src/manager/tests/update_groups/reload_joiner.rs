@@ -96,8 +96,8 @@ struct Turn {
     /// Members still owed an End-of-RIB.
     owed: Vec<PeerId>,
     sessions: HashMap<PeerId, u64>,
-    /// Messages not handled yet, and the part of them the actor has received,
-    /// refused to pass and kept.
+    /// Messages not handled yet, and the part of them the actor has received
+    /// and kept, at the queue's head or in the window beside it.
     backlog: [usize; 2],
     /// Members moved on the shared delta so far.
     shared: usize,
@@ -130,7 +130,8 @@ fn watch(manager: &RibManager) {
         dirty: all(&|peer| manager.dirty_peers.contains(&peer)),
         owed: all(&|peer| manager.eor.owes_peer(peer)),
         sessions: manager.outbound_session_ids.clone(),
-        backlog: [manager.primary_backlog(), manager.parked.len()],
+        backlog: [manager.primary_backlog(), manager.parked.len()]
+            .map(|queued| queued + manager.first_group_deferred_intents.len()),
         shared: manager
             .policy_transition_stats
             .batched_authoritative_shared_members,
@@ -1139,7 +1140,8 @@ async fn run(case: Case) -> Outcome {
     if let Some((entry, last)) = entry.zip(last) {
         // No queued session event or policy command is handled while the
         // build is accepted. The actor has received the first and kept it,
-        // and all of them still wait at the top of the build's last turn.
+        // and all of them still wait, in the queue or in the window beside
+        // it, at the top of the build's last turn.
         let held = last.backlog[0] >= queued && (queued == 0 || last.backlog[1] > 0);
         check("queue held", held && entry.sessions == last.sessions);
         let owed = |t| last.owed.contains(t);

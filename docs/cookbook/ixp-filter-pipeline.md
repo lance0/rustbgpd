@@ -83,6 +83,10 @@ ARouteServer defaults it to `true`, which renders the pre-policy
 announces counts, accepted or rejected); `false` renders the accepted-route
 `max_prefixes_ipv4_unicast`/`_ipv6_unicast` bounds.
 
+PeeringDB numbers can be far above what a member sends.
+[`rbgp neighbor prefix-limits --clients-yml`](../reference/operations.md#prefix-limits-far-above-real-use)
+prints lower limits, based on current counts, as `clients.yml` entries to merge.
+
 The command's output format is arouteserver's, not ours: 1.23.2 through
 1.27.0, the [supported versions](../../tools/rs-config-render/README.md#input-formats),
 emit a *sectioned report* (per-key heading plus a YAML fragment). The
