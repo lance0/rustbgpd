@@ -14,6 +14,8 @@ use crate::update::DatasetSwap;
 
 const SOURCE: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
 const WAITER: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 9);
+/// Never returns after the planned restart.
+const MISSING: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 77);
 const FRESH: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 99);
 /// Origin AS and route target of each of the source's two rows.
 const ROWS: [(u32, u16); 2] = [(65_101, 101), (65_102, 102)];
@@ -47,6 +49,8 @@ struct Client {
     peer: PeerId,
     rx: mpsc::Receiver<OutboundRouteUpdate>,
     table: BTreeMap<String, String>,
+    /// The table at each End-of-RIB, by family.
+    ended: Vec<((Afi, Safi), BTreeMap<String, String>)>,
 }
 
 impl Client {
@@ -94,6 +98,9 @@ impl Client {
             }
             for route in &update.bgpls_announce {
                 put(table, route.key(), &route.attributes);
+            }
+            for family in update.end_of_rib {
+                self.ended.push((family, table.clone()));
             }
         }
     }
@@ -284,6 +291,7 @@ impl Case {
             peer,
             rx,
             table: BTreeMap::new(),
+            ended: vec![],
         }
     }
 
@@ -425,6 +433,27 @@ impl Case {
     }
 }
 
+/// When the wait for a neighbor that never returns ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Awaited {
+    BeforeRelease,
+    AfterRelease,
+}
+
+/// The awaited neighbor's limit passes. Until then no client has the family's
+/// End-of-RIB.
+fn end_wait(case: &mut Case) {
+    let family = case.family;
+    let none = case
+        .clients
+        .iter()
+        .all(|c| c.ended.iter().all(|e| e.0 != family));
+    assert!(none, "{family:?}: End-of-RIB before the wait ended");
+    let due = case.manager.next_eor_source_deadline().unwrap();
+    case.manager.expire_eor_holds(due);
+    case.settle();
+}
+
 /// `clients` clients that already have the source's rows of `family`.
 fn case(
     family: (Afi, Safi),
@@ -432,6 +461,7 @@ fn case(
     grouped: bool,
     clients: u8,
     before: &PolicyChain,
+    awaited: bool,
 ) -> Case {
     let (_tx, rx) = mpsc::channel(1);
     let mut manager = RibManager::new(
@@ -448,6 +478,14 @@ fn case(
             families: vec![family],
         }],
     });
+    if awaited {
+        let start = tokio::time::Instant::now();
+        let missing = crate::SelectionDeferralWaiterConfig {
+            peer: peer_v4(MISSING).into(),
+            families: vec![family],
+        };
+        manager = manager.with_eor_source_wait([missing], start, start + Duration::from_hours(1));
+    }
     manager.test_force_ungrouped = !grouped;
     let mut sendable = vec![family];
     if change == Change::RouteTargets {
@@ -500,8 +538,9 @@ fn check(
     change: Change,
     grouped: bool,
     hold: Option<usize>,
+    awaited: Option<Awaited>,
 ) -> Result<(), String> {
-    let label = format!("{family:?} {change:?} grouped={grouped} hold={hold:?}");
+    let label = format!("{family:?} {change:?} grouped={grouped} hold={hold:?} {awaited:?}");
     let handle = dataset("denied", &[]);
     let (open, denying) = (policy(&handle), policy(&dataset("blocked", &[ROWS[0].0])));
     let (before, after) = match change {
@@ -509,7 +548,7 @@ fn check(
         Change::Policy { deny: true } => (&open, &denying),
         _ => (&open, &open),
     };
-    let mut case = case(family, change, grouped, 2, before);
+    let mut case = case(family, change, grouped, 2, before, awaited.is_some());
     if matches!(change, Change::ClientRole { .. }) {
         // Before the hold: a row that turns stale inside it is a new winner.
         case.retain_source();
@@ -526,7 +565,13 @@ fn check(
         if family.1 != Safi::FlowSpec && case.tables() != initial {
             return Err(format!("{label}: sent during the hold"));
         }
+        if awaited == Some(Awaited::BeforeRelease) {
+            end_wait(&mut case);
+        }
         case.release();
+    }
+    if awaited.is_some_and(|end| hold.is_none() || end == Awaited::AfterRelease) {
+        end_wait(&mut case);
     }
 
     case.manager.test_force_ungrouped = true;
@@ -546,6 +591,15 @@ fn check(
     };
     let mut tables = case.tables();
     let fresh = tables.pop().unwrap();
+    for client in &case.clients[..tables.len()] {
+        let mut ended = client.ended.iter().filter(|end| end.0 == family);
+        // The wait held it, so it comes once and behind every change.
+        if awaited.is_some()
+            && (ended.next().is_none_or(|end| end.1 != fresh) || ended.next().is_some())
+        {
+            return Err(format!("{label}: End-of-RIB not once behind the changes"));
+        }
+    }
     assert_eq!(fresh.len(), rows, "{label}: {fresh:?}");
     tables
         .iter()
@@ -576,7 +630,13 @@ fn an_export_change_during_a_hold_reaches_every_client_at_the_release() {
             }
             for grouped in [true, false] {
                 for hold in [None, Some(LEDGER), Some(0)] {
-                    wrong.extend(check(family, change, grouped, hold).err());
+                    for awaited in [
+                        None,
+                        Some(Awaited::BeforeRelease),
+                        Some(Awaited::AfterRelease),
+                    ] {
+                        wrong.extend(check(family, change, grouped, hold, awaited).err());
+                    }
                 }
             }
         }
@@ -599,7 +659,7 @@ fn a_vpn_release_evaluates_each_touched_key_once_for_a_group() {
             (true, true, 2),
         ] {
             let handle = dataset("denied", &[]);
-            let mut case = case(family, change, true, clients, &policy(&handle));
+            let mut case = case(family, change, true, clients, &policy(&handle), false);
             case.hold(LEDGER);
             if refreshed {
                 case.refresh(&handle, true);

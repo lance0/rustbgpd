@@ -326,28 +326,33 @@ async fn source_that_flaps_before_its_end_of_rib_is_waited_for_again() {
 }
 
 /// The return limit is not renewed by a flap: past it, a session that ends
-/// before its End-of-RIB is no longer waited for.
+/// before its End-of-RIB is no longer waited for, and the log names it.
 #[tokio::test(start_paused = true)]
 async fn source_that_flaps_after_the_limit_is_not_waited_for() {
-    let mut manager = planned(vec![source(X, &[V4])]);
-    let mut helper = up(&mut manager, HELPER, 1, helper_only());
-    let _x = up(&mut manager, X, 1, open(&[V4]));
-    after(&mut manager, LIMIT).await;
-    assert_eq!(eors(&mut manager, &mut helper), []);
     let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let subscriber = CaptureSubscriber {
-        level: tracing::Level::WARN,
-        events: Arc::clone(&captured),
-    };
-    tracing::subscriber::with_default(subscriber, || {
-        tracing::callsite::rebuild_interest_cache();
+    for (elapsed, sent, named) in [
+        (LIMIT, vec![V4], vec![X.to_string()]),
+        (LIMIT.checked_sub(MS).unwrap(), vec![], vec![]),
+    ] {
+        let mut manager = planned(vec![source(X, &[V4])]);
+        let mut helper = up(&mut manager, HELPER, 1, helper_only());
+        let _x = up(&mut manager, X, 1, open(&[V4]));
+        after(&mut manager, elapsed).await;
+        assert_eq!(eors(&mut manager, &mut helper), []);
+        captured.lock().unwrap().clear();
+        let capture = CaptureSubscriber {
+            level: tracing::Level::WARN,
+            events: Arc::clone(&captured),
+        }
+        .scoped();
         down(&mut manager, X, 1);
-    });
-    let events = captured.lock().unwrap();
-    let named = |event: &CapturedFields| event.0.get("neighbors").cloned();
-    let named: Vec<_> = events.iter().filter_map(named).collect();
-    assert_eq!(named, [X.to_string()], "{events:?}");
-    assert_eq!(eors(&mut manager, &mut helper), [V4]);
+        drop(capture);
+        let events = captured.lock().unwrap();
+        let neighbors = |event: &CapturedFields| event.0.get("neighbors").cloned();
+        let logged: Vec<_> = events.iter().filter_map(neighbors).collect();
+        assert_eq!(logged, named, "{events:?}");
+        assert_eq!(eors(&mut manager, &mut helper), sent);
+    }
 }
 
 /// None of these sessions owes a table that ends in End-of-RIB.
