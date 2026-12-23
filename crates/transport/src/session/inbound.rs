@@ -231,6 +231,21 @@ fn otc_state(attrs: &[PathAttribute]) -> OtcState {
     found
 }
 
+/// RFC 4271 §4.3 and RFC 7911 §5: a replacement keeps its slot, even if
+/// the same IPv4 body also withdraws that exact (prefix, path ID). RFC 4760
+/// §3 leaves overlap involving MP attributes undefined.
+fn remove_reannounced_withdrawals(parsed: &mut ParsedUpdate) {
+    let announced = &parsed.announced;
+    let withdrawn = &mut parsed.withdrawn;
+    if announced.len() == 1 || withdrawn.len() == 1 {
+        withdrawn.retain(|key| !announced.contains(key));
+    } else {
+        // Bound the work for two large lists without reordering either.
+        let keys: std::collections::HashSet<_> = announced.iter().collect();
+        withdrawn.retain(|key| !keys.contains(key));
+    }
+}
+
 /// Announced NLRI of every family one `MP_REACH_NLRI` carries.
 pub(super) fn mp_reach_announced_count(mp: &rustbgpd_wire::MpReachNlri) -> usize {
     mp.announced.len()
@@ -2366,7 +2381,7 @@ impl PeerSession {
         admission: &super::PathReceiveAdmission,
     ) {
         let blocked = admission.exceeded.iter().filter_map(|path| match path.key {
-            super::PathCapKey::Prefix(prefix) if path.action == super::MaxPrefixAction::Block => {
+            super::PathCapKey::Prefix(prefix) if path.action != super::MaxPrefixAction::Warning => {
                 Some((prefix, path.path_id))
             }
             _ => None,
@@ -2396,6 +2411,29 @@ impl PeerSession {
                 append(key, known);
             }
         }
+    }
+
+    /// Take the routes of a local replay that the peer has yet to re-send in an
+    /// open refresh out of the batch. Returns those import policy refused.
+    fn take_awaited(
+        &self,
+        announced: &mut Vec<Route>,
+        evaluated: &mut Vec<EvaluatedRoute>,
+    ) -> Vec<(RetainedKey, Option<RetainedVerdict>)> {
+        let mut refused = Vec::new();
+        let Some(store) = &self.validation_retention else {
+            return refused;
+        };
+        announced.retain(|route| !store.awaits_refresh(&(route.prefix, route.path_id)));
+        evaluated.retain(|(key, retain)| {
+            let awaited = store.awaits_refresh(key);
+            let verdict = (*retain).map(|(_, verdict)| verdict);
+            if awaited && verdict != Some(RetainedVerdict::Accepted) {
+                refused.push((*key, verdict));
+            }
+            !awaited
+        });
+        refused
     }
 
     /// Withdraw even a withheld key: the RIB can still have its stale route
@@ -2600,9 +2638,8 @@ impl PeerSession {
         let mut path_admission =
             self.path_receive_admission(rejected_unicast.iter().map(|&(prefix, _)| prefix));
         if let Some(admission) = path_admission.as_mut() {
-            rejected_unicast.retain(|&(prefix, path_id)| {
-                admission.permits(self, prefix, path_id, self.tracks_received(prefix))
-            });
+            rejected_unicast
+                .retain(|&(prefix, path_id)| admission.permits(self, prefix, path_id, false));
         }
         let withheld =
             self.withdraw_rejected_unicast(&mut loop_withdrawn, rejected_unicast.iter().copied());
@@ -3143,6 +3180,11 @@ impl PeerSession {
             }
             disposition = disposition.max(Some(update_err.disposition));
             validation_payload = Some((update_err.subcode, update_err.data));
+        }
+        // Normalize once, after wire diagnostics but before either import or
+        // treat-as-withdraw can count an explicit withdrawal.
+        if has_body_nlri && !parsed.withdrawn.is_empty() {
+            remove_reannounced_withdrawals(&mut parsed);
         }
         // Apply the strongest RFC 7606 disposition. Attribute-discard needs no
         // action here — the offending attributes were already omitted from
@@ -4010,6 +4052,7 @@ impl PeerSession {
         } else {
             Vec::new()
         };
+        let body_withdrawals = withdrawn.len();
         // MP-BGP NLRI from attributes. The MP families read the
         // body-NEXT_HOP-stripped variants from `attr_bundle` (`mp` for
         // FlowSpec / EVPN, `mp_unicast` for unicast) — each is stripped
@@ -4702,6 +4745,12 @@ impl PeerSession {
                 _ => {}
             }
         }
+        // The peer sends these again itself. Until then only a refusal counts.
+        let awaited = if replay_received_at.is_some() {
+            self.take_awaited(&mut announced, &mut retention_evaluated)
+        } else {
+            Vec::new()
+        };
         let original_unicast_withdrawals = withdrawn.len();
         // Both body and MP decisions are now cached. Resolve overlap before
         // admission can trim the evaluated paths: explain describes policy.
@@ -4716,19 +4765,25 @@ impl PeerSession {
                     .record_import_explain_cache_evictions(&self.peer_label, evictions);
             }
             if !withdrawn.is_empty() {
-                // RFC 4271 §4.3: a reannouncement wins over a withdrawal
-                // of the same path in this UPDATE, not of a sibling ID.
-                #[cfg(test)]
-                {
-                    self.explain_overlap_builds += 1;
-                }
-                let evaluated: std::collections::HashSet<_> = announced
-                    .iter()
-                    .map(|route| (route.prefix, route.path_id))
-                    .chain(denied_unicast.iter().copied())
-                    .collect();
+                // Only MP NLRI can still overlap. Keep the policy verdict
+                // for those keys without indexing body-only updates again.
+                let evaluated =
+                    (has_mp_reach_attr || withdrawn.len() > body_withdrawals).then(|| {
+                        #[cfg(test)]
+                        {
+                            self.explain_overlap_builds += 1;
+                        }
+                        announced
+                            .iter()
+                            .map(|route| (route.prefix, route.path_id))
+                            .chain(denied_unicast.iter().copied())
+                            .collect::<std::collections::HashSet<_>>()
+                    });
                 for &(prefix, path_id) in &withdrawn {
-                    if !evaluated.contains(&(prefix, path_id)) {
+                    if evaluated
+                        .as_ref()
+                        .is_none_or(|keys| !keys.contains(&(prefix, path_id)))
+                    {
                         self.import_decision_cache
                             .mark_withdrawn(&ImportDecisionKey {
                                 afi: super::prefix_afi(prefix),
@@ -4772,15 +4827,12 @@ impl PeerSession {
                 .chain(announced.iter().map(|route| route.prefix)),
         );
         if let Some(admission) = path_admission.as_mut() {
-            otc_rejected_unicast.retain(|&(prefix, path_id)| {
-                admission.permits(self, prefix, path_id, self.tracks_received(prefix))
-            });
-            ownership_rejected_unicast.retain(|&(prefix, path_id)| {
-                admission.permits(self, prefix, path_id, self.tracks_received(prefix))
-            });
-            denied_unicast.retain(|&(prefix, path_id)| {
-                admission.permits(self, prefix, path_id, self.tracks_received(prefix))
-            });
+            otc_rejected_unicast
+                .retain(|&(prefix, path_id)| admission.permits(self, prefix, path_id, false));
+            ownership_rejected_unicast
+                .retain(|&(prefix, path_id)| admission.permits(self, prefix, path_id, false));
+            denied_unicast
+                .retain(|&(prefix, path_id)| admission.permits(self, prefix, path_id, false));
             announced.retain(|route| admission.permits(self, route.prefix, route.path_id, true));
             rejected_retained
                 .retain(|(prefix, path_id, _)| admission.retained(self, *prefix, *path_id));
@@ -4900,10 +4952,11 @@ impl PeerSession {
         if let Some(admission) = &path_admission {
             self.withdraw_capped_unicast(&mut withdrawn, admission);
         }
-        self.block_over_limit_announcements(&mut announced, &mut withdrawn);
+        let limit_withheld = self.block_over_limit_announcements(&mut announced, &mut withdrawn);
         // RFC 9324: evaluated identities are retained or forgotten by their
         // import outcome, but only past Add-Path admission and `Block`: a
-        // withheld identity is not in the Adj-RIB-In, so it is forgotten.
+        // withheld identity is not in the Adj-RIB-In, so it is forgotten,
+        // unless `retain_pre_policy` keeps it for when the limit has room.
         // Same-UPDATE re-announcement wins over the forgets.
         if retention_active {
             let admitted: std::collections::HashSet<RetainedKey> = announced
@@ -4911,9 +4964,22 @@ impl PeerSession {
                 .map(|route| (route.prefix, route.path_id))
                 .chain(denied_unicast)
                 .collect();
+            let exceeded = path_admission.iter().flat_map(|a| &a.exceeded);
+            let capped: std::collections::HashSet<RetainedKey> = exceeded
+                .filter_map(|path| match path.key {
+                    super::PathCapKey::Prefix(prefix) => Some((prefix, path.path_id)),
+                    super::PathCapKey::Vpn(_) => None,
+                })
+                .filter(|&key| self.keeps_capped(key))
+                .collect();
             for (key, retain) in &mut retention_evaluated {
                 if !admitted.contains(key) {
-                    *retain = None;
+                    let verdict = if limit_withheld.contains(key) {
+                        Some(RetainedVerdict::Withheld)
+                    } else {
+                        capped.contains(key).then_some(RetainedVerdict::Capped)
+                    };
+                    *retain = retain.and_then(|(reach, _)| Some((reach, verdict?)));
                 }
             }
             // Local replay only replaces live rows. Charging each synthetic
@@ -4941,11 +5007,23 @@ impl PeerSession {
                 },
             );
         }
+        for (key, verdict) in awaited {
+            if let Some(store) = self.validation_retention.as_mut()
+                && let Err(overflow) = store.refuse_awaited(&key, verdict)
+            {
+                self.note_retention_overflow(super::prefix_afi(key.0), &overflow);
+            }
+            self.refresh_accounting_await_rejected(key.0, key.1);
+        }
         // An accepted identity retires its rejected sibling so the
         // pre-policy received count stays one slot per prefix.
         for route in &announced {
             self.forget_rejected_path(route.prefix, route.path_id);
             self.remember_known_path(route.prefix, route.path_id);
+        }
+        if replay_received_at.is_none() {
+            let withdrawn = withdrawn.iter().map(|&(prefix, _)| prefix);
+            self.offer_siblings(withdrawn.chain(announced.iter().map(|route| route.prefix)));
         }
         for key in &flowspec_withdrawn {
             self.forget_flowspec(key);
@@ -5050,6 +5128,12 @@ impl PeerSession {
             import_policy_routes_denied,
         );
         let mut exceeded_paths = path_admission.map_or_else(Vec::new, |a| a.exceeded);
+        if !exceeded_paths.is_empty() && self.capped_during_replay() {
+            exceeded_paths.retain(|path| match path.key {
+                super::PathCapKey::Prefix(prefix) => !self.keeps_capped((prefix, path.path_id)),
+                super::PathCapKey::Vpn(_) => true,
+            });
+        }
         exceeded_paths.append(&mut vpn_labeled_exceeded);
         if !exceeded_paths.is_empty() && self.enforce_path_receive_limits(exceeded_paths).await {
             return;

@@ -11,6 +11,7 @@ use tokio::time::{Instant, Sleep};
 
 use super::PeerSession;
 use super::import_decision_cache::ImportDecisionKey;
+use super::validation_retention::ValidationRetention;
 
 type Family = (Afi, Safi);
 
@@ -199,6 +200,17 @@ impl PeerSession {
             }
         }
         self.arm_refresh_accounting_timer();
+        let swept: Vec<Prefix> = match &window.stale {
+            RefreshStaleIdentities::UnicastAddPath(keys)
+                if self
+                    .validation_retention
+                    .as_ref()
+                    .is_some_and(ValidationRetention::lists_withheld) =>
+            {
+                keys.iter().map(|key| key.0).collect()
+            }
+            _ => Vec::new(),
+        };
         self.sweep_refresh_accounting(window.stale);
         for (prefix, path_id) in window.stale_rejected {
             self.forget_rejected_path(prefix, path_id);
@@ -210,6 +222,7 @@ impl PeerSession {
             self.metrics
                 .set_rejected_routes_retained(&self.peer_label, self.rejected_routes.len());
         }
+        self.offer_siblings(swept);
         self.reconcile_max_prefix_modes();
         self.sync_max_prefix_capacity_metrics();
     }
@@ -226,6 +239,33 @@ impl PeerSession {
                 0
             };
             window.stale_rejected.remove(&(prefix, path_id));
+        }
+    }
+
+    /// A local replay rejected an accepted route the peer has yet to re-send
+    /// in the open window: the rejection leaves with the window unless the
+    /// peer still announces the route.
+    pub(super) fn refresh_accounting_await_rejected(&mut self, prefix: Prefix, path_id: u32) {
+        let (afi, safi) = unicast_family(prefix);
+        if let Some(window) = self.refresh_accounting.windows.get_mut(&(afi, safi)) {
+            window.stale_rejected.insert((prefix, path_id));
+            window.stale_retained.insert(ImportDecisionKey {
+                afi,
+                safi,
+                prefix,
+                path_id,
+            });
+        }
+    }
+
+    /// The family's rejected identities are not tracked any more.
+    pub(super) fn refresh_accounting_forget_rejected(&mut self, afi: Afi) {
+        if let Some(window) = self
+            .refresh_accounting
+            .windows
+            .get_mut(&(afi, Safi::Unicast))
+        {
+            window.stale_rejected.clear();
         }
     }
 

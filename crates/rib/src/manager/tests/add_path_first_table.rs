@@ -353,6 +353,30 @@ fn a_paged_table_records_denials_and_otc_blocks_as_one_turn_does() {
     }
 }
 
+/// An Add-Path client whose role blocks OTC routes still pages its table.
+/// The blocked paths are neither held nor sent, and every one is reported in
+/// the client's rejected/blocked listing.
+#[test]
+fn an_add_path_client_with_a_blocking_role_pages_and_reports_otc_blocks() {
+    let whole = joined(LIMIT, false, false, Join::OneTurn);
+    let paged = joined(LIMIT, false, false, Join::Paged);
+    assert!(!paged.otc_blocked.is_empty());
+    assert!(!paged.otc_reported.is_empty());
+    assert!(
+        paged
+            .held
+            .iter()
+            .all(|(prefix, path_id, _)| !paged.otc_blocked.contains(&(*prefix, *path_id))),
+        "an OTC-blocked path was sent"
+    );
+    assert_eq!(
+        paged.otc_reported.keys().copied().collect::<BTreeSet<_>>(),
+        paged.otc_blocked,
+        "the rejected listing missed or added an OTC-blocked path"
+    );
+    assert_eq!(paged, whole);
+}
+
 /// So does one whose rows change, move their OTC mark or leave between its
 /// pages.
 #[test]

@@ -468,7 +468,7 @@ async fn failed_filtered_pair_settles_its_preparation_and_leaves_no_movers() {
     .unwrap();
     let outcome = harness.apply(&fixture.load()).await;
     assert!(
-        matches!(&outcome, ReloadGenerationOutcome::FullyCompensated(error)
+        matches!(&outcome, ReloadGenerationOutcome::FullyCompensated(CompensatedGeneration { error, .. })
             if error.contains("injected export-policy apply failure")),
         "{outcome:?}"
     );

@@ -206,7 +206,7 @@ async fn tonic_tls_connect_info_with_client_cert(
     client_cert: Certificate,
     client_key: KeyPair,
 ) -> TlsConnectInfo<TcpConnectInfo> {
-    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
     let (server_cert, server_key) = signed_leaf(
         issuer,
         "localhost",
@@ -216,17 +216,22 @@ async fn tonic_tls_connect_info_with_client_cert(
 
     let mut server_roots = RootCertStore::empty();
     server_roots.add(ca_cert.der().clone()).unwrap();
-    let client_verifier = WebPkiClientVerifier::builder(Arc::new(server_roots))
-        .build()
-        .unwrap();
-    let server_config = ServerConfig::builder()
+    let client_verifier =
+        WebPkiClientVerifier::builder_with_provider(Arc::new(server_roots), provider.clone())
+            .build()
+            .unwrap();
+    let server_config = ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_client_cert_verifier(client_verifier)
         .with_single_cert(vec![server_cert.der().clone()], private_key(&server_key))
         .unwrap();
 
     let mut client_roots = RootCertStore::empty();
     client_roots.add(ca_cert.der().clone()).unwrap();
-    let client_config = ClientConfig::builder()
+    let client_config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_root_certificates(client_roots)
         .with_client_auth_cert(vec![client_cert.der().clone()], private_key(&client_key))
         .unwrap();
@@ -257,7 +262,7 @@ async fn rustbgpd_tls_connect_info_with_client_cert(
     client_cert: Certificate,
     client_key: KeyPair,
 ) -> TlsConnectInfo<RustbgpdTcpConnectInfo> {
-    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
     let (server_cert, server_key) = signed_leaf(
         issuer,
         "localhost",
@@ -267,17 +272,22 @@ async fn rustbgpd_tls_connect_info_with_client_cert(
 
     let mut server_roots = RootCertStore::empty();
     server_roots.add(ca_cert.der().clone()).unwrap();
-    let client_verifier = WebPkiClientVerifier::builder(Arc::new(server_roots))
-        .build()
-        .unwrap();
-    let server_config = ServerConfig::builder()
+    let client_verifier =
+        WebPkiClientVerifier::builder_with_provider(Arc::new(server_roots), provider.clone())
+            .build()
+            .unwrap();
+    let server_config = ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_client_cert_verifier(client_verifier)
         .with_single_cert(vec![server_cert.der().clone()], private_key(&server_key))
         .unwrap();
 
     let mut client_roots = RootCertStore::empty();
     client_roots.add(ca_cert.der().clone()).unwrap();
-    let client_config = ClientConfig::builder()
+    let client_config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_root_certificates(client_roots)
         .with_client_auth_cert(vec![client_cert.der().clone()], private_key(&client_key))
         .unwrap();

@@ -10,8 +10,9 @@ use rustbgpd_api::peer_types::{
     OwnedCatalogMutation, OwnedCatalogMutationOutcome, OwnedHotUpdatePeerOutcome,
     OwnedNeighborMutation, OwnedNeighborMutationError, OwnedNeighborMutationOutcome, PeerKey,
     PeerManagerCommand, PeerManagerNeighborConfig, PeerManagerOperatorQuery,
-    PeerManagerReadinessQuery, PeerReconcileAuthority, PolicyEvent, RuntimeConfigDiff,
-    RuntimeConfigDiffError, RuntimeConfigTransactionPlanError, SessionEvent, SessionLifecycleEvent,
+    PeerManagerReadinessQuery, PeerReconcileAuthority, PeerReconfigureError, PolicyEvent,
+    RuntimeConfigDiff, RuntimeConfigDiffError, RuntimeConfigTransactionPlanError, SessionEvent,
+    SessionLifecycleEvent,
 };
 use rustbgpd_api::server::ConfigTransactionApplyError;
 use rustbgpd_bmp::BmpEvent;
@@ -79,6 +80,8 @@ mod unnumbered {
 
     impl UnnumberedRuntime {
         pub(super) fn clear_gtsm_in_flight(&mut self) {}
+        pub(super) fn retain_trial_deleted(&mut self, _: impl Fn(&str) -> bool) {}
+        pub(super) fn set_trial_deleted_graceful_shutdown(&mut self, _: bool) {}
     }
 
     impl Unnumbered {
@@ -144,6 +147,11 @@ mod unnumbered {
         }
         pub(super) fn unnumbered_bindings(&self) -> Vec<(String, std::net::Ipv6Addr, u32)> {
             Vec::new()
+        }
+        pub(super) fn held_latches(
+            &mut self,
+        ) -> impl Iterator<Item = (&mut super::MaxPrefixLatch, bool, Option<u32>)> {
+            std::iter::empty()
         }
         pub(super) fn unnumbered_bound_peer(&self, _: &str) -> Option<PeerKey> {
             None
@@ -639,6 +647,9 @@ pub(crate) enum TransactionConfigScope {
 pub(crate) struct TransactionConfigRollbackToken {
     previous: Arc<Config>,
     live_restore_failed: bool,
+    /// The stage changed the installed conditional advertisements, so its
+    /// restore is a compensation peers can see.
+    gates_moved: bool,
 }
 
 impl TransactionConfigRollbackToken {
@@ -647,6 +658,7 @@ impl TransactionConfigRollbackToken {
         Self {
             previous: previous.into(),
             live_restore_failed: false,
+            gates_moved: false,
         }
     }
 
@@ -662,6 +674,10 @@ impl TransactionConfigRollbackToken {
 
     pub(crate) fn previous(&self) -> &Config {
         &self.previous
+    }
+
+    pub(crate) fn gates_moved(&self) -> bool {
+        self.gates_moved
     }
 }
 
@@ -815,6 +831,13 @@ pub(crate) enum InternalCommand {
         rollback: TransactionConfigRollbackToken,
         reply: oneshot::Sender<Result<(), String>>,
     },
+    /// Only the coordinator that settled the original publication can
+    /// release its trial stops. A permanent commit simply forgets them.
+    FinishTransactionLimits {
+        trial: rustbgpd_api::peer_types::ConfiguredOwnerPublicationReceipt,
+        restore: bool,
+        reply: oneshot::Sender<String>,
+    },
 }
 
 #[allow(
@@ -828,6 +851,8 @@ struct ManagedPeerState {
     description: String,
     peer_group: Option<String>,
     enabled: bool,
+    /// An explicit disable is in force, whatever latch the peer has as well.
+    operator_disabled: bool,
     /// Config-owned administrative-down state the peer was added or last
     /// reloaded with. Reload compares it with the candidate: only a change
     /// overrides the runtime `enabled` toggle.
@@ -1008,6 +1033,7 @@ pub struct PeerManager {
     max_prefix_latches: HashMap<PeerKey, MaxPrefixLatch>,
     /// Tightened shutdown limits, only for the duration of a hot cohort.
     limit_rollback: BTreeMap<PeerKey, lifecycle::LimitRollback>,
+    limit_trial: Option<Box<lifecycle::LimitTrial>>,
     /// Session-task crashes per neighbor, owned by the manager for the same
     /// reason: they outlive each session, and a latched entry keeps the
     /// neighbor disabled until explicit enable.
@@ -2490,6 +2516,7 @@ impl PeerManager {
             dampening_control_failed: false,
             max_prefix_latches: HashMap::new(),
             limit_rollback: BTreeMap::new(),
+            limit_trial: None,
             session_crashes: HashMap::new(),
             bmp_excluded: BTreeSet::new(),
             next_max_prefix_restart_deadline: None,
@@ -3049,7 +3076,20 @@ impl PeerManager {
                 sync_config_snapshot,
                 reply,
             } => {
-                let result = boxed(|| self.add_peer(config, sync_config_snapshot)).await;
+                let peer = PeerKey::new(config.address, config.interface.clone());
+                let over_member = self.peers.get(&peer).is_some_and(|peer| peer.is_dynamic);
+                let result = boxed(|| {
+                    let config = self.with_trial_deletion(config);
+                    self.add_peer(config, sync_config_snapshot)
+                })
+                .await
+                .map_err(|error| {
+                    if over_member && !self.peers.contains_key(&peer) {
+                        PeerReconfigureError::FullyCompensated(error)
+                    } else {
+                        PeerReconfigureError::NoEffect(error)
+                    }
+                });
                 let _ = reply.send(result);
             }
             PeerManagerCommand::AddConfiguredPeers { configs, reply } => {
@@ -3062,6 +3102,9 @@ impl PeerManager {
                 reply,
             } => {
                 let result = boxed(|| self.delete_peer_runtime(peer, sync_config_snapshot)).await;
+                if let Ok(prior) = &result {
+                    self.note_trial_deletion(prior);
+                }
                 let _ = reply.send(result);
             }
             PeerManagerCommand::OwnedNeighborMutation { mutation, reply } => {
@@ -3419,6 +3462,9 @@ impl PeerManager {
                 let until_reset = self.retention.claim_on_retirement.clone();
                 let result = boxed(|| self.commit_import_retention()).await;
                 self.retention.claim_on_retirement = until_reset;
+                if result.is_ok() {
+                    self.metrics.record_policy_generation_loaded();
+                }
                 let _ = reply.send(result.map_err(|failure| failure.code));
             }
             PeerManagerCommand::RuntimeConfigSnapshot { reply } => {
@@ -3912,6 +3958,7 @@ impl PeerManager {
     /// Record an operator's enable or disable of `peer` while a config stage
     /// is open.
     fn note_operator_admin(&mut self, peer: PeerKey, enabled: bool) {
+        self.note_trial_admin(&peer, enabled);
         if self.config_snapshot_staged && self.peers.contains_key(&peer) {
             self.staged_operator_admin.insert(peer, enabled);
         }
@@ -3962,13 +4009,16 @@ impl PeerManager {
         self.claim_retained_dynamic_imports(&previous, retained_dynamic::ImportEdit::Snapshot);
         self.dynamic_ranges = Self::parse_dynamic_ranges(&self.current_config);
         self.retention.admission_dirty = true;
+        if scope == TransactionConfigScope::Full {
+            self.begin_limit_trial();
+        }
         self.config_snapshot_staged = true;
         // A stage whose caller went away is superseded, not finished.
         self.staged_operator_admin.clear();
-        self.metrics.record_policy_generation_loaded();
         Ok(TransactionConfigRollbackToken {
             previous,
             live_restore_failed: false,
+            gates_moved: self.staged_conditional_prior.is_some(),
         })
     }
 
@@ -3984,7 +4034,6 @@ impl PeerManager {
         self.dynamic_neighbor_limit = self.current_config.effective_dynamic_neighbor_limit();
         self.metrics
             .set_dynamic_neighbor_capacity(self.dynamic_peer_count, self.dynamic_neighbor_limit);
-        self.metrics.record_policy_generation_loaded();
         let imports = self.rollback_import_retention().await;
         if rollback.live_restore_failed || imports.is_err() {
             self.conditional_reconcile_fenced = true;
@@ -4294,6 +4343,10 @@ impl PeerManager {
                                 if let Err(error) = boxed(|| self.restore_transaction_config(rollback)).await {
                                     error!(%error, "failed to unwind an abandoned config stage");
                                 }
+                                // Undoing a rollback's stage returns to the trial.
+                                if scope == TransactionConfigScope::Full {
+                                    self.limit_trial = None;
+                                }
                             }
                         }
                         Some(InternalCommand::RestoreTransactionConfig {
@@ -4303,6 +4356,10 @@ impl PeerManager {
                             self.staged_policy_routes_prior = None;
                             let result = boxed(|| self.restore_transaction_config(rollback)).await;
                             let _ = reply.send(result);
+                        }
+                        Some(InternalCommand::FinishTransactionLimits { trial, restore, reply }) => {
+                            let report = boxed(|| self.finish_limit_trial(trial, restore)).await;
+                            let _ = reply.send(report);
                         }
                         None => {}
                     }

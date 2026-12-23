@@ -114,6 +114,10 @@ check-fib-ownership:
 check-neighbor-run-state:
     bash formal/neighbor-run-state/check.sh
 
+# Check prefix-limit stops and countdowns through a config transaction in TLC.
+check-transaction-limits:
+    bash formal/neighbor-run-state/check-transaction-limits.sh
+
 # Check config transactions and commit-confirm recovery across crashes in TLC.
 check-config-transaction:
     bash formal/config-transaction/check.sh
@@ -149,6 +153,10 @@ check-eor-wait:
 # Check how one connection to a neighbor takes over from another in TLC.
 check-session-takeover:
     bash formal/session-takeover/check.sh
+
+# Check what a replay of a neighbor's kept routes accepts in TLC.
+check-kept-routes:
+    bash formal/kept-routes/check.sh
 
 
 # Check the pinned developer tooling versions.

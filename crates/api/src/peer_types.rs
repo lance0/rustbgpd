@@ -866,13 +866,62 @@ pub struct RestoredPolicySnapshot {
     pub reset_sessions: Vec<PeerKey>,
 }
 
+/// The gRPC-classified reason a policy snapshot was rejected before any
+/// session effect, preserved across the peer-manager reply so a config
+/// transaction can return the same status instead of collapsing it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PolicySnapshotRejectionClass {
+    /// The target was not found (`NOT_FOUND`).
+    NotFound,
+    /// The request failed validation (`INVALID_ARGUMENT`).
+    InvalidArgument,
+    /// A runtime precondition refused the change (`FAILED_PRECONDITION`).
+    FailedPrecondition,
+    /// An unexpected internal failure (`INTERNAL`).
+    Internal,
+}
+
+impl PolicySnapshotRejectionClass {
+    /// Classify a catalog mutation rejection.
+    #[must_use]
+    pub fn from_catalog_error(error: &CatalogMutationError) -> Self {
+        match error {
+            CatalogMutationError::NotFound(_) => Self::NotFound,
+            CatalogMutationError::Invalid(_) => Self::InvalidArgument,
+            CatalogMutationError::StillReferenced { .. }
+            | CatalogMutationError::FailedPrecondition(_)
+            | CatalogMutationError::RestartRequired(_) => Self::FailedPrecondition,
+            CatalogMutationError::Internal(_) => Self::Internal,
+        }
+    }
+
+    /// Rebuild the closed catalog error for the given failure code.
+    #[must_use]
+    pub fn closed_catalog_error(
+        self,
+        code: crate::runtime_config_settlement::RuntimeConfigPolicyFailureCode,
+    ) -> CatalogMutationError {
+        match self {
+            Self::NotFound => CatalogMutationError::not_found(code.as_str()),
+            Self::InvalidArgument => CatalogMutationError::invalid(code.as_str()),
+            Self::FailedPrecondition => CatalogMutationError::failed_precondition(code.as_str()),
+            Self::Internal => CatalogMutationError::internal(code.as_str()),
+        }
+    }
+}
+
 /// A failed [`PeerManagerCommand::ApplyPolicyImpactSnapshot`] or
 /// [`PeerManagerCommand::RestoreResolvedPolicySnapshot`], classified by what it
 /// left on the live sessions, so the caller can settle without parsing text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PolicySnapshotApplyError {
     /// Rejected before any session effect.
-    NoEffect(String),
+    NoEffect {
+        /// Human-readable failure text.
+        message: String,
+        /// The refusal class to preserve as the RPC status.
+        rejection: PolicySnapshotRejectionClass,
+    },
     /// Peers already changed were all restored; their peers saw the change
     /// and its reversal.
     FullyCompensated(String),
@@ -884,14 +933,15 @@ pub enum PolicySnapshotApplyError {
 impl std::fmt::Display for PolicySnapshotApplyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NoEffect(message)
+            Self::NoEffect { message, .. }
             | Self::FullyCompensated(message)
             | Self::CompensationAmbiguous(message) => f.write_str(message),
         }
     }
 }
 
-/// A failed [`PeerManagerCommand::ReconfigurePeer`] or
+/// A failed [`PeerManagerCommand::AddPeer`],
+/// [`PeerManagerCommand::ReconfigurePeer`] or
 /// [`PeerManagerCommand::ApplyPeerReshapeSnapshot`], classified by what it
 /// left on the live sessions, so a config transaction can settle without
 /// parsing text.
@@ -900,7 +950,8 @@ pub enum PeerReconfigureError {
     /// Rejected before any session was replaced.
     NoEffect(PeerLifecycleError),
     /// Sessions were replaced and every one was restored; their peers saw
-    /// the reset.
+    /// the reset. A failed add ended the dynamic peer at its address, which
+    /// can connect again.
     FullyCompensated(PeerLifecycleError),
     /// A restore failed: a live session's final state is unknown.
     CompensationAmbiguous(PeerLifecycleError),
@@ -1084,7 +1135,7 @@ pub enum PeerManagerCommand {
         /// Whether to update the live config snapshot.
         sync_config_snapshot: bool,
         /// Reply channel for success/failure.
-        reply: oneshot::Sender<Result<(), PeerLifecycleError>>,
+        reply: oneshot::Sender<Result<(), PeerReconfigureError>>,
     },
     /// Add the configured peers at startup as one operation, in order,
     /// without updating the live config snapshot. Stops at the first
@@ -2371,6 +2422,10 @@ pub struct MaxPrefixLatch {
     pub generation: u64,
     pub source_session_id: u64,
     pub deadline: Option<tokio::time::Instant>,
+    /// Whether this stop may still get its one automatic restart when a
+    /// rollback restores an interval. False once the attempt was used, or
+    /// when only an explicit enable may end the stop.
+    pub restart_owed: bool,
 }
 
 impl MaxPrefixLatch {
@@ -2384,6 +2439,21 @@ impl MaxPrefixLatch {
             tokio::time::Instant::now() + std::time::Duration::from_secs(seconds.into())
         });
         true
+    }
+
+    /// Settle the countdown after a rollback restored a `seconds` interval:
+    /// none without one, else the running countdown, or a new one if this
+    /// stop is still owed its attempt. A neighbor restored to disabled
+    /// (`admin_down`) gets no new one.
+    pub fn settle_deadline(&mut self, admin_down: bool, seconds: Option<u32>) {
+        if self.deadline.is_none() && (admin_down || !self.restart_owed) {
+            return;
+        }
+        self.deadline = seconds.map(|seconds| {
+            self.deadline.unwrap_or_else(|| {
+                tokio::time::Instant::now() + std::time::Duration::from_secs(seconds.into())
+            })
+        });
     }
 }
 

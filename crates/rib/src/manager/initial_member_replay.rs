@@ -465,9 +465,19 @@ impl RibManager {
         (room != ReplayRoom::Never).then_some(room)
     }
 
-    /// Whether `peer`'s waiting registration joins a published table that it
-    /// can send in pages, so completing it costs one bounded turn.
+    /// Whether `peer`'s waiting registration sends its table in pages, so
+    /// completing it costs one bounded turn: either it joins a published
+    /// group table, or its private Add-Path first table pages from the
+    /// Loc-RIB.
     pub(super) fn joins_in_pages(&self, peer: PeerId) -> bool {
+        let pending = self
+            .live_sessions
+            .get(&peer)
+            .and_then(|sessions| sessions.last())
+            .filter(|record| record.registration_wait_since.is_some());
+        if pending.is_some_and(|record| self.first_table_walk_pages(peer, record)) {
+            return true;
+        }
         self.pending_replay_rows(peer).1.is_some() && self.paced_replay_room(peer).is_some()
     }
 

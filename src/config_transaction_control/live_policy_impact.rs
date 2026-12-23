@@ -290,9 +290,20 @@ async fn send_restore_resolved_policy_snapshot(
 /// the owner fences instead of rolling back.
 fn snapshot_apply_error(error: PolicySnapshotApplyError) -> ConfigTransactionApplyError {
     match error {
-        PolicySnapshotApplyError::NoEffect(message) => {
-            ConfigTransactionApplyError::Internal(message)
-        }
+        PolicySnapshotApplyError::NoEffect { message, rejection } => match rejection {
+            rustbgpd_api::peer_types::PolicySnapshotRejectionClass::NotFound => {
+                ConfigTransactionApplyError::NotFound(message)
+            }
+            rustbgpd_api::peer_types::PolicySnapshotRejectionClass::InvalidArgument => {
+                ConfigTransactionApplyError::InvalidArgument(message)
+            }
+            rustbgpd_api::peer_types::PolicySnapshotRejectionClass::FailedPrecondition => {
+                ConfigTransactionApplyError::FailedPrecondition(message)
+            }
+            rustbgpd_api::peer_types::PolicySnapshotRejectionClass::Internal => {
+                ConfigTransactionApplyError::Internal(message)
+            }
+        },
         PolicySnapshotApplyError::FullyCompensated(message) => {
             ConfigTransactionApplyError::Internal(message).fully_compensated()
         }
@@ -323,31 +334,34 @@ pub(super) async fn rollback_live_policy_and_snapshot(
     let live_rollback = send_restore_resolved_policy_snapshot(peer_mgr_tx, priors, Vec::new())
         .await
         .map(|restored| restored.reset_sessions);
+    let gates_moved = rollback.gates_moved();
     let snapshot_rollback = restore_preloaded_config_snapshot(
         peer_mgr_internal_tx,
         rollback.after_live_restore(live_rollback.is_ok()),
     )
     .await;
     match (live_rollback, snapshot_rollback) {
-        (Ok(reset_sessions), Ok(())) if reset_sessions.is_empty() && !chains_changed => original,
-        // The candidate chains were re-evaluated and then restored, which
-        // re-advertised routes to each changed peer.
-        (Ok(reset_sessions), Ok(())) if reset_sessions.is_empty() => original.fully_compensated(),
+        // Re-evaluating and restoring chains re-advertised routes to each
+        // changed peer, even if none of the sessions had to reset.
+        (Ok(reset_sessions), Ok(())) if reset_sessions.is_empty() => {
+            original.snapshot_restored(chains_changed || gates_moved)
+        }
         // Exact, but not without effect: each reset session flapped, which
         // its peer saw, so this is not the clean no-effect refusal.
-        (Ok(reset_sessions), Ok(())) => ConfigTransactionApplyError::Internal(format!(
-            "{}; the prior live policy was restored, and {} session(s) that did not \
+        (Ok(reset_sessions), Ok(())) => {
+            ApplyFailure::from(ConfigTransactionApplyError::Internal(format!(
+                "{}; the prior live policy was restored, and {} session(s) that did not \
                  negotiate Route Refresh were reset so each resends its routes under it: {}",
-            original.error,
-            reset_sessions.len(),
-            reset_sessions
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ))
-        .fully_compensated()
-        .into(),
+                original.error,
+                reset_sessions.len(),
+                reset_sessions
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )))
+            .snapshot_restored(true)
+        }
         (live_result, snapshot_result) => combine_rollback_errors(
             &original.error,
             "live policy rollback",

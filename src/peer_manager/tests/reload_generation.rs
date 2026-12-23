@@ -13,7 +13,7 @@ use std::sync::Weak;
 use crate::config::{
     PreparedDatasetGeneration, ReloadPeerAction, ReloadPeerActionKind, plan_reload_peer_actions,
 };
-use crate::peer_manager::generation::ReloadGenerationOutcome;
+use crate::peer_manager::generation::{CompensatedGeneration, ReloadGenerationOutcome};
 use rustbgpd_policy::PolicyAction;
 
 type ExportInstallHook = Box<dyn FnOnce(Option<PolicyChain>) + Send>;
@@ -413,6 +413,7 @@ impl GenerationHarness {
                     description: resolved.label,
                     peer_group: resolved.peer_group,
                     enabled: true,
+                    operator_disabled: false,
                     hold_time: Some(resolved.transport_config.peer.hold_time),
                     max_prefixes: resolved.transport_config.max_prefixes,
                     max_prefix_restart_seconds: resolved.max_prefix_restart_seconds,
@@ -538,6 +539,83 @@ impl GenerationHarness {
             let _ = managed.into_parts().0.shutdown().await;
         }
     }
+}
+
+/// A reload enables a configured-down neighbor and is then undone. The record
+/// of the rejected reload names the neighbor exactly when the undo's stop
+/// found no room behind that start.
+#[tokio::test(start_paused = true)]
+async fn rejected_reload_record_names_a_stop_in_line() {
+    use crate::reload;
+
+    let current = load_test_config(
+        "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\
+         [global.telemetry]\nlog_format = \"json\"\n\
+         [[neighbors]]\naddress = \"192.0.2.1\"\nremote_asn = 65002\nadmin_down = true\n\
+         [[neighbors]]\naddress = \"192.0.2.2\"\nremote_asn = 65003\n",
+    );
+    let peer = key("192.0.2.1".parse().unwrap());
+    let mut next = current.clone();
+    next.neighbors[0].admin_down = None;
+    next.neighbors[1].description = Some("edited".into());
+
+    let mut listed = Vec::new();
+    for room in [1, 2] {
+        let mut h = GenerationHarness::new(&current);
+        let managed = h.mgr.peers.get_mut(&peer).unwrap();
+        managed.admin_down = Some(String::new());
+        managed.enabled = false;
+        let sid = h.mgr.peers[&peer].session_id();
+        let (sender, mut commands) = mpsc::channel(room);
+        let session = PeerHandle::from_parts(sender, tokio::spawn(std::future::pending()));
+        h.mgr.peers.replace_handle(&peer, session, sid).unwrap();
+        h.mgr
+            .inject_hot_update_refusals
+            .insert(key("192.0.2.2".parse().unwrap()));
+        let (peers, rx) = mpsc::channel(16);
+        let (internal, internal_rx) = mpsc::channel(4);
+        h.mgr.rx = rx;
+        h.mgr.internal_rx = Some(internal_rx);
+        let running = tokio::spawn(h.mgr.run());
+        let trace = reload::SighupReloadTraceHandle::default();
+        let outcome = Box::pin(reload::reload_config_with_tcp_ao_recorded(
+            reload::SighupReloadPlan {
+                baseline_runtime: current.clone(),
+                desired: crate::config::AcceptedConfigSnapshot::from_config_for_test(next.clone()),
+                honor_redrive: reload::HonorRedrive::default(),
+                running_cluster_id: None,
+            },
+            None,
+            None,
+            &peers,
+            Some(&internal),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(Arc::clone(&trace)),
+        ))
+        .await;
+        let reload::SighupReloadOutcome::CleanNoEffect(error) = outcome else {
+            panic!("{outcome:?}");
+        };
+        let started = std::time::SystemTime::now();
+        let record = crate::last_sighup_record(started, &Ok(Err(error)), &trace.lock().unwrap());
+        assert_eq!(record.outcome, "rejected_no_effect");
+        assert_eq!(record.failure_bucket, "generation.apply");
+        let stops = record.unapplied.into_iter();
+        let stops = stops.filter(|effect| effect.bucket == "neighbors.stop");
+        listed.push((room, stops.map(|effect| effect.target).collect()));
+
+        // The stop is behind the start either way, listed or not.
+        assert!(matches!(commands.recv().await, Some(PeerCommand::Start)));
+        let stop = commands.recv().await;
+        assert!(matches!(stop, Some(PeerCommand::Stop { .. })));
+        running.abort();
+        h.rib.abort();
+    }
+    assert_eq!(listed, [(1, vec![peer.to_string()]), (2, vec![])]);
 }
 
 /// No stop admission wait, even when every session queue is full.
@@ -1100,7 +1178,7 @@ async fn rollback_restores_mid_walk_registration(shape: &[(&str, &str)]) {
     let candidate = fixture.load();
     let outcome = harness.apply(&candidate).await;
     assert!(
-        matches!(&outcome, ReloadGenerationOutcome::FullyCompensated(error)
+        matches!(&outcome, ReloadGenerationOutcome::FullyCompensated(CompensatedGeneration { error, .. })
             if error.contains("injected export-policy apply failure")),
         "{outcome:?}"
     );
@@ -2741,7 +2819,8 @@ async fn late_reshape_failure_restores_prior_policy_generation() {
         .insert(key("2001:db8::3".parse().unwrap()), 0);
 
     let outcome = harness.apply(&candidate).await;
-    let ReloadGenerationOutcome::FullyCompensated(error) = outcome else {
+    let ReloadGenerationOutcome::FullyCompensated(CompensatedGeneration { error, .. }) = outcome
+    else {
         panic!("{outcome:?}");
     };
     assert!(error.contains("session replace"), "{error}");
@@ -2948,7 +3027,9 @@ async fn refused_limit_after_policy_effects_unwinds_or_fences() {
             assert_ne!(installed, prior_export, "the session runs the candidate");
             assert!(peer.export_install_unknown);
         } else {
-            let ReloadGenerationOutcome::FullyCompensated(error) = outcome else {
+            let ReloadGenerationOutcome::FullyCompensated(CompensatedGeneration { error, .. }) =
+                outcome
+            else {
                 panic!("{outcome:?}");
             };
             assert!(error.contains("pending RIB admission"), "{error}");
@@ -3020,7 +3101,9 @@ async fn a_rollback_that_resets_a_session_names_it() {
         )
         .await;
         let error = match outcome {
-            ReloadGenerationOutcome::FullyCompensated(error) if !restore_fails => {
+            ReloadGenerationOutcome::FullyCompensated(CompensatedGeneration { error, .. })
+                if !restore_fails =>
+            {
                 assert!(
                     error.contains("prior generation restored; reset"),
                     "{error}"
@@ -4093,7 +4176,8 @@ async fn late_failure_after_dataset_binding_add_restores_prior_binding_set() {
             .apply_reload_generation(candidate, actions, prepared),
     )
     .await;
-    let ReloadGenerationOutcome::FullyCompensated(error) = outcome else {
+    let ReloadGenerationOutcome::FullyCompensated(CompensatedGeneration { error, .. }) = outcome
+    else {
         panic!("{outcome:?}");
     };
     assert!(error.contains("prior generation restored"), "{error}");
@@ -6687,7 +6771,7 @@ async fn paired_gate_survives_chain_undo_at_each_late_refusal() {
         fixture.write_toml(&next);
         let outcome = harness.apply(&fixture.load()).await;
         assert!(
-            matches!(&outcome, ReloadGenerationOutcome::FullyCompensated(error)
+            matches!(&outcome, ReloadGenerationOutcome::FullyCompensated(CompensatedGeneration { error, .. })
             if error.contains(failure)),
             "{failure}: {outcome:?}"
         );
@@ -7478,7 +7562,8 @@ async fn failed_policy_snapshot_restores_the_conditional_install() {
             .replace("remote_asn = 65002", "remote_asn = 65012"),
     );
     let outcome = harness.apply(&candidate).await;
-    let ReloadGenerationOutcome::FullyCompensated(error) = outcome else {
+    let ReloadGenerationOutcome::FullyCompensated(CompensatedGeneration { error, .. }) = outcome
+    else {
         panic!("{outcome:?}");
     };
     assert!(error.contains("policy snapshot"), "{error}");
@@ -7695,7 +7780,8 @@ async fn late_failure_after_condition_reobservation_restores_condition_state() {
             .apply_reload_generation(candidate, actions, prepared),
     )
     .await;
-    let ReloadGenerationOutcome::FullyCompensated(error) = outcome else {
+    let ReloadGenerationOutcome::FullyCompensated(CompensatedGeneration { error, .. }) = outcome
+    else {
         panic!("{outcome:?}");
     };
     assert!(error.contains("prior generation restored"), "{error}");
@@ -7889,7 +7975,8 @@ async fn failed_generation_keeps_a_runtime_disabled_peer_down() {
         .insert(key("10.0.0.9".parse().unwrap()), 0);
 
     let outcome = harness.apply(&candidate).await;
-    let ReloadGenerationOutcome::FullyCompensated(error) = outcome else {
+    let ReloadGenerationOutcome::FullyCompensated(CompensatedGeneration { error, .. }) = outcome
+    else {
         panic!("{outcome:?}");
     };
     assert!(error.contains("session replace"), "{error}");
@@ -8159,7 +8246,8 @@ async fn generation_removal_failure_re_adds_the_neighbors_removed_before_it() {
     candidate.neighbors.retain(|_| false);
 
     let outcome = harness.apply(&candidate).await;
-    let ReloadGenerationOutcome::FullyCompensated(error) = &outcome else {
+    let ReloadGenerationOutcome::FullyCompensated(CompensatedGeneration { error, .. }) = &outcome
+    else {
         panic!("{outcome:?}")
     };
     assert!(error.contains("remove 10.0.0.9"), "{error}");
@@ -9617,7 +9705,8 @@ async fn failed_generation_restores_a_replaced_members_restart_countdown() {
     harness.mgr.fail_next_peer_start = true;
 
     let outcome = harness.apply(&candidate).await;
-    let ReloadGenerationOutcome::FullyCompensated(error) = outcome else {
+    let ReloadGenerationOutcome::FullyCompensated(CompensatedGeneration { error, .. }) = outcome
+    else {
         panic!("{outcome:?}");
     };
     assert!(error.contains("add 10.0.0.50"), "{error}");
@@ -9816,7 +9905,8 @@ async fn failed_generation_restores_a_held_members_admin_down_and_keeps_its_inci
     harness.mgr.fail_next_peer_start = true;
 
     let outcome = harness.apply(&candidate).await;
-    let ReloadGenerationOutcome::FullyCompensated(error) = outcome else {
+    let ReloadGenerationOutcome::FullyCompensated(CompensatedGeneration { error, .. }) = outcome
+    else {
         panic!("{outcome:?}");
     };
     assert!(error.contains("add 10.0.0.50"), "{error}");
@@ -10343,7 +10433,8 @@ async fn failed_generation_restores_a_removed_members_max_prefix_latch_and_crash
     harness.mgr.fail_next_peer_start = true;
 
     let outcome = harness.apply(&candidate).await;
-    let ReloadGenerationOutcome::FullyCompensated(error) = outcome else {
+    let ReloadGenerationOutcome::FullyCompensated(CompensatedGeneration { error, .. }) = outcome
+    else {
         panic!("{outcome:?}");
     };
     assert!(error.contains("add 10.0.0.50"), "{error}");

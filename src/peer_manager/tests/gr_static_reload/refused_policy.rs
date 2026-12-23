@@ -143,7 +143,7 @@ enum Class {
 fn class_of<T: std::fmt::Debug>(result: &Result<T, PolicySnapshotApplyError>) -> Class {
     match result {
         Ok(_) => Class::Applied,
-        Err(PolicySnapshotApplyError::NoEffect(_)) => Class::NoEffect,
+        Err(PolicySnapshotApplyError::NoEffect { .. }) => Class::NoEffect,
         Err(PolicySnapshotApplyError::FullyCompensated(_)) => Class::Compensated,
         Err(PolicySnapshotApplyError::CompensationAmbiguous(_)) => Class::Fences,
     }

@@ -681,6 +681,7 @@ fn insert_dialing_source_with_retry(
                 description: "dialing source".to_string(),
                 peer_group: None,
                 enabled: true,
+                operator_disabled: false,
                 hold_time,
                 max_prefixes: None,
                 max_prefix_restart_seconds: None,
@@ -1311,7 +1312,7 @@ async fn peer_group_hot_edit_success_purges_gr_retained_routes() {
 #[tokio::test]
 async fn reload_generation_failing_after_the_policy_step_keeps_gr_retained_routes() {
     use crate::config::{PreparedDatasetGeneration, plan_reload_peer_actions};
-    use crate::peer_manager::generation::ReloadGenerationOutcome;
+    use crate::peer_manager::generation::{CompensatedGeneration, ReloadGenerationOutcome};
 
     let mut fixture = retained_source_in_group(load_test_config(GROUP_RELOAD_TOML)).await;
     let prior_deadline = peer_retention(&fixture.rib_tx, fixture.source_peer)
@@ -1344,7 +1345,9 @@ async fn reload_generation_failing_after_the_policy_step_keeps_gr_retained_route
         PreparedDatasetGeneration::default(),
     ))
     .await;
-    let ReloadGenerationOutcome::FullyCompensated(message) = outcome else {
+    let ReloadGenerationOutcome::FullyCompensated(CompensatedGeneration { error: message, .. }) =
+        outcome
+    else {
         panic!("a refused post-policy step must fully compensate: {outcome:?}");
     };
     assert!(message.contains("hot update"), "{message}");

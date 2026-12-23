@@ -537,6 +537,13 @@ daemon to boot-revert. Session churn is not one of the causes: abort and timer
 rollback restore the recorded pre-commit snapshot without checking a runtime
 snapshot token, so peers flapping, dynamic peers arriving or expiring, or an
 operator disabling a neighbor inside the window cannot make the rollback fail.
+A dynamic peer connected at the address of a static neighbor that the rollback
+puts back is disconnected, its routes go, and the static neighbor takes over,
+disabled or drained if the operator had set that on the dynamic peer. Such a
+disable also ends a restart countdown saved when the neighbor was deleted.
+If the rollback replaces a disabled dynamic peer and then fails on another
+neighbor, its router can reconnect enabled until you retry the abort; the retry
+puts the static neighbor back disabled.
 (A caller's own Plan→Apply token does go stale on those events; re-plan.)
 Losing Route Refresh inside the window does not block it either: the rollback
 restores the prior import policy and resets each Established session whose
@@ -553,14 +560,18 @@ terminal outcome (lost persistence acknowledgement, post-persist finalization
 failure, or compound rollback failure) likewise retains the journal and blocks
 all config mutations until a restart boot-reverts.
 
-Abort and timer rollback restore configuration, not runtime state. A neighbor
-the transaction deleted comes back as the pre-commit snapshot configures it: a
-runtime `rbgp neighbor <addr> disable`, a graceful-shutdown drain and a
-max-prefix or session-crash latch it had before the delete are gone, so it
-starts a session. Set `admin_down = true` on a neighbor that must stay down:
-that setting is part of the snapshot and survives the abort. A neighbor the
-transaction only changed keeps its runtime enable or disable, unless the
-change was to `admin_down` itself.
+A neighbor the transaction deleted comes back from an abort or timer rollback
+with the runtime state it had when it was deleted: a runtime
+`rbgp neighbor <addr> disable` or `enable`, a graceful-shutdown drain, and a
+max-prefix or session-crash latch. A disabled or latched neighbor starts no
+session, and a running `max_prefix_restart_seconds` countdown goes on as if the
+neighbor had not been deleted. While the neighbor is deleted, `enable` and
+`disable` report that it does not exist, but `rbgp gshut --all` still sets or
+clears its drain. Confirming the transaction discards this state, and so does a
+restart: the boot revert starts the neighbor as the snapshot configures it, so
+set `admin_down = true` on a neighbor that must stay down across a restart. A
+neighbor the transaction only changed keeps its runtime enable or disable,
+unless the change was to `admin_down` itself.
 
 The timer rollback runs under the same runtime-config coordinator as every
 other config mutation, so it waits for the current owner (a long apply, a
@@ -1373,7 +1384,9 @@ For `known_partial`, applied identities come from acknowledged reload operations
 and unapplied identities are planned operations that failed or were not reached.
 A `complete` reload can list `neighbors.stop <peer>` there: the reload disabled
 that neighbor, but its session had not taken the stop yet
-([Administrative state](reload-matrix.md#administrative-state)). It can also
+([Administrative state](reload-matrix.md#administrative-state)). A
+`rejected_no_effect` reload lists it when the reload had enabled the neighbor
+and undoing that left the stop waiting. A `complete` reload can also
 list `neighbors.left_running <peer> (<what it kept>)`: a dynamic neighbor that no
 range would accept into its peer group again keeps its old policy, session
 settings or both
@@ -2218,6 +2231,16 @@ Prefixes Reached). With the RFC 8538 N-bit, the daemon sends outer Cease/9
 preventing the over-limit routes from being retained as stale. By default the
 peer is not automatically re-enabled — use `rbgp neighbor <addr> enable` or the
 gRPC `EnableNeighbor` RPC to restart it.
+
+If a trial limit stopped a neighbor and the save failed, or a confirmed
+transaction was aborted or expired, check the rejection or rollback result
+before enabling it. After restoring the previous settings, rustbgpd requests
+one restart if the reported count fits those settings. A restart request
+does not mean the session is Established. Dynamic neighbors must reconnect
+and interface-only neighbors need a binding. Earlier stops, later operator
+actions and Add-Path violations still require normal recovery. See the
+[reload matrix](reload-matrix.md).
+
 `max_prefix_action` selects a non-teardown response instead. Under `"block"`,
 a net-new prefix that would take a slot beyond a full per-family bound is
 withheld — never installed, never delivered to the RIB — while the session
@@ -2232,13 +2255,15 @@ withdrawal, an enhanced-refresh sweep, or a raised limit), the bound is
 removed, or the action leaves `block`, the episode ends and the daemon sends
 one plain ROUTE-REFRESH per affected family so the peer replays what was
 withheld. Without negotiated route refresh, peer reannouncement or a session
-reset is required;
-a replay that overflows again opens a new episode, so a peer churning at its
-bound can trigger repeated full replays — `block` is a containment mode, not a
-steady-state one. Under `"warning"` the daemon only reports and keeps
-accepting. Neither mode latches the peer or sends a NOTIFICATION, and
-`max_prefix_action = "block"` requires the aggregate `max_prefixes` to be
-unset.
+reset is required. With `retain_pre_policy`, the session keeps the unicast
+routes an accepted-prefix bound withholds and evaluates them again as slots
+free up, so the episode ends only when none is withheld, and no refresh is
+sent. Otherwise a replay that overflows again opens a new episode, so a peer
+churning at its bound can trigger repeated full replays — `block` is a
+containment mode, not a steady-state one. Under `"warning"` the daemon only
+reports and keeps accepting. Neither mode latches the peer or sends a
+NOTIFICATION, and `max_prefix_action = "block"` requires the aggregate
+`max_prefixes` to be unset.
 
 For every negotiated Add-Path receive family (IPv4/IPv6 unicast, VPNv4/VPNv6
 and IPv4/IPv6 labeled unicast), a nonzero `add_path.receive_max` also caps
@@ -2252,7 +2277,9 @@ that bound, a denied path does not occupy a receive-cap slot; rejected-route
 diagnostics remain separately capacity-bounded. An existing ID can be
 replaced at the cap, and a withdrawal releases its slot. Under `"block"`, a
 net-new over-limit ID is withheld; recovery requires peer reannouncement or
-a session reset. Under `"shutdown"`, the peer receives Cease/1 and is latched
+a session reset. With `retain_pre_policy` and no received-prefix bound, the
+session keeps the withheld unicast ID and evaluates it again when its prefix
+has room. Under `"shutdown"`, the peer receives Cease/1 and is latched
 off as above, and the attempt counts as `"shutdown"` at any `receive_max`.
 Under `"warning"`, the excess is admitted and counted as a warning only
 below a hard ceiling of `max(receive_max, 1024)` path IDs per prefix; at the
@@ -3267,11 +3294,11 @@ name it.
 | `bgp_inbound_connections_dropped_total{reason}` | Inbound connection drops, on accept or later while competing with an existing session, by bounded reason: `unconfigured`, `rate_limited` (ADR-0120 `[inbound_admission]`), `dynamic_limit`, `notification_backoff` (a configured neighbor held by its escalated NOTIFICATION reconnect wait), `rib_cleanup_pending` (a deleted neighbor's RIB cleanup was waiting for RIB mailbox room), `bfd_unavailable` (a BFD range's new session could not register its BFD session without waiting), or `session_state_unknown` (the neighbor's existing session did not answer a state query in time and was kept). All seven series are exported at 0 from startup |
 | `bgp_bmp_identity_conflicts_total{outcome}` | Neighbors admitted at a link-local address another BMP-monitored neighbor holds: `refused` before the session starts, or `excluded` from BMP when every collector sets `on_identity_conflict = "exclude"`. Both series are exported at 0 from startup |
 | `bgp_bmp_identity_excluded_neighbors` | Neighbors whose sessions currently report nothing to BMP for an identity conflict |
-| `bgp_import_retained_routes{peer}` | IPv4 and IPv6 unicast routes the session keeps under [`retain_pre_policy`](configuration.md#keep-pre-policy-routes-retain_pre_policy), accepted or rejected by import policy. About 210 bytes each besides their attributes. 0 while the session is down; a family whose routes were dropped at its ceiling adds nothing. Absent while the setting is off, also when `[rpki] local_revalidation` keeps routes. |
+| `bgp_import_retained_routes{peer}` | IPv4 and IPv6 unicast routes the session keeps under [`retain_pre_policy`](configuration.md#keep-pre-policy-routes-retain_pre_policy), accepted, rejected by import policy or withheld by an accepted-prefix or path limit. About 210 bytes each besides their attributes. 0 while the session is down; a family whose routes were dropped at its ceiling adds nothing. Absent while the setting is off, also when `[rpki] local_revalidation` keeps routes. |
 | `bgp_max_prefix_usage{peer,family,stage}` | Live session-actor max-prefix enforcement count. `family` is `aggregate`, `ipv4_unicast`, `ipv6_unicast`, or a non-unicast family (`l3vpn_ipv4_unicast`, `l3vpn_ipv6_unicast`, `ipv4_labeled_unicast`, `ipv6_labeled_unicast`, `l2vpn_evpn`, `ipv4_flowspec`, `ipv6_flowspec`, `rtc`, `linkstate`, `linkstate_vpn`); `stage` is `accepted` (after import policy) or `received` (before import policy, unicast only). Series are absent while the session is down, and the `received` and non-unicast family series are absent while their bound is unset |
 | `bgp_max_prefix_limit{peer,family,stage}` | Effective finite bound for the same family and stage; absent means unlimited, never zero |
 | `bgp_max_prefix_headroom{peer,family,stage}` | Saturating `limit - usage` for a finite bound; absent when unlimited or disconnected |
-| `bgp_max_prefix_blocking{peer,family,stage}` | 1 while a `max_prefix_action = "block"` episode is open for a finite bound — net-new prefixes are being withheld until usage falls back under the bound; present for every finite bound, reaped with the other capacity series |
+| `bgp_max_prefix_blocking{peer,family,stage}` | 1 while a `max_prefix_action = "block"` episode is open for a finite bound — net-new prefixes are being withheld until usage falls back under the bound, or with `retain_pre_policy` until no kept route is withheld by an accepted-prefix bound; present for every finite bound, reaped with the other capacity series |
 | `bgp_add_path_receive_limit_attempts_total{peer,family,action}` | Net-new received Add-Path ID admission attempts beyond the per-prefix cap for a negotiated Add-Path receive family: `ipv4_unicast`, `ipv6_unicast`, `l3vpn_ipv4_unicast`, `l3vpn_ipv6_unicast`, `ipv4_labeled_unicast` or `ipv6_labeled_unicast`; a repeated withheld ID counts again, but an admitted-ID replacement does not. `action` is `block`, `shutdown`, or `warning`. No prefix label or per-prefix gauge. Reaped when the configured peer is deleted |
 | `bgp_orf_capacity_rejections_total{peer,family}` | Address-Prefix ORF groups rejected because an ADD would exceed the 4,096-entry cap for `ipv4_unicast` or `ipv6_unicast`; the installed filter is retained. Reaped on configured peer deletion |
 | `bgp_outbound_prefix_usage{peer,family}` | Distinct prefixes admitted into a peer's ADVERTISED unicast state (ADR-0113), `family` = `ipv4_unicast` or `ipv6_unicast`. Post-policy, post-OTC, post-exact-export — the same truth the neighbor API reports, never the shared update-group table's count. Absent while unique-prefix usage is unknown during incomplete admission recovery; restored when known. Series reaped on session teardown |
@@ -3682,13 +3709,14 @@ drop that already recovered.
 Established sessions without `bgp_peer_update_group` membership for that
 `instance` and `peer` address. Any present value, including group `0` or the
 private-path sentinel `-1`, means registered. Queued imports take priority over
-initial outbound registration. If a client's group table is ready and
-[goes out in pages](rib-lifecycle.md#session-comes-up), one such client joins
+initial outbound registration. If a client's table
+[goes out in pages](rib-lifecycle.md#session-comes-up), either its group's
+ready table or its own unicast table with Add-Path send, one such client joins
 for every 64 registration turns that find input queued. Other clients can
 still wait without a fixed maximum delay while imports never pause: those with
-Add-Path send, one of the BGP Roles `route_server_client`, `customer` or
-`peer`, an outbound prefix limit or another setting that sends the table in one
-turn.
+an outbound prefix limit, those without Add-Path send that have one of the BGP
+Roles `route_server_client`, `customer` or `peer`, or those with another
+setting that sends the table in one turn.
 Five minutes is an investigation policy, not a guaranteed startup budget or
 proof that registration was lost. Inspect peer state and RIB backlog before
 attributing the absence to a fault; slow-peer and writer-queue signals can stay

@@ -21,6 +21,9 @@ use tracing::{error, info, warn};
 
 use crate::policy_admin::apply_config_event;
 
+mod transaction_limits;
+pub(super) use transaction_limits::LimitTrial;
+
 use super::ManagedPeerState;
 use super::bfd::BfdHold;
 use super::conditional::{
@@ -120,7 +123,7 @@ impl LimitReport<'_> {
 
     fn stopped(
         &mut self,
-        peer: &PeerKey,
+        peer: &impl std::fmt::Display,
         latch: &super::MaxPrefixLatch,
         reason: std::fmt::Arguments<'_>,
     ) {
@@ -143,10 +146,10 @@ struct TightenedLimit {
     prior: Option<u32>,
 }
 
-impl LimitRollback {
+impl ImportLimitPair {
     fn tightened(&self) -> impl Iterator<Item = TightenedLimit> {
-        let new = &self.limits.change;
-        let old = &self.limits.restore;
+        let new = &self.change;
+        let old = &self.restore;
         let v4 = Some((Afi::Ipv4, Safi::Unicast));
         let v6 = Some((Afi::Ipv6, Safi::Unicast));
         [
@@ -189,7 +192,7 @@ impl LimitRollback {
         })
     }
 
-    pub(super) fn covers(
+    fn covers(
         &self,
         family: Option<(Afi, Safi)>,
         received: bool,
@@ -202,6 +205,18 @@ impl LimitRollback {
             (limit.family, limit.received, limit.bound) == (family, received, bound)
                 && limit.prior.is_none_or(|max| count <= max as usize)
         })
+    }
+}
+
+impl LimitRollback {
+    pub(super) fn covers(
+        &self,
+        family: Option<(Afi, Safi)>,
+        received: bool,
+        bound: u32,
+        count: usize,
+    ) -> bool {
+        self.limits.covers(family, received, bound, count)
     }
 }
 
@@ -523,6 +538,30 @@ pub(super) struct PreparedDelete {
     carry_retained: bool,
 }
 
+/// What an operator set on a dynamic member that a static neighbor replaces.
+/// It is about the neighbor at the address, so the static one takes it over.
+struct ReplacedMember {
+    disabled: bool,
+    drained: bool,
+}
+
+impl ReplacedMember {
+    /// Apply it to the neighbor about to start as `config`. As on a neighbor
+    /// that is up, a disable also ends the countdown that would enable it.
+    fn carry_to(&self, config: &mut PeerManagerNeighborConfig, enabled: &mut bool) {
+        config.restore_graceful_shutdown |= self.drained;
+        if self.disabled {
+            *enabled = false;
+            if let Some(incidents) = &mut config.restore_deleted_incidents
+                && let Some(latch) = &mut incidents.max_prefix_latch
+            {
+                latch.deadline = None;
+                latch.restart_owed = false;
+            }
+        }
+    }
+}
+
 impl PreparedDelete {
     pub(super) fn peer(&self) -> &PeerKey {
         &self.peer
@@ -554,6 +593,8 @@ pub(super) struct PurgedCandidate {
 pub(super) struct DetachedRegistration {
     pub(super) registration: rustbgpd_transport::handle::RibRegistrationState,
     pub(super) session_id: u64,
+    /// A terminal notice may arrive during the join, after removal from `peers`.
+    limits: ImportLimits,
     /// The RIB peer the detached actor emitted for. Captured here: the re-add
     /// may have removed the manager's peer entry by the time a fallback ends
     /// the joined final cell.
@@ -763,6 +804,10 @@ impl PeerManager {
         let deadline = restart_seconds.map(|seconds| {
             tokio::time::Instant::now() + std::time::Duration::from_secs(seconds.into())
         });
+        // A crash latch or a dampening block needs an explicit enable, so no
+        // timed restart can end this stop.
+        let restart_owed =
+            !self.trial_disabled(&peer) && self.explicit_enable_hold(&peer).is_none();
         self.publish_max_prefix_latched_metric(&peer, true);
         self.max_prefix_latches.insert(
             peer,
@@ -771,6 +816,7 @@ impl PeerManager {
                 generation,
                 source_session_id,
                 deadline,
+                restart_owed,
             },
         );
         if deadline.is_some_and(|candidate| {
@@ -780,6 +826,14 @@ impl PeerManager {
             self.next_max_prefix_restart_deadline = deadline;
         }
         true
+    }
+
+    /// `peer`'s stop used its automatic restart, or lost it to an operator
+    /// disable or another hold: no rollback arms it again.
+    pub(super) fn forfeit_max_prefix_restart(&mut self, peer: &PeerKey) {
+        if let Some(latch) = self.max_prefix_latches.get_mut(peer) {
+            latch.restart_owed = false;
+        }
     }
 
     pub(super) fn invalidate_max_prefix_restart(&mut self, peer: &PeerKey) {
@@ -809,7 +863,8 @@ impl PeerManager {
     /// countdown, which the replacement must not inherit. So does a prior that
     /// carried none and restores the peer to disabled: the countdown is from
     /// an incident since then and would start the peer again. `replay` is the
-    /// admin state a replay restored.
+    /// admin state a replay restored. A countdown it leaves running is from an
+    /// incident during the change, so it follows the restored interval.
     fn replace_max_prefix_restart(
         &mut self,
         peer: &PeerKey,
@@ -832,6 +887,12 @@ impl PeerManager {
                 latch.generation = carried.generation;
                 latch.deadline = carried.deadline;
                 self.recompute_next_max_prefix_restart_deadline();
+                return;
+            }
+            let restored =
+                (self.peers.get(peer)).and_then(|managed| managed.max_prefix_restart_seconds);
+            if restored != previous.max_prefix_restart_seconds {
+                self.rearm_max_prefix_restart(peer, restored);
             }
             return;
         }
@@ -1015,7 +1076,7 @@ impl PeerManager {
             candidate_only: false,
             bfd_failure: false,
         };
-        if watch.tightened().next().is_some() {
+        if watch.limits.tightened().next().is_some() {
             self.limit_rollback.insert(peer.clone(), watch);
         }
         peer
@@ -1049,16 +1110,13 @@ impl PeerManager {
             // The change can have disabled the peer before its breach was
             // handled, which arms no restart. That disable is undone. Only
             // the undone settings can have armed one without an interval.
-            let restart_seconds = (self.peers.get(&peer))
-                .and_then(|managed| managed.max_prefix_restart_seconds)
-                .map(|seconds| std::time::Duration::from_secs(seconds.into()));
+            let restart_seconds =
+                (self.peers.get(&peer)).and_then(|managed| managed.max_prefix_restart_seconds);
             let latch = self
                 .max_prefix_latches
                 .get_mut(&peer)
                 .expect("only latched peers are kept");
-            latch.deadline = restart_seconds.map(|delay| {
-                (latch.deadline).unwrap_or_else(|| tokio::time::Instant::now() + delay)
-            });
+            latch.settle_deadline(false, restart_seconds);
             if let Some(watch) = watches.get(&peer).filter(|watch| watch.candidate_only)
                 && latch.source_session_id == watch.session_id
                 && self.peers.get(&peer).map(ManagedPeer::session_id) == Some(watch.session_id)
@@ -1144,6 +1202,7 @@ impl PeerManager {
                         && self.dynamic_restart_policy_still_current(managed)
                 });
             if !latch_matches || !peer_matches {
+                self.forfeit_max_prefix_restart(&peer);
                 let _ = self.invalidate_max_prefix_restart_without_recompute(&peer);
                 if let Some(report) = rollback.as_deref_mut()
                     && let Some(latch) = self.max_prefix_latches.get(&peer)
@@ -1175,6 +1234,7 @@ impl PeerManager {
             // Only a timer wake consumes the one scheduled attempt. A failed
             // rollback Start leaves the original deadline in force.
             if rollback.is_none() {
+                self.forfeit_max_prefix_restart(&peer);
                 let _ = self.invalidate_max_prefix_restart_without_recompute(&peer);
             }
             let address = peer.address;
@@ -1857,10 +1917,21 @@ impl PeerManager {
         &mut self,
         mut config: PeerManagerNeighborConfig,
         sync_config_snapshot: bool,
-        enabled: bool,
+        mut enabled: bool,
         emit_presence: bool,
     ) -> Result<(), PeerLifecycleError> {
         let peer_key = PeerKey::new(config.address, config.interface.clone());
+        // Undoing this add could not bring a disabled member back, and its
+        // router would connect again. Only an undo itself replaces one.
+        if config.restore_admin_enabled.is_none() {
+            self.refuse_over_disabled_member(&peer_key)
+                .map_err(PeerLifecycleError::Precondition)?;
+        }
+        // First of all: neither the member's latches nor its presence may
+        // stand in for the static neighbor's own below.
+        if let Some(member) = Box::pin(self.end_replaced_dynamic_member(&peer_key)).await {
+            member.carry_to(&mut config, &mut enabled);
+        }
         let (restored_latch, restored_crashes) =
             self.install_deleted_incidents(&peer_key, config.restore_deleted_incidents.take());
         // A replayed rollback prior (`restore_admin_enabled.is_some()`, set
@@ -2204,6 +2275,7 @@ impl PeerManager {
                     description,
                     peer_group,
                     enabled,
+                    operator_disabled: false,
                     admin_down,
                     hold_time,
                     max_prefixes,
@@ -3920,6 +3992,7 @@ impl PeerManager {
                 DetachedRegistration {
                     registration: primary.rib_registration_state(),
                     session_id: primary_session_id,
+                    limits: ImportLimits::from(&managed.transport_config),
                     rib_peer: managed.transport_config.rib_peer.current(peer.address),
                     retained: carry_retained.then(|| primary.retained_connection_state()),
                 },
@@ -4015,6 +4088,53 @@ impl PeerManager {
             removed.push(self.settle_peer_delete(settlement, shutdown, purged));
         }
         removed
+    }
+
+    /// Refuse a new static neighbor at the address of a dynamic member that an
+    /// operator disabled.
+    pub(super) fn refuse_over_disabled_member(&self, peer: &PeerKey) -> Result<(), String> {
+        if (self.peers.get(peer)).is_some_and(|peer| peer.is_dynamic && peer.operator_disabled) {
+            return Err(format!(
+                "peer {peer} is a dynamic peer that an operator disabled; enable it first, then \
+                 add the static neighbor"
+            ));
+        }
+        Ok(())
+    }
+
+    /// End the live dynamic member at `peer`, where a static neighbor is
+    /// about to start: a static neighbor owns its address, so a connected
+    /// member cannot refuse it, and a rollback in particular. The member goes
+    /// as a deleted neighbor does, with its routes, latches and RIB identity,
+    /// and gives back its BFD session and its slot under the limit. `None`
+    /// when no member is live there.
+    async fn end_replaced_dynamic_member(&mut self, peer: &PeerKey) -> Option<ReplacedMember> {
+        if !self.peers.get(peer)?.is_dynamic {
+            return None;
+        }
+        // The session may have reported its end already, and the member then
+        // leaves by itself.
+        self.drain_ready_session_notifications(Some(peer)).await;
+        let managed = self.peers.get(peer)?;
+        let member = ReplacedMember {
+            disabled: managed.operator_disabled,
+            drained: managed.advertise_graceful_shutdown,
+        };
+        let slot = managed.transport_config.rib_peer.clone();
+        self.take_dormant_retained_dynamic(peer, slot);
+        let prepared = PreparedDelete {
+            peer: peer.clone(),
+            next_config: None,
+            purge_reset: false,
+            carry_retained: false,
+        };
+        let detached = self.detach_prepared(prepared, true, None).ok()?;
+        self.delete_detached_peers(vec![detached]).await;
+        self.release_dynamic_bfd(peer.address);
+        self.dynamic_peer_count = self.dynamic_peer_count.saturating_sub(1);
+        self.refresh_dynamic_neighbor_capacity_metrics();
+        info!(%peer, "dynamic peer replaced by a static neighbor");
+        Some(member)
     }
 
     pub(super) async fn finish_stopped_peer_delete(&mut self, stopped: StoppedPeerDelete) {
@@ -4483,10 +4603,9 @@ impl PeerManager {
         // Enable is the sole recovery operation for a max-prefix shutdown.
         // Clear the manager-owned error only after the session accepted Start,
         // so a failed command cannot accidentally reopen passive acceptance.
-        self.peers
-            .get_mut(&peer)
-            .expect("enable owns the peer")
-            .enabled = true;
+        let managed = self.peers.get_mut(&peer).expect("enable owns the peer");
+        managed.enabled = true;
+        managed.operator_disabled = false;
         self.publish_peer_admin_enabled_metric(&peer, true);
         if source == EnableSource::Operator {
             self.remove_max_prefix_latch(&peer);
@@ -4547,6 +4666,7 @@ impl PeerManager {
                 .get_mut(peer)
                 .ok_or_else(|| PeerLifecycleError::NotFound(peer.clone()))?;
             managed.enabled = false;
+            managed.operator_disabled = true;
             managed.pending_inbound.take()
         };
         self.publish_peer_admin_enabled_metric(peer, false);
@@ -4583,16 +4703,16 @@ impl PeerManager {
             // cooperative budget must not make a free queue look full.
             tokio::task::unconstrained(stop.as_mut()).now_or_never()
         };
-        let pending = match sent {
-            Some(Ok(())) => false,
+        let (pending, stop_error) = match sent {
+            Some(Ok(())) => (false, None),
             // An interface-only neighbor's stopped peer is already stopped.
-            Some(Err(_)) if stopped => false,
-            Some(Err(_)) => {
-                return Err(PeerLifecycleError::Internal(format!(
-                    "failed to stop peer: {}",
-                    PeerCommandError::SessionExited
-                )));
-            }
+            Some(Err(_)) if stopped => (false, None),
+            Some(Err(_)) => (
+                false,
+                Some(PeerLifecycleError::Internal(format!(
+                    "peer {peer} is disabled, but its session had already ended"
+                ))),
+            ),
             None => {
                 if !self.peers.late_stop_pending(peer)
                     && let Some(late) = self.peers.late_stop_mut(peer)
@@ -4600,15 +4720,21 @@ impl PeerManager {
                     *late = Some(tokio::spawn(async move { drop(stop.await) }));
                 }
                 warn!(%peer, "peer disabled, but its session has not taken the stop yet; it stays up until it does");
-                true
+                (true, None)
             }
         };
+        // Admin state and metrics have committed even when the Stop failed or
+        // stayed queued; publish the failure reason and release any dynamic
+        // member before returning.
         self.publish_peer_lifecycle_event(
             peer,
             SessionLifecycleEventType::PeerDisabled,
             format!("peer {address} disabled"),
         );
         self.mark_unadmitted_disabled_dynamic(peer);
+        if let Some(error) = stop_error {
+            return Err(error);
+        }
         if !pending {
             info!(peer = %address, "peer disabled");
         }
@@ -4717,10 +4843,15 @@ impl PeerManager {
             for held in self.dead_lettered_pending.values_mut() {
                 held.graceful_shutdown = enabled;
             }
+            self.note_trial_graceful_shutdown(enabled);
             if let Some(unnumbered) = self.unnumbered.as_mut() {
-                let neighbors = &self.current_config.neighbors;
+                // A staged deletion keeps its port until the commit, so one
+                // that is undone still needs the toggle.
+                let staged = self.staged_snapshot_prior.as_deref();
                 unnumbered.set_held_graceful_shutdown(enabled, |name| {
-                    neighbors.interface_only_on(name).is_some()
+                    std::iter::once(&self.current_config)
+                        .chain(staged)
+                        .any(|config| config.neighbors.interface_only_on(name).is_some())
                 });
             }
         }

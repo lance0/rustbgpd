@@ -1,6 +1,7 @@
 //! A second Established session refuses its first hot edit while holding an
 //! UPDATE. The rejection must distinguish a restart from a latched shutdown.
 use super::*;
+use crate::peer_manager::generation::CompensatedGeneration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Breach {
@@ -129,7 +130,9 @@ async fn refuse_generation(f: &mut Retained, initial: &Config, candidate: Config
         .mgr
         .apply_reload_generation(candidate, actions, PreparedDatasetGeneration::default())
         .await;
-    let ReloadGenerationOutcome::FullyCompensated(reason) = outcome else {
+    let ReloadGenerationOutcome::FullyCompensated(CompensatedGeneration { error: reason, .. }) =
+        outcome
+    else {
         panic!("expected clean generation rollback: {outcome:?}");
     };
     reason
@@ -149,6 +152,84 @@ async fn sessions(initial: &Config) -> (Retained, TcpStream, TcpStream, mpsc::Se
     .await;
     let (sibling, mailbox) = Box::pin(refusing_session(&mut f)).await;
     (f, source, sibling, mailbox)
+}
+
+/// A peer without Route Refresh already supplied both routes. A later
+/// neighbor refuses the edit after the first peer replayed its kept input.
+#[tokio::test]
+async fn refused_generation_keeps_the_prefix_waiting_for_a_slot() {
+    for received in [None, Some(1)] {
+        let mut initial = load_test_config(GROUP_RELOAD_TOML);
+        initial.neighbors[0].retain_pre_policy = Some(true);
+        initial.neighbors[0].max_prefix_action = Some("block".into());
+        initial.neighbors[0].max_prefixes_ipv4_unicast = Some(1);
+        let (mgr, rib, task) = manager_with_rib_for(initial.clone());
+        let (mut f, mut source) = Box::pin(established_source_on(
+            mgr,
+            rib,
+            task,
+            resolved(&initial, 0),
+            graceful_open(SOURCE_ASN),
+        ))
+        .await;
+        let (mut sibling, mailbox) = Box::pin(refusing_session(&mut f)).await;
+        let commands = f.mgr.peers[&key(SOURCE)].handle().commands_sender();
+        let kept = async || {
+            let (reply, answer) = oneshot::channel();
+            commands
+                .send(PeerCommand::ListPrePolicyRoutes {
+                    afi: None,
+                    after: None,
+                    page_size: 10,
+                    reply,
+                })
+                .await
+                .unwrap();
+            answer.await.unwrap().routes.len()
+        };
+        send_bgp_message(&mut source, &peer_update(MARKER, None)).await;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while kept().await != 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(loc_rib_count(&f.rib_tx).await, 1);
+
+        let slots = mailbox.reserve_many(mailbox.max_capacity()).await.unwrap();
+        send_bgp_message(&mut sibling, &peer_update(LATER, None)).await;
+        until_held(&f.mgr, "channel_full").await;
+        let mut next = initial.clone();
+        next.neighbors[0].max_prefixes_received_ipv4_unicast = received;
+        next.neighbors[0].import_policy_chain = vec!["deny-all".into()];
+        next.neighbors[1].max_prefixes = Some(100);
+        let actions = plan_reload_peer_actions(&initial, &next).unwrap();
+        let gate = stop_peer_at(&mut f.mgr, SIBLING, |cmd| {
+            matches!(cmd, PeerCommand::UpdateRuntimeConfig { .. })
+        });
+        let (outcome, ()) = tokio::join!(
+            Box::pin(f.mgr.apply_reload_generation(
+                next,
+                actions,
+                PreparedDatasetGeneration::default()
+            )),
+            async {
+                gate.reached.await.unwrap();
+                f.observer.await_withdrawn(prefix()).await;
+                gate.release.send(()).unwrap();
+            }
+        );
+        drop(slots);
+        assert!(
+            matches!(outcome, ReloadGenerationOutcome::FullyCompensated(_)),
+            "{outcome:?}"
+        );
+        await_loc_rib_count(&f.rib_tx, 2).await;
+        let remaining = kept().await;
+        f.rib_task.abort();
+        assert_eq!(remaining, 2, "trial cap {received:?}: {outcome:?}");
+    }
 }
 
 async fn check_rollback(case: Breach) {

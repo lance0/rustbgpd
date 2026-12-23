@@ -318,12 +318,22 @@ candidate is discarded, so the runtime and TOML remain at their prior state.
 The marker is a retry warning: repeating the request can repeat those transient
 runtime changes even though the reported attempt left no final-state change.
 For a config transaction, those changes are a static neighbor added, deleted
-(its peer receives a Cease) or replaced and then restored, a peer-group
+(its peer receives a Cease) or replaced and then restored, a dynamic peer
+disconnected for a static neighbor that then failed to start, a peer-group
 reshape whose replaced sessions were restored, live policy chains re-evaluated
-and then restored, or `[[fib_tables]]` written to the kernel and then
-replaced back. A transaction that failed before any of these, including one
-whose only runtime step was the staged config snapshot, returns the bare code.
+and then restored, conditional advertisements installed and then restored, or
+`[[fib_tables]]` written to the kernel and then replaced back. A transaction
+that failed before any of these, including one whose only runtime step was
+the staged config snapshot, returns the bare code. The same gate install and
+restore on a refused `SetNeighborPeerGroup` also carries the marker.
 For `ApplyEvpnRuntime`, see its [failure status table](#applyevpnruntime-failure-status).
+
+Policy, peer-group, neighbor and dynamic-neighbor catalog mutations, and
+`SetFibTable` / `DeleteFibTable`, also use a settlement fence. If an actor
+reply is lost or its effect cannot be proven, or a post-runtime publication
+or commit is ambiguous, the daemon returns no gRPC status: the caller sees a
+closed connection or its own deadline, and the daemon exits 70. Runtime and
+disk state may differ until restart.
 
 ### Operator-read deadlines
 
@@ -956,7 +966,8 @@ state-changing apply future or restores the token.
   `effective neighbor inheritance impact`. An MD5 or GTSM change that the
   running listener must follow, including a static neighbor added or removed
   with either, reports `listener MD5/GTSM authentication (apply
-  via SIGHUP reload)`.
+  via SIGHUP reload)`. A static neighbor added at the address of a dynamic peer
+  that an operator disabled reports that peer; enable it first.
 - `restart_required_sections`: sections that still require daemon restart.
   For `[global]`, `[rpki]`, `[bmp]` and `[mrt]`, the section token is
   followed by the qualified names of changed fields. Values and redaction
@@ -1273,18 +1284,18 @@ added at runtime.
 
 | RPC | Description |
 |-----|-------------|
-| `AddNeighbor` | Add a peer dynamically through the presence-aware intent (starts session immediately); waits for the atomic config-file update and leaves no runtime change on persistence failure. Refused with `FAILED_PRECONDITION` naming the covering range when the address falls in a `[[dynamic_neighbors]]` range whose peer group applies `md5_password` or `ttl_security` on the startup-pinned BGP listener (add via the config file and SIGHUP instead). A neighbor's conditional advertisements are installed before its session starts; when the RIB cannot take them within 5 seconds the add returns `FAILED_PRECONDITION` with nothing changed, and can be retried |
-| `DeleteNeighbor` | Remove a peer and tear down its session (Cease / Administrative Shutdown, inside a Cease / Hard Reset when the peer negotiated RFC 8538 Notification GR); waits for the atomic config-file update and rolls runtime back on persistence failure |
+| `AddNeighbor` | Add a peer dynamically through the presence-aware intent (starts session immediately); waits for the atomic config-file update; a persistence refusal before the peer change leaves no runtime change, while a final publication failure after the peer change ends without a gRPC status (the daemon fences and exits 70; the runtime change remains until restart, and the config file may hold either the prior or new state depending on how far the write got). Refused with `FAILED_PRECONDITION` naming the covering range when the address falls in a `[[dynamic_neighbors]]` range whose peer group applies `md5_password` or `ttl_security` on the startup-pinned BGP listener (add via the config file and SIGHUP instead). A neighbor's conditional advertisements are installed before its session starts; when the RIB cannot take them within 5 seconds the add returns `FAILED_PRECONDITION` with nothing changed, and can be retried |
+| `DeleteNeighbor` | Remove a peer and tear down its session (Cease / Administrative Shutdown, inside a Cease / Hard Reset when the peer negotiated RFC 8538 Notification GR); waits for the atomic config-file update; a persistence refusal before teardown leaves the peer running, while a final publication failure after teardown ends without a gRPC status (the daemon fences and exits 70; the peer stays deleted at runtime, while the config file may hold either the prior entry or the deletion depending on how far the write got) |
 | `ListNeighbors` | List peers with session state and counters; supports optional keyset pagination via `page_size` (0 = full list; values above 1000 clamp, and responses trim to ~3 MiB while keeping at least one row) and signed `page_token` / `next_page_token` + `total_count` in canonical IP/interface order (`page_token` with `page_size = 0`, malformed, or foreign tokens return `INVALID_ARGUMENT`). Keyset paging has no snapshot generation or `ABORTED` path: stable keys appear once, while a row whose key changes mid-walk (such as an unnumbered neighbor that binds) can be missed. Check `rib_status` on each page, including the last ([Partial neighbor listing](#partial-neighbor-listing)) |
 | `GetNeighborState` | Get detailed state for a single peer |
 | `EnableNeighbor` | Re-enable a previously disabled peer. A disabled dynamic peer is removed, and its next connection creates it again |
-| `DisableNeighbor` | Administratively disable a peer (sends NOTIFICATION: Cease / Administrative Shutdown, inside a Cease / Hard Reset when the peer negotiated RFC 8538 Notification GR). `DEADLINE_EXCEEDED` with `peer <addr> is disabled, but its session has not taken the stop yet` means the peer is disabled and its session is still up: the session's command queue was full for 500 ms. The stop stays queued and ends the session once the session takes it, so there is no need to repeat the call. `GetNeighborState` shows when the state leaves `Established`. An `EnableNeighbor` sent meanwhile takes effect after the stop |
+| `DisableNeighbor` | Administratively disable a peer (sends NOTIFICATION: Cease / Administrative Shutdown, inside a Cease / Hard Reset when the peer negotiated RFC 8538 Notification GR). `DEADLINE_EXCEEDED` with `peer <addr> is disabled, but its session has not taken the stop yet` means the peer is disabled and its session is still up: the session's command queue was full for 500 ms. The stop stays queued and ends the session once the session takes it, so there is no need to repeat the call. `GetNeighborState` shows when the state leaves `Established`. An `EnableNeighbor` sent meanwhile takes effect after the stop. `INTERNAL` with `peer <addr> is disabled, but its session had already ended` means the peer is disabled, its session task was already gone, and `PeerDisabled` was still published |
 | `SoftResetIn` | Request inbound route refresh (RFC 2918/7313) for one or more families. A peer that cannot refresh (not Established, Route Refresh not negotiated, or a family the request names was not negotiated) or a session that exited or closed its writer before anything was sent returns `FAILED_PRECONDITION`; a request that timed out or lost its reply returns `DEADLINE_EXCEEDED` (the refresh may or may not have been sent, and repeating it is safe); an unknown peer is `NOT_FOUND`; a bad family name is `INVALID_ARGUMENT`; other failures stay `INTERNAL`. With several families, a later refusal after an earlier family was accepted is `INTERNAL`, because delivery cannot be excluded. |
 | `RefreshOutbound` | Re-emit one peer's current exportable outbound inventory across all negotiated families, without resetting the session |
 | `ReplayOutbound` | Schedule one Established peer's negotiated IPv4/IPv6 unicast replay with terminal UPDATE EoRs; outside the v1 contract |
-| `ResetNeighbor` | Administratively reset one enabled peer's session (Cease/Administrative Reset with an optional shutdown communication) |
-| `AddDynamicNeighbor` | Add a `[[dynamic_neighbors]]` prefix range at runtime; persists the accepted change atomically before returning and rolls back runtime on persistence failure |
-| `DeleteDynamicNeighbor` | Remove a dynamic-neighbor range at runtime (stops future accepts; established peers drain on Idle; disabled members are released); waits for the atomic config-file update and rolls runtime back on persistence failure |
+| `ResetNeighbor` | Administratively reset one enabled peer's session (Cease/Administrative Reset with an optional shutdown communication); any pending inbound collision connection is withdrawn before the primary reset command and is not restored if that command fails |
+| `AddDynamicNeighbor` | Add a `[[dynamic_neighbors]]` prefix range at runtime; persists the accepted change atomically before returning; a persistence refusal before the runtime change leaves no range, while a final publication failure after the runtime change ends without a gRPC status (fenced, exit 70; the range remains live until restart) |
+| `DeleteDynamicNeighbor` | Remove a dynamic-neighbor range at runtime (stops future accepts; established peers drain on Idle; disabled members are released); waits for the atomic config-file update; a persistence refusal before the runtime change leaves the range, while a final publication failure after removal ends without a gRPC status (fenced, exit 70; the range stays removed and countdowns stay cleared until restart) |
 | `ListDynamicNeighbors` | List configured dynamic-neighbor ranges (prefix, peer group, remote ASN, description) ordered by prefix; supports optional keyset pagination via `page_size` (0 = full list; values above 1000 clamp, trimmed to ~3 MiB) and signed `page_token` / `next_page_token` + `total_count` |
 | `SetGracefulShutdown` | RFC 8326 initiator toggle — attach the `GRACEFUL_SHUTDOWN` community to outbound updates for one peer (or all peers when `address` is empty) and clear with `clear = true`. Returns once the live sessions accepted the toggle. The background refresher submits one request at a time and waits for up to eight replays concurrently. |
 
@@ -1585,6 +1596,8 @@ peers pass `interface` as for the sibling RPCs.
 
 - Unknown peers return `NOT_FOUND`; administratively disabled peers return
   `FAILED_PRECONDITION` (enable the peer instead of resetting it).
+- A pending inbound collision connection is withdrawn before the primary reset
+  command is sent; a failed primary command does not restore it.
 - A session that is not `Established` is still accepted: `Connect`/`Active`
   drop back to `Idle` without a NOTIFICATION and follow the static or dynamic
   lifecycle above. For an enabled static peer already in `Idle`, reset clears
@@ -1956,7 +1969,8 @@ grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
 
 A route is shown as import policy is given it: the received attributes after
 the daemon's own normalization, with the RPKI and ASPA states of now.
-`accepted` is import policy's latest verdict. Announcements stopped before
+`accepted` is import policy's latest verdict; an accepted-prefix or path limit
+can still withhold such a route. Announcements stopped before
 import policy (loops, OTC, next-hop ownership, treat-as-withdraw) are not
 listed; `ListRejectedRoutes` shows those.
 
@@ -1969,7 +1983,7 @@ Each entry of `families` has `complete`. An incomplete family also has a
 | `refreshing` | The peer is re-sending the family; wait |
 | `sweeping` | A refresh ended and the routes the peer did not re-send are being removed; wait |
 | `refresh_timed_out` | The last route refresh did not finish before its deadline |
-| `limit_withheld` | A prefix or path limit withheld a route; raise that limit first |
+| `limit_withheld` | A received-prefix limit, or the path limit together with one, withheld a route; raise that limit first |
 | `ceiling_exceeded` | The peer sent more routes than are kept, so the family's routes were dropped |
 | `graceful_restart` | The RIB still holds routes from before the peer's graceful restart; wait |
 
@@ -5335,7 +5349,7 @@ Daemon lifecycle, health checks, and metrics.
 | `GetHealth` | Returns health status, uptime, active peers, total routes; core actor probes are bounded by the same 200 ms deadline as HTTP `/readyz` |
 | `GetMetrics` | Returns Prometheus metrics as text; returns `DEADLINE_EXCEEDED` when the wait for the shared one-at-a-time render exceeds 5 s; the render itself is not canceled |
 | `Shutdown` | Initiates graceful shutdown |
-| `TriggerMrtDump` | Triggers an on-demand MRT TABLE_DUMP_V2 dump; bounded server-side to 30 minutes (`DEADLINE_EXCEEDED`), canceling an unfinished queued or in-flight dump while leaving an already-published file committed |
+| `TriggerMrtDump` | Triggers an on-demand MRT TABLE_DUMP_V2 dump; bounded server-side to 30 minutes (`DEADLINE_EXCEEDED`), canceling an unfinished queued or in-flight dump while leaving an already-published file committed. A post-rename failure such as a parent-directory sync error returns `INTERNAL` although the final file remains on disk |
 
 ### Health check
 
@@ -5439,7 +5453,9 @@ across both queueing into the MRT manager and awaiting dump completion. On
 expiry it returns `DEADLINE_EXCEEDED` and drops the reply channel, which
 cancels an unfinished queued or in-flight dump (snapshot queueing, RIB chunk
 wait, and encoding/writing); a file that has already finished publishing
-remains committed.
+remains committed. A non-timeout failure after the final file is renamed,
+including a parent-directory sync failure, returns `INTERNAL` and leaves that
+published file on disk.
 
 ```bash
 grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
@@ -5475,7 +5491,7 @@ semantics used by both `ApplyEvpnRuntime` and SIGHUP reload.
 | `ListManagedNetdevs` | List configured ADR-0091 managed EVPN bridge, fixed-VNI VXLAN, SVD / collect-metadata VXLAN, VLAN upper, VRF, and L3VXLAN rows joined with the latest Linux link snapshot, plus rustbgpd-stamped orphan/unsafe rows for the configured owner. Reports class, name, desired flag, ownership stamp, state (`desired-absent`, `owned-safe`, `foreign-present`, `owned-unsafe`, `orphaned`, or `unknown`), observed ifindex, bridge `vlan_filtering`, VXLAN/SVD/L3VXLAN `vni` / `local` / `dstport` / `learning` / `collect-metadata` / `vnifilter` / master attributes, VLAN upper `vlan`, VRF `table_id`, L3VXLAN `router_mac`, observed rustbgpd ownership stamps, and reason text. Bridge, fixed-VNI VXLAN, SVD VXLAN, VLAN upper, VRF, and L3VXLAN lifecycle execution is active in the dataplane actor; this RPC remains read-only status. |
 | `GetIpVrf`          | Detail view of a single IP-VRF including the seven readiness predicates (`not_ready_reasons`) when `readiness_state != Ready` and scoped remote Type 5 projection-drop counts |
 | `ListDuplicateMacQuarantines` | List at most 4096 active duplicate-MAC local-origin quarantine keys from one actor-published snapshot, ordered by VNI and raw MAC. `omitted` is exact and `complete` is true exactly when no rows were omitted. |
-| `ClearDuplicateMacQuarantine` | Clear one RFC 7432 §15.1 duplicate-MAC local-origin quarantine by `(vni, mac)`. Returns `cleared=false` when no active quarantine exists; read-only listeners reject it. |
+| `ClearDuplicateMacQuarantine` | Clear one RFC 7432 §15.1 duplicate-MAC local-origin quarantine by `(vni, mac)`. Returns `cleared=false` when no active quarantine exists; an inactive clear still resets that key's duplicate-move window and known-key state. An actor reply lost after acceptance returns `UNAVAILABLE` although the clear may have completed; read-only listeners reject it. |
 | `SetEthernetSegmentDrain` | Add or remove the `operator` drain reason on one configured Ethernet Segment (ADR-0084); see [Drain or undrain an Ethernet Segment](#drain-or-undrain-an-ethernet-segment) |
 | `ApplyEvpnRuntime` | Validate or apply a full candidate EVPN runtime model through the ADR-0063 coordinator. `validate_only=true` returns the plan without mutation; no-op applies succeed. Supported live changes include single L2VNI/IP-VRF/Ethernet-Segment add/delete/redefine, additive build-up, atomic tenant teardown, `ip_vrf` relink, and decomposable mixed edits ordered as deletes -> redefines -> `ip_vrf` relinks -> adds. A binding-only or `[evpn_core_isolation]`-only change returns `COMMITTED` with the EVPN model generation unchanged, and plans report `bindings_changed`; a dry run names what would be updated after the shape or step verdict. L2VNI add/delete republishes the current instance table to the segment actor so later ES add/redefine can bind a VNI added at runtime, including the first segment on a daemon started without one; ES-member L2VNI redefine rebuilds the segment actor's Type 1/4 routes from the candidate instance snapshot. L3VNI/device/table IP-VRF identity changes remain restart-required by design. Unsupported dependency cycles fail closed before commit; mid-sequence convergence failures stop after already committed generations; unrestored failures pin the coordinator and increment `evpn_runtime_decomposed_fail_stops_total`. |
 
@@ -5548,8 +5564,13 @@ A failed `ApplyEvpnRuntime` status states what the failure left behind:
 | Status | Meaning |
 |--------|---------|
 | `FAILED_PRECONDITION` | No new divergence from the failing primitive step. Either the candidate was refused before any side effect, or every effect from the failing primitive converge was rolled back to its previously committed model. Earlier primitive commits in a decomposed apply remain committed. A rolled-back failure is not a no-effect refusal: earlier publishes, such as an acknowledged Type 3 IMET originate and its compensating withdraw, can be observed before the rollback, and a retry can repeat those transient changes. |
-| `INTERNAL` | Known divergence. A rollback step did not restore the committed model, or the failing step may have taken effect without an acknowledgement (for example, a Type 3 inject whose RIB acknowledgement timed out or whose reply was dropped). The message says the state was not restored; live EVPN state may need repair or a restart. |
-| `UNAVAILABLE` | Daemon shutdown cut the apply off after it published to the EVPN actors. Those publishes are not rolled back, because the same shutdown drains the actors next. Below `operator_only`, `UNAVAILABLE` also reports that the config directory changed while the candidate's policy sources were read; nothing was applied, and a retry can succeed. |
+| `INTERNAL` | Known divergence. A rollback step did not restore the committed model, or the failing step may have taken effect without an acknowledgement (for example, a Type 3 inject whose RIB acknowledgement timed out or whose reply was dropped). The message says the state was not restored; live EVPN state may need repair or a restart. A failed candidate-load task before apply also returns `INTERNAL`; nothing was applied. |
+| `UNAVAILABLE` | Daemon shutdown cut the apply off after it published to the EVPN actors. Those publishes are not rolled back, because the same shutdown drains the actors next. A full candidate-load slot, or below `operator_only` a config directory change while the candidate's policy sources were read, also returns `UNAVAILABLE`; nothing was applied, and a retry can succeed. |
+
+The apply runs in a daemon-owned detached task. A caller deadline or
+disconnect can end the RPC while the apply continues and may commit and
+advance the committed generation; read `GetEvpnRuntime` or retry, which is a
+no-op once the candidate is committed.
 
 The failing step does not advance the committed generation; earlier primitive
 commits in a decomposed apply remain committed and are named in the error.

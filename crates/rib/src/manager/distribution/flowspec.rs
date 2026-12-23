@@ -338,21 +338,23 @@ impl RibManager {
             let _ = reply.send(Err(rejection));
             return false;
         }
-        let rib = self
-            .ribs
-            .entry(LOCAL_PEER)
-            .or_insert_with(|| AdjRibIn::new(LOCAL_PEER));
-        let removed = rib.withdraw_flowspec(&route_key);
-        crate::manager::helpers::set_local_flowspec_prefixes(&self.metrics, rib);
-        if removed {
-            let tag = self.forget_injected(&owned_key);
-            debug!(afi = ?key.afi, safi = ?key.family().1, rd = ?key.rd, rule = %key.rule, "withdrawn injected FlowSpec route");
-            let mut fs_affected = HashSet::new();
-            fs_affected.insert(key);
-            self.recompute_and_distribute_flowspec(&fs_affected);
-            self.recheck_helper_stale_flowspec(&fs_affected);
-            let _ = reply.send(Ok(crate::update::InjectedRemoval { removed: true, tag }));
-            return true;
+        if present {
+            let rib = self
+                .ribs
+                .get_mut(&LOCAL_PEER)
+                .expect("a present local rule has a local Adj-RIB-In");
+            let removed = rib.withdraw_flowspec(&route_key);
+            if removed {
+                crate::manager::helpers::set_local_flowspec_prefixes(&self.metrics, rib);
+                let tag = self.forget_injected(&owned_key);
+                debug!(afi = ?key.afi, safi = ?key.family().1, rd = ?key.rd, rule = %key.rule, "withdrawn injected FlowSpec route");
+                let mut fs_affected = HashSet::new();
+                fs_affected.insert(key);
+                self.recompute_and_distribute_flowspec(&fs_affected);
+                self.recheck_helper_stale_flowspec(&fs_affected);
+                let _ = reply.send(Ok(crate::update::InjectedRemoval { removed: true, tag }));
+                return true;
+            }
         }
         if allow_missing {
             let _ = reply.send(Ok(crate::update::InjectedRemoval {

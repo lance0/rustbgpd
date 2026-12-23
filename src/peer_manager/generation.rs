@@ -75,6 +75,15 @@ impl std::fmt::Display for ReloadGenerationReceipt {
     }
 }
 
+/// A generation whose applied effects were all undone.
+#[derive(Debug)]
+pub(crate) struct CompensatedGeneration {
+    pub(crate) error: String,
+    /// Peers the undo disabled again whose sessions have not taken the stop
+    /// yet.
+    pub(crate) stops_pending: Vec<PeerKey>,
+}
+
 /// Actor-owned settlement proof for one reload generation.
 #[derive(Debug)]
 pub(crate) enum ReloadGenerationOutcome {
@@ -85,7 +94,7 @@ pub(crate) enum ReloadGenerationOutcome {
     /// Refresh, or an export policy the RIB had not confirmed.
     RejectedNoEffect(String),
     /// A step failed and every earlier effect was restored from retained priors.
-    FullyCompensated(String),
+    FullyCompensated(CompensatedGeneration),
     /// A forward or restoring effect left the runtime state unknown.
     CompensationAmbiguous(String),
 }
@@ -141,6 +150,10 @@ struct AppliedEffects {
     reshape_priors: Option<Vec<PeerManagerNeighborConfig>>,
     removed: Vec<RemovedPeer>,
     added: Vec<PeerKey>,
+    /// Where a neighbor was added, or failed to be: a dynamic member there has
+    /// given way to it. The unwind has no session to restore a policy on; the
+    /// router connects again.
+    ended_members: BTreeSet<PeerKey>,
 }
 
 impl AppliedEffects {
@@ -364,15 +377,25 @@ impl PeerManager {
         Box::pin(self.finish_limit_rollback(
             enabled,
             match &mut outcome {
-                ReloadGenerationOutcome::FullyCompensated(message) => Some(message),
+                ReloadGenerationOutcome::FullyCompensated(undone) => Some(&mut undone.error),
                 _ => None,
             },
         ))
         .await;
-        if matches!(outcome, ReloadGenerationOutcome::Applied(_)) {
-            self.finish_snapshot_stage();
-            self.staged_policy_routes_prior = None;
-            self.publish_diagnostics();
+        // Sessions can take their stop during every wait above, so check which
+        // stops are still in line only now.
+        match &mut outcome {
+            ReloadGenerationOutcome::Applied(receipt) => {
+                (receipt.stops_pending).retain(|peer| self.peers.late_stop_pending(peer));
+                info!(%receipt, "reload generation applied");
+                self.finish_snapshot_stage();
+                self.staged_policy_routes_prior = None;
+                self.publish_diagnostics();
+            }
+            ReloadGenerationOutcome::FullyCompensated(undone) => {
+                (undone.stops_pending).retain(|peer| self.peers.late_stop_pending(peer));
+            }
+            _ => {}
         }
         // Applied static neighbors are now in the peer table; a refused
         // generation adds none. Either way the preflight's hold ends here.
@@ -504,7 +527,12 @@ impl PeerManager {
         if external_change {
             // Gate changes resync the still-registered writer before its
             // replacement. Hold both incarnations through apply or unwind.
-            holds.extend(resolved.replace.iter().map(|next| {
+            let replaced_members = resolved.add.iter().filter(|next| {
+                resolved
+                    .retiring
+                    .contains(&PeerKey::new(next.address, None))
+            });
+            holds.extend(resolved.replace.iter().chain(replaced_members).map(|next| {
                 rustbgpd_rib::PeerEndpoint::new(next.address, next.interface.as_deref())
             }));
         }
@@ -761,11 +789,17 @@ impl PeerManager {
                         PolicySnapshotFailureKind::RejectedNoEffect => {
                             ReloadGenerationOutcome::RejectedNoEffect(message)
                         }
-                        _ => ReloadGenerationOutcome::FullyCompensated(message),
+                        _ => ReloadGenerationOutcome::FullyCompensated(CompensatedGeneration {
+                            error: message,
+                            stops_pending: Vec::new(),
+                        }),
                     };
                 };
                 return match self.restore_conditional_advertisements(prior).await {
-                    Ok(()) => ReloadGenerationOutcome::FullyCompensated(message),
+                    Ok(()) => ReloadGenerationOutcome::FullyCompensated(CompensatedGeneration {
+                        error: message,
+                        stops_pending: Vec::new(),
+                    }),
                     Err(error) => ReloadGenerationOutcome::CompensationAmbiguous(format!(
                         "{message}; restoring conditional advertisements failed: {error}"
                     )),
@@ -991,6 +1025,7 @@ impl PeerManager {
         // 6. Additions.
         for config in resolved.add {
             let peer = PeerKey::new(config.address, config.interface.clone());
+            applied.ended_members.insert(peer.clone());
             if let Err(error) = self.add_peer(config, false).await {
                 return self
                     .fail_reload_generation(applied, format!("add {peer}: {error}"), false)
@@ -1086,9 +1121,7 @@ impl PeerManager {
             }
         }
         self.metrics.record_policy_generation_loaded();
-        (receipt.stops_pending).retain(|peer| self.peers.late_stop_pending(peer));
         self.publish_reload_generation_events(&prior_config, receipt.policy_updated);
-        info!(%receipt, "reload generation applied");
         ReloadGenerationOutcome::Applied(receipt)
     }
 
@@ -1140,9 +1173,11 @@ impl PeerManager {
             let managed = self.peers.get(peer);
             match kind {
                 ReloadPeerActionKind::Add => {
-                    if managed.is_some() {
+                    // A dynamic member gives way to a static neighbor.
+                    if managed.is_some_and(|managed| !managed.is_dynamic) {
                         return Err(format!("peer {peer} to add is already managed"));
                     }
+                    self.refuse_over_disabled_member(peer)?;
                     resolved.add.push(resolve(peer)?);
                 }
                 ReloadPeerActionKind::Remove
@@ -1201,10 +1236,13 @@ impl PeerManager {
             .collect();
         hot_groups.sort_unstable();
         for &name in &hot_groups {
-            resolved.hot.extend(
-                self.peer_group_hot_cohort(candidate, name, &[])
-                    .map_err(|error| error.to_string())?,
-            );
+            let cohort = self
+                .peer_group_hot_cohort(candidate, name, &[])
+                .map_err(|error| error.to_string())?;
+            // Not a member that an added neighbor is about to replace.
+            resolved.hot.extend(cohort.into_iter().filter(|(next, _)| {
+                !kinds.contains_key(&PeerKey::new(next.address, next.interface.clone()))
+            }));
         }
 
         // Skipping a policy install alone would leave the old session reading
@@ -1244,7 +1282,12 @@ impl PeerManager {
         for peer in live {
             let retiring = matches!(
                 kinds.get(peer),
-                Some(ReloadPeerActionKind::Replace | ReloadPeerActionKind::Remove)
+                Some(
+                    // An addition here ends the dynamic member at its address.
+                    ReloadPeerActionKind::Replace
+                        | ReloadPeerActionKind::Remove
+                        | ReloadPeerActionKind::Add
+                )
             );
             let managed = &self.peers[peer];
             let needs_pin =
@@ -1360,13 +1403,17 @@ impl PeerManager {
         // Boxed: the unwind awaits every restoring primitive, and this future
         // is otherwise inlined at each failure site of the generation.
         match Box::pin(self.unwind_reload_generation(applied)).await {
-            Ok(reset) if reset.is_empty() => ReloadGenerationOutcome::FullyCompensated(format!(
-                "{error}; prior generation restored"
-            )),
-            Ok(reset) => ReloadGenerationOutcome::FullyCompensated(format!(
-                "{error}; prior generation restored; {}",
-                super::reset_sessions_without_route_refresh(&reset)
-            )),
+            Ok((reset, stops_pending)) => {
+                let mut error = format!("{error}; prior generation restored");
+                if !reset.is_empty() {
+                    error.push_str("; ");
+                    error.push_str(&super::reset_sessions_without_route_refresh(&reset));
+                }
+                ReloadGenerationOutcome::FullyCompensated(CompensatedGeneration {
+                    error,
+                    stops_pending,
+                })
+            }
             Err(unwind) => ReloadGenerationOutcome::CompensationAmbiguous(format!(
                 "{error}; restoring the prior generation failed: {unwind}"
             )),
@@ -1383,7 +1430,8 @@ impl PeerManager {
 
     /// Restore retained priors in reverse order. Keep both gates if any
     /// restoration failed: a session may still run a candidate chain.
-    /// Returns the sessions that restoring an import policy reset.
+    /// Returns the sessions that restoring an import policy reset, and the
+    /// peers disabled again whose stop found no room.
     #[expect(
         clippy::too_many_lines,
         reason = "reload unwind restores each applied phase in reverse order and gates reads on prior errors"
@@ -1391,7 +1439,7 @@ impl PeerManager {
     async fn unwind_reload_generation(
         &mut self,
         mut applied: AppliedEffects,
-    ) -> Result<Vec<PeerKey>, String> {
+    ) -> Result<(Vec<PeerKey>, Vec<PeerKey>), String> {
         self.restore_bfd_reload_lookup();
         // Rebuilt peers resolve global transport settings from this snapshot.
         // Restore it before any re-add, including diagnostic retention knobs.
@@ -1402,6 +1450,15 @@ impl PeerManager {
                 self.dynamic_peer_count,
                 self.dynamic_neighbor_limit,
             );
+        }
+        let ended = &applied.ended_members;
+        if let Some(priors) = &mut applied.policy_priors {
+            priors.retain(|prior| {
+                !ended.contains(&PeerKey::new(prior.address, prior.interface.clone()))
+            });
+        }
+        if let Some(dependents) = &mut applied.dataset_dependents {
+            dependents.retain(|dependent| !ended.contains(&dependent.peer));
         }
         let mut failures = Vec::new();
         for peer in applied.added.into_iter().rev() {
@@ -1451,6 +1508,7 @@ impl PeerManager {
         if let Some(prior) = applied.dataset_prior {
             prior.restore();
         }
+        let mut stops_pending = Vec::new();
         for (prior, latch) in applied.hot_priors.into_iter().rev() {
             let peer = PeerKey::new(prior.address, prior.interface.clone());
             let disabled = prior.restore_admin_enabled == Some(false);
@@ -1468,8 +1526,11 @@ impl PeerManager {
                 )
                 .await
             {
-                Ok(_) => {
+                Ok(stop_waits) => {
                     self.restore_max_prefix_latch(&peer, latch, disabled);
+                    if stop_waits {
+                        stops_pending.push(peer);
+                    }
                     self.drain_operator_queries(step_reads).await;
                 }
                 Err(error) => failures.push(format!("restore hot update {peer}: {error}")),
@@ -1517,7 +1578,7 @@ impl PeerManager {
             failures.push(format!("restore conditional advertisements: {error}"));
         }
         if failures.is_empty() {
-            Ok(reset)
+            Ok((reset, stops_pending))
         } else {
             if !reset.is_empty() {
                 failures.push(super::reset_sessions_without_route_refresh(&reset));

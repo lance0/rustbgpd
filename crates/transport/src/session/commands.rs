@@ -180,11 +180,14 @@ fn sorted_family_limits<T>(
 }
 
 impl PeerSession {
-    fn install_import_limits(&mut self, limits: ImportLimits, with_policy: bool) {
+    /// Returns whether this put routes under `"shutdown"`, by changing the action
+    /// or by counting kept ones: the path limit then has to be enforced too.
+    fn install_import_limits(&mut self, limits: ImportLimits, with_policy: bool) -> bool {
         let prior = ImportLimits::from(&self.config);
         if prior == limits {
-            return;
+            return false;
         }
+        let mut counts_more = prior.max_prefix_action != limits.max_prefix_action;
         let received_was_tracked = [
             (Afi::Ipv4, self.config.max_prefixes_received_ipv4.is_some()),
             (Afi::Ipv6, self.config.max_prefixes_received_ipv6.is_some()),
@@ -204,16 +207,23 @@ impl PeerSession {
         }
         // An independent limit edit ends only the allowances it changes.
         // Snapshot the old bounds only while an allowance is outstanding.
-        let previous = (!with_policy && self.import_excess.is_some())
+        let previous = (!with_policy && self.import_allowance.is_some())
             .then(|| MaxPrefixScope::ALL.map(|scope| self.max_prefix_scope_usage(scope).1));
+        let path_cap = self.path_cap();
         limits.apply(&mut self.config);
+        if self.path_cap() > path_cap
+            && let Some(store) = self.validation_retention.as_mut()
+        {
+            store.walk_capped();
+        }
         if with_policy {
             self.allow_import_replay_excess();
         } else if prior.max_prefix_action != limits.max_prefix_action {
-            self.import_excess = None;
+            self.set_inherited_excess(super::PrefixBounds::default());
         } else if let Some(bounds) = previous {
             self.reduce_import_replay_excess(Some(&bounds));
         }
+        self.hold_limits_for_queued_replay();
         for (afi, was_tracked) in received_was_tracked {
             let tracked = match afi {
                 Afi::Ipv4 => limits.max_prefixes_received_ipv4.is_some(),
@@ -222,12 +232,15 @@ impl PeerSession {
             if was_tracked && !tracked {
                 self.drop_received_tracking(afi);
             } else if !was_tracked && tracked {
+                self.count_kept_rejects(afi);
+                counts_more = true;
                 self.request_family_reannouncement(
                     (afi, Safi::Unicast),
                     "received-prefix bound enabled",
                 );
             }
         }
+        counts_more && limits.max_prefix_action == crate::config::MaxPrefixAction::Shutdown
     }
     /// The existing reconnect timer owns accepted starts until the previous
     /// epoch's held RIB messages are admitted; a later stop cancels it.
@@ -271,7 +284,10 @@ impl PeerSession {
 
     /// A changed install on an Established session owes a replay on this
     /// connection for every family the peer can actually be asked about.
-    fn record_import_refresh_debt(&self) {
+    fn record_import_refresh_debt(&mut self) {
+        if let Some(allowance) = &mut self.import_allowance {
+            allowance.stops = false;
+        }
         self.gr_retained_connection.arm_import_replay_debt(
             self.negotiated_families()
                 .iter()
@@ -408,7 +424,11 @@ impl PeerSession {
             return Err(PeerCommandError::FamilyNotNegotiated { afi, safi });
         }
         self.send_route_refresh(afi, safi)
-            .map_err(PeerCommandError::SendFailed)
+            .map_err(PeerCommandError::SendFailed)?;
+        if safi == Safi::Unicast {
+            self.import_replay_left_to_peer(afi);
+        }
+        Ok(())
     }
 
     /// Enqueue one plain ROUTE-REFRESH for a negotiated family.
@@ -2253,11 +2273,20 @@ impl PeerSession {
                     }
                 }
                 self.install_import_policy(policy);
-                if let Some(limits) = limits {
-                    // No await (or UPDATE) between these two publications.
-                    self.install_import_limits(*limits, changes_chain);
+                let limited = limits.is_some();
+                // No await (or UPDATE) between these two publications.
+                let stops =
+                    limits.is_some_and(|limits| self.install_import_limits(*limits, changes_chain));
+                if changes_chain && self.fsm.state() == SessionState::Established {
+                    self.hold_limits_for_queued_replay();
+                }
+                if limited {
                     let _ = reply.send(Ok(()));
-                    self.enforce_max_prefix_limits(false).await;
+                    // No timer checks the aggregate once the allowance expired.
+                    let expired = self.import_allowance.as_ref().is_some_and(|a| a.expired);
+                    if !self.enforce_max_prefix_limits(expired).await && stops {
+                        self.enforce_path_limit_now(changes_chain).await;
+                    }
                 } else {
                     let _ = reply.send(Ok(()));
                 }
@@ -2376,7 +2405,7 @@ impl PeerSession {
                 // outbound routes after this swap, except when this command
                 // queues the IPv6 unlock's own resync and no other export
                 // knob changed.
-                self.install_import_limits(
+                let stops = self.install_import_limits(
                     ImportLimits {
                         max_prefixes,
                         max_prefixes_ipv4,
@@ -2470,7 +2499,9 @@ impl PeerSession {
                 // the operator just bounded below it. The aggregate keeps
                 // its historical next-UPDATE semantics (excluded here via
                 // `include_aggregate = false`).
-                self.enforce_max_prefix_limits(false).await;
+                if !self.enforce_max_prefix_limits(false).await && stops {
+                    self.enforce_path_limit_now(false).await;
+                }
                 ControlFlow::Continue(())
             }
             PeerCommand::ApplyTcpAoAddOnly { desired, reply } => {

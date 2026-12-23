@@ -10,7 +10,8 @@ use rustbgpd_api::peer_types::{
     CatalogMutationError, ConfigEvent, DynamicRangeTarget, HonorKnobPartial,
     ImportValidationDependency, NamedPolicyDefinition, OwnedCatalogMutationOutcome,
     PeerGroupDefinition, PeerKey, PeerLifecycleError, PeerManagerNeighborConfig,
-    PolicySnapshotApplyError, ResolvedPeerPolicy, RestoredPolicySnapshot, RpolSnapshot,
+    PolicySnapshotApplyError, PolicySnapshotRejectionClass, ResolvedPeerPolicy,
+    RestoredPolicySnapshot, RpolSnapshot,
 };
 use rustbgpd_api::runtime_config_settlement::RuntimeConfigPolicyFailureCode;
 use rustbgpd_fsm::SessionState;
@@ -235,7 +236,7 @@ pub(super) fn reads_changing_dataset(
 /// The union is retained even if a candidate chain stops referencing a dataset.
 /// Compensation must refresh everyone who could have evaluated either view.
 pub(super) struct DatasetDependent {
-    peer: PeerKey,
+    pub(super) peer: PeerKey,
     import: bool,
     export: bool,
 }
@@ -588,36 +589,6 @@ pub(super) enum PolicySnapshotFailureKind {
     CompensationAmbiguous,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PolicySnapshotRejectionClass {
-    NotFound,
-    InvalidArgument,
-    FailedPrecondition,
-    Internal,
-}
-
-impl PolicySnapshotRejectionClass {
-    fn from_error(error: &CatalogMutationError) -> Self {
-        match error {
-            CatalogMutationError::NotFound(_) => Self::NotFound,
-            CatalogMutationError::Invalid(_) => Self::InvalidArgument,
-            CatalogMutationError::StillReferenced { .. }
-            | CatalogMutationError::FailedPrecondition(_)
-            | CatalogMutationError::RestartRequired(_) => Self::FailedPrecondition,
-            CatalogMutationError::Internal(_) => Self::Internal,
-        }
-    }
-
-    fn closed_error(self, code: RuntimeConfigPolicyFailureCode) -> CatalogMutationError {
-        match self {
-            Self::NotFound => CatalogMutationError::not_found(code.as_str()),
-            Self::InvalidArgument => CatalogMutationError::invalid(code.as_str()),
-            Self::FailedPrecondition => CatalogMutationError::failed_precondition(code.as_str()),
-            Self::Internal => CatalogMutationError::internal(code.as_str()),
-        }
-    }
-}
-
 #[derive(Debug)]
 pub(super) struct PolicySnapshotFailure {
     pub(super) kind: PolicySnapshotFailureKind,
@@ -635,7 +606,7 @@ impl PolicySnapshotFailure {
     fn rejected(error: &CatalogMutationError) -> Self {
         Self {
             kind: PolicySnapshotFailureKind::RejectedNoEffect,
-            rejection_class: PolicySnapshotRejectionClass::from_error(error),
+            rejection_class: PolicySnapshotRejectionClass::from_catalog_error(error),
             code: RuntimeConfigPolicyFailureCode::PreflightRejected,
             message: error.to_string(),
         }
@@ -695,23 +666,34 @@ impl PolicySnapshotFailure {
 
     fn closed_catalog_error(&self) -> CatalogMutationError {
         match self.kind {
-            PolicySnapshotFailureKind::RejectedNoEffect => {
-                self.rejection_class.closed_error(self.code)
+            PolicySnapshotFailureKind::RejectedNoEffect
+            | PolicySnapshotFailureKind::FullyCompensated => {
+                self.rejection_class.closed_catalog_error(self.code)
             }
-            PolicySnapshotFailureKind::FullyCompensated
-            | PolicySnapshotFailureKind::CompensationAmbiguous => {
+            PolicySnapshotFailureKind::CompensationAmbiguous => {
                 CatalogMutationError::internal(self.code.as_str())
             }
         }
+    }
+
+    /// After a conditional-advertisement install was restored, a clean
+    /// rejection is no longer a no-effect refusal: return the compensated
+    /// outcome while preserving the original rejection class.
+    fn compensated_after_restore(mut self) -> Self {
+        if self.kind == PolicySnapshotFailureKind::RejectedNoEffect {
+            self.kind = PolicySnapshotFailureKind::FullyCompensated;
+        }
+        self
     }
 
     /// The reply a config transaction settles from: an ambiguous restore
     /// keeps its classification across the actor boundary.
     pub(super) fn into_apply_error(self) -> PolicySnapshotApplyError {
         match self.kind {
-            PolicySnapshotFailureKind::RejectedNoEffect => {
-                PolicySnapshotApplyError::NoEffect(self.message)
-            }
+            PolicySnapshotFailureKind::RejectedNoEffect => PolicySnapshotApplyError::NoEffect {
+                message: self.message,
+                rejection: self.rejection_class,
+            },
             PolicySnapshotFailureKind::FullyCompensated => {
                 PolicySnapshotApplyError::FullyCompensated(self.message)
             }
@@ -8464,9 +8446,10 @@ impl PeerManager {
                 Err(failure)
             }
             Err(failure) => {
-                if let Some(prior) = conditional_prior
-                    && let Err(error) = self.restore_conditional_advertisements(prior).await
-                {
+                let Some(prior) = conditional_prior else {
+                    return Err(failure);
+                };
+                if let Err(error) = self.restore_conditional_advertisements(prior).await {
                     self.conditional_reconcile_fenced = true;
                     return Err(PolicySnapshotFailure::ambiguous_code(
                         failure.code,
@@ -8476,7 +8459,7 @@ impl PeerManager {
                         ),
                     ));
                 }
-                Err(failure)
+                Err(failure.compensated_after_restore())
             }
         }
     }
@@ -9540,15 +9523,19 @@ impl PeerManager {
             }
             OwnedCatalogMutationOutcome::RejectedNoEffect(_)
             | OwnedCatalogMutationOutcome::FullyCompensated(_) => {
-                if let Some(prior) = prior
-                    && let Err(error) = self.restore_conditional_advertisements(prior).await
-                {
+                let Some(prior) = prior else {
+                    return outcome;
+                };
+                if let Err(error) = self.restore_conditional_advertisements(prior).await {
                     self.conditional_reconcile_fenced = true;
                     return OwnedCatalogMutationOutcome::CompensationAmbiguous(
                         CatalogMutationError::internal(format!(
                             "{outcome:?}; restoring conditional advertisements: {error}"
                         )),
                     );
+                }
+                if let OwnedCatalogMutationOutcome::RejectedNoEffect(error) = outcome {
+                    return OwnedCatalogMutationOutcome::FullyCompensated(error);
                 }
             }
         }

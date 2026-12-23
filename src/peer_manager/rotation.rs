@@ -1932,6 +1932,7 @@ mod tests {
                     description: address.to_string(),
                     peer_group: None,
                     enabled: true,
+                    operator_disabled: false,
                     hold_time: Some(90),
                     max_prefixes: None,
                     max_prefix_restart_seconds: None,

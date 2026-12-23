@@ -23,13 +23,15 @@ use rustbgpd_api::owner_publication::{
     OWNER_PUBLICATION_TIMEOUT, dispatch_configured_owner_publication,
 };
 use rustbgpd_api::peer_types::ConfigPersistCommitOutcome;
-use rustbgpd_api::peer_types::ConfiguredOwnerPublicationOperation;
 #[cfg(test)]
 use rustbgpd_api::peer_types::ResolvedPeerPolicy;
 use rustbgpd_api::peer_types::{
     ConfigEvent, ConfigPersistAck, DynamicPeerBounceOutcome, DynamicRangeTarget, PeerKey,
     PeerLifecycleError, PeerManagerCommand, PeerManagerNeighborConfig, PeerReconfigureError,
     RuntimeConfigTransactionPlanError, RuntimeConfigTransactionStatus,
+};
+use rustbgpd_api::peer_types::{
+    ConfiguredOwnerPublicationOperation, ConfiguredOwnerPublicationReceipt,
 };
 use rustbgpd_api::proto;
 use rustbgpd_api::runtime_config_settlement::{
@@ -123,6 +125,7 @@ struct ConfirmedState {
 #[derive(Clone)]
 struct PendingConfirmedTransaction {
     confirm_id: String,
+    limit_trial: Option<ConfiguredOwnerPublicationReceipt>,
     timeout_seconds: u32,
     deadline: tokio::time::Instant,
     deadline_unix_seconds: u64,
@@ -1419,7 +1422,7 @@ impl ConfigTransactionController {
             None
         };
 
-        let mut response = match apply_config_transaction_locked_with_preloaded(
+        let (mut response, sessions) = match apply_config_transaction_locked_with_preloaded(
             &self.deps,
             request,
             document,
@@ -1431,7 +1434,7 @@ impl ConfigTransactionController {
         )
         .await
         {
-            Ok((response, _)) => response,
+            Ok(committed) => committed,
             Err(failure) => {
                 if let Some(reason) = failure.fence_reason {
                     // LAN-277: the apply failed somewhere the daemon cannot
@@ -1492,6 +1495,7 @@ impl ConfigTransactionController {
             .map_or(0, |duration| duration.as_secs());
         let pending = PendingConfirmedTransaction {
             confirm_id: confirmed.confirm_id.clone(),
+            limit_trial: sessions.limit_trial,
             timeout_seconds: confirmed.timeout_seconds,
             deadline,
             deadline_unix_seconds,
@@ -1572,6 +1576,16 @@ impl ConfigTransactionController {
             None
         };
         let pending = self.take_matching_pending(&confirm_id).await?;
+        if let Some(trial) = pending.limit_trial {
+            finish_transaction_limits(
+                self.peer_mgr_internal_tx
+                    .as_ref()
+                    .expect("typed transaction"),
+                trial,
+                false,
+            )
+            .await?;
+        }
         let record = ConfirmedTransactionRecord {
             confirm_id: pending.confirm_id,
             status: proto::ConfigTransactionConfirmationStatus::Confirmed,
@@ -1629,15 +1643,14 @@ impl ConfigTransactionController {
         progress.begin_settling();
         match self.rollback_pending_locked(&pending, progress).await {
             Ok((response, sessions)) => {
-                let outcome = rollback_outcome(
-                    "Aborted confirmed config transaction and restored the previous runtime config",
-                    &sessions,
-                );
-                self.remove_pending_after_rollback(
+                let outcome = self.remove_pending_after_rollback(
                     &confirm_id,
                     proto::ConfigTransactionConfirmationStatus::Aborted,
                     response.runtime_snapshot_token.clone(),
-                    outcome.clone(),
+                    rollback_outcome(
+                        "Aborted confirmed config transaction and restored the previous runtime config",
+                        &sessions,
+                    ),
                     true,
                 )
                 .await?;
@@ -2459,9 +2472,9 @@ impl ConfigTransactionController {
         confirm_id: &str,
         status: proto::ConfigTransactionConfirmationStatus,
         runtime_snapshot_token: String,
-        human_text: String,
+        mut human_text: String,
         abort_timer: bool,
-    ) -> Result<(), ConfigTransactionApplyError> {
+    ) -> Result<String, ConfigTransactionApplyError> {
         let matched = self.matching_pending(confirm_id).await?;
         let residue_cleanup = if let Some(files) = &matched.v3_files {
             files.remove_locator_authority().map_err(|error| {
@@ -2477,13 +2490,27 @@ impl ConfigTransactionController {
         } else {
             None
         };
+        // The prior runtime, file, owner roster and journal all agree now.
+        // A refused or ambiguous restore must never issue a restart.
+        if let Some(trial) = matched.limit_trial {
+            human_text.push_str(
+                &finish_transaction_limits(
+                    self.peer_mgr_internal_tx
+                        .as_ref()
+                        .expect("typed transaction"),
+                    trial,
+                    true,
+                )
+                .await?,
+            );
+        }
         let mut state = self.state.lock().await;
         let Some(pending) = state.pending.take() else {
-            return Ok(());
+            return Ok(human_text);
         };
         if pending.confirm_id != confirm_id {
             state.pending = Some(pending);
-            return Ok(());
+            return Ok(human_text);
         }
         let timer = state.timer.take();
         if abort_timer && let Some(timer) = timer {
@@ -2496,11 +2523,11 @@ impl ConfigTransactionController {
             deadline_unix_seconds: pending.deadline_unix_seconds,
             committed_sections: pending.committed_sections,
             runtime_snapshot_token,
-            human_text,
+            human_text: human_text.clone(),
         });
         drop(state);
         self.hand_off_v3(residue_cleanup, "confirmed rollback");
-        Ok(())
+        Ok(human_text)
     }
 
     fn claim_v3(
@@ -2642,6 +2669,9 @@ impl Drop for V3Reservation {
 struct ApplyFailure {
     error: ConfigTransactionApplyError,
     fence_reason: Option<RuntimeConfigFenceReason>,
+    /// Only an acknowledged full snapshot restore has a trial to settle.
+    /// In particular a refusal to stage must not depend on another send.
+    restored_snapshot: bool,
 }
 
 impl ApplyFailure {
@@ -2649,6 +2679,7 @@ impl ApplyFailure {
         Self {
             error,
             fence_reason: Some(fence_reason),
+            restored_snapshot: false,
         }
     }
 
@@ -2661,7 +2692,16 @@ impl ApplyFailure {
         }
         Self {
             error: self.error.fully_compensated(),
-            fence_reason: None,
+            ..self
+        }
+    }
+
+    fn snapshot_restored(mut self, visible_effects: bool) -> Self {
+        self.restored_snapshot = true;
+        if visible_effects {
+            self.fully_compensated()
+        } else {
+            self
         }
     }
 
@@ -2685,6 +2725,7 @@ impl From<ConfigTransactionApplyError> for ApplyFailure {
         Self {
             error,
             fence_reason,
+            restored_snapshot: false,
         }
     }
 }
@@ -3043,6 +3084,7 @@ async fn apply_config_transaction_locked_with_preloaded(
     .map_err(|(error, fence_reason)| ApplyFailure {
         error: ConfigTransactionApplyError::Internal(error.to_string()),
         fence_reason,
+        restored_snapshot: false,
     })?;
     let committed = commit_apply_family(
         deps,
@@ -3058,9 +3100,11 @@ async fn apply_config_transaction_locked_with_preloaded(
         progress,
     )
     .await;
-    let (mut response, sessions) = match committed {
+    let trial = (install == ImportPolicyInstall::Change && family != ApplyFamily::FibTables)
+        .then_some(publication);
+    let (mut response, mut sessions) = match committed {
         Ok(committed) => committed,
-        Err(error) => {
+        Err(mut error) => {
             if error.fence_reason.is_none() {
                 dispatch_configured_owner_publication(
                     &deps.peer_mgr_tx,
@@ -3076,6 +3120,13 @@ async fn apply_config_transaction_locked_with_preloaded(
                         reason,
                     )
                 })?;
+                if error.restored_snapshot
+                    && let Some(trial) = trial
+                {
+                    let report =
+                        finish_transaction_limits(peer_mgr_internal_tx, trial, true).await?;
+                    append_limit_report(&mut error.error, &report);
+                }
             }
             return Err(error);
         }
@@ -3119,7 +3170,53 @@ async fn apply_config_transaction_locked_with_preloaded(
             reason,
         )
     })?;
+    if let Some(trial) = trial {
+        if request.confirm_id.is_empty() {
+            finish_transaction_limits(peer_mgr_internal_tx, trial, false).await?;
+        } else {
+            sessions.limit_trial = Some(trial);
+        }
+    }
     Ok((response, sessions))
+}
+
+async fn finish_transaction_limits(
+    manager: &mpsc::Sender<InternalCommand>,
+    trial: ConfiguredOwnerPublicationReceipt,
+    restore: bool,
+) -> Result<String, ConfigTransactionApplyError> {
+    let (reply, result) = oneshot::channel();
+    manager
+        .send(InternalCommand::FinishTransactionLimits {
+            trial,
+            restore,
+            reply,
+        })
+        .await
+        .map_err(|_| ConfigTransactionApplyError::RecoveryRequired {
+            reason: RuntimeConfigFenceReason::KnownDivergence,
+            message: "peer manager unavailable while settling transaction prefix limits".into(),
+        })?;
+    result
+        .await
+        .map_err(|_| ConfigTransactionApplyError::RecoveryRequired {
+            reason: RuntimeConfigFenceReason::AcknowledgementLost,
+            message: "peer manager did not acknowledge transaction prefix-limit settlement".into(),
+        })
+}
+
+fn append_limit_report(error: &mut ConfigTransactionApplyError, report: &str) {
+    use ConfigTransactionApplyError as Error;
+    match error {
+        Error::FullyCompensated(inner) => append_limit_report(inner, report),
+        Error::InvalidArgument(text)
+        | Error::NotFound(text)
+        | Error::FailedPrecondition(text)
+        | Error::Unavailable(text)
+        | Error::DeadlineExceeded(text)
+        | Error::Internal(text)
+        | Error::RecoveryRequired { message: text, .. } => text.push_str(report),
+    }
 }
 
 #[expect(
@@ -3547,7 +3644,9 @@ async fn restore_preloaded_snapshot_after_error(
     if original.fence_reason.is_some() {
         return original;
     }
+    let gates_moved = rollback.gates_moved();
     match restore_preloaded_config_snapshot(peer_mgr_internal_tx, rollback).await {
+        Ok(()) if gates_moved => original.fully_compensated(),
         Ok(()) => original,
         Err(rollback) => ApplyFailure::fenced(
             ConfigTransactionApplyError::Internal(format!(
@@ -3958,6 +4057,8 @@ async fn commit_static_neighbors_locked(
 /// config in place. A confirmed rollback puts it in its outcome.
 #[derive(Default)]
 struct SessionReport {
+    /// Forward publication kept until confirm or a successful revert.
+    limit_trial: Option<ConfiguredOwnerPublicationReceipt>,
     /// Reset because the peer did not negotiate Route Refresh.
     reset_sessions: Vec<PeerKey>,
     dynamic_bounce: DynamicPeerBounceOutcome,
@@ -4341,6 +4442,7 @@ async fn rollback_peer_reshape_and_snapshot(
     let live_rollback = send_apply_peer_reshape_snapshot(peer_mgr_tx, priors)
         .await
         .map(|_| ());
+    let gates_moved = rollback.gates_moved();
     let snapshot_rollback = restore_preloaded_config_snapshot(
         peer_mgr_internal_tx,
         rollback.after_live_restore(live_rollback.is_ok()),
@@ -4348,8 +4450,7 @@ async fn rollback_peer_reshape_and_snapshot(
     .await;
     match (live_rollback, snapshot_rollback) {
         // Each replaced session was reset twice; its peer saw both.
-        (Ok(()), Ok(())) if sessions_replaced => original.fully_compensated(),
-        (Ok(()), Ok(())) => original,
+        (Ok(()), Ok(())) => original.snapshot_restored(sessions_replaced || gates_moved),
         (live_result, snapshot_result) => combine_rollback_errors(
             &original.error,
             "peer reshape rollback",
@@ -4509,8 +4610,9 @@ async fn rollback_snapshot_after_error(
     if original.fence_reason.is_some() {
         return original;
     }
+    let gates_moved = rollback.gates_moved();
     match restore_preloaded_config_snapshot(peer_mgr_internal_tx, rollback).await {
-        Ok(()) => original,
+        Ok(()) => original.snapshot_restored(gates_moved),
         Err(rollback_error) => {
             combine_rollback_errors(&original.error, "rollback", None, Some(rollback_error))
         }
@@ -4672,7 +4774,7 @@ async fn add_static_peer(
             reason: RuntimeConfigFenceReason::AcknowledgementLost,
             message: "peer manager accepted static-neighbor add but dropped its reply".to_string(),
         })?
-        .map_err(peer_lifecycle_error_to_apply_error)
+        .map_err(peer_reconfigure_error_to_apply_error)
 }
 
 async fn delete_static_peer(
@@ -4782,14 +4884,14 @@ async fn rollback_static_and_snapshot(
     // replaced a session, which its peer saw even though it was undone.
     let peers_touched = !applied.is_empty();
     let static_rollback = rollback_static_ops(peer_mgr_tx, applied).await;
+    let gates_moved = rollback.gates_moved();
     let snapshot_rollback = restore_preloaded_config_snapshot(
         peer_mgr_internal_tx,
         rollback.after_live_restore(static_rollback.is_ok()),
     )
     .await;
     match (static_rollback, snapshot_rollback) {
-        (Ok(()), Ok(())) if peers_touched => original.fully_compensated(),
-        (Ok(()), Ok(())) => original,
+        (Ok(()), Ok(())) => original.snapshot_restored(peers_touched || gates_moved),
         (static_result, snapshot_result) => combine_rollback_errors(
             &original.error,
             "static rollback",
@@ -4872,6 +4974,7 @@ fn apply_error_to_gnmi_set_error(error: ConfigTransactionApplyError) -> GnmiSetE
         ConfigTransactionApplyError::InvalidArgument(message) => {
             GnmiSetError::InvalidArgument(message)
         }
+        ConfigTransactionApplyError::NotFound(message) => GnmiSetError::NotFound(message),
         ConfigTransactionApplyError::FailedPrecondition(message) => {
             GnmiSetError::FailedPrecondition(message)
         }
@@ -4951,9 +5054,9 @@ fn peer_lifecycle_error_to_apply_error(error: PeerLifecycleError) -> ConfigTrans
     }
 }
 
-/// A forward reconfigure or reshape that restored every session it replaced
-/// is a compensated failure; one whose restore failed fences, since a live
-/// session's final state is unknown.
+/// A forward reconfigure or reshape that restored every session it replaced,
+/// or an add that ended a dynamic peer, is a compensated failure; one whose
+/// restore failed fences, since a live session's final state is unknown.
 fn peer_reconfigure_error_to_apply_error(
     error: PeerReconfigureError,
 ) -> ConfigTransactionApplyError {
@@ -5005,6 +5108,7 @@ fn confirm_abort_rollback_error(
         ConfigTransactionApplyError::InvalidArgument(_) => {
             ConfigTransactionApplyError::Internal(message)
         }
+        ConfigTransactionApplyError::NotFound(_) => ConfigTransactionApplyError::NotFound(message),
         ConfigTransactionApplyError::FailedPrecondition(_) => {
             ConfigTransactionApplyError::FailedPrecondition(message)
         }
