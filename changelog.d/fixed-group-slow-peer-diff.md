@@ -10,8 +10,10 @@
   includes peer-group members that keep their session: static members for which
   the edit applies in place or that override the changed field, and accepted
   dynamic members. Nor does it include a neighbor whose own edit resolves to
-  the values its session already runs. The reload route it reports no longer
-  rejects a candidate for an edit that a pinned TCP-AO neighbor holds back.
+  the values its session already runs. `rustbgpd --diff` now computes the
+  reload route from the same pinned candidate SIGHUP applies, so an edit held
+  back by a pinned TCP-AO neighbor no longer makes it report the candidate as
+  rejected.
 - The reset count of a config transaction plan now includes every changed
   static neighbor. Before, it left out one whose edit a reload applies in
   place, such as a prefix limit, although the transaction rebuilds it.

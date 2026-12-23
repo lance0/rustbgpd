@@ -84,6 +84,8 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 - A reload that stops partway and keeps the parts it applied, and a `Set` that touches the part that waits for a restart. In both cases a `Set` can match the running configuration and still have to change the file. The model has no such request. The [reload model](../reload/README.md) covers a failed generation.
 - Filesystems that reorder changes within one directory. If the unlink of a candidate can become durable without the link that saved it, a second failure during a start can leave only the saved copy and no config file.
 - An editor that does not sync its file, an edit during a start, and an edit between the last check and the rename.
+- A change that arrives before the configured neighbors are registered. The API layer refuses it before anything is saved (`startup_refusal` in `crates/api/src/authz_runtime/layer.rs`).
+- What a rollback does with neighbors that a prefix limit stopped. See the [neighbor model](../neighbor-run-state/README.md#config-transactions).
 - A saved name that is already taken by another file. The start refuses it and changes nothing.
 - The raw prior and its metadata are one journal step. The code writes and syncs them in turn, and only the locator makes them count.
 - Changes that arrive together. One coordinator serializes transactions, targeted calls and reloads, and the model takes that as given.

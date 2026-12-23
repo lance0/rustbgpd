@@ -17,4 +17,4 @@ mod tests;
 pub(crate) use context::BearerAuthSecret;
 pub use context::{GrpcAuthAuditContext, GrpcAuthnKind};
 pub use decision::{GrpcAuthAuditDecision, audit_decision_for_path};
-pub use layer::{GrpcAuthzLayer, GrpcAuthzService};
+pub use layer::{GrpcAuthzLayer, GrpcAuthzService, GrpcResponseBody};
