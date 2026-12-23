@@ -13,7 +13,9 @@ use super::*;
 use crate::PeerCommandError;
 use crate::handle::{ImportLimits, ImportPolicyInstall};
 use crate::session::MaxPrefixScope;
-use crate::session::validation_retention::{REPLAY_CHUNK, SIBLING_VISITS, ValidationRetention};
+use crate::session::validation_retention::{
+    REPLAY_CHUNK, ROOM_PROBES, SIBLING_VISITS, ValidationRetention,
+};
 
 const ONE: [u8; 4] = VALID;
 const TWO: [u8; 4] = INVALID;
@@ -379,6 +381,78 @@ async fn a_path_with_room_at_the_deadline_keeps_the_session() {
     f.drain().await;
     f.survives(1, "one path is accepted");
     assert_eq!(f.retained_path(ONE, 1), Some(true));
+}
+
+/// The policy swaps the path of every prefix, and the new ones wait for the
+/// room the old ones left. A replay of the other family leaves them alone, and
+/// the deadline does not look at each of them.
+#[tokio::test]
+async fn many_paths_that_wait_for_their_turn_cost_a_page_at_the_deadline() {
+    let by_med = |med| {
+        import_chain(vec![PolicyStatement {
+            match_rpki_validation: None,
+            match_med_ge: Some(med),
+            match_med_le: Some(med),
+            ..deny_invalid_statement(true)
+        }])
+    };
+    for prefixes in [REPLAY_CHUNK, 2 * REPLAY_CHUNK] {
+        let mut f = limited(MaxPrefixAction::Shutdown, 50_000, by_med(1)).await;
+        f.session.config.peer.paths_limit_receive_max = 1;
+        negotiate(&mut f.session, true, true);
+        for index in 0..prefixes {
+            for path_id in [1, 2] {
+                let key = (nth(Afi::Ipv4, index).0, path_id);
+                f.announce_path(key, path_id).await;
+            }
+            f.rib_routes();
+        }
+        f.install(by_med(2)).await.unwrap();
+        f.replay(V4).await.unwrap();
+        for _ in 0..2 * prefixes / REPLAY_CHUNK {
+            f.session.advance_retention(true).await;
+            f.rib_routes();
+        }
+        assert_eq!(f.session.known_unicast_v4, 0, "the new paths wait");
+        f.replay(V6).await.unwrap();
+        tokio::time::pause();
+        tokio::time::advance(rustbgpd_rib::ERR_REFRESH_TIMEOUT).await;
+        ROOM_PROBES.set(0);
+        assert!(expire(&mut f.session).await);
+        assert!(ROOM_PROBES.get() <= REPLAY_CHUNK, "{}", ROOM_PROBES.get());
+        tokio::time::resume();
+        f.drain().await;
+        f.survives(prefixes, "every new path has room");
+    }
+}
+
+/// A prefix is full at the deadline while other work is left. The session
+/// closes when that is done, and at once for another path over the limit.
+#[tokio::test]
+async fn a_full_prefix_closes_the_session_when_the_late_work_is_done() {
+    for another in [false, true] {
+        let mut f = limited(MaxPrefixAction::Shutdown, 50_000, deny(&[])).await;
+        f.session.config.peer.paths_limit_receive_max = 1;
+        negotiate(&mut f.session, true, true);
+        for index in 0..2 * REPLAY_CHUNK {
+            f.announce_path((nth(Afi::Ipv4, index).0, 1), 1).await;
+            f.rib_routes();
+        }
+        f.install(deny(&[v4(THREE)])).await.unwrap();
+        f.replay(V4).await.unwrap();
+        f.announce_path((nth(Afi::Ipv4, 0).0, 2), 1).await;
+        tokio::time::pause();
+        tokio::time::advance(rustbgpd_rib::ERR_REFRESH_TIMEOUT).await;
+        assert!(expire(&mut f.session).await);
+        tokio::time::resume();
+        assert_eq!(f.session.fsm.state(), SessionState::Established);
+        if another {
+            f.announce_path((nth(Afi::Ipv4, 1).0, 2), 1).await;
+        } else {
+            f.drain().await;
+        }
+        assert_eq!(f.session.fsm.state(), SessionState::Idle, "{another}");
+    }
 }
 
 /// A prefix with more withheld paths than a page gets a slot, and has room for
