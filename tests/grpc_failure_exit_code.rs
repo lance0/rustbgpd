@@ -1276,7 +1276,7 @@ struct RpkiFaultDaemon {
 impl RpkiFaultDaemon {
     /// The caches synchronize in order, each with the one-VRP table at
     /// serial 100 whose End of Data sets a 1 s retry interval.
-    fn start(fault: &str, caches: usize) -> Self {
+    fn start(fault: Option<&str>, caches: usize) -> Self {
         use rustbgpd_rpki::rtr_codec::RtrPdu;
 
         let temp = private_tempdir();
@@ -1306,7 +1306,7 @@ impl RpkiFaultDaemon {
         let mut daemon = spawn_daemon_with_env(
             temp.path(),
             &config_path,
-            Some(("RUSTBGPD_TEST_RPKI_TASK_EXIT", fault)),
+            fault.map(|name| ("RUSTBGPD_TEST_RPKI_TASK_EXIT", name)),
         );
         let is_metrics = |line: &str| line.contains("metrics server listening");
         let metrics_port = wait_for_logged_port(&mut daemon, is_metrics);
@@ -1372,6 +1372,178 @@ impl RpkiFaultDaemon {
     }
 }
 
+/// Lose one of three records in a serial delta (one cache) or a replacement
+/// after Cache Reset (two caches, the other masking the loss in the union).
+#[test]
+fn rpki_cache_record_drop_tracks_only_accepted_sets() {
+    use rustbgpd_rpki::rtr_codec::{RTR_VERSION_2, RtrPdu};
+    fn send(stream: &mut TcpStream, pdus: &[RtrPdu]) {
+        let mut bytes = Vec::new();
+        for pdu in pdus {
+            pdu.encode_with_version(&mut bytes, RTR_VERSION_2).unwrap();
+        }
+        stream.write_all(&bytes).unwrap();
+    }
+    let v4 = RtrPdu::Ipv4Prefix {
+        flags: 1,
+        prefix_len: 24,
+        max_len: 24,
+        prefix: "203.0.113.0".parse().unwrap(),
+        asn: 65001,
+    };
+    let v6 = |flags| RtrPdu::Ipv6Prefix {
+        flags,
+        prefix_len: 48,
+        max_len: 48,
+        prefix: "2001:db8::".parse().unwrap(),
+        asn: 65001,
+    };
+    let aspa = RtrPdu::Aspa {
+        flags: 1,
+        customer_asn: 65001,
+        provider_asns: vec![65002],
+    };
+    let end = |session_id, serial| RtrPdu::EndOfData {
+        session_id,
+        serial,
+        refresh: 3600,
+        retry: 1,
+        expire: 7200,
+    };
+    for caches in [1, 2] {
+        let mut f = RpkiFaultDaemon::start(None, caches);
+        let cache = f.caches[0];
+        let drop_row = |value| format!("bgp_rpki_cache_record_drop{{cache=\"{cache}\"}} {value}");
+        let count = |cache, kind, n| {
+            format!("bgp_rpki_cache_records{{cache=\"{cache}\",kind=\"{kind}\"}} {n}")
+        };
+        let first = f.wait_for_metric("bgp_rpki_vrps{afi=\"ipv4\"} 1");
+        assert!(first.contains(&drop_row(0)));
+        for i in 0..caches {
+            let stream = &mut f.rtr[i];
+            send(stream, &[RtrPdu::CacheReset]);
+            assert_eq!(read_rtr_pdu(stream), RtrPdu::ResetQuery);
+            send(
+                stream,
+                &[
+                    RtrPdu::CacheResponse { session_id: 8 },
+                    v4.clone(),
+                    v6(1),
+                    aspa.clone(),
+                    end(8, 1),
+                ],
+            );
+            let scrape = f.wait_for_metric(&count(f.caches[i], "aspa", 1));
+            assert!(scrape.contains(&count(f.caches[i], "ipv4", 1)));
+            assert!(scrape.contains(&count(f.caches[i], "ipv6", 1)));
+            assert!(scrape.contains(&f.cache_row("bgp_rpki_cache_record_drop", i, 0)));
+        }
+        f.wait_for_metric("bgp_rpki_vrps{afi=\"ipv6\"} 1");
+        let stream = &mut f.rtr[0];
+        let session_id = if caches == 1 {
+            send(
+                stream,
+                &[RtrPdu::SerialNotify {
+                    session_id: 8,
+                    serial: 2,
+                }],
+            );
+            assert_eq!(
+                read_rtr_pdu(stream),
+                RtrPdu::SerialQuery {
+                    session_id: 8,
+                    serial: 1
+                }
+            );
+            send(
+                stream,
+                &[RtrPdu::CacheResponse { session_id: 8 }, v6(0), end(8, 2)],
+            );
+            8
+        } else {
+            send(stream, &[RtrPdu::CacheReset]);
+            assert_eq!(read_rtr_pdu(stream), RtrPdu::ResetQuery);
+            send(
+                stream,
+                &[
+                    RtrPdu::CacheResponse { session_id: 9 },
+                    v4.clone(),
+                    aspa.clone(),
+                ],
+            );
+            let scrape = scrape_metrics(f.metrics_port);
+            assert!(scrape.contains(&count(cache, "ipv6", 1)));
+            assert!(scrape.contains(&drop_row(0)));
+            send(stream, &[end(9, 2)]);
+            9
+        };
+        f.wait_for_metric(&drop_row(1));
+        let scrape = scrape_metrics(f.metrics_port);
+        assert!(scrape.contains(&count(cache, "ipv6", 0)));
+        if caches == 2 {
+            assert!(scrape.contains("bgp_rpki_vrps{afi=\"ipv6\"} 1"));
+            assert!(scrape.contains(&f.cache_row("bgp_rpki_cache_record_drop", 1, 0)));
+        } else {
+            f.wait_for_metric("bgp_rpki_vrps{afi=\"ipv6\"} 0");
+        }
+        // Another low table must neither clear the alarm nor repeat the warning.
+        for serial in [3, 4] {
+            let stream = &mut f.rtr[0];
+            send(stream, &[RtrPdu::SerialNotify { session_id, serial }]);
+            assert_eq!(
+                read_rtr_pdu(stream),
+                RtrPdu::SerialQuery {
+                    session_id,
+                    serial: serial - 1
+                }
+            );
+            send(stream, &[RtrPdu::CacheResponse { session_id }]);
+            if serial == 3 {
+                send(
+                    stream,
+                    &[
+                        RtrPdu::Aspa {
+                            flags: 0,
+                            customer_asn: 65001,
+                            provider_asns: vec![],
+                        },
+                        end(session_id, serial),
+                    ],
+                );
+                let low = f.wait_for_metric(&count(cache, "aspa", 0));
+                assert!(low.contains(&drop_row(1)));
+            } else {
+                send(stream, &[v6(1), aspa.clone(), end(session_id, serial)]);
+            }
+        }
+        f.wait_for_metric(&drop_row(0));
+        let scrape = scrape_metrics(f.metrics_port);
+        assert!(scrape.contains(&count(cache, "ipv6", 1)));
+        let logs = f.daemon.logs();
+        let warnings: Vec<_> = logs
+            .lines()
+            .filter(|l| l.contains("RPKI cache record count dropped"))
+            .collect();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains(&cache.to_string()));
+        assert!(warnings[0].contains("\"previous\":3"));
+        assert!(warnings[0].contains("\"current\":2"));
+        send(
+            &mut f.rtr[0],
+            &[RtrPdu::ErrorReport {
+                code: 13,
+                pdu: vec![],
+                text: "shutdown".into(),
+            }],
+        );
+        f.wait_for_metric(&f.cache_row("bgp_rpki_cache_end_of_data_ready", 0, 0));
+        let scrape = scrape_metrics(f.metrics_port);
+        assert!(!scrape.contains(&format!("bgp_rpki_cache_records{{cache=\"{cache}\"")));
+        assert!(!scrape.contains(&format!("bgp_rpki_cache_record_drop{{cache=\"{cache}\"")));
+        f.assert_clean_stop();
+    }
+}
+
 /// A panic raised while the VRP manager handles one cache's update, here
 /// in its End of Data observer, ends neither the daemon nor BGP nor either
 /// RTR session. The update was already applied, so the tables stay, no cache
@@ -1381,7 +1553,7 @@ impl RpkiFaultDaemon {
 #[test]
 fn rpki_manager_update_panic_keeps_bgp_up_and_the_tables_in_use() {
     // The second accepted End of Data, the second cache's, panics.
-    let mut f = RpkiFaultDaemon::start("vrp_manager_update_panic", 2);
+    let mut f = RpkiFaultDaemon::start(Some("vrp_manager_update_panic"), 2);
     let after = f.wait_for_metric("bgp_rpki_task_restarts_total{task=\"vrp_manager\"} 1");
     for expected in [
         f.cache_row("bgp_rpki_cache_resync_pending", 0, 0),
@@ -1416,7 +1588,7 @@ fn rpki_forwarder_panic_keeps_bgp_up_and_forwards_the_table_again() {
     use rustbgpd_rpki::rtr_codec::{RTR_VERSION_2, RtrPdu};
 
     // The second table the forwarder handles panics it.
-    let mut f = RpkiFaultDaemon::start("vrp_forwarder_panic", 1);
+    let mut f = RpkiFaultDaemon::start(Some("vrp_forwarder_panic"), 1);
     f.wait_for_metric("bgp_rpki_vrps{afi=\"ipv4\"} 1");
     let mut frame = Vec::new();
     RtrPdu::SerialNotify {
@@ -1482,7 +1654,7 @@ fn rpki_forwarder_panic_keeps_bgp_up_and_forwards_the_table_again() {
 fn sigterm_while_a_cache_is_resync_pending_exits_zero() {
     use rustbgpd_rpki::rtr_codec::{RTR_VERSION_2, RtrPdu};
 
-    let mut f = RpkiFaultDaemon::start("vrp_manager_precommit_panic", 2);
+    let mut f = RpkiFaultDaemon::start(Some("vrp_manager_precommit_panic"), 2);
     let mut frame = Vec::new();
     RtrPdu::SerialNotify {
         session_id: 7,

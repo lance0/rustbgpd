@@ -470,7 +470,7 @@ every command, so a usage error never reads as "changes present" or "red
 checks". `config diff` and `diff advertised` follow `diff`(1): 0 no
 differences, 1 differences, 2 an error. The versioned machine formats
 currently include `rbgp-json/2.0` (`-j --json-version 2` for `neighbor`, including
-`summary` and neighbor actions, and for `flowspec` listings), `rbgp-json/1.7`
+`summary` and neighbor actions, and for `flowspec` listings), `rbgp-json/1.8`
 (`-j --json-version 1` elsewhere), `rbgp-rib/1.1` (explicit `--json-lines`
 accepted-unicast listings), `rbgp-ribdiff/1`, and `rbgp-ribsnap/2`. Neighbor
 JSON reports `rib_status` and allows a null `prefixes_sent` in lists and

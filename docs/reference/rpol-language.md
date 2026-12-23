@@ -675,13 +675,12 @@ to one or more IR terms:
   The path conjunction evaluates its conditions in that order and stops
   at the first miss, so a branch's guard evaluates only where the source
   would reach it. A source-level `&&` makes no such promise: the compiler
-  may evaluate its operands in either order (cheapest first), so
-  `if A && B { ... }` is not `if A { if B { ... } }` when `B` can fail
-  closed. Nest the `if` when `B` must not run unless `A` holds.
+  may evaluate its operands in either order (cheapest first). The order
+  does not change the verdict:
+  [conditions never fail](#conditions-never-fail).
 - A branch whose body always ends in `accept`, `done` or `reject` adds no
   negation to the later branches: first-match already keeps the walk from
-  reaching them after it matched, and a guard that fails closed denies the
-  route at the branch's own term. A chain of deciding branches therefore
+  reaching them after it matched. A chain of deciding branches therefore
   costs about what one term per branch does. A branch that can fall
   through, by only modifying the route, keeps its negation in every later
   term, so a chain of such branches re-evaluates the earlier guards and its

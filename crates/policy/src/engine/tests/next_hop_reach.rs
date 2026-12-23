@@ -268,3 +268,48 @@ fn evpn_and_self_only_reach_analysis() {
         );
     }
 }
+
+/// A TOML statement has no family match, so it reaches every family unless
+/// it matches an EVPN route type; the answer names the policy and statement.
+#[test]
+fn toml_statement_reach_names_the_policy_and_statement() {
+    let chain = |action: NextHopAction, evpn_route_type: Option<u8>| {
+        let mut statement = stmt(None, PolicyAction::Permit, vec![]);
+        statement.match_evpn_route_type = evpn_route_type;
+        statement.modifications.set_next_hop = Some(action);
+        let mut named = NamedPolicy::from(Policy {
+            entries: vec![stmt(None, PolicyAction::Permit, vec![]), statement],
+            default_action: PolicyAction::Deny,
+        });
+        named.name = Some("p".to_string());
+        PolicyChain::from_named(vec![named])
+    };
+    let v4u = RouteFamily::Ipv4Unicast;
+    let second = || Some((Some("p"), "statement 2".to_string()));
+
+    let to_self = chain(NextHopAction::Self_, None);
+    assert_eq!(to_self.set_next_hop_reaching(v4u), second());
+    assert_eq!(to_self.set_next_hop_self_reaching(v4u), second());
+
+    let explicit = chain(NextHopAction::Specific("192.0.2.1".parse().unwrap()), None);
+    assert_eq!(explicit.set_next_hop_reaching(v4u), second());
+    assert_eq!(explicit.set_next_hop_self_reaching(v4u), None);
+
+    let evpn_only = chain(NextHopAction::Self_, Some(2));
+    assert_eq!(evpn_only.set_next_hop_reaching(v4u), None);
+    assert_eq!(evpn_only.set_next_hop_reaching(RouteFamily::Evpn), second());
+}
+
+/// A next-hop action inside a loop body counts, attributed to the outer term.
+#[test]
+fn reach_analysis_looks_inside_loop_bodies() {
+    let compiled = crate::rpol::compile_rpol(
+        "policy p { term scan { for c in route.communities { set next-hop self } } }",
+        &mut crate::sets::SetStore::new(),
+    )
+    .expect("clean rpol");
+    assert_eq!(
+        compiled.set_next_hop_reaching(RouteFamily::Vpnv4),
+        Some((Some("p"), Some("scan")))
+    );
+}
