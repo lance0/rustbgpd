@@ -64,7 +64,10 @@ fault lift-second Undone 's/incident.exclude # "repeat"/TRUE/'
 fault lift-crash Undone '/incident.exclude # "earlier"/s/n.hold = "none"/n.hold # "capacity"/'
 fault start-unbound Undone 's/"held" -> "wait"/"held" -> "start"/'
 fault forget-enable OperatorWins 's/incident.exclude # "operator"/TRUE/'
-fault forget-disable OperatorWins '/!.cfg = prior/s|!.enabled = @|!.enabled = (@ \\/ n.hold = "disable")|'
+fault forget-disable OperatorWins 's|ELSE @ /\\ ~prior.down|ELSE (@ \\/ n.hold = "disable") /\\ ~prior.down|'
+fault enable-disabled Undone 's|incident.exclude # "disabled" /\\|TRUE /\\|'
+fault enable-crashed Undone '/^Reenables ==/s/"disable"}/"disable", "crash"}/'
+fault stay-down Undone 's/IF candidate.down THEN Reenables/IF candidate.down THEN @/'
 fault keep-added OneAttempt 's/IF prior.every = 0 THEN Off/IF prior.every = 0 THEN @/
     s/ELSE Delay(new)/ELSE IF new = 0 THEN t ELSE Delay(new)/'
 fault wrong-interval OneAttempt 's/IF @ = Off THEN prior.every/IF @ = Off THEN candidate.every/'
@@ -76,3 +79,8 @@ fault reset-refused OneAttempt 's/THEN carried ELSE/THEN prior.every ELSE/'
 drop refused-retime OneAttempt
 fault lose-canceled OneAttempt 's/IF @ = Off THEN prior.every/IF @ = Off THEN Off/'
 fault failed-release-spends-timer OneAttempt 's/THEN Running(x) ELSE x/THEN Running(x) ELSE IF busy THEN [x EXCEPT !.left = Off] ELSE x/'
+
+# A neighbor that was admin_down before a trial still counts as disabled after
+# the trial enables it. Look past the first bad state to the lost timer.
+fault down-before-trial OneAttempt '/^Breach ==$/,/^Enable ==$/s/!.owed = TRUE/!.owed = ~prior.down/
+    s|n.latch /\\ n.owed /\\|n.latch /\\|'

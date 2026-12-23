@@ -1,5 +1,5 @@
 //! Joiners of one group share one proof key universe, each with its own
-//! admission mask, and ride one scan of the Loc-RIB. Every member must still
+//! admission mask, and ride one scan of the group table. Every member must still
 //! end with the table its own one-turn join gives, whatever the others
 //! admit, withdraw or lose, and wherever on the scan it joined or left.
 use super::*;

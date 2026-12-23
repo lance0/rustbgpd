@@ -1398,8 +1398,11 @@ async fn a_refresh_after_the_markers_keeps_each_limit() {
 #[tokio::test(start_paused = true)]
 async fn a_refused_first_table_recovers_at_the_exact_limits() {
     for live_operation in [false, true] {
-        let case = Case::dual("REFUSED", 1, 3);
-        let rib = Rib::start(&case, |manager| manager).await;
+        let mut case = Case::dual("REFUSED", 1, 3);
+        case.sendable.push(EVPN);
+        case.expect.push((EVPN, 1));
+        let rib = Rib::start(&case, inline).await;
+        rib.seed_other_families().await;
         let mut unwritten = Vec::new();
         if live_operation {
             let (old_tx, mut old_rx) = mpsc::channel(32);
@@ -1606,8 +1609,10 @@ async fn a_deferred_first_table_invalidates_an_advertised_page_walk() {
 /// IPv4 prefixes go out, each at its own path limit.
 #[tokio::test(start_paused = true)]
 async fn an_outbound_prefix_limit_caps_an_uneven_first_table() {
-    let case = Case::dual("PREFIX-LIMIT", 2, 3);
-    let rib = Rib::start(&case, |manager| manager).await;
+    let mut case = Case::dual("PREFIX-LIMIT", 2, 3);
+    case.sendable.push(EVPN);
+    let rib = Rib::start(&case, inline).await;
+    rib.seed_other_families().await;
     let (reply, prepared) = oneshot::channel();
     rib.send(RibUpdate::PrepareOutboundPrefixLimits {
         txn: 1,
@@ -1632,6 +1637,8 @@ async fn an_outbound_prefix_limit_caps_an_uneven_first_table() {
     v4.sort_unstable();
     assert_eq!(v4, [0, 0, 2, 2], "RESULT [PREFIX-LIMIT]");
     assert_eq!(stream.paths(V6), [3; 4], "RESULT [PREFIX-LIMIT]");
+    assert_eq!(stream.paths(EVPN), [1; 4], "IPv4 cannot cap EVPN");
+    assert_eq!(stream.markers_of(EVPN), 1);
     assert_eq!(
         (stream.markers_of(V4), stream.markers_of(V6)),
         (1, 1),

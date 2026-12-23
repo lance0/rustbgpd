@@ -1249,3 +1249,116 @@ async fn undo_starts_only_a_session_that_took_the_queued_stop() {
         assert_eq!(starts.load(Ordering::SeqCst), u32::from(taken));
     }
 }
+
+/// A manager with one neighbor, up and running BFD, whose session has no room
+/// for a command.
+fn busy_neighbor(addr: IpAddr, strict: bool) -> (PeerManager, mpsc::Receiver<PeerCommand>) {
+    let mut mgr = test_peer_manager();
+    let (commands, queue) = mpsc::channel(2);
+    for _ in 0..2 {
+        commands.try_send(PeerCommand::Start).unwrap();
+    }
+    let handle = PeerHandle::from_parts(commands, tokio::spawn(std::future::pending()));
+    insert_test_managed_peer_with_asn(&mut mgr, addr, 65002, handle, false);
+    let (desired, _) = watch::channel(crate::bfd_runtime::BfdRuntimeConfig::default());
+    let (_, states) = crate::bfd_runtime::state_change_channel();
+    let params = super::bfd::bfd_params(addr, strict);
+    let mgr = mgr.with_bfd_coupling(desired, states, HashMap::from([(addr, params)]));
+    (mgr, queue)
+}
+
+/// A failed reload whose disable found the queue full. Every retry comes due
+/// while the neighbor is disabled.
+async fn failed_reload(mgr: &mut PeerManager, addr: IpAddr, undone: bool) {
+    let config = mgr.current_config.clone();
+    mgr.prepare_bfd_reload(&config).unwrap();
+    let prior = PeerManager::removed_peer_config(&key(addr), &mgr.peers[&key(addr)]);
+    let mut down = forward_config(mgr, addr);
+    down.admin_down = Some("maintenance".into());
+    let mut window = super::super::policy::CleanStateQueryWindow::default();
+    let change = rustbgpd_transport::ImportPolicyInstall::Change;
+    let served = OperatorReadAdmission::Served;
+    let stop = mgr.hot_update_peer_in_place(down, change, false, &mut window, served);
+    assert!(stop.await.unwrap(), "the stop waits");
+    tokio::time::advance(Duration::from_millis(150)).await;
+    mgr.serve_bfd_events(1).await;
+    mgr.retry_link_checks();
+    if undone {
+        mgr.restore_bfd_reload_lookup();
+        let restore = rustbgpd_transport::ImportPolicyInstall::Restore;
+        let undo = mgr.hot_update_peer_in_place(prior, restore, false, &mut window, served);
+        undo.await.unwrap();
+    }
+    mgr.abort_bfd_reload();
+}
+
+/// Make room in the queue and return what the session then gets.
+async fn commands_after(
+    mgr: &mut PeerManager,
+    queue: &mut mpsc::Receiver<PeerCommand>,
+) -> Vec<&'static str> {
+    for _ in 0..2 {
+        assert!(matches!(queue.try_recv(), Ok(PeerCommand::Start)));
+    }
+    tokio::task::yield_now().await;
+    mgr.retry_bfd_commands(None);
+    mgr.retry_link_checks();
+    assert_eq!(mgr.link_check.retry_at, None);
+    assert_eq!(mgr.bfd_retry_deadline(), None);
+    let mut commands = Vec::new();
+    while let Ok(command) = queue.try_recv() {
+        commands.push(match command {
+            PeerCommand::Stop { .. } => "stop",
+            PeerCommand::BfdDown => "bfd down",
+            PeerCommand::CheckLinks => "check links",
+            other => panic!("{other:?}"),
+        });
+    }
+    commands
+}
+
+/// BFD and a link change each ask a busy session to stop, and a reload then
+/// disables the neighbor. Undoing it takes back only the reload's own stop. A
+/// disable that stands owes neither of the others.
+#[tokio::test(start_paused = true)]
+async fn undo_takes_back_only_the_stop_of_the_reload() {
+    let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+    for strict in [false, true] {
+        for undone in [false, true] {
+            let (mut mgr, mut queue) = busy_neighbor(addr, strict);
+            mgr.handle_bfd_state_change(down(addr)).await;
+            mgr.handle_links_changed();
+            failed_reload(&mut mgr, addr, undone).await;
+            let commands = commands_after(&mut mgr, &mut queue).await;
+            let expected = if undone {
+                vec!["bfd down", "check links"]
+            } else {
+                vec!["stop"]
+            };
+            assert_eq!(commands, expected, "strict: {strict}");
+        }
+    }
+}
+
+/// BFD fails and recovers while the queue is full: the session got neither
+/// command and is still up. If BFD fails again during or after an undone
+/// reload, the session must stop.
+#[tokio::test(start_paused = true)]
+async fn undo_lets_the_next_bfd_failure_stop_a_session_that_never_stopped() {
+    let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+    for strict in [false, true] {
+        for reload in [false, true] {
+            let (mut mgr, mut queue) = busy_neighbor(addr, strict);
+            mgr.handle_bfd_state_change(down(addr)).await;
+            mgr.handle_bfd_state_change(up(addr)).await;
+            assert!(mgr.bfd_retry_deadline().is_some(), "the start waits");
+            if reload {
+                failed_reload(&mut mgr, addr, true).await;
+            }
+            mgr.handle_bfd_state_change(down(addr)).await;
+            let mut commands = commands_after(&mut mgr, &mut queue).await;
+            commands.retain(|command| *command != "check links");
+            assert_eq!(commands, ["bfd down"], "strict: {strict}, reload: {reload}");
+        }
+    }
+}

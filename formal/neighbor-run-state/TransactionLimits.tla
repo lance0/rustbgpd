@@ -11,23 +11,25 @@ Off == -1                    \* 0 means due, not absent
 Delay(seconds) == IF seconds = 0 THEN Off ELSE seconds
 Age(t) == IF t > 0 THEN t - 1 ELSE t
 Settings == [limit : 1..2, every : 0..2, down : BOOLEAN]
-Trials == [limit : 1..2, every : 0..2, down : {FALSE}]
+\* A trial clears admin_down, or sets it on a static neighbor without it.
+Trials(x) == {cfg \in Settings : cfg.down => x.place = "peer" /\ ~x.cfg.down}
 Empty == [exclude |-> "none", count |-> 0]
 Running(x) == [x EXCEPT !.enabled = TRUE, !.latch = FALSE, !.owed = FALSE,
                          !.hold = "none", !.left = Off]
 \* History is for the properties. Record the stop, not the trial's verdict.
-History(x, uses) == [last |-> IF x.latch THEN "earlier" ELSE "run", manual |-> FALSE,
+History(x, uses) == [last |-> IF x.latch THEN "earlier" ELSE IF x.hold = "none" THEN "run" ELSE x.hold,
+               manual |-> FALSE,
                stops |-> 0, fits |-> FALSE, uses |-> uses, original |-> x.left,
                expected |-> Off, confirmed |-> TRUE]
 
 Init ==
-    /\ \E cfg \in Settings, place \in {"peer", "bound"}, stopped \in BOOLEAN :
+    /\ \E cfg \in Settings, place \in {"peer", "bound"}, stopped, disabled \in BOOLEAN :
        \E left \in Off..cfg.every :
-        /\ stopped => ~cfg.down
+        /\ ~(stopped /\ disabled) /\ (stopped \/ disabled => ~cfg.down)
         /\ left # Off => stopped /\ cfg.every > 0
-        /\ n = [cfg |-> cfg, place |-> place, enabled |-> ~cfg.down /\ ~stopped,
-                latch |-> stopped, hold |-> "none", owed |-> stopped, left |-> left]
-    /\ prior = n.cfg /\ candidate \in Trials /\ pc = "ready"
+        /\ n = [cfg |-> cfg, place |-> place, enabled |-> ~cfg.down /\ ~stopped /\ ~disabled,
+                latch |-> stopped, hold |-> IF disabled THEN "disable" ELSE "none", owed |-> stopped, left |-> left]
+    /\ prior = n.cfg /\ candidate \in Trials(n) /\ pc = "ready"
     /\ incident = Empty /\ carried = Off /\ result = "none" /\ g = History(n, 0)
 
 Open == pc \in {"saving", "pending", "refused", "abort", "timeout"}
@@ -35,8 +37,8 @@ Undoing == pc \in {"refused", "abort", "timeout"}
 Settled == pc \in {"undone", "confirmed"}
 \* A new trial can inherit the same stop, including one with no countdown.
 Again ==
-    /\ (Settled \/ pc = "after") /\ n.hold = "none" /\ (n.enabled \/ n.latch)
-    /\ UNCHANGED n /\ prior' = n.cfg /\ candidate' \in Trials /\ pc' = "ready"
+    /\ (Settled \/ pc = "after") /\ n.hold = "none" /\ (n.latch \/ (n.enabled /\ ~n.cfg.down))
+    /\ UNCHANGED n /\ prior' = n.cfg /\ candidate' \in Trials(n) /\ pc' = "ready"
     /\ incident' = Empty /\ carried' = Off /\ result' = "none"
     /\ g' = History(n, IF n.latch THEN g.uses ELSE 0)
 
@@ -46,9 +48,11 @@ Retime(t, old, new) == IF t = Off \/ old = new THEN t ELSE Delay(new)
 Apply ==
     /\ pc = "ready"
     /\ pc' = IF n.place = "peer" THEN "saving" ELSE "pending"
-    /\ incident' = [Empty EXCEPT !.exclude = IF n.latch THEN "earlier" ELSE "none"]
+    /\ incident' = [Empty EXCEPT !.exclude =
+            IF n.latch THEN "earlier" ELSE IF n.hold = "disable" THEN "disabled" ELSE "none"]
     /\ carried' = IF n.place = "peer" THEN n.left ELSE Off
-    /\ n' = [n EXCEPT !.cfg = candidate, !.enabled = ~n.latch,
+    /\ n' = [n EXCEPT !.cfg = candidate,
+        !.enabled = IF candidate.down = prior.down THEN @ ELSE ~candidate.down /\ ~n.latch,
         !.owed = @ /\ (n.left # Off \/ ~Rule("indefinite")),
         !.left = IF n.place = "peer" THEN Off ELSE Retime(@, prior.every, candidate.every)]
     /\ UNCHANGED <<prior, candidate, result, g>>
@@ -82,8 +86,10 @@ Enable ==
     /\ incident' = [Empty EXCEPT !.exclude = "operator"]
     /\ g' = [g EXCEPT !.manual = TRUE, !.last = "run"]
     /\ UNCHANGED <<prior, candidate, pc, result>>
+\* A disabled neighbor keeps an idle session, which can still crash.
 Stop(why) ==
     /\ n.place # "held" /\ n.hold = "none"
+    /\ (why \in {"disable", "crash"} \/ n.enabled \/ n.latch)
     /\ n' = [n EXCEPT !.enabled = FALSE, !.hold = why, !.left = Off,
                       !.owed = @ /\ ~Rule(why)]
     /\ carried' = Off
@@ -135,8 +141,11 @@ Confirm ==
     /\ incident' = Empty /\ carried' = Off
     /\ UNCHANGED <<prior, candidate, result>>
 
+\* Taking back the trial's admin_down enables the neighbor again, unless an
+\* operator disabled it before the trial or since, or an incident holds it.
+Reenables == incident.exclude # "disabled" /\ ~n.latch /\ n.hold \in {"none", "disable"}
 Restore ==
-    [n EXCEPT !.cfg = prior, !.enabled = @ /\ ~prior.down,
+    [n EXCEPT !.cfg = prior, !.enabled = IF candidate.down THEN Reenables ELSE @ /\ ~prior.down,
         !.left = CASE prior.down -> Off
                    [] pc = "refused" -> IF carried # Off THEN carried ELSE
                         IF Rule("refused-retime") THEN Retime(@, candidate.every, prior.every) ELSE @
@@ -212,7 +221,7 @@ OneAttempt ==
 \* attempt ever due? Compare abort with save refusal under the same clock.
 RepeatInit ==
     /\ Init /\ n.place = "peer" /\ n.left = 2 /\ prior.limit = 2
-    /\ candidate.limit = 1 /\ candidate.every = 0
+    /\ candidate.limit = 1 /\ candidate.every = 0 /\ ~candidate.down
 Between == pc = "ready" /\ Tick
 Round(abort) ==
     \/ Between

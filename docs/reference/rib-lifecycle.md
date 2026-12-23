@@ -673,9 +673,15 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   shared set lacks. A joiner that arrives while that set is still in use
   shares it too, unless an earlier member finished with more than one such
   key per 16 in the set: it then starts a new one. The joiners that share
-  a set also share one scan of the Loc-RIB and one log of its pages and of
-  the keys changed behind it, so the table is scanned once however many of
-  them join. A page none of whose keys a joiner holds goes to it as rows
+  a set also share one scan and one log of its pages and of the keys
+  changed behind it, so the table is scanned once however many of them
+  join. The scan reads the group table in prefix order, so neighboring
+  prefixes with equal attributes share UPDATEs. While a joiner has denied
+  routes to record or to clear, each pass then reads the Loc-RIB for the
+  keys that have no row in the group table. If input adds rows ahead of the
+  scan until a pass has read a quarter more than the table held at its
+  start, the pass leaves the table there and reads the rest from the
+  Loc-RIB. A page none of whose keys a joiner holds goes to it as rows
   resolved once for all of them (keys that carry an RFC 7947 control
   community for the route server's ASN are still resolved per joiner). A
   change to a row drops the resolved rows of the pages that hold its key,
