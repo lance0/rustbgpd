@@ -74,6 +74,11 @@ async fn link_change_also_reaches_a_pending_inbound_collision_candidate() {
     mgr.handle_links_changed();
     assert!(got_check(&mut primary_rx));
     assert!(got_check(&mut candidate_rx));
+    // So does the check owed after an undone change.
+    mgr.owe_link_check(&key(peer));
+    mgr.retry_link_checks();
+    assert!(got_check(&mut primary_rx));
+    assert!(got_check(&mut candidate_rx));
 }
 
 /// The setting is read when the change arrives, so a hot-applied opt-out takes
