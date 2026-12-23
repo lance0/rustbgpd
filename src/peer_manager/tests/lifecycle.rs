@@ -1756,3 +1756,41 @@ async fn a_disabled_dynamic_peer_released_after_range_removal_is_stopped_before_
     }
     assert_eq!(got, vec![("stop", None), ("shutdown", None)]);
 }
+
+fn exited_session_peer_handle() -> PeerHandle {
+    let (commands, receiver) = mpsc::channel(1);
+    drop(receiver);
+    let task = tokio::spawn(async { Ok(()) });
+    PeerHandle::from_parts(commands, task)
+}
+
+#[tokio::test]
+async fn disable_with_exited_session_records_peer_disabled() {
+    let mut mgr = test_peer_manager();
+    let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+    insert_test_managed_peer(&mut mgr, addr, exited_session_peer_handle(), false);
+    let error = mgr
+        .disable_peer(key(addr), None)
+        .await
+        .expect_err("the session stop cannot be delivered after the task exited");
+    assert!(
+        matches!(
+            error,
+            rustbgpd_api::peer_types::PeerLifecycleError::Internal(_)
+        ),
+        "{error:?}"
+    );
+    assert!(!mgr.peers[&key(addr)].enabled);
+    let events = super::query_session_event_history(
+        &mgr,
+        Some(addr),
+        BTreeSet::from([rustbgpd_api::peer_types::SessionLifecycleEventType::PeerDisabled]),
+        10,
+    )
+    .await;
+    assert_eq!(
+        events.len(),
+        1,
+        "disabling a peer whose session already exited must still publish PeerDisabled"
+    );
+}
