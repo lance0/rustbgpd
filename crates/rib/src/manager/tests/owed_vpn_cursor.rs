@@ -1795,6 +1795,34 @@ fn vpn_marker_under_churn() {
     }
 }
 
+#[test]
+fn reconnect_with_only_one_vpn_afi_sends_only_its_rows_and_marker() {
+    let mut manager = manager(CREDIT);
+    sources_up(&mut manager);
+    let peer = receiver(0);
+    let rows = [(0, 100)];
+    let mut old = Receiver::up(&mut manager, peer, 16, &[P4, P6], 0);
+    for family in [P4, P6] {
+        received(&mut manager, family, &rows, &[]);
+    }
+    old.write();
+    assert!(old.wire.holds(P4, 0) && old.wire.holds(P6, 0));
+    manager.handle_update(RibUpdate::PeerDown {
+        peer,
+        session_id: 0,
+    });
+    let mut new = Receiver {
+        peer,
+        rx: up(&mut manager, peer, 1, 16, &[P6], 0),
+        wire: Wire::default(),
+    };
+    drain(&mut manager, std::slice::from_mut(&mut new));
+    assert_eq!(new.wire.table, table_of(P6, &rows));
+    assert_eq!(new.wire.markers, [0, 1]);
+    assert_eq!(new.wire.rows_after_marker, [0, 0]);
+    assert!(old.rx.is_closed() && old.rx.is_empty());
+}
+
 mod actor;
 mod presize;
 mod presize_acceptance;

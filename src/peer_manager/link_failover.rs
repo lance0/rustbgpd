@@ -19,7 +19,7 @@ use rustbgpd_transport::{LinkSnapshot, LinkStateFeed, PeerCommand};
 use tokio::sync::{mpsc, watch};
 use tracing::debug;
 
-use super::{ManagedPeerState, PeerManager};
+use super::{ManagedPeer, ManagedPeerState, PeerKey, PeerManager};
 
 const LINK_CHECK_RETRY: Duration = Duration::from_millis(100);
 /// How often an unacknowledged link-local BFD scope move is re-attempted.
@@ -179,19 +179,24 @@ impl PeerManager {
         self.schedule_link_check_retry();
     }
 
+    /// Ask the sessions of `peer` to check at the next retry. Checks skip a
+    /// disabled or opted-out peer, so one whose change was undone without a
+    /// restart can have missed a link change.
+    pub(super) fn owe_link_check(&mut self, peer: &PeerKey) {
+        if let Some(managed) = self.peers.get(peer) {
+            self.link_check.pending.extend(check_senders(managed));
+        }
+        if self.link_check.retry_at.is_none() {
+            self.schedule_link_check_retry();
+        }
+    }
+
     /// Every eligible session, collision candidates included.
     fn link_check_targets(&self) -> Vec<(u64, mpsc::Sender<PeerCommand>)> {
         self.peers
             .values()
             .filter(|managed| fast_external_failover_eligible(managed))
-            .flat_map(|managed| {
-                let pending = managed
-                    .pending_inbound
-                    .as_ref()
-                    .map(|pending| (pending.session_id, pending.handle.commands_sender()));
-                std::iter::once((managed.session_id(), managed.handle().commands_sender()))
-                    .chain(pending)
-            })
+            .flat_map(check_senders)
             .collect()
     }
 
@@ -199,6 +204,17 @@ impl PeerManager {
         self.link_check.retry_at = (!self.link_check.pending.is_empty())
             .then(|| tokio::time::Instant::now() + LINK_CHECK_RETRY);
     }
+}
+
+/// The primary session of a peer and its collision candidate.
+fn check_senders(
+    managed: &ManagedPeer,
+) -> impl Iterator<Item = (u64, mpsc::Sender<PeerCommand>)> + use<> {
+    let pending = managed
+        .pending_inbound
+        .as_ref()
+        .map(|pending| (pending.session_id, pending.handle.commands_sender()));
+    std::iter::once((managed.session_id(), managed.handle().commands_sender())).chain(pending)
 }
 
 /// Knob on, administratively enabled, and not known to be iBGP. A remote ASN

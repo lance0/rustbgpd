@@ -650,6 +650,12 @@ impl RibManager {
         self.bump_export_counters(peer, &rows);
     }
 
+    /// Whether `peer`'s replay has denied keys to publish or to clear.
+    pub(in crate::manager) fn replay_reconciles_denials(&self, peer: PeerId, gid: usize) -> bool {
+        self.group_ribs[&gid].has_policy_filtered_routes()
+            || self.policy_filtered_routes.contains_key(&peer)
+    }
+
     /// The same reconciliation as a one-turn join, scoped to this replay
     /// page or intervening change. Repeated keys only publish new denials.
     pub(in crate::manager) fn apply_initial_replay_page_policy(
@@ -658,10 +664,10 @@ impl RibManager {
         gid: usize,
         prefixes: &HashSet<Prefix>,
     ) {
-        let group = &self.group_ribs[&gid];
-        if !group.has_policy_filtered_routes() && !self.policy_filtered_routes.contains_key(&peer) {
+        if !self.replay_reconciles_denials(peer, gid) {
             return;
         }
+        let group = &self.group_ribs[&gid];
         let mut current = group
             .policy_filtered_for_member_with_checkpoint(peer, prefixes, &mut || {
                 self.replacement_checkpoint(false);

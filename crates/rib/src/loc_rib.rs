@@ -100,17 +100,35 @@ impl RegistrationScans {
     }
 }
 
-/// A shard boundary of a circular scan: the scan has reached it once its
-/// cursor is at or past the start of `shard` in pass `lap`.
+/// A place on a cohort's circular scan. The scan has reached it once its
+/// cursor is at or past it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct ScanBoundary {
     lap: u32,
-    shard: usize,
+    position: ScanPosition,
+}
+
+/// A pass reads the group table first, then, if a rider needs them or the
+/// pass was cut, the Loc-RIB buckets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ScanPosition {
+    /// Behind this prefix, whether or not the table still holds it.
+    Table(Option<Prefix>),
+    /// At the start of this shard.
+    Buckets(usize),
 }
 
 impl ScanBoundary {
     /// One complete pass for riders enrolled before discovery starts.
-    pub(crate) const FIRST_LAP: Self = Self { lap: 1, shard: 0 };
+    pub(crate) const FIRST_LAP: Self = Self {
+        lap: 1,
+        position: ScanPosition::Table(None),
+    };
+
+    fn next_pass(&mut self) {
+        self.lap += 1;
+        self.position = ScanPosition::Table(None);
+    }
 }
 
 /// Changes behind the cursor include replacements and withdrawals, so callers
@@ -124,9 +142,15 @@ pub(crate) struct RegistrationScan {
     shard: usize,
     bucket: usize,
     discovery_finished: bool,
-    // A cohort's scan wraps to its first bucket instead of finishing: the
-    // passes it has completed.
-    lap: Option<u32>,
+    // A cohort's scan wraps to its start instead of finishing. `shard` and
+    // `bucket` are zero while it reads the group table.
+    circle: Option<ScanBoundary>,
+    // How many more table rows this pass reads, fixed when it starts: input
+    // that adds rows ahead of the cursor cannot hold up the scan.
+    table_left: usize,
+    // The last table row of a pass that ran out of them. Its buckets carry
+    // the keys behind it.
+    cut: Option<Prefix>,
     rewinds: u16,
     // Growth is geometric: a few rewinds can discard many pages of work.
     rewound_pages: usize,
@@ -807,11 +831,14 @@ impl LocRib {
         }
     }
 
-    /// Start cohort `id`'s circular scan at the first bucket.
+    /// Start cohort `id`'s circular scan at the head of its group table.
     pub(crate) fn start_cohort_replay_scan(&mut self, id: u32) {
         let scans = self.registration_scans.get_or_insert_with(Box::default);
         let scan = RegistrationScan {
-            lap: Some(0),
+            circle: Some(ScanBoundary {
+                lap: 0,
+                ..ScanBoundary::FIRST_LAP
+            }),
             ..RegistrationScan::default()
         };
         let previous = scans.cohorts.insert(id, scan);
@@ -832,36 +859,37 @@ impl LocRib {
             .expect("live cohort scan")
     }
 
-    /// Where a member joining cohort `id`'s scan now completes: the first
-    /// shard boundary at or after the cursor, one pass later. From here to
-    /// there the scan passes every shard whole at least once, so a rehash
-    /// that rewinds a shard's pass cannot split the member's view of it. A
-    /// member that joins inside a shard sees the rest of that shard twice.
+    /// Where a member joining cohort `id`'s scan now completes: the same
+    /// place one pass later. Among the buckets that place is the first shard
+    /// boundary at or after the cursor. From here to there the scan passes
+    /// every shard whole at least once, so a rehash that rewinds a shard's
+    /// pass cannot split the member's view of it. A member that joins inside
+    /// a shard sees the rest of that shard twice.
     ///
     /// The bound on that rounding: at most one shard read again, which is
     /// one extra pass of a table below 16,384 routes, still a single shard.
     pub(crate) fn cohort_replay_lap_end(&self, id: u32) -> ScanBoundary {
         let scan = self.cohort_scan(id);
-        let lap = scan.lap.expect("circular scan") + 1;
-        let shard = scan.shard + usize::from(scan.bucket != 0);
-        if shard == self.routes.shards().len() {
-            ScanBoundary {
-                lap: lap + 1,
-                shard: 0,
+        let mut end = scan.circle.expect("circular scan");
+        end.lap += 1;
+        if let ScanPosition::Buckets(shard) = &mut end.position {
+            *shard += usize::from(scan.bucket != 0);
+            if *shard == self.routes.shards().len() {
+                end.next_pass();
             }
-        } else {
-            ScanBoundary { lap, shard }
         }
+        end
     }
 
-    /// Whether cohort `id`'s scan has reached `end`.
+    /// Whether cohort `id`'s scan has reached `end`. A pass cut before `end`
+    /// reaches it only when it wraps. The member may have joined among the
+    /// buckets, behind the shard of a key that had a row then and that lies
+    /// behind the cut now.
     pub(crate) fn cohort_replay_lap_reached(&self, id: u32, end: ScanBoundary) -> bool {
         let scan = self.cohort_scan(id);
-        let cursor = ScanBoundary {
-            lap: scan.lap.expect("circular scan"),
-            shard: scan.shard,
-        };
-        cursor >= end
+        let cursor = scan.circle.expect("circular scan");
+        let cut = scan.cut.filter(|_| cursor.lap == end.lap);
+        cursor >= end && cut.is_none_or(|cut| end.position <= ScanPosition::Table(Some(cut)))
     }
 
     pub(crate) fn cohort_replay_overflowed(&self, id: u32) -> bool {
@@ -890,14 +918,84 @@ impl LocRib {
     }
 
     /// The cohort's next page: queued repairs, or with `discover` the next
-    /// buckets of its pass. A page never crosses the end of a pass.
-    pub(crate) fn take_cohort_replay_page(&mut self, id: u32, discover: bool) -> RegistrationPage {
+    /// part of its pass. A pass reads the rows of `table`, the cohort's group
+    /// table, in prefix order, so that neighbors with equal attributes share
+    /// UPDATEs. With `buckets` it then reads the Loc-RIB for the keys that
+    /// have no row there. A page never crosses the end of a pass, and one
+    /// without keys does not mean the pass has ended.
+    ///
+    /// A pass reads as many rows as the table had at its start and a quarter
+    /// more, so that ordinary churn does not cut it. If there are still rows
+    /// left, the buckets carry the rest, whatever `buckets` says.
+    pub(crate) fn take_cohort_replay_page(
+        &mut self,
+        id: u32,
+        discover: bool,
+        table: &crate::adj_rib_out::AdjRibOut,
+        buckets: bool,
+    ) -> RegistrationPage {
         let scan = self
             .registration_scans
             .as_mut()
             .and_then(|scans| scans.cohorts.get_mut(&id))
             .expect("live cohort scan");
-        Self::take_scan_page(&self.routes, scan, true, discover)
+        if scan.overflow || !discover || scan.repair_turn() {
+            return Self::take_scan_page(&self.routes, scan, true, discover);
+        }
+        let cursor = scan.circle.as_mut().expect("circular scan");
+        let mut page = RegistrationPage {
+            keys: Vec::new(),
+            bucket_visits: 0,
+            repairs: 0,
+            displaced: Vec::new(),
+        };
+        if let ScanPosition::Table(after) = cursor.position {
+            // The cursor is the last prefix visited, not the last one kept: a
+            // pending repair owns the others.
+            let mut last = after;
+            if after.is_none() {
+                let rows =
+                    table.unicast_prefix_count(Afi::Ipv4) + table.unicast_prefix_count(Afi::Ipv6);
+                scan.table_left = rows + rows / 4 + registration_page_rows();
+                scan.cut = None;
+            }
+            let limit = registration_page_rows().min(scan.table_left);
+            for prefix in table.unicast_prefixes_after(after).take(limit) {
+                last = Some(prefix);
+                page.bucket_visits += 1;
+                if !scan.queued.contains(&prefix) {
+                    page.keys.push(prefix);
+                }
+            }
+            scan.table_left -= page.bucket_visits;
+            if page.bucket_visits == limit && scan.table_left != 0 {
+                cursor.position = ScanPosition::Table(last);
+            } else if page.bucket_visits == limit {
+                #[cfg(test)]
+                crate::manager::record_work("cohort_scan_cuts", 1);
+                scan.cut = last;
+                cursor.position = ScanPosition::Buckets(0);
+            } else if buckets {
+                cursor.position = ScanPosition::Buckets(0);
+            } else {
+                cursor.next_pass();
+            }
+            scan.repair_due = true;
+            return page;
+        }
+        if !buckets && scan.cut.is_none() {
+            // The last member that needed the buckets has left.
+            cursor.next_pass();
+            (scan.shard, scan.bucket) = (0, 0);
+            return page;
+        }
+        page = Self::take_scan_page(&self.routes, scan, true, true);
+        // The table part of the pass covers these. Reading them twice would
+        // send each member that sourced routes its table twice.
+        page.keys.retain(|prefix| {
+            scan.cut.is_some_and(|cut| *prefix > cut) || table.iter_prefix(prefix).next().is_none()
+        });
+        page
     }
 
     pub(crate) fn stop_member_replay_scan(&mut self, peer: PeerId) {
@@ -1082,10 +1180,12 @@ impl LocRib {
                 break;
             }
         }
-        if let Some(lap) = &mut scan.lap {
+        if let Some(cursor) = &mut scan.circle {
             if scan.shard == shards.len() {
-                *lap += 1;
+                cursor.next_pass();
                 scan.shard = 0;
+            } else {
+                cursor.position = ScanPosition::Buckets(scan.shard);
             }
         } else {
             scan.discovery_finished = scan.shard == shards.len();

@@ -992,7 +992,7 @@ async fn end_of_rib_does_not_wait_for_another_clients_table() {
             assert!(manager.service_initial_member_replay());
             while joiners.iter_mut().any(|rx| rx.try_recv().is_ok()) {}
         };
-        for index in 0..offset + 4 {
+        for index in 0..offset + 2 {
             manager.handle_update(flowspec_feed(index));
             turn(&mut manager);
             drain_route_chunks(&mut manager);

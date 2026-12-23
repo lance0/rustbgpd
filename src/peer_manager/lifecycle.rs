@@ -2304,6 +2304,7 @@ impl PeerManager {
                 },
             ),
         );
+        self.end_trial_disable(&peer_key);
         self.retain_neighbor_counters(&peer_key);
         self.register_session(session_id, &peer_key);
         self.sync_owned_session_metrics(&peer_key).await;
@@ -3087,11 +3088,19 @@ impl PeerManager {
         managed.transport_config.local_ipv6_nexthop = config.local_ipv6_nexthop;
         managed.transport_config.remove_private_as = config.remove_private_as;
         managed.transport_config.retain_pre_policy = config.retain_pre_policy;
+        // An opt-in acts at the next link change, but undoing an opt-out must
+        // also catch one from the meantime.
+        let owes_link_check = config.restore_admin_enabled.is_some()
+            && config.fast_external_failover
+            && !managed.transport_config.fast_external_failover;
         managed.transport_config.fast_external_failover = config.fast_external_failover;
         managed
             .transport_config
             .link_state
             .set_enabled(config.fast_external_failover);
+        if owes_link_check {
+            self.owe_link_check(&peer);
+        }
         self.publish_peer_info_metric(&peer);
         info!(%peer, stop_pending, "hot-applied neighbor config change in place (no session rebuild)");
         Ok(stop_pending)
@@ -4593,13 +4602,14 @@ impl PeerManager {
                     && source == EnableSource::Rollback
                     && error.is_cancelled()
                 {
-                    return Ok(());
+                    return Ok(true);
                 }
             }
             match commands {
                 Some(commands) => (commands.send(PeerCommand::Start).await)
+                    .map(|()| false)
                     .map_err(|_| PeerCommandError::SessionExited),
-                None => Ok(()),
+                None => Ok(false),
             }
         };
         let started = self
@@ -4612,18 +4622,18 @@ impl PeerManager {
         if let Some(late) = self.peers.late_stop_mut(&peer) {
             *late = late_stop.filter(|stop| !stop.is_finished());
         }
-        match started {
-            Ok(()) => {}
+        let retracted = match started {
+            Ok(retracted) => retracted,
             // An interface-only neighbor's stopped peer has no task to
             // start: the session that replaces it, at a new binding or
             // from an inbound connection, takes the enabled state.
-            Err(PeerCommandError::SessionExited) if stopped => {}
+            Err(PeerCommandError::SessionExited) if stopped => false,
             Err(e) => {
                 return Err(PeerLifecycleError::Internal(format!(
                     "failed to start peer: {e}"
                 )));
             }
-        }
+        };
         // Enable is the sole recovery operation for a max-prefix shutdown.
         // Clear the manager-owned error only after the session accepted Start,
         // so a failed command cannot accidentally reopen passive acceptance.
@@ -4642,6 +4652,11 @@ impl PeerManager {
             SessionLifecycleEventType::PeerEnabled,
             format!("peer {address} enabled"),
         );
+        if retracted {
+            // The session never stopped, so a stop from elsewhere is still
+            // owed. BFD keeps its own retry (`set_bfd_peer_disabled`).
+            self.owe_link_check(&peer);
+        }
         // Re-arm this peer's BFD session in the desired set.
         self.set_bfd_peer_disabled(address, false);
         if withhold {
