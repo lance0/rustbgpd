@@ -319,6 +319,10 @@ export_policy_chain = ["member-alpha-out"]
 per_client_best = true
 ```
 
+Before a member connects, you can
+[check your config against its recorded routes](../how-to/offline-import-check.md).
+That covers the import side only.
+
 ## Capturing the incumbent's advertised view
 
 One snapshot per member, produced on (or from) the incumbent route

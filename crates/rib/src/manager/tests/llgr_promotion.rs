@@ -711,6 +711,8 @@ pub(super) fn readiness_manager() -> (RibManager, mpsc::Sender<crate::RibReadine
 /// one purge pass) over a dense table holding the same routes.
 fn run_sparse_unicast_case(total: u16, kept: u16, promote: bool) -> usize {
     let (mut manager, readiness_tx) = readiness_manager();
+    // The slab walk of a table that the pages cannot take.
+    manager.full_restart_entry = true;
     let addr = Ipv4Addr::new(10, 0, 0, 1);
     let peer = peer_v4(addr);
     let mut rib = AdjRibIn::new(peer);

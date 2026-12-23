@@ -483,8 +483,9 @@ live route out while other routes are deleted. The receipt therefore stays
 until five dumps in a row lack the marker row, each at least 20 seconds after
 the one before. With the 30-second pass this takes about two minutes. The
 daemon then logs a warning and forgets the row without a delete, also if a
-foreign route has taken its place. A withdrawn row that waits for this, or an
-unclaimed one from an earlier run, shows `failed/remove_deferred`. A wanted row
+foreign route has taken its place. A withdrawn row that waits for this shows
+`failed/remove_deferred`, and so does an unclaimed one from an earlier run
+while the dump lacks it. A wanted row
 that is missing is installed again at once, and its receipt stays until the
 kernel accepts it. A missing row leaves the active metric, but keeps its slot
 under the active cap until its receipt is gone. Before each destructive delete batch, it also verifies that the durable receipt still
@@ -1184,7 +1185,7 @@ complete atomic block. There is no probe or automatic legacy fallback.
 | `next_hop_ownership`   | string   | no       | --      | ADR-0107 pre-policy NEXT_HOP ownership enforcement for route-server clients (RFC 7948 §4.8). `"strict_peer"` accepts a unicast announcement only when its complete wire next-hop identity is the advertising session's own address; non-conforming announcements are rejected before import policy (fail-closed, treat-as-withdraw). Requires `route_server_client = true`; inherits from the peer-group (see below) |
 | `interpret_rfc1997`    | bool     | no       | (derived) | Honor RFC 1997 `NO_EXPORT`/`NO_EXPORT_SUBCONFED` at egress: routes received with either community are not advertised to this neighbor when it is eBGP. Default: `true` unless `route_server_client = true` (route servers pass communities through transparently and let members enforce them). Inherits from the peer-group; set explicitly to override either default (see below) |
 | `accept_origin_validation_state` | bool | no | `false` | Accept RFC 8097 Origin Validation State Extended Communities from external (eBGP) peers. Default `false` drops these communities from received routes before policy evaluation and before the route enters the RIB; other extended communities are preserved and route-server clients and iBGP peers keep them. Inherits from the peer-group (see below) |
-| `retain_pre_policy` | bool | no | `false` | Keep the IPv4 and IPv6 unicast routes this neighbor sends as import policy receives them, accepted or rejected. Import policy changes then run over the kept routes instead of asking the neighbor for a route refresh. Costs memory; set a received-prefix limit with it. Applied without a session reset. Outside the v1 inventory. Inherits from the peer-group (see [below](#keep-pre-policy-routes-retain_pre_policy)) |
+| `retain_pre_policy` | bool | no | `false` | Keep the IPv4 and IPv6 unicast routes this neighbor sends as import policy receives them, accepted or rejected. While the kept routes are complete, import policy changes run over them instead of asking the neighbor for a route refresh. Costs memory; set a received-prefix limit with it. Applied without a session reset. Outside the v1 inventory. Inherits from the peer-group (see [below](#keep-pre-policy-routes-retain_pre_policy)) |
 | `rs_control_communities` | bool   | no       | (derived) | Interpret RFC 7947 §2.3.2 / RFC 8195 route-server control communities set by this member: per-target announce suppression, announce-only overrides, and prepend toward a target, keyed on the *target* peer's ASN. Acted-on control communities are scrubbed from this session's outbound announcements. Default: `true` when `route_server_client = true`, `false` otherwise. Inherits from the peer-group; set explicitly to override either default (see below) |
 | `role`                 | string   | no       | --      | Local BGP Role for RFC 9234 route-leak protection: `"provider"`, `"route_server"`, `"route_server_client"`, `"customer"`, or `"peer"` (eBGP only; `"rs"` and `"rs-client"` are accepted aliases) |
 | `strict_role`          | bool     | no       | false   | Require the peer to advertise a compatible BGP Role capability; only valid when `role` is set |
@@ -2936,9 +2937,9 @@ family has returned and sent its own End-of-RIB. This needs no setting.
   seconds do not start over, and past them the neighbor is no longer waited
   for.
 - **Per family.** The wait is separate for each family, so with
-  `[flowspec] validation = "rfc9117"` a FlowSpec rule can leave a helper at
-  the FlowSpec End-of-RIB because its unicast route comes from a neighbor that
-  is still missing and is not configured for FlowSpec.
+  `[flowspec] validation = "rfc9117"` a helper can lose a FlowSpec rule at
+  the FlowSpec End-of-RIB: the unicast route that validates the rule may come
+  from a neighbor that is still missing and is not configured for FlowSpec.
 - **Cost.** A route that a neighbor withdrew while rustbgpd was down, or that
   export policy now denies, stays at the helpers until End-of-RIB. **When one
   configured Graceful Restart neighbor of the family does not return, that is
@@ -3534,7 +3535,6 @@ without the setting, and a peer that cannot do one refuses the change.
 | The peer's own refresh is running | When it ends |
 | A prefix or path limit withheld a route | After a later refresh in which nothing is withheld, or a session reset |
 | The peer sent more routes than are kept | The same |
-| A reload that turned the setting off failed and was rolled back | As when it is turned on for a connected peer |
 
 `rbgp rib received PEER --pre-policy` shows the state of each family with the
 reason and the command that completes it; see the
@@ -3555,12 +3555,14 @@ memory until the session frees them in batches. Including those routes, a
 family can hold up to twice its peak live route count.
 
 Turning the setting on or off by reload does not reset the session. Turning it
-off frees the kept routes, after any re-evaluation still under way. With
+off frees the kept routes, after any re-evaluation still under way. This is the
+last change the reload makes to the neighbors: if an earlier one fails and the
+reload is rolled back, the kept routes stay as they were. With
 `[rpki] local_revalidation` the session goes on keeping what
 [that setting](#local-re-evaluation-rfc-9324) needs.
 
-That switch checks every kept route once in a single session turn: about 10 ms
-for 400,000 routes and up to about 40 ms for a million.
+In that case, turning `retain_pre_policy` off checks every kept route once in a
+single session turn.
 
 #### RFC 1997 `NO_EXPORT` egress enforcement (`interpret_rfc1997`)
 
@@ -6027,9 +6029,10 @@ reports `owned_route_drifted`, releases ownership, and preserves the live
 kernel row. Linux can leave a live route out of a dump while other routes are
 deleted. If a dump shows another route but not the recorded one, the daemon
 first reads up to two more times, half a second apart. If another writer
-deletes a wanted row, the next reconcile installs it again. While fast route
-changes put that off in a table with `max_routes` or `allowed_peer_groups`,
-status shows `rejected/route_churn_deferred`. The unicast FIB never claims a
+deletes a wanted row, the next reconcile installs it again. Fast route
+changes can put that off in a table with `max_routes`, and so can changing
+peer-group membership in a table with `allowed_peer_groups`. Status then shows
+`rejected/route_churn_deferred`. The unicast FIB never claims a
 route that uses a nexthop object (`nhid`), even when Linux also lists the
 gateway rustbgpd recorded.
 
