@@ -22991,6 +22991,7 @@ async fn discarding_a_paced_preparation_retires_its_hold_withdrawals() {
 }
 
 mod action_repair;
+mod alternate_writes;
 mod authoritative_cohort;
 mod cancelled_prestage;
 mod clean_destination_discovery;
