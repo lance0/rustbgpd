@@ -24,6 +24,23 @@ pub(super) fn session_end(message: &RibUpdate) -> bool {
     )
 }
 
+/// A request to send one client its current table again. The answer covers
+/// the table at dispatch, so later input may pass a waiting request. At an
+/// outbound prefix limit that input can also take a free slot first, as if it
+/// had arrived first.
+pub(super) fn resend(message: &RibUpdate) -> bool {
+    matches!(
+        operation(message),
+        RibUpdate::RouteRefreshRequest { .. } | RibUpdate::RefreshPeerOutbound { .. }
+    )
+}
+
+/// One small message that can wait beside the primary FIFO while a build
+/// runs, so that it does not hold up everything queued behind it.
+pub(super) fn waits_beside_fifo(message: &RibUpdate) -> bool {
+    session_end(message) || resend(message)
+}
+
 /// A FIFO admission carries the family proof it acquired in lookahead.
 pub(super) struct Primary {
     pub(super) update: RibUpdate,

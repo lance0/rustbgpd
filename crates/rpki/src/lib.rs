@@ -58,6 +58,7 @@
 /// ASPA records and customer/provider lookup.
 pub mod aspa;
 pub mod aspa_verify;
+mod record_drop;
 pub mod rtr_client;
 pub mod rtr_codec;
 pub mod vrp;

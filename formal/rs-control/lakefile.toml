@@ -1,0 +1,10 @@
+name = "rscontrol"
+defaultTargets = ["RsControl", "vectors"]
+
+[[lean_lib]]
+name = "RsControl"
+globs = ["RsControl.+"]
+
+[[lean_exe]]
+name = "vectors"
+root = "Vectors"

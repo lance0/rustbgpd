@@ -528,6 +528,76 @@ fn statement_trace_agrees_with_live_evaluation_across_matrix() {
     }
 }
 
+/// Explain matches TOML statements with its own code, so every scalar bound
+/// is compared with the live walk at the bound, beside it, and for a missing
+/// `LOCAL_PREF` or MED, which read as 100 and 0.
+#[test]
+fn explain_agrees_with_live_at_every_scalar_bound() {
+    use rustbgpd_wire::AspaValidation as Aspa;
+
+    type Condition = fn(&mut PolicyStatement);
+    type Attributes = fn(&mut RouteContext<'static>);
+    let evpn: Condition = |s| s.match_evpn_route_type = Some(2);
+    let rpki: Condition = |s| s.match_rpki_validation = Some(RpkiValidation::Invalid);
+    let aspa: Condition = |s| s.match_aspa_validation = Some(Aspa::Valid);
+    let path: Condition = |s| {
+        s.match_as_path_length_ge = Some(2);
+        s.match_as_path_length_le = Some(4);
+    };
+    let local_pref: Condition = |s| {
+        s.match_local_pref_ge = Some(100);
+        s.match_local_pref_le = Some(200);
+    };
+    let local_pref_above_default: Condition = |s| s.match_local_pref_ge = Some(101);
+    let med: Condition = |s| {
+        s.match_med_ge = Some(10);
+        s.match_med_le = Some(20);
+    };
+    let med_zero: Condition = |s| s.match_med_le = Some(0);
+    let cases: [(Condition, Attributes, bool); 24] = [
+        (evpn, |r| r.evpn_route_type = Some(2), true),
+        (evpn, |r| r.evpn_route_type = Some(3), false),
+        (evpn, |_| {}, false),
+        (rpki, |r| r.validation_state = RpkiValidation::Invalid, true),
+        (rpki, |r| r.validation_state = RpkiValidation::Valid, false),
+        (aspa, |r| r.aspa_state = Aspa::Valid, true),
+        (aspa, |r| r.aspa_state = Aspa::Invalid, false),
+        (path, |r| r.as_path_len = 1, false),
+        (path, |r| r.as_path_len = 2, true),
+        (path, |r| r.as_path_len = 4, true),
+        (path, |r| r.as_path_len = 5, false),
+        (local_pref, |r| r.local_pref = Some(99), false),
+        (local_pref, |r| r.local_pref = Some(100), true),
+        (local_pref, |r| r.local_pref = Some(200), true),
+        (local_pref, |r| r.local_pref = Some(201), false),
+        (local_pref, |_| {}, true),
+        (local_pref_above_default, |_| {}, false),
+        (med, |r| r.med = Some(9), false),
+        (med, |r| r.med = Some(10), true),
+        (med, |r| r.med = Some(20), true),
+        (med, |r| r.med = Some(21), false),
+        (med, |_| {}, false),
+        (med_zero, |_| {}, true),
+        (med_zero, |r| r.med = Some(1), false),
+    ];
+    for (condition, attributes, matches) in cases {
+        let mut statement = stmt(None, PolicyAction::Permit, vec![]);
+        condition(&mut statement);
+        let mut route = plain_ctx(v4_prefix([192, 0, 2, 0], 24));
+        attributes(&mut route);
+        let label = format!("{statement:?} on {route:?}");
+        let chain = PolicyChain::new(vec![policy(vec![statement], PolicyAction::Deny)]);
+        let expected = if matches {
+            PolicyAction::Permit
+        } else {
+            PolicyAction::Deny
+        };
+        let explained = explain_chain_statements(Some(&chain), &route);
+        assert_eq!(chain.evaluate(&route).action, expected, "live: {label}");
+        assert_eq!(explained.action, expected, "explain: {label}");
+    }
+}
+
 // ---------------------------------------------------------------------
 // `.rpol` members (ADR-0096): per-term traces + agreement.
 // ---------------------------------------------------------------------
@@ -1066,6 +1136,12 @@ fn explain_agrees_with_live_on_the_prepend_cap() {
     let live = fits.compiled().evaluate(&ctx);
     assert_eq!(live.action, PolicyAction::Permit);
     assert_eq!(live.modifications.prepend_len(), 255);
+    let dry_run = |chain: &PolicyChain| {
+        let compiled = chain.compiled();
+        compiled.evaluate_recording_hits(&ctx, &mut compiled.zero_term_hits())
+    };
+    assert_eq!(dry_run(&fits), live);
+    assert_eq!(dry_run(&over), PolicyResult::deny());
     assert_eq!(
         explain_chain_statements(Some(&fits), &ctx).action,
         PolicyAction::Permit

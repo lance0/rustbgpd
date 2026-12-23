@@ -1738,8 +1738,7 @@ pub(crate) mod tests {
             .json()
             .with_writer(move || writer.try_clone().unwrap())
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
-        tracing::callsite::rebuild_interest_cache();
+        let _guard = crate::test_support::capture_logs(subscriber);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap())
             .await
@@ -1818,8 +1817,7 @@ pub(crate) mod tests {
             .json()
             .with_writer(move || writer.try_clone().unwrap())
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
-        tracing::callsite::rebuild_interest_cache();
+        let _guard = crate::test_support::capture_logs(subscriber);
         let (peer_tx, mut peer_rx) = mpsc::channel(1);
         let (rib_tx, mut rib_rx) = mpsc::channel(1);
         let addr = start_server(CoreReadinessProbe::new(peer_tx, rib_tx)).await;

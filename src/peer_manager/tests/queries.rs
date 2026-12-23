@@ -1024,6 +1024,45 @@ async fn validation_policy_posture_uses_installed_static_and_dynamic_truth() {
     assert_eq!(snapshot.omitted, 0);
 }
 
+/// `rbgp doctor` warns unless every applicable scope is enforced, so an
+/// installed `.rpol` chain that rejects on a computed comparison before its
+/// invalid checks must reach the posture answer as enforced.
+#[tokio::test]
+async fn validation_policy_posture_enforced_behind_computed_comparison() {
+    use rustbgpd_api::peer_types::ValidationPolicyDisposition::{Enforced, Unknown};
+    use rustbgpd_policy::{NamedPolicy, rpol::compile_rpol, sets::SetStore};
+
+    let mut manager = test_peer_manager();
+    let peer: IpAddr = "192.0.2.10".parse().unwrap();
+    insert_test_managed_peer(&mut manager, peer, stalled_policy_query_handle(), false);
+    for (verdict, disposition, reason) in [
+        ("reject", Enforced, "invalid_route_denied"),
+        ("accept", Unknown, "indeterminate_policy"),
+    ] {
+        let source = format!(
+            "policy import {{
+                 term first {{ if route.communities.len >= 100 {{ {verdict} }} }}
+                 term rpki {{ if route.rpki == invalid {{ reject }} }}
+                 term aspa {{ if route.aspa == invalid {{ reject }} }}
+                 term rest {{ accept }}
+             }}"
+        );
+        let policy = compile_rpol(&source, &mut SetStore::new()).unwrap();
+        manager.peers.get_mut(&key(peer)).unwrap().import_policy = Some(PolicyChain::from_named(
+            vec![NamedPolicy::from_rpol("import".into(), Arc::new(policy))],
+        ));
+        let snapshot = manager.validation_policy_posture();
+        for (axis, scope) in [
+            (&snapshot.rpki_invalid, &snapshot.scopes[0].rpki_invalid),
+            (&snapshot.aspa_invalid, &snapshot.scopes[0].aspa_invalid),
+        ] {
+            assert_eq!(axis.disposition, disposition, "{verdict}");
+            assert_eq!(scope.disposition, disposition, "{verdict}");
+            assert_eq!(scope.reason, reason, "{verdict}");
+        }
+    }
+}
+
 /// ASPA validation does not apply to iBGP (draft-ietf-sidrops-aspa-verification-34
 /// §6.2): every iBGP-learned route is `Unknown`, so an ASPA-invalid deny on an
 /// iBGP session can never match. An iBGP session must not keep the ASPA posture
