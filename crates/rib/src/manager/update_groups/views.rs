@@ -140,6 +140,9 @@ impl RibManager {
             }
             self.adjust_group_rejection(peer, &key, true, staged_unicast);
             self.unicast_release.rejections.record(peer, &key, true);
+            if let ExactExportKey::Unicast(_, path_id) = key {
+                self.refused_path_id_max = self.refused_path_id_max.max(path_id);
+            }
             self.peer_unexportable.entry(peer).or_default().insert(key);
         } else if let Some(keys) = self.peer_unexportable.get_mut(&peer)
             && keys.remove(&key)

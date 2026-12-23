@@ -2136,11 +2136,11 @@ async fn assert_held_behind_a_retained_session_end(
 
 // A primary-lane read can be a teardown barrier or read the ended session's
 // state, and a command has no proven order against the end. One message of
-// every kind that is not route input holds the head until the retained end
-// has replayed. The general lane is unordered against the primary FIFO and
-// still answers.
+// every kind that neither passes the end nor waits beside the FIFO with it
+// holds the head until the retained end has replayed. The general lane is
+// unordered against the primary FIFO and still answers.
 #[tokio::test]
-async fn primary_reads_and_other_session_ends_wait_for_a_retained_session_end() {
+async fn primary_reads_and_commands_wait_for_a_retained_session_end() {
     fn read<T: 'static>(
         make: impl FnOnce(oneshot::Sender<T>) -> RibUpdate,
     ) -> (RibUpdate, Option<Answered>) {
@@ -2198,12 +2198,6 @@ async fn primary_reads_and_other_session_ends_wait_for_a_retained_session_end() 
                 Some(confirmed),
             )
         },
-        (
-            RibUpdate::PeerDown { peer, session_id },
-            Some(Box::new(move |manager| {
-                !manager.outbound_peers.contains_key(&peer)
-            })),
-        ),
         // One message per remaining kind, none of them named by the writer.
         (test_peer_up(receiver(9), 1, out), None),
         (
@@ -2214,11 +2208,6 @@ async fn primary_reads_and_other_session_ends_wait_for_a_retained_session_end() 
             },
             None,
         ),
-        command(|reply| RibUpdate::RefreshPeerOutbound {
-            peer: peer_v4(OTHER),
-            reply,
-            done: None,
-        }),
         (
             RibUpdate::BeginRouteRefresh {
                 peer: peer_v4(OTHER),
@@ -2254,17 +2243,25 @@ fn other_route_input(edit: impl FnOnce(&mut RibUpdate)) -> RibUpdate {
     update
 }
 
-// Another peer's End-of-RIB can complete a selection deferral that the
-// retained teardown would have re-armed, so it does not pass the end.
+// Another peer's unicast End-of-RIB passes the end while no selection
+// deferral can hold (`held_input` has both cases). Other families wait: a
+// FlowSpec sweep, for one, re-validates rules against unicast routes that
+// can still be the ended session's.
 #[tokio::test]
-async fn end_of_rib_from_another_peer_waits_for_a_retained_session_end() {
-    let end_of_rib = RibUpdate::EndOfRib {
-        peer: peer_v4(OTHER),
-        session_id: 0,
-        afi: Afi::Ipv4,
-        safi: Safi::Unicast,
-    };
-    assert_held_behind_a_retained_session_end(end_of_rib, None).await;
+async fn typed_end_of_rib_from_another_peer_waits_for_a_retained_session_end() {
+    for (afi, safi) in [
+        (Afi::Ipv4, Safi::FlowSpec),
+        (Afi::L2Vpn, Safi::Evpn),
+        (Afi::Ipv4, Safi::RtConstrain),
+    ] {
+        let end_of_rib = RibUpdate::EndOfRib {
+            peer: peer_v4(OTHER),
+            session_id: 0,
+            afi,
+            safi,
+        };
+        assert_held_behind_a_retained_session_end(end_of_rib, None).await;
+    }
 }
 
 // A FlowSpec rule is validated against the best unicast route covering its
@@ -3122,11 +3119,11 @@ async fn waiting_destination(
                 session_id: 1,
             })
             .unwrap();
-        // Another peer's End-of-RIB does not pass a retained session end: it
-        // is held at the head, which seals the lane behind the reservation.
+        // A refresh boundary does not pass a retained session end: it is
+        // held at the head, which seals the lane behind the reservation.
         if abandoned.is_some() {
             primary
-                .try_send(RibUpdate::EndOfRib {
+                .try_send(RibUpdate::EndRouteRefresh {
                     peer: peer_v4(OTHER),
                     session_id: 0,
                     afi: Afi::Ipv4,
@@ -3894,6 +3891,7 @@ mod authoritative_metadata;
 mod authoritative_order;
 mod authoritative_reload;
 mod authoritative_scope;
+mod held_input;
 mod initial_member_replay;
 mod join_wait;
 mod large_events;

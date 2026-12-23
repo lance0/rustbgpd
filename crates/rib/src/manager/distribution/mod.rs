@@ -10855,6 +10855,7 @@ impl RibManager {
                 source_group,
                 destination_group,
                 &rs_asns,
+                &|peer| self.rs_control_context(peer),
                 speculative,
                 |prefix| {
                     if destination_existed && self.loc_rib.get(&prefix).is_none() {
@@ -10891,15 +10892,8 @@ impl RibManager {
                 }
             }
         };
-        // Source targets already need their own walk. Only index a cold
-        // destination if a controlled mover still needs a destination verdict.
-        if inventory.fallback_changed
-            && members.iter().any(|&peer| {
-                self.replacement_checkpoint(false);
-                self.rs_control_context(peer)
-                    .is_some_and(|rs| !self.group_ribs[&source].may_need_rs_fallback(rs))
-            })
-        {
+        // Controlled movers find their own corrections through the index.
+        if inventory.fallback_changed {
             let readiness = &self.replacement_readiness;
             self.group_ribs
                 .get_mut(&destination)
@@ -10974,6 +10968,10 @@ impl RibManager {
         // policy move lands between one member's release pages.
         let mut held_peers = HashMap::new();
         let mut proof_refusals = HashSet::new();
+        // Private corrections may add at most the two tables' rows to this
+        // turn. Further members take their own walk.
+        let mut correction_visits =
+            self.group_ribs[&source].table.len() + self.group_ribs[&destination].table.len();
         // Probe and reserve while the SOURCE projection is still authoritative.
         // Refusal leaves the wire untouched, so only failed members need keys.
         let source_batch = self
@@ -11005,15 +11003,37 @@ impl RibManager {
             // The held projection and the reserved-refusal clear read the raw
             // rows only, so an rs-control member of a ruled inventory with
             // either takes its own resync instead.
-            let ranked_fallback = inventory.fallback_changed
-                && self.rs_control_context(peer).is_some_and(|rs| {
+            let ranked_fallback = inventory
+                .fallback_changed
+                .then(|| self.rs_control_context(peer))
+                .flatten()
+                .filter(|&rs| {
                     self.group_ribs[&source].may_need_rs_fallback(rs)
                         || self.group_ribs[&destination].may_need_rs_fallback(rs)
                 });
-            let ruled_refusal = ranked_fallback
+            let private = held || self.peer_unexportable.contains_key(&peer);
+            let corrected = ranked_fallback.is_none_or(|rs| {
+                let (old, new) = (&self.group_ribs[&source], &self.group_ribs[&destination]);
+                let Some(left) = new
+                    .rs_change_visits(old, rs)
+                    .filter(|_| !private)
+                    .and_then(|visits| correction_visits.checked_sub(visits))
+                else {
+                    return false;
+                };
+                correction_visits = left;
+                let changes = new.rs_member_changes(old, peer, rs, &mut || {
+                    self.replacement_checkpoint_at("rs_member_changes", false);
+                });
+                let supplement = inventory.supplements.entry(peer).or_default();
+                supplement.announce.extend(changes.announce);
+                supplement.withdraw.extend(changes.withdraw);
+                true
+            });
+            let ruled_refusal = !corrected
                 || (!inventory.classes.is_empty()
                     && self.peer_rs_control.contains_key(&peer)
-                    && (held || self.peer_unexportable.contains_key(&peer)));
+                    && private);
             let held = held && !ruled_refusal;
             let (view, encode) = if held {
                 let view = held_inventory[mask - 1].get_or_insert_with(|| {
@@ -15031,20 +15051,21 @@ impl RibManager {
                         && !self.selection_partial_caught_up(peer);
                     let evpn_coverage_required =
                         evpn_group_owned || self.has_private_evpn_handoff(peer);
-                    // A grouped force-only resync intentionally re-announces the
-                    // current group table and ignores pass tombstones/deltas. Its
-                    // setters synchronously run an empty distribution pass, so it
-                    // cannot meet a genuine change pass — an all-affected-only
-                    // pass included, since that stages real deltas for
-                    // per-client-best groups. A failed force send is
-                    // also dirty and is valid here: dirty assembly includes the
-                    // tombstones needed to heal subsequent churn.
+                    // A grouped force-only resync re-announces the current group
+                    // table and ignores pass tombstones/deltas. Its setters
+                    // normally run an empty distribution pass at once, but under
+                    // a selection hold the force stays until the release, and a
+                    // changed local route ends the peer's caught-up state. That
+                    // pass then owes withdrawals, which only the admitted keys
+                    // captured before its staging name. A peer whose capture was
+                    // refused is dirty, and dirty assembly reads the tombstones.
                     debug_assert!(
                         member_of.is_none()
                             || !is_force
                             || is_dirty
-                            || (best_changed.is_empty() && all_affected.is_empty()),
-                        "a grouped force-only resync cannot share a nonempty distribution pass"
+                            || (best_changed.is_empty() && all_affected.is_empty())
+                            || self.pending_group_admitted.contains_key(&peer),
+                        "a grouped force-only resync in a change pass needs its admitted keys"
                     );
                     // Dirty and forced resyncs build the peer's whole table: one
                     // whole-table operation, admitted before anything is built,
