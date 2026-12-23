@@ -10972,6 +10972,11 @@ impl RibManager {
         // turn. Further members take their own walk.
         let mut correction_visits =
             self.group_ribs[&source].table.len() + self.group_ribs[&destination].table.len();
+        // Each member also records every denied path in this turn. That counts
+        // once it outgrows the rows the member's own walk would visit; below
+        // that, handing the member back costs more than it saves.
+        let recorded_denials = inventory.denied_paths();
+        let many_denials = handback.is_some() && recorded_denials > self.loc_rib.len();
         // Probe and reserve while the SOURCE projection is still authoritative.
         // Refusal leaves the wire untouched, so only failed members need keys.
         let source_batch = self
@@ -11012,7 +11017,16 @@ impl RibManager {
                         || self.group_ribs[&destination].may_need_rs_fallback(rs)
                 });
             let private = held || self.peer_unexportable.contains_key(&peer);
-            let corrected = ranked_fallback.is_none_or(|rs| {
+            // The first member always moves, so the shared table gets used.
+            let recordable = !many_denials
+                || prepared.is_empty()
+                || correction_visits
+                    .checked_sub(recorded_denials)
+                    .is_some_and(|left| {
+                        correction_visits = left;
+                        true
+                    });
+            let corrected = ranked_fallback.filter(|_| recordable).is_none_or(|rs| {
                 let (old, new) = (&self.group_ribs[&source], &self.group_ribs[&destination]);
                 let Some(left) = new
                     .rs_change_visits(old, rs)
@@ -11030,7 +11044,8 @@ impl RibManager {
                 supplement.withdraw.extend(changes.withdraw);
                 true
             });
-            let ruled_refusal = !corrected
+            let ruled_refusal = !recordable
+                || !corrected
                 || (!inventory.classes.is_empty()
                     && self.peer_rs_control.contains_key(&peer)
                     && private);
@@ -11052,10 +11067,17 @@ impl RibManager {
             };
             receipt.emits_attempted += 1;
             let mut result = if ruled_refusal {
-                Err((
-                    PacedFallbackCause::RsControlMember,
-                    "rs-control member needs individual delivery for fallback, hold or refusal",
-                ))
+                Err(if recordable {
+                    (
+                        PacedFallbackCause::RsControlMember,
+                        "rs-control member needs individual delivery for fallback, hold or refusal",
+                    )
+                } else {
+                    (
+                        PacedFallbackCause::IneligibleShape,
+                        "the turn records no further member's denied paths",
+                    )
+                })
             } else {
                 self.prepare_batched_member_envelopes(
                     peer,

@@ -7,6 +7,7 @@ use super::*;
 use rustbgpd_policy::NextHopAction;
 use rustbgpd_wire::LargeCommunity;
 
+mod denials;
 mod pages;
 
 const RS: u32 = 64512;
