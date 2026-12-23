@@ -569,9 +569,14 @@ neighbor had not been deleted. While the neighbor is deleted, `enable` and
 `disable` report that it does not exist, but `rbgp gshut --all` still sets or
 clears its drain. Confirming the transaction discards this state, and so does a
 restart: the boot revert starts the neighbor as the snapshot configures it, so
-set `admin_down = true` on a neighbor that must stay down across a restart. A
-neighbor the transaction only changed keeps its runtime enable or disable,
-unless the change was to `admin_down` itself.
+set `admin_down = true` on a neighbor that must stay down across a restart.
+
+A neighbor the transaction only changed keeps its runtime enable or disable. If
+the change was to `admin_down` itself, the abort or timer rollback restores that
+setting: a neighbor restored to `admin_down = true` is disabled, even if an
+operator had enabled it, and one whose `admin_down` is taken back is enabled
+again, unless an operator had disabled it before the transaction or did so
+since.
 
 The timer rollback runs under the same runtime-config coordinator as every
 other config mutation, so it waits for the current owner (a long apply, a

@@ -419,7 +419,8 @@ starts at the rollback. None starts if:
 - a session-crash latch or a dampening capacity block holds it
 - the restored settings set `admin_down`, even if an operator had enabled
   the neighbor. This also cancels a countdown that started during the change,
-  unless the stopped session was already running before it
+  unless the stopped session was already running before it or the rollback
+  does not change the neighbor's settings
 
 Confirming the change keeps the trial limit and does not restart the neighbor.
 
@@ -462,6 +463,9 @@ Confirming the change keeps the trial limit and does not restart the neighbor.
   command. A max-prefix latch also ends when its `max_prefix_restart_seconds`
   countdown runs, if the countdown is still armed; setting `admin_down` on a
   latched peer cancels it. Crashes below the latch threshold stay recorded.
+- An aborted or expired configuration transaction that had set `admin_down`
+  enables the neighbor again only if no operator disabled it, before the
+  transaction or during it.
 - While the resolved value is unchanged, a reload keeps the runtime toggle. A
   runtime `enable` of a config-down peer therefore lasts until the next
   daemon restart or a reload that changes `admin_down`; a runtime `disable`
